@@ -2021,6 +2021,7 @@ fn probe_keys(s: &ScanPlan, stages: &[Arc<super::pipe::Stage>], ctx: &ExecCtx) -
         || s.index.is_some()
         || s.sys
         || t.pk_clustered()
+        || !t.has_rowid()
         || predicate_locked(t, ctx)
         || !super::sizing::is_estimated(t.oid, &ctx.sess.db)
         || ctx.sess.db.store.colblocks()
@@ -2045,7 +2046,10 @@ fn probe_keys(s: &ScanPlan, stages: &[Arc<super::pipe::Stage>], ctx: &ExecCtx) -
         _ => Value::Int8(x),
     };
     let Some(snap) = ctx.snapshot() else { return Ok(None) };
-    let Some(ix) = ctx.catalog().table_indexes(t).into_iter().find(|ix| {
+    // (The primary key's index too, kept apart from the others: one with entries of its own.)
+    let cat = ctx.catalog();
+    let pkey = t.pkey_index.and_then(|o| cat.indexes.get(&o).cloned());
+    let Some(ix) = cat.table_indexes(t).into_iter().chain(pkey).find(|ix| {
         ix.id != 0
             && ix.method == "btree"
             && ix.valid
