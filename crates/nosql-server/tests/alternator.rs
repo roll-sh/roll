@@ -398,6 +398,7 @@ async fn https() {
         body.len()
     );
     tls.write_all(req.as_bytes()).await.unwrap();
+    tls.flush().await.unwrap();
     let mut out = Vec::new();
     tls.read_to_end(&mut out).await.unwrap();
     let out = String::from_utf8_lossy(&out);
