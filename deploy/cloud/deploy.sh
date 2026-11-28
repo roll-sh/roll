@@ -10,7 +10,8 @@
 #   deploy.sh rollback [td]   put back the revision the last deploy replaced (or the task
 #                             definition ARN given), canary to 0
 #   deploy.sh current         the image tag the fleet runs (pass it as ImageTag to stack updates)
-#   deploy.sh status          services, deployments and alarms
+#   deploy.sh status          what's live (commit, since when, what the API says), services,
+#                             deployments, alarms and an open deploy-failure issue
 #   deploy.sh diagnose [hours]  read only: each deploy alarm's state and reason, the minutes its
 #                             metric breached in the last hours (default 24, at most 360), the
 #                             services' recent events and the stopped nodes' reasons
@@ -77,9 +78,13 @@ cmd_push() {
   [ -z "${CARGO_BUILD_JOBS:-}" ] || jobs=(--build-arg "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS")
   local root
   root=$(cd "$(dirname "$0")/../.." && pwd)
+  # What's deployed, for GET /v1/info (and the footer): the commit and when it was made.
+  local made
+  made=$(git -C "$root" show -s --format=%cI "$tag" 2>/dev/null || true)
   log "building $REPO:$tag (linux/arm64)"
   docker buildx build "${builder[@]}" "${jobs[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" \
+    --build-arg "ROLL_COMMIT=$tag" --build-arg "ROLL_COMMITTED_AT=$made" \
     --cache-from "type=registry,ref=$CACHE:main" \
     --cache-to "type=registry,ref=$CACHE:main,mode=max,image-manifest=true,oci-mediatypes=true" \
     --label "org.opencontainers.image.revision=$tag" \
@@ -272,7 +277,16 @@ cmd_current() {
 
 cmd_status() {
   outputs
-  local name names
+  local name names td tag
+  td=$(task_def_of "$SERVICE")
+  tag=$(image_of "$td")
+  tag=${tag##*:}
+  log "live: $tag ($(git log -1 --format='%s, %cI' "$tag" 2>/dev/null || echo "not in this checkout"))"
+  log "since: $(aws ecs describe-task-definition --task-definition "$td" --query 'taskDefinition.registeredAt' --output text) (${td##*/} registered)"
+  log "api: $(curl -fsS --max-time 10 "https://api.${ROLL_DOMAIN:-roll.sh}/v1/info" 2>/dev/null || echo unreachable)"
+  if command -v gh >/dev/null; then
+    log "deploy-failure issue: $(gh issue list --label deploy-failure --state open --json number,url --jq '.[0].url // "none open"' 2>/dev/null || echo "gh can't say")"
+  fi
   for name in "$SERVICE" "$CANARY"; do
     service "$name" | jq -r '"\(.serviceName): \(.runningCount)/\(.desiredCount) running", (.deployments[] | "  \(.status) \(.rolloutState) \(.taskDefinition | split("/")[-1]) \(.runningCount)/\(.desiredCount)")'
   done
@@ -334,6 +348,26 @@ errors_by_product() {
     jq -r '.MetricDataResults[] | select(any(.Values[]; . > 0)) | "  \(.Label): \([.Values[]] | add) in \([.Values[] | select(. > 0)] | length) minute(s), last at \(.Timestamps[[.Values[]] | to_entries | map(select(.value > 0)) | last.key][0:16])"'
 }
 
+# Every series a CloudWatch SEARCH $1 finds, summed (or $2: Average, Maximum…) over 5 minutes
+# since epoch $3: one line per series and hour, oldest first, a value per 5 minutes.
+series() {
+  local queries
+  queries=$(jq -nc --arg e "SEARCH('$1', '${2:-Sum}', 300)" '[{Id: "s", Expression: $e, Period: 300, ReturnData: true}]')
+  aws cloudwatch get-metric-data --metric-data-queries "$queries" \
+    --start-time "$(iso "$3")" --end-time "$(iso "$(date -u +%s)")" --scan-by TimestampAscending --output json |
+    jq -r '.MetricDataResults[] | select(any(.Values[]; . > 0)) | "  \(.Label):",
+      ([range(0; .Values | length)] as $i | [$i[] as $j | {t: .Timestamps[$j], v: .Values[$j]}] | group_by(.t[0:13])[]
+        | "    \(.[0].t[0:13]):00 \(map(.v | floor | tostring) | join(" "))")'
+}
+
+# Where TCP resets come from (the tcp-resets alarm), and the hosts the load balancer sees as
+# unhealthy (an instance without a node still gets health checks), since epoch $1.
+resets() {
+  series '{AWS/NetworkELB,LoadBalancer} MetricName="TCP_Target_Reset_Count" OR MetricName="TCP_ELB_Reset_Count" OR MetricName="TCP_Client_Reset_Count"' Sum "$1"
+  series '{AWS/NetworkELB,AvailabilityZone,LoadBalancer} MetricName="TCP_Target_Reset_Count"' Sum "$1"
+  series '{AWS/NetworkELB,LoadBalancer,TargetGroup} MetricName="UnHealthyHostCount" OR MetricName="HealthyHostCount"' Maximum "$1"
+}
+
 # Service events since epoch $1 (ECS keeps the last 100).
 service_events() {
   local name
@@ -381,6 +415,8 @@ explain() {
   breaches "$since"
   log "5xx by product:"
   errors_by_product "$since"
+  log "resets and load balancer hosts (per 5 minutes):"
+  resets "$since"
   log "service events:"
   service_events "$since"
   log "stopped nodes:"
@@ -399,8 +435,19 @@ cmd_diagnose() {
   explain $(( $(date -u +%s) - hours * 3600 ))
 }
 
+# The AWS CLI on an Actions runner that lacks it (the workflow's arm64 runners).
+cmd_aws-cli() {
+  if ! command -v aws >/dev/null; then
+    local tmp=${RUNNER_TEMP:-/tmp}
+    curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip -o "$tmp/awscli.zip"
+    unzip -q "$tmp/awscli.zip" -d "$tmp"
+    sudo "$tmp/aws/install"
+  fi
+  aws --version
+}
+
 case "${1:-}" in
-  push | deploy | rollback | current | status | diagnose)
+  push | deploy | rollback | current | status | diagnose | aws-cli)
     cmd=$1
     shift
     "cmd_$cmd" "$@"
