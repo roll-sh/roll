@@ -156,13 +156,20 @@ fn make_dir(path: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
     b.create(dir).with_context(|| format!("making {}", dir.display()))?;
+    // The directory and every one above it to `/`: a writable parent can rename the directory
+    // away as surely as a writable directory can remove the file (OpenSSH's `secure_filename`).
     #[cfg(unix)]
-    shared_dir(dir, &std::fs::metadata(dir).with_context(|| format!("reading {}", dir.display()))?)?;
+    {
+        let full = std::fs::canonicalize(dir).with_context(|| format!("reading {}", dir.display()))?;
+        for d in full.ancestors() {
+            shared_dir(d, &std::fs::metadata(d).with_context(|| format!("reading {}", d.display()))?)?;
+        }
+    }
     Ok(())
 }
 
 /// Refuses a directory another local user can change: one they could delete or rename the
-/// credential in, so the next login presents the spent bootstrap token again and the machine's
+/// credential (or a directory holding it) in, so the next login presents the spent bootstrap token again and the machine's
 /// chain is revoked. It must be this user's or root's, and writable by no one else unless sticky
 /// (`/tmp`, where only a file's owner may remove it). OpenSSH's StrictModes asks the same.
 #[cfg(unix)]
