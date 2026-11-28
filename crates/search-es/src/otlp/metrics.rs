@@ -459,6 +459,7 @@ fn identity(h: &mut xxhash_rust::xxh3::Xxh3, v: &Value) {
 }
 
 /// Adds a decoded point to the request's documents; whether it was kept (else rejected).
+#[allow(clippy::too_many_arguments)]
 fn add(out: &mut Batch, budget: &mut Budget, groups: &mut Groups, m: &Metric, mut raw: Raw, at: &At, resource: usize, scope: usize) -> Result<bool, Fail> {
     let name = m.name.as_deref().unwrap_or_default();
     if raw.time == 0 {
@@ -476,7 +477,7 @@ fn add(out: &mut Batch, budget: &mut Budget, groups: &mut Groups, m: &Metric, mu
             return Ok(false);
         }
     };
-    let doc_count = hinted(&raw, "_doc_count").then(|| if matches!(m.shape, Shape::Gauge | Shape::Sum) { 1 } else { raw.count });
+    let doc_count = hinted(&raw, "_doc_count").then_some(if matches!(m.shape, Shape::Gauge | Shape::Sum) { 1 } else { raw.count });
     // The value, its name twice (the `metrics` key and the `metrics.<name>` template key) and
     // the template's value: all held until the request's documents are written.
     budget.text(entries(&value) * VALUE_COST + 2 * (VALUE_COST + name.len()) + "metrics.".len() + VALUE_COST)?;
