@@ -3246,11 +3246,87 @@ type RawEntry = (Vec<u8>, Option<Bytes>);
 const BATCH: usize = 256;
 const MIN_BATCH: usize = 16;
 
+/// The entries a memtable's cursor has read ahead, in key order: the keys' bytes one after
+/// another in one buffer, each entry's place among them and its value (`sst::MemEnt`). (A key in
+/// an allocation of its own and a queue of them cost a range read more than the newer version
+/// they brought: nothing is allocated an entry, and a run reads them where they are,
+/// `sst::Sides`.)
+#[derive(Default)]
+struct MemBuf {
+    keys: Vec<u8>,
+    ents: Vec<sst::MemEnt>,
+    /// The head (`ents.len()`: none; emptied, the buffers start again).
+    at: usize,
+}
+
+impl MemBuf {
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.at >= self.ents.len()
+    }
+
+    /// The entries from the head on.
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.ents.len() - self.at
+    }
+
+    fn clear(&mut self) {
+        self.keys.clear();
+        self.ents.clear();
+        self.at = 0;
+    }
+
+    #[inline(always)]
+    fn push(&mut self, key: &[u8], value: Option<Bytes>) {
+        let key_at = self.keys.len() as u32;
+        self.keys.extend_from_slice(key);
+        self.ents.push(sst::MemEnt { key_at, key_len: key.len() as u32, value });
+    }
+
+    #[inline(always)]
+    fn key(&self, i: usize) -> &[u8] {
+        let e = &self.ents[i];
+        &self.keys[e.key_at as usize..][..e.key_len as usize]
+    }
+
+    #[inline(always)]
+    fn front(&self) -> Option<(&[u8], &Option<Bytes>)> {
+        (self.at < self.ents.len()).then(|| (self.key(self.at), &self.ents[self.at].value))
+    }
+
+    /// The last entry's key.
+    fn back_key(&self) -> Option<&[u8]> {
+        (!self.is_empty()).then(|| self.key(self.ents.len() - 1))
+    }
+
+    /// Past the first `n` entries.
+    #[inline(always)]
+    fn skip(&mut self, n: usize) {
+        self.at += n;
+        if self.at >= self.ents.len() {
+            self.clear();
+        }
+    }
+
+    /// The head, owned, and on past it.
+    fn take_front(&mut self) -> RawEntry {
+        let e = (self.key(self.at).to_vec(), self.ents[self.at].value.take());
+        self.skip(1);
+        e
+    }
+
+    /// The entries from the head on: (key, value).
+    fn iter(&self) -> impl Iterator<Item = (&[u8], &Option<Bytes>)> {
+        (self.at..self.ents.len()).map(|i| (self.key(i), &self.ents[i].value))
+    }
+}
+
 /// One ordered source of raw (storage key, value) entries.
 enum Cursor {
     Mem {
         mem: Arc<Memtable>,
-        buf: VecDeque<RawEntry>,
+        buf: MemBuf,
         from: Bound<Vec<u8>>,
         end: Vec<u8>,
         done: bool,
@@ -3278,7 +3354,7 @@ impl Cursor {
     fn mem(mem: Arc<Memtable>, start: &[u8], end: &[u8]) -> Cursor {
         Cursor::Mem {
             mem,
-            buf: VecDeque::new(),
+            buf: MemBuf::default(),
             from: Bound::Included(start.to_vec()),
             end: end.to_vec(),
             done: false,
@@ -3425,14 +3501,14 @@ impl Cursor {
                         Bound::Unbounded => Bound::Unbounded,
                     };
                     for e in mem.map.range::<[u8], _>((lower, upper)).take(*batch) {
-                        buf.push_back((e.key().to_vec(), e.value().clone()));
+                        buf.push(e.key(), e.value().clone());
                     }
                     if buf.len() < *batch {
                         *done = true;
                     }
                     *batch = (*batch * 2).min(BATCH);
-                    if let Some((k, _)) = buf.back() {
-                        *from = Bound::Excluded(k.clone());
+                    if let Some(k) = buf.back_key() {
+                        *from = Bound::Excluded(k.to_vec());
                     }
                 }
                 Ok(())
@@ -3509,14 +3585,14 @@ impl Cursor {
         let want = BATCH - buf.len();
         let had = buf.len();
         for e in mem.map.range::<[u8], _>((lower, upper)).take(want) {
-            buf.push_back((e.key().to_vec(), e.value().clone()));
+            buf.push(e.key(), e.value().clone());
         }
         if buf.len() - had < want {
             *done = true;
         }
         *batch = BATCH;
-        if let Some((k, _)) = buf.back() {
-            *from = Bound::Excluded(k.clone());
+        if let Some(k) = buf.back_key() {
+            *from = Bound::Excluded(k.to_vec());
         }
     }
 
@@ -3536,7 +3612,7 @@ impl Cursor {
     /// The entry `fill` positioned on (None: none left), without reading further.
     fn head(&self) -> Option<(&[u8], Option<&[u8]>)> {
         match self {
-            Cursor::Mem { buf, .. } => buf.front().map(|(k, v)| (k.as_slice(), v.as_deref())),
+            Cursor::Mem { buf, .. } => buf.front().map(|(k, v)| (k, v.as_deref())),
             Cursor::Level {
                 ssts,
                 file,
@@ -3563,7 +3639,7 @@ impl Cursor {
     #[inline(always)]
     fn head_key(&self) -> Option<&[u8]> {
         match self {
-            Cursor::Mem { buf, .. } => buf.front().map(|(k, _)| k.as_slice()),
+            Cursor::Mem { buf, .. } => buf.front().map(|(k, _)| k),
             Cursor::Level { ssts, file, block, pos, end, whole, .. } => {
                 if *file >= ssts.len() {
                     return None;
@@ -3583,7 +3659,7 @@ impl Cursor {
     #[inline(always)]
     fn head_meta(&self) -> Option<(&[u8], Option<bool>)> {
         match self {
-            Cursor::Mem { buf, .. } => buf.front().map(|(k, v)| (k.as_slice(), v.as_deref().map(toast::has_external))),
+            Cursor::Mem { buf, .. } => buf.front().map(|(k, v)| (k, v.as_deref().map(toast::has_external))),
             Cursor::Level { ssts, file, block, pos, end, whole, .. } => {
                 if *file >= ssts.len() {
                     return None;
@@ -3601,7 +3677,10 @@ impl Cursor {
     /// The head entry, owned, and on past it.
     fn take(&mut self) -> RawEntry {
         match self {
-            Cursor::Mem { buf, .. } => buf.pop_front().expect("a head entry"),
+            Cursor::Mem { buf, .. } => {
+                assert!(!buf.is_empty(), "a head entry");
+                buf.take_front()
+            }
             Cursor::Level { block, pos, .. } => {
                 let b = block.as_ref().expect("a head entry");
                 let e = (pos.key().to_vec(), b.value(pos));
@@ -3812,7 +3891,9 @@ impl Cursor {
     fn advance(&mut self) {
         match self {
             Cursor::Mem { buf, .. } => {
-                buf.pop_front();
+                if !buf.is_empty() {
+                    buf.skip(1);
+                }
             }
             Cursor::Level { block, pos, .. } => {
                 if let Some(b) = block {
@@ -3832,8 +3913,8 @@ impl Cursor {
                 batch,
                 ..
             } => {
-                while buf.front().is_some_and(|e| e.0.as_slice() < target) {
-                    buf.pop_front();
+                while buf.front().is_some_and(|e| e.0 < target) {
+                    buf.skip(1);
                 }
                 if buf.is_empty() && !*done {
                     *from = Bound::Included(target.to_vec());
@@ -4114,10 +4195,16 @@ pub struct Scan {
     dead_run: u32,
     /// Whether the merge's sources take turns often enough for `zip` (`ZIP_RUN`): a newer
     /// version every few dozen rows goes faster as runs of the table's block between them.
+    /// Not until a run was short: a zip tried first cost a read with a few newer versions the
+    /// merge of its first blocks, at twice a run's cost a row.
     zip_ok: bool,
     /// The other sources' entries a run takes in its loop (`gather`), and a position their
     /// blocks are read at.
     ov: Option<Box<(sst::Overlay, Vec<(usize, sst::BlockPos, usize)>)>>,
+    /// `sides` took rows back out of the batch for an entry it doesn't put in (`sst::Sides::
+    /// undo`): the next row goes the merge's other ways, which read that entry, before `sides`
+    /// is tried again (it would meet the same entry at the same row).
+    sides_off: bool,
     /// Its store's data directory has column blocks switched on (`StoreOptions::colblocks`):
     /// its files may have them (`Merge::scan`).
     colstore: bool,
@@ -4131,12 +4218,18 @@ pub struct Scan {
 const OV_MAX: usize = 128;
 const OV_SOURCES: usize = 64;
 
-/// Overlay entries runs took or passed, and another file's entries runs took or passed from its
-/// block (`Scan::side`) (tests: that a read went that way).
+/// Overlay entries runs took or passed, and other sources' entries put in among a block's rows
+/// (`Scan::sides`) (tests: that a read went that way).
 #[cfg(test)]
 static OV_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static SIDE_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+thread_local! {
+    /// The calling thread's scans leave `Scan::sides` out (tests: the overlay list, which
+    /// reads take only past `sst::SIDES_MAX` sources, read against the model too).
+    static NO_SIDES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// `Scan::zip` is tried while the rows go fewer than this many at a time from one source.
 const ZIP_RUN: usize = 8;
@@ -4255,8 +4348,9 @@ impl Scan {
             rdels: Default::default(),
             dead: None,
             dead_run: 0,
-            zip_ok: true,
+            zip_ok: false,
             ov: None,
+            sides_off: false,
             colstore: false,
             read_mask: None,
         }
@@ -4279,8 +4373,9 @@ impl Scan {
             rows: None,
             dead: None,
             dead_run: 0,
-            zip_ok: true,
+            zip_ok: false,
             ov: None,
+            sides_off: false,
             colstore,
             read_mask: None,
         }
@@ -4362,7 +4457,8 @@ impl Scan {
         self.newer = None;
         self.dead = None;
         self.dead_run = 0;
-        self.zip_ok = true;
+        self.zip_ok = false;
+        self.sides_off = false;
         true
     }
 
@@ -4632,7 +4728,8 @@ impl Scan {
             }
             // (One other source, a file's block over `i`'s: its entries taken in the runs' loop
             // where they are, no list made.)
-            if !C && self.side_ok(i) && self.side(i, resolve, batch, target)? {
+            let off = std::mem::take(&mut self.sides_off);
+            if !C && !off && self.sides_ok(i) && self.sides(i, resolve, batch, target)? {
                 continue;
             }
             // (The other sources' entries ahead in the range, taken in the run's loop.)
@@ -4748,7 +4845,7 @@ impl Scan {
                         list.push(k, j, bi, 0, v.len(), key_ts(k) <= self.ts);
                     }
                     // (Past its buffered entries, the memtable's next ones aren't read yet.)
-                    if all && !*done && let Some((k, _)) = buf.back() && !list.limit_at(k) {
+                    if all && !*done && let Some(k) = buf.back_key() && !list.limit_at(k) {
                         return Ok(false);
                     }
                 }
@@ -4799,94 +4896,127 @@ impl Scan {
         Ok(!list.is_empty())
     }
 
-    /// With two sources ranked, `i` first (the merge's oldest: the table in L1, or the oldest L0
-    /// file without L1) and its head pushed as `batch`'s last row, the other a file whose block's
-    /// next entry is in `i`'s block: that block's entries from there on taken in the loop of `i`'s
-    /// runs where they come (`sst::Side`), read where they are, no list made of them; the runs go
-    /// on into `i`'s next blocks while the other's block lasts. Then the other is past what was
-    /// taken or passed and the two are ranked again. False (nothing done): not so, as `gather`'s
-    /// conditions but for the other's kind (range deletions, a dead-range hint looked for, a block
-    /// of derived values, keys too long for a run's buffers).
+    /// With `i` ranked first (the merge's oldest source: the table in L1, or the oldest L0 file
+    /// without L1) and its head pushed as `batch`'s last row: its blocks' rows from there on as
+    /// runs without a stop take them, and the other ranked sources' entries among them put into
+    /// the batch after each block's (`sst::Block::run_patched`, `sst::Sides`: files' blocks and
+    /// memtables' buffers read where they are, no list made of them, no key of the block
+    /// compared with theirs). On through `i`'s next blocks while the others' entries at hand
+    /// last, up to `target` rows. Then each source is past what was taken or passed, and the
+    /// merge ranks its sources again. False (nothing done): a block of derived values, a key too
+    /// long for a run's buffers, more sources than `sst::SIDES_MAX`.
     #[inline(never)]
-    fn side(&mut self, i: usize, resolve: bool, batch: &mut batch::RowBatch, target: usize) -> Result<bool> {
-        let m = &mut self.merge;
-        let o = m.rank[1];
-        let (ts, end) = (self.ts, m.end.as_slice());
-        let (src, oth) = pair_mut(&mut m.sources, i, o);
-        let Cursor::Level { block: Some(b), .. } = &*src else { return Ok(false) };
-        if b.derived() || b.last_key().is_none_or(|l| sst::short_cmp(&m.bound, l).is_gt()) {
+    fn sides(&mut self, i: usize, resolve: bool, batch: &mut batch::RowBatch, target: usize) -> Result<bool> {
+        #[cfg(test)]
+        if NO_SIDES.get() {
             return Ok(false);
         }
-        let Cursor::Level { ssts, file, block: Some(ob), block_idx, pos: opos, .. } = &*oth else { return Ok(false) };
-        if ob.derived() || opos.index() >= ob.len() {
+        let ts = self.ts;
+        let Merge { sources, rank, end, cur, .. } = &mut self.merge;
+        let (others, src) = sources.split_at_mut(i);
+        let src = &mut src[0];
+        if !matches!(&*src, Cursor::Level { block: Some(b), .. } if !b.derived()) {
             return Ok(false);
         }
-        // (Its block held apart from the cursor, which takes the position back after.)
-        let ob = ob.clone();
-        let more = *block_idx + 1 < ssts[*file].block_count() || *file + 1 < ssts.len();
-        let buf = batch.buf_index(ob.bytes());
-        let Some(mut side) = sst::Side::new(&ob, opos, buf, ts, resolve, (!end.is_empty()).then_some(end), more) else { return Ok(false) };
-        let mut pushed = true;
-        loop {
-            let (n, last) = src.run_into::<false, _>(ts, None, resolve, batch, target - batch.len(), true, Some(&mut side), pushed, None);
-            if pushed || n > 0 {
-                self.zip_ok = n < ZIP_RUN;
+        let first = batch.len();
+        let (left, taken, undone, last) = {
+            let others = &*others;
+            let Some(mut sides) = sst::Sides::new(ts, resolve, (!end.is_empty()).then_some(end.as_slice())) else { return Ok(false) };
+            for &j in &rank[1..] {
+                let ok = match &others[j] {
+                    Cursor::Level { ssts, file, block: Some(ob), block_idx, pos, .. } if pos.index() < ob.len() => {
+                        let more = *block_idx + 1 < ssts[*file].block_count() || *file + 1 < ssts.len();
+                        let buf = batch.buf_index(ob.bytes());
+                        sides.file(ob, pos, buf, more)
+                    }
+                    Cursor::Mem { buf, done, .. } => sides.mem(&buf.keys, &buf.ents[buf.at..], !*done),
+                    Cursor::Level { .. } => false,
+                };
+                if !ok {
+                    return Ok(false);
+                }
             }
-            if n > 0 {
+            sides.start();
+            sides.last = self.decided_ts;
+            let mut pushed = true;
+            while let Cursor::Level { ssts, file, block: Some(b), pos, .. } = &mut *src {
+                if b.derived() {
+                    break;
+                }
+                if !pushed {
+                    // (The next block's first entry, when it is a row a run takes before the
+                    // limit: pushed as its block's head, the others' entries around it put in
+                    // after as among the rest.)
+                    let k = pos.key();
+                    if k.len() < 8 || !sides.before_limit(k) {
+                        break;
+                    }
+                    let (uk, kts) = (user_key(k), key_ts(k));
+                    if kts > ts || batch.last_key() == Some(uk) {
+                        break;
+                    }
+                    let Some(v) = b.value_ref_plain(pos) else { break };
+                    if resolve && toast::has_external(v) {
+                        break;
+                    }
+                    b.push_value(pos, uk, batch);
+                    sides.last = kts;
+                }
+                let f = &ssts[*file].meta;
+                sides.base_max = f.max_ts.max(f.commit_ts.unwrap_or(0));
+                b.run_patched(pos, ts, target, resolve, batch, &mut sides);
+                if sides.undone || batch.len() >= target || !src.block_done() {
+                    break;
+                }
+                src.fill()?;
+                if src.head().is_none() {
+                    break;
+                }
+                pushed = false;
+            }
+            (sides.left(), sides.taken as usize, sides.undone, sides.last)
+        };
+        // (The last row is the key decided last: every entry up to it was taken or passed.
+        // After rows were taken back, the row before them, its version not known: nothing is
+        // pruned by it.)
+        match batch.last_key() {
+            Some(k) => {
                 let d = self.decided.get_or_insert_with(Vec::new);
                 d.clear();
-                d.extend_from_slice(batch.last_key().expect("a row"));
-                self.decided_ts = last;
+                d.extend_from_slice(k);
             }
-            if batch.len() >= target || !src.block_done() {
-                break;
+            None => {
+                if let Some(d) = &mut self.decided {
+                    d.clear();
+                }
             }
-            src.fill()?;
-            if src.head().is_none() {
-                break;
-            }
-            pushed = false;
         }
+        self.decided_ts = if undone { u64::MAX } else { last };
+        self.sides_off = undone;
+        // (Sources taking turns every few rows go faster zipped; a newer version every few
+        // dozen rows as these runs.)
+        self.zip_ok = batch.len().saturating_sub(first) < ZIP_RUN * (taken + 1);
         #[cfg(test)]
-        SIDE_TAKEN.fetch_add(side.taken as u64, Ordering::Relaxed);
-        if let Cursor::Level { pos, .. } = oth {
-            side.hand_back(pos);
-        }
-        // (The two ranked again by their heads.)
-        src.fill()?;
-        oth.fill()?;
-        let (a, b) = (src.head().map(|(k, _)| k), oth.head().map(|(k, _)| k));
-        m.rank.clear();
-        m.bound.clear();
-        match (a, b) {
-            (Some(a), Some(b)) => {
-                let (first, second, bk) = if a < b { (i, o, b) } else { (o, i, a) };
-                m.bound.extend_from_slice(bk);
-                m.rank.extend([first, second]);
+        SIDE_TAKEN.fetch_add(taken as u64, Ordering::Relaxed);
+        for (&j, l) in rank[1..].iter().zip(&left) {
+            match (&mut others[j], l) {
+                (Cursor::Level { block: Some(ob), pos, .. }, sst::SideLeft::File(Some(l))) => l.put(ob, pos),
+                (Cursor::Mem { buf, .. }, sst::SideLeft::Mem(n)) => buf.skip(*n),
+                _ => {}
             }
-            (Some(_), None) => m.rank.push(i),
-            (None, Some(_)) => m.rank.push(o),
-            (None, None) => {}
         }
-        m.bounded = m.rank.len() > 1;
-        m.cur = m.rank.first().copied();
+        // (The ranks are made again at the next `min`.)
+        *cur = None;
         Ok(true)
     }
 
-    /// `side`'s conditions of the merge's shape, checked where it is called: two sources ranked,
-    /// `i` first and the oldest, the other a file's block; no range deletions, no dead-range hint
-    /// looked for.
+    /// `sides`' conditions of the merge's shape, checked where it is called: `i` ranked first and
+    /// the oldest, other sources ranked after it; no range deletions, no dead-range hint looked
+    /// for.
     #[inline(always)]
-    fn side_ok(&self, i: usize) -> bool {
+    fn sides_ok(&self, i: usize) -> bool {
         let m = &self.merge;
-        m.rank.len() == 2
-            && i + 1 == m.sources.len()
-            && m.cur == Some(i)
-            && m.rank[0] == i
-            && m.bounded
-            && self.rdels.is_empty()
-            && self.dead.is_none()
-            && matches!(&m.sources[m.rank[1]], Cursor::Level { block: Some(_), .. })
+        m.rank.len() >= 2 && i + 1 == m.sources.len() && m.cur == Some(i) && m.rank[0] == i && m.bounded && self.rdels.is_empty() && self.dead.is_none()
     }
 
     /// After a run with the overlay list (`gather`): each source past its entries the run took
@@ -6599,15 +6729,18 @@ mod tests {
     #[test]
     fn runs_take_newer_versions_in_their_loop() {
         // A table in L1, sparse newer versions over it in two L0 files and the memtable (some of
-        // the same rows in two of them), read at snapshots that see none, some and all of them:
-        // runs of L1's blocks take them from the overlay list (`Scan::gather`) or, where one file
-        // alone has entries ahead, from its block (`Scan::side`), versions newer than the
-        // snapshot passed, and read as the model does.
+        // the same rows in two of them; rows the table doesn't hold; deletions), read at
+        // snapshots that see none, some and all of them: the runs of L1's blocks go without a
+        // stop and the other sources' entries are put in among their rows (`Scan::sides`),
+        // versions newer than the snapshot passed, a deletion left to the merge; and the same
+        // through the overlay list (`Scan::gather`), which reads take past `sst::SIDES_MAX`
+        // sources. Read as the model does.
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(dir.path(), StoreOptions { background: false, memtable_bytes: 1 << 20, ..opts() }).unwrap();
         let mut model = Model::new();
-        let write = |s: &Arc<Store>, model: &mut Model, rows: &mut dyn Iterator<Item = u32>, g: u32| {
-            let w: Vec<_> = rows.map(|i| (format!("acct{i:06}").into_bytes(), Some(Bytes::from(format!("v{g}-{i}"))))).collect();
+        // (Row `i` deleted when `del` says so.)
+        let write = |s: &Arc<Store>, model: &mut Model, rows: &mut dyn Iterator<Item = u32>, g: u32, del: &dyn Fn(u32) -> bool| {
+            let w: Vec<_> = rows.map(|i| (format!("acct{i:06}").into_bytes(), (!del(i)).then(|| Bytes::from(format!("v{g}-{i}"))))).collect();
             let ts = s.commit(w.clone(), |_| Ok(())).unwrap();
             for (k, v) in w {
                 model.entry(k).or_default().push((ts, v));
@@ -6615,23 +6748,24 @@ mod tests {
             ts
         };
         let n = 4000;
+        // (The table without every seventh row: the newer sources bring some of those.)
         for c in 0..4 {
-            write(&s, &mut model, &mut (c * n / 4..(c + 1) * n / 4), 0);
+            write(&s, &mut model, &mut (c * n / 4..(c + 1) * n / 4).filter(|i| i % 7 != 0), 0, &|_| false);
         }
         s.rotate().unwrap();
         s.flush_all().unwrap();
         s.compact().unwrap();
         let t0 = s.visible_ts();
-        write(&s, &mut model, &mut (0..n).step_by(13), 1);
+        write(&s, &mut model, &mut (0..n).step_by(13), 1, &|_| false);
         s.rotate().unwrap();
         s.flush_all().unwrap();
         let t1 = s.visible_ts();
-        write(&s, &mut model, &mut (0..n).step_by(29), 2);
+        write(&s, &mut model, &mut (0..n).step_by(29), 2, &|i| i % 3 == 0);
         s.rotate().unwrap();
         s.flush_all().unwrap();
         let t2 = s.visible_ts();
-        write(&s, &mut model, &mut (5..n).step_by(17), 3);
-        let t3 = write(&s, &mut model, &mut (6..n).step_by(91), 4);
+        write(&s, &mut model, &mut (5..n).step_by(17), 3, &|i| i % 11 == 0);
+        let t3 = write(&s, &mut model, &mut (6..n).step_by(91), 4, &|_| false);
         assert_eq!(s.view().l0.len(), 2);
         // (Pinned: a hot range's rows are kept trimmed to the gc horizon.)
         let pins: Vec<_> = [t0, t1, t2, t3 - 1].map(|t| s.pin(t)).into();
@@ -6639,9 +6773,14 @@ mod tests {
         for (ts, what) in [(t0, "none seen"), (t1, "one file seen"), (t2, "files seen"), (t3 - 1, "memtable partly"), (t3, "all seen")] {
             check_at(&s, &model, ts, what);
         }
+        assert!(SIDE_TAKEN.load(Ordering::Relaxed) > before.1, "no run had another source's entry put in among its rows");
+        NO_SIDES.set(true);
+        for (ts, what) in [(t0, "list: none seen"), (t2, "list: files seen"), (t3, "list: all seen")] {
+            check_at(&s, &model, ts, what);
+        }
+        NO_SIDES.set(false);
         drop(pins);
         assert!(OV_TAKEN.load(Ordering::Relaxed) > before.0, "no run took an overlay entry");
-        assert!(SIDE_TAKEN.load(Ordering::Relaxed) > before.1, "no run took a file's entry from its block");
     }
 
     /// Every version written: key -> [(ts, value)].
