@@ -1270,6 +1270,7 @@ previews are listed once those products are on.
 | `search_create_inference_endpoint` | An inference endpoint (embeddings, sparse, rerank, completion) whose API key a roll secret holds: read as the caller (reveal), followed on rotation, never in the call or the answer (roll search #1076). | `POST /v1/search/clusters/{cluster}/inference/secrets` |
 | `search_list_inference_secrets` | Inference endpoints keyed by a roll secret, and what each follows (never the value). | `GET /v1/search/clusters/{id}/inference/secrets` |
 | `search_branch_cluster` | A copy-on-write branch of a cluster. | `POST /v1/search/clusters/{cluster}/branches` |
+| `search_reset_branch` | A branch's indices back to a copy of it, in place (destructive; the answer's `reset` says applied, dropped or pending). | `POST /v1/search/clusters/{cluster}/reset` |
 | `search_update_cluster` | A cluster's idle timeout, request limits, flavor, IP allowlist (admin). | `PATCH /v1/search/clusters/{id}` |
 | `search_delete_cluster` | Delete a cluster (its branches keep working); kept for the restore window. | `DELETE /v1/search/clusters/{id}` |
 | `search_restore_cluster` | A deleted cluster back as it was, within its restore window (write). | `POST /v1/search/clusters/{id}/restore` |
@@ -1524,6 +1525,7 @@ previews are listed once those products are on.
 | `apps_notification_deliveries` | A notification's last 50 deliveries, newest first: what was sent and whether it arrived. | `GET /v1/apps/projects/{project}/notifications/{nid}/deliveries` |
 | `apps_redeliver_notification` | Send a delivered or failed delivery's event again, from its first try (its delivery id kept). Not an on-call event a later one undid. | `POST /v1/apps/projects/{project}/notifications/{nid}/deliveries/{did}/redeliver` |
 | `apps_list_alerts` | A project's open alerts, newest first: what each is about, who acknowledged it, whether it escalated. | `GET /v1/apps/projects/{project}/alerts` |
+| `apps_get_alert` | One of a project's alerts by id, open or closed a week at most. | `GET /v1/apps/projects/{project}/alerts/{aid}` |
 | `apps_ack_alert` | Acknowledge an open alert so it isn't escalated (idempotent; a closed one is a conflict). | `POST /v1/apps/projects/{project}/alerts/{aid}/ack` |
 | `apps_list_drains` | Where a project's logs are sent (the URL's host only). | `GET /v1/apps/projects/{project}/drains` |
 | `apps_add_drain` | Send every matching service's logs out of roll: an HTTPS endpoint (signed; its signing secret comes back once), an OTLP collector, syslog over TLS, or an S3 bucket (apps #580; the AWS keys go as headers, which the audit log redacts), or the project's own roll storage bucket with nothing to paste (`bucket`, apps #590), or a data stream of the project's own roll search cluster as ECS documents with an append-only key (`search`). | `POST /v1/apps/projects/{project}/drains` |

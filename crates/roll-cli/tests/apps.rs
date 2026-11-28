@@ -250,9 +250,11 @@ async fn dev_runs_a_command_here_with_the_environments_values() {
     t.ok(&["create", "web", "-p", "acme", "--image", "nginx:1.27", "--port", "3000"]).await;
     t.ok(&["link", "service", api["id"].as_str().unwrap(), "-s", "web", "-p", "acme"]).await;
     // Stored sealed at rest, revealable: set. `--seal`ed: never shown again, so named instead.
-    // One that would steer this machine's programs (anyone who may write variables could set it): named.
+    // Those that would steer this machine's programs (anyone who may write variables could set
+    // them), in any case and whole families (npm's config, git's): named, never set.
     t.ok(&["vars", "-s", "web", "-p", "acme", "MODE=dev-mode-1", "DB_PASSWORD=pw-789", "--plain", "DB_PASSWORD", "API_KEY=sk-live-123", "--seal", "API_KEY", "NODE_OPTIONS=--require=/tmp/evil.js"]).await;
-    let script = r#"env | grep -E '^(MODE|DB_PASSWORD|API_KEY|API_URL|PORT|ROLL_DEV|NODE_OPTIONS|ROLL_DEPLOY_SECRET)=' | sort; exit 7"#;
+    t.ok(&["vars", "-s", "web", "-p", "acme", "npm_config_node_options=--require=/tmp/evil2.js", "GIT_CONFIG_COUNT=1", "node_options=--require=/tmp/evil3.js"]).await;
+    let script = r#"env | grep -iE '^(MODE|DB_PASSWORD|API_KEY|API_URL|PORT|ROLL_DEV|NODE_OPTIONS|NPM_CONFIG_NODE_OPTIONS|GIT_CONFIG_COUNT|ROLL_DEPLOY_SECRET)=' | sort; exit 7"#;
     // roll's own credentials in this shell aren't passed on.
     let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll"))
         .args(["apps", "dev", "web", "-p", "acme", "--no-tunnels", "--", "sh", "-c", script])
@@ -268,8 +270,13 @@ async fn dev_runs_a_command_here_with_the_environments_values() {
     let (seen, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.status.code(), Some(7), "{err}");
     assert_eq!(seen.lines().collect::<Vec<_>>(), ["API_URL=http://api.production.internal:80", "DB_PASSWORD=pw-789", "MODE=dev-mode-1", "PORT=3000", "ROLL_DEV=1"], "{err}");
-    assert!(err.contains("set from web (production): API_PUBLIC_URL, API_URL, DB_PASSWORD, MODE, PORT, ROLL_DEV\n") && err.contains("sealed, never shown again): API_KEY") && err.contains("steer") && err.contains("NODE_OPTIONS"), "{err}");
-    assert!(["dev-mode-1", "pw-789", "sk-live-123", "tok-xyz", "/tmp/evil.js", "tunnel:"].iter().all(|v| !err.contains(v)), "{err}");
+    assert!(err.contains("set from web (production): API_PUBLIC_URL, API_URL, DB_PASSWORD, MODE, PORT, ROLL_DEV\n") && err.contains("sealed, never shown again): API_KEY") && err.contains("steer"), "{err}");
+    assert!(["NODE_OPTIONS", "npm_config_node_options", "GIT_CONFIG_COUNT", "node_options"].iter().all(|n| err.contains(n)), "each named: {err}");
+    assert!(["dev-mode-1", "pw-789", "sk-live-123", "tok-xyz", "/tmp/evil", "tunnel:"].iter().all(|v| !err.contains(v)), "{err}");
+    // `--allow` lets one through on purpose (any case), and only that one.
+    let (code, out, err) = t.run(&["dev", "web", "-p", "acme", "--no-tunnels", "--allow", "git_config_count", "--", "sh", "-c", "env | grep -iE '^(GIT_CONFIG_COUNT|NODE_OPTIONS)='"]).await;
+    assert_eq!((code, out.trim()), (Some(0), "GIT_CONFIG_COUNT=1"), "{err}");
+    assert!(err.contains("(--allow): GIT_CONFIG_COUNT"), "{err}");
     // With tunnels: the same URL pointed at one to the linked service, which answers through it.
     for _ in 0..200 {
         if t.json(&["deploys", "-s", "api", "-p", "acme"]).await[0]["status"] == "active" {
