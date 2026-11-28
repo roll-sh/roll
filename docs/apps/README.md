@@ -2091,6 +2091,58 @@ service with a volume refuses `steps` (one instance writes it). The state lives 
 If the owner changes mid-rollout, the new owner runs the deploy again from the start, like any
 other deploy it takes over.
 
+## Answering from Slack or Discord
+
+A project's waiting deploys, held rollouts and crash loops can be answered where the team talks
+(Heroku ChatOps, Vercel's Slack app): a notification target of kind `chat` posts its events as
+cards through one of roll code's chat installs (docs/code/chatops.md, "Other products' cards"),
+with buttons on the ones a person can act on:
+
+| Event | Buttons | What a press calls |
+| --- | --- | --- |
+| `deploy.ready`, where the environment asks for approvals | Approve | `POST …/deploys/{dep}/approve` |
+| `deploy.ready` otherwise (a hold, `no_traffic`) | Put live | `POST …/deploys/{dep}/rollback` |
+| `rollout.waiting` | Next step, Put it all live, Roll back | `POST …/deploys/{dep}/rollout` `advance`, `all`, `abort` |
+| `crash_loop` | Roll back | `POST …/environments/{env}/rollback` |
+
+Every other event the target asks for is a card without buttons. The design, decided 2026-11-28:
+
+- **Which project.** `POST /v1/apps/projects/{project}/chat {install, channel}` makes the target
+  (`roll apps notifications --chat chi_… --channel C…`). It's the only way to make one (`kind:
+  "chat"` on `POST …/notifications` is a 400), it's `admin` on the project in the permissions
+  catalogue, and it's a person's call: a token's is a 403, and the person must administer the
+  install too (the operator, or someone whose roll code owner connected it), asked through
+  `integrations::ChatOps::install`. A canvas proves nothing here: nothing is read from one. Its
+  events, filters, delivery log, Test and Redeliver are a target's own; removing the target ends
+  its cards (a press on an old one says so).
+- **Who pressed.** roll code's chat ops verify the platform's signature and timestamp, record the
+  press in `chat_actions` by the platform's id before acknowledging it, and take it only from the
+  install's members. Then the member's chat identity has to be linked to a roll account, by that
+  person: an unlinked member's press answers only them with a link that works once, for fifteen
+  minutes, and the dashboard's page behind it (signed in) names the workspace and chat user it
+  would link before they confirm. Nobody links someone else's identity, so nobody can press as
+  someone else: an admin who could name who a chat user is could approve their own deploys.
+- **As that person, decided now.** A press becomes the route in the table, called through rolld's
+  gated API in process with `roll_auth::ActAsPerson(usr_…)`: the gate looks the person up as they
+  are now (disabled or gone: refused) and goes on exactly as their session would (their company's
+  second factor and allowed networks included: a press has no address, so a company that limits
+  its networks takes none from chat), without a cookie, CSRF or a token. So what a press may do is
+  whatever that person may do signed in, today an admin's reach (a member's once apps serves
+  members), an approval is theirs (`approved_by` names them, their own deploy's is a 403), and the
+  audit entries name them. Nothing in roll apps checks a scope or a token for it. On a fleet the
+  call is forwarded to the service's owner as any is, the person carried in the signed hop
+  (`x-roll-code-acting: person:usr_…`) and looked up again there.
+- **What's shown.** A press that worked edits the card (who, and what: "approved, 1 of 2", "put
+  live", "rolled back"); an Approve card keeps its button until the count is reached. A refusal
+  (a freeze, a deploy that's no longer waiting, someone who may not) is told to the person who
+  pressed and changes nothing. A press is tried again only when the API didn't answer (502–504),
+  never after it did, so one press acts once.
+
+Code: `apps_control::chat` (cards, presses), `integrations::ChatOps` (the seam rolld wires to
+`code_control::chatops::product`), `rolld/src/apps.rs` (`CodeChat`).
+`api.rs::a_press_in_chat_approves_a_waiting_deploy_as_the_person`,
+`chatops.rs::a_products_card_is_pressed_by_a_linked_member`.
+
 ## A project in one file
 
 A root `roll.toml` can declare a whole project (Render's Blueprints), next to whatever else is in
