@@ -262,6 +262,14 @@ impl Built {
         }
     }
 
+    /// The table's distinct integer keys, when every inner key is one (`int_span`).
+    pub fn int_keys(&self) -> Option<impl ExactSizeIterator<Item = i64> + '_> {
+        match &self.map {
+            KeyMap::Int(m) => Some(m.keys().copied()),
+            KeyMap::Vals(_) => None,
+        }
+    }
+
     /// The `i`th candidate of `span`.
     #[inline]
     pub fn cand(&self, span: Span, i: u32) -> usize {
