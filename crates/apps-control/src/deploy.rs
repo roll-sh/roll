@@ -1776,10 +1776,10 @@ impl Apps {
         self.logs.redact(&format!("build:{}", d.id), &d.id, hidden);
         let closed_vars = env_row.egress.closed().then(|| resolved.without_secrets());
         let mut build_env = resolved.vars;
-        // Instances' own addresses (kept awake, roll's OIDC tokens) are the running instances',
+        // Instances' own addresses (kept awake, roll's OIDC tokens, profiles) are the running instances',
         // never a build's: a build step can't mint the service's cloud tokens, and services that
         // build alike share a build.
-        build_env.retain(|(k, _)| !matches!(k.as_str(), "ROLL_AWAKE_URL" | "ROLL_OIDC_URL"));
+        build_env.retain(|(k, _)| !matches!(k.as_str(), "ROLL_AWAKE_URL" | "ROLL_OIDC_URL" | "ROLL_PROFILE_URL"));
         // A closed environment builds on a network of its project's own with no route out and no
         // way to the host (`Runtime::build_egress`): its steps reach public hosts only, through
         // roll's proxy (packages, base images), never the node's services, private ranges or its
@@ -1829,6 +1829,8 @@ impl Apps {
             h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect::<String>()
         };
         let mut overrides = build_cfg.overrides();
+        // The language's profiler (`run.profiling`), started with the instances.
+        overrides.profiling = run.profiling;
         overrides.build_env = build_env.iter().map(|(k, _)| k.clone()).collect();
         // Variables kept as files are files in the build's steps too, at the same paths.
         let (sid, e) = (svc.id.clone(), d.environment.clone());
@@ -3449,6 +3451,7 @@ impl Apps {
                 let before = now - days as i64 * 86_400_000;
                 let week = now - crate::logs::KEEP_DAYS as i64 * 86_400_000;
                 let mut past_week = 0u64;
+                self.expire_profiles(&svc.id, &e.name, before).await;
                 for key in crate::logs::env_keys(&svc.id, &e.name) {
                     self.logs.expire(&key, before).await;
                     if days > crate::logs::KEEP_DAYS {

@@ -1176,6 +1176,25 @@ pub enum AppsCmd {
         #[arg(long)]
         trace: Option<String>,
     },
+    /// Where its CPU or memory goes (`run.profiling` on): the merged profile's hottest frames,
+    /// each one's own share and its callees' (CPU time added up, heap in use averaged over its
+    /// snapshots); `--pprof FILE` writes the merged pprof for `go tool pprof`.
+    Profiles {
+        #[command(flatten)]
+        target: Target,
+        /// cpu (CPU time) or heap (memory in use).
+        #[arg(long = "type", default_value = "cpu", value_parser = ["cpu", "heap"])]
+        kind: String,
+        /// How far back, in minutes (5–10080).
+        #[arg(long, default_value_t = 60)]
+        minutes: i64,
+        /// Only this deployment's profiles.
+        #[arg(long)]
+        deployment: Option<String>,
+        /// Write the merged pprof (gzip'd) here instead.
+        #[arg(long)]
+        pprof: Option<std::path::PathBuf>,
+    },
     /// Replace the instances with fresh ones (the same deployment).
     Restart {
         #[command(flatten)]
@@ -2526,6 +2545,28 @@ fn print_line(l: &Value) {
 
 /// A read log's lines with each stack trace's lines together, at its first line (another
 /// instance's lines that fell between come after it).
+/// A flamegraph's frames by their own value, summed over where they appear (with the most a
+/// subtree of theirs holds), the hottest `n`.
+fn hottest_frames(tree: &Value, n: usize) -> Vec<(String, i64, i64)> {
+    let mut by: Vec<(String, i64, i64)> = Vec::new();
+    let mut stack: Vec<&Value> = tree["children"].as_array().into_iter().flatten().collect();
+    while let Some(f) = stack.pop() {
+        let name = f["name"].as_str().unwrap_or("").to_string();
+        let (own, total) = (f["self"].as_i64().unwrap_or(0), f["total"].as_i64().unwrap_or(0));
+        match by.iter_mut().find(|(n, ..)| *n == name) {
+            Some(e) => {
+                e.1 += own;
+                e.2 = e.2.max(total);
+            }
+            None => by.push((name, own, total)),
+        }
+        stack.extend(f["children"].as_array().into_iter().flatten());
+    }
+    by.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    by.truncate(n);
+    by
+}
+
 fn traces_together(lines: &[Value]) -> Vec<&Value> {
     let mut out: Vec<Vec<&Value>> = Vec::new();
     let mut open: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
@@ -5012,6 +5053,41 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 return Ok(());
             }
             v
+        }
+        AppsCmd::Profiles { target, kind, minutes, deployment, pprof } => {
+            let svc = service(api, &target).await?;
+            let mut path = format!("{}/profiles?type={kind}&minutes={minutes}", env_path(&svc, &target.env));
+            if let Some(d) = &deployment {
+                path.push_str(&format!("&deployment={}", enc(d)));
+            }
+            if let Some(file) = &pprof {
+                let bytes = api.get_bytes(&format!("{path}&format=pprof")).await?;
+                std::fs::write(file, &bytes).with_context(|| format!("writing {}", file.display()))?;
+                let v = json!({ "to": file.display().to_string(), "bytes": bytes.len() });
+                if !json_out {
+                    println!("wrote {} ({} bytes): go tool pprof -http=: {}", file.display(), bytes.len(), file.display());
+                    return Ok(());
+                }
+                v
+            } else {
+                let v = api.get(&path).await?;
+                if !json_out {
+                    let total = v["flamegraph"]["total"].as_i64().unwrap_or(0);
+                    if v["profiles"] == 0 {
+                        println!("no {kind} profiles in the last {minutes} minutes (run.profiling on, and a profiler pushing to ROLL_PROFILE_URL)");
+                        return Ok(());
+                    }
+                    let shown = |n: i64| if kind == "cpu" { format!("{:.2} s", n as f64 / 1e9) } else { format!("{:.1} MiB", n as f64 / 1048576.0) };
+                    // CPU time is added up over the profiles; heap is their average snapshot.
+                    println!("{} profiles, {} {}{}", v["profiles"], shown(total), if kind == "cpu" { "in all" } else { "in use on average" }, if v["cut"] == true { " (the newest 600)" } else { "" });
+                    for (name, own, sub) in hottest_frames(&v["flamegraph"], 20) {
+                        let pct = |n: i64| if total > 0 { n as f64 * 100.0 / total as f64 } else { 0.0 };
+                        println!("{:>6.1}% self {:>6.1}% with callees  {}", pct(own), pct(sub), name);
+                    }
+                    return Ok(());
+                }
+                v
+            }
         }
         AppsCmd::Purge { target, paths, tags } => {
             let svc = service(api, &target).await?;
