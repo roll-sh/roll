@@ -823,6 +823,7 @@ every request.
 | on_cap `pause` | no model call, comment, job skipped, change stops waiting, nothing metered | `reviewer.rs::on_cap_pause_byok_fallback_and_standard_only`, `reviewer.rs::pricing_caps_allowances_and_byok` |
 | on_cap `byok_fallback` | without a key: paused, chats refused; with a key: the owner's key at BYOK prices | `reviewer.rs::on_cap_pause_byok_fallback_and_standard_only` |
 | on_cap `standard_only` | deep/max → standard; standard goes on past the cap and is charged; chats refused | `reviewer.rs::on_cap_pause_byok_fallback_and_standard_only`, `reviewer.rs::pricing_caps_allowances_and_byok` |
+| preview results | a change's preview results at its head (results after roll reviewed it: one more review, once): bounded, escaped data in the user message, never the system prompt; explained / unexplained pages (only those shown) in `ai.preview` and the body's first line; the visual review still waits | `reviewer.rs::a_review_reads_the_changes_preview_results` |
 
 ### Commands
 

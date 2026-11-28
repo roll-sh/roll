@@ -2,7 +2,7 @@ import { HorizonMark } from "@roll/brand";
 import { Boxes, Check, Copy, Database, ExternalLink, Eye, Inbox, ListChecks, Moon, Package, Pin, RefreshCw, RotateCcw, Search, Smartphone, SquareTerminal, Sun, Trash2, Waves, X, Zap, type LucideIcon } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { appsApi, followShell as followAppsShell } from "@/lib/apps-api";
-import { codeApi } from "@/lib/code-api";
+import { codeApi, type PreviewRead } from "@/lib/code-api";
 import { Confirm } from "@/components/ui";
 import { TerminalScreen } from "@/components/terminal-screen";
 import { type RestorePoint, endpointSlower, type EndpointTime, a11yWords, checkSummary, seoWords, duration, followLogs, followShell, downloadFiles, openUrl, pageGroup, pageLabel, previewsApi, noteCropUrl, qrUrl, screenshotUrl, resourceId, thanMain, type CaughtMail, type PageCheck, type Preview, type TextDiff, type PreviewActivity, type PreviewVisitor, type PreviewKind, type PreviewShare, type PreviewWebhook, type RequestLine, type ServiceMetrics, type ErrorGroup, type TraceSummary, type TraceSpan, type RouteTime, type Repeated, UNTAKEN_STORIES } from "@/lib/previews-api";
@@ -1420,11 +1420,31 @@ function RegressionsAccept({ p }: { p: Preview }) {
   );
 }
 
+/** roll's reviewer's read of the preview's changed pages: its latest review of the change, when
+ * that read preview results (fetched again when the head or the visual review moves). */
+function useReviewerRead(p: Preview): PreviewRead | null {
+  const [read, setRead] = useState<PreviewRead | null>(null);
+  const change = p.visual_review?.state === "changed" ? p.change : null;
+  useEffect(() => {
+    if (!change) return setRead(null);
+    let live = true;
+    codeApi.reviews(change).then(
+      (all) => live && setRead(all.filter((r) => r.reviewer.kind === "roll" && !r.dismissed && r.ai?.preview).at(-1)?.ai?.preview ?? null),
+      () => live && setRead(null),
+    );
+    return () => {
+      live = false;
+    };
+  }, [change, p.head, p.visual_review?.pages.length]);
+  return read;
+}
+
 /** What the sheet leads with: what changed against main and what waits on someone, most serious
  * first, each jumping to its section below (Vercel's deployment summary). Says nothing new when
  * there's nothing, once the preview has been compared. */
 function VerdictStrip({ p, onTab }: { p: Preview; onTab: (tab: "Requests" | "Errors") => void }) {
-  const items = verdict(p);
+  const read = useReviewerRead(p);
+  const items = verdict(p, read);
   const jump = (target: VerdictTarget) => {
     const reduce = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     const go = () => document.querySelector(`[data-section="${target}"]`)?.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });

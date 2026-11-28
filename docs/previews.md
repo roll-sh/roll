@@ -2911,6 +2911,23 @@ type Settings = {
   last seen, the service and its title, opening to its newest sample; the last hour, 6 or 24),
   plus a "Previews" overlay on the canvas that draws each
   preview's branches next to their parents.
+- **The verdict** (`lib/preview-verdict.ts`, the strip a preview's sheet leads with): what changed
+  against main and what waits on someone, most serious first, each jumping to its section. When
+  the change has roll's reviewer on, its read of the preview leads (Percy's Visual Review Agent):
+  "roll's reviewer: the diff explains 9 of 12 changed pages; 3 it doesn't". roll's reviewer gets,
+  beside the diff, the facts the change's preview reported at the head it reviews
+  (`Change.preview`: each changed page with how much changed and whether someone accepted it or
+  it moves by itself, the first page's words against main, the API's breaking changes and the
+  migration risks; text only, never pictures). Every string came from the preview's own code, so
+  it's bounded (40 pages, 20 lines of each kind, 200 bytes a string), escaped JSON in one tagged
+  block of the user message, and never in the cached system prompt. It answers which changed
+  pages the diff explains and which it doesn't, one sentence each; pages it wasn't shown or didn't
+  judge are listed as not judged, and a page it names that wasn't shown is dropped. The read is
+  the review's `ai.preview` and the first line of its body under the header. It's advice: it never
+  accepts, refuses or resolves anything, and the visual review still needs a person. The strip
+  shows it only while the visual review is `changed` and only for the preview's own head. When
+  the pictures come after roll reviewed that head, the change is reviewed there once more to read
+  them (priced as a review; docs/code/reviews.md, "Preview results").
 - **CLI**: `roll preview ls|show|open|create|rm|sleep|wake|refresh|reset|keep|accept|screenshot|share|env|connect|mail|notes|points|logs [-f]|activity|requests|visitors|settings|usage|bypass|wait|up|down|masks|errors|metrics|traces|hooks|shell|cp|forward|fetch|try|swap`.
   - `roll preview up [--project P] [--repo owner/name] [--name N] [--no-wait] [--timeout S] [--force]`
     previews a checkout's working tree as it is, as `netlify deploy` and `vercel deploy` do from a
@@ -3281,9 +3298,10 @@ live Previews list following the event feed (#1269), what a note's reviewer saw 
 browser (#1264), writes replayed on fresh copies of both previews' data, GETs too (#1273), and a
 member's preview of a project with a search cluster checked (#1254).
 
-1. **roll's reviewer reads the visual and API results** (Percy's Visual Review Agent): which of a
-   change's visual changes its diff explains, as the verdict's first line; model output never
-   accepts anything.
+1. **roll's reviewer reads the visual and API results** (Percy's Visual Review Agent), in review in
+   its own pull request: which of a change's visual changes its diff explains, as the verdict's
+   first line and the review's ("The verdict" under Surfaces); model output never accepts
+   anything.
 2. **Restore points for search and buckets**: search's on roll search's reset from a copy (#1149:
    the answer's `reset` says `applied`, `dropped` or `pending`; `dropped`, a 400 and a 404 are
    final, `pending` is never sent again, and any other 409, 503 or 5xx is tried again at the next
