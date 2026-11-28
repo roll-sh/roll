@@ -950,7 +950,7 @@ pub enum Secrets {
 pub(crate) const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Everyday", &["setup", "ls", "get", "set", "rm", "edit", "import", "export", "render", "check", "scan", "doctor", "find", "totp", "mount", "agent"]),
     ("Environments and changes", &["envs", "history", "diff", "promote", "rollback", "requests", "expire", "required"]),
-    ("Access", &["tokens", "identities", "reach", "share", "shares", "open", "request", "imports", "exports", "bind", "unbind"]),
+    ("Access", &["tokens", "identities", "reach", "share", "shares", "open", "request", "imports", "exports", "bind", "unbind", "allow-use"]),
     (
         "Resources and rotation",
         &[
