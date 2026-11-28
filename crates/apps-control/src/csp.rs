@@ -1,10 +1,14 @@
 //! CSP reports (Report URI, Cloudflare Page Shield; docs/apps/README.md, "CSP reports"): with
-//! `csp_reports: true`, every answer names roll's `/__roll/csp` as its `roll` reporting endpoint,
-//! and a Content-Security-Policy (or its Report-Only twin) that names nowhere to report gets
-//! `report-uri /__roll/csp; report-to roll`. What browsers send there, in the Reporting API's shape
-//! or the legacy one, is kept grouped by (directive, blocked origin, document path, disposition),
-//! with counts: URIs are cut to an origin and a path before anything is kept, so a token in a URL
-//! never lands. A directive the environment has never had blocked is `alert.csp`, once.
+//! `csp_reports: true`, a Content-Security-Policy (or its Report-Only twin) that names nowhere to
+//! report gets `report-uri /__roll/csp; report-to roll-csp-reports`, and only that answer names
+//! `/__roll/csp` as its `roll-csp-reports` reporting endpoint (a name no app uses, so the app's
+//! own endpoints stay its own). What browsers send there, in the Reporting API's shape or the
+//! legacy one, is kept grouped by (directive, blocked origin, document path, disposition), with
+//! counts: URIs are cut to an origin and a path before anything is kept, and a path's segments
+//! that could be a person's or a token (an email, a file name, a random-looking word) are folded,
+//! so nothing secret in a URL lands. A report about a document on another host than the
+//! environment's own is dropped. A directive the environment has never had blocked is
+//! `alert.csp`, once.
 
 use crate::{Apps, Result};
 use axum::http::{HeaderValue, StatusCode};
@@ -13,8 +17,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub const BEACON: &str = "/__roll/csp";
-/// What an answer's `Reporting-Endpoints` says.
-pub const ENDPOINTS: &str = "roll=\"/__roll/csp\"";
+/// The reporting endpoint's name: one no app would pick for its own.
+pub const ENDPOINT: &str = "roll-csp-reports";
+/// What an answer's `Reporting-Endpoints` says when a policy was rewritten to report there.
+pub const ENDPOINTS: &str = "roll-csp-reports=\"/__roll/csp\"";
 /// A report request's most bytes.
 pub const MAX_BODY: usize = 16 * 1024;
 /// Reports read from one body (the rest are dropped).
@@ -43,22 +49,31 @@ pub struct Key {
     pub disposition: &'static str,
 }
 
-/// A policy value with roll's reporting added to each policy in it that reports nowhere; one
-/// that names its own `report-to` or `report-uri` is left as it is. `report-uri` beside
-/// `report-to`: a browser with the Reporting API uses `report-to` and ignores `report-uri` (CSP
-/// Level 3), one without it (Firefox) still reports, and over plain HTTP, where the Reporting API
-/// sends nothing, too.
-pub fn with_reporting(v: &HeaderValue) -> HeaderValue {
-    let Ok(s) = v.to_str() else { return v.clone() };
+/// A policy value with roll's reporting added to each policy in it that reports nowhere, and
+/// whether one was; one that names its own `report-to` or `report-uri` is left as it is.
+/// `report-uri` beside `report-to`: a browser with the Reporting API uses `report-to` and ignores
+/// `report-uri` (CSP Level 3), one without it (Firefox) still reports, and over plain HTTP, where
+/// the Reporting API sends nothing, too.
+pub fn with_reporting(v: &HeaderValue) -> (HeaderValue, bool) {
+    let Ok(s) = v.to_str() else { return (v.clone(), false) };
+    let mut added = false;
     let policies: Vec<String> = s
         .split(',')
         .map(|p| {
             let reports = p.split(';').any(|d| matches!(d.split_ascii_whitespace().next().map(str::to_ascii_lowercase).as_deref(), Some("report-to" | "report-uri")));
             let t = p.trim().trim_end_matches(';').trim_end();
-            if reports || t.is_empty() { p.trim().to_string() } else { format!("{t}; report-uri {BEACON}; report-to roll") }
+            if reports || t.is_empty() {
+                p.trim().to_string()
+            } else {
+                added = true;
+                format!("{t}; report-uri {BEACON}; report-to {ENDPOINT}")
+            }
         })
         .collect();
-    HeaderValue::from_str(&policies.join(", ")).unwrap_or_else(|_| v.clone())
+    match HeaderValue::from_str(&policies.join(", ")) {
+        Ok(h) => (h, added),
+        Err(_) => (v.clone(), false),
+    }
 }
 
 fn directive(s: &str) -> Option<String> {
@@ -85,25 +100,48 @@ fn blocked(s: &str) -> String {
     }
 }
 
-/// A document's URL as its path only, ids folded.
-fn path(s: &str) -> Option<String> {
+/// A document's URL as its host and its path, ids folded as routes are, and then any segment
+/// that could be a person's or a secret's: one with `@` or `.` (an email, a file or host name),
+/// and one that looks random (over 16 characters mixing letters and digits, 16 or more with a
+/// spread of characters a word rarely has, or words run together past 20 letters).
+fn document(s: &str) -> Option<(String, String)> {
     let u = url::Url::parse(s).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
-    Some(crate::traffic::route_of(u.path()))
+    let host = u.host_str()?.to_ascii_lowercase();
+    let route = crate::traffic::route_of(u.path());
+    let folded: Vec<&str> = route.split('/').map(|seg| if seg != ":id" && personal(seg) { ":id" } else { seg }).collect();
+    Some((host, folded.join("/")))
 }
 
-fn key(directive_s: Option<&str>, blocked_s: Option<&str>, document: Option<&str>, disposition: Option<&str>) -> Option<Key> {
-    Some(Key {
-        directive: directive(directive_s?)?,
-        blocked: blocked(blocked_s.unwrap_or("")),
-        path: path(document?)?,
-        disposition: if disposition == Some("report") { "report" } else { "enforce" },
-    })
+fn personal(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    let (letters, digits) = (b.iter().filter(|c| c.is_ascii_alphabetic()).count(), b.iter().filter(|c| c.is_ascii_digit()).count());
+    // Words run together with no separator, past 20 letters: a passphrase-like token.
+    let run = seg.split(['-', '_']).map(str::len).max().unwrap_or(0);
+    seg.contains(['@', '.', '%']) || (b.len() > 16 && letters > 0 && digits > 0) || (b.len() >= 16 && entropy(b) >= 3.6) || run > 20
+}
+
+/// Shannon entropy in bits per byte (English words are about 3–3.5 at these lengths; a random
+/// token over letters is 4 or more).
+fn entropy(b: &[u8]) -> f64 {
+    let mut counts = [0u32; 256];
+    for c in b {
+        counts[c.to_ascii_lowercase() as usize] += 1;
+    }
+    let n = b.len() as f64;
+    counts.iter().filter(|c| **c > 0).map(|c| f64::from(*c) / n).map(|p| -p * p.log2()).sum()
+}
+
+/// A report as what's kept of it, with its document's host (checked, never kept).
+fn key(directive_s: Option<&str>, blocked_s: Option<&str>, document_s: Option<&str>, disposition: Option<&str>) -> Option<(String, Key)> {
+    let directive = directive(directive_s?)?;
+    let (host, path) = document(document_s?)?;
+    Some((host, Key { directive, blocked: blocked(blocked_s.unwrap_or("")), path, disposition: if disposition == Some("report") { "report" } else { "enforce" } }))
 }
 
 /// What a body said: the Reporting API's list (`application/reports+json`, its `csp-violation`
 /// reports) or the legacy `{"csp-report": …}` (`application/csp-report`), at most
-/// [`MAX_REPORTS`] read. None: neither shape.
-pub fn parse(body: &[u8]) -> Option<Vec<Key>> {
+/// [`MAX_REPORTS`] read, each with its document's host. None: neither shape.
+pub fn parse(body: &[u8]) -> Option<Vec<(String, Key)>> {
     let v: Value = serde_json::from_slice(body).ok()?;
     if let Some(list) = v.as_array() {
         return Some(
@@ -130,7 +168,7 @@ pub fn report_type(content_type: Option<&str>) -> bool {
 impl Apps {
     /// A report request (on the environment's owner): kept, or why not.
     pub(crate) async fn csp_beacon(self: &Arc<Self>, service: &str, env: &str, body: &[u8]) -> StatusCode {
-        let Some(keys) = parse(body) else { return StatusCode::BAD_REQUEST };
+        let Some(reports) = parse(body) else { return StatusCode::BAD_REQUEST };
         let minute = code_sql::now_ms() / 60_000;
         {
             let mut seen = self.csp_seen.lock();
@@ -145,6 +183,23 @@ impl Apps {
                 return StatusCode::TOO_MANY_REQUESTS;
             }
             e.1 += 1;
+        }
+        // Only about the environment's own pages (its roll host, a custom domain, its preview
+        // host): anyone can post a report naming any URL.
+        let mut keys = Vec::new();
+        let mut ours: HashMap<String, bool> = HashMap::new();
+        for (host, k) in reports {
+            let own = match ours.get(&host) {
+                Some(own) => *own,
+                None => {
+                    let own = self.env_for_host(&host).await.is_some_and(|(s, e, _, _)| s == service && e == env);
+                    ours.insert(host, own);
+                    own
+                }
+            };
+            if own {
+                keys.push(k);
+            }
         }
         if keys.is_empty() {
             return StatusCode::NO_CONTENT;
@@ -189,17 +244,25 @@ mod tests {
 
     #[test]
     fn a_policy_that_reports_nowhere_gets_roll_and_one_that_does_is_kept() {
-        let v = |s: &str| super::with_reporting(&HeaderValue::from_str(s).unwrap()).to_str().unwrap().to_string();
-        assert_eq!(v("default-src 'self';"), "default-src 'self'; report-uri /__roll/csp; report-to roll");
-        assert_eq!(v("default-src 'self'; Report-To theirs, img-src *"), "default-src 'self'; Report-To theirs, img-src *; report-uri /__roll/csp; report-to roll");
-        assert_eq!(v("script-src 'none'; report-uri https://r.example/x"), "script-src 'none'; report-uri https://r.example/x");
+        let v = |s: &str| {
+            let (h, added) = super::with_reporting(&HeaderValue::from_str(s).unwrap());
+            (h.to_str().unwrap().to_string(), added)
+        };
+        assert_eq!(v("default-src 'self';"), ("default-src 'self'; report-uri /__roll/csp; report-to roll-csp-reports".into(), true));
+        assert_eq!(v("default-src 'self'; Report-To theirs, img-src *"), ("default-src 'self'; Report-To theirs, img-src *; report-uri /__roll/csp; report-to roll-csp-reports".into(), true));
+        assert_eq!(v("script-src 'none'; report-uri https://r.example/x"), ("script-src 'none'; report-uri https://r.example/x".into(), false));
     }
 
     #[test]
     fn a_report_keeps_only_origins_and_paths() {
         assert_eq!(super::blocked("https://cdn.example:8443/a.js?token=s#f"), "https://cdn.example:8443");
         assert_eq!((super::blocked("data"), super::blocked("data:image/png;base64,xx"), super::blocked("Inline")), ("data:".into(), "data:".into(), "inline".into()));
-        assert_eq!(super::path("https://site.example/users/42/edit?token=s#x").as_deref(), Some("/users/:id/edit"));
+        let path = |s: &str| super::document(s).map(|(_, p)| p);
+        assert_eq!(super::document("https://Site.example/users/42/edit?token=s#x"), Some(("site.example".into(), "/users/:id/edit".into())));
+        assert_eq!(path("https://a/invite/alice@example.com/accept").as_deref(), Some("/invite/:id/accept"), "an email");
+        assert_eq!(path("https://a/reset/correcthorsebatterystaple").as_deref(), Some("/reset/:id"), "a word token");
+        assert_eq!(path("https://a/r/Xk9qT2vLm8pR4wZy").as_deref(), Some("/r/:id"));
+        assert_eq!(path("https://a/settings/notifications/getting-started").as_deref(), Some("/settings/notifications/getting-started"), "words stay");
         assert!(super::parse(br#"{"csp-report":{"violated-directive":"evil-src x","document-uri":"https://a/"}}"#).unwrap().is_empty(), "an unknown directive");
     }
 }

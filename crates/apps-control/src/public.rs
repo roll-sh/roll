@@ -1794,18 +1794,23 @@ pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment:
         {
             r.headers_mut().insert(header::STRICT_TRANSPORT_SECURITY, v.clone());
         }
-        // CSP reports (`crate::csp`): roll's endpoint named, and each policy that reports nowhere
-        // sent there (the app's own report-to or report-uri kept).
+        // CSP reports (`crate::csp`): each policy that reports nowhere sent to roll (the app's own
+        // report-to or report-uri kept), and roll's endpoint named only then, under a name of its
+        // own (the app's `Reporting-Endpoints` stay as they are).
         if g.csp_reports {
-            r.headers_mut().append(axum::http::HeaderName::from_static("reporting-endpoints"), HeaderValue::from_static(crate::csp::ENDPOINTS));
+            let mut added = false;
             for name in [header::CONTENT_SECURITY_POLICY, header::CONTENT_SECURITY_POLICY_REPORT_ONLY] {
-                let policies: Vec<HeaderValue> = r.headers().get_all(&name).iter().map(crate::csp::with_reporting).collect();
-                if !policies.is_empty() {
+                let policies: Vec<(HeaderValue, bool)> = r.headers().get_all(&name).iter().map(crate::csp::with_reporting).collect();
+                if policies.iter().any(|(_, a)| *a) {
+                    added = true;
                     r.headers_mut().remove(&name);
-                    for v in policies {
+                    for (v, _) in policies {
                         r.headers_mut().append(name.clone(), v);
                     }
                 }
+            }
+            if added {
+                r.headers_mut().append(axum::http::HeaderName::from_static("reporting-endpoints"), HeaderValue::from_static(crate::csp::ENDPOINTS));
             }
         }
     }

@@ -1393,7 +1393,10 @@ project.
   `hidden`: equality would test guesses against a value it can't read.
 - `POST …/environments/{to}/promote?from={from}` copies the selected keys (values, comments, tags and
   links) from one environment to another as one change in the target. On a protected target, it
-  opens a change request instead.
+  opens a change request instead. The target keeps its own `use-…` opt-ins and `sensitive`: a
+  promote moves values, not who may use them, so it never opts a key in or out (it leaves the
+  source's `use-…` tags behind) and never takes `sensitive` off (`names::carried_tags`). A key
+  whose only difference is the source's opt-ins is `same`.
 
 ## Links
 
@@ -3457,7 +3460,7 @@ it, and leaves out dynamic keys and what doesn't resolve instead of failing the 
     domain's records) reads it only when an admin of its folder opted it in for that one use,
     with the tag `use-<product>-<use>` (`roll secrets allow-use apps.dns CF_TOKEN` tags it
     `use-apps-dns`), and only for the product's fixed host ("Other roll products"). A writer
-    can't add or remove a `use-…` tag.
+    can't add or remove a `use-…` tag, and a promote leaves the target's as they are.
 - Nothing tests a guess against it either: no fingerprint, weakness or typed-key misfit shows for
   it, comparing environments says `hidden`, a local file's diff skips it, and the leak scan
   (`POST …/leaks`) doesn't match it. roll code's own scans of pushed code still do: a sensitive
@@ -5170,12 +5173,23 @@ Agent's templates do).
     - The opt-in is for one named use: `use_id`, a fixed id the product passes, a constant next
       to its fixed host (`apps.dns`, `apps_control::integrations::DNS_USE`). A key is opted in by
       the tag `use-<product>-<use>` (`use-apps-dns`; `roll secrets allow-use apps.dns CF_TOKEN`,
-      `--off` to take it away). A tag rather than a field because tags already travel with the
-      key's versions: history, rollback, copies and promotes, change requests and the dashboard
-      carry it with no new field in the contract.
+      `--off` to take it away). A tag rather than a field because tags already live in the
+      key's versions: history, rollback, change requests and the dashboard carry it with no new
+      field in the contract.
+    - The opt-in is the key's, not its value's, as an AWS resource policy is the secret's
+      (`PutSecretValue` and replication never change it). What carries a whole tag list from
+      elsewhere keeps the key's own `use-…` tags and `sensitive`, and never brings a `use-…` tag
+      along (`names::carried_tags`): a promote (and so the dashboard's Compare), and roll search
+      keeping a cluster's password with tags its caller chose. A rollback restores the tags as
+      they were: going back to before an opt-in is what it means. A `.env` or JSON import only
+      adds `sensitive` to what a key has; Terraform's `roll_secret` sends no tags.
     - Only an admin of the key's folder adds or removes a `use-…` tag, by any write (a set, a
-      rollback, a copy, an applied change request): a writer's is a 403. The change's audit row
-      names it (`#12 1 changed; CF_TOKEN opted in for use-apps-dns`).
+      rollback, an applied change request): a writer's is a 403. A change request carries its
+      approvers' authority: reviewing one takes admin of every folder it changes, so once
+      approved it opts keys in or out whoever applies it, as long as an approver is still an
+      admin of the key's folder (persons as they are now, as approvals count). The change's audit
+      row names it (`#12 1 changed; CF_TOKEN opted in for use-apps-dns`), and the approver when
+      their authority did (`… (approved by token:tok_…)`).
     - Read only with `to`, for that exact use, and never for an untrusted copy. A person's or a
       token's `bind_ref`/`resolve_as` never reads it, opted in or not.
     No `Maker` is recorded, since nothing reads it later, so an approval of an `ask` there stands
