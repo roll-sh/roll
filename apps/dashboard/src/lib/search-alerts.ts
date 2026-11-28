@@ -34,7 +34,8 @@ export interface AlertDelivery {
   /** The target's place in the rule's `targets`. */
   target: number;
   event: "search.alert.firing" | "search.alert.resolved" | "search.alert.test";
-  status: "pending" | "delivered" | "failed";
+  /** `superseded`: a newer state of the rule was queued before this one was sent (never sent). */
+  status: "pending" | "delivered" | "failed" | "superseded";
   attempts: number;
   /** Unix seconds of the next try (pending only). */
   next_at: number | null;
