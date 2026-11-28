@@ -1648,9 +1648,11 @@ From a 2026-11-26 comparison (the spec's anniversary post, Claude's connector do
    `no-tool.txt` reasons are true. The same pass checked the conformance baseline (fixtures,
    logging and subscriptions only), a fresh `--report` sweep (1,280 calls, no failures, no
    credential shown to a reader), and the first `tools/list` (0.5 s on a fresh debug rolld).
-   - **The operator's call:** a signed-in person's cookie on `/v1/code/mcp` runs tools anonymously
-     (public reads only), in every revision, because tool calls forward no cookie. Forwarding it
-     would widen what a session's tools reach, so it waits for a decision.
+   - **Decided 2026-11-28: `/v1/code/mcp` takes bearer tokens only; a session cookie is
+     ignored** (docs/code/mcp.md, "Connect"). A person signed in to roll reaches roll code's tools
+     through `/v1/mcp?toolsets=code`, where their session decides through roll's gate (its CSRF
+     check on writes included), as on every roll route, so sessions have one way in. Reversible:
+     forwarding the cookie is a change in `code-control/src/mcp.rs`'s call path.
 2. **#1111 reads the forwarded approval (after roll search #1111 lands; #1210 landed the bit).** From roll search's
    re-check of #1111: its `IndexScope` gives an approved `ask`'s indices when the owner's outcome is
    `ask`, but on a fleet the owner skips asking for a request another node decided, Allow or an
