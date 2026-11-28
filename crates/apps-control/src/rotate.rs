@@ -5,10 +5,17 @@
 //! redeploys the environments that use the link and follows them until they're live.
 //!
 //! The old credential is revoked by [`Apps::revoke_pass`], never by the request: only once no
-//! deployment that may hold it runs, is live, or is still to go live (its instances drained). A
-//! redeploy that fails puts the old one back and leaves it working; the new one waits for its own
-//! revocation in its place. Both are rows in the store, so a restart midway revokes them later
-//! and never one still in use.
+//! deployment that may hold it runs, is live, or is still to go live (its instances drained), and
+//! no template or instance read the variables while it was current (a sleeping environment's
+//! template made again for its old deployment, `renew_intercept`). A redeploy that fails puts the
+//! old one back and leaves it working; the new one waits for its own revocation in its place.
+//! Both are rows in the store, so a restart midway revokes them later and never one still in use.
+//! A revocation that fails is tried again, waiting twice as long each time (an hour at most),
+//! until it works: never dropped. One failing an hour is `link.revoke_failed`, once.
+//!
+//! The rotation runs on a task of its own that the request waits on, so a client that goes away
+//! never stops it between the swap and the redeploys' rollback; `audit.link.rotated` is written as
+//! soon as the swap commits.
 
 use crate::model::{DeployStatus, LinkKind};
 use crate::store::Revocation;
@@ -21,8 +28,6 @@ use std::time::Duration;
 
 /// How long a rotation follows its redeploys before it answers that they're still going.
 const FOLLOW: Duration = Duration::from_secs(15 * 60);
-/// A revocation that keeps failing is given up after this many passes (said in the log).
-const TRIES: i64 = 20;
 
 /// What a rotation did.
 #[derive(Clone, Debug, Serialize)]
@@ -47,7 +52,14 @@ pub struct Redeployed {
 }
 
 impl Apps {
+    /// `POST …/links/{kind}/{ref}/rotate`, on a task of its own: the request waits for it, but a
+    /// dropped connection doesn't cancel it.
     pub async fn rotate_link(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, body: Value, actor: Option<String>) -> Result<Rotation> {
+        let (this, service, kind, r) = (self.clone(), service.to_string(), kind.to_string(), r#ref.to_string());
+        tokio::spawn(async move { this.rotate(&service, &kind, &r, body, actor).await }).await.map_err(|e| Error::Internal(format!("the rotation stopped: {e}")))?
+    }
+
+    async fn rotate(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, body: Value, actor: Option<String>) -> Result<Rotation> {
         let kind = LinkKind::parse(kind)?;
         let o = body.as_object().ok_or_else(|| Error::BadRequest("the body is an object".into()))?;
         if let Some(k) = o.keys().find(|k| *k != "environment") {
@@ -101,6 +113,8 @@ impl Apps {
         }
         self.settings_changed();
         self.changed(service);
+        // Audited once it's swapped, whatever the redeploys do next: which environments, never a value.
+        self.audit("link.rotated", service, "", actor.clone(), json!({ "kind": kind.as_str(), "ref": r#ref, "environments": targets })).await;
         // The redeploys are made after `until`, so none of them counts as holding the old one.
         while self.db(|s| s.now()).await? <= until {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -128,6 +142,7 @@ impl Apps {
             let back = self.db(move |s| s.roll_back_link_minted(&sid, kind, &r, &o, &n, (until, now))).await?;
             self.settings_changed();
             self.changed(service);
+            self.audit("link.rotated", service, "", actor, json!({ "kind": kind.as_str(), "ref": r#ref, "rolled_back": back })).await;
             return Err(Error::Conflict(match back {
                 true => format!("{why}: the link keeps its old credential, which still works; the new one is revoked once nothing runs with it"),
                 false => format!("{why}, and the link changed meanwhile (rotated again or unlinked): its old credential isn't revoked while anything runs with it"),
@@ -160,13 +175,14 @@ impl Apps {
         }
     }
 
-    /// Revoke each link credential waiting for it ([`Store::link_revocations`]) that nothing runs
-    /// with any more, on the service's owner (what runs is known there); a deleted service's, on
-    /// one node. Every ten seconds from the reaper; how many it revoked.
+    /// Revoke each link credential due for a try at `now` (the database's clock;
+    /// [`Store::link_revocations`]) that nothing runs with any more, on the service's owner (what
+    /// runs is known there); a deleted service's, on one node. Every ten seconds from the reaper;
+    /// how many it revoked.
     ///
     /// [`Store::link_revocations`]: crate::store::Store::link_revocations
-    pub async fn revoke_pass(self: &Arc<Self>) -> usize {
-        let Ok(rows) = self.db(|s| s.link_revocations()).await else { return 0 };
+    pub async fn revoke_pass(self: &Arc<Self>, now: i64) -> usize {
+        let Ok(rows) = self.db(move |s| s.link_revocations(now)).await else { return 0 };
         let mut revoked = 0;
         for r in rows {
             let sid = r.service.clone();
@@ -184,7 +200,6 @@ impl Apps {
                     }
                 }
             }
-            let Ok(now) = self.db(|s| s.now()).await else { continue };
             let row = Arc::new(r);
             let claim = row.clone();
             if !self.db(move |s| s.claim_revocation(&claim, now)).await.unwrap_or(false) {
@@ -198,25 +213,50 @@ impl Apps {
                 }
             };
             let done = row.clone();
-            match self.db(move |s| s.finish_revocation(&done, ok)).await {
+            match self.db(move |s| s.finish_revocation(&done, ok, now)).await {
                 Ok(_) if ok => revoked += 1,
-                Ok(n) if n >= TRIES => {
-                    tracing::error!(service = %row.service, kind = row.kind.as_str(), r#ref = %row.r#ref, tries = n, "apps: a link's old credential couldn't be revoked: given up, revoke it at its product");
-                    let row = row.clone();
-                    let _ = self.db(move |s| s.finish_revocation(&row, true)).await;
-                }
-                _ => {}
+                Ok(Some(tries)) => self.say_revoke_failing(&row, tries).await,
+                Ok(None) => {}
+                Err(e) => tracing::warn!(service = %row.service, kind = row.kind.as_str(), r#ref = %row.r#ref, error = %e, "apps: a link revocation's try wasn't recorded"),
             }
         }
         revoked
     }
 
+    /// A revocation failing for an hour (its `link.revoke_failed` is written): said in the log of
+    /// each environment that uses the link, and to the operator. It's still tried, hourly.
+    async fn say_revoke_failing(self: &Arc<Self>, r: &Revocation, tries: i64) {
+        tracing::error!(service = %r.service, kind = r.kind.as_str(), r#ref = %r.r#ref, tries, "apps: a link's old credential has failed to be revoked for an hour; still tried hourly");
+        let sid = r.service.clone();
+        let envs = self
+            .db(move |s| {
+                let mut out = Vec::new();
+                for e in s.environments(&sid)? {
+                    if !e.ephemeral && !s.env_data(&sid, &e.name)? {
+                        out.push(e.name);
+                    }
+                }
+                Ok(out)
+            })
+            .await
+            .unwrap_or_default();
+        for env in envs {
+            self.logs.sink(format!("env:{}/{env}", r.service), crate::logs::Stream::System).line(format!(
+                "the {} link {}'s old credential couldn't be revoked for an hour ({tries} tries): it still works until it is; roll keeps trying hourly (revoke it at the product to end it now)",
+                r.kind.as_str(),
+                r.r#ref
+            ));
+        }
+    }
+
     /// Whether anything may still run with `r`'s credential: a deployment made in its window in
     /// an environment that uses the link that's live there, still to go live, or still has an
-    /// instance (one draining, a run, one asked for at its own URL).
+    /// instance (one draining, a run, one asked for at its own URL); or a template or instance of
+    /// such an environment whose variables were read in its window, whatever its deployment (an
+    /// old one's template made again while it slept).
     async fn holds(self: &Arc<Self>, r: &Revocation) -> Result<bool> {
         let (sid, since, until) = (r.service.clone(), r.since, r.until);
-        let (actives, made) = self
+        let (uses, actives, made) = self
             .db(move |s| {
                 let mut uses = HashSet::new();
                 let mut actives = HashSet::new();
@@ -227,10 +267,14 @@ impl Apps {
                     }
                 }
                 let made: Vec<(String, String, DeployStatus)> = s.deployments_made(&sid, since, until)?.into_iter().filter(|(_, env, _)| uses.contains(env)).collect();
-                Ok((actives, made))
+                Ok((uses, actives, made))
             })
             .await?;
         if made.iter().any(|(id, _, st)| actives.contains(id) || st.pending() || *st == DeployStatus::Ready) {
+            return Ok(true);
+        }
+        let lives: Vec<_> = uses.iter().filter_map(|env| self.lives.lock().get(&crate::env_key(&r.service, env)).cloned()).collect();
+        if lives.iter().any(|l| l.built_within(since, until)) {
             return Ok(true);
         }
         let names = self.deps.runtime.list(Some(&r.service)).await;

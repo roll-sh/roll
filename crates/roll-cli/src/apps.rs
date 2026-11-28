@@ -883,8 +883,9 @@ pub enum AppsCmd {
     /// (a reveal, audited) go only into the command's environment, with `ROLL_DEV=1` and `PORT`
     /// (the service's, unless this shell sets one); stderr names what's set, never a value. The
     /// platform's `ROLL_*`, sealed variables (never shown again) and names that steer this
-    /// machine's programs (`PATH`, `NODE_OPTIONS`, …) are left out and named, and so is roll's own
-    /// token (`ROLL_API_KEY` and the like). A linked service's `*.internal` URL points at a local
+    /// machine's programs (`PATH`, `NODE_OPTIONS`, `npm_config_*`, `GIT_*`, `*_OPTS`, …, in any
+    /// case; `--allow NAME` lets one through) are left out and named, and so is roll's own token
+    /// (`ROLL_API_KEY` and the like). A linked service's `*.internal` URL points at a local
     /// tunnel to it while the command runs (`--no-tunnels`: left as it is). Ctrl-C goes to the
     /// command; roll exits with its exit code.
     #[command(alias = "exec")]
@@ -901,6 +902,10 @@ pub enum AppsCmd {
         /// command; by default it gets none unless the service sets that name itself.
         #[arg(long)]
         keep_roll_credentials: bool,
+        /// Set this variable even though its name steers this machine's programs (repeatable; any
+        /// case): you trust whoever may write the environment's variables with it.
+        #[arg(long = "allow", value_name = "NAME")]
+        allow: Vec<String>,
         /// The command, after `--`.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -4062,10 +4067,10 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             svc
         }
-        AppsCmd::Dev { name, mut target, no_tunnels, keep_roll_credentials, command } => {
+        AppsCmd::Dev { name, mut target, no_tunnels, keep_roll_credentials, allow, command } => {
             target.service = name.or(target.service);
             let svc = service(api, &target).await?;
-            return dev(api, &svc, &target.env, no_tunnels, keep_roll_credentials, &command).await;
+            return dev(api, &svc, &target.env, no_tunnels, keep_roll_credentials, &allow, &command).await;
         }
         AppsCmd::Export { project, output, force } => {
             let project = match project {
@@ -6231,34 +6236,60 @@ fn secret_from_stdin(what: &str) -> anyhow::Result<String> {
     Ok(v)
 }
 
+/// Whether a variable's name steers this machine's own programs rather than the app: a loader,
+/// a shell, a runtime's or a tool's flags and config, or a program one runs (`npm run dev` reads
+/// `npm_config_node_options`, git `GIT_CONFIG_*`, Python `PYTHONWARNINGS` with `BROWSER`). Any
+/// case: variable names may be lowercase, npm and Windows read them in any case. Whole families,
+/// by prefix and suffix, so a new knob of one is covered; a few inert names of them aren't.
+fn steers_here(name: &str) -> bool {
+    const INERT: &[&str] = &["NODE_ENV", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE", "PYTHONIOENCODING", "RUST_LOG", "RUST_BACKTRACE", "UV_THREADPOOL_SIZE"];
+    const PREFIXES: &[&str] = &[
+        "LD_", "DYLD_", "GCONV_", "BASH_FUNC_", "GIT_", "NPM_CONFIG_", "YARN_", "PNPM_", "BUN_", "DENO_", "COREPACK_", "NODE_", "ELECTRON_", "PYTHON", "PIP_", "UV_", "PERL",
+        "RUBY", "GEM_", "BUNDLE_", "JAVA_", "_JAVA_", "JDK_", "GRADLE_", "MAVEN_", "CARGO_", "RUST", "CGO_", "DOTNET_", "COMPLUS_", "CORECLR_", "XDG_", "OPENSSL_", "SSH_", "LESS",
+        "PKG_CONFIG", "DOCKER_", "COMPOSE_", "ERL_", "LUA_", "ANT_",
+    ];
+    const SUFFIXES: &[&str] = &["_OPTS", "_OPTIONS", "_ASKPASS", "_WRAPPER", "_PAGER", "_EDITOR", "_PROXY"];
+    const NAMES: &[&str] = &[
+        "PATH", "HOME", "SHELL", "ENV", "BASH_ENV", "ZDOTDIR", "IFS", "CDPATH", "SHELLOPTS", "BASHOPTS", "PS1", "PS2", "PS3", "PS4", "PROMPT_COMMAND", "EDITOR", "VISUAL", "PAGER",
+        "MANPAGER", "BROWSER", "TERMINAL", "CLASSPATH", "PHPRC", "PHP_INI_SCAN_DIR", "CC", "CXX", "CPP", "LD", "AR", "AS", "NM", "RANLIB", "MAKE", "MAKEFLAGS", "MFLAGS", "CFLAGS",
+        "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "GOFLAGS", "GOPROXY", "GOTOOLCHAIN", "GOENV", "GOROOT", "GOPATH", "GOBIN", "GOEXPERIMENT", "COMSPEC", "PATHEXT", "PSMODULEPATH",
+        "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+    ];
+    let n = name.to_ascii_uppercase();
+    !INERT.contains(&n.as_str()) && (NAMES.contains(&n.as_str()) || PREFIXES.iter().any(|p| n.starts_with(p)) || SUFFIXES.iter().any(|x| n.ends_with(x)))
+}
+
 /// `roll apps dev`: `command` run here with environment `env`'s values (the reveal route's) in
 /// its environment only, never a file, argv or a log; a tunnel to each linked service a value
-/// names, unless `no_tunnels`; Ctrl-C passed on, and its exit roll's.
-async fn dev(api: &Api, svc: &Value, env: &str, no_tunnels: bool, keep_roll_credentials: bool, command: &[String]) -> anyhow::Result<()> {
+/// names, unless `no_tunnels`; Ctrl-C passed on, and its exit roll's. A name that steers this
+/// machine's programs is left out unless `allow` names it.
+async fn dev(api: &Api, svc: &Value, env: &str, no_tunnels: bool, keep_roll_credentials: bool, allow: &[String], command: &[String]) -> anyhow::Result<()> {
     let base = env_path(svc, env);
     let (values, listed) = (api.get(&format!("{base}/variables/values")).await?, api.get(&format!("{base}/variables")).await?);
-    // Names that steer this machine's own programs (a loader, a shell, a runtime's flags): an
-    // environment's variables are anyone-who-can-write-them's, so they're never set here.
-    let steering = |k: &str| {
-        ["PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "BASH_ENV", "ENV", "IFS", "SHELLOPTS", "BASHOPTS", "PS4", "PROMPT_COMMAND", "NODE_OPTIONS", "NODE_PATH", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "HOME", "SHELL", "EDITOR", "COMSPEC", "PATHEXT"].contains(&k) || k.starts_with("DYLD_")
-    };
     // `PORT`, `ROLL_*` and roll's own (`WEB_CONCURRENCY`, `OTEL_*`, an agent's
     // `JAVA_TOOL_OPTIONS`) are the instance's, wrong on this machine.
     let roll_made: Vec<String> = listed["vars"].as_array().into_iter().flatten().filter(|v| v["source"] == "roll").map(|v| s(&v["name"])).collect();
-    let (mut vars, mut left_out) = (Vec::new(), Vec::new());
+    let (mut vars, mut left_out, mut allowed) = (Vec::new(), Vec::new(), Vec::new());
     for (k, v) in values.as_object().into_iter().flatten() {
         let Some(v) = v.as_str() else { continue };
-        if k == "PORT" || k.starts_with("ROLL_") || roll_made.contains(k) {
+        // In any case: on Windows `port` is `PORT`.
+        if k.eq_ignore_ascii_case("PORT") || k.to_ascii_uppercase().starts_with("ROLL_") || roll_made.contains(k) {
             continue;
         }
-        if steering(k) {
-            left_out.push(k.clone());
-            continue;
+        if steers_here(k) {
+            if !allow.iter().any(|a| a.eq_ignore_ascii_case(k)) {
+                left_out.push(k.clone());
+                continue;
+            }
+            allowed.push(k.clone());
         }
         vars.push((k.clone(), v.to_string()));
     }
     if !left_out.is_empty() {
-        eprintln!("not set here (they'd steer this machine's programs): {}", left_out.join(", "));
+        eprintln!("not set here (they'd steer this machine's programs; --allow NAME sets one anyway): {}", left_out.join(", "));
+    }
+    if !allowed.is_empty() {
+        eprintln!("set though they steer this machine's programs (--allow): {}", allowed.join(", "));
     }
     let sealed: Vec<String> = listed["vars"].as_array().into_iter().flatten().filter(|v| v["sealed"] == true).map(|v| s(&v["name"])).collect();
     if !sealed.is_empty() {

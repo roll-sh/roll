@@ -274,7 +274,8 @@ pub struct Alert {
     /// Its opening event.
     #[serde(skip)]
     pub seq: i64,
-    #[serde(skip)]
+    /// When it closed (only ever on one read by id: the list is of open ones).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<i64>,
 }
 
@@ -3850,6 +3851,9 @@ pub struct Link {
     /// It has a credential of its own, which `POST …/rotate` replaces.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub rotates: bool,
+    /// Its earlier credentials (a rotation's) still waiting to be revoked: how many, never which.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoking: Option<i64>,
 }
 
 impl Link {

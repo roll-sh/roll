@@ -342,6 +342,26 @@ errors_by_product() {
     jq -r '.MetricDataResults[] | select(any(.Values[]; . > 0)) | "  \(.Label): \([.Values[]] | add) in \([.Values[] | select(. > 0)] | length) minute(s), last at \(.Timestamps[[.Values[]] | to_entries | map(select(.value > 0)) | last.key][0:16])"'
 }
 
+# Every series a CloudWatch SEARCH $1 finds, summed (or $2: Average, Maximum…) over 5 minutes
+# since epoch $3: one line per series and hour, oldest first, a value per 5 minutes.
+series() {
+  local queries
+  queries=$(jq -nc --arg e "SEARCH('$1', '${2:-Sum}', 300)" '[{Id: "s", Expression: $e, Period: 300, ReturnData: true}]')
+  aws cloudwatch get-metric-data --metric-data-queries "$queries" \
+    --start-time "$(iso "$3")" --end-time "$(iso "$(date -u +%s)")" --scan-by TimestampAscending --output json |
+    jq -r '.MetricDataResults[] | select(any(.Values[]; . > 0)) | "  \(.Label):",
+      ([range(0; .Values | length)] as $i | [$i[] as $j | {t: .Timestamps[$j], v: .Values[$j]}] | group_by(.t[0:13])[]
+        | "    \(.[0].t[0:13]):00 \(map(.v | floor | tostring) | join(" "))")'
+}
+
+# Where TCP resets come from (the tcp-resets alarm), and the hosts the load balancer sees as
+# unhealthy (an instance without a node still gets health checks), since epoch $1.
+resets() {
+  series '{AWS/NetworkELB,LoadBalancer} MetricName="TCP_Target_Reset_Count" OR MetricName="TCP_ELB_Reset_Count" OR MetricName="TCP_Client_Reset_Count"' Sum "$1"
+  series '{AWS/NetworkELB,AvailabilityZone,LoadBalancer} MetricName="TCP_Target_Reset_Count"' Sum "$1"
+  series '{AWS/NetworkELB,LoadBalancer,TargetGroup} MetricName="UnHealthyHostCount" OR MetricName="HealthyHostCount"' Maximum "$1"
+}
+
 # Service events since epoch $1 (ECS keeps the last 100).
 service_events() {
   local name
@@ -374,6 +394,8 @@ explain() {
   breaches "$since"
   log "5xx by product:"
   errors_by_product "$since"
+  log "resets and load balancer hosts (per 5 minutes):"
+  resets "$since"
   log "service events:"
   service_events "$since"
   log "stopped nodes:"

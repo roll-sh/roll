@@ -2086,7 +2086,10 @@ impl Apps {
         }
         let mut probe = svc.clone();
         probe.run.port = run.port;
+        // When its variables are read: a link's credential current then is what it holds.
+        let before = self.db(|s| s.now()).await?;
         let resolved = self.resolve_vars(&probe, env, &dep.id).await?;
+        let built = (before, self.db(|s| s.now()).await?);
         resolved.check_refs()?;
         // Its secret values never reach any of the environment's logs, whoever prints them: its
         // output, its requests' paths, its spans and its metrics.
@@ -2268,7 +2271,7 @@ impl Apps {
             _ => Vec::new(),
         };
         let edge_service: String = format!("{}-fn", svc.name).chars().take(40).collect();
-        Ok(Template { deployment: dep.id.clone(), spec, run, spa, site, edge, edge_service, intercept_hosts })
+        Ok(Template { deployment: dep.id.clone(), spec, run, spa, site, edge, edge_service, intercept_hosts, built })
     }
 
     // ── the owner's background work ──
@@ -2899,7 +2902,11 @@ impl Apps {
                 self.cron_pass(code_sql::now_ms()).await;
                 // Links' old credentials that nothing runs with any more.
                 let this = self.clone();
-                tokio::spawn(async move { this.revoke_pass().await });
+                tokio::spawn(async move {
+                    if let Ok(now) = this.db(|s| s.now()).await {
+                        this.revoke_pass(now).await;
+                    }
+                });
             }
             if n.is_multiple_of(600) {
                 let day_ago = code_sql::now_ms() - 86_400_000;
