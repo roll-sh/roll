@@ -481,7 +481,7 @@ fn apps_area(method: &str, path: &str) -> Area {
         },
         ["services", "activity"] | ["events"] => "observe",
         ["services", "links"] | ["services", "links", "rotate"] | ["services", "restore"] | ["services", "move"] | ["import"] | ["plan"] | ["quote"] => "configure",
-        ["projects", "drains" | "notifications" | "alerts" | "limits" | "usage" | "status-page" | "preview-domain" | "export" | "signing" | "board", ..] => "project",
+        ["projects", "drains" | "notifications" | "chat" | "alerts" | "limits" | "usage" | "status-page" | "preview-domain" | "export" | "signing" | "board", ..] => "project",
         _ => return Area::Unplaced,
     };
     Area::One(area)

@@ -6296,6 +6296,131 @@ async fn a_deploy_waits_for_another_persons_approval() {
     assert_eq!(call(&w.api, "GET", &env, None).await.1["active"]["id"], json!(live));
 }
 
+/// Answering from Slack or Discord: a project's `chat` target posts a waiting deployment as a card
+/// with Approve, and a press (verified, and named a person, by roll code's chat ops) is the
+/// approve route called through the gate as that person: the author's is refused as their own,
+/// someone the gate doesn't let call roll apps changes nothing, and another person's puts it live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_press_in_chat_approves_a_waiting_deploy_as_the_person() {
+    use apps_control::integrations::{ChatBinder, ChatCard, ChatError, ChatInstall, ChatOps, ChatPress};
+    #[derive(Default)]
+    struct FakeChat {
+        posted: Mutex<Vec<(String, String, ChatCard)>>,
+        edited: Mutex<Vec<(String, ChatCard)>>,
+    }
+    #[async_trait]
+    impl ChatOps for FakeChat {
+        async fn install(&self, install: &str, by: &ChatBinder) -> anyhow::Result<Option<ChatInstall>> {
+            Ok((install == "chi_1" && *by == ChatBinder::Operator).then(|| ChatInstall { platform: "slack".into(), team: "Acme".into() }))
+        }
+        async fn post(&self, install: &str, channel: &str, card: &ChatCard) -> Result<String, ChatError> {
+            let mut posted = self.posted.lock();
+            posted.push((install.into(), channel.into(), card.clone()));
+            Ok(format!("msg-{}", posted.len()))
+        }
+        async fn update(&self, _install: &str, _channel: &str, message: &str, card: &ChatCard) -> Result<(), ChatError> {
+            self.edited.lock().push((message.into(), card.clone()));
+            Ok(())
+        }
+    }
+    // The people roll's accounts know: admins (who may use roll apps), someone who may not, and
+    // nobody else.
+    struct People;
+    impl roll_auth::Sessions for People {
+        fn cookie(&self) -> &str {
+            "roll_session"
+        }
+        fn resolve<'a>(&'a self, _: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Session>, String>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
+            let p = |admin| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin, code_owner: None, session: String::new() };
+            Box::pin(async move {
+                Ok(match user {
+                    "usr_ada" | "usr_grace" => Some(p(true)),
+                    "usr_mallory" => Some(p(false)),
+                    _ => None,
+                })
+            })
+        }
+    }
+    let w = world().await;
+    let chat = Arc::new(FakeChat::default());
+    w.apps.set_chat(chat.clone());
+    // The API behind a gate, as rolld's is: the operator's token, or a person it looks up.
+    let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new("an-operator-token-of-32-characters").unwrap()), Vec::new(), Arc::new(People), roll_auth::Origins::List(Vec::new()), "http://127.0.0.1:1");
+    w.apps.set_gated(w.api.clone().layer(axum::middleware::from_fn_with_state(gate, roll_auth::check)));
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let with = |method: &'static str, path: String, body: Value, ext: Option<roll_auth::SignedIn>| {
+        let mut req = Request::builder().method(method).uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+        match ext {
+            Some(person) => drop(req.extensions_mut().insert(person)),
+            None => drop(req.extensions_mut().insert(roll_auth::Operator)),
+        }
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(req).await.unwrap();
+            let st = resp.status();
+            (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"approvals": 1}))).await.0, StatusCode::OK);
+    // The target is made only by its own route, for an install whoever asks administers.
+    let targets = format!("/v1/apps/projects/{}/notifications", w.project);
+    assert_eq!(call(&w.api, "POST", &targets, Some(json!({"kind": "chat", "url": "https://hooks.slack.com/x"}))).await.0, StatusCode::BAD_REQUEST);
+    let bind = format!("/v1/apps/projects/{}/chat", w.project);
+    assert_eq!(with("POST", bind.clone(), json!({"install": "chi_other", "channel": "C1"}), None).await.0, StatusCode::BAD_REQUEST, "an install that isn't theirs");
+    let (st, t) = with("POST", bind, json!({"install": "chi_1", "channel": "C1"}), None).await;
+    assert_eq!((st, t["kind"].as_str(), t["host"].as_str()), (StatusCode::CREATED, Some("chat"), Some("slack: Acme")), "{t}");
+    // Ada deploys: it waits at ready, and the channel gets its card with Approve.
+    let ada = roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() };
+    let (st, d) = with("POST", format!("{env}/deploys"), json!({}), Some(ada)).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+    let dep = d["id"].as_str().unwrap().to_string();
+    assert_eq!(settled(&w, &id, "production", &dep).await["status"], "ready");
+    let mut card = None;
+    for _ in 0..500 {
+        card = chat.posted.lock().iter().enumerate().find(|(_, (_, _, c))| c.title.contains("waiting to go live")).map(|(i, c)| (format!("msg-{}", i + 1), c.clone()));
+        if card.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (posted_as, (install, channel, card)) = card.expect("the waiting deployment's card");
+    assert_eq!((install.as_str(), channel.as_str()), ("chi_1", "C1"));
+    assert_eq!(card.buttons.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), ["Approve"], "{card:?}");
+    let value = card.buttons[0].value.clone();
+    let press = |person: &str, install: &str| {
+        let (apps, p) = (w.apps.clone(), ChatPress { value: value.clone(), person: person.into(), install: install.into(), mention: format!("<@{person}>") });
+        async move { apps.chat_press(p).await.expect("not worth another try") }
+    };
+    let live = || async { call(&w.api, "GET", &env, None).await.1["active"]["id"].clone() };
+    let before = live().await;
+    // Its author's press is their own approval; someone who may not use roll apps signed in may
+    // not from chat; someone who can't sign in any more is nobody; another install's press isn't
+    // this card's. Each is told why, and nothing changes.
+    let told = press("usr_ada", "chi_1").await.expect("told why");
+    assert!(told.contains("someone else approves it"), "{told}");
+    let told = press("usr_mallory", "chi_1").await.expect("told why");
+    assert!(told.contains("roll's admins"), "{told}");
+    let told = press("usr_gone", "chi_1").await.expect("told why");
+    assert!(told.contains("can't sign in"), "{told}");
+    assert!(press("usr_grace", "chi_2").await.expect("told why").contains("wasn't posted from here"));
+    assert_eq!(live().await, before);
+    assert!(chat.edited.lock().is_empty());
+    // Grace's puts it live, approved by her, and the card says so and loses its button.
+    assert_eq!(press("usr_grace", "chi_1").await, None);
+    let (_, one) = call(&w.api, "GET", &format!("{env}/deploys/{dep}"), None).await;
+    assert_eq!(one["approved_by"], json!(["usr_grace"]), "{one}");
+    assert_ne!(live().await, before, "it went live");
+    let (message, edited) = chat.edited.lock().last().cloned().expect("the card was edited");
+    assert_eq!(message, posted_as);
+    assert_eq!((edited.buttons.len(), edited.decided), (0, Some(("<@usr_grace>".into(), "approved (1 of 1) and put live".into()))));
+    assert!(press("usr_grace", "chi_1").await.expect("told").contains("already answered"));
+}
+
 /// A status badge (Netlify's): off, a 404; on, an SVG saying the environment is live, cached a
 /// minute; the environment says where it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -1026,3 +1026,78 @@ async fn pickers_look_up_discord_in_the_owners_servers() {
     assert_eq!(s, StatusCode::NO_CONTENT);
     assert_eq!(w.lookup("discord/channels").await["problem"]["code"], "not_connected");
 }
+
+/// Another product's card (docs/code/chatops.md, "Other products' cards": roll apps' waiting
+/// deploys): a press reaches the product only from a member of the install whose chat identity
+/// they linked to their roll account themselves, signed in, with the link roll gave them alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_products_card_is_pressed_by_a_linked_member() {
+    use code_control::chatops::product::{ProductButton, ProductCard, ProductPress};
+    let w = world().await;
+    let install = w.install("T1").await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ProductPress>();
+    w.a.code.on_product_press(
+        "apps",
+        Arc::new(move |p| {
+            let tx = tx.clone();
+            Box::pin(async move {
+                let _ = tx.send(p);
+                Ok(Some("approved".to_string()))
+            })
+        }),
+    );
+    let card = ProductCard {
+        product: "apps".into(),
+        title: "web in production: built and waiting to go live".into(),
+        detail: "The deployment is healthy beside the live one.".into(),
+        buttons: vec![ProductButton { label: "Approve".into(), value: "crd_1.approve".into(), danger: false, primary: true }],
+        decided: None,
+    };
+    let ts = w.a.code.post_product_card(&install, "C9", &card).await.unwrap();
+    let posted = w.mock.calls_to("chat.postMessage");
+    let approve = posted.last().unwrap()["blocks"].as_array().unwrap().iter().flat_map(|b| b["elements"].as_array().cloned().unwrap_or_default()).find(|e| e["text"]["text"] == "Approve").expect("an Approve button");
+    assert_eq!(approve["value"], "p:apps:crd_1.approve");
+    let press = |user: &str, n: u32| {
+        let payload = json!({
+            "type": "block_actions", "team": { "id": "T1" }, "user": { "id": user, "username": "ada" }, "channel": { "id": "C9" },
+            "message": { "ts": ts }, "container": { "type": "message" }, "trigger_id": format!("trig-{user}-{n}"),
+            "actions": [{ "type": "button", "action_id": approve["action_id"], "block_id": "roll.choices", "value": approve["value"] }], "state": { "values": {} }
+        });
+        signed("/v1/code/chat/slack/interactions", &form(&[("payload", &payload.to_string())]), "application/x-www-form-urlencoded", now_s())
+    };
+    let told = |user: &str| w.mock.calls_to("chat.postEphemeral").into_iter().filter(|c| c["user"] == user).map(|c| c["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+
+    // Someone the install doesn't allow: nothing, and they're told.
+    assert_eq!(send(&w.a, press("UEVE", 1)).await.0, StatusCode::OK);
+    until("the stranger's notice", || !told("UEVE").is_empty()).await;
+    assert!(!told("UEVE")[0].contains("chat-link"), "no link for someone who may not press: {:?}", told("UEVE"));
+
+    // A member roll doesn't know yet: a link, to them alone, that works once.
+    assert_eq!(send(&w.a, press("UADA", 1)).await.0, StatusCode::OK);
+    until("the member's link", || !told("UADA").is_empty()).await;
+    tokio::time::timeout(Duration::from_millis(300), rx.recv()).await.expect_err("no press before the account is linked");
+    let text = told("UADA").remove(0);
+    let link_code = text.split("chat-link?code=").nth(1).expect("a link").split_whitespace().next().unwrap().to_string();
+    let person = |user: &str| roll_auth::SignedIn { user: user.into(), handle: "ada".into(), admin: false, code_owner: None, session: "ses_1".into() };
+    let link = |who: Option<roll_auth::SignedIn>| {
+        let mut req = Request::post("/v1/code/chat/links").header("content-type", "application/json").body(Body::from(json!({ "code": link_code }).to_string())).unwrap();
+        if let Some(who) = who {
+            req.extensions_mut().insert(who);
+        }
+        req
+    };
+    assert_eq!(send(&w.a, link(None)).await.0, StatusCode::FORBIDDEN, "only a signed-in person links");
+    let mut look = Request::get(format!("/v1/code/chat/link-codes/{link_code}")).body(Body::empty()).unwrap();
+    look.extensions_mut().insert(person("usr_ada"));
+    let (s, v) = send(&w.a, look).await;
+    assert_eq!((s, v["team"].as_str(), v["user"].as_str()), (StatusCode::OK, Some("Acme"), Some("UADA")), "what it links is shown first: {v}");
+    assert_eq!(send(&w.a, link(Some(person("usr_ada")))).await.0, StatusCode::CREATED);
+    assert_eq!(send(&w.a, link(Some(person("usr_eve")))).await.0, StatusCode::NOT_FOUND, "a link works once");
+
+    // Linked: the press is the product's, as that person.
+    assert_eq!(send(&w.a, press("UADA", 2)).await.0, StatusCode::OK);
+    let p = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+    assert_eq!((p.value.as_str(), p.person.as_str(), p.install.as_str(), p.mention.as_str()), ("crd_1.approve", "usr_ada", install.as_str(), "<@UADA>"));
+    until("what the product said", || told("UADA").iter().any(|t| t == "approved")).await;
+    tokio::time::timeout(Duration::from_millis(200), rx.recv()).await.expect_err("one press, once");
+}

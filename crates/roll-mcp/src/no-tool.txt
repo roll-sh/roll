@@ -18,6 +18,7 @@ DELETE /v1/access/tokens/{id}/temporary/{approval}                             a
 POST /v1/access/tokens/{id}/tighten                                            a person's call (approving, accepting, cutting off)
 GET /v1/access/tokens/{id}/tools                                               the dashboard's (what a token's connection lists)
 PUT /v1/apps/projects/{project}/status-page                                    a person's call (it makes the project's service names public)
+POST /v1/apps/projects/{project}/chat                                          a person's call (it binds a chat install to the project: whoever administers both, never a token)
 POST /v1/apps/services                                                         covered by apps_create_service (POST /v1/apps/projects/{project}/services)
 POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/approve           a person's call (a second person's approval; a token's never counts)
 GET /v1/apps/services/{id}/changes                                             the dashboard's (a server-sent change stream)

@@ -1238,6 +1238,20 @@ POST /v1/code/chat/discord/interactions         200 with the interaction's answe
                                                 line, 6 a deferred update, 9 a modal
 ```
 
+A person's chat identities (docs/code/chatops.md, "Other products' cards"): a chat user of an
+install linked to their roll account, so a button they press on another product's card acts as
+them. Their session only: 403 for a token (a person's own included) and for nobody.
+
+```
+GET    /v1/code/chat/link-codes/{code}   → {platform, team, user, user_name}: what the link roll gave a member in chat
+                                           would tie to the account (shown before they confirm); 404 once used, or
+                                           after 15 minutes
+POST   /v1/code/chat/links {code}        → 201 ChatLink {id, platform, team, user, linked_at}: that chat user is the
+                                           signed-in person from now on (whoever it was before isn't); the code works once
+GET    /v1/code/chat/links               → ChatLink[]: the person's own
+DELETE /v1/code/chat/links/{id}          → 204: presses from that chat user do nothing again; 404 for another's
+```
+
 ## MCP
 
 `/v1/code/mcp` is an MCP server (Streamable HTTP, JSON-RPC 2.0) whose tools call this API on the

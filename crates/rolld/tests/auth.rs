@@ -536,7 +536,7 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("/_roll/tenants", "hosted tasks tenants: the tasks token"),
         ("/kafka/v3", "Confluent REST: stream API keys"),
         ("/internal", "signed hops between nodes"),
-        ("/v1/code/chat/", "Slack and Discord: signed by the platform"),
+        ("/v1/code/chat/", "Slack and Discord: signed by the platform; a person's chat links (`/links`, `/link-codes`): their session, never a token"),
         ("/v1/code/github", "the GitHub App: signed webhooks and the installation flow"),
         ("/v1/code/linear", "Linear: signed webhooks and OAuth"),
         ("/v1/code/agents/connect", "machines' relay link: machine tokens"),
