@@ -1554,59 +1554,52 @@ fn narrow_exprs(
     // reads they make for their client (`internal::as_caller`) skip missing indices, never
     // ones the client may not read.
     let ignore_unavailable = ignore_unavailable && crate::xpack::internal::caller().is_none();
-    // Linked remote clusters' expressions are authorized there, with the principal's
-    // `remote_indices` privileges (`crate::remote::links`).
-    let (linked, exprs): (Vec<String>, Vec<String>) = exprs.into_iter().partition(|e| crate::remote::links::names_link(ctx, e));
-    if exprs.is_empty() && !linked.is_empty() {
+    // Remote expressions stay as written, in their order (Elasticsearch's exclusions apply to
+    // the remotes named before them): a linked remote's are authorized there, with the
+    // principal's `remote_indices` privileges (`crate::remote::links`), and a loopback's where
+    // the search plans it, on the state it plans with ([`authorize_loopback`]): a remote that
+    // becomes a loopback after this check is still checked.
+    if exprs.is_empty() {
+        let st = ctx.state();
+        return narrow_local(ctx, &st, p, eff, action, exprs, opts, ignore_unavailable);
+    }
+    let (local, remote): (Vec<String>, Vec<String>) = exprs.into_iter().partition(|e| matches!(crate::remote::read_expression(ctx.cluster.dialect, e), crate::remote::Expr::Local(_)));
+    if local.is_empty() {
         return Ok(None);
     }
-    let with_linked = |mut v: Vec<String>| {
-        v.extend(linked.iter().cloned());
+    let st = ctx.state();
+    Ok(narrow_local(ctx, &st, p, eff, action, local, opts, ignore_unavailable)?.map(|mut v| {
+        v.extend(remote);
         v
-    };
-    // A loopback's expressions read this cluster's own indices: each loopback's group (as the
-    // search plans it, `remote::plan`) is narrowed as local names, never as the literal
-    // `alias:index` a local pattern like `lo*` would match.
-    let st = ctx.state();
-    let Some(plan) = crate::remote::plan(ctx.cluster, &st, &exprs)? else {
-        return Ok(narrow_local(ctx, p, eff, action, exprs, opts, ignore_unavailable)?.map(with_linked));
-    };
-    drop(st);
-    let mut out: Vec<String> = Vec::new();
-    let mut changed = false;
-    if let Some(local) = plan.local {
-        match narrow_local(ctx, p, eff, action, local.clone(), opts, ignore_unavailable)? {
-            Some(v) => {
-                changed = true;
-                out.extend(v);
-            }
-            None => out.extend(local),
-        }
-    }
-    for (alias, group) in plan.remote {
-        let narrowed = narrow_local(ctx, p, eff, action, group.clone(), opts, ignore_unavailable)?;
-        changed |= narrowed.is_some();
-        out.extend(narrowed.unwrap_or(group).iter().map(|e| format!("{alias}:{e}")));
-    }
-    if !changed {
-        return Ok(None);
-    }
-    // Remotes searched elsewhere or skipped (no loopback among them) keep their expressions.
-    let st = ctx.state();
-    let loopbacks: Vec<crate::remote::Remote> = crate::remote::remotes_in(ctx.cluster.dialect, &st).into_iter().filter(|r| r.is_loopback(ctx.cluster)).collect();
-    for e in &exprs {
-        if let crate::remote::Expr::Remote(pattern, _) = crate::remote::read_expression(ctx.cluster.dialect, e)
-            && !loopbacks.iter().any(|r| crate::xcontent::filter::glob_match(pattern, &r.alias))
-        {
-            out.push(e.clone());
-        }
-    }
-    Ok(Some(with_linked(out)))
+    }))
 }
 
-/// [`narrow_exprs`] on local expressions (a loopback's group, as local names).
+/// A loopback remote's expressions (`alias`'s group in [`crate::remote::plan`]), authorized
+/// where the search plans them, on the state `st` it plans with: they read this cluster's own
+/// indices, so as local names (never as the literal `alias:index` a pattern like `lo*` would
+/// match). Elasticsearch's principals get them narrowed to what they may read, as [`narrow`]
+/// narrows a request; OpenSearch's must be allowed every index they name ([`check_all`]), and a
+/// linked cluster's user may name none (it would read past the link's ceiling).
+pub fn authorize_loopback(ctx: &Ctx, st: &crate::meta::ClusterState, alias: &str, exprs: Vec<String>, opts: &crate::meta::resolve::IndicesOptions) -> EsResult<Vec<String>> {
+    const SEARCH: &str = "indices:data/read/search";
+    let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser()) else { return Ok(exprs) };
+    let eff = effective(&file_roles(ctx.cluster), st, p);
+    if let Some(id) = p.os() {
+        if id.link.is_some() {
+            return Err(denied(p, SEARCH, Some(&[format!("{alias}:")])));
+        }
+        let names = group_names(ctx, st, &exprs, opts)?;
+        return if names.iter().all(|n| eff.allows_index(SEARCH, n)) { Ok(exprs) } else { Err(denied(p, SEARCH, Some(&names))) };
+    }
+    let ignore_unavailable = opts.ignore_unavailable && crate::xpack::internal::caller().is_none();
+    Ok(narrow_local(ctx, st, p, &eff, SEARCH, exprs.clone(), opts, ignore_unavailable)?.unwrap_or(exprs))
+}
+
+/// [`narrow_exprs`] on local expressions (a loopback's group, as local names), resolved on `st`.
+#[allow(clippy::too_many_arguments)]
 fn narrow_local(
     ctx: &Ctx,
+    st: &crate::meta::ClusterState,
     p: &Principal,
     eff: &Effective,
     action: &str,
@@ -1630,7 +1623,6 @@ fn narrow_local(
     if exprs.is_empty() {
         exprs.push("*".into());
     }
-    let st = ctx.state();
     let mut out: Vec<String> = Vec::new();
     let mut denied_on = Vec::new();
     for e in &exprs {
@@ -1640,7 +1632,7 @@ fn narrow_local(
         if wildcard(e) {
             let mut list = vec![e.clone()];
             list.extend(exprs.iter().filter(|x| x.starts_with('-')).cloned());
-            for n in crate::meta::resolve::resolve(&st, &list, opts, ctx.now_ms).unwrap_or_default() {
+            for n in crate::meta::resolve::resolve(st, &list, opts, ctx.now_ms).unwrap_or_default() {
                 if eff.allows_index(action, &n) && !out.contains(&n) {
                     out.push(n);
                 }

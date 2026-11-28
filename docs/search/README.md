@@ -631,7 +631,8 @@ one flavor (Elasticsearch and OpenSearch clusters don't link to each other, as o
   `_remote/info`. An expression is authorized on the remotes only when every remote its alias
   pattern matches is a link; `*:index` over a link and a loopback remote is authorized locally,
   whole. A loopback's part is authorized (and its wildcards narrowed) as this cluster's own
-  index names, grouped as the search plans it, never as the literal `alias:index`.
+  index names, never as the literal `alias:index`, where the search plans it and on the state it
+  plans with: a remote that becomes a loopback after the request's own check is checked too.
 - **Aggregations**: every aggregation, pipelines included, answers what one cluster holding all
   the data would. Each cluster reduces its part partially and the local cluster does the final
   reduce from their internal state (`search-aggs` `wire`): HyperLogLog sketches, t-digests and

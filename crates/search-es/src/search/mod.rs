@@ -4434,7 +4434,7 @@ pub fn run(ctx: &Ctx, mut req: SearchRequest) -> EsResult<SearchOutcome> {
             crate::meta::resolve::reject_remote(&req.indices)?;
             shard_targets(ctx.cluster, &st, &req)?
         }
-        Some(plan) => ccs_targets(ctx.cluster, &st, &req, plan)?,
+        Some(plan) => ccs_targets(ctx, &st, &req, plan)?,
     };
     drop(st);
     let total = targets.len();
@@ -4471,8 +4471,12 @@ pub fn run(ctx: &Ctx, mut req: SearchRequest) -> EsResult<SearchOutcome> {
 }
 
 /// The shards a cross-cluster search runs on: the local expressions' and, for each loopback
-/// remote, its expressions' shards, shown as `alias:index` ([`Target::cluster`]).
-fn ccs_targets(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, plan: &crate::remote::Plan) -> EsResult<Vec<Target>> {
+/// remote, its expressions' shards, shown as `alias:index` ([`Target::cluster`]). A loopback's
+/// expressions are authorized here, on the state they are planned and resolved with
+/// ([`crate::xpack::security::authorize_loopback`]), so a remote that became a loopback after
+/// the request's own check is checked too.
+fn ccs_targets(ctx: &Ctx, st: &ClusterState, req: &SearchRequest, plan: &crate::remote::Plan) -> EsResult<Vec<Target>> {
+    let cluster = ctx.cluster;
     let mut out = Vec::new();
     if let Some(local) = &plan.local {
         let mut r = req.clone();
@@ -4481,7 +4485,7 @@ fn ccs_targets(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, plan: 
     }
     for (alias, exprs) in &plan.remote {
         let mut r = req.clone();
-        r.indices = exprs.clone();
+        r.indices = crate::xpack::security::authorize_loopback(ctx, st, alias, exprs.clone(), &req.opts)?;
         let alias: Arc<str> = Arc::from(alias.as_str());
         for mut t in shard_targets(cluster, st, &r)? {
             t.cluster = Some(alias.clone());

@@ -5514,11 +5514,17 @@ async fn cross_cluster_search_between_linked_clusters() {
         let r = e.http.post(format!("{}/_msearch", e.es)).basic_auth(&user, Some("pass-word-1")).header("content-type", "application/x-ndjson").body("{\"index\":\"*:secret\"}\n{}\n").send().await.unwrap();
         let m = r.text().await.unwrap();
         assert!(!m.contains("secret doc"), "{m}");
-        // A loopback's part is authorized as local names, never as the literal `me:secret` a role
-        // on `me*` would match; a wildcard there is narrowed to what the user may read.
+        // A loopback's part is authorized as local names where the search plans it (the request's
+        // own check leaves remote expressions as written), never as the literal `me:secret` a
+        // role on `me*` would match; a wildcard there is narrowed to what the user may read.
         let (s, v) = e.es(&user, "pass-word-1", Method::GET, "/me:*/_search", None).await;
         let shown: Vec<&str> = v["hits"]["hits"].as_array().map(|h| h.iter().filter_map(|h| h["_index"].as_str()).collect()).unwrap_or_default();
         assert_eq!((s, shown), (200, vec!["me:app"]), "{v}");
+        // A local group beside a loopback's, an exclusion in the loopback's applying after it's
+        // narrowed (Elasticsearch's `-alias:index`).
+        let (s, v) = e.es(&user, "pass-word-1", Method::GET, "/app*,me:*,-me:app/_search", None).await;
+        let shown: Vec<&str> = v["hits"]["hits"].as_array().map(|h| h.iter().filter_map(|h| h["_index"].as_str()).collect()).unwrap_or_default();
+        assert_eq!((s, shown), (200, vec!["app"]), "{v}");
         assert_eq!(e.es(&app, &app_pw, Method::PUT, "/_security/role/me_star", Some(json!({ "indices": [{ "names": ["me*"], "privileges": ["read"] }] }))).await.0, 200);
         assert_eq!(e.es(&app, &app_pw, Method::PUT, "/_security/user/m", Some(json!({ "password": "pass-word-2", "roles": ["me_star"] }))).await.0, 200);
         assert_eq!(e.es(&format!("m@{app}"), "pass-word-2", Method::GET, "/me:secret/_search", None).await.0, 403);
