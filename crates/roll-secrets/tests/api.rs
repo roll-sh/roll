@@ -7336,6 +7336,27 @@ async fn a_reference_read_once_reads_as_the_caller_and_is_audited_as_theirs() {
         let refused = s.use_once(&web, reference, caller, use_id, "writing a domain's records", to).unwrap_err();
         assert!(matches!(refused, Refusal::NotAllowed(_) | Refusal::Unusable(_)) && !refused.to_string().contains("fake-"), "{refused}");
     }
+
+    // A promote moves values, not who may use them: a writer's onto the opted-in key goes through
+    // and the opt-in stays.
+    api.ok(Method::POST, "/environments/staging/changes", Some(json!({ "ops": [{ "op": "set", "key": "CF_SENSITIVE", "value": "fake-cf-staged", "tags": ["sensitive"] }] }))).await;
+    let (status, body) = api.req(Method::POST, "/environments/production/promote?from=staging", Some(json!({})), Some(&writer)).await;
+    assert!(status.is_success(), "{body}");
+    let once = s.use_once(&web, "roll://production/CF_SENSITIVE", &prod, "apps.dns", "writing a domain's records", cf).unwrap();
+    assert_eq!(once.value.expose(), "fake-cf-staged");
+
+    // An opt-in by change request applies once a folder's admin approves it, whoever applies it,
+    // and the audit row names the approver.
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
+    let (_, r) = api.req(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "CF_TOKEN", "tags": ["use-apps-dns"] }] })), Some(&writer)).await;
+    let id = r["id"].as_str().unwrap();
+    let lead = api.token(json!({ "name": "lead", "actions": ["read", "admin", "write"] }));
+    let (status, r) = api.req(Method::POST, &format!("/environments/production/requests/{id}/review"), Some(json!({ "verdict": "approve" })), Some(&lead)).await;
+    assert_eq!((status, r["state"].as_str()), (StatusCode::OK, Some("approved")), "{r}");
+    let (status, r) = api.req(Method::POST, &format!("/environments/production/requests/{id}/apply"), None, Some(&writer)).await;
+    assert_eq!((status, r["state"].as_str()), (StatusCode::OK, Some("applied")), "{r}");
+    let applied = api.ok(Method::GET, "/audit?action=secrets.request", None).await;
+    assert!(applied[0]["summary"].as_str().unwrap().contains("; CF_TOKEN opted in for use-apps-dns (approved by token:"), "{applied}");
 }
 
 #[tokio::test]
