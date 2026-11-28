@@ -1,0 +1,82 @@
+[
+  {
+    "agent": "node",
+    "method": "POST",
+    "url": "/_roll/profiles/svc_rec/production/rlr_rec?deployment=dep_rec&instance=rec-1",
+    "headers": [
+      [
+        "content-type",
+        "application/octet-stream"
+      ],
+      [
+        "content-length",
+        "1088"
+      ],
+      [
+        "Host",
+        "127.0.0.1:9911"
+      ],
+      [
+        "Connection",
+        "keep-alive"
+      ]
+    ],
+    "body": "node-cpu.pb.gz"
+  },
+  {
+    "agent": "node",
+    "method": "POST",
+    "url": "/_roll/profiles/svc_rec/production/rlr_rec?deployment=dep_rec&instance=rec-1",
+    "headers": [
+      [
+        "content-type",
+        "application/octet-stream"
+      ],
+      [
+        "content-length",
+        "1283"
+      ],
+      [
+        "Host",
+        "127.0.0.1:9911"
+      ],
+      [
+        "Connection",
+        "keep-alive"
+      ]
+    ],
+    "body": "node-heap.pb.gz"
+  },
+  {
+    "agent": "python",
+    "method": "POST",
+    "url": "/_roll/profiles/svc_rec/production/rlr_rec/push.v1.PusherService/Push",
+    "headers": [
+      [
+        "user-agent",
+        "pyroscope-rs/pyspy/1.4.0 reqwest"
+      ],
+      [
+        "content-type",
+        "application/proto"
+      ],
+      [
+        "content-encoding",
+        "gzip"
+      ],
+      [
+        "content-length",
+        "424"
+      ],
+      [
+        "accept",
+        "*/*"
+      ],
+      [
+        "host",
+        "127.0.0.1:9911"
+      ]
+    ],
+    "body": "python-push.bin"
+  }
+]
