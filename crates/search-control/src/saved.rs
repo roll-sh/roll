@@ -68,7 +68,7 @@ pub fn check_spec(spec: &Value, flavor: &str) -> Result<Value> {
     if !modes.contains(&mode.as_str()) {
         return Err(bad(format!("[search.mode] is one of {} on this cluster", modes.join(", "))));
     }
-    out.insert("mode".into(), mode.into());
+    out.insert("mode".into(), Value::from(mode.as_str()));
     out.insert("query".into(), text("query", MAX_QUERY, false)?.unwrap_or_default().into());
     // Filter pills (Kibana's phrase filters): a field, a value, and whether it's left out.
     let filters = match m.get("filters") {
