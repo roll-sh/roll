@@ -47,6 +47,7 @@ const EVENTS: { value: NotifyEvent; label: string }[] = [
   { value: "heartbeat.missed", label: "Heartbeat missed" },
   { value: "deploy.vulnerable", label: "New known vulnerabilities" },
   { value: "alert.acked", label: "Someone acknowledged an alert" },
+  { value: "link.revoke_failed", label: "A rotated credential wasn't revoked for an hour" },
   { value: "audit", label: "Every change people make (audit log)" },
 ];
 
