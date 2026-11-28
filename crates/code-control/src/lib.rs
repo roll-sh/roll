@@ -547,6 +547,8 @@ pub struct Code {
     pub(crate) access_decider: std::sync::OnceLock<chatops::access::AccessDecider>,
     /// Where leaked roll tokens go (rolld: roll's access service), once set.
     pub(crate) leak_handler: std::sync::OnceLock<leaks::LeakHandler>,
+    /// Where presses on other products' cards go, by product (rolld: roll apps).
+    pub(crate) product_pressers: parking_lot::RwLock<std::collections::HashMap<String, chatops::product::ProductPresser>>,
 }
 
 /// The databases a [`Code`] runs on: code-store's, code-control's, and the cluster's tables
@@ -628,6 +630,7 @@ impl Code {
             relay_api: Default::default(),
             access_decider: Default::default(),
             leak_handler: Default::default(),
+            product_pressers: Default::default(),
             languages: Cache::new(1024),
             contributors: Cache::new(1024),
             last_changes: Cache::new(4096),

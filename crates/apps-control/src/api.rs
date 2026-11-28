@@ -85,6 +85,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/projects/{project}/preview-domain/verify", post(verify_preview_domain))
         .route("/v1/apps/projects/{project}/drains/{did}", axum::routing::delete(delete_drain).patch(update_drain))
         .route("/v1/apps/projects/{project}/drains/{did}/test", post(test_drain))
+        .route("/v1/apps/projects/{project}/chat", post(bind_chat))
         .route("/v1/apps/projects/{project}/notifications/{nid}", axum::routing::delete(delete_target).patch(update_target))
         .route("/v1/apps/projects/{project}/notifications/{nid}/test", post(test_target))
         .route("/v1/apps/projects/{project}/notifications/{nid}/deliveries", get(deliveries))
@@ -719,6 +720,23 @@ async fn targets(State(apps): S, Path(project): Path<String>) -> R {
 
 async fn add_target(State(apps): S, Path(project): Path<String>, b: Bytes) -> R {
     let t = apps.add_target(&project, body(&b)?).await?;
+    Ok((StatusCode::CREATED, Json(t)).into_response())
+}
+
+/// A `chat` target: one of roll code's chat installs posting a project's events, with buttons a
+/// person presses to act as themselves. A person's call (who administers the install is asked),
+/// never a token's.
+async fn bind_chat(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
+    use crate::integrations::ChatBinder;
+    let operator = roll_auth::Operator::on(&ext);
+    let by = match (roll_auth::Grant::on(&ext), ext.get::<roll_auth::SignedIn>()) {
+        (Some(_), _) => None,
+        (None, Some(u)) if !operator => Some(ChatBinder::Person(u.user.clone())),
+        (None, _) if operator || apps.cfg.open => Some(ChatBinder::Operator),
+        _ => None,
+    };
+    let t = apps.bind_chat(&project, by, body(&b)?).await?;
+    apps.audit("chat.bound", "", "", actor(&ext), json!({ "project": project, "target": t.id, "to": t.host })).await;
     Ok((StatusCode::CREATED, Json(t)).into_response())
 }
 

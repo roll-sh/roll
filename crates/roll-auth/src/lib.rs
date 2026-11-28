@@ -121,6 +121,22 @@ pub struct Operator;
 #[derive(Clone, Debug)]
 pub struct ActAs(pub Arc<str>);
 
+/// Something a person did where roll knows it was them without a session (a button they pressed
+/// in chat, their chat identity linked to their account by them): set only by roll's own code on a
+/// request it makes in process, never with an `Authorization` header or a cookie. The gate looks
+/// the person (`usr_…`) up as they are now and goes on exactly as their session would: what they
+/// may do signed in is what the request may do, and a person who can't sign in any more is
+/// refused.
+#[derive(Clone, Debug)]
+pub struct ActAsPerson(pub Arc<str>);
+
+impl ActAsPerson {
+    /// How the person is named where a grant's id goes otherwise (a signed hop's acting slot,
+    /// `roll_cluster::Acting`, on the way to a resource's owner node): `person:usr_…`. No grant's
+    /// id starts so.
+    pub const HOP: &'static str = "person:";
+}
+
 impl Operator {
     pub fn on(extensions: &axum::http::Extensions) -> bool {
         extensions.get::<Operator>().is_some()
@@ -664,29 +680,50 @@ pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) 
     // A request with an `Authorization` header is judged by it alone: the cookie is ignored.
     let authorization = req.headers().contains_key(header::AUTHORIZATION);
     let mut signed_in = None;
+    // A person roll acts for (in process only: [`ActAsPerson`]) is who the request is, whatever
+    // cookie it carries; without accounts there's nobody to look up, and it's refused.
+    let acting = req.extensions().get::<ActAsPerson>().map(|a| a.0.clone()).filter(|_| !authorization);
+    if acting.is_some() && gate.sessions.is_none() {
+        return error(StatusCode::FORBIDDEN, "roll has no accounts here to act for a person with", "no_accounts");
+    }
     if !authorization
         && let Some(sessions) = &gate.sessions
-        && let Some(token) = cookie(req.headers(), sessions.cookie())
     {
-        let session = match sessions.resolve(token).await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "sessions: lookup failed");
-                return error(StatusCode::SERVICE_UNAVAILABLE, "sessions are unavailable; try again", "unavailable");
-            }
+        let session = match &acting {
+            Some(user) => match sessions.person(user).await {
+                Ok(Some(p)) => Some(Session::Full(p)),
+                Ok(None) => return error(StatusCode::FORBIDDEN, "this person can't sign in to roll any more", "person_gone"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "sessions: lookup failed");
+                    return error(StatusCode::SERVICE_UNAVAILABLE, "sessions are unavailable; try again", "unavailable");
+                }
+            },
+            None => match cookie(req.headers(), sessions.cookie()) {
+                Some(token) => {
+                    let session = match sessions.resolve(token).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "sessions: lookup failed");
+                            return error(StatusCode::SERVICE_UNAVAILABLE, "sessions are unavailable; try again", "unavailable");
+                        }
+                    };
+                    // A WebSocket upgrade is a GET, so the CSRF check below lets it by, and a session
+                    // cookie rides along from any page on the API's own site (`SameSite=Lax`): a preview
+                    // or an app served under the same domain could open a shell or a tunnel as the person.
+                    // A browser always sends its Origin on one, and a session's opens only from the
+                    // dashboard's (or the API's own); a token's (the CLIs') is judged by its token alone.
+                    if session.is_some() && is_upgrade(req.headers()) && !gate.origin_ok(req.headers(), true) {
+                        return error(StatusCode::FORBIDDEN, "a WebSocket with a roll session opens only from roll's dashboard", "origin");
+                    }
+                    if session.is_some() && !safe(req.method()) && !gate.csrf_ok(req.headers(), token) {
+                        return error(StatusCode::FORBIDDEN, "this request needs the X-Roll-CSRF header from GET /v1/accounts/session", "csrf");
+                    }
+                    session
+                }
+                None => None,
+            },
         };
         if let Some(session) = session {
-            // A WebSocket upgrade is a GET, so the CSRF check below lets it by, and a session
-            // cookie rides along from any page on the API's own site (`SameSite=Lax`): a preview
-            // or an app served under the same domain could open a shell or a tunnel as the person.
-            // A browser always sends its Origin on one, and a session's opens only from the
-            // dashboard's (or the API's own); a token's (the CLIs') is judged by its token alone.
-            if is_upgrade(req.headers()) && !gate.origin_ok(req.headers(), true) {
-                return error(StatusCode::FORBIDDEN, "a WebSocket with a roll session opens only from roll's dashboard", "origin");
-            }
-            if !safe(req.method()) && !gate.csrf_ok(req.headers(), token) {
-                return error(StatusCode::FORBIDDEN, "this request needs the X-Roll-CSRF header from GET /v1/accounts/session", "csrf");
-            }
             // A company's allowed networks (docs/accounts.md, "Allowed networks"): a session is
             // used only from them, whatever it reaches.
             let user = match &session {

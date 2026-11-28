@@ -591,6 +591,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         // visit only, and roll apps lets them in.
         a.apps.set_visitor_sign_in(std::sync::Arc::new(apps::AccountsSignIn(accounts.clone())));
         accounts.set_visit_gate(std::sync::Arc::new(apps::AppsVisitGate(a.apps.clone())));
+        // Its waiting deploys and rollouts as cards in Slack or Discord, through roll code's chat
+        // ops; a press there acts as the person who pressed.
+        if let Some(c) = &code {
+            apps::chat(&a.apps, &c.code, &accounts);
+        }
     }
     // roll previews' team access asks the same accounts, and the workspace for who owns what.
     if let Some((_, engine)) = &preview_hosts {
@@ -844,6 +849,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         c.code.relay_through(gated.clone());
         // Searches across repos keep a scoped grant's repos before cutting a page.
         c.code.set_grant_reach(std::sync::Arc::new(access::CodeReach(access.clone())));
+    }
+    // A press on one of roll apps' cards in chat is a request through the gate as that person.
+    if let Some(a) = &apps {
+        a.apps.set_gated(gated.clone());
     }
     // MCP Events' webhooks: each due subscription's feed read through the gate as its grant.
     roll_mcp::events::spawn_deliveries(gated.clone(), access.clone(), mcp_config.products.clone());

@@ -593,6 +593,26 @@ CREATE TABLE IF NOT EXISTS apps_alerts (
     escalated_at INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS apps_alerts_key ON apps_alerts (alert_key, closed_at);
+-- An event posted as a card to a `chat` target (docs/apps/README.md, Answering from Slack or
+-- Discord): one per target and event, so a delivery tried again posts nothing twice, and a press
+-- finds what it answers.
+CREATE TABLE IF NOT EXISTS chat_cards (
+    id TEXT PRIMARY KEY,
+    target TEXT NOT NULL,
+    event INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    deployment TEXT,
+    title TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    -- The posted message's id ('' until it's posted).
+    message TEXT NOT NULL,
+    -- open | done
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (target, event)
+);
 CREATE INDEX IF NOT EXISTS apps_alerts_project ON apps_alerts (project, closed_at, seq);
 -- An alert sent to a target that escalates: due at `due_at`, then `sent` (claimed once) or
 -- `dropped` (acknowledged or closed first).
@@ -1877,6 +1897,29 @@ impl Store {
         self.targets(project)?.into_iter().find(|t| t.id == id).ok_or_else(|| Error::NotFound(format!("no notification target {id}")))
     }
 
+    /// The card of `event` at `target`: made (unposted) the first time, the same one after.
+    #[allow(clippy::too_many_arguments)]
+    pub fn chat_card_for(&self, target: &str, event: i64, kind: &str, service: &str, env: &str, deployment: Option<&str>, title: &str, detail: &str) -> Result<ChatCardRow> {
+        let (id, now) = (new_id("crd"), self.now()?);
+        self.db.execute(
+            "INSERT INTO chat_cards (id, target, event, kind, service, env, deployment, title, detail, message, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'open', ?) ON CONFLICT (target, event) DO NOTHING",
+            params![id, target, event, kind, service, env, deployment, title, detail, now],
+        )?;
+        // Cards older than the events they answer (a week) are of no use to a press.
+        self.db.execute("DELETE FROM chat_cards WHERE created_at < ?", [now - 14 * 86_400_000])?;
+        self.db.query(&format!("SELECT {CHAT_CARD_COLS} FROM chat_cards WHERE target = ? AND event = ?"), params![target, event], chat_card_row)?.pop().ok_or_else(|| Error::Internal("the card wasn't kept".into()))
+    }
+
+    pub fn chat_card(&self, id: &str) -> Result<Option<ChatCardRow>> {
+        Ok(self.db.query(&format!("SELECT {CHAT_CARD_COLS} FROM chat_cards WHERE id = ?"), [id], chat_card_row)?.pop())
+    }
+
+    /// A card's posted message (`None`: as it was), and whether it's answered now.
+    pub fn set_chat_card(&self, id: &str, message: Option<&str>, done: bool) -> Result<()> {
+        self.db.execute("UPDATE chat_cards SET message = COALESCE(?, message), state = CASE WHEN ? THEN 'done' ELSE state END WHERE id = ?", params![message, done, id])?;
+        Ok(())
+    }
+
     pub fn targets(&self, project: &str) -> Result<Vec<NotifyTarget>> {
         Ok(self.db.query(&format!("SELECT {TARGET_COLS} FROM notify_targets WHERE project = ? ORDER BY created_at"), [project], target_row)?)
     }
@@ -1901,6 +1944,7 @@ impl Store {
                 return Err(Error::NotFound(format!("no notification target {id}")));
             }
             c.execute("DELETE FROM notify_deliveries WHERE target = ?", [id])?;
+            c.execute("DELETE FROM chat_cards WHERE target = ?", [id])?;
             c.execute("DELETE FROM alert_escalations WHERE target = ? AND state = 'waiting'", [id])?;
             // Who escalated to it escalates nowhere now (an edit can't name a gone target).
             let escalating: Vec<(String, String)> = c.query("SELECT id, escalate FROM notify_targets WHERE project = ? AND escalate IS NOT NULL", [project], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -5753,6 +5797,27 @@ pub struct OpenedDrain {
     pub url: String,
     pub secret: String,
     pub headers: Vec<(String, String)>,
+}
+
+/// An event's card at a `chat` target.
+#[derive(Clone, Debug)]
+pub struct ChatCardRow {
+    pub id: String,
+    pub target: String,
+    pub kind: String,
+    pub service: String,
+    pub env: String,
+    pub deployment: Option<String>,
+    pub title: String,
+    pub detail: String,
+    pub message: String,
+    pub done: bool,
+}
+
+const CHAT_CARD_COLS: &str = "id, target, kind, service, env, deployment, title, detail, message, state";
+
+fn chat_card_row(r: &code_sql::Row<'_>) -> code_sql::Result<ChatCardRow> {
+    Ok(ChatCardRow { id: r.get(0)?, target: r.get(1)?, kind: r.get(2)?, service: r.get(3)?, env: r.get(4)?, deployment: r.get(5)?, title: r.get(6)?, detail: r.get(7)?, message: r.get(8)?, done: r.get::<_, String>(9)? == "done" })
 }
 
 /// What a target follows ([`NotifyTarget::follows`]), and where it escalates.
