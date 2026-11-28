@@ -141,10 +141,9 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Page-shaped skeletons** (#1340): the figures and list of a product's page, a database's page.
-2. **Prefetch for the rest:** streams, queues, tasks (#1338's follow-up), then storage (key the
+1. **Prefetch for the rest:** streams, queues, tasks (#1338's follow-up), then storage (key the
    held answers by its console session too) and the secrets page's first reads.
-3. **Product detail tabs:** the remaining tab-level "Loading…" lines, page by page as each
+2. **Product detail tabs:** the remaining tab-level "Loading…" lines, page by page as each
    product's thread touches them.
-4. **The canvas prompt bar and the thread composer:** check that they line up with the
+3. **The canvas prompt bar and the thread composer:** check that they line up with the
    launcher's footer control style on real threads.
