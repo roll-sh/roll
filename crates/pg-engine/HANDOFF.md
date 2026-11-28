@@ -10627,6 +10627,90 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Bulk writes, round 30: TRUNCATE's background work, the unique build's tuple sizes; the count after the DELETE and the 1,000-row read's kernel time explained (agent 348)
+
+BENCH "Bulk writes, round 30" has the measurements (lane C, agent 321's bulk script with joined
+windows as 344 ran it, copied to `~/.cache/a348/bench`; lane B for the range read's syscalls).
+Plain dist builds (`tools/dist.sh`) on origin's `9cfd1322f` (rebased since on `8f691b51f`, which
+changed none of these files), no PGO build compared (agent 347's training was not yet reproducible):
+**b0** the base; **n1f** cand/a348's code before its last fix (`Block::load`, `BlockIndex::find`
+inlined again); **n2b** both candidates' code as handed in.
+
+**TRUNCATE (cand/a348, `storage/sst.rs`, `storage/rdel.rs`).** Its 0.068 G (2.12x PostgreSQL's 0.032)
+was not the statement's: 85% of it ran on the flush thread right after it, in
+`Store::collect_ranges` -> `holds_covered`, decompressing one block. TRUNCATE deletes two ranges, the
+table's keys and its xmax records (`multixact::XMAX_PREFIX` 0x27 + oid). The xmax range falls inside
+the database's system file (keys 0x01 .. 0x29: size estimates, kept models, `estkeep` records), and
+`holds_covered` seeks there, reading the block the seek comes to. In the bulk script that block was
+6.13 MB stored, 7.73 MB raw: 66 small entries and, last, the bulk table's full `estkeep` record (the
+estimate of a table past the model, agent 341's records), the writer having ended the block only
+after it. Any read of a key between those 66 entries and the record decompressed all of it. Since
+314's round (0.003 G) the estimate records are kept, which is why this step grew.
+- The writer: a block its last entry took past twice its target ends as two, the entries before it
+  and that entry alone (`SstWriter::end_apart`, decided in `finish_block`, once a block). Only values
+  of more than a block's target do this (row and index entries are far smaller); the format is
+  unchanged, readers of any build read the files.
+- The reader: format 2's index already records each block's entry count, which `open` skipped; it
+  is kept (in the padding of the index's (offset, length) pairs: no memory). `may_hold_range` says
+  from the index alone that a file holds nothing in [start, end) when the block a seek to `start`
+  comes to is one entry at or past `end`; `holds_covered` skips such a range. Files of older builds
+  read as before (their blocks are not one entry).
+- Test: `sst::tests::a_big_value_is_a_block_of_its_own` (the blocks' entry counts, the check, the
+  value read back).
+- Measured (b0 / n1f, two pairs, both orders): TRUNCATE 0.069 -> 0.004 G both (PostgreSQL 18.6's
+  0.032, pgrust's 0.063 in the standing), every other step within 0.07%, the whole script -0.08 /
+  -0.09%; b0 / n2b once the same. The step's window is now the statement's.
+- What it cost first, and how it went: a check of each entry in `add_from` (n1: +1.0% on index
+  builds; behind one compare, out of line, n1b: +0.33%); the split decided at the block's end in
+  `add_from` (n1c: +1.0%: `put2` and `body2`, now with a second caller, were outlined: `#[inline(always)]`
+  on both since; n1d / n1e +0.2-0.3% on the index builds: the branch kept `key` / `value` live through
+  `add_from`, its registers changed). In `finish_block` `add_from` is the base's code.
+
+**CREATE (UNIQUE) INDEX (cand/a348-2, `session/ddl/parbuild.rs`, `catalog/relsize.rs`).** The parallel
+build sized every entry's index tuple value by value (`IndexTupleSize::push`, `datum_bytes`,
+`type_layout`: 5.5% of the unique build's samples, 4.5% of CREATE INDEX's). With every key and
+INCLUDE column of fixed length the size of a tuple without nulls is the same for all
+(`relsize::fixed_index_tuple`), worked out once; a row with a null is sized as before; debug builds
+check each against `index_tuple`.
+Measured (n1f / n2, two pairs, both orders): CREATE INDEX 3.023 / 3.021 -> 2.913 / 2.911 G
+(-3.64% both), CREATE UNIQUE INDEX 2.678 / 2.675 -> 2.566 / 2.568 (-4.18 / -4.00%), every other step
+level; b0 / n2b once: -3.64 / -3.93%, the whole script -0.39%. More than the profile's 4.5-5.5%: the
+row path also lost the per-value calls' loads and branches around them.
+
+
+**What CREATE UNIQUE INDEX does beyond CREATE INDEX** (the brief's question; b0's profiles): no second
+sort and no other writer. The unique build is cheaper than CREATE INDEX here (2.67 against 3.02 G):
+it sizes no heap rows (the first build's measure is kept) and its keys come sorted. What it does
+more: the duplicate check in its write pass (`put_runs::<Dups>`, `Dups::push`, ~8%) and the btree
+measure with one group a key (`FusedMeasure` -> `BtreeMeasure::group`, `EstBuilder::push`: 6.3%
+against 1.1% for CREATE INDEX's 100,000 keys). Its write (the spill run, `SstWriter::add_from`, zstd
+without a dictionary on 4 kB index blocks: 43% together) and its read of the table (`Plan::run`,
+the row decode, 50%) are where pgrust's 1.91 G is lost; neither had a small cut.
+
+**count(*) after the DELETE is not dearer than another count.** 0.352 G for 750,000 rows is 469
+instructions a row; the same `count(*), sum(c)` of the script's other table, 1M rows of INSERT ...
+SELECT never updated or deleted (a `count_fresh` step), 0.468 G, 468 a row. The DELETE's compaction
+left one L1 file of the live rows; the scan steps over no tombstones and merges nothing. Where the
+469 go (20 counts profiled): `Pre::decode` 39% (format 4's column decode), `run_rows_to` 30%,
+`Partials::batch_run` 10%, `partial_chunk` 5%, the serial float merge 3.7%: agent 311's format 5
+work, not cut here.
+
+**Kernel instructions per 1,000-row read** (1.63x pgrust; `rk.sh`: perf stat of the syscalls and a
+kernel profile over 8 s): roll 5.8 syscalls a read: 2.17 sendto, 1.24 recvfrom, 2.31 pread64; pgrust
+4.6: 1.12 sendto, 2.23 recvfrom, 1.10 epoll_wait. Sending is 75% of roll's kernel instructions
+(`tcp_sendmsg`: the loopback segment and the host's netfilter rules, `nft_do_chain` alone 44%), so
+the count follows the sends. Roll sends a result in 8 kB pieces as PostgreSQL does
+(PQ_SEND_BUFFER_SIZE; `WireSink`): the 12 kB of 1,000 DataRows go out at 8 kB and at the Sync,
+where pgrust writes once. Sending at 64 kB (`~/.cache/a348/patches/send-at-64k-dropped.patch`) is
+visible: a statement that stalls after its first rows sends them only at its end
+(`wire::rows_stream_as_the_executor_makes_them` holds PostgreSQL's behaviour), so dropped, not
+measured. The pread64s are block cache misses of the harness's 10 s after `pgbench -i` (compaction's
+writes don't fill the cache): they shrink in a longer run and were not in the kernel profile's top.
+
+**Left.** The unique build's write side (zstd on 4 kB blocks without a dictionary, the spill run) and
+its read; format 5 for the count; a send that waits for more rows without changing what a
+stalled statement's client sees (the kernel can't do it on loopback).
+
 ## Bulk writes, round 29: what the bulk DELETE's forced compaction costs; a deletion run's entries written without making their keys, dropped (agent 344)
 
 BENCH "Bulk writes, round 29" has the measurements (lane C, agent 321's bulk script with joined
@@ -16948,88 +17032,6 @@ Left:
 Harness: `~/.cache/a328/bench` (`stmt.sh`: per-statement cells, custom against generic, each mode twice;
 `prof.sh`: an LBR profile of one cell; `oltp.sh` from 322 with `PCM=<plan_cache_mode>`), the probe test and
 its trace prints in `~/.cache/a328/patches/` (`a328_probe.rs`, `probe-trace2.patch`; not for landing).
-
-## Short write transactions, round 23: a range read's newer versions at about a row's cost (agent 352)
-
-BENCH "Short write transactions, round 23" has the counts. Probe: `~/.cache/a352/a352_probe.rs` (306 / 322 /
-327's as an integration test, kept out of the tree: a 400,000-row table in L1, newer versions of n of every
-1,000 rows of 64 probed ranges left in one L0 file, the memtable, both, three L0 files, three L0 files and the
-memtable; raw range reads through `fill_batch`, user instructions a read on the reading thread, a hash of the
-keys and values read; `build.sh` / `run-probe.sh` / `prof.sh` / `profagg.py` beside it).
-
-### The design, written before the code
-
-**Where a newer version's instructions go on the head** (`724d778db`, verify build, in process; a plain row
-is 223: 118 in the run loop, the rest its key's copy into the batch, which this build calls out of line).
-By symbol, a 1,000-row read with 30 newer versions against none:
-
-| | one L0 file (+35.1k) | the memtable (+60.2k) |
-|---|---|---|
-| the run loop's rows through its stop-checking instance, every row of a block that holds a newer version | +19.0k (19 a row) | +16-19k |
-| `take` at each stop (`Side::take` / `Overlay::take`) | 10.9k (363 each) | 6.0k (200 each) |
-| `zip_rows` tried after each short run | 3.1k | - |
-| `run_into`, `run_rows`' choice of instance, `Side::stop` / `Overlay::stop`, `Scan::side` | 7.3k | 4.1k |
-| the memtable's entries read: the skip list's steps (an epoch pin and a reference count each) | - | 7.5k (250 each) |
-| each entry's key in an allocation of its own, its value's reference counted twice, the buffer's queue | - | ~16k (malloc / free, memcpy, `Bytes` clones and drops, `VecDeque`) |
-| the list (`Overlay::push`, `finish`, `gather` / `ungather` in `fill_batch_rows`) | - | 6.9k |
-
-So a newer version costs 1.2k (30 of 1,000 rows, one L0 file) to 3.7k (10 of 1,000, three L0 files and the
-memtable) here, and up to 7k in a 100-row read. None of it is inherent in merging sorted sources:
-
-1. **The stop is checked at every row of the block.** The run compares each key it makes with the next
-   newer key (14-19 instructions a row, ~65 rows a block: ~1.2k for one newer version in a block). Both
-   earlier attempts to skip it (322's restart-bounded run, 327's seek to the stop) ran the block as two or
-   more runs, and a run's setting up and its end (the position's key made again, `Block::step`'s decode)
-   cost more than the checks they saved.
-2. **`take` is a call that copies the stop three times** (56-byte keys into an `Option` of a tuple, through
-   `stop_w` / `stop_in`), compares with the scan's end three times (`live`), and asks the batch for its last
-   key: 200-360 instructions for what is one key compare, one push and one step.
-3. **The memtable's entries are copied one allocation each**, then copied again into the list.
-4. **Several sources go through the list**: read once into it, stepped again after (`ungather`), merged by
-   `finish` whether or not they overlap.
-
-**What replaces it.**
-
-1. *One run, its stops known ahead* (`Block::run_rows_to`'s stop instance): the block's restart words say
-   which restart interval the stop's key falls in (`Block::below_stop`: the restart before it, checked once
-   against the stop: ~40 instructions a stop). Every entry up to that restart's is below the stop, so the
-   loop runs them as the stop-free loop does, behind one index compare (`i < lim`, 2 instructions a row), and
-   compares keys only inside the stop's interval (at most 16 entries, 8 on average). After a stop is taken
-   the next stop's `lim` is found the same way and the same loop goes on: no second run, nothing set up
-   again. The range's last block (its stop the scan's end) goes the same way, with or without newer versions.
-2. *`take` in the loop for the two cases that matter* (a visible newer version of the row the run is on: the
-   row pushed from the other source, the run's entry passed; a visible row of a key the run doesn't hold:
-   pushed, the run's entry compared again), on a stop kept as a key in place, not copied; the rest (a version
-   past the snapshot, an older version, a deletion, the limit) out of line as now.
-3. *The other sources read where they are, any number of them* (`sst::Sides`, replacing the list for memtables
-   and several files): a file's block through a position of its own (`ZipSide`, as 327's `Side`), a memtable's
-   entries from its buffer by index; the smallest head kept as the stop, picked again only when the source it
-   came from moves (k - 1 compares of keys in fixed buffers; one L0 file: none). Each source is left where the
-   run stopped reading it: nothing stepped twice, no list, no merge of lists.
-4. *A memtable's buffer without an allocation per entry* (`Cursor::Mem`): keys in one byte buffer, values
-   referenced once and moved into the batch when taken, the skip list read under one epoch pin a fill (the
-   steps' own pins then nest: no fence each).
-5. *No zip tried* while the other sources' entries come one to many rows (`zip_ok` set by the patched run's
-   rows per stop, not by a run cut short at a stop).
-
-**Expected cost of a newer version** (verify build, in process, instructions; a plain row 223):
-
-| | now | expected |
-|---|---|---|
-| finding the stop's place: checks over the block / `below_stop` + ~8 checked rows | ~1,200 (one to a block) | 40 + 8 x 12 = ~140 |
-| `take`: compare, push, pass the run's entry | 200-360 | ~80 |
-| the other source's step (a file's entry decoded; a memtable's buffer index) | in `take` / 60-80 twice | 50 / 15 |
-| picking the next stop among k sources | the list's merge, ~80 an entry | 15 x (k - 1) |
-| a memtable's entry into its buffer (skip list step, key bytes, value reference) | ~800 | ~150 |
-| **one L0 file** | 1.2-1.7k | **~270** (1.2 rows) |
-| **the memtable** | 2.2-2.7k | **~400** (1.8 rows) |
-| **three L0 files and the memtable** | 2.6-3.7k | **~450** (2 rows) |
-
-Per read that meets any newer version, once: the sources' positions made and handed back, the merge ranked
-again: ~300-500 expected (now 2-7k), which is what a 100-row read with one newer version will show.
-Not addressed by this design: what each further L0 file costs a read that finds nothing of its range in it
-(its cursor, block and seek: ~3k a file a read here); what the executor does with an updated row at the
-server (322: `count_row`), which the server pairs will show.
 
 ## Short write transactions, round 22: the estimate's change records were never restored (agent 341)
 
@@ -24133,6 +24135,176 @@ only).
 **Left:** q17's other half is the scan side (lineitem's parallel scan and the hash join: agent
 311's format 5 scans): plain 2.88 G against pgrust's 2.22 G (PGO not measured with it). q02's SubPlan (min
 supply cost a part, 1,309 runs) repeats too few values to gain; q20's never repeat.
+
+## Reproducible PGO training, and how to judge a change on the shipped build (agent 347, 2026-11-28)
+
+Agents 340, 342 and 345 could not judge their changes on the shipped build: two trainings of
+nearly the same code inlined untouched storage code differently, by more than the changes they
+were judging. BENCH "Reproducible PGO training" has every table. Every build here is a
+`tools/dist-pgo.sh` build of `9cfd1322f`'s pg-engine code. Two candidates:
+- `cand/a347` changes nothing in the shipped binary. It adds the rule below and its tools: a
+  training whose profile could not be written stops; `<out>/layout.txt` and
+  `tools/pgo-layout.py`; `--profdata` given twice merges the profiles; `--profile-only`;
+  `bench oltp --txns`.
+- `cand/a347-2` is the reproducible training recipe (section 2). On top of `cand/a347`.
+
+**The rule for judging a change on the shipped build (for agents' briefs).** Gate on the plain
+dist pair first, as before. When a change must also be judged on PGO (inlining, function
+boundaries, layout):
+1. Train each arm once: `tools/dist-pgo.sh --profile-only --out <arm>` in each arm's checkout.
+2. Build **both arms with the two trainings merged**: `tools/dist-pgo.sh --profdata
+   <base>/roll-engine.profdata --profdata <new>/roll-engine.profdata --out <arm>-m`, in each
+   arm's checkout.
+3. Run `tools/pgo-layout.py diff <base>-m/layout.txt <new>-m/layout.txt`. A hot function the
+   change did not touch in that list is the change moving inlining around it: report it.
+4. Read a cell only past its A/A (BENCH: TPC-H 0.13% a query, q13 0.36%; bulk 0.03% a step;
+   the 8-client 100-row read, the 1,000-row read and the 8-client point select 0.01-0.6%, after
+   a throwaway run in each hold). Read TPC-H on the total of the 22 and on queries that move
+   together, not on one query under 1%: any difference between two binaries moves where the
+   shipped flags' branch padding falls (below), and two builds of one recipe differ up to 1.0%
+   on a query (mean 0.43%) for that and the rest of the training's spread.
+
+Why step 2 works: LLVM keys a function's counts by its name and control-flow hash, and
+`llvm-profdata merge` keeps one record for each version. So both builds get the same counts for
+every function the change did not touch, and each changed function gets its own arm's counts.
+Checked: all 43 functions whose code differs between `9cfd1322f` and `8f691b51fe` (nine
+commits) keep both records in the merged profile. The pair costs two instrumented builds, two trainings and two optimised builds, one
+optimised build less a side than the own-trained pair.
+
+Never judge by two arms each built from its own training: that pair measures the training (up
+to 1.57% a TPC-H query and 2.76% a bulk step with today's recipe). Never build the base with
+only the new arm's profile: the base's changed functions lose their counts (agent 344).
+
+**1. Where two trainings of one commit differ, and why.** Two trainings B1 and B2 of today's
+recipe, from one instrumented build; tools in `~/.cache/a347/tools` (`pdiff.py`, `absdiff.py`,
+`fabs.py`).
+- *Lost counter updates.* The training is instrumentation PGO (`-Cprofile-generate`), not
+  sampling. Its counters are plain `incq`, not atomic, so threads running the same code at once
+  lose increments, a different number each run:
+  - TPC-H's single-threaded load agrees to the last digit (`parse_copy_data` 1.8503 G in every
+    training).
+  - Its parallel scans do not: `parscan::Pre::decode` read 2.787 G in B1, 3.026 G in B2 and
+    3.131 G in a third non-atomic training, against 3.2292 G in both atomic ones.
+  - So the TPC-H class, fixed work, read 60.09 / 61.07 G in B1 / B2.
+- *Seconds, not work.* The point, range and short classes ran for fixed seconds, so their counts
+  followed the machine's load: point 5.49 / 6.89 G and range 6.77 / 8.58 G in B1 / B2 (+26%).
+  Agent 346's pair: range 4.46 / 5.71 G, short 4.07 / 5.75 G.
+- *Class weights that follow the training.* Each class's weight was the whole number nearest
+  `max / n`, so it moved with the class's total (346's pair: short x15 = 61.0 G against x11 =
+  63.3 G).
+- *Autovacuum runs on a clock* (`autovacuum_naptime`). What its workers VACUUMed and ANALYZEd
+  differed between trainings: VACUUM 0.36 / 0.43 G of the TPC-H class, and the short class's
+  ANALYZE 0.019 / 0.065 G. The heap model's pruning after it followed: `Heap::prune_with` held
+  0.55% of all counts in one training and 1.27% in the other.
+- *LLVM's hot threshold is a percentile*: the count at the 99% cutoff of the merged profile. Any
+  class's shape moves it (892,539 / 834,859 counts in B1 / B2), and every function with counters
+  in that band changes side: 301 functions between B1 and B2.
+- *In the binaries:* 114 of the 300 hottest functions differ in size, holding 27.8% of the
+  counts:
+  - `Scan::fill_batch_rows` 66,646 / 87,205 bytes;
+  - `ScanNode::next_raw_ref` 47,244 / 76,642;
+  - `decode_value` 14,482 / 15,581;
+  - `Block::run_rows<Overlay>` out of line in B1, 5,259 of q10's 25,526 samples.
+
+**2. What makes them agree** (`cand/a347-2`):
+- the instrumented build updates its counters atomically (`-instrprof-atomic-counter-update-all`):
+  `Pre::decode` and `varlena_payload` are equal to the digit in two trainings, and the training
+  takes 16-23 minutes instead of 11-14;
+- every timed part runs a fixed number of operations (`bench oltp --txns N`, `pgbench -t`), about
+  what the instrumented engine did in its seconds; the training refuses a client without
+  `--txns`;
+- autovacuum is off in the training (`-c autovacuum=off`), with a `VACUUM ANALYZE` after each
+  part that writes, where its worker would have run;
+- fixed class weights (`PGO_WEIGHTS`, default bulk 6, catalog 26, point 9, range 10, regress 32,
+  short 6, startup 130, tpch 1: the rounding of this recipe's class totals at `9cfd1322f`);
+- LLVM's hot and cold counts are fixed shares of the profile's total (`-profile-summary-hot-count`
+  at 1.75e-6, `-profile-summary-cold-count` at 1.3e-10: the mean of four trainings' 99% and
+  99.9999% cutoffs, 1.61-1.86e-6 and 1.29-1.33e-10). `PGO_HOT_SHARE=off` restores LLVM's own
+  cutoffs for measurements.
+
+Two such trainings agree per class: TPC-H +0.005%, bulk +0.008%, range -0.02%, regress, catalog
+and startup within 0.04%. Two classes still differ:
+- point -0.30%: `server::IdleRead`'s polls follow timing;
+- short +4.8%: plans are made again when a table's size estimate moves past what a plan read
+  (`litplan::param_parsed`), and how many of 8-32 sessions see each move follows their
+  interleaving.
+
+Fixing the threshold halves the functions whose counters cross it (367 -> 188); what still
+crosses is planner, lock and short-class code, and `fill_batch_rows` no longer does. Between the
+two binaries 85 of the 300 hottest functions still differ in size (19.7% of the counts), by
+less than before (`fill_batch_rows` 43,753 / 42,875 bytes), and none of them between inlined
+and out of line: `Block::run_rows<Overlay>` is inlined in every build of the recipe.
+
+**Before / after** (BENCH has every query and step). Two trainings of one commit, user
+instructions:
+
+| row | A/A | before (B1 / B2) | after (I3 / I4) |
+|---|---|---|---|
+| TPC-H, the 22 | +0.00%, a query <= 0.13% (q13 0.36%) | +0.21%; a query up to 1.57% (q15), mean 0.44% | +0.12%; a query up to 1.01% (q13), 0.92% (q11), mean 0.43% |
+| bulk script | +0.00%, a step <= 0.03% | -0.24%; a step up to 2.76% (VACUUM) | +0.12%; a step up to 0.57% (count after DELETE) |
+| 100-row range read, 8 clients | +0.04% | +0.83% | +0.21% |
+| 1,000-row range read | +0.01% | +0.92% | +0.25% |
+| point select, 8 clients | ±0.6% | -0.59% | level (±0.4%) |
+
+So 0.3% is met on the reads, on every bulk step but one and on the TPC-H total; TPC-H's
+queries are not (mean 0.43% either way). Part of that is placement, not the profile: about 4.2% of
+TPC-H's user instructions are the NOPs of the shipped flag `-x86-branches-within-32B-boundaries`
+(I3's and I4's profiles built without it, J3 / J4: 71.215 / 71.186 G against 74.307 / 74.394 G),
+and where they fall moves with any difference between two binaries. Without it the two read a
+query apart by 0.27% on the mean, the largest q14 1.10%, q11 0.77%, q07 0.68%.
+
+**What it costs the shipped build** (the recipe's builds against today's two, means): TPC-H
+-0.05% (74.315 G against 74.353 G for B1 in the same hold), the bulk script -1.39% (CREATE INDEX
+and CREATE UNIQUE INDEX -11.0% each; ANALYZE +2.6%, VACUUM +0.9%), the 100-row read -1.2%, the
+1,000-row read -1.9%, the point select level. Equal class weights (in hundredths, `PGO_WEIGHTS=
+equal`) were measured as well: five builds read TPC-H 74.77-74.94 G (+0.5% against today's) at
+the same reads and bulk. That build also tested the recipe's other parts one at a time: R3
+(LLVM's own cutoffs), P5 (non-atomic counters) and V6 (autovacuum on) all read like N3. Whole
+numbers happened to give the short class 7.5% less weight (6 for 6.49), and TPC-H's code more of
+the hot share.
+
+**Left.**
+1. TPC-H's per-query spread: 0.27% mean without the padding, 0.43% with it, up to 1.1% on one
+   query. Instruction gates of the shipped build count the padding's NOPs (4.2% of TPC-H's): a
+   gate could count them apart (`perf stat` has no NOP event here; Intel PT or a static count
+   per hot block would) or read cycles on a quiet lane.
+2. The rest of the profile spread comes from re-planning in the short class and the server's read
+   polls, real behaviour that follows timing. More trainings merged would shrink it only by the
+   square root of their number. Pinning `#[inline]` was not done: no function flipped between
+   inlined and out of line under the new recipe.
+3. Short requests can't be read in user instructions at one client: the server's read spin (50
+   µs while cores are free, `server::IdleRead`) runs a timing-dependent number of times. Read
+   them at 8 clients, as above.
+4. A check in `dist-pgo.sh` that fails when a listed function's size or inline state differs
+   from a recorded expectation was not made: sizes change with every edit to those functions.
+   `layout.txt` and `pgo-layout.py diff` serve the comparison instead.
+5. The weights are constants of `9cfd1322f`'s class totals. A change that moves a class's total
+   a lot (another training part, a much cheaper path) can need a new number there.
+
+**The rule's first use: `cand/a349-3` (the error type boxed program-wide) on the shipped build.**
+Base `8f691b51fe`, change `724d778dba`, each trained once with `cand/a347-2`'s recipe
+(`--profile-only`; staleness 0 of 3,141 hot functions in both builds of the merged profile), both
+built from the two profiles merged (BENCH "Reproducible PGO training", the a349 table). User
+instructions, base -> change:
+- TPC-H, the 22: 74.712 -> 74.656 G (-0.07%) and 74.709 -> 74.642 G (-0.09%) in two holds,
+  every result hash equal. The queries agent 349 called out (plain dist +1.4 / +0.9 / +0.8% for
+  q01 / q06 / q12): q01 +0.94%, q06 -0.19%, q12 +0.35%, q15 -0.50%, q17 -0.8%. Past the ~1%
+  placement noise of two builds of one recipe only q02 (+1.3 / +1.6%) and q19 (+1.0%) rise; q18
+  -0.8%, q13 -0.7%, q16 -0.6 / -0.7%.
+- The bulk script 61.637 -> 61.086 G (-0.89%): copy_pk -1.58%, copy_sx -1.78%, COPY out -1.85%;
+  CREATE UNIQUE INDEX +1.13%, INSERT … SELECT +1.01%.
+- The 100-row read (8 clients) 249,270 -> 247,309 (-0.79%); the 1,000-row read 1,634,250 ->
+  1,619,300 (-0.91%).
+- The point select (8 clients) and TPC-B-like (8 clients, 160,000 transactions) can't be read
+  here: 6.7-7.0 foreign cores on lane A. One binary read 27,570-28,816 a select (the change
+  about 1% lower) and 271k / 360k a transaction at 789 / 2,018 tps (the change 317k / 329k).
+  TPC-B-like needs agent 333's split measure (warmed, `enable_seqscan=off`, per thread).
+- Layout: 103 of the 300 hottest functions differ (26.4% of the counts). The change rewrites
+  every function returning `Result`, so this diff can't single out untouched code. The one
+  inlining flip in the list: `scan::split_header_tid`, inlined in the base and out of line in
+  the change (1,431 bytes).
+So on the shipped build the change is level on TPC-H's total, -0.9% on bulk and the range reads.
+q01's +0.94% sits at the edge of the placement noise.
 
 ## The standing on the shipped build, 2026-11-27 (agent 344)
 

@@ -4201,6 +4201,10 @@ pub struct Scan {
     /// The other sources' entries a run takes in its loop (`gather`), and a position their
     /// blocks are read at.
     ov: Option<Box<(sst::Overlay, Vec<(usize, sst::BlockPos, usize)>)>>,
+    /// `sides` took rows back out of the batch for an entry it doesn't put in (`sst::Sides::
+    /// undo`): the next row goes the merge's other ways, which read that entry, before `sides`
+    /// is tried again (it would meet the same entry at the same row).
+    sides_off: bool,
     /// Its store's data directory has column blocks switched on (`StoreOptions::colblocks`):
     /// its files may have them (`Merge::scan`).
     colstore: bool,
@@ -4346,6 +4350,7 @@ impl Scan {
             dead_run: 0,
             zip_ok: false,
             ov: None,
+            sides_off: false,
             colstore: false,
             read_mask: None,
         }
@@ -4370,6 +4375,7 @@ impl Scan {
             dead_run: 0,
             zip_ok: false,
             ov: None,
+            sides_off: false,
             colstore,
             read_mask: None,
         }
@@ -4452,6 +4458,7 @@ impl Scan {
         self.dead = None;
         self.dead_run = 0;
         self.zip_ok = false;
+        self.sides_off = false;
         true
     }
 
@@ -4721,7 +4728,8 @@ impl Scan {
             }
             // (One other source, a file's block over `i`'s: its entries taken in the runs' loop
             // where they are, no list made.)
-            if !C && self.sides_ok(i) && self.sides(i, resolve, batch, target)? {
+            let off = std::mem::take(&mut self.sides_off);
+            if !C && !off && self.sides_ok(i) && self.sides(i, resolve, batch, target)? {
                 continue;
             }
             // (The other sources' entries ahead in the range, taken in the run's loop.)
@@ -4931,8 +4939,7 @@ impl Scan {
             sides.start();
             sides.last = self.decided_ts;
             let mut pushed = true;
-            loop {
-                let Cursor::Level { ssts, file, block: Some(b), pos, .. } = &mut *src else { break };
+            while let Cursor::Level { ssts, file, block: Some(b), pos, .. } = &mut *src {
                 if b.derived() {
                     break;
                 }
@@ -4985,6 +4992,7 @@ impl Scan {
             }
         }
         self.decided_ts = if undone { u64::MAX } else { last };
+        self.sides_off = undone;
         // (Sources taking turns every few rows go faster zipped; a newer version every few
         // dozen rows as these runs.)
         self.zip_ok = batch.len().saturating_sub(first) < ZIP_RUN * (taken + 1);
