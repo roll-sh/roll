@@ -10627,6 +10627,85 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Bulk writes, round 30: the bulk DELETE without a second pass: its scan writes the table's file (agent 351)
+
+BENCH "Bulk writes, round 30" has the measurements. This section first: the questions the brief asked,
+answered from the numbers there are, and the options with their expected costs, written before any
+code. What was built and measured follows them.
+
+**1. Why the UPDATE's merge is paid at the DELETE, and what the two cost together.** The script's
+`UPDATE bulk SET c = c + 1 WHERE id % 2 = 0` writes 500,000 new versions as one sorted run (agent
+309's sink); its keys interleave with the table's L1 file row by row, so it goes to L0, and one L0
+file is below every trigger (`l0_compaction_trigger`; no deletions). Nothing merges it until the
+DELETE's 750,000 deletions make `deletions_due` fire: that compaction would only mark the table's
+file (`mark_dead`) had L0 held deletions alone, but L0 holds the UPDATE's values in the file's range,
+so the file is written again (`Marked::Rewrite`). Of the DELETE's 6.74 G (plain), 4.07 G is that
+merge. Together (the standing table of 2026-11-27, roll PGO / PostgreSQL 18.6 / pgrust, G user
+instructions): UPDATE 10.38 / 27.51 / 22.97, DELETE 5.95 / 1.87 / 1.54, VACUUM 1.33 / 2.53 / 3.14.
+UPDATE + DELETE: roll 16.33, PostgreSQL 29.37, pgrust 24.51 (roll 0.67x pgrust); with VACUUM 17.66 /
+31.90 / 27.65 (0.64x). PostgreSQL and pgrust pay at the UPDATE what roll pays at the DELETE: each new
+version is a new heap tuple with a new entry in both indexes and their WAL; roll's UPDATE writes the
+row once and no index entry (the row's key does not change), and merges once, later. The DELETE cell
+is the place the merge falls in this script, not work the other two avoid. Moving it to the UPDATE
+(a compaction at the UPDATE's commit, or the UPDATE's sink writing the whole table) does not make it
+smaller: the table is then written at the UPDATE with all its 1M rows (the DELETE's 250,000 still in
+it) and marked at the DELETE, about 1 G more in all, and the UPDATE cell rises by about 4.5 G (by
+about 1.6 G if the UPDATE's own scan wrote the file, which needs the old versions kept for older
+snapshots: a file of 1.5M entries, or a file that replaces another only for snapshots after a commit,
+which the store has no notion of). Not built: it relabels cost and loses in total.
+
+**2. Must the DELETE force a compaction at all.** Not for its own deletions: with nothing else of
+the table in L0, the compaction the deletions force already rewrites nothing (the table and index
+files get dead-entry sets, `mark_dead`: a deletion bitmap per block, applied at read without a
+merge). It is the UPDATE's unmerged versions that force the rewrite, and they are what later reads
+pay for when it is left out (agent 315: count(*) 0.355 -> 1.306 G a scan; four scans pay the
+compaction back). A cheaper tombstone would not change that: the 500,000 newer versions still have
+to be merged with the table's rows by every scan, or once. And any rewrite inside the DELETE's
+window costs more than pgrust's whole step by its compression alone (zstd of the 750,000 survivors'
+40.4 MB: 1.67 G; agent 344's table: no setting is cheaper without more bytes). So within "the count
+after must not get slower" the step's floor is the statement plus one write of the survivors: about
+2.65 + 2.35 = 5.0 G plain, about 3x pgrust. Below that only by not writing the table at the DELETE,
+which the count after pays for (a file a quarter dead reads about 10% slower; with the UPDATE's run
+still beside it, 3.7x slower).
+
+**3. One pass.** The compaction reads everything the statement's scan has just read: the table's 1M
+rows and the UPDATE's 500,000 (and the 250,000 deletions the statement wrote): 1.5 G of its 4.07 G.
+Options weighed:
+- (a) *Agent 344's plan as written*: versions carried in the scan's batches (`RowBatch`), the scan
+  handing every row's stored entry to a writer. It changes the batch every scan fills, in the loops
+  agents 311 (format 5), 348 and 352 are changing now. Not needed, see (c).
+- (b) *The statement reading through the compaction's own merge* (`Merge`, `zip_entries`: keys with
+  their versions) instead of its scan: no change to the batch, but a second implementation of a
+  scan's visibility rules, and the compaction's read costs about 850 instructions an entry against
+  the scan's 600. Not built.
+- (c) **Built: the statement's ordinary scan hands the rows its filter rejects to a writer, which
+  writes them all at one version.** A row's version is needed by the file only so that readers see
+  it: once the file is installed every snapshot is past the DELETE's commit (the install's
+  condition), and every such snapshot sees a row at any version up to that commit. A row's xmin is
+  in its stored bytes (`row_xmin`), not its version, and nothing else reads a version at or before
+  the horizon (a compaction itself keeps only "the newest at or before the horizon"). So the
+  survivors are written at the newest version among the files the new file replaces, and the batch
+  needs no versions. The scan changes by one call (`each_keyed`'s rejected rows).
+- (d) *Supersession* (the new file valid from the commit on, the old files kept for older
+  snapshots, so no deletions are written for the rows at all and the UPDATE could do the same):
+  the store's views would choose files by snapshot in every read path. Not built: it saves the row
+  deletions' run (0.17 G) over (c) here.
+Expected for (c), plain: the compaction's read side gone (-1.5 G), the survivors handed to the
+writer (+0.05 G of copies): 6.74 -> about 5.25 G (-22%); on the shipped build 5.95 -> about 4.65 G
+(3.0x pgrust). The UPDATE, the count after and every other step unchanged: the file holds the rows
+the compaction's would, in blocks made by the same writer.
+
+**4. The floor.** pgrust's storage is PostgreSQL's heap and btree (the coordinator's study,
+`~/.cache/pg-engine-coordinator-20261108/pgrust-study-20261109/REPORT.md`): its DELETE sets each
+tuple's xmax in place under the page lock and writes a WAL record, 6,100 instructions a deleted row
+for the whole step; it touches no index and reclaims nothing (VACUUM later: 3.14 G against roll's
+1.33; the count after reads 1.5M tuples, dead ones included). roll's statement alone is 2.65 G
+plain (10,600 a deleted row): the scan merging two sources 0.43, the filter 0.29, locks, marks,
+sizing and index entries 0.6, the three deletion runs 0.51 (two of them the index entries'
+deletions, which PostgreSQL leaves to VACUUM). roll can match the mark (a dead-entry set is one)
+but, sorted and merged, not the absence of the UPDATE's merge; what it gets for it is an UPDATE at
+0.45x and reads of a table without dead rows.
+
 ## Bulk writes, round 29: what the bulk DELETE's forced compaction costs; a deletion run's entries written without making their keys, dropped (agent 344)
 
 BENCH "Bulk writes, round 29" has the measurements (lane C, agent 321's bulk script with joined
