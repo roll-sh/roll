@@ -1162,4 +1162,37 @@ mod tests {
         c[0] = row::ROW_HEADER_EXT;
         assert!(!encode(&[&c], 0, &mut out) && out.is_empty());
     }
+
+    /// A block's keys written as a key column (table rows' keys: a prefix, a row id, a version)
+    /// are found by a seek at their rows; keys out of order never make a key column.
+    #[test]
+    fn keyed_sections_find_their_keys() {
+        for n in [1usize, 2, 60, 300] {
+            let enc: Vec<Vec<u8>> = (0..n).map(|i| stored(&[Value::Int4(i as i32), Value::Text("k".into())], true, 1000 + i as u64)).collect();
+            let keys: Vec<Vec<u8>> = (0..n)
+                .map(|i| {
+                    let mut k = b"\x01tbl".to_vec();
+                    k.extend_from_slice(&(i as u64 * 3 + 5).to_be_bytes());
+                    k.extend_from_slice(&(!(77 + (i % 2) as u64)).to_be_bytes());
+                    k
+                })
+                .collect();
+            let refs: Vec<&[u8]> = enc.iter().map(|v| v.as_slice()).collect();
+            let krefs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+            let mut out = Vec::new();
+            assert!(encode_keyed(&refs, &krefs, 0, &mut out), "n {n}");
+            let d = ColDir::parse(&out, 0, out.len()).unwrap();
+            assert!(d.has_keys(), "n {n}");
+            for (r, k) in keys.iter().enumerate() {
+                assert_eq!(d.key_seek(&out, k).map(|(x, same, _)| (x, same)), Some((r as u32, true)), "n {n} row {r}");
+            }
+            assert_eq!(d.rows(&out), enc.concat());
+            if n > 1 {
+                let rev: Vec<&[u8]> = krefs.iter().rev().copied().collect();
+                let mut out = Vec::new();
+                let ok = encode_keyed(&refs, &rev, 0, &mut out);
+                assert!(!ok || !ColDir::parse(&out, 0, out.len()).unwrap().has_keys(), "n {n}");
+            }
+        }
+    }
 }
