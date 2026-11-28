@@ -27195,3 +27195,105 @@ Item 2's error text, if it recurs.
 - Also fixed: a WAL fsync failing in `commit_with` (after `append_now` had written the record)
   returned the error with the store open, the record in the file: a crash then replayed a commit
   reported failed. The store stops there now, as at `wait_durable`'s failed fsync.
+
+## The full disk at every write (agent 355, 2026-11-29)
+
+No performance work. What changed runs when a table file is made or finished (a flush, a
+compaction, a commit big enough to be a file of its own), when a manifest is written and on their
+error paths: nothing on a point select's or a small commit's path, so no pair was run.
+
+**What flickered.** `disk_full::a_full_disk_fails_statements_cleanly` failed in the first pass
+of the batch train of 2026-11-28 20:12 and passed on the rerun. It was one failure, not two, and
+it had a message: batch 139's INSERT (2,000 rows, a table file of its own) answered XX000 where
+53100 was due. The train's report counted the nested run's "test ... FAILED" line as a second
+failed test and took the line after "panicked at" as the message, which was empty (the message
+began with the nested run's output).
+
+**The engine's fault, not the test's timing.** A table file is written through a 256 kB
+buffer. `SstWriter::finish` turned the error of the buffer's last write (`BufWriter::into_inner`)
+into an internal error: XX000 `flush sst: No space left on device`. The disk filling under any
+earlier write of the file was 53100, under the last one XX000. The test wrote batches until
+the disk happened to fill, so which write met the full disk followed how far the engine's
+flushes and compactions had got: the last bytes of a 2,000-row file are some 90 kB of 860. The
+line is from the transaction spill work (bcd0aeb385), long before agent 348's block split, which
+moved the sizes and nothing else: no write path of it fails between its two blocks in a way the
+others don't (an error ends the file, which is removed).
+
+Proof: the test as rewritten below, on origin's storage code (`23080970a1`'s `sst.rs`, `mod.rs`,
+`rdel.rs`), fails every time at the same statement, `a big INSERT with 524288 bytes free ...:
+XX000 flush sst: No space left on device (os error 28)` (3 of 3 runs, two test versions); with
+the fix it answers 53100 (every run since).
+
+**What failing each write in turn found besides** (the store test below; on origin's storage
+code 316 of its 669 runs fail, with the changes none):
+
+| on origin's storage code | runs | |
+|---|---|---|
+| XX000 `flush sst` from a flush, a compaction or a big commit | 132 | 44 operations, each way |
+| a deleted key back after the restart | 18 | 9 operations |
+| an unfinished `<id>.tmp` left | 88 | 44 operations |
+| a table file no manifest names left | 78 | 39 operations |
+
+- **Deleted rows back after a restart.** `flush_all` put the new L0 file into the store's
+  manifest in memory and then wrote the manifest file. That write failing (the disk full at
+  `MANIFEST.tmp`) left the manifest in memory naming a file the view did not have. The next
+  flush wrote the memtable again, to a second file; the first stayed in every manifest written
+  after, outside every compaction. Opened again, the store read it as an L0 file, with the
+  versions compactions had dropped since: the test's commit 50 deletes keys of commits 0-19, and
+  after the restart they were there. `compact_within` and `collect_ranges` had the same order
+  (there the manifest in memory ran ahead by outputs and inputs of one compaction: the same
+  data, and files left). All three now change a copy and take it once the file is written, as
+  `ingest_stream_locked` and `reclaim_one` did.
+- **Space not given back.** A writer that failed left its `<id>.tmp`; a compaction that failed
+  left the outputs it had finished and the dead-entry sets it had written; a collection of
+  deleted ranges left the files it had written again; `durable::replace` left `MANIFEST.tmp`.
+  The next open removed them, nothing before: on a full disk each retry of the background flush
+  and compaction took what was left. Now a writer's file goes with the writer unless `finish`
+  renamed it (`sst::Unfinished`), a compaction's outputs and sets go unless the manifest names
+  them (`Compacted`'s drop, `Unnamed`), and `replace` removes its tmp file when it fails.
+
+**Tests.**
+- `tests/disk_full.rs` (5 s, same name, its own 64 MB tmpfs through `unshare -Urm` as before):
+  the disk is filled on purpose. A filler file leaves exactly `k` bytes free before a statement.
+  WAL-sized statements (INSERT, UPDATE, DELETE, a transaction block, CREATE TABLE) run as a new
+  WAL file's first record, with `k` below, at and above the megabyte it zero-fills. Statements
+  that write a table file (a 700-row INSERT and UPDATE, CREATE INDEX) run with `k` up in 128 kB
+  steps until they fit, then a page at a time through the 288 kB below that: the file's buffers,
+  its last bytes and the manifest each are the write that doesn't fit for some `k`. 275
+  statements, 188 of them failed by the full disk, the same ones in each of six runs; each
+  failure must be 53100 (the message shows the code and text otherwise), the session idle or
+  its block aborted, it and a new connection reading on; then the data is what was
+  acknowledged, before and after a crash. The store's background flush or compaction is waited
+  for before `k` is set (`Engine::background_running_for_test`): one ending meanwhile freed
+  its inputs, and a third to a half of the statements below the limit fit after all, a
+  different number each run. Those a statement starts run after it on the full disk, and fail
+  there too. Its failure message now starts with what failed first, and nested output is
+  indented, so a train reports one failed test with its reason.
+- `crash_random::power_cut_after_a_full_disk_at_every_point` (`--features powerloss`, 15 s, in
+  `/dev/shm`): the store's fixed workload of `power_cut_at_every_point` (group commits and
+  commits under the commit lock, rotating WAL files, flushes, compactions, marked files written
+  again, commits that are files of their own), with each of its 223 operations that take space
+  failed in turn, three runs each: the disk stays full and the process dies two steps later;
+  that operation alone fails with half its write in; the disk has space again four steps later.
+  A step fails with 53100 only, and only while the disk is full; a failed commit is not there
+  and an acknowledged one is, whole, while it runs and after a power cut; with space again every
+  step succeeds and nothing a failed step wrote is left. The injection is in the power-loss
+  recorder (`ROLL_ENOSPC_AT`, `ROLL_ENOSPC_ONCE`, `powerloss::space_ops` / `free_space`):
+  a write past its file's end, a file or directory made, a rename. A write into space the file
+  has (a WAL record in its zero-filled megabyte) is not failed, as on a real disk. Release
+  builds have none of it. The train's `power_cut` filter runs it; `quick-check.sh` runs it in
+  its crash step, and maps storage changes to `disk_full`.
+
+- **A manifest write failing after its rename.** A commit of a table file of its own and
+  `reclaim_one` removed the new files whenever the manifest write failed, and the cleanups above
+  would have too. That is right while the old manifest is the file still (a full disk: the new
+  one never got its name), and wrong when the rename was made and the directory's fsync after
+  it failed (an I/O error): the manifest in place names files just removed, and the store does
+  not open again. `write_manifest` now says which (`Unwritten::old`), and in the second case
+  nothing is removed: both manifests' files are there for whichever one a restart finds. No test
+  fails an fsync (the injection fails what takes space), so this path is read, not run.
+
+**Left.** After a manifest's directory fsync fails the store carries on with the manifest it
+had, which is safe (above) but not what PostgreSQL does with a failed fsync (PANIC): stopping the
+store there, as at a failed WAL fsync, needs an fsync-failure injection to test. Connection
+start (the open mutex, `shared_lock`) is the next candidate.
