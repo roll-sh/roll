@@ -162,8 +162,13 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
   (the index-management plugin tests it in Kotlin).
 - OpenSearch's Search Relevance Workbench (`_plugins/_search_relevance/*`, `os_srw.json`, 43
   steps from a fresh OpenSearch 3.9.0):
-  - **Stores.** Its six plain stores, each made on first use with the plugin's mapping (one shard,
-    `auto_expand_replicas: 0-1`); a delete makes its store too, as the plugin's does.
+  - **Stores.** Its six stores, each made on first use with the plugin's mapping (one shard,
+    `auto_expand_replicas: 0-1`, no pipeline); a delete makes its store too, as the plugin's
+    does. As system indices are under OpenSearch's security plugin, they change only through
+    `_plugins/_search_relevance`: any other write (documents, `_bulk`, by-query, `_reindex`
+    into one), mapping or settings change answers 403 `cluster_block_exception`. Deleting a
+    store is allowed (the Workbench makes it again); an index of a store's name made some other
+    way is refused (409), never read or written.
   - **Answers.** A collection's `GET` is the store's own search response, newest first (with a
     special empty answer before the store exists), and `GET …/{id}` its one hit. Also: 404
     `resource_not_found_exception`, the 500 for an id before its store exists, `…/_search`, and
@@ -182,16 +187,24 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
     - pointwise: relevant means the query's highest judged rating; precision over the hits
       returned; nDCG's ideal from every judged rating;
     - pairwise: Jaccard, RBO at 0.5 and 0.9 normalized by its depth, and the shared share.
-    Each experiment's variant and result documents are stored too, in one bulk once it's done.
-    A run is a cancellable task (the node keeps the cluster loaded for it); its maker's access is
-    checked before each search; deleting the experiment cancels it and nothing more is stored. At
-    most 4 run at once per cluster (429 past that).
+    Each experiment's variant and result documents are stored too, in pages as the run makes
+    them, made searchable before the experiment is marked done; a run that fails, or whose
+    experiment is deleted, deletes them again. A run is a cancellable task (the node keeps the
+    cluster loaded for it), taken before its `PUT` reads anything: at most 4 run at once per
+    cluster (429 past that, however the `PUT`s race). Its maker's access is checked before each
+    search; deleting the experiment cancels it and nothing more is stored. A run is bounded when
+    it starts: its query set as stored within `query_set.maximum` (the plugin's 403), at most
+    200,000 hits (queries × configurations × `size`, 400 past that), and what it holds charged
+    to the cluster's request breaker.
   - **Store searches** (`…/_search`) read only the store: a body with a terms lookup, an indexed
     shape, a stored percolated document, `more_like_this` documents or a `wrapper` is refused
     (400), since the plugin's store search runs with the plugin's own authority.
   - **Not copied.** The plugin's run order: it stores results and pairwise snapshots in the order
     its runs finish, which the fixture masks. Its null-pointer 500s for missing fields: roll
-    answers 400 naming the field.
+    answers 400 naming the field. Like the plugin, a search configuration's index and a UBI
+    events index are checked against the cluster's indices, not as the caller: a caller without
+    read on one learns that it exists (and whether it has UBI's fields), nothing of its
+    documents.
   - **Not run.** `LLM_JUDGMENT` (an ML Commons model, sending documents to a model provider),
     `HYBRID_OPTIMIZER` (neural-search hybrid pipelines) and scheduled experiments: each answers
     400. `stats`: no route yet.

@@ -84,6 +84,11 @@ pub fn check<'a>(indices: impl IntoIterator<Item = &'a IndexMeta>, level: Level)
                 status = if status == 0 || status == b.code { b.code } else { 403 };
             }
         }
+        // The Workbench's stores change only through its APIs, as system indices do.
+        if matches!(level, Level::Write | Level::MetadataWrite) && crate::opensearch::srw::outside_write(idx) {
+            descs.push(crate::opensearch::srw::STORE_BLOCK.to_string());
+            status = status.max(403);
+        }
         if !descs.is_empty() {
             msg.push_str(&format!("index [{}] blocked by: [{}];", idx.name, descs.join(", ")));
         }
