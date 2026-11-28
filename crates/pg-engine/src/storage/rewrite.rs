@@ -40,12 +40,11 @@ thread_local! {
     static LIMITS: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
 }
 
-/// Why a rewrite didn't start, stopped or was dropped (debug logging; TEMP: stderr).
+/// Why a rewrite didn't start, stopped or was dropped: in the log at debug level.
 macro_rules! why {
-    ($($t:tt)*) => {{
-        if std::env::var_os("ROLL_REWRITE_WHY").is_some() { eprintln!($($t)*); }
-        debug!($($t)*);
-    }};
+    ($($t:tt)*) => {
+        debug!($($t)*)
+    };
 }
 
 /// For tests: rewrites `f` starts on this thread take `min` deletions for the number that
@@ -685,10 +684,10 @@ mod tests {
         (p.clone(), keys::prefix_end(&p))
     }
 
-    /// (Files of a megabyte: an L0 file of a few thousand rows isn't one of the small ones
-    /// `maybe_compact` merges at once.)
+    /// (Small files: an L0 file of a few thousand rows isn't one of those `maybe_compact`
+    /// merges at once, a 64th of a file's size.)
     fn opts() -> StoreOptions {
-        StoreOptions { sync: false, background: false, target_file_bytes: 1 << 20, ..Default::default() }
+        StoreOptions { sync: false, background: false, target_file_bytes: 256 << 10, ..Default::default() }
     }
 
     /// (The tests read `INSTALLED` and `DROPPED`: one at a time.)
@@ -886,7 +885,7 @@ mod tests {
         assert_eq!(run(&|i| i % 3 != 1, None), (true, true));
         assert_eq!(files(), before, "a dropped rewrite's files are gone");
         // Values in L0 over it: from an eighth.
-        s.commit((0..n).step_by(5).map(|i| (key(9, i), Some(Bytes::from_static(b"new")))).collect(), |_| Ok(())).unwrap();
+        s.commit((0..n).step_by(5).map(|i| (key(9, i), Some(Bytes::from(format!("new {:032x}", i as u128 * 0x9E37_79B9_7F4A_7C15_F39C))))).collect(), |_| Ok(())).unwrap();
         s.flush_memtables().unwrap();
         let before = files();
         assert_eq!(run(&|i| i % 10 == 1, None), (false, false));
