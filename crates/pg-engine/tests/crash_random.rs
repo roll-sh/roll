@@ -973,11 +973,24 @@ fn power_cut_keeps_commits_in_a_new_wal() {
 /// clean close. Each cut drops what no fsync covered (and, a second time, a seeded part of
 /// it is kept). The store must open, every acknowledged commit must be there whole, and
 /// nothing after the one in flight.
+/// Near its end a table of its own is loaded as a run (after commit 56), half its rows
+/// updated (with commit 57), and a quarter deleted by a commit whose scan wrote the rows it
+/// left as the table's file (`storage::rewrite`, after commit 58), which then takes the
+/// place of the three: at every cut the table is as its last acknowledged change left it,
+/// or as the one in flight does, whole.
 #[cfg(feature = "powerloss")]
 #[test]
 fn power_cut_at_every_point() {
     use pg_engine::storage::{Store, StoreOptions};
     let opts = || StoreOptions { memtable_bytes: 16 << 10, background: false, target_file_bytes: 4 << 10, ..Default::default() };
+    // The table's rows (`TABLE` of them) and their range; its row `i` as loaded and as updated.
+    const TABLE: u32 = 240;
+    let prefix = pg_engine::storage::keys::index_prefix(9, 0);
+    let (t_start, t_end) = (prefix.clone(), pg_engine::storage::keys::prefix_end(&prefix));
+    let tkey = |i: u32| [&prefix[..], format!("{i:04}").as_bytes()].concat();
+    let tval = |i: u32, new: bool| format!("{} row {i}", if new { "new" } else { "old" }).into_bytes();
+    // (Its state with the update `upd` and the DELETE `del` in.)
+    let table = |upd: bool, del: bool| -> Vec<Option<Vec<u8>>> { (0..TABLE).map(|i| (!(del && i % 4 == 1)).then(|| tval(i, upd && i % 2 == 0))).collect() };
     // Commit `i`'s keys: two small ones, or ten (an SST of its own) when i % 25 == 24.
     let keys = |i: u64| -> Vec<Vec<u8>> { (0..if i % 25 == 24 { 10 } else { 2 }).map(|k| format!("{i:04}-{k}").into_bytes()).collect() };
     // (Commit 50 also deletes the first key of each of commits 0..20: the compaction after it
@@ -992,11 +1005,60 @@ fn power_cut_at_every_point() {
             if i == deletes {
                 w.extend((0..20).map(|i| (keys(i).swap_remove(0), None)));
             }
+            if i == 57 {
+                w.extend((0..TABLE).step_by(2).map(|i| (tkey(i), Some(tval(i, true).into()))));
+            }
             s.commit(w, |_| Ok(())).unwrap();
             println!("acked {i}");
+            let run = |id: u64, compress: bool, rows: &mut dyn Iterator<Item = (Vec<u8>, Option<Vec<u8>>)>| {
+                let spill = s.spill_dir();
+                pg_engine::storage::durable::create_dir_all(&spill).unwrap();
+                let mut w = pg_engine::storage::sst::SstWriter::create_run(&spill, id, compress).unwrap();
+                for (k, v) in rows {
+                    w.add(&pg_engine::storage::mvcc_key(&k, 3), v.as_deref()).unwrap();
+                }
+                let cache = pg_engine::storage::cache::BlockCache::new(1 << 20);
+                std::sync::Arc::new(pg_engine::storage::sst::SstReader::open(&spill, w.finish().unwrap(), cache).unwrap())
+            };
+            let none = || std::iter::empty::<pg_engine::error::Result<(Vec<u8>, Option<bytes::Bytes>)>>();
             match i {
                 20 | 45 => s.flush_memtables().unwrap(),
                 30 => s.compact().unwrap(),
+                // The table: a load's run, alone at the bottom.
+                56 => {
+                    s.flush_memtables().unwrap();
+                    s.compact().unwrap();
+                    let load = run(1, true, &mut (0..TABLE).map(|i| (tkey(i), Some(tval(i, false)))));
+                    s.commit_sorted(0, &mut none(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![load]).unwrap();
+                    println!("table loaded");
+                }
+                // (Its update, in commit 57's file.)
+                57 => s.flush_memtables().unwrap(),
+                // The DELETE of every fourth row: its scan writes the rows left, its commit
+                // links the deletions, and the file takes the table's place.
+                58 => {
+                    let snap = s.visible_ts();
+                    let mut rw = pg_engine::storage::rewrite::with_limits(32, 64, || s.rewrite_rows(&t_start, &t_end, snap, 1)).unwrap().expect("a rewrite");
+                    let mut gone = Vec::new();
+                    for (at, r) in s.scan(&t_start, &t_end, snap).enumerate() {
+                        let (k, v) = r.unwrap();
+                        match at % 4 == 1 {
+                            true => {
+                                gone.push((k, None));
+                                rw.deleted(1);
+                            }
+                            false => rw.keep(&k, Some(&v)),
+                        }
+                    }
+                    let prepared = rw.finish().expect("its file");
+                    let deletions = run(2, false, &mut gone.into_iter());
+                    s.commit_rewriting(0, &mut none(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![deletions], Some((prepared, vec![0]))).unwrap();
+                    println!("table deleted");
+                    let installed = pg_engine::storage::rewrite::INSTALLED.load(std::sync::atomic::Ordering::Relaxed);
+                    s.flush_memtables().unwrap();
+                    s.maybe_compact().unwrap();
+                    println!("rewrote {}", pg_engine::storage::rewrite::INSTALLED.load(std::sync::atomic::Ordering::Relaxed) - installed);
+                }
                 51 => {
                     s.flush_memtables().unwrap();
                     s.compact().unwrap();
@@ -1050,6 +1112,19 @@ fn power_cut_at_every_point() {
                 assert!(none, "{what}: commit {i}, after the one in flight, is there");
             }
         }
+        // The table: as its last acknowledged change left it, or with the next one whole.
+        let have: Vec<Option<Vec<u8>>> = (0..TABLE).map(|i| s.get(&tkey(i), ts).unwrap().map(|v| v.to_vec())).collect();
+        let (loaded, updated, deleted) = (stdout.contains("table loaded"), acked >= Some(57), stdout.contains("table deleted"));
+        let may: Vec<Vec<Option<Vec<u8>>>> = match (loaded, updated, deleted) {
+            (false, ..) => vec![vec![None; TABLE as usize], table(false, false)],
+            (true, false, _) => vec![table(false, false), table(true, false)],
+            (true, true, false) => vec![table(true, false), table(true, true)],
+            (true, true, true) => vec![table(true, true)],
+        };
+        let rows: Vec<u32> = (0..TABLE).filter(|&i| have[i as usize].is_some()).collect();
+        assert!(may.contains(&have), "{what}: the table (loaded {loaded}, updated {updated}, deleted {deleted}) holds {} rows, the first {:?}", rows.len(), &rows[..rows.len().min(8)]);
+        let scanned = s.scan(&t_start, &t_end, ts).count();
+        assert_eq!(scanned, rows.len(), "{what}: the table by scan");
         (stdout, None)
     };
     let (out, code) = run(None, None);
@@ -1058,6 +1133,7 @@ fn power_cut_at_every_point() {
     assert!(marked > 0, "no file marked: {out}");
     let reclaimed: u64 = out.lines().find_map(|l| l.strip_prefix("reclaimed ")?.parse().ok()).unwrap();
     assert!(reclaimed > 0, "no marked file written again: {out}");
+    assert!(out.lines().any(|l| l == "rewrote 1"), "the table's rewrite didn't go in: {out}");
     let ops: u64 = out.lines().find_map(|l| l.strip_prefix("ops ")?.parse().ok()).unwrap();
     assert!(ops > 100, "only {ops} operations recorded");
     for at in 1..=ops {
