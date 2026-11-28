@@ -258,18 +258,28 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   streams, a branch of the preview's stream (its chunk rows name the same objects), put back by
   branching that copy again under the preview's stream's name, since a stream's offsets only move
   forward: a new stream id and key, so its services are deployed again with them, and the point
-  outlives a reset), at most 3 per preview. `POST
+  outlives a reset; search, a copy of the preview's branch made without `at`, put back by roll
+  search's reset `from` in place: only indices, data streams and their aliases come from the
+  copy, and the branch keeps its id, password, data key, API keys, browser keys and settings as
+  they are now, so the services' credentials still work; an empty point puts back no indices,
+  security kept), at most 3 per preview. `POST
   …/restore-points/{point}/restore` puts the data back on the next converge, as a reset does:
   the services sleep meanwhile, and the seed doesn't run again (the point holds what it made).
-  A reset that makes a new branch (Redis's, a new database) deletes the points' part of it: they
-  go back only into the branch they were saved from (`Brancher::points_need_their_branch`).
+  A reset that makes a new branch (Redis's, a new database; search's) deletes the points' part of
+  it: they go back only into the branch they were saved from (`Brancher::points_need_their_branch`).
+  Search reads its reset's answer by its `reset` field, never its message: `applied` is put
+  back; `dropped` (the branch was written meanwhile and stays as it was), a 400, or a 404 for a
+  copy that's gone is final, and the activity says the point wasn't put back; `pending` is
+  recorded by roll search and applied by the branch's next load, so it's never sent again and
+  counts as put back ("it applies when the services start"); any other 409, 503 or 5xx recorded
+  nothing and is tried again at the next converge. `own_bytes` keeps counting only the branch's
+  own data through resets and copy deletes, so cost and `max_bytes` read it as before.
   A point is masked as the branch was. New masking rules delete the points masked by the old
   ones, and a point is never put back under rules other than its own. A resource moving to
   structure-only, or no longer wanted, takes its points with it, and the preview's deletion
-  deletes them all. Saving and putting back say who asked in its activity. Search branches and
-  buckets aren't saved yet: re-branching a search copy would chain its browser keys off the
-  copy's (roll search adds a `reset {from}` in place, its Next), and roll storage refuses to
-  delete a bucket that has branches, so a bucket needs a put-back on roll storage's side (Next). The sheet's Data branches has them (Save now, Restore, Delete);
+  deletes them all. Saving and putting back say who asked in its activity. Buckets aren't saved
+  yet: roll storage refuses to delete a bucket that has branches, so a bucket needs a put-back on
+  roll storage's side (Next). The sheet's Data branches has them (Save now, Restore, Delete);
   `roll preview points <id> [--save [label] | --restore <point> | --delete <point>]`. Checked
   live in `scripts/preview-cost.sh` (a table made after the point is gone once it's put
   back, on the same `DATABASE_URL`). Its services sleep for it and, as after a reset, the preview
@@ -2166,8 +2176,8 @@ previews in it), the operator and admins see every project.
 | `POST /v1/previews/{id}/reset` | `{resources?: ["postgres:prj_…"]}` | `Preview`: re-branch from the parents |
 | `POST /v1/previews/{id}/rehearse` | | 202 `Preview`: its next converge rehearses the change's release on fresh, masked branches of its Postgres parents as they are now (`rehearsal`); 400 for a default branch's preview, 409 without a `release` or a Postgres branch |
 | `GET /v1/previews/{id}/restore-points` | | `{points: [{id, label, by, at, data}], max}`: oldest first, `data` the resources it holds (`postgres:prj_…`) |
-| `POST /v1/previews/{id}/restore-points` | `{label?}` (one line, 60 characters at most) | 201 `{id, label, by, at, data}`: its Postgres, NoSQL, Redis and stream data saved now; 409 while it isn't ready, past `max`, or with nothing to save |
-| `POST /v1/previews/{id}/restore-points/{point}/restore` | | `Preview`: the data put back as the point left it, on its next converge (no seed); `delete`, as a reset is |
+| `POST /v1/previews/{id}/restore-points` | `{label?}` (one line, 60 characters at most) | 201 `{id, label, by, at, data}`: its Postgres, NoSQL, Redis, stream and search data saved now; 409 while it isn't ready, past `max`, or with nothing to save |
+| `POST /v1/previews/{id}/restore-points/{point}/restore` | | `Preview`: the data put back as the point left it, on its next converge (no seed), for each of its Postgres, NoSQL, Redis, stream and search branches; `delete`, as a reset is |
 | `DELETE /v1/previews/{id}/restore-points/{point}` | | 204 |
 | `GET /v1/previews/{id}/screenshot` | | `image/png`: the first service's page at the preview's head (404 when it has none); `?previous=1` the one before, `?view=phone` at a phone's width, `?base=1` the default branch's preview's, `?page=/pricing` another of `github.pages`, `?diff=base` or `?diff=previous` where it differs from that one or the one before (the page faded, changed pixels marked red) |
 | `GET /v1/previews/{id}/screenshot.png?exp=&sig=` | | `image/png` behind a signed, expiring link, without credentials (403 otherwise): the pull request comment's image; `&diff=base` under its own signature, the diff against main |
@@ -3284,10 +3294,9 @@ member's preview of a project with a search cluster checked (#1254).
 1. **roll's reviewer reads the visual and API results** (Percy's Visual Review Agent): which of a
    change's visual changes its diff explains, as the verdict's first line; model output never
    accepts anything.
-2. **Restore points for search and buckets**: search's on roll search's reset from a copy (#1149:
-   the answer's `reset` says `applied`, `dropped` or `pending`; `dropped`, a 400 and a 404 are
-   final, `pending` is never sent again, and any other 409, 503 or 5xx is tried again at the next
-   converge); buckets need a put-back on roll storage's side.
+2. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
+   refuses to delete a bucket that has branches). Search's landed, on roll search's reset from a
+   copy (#1149).
 3. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
 4. **Previews for the members thread's next products**: search is a member product (#808).
    Checked on 2026-11-27: a member's previews of a project with a cluster keep their role (the

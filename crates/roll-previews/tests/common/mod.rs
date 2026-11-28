@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use roll_previews::engine::Config;
-use roll_previews::ports::{Apps, Branched, Brancher, ChangeInfo, ServiceSpec, Source, Target, Usage};
+use roll_previews::ports::{Apps, Branched, Brancher, ChangeInfo, PutBack, ServiceSpec, Source, Target, Usage};
 use roll_previews::{Engine, Kind, Mode, Preview, ServiceState, Settings, Store};
 use roll_workspace::Workspace;
 
@@ -268,10 +268,10 @@ impl Brancher for FakeData {
         let live = self.branches.lock().clone();
         Ok(self.from.lock().iter().filter(|(child, of)| *of == branch && live.contains(*child)).count())
     }
-    async fn restore(&self, _parent: &str, branch: &str, _kept: Option<&str>, point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<Branched>> {
+    async fn restore(&self, _parent: &str, branch: &str, _kept: Option<&str>, point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<PutBack>> {
         anyhow::ensure!(self.branches.lock().contains(point), "no restore point {point}");
         self.restored.lock().push((branch.to_string(), point.to_string()));
-        Ok(Some(Branched::plain(branch.to_string())))
+        Ok(Some(PutBack::Done(Branched::plain(branch.to_string()))))
     }
     async fn delete_snapshot(&self, parent: &str, _from: &str, snapshot: &str, _kept: Option<&str>, name: &str) -> anyhow::Result<()> {
         if self.fail_snapshot_deletes.load(Ordering::SeqCst) > 0 {
