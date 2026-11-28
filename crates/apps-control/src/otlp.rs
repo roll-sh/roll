@@ -96,13 +96,13 @@ fn clip(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-// ── protobuf ──
+// ── protobuf (pprof's reader too, `crate::pprof`) ──
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     b: &'a [u8],
 }
 
-enum Field<'a> {
+pub(crate) enum Field<'a> {
     Varint(u64),
     Fixed64(u64),
     Bytes(&'a [u8]),
@@ -110,7 +110,7 @@ enum Field<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn varint(&mut self) -> anyhow::Result<u64> {
+    pub(crate) fn varint(&mut self) -> anyhow::Result<u64> {
         let mut v = 0u64;
         for i in 0..10 {
             let (&byte, rest) = self.b.split_first().ok_or_else(|| anyhow::anyhow!("a varint runs off the end"))?;
@@ -123,6 +123,11 @@ impl<'a> Reader<'a> {
         anyhow::bail!("a varint over 10 bytes")
     }
 
+    /// Nothing left.
+    pub(crate) fn done(&self) -> bool {
+        self.b.is_empty()
+    }
+
     fn take(&mut self, n: usize) -> anyhow::Result<&'a [u8]> {
         anyhow::ensure!(n <= self.b.len(), "a field longer than what's left");
         let (a, rest) = self.b.split_at(n);
@@ -131,7 +136,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The next field (its number and value), none at the end.
-    fn next(&mut self) -> anyhow::Result<Option<(u64, Field<'a>)>> {
+    pub(crate) fn next(&mut self) -> anyhow::Result<Option<(u64, Field<'a>)>> {
         if self.b.is_empty() {
             return Ok(None);
         }
@@ -153,7 +158,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn fields(b: &[u8]) -> Reader<'_> {
+pub(crate) fn fields(b: &[u8]) -> Reader<'_> {
     Reader { b }
 }
 
