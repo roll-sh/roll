@@ -1759,107 +1759,6 @@ impl Block {
         lo
     }
 
-    /// The last restart from entry `from` on whose key is below `s`, by the restarts' words
-    /// alone (the 4 bytes after the `common` ones all restarts' keys start with; no key
-    /// decoded, no call): None when none is known to be (`s` doesn't start with those bytes, or
-    /// no restart's word is below its own).
-    #[inline(always)]
-    fn restart_below(&self, s: &[u8], from: usize) -> Option<usize> {
-        let (c, n) = (self.common as usize, self.nres());
-        let first = (from + (1 << self.rlog) - 1) >> self.rlog;
-        if first >= n || s.len() <= c {
-            return None;
-        }
-        let b = &self.data[..];
-        // (Restart 0 stores its key's first `common` bytes whole.)
-        let mut p = self.restart(0) as u32 as usize;
-        head(b, &mut p);
-        if !starts_as(s, &b[p..p + c]) {
-            return None;
-        }
-        // (`s`'s word, zeros past its end as a restart's has: a restart whose word is below it
-        // has a key below `s`.)
-        let mut ws = 0u32;
-        for (j, &x) in s[c..].iter().take(4).enumerate() {
-            ws |= (x as u32) << (24 - 8 * j);
-        }
-        let word_of = |r: usize| (self.restart(r) >> 32) as u32;
-        let mut r = first;
-        while r < n && word_of(r) < ws {
-            r += 1;
-        }
-        (r > first).then(|| r - 1)
-    }
-
-    /// The first entry after `pos`'s whose storage key is at or past `s` (`len`: none): where a
-    /// run from `pos` stops for `s`, another source's next key or the scan's end, known before
-    /// the run. The entries before it then go as a run without a stop takes them, a count of
-    /// rows its only bound: a run comparing each key it made with its stop took ~23
-    /// instructions a row more over the whole block, for a stop met once. From the last
-    /// restart below `s` (`restart_below`), else from `pos`'s entry when its key is below `s`;
-    /// the entries' keys aren't made (as `seek_from`: each compared by what it shares with the
-    /// one before).
-    #[inline(never)]
-    fn stop_index(&self, s: &[u8], pos: &BlockPos) -> usize {
-        use std::cmp::Ordering::*;
-        let from = pos.i + 1;
-        if from >= self.len {
-            return self.len;
-        }
-        let b = &self.data[..];
-        let (mut i, mut p, mut m) = match self.restart_below(s, from) {
-            Some(r) => (r << self.rlog, self.restart(r) as u32 as usize, 0),
-            None => {
-                let k = pos.key.as_slice();
-                if short_cmp(k, s).is_ge() {
-                    return from;
-                }
-                (from, pos.next as usize, common_prefix(k, s))
-            }
-        };
-        while i < self.len {
-            let (shared, us, _) = head(b, &mut p);
-            let unshared = us >> 2;
-            // (As `seek_from`: an entry sharing more than `m` bytes with the one before is below
-            // `s` too; one sharing `m` whose next byte is below `s`'s is below it there.)
-            let below = shared == m && unshared > 0 && s.get(m).is_some_and(|&k| b[p] < k);
-            if shared <= m && !below {
-                let tail = &b[p..p + unshared];
-                let rest = &s[shared.min(s.len())..];
-                let n = common_prefix(tail, rest);
-                let o = if n < tail.len() {
-                    match rest.get(n) {
-                        Some(&k) => tail[n].cmp(&k),
-                        None => Greater,
-                    }
-                } else if us & F_TS != 0 {
-                    let rest = &rest[n..];
-                    let t = common_prefix(&self.ts, rest);
-                    m = shared + n + t;
-                    match (self.ts.get(t), rest.get(t)) {
-                        (Some(x), Some(k)) => x.cmp(k),
-                        (Some(_), None) => Greater,
-                        (None, Some(_)) => Less,
-                        (None, None) => Equal,
-                    }
-                } else if n < rest.len() {
-                    Less
-                } else {
-                    Equal
-                };
-                if o != Less {
-                    return i.max(from);
-                }
-                if n < tail.len() || us & F_TS == 0 {
-                    m = shared + n;
-                }
-            }
-            p += unshared;
-            i += 1;
-        }
-        self.len
-    }
-
     /// Ask for the cache lines a `seek` here reads first, its restarts' numbers and restart
     /// 0's key, ahead of it (a hint: `PointReader::get_sorted`).
     pub fn prefetch_restarts(&self) {
@@ -2248,26 +2147,13 @@ impl Block {
             (_, Some(o)) if o.stop().is_none_or(|s| self.last_key().is_some_and(|l| short_cmp(l, s).is_lt())) => self.run_rows_to::<false, false, Overlay>(pos, ts, max, resolve, batch, &[], None, 0, None),
             (_, Some(o)) => self.run_rows_to::<true, false, O>(pos, ts, max, resolve, batch, &[], Some(o), 0, None),
             (None, None) => self.run_rows_to::<false, false, Overlay>(pos, ts, max, resolve, batch, &[], None, 0, None),
-            (Some(s), None) => self.run_to(pos, ts, max, resolve, batch, s),
+            (Some(s), None) => self.run_rows_to::<true, false, Overlay>(pos, ts, max, resolve, batch, s, None, 0, None),
         }
-    }
-
-    /// `run_rows` up to a stop `s` (another source's head, or the scan's end) with no other
-    /// source's entries to take: the entries before the first one at or past `s`
-    /// (`stop_index`), as a run without a stop takes them.
-    #[inline]
-    fn run_to(&self, pos: &mut BlockPos, ts: u64, max: usize, resolve: bool, batch: &mut super::batch::RowBatch, s: &[u8]) -> (usize, u64) {
-        let want = self.stop_index(s, pos) - (pos.i + 1);
-        if want == 0 {
-            self.step(pos);
-            return (0, 0);
-        }
-        self.run_rows_to::<false, false, Overlay>(pos, ts, want.min(max), resolve, batch, &[], None, 0, None)
     }
 
     /// `run_rows` with other sources read where they are (`Sides`): the block's rows first, as a
-    /// run without a stop takes them (up to the sources' limit, when it falls in the block:
-    /// `run_to`), then the other sources' entries up to the last row pushed put in among them
+    /// run without a stop takes them (in the block the sources' limit falls in, as a run up to
+    /// a stop: the scan's end mostly), then the other sources' entries up to the last row pushed put in among them
     /// (`Sides::apply`): a newer version of a row replaces its value in the batch, a row of a key
     /// the block doesn't hold goes in at its place. No key of the block is compared with
     /// another source's while the rows run: finding a newer version's place in the block (a
@@ -2279,7 +2165,7 @@ impl Block {
         let r0 = batch.len() - 1;
         let max = cap.saturating_sub(batch.len());
         let (m, ver) = match sides.limit_in(self) {
-            Some(l) => self.run_to(pos, ts, max, resolve, batch, l),
+            Some(l) => self.run_rows_to::<true, false, Overlay>(pos, ts, max, resolve, batch, l, None, 0, None),
             None => self.run_rows_to::<false, false, Overlay>(pos, ts, max, resolve, batch, &[], None, 0, None),
         };
         if m > 0 {
@@ -2544,28 +2430,6 @@ impl Ov for Overlay {
     fn take(&mut self, kb: &[u8; ZK], nk: usize, ever: [u8; 8], batch: &mut super::batch::RowBatch, n: &mut usize, max: usize, rver: &mut [u8; 8], stop: &mut Option<([u8; ZK], usize, usize)>) -> Took {
         Overlay::take(self, kb, nk, ever, batch, n, max, rver, stop)
     }
-}
-
-/// Whether `s` starts with `q`, 8 bytes at a time: no call for a key's first bytes.
-#[inline(always)]
-fn starts_as(s: &[u8], q: &[u8]) -> bool {
-    let n = q.len();
-    if s.len() < n {
-        return false;
-    }
-    let word = |x: &[u8], i: usize| u64::from_ne_bytes(x[i..i + 8].try_into().unwrap());
-    if n < 8 {
-        return s[..n] == *q;
-    }
-    let mut i = 0;
-    while i + 8 <= n {
-        if word(s, i) != word(q, i) {
-            return false;
-        }
-        i += 8;
-    }
-    // (The last bytes as the word they end.)
-    word(s, n - 8) == word(q, n - 8)
 }
 
 /// `k` in a key buffer (`ZK` bytes at most).
