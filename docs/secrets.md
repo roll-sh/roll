@@ -3187,11 +3187,12 @@ the names with dns-01, renews them, and keys link to the result.
   code (`roll_edge::acme::order`). The only difference is the HTTP client: rolld's guarded one
   (public addresses only, no redirects, no proxy, at most 1 MiB per answer).
   roll has no DNS product of its own, so names are proven through the project's DNS provider:
-  Cloudflare or Amazon Route 53.
-- `POST …/public-certs {name, directory_url, domains, dns_provider: "cloudflare" | "route53",
-  dns_credential? | aws_role?, eab_kid?, eab_hmac_key?, rotate_days?}` (admin; `roll secrets
-  public-certs add NAME --domain … --dns cloudflare|route53`, the credential on stdin, or the
-  dashboard's Keys & certificates). `directory_url` is one of
+  Cloudflare, Amazon Route 53, or any server that takes RFC 2136 updates signed with TSIG (BIND,
+  Knot, PowerDNS, Windows DNS).
+- `POST …/public-certs {name, directory_url, domains, dns_provider: "cloudflare" | "route53" |
+  "rfc2136", dns_credential? | aws_role?, rfc2136?, eab_kid?, eab_hmac_key?, rotate_days?}` (admin;
+  `roll secrets public-certs add NAME --domain … --dns cloudflare|route53|rfc2136`, the credential
+  on stdin, or the dashboard's Keys & certificates). `directory_url` is one of
   Let's Encrypt's (`https://acme-v02.api.letsencrypt.org/directory`, staging
   `https://acme-staging-v02.api.letsencrypt.org/directory`), ZeroSSL's
   (`https://acme.zerossl.com/v2/DV90`) or Google Trust Services' (`https://dv.acme-v02.api.pki.goog/directory`,
@@ -3241,6 +3242,34 @@ the names with dns-01, renews them, and keys link to the result.
     from an older read, so once the changes are `INSYNC` roll reads each set back: a missing value
     is added again and waited on once more, and still missing fails the order (saying so) before
     the CA is asked to look. A role in use can't be deleted (409), and renaming it carries over.
+  - For RFC 2136, `rfc2136` is `{server, zone, key_name, algorithm?}` (`--server HOST[:PORT] --zone
+    ZONE --tsig-key NAME [--tsig-algorithm …]`): the server that takes the updates (the zone's
+    primary, port 53 unless given), the zone every name is in (a name outside it is a 400), and the
+    TSIG key's name and algorithm, `hmac-sha256` (the default) or `hmac-sha512`. `dns_credential`
+    is the key's secret in base64, as `tsig-keygen` prints it, sealed as Cloudflare's token is. The
+    list shows `rfc2136`, never the secret. The server is the tenant's choice, so rolld resolves it
+    through its guarded resolver once per check or order and dials that address, public addresses
+    only (`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE` for local development); every exchange is one TCP
+    connection within 10 seconds, and an answer over 16 KiB is refused. Every message is signed
+    and every answer's TSIG is verified (its MAC and its time) before roll believes it; a server
+    that refuses the key answers unsigned, which roll only ever takes as the error it says (`BADKEY`,
+    `BADSIG`, `BADTIME`). The check reads the zone's SOA (the server must answer it as the
+    zone's authority), then adds a probe TXT value at each name's `_acme-challenge` record and
+    removes it again: only an update shows the key may update, since BIND's and Knot's policies are
+    per name. A key the server refuses is a 400 and nothing is kept. An order adds its value to
+    each `_acme-challenge` name (other values there stay, another ACME client's included), waits
+    until the server answers with them (a minute at most), and removes only its own values after,
+    by value. The key needs to update `_acme-challenge` TXT records in the zone, for BIND:
+
+    ```
+    key "roll-acme" { algorithm hmac-sha256; secret "<base64>"; };
+    zone "example.com" { type primary; file "example.com.zone";
+      update-policy { grant roll-acme wildcard _acme-challenge.*.example.com. TXT; grant roll-acme name _acme-challenge.example.com. TXT; }; };
+    ```
+
+    Updates can't drop each other's values, but orders hold their names in
+    `public_cert_dns_claims` as Route 53's do, by server and zone, so one name carries one of roll's
+    challenges at a time.
   - **A role's session for a certificate is its own.** Each one is named `roll-public-cert-<id>`
     (`roll-public-cert-check` when a credential is checked), where syncs' are `roll-sync-<id>` and
     links' leases `roll-roll-secrets-…` (roll names every session: nothing a person types can make one
@@ -3349,9 +3378,10 @@ the names with dns-01, renews them, and keys link to the result.
     Not an MCP tool: taking a certificate back for good is a person's call.
   - The list shows each revocation of a certificate that hasn't ended (`revocations`: serial,
     reason, `revoked` or `pending` with `last_error`).
-- `PATCH …/public-certs/{id} {name?, domains?, dns_credential?, aws_role?, rotate_days?}` (admin;
-  `roll secrets public-certs set NAME`, `--credential` reading stdin). New domains or a new
-  credential (for Route 53, a key or a role in place of the other) are checked as adding them is,
+- `PATCH …/public-certs/{id} {name?, domains?, dns_credential?, aws_role?, rfc2136?, rotate_days?}`
+  (admin; `roll secrets public-certs set NAME`, `--credential` reading stdin). New domains or a new
+  credential (for Route 53, a key or a role in place of the other; for RFC 2136, a new secret, or
+  a new `rfc2136` with the secret it has) are checked as adding them is,
   then order a new certificate at once. A new `dns_credential` or `aws_role` makes the caller the
   registration's maker, so orders act at the replacer's
   rights from then on (the audit row names both); a name, domains or `rotate_days` change keeps the
@@ -3361,7 +3391,7 @@ the names with dns-01, renews them, and keys link to the result.
   key links to it. Its certificates stay valid until they end.
 - **Never answered or logged:** the DNS credential, the EAB key, the account's key and the
   certificate's private key. The list shows the CA, names, the DNS provider (and Route 53's
-  `aws_role`), status, serial and dates, and the renewal caps: `renewals_asked` in the last 7 days
+  `aws_role` or RFC 2136's `rfc2136`), status, serial and dates, and the renewal caps: `renewals_asked` in the last 7 days
   (of 3) and, while the caps hold one asked for now, `renew_after`. The dashboard's panel and
   `roll secrets public-certs ls` and `show` show them. The private key
   reaches people only through a linked key's own reveal routes, and the audit log names the
@@ -7282,9 +7312,9 @@ isn't in the workspace is 404.
 | `POST /saas` | `{name, vendor, target, credential, credential_expires_at?}` (`credential_expires_at`: when the credential ends at the vendor, ms, in the future) | 201 `SaasRotator` (`admin`; never the credential; `credential_expires_at` when given) |
 | `DELETE /saas/{id}` | | 204; 409 while a key links to it or a retired key waits (`admin`) |
 | `PATCH /saas/{id}` | `SaasRotatorChange` | `SaasRotator` (`admin`; a new `credential` is checked with the vendor first, read only, and a refused one is a 400 that changes nothing; a new `credential` makes the caller the registration's `created_by`, so its links act at the replacer's rights from then on, and the audit row names both (a workload identity's login is a 400); a name or date change keeps the maker; never the credential) |
-| `GET /public-certs` | | `PublicCert[]` (`read` on the project; never a credential, the EAB key or the private key; `aws_role`, `renewals_asked` and `renew_after`, the caps' state) |
-| `POST /public-certs` | `NewPublicCert` | 201 `PublicCert`, `status: "pending"` (`admin`; `dns_provider` `cloudflare` or `route53`, with `dns_credential`, or for Route 53 `aws_role` instead; the DNS credential is checked first, read only: each name's zone; the order is the background job's) |
-| `PATCH /public-certs/{id}` | `PublicCertChange` | `PublicCert` (`admin`; new `domains`, `dns_credential` or `aws_role`, checked as adding one checks it, order a new certificate at once; `rotate_days` over the current certificate's lifetime less 14 days is a 400; a new `dns_credential` makes the caller the registration's `created_by`, as for `PATCH /saas/{id}`) |
+| `GET /public-certs` | | `PublicCert[]` (`read` on the project; never a credential, the EAB key or the private key; `aws_role`, `rfc2136`, `renewals_asked` and `renew_after`, the caps' state) |
+| `POST /public-certs` | `NewPublicCert` | 201 `PublicCert`, `status: "pending"` (`admin`; `dns_provider` `cloudflare`, `route53` or `rfc2136`, with `dns_credential`, or for Route 53 `aws_role` instead; RFC 2136 also takes `rfc2136`; the DNS credential is checked first: each name's zone, read only, or for RFC 2136 a probe value written and removed at each name; the order is the background job's) |
+| `PATCH /public-certs/{id}` | `PublicCertChange` | `PublicCert` (`admin`; new `domains`, `dns_credential`, `aws_role` or `rfc2136`, checked as adding one checks it, order a new certificate at once; `rotate_days` over the current certificate's lifetime less 14 days is a 400; a new `dns_credential` makes the caller the registration's `created_by`, as for `PATCH /saas/{id}`) |
 | `POST /public-certs/{id}/renew` | | 202 `PublicCert` (`write`; ordered in the background, linked keys rotate once it's issued); 429 `rate_limited` past one an hour or three a week, saying when |
 | `POST /public-certs/{id}/revoke` | `{serial?, reason?}` | `PublicCert` (`admin`; `serial` `current`, the default, also orders a replacement, or `previous`; `reason` RFC 5280's, default `unspecified`); 502 when the CA refused (pending: roll asks again) |
 | `DELETE /public-certs/{id}` | | 204; 409 while a key links to it (`admin`) |
@@ -7452,10 +7482,11 @@ type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "
 // PATCH …/saas/{id}: the vendor and target stay. `credential_expires_at`: absent keeps it (a new
 // credential drops the old one's), null clears it, ms in the future sets it.
 type SaasRotatorChange = { name?: string; credential?: string; credential_expires_at?: number | null };
-type PublicCert = { id: string; name: string; directory_url: string; domains: string[]; dns_provider: "cloudflare" | "route53"; aws_role?: string; eab_kid?: string; rotate_days?: number; status: "pending" | "issued" | "failing"; serial?: string; not_after?: number; issued_at?: number; renews_at?: number; renewals_asked: number /* in the last 7 days, of 3 */; renew_after?: number /* while the caps hold one asked for now */; last_error?: string; failed_at?: number; previous_serial?: string; revocations?: { serial: string; reason: RevokeReason; state: "revoked" | "pending"; asked_at: number; asked_by: string; revoked_at?: number; last_error?: string }[]; created_at: number; created_by: string };
+type PublicCert = { id: string; name: string; directory_url: string; domains: string[]; dns_provider: "cloudflare" | "route53" | "rfc2136"; aws_role?: string; rfc2136?: Rfc2136Target; eab_kid?: string; rotate_days?: number; status: "pending" | "issued" | "failing"; serial?: string; not_after?: number; issued_at?: number; renews_at?: number; renewals_asked: number /* in the last 7 days, of 3 */; renew_after?: number /* while the caps hold one asked for now */; last_error?: string; failed_at?: number; previous_serial?: string; revocations?: { serial: string; reason: RevokeReason; state: "revoked" | "pending"; asked_at: number; asked_by: string; revoked_at?: number; last_error?: string }[]; created_at: number; created_by: string };
 type RevokeReason = "unspecified" | "keyCompromise" | "affiliationChanged" | "superseded" | "cessationOfOperation";
-type NewPublicCert = { name: string; directory_url: string; domains: string[]; dns_provider: "cloudflare" | "route53"; dns_credential?: string /* Route 53: ACCESS_KEY_ID:SECRET_ACCESS_KEY */; aws_role?: string /* Route 53 instead of a key */; eab_kid?: string; eab_hmac_key?: string /* base64url */; rotate_days?: number };
-type PublicCertChange = { name?: string; domains?: string[]; dns_credential?: string; aws_role?: string; rotate_days?: number | null /* null: the default */ };
+type NewPublicCert = { name: string; directory_url: string; domains: string[]; dns_provider: "cloudflare" | "route53" | "rfc2136"; dns_credential?: string /* Route 53: ACCESS_KEY_ID:SECRET_ACCESS_KEY; RFC 2136: the TSIG secret, base64 */; aws_role?: string /* Route 53 instead of a key */; rfc2136?: Rfc2136Target /* RFC 2136 only */; eab_kid?: string; eab_hmac_key?: string /* base64url */; rotate_days?: number };
+type PublicCertChange = { name?: string; domains?: string[]; dns_credential?: string; aws_role?: string; rfc2136?: Rfc2136Target; rotate_days?: number | null /* null: the default */ };
+type Rfc2136Target = { server: string /* host:port, port 53 unless given */; zone: string; key_name: string; algorithm?: "hmac-sha256" | "hmac-sha512" /* default hmac-sha256 */ };
 type KubernetesCluster = { id: string; name: string; api_url: string; has_ca: boolean; created_at: number; created_by: string };
 type Share = { id: string; note: string; views_left: number; created_by: string; created_at: number; expires_at: number; opened_at: number | null; open: boolean };
 type NewValueRequest = { keys: string[]; note?: string; ttl_minutes?: number /* 5–43200, default 10080 */; answers?: number /* 1–10, default 1 */ };
