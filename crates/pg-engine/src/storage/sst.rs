@@ -596,6 +596,22 @@ pub struct SstWriter {
     /// whether one was (format 5).
     colblocks: bool,
     wrote_cols: bool,
+    /// (The last field: dropped after `out`, whose buffer goes to the file first.)
+    tmp: Unfinished,
+}
+
+/// A writer's file while it is written (`<id>.tmp`), removed when the writer goes without
+/// `finish` having renamed it: on an error (a full disk's) as on `abandon`. Left behind, each
+/// failed flush, compaction or big commit kept what it had written until the store was opened
+/// again: on a full disk, the space the next attempt needs.
+struct Unfinished(Option<PathBuf>);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = super::durable::remove_file(&p);
+        }
+    }
 }
 
 /// A file with fewer bytes of blocks than this gets no dictionary (its blocks are plain zstd).
@@ -794,6 +810,7 @@ impl SstWriter {
             stretched: false,
             colblocks: false,
             wrote_cols: false,
+            tmp: Unfinished(Some(tmp)),
         })
     }
 
@@ -1293,15 +1310,15 @@ impl SstWriter {
         }
         self.out.write_all(&footer)?;
         self.offset += footer.len() as u64;
-        let file = self
-            .out
-            .into_inner()
-            .map_err(|e| internal(format!("flush sst: {e}")))?;
+        // (The buffer's last bytes: a full disk's ENOSPC here is 53100 as any other write's,
+        // not an internal error.)
+        let file = self.out.into_inner().map_err(|e| crate::error::Error::from(e.into_error()))?;
         if self.sync {
             super::fileio::sync(|| file.sync_all())?;
         }
         super::fileio::wrote_sst(self.offset);
         super::durable::rename(&self.path.with_extension("tmp"), &self.path)?;
+        self.tmp.0 = None;
         Ok(SstMeta {
             id: self.id,
             size: self.offset,
@@ -1372,8 +1389,9 @@ impl SstWriter {
         Ok(bloom)
     }
 
-    pub fn abandon(self) {
-        let _ = super::durable::remove_file(&self.path.with_extension("tmp"));
+    pub fn abandon(mut self) {
+        // (The file goes here, before the buffer's last bytes are dropped with the writer.)
+        self.tmp = Unfinished(None);
     }
 }
 

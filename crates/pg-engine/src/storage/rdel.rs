@@ -223,10 +223,25 @@ impl Store {
                 .map(|s| s.meta.id)
                 .collect();
             let mut replaced: HashMap<u64, Vec<Arc<SstReader>>> = HashMap::new();
+            // (Files written again go with a collection that fails, a full disk's: no
+            // manifest names them, and each attempt's stayed until the store was opened again.)
+            let undo = |replaced: &HashMap<u64, Vec<Arc<SstReader>>>| replaced.values().flatten().for_each(|s| s.mark_obsolete());
             for f in &view.l1 {
-                if !gone.contains(&f.meta.id) && holds_covered(f, &live)? {
-                    replaced.insert(f.meta.id, self.rewrite_without(f, &live, horizon)?);
+                if gone.contains(&f.meta.id) {
+                    continue;
                 }
+                let out = match holds_covered(f, &live) {
+                    Ok(true) => self.rewrite_without(f, &live, horizon),
+                    Ok(false) => continue,
+                    Err(e) => Err(e),
+                };
+                match out {
+                    Ok(out) => replaced.insert(f.meta.id, out),
+                    Err(e) => {
+                        undo(&replaced);
+                        return Err(e);
+                    }
+                };
             }
             if !gone.is_empty() || !replaced.is_empty() {
                 let mut l1: Vec<Arc<SstReader>> = Vec::new();
@@ -238,11 +253,19 @@ impl Store {
                     }
                 }
                 let mut m = self.manifest.lock();
-                m.l0.retain(|x| !gone.contains(&x.id));
+                // (The store's manifest changes once the file's has: `Store::flush_all`.)
+                let mut next = m.clone();
+                next.l0.retain(|x| !gone.contains(&x.id));
                 // (Only compaction and this change L1, under `bg`: the view's is the manifest's.)
-                m.l1 = l1.iter().map(|s| s.meta.clone()).collect();
-                m.next_id = self.next_id.load(Ordering::Relaxed);
-                write_manifest(&self.dir, &m)?;
+                next.l1 = l1.iter().map(|s| s.meta.clone()).collect();
+                next.next_id = self.next_id.load(Ordering::Relaxed);
+                if let Err(u) = write_manifest(&self.dir, &next) {
+                    if u.old {
+                        undo(&replaced);
+                    }
+                    return Err(u.error);
+                }
+                *m = next;
                 let mut v = self.view.write();
                 *v = Arc::new(View {
                     mem: v.mem.clone(),
@@ -321,7 +344,10 @@ impl Store {
             return Ok(Vec::new());
         }
         let meta = w.finish()?;
-        Ok(vec![Arc::new(SstReader::open(&self.dir, meta, self.opts.cache.clone())?)])
+        let r = SstReader::open(&self.dir, meta, self.opts.cache.clone()).inspect_err(|_| {
+            let _ = super::durable::remove_file(&super::sst::sst_path(&self.dir, id));
+        })?;
+        Ok(vec![Arc::new(r)])
     }
 }
 

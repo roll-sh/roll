@@ -6,6 +6,13 @@
 //! may have written some of its cache before the power went.) Whatever is under `<root>` when
 //! the process starts counts as durable.
 //!
+//! A full disk, likewise: with `ROLL_ENOSPC_AT=<n>` too, the recorded operations that take
+//! space (a write past its file's end, a file or directory made, a rename) fail with ENOSPC
+//! from the nth on, until `free_space` (with `ROLL_ENOSPC_ONCE`: the nth alone; a write then
+//! gets its first half in, as a write the disk filled under does). A write into space the file
+//! already has takes none: a real full disk doesn't fail it. `space_ops` counts them, so a test
+//! can fill the disk at each point of a fixed workload.
+//!
 //! The shadow holds, per file id, `f<id>` (its bytes as of its last fsync), `p<id>` (its writes
 //! since, numbered) and `a<id>` (the number of the last write an fsync covered); per directory
 //! id, `d<id>` (its entries as of its last fsync) and `c<id>` (its entries now), as
@@ -37,6 +44,12 @@ struct State {
     /// (`ROLL_POWERLOSS_AT`): a test can cut the power at each point of a fixed workload.
     ops: u64,
     die_at: Option<u64>,
+    /// The full disk (`ROLL_ENOSPC_AT`): operations that take space so far, the one they fail
+    /// from, whether that one alone does (`ROLL_ENOSPC_ONCE`), and how many have failed.
+    space_ops: u64,
+    full_at: Option<u64>,
+    full_once: bool,
+    refused: u64,
 }
 
 static STATE: OnceLock<Option<Mutex<State>>> = OnceLock::new();
@@ -81,7 +94,22 @@ impl State {
         std::fs::create_dir_all(&shadow)?;
         std::fs::create_dir_all(&root)?;
         let die_at = std::env::var("ROLL_POWERLOSS_AT").ok().and_then(|v| v.parse().ok());
-        let mut s = State { root: root.clone(), shadow, next: 1, dirs: HashMap::new(), writes: HashMap::new(), applied: HashMap::new(), ops: 0, die_at };
+        let full_at = std::env::var("ROLL_ENOSPC_AT").ok().and_then(|v| v.parse().ok());
+        let full_once = std::env::var_os("ROLL_ENOSPC_ONCE").is_some();
+        let mut s = State {
+            root: root.clone(),
+            shadow,
+            next: 1,
+            dirs: HashMap::new(),
+            writes: HashMap::new(),
+            applied: HashMap::new(),
+            ops: 0,
+            die_at,
+            space_ops: 0,
+            full_at,
+            full_once,
+            refused: 0,
+        };
         s.scan(&root, 0)?;
         Ok(s)
     }
@@ -137,6 +165,18 @@ impl State {
             // SAFETY: kill(2) of this process.
             unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
         }
+    }
+
+    /// One more operation that takes space, about to happen: whether the full disk fails it.
+    fn refuses(&mut self) -> bool {
+        self.space_ops += 1;
+        let full = match self.full_at {
+            Some(at) if self.full_once => self.space_ops == at,
+            Some(at) => self.space_ops >= at,
+            None => false,
+        };
+        self.refused += full as u64;
+        full
     }
 
     fn new_id(&mut self) -> u64 {
@@ -208,12 +248,43 @@ pub fn ops() -> u64 {
     state().map_or(0, |s| s.ops)
 }
 
+/// The operations that take space so far (`ROLL_ENOSPC_AT` counts them), and how many of
+/// them the full disk has failed.
+pub fn space_ops() -> (u64, u64) {
+    state().map_or((0, 0), |s| (s.space_ops, s.refused))
+}
+
+/// There is space again: no operation fails from here on.
+pub fn free_space() {
+    if let Some(mut s) = state() {
+        s.full_at = None;
+    }
+}
+
+fn full() -> io::Error {
+    io::Error::from_raw_os_error(libc::ENOSPC)
+}
+
+/// A write of `len` bytes at `off` to file `id`, about to happen, its file `size` bytes long:
+/// the bytes of it a full disk lets in (none: all of them; the write then fails with ENOSPC).
+pub(super) fn room(id: Option<u64>, off: u64, len: usize, size: impl FnOnce() -> io::Result<u64>) -> io::Result<Option<usize>> {
+    let (Some(_), Some(mut s)) = (id, id.and_then(|_| state())) else { return Ok(None) };
+    if len == 0 || off + len as u64 <= size()? || !s.refuses() {
+        return Ok(None);
+    }
+    Ok(Some(if s.full_once { len / 2 } else { 0 }))
+}
+
 /// `DFile::open`: the file's id (none when it isn't recorded).
 pub(super) fn open(path: &Path, truncate: bool, f: impl FnOnce() -> io::Result<File>) -> io::Result<(File, Option<u64>)> {
     let Some(mut s) = state() else { return Ok((f()?, None)) };
     let p = norm(path);
     let Some((parent, name)) = s.split(&p) else { return Ok((f()?, None)) };
     s.tick();
+    // (A new file takes space; one that is there is opened.)
+    if !s.dirs[&parent].1.contains_key(&name) && s.refuses() {
+        return Err(full());
+    }
     let file = f()?;
     let id = match s.dirs[&parent].1.get(&name) {
         Some(&(id, false)) => id,
@@ -310,6 +381,15 @@ pub(super) fn dir_synced(dir: &Path, f: impl FnOnce() -> io::Result<()>) -> io::
 pub(super) fn change<T>(what: Change<'_>, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     let Some(mut s) = state() else { return f() };
     s.tick();
+    // (A rename takes a directory entry, as the directories made do.)
+    let takes = match what {
+        Change::Rename(_, to) => s.split(&norm(to)).is_some(),
+        Change::MakeDirs(path) => norm(path).starts_with(&s.root) && !s.dirs.contains_key(&norm(path)),
+        Change::Remove(_) => false,
+    };
+    if takes && s.refuses() {
+        return Err(full());
+    }
     match what {
         Change::Rename(from, to) => {
             let (from, to) = (norm(from), norm(to));

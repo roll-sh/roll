@@ -1066,6 +1066,227 @@ fn power_cut_at_every_point() {
     }
 }
 
+/// The disk full at every point of a fixed store workload, then a power cut: each operation
+/// of the store's that takes space (a write past its file's end, a file made, a rename) fails
+/// with ENOSPC in turn (`ROLL_ENOSPC_AT`), through commits (group commits and ones written
+/// under the commit lock) in rotating WAL files, flushes, compactions, files marked and written
+/// again, and commits big enough to go in as SSTs of their own. Three runs per point: the disk
+/// stays full and the process dies two steps later; that one operation alone fails, half its
+/// write in, and the run goes on to a clean close; the disk stays full for four steps, then has
+/// space again, and the run goes on and dies at its end. The full-disk contract, at the store:
+/// a step fails with 53100 and nothing else, and only while the disk is full; a commit
+/// that failed is not there and one acknowledged is, whole, while it runs and after the power
+/// cut; once there is space every step succeeds.
+#[cfg(feature = "powerloss")]
+#[test]
+fn power_cut_after_a_full_disk_at_every_point() {
+    use pg_engine::storage::{Store, StoreOptions, powerloss};
+    const COMMITS: u64 = 60;
+    let opts = || StoreOptions { memtable_bytes: 16 << 10, background: false, target_file_bytes: 4 << 10, ..Default::default() };
+    // (As `power_cut_at_every_point`'s: commit 50 deletes the first key of each of commits
+    // 0..20, marked dead in their L1 files, which are written again after commit 55.)
+    let keys = |i: u64| -> Vec<Vec<u8>> { (0..if i % 25 == 24 { 10 } else { 2 }).map(|k| format!("{i:04}-{k}").into_bytes()).collect() };
+    let deletes = 50u64;
+    // Commit `i` as the data shows it: there whole, not there, or partly (never right).
+    // `deleted`: commit `deletes` is there, so the first key of commits before 20 isn't.
+    let there = |s: &Store, i: u64, deleted: bool| -> Result<bool, String> {
+        let ts = s.visible_ts();
+        let have: Vec<bool> = keys(i).iter().map(|k| s.get(k, ts).unwrap().is_some()).collect();
+        let rest = if i < 20 && deleted { &have[1..] } else { &have[..] };
+        match (rest.iter().all(|&h| h), rest.iter().all(|&h| !h)) {
+            (true, _) if i < 20 && deleted && have[0] => Err(format!("commit {i}'s first key is there, deleted by commit {deletes}: {have:?}")),
+            (true, _) => Ok(true),
+            (_, true) => Ok(false),
+            _ => Err(format!("commit {i} is partly there: {have:?}")),
+        }
+    };
+    // Every commit against what its step reported (`acked`, `failed`; others weren't tried).
+    let check = |s: &Store, what: &str, acked: &[u64], failed: &[u64]| {
+        let deleted = acked.contains(&deletes);
+        for i in 0..COMMITS {
+            let is = there(s, i, deleted).unwrap_or_else(|e| panic!("{what}: {e}"));
+            // (A commit before 20 whose only key left was deleted reads as not there.)
+            let want = acked.contains(&i);
+            assert_eq!(is, want, "{what}: commit {i} is {}, and was {}", if is { "there" } else { "not there" }, if want { "acknowledged" } else if failed.contains(&i) { "reported failed" } else { "never made" });
+        }
+    };
+    if let Ok(dir) = std::env::var("FULL_EVERY_CHILD") {
+        let mode = std::env::var("FULL_EVERY_MODE").unwrap_or_default();
+        let s = match Store::open(&Path::new(&dir).join("db"), opts()) {
+            Ok(s) => s,
+            // (The disk full before the store's first files are made: there is no store.)
+            Err(e) => {
+                assert_eq!(e.code, "53100", "opening the store: {e:?}");
+                assert!(powerloss::space_ops().1 > 0, "opening the store with the disk not full: {e:?}");
+                return;
+            }
+        };
+        let (mut acked, mut failed) = (Vec::new(), Vec::new());
+        // Steps since the disk first refused something (none: it hasn't), and whether there
+        // is space again.
+        let (since, freed) = (std::cell::Cell::new(None::<u32>), std::cell::Cell::new(false));
+        // A step's outcome: done, or failed for the full disk (53100, and the disk refused
+        // something during it).
+        let step = |what: &str, r: pg_engine::error::Result<()>, refused: u64| -> bool {
+            let now = powerloss::space_ops().1;
+            if let Err(e) = &r {
+                assert_eq!(e.code, "53100", "{what}: {e:?}");
+                assert!(now > refused, "{what} failed with the disk not full (it refused nothing during it): {e:?}");
+                assert!(!freed.get(), "{what} failed after there was space again: {e:?}");
+            }
+            if now > 0 {
+                since.set(Some(since.get().map_or(0, |n| n + 1)));
+            }
+            match (mode.as_str(), since.get()) {
+                ("free", Some(4)) => {
+                    powerloss::free_space();
+                    freed.set(true);
+                }
+                // (`ROLL_ENOSPC_ONCE`: the one operation failed, the disk was never full.)
+                ("once", Some(0)) => freed.set(true),
+                _ => {}
+            }
+            r.is_ok()
+        };
+        // Dead at the full disk, two steps after it filled (the steps' outcomes reported).
+        let die = || {
+            if mode == "die" && since.get().is_some_and(|n| n >= 2) {
+                std::io::stdout().flush().unwrap();
+                unsafe { libc::_exit(0) }
+            }
+        };
+        for i in 0..COMMITS {
+            let mut w: Vec<(Vec<u8>, Option<bytes::Bytes>)> = keys(i).into_iter().map(|k| (k, Some(vec![i as u8; 1000].into()))).collect();
+            if i == deletes {
+                w.extend((0..20).map(|i| (keys(i).swap_remove(0), None)));
+            }
+            let refused = powerloss::space_ops().1;
+            // (A group commit, or one written and fsynced under the commit lock.)
+            let r = if i % 2 == 0 { s.commit(w, |_| Ok(())) } else { s.commit_with(w, |_, _| Ok(()), |_| {}) };
+            if step(&format!("commit {i}"), r.map(|_| ()), refused) {
+                acked.push(i);
+                println!("acked {i}");
+            } else {
+                failed.push(i);
+                println!("failed {i}");
+                check(&s, &format!("after commit {i} failed"), &acked, &failed);
+            }
+            die();
+            let refused = powerloss::space_ops().1;
+            let done = match i {
+                20 | 45 => step("a flush", s.flush_memtables(), refused),
+                30 => step("a compaction", s.compact(), refused),
+                51 => step("a flush and a compaction", s.flush_memtables().and_then(|_| s.compact()), refused),
+                55 => step("writing marked files again", s.reclaim_dead(b"", b"").map(|_| ()), refused),
+                _ => true,
+            };
+            if !done {
+                check(&s, &format!("after commit {i}'s flush or compaction failed"), &acked, &failed);
+            }
+            die();
+        }
+        check(&s, "at the end", &acked, &failed);
+        println!("space {}", powerloss::space_ops().0);
+        // What the failed steps wrote is gone again (the disk had space for some steps since):
+        // no unfinished file, and no table file the manifest doesn't name.
+        if since.get().is_none() || freed.get() {
+            let db = Path::new(&dir).join("db");
+            let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(db.join("MANIFEST")).unwrap()).unwrap();
+            let named: Vec<u64> = ["l0", "l1"].iter().flat_map(|l| manifest[l].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap())).collect();
+            for e in std::fs::read_dir(&db).unwrap() {
+                let p = e.unwrap().path();
+                let id = p.file_stem().and_then(|n| u64::from_str_radix(&n.to_string_lossy(), 16).ok());
+                match p.extension().and_then(|x| x.to_str()) {
+                    Some("sst") => assert!(id.is_some_and(|id| named.contains(&id)), "{} is left, a table file the manifest doesn't name ({named:?})", p.display()),
+                    Some("tmp") => panic!("{} is left, an unfinished file", p.display()),
+                    _ => {}
+                }
+            }
+        }
+        if mode == "free" {
+            // (No close: the power goes with the WAL's commits not yet in files.)
+            std::io::stdout().flush().unwrap();
+            unsafe { libc::_exit(0) }
+        }
+        match s.close() {
+            // (The disk filled in the last steps and is full still: the close may fail too.)
+            Err(e) if since.get().is_some() && !freed.get() => assert_eq!(e.code, "53100", "the close: {e:?}"),
+            r => r.unwrap(),
+        }
+        return;
+    }
+    let run = |mode: &str, at: Option<u64>| -> String {
+        // (In memory where there is /dev/shm: each run zero-fills a megabyte per WAL file and
+        // records it again, some 30 MB, fsynced, and there are hundreds of runs.)
+        let tmp = if Path::new("/dev/shm").is_dir() { tempfile::tempdir_in("/dev/shm") } else { tempfile::tempdir() }.unwrap();
+        let (data, shadow) = (tmp.path().join("data"), tmp.path().join("shadow"));
+        let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "power_cut_after_a_full_disk_at_every_point", "--nocapture"])
+            .env("FULL_EVERY_CHILD", &data)
+            .env("FULL_EVERY_MODE", mode)
+            .env("ROLL_POWERLOSS", format!("{}:{}", data.display(), shadow.display()));
+        if let Some(n) = at {
+            c.env("ROLL_ENOSPC_AT", n.to_string());
+        }
+        if mode == "once" {
+            c.env("ROLL_ENOSPC_ONCE", "1");
+        }
+        let out = c.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let what = format!("the disk full from operation {at:?} ({mode})");
+        assert!(out.status.success(), "{what}: {}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+        let nums = |p: &str| stdout.lines().filter_map(|l| l.split(p).nth(1)?.parse::<u64>().ok()).collect::<Vec<_>>();
+        let (acked, failed) = (nums("acked "), nums("failed "));
+        // (Everything not fsynced is lost, or for the run that closed a seeded part of it.)
+        powerloss::power_cut(&data, &shadow, (mode == "once").then_some(at.unwrap_or(0))).unwrap();
+        let s = Store::open(&data.join("db"), opts()).unwrap_or_else(|e| panic!("{what}: the store doesn't open after the power cut: {e:?}"));
+        check(&s, &format!("{what}, after the power cut"), &acked, &failed);
+        stdout
+    };
+    let out = run("none", None);
+    let space: u64 = out.lines().find_map(|l| l.strip_prefix("space ")?.parse().ok()).unwrap();
+    assert!(space > 100, "only {space} operations that take space");
+    // (Each run is a process of its own with its own directory: several at a time. Every
+    // point is run, whatever the ones before it showed.)
+    let next = std::sync::atomic::AtomicU64::new(1);
+    let hit = std::sync::atomic::AtomicU64::new(0);
+    let wrong = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|t| {
+        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get().min(8)) {
+            t.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if at > space {
+                        break;
+                    }
+                    for mode in ["die", "once", "free"] {
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(mode, Some(at)))) {
+                            Ok(out) => {
+                                hit.fetch_add(out.lines().any(|l| l.starts_with("failed ")) as u64, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                                // (A run that failed itself: its own panic's message, the last one.)
+                                let lines: Vec<&str> = msg.lines().collect();
+                                let own = lines.iter().rposition(|l| l.contains("panicked at")).map_or(msg.clone(), |i| lines[i + 1..].iter().take(3).map(|l| l.trim()).collect::<Vec<_>>().join(" "));
+                                wrong.lock().unwrap().push((at, mode, own.chars().take(300).collect::<String>()));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let mut wrong = wrong.into_inner().unwrap();
+    wrong.sort();
+    let list: String = wrong.iter().map(|(at, mode, msg)| format!("  operation {at} ({mode}): {msg}\n")).collect();
+    assert!(wrong.is_empty(), "{} of {} runs failed, the disk full from an operation ('die': dead two steps later; 'once': that operation alone; 'free': space again four steps later):\n{list}", wrong.len(), 3 * space);
+    // (The points do fail commits: not every one, a flush's or a compaction's fail no commit.)
+    let hit = hit.into_inner();
+    assert!(hit > space / 2, "only {hit} of {} runs had a commit fail", 3 * space);
+    eprintln!("power_cut_after_a_full_disk_at_every_point: {space} operations take space; of {} runs {hit} had a commit fail", 3 * space);
+}
+
 /// Group commit keeps a prefix through a power cut: 8 threads commit at once, each commit
 /// taking the next number of a sequence under the commit lock (so in commit order), with rotations
 /// and flushes on the way; the power goes at a seeded moment. The numbers that survive must be

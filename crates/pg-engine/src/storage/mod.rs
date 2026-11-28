@@ -133,6 +133,42 @@ struct Compacted<'a> {
     copied: usize,
 }
 
+/// A compaction that fails (a full disk) takes the outputs it had finished along: no manifest
+/// names them, and each attempt's stayed until the store was opened again.
+impl Drop for Compacted<'_> {
+    fn drop(&mut self) {
+        for m in &self.outputs {
+            let _ = durable::remove_file(&sst::sst_path(&self.store.dir, m.id));
+        }
+    }
+}
+
+/// What a compaction made that the manifest doesn't name yet, removed again when it fails
+/// before the manifest does: its output files and the dead-entry sets it wrote (`mark_dead`).
+struct Unnamed<'a> {
+    dir: &'a Path,
+    files: Vec<u64>,
+    sets: Vec<Arc<SstReader>>,
+}
+
+impl Unnamed<'_> {
+    /// The manifest names them.
+    fn named(&mut self) {
+        self.files.clear();
+        self.sets.clear();
+    }
+}
+
+impl Drop for Unnamed<'_> {
+    fn drop(&mut self) {
+        for id in &self.files {
+            let _ = durable::remove_file(&sst::sst_path(self.dir, *id));
+        }
+        // (With its last reader.)
+        self.sets.iter().for_each(|r| r.mark_dead_obsolete());
+    }
+}
+
 impl Compacted<'_> {
     /// Entry `k` (a storage key) of an input, in key order: written, or dropped when no one
     /// reads it any more. (Called through a reference from the merge and its zipped blocks:
@@ -934,7 +970,8 @@ const DEAD_FORMAT: u32 = 3;
 /// Replace the manifest durably. The directory is fsynced first: the SSTs it names were
 /// renamed into it, and a power cut may otherwise keep the manifest's rename without theirs
 /// (renames are only ordered by a directory fsync between them; PostgreSQL's durable_rename).
-fn write_manifest(dir: &Path, m: &Manifest) -> Result<()> {
+/// On an error, `Unwritten::old` says whether the file before it is the manifest still.
+fn write_manifest(dir: &Path, m: &Manifest) -> std::result::Result<(), Unwritten> {
     let dead = m.l1.iter().chain(&m.l0).any(|s| s.dv.is_some());
     let dict = m.l1.iter().chain(&m.l0).any(|s| s.dict);
     let cols = m.l1.iter().chain(&m.l0).any(|s| s.cols);
@@ -949,10 +986,32 @@ fn write_manifest(dir: &Path, m: &Manifest) -> Result<()> {
     } else {
         serde_json::to_vec(&Manifest { format, ..m.clone() })
     }
-    .map_err(|e| internal(e.to_string()))?;
-    fileio::sync(|| durable::sync_dir(dir))?;
-    fileio::sync(|| durable::replace(&dir.join("MANIFEST"), &data, true))?;
-    Ok(())
+    .map_err(|e| Unwritten { error: internal(e.to_string()), old: true })?;
+    fileio::sync(|| durable::sync_dir(dir)).map_err(|e| Unwritten { error: e.into(), old: true })?;
+    // (`durable::replace`'s steps, one sync counted as before: the rename, then its directory.)
+    let mut renamed = false;
+    fileio::sync(|| {
+        durable::replace_atomic(&dir.join("MANIFEST"), &data)?;
+        renamed = true;
+        durable::sync_dir(dir)
+    })
+    .map_err(|e| Unwritten { error: e.into(), old: !renamed })
+}
+
+/// A manifest write that failed. `old`: the file before it is the manifest still, for
+/// certain (a full disk: the new one never got its name), so the files only the new one names
+/// can go again. Not so when the rename was made and the directory's fsync after it failed:
+/// the new one is in place and may or may not outlast a power cut, and no file either of
+/// them names may be removed (they go when the store is next opened, by the one that is there).
+struct Unwritten {
+    error: crate::error::Error,
+    old: bool,
+}
+
+impl From<Unwritten> for crate::error::Error {
+    fn from(u: Unwritten) -> Self {
+        u.error
+    }
 }
 
 impl Store {
@@ -2254,8 +2313,10 @@ impl Store {
             }
             next.last_ts = ts;
             next.next_id = self.next_id.load(Ordering::Relaxed);
-            if let Err(e) = write_manifest(&self.dir, &next) {
-                return fail(&files, e);
+            match write_manifest(&self.dir, &next) {
+                Ok(()) => {}
+                Err(u) if u.old => return fail(&files, u.error),
+                Err(u) => return Err(u.error),
             }
             *m = next;
             // (Handed out before its versions can be read: `last_assigned_ts`.)
@@ -2508,10 +2569,13 @@ impl Store {
                 Frozen::Mem(m) => m.clone(),
                 Frozen::Sst(s) => {
                     let mut m = self.manifest.lock();
-                    // (Every commit up to it is in SSTs now.)
-                    m.flushed_ts = m.flushed_ts.max(s.meta.max_ts);
-                    m.last_ts = self.visible_ts();
-                    write_manifest(&self.dir, &m)?;
+                    // (Every commit up to it is in SSTs now. The store's manifest changes
+                    // once the file's has: `write_manifest` failing leaves both as they were.)
+                    let mut next = m.clone();
+                    next.flushed_ts = next.flushed_ts.max(s.meta.max_ts);
+                    next.last_ts = self.visible_ts();
+                    write_manifest(&self.dir, &next)?;
+                    *m = next;
                     let mut v = self.view.write();
                     let imm: Vec<Frozen> = v
                         .imm
@@ -2543,7 +2607,13 @@ impl Store {
             // (Every entry discarded: no file.)
             let reader = if w.entries() > 0 {
                 let meta = w.finish()?;
-                Some(Arc::new(SstReader::open(&self.dir, meta, self.opts.cache.clone())?))
+                match SstReader::open(&self.dir, meta, self.opts.cache.clone()) {
+                    Ok(r) => Some(Arc::new(r)),
+                    Err(e) => {
+                        let _ = durable::remove_file(&sst::sst_path(&self.dir, id));
+                        return Err(e);
+                    }
+                }
             } else {
                 w.abandon();
                 None
@@ -2551,14 +2621,27 @@ impl Store {
             let flushed_ts = mem.max_ts.load(Ordering::Relaxed);
             {
                 let mut m = self.manifest.lock();
+                // (The store's manifest changes once the file's has. Changed first, a write
+                // that failed, a full disk's, left it naming a file the view doesn't have:
+                // the next flush wrote the memtable again, to a second file, and the first
+                // stayed in the manifest, out of every compaction. Opened again, the store
+                // read it as an L0 file: the versions compactions had dropped since, deleted
+                // rows among them, were back.)
+                let mut next = m.clone();
                 if let Some(r) = &reader {
-                    let at = l0_place(&m.l0, &r.meta);
-                    m.l0.insert(at, r.meta.clone());
+                    let at = l0_place(&next.l0, &r.meta);
+                    next.l0.insert(at, r.meta.clone());
                 }
-                m.flushed_ts = m.flushed_ts.max(flushed_ts);
-                m.last_ts = self.visible_ts();
-                m.next_id = self.next_id.load(Ordering::Relaxed);
-                write_manifest(&self.dir, &m)?;
+                next.flushed_ts = next.flushed_ts.max(flushed_ts);
+                next.last_ts = self.visible_ts();
+                next.next_id = self.next_id.load(Ordering::Relaxed);
+                if let Err(u) = write_manifest(&self.dir, &next) {
+                    if let (Some(r), true) = (&reader, u.old) {
+                        r.mark_obsolete();
+                    }
+                    return Err(u.error);
+                }
+                *m = next;
                 let mut v = self.view.write();
                 let imm: Vec<Frozen> = v
                     .imm
@@ -2717,6 +2800,7 @@ impl Store {
         // L1 files whose keys L0 only deletes get their dead entries marked instead of being
         // written again (`mark_dead`): they stay in place, as the files kept do.
         let mut marked: Vec<(Arc<SstReader>, Arc<SstReader>)> = Vec::new();
+        let mut unnamed = Unnamed { dir: &self.dir, files: Vec::new(), sets: Vec::new() };
         if self.opts.format >= 2 {
             let mut rewrite = Vec::with_capacity(inputs_l1.len());
             let n = kept.len();
@@ -2725,6 +2809,7 @@ impl Store {
                     Marked::Rewrite => rewrite.push(f),
                     Marked::Same => kept.push(f),
                     Marked::Dead(r) => {
+                        unnamed.sets.push(r.clone());
                         kept.push(r.clone());
                         marked.push((f, r));
                     }
@@ -2834,7 +2919,9 @@ impl Store {
                 w.abandon();
             }
         }
-        let (outputs, copied) = (out.outputs, out.copied);
+        let (outputs, copied) = (std::mem::take(&mut out.outputs), out.copied);
+        unnamed.files = outputs.iter().map(|m| m.id).collect();
+        drop(out);
         self.copied_blocks.fetch_add(copied as u64, Ordering::Relaxed);
         let mut readers = outputs
             .iter()
@@ -2850,14 +2937,24 @@ impl Store {
                 .chain(inputs_l1.iter())
                 .map(|s| s.meta.id)
                 .collect();
-            m.l0.retain(|s| !input_ids.contains(&s.id));
+            // (The store's manifest changes once the file's has, as a flush's: `flush_all`.)
+            let mut next = m.clone();
+            next.l0.retain(|s| !input_ids.contains(&s.id));
             let mut l1: Vec<Arc<SstReader>> = view.l1[..first].to_vec();
             l1.extend(readers);
             l1.extend(view.l1[last..].iter().cloned());
             // (Only compaction changes L1, under `bg`: the view's is the manifest's.)
-            m.l1 = l1.iter().map(|s| s.meta.clone()).collect();
-            m.next_id = self.next_id.load(Ordering::Relaxed);
-            write_manifest(&self.dir, &m)?;
+            next.l1 = l1.iter().map(|s| s.meta.clone()).collect();
+            next.next_id = self.next_id.load(Ordering::Relaxed);
+            if let Err(u) = write_manifest(&self.dir, &next) {
+                // (In place after all, if not for certain to stay: its files stay.)
+                if !u.old {
+                    unnamed.named();
+                }
+                return Err(u.error);
+            }
+            *m = next;
+            unnamed.named();
             let mut v = self.view.write();
             let l0: Vec<_> =
                 v.l0.iter()
@@ -3069,11 +3166,11 @@ impl Store {
         let mut next = m.clone();
         next.l1 = l1.iter().map(|s| s.meta.clone()).collect();
         next.next_id = self.next_id.load(Ordering::Relaxed);
-        if let Err(e) = write_manifest(&self.dir, &next) {
-            for o in &outputs {
+        if let Err(u) = write_manifest(&self.dir, &next) {
+            for o in outputs.iter().filter(|_| u.old) {
                 o.mark_obsolete();
             }
-            return Err(e);
+            return Err(u.error);
         }
         *m = next;
         *vw = Arc::new(View { mem: vw.mem.clone(), imm: vw.imm.clone(), l0: vw.l0.clone(), l1, rdels: vw.rdels.clone() });
@@ -3220,6 +3317,13 @@ impl Store {
         m.last_ts = self.visible_ts();
         write_manifest(&self.dir, &m)?;
         Ok(())
+    }
+
+    /// Whether its background thread is at work (a flush, a compaction, a collection of
+    /// deleted ranges), for tests that need the files to stay as they are.
+    #[doc(hidden)]
+    pub fn background_running(&self) -> bool {
+        self.bg_running.load(Ordering::Acquire)
     }
 
     /// Total bytes in SSTs and memtables (for metering).

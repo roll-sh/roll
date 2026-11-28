@@ -42,6 +42,13 @@ impl DFile {
     }
 
     pub fn write_all_at(&self, buf: &[u8], off: u64) -> io::Result<()> {
+        // (A test's full disk: the part of the write it lets in, and ENOSPC.)
+        #[cfg(feature = "powerloss")]
+        if let Some(n) = pl::room(self.id, off, buf.len(), || Ok(self.file.metadata()?.len()))? {
+            self.file.write_all_at(&buf[..n], off)?;
+            pl::wrote(self.id, off, &buf[..n]);
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
         self.file.write_all_at(buf, off)?;
         #[cfg(feature = "powerloss")]
         pl::wrote(self.id, off, buf);
@@ -73,6 +80,12 @@ impl Write for DFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         #[cfg(feature = "powerloss")]
         let off = io::Seek::stream_position(&mut self.file)?;
+        #[cfg(feature = "powerloss")]
+        if let Some(n) = pl::room(self.id, off, buf.len(), || Ok(self.file.metadata()?.len()))? {
+            self.file.write_all(&buf[..n])?;
+            pl::wrote(self.id, off, &buf[..n]);
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
         let n = self.file.write(buf)?;
         #[cfg(feature = "powerloss")]
         pl::wrote(self.id, off, &buf[..n]);
@@ -164,14 +177,20 @@ fn replace_with(path: &Path, data: &[u8], sync_file: bool, sync_parent: bool) ->
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = Path::new(&tmp);
-    {
+    let write = || {
         let mut f = DFile::create(tmp)?;
         f.write_all(data)?;
         if sync_file {
             f.sync_all()?;
         }
+        Ok(())
+    };
+    // (What a write that failed got in, a full disk's, goes again: it stayed until the file
+    // was next replaced.)
+    if let Err(e) = write().and_then(|_| rename(tmp, path)) {
+        let _ = remove_file(tmp);
+        return Err(e);
     }
-    rename(tmp, path)?;
     match path.parent() {
         Some(dir) if sync_parent => sync_dir(dir),
         _ => Ok(()),

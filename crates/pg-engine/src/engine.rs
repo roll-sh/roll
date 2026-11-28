@@ -1972,6 +1972,13 @@ impl Engine {
         self.open.lock().dbs.len()
     }
 
+    /// Whether an open database's store is flushing or compacting in the background
+    /// (`Store::background_running`).
+    #[doc(hidden)]
+    pub fn background_running_for_test(&self) -> bool {
+        self.opened_databases().iter().any(|db| db.store.background_running())
+    }
+
     /// pgss_shmem_shutdown, the postmaster's exit callback: pg_stat_statements' file, with
     /// pg_stat_statements.save (sighup) as the server has it now, the command line's or the
     /// configuration files'. At a clean shutdown and at an immediate one (the postmaster

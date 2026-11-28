@@ -17,7 +17,9 @@
 #   tests    golden, wire, wire_waits, the binaries the diff maps to, and the lib's unit tests when
 #            a changed source file has some
 #   crash    when storage, WAL or commit paths changed: crash_random seeds 1-3 x 2 rounds, then
-#            one power cut case (power_cut_at_every_point, built `--features powerloss`); with
+#            two power cut cases (power_cut_at_every_point, and the disk full at every point
+#            before the cut, power_cut_after_a_full_disk_at_every_point; built `--features
+#            powerloss`); with
 #            QC_PGO also tools/crash-binary.py against <QC_PGO>/roll-engine (seed 1, 7 rounds:
 #            SIGKILLs of the shipped binary under concurrent writes, ~1-2 min)
 #   checked  with QC_CHECKED=1: the tests step's binaries again, built `--profile verify-checked`
@@ -124,7 +126,7 @@ tests_for() {
     crates/pg-engine/src/storage/*|crates/pg-engine/src/txn/*|crates/pg-engine/src/engine.rs)
       echo CRASH crash_bulk crash_ctids crash_async_commit crash_unlogged storage_format \
         storage_linked_gc storage_read_once storage_upgrade_batches toast_storage compact_locks \
-        drop_storage index_key_format twophase txn_spill app_concurrency ;;
+        drop_storage index_key_format twophase txn_spill app_concurrency disk_full ;;
     crates/pg-engine/src/catalog/btsim*|crates/pg-engine/src/catalog/heapsim*|crates/pg-engine/src/exec/sizing*|crates/pg-engine/src/catalog/relsize.rs)
       echo models_kept big_tables heap_order_scan kept_plans ;;
     crates/pg-engine/src/catalog/*) echo catalog_format catalog_storage catalog_lazy_snapshot ddl_scaling poisoned_caches models_kept session_state ;;
@@ -332,13 +334,15 @@ if [ $CRASH = 1 ]; then
   [ -n "$(bin crash_random@power)" ] || fail crash "$t" "powerloss build: $(grep -m1 -E '^error' "$D/build-power.log")"
   run crash_random@power --exact power_cut_at_every_point >>"$D/crash.log" 2>&1 ||
     fail crash "$t" "power_cut_at_every_point: $(grep 'panicked' "$D/crash.log" | tail -1)"
+  run crash_random@power --exact power_cut_after_a_full_disk_at_every_point >>"$D/crash.log" 2>&1 ||
+    fail crash "$t" "power_cut_after_a_full_disk_at_every_point: $(grep -A1 'panicked' "$D/crash.log" | tail -1)"
   BIN=
   if [ -n "$PGOCFG" ]; then
     python3 -I "$TOOLS/crash-binary.py" "$QC_PGO/roll-engine" --seed 1 >"$D/crash-binary.log" 2>&1 ||
       fail crash "$t" "crash-binary.py: $(grep -m1 -A1 'FAILED' "$D/crash-binary.log" | tr '\n' ' ') (log: $D/crash-binary.log)"
     BIN=", crash-binary.py seed 1 ($(tail -1 "$D/crash-binary.log" | sed 's/^crash-binary: //'))"
   fi
-  line crash ok "$t" "seeds 1-3 x 2 rounds, power_cut_at_every_point${CR#crash_random}$BIN${STALE:-}"
+  line crash ok "$t" "seeds 1-3 x 2 rounds, power_cut_at_every_point, power_cut_after_a_full_disk_at_every_point${CR#crash_random}$BIN${STALE:-}"
 fi
 if [ -n "${QC_CHECKED:-}" ]; then
   t=$(now); : >"$D/checked.log"
