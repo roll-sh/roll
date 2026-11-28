@@ -63,21 +63,50 @@ For a new page:
 Buttons that are working (`Saving…`, `Deploying…`) keep their text: that is an action's state, not
 loading.
 
+## The project page
+
+- **An empty project** shows one list of what it can run (`workspace/add-list.tsx`, Railway's
+  "What can we help with?"):
+  - search;
+  - "Deploy your code": a service, or a template;
+  - "Databases and storage";
+  - "Secrets and variables", with its three environments.
+
+  A folder dropped below the list deploys it. "Add" in the header opens the same list as a menu,
+  which also offers resources that are in no project yet.
+- **The project's views** are one set of tabs (`workspace/project-tabs.tsx`): Canvas, Secrets,
+  Previews, Logs, Metrics and Members. They show the same on the canvas and on the secrets page,
+  so secrets are always one click away. Below `md` they're one native select, so the header's
+  buttons stay in reach on a phone.
+- **The header** holds those tabs, an icon to show previews on the canvas, Agents, Add and the
+  settings gear. It no longer has a separate Secrets button or a second "Previews" button.
+- **No footer strip.** Its counts and spend repeated the sidebar.
+- **The sidebar's usage card** is two lines: the month, its spend and the projection, then the
+  month's meter.
+
+
+## The New agent popup (#1322)
+
+- One surface, the composer's own: `Composer` takes `bare` and draws no frame of its own.
+- The title, the text and the controls start on one left edge (16 px).
+- Every footer control shares one style (`CONTROL` in `composer.tsx`, T3's `ComposerControl`).
+- Worktree is a pressed chip (still `role="switch"`).
+- The key hints are a footer bar flush with the bottom edge, on one line.
+
+## The Horizon mark before hydration (#1326)
+
+`HorizonMark` shows the static mark (its text colour masked by `horizonSvg()`) until its canvas
+draws the first frame, so the logo is there in the server's HTML.
+
 ## Next
 
 Ranked; the top item is in progress.
 
-1. **The project page**: the empty state and the frame.
-   - One obvious first action.
-   - Secrets and environments easy to find.
-   - Less in the header: the `Previews` tab and the `Previews` toggle are both there today.
-   - The footer strip and the usage card.
-2. **The New agent popup**: spacing, one control height, the title row's pickers, the key hints.
-3. **The Horizon mark before hydration**: it's a canvas, so it's blank until the client's
-   JavaScript runs. Render the static mark (`horizonSvg`) under the canvas until its first frame.
-4. **Product detail pages**: replace the remaining tab-level "Loading…" lines with `Loaded` and
+1. **Product detail pages**: replace the remaining tab-level "Loading…" lines with `Loaded` and
    skeletons, page by page as each product's thread touches them:
    - redis, nosql and search databases;
    - storage buckets;
    - apps services;
    - code repos.
+2. **The canvas prompt bar and the thread composer** after the launcher's pass: check that
+   they line up with the launcher's footer control style on real threads.
