@@ -6572,9 +6572,11 @@ impl DeleteNode {
                 _ => None,
             }
         });
-        let mut left = |key: &[u8], bytes: Option<&[u8]>| match rewriting.borrow_mut().as_mut() {
-            Some(w) => w.keep(key, bytes),
-            None => Ok(()),
+        let mut left = |key: &[u8], bytes: Option<&[u8]>| {
+            if let Some(w) = rewriting.borrow_mut().as_mut() {
+                w.keep(key, bytes);
+            }
+            Ok(())
         };
         let rest: Option<super::Rest<'_>> = if rewriting.borrow().is_some() { Some(&mut left) } else { None };
         let r = source.each_keyed(
@@ -6605,7 +6607,7 @@ impl DeleteNode {
             Some(()) => {
                 self.delete_batch(&mut bulk, &rewriting, ctx)?;
                 if let Some(w) = rewriting.into_inner() {
-                    self.rewrite = w.finish()?;
+                    self.rewrite = w.finish();
                 }
                 Ok(true)
             }

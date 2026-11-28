@@ -5,7 +5,9 @@
 //!
 //! The scan hands each row it keeps, as stored, to a `Rewrite`, which writes them as the
 //! files a compaction would (`Store::sst_writer`: L1's blocks, dictionary and filter), every
-//! row at one version, the statement's snapshot. The transaction holds the files
+//! row at one version, the statement's snapshot. The writing is a thread's of its own
+//! (`Writer`: the compaction's was the store's background thread's), fed a megabyte of rows
+//! at a time, so the statement takes about as long as its scan did. The transaction holds the files
 //! (`Prepared`) and gives them to the store with its commit (`Store::commit_sorted`), which
 //! puts them in the place of the files the scan read and of the commit's deletions of those
 //! rows (`Store::install_rewrites`, where a compaction would merge them: under `bg`, once
@@ -94,10 +96,125 @@ pub struct Rewrite {
     seen: (u64, u64),
     held: Vec<u8>,
     held_ends: Vec<(u32, u32)>,
-    writer: Option<SstWriter>,
-    outputs: Vec<SstMeta>,
-    key: Vec<u8>,
+    writer: Option<Writer>,
     last: Vec<u8>,
+}
+
+/// The rows a `Writer`'s batch holds before it goes to the thread.
+const BATCH: usize = 1 << 20;
+
+/// A rewrite's files being written by a thread of their own: rows go to it in batches (each
+/// row its key's and value's lengths, then both), a few waiting at most (the scan waits for
+/// the writer past that).
+struct Writer {
+    batch: Vec<u8>,
+    to: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    thread: Option<std::thread::JoinHandle<Result<Vec<SstMeta>>>>,
+    /// Told to stop: it removes what it wrote.
+    stop: Arc<AtomicBool>,
+}
+
+impl Writer {
+    fn start(store: &Arc<Store>, snap: u64) -> Option<Writer> {
+        let (to, from) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (store, stopped) = (store.clone(), stop.clone());
+        let thread = std::thread::Builder::new().name("roll-rewrite".into()).spawn(move || write_rows(&store, snap, from, &stopped)).ok()?;
+        Some(Writer { batch: Vec::with_capacity(BATCH), to: Some(to), thread: Some(thread), stop })
+    }
+
+    /// One more row. False: the thread is gone (it failed).
+    fn push(&mut self, key: &[u8], value: &[u8]) -> bool {
+        self.batch.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        self.batch.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        self.batch.extend_from_slice(key);
+        self.batch.extend_from_slice(value);
+        self.batch.len() < BATCH || self.send()
+    }
+
+    fn send(&mut self) -> bool {
+        let batch = std::mem::replace(&mut self.batch, Vec::with_capacity(BATCH));
+        self.to.as_ref().is_some_and(|to| to.send(batch).is_ok())
+    }
+
+    /// The rows are all in: the files (an error: none, and what it wrote is gone).
+    fn finish(mut self) -> Result<Vec<SstMeta>> {
+        if !self.batch.is_empty() && !self.send() {
+            self.stop.store(true, Ordering::Release);
+        }
+        self.join()
+    }
+
+    fn join(&mut self) -> Result<Vec<SstMeta>> {
+        self.to = None;
+        match self.thread.take().map(std::thread::JoinHandle::join) {
+            Some(Ok(r)) => r,
+            _ => Err(internal("a rewrite's writer ended")),
+        }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            self.stop.store(true, Ordering::Release);
+            let _ = self.join();
+        }
+    }
+}
+
+/// A `Writer`'s thread: the rows of each batch `from` gives, at version `snap`, into files of
+/// the store's (as a compaction's outputs: a new one past the target size, each key once, so
+/// a file may end after any of them), until the sender is gone. `stop` set, or an error:
+/// nothing is left of them.
+fn write_rows(store: &Arc<Store>, snap: u64, from: std::sync::mpsc::Receiver<Vec<u8>>, stop: &AtomicBool) -> Result<Vec<SstMeta>> {
+    let mut w: Option<SstWriter> = None;
+    let mut outputs = Vec::new();
+    let write = |w: &mut Option<SstWriter>, outputs: &mut Vec<SstMeta>| -> Result<()> {
+        let (version, mut key) = ((!snap).to_be_bytes(), Vec::new());
+        for batch in from.iter() {
+            let mut at = 0;
+            while at < batch.len() && !stop.load(Ordering::Acquire) {
+                let len = |at: usize| u32::from_le_bytes([batch[at], batch[at + 1], batch[at + 2], batch[at + 3]]) as usize;
+                let (k, v) = (len(at), len(at + 4));
+                at += 8;
+                key.clear();
+                key.extend_from_slice(&batch[at..at + k]);
+                key.extend_from_slice(&version);
+                if w.is_none() {
+                    // (Its id is taken as a compaction's output takes one; the file is no part
+                    // of the store until the manifest names it, and goes at the next open if
+                    // it never does.)
+                    *w = Some(store.sst_writer(store.next_id.fetch_add(1, Ordering::Relaxed), true)?);
+                }
+                let f = w.as_mut().expect("a writer");
+                f.add(&key, Some(&batch[at + k..at + k + v]))?;
+                at += k + v;
+                if f.approx_size() >= store.opts.target_file_bytes {
+                    outputs.push(w.take().expect("a writer").finish()?);
+                }
+            }
+        }
+        if stop.load(Ordering::Acquire) {
+            return Err(internal("a rewrite stopped"));
+        }
+        match w.take() {
+            Some(f) if f.entries() > 0 => outputs.push(f.finish()?),
+            Some(f) => f.abandon(),
+            None => {}
+        }
+        Ok(())
+    };
+    match write(&mut w, &mut outputs) {
+        Ok(()) => Ok(outputs),
+        Err(e) => {
+            if let Some(f) = w {
+                f.abandon();
+            }
+            remove_outputs(store, &mut outputs);
+            Err(e)
+        }
+    }
 }
 
 impl Store {
@@ -204,8 +321,6 @@ impl Store {
             held: Vec::new(),
             held_ends: Vec::new(),
             writer: None,
-            outputs: Vec::new(),
-            key: Vec::new(),
             last: Vec::new(),
         }))
     }
@@ -226,7 +341,8 @@ impl Rewrite {
         self.state = State::Off;
         self.held = Vec::new();
         self.held_ends = Vec::new();
-        self.remove();
+        // (Its thread told to stop, and waited for: the files are gone when this returns.)
+        self.writer = None;
     }
 
     /// `n` more rows the statement deleted (each locked unchanged since the snapshot).
@@ -247,18 +363,17 @@ impl Rewrite {
     }
 
     /// A row the statement keeps: its key and stored bytes, the scan's rows in key order.
-    /// (None: one the scan can't give as stored; the rewrite stops.)
-    pub fn keep(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+    /// (None: one the scan can't give as stored; the rewrite stops. So it does when its
+    /// files can't be written: the statement goes on without it.)
+    pub fn keep(&mut self, key: &[u8], value: Option<&[u8]>) {
         if !self.on() {
-            return Ok(());
+            return;
         }
         let Some(value) = value else {
-            self.stop("a row not as stored, or a scan of a part");
-            return Ok(());
+            return self.stop("a row not as stored, or a scan of a part");
         };
         if key <= self.last.as_slice() || key < self.start.as_slice() || key >= self.end.as_slice() {
-            self.stop("a row out of order");
-            return Ok(());
+            return self.stop("a row out of order");
         }
         self.last.clear();
         self.last.extend_from_slice(key);
@@ -270,19 +385,18 @@ impl Rewrite {
                 self.held.extend_from_slice(value);
                 self.held_ends.push((k, self.held.len() as u32));
             }
-            _ => self.write(key, value)?,
+            _ => self.write(key, value),
         }
         if self.kept + self.gone - self.seen.0 - self.seen.1 >= self.window {
-            self.look()?;
+            self.look();
         }
-        Ok(())
     }
 
     /// Once every `window` rows: the first time, whether to write at all (the rows deleted so
     /// far at the rate that makes the compaction due, and as many in all as it takes); after
     /// that, whether to go on (the last rows deleted at half that rate, unless it is due
     /// already).
-    fn look(&mut self) -> Result<()> {
+    fn look(&mut self) {
         let (kept, gone) = (self.kept - self.seen.0, self.gone - self.seen.1);
         self.seen = (self.kept, self.gone);
         let (n, d) = self.due();
@@ -290,88 +404,73 @@ impl Rewrite {
             State::Sampling => {
                 let all = kept + gone;
                 if gone * d < all * n || ((gone * self.per_row) as u128 * self.rows as u128) < (self.min as u128 * all as u128) {
-                    self.stop("too few rows deleted for the compaction");
-                    return Ok(());
+                    return self.stop("too few rows deleted for the compaction");
                 }
-                self.start_writing()
+                self.start_writing();
             }
             State::Writing => {
                 if !self.sure() && gone * d * 2 < (kept + gone) * n {
                     self.stop("the deletions ended before the compaction was due");
                 }
-                Ok(())
             }
-            State::Off => Ok(()),
+            State::Off => {}
         }
     }
 
-    fn start_writing(&mut self) -> Result<()> {
+    /// Its writer's thread started, and the rows held given to it.
+    fn start_writing(&mut self) {
+        self.writer = Writer::start(&self.store, self.snap);
+        if self.writer.is_none() {
+            return self.stop("no thread for its writer");
+        }
         self.state = State::Writing;
         let (held, ends) = (std::mem::take(&mut self.held), std::mem::take(&mut self.held_ends));
         let mut at = 0;
         for (k, e) in ends {
-            self.write(&held[at..k as usize], &held[k as usize..e as usize])?;
+            self.write(&held[at..k as usize], &held[k as usize..e as usize]);
             at = e as usize;
         }
-        Ok(())
     }
 
-    fn write(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        if self.writer.is_none() {
-            // (Its id is taken as a compaction's output takes one; the file is no part of the
-            // store until the manifest names it, and goes at the next open if it never does.)
-            let id = self.store.next_id.fetch_add(1, Ordering::Relaxed);
-            self.writer = Some(self.store.sst_writer(id, true)?);
+    fn write(&mut self, key: &[u8], value: &[u8]) {
+        if self.writer.as_mut().is_some_and(|w| !w.push(key, value)) {
+            self.failed();
         }
-        self.key.clear();
-        self.key.extend_from_slice(key);
-        self.key.extend_from_slice(&(!self.snap).to_be_bytes());
-        let w = self.writer.as_mut().expect("a writer");
-        w.add(&self.key, Some(value))?;
-        // (Each key once: a file may end after any of them.)
-        if w.approx_size() >= self.store.opts.target_file_bytes {
-            let w = self.writer.take().expect("a writer");
-            self.outputs.push(w.finish()?);
-        }
-        Ok(())
     }
 
-    /// The scan is done: the files, when it wrote to the end (the rows still held written
-    /// first when the table is that small it never looked: not one it starts for).
-    pub fn finish(mut self) -> Result<Option<Prepared>> {
+    /// Its writer's thread ended early: why, in the log (a full disk: the statement goes
+    /// on, and the compaction meets it).
+    fn failed(&mut self) {
+        if let Some(Err(e)) = self.writer.take().map(Writer::finish) {
+            warn!(dir = %self.store.dir.display(), error = %e, "a table's rewrite stopped");
+        }
+        self.stop("its files could not be written");
+    }
+
+    /// The scan is done: the files, when it wrote to the end.
+    pub fn finish(mut self) -> Option<Prepared> {
         if !matches!(self.state, State::Writing) {
             self.stop("the scan ended before it wrote");
-            return Ok(None);
+            return None;
         }
-        if let Some(w) = self.writer.take() {
-            if w.entries() > 0 {
-                self.outputs.push(w.finish()?);
-            } else {
-                w.abandon();
+        let outputs = match self.writer.take().map(Writer::finish) {
+            Some(Ok(outputs)) => outputs,
+            Some(Err(e)) => {
+                warn!(dir = %self.store.dir.display(), error = %e, "a table's rewrite stopped");
+                self.stop("its files could not be written");
+                return None;
             }
-        }
-        Ok(Some(Prepared {
+            None => Vec::new(),
+        };
+        Some(Prepared {
             store: self.store.clone(),
             start: std::mem::take(&mut self.start),
             end: std::mem::take(&mut self.end),
             base: std::mem::take(&mut self.base),
             mixed: std::mem::take(&mut self.mixed),
-            outputs: std::mem::take(&mut self.outputs),
+            outputs,
             deleted: self.gone,
-        }))
-    }
-
-    fn remove(&mut self) {
-        if let Some(w) = self.writer.take() {
-            w.abandon();
-        }
-        remove_outputs(&self.store, &mut self.outputs);
-    }
-}
-
-impl Drop for Rewrite {
-    fn drop(&mut self) {
-        self.remove();
+        })
     }
 }
 
@@ -423,17 +522,32 @@ impl Drop for Prepared {
 }
 
 /// A committed transaction's rewrite waiting to be put in place (`Store::install_rewrites`):
-/// the commit's files of deletions in the range (its linked runs, by their ids in the
-/// store) and its timestamp.
+/// what its `Prepared` held, the commit's files of deletions in the range (its linked runs,
+/// by their ids in the store) and its timestamp. The store's own (no reference back to it):
+/// its files go when the store gives it up (`Store::give_up`), and with the next open when
+/// the store is dropped holding it.
 pub(super) struct Pending {
-    prepared: Prepared,
+    start: Vec<u8>,
+    end: Vec<u8>,
+    base: Vec<(u64, Option<u64>)>,
+    mixed: Vec<u64>,
+    outputs: Vec<SstMeta>,
     deletes: Vec<u64>,
     commit_ts: u64,
 }
 
 impl Pending {
-    pub(super) fn new(prepared: Prepared, deletes: Vec<u64>, commit_ts: u64) -> Pending {
-        Pending { prepared, deletes, commit_ts }
+    pub(super) fn new(mut p: Prepared, deletes: Vec<u64>, commit_ts: u64) -> Pending {
+        // (Taken out of it: what is left drops no file.)
+        Pending {
+            start: std::mem::take(&mut p.start),
+            end: std::mem::take(&mut p.end),
+            base: std::mem::take(&mut p.base),
+            mixed: std::mem::take(&mut p.mixed),
+            outputs: std::mem::take(&mut p.outputs),
+            deletes,
+            commit_ts,
+        }
     }
 }
 
@@ -474,7 +588,15 @@ impl Store {
     pub(super) fn drop_rewrites(&self) {
         let all = std::mem::take(&mut *self.rewrites.lock());
         self.rewrites_any.store(false, Ordering::Release);
-        drop(all);
+        for p in all {
+            self.give_up(p);
+        }
+    }
+
+    /// A waiting rewrite that can't go in: its files removed.
+    fn give_up(&self, mut p: Pending) {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+        remove_outputs(self, &mut p.outputs);
     }
 
     /// Put each waiting rewrite's files in the place of its base files and its commit's
@@ -489,7 +611,7 @@ impl Store {
         let waiting = std::mem::take(&mut *self.rewrites.lock());
         let mut later = Vec::new();
         let mut result = Ok(());
-        for mut p in waiting {
+        for p in waiting {
             if result.is_err() {
                 later.push(p);
                 continue;
@@ -497,18 +619,15 @@ impl Store {
             let view = self.view();
             match self.rewrite_state(&view, &p) {
                 Ready::Later => later.push(p),
-                Ready::Never => drop(p),
-                Ready::Now => match self.install(&view, &mut p) {
+                Ready::Never => self.give_up(p),
+                Ready::Now => match self.install(&view, &p) {
                     Ok(()) => {
                         INSTALLED.fetch_add(1, Ordering::Relaxed);
                     }
                     // (Its files stay where they are, as a failed compaction's: a manifest
                     // whose write failed may still name them. The next open removes them
                     // if not.)
-                    Err(e) => {
-                        p.prepared.outputs.clear();
-                        result = Err(e);
-                    }
+                    Err(e) => result = Err(e),
                 },
             }
         }
@@ -519,15 +638,14 @@ impl Store {
         result
     }
 
-    fn rewrite_state(&self, view: &View, p: &Pending) -> Ready {
-        let pr = &p.prepared;
+    fn rewrite_state(&self, view: &View, pr: &Pending) -> Ready {
         let (start, end) = (pr.start.as_slice(), pr.end.as_slice());
         let has = |files: &[Arc<SstReader>], id: u64, dv: Option<u64>| files.iter().any(|s| s.meta.id == id && s.meta.dv == dv);
         if !pr.base.iter().all(|&(id, dv)| has(&view.l0, id, dv) || has(&view.l1, id, dv)) || !pr.mixed.iter().all(|&id| has(&view.l0, id, None)) {
             why!("rewrite not installed: a base file is gone");
             return Ready::Never;
         }
-        for &d in &p.deletes {
+        for &d in &pr.deletes {
             if view.l0.iter().any(|s| s.meta.id == d) {
                 continue;
             }
@@ -544,7 +662,7 @@ impl Store {
         // (A snapshot from before the commit reads the rows it deleted and the versions the
         // files leave out. Not waited for past `maybe_compact`'s wait: the compaction then
         // merges the base as it would have.)
-        if self.gc_horizon() < p.commit_ts {
+        if self.gc_horizon() < pr.commit_ts {
             why!("rewrite not installed: a snapshot from before its commit is held");
             return Ready::Never;
         }
@@ -596,14 +714,14 @@ impl Store {
         }
     }
 
-    fn install(&self, view: &View, p: &mut Pending) -> Result<()> {
-        let (start, end) = (p.prepared.start.as_slice(), p.prepared.end.as_slice());
+    fn install(&self, view: &View, p: &Pending) -> Result<()> {
+        let (start, end) = (p.start.as_slice(), p.end.as_slice());
         let open = |m: &SstMeta| SstReader::open(&self.dir, m.clone(), self.opts.cache.clone()).map(Arc::new);
         // (The base's files with other entries: those in files of their own, in L0 as they
         // were. Files made before a failure here are no part of the store: removed.)
         let mut left: Vec<Arc<SstReader>> = Vec::new();
         let mut carve = || -> Result<()> {
-            for id in &p.prepared.mixed {
+            for id in &p.mixed {
                 let x = view.l0.iter().find(|s| s.meta.id == *id).ok_or_else(|| internal("a rewrite's base file is gone"))?;
                 if let Some(m) = self.outside(x, start, end)? {
                     let r = open(&m);
@@ -615,7 +733,7 @@ impl Store {
             }
             Ok(())
         };
-        let readers = carve().and_then(|()| p.prepared.outputs.iter().map(open).collect::<Result<Vec<_>>>());
+        let readers = carve().and_then(|()| p.outputs.iter().map(open).collect::<Result<Vec<_>>>());
         let readers = match readers {
             Ok(r) => r,
             Err(e) => {
@@ -623,7 +741,7 @@ impl Store {
                 return Err(e);
             }
         };
-        let old: std::collections::HashSet<u64> = p.prepared.base.iter().map(|b| b.0).chain(p.deletes.iter().copied()).collect();
+        let old: std::collections::HashSet<u64> = p.base.iter().map(|b| b.0).chain(p.deletes.iter().copied()).collect();
         let mut l1: Vec<Arc<SstReader>> = view.l1.iter().filter(|s| !old.contains(&s.meta.id)).cloned().collect();
         l1.extend(readers);
         l1.sort_by(|a, b| a.meta.first_key.cmp(&b.meta.first_key));
@@ -656,14 +774,10 @@ impl Store {
             });
         }
         // (The manifest names the files: they are the store's now.)
-        let files = p.prepared.outputs.len();
-        p.prepared.outputs.clear();
-        p.prepared.base.clear();
-        p.prepared.mixed.clear();
         for s in view.l0.iter().chain(view.l1.iter()).filter(|s| old.contains(&s.meta.id)) {
             s.mark_obsolete();
         }
-        info!(dir = %self.dir.display(), files, replaced = old.len(), "rewrite installed");
+        info!(dir = %self.dir.display(), files = p.outputs.len(), replaced = old.len(), "rewrite installed");
         Ok(())
     }
 }
@@ -760,12 +874,12 @@ mod tests {
                             rw.deleted(256);
                         }
                     }
-                    false => rw.keep(&k, Some(&v)).unwrap(),
+                    false => rw.keep(&k, Some(&v)),
                 }
             }
             rw.deleted(deleted.len() as u64 % 256);
             assert!(rw.on(), "{what}");
-            let prepared = rw.finish().unwrap().expect("its files");
+            let prepared = rw.finish().expect("its files");
             assert_eq!(prepared.deleted(), n as u64 / 4, "{what}");
             // The commit: the deletions as a linked run.
             let mut w = SstWriter::create_run(&spill, 2, false).unwrap();
@@ -873,12 +987,12 @@ mod tests {
             for i in 0..n {
                 match (gone(i), bad) {
                     (true, _) => rw.deleted(1),
-                    (false, Some((at, true))) if at == i => rw.keep(&key(9, 0), Some(b"row")).unwrap(),
-                    (false, Some((at, false))) if at == i => rw.keep(&key(9, i), None).unwrap(),
-                    (false, _) => rw.keep(&key(9, i), Some(b"row")).unwrap(),
+                    (false, Some((at, true))) if at == i => rw.keep(&key(9, 0), Some(b"row")),
+                    (false, Some((at, false))) if at == i => rw.keep(&key(9, i), None),
+                    (false, _) => rw.keep(&key(9, i), Some(b"row")),
                 }
             }
-            (rw.on(), rw.finish().unwrap().is_some())
+            (rw.on(), rw.finish().is_some())
         };
         // No values in L0: only past half the rows.
         assert_eq!(run(&|i| i % 4 == 1, None), (false, false));
