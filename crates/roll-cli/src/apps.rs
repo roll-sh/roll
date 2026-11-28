@@ -151,6 +151,67 @@ pub struct Logs {
     pub by: Option<String>,
 }
 
+/// Where `roll domains verify` writes a domain's records first (`…/domains/{host}/configure`).
+#[derive(clap::Args)]
+pub struct DnsAt {
+    /// The domain's DNS provider. Left out, it's the one the other flags are for.
+    #[arg(long, value_parser = ["cloudflare", "route53", "clouddns", "digitalocean"])]
+    provider: Option<String>,
+    /// Cloudflare: a roll secret holding an API token (Zone:DNS:Edit on the domain's zone).
+    #[arg(long, value_name = "ROLL_REF")]
+    cloudflare_token: Option<String>,
+    /// DigitalOcean: a roll secret holding an API token (the domain scope).
+    #[arg(long, value_name = "ROLL_REF")]
+    digitalocean_token: Option<String>,
+    /// Route 53: the role roll assumes with its issuer's token (arn:aws:iam::…:role/…).
+    #[arg(long, value_name = "ARN")]
+    role_arn: Option<String>,
+    /// Route 53: the domain's hosted zone (Z…).
+    #[arg(long, value_name = "ID")]
+    hosted_zone_id: Option<String>,
+    /// Cloud DNS: the workload identity pool's provider that trusts roll's issuer
+    /// (projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>).
+    #[arg(long, value_name = "NAME")]
+    workload_identity_provider: Option<String>,
+    /// Cloud DNS: the Google Cloud project the zone is in.
+    #[arg(long, value_name = "PROJECT")]
+    gcp_project: Option<String>,
+    /// Cloud DNS: the zone's name.
+    #[arg(long, value_name = "ZONE")]
+    managed_zone: Option<String>,
+    /// Cloud DNS: a service account to act as (left out, the pool's principal writes).
+    #[arg(long, value_name = "EMAIL")]
+    service_account: Option<String>,
+    /// Delete the name's A and AAAA records (its old host) for roll's CNAME.
+    #[arg(long)]
+    replace: bool,
+}
+
+impl DnsAt {
+    /// `…/configure`'s body; none when no provider is named, so the domain is only checked.
+    fn body(self) -> anyhow::Result<Option<Value>> {
+        let fields = [("cloudflare_token", self.cloudflare_token), ("digitalocean_token", self.digitalocean_token), ("role_arn", self.role_arn), ("hosted_zone_id", self.hosted_zone_id), ("workload_identity_provider", self.workload_identity_provider), ("project", self.gcp_project), ("managed_zone", self.managed_zone), ("service_account", self.service_account)];
+        let provider = self.provider.or_else(|| {
+            let of = |f: &str| fields.iter().any(|(k, v)| *k == f && v.is_some());
+            [("cloudflare", "cloudflare_token"), ("digitalocean", "digitalocean_token"), ("route53", "role_arn"), ("clouddns", "workload_identity_provider")].into_iter().find(|(_, f)| of(f)).map(|(p, _)| p.to_string())
+        });
+        let Some(provider) = provider else {
+            anyhow::ensure!(!self.replace && fields.iter().all(|(_, v)| v.is_none()), "name where the domain's DNS is: --provider cloudflare, route53, clouddns or digitalocean");
+            return Ok(None);
+        };
+        let mut body = json!({ "provider": provider });
+        for (k, v) in fields {
+            if let Some(v) = v {
+                body[k] = json!(v);
+            }
+        }
+        if self.replace {
+            body["replace"] = json!(true);
+        }
+        Ok(Some(body))
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Domains {
     /// The service's hostnames: its own and its custom domains.
@@ -176,14 +237,18 @@ pub enum Domains {
         #[command(flatten)]
         target: Target,
     },
-    /// Check a custom domain's DNS now; with `--cloudflare-token roll://…` (a roll secret holding a
-    /// Cloudflare API token, Zone:DNS:Edit on its zone) its records are written there first.
+    /// Check a custom domain's DNS now. Where its DNS is at Cloudflare, Route 53, Cloud DNS or
+    /// DigitalOcean, its records are written there first: `--cloudflare-token roll://…` (a roll
+    /// secret holding an API token, Zone:DNS:Edit on its zone), `--provider route53 --role-arn …
+    /// --hosted-zone-id …` and `--provider clouddns --workload-identity-provider … --gcp-project …
+    /// --managed-zone …` (no key: the role or the pool trusts roll's issuer), or
+    /// `--digitalocean-token roll://…`.
     Verify {
         hostname: String,
         #[command(flatten)]
         target: Target,
-        #[arg(long, value_name = "ROLL_REF")]
-        cloudflare_token: Option<String>,
+        #[command(flatten)]
+        at: DnsAt,
     },
     /// Remove a custom domain.
     #[command(alias = "rm")]
@@ -3340,10 +3405,10 @@ pub async fn domains(api: &Api, json_out: bool, d: Domains) -> anyhow::Result<()
             }
             v
         }
-        Domains::Verify { hostname, target, cloudflare_token } => {
+        Domains::Verify { hostname, target, at } => {
             let svc = service(api, &target).await?;
-            match cloudflare_token {
-                Some(r) => api.post(&format!("{}/domains/{}/configure", env_path(&svc, &target.env), enc(&hostname)), json!({ "cloudflare_token": r })).await?,
+            match at.body()? {
+                Some(body) => api.post(&format!("{}/domains/{}/configure", env_path(&svc, &target.env), enc(&hostname)), body).await?,
                 None => api.post(&format!("{}/domains/{}/verify", env_path(&svc, &target.env), enc(&hostname)), json!({})).await?,
             }
         }

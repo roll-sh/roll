@@ -3563,6 +3563,220 @@ async fn a_domains_records_are_written_with_the_customers_token() {
     assert!(!v.to_string().contains("cf-secret"));
 }
 
+/// A custom domain's records written at Route 53, Cloud DNS and DigitalOcean (`provider` on
+/// `…/configure`). The two clouds take no key: roll's issuer token for the environment is swapped
+/// for a session (AWS STS, then SigV4; Google's token exchange, then the service account's), and
+/// DigitalOcean takes the customer's token from a `roll://` reference, read once. Each writes only
+/// at the name asked for, keeps what else is there, and deletes the old host's addresses only
+/// with `replace`, naming them exactly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_domains_records_are_written_at_route_53_cloud_dns_and_digitalocean() {
+    use sha2::{Digest, Sha256};
+    struct Keys;
+    #[async_trait]
+    impl apps_control::integrations::SecretSource for Keys {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn resolve(&self, _: &str, _: &str, _: &str) -> anyhow::Result<Vec<apps_control::integrations::SecretVar>> {
+            Ok(vec![])
+        }
+        async fn issue(&self, project: &str, service: &str, env: &str, aud: &str, ttl: Duration) -> anyhow::Result<Option<String>> {
+            assert!(ttl <= Duration::from_secs(300), "swapped at once, so short");
+            Ok(Some(format!("jwt.roll-apps:{project}:{service}:{env}.{aud}")))
+        }
+        async fn use_once(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, reference: &str, use_id: &'static str, _: &str, to: Option<&'static str>) -> anyhow::Result<String> {
+            assert_eq!((use_id, to), (apps_control::integrations::DNS_USE, Some("https://api.digitalocean.com")), "DigitalOcean's own API");
+            anyhow::ensure!(reference == "roll://production/DO_TOKEN", "you may not reveal {reference}");
+            Ok("do-secret".into())
+        }
+    }
+    /// The providers, faked: what they were sent, the DNS their writes land in, and whether the
+    /// name's old host still has its address at each.
+    #[derive(Default)]
+    struct Providers {
+        seen: Mutex<Vec<String>>,
+        dns: std::sync::OnceLock<Arc<StaticDns>>,
+        old: Mutex<BTreeMap<&'static str, bool>>,
+        /// The challenges written at Route 53 and DigitalOcean, as each lists them again.
+        txt: Mutex<BTreeMap<String, String>>,
+    }
+    const POOL: &str = "projects/1234/locations/global/workloadIdentityPools/roll/providers/roll-apps";
+    let providers = Arc::new(Providers::default());
+    let p = providers.clone();
+    let app = axum::Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri, h: axum::http::HeaderMap, b: bytes::Bytes| {
+        let p = p.clone();
+        async move {
+            let (path, query, body) = (uri.path().to_string(), uri.query().unwrap_or_default().to_string(), String::from_utf8_lossy(&b).to_string());
+            let header = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+            let dns = p.dns.get().expect("the world's DNS").clone();
+            let old = |at: &'static str| *p.old.lock().entry(at).or_insert(true);
+            let json_body: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+            let answer = |v: Value| (StatusCode::OK, v.to_string());
+            match (method.as_str(), path.as_str()) {
+                ("POST", "/sts/") => {
+                    let form: BTreeMap<String, String> = url::form_urlencoded::parse(&b).into_owned().collect();
+                    p.seen.lock().push(format!("sts {} {} {}", form["Action"], form["RoleArn"], form["WebIdentityToken"]));
+                    (StatusCode::OK, "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>ASIAROLL</AccessKeyId><SecretAccessKey>aws-secret</SecretAccessKey><SessionToken>aws-session</SessionToken></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>".to_string())
+                }
+                (_, r53) if r53.starts_with("/r53/2013-04-01/hostedzone/Z0123ABC/rrset") => {
+                    // The session's signature, checked as AWS does: its key, the body's hash, and the
+                    // session token among the signed headers.
+                    let headers: Vec<(&str, &str)> = h.iter().map(|(k, v)| (k.as_str(), v.to_str().unwrap_or_default())).collect();
+                    let req = s3_proto::sigv4::Request { method: method.as_str(), path: &path, query: &query, headers: &headers };
+                    let signed = s3_proto::sigv4::authenticate_service(&req, code_sql::now_ms() / 1000, "route53", &hex::encode(Sha256::digest(&b)), |key| (key == "ASIAROLL").then(|| "aws-secret".to_string()));
+                    if !matches!(signed, Ok(Some(_))) || header("x-amz-security-token") != "aws-session" || !header("authorization").contains("SignedHeaders=host;x-amz-date;x-amz-security-token") {
+                        return (StatusCode::FORBIDDEN, "<ErrorResponse><Error><Code>SignatureDoesNotMatch</Code><Message>not this session's signature</Message></Error></ErrorResponse>".to_string());
+                    }
+                    if method == "GET" {
+                        // A listing starts at the name and goes on to the zone's later names.
+                        let name = query.strip_prefix("name=").and_then(|q| q.split_once(".&")).unwrap().0;
+                        let own = match p.txt.lock().get(name) {
+                            Some(v) => format!("<ResourceRecordSet><Name>{name}.</Name><Type>TXT</Type><TTL>300</TTL><ResourceRecords><ResourceRecord><Value>{v}</Value></ResourceRecord></ResourceRecords></ResourceRecordSet>"),
+                            None if name == "www.aws.acme.dev" && old("r53") => "<ResourceRecordSet><Name>www.aws.acme.dev.</Name><Type>A</Type><TTL>60</TTL><ResourceRecords><ResourceRecord><Value>192.0.2.7</Value></ResourceRecord></ResourceRecords></ResourceRecordSet>".to_string(),
+                            None => String::new(),
+                        };
+                        return (StatusCode::OK, format!("<ListResourceRecordSetsResponse><ResourceRecordSets>{own}<ResourceRecordSet><Name>www2.aws.acme.dev.</Name><Type>A</Type><TTL>60</TTL><ResourceRecords><ResourceRecord><Value>192.0.2.8</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></ResourceRecordSets></ListResourceRecordSetsResponse>"));
+                    }
+                    let batch = s3_proto::xml::parse(&b).unwrap();
+                    for change in batch.child("ChangeBatch").unwrap().child("Changes").unwrap().all("Change") {
+                        let set = change.child("ResourceRecordSet").unwrap();
+                        let (action, name, kind) = (change.text_of("Action").unwrap(), set.text_of("Name").unwrap().trim_end_matches('.'), set.text_of("Type").unwrap());
+                        let values: Vec<&str> = set.child("ResourceRecords").unwrap().all("ResourceRecord").map(|r| r.text_of("Value").unwrap()).collect();
+                        p.seen.lock().push(format!("r53 {action} {kind} {name} {}", values.join(",")));
+                        match (action, kind) {
+                            ("DELETE", "A") => drop(p.old.lock().insert("r53", false)),
+                            ("UPSERT", "TXT") => {
+                                p.txt.lock().insert(name.to_string(), values[0].to_string());
+                                dns.add(name, "TXT", values[0].trim_matches('"'));
+                            }
+                            ("UPSERT", "CNAME") => dns.add(name, "CNAME", values[0]),
+                            other => panic!("{other:?}"),
+                        }
+                    }
+                    (StatusCode::OK, "<ChangeResourceRecordSetsResponse><ChangeInfo><Status>PENDING</Status></ChangeInfo></ChangeResourceRecordSetsResponse>".to_string())
+                }
+                ("POST", "/gsts/v1/token") => {
+                    p.seen.lock().push(format!("gsts {} {}", json_body["audience"].as_str().unwrap(), json_body["subjectToken"].as_str().unwrap()));
+                    answer(json!({"access_token": "federated", "token_type": "Bearer", "expires_in": 3600}))
+                }
+                ("POST", "/giam/v1/projects/-/serviceAccounts/dns@acme-prod.iam.gserviceaccount.com:generateAccessToken") if header("authorization") == "Bearer federated" => answer(json!({"accessToken": "sa-token"})),
+                (_, gdns) if gdns.starts_with("/gdns/dns/v1/projects/acme-prod/managedZones/acme-dev/") && header("authorization") == "Bearer sa-token" => {
+                    if method == "GET" {
+                        // The challenge's name already says something else, and the name has a CNAME to its old host.
+                        return answer(match query.as_str() {
+                            "name=_roll-challenge.www.gcp.acme.dev.&maxResults=100" => json!({"rrsets": [{"name": "_roll-challenge.www.gcp.acme.dev.", "type": "TXT", "ttl": 60, "rrdatas": ["\"keep-me\""]}]}),
+                            "name=www.gcp.acme.dev.&maxResults=100" => json!({"rrsets": [{"name": "www.gcp.acme.dev.", "type": "CNAME", "ttl": 60, "rrdatas": ["old.example."]}, {"name": "www2.gcp.acme.dev.", "type": "A", "ttl": 60, "rrdatas": ["192.0.2.8"]}]}),
+                            other => panic!("{other}"),
+                        });
+                    }
+                    p.seen.lock().push(format!("gdns {json_body}"));
+                    for set in json_body["additions"].as_array().unwrap() {
+                        let (name, txt) = (set["name"].as_str().unwrap().trim_end_matches('.'), set["type"] == "TXT");
+                        for v in set["rrdatas"].as_array().unwrap() {
+                            dns.add(name, if txt { "TXT" } else { "CNAME" }, v.as_str().unwrap().trim_matches('"').trim_end_matches('.'));
+                        }
+                    }
+                    answer(json!({"status": "pending"}))
+                }
+                (_, digitalocean) if digitalocean.starts_with("/do/v2/domains/") && header("authorization") == "Bearer do-secret" => match (method.as_str(), &digitalocean["/do/v2/domains/".len()..]) {
+                    ("GET", "acme.dev") => answer(json!({"domain": {"name": "acme.dev"}})),
+                    ("GET", "acme.dev/records") => {
+                        // The name's records, and (were its filter ever lost) another name's.
+                        let name = query.strip_prefix("name=").and_then(|q| q.split_once(".acme.dev&")).unwrap().0;
+                        let mut records = vec![json!({"id": 8, "type": "A", "name": "other", "data": "192.0.2.8"})];
+                        if name == "www.do" && old("do") {
+                            records.push(json!({"id": 7, "type": "A", "name": "www.do", "data": "192.0.2.7"}));
+                        }
+                        records.extend(p.txt.lock().get(name).map(|v| json!({"id": 9, "type": "TXT", "name": name, "data": v})));
+                        answer(json!({"domain_records": records}))
+                    }
+                    ("DELETE", "acme.dev/records/7") => {
+                        p.old.lock().insert("do", false);
+                        p.seen.lock().push("do DELETE 7".into());
+                        (StatusCode::NO_CONTENT, String::new())
+                    }
+                    ("POST", "acme.dev/records") => {
+                        p.seen.lock().push(format!("do {json_body}"));
+                        let (txt, name, data) = (json_body["type"] == "TXT", json_body["name"].as_str().unwrap(), json_body["data"].as_str().unwrap());
+                        if txt {
+                            p.txt.lock().insert(name.to_string(), data.to_string());
+                        }
+                        dns.add(&format!("{name}.acme.dev"), if txt { "TXT" } else { "CNAME" }, data.trim_end_matches('.'));
+                        (StatusCode::CREATED, json!({"domain_record": {"id": 9}}).to_string())
+                    }
+                    _ => (StatusCode::NOT_FOUND, json!({"id": "not_found", "message": "The resource you were accessing could not be found."}).to_string()),
+                },
+                other => panic!("{other:?} {query}"),
+            }
+        }
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    tokio::spawn(axum::serve(l, app).into_future());
+    let w = world_full(
+        |c| {
+            // Every tenant's CNAME target is one name, so each domain's TXT challenge is written too.
+            c.cname_target = Some("up.roll.test".into());
+            let api = |p: &str| format!("http://{at}/{p}");
+            c.dns_apis = apps_control::dns::DnsApis { aws_sts: api("sts"), route53: api("r53"), google_sts: api("gsts"), google_iam: api("giam"), cloud_dns: api("gdns"), digitalocean: api("do") };
+        },
+        false,
+        |d| d.secrets = Arc::new(Keys),
+    )
+    .await;
+    assert!(providers.dns.set(w.dns.clone()).is_ok());
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/production/domains");
+    let seen = |prefix: &str| providers.seen.lock().iter().filter(|s| s.starts_with(prefix)).cloned().collect::<Vec<_>>();
+    let mut tokens = BTreeMap::new();
+    for host in ["www.aws.acme.dev", "www.gcp.acme.dev", "www.do.acme.dev"] {
+        let (st, d) = call(&w.api, "POST", &base, Some(json!({"hostname": host}))).await;
+        assert_eq!((st, d["record"].as_str()), (StatusCode::CREATED, Some("both")), "{d}");
+        tokens.insert(host, d["token"].as_str().unwrap().to_string());
+    }
+
+    // Route 53: the role and the zone, no key. The old host's address is named, not deleted.
+    let configure = format!("{base}/www.aws.acme.dev/configure");
+    let route53 = |replace: bool| json!({"provider": "route53", "role_arn": "arn:aws:iam::123456789012:role/roll-dns", "hosted_zone_id": "Z0123ABC", "replace": replace});
+    assert_eq!(call(&w.api, "POST", &configure, Some(json!({"provider": "route53", "role_arn": "arn:aws:iam::123456789012:role/roll-dns", "hosted_zone_id": "Z1/../Z2"}))).await.0, StatusCode::BAD_REQUEST, "a zone id, nothing else in the path");
+    assert!(providers.seen.lock().is_empty(), "nothing is asked of AWS for a body that's refused");
+    let (st, v) = call(&w.api, "POST", &configure, Some(route53(false))).await;
+    assert!(st == StatusCode::CONFLICT && v.to_string().contains("A 192.0.2.7") && !v.to_string().contains("192.0.2.8"), "{v}");
+    let (st, v) = call(&w.api, "POST", &configure, Some(route53(true))).await;
+    assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("active")), "{v}");
+    // roll's token for this environment and AWS's audience, swapped once a call.
+    let sts = format!("sts AssumeRoleWithWebIdentity arn:aws:iam::123456789012:role/roll-dns jwt.roll-apps:{}:{id}:production.sts.amazonaws.com", w.project);
+    assert_eq!(seen("sts"), [sts.clone(), sts]);
+    // The challenge once (the second call found it there), then the address and the CNAME in one change.
+    assert_eq!(seen("r53"), [format!("r53 UPSERT TXT _roll-challenge.www.aws.acme.dev \"{}\"", tokens["www.aws.acme.dev"]), "r53 DELETE A www.aws.acme.dev 192.0.2.7".to_string(), "r53 UPSERT CNAME www.aws.acme.dev up.roll.test".to_string()]);
+
+    // Cloud DNS: the pool's provider, the project and the zone; the token is for that provider.
+    let cloud = json!({"provider": "clouddns", "workload_identity_provider": POOL, "project": "acme-prod", "managed_zone": "acme-dev", "service_account": "dns@acme-prod.iam.gserviceaccount.com"});
+    let (st, v) = call(&w.api, "POST", &format!("{base}/www.gcp.acme.dev/configure"), Some(cloud)).await;
+    assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("active")), "{v}");
+    assert_eq!(seen("gsts"), [format!("gsts //iam.googleapis.com/{POOL} jwt.roll-apps:{}:{id}:production.https://iam.googleapis.com/{POOL}", w.project)]);
+    let changes: Vec<Value> = seen("gdns").iter().map(|c| serde_json::from_str(&c[5..]).unwrap()).collect();
+    // The value already at the challenge's name stays beside roll's; the old CNAME is deleted as it was listed.
+    assert_eq!(changes[0], json!({"deletions": [{"name": "_roll-challenge.www.gcp.acme.dev.", "type": "TXT", "ttl": 60, "rrdatas": ["\"keep-me\""]}], "additions": [{"name": "_roll-challenge.www.gcp.acme.dev.", "type": "TXT", "ttl": 60, "rrdatas": ["\"keep-me\"", format!("\"{}\"", tokens["www.gcp.acme.dev"])]}]}));
+    assert_eq!(changes[1], json!({"deletions": [{"name": "www.gcp.acme.dev.", "type": "CNAME", "ttl": 60, "rrdatas": ["old.example."]}], "additions": [{"name": "www.gcp.acme.dev.", "type": "CNAME", "ttl": 300, "rrdatas": ["up.roll.test."]}]}));
+
+    // DigitalOcean: the customer's token, a reference the caller may reveal, never the token.
+    let configure = format!("{base}/www.do.acme.dev/configure");
+    assert_eq!(call(&w.api, "POST", &configure, Some(json!({"provider": "digitalocean", "digitalocean_token": "do-secret"}))).await.0, StatusCode::BAD_REQUEST, "a reference, never the token");
+    assert_eq!(call(&w.api, "POST", &configure, Some(json!({"provider": "digitalocean", "digitalocean_token": "roll://production/OTHER"}))).await.0, StatusCode::FORBIDDEN);
+    let ocean = |replace: bool| json!({"provider": "digitalocean", "digitalocean_token": "roll://production/DO_TOKEN", "replace": replace});
+    let (st, v) = call(&w.api, "POST", &configure, Some(ocean(false))).await;
+    assert!(st == StatusCode::CONFLICT && v.to_string().contains("A 192.0.2.7") && !v.to_string().contains("192.0.2.8"), "{v}");
+    let (st, v) = call(&w.api, "POST", &configure, Some(ocean(true))).await;
+    assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("active")), "{v}");
+    // Its records are named under the account's domain, and a CNAME's target ends in a dot there.
+    assert_eq!(seen("do"), [format!("do {}", json!({"type": "TXT", "name": "_roll-challenge.www.do", "data": tokens["www.do.acme.dev"], "ttl": 300})), "do DELETE 7".to_string(), format!("do {}", json!({"type": "CNAME", "name": "www.do", "data": "up.roll.test.", "ttl": 300}))]);
+    let (_, all) = call(&w.api, "GET", &base, None).await;
+    assert!(["aws-secret", "aws-session", "do-secret", "federated", "sa-token", "jwt."].iter().all(|s| !all.to_string().contains(s) && !v.to_string().contains(s)), "{all}");
+}
+
 /// A running instance whose health check keeps failing (its port still open) is replaced, and
 /// the environment's log says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -289,14 +289,17 @@ pub trait PreviewSnapshots: Send + Sync {
 /// for it only when its folder's admin opted it in (roll secrets' tag `use-apps-dns`).
 pub const DNS_USE: &str = "apps.dns";
 
-/// Writes a custom domain's records at the customer's DNS provider with a token of theirs (rolld:
-/// Cloudflare, through roll-edge's client). The token is used for one call and never kept.
+/// Writes a custom domain's records at the customer's DNS provider (rolld: Cloudflare, through
+/// roll-edge's client; Route 53, Cloud DNS and DigitalOcean: [`crate::dns`]) with a token used for
+/// one call and never kept: the customer's own (Cloudflare, DigitalOcean), or roll's issuer token
+/// for the service, which a keyless provider swaps for a session of the customer's.
 #[async_trait]
 pub trait DnsWriter: Send + Sync {
     /// Make `name`'s `kind` record (`CNAME` or `TXT`) say `content`. A CNAME beside the name's A or
     /// AAAA records: with `replace` they're deleted, else nothing is written and they're answered.
     async fn put_record(&self, token: &str, kind: &str, name: &str, content: &str, replace: bool) -> anyhow::Result<Vec<String>>;
-    /// The one API it sends the token to (rolld: `roll_edge::acme::Cloudflare::API`), fixed in code.
+    /// The one API it sends a customer's token to (rolld: `roll_edge::acme::Cloudflare::API`),
+    /// fixed in code.
     fn api(&self) -> &'static str;
 }
 
