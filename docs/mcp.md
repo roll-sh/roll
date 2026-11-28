@@ -60,24 +60,25 @@ config with your address filled in.
 
 ### Toolsets
 
-Every product's tools are about 500 (roll's own and roll code's: ~370 KB, ~56k tokens of what a
-model reads; `pnpm test:mcp-sweep` prints the count and size, `GET /v1/mcp/toolsets` each
-product's), before an agent does anything. Apps is the largest (101 tools, ~14k tokens), then
-secrets (94, ~12k); measured on main 2026-11-20 (1f29e2feb). Building that list takes 6.5 ms at p50 and 15.5 ms at
+Every product's tools are about 650 (roll's own and roll code's: 648 tools, ~520 KB, ~85k tokens
+of what a model reads; `pnpm test:mcp-sweep` prints the count and size, `GET /v1/mcp/toolsets`
+each product's), before an agent does anything. Apps is the largest (144 tools, ~24k tokens), then
+secrets (102, ~14k), search (69, ~10k), code (50), previews (49) and tasks (47); measured on main
+2026-11-28 (9bf952e24). Building that list takes 6.5 ms at p50 and 15.5 ms at
 p99 in release (`tools_list_cost`, an ignored test: linear in the tools, 3.2 ms for 149), and a
 client keeps it for a minute (`ttlMs`). Connect to `/v1/mcp?toolsets=postgres,code` (or send `X-MCP-Toolsets: postgres,code`) to
 list only those products' tools, as GitHub's MCP server does; the access tools (approvals,
-`access_check`) are always listed. Redis alone is 10 tools and the access tools 11, ~2.2k
-tokens instead of ~56k. A product too big for some clients on its own splits into areas, as GitHub's server splits its
+`access_check`) are always listed. Redis alone is 13 tools and the access tools 13, ~2.9k
+tokens instead of ~85k. A product too big for some clients on its own splits into areas, as GitHub's server splits its
 toolsets: apps is `apps.observe` (logs, metrics, errors, traces, vitals, CSP reports, SLOs, usage, push,
-events: 21 tools, ~3.2k tokens), `apps.deploy` (deploys, promotions, rollbacks, jobs, cron runs,
-restarts: 39, ~5.9k), `apps.configure` (services, environments, variables, domains, volumes,
-forms, links, runtime config: 30, ~5.5k) and `apps.project` (drains, notifications, open alerts,
-limits, the status page, the preview domain: 31, ~4.1k); secrets is `secrets.values` (keys, folders,
-environments, changes, change and value requests, promotion, imports: 49, ~8.5k),
+events: 31 tools, ~5.3k tokens), `apps.deploy` (deploys, promotions, rollbacks, jobs, cron runs,
+restarts: 49, ~8.3k), `apps.configure` (services, environments, variables, domains, volumes,
+forms, links, runtime config: 39, ~9.5k) and `apps.project` (drains, notifications, alerts and
+silences, limits, the status page, the preview domain: 43, ~6.5k); secrets is `secrets.values` (keys, folders,
+environments, changes, change and value requests, promotion, imports: 49, ~9.3k),
 `secrets.security` (audit, findings, leaks, reach, insights, shares, rotations, the backup
-schedule: 15, ~2.2k) and `secrets.integrations` (transit, leases, CAs, clouds, syncs and the other
-outside systems: 36, ~4.8k). The lookups every area needs (apps' overview, services and environments; secrets' project and
+schedule: 21, ~3.2k) and `secrets.integrations` (transit, leases, CAs, clouds, syncs and the other
+outside systems: 38, ~5.2k). The lookups every area needs (apps' overview, services and environments; secrets' project and
 environments) are in each. An area comes from its tool's route (`tools::apps_area`, `tools::secrets_area`), and a test
 fails on a route of theirs it doesn't place; `GET /v1/mcp/toolsets` answers each area's cost under `areas`. An
 unknown name is `400`, naming the toolsets and areas there are. The dashboard's connect
@@ -89,9 +90,11 @@ Clients cap how many tools they take. VS Code refuses a chat request with more t
 own built-in ones included ("Cannot have more than 128 tools per request"); Cursor is reported to
 drop tools past about 40; Windsurf documented a limit of 100 (its docs now live under Devin's
 desktop app, whose MCP configuration states none; checked 2026-11-20). Claude Code defers a long
-list behind its own tool search. So with every product on, VS Code and Cursor need toolsets; apps
-(101 tools) and secrets (94) with the access tools each come near VS Code's 128 and far past
-Cursor's 40, so there an area of each (or search mode) is the way in: the connect panel
+list behind its own tool search. So with every product on, VS Code and Cursor need toolsets. Apps
+alone (144 tools) is past VS Code's 128, so there it's an area of apps; secrets (102) with the
+access tools (13) comes near it. Cursor counts its 40 across every server it has, and every area
+but `secrets.security` is past that with the access tools, so there search mode is the way in
+(`roll mcp install` writes it for both, unless `--all-tools`): the connect panel
 adds up a choice (`GET /v1/mcp/toolsets`: each product's tools, read-only tools and context cost,
 to a caller) and warns past the picked client's limit.
 
@@ -1739,7 +1742,7 @@ From a 2026-11-26 comparison (the spec's anniversary post, Claude's connector do
    stateless and search mode (`?tools=search`) covers clients that can't take the list; "remember this browser"; a preset that reveals development's values without asking
    (#354); a connection-level `?project=` (only a token's rules bound a project; a default that
    some tools can't honour would look like a boundary).
-16. **Landed 2026-11-26 to 28:** an outsider's pre-#639 reviewer learning left out of reviews and marked, with `list_review_learnings` (#1305); TLS test clients flush after writing, and the promised-webhooks test names what arrived (#1317); `delete_agent_automation` on roll code's MCP (#1304); `rolld --test auth` 35-37 s → 18-23 s, the edge probed over shared connections eight at a time (#1295); catalogue lookups without per-row allocation and each tool's route looked up once (`PREPARED` 5 s → 0.3 s in a debug build), fixed waits on the audit writer, and roll code's repo tools saying a repository is public unless asked (#1285); roll code's `/v1/code/mcp` speaks 2026-07-28 itself, its rules shared with roll-mcp in `roll_auth::mcp`, 131 conformance checks passing (#1263); the access/MCP tests one per flow, 166 to 95 with every security invariant kept (#1266); every tool-less credential route is one the gate protects, which found `PUT /v1/previews/{id}/env` answering every value to a grant that may only write (#1267); a `previews.event` stream hears events as they're recorded (#1275); lends naming their key hand and remember that key (#1246, with a review's fixes in #1251); `previews_replay` (#1233); the official MCP conformance suite as `pnpm test:mcp-conformance` and the 2026-07-28 gaps it found (#1231); structured authorization denials (SEP-2643) on every refusal by the gate and on tasks held while a person decides (#1218, #1221); `previews_note_to_work` (#1217); a forward's signed decision says when it passed on an approval (#1210); a body the gate decides from is the JSON object (imports: array) the route reads, closing write decided for admin or delete SQL and CQL sent as an array, and a replacing `.env` import needs delete and write (#1208); a secret lent at an environment's root approved once, its key on the card, and previews' webhook list and revoke tools (#1201); fixes from a review of #1182 and #1186 (a rule stored with `//` reaches nothing, `/api/` is `/api`, the check endpoint and import sources take folders as the gate does) and resolve, diff and `.env` import decided by their body's folder, with one folder parser for roll secrets and the gate (#1195); a missing document names itself and its index, `review_preview` reads `main_on_change` (#1191); a rule's index never holds an exclusion, which reached what it
+16. **Landed 2026-11-26 to 28:** `search_reset_branch`, roll search's branch reset (#1324); an outsider's pre-#639 reviewer learning left out of reviews and marked, with `list_review_learnings` (#1305); TLS test clients flush after writing, and the promised-webhooks test names what arrived (#1317); `delete_agent_automation` on roll code's MCP (#1304); `rolld --test auth` 35-37 s → 18-23 s, the edge probed over shared connections eight at a time (#1295); catalogue lookups without per-row allocation and each tool's route looked up once (`PREPARED` 5 s → 0.3 s in a debug build), fixed waits on the audit writer, and roll code's repo tools saying a repository is public unless asked (#1285); roll code's `/v1/code/mcp` speaks 2026-07-28 itself, its rules shared with roll-mcp in `roll_auth::mcp`, 131 conformance checks passing (#1263); the access/MCP tests one per flow, 166 to 95 with every security invariant kept (#1266); every tool-less credential route is one the gate protects, which found `PUT /v1/previews/{id}/env` answering every value to a grant that may only write (#1267); a `previews.event` stream hears events as they're recorded (#1275); lends naming their key hand and remember that key (#1246, with a review's fixes in #1251); `previews_replay` (#1233); the official MCP conformance suite as `pnpm test:mcp-conformance` and the 2026-07-28 gaps it found (#1231); structured authorization denials (SEP-2643) on every refusal by the gate and on tasks held while a person decides (#1218, #1221); `previews_note_to_work` (#1217); a forward's signed decision says when it passed on an approval (#1210); a body the gate decides from is the JSON object (imports: array) the route reads, closing write decided for admin or delete SQL and CQL sent as an array, and a replacing `.env` import needs delete and write (#1208); a secret lent at an environment's root approved once, its key on the card, and previews' webhook list and revoke tools (#1201); fixes from a review of #1182 and #1186 (a rule stored with `//` reaches nothing, `/api/` is `/api`, the check endpoint and import sources take folders as the gate does) and resolve, diff and `.env` import decided by their body's folder, with one folder parser for roll secrets and the gate (#1195); a missing document names itself and its index, `review_preview` reads `main_on_change` (#1191); a rule's index never holds an exclusion, which reached what it
    excluded at the gate and in search's scoped principal (#1182, from the re-check of search #1111);
    the root folder spelled `//` is the root, so the 8-hour caps hold and a secrets folder has one
    spelling, refused at the gate where secrets would refuse it (#1186, from roll secrets' 43rd
