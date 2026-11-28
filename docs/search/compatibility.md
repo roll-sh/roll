@@ -179,8 +179,9 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
   (`action_execution_results`, saved with the alert before anything sends); at most 50 alerts
   per trigger and run get actions (`plugins.alerting.max_actionable_alert_count`'s default), a
   monitor keeps at most 10,000 active alerts, and a document-level run reads at most 1,000
-  documents per shard (the rest next run). Interval schedules take minutes, hours and days only,
-  as the plugin's `IntervalSchedule`. Monitors run on the cluster's job scheduler (owner only,
+  documents per shard (the rest next run). Interval schedules take any `ChronoUnit` as the
+  plugin does, but roll runs a monitor at most once a minute (a 30-second interval runs every
+  minute). Monitors run on the cluster's job scheduler (owner only,
   off its loop, surviving unloads; a run that fails backs off), as the user who stored them at
   that user's rights now; a document-level monitor's position moves only over documents a search
   returned, and after a reload resumes no later than what the shard opened with from durable

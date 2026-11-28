@@ -186,21 +186,20 @@ pub(crate) fn shown(monitor: &Map) -> Value {
     Value::Obj(m)
 }
 
-/// `ChronoUnit`'s names and how it prints them.
-const CHRONO_UNITS: [(&str, &str); 16] = [
-    ("NANOS", "Nanos"), ("MICROS", "Micros"), ("MILLIS", "Millis"), ("SECONDS", "Seconds"), ("MINUTES", "Minutes"), ("HOURS", "Hours"), ("HALF_DAYS", "HalfDays"), ("DAYS", "Days"),
-    ("WEEKS", "Weeks"), ("MONTHS", "Months"), ("YEARS", "Years"), ("DECADES", "Decades"), ("CENTURIES", "Centuries"), ("MILLENNIA", "Millennia"), ("ERAS", "Eras"), ("FOREVER", "Forever"),
+/// `ChronoUnit`'s names with their (estimated, past weeks) lengths in milliseconds; `FOREVER`
+/// never comes.
+const CHRONO_UNITS: [(&str, i64); 16] = [
+    ("NANOS", 0), ("MICROS", 0), ("MILLIS", 1), ("SECONDS", 1_000), ("MINUTES", 60_000), ("HOURS", 3_600_000), ("HALF_DAYS", 43_200_000), ("DAYS", 86_400_000),
+    ("WEEKS", 604_800_000), ("MONTHS", 2_629_746_000), ("YEARS", 31_556_952_000), ("DECADES", 315_569_520_000), ("CENTURIES", 3_155_695_200_000), ("MILLENNIA", 31_556_952_000_000), ("ERAS", i64::MAX), ("FOREVER", i64::MAX),
 ];
 
-/// The length of an interval schedule's unit (`IntervalSchedule.SUPPORTED_UNIT`: minutes, hours
-/// and days; nothing runs more often than once a minute). Also the throttle's units.
+/// The shortest gap between two runs of a monitor: OpenSearch takes any unit (a 30 s interval),
+/// roll runs a monitor at most once a minute, so a short interval never keeps the scheduler busy.
+pub(crate) const MIN_INTERVAL_MS: i64 = 60_000;
+
+/// The length of a schedule's or throttle's unit.
 fn unit_ms(unit: &str) -> Option<i64> {
-    match unit {
-        "MINUTES" => Some(60_000),
-        "HOURS" => Some(3_600_000),
-        "DAYS" => Some(86_400_000),
-        _ => None,
-    }
+    CHRONO_UNITS.iter().find(|(n, _)| *n == unit).map(|(_, ms)| *ms)
 }
 
 /// A schedule as the job scheduler parses it (`ScheduleParser`).
@@ -212,11 +211,8 @@ fn schedule(v: Option<&Value>) -> EsResult<Value> {
             return Err(iae("Interval must be a positive integer"));
         }
         let unit = p.get("unit").map(Value::to_es_string).unwrap_or_else(|| "MINUTES".into());
-        let Some((_, printed)) = CHRONO_UNITS.iter().find(|(n, _)| *n == unit) else {
-            return Err(iae(format!("No enum constant java.time.temporal.ChronoUnit.{unit}")));
-        };
         if unit_ms(&unit).is_none() {
-            return Err(iae(format!("Timeunit {printed} is not supported, expected [Minutes, Hours, Days]")));
+            return Err(iae(format!("No enum constant java.time.temporal.ChronoUnit.{unit}")));
         }
         return Ok(obj! { "period" => obj! { "interval" => interval, "unit" => unit } });
     }
@@ -234,8 +230,8 @@ fn schedule(v: Option<&Value>) -> EsResult<Value> {
 /// When a schedule next fires after `after` (a period counts from `enabled_time`).
 pub(crate) fn next_run(schedule: &Value, enabled_time: i64, after: i64) -> Option<i64> {
     if let Some(p) = schedule.get("period") {
-        let ms = unit_ms(&p.get("unit")?.to_es_string())?.saturating_mul(p.get("interval")?.as_i64()?);
-        if ms <= 0 {
+        let ms = unit_ms(&p.get("unit")?.to_es_string())?.saturating_mul(p.get("interval")?.as_i64()?).max(MIN_INTERVAL_MS);
+        if ms == i64::MAX {
             return None;
         }
         let k = (after - enabled_time).div_euclid(ms) + 1;

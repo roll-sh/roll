@@ -179,7 +179,7 @@ async fn monitors_run_as_their_creator() {
     ok(&c, "PUT", "/logs/_doc/a?refresh=true", r#"{"k":"a"}"#).await;
     ok(&c, "PUT", "/logs/_doc/b?refresh=true", r#"{"k":"b"}"#).await;
     ok(&c, "PUT", "/_plugins/_security/api/internalusers/u", r#"{"password":"Esm-pass-1234!"}"#).await;
-    let role = r#"{"cluster_permissions":["cluster:admin/opendistro/alerting/*"],"index_permissions":[{"index_patterns":["logs"],"dls":"{"term":{"k":"a"}}","allowed_actions":["read"]}]}"#;
+    let role = r#"{"cluster_permissions":["cluster:admin/opendistro/alerting/*"],"index_permissions":[{"index_patterns":["logs"],"dls":"{\"term\":{\"k\":\"a\"}}","allowed_actions":["read"]}]}"#;
     ok(&c, "PUT", "/_plugins/_security/api/roles/r", role).await;
     ok(&c, "PUT", "/_plugins/_security/api/rolesmapping/r", r#"{"users":["u"]}"#).await;
     let user = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("u:Esm-pass-1234!"));
