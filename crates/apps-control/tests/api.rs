@@ -4748,6 +4748,25 @@ async fn heartbeats_ping_and_go_missed() {
     let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
     let kinds: Vec<&str> = ev["events"].as_array().unwrap().iter().filter(|e| e["data"]["heartbeat"] == "backup").map(|e| e["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["heartbeat.missed", "alert.resolved"], "missed once, then resolved: {ev}");
+    // Missed again and removed while it is: its alert resolves (nothing would ping it now).
+    w.apps.cron_pass(code_sql::now_ms() + 7_400_000).await;
+    let alerts = format!("/v1/apps/projects/{}/alerts", w.project);
+    let open = || async { call(&w.api, "GET", &alerts, None).await.1.as_array().unwrap().len() };
+    for _ in 0..400 {
+        if open().await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(open().await, 1, "the miss opened an alert");
+    assert_eq!(call(&w.api, "PUT", &base, Some(json!({"heartbeats": []}))).await.0, StatusCode::OK);
+    for _ in 0..400 {
+        if open().await == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(open().await, 0, "the removed heartbeat's alert closed");
 }
 
 /// Images scanned for known vulnerabilities (Cloud Run's Artifact Analysis): beside the rollout,
