@@ -82,7 +82,8 @@ impl Store {
     /// A rewrite of the rows in [start, end) (one table's) by a scan of all of them at
     /// snapshot `snap`, when a compaction could put its files in the place of the ones the
     /// scan reads: every entry in the range is in a file holding nothing else and nothing
-    /// newer than `snap`, none in a memtable, and no range deletion meets it. Only tables
+    /// newer than `snap`, none in a memtable, no range deletion meets it, and no snapshot
+    /// older than `snap` is held. Only tables
     /// with enough rows that deleting them makes a compaction due (`per_row`: the deletions
     /// a deleted row makes, its own and its index entries').
     pub fn rewrite_rows(self: &Arc<Self>, start: &[u8], end: &[u8], snap: u64, per_row: u64) -> Result<Option<Rewrite>> {
@@ -95,6 +96,11 @@ impl Store {
         let last = view.l1.partition_point(|s| user_key(&s.meta.first_key) < end).max(first);
         let rows: u64 = view.l1[first..last].iter().map(|s| s.live_entries()).sum();
         if rows * per_row < DELETIONS_MIN {
+            return Ok(None);
+        }
+        // (A snapshot older than the scan's is held: most likely still when the commit's
+        // compaction looks, and the files would be written for nothing, `rewrite_state`.)
+        if self.gc_horizon() < snap {
             return Ok(None);
         }
         let inside = |s: &SstReader| user_key(&s.meta.first_key) >= start && user_key(&s.meta.last_key) < end;
@@ -821,8 +827,12 @@ mod tests {
         assert_eq!(run(&|i| i % 4 == 1, Some((70_000, true))), (false, false));
         assert_eq!(run(&|i| i % 4 == 1, Some((70_000, false))), (false, false));
         assert_eq!(files(), before);
-        // (A table whose deletions can't make a compaction due: none.)
+        // (A table whose deletions can't make a compaction due: none. Nor under an older
+        // snapshot.)
         assert!(s.rewrite_rows(&start, &end, s.visible_ts(), 1).unwrap().is_some());
+        let pin = s.pin(s.visible_ts() - 1);
+        assert!(s.rewrite_rows(&start, &end, s.visible_ts(), 1).unwrap().is_none());
+        drop(pin);
         let (a, b) = range(8);
         assert!(s.rewrite_rows(&a, &b, s.visible_ts(), 1).unwrap().is_none());
     }

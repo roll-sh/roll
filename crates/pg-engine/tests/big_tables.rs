@@ -1384,10 +1384,10 @@ fn bulk_delete_batches() {
 /// every other row was updated before, so the compaction its deletions force would read the
 /// table again to write them). The file goes in once the commit's snapshot is gone: the rows
 /// by sequential scan and through both indexes are the ones left, with the UPDATE's values.
-/// A REPEATABLE READ snapshot from before the next DELETE reads every row until it ends (that
-/// rewrite is dropped: the compaction merges as before), and a transaction that writes the
-/// table again after its DELETE drops its rewrite at commit; the rows are right each time,
-/// and after a restart.
+/// A REPEATABLE READ snapshot from before the next DELETE reads every row until it ends (no
+/// rewrite goes in under it: the compaction merges as before), and a transaction that writes
+/// the table again after its DELETE drops its rewrite at commit; the rows are right each
+/// time, and after a restart.
 #[test]
 fn bulk_delete_rewrites_the_table() {
     use pg_engine::storage::rewrite::{DROPPED, INSTALLED};
@@ -1440,11 +1440,15 @@ fn bulk_delete_rewrites_the_table() {
         run(&mut old, "BEGIN ISOLATION LEVEL REPEATABLE READ");
         assert_eq!(rows(&mut old, Q), state(&m));
         let before = m.clone();
-        let dropped = DROPPED.load(Ordering::Relaxed);
+        let installed = INSTALLED.load(Ordering::Relaxed);
         run(&mut s, "DELETE FROM rw WHERE id % 4 = 3");
         m.retain(|r| r.0 % 4 != 3);
-        wait(&DROPPED, dropped, "dropped");
         assert_eq!(rows(&mut old, Q), state(&before));
+        // (Past the compaction's wait for the commit's own snapshot: its merge is done, or
+        // under way. No rewrite's file is in while the snapshot is held.)
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(rows(&mut old, Q), state(&before));
+        assert_eq!(INSTALLED.load(Ordering::Relaxed), installed);
         run(&mut old, "COMMIT");
         assert_eq!(rows(&mut s, Q), state(&m));
         by_index(&mut s, &m);
