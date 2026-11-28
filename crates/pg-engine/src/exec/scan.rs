@@ -1985,6 +1985,138 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, kept: &mut Option<KeptRows>, note
     Ok(out)
 }
 
+/// `probe_keys` reads a probe's keys' index entries when the table has at least this many
+/// rows a key (a range that has no entry costs about 2,000 instructions).
+const PROBE_KEYS_ROWS_A_KEY: f64 = 64.0;
+/// And gives up once the entries read are over this share of the table's rows (as projected
+/// from the first `PROBE_KEYS_SAMPLE` keys, then counted): the rows the scan would still
+/// decode. An entry read costs about 1,500 instructions (TPC-H q10: 61,368 orders' 245,000
+/// lineitem entries, 0.38 G), a row dropped by its key saves 110 to 200: at 1/20 the read
+/// costs at most two thirds of what it saves.
+const PROBE_KEYS_SHARE: f64 = 1.0 / 20.0;
+const PROBE_KEYS_SAMPLE: usize = 64;
+
+/// How many scans read their probe's keys through an index (tests check they did).
+pub static PROBE_KEYED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For a sequential scan of a table too big to model whose first stage is a hash join's
+/// probe of one of its integer columns (an inner, semi or right join: a row whose key the
+/// hash table lacks gives nothing): the data keys of the rows that have one of the table's
+/// keys, read from a btree index led by that column, one range a key, at the statement's
+/// snapshot (`parscan::Decode::keyed`). The scan still reads every row in its order, and
+/// counts it; the workers drop a row of another key before reading any column of it, where
+/// the probe would have dropped it after its columns were decoded (TPC-H q17's 6 million
+/// lineitem rows against 200 parts). No index scan is counted: PostgreSQL's plan has none.
+/// None: no such index, too many keys or rows to pay (`PROBE_KEYS_ROWS_A_KEY`,
+/// `PROBE_KEYS_SHARE`), keys of a form a `KeySet` doesn't hold, a transaction that has
+/// written (its entries aren't the store's), or a snapshot the index isn't whole for.
+fn probe_keys(s: &ScanPlan, stages: &[Arc<super::pipe::Stage>], ctx: &ExecCtx) -> Result<Option<Arc<super::parscan::KeySet>>> {
+    use super::parscan::KeySet;
+    use crate::catalog::IndexKey;
+    use crate::types::DataType;
+    let Some(super::pipe::Stage::Hash(p)) = stages.first().map(|s| &**s) else { return Ok(None) };
+    let Some(col) = p.int_key_col() else { return Ok(None) };
+    let t = &s.table;
+    if s.mark.is_some()
+        || s.sample.is_some()
+        || s.limit.is_some()
+        || s.index.is_some()
+        || s.sys
+        || t.pk_clustered()
+        || !t.has_rowid()
+        || predicate_locked(t, ctx)
+        || !super::sizing::is_estimated(t.oid, &ctx.sess.db)
+        || ctx.sess.db.store.colblocks()
+    {
+        return Ok(None);
+    }
+    let tuples = ctx.catalog().relstats.get(&t.oid).map_or(-1.0, |r| r.tuples);
+    let Some(keys) = p.built.int_keys() else { return Ok(None) };
+    if keys.len() == 0 || keys.len() as f64 * PROBE_KEYS_ROWS_A_KEY > tuples {
+        return Ok(None);
+    }
+    // (A key past the column's type has no row.)
+    let (lo, hi, ty) = match t.columns.get(col).map(|c| &c.ty) {
+        Some(DataType::Int2) => (i16::MIN as i64, i16::MAX as i64, 2),
+        Some(DataType::Int4) => (i32::MIN as i64, i32::MAX as i64, 4),
+        Some(DataType::Int8) => (i64::MIN, i64::MAX, 8),
+        _ => return Ok(None),
+    };
+    let value = |x: i64| match ty {
+        2 => Value::Int2(x as i16),
+        4 => Value::Int4(x as i32),
+        _ => Value::Int8(x),
+    };
+    let Some(snap) = ctx.snapshot() else { return Ok(None) };
+    // (The primary key's index too, kept apart from the others: one with entries of its own.)
+    let cat = ctx.catalog();
+    let pkey = t.pkey_index.and_then(|o| cat.indexes.get(&o).cloned());
+    let Some(ix) = cat.table_indexes(t).into_iter().chain(pkey).find(|ix| {
+        ix.id != 0
+            && ix.method == "btree"
+            && ix.valid
+            && !ix.not_ready
+            && ix.predicate.is_none()
+            && ix.columns.first().is_some_and(|c| matches!(c.key, IndexKey::Column(k) if k == col) && c.collation.is_none())
+            && crate::sql::paths::index_readable(ctx, ix)
+    }) else {
+        return Ok(None);
+    };
+    let Some((store, ts)) = ctx.txn.borrow().store_reader(&snap) else { return Ok(None) };
+    let mut ks: Vec<i64> = keys.filter(|x| (lo..=hi).contains(x)).collect();
+    // (The first keys as the hash table gives them, in no order: a sample of the rows a key
+    // has. The rest ascending: each range's read goes on from the last one's place.)
+    let head = ks.len().min(PROBE_KEYS_SAMPLE);
+    ks[head..].sort_unstable();
+    let cap = (tuples * PROBE_KEYS_SHARE) as usize;
+    let c0 = &ix.columns[0];
+    let prefix = index_prefix(t.oid, ix.id);
+    let mut set: Option<KeySet> = None;
+    let mut entries: Option<crate::storage::Scan> = None;
+    let mut start = Vec::new();
+    let mut n = 0usize;
+    for (i, &x) in ks.iter().enumerate() {
+        if i == head && n * ks.len() > cap * head {
+            return Ok(None);
+        }
+        if i % 256 == 0 {
+            ctx.check()?;
+        }
+        start.clear();
+        start.extend_from_slice(&prefix);
+        encode_index_value(&mut start, &value(x), c0.desc, c0.nulls_first, None);
+        let end = prefix_end(&start);
+        if !entries.as_mut().is_some_and(|e| e.reseek(&start, &end, ts)) {
+            entries = Some(store.scan(&start, &end, ts));
+        }
+        let it = entries.as_mut().expect("made above");
+        loop {
+            // (An entry's value is its row's data key.)
+            let kept = it.next_value(|k| match &mut set {
+                Some(s) => s.push(k),
+                None => KeySet::new(k).is_some_and(|mut s| {
+                    let ok = s.push(k);
+                    set = Some(s);
+                    ok
+                }),
+            });
+            match kept {
+                None => break,
+                Some(Err(e)) => return Err(e),
+                Some(Ok(false)) => return Ok(None),
+                Some(Ok(true)) => n += 1,
+            }
+            if n > cap {
+                return Ok(None);
+            }
+        }
+    }
+    // (No row has a key: the scan reads on as it would, its probe dropping every row.)
+    let Some(set) = set else { return Ok(None) };
+    PROBE_KEYED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(Some(Arc::new(set.ready())))
+}
+
 /// A bitmap heap scan selecting many rows of a table too big to model, run as a
 /// sequential scan of the table checking the bitmap's conditions and the filter: the same
 /// rows in the same (heap) order, read in the table's order (and in parallel) rather than
@@ -4573,6 +4705,7 @@ impl ScanNode {
                     topk: None,
                     toast: None,
                     vplan: Default::default(),
+                    keyed: None,
                 };
                 let buf = super::parscan::LazyBuf::new(&d);
                 let cmps = d.filter.as_ref().and_then(super::kernel::StoredCmps::of);
@@ -5498,7 +5631,7 @@ impl ScanNode {
             true => super::parscan::late_cols(self.need.as_deref(), self.above.as_deref(), &p.table.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>()),
             false => None,
         };
-        let d = Decode {
+        let mut d = Decode {
             need: self.need.as_deref().map(Arc::from),
             late,
             need_raw,
@@ -5516,7 +5649,13 @@ impl ScanNode {
             topk: computed.topk,
             toast,
             vplan: Default::default(),
+            keyed: None,
         };
+        // (A table too big to model, its chunks read as stored, under a probe of few keys:
+        // the rows that have one of them are known from an index on the probed column.)
+        if self.streamed && self.keyset.is_none() && super::parscan::keyed_fits(&d) {
+            d.keyed = probe_keys(p, &d.stages, ctx)?;
+        }
         if inline {
             return Ok(Some(ParScan::start_inline(scans, d)));
         }
@@ -5636,6 +5775,7 @@ impl ScanNode {
             topk: None,
             toast: None,
             vplan: Default::default(),
+            keyed: None,
         };
         Ok(ParScan::start(scans, workers, pool, d))
     }
@@ -5709,6 +5849,7 @@ impl ScanNode {
             topk: None,
             toast: None,
             vplan: Default::default(),
+            keyed: None,
         };
         let par = ParScan::start(scans, workers, pool, d);
         // (No worker started: the keys are read here after all.)
