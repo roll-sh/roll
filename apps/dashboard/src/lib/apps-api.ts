@@ -1320,16 +1320,16 @@ export interface ProfileFrame {
   children: ProfileFrame[];
 }
 export type ProfileType = "cpu" | "heap";
-/** The profiles an environment's instances pushed (`run.profiling`), merged: a flamegraph from `root` (at most 1,000 frames named, the rest of each frame's callees one `other`). */
+/** The profiles an environment's instances pushed (`run.profiling`), merged: a flamegraph from `root` (at most 1,000 frames named, the rest of each frame's callees one `other`). CPU time is added up over them; heap is their average snapshot (one instance's memory in use). */
 export interface Profiles {
   type: ProfileType;
-  /** CPU nanoseconds, or bytes in use. */
+  /** CPU nanoseconds over the profiles merged, or bytes in use in their average snapshot. */
   unit: "nanoseconds" | "bytes";
   minutes: number;
   deployment: string | null;
   /** How many profiles it merged. */
   profiles: number;
-  /** The deployments the window has profiles of, each one's count. */
+  /** The deployments the window has profiles of (whichever one was asked for), each one's count. */
   deployments: { deployment: string; profiles: number }[];
   cut: boolean;
   flamegraph: ProfileFrame;

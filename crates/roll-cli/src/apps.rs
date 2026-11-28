@@ -1172,8 +1172,8 @@ pub enum AppsCmd {
         trace: Option<String>,
     },
     /// Where its CPU or memory goes (`run.profiling` on): the merged profile's hottest frames,
-    /// each one's own share and its callees'; `--pprof FILE` writes the merged pprof for
-    /// `go tool pprof`.
+    /// each one's own share and its callees' (CPU time added up, heap in use averaged over its
+    /// snapshots); `--pprof FILE` writes the merged pprof for `go tool pprof`.
     Profiles {
         #[command(flatten)]
         target: Target,
@@ -5073,7 +5073,8 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                         return Ok(());
                     }
                     let shown = |n: i64| if kind == "cpu" { format!("{:.2} s", n as f64 / 1e9) } else { format!("{:.1} MiB", n as f64 / 1048576.0) };
-                    println!("{} profiles, {} in all{}", v["profiles"], shown(total), if v["cut"] == true { " (the newest 600)" } else { "" });
+                    // CPU time is added up over the profiles; heap is their average snapshot.
+                    println!("{} profiles, {} {}{}", v["profiles"], shown(total), if kind == "cpu" { "in all" } else { "in use on average" }, if v["cut"] == true { " (the newest 600)" } else { "" });
                     for (name, own, sub) in hottest_frames(&v["flamegraph"], 20) {
                         let pct = |n: i64| if total > 0 { n as f64 * 100.0 / total as f64 } else { 0.0 };
                         println!("{:>6.1}% self {:>6.1}% with callees  {}", pct(own), pct(sub), name);

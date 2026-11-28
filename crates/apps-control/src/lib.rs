@@ -440,6 +440,11 @@ pub struct Apps {
     pub(crate) config_waiters: Mutex<HashMap<String, usize>>,
     /// Profiles each environment sent this minute ([`profiles`]): the minute and how many.
     pub(crate) profile_rate: Mutex<HashMap<String, (i64, u32)>>,
+    /// What each environment's kept profiles take by hour, as this node counts it, against
+    /// [`profiles::BUDGET`].
+    pub(crate) profile_stored: Mutex<HashMap<String, std::collections::BTreeMap<i64, u64>>>,
+    /// Merged reads of profiles at once ([`profiles::MERGES`]).
+    pub(crate) profile_merges: tokio::sync::Semaphore,
     /// `(service, name)` → the id of the service of that name in its project, as of when.
     service_names: Mutex<HashMap<(String, String), NameLookup>>,
     /// A site being loaded, per key: one load at a time (the rest wait for it).
@@ -785,6 +790,8 @@ impl Apps {
             skew: Mutex::new(HashMap::new()),
             config_waiters: Mutex::new(HashMap::new()),
             profile_rate: Mutex::new(HashMap::new()),
+            profile_stored: Mutex::new(HashMap::new()),
+            profile_merges: tokio::sync::Semaphore::new(profiles::MERGES),
             site_loads: Mutex::new(HashMap::new()),
             service_names: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),

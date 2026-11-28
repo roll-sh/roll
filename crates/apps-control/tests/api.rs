@@ -537,6 +537,22 @@ async fn traces_sent_by_instances_read_back() {
     assert_eq!(got, want);
 }
 
+/// A service with `run.profiling`, live: its id, its production environment on the API, where
+/// its instances push (their `ROLL_PROFILE_URL`, as a path on the apps listener) and the live
+/// deployment.
+async fn profiled(w: &World) -> (String, String, String, String) {
+    let (svc, _) = image_service(w, "api", json!({"port": 80, "profiling": true})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"FAKE_ECHO": "ROLL_PROFILE_URL,ROLL_DEPLOYMENT"}}))).await;
+    let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+    let d = settled(w, &id, "production", d["id"].as_str().unwrap()).await;
+    let (_, body) = visit_deployment(w, &host(&svc["environments"][0]["url"]), d["id"].as_str().unwrap()).await;
+    let url = body["vars"]["ROLL_PROFILE_URL"].as_str().unwrap_or_else(|| panic!("{body}")).trim_start_matches("http://127.0.0.1:7070").to_string();
+    let dep = body["vars"]["ROLL_DEPLOYMENT"].as_str().unwrap().to_string();
+    (id, base, url, dep)
+}
+
 /// Continuous profiling (`run.profiling`, Cloud Profiler's): instances get a sealed
 /// `ROLL_PROFILE_URL` (the apps listener, the environment's instance token); the pprof they push
 /// there reads back merged, as a flamegraph, by deployment and as a pprof again. Another token is
@@ -545,15 +561,7 @@ async fn traces_sent_by_instances_read_back() {
 async fn profiles_pushed_by_instances_read_back_merged() {
     use apps_control::pprof::{self, Kind, Stacks};
     let w = world().await;
-    let (svc, _) = image_service(&w, "api", json!({"port": 80, "profiling": true})).await;
-    let id = svc["id"].as_str().unwrap().to_string();
-    let base = format!("/v1/apps/services/{id}/environments/production");
-    call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"FAKE_ECHO": "ROLL_PROFILE_URL,ROLL_DEPLOYMENT"}}))).await;
-    let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
-    let d = settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
-    let (_, body) = visit_deployment(&w, &host(&svc["environments"][0]["url"]), d["id"].as_str().unwrap()).await;
-    let url = body["vars"]["ROLL_PROFILE_URL"].as_str().unwrap_or_else(|| panic!("{body}")).trim_start_matches("http://127.0.0.1:7070").to_string();
-    let dep = body["vars"]["ROLL_DEPLOYMENT"].as_str().unwrap().to_string();
+    let (_, base, url, dep) = profiled(&w).await;
     let (_, values) = call(&w.api, "GET", &format!("{base}/variables/values"), None).await;
     assert!(values.get("ROLL_PROFILE_URL").is_none(), "sealed: {values}");
     let profile = |stacks: &[(&[&str], i64)]| {
@@ -591,6 +599,57 @@ async fn profiles_pushed_by_instances_read_back_merged() {
     assert_eq!(st, StatusCode::OK);
     let (kind, merged) = pprof::decode(&raw).unwrap();
     assert_eq!((kind, merged.total()), (Kind::Cpu, 15));
+}
+
+/// What the agents roll builds in really send, replayed with their own headers (recorded once
+/// from `@datadog/pprof` 5.20.1 under roll's push loop and from `pyroscope-io` 1.4.0, each
+/// profiling a few lines of app: `tests/fixtures/profiles/`): Node's CPU and heap pprofs and
+/// Python's gzip'd Pyroscope push are kept and read back with the app's own frames, CPU time
+/// added up and heap in use averaged over its snapshots. With `run.profiling` off, or the
+/// service deleted, the same push is a 404.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_agents_own_pushes_read_back() {
+    let w = world().await;
+    let (id, base, url, _) = profiled(&w).await;
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/profiles");
+    let recorded: Value = serde_json::from_slice(&std::fs::read(fixtures.join("requests.json")).unwrap()).unwrap();
+    let replay = |r: &Value| {
+        // As recorded, but for where it's sent: this environment's address, not the recorder's.
+        let path = r["url"].as_str().unwrap().replace("/_roll/profiles/svc_rec/production/rlr_rec", &url);
+        let mut req = Request::builder().method(r["method"].as_str().unwrap()).uri(path).header("host", "anything.example");
+        for h in r["headers"].as_array().unwrap() {
+            let (name, value) = (h[0].as_str().unwrap(), h[1].as_str().unwrap());
+            if !name.eq_ignore_ascii_case("host") {
+                req = req.header(name, value);
+            }
+        }
+        let body = std::fs::read(fixtures.join(r["body"].as_str().unwrap())).unwrap();
+        let public = w.public.clone();
+        async move { public.oneshot(req.body(Body::from(body)).unwrap()).await.unwrap().status() }
+    };
+    let of = |body: &str| recorded.as_array().unwrap().iter().find(|r| r["body"] == body).unwrap_or_else(|| panic!("no {body}")).clone();
+    let (cpu, heap, python) = (of("node-cpu.pb.gz"), of("node-heap.pb.gz"), of("python-push.bin"));
+    assert_eq!(python["headers"].as_array().unwrap().iter().find(|h| h[0] == "content-encoding").map(|h| h[1].clone()), Some(json!("gzip")), "Pyroscope's client gzips its request");
+    for r in [&cpu, &python, &heap, &heap] {
+        assert_eq!(replay(r).await, StatusCode::OK, "{}", r["body"]);
+    }
+    // Node's and Python's CPU profiles, merged: each app's hot function is there by name.
+    let (_, fg) = call(&w.api, "GET", &format!("{base}/profiles?type=cpu"), None).await;
+    assert_eq!((fg["profiles"].as_u64(), &fg["deployments"]), (Some(2), &json!([{"deployment": "dep_rec", "profiles": 2}])), "{fg}");
+    let frames = fg["flamegraph"].to_string();
+    assert!(frames.contains("parseOrders") && frames.contains("parse_orders") && fg["flamegraph"]["total"].as_i64() > Some(1_000_000_000), "{fg}");
+    // The heap snapshot sent twice is still one heap's worth in use.
+    let one = apps_control::pprof::decode(&std::fs::read(fixtures.join("node-heap.pb.gz")).unwrap()).unwrap().1.total();
+    let (_, fg) = call(&w.api, "GET", &format!("{base}/profiles?type=heap"), None).await;
+    assert!(one > 0);
+    assert_eq!((fg["profiles"].as_u64(), fg["unit"].as_str(), fg["flamegraph"]["total"].as_i64()), (Some(2), Some("bytes"), Some(one)), "{fg}");
+    // Profiling turned off: its instances' pushes are refused, as a deleted service's are.
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"profiling": false}}))).await;
+    assert_eq!(replay(&cpu).await, StatusCode::NOT_FOUND);
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"profiling": true}}))).await;
+    assert_eq!(replay(&cpu).await, StatusCode::OK);
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(replay(&python).await, StatusCode::NOT_FOUND);
 }
 
 /// Runtime config (Vercel's Edge Config): an environment's values, read by its instances at

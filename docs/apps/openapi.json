@@ -4328,7 +4328,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/profiles": {
       "get": {
-        "description": "Answers `Profiles`: the profiles its instances pushed (`run.profiling`) over the last minutes (5–10,080, default 60), merged: `type` `cpu` (default; nanoseconds) or `heap` (bytes in use), one deployment's or all, the newest 600 at most (`cut`). `format=pprof`: the merge as a gzip'd pprof (`application/octet-stream`) for `go tool pprof`; 400 for another type or format.",
+        "description": "Answers `Profiles`: the profiles its instances pushed (`run.profiling`) over the last minutes (5–10,080, default 60), merged: `type` `cpu` (default; nanoseconds, added up) or `heap` (bytes in use, averaged over the snapshots merged: a gauge), one deployment's or all, the newest 600 of them at most (`cut`). `format=pprof`: the merge as a gzip'd pprof (`application/octet-stream`) for `go tool pprof`, marked `x-roll-outside: true` for a preview environment as the JSON is `outside`; 400 for another type or format.",
         "operationId": "getServicesIdEnvironmentsEnvProfiles",
         "parameters": [
           {
@@ -4350,7 +4350,7 @@
         ],
         "responses": {
           "200": {
-            "description": "`Profiles`: the profiles its instances pushed (`run.profiling`) over the last minutes (5–10,080, default 60), merged: `type` `cpu` (default; nanoseconds) or `heap` (bytes in use), one deployment's or all, the newest 600 at most (`cut`). `format=pprof`: the merge as a gzip'd pprof (`application/octet-stream`) for `go tool pprof`; 400 for another type or format"
+            "description": "`Profiles`: the profiles its instances pushed (`run.profiling`) over the last minutes (5–10,080, default 60), merged: `type` `cpu` (default; nanoseconds, added up) or `heap` (bytes in use, averaged over the snapshots merged: a gauge), one deployment's or all, the newest 600 of them at most (`cut`). `format=pprof`: the merge as a gzip'd pprof (`application/octet-stream`) for `go tool pprof`, marked `x-roll-outside: true` for a preview environment as the JSON is `outside`; 400 for another type or format"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"

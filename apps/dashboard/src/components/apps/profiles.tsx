@@ -90,7 +90,7 @@ export function ProfilesPanel({ service, env, minutes }: { service: string; env:
         <p className="text-[12px] text-muted">
           Profiles{" "}
           <span className="text-subtle">
-            · {data.profiles} merged{data.cut ? " (the newest 600)" : ""}, {amount(data.unit, data.flamegraph.total)} {type === "cpu" ? "of CPU" : "in use"}
+            · {data.profiles} merged{data.cut ? " (the newest 600)" : ""}, {amount(data.unit, data.flamegraph.total)} {type === "cpu" ? "of CPU" : "in use on average"}
           </span>
         </p>
         <div className="flex items-center gap-2">

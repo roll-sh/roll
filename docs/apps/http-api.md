@@ -156,7 +156,7 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | `DELETE /v1/apps/services/{id}/environments/{env}/visitors/{visitor}` | | 204: that session ends now (`visitor` is its `id`; they sign in again to come back); 404 when none; audited (`audit.visitor.signed_out`) | write |
 | `GET /v1/apps/services/{id}/environments/{env}/traces?minutes=&min_ms=` | | `{ minutes, traces: TraceSummary[], cut }`: recent traces (5–10,080 minutes, default 60), newest first, at most 100; `min_ms` keeps the slower ones | read |
 | `GET /v1/apps/services/{id}/environments/{env}/traces/{trace}` | | `{ trace, spans: Span[] }` in start order (the last week's); 404 when none | read |
-| `GET /v1/apps/services/{id}/environments/{env}/profiles?type=&minutes=&deployment=&format=` | | `Profiles`: the profiles its instances pushed (`run.profiling`) over the last minutes (5–10,080, default 60), merged: `type` `cpu` (default; nanoseconds) or `heap` (bytes in use), one deployment's or all, the newest 600 at most (`cut`). `format=pprof`: the merge as a gzip'd pprof (`application/octet-stream`) for `go tool pprof`; 400 for another type or format | read |
+| `GET /v1/apps/services/{id}/environments/{env}/profiles?type=&minutes=&deployment=&format=` | | `Profiles`: the profiles its instances pushed (`run.profiling`) over the last minutes (5–10,080, default 60), merged: `type` `cpu` (default; nanoseconds, added up) or `heap` (bytes in use, averaged over the snapshots merged: a gauge), one deployment's or all, the newest 600 of them at most (`cut`). `format=pprof`: the merge as a gzip'd pprof (`application/octet-stream`) for `go tool pprof`, marked `x-roll-outside: true` for a preview environment as the JSON is `outside`; 400 for another type or format | read |
 | `GET /v1/apps/services/{id}/environments/{env}/usage?days=` | | `Usage` | read |
 | `GET /v1/apps/services/{id}/environments/{env}/runs` | | `CronRun[]` | read |
 | `POST /v1/apps/services/{id}/environments/{env}/runs` | | 202 `CronRun` (run now) | deploy* |
@@ -854,9 +854,11 @@ type RouteStat = { method: string; route: string; requests: number; errors: numb
 type TraceSummary = { trace: string; name: string; service: string; start_ms: number; ms: number; spans: number; error: boolean };
 /** A span (OTLP's, as kept): ids in hex, times in Unix nanoseconds, its string/number/bool attributes. */
 type Span = { trace: string; span: string; parent?: string; name: string; service?: string; start: number; end: number; error?: boolean; attrs?: [string, string][] };
-/** A merged profile: its unit (`nanoseconds` of CPU, `bytes` in use), how many profiles it merged, the deployments
- *  the window has (each one's count, for choosing one), and the merge as a tree from `root` (each frame's own value and
- *  its subtree's, callees largest first; at most 1,000 frames named, the rest of each frame's callees one `other`). */
+/** A merged profile: its unit (`nanoseconds` of CPU over the profiles merged, or `bytes` in use in their average
+ *  snapshot: one instance's heap, not the snapshots added up), how many profiles it merged, the deployments the
+ *  window has whichever one was asked for (each one's count, for choosing one; the newest 100), and the merge as a
+ *  tree from `root` (each frame's own value and its subtree's, callees largest first; at most 1,000 frames named, the
+ *  rest of each frame's callees one `other`). */
 type Profiles = { type: "cpu" | "heap"; unit: "nanoseconds" | "bytes"; minutes: number; deployment: string | null; profiles: number;
   deployments: { deployment: string; profiles: number }[]; cut: boolean; flamegraph: Frame };
 type Frame = { name: string; self: number; total: number; children: Frame[] };
@@ -1025,8 +1027,12 @@ empty export response. The token in the path is the credential (`traces: true` s
 `POST /_roll/profiles/{id}/{env}/{token}?deployment=&instance=` on the apps listener (any host; not
 the API) takes one pprof profile (gzip or not, at most 1 MiB) from an environment's instances, and
 `POST /_roll/profiles/{id}/{env}/{token}/push.v1.PusherService/Push` Pyroscope's push (Connect,
-`application/proto`; at most 4 MiB, each profile 1 MiB, labelled `roll_deployment` and
-`roll_instance`). The token is the environment's `rlr_` instance token (`run.profiling` sets a
-sealed `ROLL_PROFILE_URL` to the first); any other is a 404. A CPU profile (`cpu`, else `wall`, else
-`samples` times a period in nanoseconds) or a heap profile (`inuse_space`) is kept, `{kept: "cpu" |
-"heap"}`; anything else, 400; over 120 profiles a minute an environment, 429.
+`application/proto`, with `Content-Encoding: gzip` or not; at most 4 MiB as sent and 8 MiB
+unpacked, its profiles gzip or not, labelled `roll_deployment` and `roll_instance`). The token is
+the environment's `rlr_` instance token (`run.profiling` sets a sealed `ROLL_PROFILE_URL` to the
+first); any other is a 404, as is any push while `run.profiling` is off or once the service is
+deleted. A CPU profile (`cpu`, else `wall`, else `samples` times a period in nanoseconds) or a heap
+profile (`inuse_space`) is kept, `{kept: "cpu" | "heap"}`; anything else, 400; over 120 profiles a
+minute an environment, 429. An environment keeps at most 1 GiB of profiles (each counted as at
+least 4 KiB): its oldest hours are deleted to make room, and once the current hour's alone are that
+much, 429 until the next.

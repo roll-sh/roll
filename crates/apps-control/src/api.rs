@@ -1724,7 +1724,12 @@ async fn profiles(State(apps): S, Path((id, env)): Path<(String, String)>, Query
         Some("pprof") => {
             let body = apps.profiles_pprof(&id, &env, kind, minutes, deployment).await?;
             let file = format!("attachment; filename=\"{}-{}.pb.gz\"", env, kind.as_str());
-            Ok(([(axum::http::header::CONTENT_TYPE, "application/octet-stream".to_string()), (axum::http::header::CONTENT_DISPOSITION, file), (axum::http::header::CACHE_CONTROL, "no-store".to_string())], body).into_response())
+            let mut r = ([(axum::http::header::CONTENT_TYPE, "application/octet-stream".to_string()), (axum::http::header::CONTENT_DISPOSITION, file), (axum::http::header::CACHE_CONTROL, "no-store".to_string())], body).into_response();
+            // Its frames' names are the app's own words, as the JSON answer's are.
+            if outside(&apps, &id, &env).await {
+                r.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, axum::http::HeaderValue::from_static("true"));
+            }
+            Ok(r)
         }
         Some(_) => Err(Error::BadRequest("format is json or pprof".into())),
     }

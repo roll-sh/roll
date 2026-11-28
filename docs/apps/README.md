@@ -2853,7 +2853,7 @@ app's own `NODE_OPTIONS` or `PYTHONPATH`.
 | Language | How | What it sends |
 |---|---|---|
 | Node | Datadog's `@datadog/pprof` 5.20.1 (V8's sampling profilers, prebuilt for glibc and musl) in `/opt/roll-profiler`, and roll's push loop there, by `NODE_OPTIONS=--require /opt/roll-profiler/start.js` | each minute a CPU profile (wall and CPU time, a sample every 10 ms) and a heap profile (memory in use, a sample every 512 KiB) |
-| Python 3.10+ | Grafana's `pyroscope-io` 1.4.0 (py-spy's sampler, in process) in the app's virtualenv, started by a `sitecustomize` first on `PYTHONPATH` (which then runs the next one: OpenTelemetry's, the app's) | a CPU profile each minute, through Pyroscope's push API |
+| Python 3.10+ | Grafana's `pyroscope-io` 1.4.0 (py-spy's sampler, in process) in the app's virtualenv, started by a `sitecustomize` first on `PYTHONPATH` (which then runs the next one: OpenTelemetry's, the app's). An app on Python 3.9 or older builds without it (the package doesn't install there) and the plan's notes say so | CPU profiles, through Pyroscope's push API (gzip'd by its client) |
 | Rust | not without code: Pyroscope's `pyroscope` crate with its pprof backend, `PyroscopeAgent::builder(env::var("ROLL_PROFILE_URL")?, "app").backend(pprof_backend(PprofConfig::new().sample_rate(100))).build()?.start()?` | CPU profiles through Pyroscope's push API |
 | Go | not without code: Go profiles only from inside. Pyroscope's Go SDK speaks another API (not yet); a loop around `pprof.StartCPUProfile` that POSTs each profile to `ROLL_PROFILE_URL` works, as does any tool that pushes pprof | what it sends |
 | Java, .NET, Ruby, PHP, others | not yet (async-profiler and Pyroscope's Java agent send JFR, not pprof) | |
@@ -2863,25 +2863,45 @@ instances get `ROLL_PROFILE_URL` all the same.
 
 `POST /_roll/profiles/{id}/{env}/{token}?deployment=&instance=` on the apps listener (any host,
 never the API) takes one pprof, gzip or not, at most 1 MiB; `…/{token}/push.v1.PusherService/Push`
-takes Pyroscope's push (each profile labelled `roll_deployment` and `roll_instance`). Another token
-is a 404, and an environment takes at most 120 profiles a minute (429 after). Each profile is read
-at once by a bounded decoder of its own (`apps_control::pprof`: lengths checked against the bytes
-present, nothing sized from a count in the input, 8 MiB unpacked at most) into one kind's value by
-stack: CPU time (pprof's `cpu`, else `wall`, else `samples` times its period) or heap bytes in use
-(`inuse_space`); anything else is a 400. It's kept that way (at most 5,000 stacks of 128 frames, the
-smallest folded into `other`) in object storage when the node has it, else under the apps home, one
-object a profile under `apps/profiles/{service}/{env}/{kind}/{hour}/`, for as long as the
-environment's logs and deleted with the environment.
+takes Pyroscope's push (gzip'd by its client or not, at most 4 MiB as sent; each profile labelled
+`roll_deployment` and `roll_instance`). Another token is a 404, as is any push while `run.profiling`
+is off or after the service is deleted, and an environment takes at most 120 profiles a minute (429
+after). Each profile is read at once by a bounded decoder of its own (`apps_control::pprof`: lengths
+checked against the bytes present, nothing sized from a count in the input, 8 MiB unpacked at most,
+and its tables numbers rather than copies of the input's names, so reading one takes memory in
+proportion to its bytes whatever it repeats) into one kind's value by stack: CPU time (pprof's
+`cpu`, else `wall`, else `samples` times its period) or heap bytes in use (`inuse_space`); anything
+else is a 400. It's kept that way (at most 5,000 stacks of 128 frames, the smallest folded into
+`other`, and 10,000 distinct frame names of 256 bytes, the lightest reading `other`) in object
+storage when the node has it, else under the apps home, one object a profile under
+`apps/profiles/{service}/{env}/{kind}/{hour}/`, for as long as the environment's logs and deleted
+with the environment. The hourly pass lists an environment's profiles once and deletes the hours
+past that; one with none costs that one listing.
+
+**The budget.** An environment keeps at most **1 GiB** of profiles (`profiles::BUDGET`; each
+counted as at least 4 KiB, so at most 262,144 objects), whatever its retention: storing a profile
+past it deletes the environment's oldest hours first, so the newest are always there and the window
+it can show shortens instead. Once the current hour's own profiles are 1 GiB, no more are taken
+until the next hour (429). An instance's two profiles a minute are some tens of KB each, so a week
+of a few instances fits; at the intake's limits (120 a minute of 1 MiB) it would otherwise have
+been about 8 GB an hour. Profiles aren't metered.
 
 `GET …/environments/{env}/profiles?type=cpu|heap&minutes=&deployment=` merges the newest 600 at
-most (`cut` says when there were more) and answers a flamegraph: a tree from `root` of `{name, self,
-total, children}`, the largest frames first, at most 1,000 named and the rest of each frame's
-callees one `other`, with the deployments the window has profiles of. `?format=pprof` answers the
-same merge as a gzip'd pprof for `go tool pprof`. The Metrics tab's Profiles panel draws it (CPU
-or heap, the last hour to the last week, all deployments or one), `roll apps profiles [--type heap]
-[--minutes N] [--deployment ID] [--pprof out.pb.gz]` prints its hottest frames or writes the pprof,
-and the MCP tool `apps_profiles` reads the flamegraph. `api.rs::profiles_pushed_by_instances_read_back_merged`
-and `pprof::tests` cover it; `profiling::tests` the build.
+most of the deployment asked for, or of all (`cut` says when there were more), and answers a
+flamegraph: a tree from `root` of `{name, self, total, children}`, the largest frames first, at most
+1,000 named and the rest of each frame's callees one `other`, with every deployment the window has
+profiles of (the newest 100), whichever was asked for. CPU time is added up over the profiles
+merged; heap is a gauge, so its profiles are averaged: the tree is one instance's memory in use in
+an average snapshot, not sixty snapshots' sum. Merges run off the async threads, four at a time on
+a node, each within 50,000 stacks and 50,000 names. `?format=pprof` answers the same merge as a
+gzip'd pprof for `go tool pprof` (marked as from outside for a preview environment, as the JSON
+is). The Metrics tab's Profiles panel draws it (CPU or heap, the last hour to the last week, all
+deployments or one), `roll apps profiles [--type heap] [--minutes N] [--deployment ID] [--pprof
+out.pb.gz]` prints its hottest frames or writes the pprof, and the MCP tool `apps_profiles` reads
+the flamegraph. `api.rs::profiles_pushed_by_instances_read_back_merged` covers the flow,
+`api.rs::the_agents_own_pushes_read_back` what the two agents really send (recorded requests,
+`tests/fixtures/profiles/`), `pprof::tests` the decoder and its bounds, and `profiling::tests` the
+build.
 
 ## Web Vitals
 
