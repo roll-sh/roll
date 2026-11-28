@@ -68,16 +68,19 @@ pub fn roll_credentials(given: &dyn Fn(&str) -> bool) -> Vec<std::ffi::OsString>
 }
 
 /// A `ROLL_*` variable that holds a credential: named like a token (or a file holding one), a key,
-/// a password or a secret, or a `_URI`/`_URL` whose value carries a user and password
-/// (`ROLL_MIGRATE_AMQP_URI`). `ROLL_API_URL`, `ROLL_PROJECT` and the like aren't.
+/// a password or a secret, or any `_URI`/`_URL` but the addresses of roll itself, since a URL can
+/// carry one in its user, path or query (`ROLL_MIGRATE_AMQP_URI`, a webhook's
+/// `ROLL_ALERT_WEBHOOK_URL`). Those addresses, and `ROLL_PROJECT` and the like, aren't, unless the
+/// address itself carries a user and password.
 pub fn is_roll_credential(name: &str, value: &str) -> bool {
     if !name.starts_with("ROLL_") {
         return false;
     }
+    const ADDRESSES: [&str; 6] = ["ROLL_API_URL", "ROLL_WEB_URL", "ROLL_TASKS_URL", "ROLL_PUBLIC_URL", "ROLL_CONFIG_URL", "ROLL_OIDC_URL"];
     let named = ["_TOKEN", "_TOKEN_FILE", "_KEY", "_PASSWORD", "_SECRET", "_CREDENTIAL_FILE"].iter().any(|s| name.ends_with(s));
-    let userinfo = (name.ends_with("_URI") || name.ends_with("_URL"))
-        && value.split_once("://").is_some_and(|(_, rest)| rest.split(['/', '?', '#']).next().is_some_and(|authority| authority.contains('@')));
-    named || userinfo
+    let url = name.ends_with("_URI") || name.ends_with("_URL");
+    let userinfo = value.split_once("://").is_some_and(|(_, rest)| rest.split(['/', '?', '#']).next().is_some_and(|authority| authority.contains('@')));
+    named || (url && (!ADDRESSES.contains(&name) || userinfo))
 }
 
 /// A command line for the shell: `sh -c` on Linux and macOS, `cmd /C` on Windows (the line as
