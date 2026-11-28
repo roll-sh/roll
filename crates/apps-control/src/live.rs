@@ -55,6 +55,10 @@ pub struct Template {
     pub edge_service: String,
     /// A closed environment's: the hosts its placeholders are bound to (its CA names them all).
     pub intercept_hosts: Vec<String>,
+    /// When its variables were read (the database's clock, unix ms: just before and just after):
+    /// a template made again for an old deployment holds the credentials current then
+    /// (`rotate.rs`).
+    pub built: (i64, i64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +76,8 @@ enum Phase {
 pub struct Inst {
     pub name: String,
     pub deployment: String,
+    /// Its template's [`Template::built`]: what it was started with.
+    pub built: (i64, i64),
     phase: Mutex<Phase>,
     in_flight: AtomicU32,
     last_used: Mutex<Instant>,
@@ -150,6 +156,7 @@ impl Inst {
         Arc::new(Inst {
             name,
             deployment,
+            built: (0, 0),
             phase: Mutex::new(Phase::Created),
             in_flight: AtomicU32::new(0),
             last_used: Mutex::new(Instant::now()),
@@ -188,6 +195,7 @@ impl Inst {
         let mut i = Inst::new(name, tpl.deployment.clone());
         if let Some(i) = Arc::get_mut(&mut i) {
             i.wanted = tpl.spec.ports.clone();
+            i.built = tpl.built;
         }
         i
     }
@@ -409,6 +417,8 @@ pub struct Gate {
     pub traces: bool,
     /// Its pages carry roll's Web Vitals tag.
     pub vitals: bool,
+    /// Its answers name `/__roll/csp` for their CSP reports, which it takes ([`crate::csp`]).
+    pub csp_reports: bool,
     /// Its Strict-Transport-Security value, over HTTPS when the answer has none.
     pub hsts: Option<axum::http::HeaderValue>,
     /// Its challenge rules' key ([`crate::challenge`]), when it has such a rule or attack mode.
@@ -792,6 +802,15 @@ impl EnvLive {
 
     pub fn instances(&self) -> Vec<Arc<Inst>> {
         self.insts.lock().clone()
+    }
+
+    /// Whether its template, its canary's or one of its instances read its variables after
+    /// `since` and up to `until` (the database's clock): what may hold a credential current then.
+    pub fn built_within(&self, since: i64, until: i64) -> bool {
+        let within = |(before, after): (i64, i64)| after > since && before <= until;
+        self.template().is_some_and(|t| within(t.built))
+            || self.canary.lock().as_ref().is_some_and(|(t, _)| within(t.built))
+            || self.insts.lock().iter().any(|i| within(i.built))
     }
 
     /// Keep instance `name` awake for `for_` from now (an hour's quarter at most; a longer hold it
@@ -2944,6 +2963,7 @@ mod tests {
             edge: Vec::new(),
             edge_service: String::new(),
             intercept_hosts: Vec::new(),
+            built: (0, 0),
         })
     }
 

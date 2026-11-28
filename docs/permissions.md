@@ -663,13 +663,14 @@ Doppler grant one item or secret the same way; before, the smallest grant was a 
   it: its value, versions, TOTP code, rotation, hosts, purge; the row's `.key("key")`) matches when
   the key is one of `keys`, and environments and folders still narrow it. A request about no key
   matches only where the row answers or writes key by key (`filters_keys`: the folder's list, its
-  values, a resolve, a batch of changes), and roll secrets asks the grant again per key, so it
-  answers those keys alone and refuses a batch naming another (it names them). Anything else
-  about the folder (a digest, a watch's delta, a `.env` import or diff, a promote, health and
-  leaks, which filter only by environment and folder) is a 403. Its message says the token
-  reaches only some keys of that folder and what it asked needs a rule without keys (the folder,
-  never a key), which is how `roll run --watch` and `roll secrets agent` know to stop at their
-  start. A list, a create or the product as a whole never matches a rule with keys.
+  values, its digest and a watch's delta, a resolve, a batch of changes), and roll secrets asks
+  the grant again per key, so it answers those keys alone and refuses a batch naming another (it
+  names them). A keyed token's digest is over its keys alone, so it watches (`roll run --watch`,
+  `roll secrets agent`, the SDKs) and no other key's write moves it. Anything else about the
+  folder (a `.env` import or diff, a promote, health and leaks, which filter only by environment
+  and folder) is a 403. Its message says the token reaches only some keys of that folder and what
+  it asked needs a rule without keys (the folder, never a key). A list, a create or the product
+  as a whole never matches a rule with keys.
 - **Covering**: a rule with keys covers another only if the other's keys are a subset of its own;
   one without keys covers a keyed one, never the reverse. Remembering, tighten and step-ups go by
   this, so a keyed approval can't be remembered as a rule over the folder.
@@ -1370,7 +1371,7 @@ look (an old repo, a wiki page, a backup's config):
 ## Leaked tokens
 
 Other products' secrets made the same way are found and revoked the same way: apps' deploy hooks
-(`rlk_`, the secret in a hook's URL), previews' deploy hooks (`rlb_`), SSO connections' SCIM tokens (`rlp_`, docs/accounts.md)
+(`rlk_`, the secret in a hook's URL), previews' deploy hooks (`rlb_`) and bypass secrets (`rpb_`), SSO connections' SCIM tokens (`rlp_`, docs/accounts.md)
 and roll secrets' request links' answer tokens (`rlq_`, cancelling the request; docs/secrets.md)
 are in `SECRET_PREFIXES`, and a product registers how to revoke its own with `Access::on_leaked`
 (rolld wires apps' when apps is in, previews' when they are, and accounts' and secrets' always). The audit log has each revocation.

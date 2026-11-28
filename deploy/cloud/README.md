@@ -1,5 +1,24 @@
 # roll cloud on AWS and Cloudflare
 
+## Deploy status
+
+- **Live:** whatever `deploy/cloud/deploy.sh status` (or `curl https://api.roll.sh/v1/info`, its
+  `commit` and `started_at`) says. As of 2026-11-28 20:09 UTC that's 9c2dd239c. Merges deploy on
+  their own again since 68c117c (18:05 UTC), after 15 days of rollbacks.
+- **The cause of those rollbacks** (#1307): the system database (PlanetScale Postgres,
+  `max_connections` 50) ran out of connections. A node of the new build opened about 13 under
+  `ROLL_SYSTEM_DB_CONNECTIONS=8`. The canary fit; the roll's extra node exited 1 at startup
+  (`53300: remaining connection slots are reserved`) until `task-failures` or the circuit breaker
+  rolled the deploy back. The budget is now a hard cap per node (`code_sql::limit_connections`).
+- **Broken:** `roll-cloud-tcp-resets` goes to ALARM for about 30 minutes after a deploy, and the
+  preflight then refuses the next one (it built, and the next merge deploys). Being found out with
+  `deploy.sh diagnose`'s resets breakdown.
+- **Next:** the stack update (search in `ROLL_PRODUCTS`, `SystemDbConnections` 7, the deploy
+  role reading the nodes' logs); roll apps on the fleet needs stack resources of its own
+  (docs/apps/README.md, "On the fleet").
+- **When a deploy fails,** the workflow opens the issue "Production deploys are failing" (label
+  `deploy-failure`) with why, and the next green deploy closes it.
+
 How to stand up, deploy, scale and tear down roll cloud: every product on one fleet of `rolld`
 nodes in us-east-1, behind Cloudflare. The design is [docs/cloud/README.md](../../docs/cloud/README.md).
 
@@ -210,7 +229,14 @@ deploy/cloud/deploy.sh deploy <sha>     # canary, bake, roll
 deploy/cloud/deploy.sh rollback         # put back the revision the last deploy replaced
 deploy/cloud/deploy.sh current          # the tag the fleet runs
 deploy/cloud/deploy.sh status
+deploy/cloud/deploy.sh diagnose 72     # read only: why deploys of the last 72 hours failed
 ```
+
+`diagnose` prints each deploy alarm's state and reason, the minutes in which its metric breached
+its threshold, 5xx answers by product, the services' last events and the stopped nodes' reasons.
+It needs only the deploy role's rights, so it also runs from GitHub: Actions → deploy → Run
+workflow on `main` with `diagnose` checked. A failed deploy prints the same, from its own start,
+before it rolls back.
 
 `BAKE_SECONDS` changes the bake. To go back to an older build through the same canary, run the
 workflow by hand with that commit's tag.

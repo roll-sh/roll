@@ -64,6 +64,7 @@ pub mod otlp;
 pub mod public;
 pub mod push;
 pub mod resp_cache;
+pub mod rotate;
 pub mod runtime;
 pub mod sandboxes;
 pub mod peering;
@@ -74,6 +75,7 @@ pub mod store;
 pub mod traces;
 pub mod visit;
 pub mod vitals;
+pub mod csp;
 pub mod heartbeats;
 pub mod slo;
 pub mod prom;
@@ -370,6 +372,8 @@ pub struct Apps {
     visit_denials: Mutex<HashMap<String, i64>>,
     /// Web Vitals beacons kept this minute, by environment: (minute, count).
     pub(crate) vitals_seen: Mutex<HashMap<String, (i64, u32)>>,
+    /// CSP report requests taken this minute, by environment: (minute, count).
+    pub(crate) csp_seen: Mutex<HashMap<String, (i64, u32)>>,
     /// Custom events taken this minute, per environment ([`track`]).
     pub(crate) events_seen: Mutex<HashMap<String, (i64, u32)>>,
     /// Form submissions taken this minute, per environment ([`forms`]).
@@ -746,6 +750,7 @@ impl Apps {
             visits: Mutex::new(HashMap::new()),
             visit_denials: Mutex::new(HashMap::new()),
             vitals_seen: Mutex::new(HashMap::new()),
+            csp_seen: Mutex::new(HashMap::new()),
             events_seen: Mutex::new(HashMap::new()),
             forms_seen: Mutex::new(HashMap::new()),
             check_states: Mutex::new(HashMap::new()),
@@ -1972,6 +1977,7 @@ impl Apps {
             feedback: r.feedback,
             vitals: r.vitals,
             hsts: r.hsts.clone(),
+            csp_reports: r.csp_reports,
             log_retention_days: r.log_retention_days.unwrap_or(crate::logs::KEEP_DAYS),
             keep_days: r.keep_days,
             approvals: r.approvals,
@@ -2094,7 +2100,7 @@ impl Apps {
                 settings.push(json!({ "field": format!("run.{k}"), "from": x, "to": y, "put": { "run": { k: x } } }));
             }
         }
-        for k in ["wait_for_ci", "follow_tag", "redeploy_on_secrets", "traces", "vitals", "hsts", "report", "egress", "allow_ips", "rate_limit", "firewall", "headers", "routes", "redirects", "checks", "log_retention_days", "keep_days", "approvals"] {
+        for k in ["wait_for_ci", "follow_tag", "redeploy_on_secrets", "traces", "vitals", "hsts", "csp_reports", "report", "egress", "allow_ips", "rate_limit", "firewall", "headers", "routes", "redirects", "checks", "log_retention_days", "keep_days", "approvals"] {
             let (x, y) = (a.get(k).cloned().unwrap_or(Value::Null), b.get(k).cloned().unwrap_or(Value::Null));
             if x != y {
                 // An environment's `hsts: null` reads as none sent, where a PUT's null is the default.
@@ -2146,7 +2152,7 @@ impl Apps {
     pub async fn put_environment_by(self: &Arc<Self>, service: &str, env: &str, body: Value, by: Option<String>) -> Result<Environment> {
         let o = body.as_object().cloned().unwrap_or_default();
         for k in o.keys() {
-            if !["branch", "ephemeral", "access", "variables_from", "wait_for_ci", "run", "follow_tag", "redeploy_on_secrets", "feedback", "maintenance", "pages", "allow_ips", "rate_limit", "firewall", "headers", "routes", "redirects", "checks", "heartbeats", "split", "mirror", "snippets", "config", "freeze", "pause_schedule", "paused", "held", "hostname", "traces", "egress", "vitals", "report", "preview_host", "log_retention_days", "keep_days", "approvals", "badge", "closed_by", "data", "scheduled", "attack_mode", "challenge_until", "preflight", "deploy_tags", "hsts"].contains(&k.as_str()) {
+            if !["branch", "ephemeral", "access", "variables_from", "wait_for_ci", "run", "follow_tag", "redeploy_on_secrets", "feedback", "maintenance", "pages", "allow_ips", "rate_limit", "firewall", "headers", "routes", "redirects", "checks", "heartbeats", "split", "mirror", "snippets", "config", "freeze", "pause_schedule", "paused", "held", "hostname", "traces", "egress", "vitals", "report", "preview_host", "log_retention_days", "keep_days", "approvals", "badge", "closed_by", "data", "scheduled", "attack_mode", "challenge_until", "preflight", "deploy_tags", "hsts", "csp_reports"].contains(&k.as_str()) {
                 return Err(Error::BadRequest(format!("unknown field {k}")));
             }
         }
@@ -2608,7 +2614,7 @@ impl Apps {
                 svc.for_env(&row).map_err(|e| Error::BadRequest(e.to_string().replace("no longer fit", "don't fit")))?;
             }
         }
-        for k in ["feedback", "follow_tag", "wait_for_ci", "redeploy_on_secrets", "traces", "vitals", "report", "badge"] {
+        for k in ["feedback", "follow_tag", "wait_for_ci", "redeploy_on_secrets", "traces", "vitals", "csp_reports", "report", "badge"] {
             if !matches!(o.get(k), None | Some(Value::Null | Value::Bool(_))) {
                 return Err(Error::BadRequest(format!("{k} is a boolean")));
             }
@@ -2839,10 +2845,19 @@ impl Apps {
         }
         if let Some(checks) = checks {
             let (sid, e, names) = (service.to_string(), env.to_string(), checks.iter().map(|c| c.name.clone()).collect::<Vec<_>>());
-            self.db(move |s| s.set_checks(&sid, &e, &checks)).await?;
+            let kept = names.clone();
+            let gone = self
+                .db(move |s| {
+                    let before = s.environment(&sid, &e)?.checks;
+                    s.set_checks(&sid, &e, &checks)?;
+                    Ok(before.into_iter().map(|c| c.name).filter(|n| !kept.contains(n)).collect::<Vec<_>>())
+                })
+                .await?;
             // A removed check's state goes with it.
             let prefix = format!("{}/", crate::env_key(service, env));
             self.check_states.lock().retain(|k, _| !k.strip_prefix(&prefix).is_some_and(|n| !names.iter().any(|x| x == n)));
+            let removed = gone.into_iter().flat_map(|n| [("check.down", "check", n.clone()), ("check.slow", "check", n)]).collect();
+            self.resolve_removed(service, env, removed).await;
             self.changed(service);
         }
         if let Some(limit) = rate_limit {
@@ -2898,6 +2913,13 @@ impl Apps {
         if let Some(Value::Bool(on)) = o.get("vitals") {
             let (sid, e, on) = (service.to_string(), env.to_string(), *on);
             self.db(move |s| s.set_vitals(&sid, &e, on)).await?;
+            self.live(service, env).forget_gate();
+            self.changed(service);
+        }
+        // CSP reports: its answers name roll's endpoint from the next request on.
+        if let Some(Value::Bool(on)) = o.get("csp_reports") {
+            let (sid, e, on) = (service.to_string(), env.to_string(), *on);
+            self.db(move |s| s.set_csp_reports(&sid, &e, on)).await?;
             self.live(service, env).forget_gate();
             self.changed(service);
         }
@@ -2966,16 +2988,19 @@ impl Apps {
         if let Some((beats, tokens)) = heartbeats {
             let (sid, e) = (service.to_string(), env.to_string());
             let fresh: Vec<String> = tokens.iter().map(|(n, _)| n.clone()).collect();
-            let slug = self
+            let (slug, gone) = self
                 .db(move |s| {
+                    let before = s.environment(&sid, &e)?.heartbeats;
                     s.set_heartbeats(&sid, &e, &beats)?;
                     // A new one (a name used before, an environment made again) starts with no ping.
                     for name in &fresh {
                         crate::heartbeats::forget(s, &sid, &e, name)?;
                     }
-                    Ok(s.environment(&sid, &e)?.slug)
+                    let gone: Vec<String> = before.into_iter().map(|b| b.name).filter(|n| !beats.iter().any(|b| &b.name == n)).collect();
+                    Ok((s.environment(&sid, &e)?.slug, gone))
                 })
                 .await?;
+            self.resolve_removed(service, env, gone.into_iter().map(|n| ("heartbeat.missed", "heartbeat", n)).collect()).await;
             // Where each new heartbeat pings: shown this once (only its token's hash is kept).
             new_urls = tokens.into_iter().map(|(name, token)| (name, format!("{}{}{token}", self.url(&slug), crate::heartbeats::PATH))).collect();
             self.changed(service);
@@ -3966,9 +3991,10 @@ impl Apps {
         let sid = service.to_string();
         let svc = self.db(move |s| s.service(&sid)).await?;
         let sid = service.to_string();
-        let (rows, options) = self.db(move |s| Ok((s.links_minted(&sid)?, s.link_options(&sid)?))).await?;
+        let (rows, options, pending) = self.db(move |s| Ok((s.links_minted(&sid)?, s.link_options(&sid)?, s.revocations_pending(&sid)?))).await?;
         let mut out = Vec::new();
         for (kind, r, prefix, minted) in rows {
+            let rotates = minted.is_some() && kind != LinkKind::Service;
             let names = self.link_values(&svc, kind, &r, "production", minted).await;
             let vars = names
                 .map(|mut v| {
@@ -3977,7 +4003,8 @@ impl Apps {
                 })
                 .unwrap_or_default();
             let opts: integrations::LinkOptions = options.get(&(kind.as_str().to_string(), r.clone())).and_then(|o| serde_json::from_str(o).ok()).unwrap_or_default();
-            out.push(Link { kind, r#ref: r, prefix, vars, indices: None, access: None }.narrowed(&opts));
+            let revoking = pending.get(&(kind.as_str().to_string(), r.clone())).copied();
+            out.push(Link { kind, r#ref: r, prefix, vars, indices: None, access: None, rotates, revoking }.narrowed(&opts));
         }
         Ok(out)
     }
@@ -4064,7 +4091,8 @@ impl Apps {
         };
         let mut vars = vars;
         integrations::pg_parts(kind, &mut vars);
-        Ok(Link { kind, r#ref: r#ref.to_string(), vars: vars.into_iter().map(|(k, _)| format!("{prefix}{k}")).collect(), prefix, indices: None, access: None }.narrowed(&options))
+        let rotates = minted.is_some() && kind != LinkKind::Service;
+        Ok(Link { kind, r#ref: r#ref.to_string(), vars: vars.into_iter().map(|(k, _)| format!("{prefix}{k}")).collect(), prefix, indices: None, access: None, rotates, revoking: None }.narrowed(&options))
     }
 
     /// A link's variables now, as `service` gets them in `env`: another service's URLs (apps'
@@ -4656,7 +4684,7 @@ impl Apps {
             preview: row.ephemeral,
             headers: row.headers,
             hsts: row.hsts.as_ref().and_then(|h| axum::http::HeaderValue::from_str(&h.value()).ok()),
-            routes: row.routes, traces, vitals: row.vitals, challenge_key, attack_until: attack.until, split: row.split, mirror: row.mirror, snippets: snippets_of(&row.snippets),
+            routes: row.routes, traces, vitals: row.vitals, csp_reports: row.csp_reports, challenge_key, attack_until: attack.until, split: row.split, mirror: row.mirror, snippets: snippets_of(&row.snippets),
             redirects: row.redirects.as_deref().map(crate::site_rules::EnvRedirects::parse).filter(|r| !r.is_empty()).map(Arc::new) });
         live.set_gate(g.clone(), seen);
         Ok(g)
@@ -4756,7 +4784,7 @@ impl Apps {
         }
         let (sid, e) = (service.to_string(), env.to_string());
         let svc = self.db(move |s| s.service(&sid)).await?;
-        let token = self.deps.secrets.use_once(who, &svc.project, &e, service, reference, "writing a domain's records at Cloudflare", Some(writer.api())).await.map_err(|why| Error::Forbidden(format!("{reference}: {why:#} (it must be a key you may reveal)")))?;
+        let token = self.deps.secrets.use_once(who, &svc.project, &e, service, reference, integrations::DNS_USE, "writing a domain's records at Cloudflare", Some(writer.api())).await.map_err(|why| Error::Forbidden(format!("{reference}: {why:#} (it must be a key you may reveal)")))?;
         // The TXT challenge first where `record` asks for it (it proves the name, whatever the
         // CNAME meets), then the CNAME to its target (Cloudflare flattens one at a zone's apex,
         // which plain DNS can't hold).
