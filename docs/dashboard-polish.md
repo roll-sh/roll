@@ -15,7 +15,8 @@ done now, so other pages follow the same rules, and a ranked `## The project pag
   which also offers resources that are in no project yet.
 - **The project's views** are one set of tabs (`workspace/project-tabs.tsx`): Canvas, Secrets,
   Previews, Logs, Metrics and Members. They show the same on the canvas and on the secrets page,
-  so secrets are always one click away.
+  so secrets are always one click away. Below `md` they're one native select, so the header's
+  buttons stay in reach on a phone.
 - **The header** holds those tabs, an icon to show previews on the canvas, Agents, Add and the
   settings gear. It no longer has a separate Secrets button or a second "Previews" button.
 - **No footer strip.** Its counts and spend repeated the sidebar.
@@ -26,15 +27,13 @@ done now, so other pages follow the same rules, and a ranked `## The project pag
 
 Ranked; the top item is in progress.
 
-1. **The Horizon mark before hydration**: it's a canvas, so it's blank until the client's
-   JavaScript runs. Render the static mark (`horizonSvg`) under the canvas until its first frame.
-2. **The project header on a phone**: the six tabs push Agents and Add out of sight. Below `md`,
-   collapse the tabs into a menu showing the current view.
-3. **Product detail pages**: replace the remaining tab-level "Loading…" lines with `Loaded` and
+1. **The Horizon mark before hydration** (#1326, waiting to merge): it's a canvas, so it's blank
+   until the client's JavaScript runs; it now shows the static mark until its first frame.
+2. **Product detail pages**: replace the remaining tab-level "Loading…" lines with `Loaded` and
    skeletons, page by page as each product's thread touches them:
    - redis, nosql and search databases;
    - storage buckets;
    - apps services;
    - code repos.
-4. **The canvas prompt bar and the thread composer** after the launcher's pass: check that
+3. **The canvas prompt bar and the thread composer** after the launcher's pass: check that
    they line up with the launcher's footer control style on real threads.
