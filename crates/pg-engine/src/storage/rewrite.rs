@@ -12,9 +12,11 @@
 //! every snapshot sees the commit).
 //!
 //! Why the swap reads the same. Let R be the table's row range, S the scan's snapshot, C
-//! the commit. When the scan starts, every entry in R is in a file wholly inside R with
-//! nothing newer than S (the base; else there is no rewrite), so every other source's
-//! entries in R are newer than S, then and later. The scan returns each key's newest
+//! the commit. When the scan starts, every entry in R is in a file with nothing newer than
+//! S (the base; else there is no rewrite), so every other source's entries in R are newer
+//! than S, then and later. A base file holds nothing but the table's rows, or (in L0: a
+//! commit's file, an UPDATE's rows with the catalog's and the estimates' records) is left
+//! as a file of its other entries (`Store::outside`). The scan returns each key's newest
 //! version at S; the files hold those of the rows the statement left, at version S. A
 //! reader at or past C (every reader, once the horizon is C) finds a key's newest version:
 //! one newer than S in another source, as before; else the file's, the row the base held;
@@ -50,8 +52,10 @@ pub struct Rewrite {
     end: Vec<u8>,
     /// The snapshot its scan reads at: every row's version in the files.
     snap: u64,
-    /// The files holding the range's entries when it started: id and dead-entry set.
+    /// The files holding the range's entries when it started: id and dead-entry set; and
+    /// those of them (in L0) that hold other entries too.
     base: Vec<(u64, Option<u64>)>,
+    mixed: Vec<u64>,
     /// Their rows (the L1 files' live entries), and whether L0 holds values among them: the
     /// commit's compaction then writes the table again once its deletions are due
     /// (`deletions_due`, an eighth); with deletions alone it only marks them until they are
@@ -93,11 +97,12 @@ impl Store {
         if rows * per_row < DELETIONS_MIN {
             return Ok(None);
         }
-        let inside = |s: &SstReader| user_key(&s.meta.first_key) >= start && user_key(&s.meta.last_key) < end && s.meta.max_ts <= snap;
+        let inside = |s: &SstReader| user_key(&s.meta.first_key) >= start && user_key(&s.meta.last_key) < end;
         let mut base = Vec::new();
+        let mut mixed = Vec::new();
         let mut values = false;
         for s in &view.l1[first..last] {
-            if !inside(s) {
+            if !inside(s) || s.meta.max_ts > snap {
                 return Ok(None);
             }
             base.push((s.meta.id, s.meta.dv));
@@ -110,8 +115,16 @@ impl Store {
             if !s.has_user_key_in(start, end)? {
                 continue;
             }
-            if !inside(s) {
+            if s.meta.max_ts > snap {
                 return Ok(None);
+            }
+            // (A commit's file with other entries: written again without the range's when
+            // the rewrite goes in, `outside`. Not one mostly of something else.)
+            if !inside(s) {
+                if s.meta.dv.is_some() || s.meta.entries > 2 * rows {
+                    return Ok(None);
+                }
+                mixed.push(s.meta.id);
             }
             values |= s.meta.deletes < s.meta.entries;
             base.push((s.meta.id, s.meta.dv));
@@ -133,6 +146,7 @@ impl Store {
             end: end.to_vec(),
             snap,
             base,
+            mixed,
             rows,
             values,
             per_row,
@@ -293,6 +307,7 @@ impl Rewrite {
             start: std::mem::take(&mut self.start),
             end: std::mem::take(&mut self.end),
             base: std::mem::take(&mut self.base),
+            mixed: std::mem::take(&mut self.mixed),
             outputs: std::mem::take(&mut self.outputs),
             deleted: self.gone,
         }))
@@ -330,6 +345,7 @@ pub struct Prepared {
     start: Vec<u8>,
     end: Vec<u8>,
     base: Vec<(u64, Option<u64>)>,
+    mixed: Vec<u64>,
     outputs: Vec<SstMeta>,
     /// The rows the statement deleted: as many deletions its commit holds in the range.
     deleted: u64,
@@ -446,7 +462,7 @@ impl Store {
         let pr = &p.prepared;
         let (start, end) = (pr.start.as_slice(), pr.end.as_slice());
         let has = |files: &[Arc<SstReader>], id: u64, dv: Option<u64>| files.iter().any(|s| s.meta.id == id && s.meta.dv == dv);
-        if !pr.base.iter().all(|&(id, dv)| has(&view.l0, id, dv) || has(&view.l1, id, dv)) {
+        if !pr.base.iter().all(|&(id, dv)| has(&view.l0, id, dv) || has(&view.l1, id, dv)) || !pr.mixed.iter().all(|&id| has(&view.l0, id, None)) {
             return Ready::Never;
         }
         for &d in &p.deletes {
@@ -479,13 +495,68 @@ impl Store {
         Ready::Now
     }
 
+    /// File `x`'s entries outside [start, end), every version as it is, written as an L0
+    /// file of their own (None: it has none): what is left of a commit's file once a
+    /// rewrite's files hold its rows in the range. The range's entries aren't read (a seek
+    /// past them).
+    fn outside(&self, x: &Arc<SstReader>, start: &[u8], end: &[u8]) -> Result<Option<SstMeta>> {
+        let mut merge = Merge::new(vec![Cursor::level_uncached(vec![x.clone()])], Vec::new());
+        let mut w: Option<SstWriter> = None;
+        let mut copy = |w: &mut Option<SstWriter>| -> Result<()> {
+            while let Some(i) = merge.min()? {
+                let (k, v) = merge.sources[i].head().expect("a head entry");
+                let uk = user_key(k);
+                if uk >= start && uk < end {
+                    merge.seek(end);
+                    continue;
+                }
+                if w.is_none() {
+                    // (As a commit's file is written: not compressed; a compaction takes it soon.)
+                    *w = Some(self.l0_writer(self.next_id.fetch_add(1, Ordering::Relaxed), false)?);
+                }
+                w.as_mut().expect("a writer").add(k, v)?;
+                merge.sources[i].advance();
+            }
+            Ok(())
+        };
+        match copy(&mut w) {
+            Ok(()) => w.map(SstWriter::finish).transpose(),
+            Err(e) => {
+                if let Some(w) = w {
+                    w.abandon();
+                }
+                Err(e)
+            }
+        }
+    }
+
     fn install(&self, view: &View, p: &mut Pending) -> Result<()> {
-        let readers = p
-            .prepared
-            .outputs
-            .iter()
-            .map(|m| SstReader::open(&self.dir, m.clone(), self.opts.cache.clone()).map(Arc::new))
-            .collect::<Result<Vec<_>>>()?;
+        let (start, end) = (p.prepared.start.as_slice(), p.prepared.end.as_slice());
+        let open = |m: &SstMeta| SstReader::open(&self.dir, m.clone(), self.opts.cache.clone()).map(Arc::new);
+        // (The base's files with other entries: those in files of their own, in L0 as they
+        // were. Files made before a failure here are no part of the store: removed.)
+        let mut left: Vec<Arc<SstReader>> = Vec::new();
+        let mut carve = || -> Result<()> {
+            for id in &p.prepared.mixed {
+                let x = view.l0.iter().find(|s| s.meta.id == *id).ok_or_else(|| internal("a rewrite's base file is gone"))?;
+                if let Some(m) = self.outside(x, start, end)? {
+                    let r = open(&m);
+                    if r.is_err() {
+                        let _ = durable::remove_file(&sst::sst_path(&self.dir, m.id));
+                    }
+                    left.push(r?);
+                }
+            }
+            Ok(())
+        };
+        let readers = carve().and_then(|()| p.prepared.outputs.iter().map(open).collect::<Result<Vec<_>>>());
+        let readers = match readers {
+            Ok(r) => r,
+            Err(e) => {
+                left.iter().for_each(|f| f.mark_obsolete());
+                return Err(e);
+            }
+        };
         let old: std::collections::HashSet<u64> = p.prepared.base.iter().map(|b| b.0).chain(p.deletes.iter().copied()).collect();
         let mut l1: Vec<Arc<SstReader>> = view.l1.iter().filter(|s| !old.contains(&s.meta.id)).cloned().collect();
         l1.extend(readers);
@@ -494,13 +565,22 @@ impl Store {
             let mut m = self.manifest.lock();
             let mut next = m.clone();
             next.l0.retain(|s| !old.contains(&s.id));
+            for f in &left {
+                next.l0.insert(l0_place(&next.l0, &f.meta), f.meta.clone());
+            }
             // (Only compaction changes L1, under `bg`: the view's is the manifest's.)
             next.l1 = l1.iter().map(|s| s.meta.clone()).collect();
             next.next_id = self.next_id.load(Ordering::Relaxed);
+            // (A manifest whose write failed may still name the new files: they stay, as a
+            // failed compaction's outputs do.)
             write_manifest(&self.dir, &next)?;
             *m = next;
             let mut v = self.view.write();
-            let l0: Vec<_> = v.l0.iter().filter(|s| !old.contains(&s.meta.id)).cloned().collect();
+            let mut l0: Vec<_> = v.l0.iter().filter(|s| !old.contains(&s.meta.id)).cloned().collect();
+            for f in &left {
+                let at = l0.partition_point(|x| x.meta.max_ts > f.meta.max_ts);
+                l0.insert(at, f.clone());
+            }
             *v = Arc::new(View {
                 mem: v.mem.clone(),
                 imm: v.imm.clone(),
@@ -513,6 +593,7 @@ impl Store {
         let files = p.prepared.outputs.len();
         p.prepared.outputs.clear();
         p.prepared.base.clear();
+        p.prepared.mixed.clear();
         for s in view.l0.iter().chain(view.l1.iter()).filter(|s| old.contains(&s.meta.id)) {
             s.mark_obsolete();
         }
@@ -542,7 +623,8 @@ mod tests {
     }
 
     /// A statement's rewrite at the store: a table of 40,000 rows loaded as one L1 file (a
-    /// load's run), every other row updated (an L0 file of values), then a "DELETE" of every
+    /// load's run), every other row updated (an L0 file of values, with other tables' rows of
+    /// the same commit: left in a file of their own), then a "DELETE" of every
     /// fourth row whose scan hands the rows it leaves to a `Rewrite` and whose commit links a
     /// run of deletions. Once the horizon is at the commit the file takes the place of the
     /// three; reads at the commit and after are the same before and after the swap (every key,
@@ -575,8 +657,11 @@ mod tests {
             let none = || std::iter::empty::<Result<(Vec<u8>, Option<Bytes>)>>();
             s.commit_sorted(0, &mut none(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![run], None).unwrap();
             assert!(s.view().l1.iter().any(|f| f.meta.entries == n as u64 && f.meta.commit_ts.is_some()), "{what}");
-            // The UPDATE: every other row, an L0 file of its own.
-            let snap = s.commit((0..n).step_by(2).map(|i| (key(9, i), Some(Bytes::from(format!("new {i} {}", "y".repeat(20)))))).collect(), |_| Ok(())).unwrap();
+            // The UPDATE: every other row, in its commit's L0 file with two other tables' rows.
+            let mut w: Vec<_> = (0..n).step_by(2).map(|i| (key(9, i), Some(Bytes::from(format!("new {i} {}", "y".repeat(20)))))).collect();
+            w.push((key(8, 1), Some(Bytes::from_static(b"with the update"))));
+            w.push((key(10, 1), None));
+            let snap = s.commit(w, |_| Ok(())).unwrap();
             s.flush_memtables().unwrap();
             assert!(s.view().l0.iter().any(|f| f.has_user_key_in(&start, &end).unwrap()), "{what}");
             if foreign {
@@ -649,6 +734,8 @@ mod tests {
                 assert_eq!((table[0].meta.entries, table[0].meta.deletes, table[0].meta.max_ts), (n as u64 * 3 / 4, 0, snap), "{what}");
                 assert_eq!(v.l1.iter().filter(|f| before.contains(&f.meta.id)).count(), 2, "{what}");
                 assert_eq!(v.l0.iter().filter(|f| f.has_user_key_in(&start, &end).unwrap()).count(), flushed as usize, "{what}");
+                // (What the UPDATE's commit wrote beside the rows: a file of its own.)
+                assert!(v.l0.iter().any(|f| f.meta.entries == 2 && f.meta.max_ts == snap), "{what}");
                 drop(v);
                 assert_eq!(read(&s, ts), at_commit, "{what}");
                 assert_eq!(points(&s, later), points_later, "{what}");
