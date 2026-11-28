@@ -18,6 +18,7 @@ import {
 import { operatorHeaders } from "@/lib/code-token";
 import { streamSse } from "@/lib/sse";
 import { AppShell } from "./app-shell";
+import { Connecting } from "./ui";
 import { useMarkState } from "./mark-state";
 
 const POLL_MS = 2500;
@@ -206,9 +207,7 @@ export function Streams() {
       {offline ? (
         <Offline />
       ) : list === null ? (
-        <p className="mt-10 text-[13px] text-subtle">
-          <span className="shimmer">Connecting to rolld…</span>
-        </p>
+        <Connecting shape="list" />
       ) : list.length === 0 || !stream ? (
         <Empty onCreate={() => setCreating(true)} />
       ) : (

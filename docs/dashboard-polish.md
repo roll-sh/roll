@@ -50,6 +50,19 @@ answering normally and with every call held back by 1.5 s:
   them:
   - `Connecting` in `components/ui.tsx`;
   - `Loading` in `tasks/ui.tsx` and `storage/iam/common.tsx`.
+- **Shapes.** `Connecting` takes the page's shape (`SkeletonPage`), built from the same classes as
+  the content:
+  - `rows` (the default): a list panel;
+  - `list`: a product's figures and list (Redis, NoSQL, search, streams, queues, tasks, Postgres);
+  - `detail`: one database's name, tabs, figures and two panels;
+  - `lines`: rows inside a panel or a form that's already drawn.
+
+  Measured loading → loaded on the Redis and NoSQL lists and their database pages: 0 px of shift
+  for the figures and the first panel. Before, the content moved 28 px (lists) and 12–24 px
+  (database pages).
+- **No page writes its own "Connecting to …" line any more.** Streams, queues, tasks and Postgres
+  use `Connecting`. Queues' own "mark thinks" hook is `useMarkBusy`. The account page shows rows
+  while the session loads, and says so (with Try again) when the account doesn't load.
 - **Late sections** that are "nothing when none" go below everything that is already there, and
   arrive with `.arrive`.
 - **Reduced motion**: skeletons don't breathe, nothing fades or sweeps, and the marks draw their

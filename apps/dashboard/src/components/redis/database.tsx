@@ -93,7 +93,7 @@ function useDatabase(id: string) {
 export function RedisDatabaseLoading() {
   return (
     <AppShell crumb="redis">
-      <Connecting />
+      <Connecting shape="detail" />
     </AppShell>
   );
 }
@@ -133,7 +133,7 @@ export function RedisDatabase({ id }: { id: string }) {
   if (!all || !info) {
     return (
       <AppShell crumb={crumb}>
-        <Connecting />
+        <Connecting shape="detail" />
       </AppShell>
     );
   }
