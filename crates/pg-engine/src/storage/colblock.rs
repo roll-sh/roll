@@ -490,18 +490,21 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) ->
     out.extend_from_slice(&pay);
     out.extend_from_slice(&[0; 8]);
     out.extend_from_slice(&(vbase as u32).to_le_bytes());
-    // (Checked: every row made back from the section is the row it was, every key found
-    // where it is.)
+    // (Checked: every row made back from the section is the row it was, all of them a column
+    // at a time (`rows_into`), and every key the key column's at its row, the keys ascending
+    // there: so a seek finds each where it is.)
     let Some(d) = ColDir::parse(out, vbase, out.len()) else { return false };
-    let mut buf = Vec::new();
-    for (r, row) in rows.iter().enumerate() {
-        buf.clear();
-        d.row(out, r, &mut buf);
-        if buf != *row {
+    let all: Vec<u32> = (0..n as u32).collect();
+    let (mut buf, mut ends) = (Vec::with_capacity(vlen + n * 8), Vec::with_capacity(n));
+    d.rows_into(out, &all, None, &mut buf, &mut ends);
+    let mut o = 0;
+    for (row, &e) in rows.iter().zip(&ends) {
+        if buf[o..e] != **row {
             return false;
         }
+        o = e;
     }
-    if kc.is_some() && !keys.iter().enumerate().all(|(r, k)| d.key_seek(out, k).is_some_and(|(x, same, _)| same && x as usize == r)) {
+    if kc.is_some() && !d.keys_are(out, keys) {
         return false;
     }
     true
@@ -652,6 +655,18 @@ impl ColDir {
     #[inline]
     pub fn has_keys(&self) -> bool {
         self.keys.is_some()
+    }
+
+    /// Whether the key column holds `keys`, row by row, ascending (the encoder's check of the
+    /// column it wrote: then `key_seek` finds each key at its row).
+    fn keys_are(&self, d: &[u8], keys: &[&[u8]]) -> bool {
+        let Some(k) = self.keys.as_ref() else { return false };
+        let (l, c) = (k.len as usize, k.c as usize);
+        let pre = &d[k.pre as usize..k.pre as usize + c];
+        let num = |r: usize| (k.word.get(d, r), k.ver.get(d, r));
+        keys.len() == self.n as usize
+            && keys.iter().enumerate().all(|(r, sk)| sk.len() == l && &sk[..c] == pre && num(r) == (be(&sk[c..l - 8]), be(&sk[l - 8..])))
+            && (1..keys.len()).all(|r| num(r - 1) < num(r))
     }
 
     /// The first row whose key is at or after `sk` (a store key: user key, then version), by the
