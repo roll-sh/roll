@@ -9240,6 +9240,8 @@ struct FakeCa {
     txt: Mutex<BTreeMap<(String, String), Vec<String>>>,
     /// The next Route 53 order in this zone waits ([`Pause`]).
     pause: Mutex<Option<Pause>>,
+    /// RFC 2136: the zone's nameservers' addresses, by name ([`FakeDns`]'s NS set).
+    nameservers: Mutex<BTreeMap<String, std::net::SocketAddr>>,
 }
 
 impl FakeCa {
@@ -9249,7 +9251,7 @@ impl FakeCa {
         root.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         root.distinguished_name.push(rcgen::DnType::CommonName, "roll fake public root");
         let root_pem = root.self_signed(&root_key).unwrap().pem();
-        FakeCa { root, root_key, root_pem, orders: Mutex::default(), dns: Mutex::default(), revoked: Mutex::default(), txt: Mutex::default(), pause: Mutex::default() }
+        FakeCa { root, root_key, root_pem, orders: Mutex::default(), dns: Mutex::default(), revoked: Mutex::default(), txt: Mutex::default(), pause: Mutex::default(), nameservers: Mutex::default() }
     }
 
     /// The credential, as the fake provider takes it: what it was, or its refusal.
@@ -9284,7 +9286,7 @@ impl roll_secrets::public_certs::PublicCa for FakeCa {
     }
 
     fn check(&self, dns: &roll_secrets::public_certs::DnsCredential, names: &[String]) -> Result<(), String> {
-        if let Some(client) = rfc2136(dns) {
+        if let Some(client) = rfc2136(dns, &self.nameservers) {
             let records: Vec<String> = names.iter().map(|n| format!("_acme-challenge.{}", n.trim_start_matches("*."))).collect();
             tokio::runtime::Handle::current().block_on(client.check(&records)).map_err(|e| format!("{e:#}"))?;
         }
@@ -9313,7 +9315,7 @@ impl roll_secrets::public_certs::PublicCa for FakeCa {
         self.signed_in(o.dns).expect("the registration's DNS credential");
         // RFC 2136 as roll_edge::acme::order writes it: every value added and served, the CA
         // looks, every value removed again.
-        if let Some(dns) = rfc2136(o.dns) {
+        if let Some(dns) = rfc2136(o.dns, &self.nameservers) {
             let records: std::collections::BTreeSet<String> = o.names.iter().map(|n| format!("_acme-challenge.{}", n.trim_start_matches("*."))).collect();
             let seen = tokio::runtime::Handle::current().block_on(async {
                 for r in &records {
@@ -9383,12 +9385,22 @@ impl roll_secrets::public_certs::PublicCa for FakeCa {
     }
 }
 
-/// The real RFC 2136 client for an RFC 2136 credential, pointed at the server it names.
-fn rfc2136(dns: &roll_secrets::public_certs::DnsCredential) -> Option<roll_dns_update::Rfc2136> {
+/// The real RFC 2136 client for an RFC 2136 credential, pointed at the server it names, within a
+/// budget small for tests, and waiting for the `nameservers` (none: the server only).
+fn rfc2136(dns: &roll_secrets::public_certs::DnsCredential, nameservers: &Mutex<BTreeMap<String, std::net::SocketAddr>>) -> Option<roll_dns_update::Rfc2136> {
     let roll_secrets::public_certs::DnsCredential::Rfc2136 { target, secret } = dns else { return None };
     let key = roll_secrets::public_certs::tsig_secret(secret.expose()).expect("a checked secret");
     let client = roll_dns_update::Rfc2136::new(target.server.parse().unwrap(), &target.zone, &target.key_name, &target.algorithm, &key).unwrap();
-    Some(client.with_poll(std::time::Duration::from_millis(10), std::time::Duration::from_secs(5)))
+    let client = client.with_poll(std::time::Duration::from_millis(10)).with_budget(std::time::Duration::from_secs(2));
+    let ns = nameservers.lock().unwrap().clone();
+    if ns.is_empty() {
+        return Some(client);
+    }
+    let resolve: roll_dns_update::Resolve = Arc::new(move |host: String| {
+        let addr = ns.get(host.trim_end_matches('.')).copied();
+        Box::pin(async move { addr.map(|a| vec![a]).ok_or_else(|| anyhow::anyhow!("no address")) })
+    });
+    Some(client.with_nameservers(resolve))
 }
 
 /// The TSIG key [`FakeDns`] takes (`roll-acme`, hmac-sha256).
@@ -9397,18 +9409,34 @@ const FAKE_TSIG_KEY: &[u8] = b"roll-fake-tsig-key-for-tests-only";
 /// A primary DNS server for `roll-fake.test` taking RFC 2136 updates signed with
 /// [`FAKE_TSIG_KEY`]: every message's MAC is verified and every answer signed; a message signed
 /// with another key is answered NOTAUTH with an unsigned BADSIG (RFC 8945 §5.3.2). It keeps the
-/// zone's TXT values and each update it took (`add NAME VALUE`, `remove NAME VALUE`).
+/// zone's TXT values and each update it took (`add NAME VALUE`, `remove NAME VALUE`). Its NS set
+/// is `ns1.roll-fake.test` and `ns2.roll-fake.test` ([`FakeDns::secondary`]). `stall`: it reads
+/// each message and never answers.
 #[derive(Clone, Default)]
 struct FakeDns {
     txt: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
     updates: Arc<Mutex<Vec<String>>>,
+    stall: Arc<std::sync::atomic::AtomicBool>,
+    /// A secondary: how many more TXT queries it answers with nothing (its transfer behind).
+    lag: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// TXT queries a secondary was asked.
+    asked: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl FakeDns {
     async fn serve() -> (FakeDns, String) {
+        Self::listen(FakeDns::default()).await
+    }
+
+    /// A secondary of this server: it serves the zone's TXT values unsigned, as a public
+    /// nameserver does, but only from its `late + 1`-th query on.
+    async fn secondary(&self, late: usize) -> (FakeDns, String) {
+        Self::listen(FakeDns { txt: self.txt.clone(), lag: Some(Arc::new(late.into())), ..FakeDns::default() }).await
+    }
+
+    async fn listen(dns: FakeDns) -> (FakeDns, String) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let dns = FakeDns::default();
         let served = dns.clone();
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
@@ -9421,7 +9449,7 @@ impl FakeDns {
 
     async fn answer(&self, mut tcp: tokio::net::TcpStream) -> std::io::Result<()> {
         use hickory_proto::op::{Message, OpCode, ResponseCode};
-        use hickory_proto::rr::rdata::{SOA, TXT, tsig::TsigAlgorithm};
+        use hickory_proto::rr::rdata::{NS, SOA, TXT, tsig::TsigAlgorithm};
         use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, TSigResponseContext, TSigner};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut len = [0u8; 2];
@@ -9429,6 +9457,25 @@ impl FakeDns {
         let mut req = vec![0u8; u16::from_be_bytes(len) as usize];
         tcp.read_exact(&mut req).await?;
         let msg = Message::from_vec(&req).unwrap();
+        if self.stall.load(std::sync::atomic::Ordering::SeqCst) {
+            return std::future::pending().await;
+        }
+        if let Some(lag) = &self.lag {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.asked.fetch_add(1, SeqCst);
+            let mut resp = Message::response(msg.metadata.id, msg.metadata.op_code);
+            resp.add_queries(msg.queries.clone());
+            resp.metadata.authoritative = true;
+            let behind = lag.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok();
+            if let Some(q) = msg.queries.first().filter(|_| !behind) {
+                let n = q.name().to_string().trim_end_matches('.').to_ascii_lowercase();
+                for v in self.txt.lock().unwrap().get(&n).into_iter().flatten() {
+                    resp.add_answer(Record::from_rdata(q.name().clone(), 60, RData::TXT(TXT::new(vec![v.clone()]))));
+                }
+            }
+            let out = resp.to_vec().unwrap();
+            return tcp.write_all(&[&(out.len() as u16).to_be_bytes()[..], &out].concat()).await;
+        }
         let signer = TSigner::new(FAKE_TSIG_KEY.to_vec(), TsigAlgorithm::HmacSha256, Name::from_ascii("roll-acme.").unwrap(), 300).unwrap();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let id = msg.metadata.id;
@@ -9464,6 +9511,11 @@ impl FakeDns {
                         RecordType::SOA => {
                             let soa = SOA::new(Name::from_ascii("ns1.roll-fake.test.").unwrap(), Name::from_ascii("admin.roll-fake.test.").unwrap(), 1, 3600, 600, 86400, 60);
                             resp.add_answer(Record::from_rdata(zone, 60, RData::SOA(soa)));
+                        }
+                        RecordType::NS => {
+                            for ns in ["ns1.roll-fake.test.", "ns2.roll-fake.test."] {
+                                resp.add_answer(Record::from_rdata(zone.clone(), 60, RData::NS(NS(Name::from_ascii(ns).unwrap()))));
+                            }
                         }
                         _ => {
                             let n = q.name().to_string().trim_end_matches('.').to_ascii_lowercase();
@@ -9675,8 +9727,10 @@ async fn route53_proves_public_certificates_as_the_projects_aws_role_or_an_acces
 
 /// RFC 2136 (BIND, Knot, PowerDNS) proves a public certificate's names with a TSIG key on the
 /// tenant's own server: the key is checked by a probe value written and removed at each name (a key
-/// the server refuses is a 400 and nothing is kept), and an order's values are added, served,
-/// looked at and removed again. The secret is never answered.
+/// the server refuses is a 400 and nothing is kept), and an order's values are added, served by
+/// every nameserver of the zone (a secondary behind waited for), looked at and removed again. A
+/// server too slow fails its own order within the budget, as the registration's problem, and the
+/// pass goes on to the next. The secret is never answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rfc2136_proves_public_certificates_with_a_tsig_key_on_the_tenants_server() {
     use base64::Engine as _;
@@ -9684,6 +9738,8 @@ async fn rfc2136_proves_public_certificates_with_a_tsig_key_on_the_tenants_serve
     let ca = Arc::new(FakeCa::new());
     api.secrets.set_public_ca(ca.clone());
     let (dns, server) = FakeDns::serve().await;
+    let (secondary, ns2) = dns.secondary(3).await;
+    *ca.nameservers.lock().unwrap() = BTreeMap::from([("ns1.roll-fake.test".to_string(), server.parse().unwrap()), ("ns2.roll-fake.test".to_string(), ns2.parse().unwrap())]);
     let b64 = |k: &[u8]| base64::engine::general_purpose::STANDARD.encode(k);
     let new = |domains: Value, secret: &str| json!({ "name": "self-hosted", "directory_url": roll_secrets::public_certs::PUBLIC_CAS[0], "domains": domains, "dns_provider": "rfc2136", "rfc2136": { "server": server, "zone": "Roll-Fake.test.", "key_name": "roll-acme" }, "dns_credential": secret, "eab_kid": "kid-roll-fake", "eab_hmac_key": "cm9sbC1mYWtlLWhtYWM" });
     let (s, e) = api.call(Method::POST, "/public-certs", Some(new(json!(["www.roll-fake.test"]), &b64(b"roll-fake-tsig-key-the-wrong-one")))).await;
@@ -9705,6 +9761,32 @@ async fn rfc2136_proves_public_certificates_with_a_tsig_key_on_the_tenants_serve
     let order: Vec<String> = dns.updates.lock().unwrap()[4..].to_vec();
     assert_eq!(order, ["add _acme-challenge.roll-fake.test order-1", "add _acme-challenge.www.roll-fake.test order-1", "remove _acme-challenge.roll-fake.test order-1", "remove _acme-challenge.www.roll-fake.test order-1"]);
     assert!(dns.txt.lock().unwrap().is_empty(), "every value removed after the order");
+    assert!(secondary.asked.load(std::sync::atomic::Ordering::SeqCst) > 3, "the order waited until the secondary behind served the values");
+
+    // A server that stops answering fails its own order within the budget (not an exchange's
+    // 10 s), as the registration's problem with the hour's wait; the pass orders the next one.
+    let mut slow = new(json!(["api.roll-fake.test"]), &b64(FAKE_TSIG_KEY));
+    slow["name"] = json!("slow");
+    api.ok(Method::POST, "/public-certs", Some(slow)).await;
+    let other = json!({ "name": "web", "directory_url": roll_secrets::public_certs::PUBLIC_CAS[0], "domains": ["web.roll-fake.test"], "dns_provider": "cloudflare", "dns_credential": "fake-cf-dns-token", "eab_kid": "kid-roll-fake", "eab_hmac_key": "cm9sbC1mYWtlLWhtYWM" });
+    api.ok(Method::POST, "/public-certs", Some(other)).await;
+    dns.stall.store(true, std::sync::atomic::Ordering::SeqCst);
+    let sweep = || {
+        let s = api.secrets.clone();
+        async move { tokio::task::spawn_blocking(move || s.sweep_public_certs().unwrap()).await.unwrap() }
+    };
+    let started = std::time::Instant::now();
+    let out = sweep().await;
+    assert!(started.elapsed() < roll_dns_update::TIMEOUT, "{:?}", started.elapsed());
+    assert_eq!((out.rotated, out.failed), (1, 1));
+    let listed = api.ok(Method::GET, "/public-certs", None).await;
+    let status = |name: &str| listed.as_array().unwrap().iter().find(|c| c["name"] == name).unwrap().clone();
+    let slow = status("slow");
+    assert!(slow["status"] == "failing" && slow["last_error"].as_str().unwrap().contains("answers too slowly"), "{slow}");
+    assert_eq!(status("web")["status"], "issued");
+    let orders = ca.orders.lock().unwrap().len();
+    sweep().await;
+    assert_eq!(ca.orders.lock().unwrap().len(), orders, "not tried again within the hour");
 }
 
 /// Two of roll's orders writing one Route 53 name (`*.example.com` and `example.com`, which share
