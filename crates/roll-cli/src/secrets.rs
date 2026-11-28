@@ -355,10 +355,12 @@ pub enum Secrets {
         request: bool,
     },
     /// Let one of roll's own uses read keys once, sensitive ones too, for its fixed host:
-    /// `roll secrets allow-use apps.dns CF_TOKEN` (roll apps writing a domain's records). Adds the
-    /// tag `use-apps-dns`; only an admin of the folder may. `--off` takes it away.
+    /// `roll secrets allow-use apps.dns CF_TOKEN` (roll apps writing a domain's records at
+    /// Cloudflare; `apps.dnsdigitalocean` for a DigitalOcean token: a use is one host). Adds the
+    /// tag `use-apps-dns` (`use-apps-dnsdigitalocean`); only an admin of the folder may. `--off`
+    /// takes it away.
     AllowUse {
-        /// The use: `apps.dns`.
+        /// The use: `apps.dns` (Cloudflare) or `apps.dnsdigitalocean`.
         #[arg(value_name = "USE")]
         use_id: String,
         #[arg(required = true)]
@@ -2715,7 +2717,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             // roll secrets' `names::use_tag`: `<product>.<use>`, each a-z and 0-9.
             let tag = match use_id.split_once('.') {
                 Some((p, u)) if [p, u].iter().all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())) => format!("use-{p}-{u}"),
-                _ => bail!("{use_id} isn't a use (one is apps.dns)"),
+                _ => bail!("{use_id} isn't a use (they are apps.dns and apps.dnsdigitalocean)"),
             };
             let list = c.call(Method::GET, &format!("{env}/secrets?{}", c.q()), None).await?;
             let mut ops = vec![];

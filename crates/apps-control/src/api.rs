@@ -252,7 +252,7 @@ async fn claim_domain(State(apps): S, Path((id, env, host)): Path<(String, Strin
 }
 
 async fn configure_domain(State(apps): S, Path((id, env, host)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
-    ok(apps.configure_domain(&id, &env, &host, body(&b)?, asker(&ext)).await?)
+    ok(apps.configure_domain(&id, &env, &host, body(&b)?, asker(&ext), actor(&ext)).await?)
 }
 
 async fn silences(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {

@@ -3602,9 +3602,11 @@ async fn a_domains_records_are_written_with_the_customers_token() {
 /// A custom domain's records written at Route 53, Cloud DNS and DigitalOcean (`provider` on
 /// `…/configure`). The two clouds take no key: roll's issuer token for the environment is swapped
 /// for a session (AWS STS, then SigV4; Google's token exchange, then the service account's), and
-/// DigitalOcean takes the customer's token from a `roll://` reference, read once. Each writes only
-/// at the name asked for, keeps what else is there, and deletes the old host's addresses only
-/// with `replace`, naming them exactly.
+/// DigitalOcean takes the customer's token from a `roll://` reference, read once, under a use id
+/// of its own. Each writes only at the name asked for, keeps what else is there, and deletes the
+/// old host's addresses only with `replace`, naming them exactly. DigitalOcean, where a replace
+/// isn't one change, deletes nothing while another record is in the CNAME's way, and says what it
+/// deleted when the CNAME then fails. Every call that reached a provider is in the audit trail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_domains_records_are_written_at_route_53_cloud_dns_and_digitalocean() {
     use sha2::{Digest, Sha256};
@@ -3622,7 +3624,7 @@ async fn a_domains_records_are_written_at_route_53_cloud_dns_and_digitalocean() 
             Ok(Some(format!("jwt.roll-apps:{project}:{service}:{env}.{aud}")))
         }
         async fn use_once(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, reference: &str, use_id: &'static str, _: &str, to: Option<&'static str>) -> anyhow::Result<String> {
-            assert_eq!((use_id, to), (apps_control::integrations::DNS_USE, Some("https://api.digitalocean.com")), "DigitalOcean's own API");
+            assert_eq!((use_id, to), (apps_control::integrations::DNS_USE_DIGITALOCEAN, Some("https://api.digitalocean.com")), "DigitalOcean's own use and its own API: an opt-in for Cloudflare's sends nothing here");
             anyhow::ensure!(reference == "roll://production/DO_TOKEN", "you may not reveal {reference}");
             Ok("do-secret".into())
         }
@@ -3724,6 +3726,13 @@ async fn a_domains_records_are_written_at_route_53_cloud_dns_and_digitalocean() 
                         if name == "www.do" && old("do") {
                             records.push(json!({"id": 7, "type": "A", "name": "www.do", "data": "192.0.2.7"}));
                         }
+                        // A name that also takes mail, and one whose CNAME DigitalOcean refuses.
+                        if name == "mail.do" {
+                            records.extend([json!({"id": 5, "type": "A", "name": "mail.do", "data": "192.0.2.5"}), json!({"id": 4, "type": "MX", "name": "mail.do", "data": "mx.example.", "priority": 10})]);
+                        }
+                        if name == "gone.do" {
+                            records.push(json!({"id": 6, "type": "A", "name": "gone.do", "data": "192.0.2.6"}));
+                        }
                         records.extend(p.txt.lock().get(name).map(|v| json!({"id": 9, "type": "TXT", "name": name, "data": v})));
                         answer(json!({"domain_records": records}))
                     }
@@ -3732,6 +3741,11 @@ async fn a_domains_records_are_written_at_route_53_cloud_dns_and_digitalocean() 
                         p.seen.lock().push("do DELETE 7".into());
                         (StatusCode::NO_CONTENT, String::new())
                     }
+                    ("DELETE", "acme.dev/records/6") => {
+                        p.seen.lock().push("do DELETE 6".into());
+                        (StatusCode::NO_CONTENT, String::new())
+                    }
+                    ("POST", "acme.dev/records") if json_body["type"] == "CNAME" && json_body["name"] == "gone.do" => (StatusCode::UNPROCESSABLE_ENTITY, json!({"id": "unprocessable_entity", "message": "the zone is locked"}).to_string()),
                     ("POST", "acme.dev/records") => {
                         p.seen.lock().push(format!("do {json_body}"));
                         let (txt, name, data) = (json_body["type"] == "TXT", json_body["name"].as_str().unwrap(), json_body["data"].as_str().unwrap());
@@ -3767,7 +3781,7 @@ async fn a_domains_records_are_written_at_route_53_cloud_dns_and_digitalocean() 
     let base = format!("/v1/apps/services/{id}/environments/production/domains");
     let seen = |prefix: &str| providers.seen.lock().iter().filter(|s| s.starts_with(prefix)).cloned().collect::<Vec<_>>();
     let mut tokens = BTreeMap::new();
-    for host in ["www.aws.acme.dev", "www.gcp.acme.dev", "www.do.acme.dev"] {
+    for host in ["www.aws.acme.dev", "www.gcp.acme.dev", "www.do.acme.dev", "mail.do.acme.dev", "gone.do.acme.dev"] {
         let (st, d) = call(&w.api, "POST", &base, Some(json!({"hostname": host}))).await;
         assert_eq!((st, d["record"].as_str()), (StatusCode::CREATED, Some("both")), "{d}");
         tokens.insert(host, d["token"].as_str().unwrap().to_string());
@@ -3788,11 +3802,13 @@ async fn a_domains_records_are_written_at_route_53_cloud_dns_and_digitalocean() 
     // The challenge once (the second call found it there), then the address and the CNAME in one change.
     assert_eq!(seen("r53"), [format!("r53 UPSERT TXT _roll-challenge.www.aws.acme.dev \"{}\"", tokens["www.aws.acme.dev"]), "r53 DELETE A www.aws.acme.dev 192.0.2.7".to_string(), "r53 UPSERT CNAME www.aws.acme.dev up.roll.test".to_string()]);
 
-    // Cloud DNS: the pool's provider, the project and the zone; the token is for that provider.
+    // Cloud DNS: the pool's provider, the project and the zone. The exchange names the provider;
+    // the token's audience is roll's own there too, never the provider's name, which an
+    // environment's writer could list for its instances.
     let cloud = json!({"provider": "clouddns", "workload_identity_provider": POOL, "project": "acme-prod", "managed_zone": "acme-dev", "service_account": "dns@acme-prod.iam.gserviceaccount.com"});
     let (st, v) = call(&w.api, "POST", &format!("{base}/www.gcp.acme.dev/configure"), Some(cloud)).await;
     assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("active")), "{v}");
-    assert_eq!(seen("gsts"), [format!("gsts //iam.googleapis.com/{POOL} jwt.roll-apps:{}:{id}:production.https://iam.googleapis.com/{POOL}", w.project)]);
+    assert_eq!(seen("gsts"), [format!("gsts //iam.googleapis.com/{POOL} jwt.roll-apps:{}:{id}:production.roll-apps-dns", w.project)]);
     let changes: Vec<Value> = seen("gdns").iter().map(|c| serde_json::from_str(&c[5..]).unwrap()).collect();
     // The value already at the challenge's name stays beside roll's; the old CNAME is deleted as it was listed.
     assert_eq!(changes[0], json!({"deletions": [{"name": "_roll-challenge.www.gcp.acme.dev.", "type": "TXT", "ttl": 60, "rrdatas": ["\"keep-me\""]}], "additions": [{"name": "_roll-challenge.www.gcp.acme.dev.", "type": "TXT", "ttl": 60, "rrdatas": ["\"keep-me\"", format!("\"{}\"", tokens["www.gcp.acme.dev"])]}]}));
@@ -3809,8 +3825,37 @@ async fn a_domains_records_are_written_at_route_53_cloud_dns_and_digitalocean() 
     assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("active")), "{v}");
     // Its records are named under the account's domain, and a CNAME's target ends in a dot there.
     assert_eq!(seen("do"), [format!("do {}", json!({"type": "TXT", "name": "_roll-challenge.www.do", "data": tokens["www.do.acme.dev"], "ttl": 300})), "do DELETE 7".to_string(), format!("do {}", json!({"type": "CNAME", "name": "www.do", "data": "up.roll.test.", "ttl": 300}))]);
+    // A replace there is a delete, then a write, not one change. Where the name also takes mail,
+    // a CNAME can't be written at all: refused before its address is deleted.
+    let (st, mx) = call(&w.api, "POST", &format!("{base}/mail.do.acme.dev/configure"), Some(ocean(true))).await;
+    assert!(st == StatusCode::BAD_REQUEST && mx.to_string().contains("MX mx.example.") && mx.to_string().contains("nothing was changed"), "{mx}");
+    // And where DigitalOcean refuses the CNAME after the address went, the answer says what went.
+    let (st, gone) = call(&w.api, "POST", &format!("{base}/gone.do.acme.dev/configure"), Some(ocean(true))).await;
+    assert!(st == StatusCode::BAD_REQUEST && gone.to_string().contains("the zone is locked") && gone.to_string().contains("roll deleted gone.do.acme.dev's A 192.0.2.6"), "{gone}");
+    assert_eq!(seen("do DELETE"), ["do DELETE 7", "do DELETE 6"], "the name with mail kept its address");
+    // Every call that reached a provider is in the audit trail, newest first: where, as what,
+    // and what came of it, the refused ones too (they may have written or deleted something).
+    let (_, trail) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
+    let configured: Vec<&Value> = trail.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.domain.configured").collect();
+    let of = |e: &Value| (e["data"]["hostname"].as_str().unwrap().to_string(), e["data"]["provider"].as_str().unwrap().to_string(), e["data"]["replace"].as_bool().unwrap(), e["data"]["result"].as_str().unwrap().to_string());
+    let row = |host: &str, provider: &str, replace: bool, result: &str| (host.to_string(), provider.to_string(), replace, result.to_string());
+    assert_eq!(
+        configured.iter().map(|e| of(e)).collect::<Vec<_>>(),
+        [
+            row("gone.do.acme.dev", "digitalocean", true, "failed"),
+            row("mail.do.acme.dev", "digitalocean", true, "failed"),
+            row("www.do.acme.dev", "digitalocean", true, "written"),
+            row("www.do.acme.dev", "digitalocean", false, "blocked"),
+            row("www.gcp.acme.dev", "clouddns", false, "written"),
+            row("www.aws.acme.dev", "route53", true, "written"),
+            row("www.aws.acme.dev", "route53", false, "blocked"),
+        ],
+        "{trail}"
+    );
+    assert_eq!(configured[5]["data"], json!({"actor": null, "provider": "route53", "role_arn": "arn:aws:iam::123456789012:role/roll-dns", "hosted_zone_id": "Z0123ABC", "hostname": "www.aws.acme.dev", "replace": true, "result": "written"}), "what roll acted as, and no key");
+    assert_eq!(configured[4]["data"]["service_account"], "dns@acme-prod.iam.gserviceaccount.com");
     let (_, all) = call(&w.api, "GET", &base, None).await;
-    assert!(["aws-secret", "aws-session", "do-secret", "federated", "sa-token", "jwt."].iter().all(|s| !all.to_string().contains(s) && !v.to_string().contains(s)), "{all}");
+    assert!(["aws-secret", "aws-session", "do-secret", "federated", "sa-token", "jwt.", "DO_TOKEN"].iter().all(|s| !all.to_string().contains(s) && !v.to_string().contains(s) && !trail.to_string().contains(s) && !gone.to_string().contains(s)), "{all} {trail}");
 }
 
 /// A running instance whose health check keeps failing (its port still open) is replaced, and
@@ -9338,7 +9383,7 @@ async fn an_instance_reads_its_oidc_token_for_an_allowed_audience() {
     let issuer = Arc::new(FakeIssuer::default());
     let i2 = issuer.clone();
     let w = world_full(|_| {}, false, move |d| d.secrets = i2).await;
-    let run = json!({"port": 80, "oidc_audiences": ["sts.amazonaws.com", "roll", "roll-apps-dns"]});
+    let run = json!({"port": 80, "oidc_audiences": ["sts.amazonaws.com", "roll", "roll-apps-dns", "Roll-Apps-DNS"]});
     let (svc, d) = image_service(&w, "api", run).await;
     let id = svc["id"].as_str().unwrap().to_string();
     let base = format!("/v1/apps/services/{id}/environments/production");
@@ -9366,7 +9411,8 @@ async fn an_instance_reads_its_oidc_token_for_an_allowed_audience() {
     assert_eq!(get(path.clone()).await.1["token"], t["token"], "kept");
     assert_eq!(issuer.0.load(Ordering::SeqCst), 2, "one signature an audience");
     assert_eq!(get(format!("{path}?aud=evil.example")).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(get(format!("{path}?aud=roll-apps-dns")).await.0, StatusCode::FORBIDDEN, "roll's own audience for a domain's records, even listed");
+    assert_eq!(get(format!("{path}?aud=roll-apps-dns")).await.0, StatusCode::FORBIDDEN, "roll's own audience for a domain's records (Route 53's and Cloud DNS's), even listed");
+    assert_eq!(get(format!("{path}?aud=Roll-Apps-DNS")).await.0, StatusCode::FORBIDDEN, "in any case");
     assert_eq!(get(format!("{path}x")).await.0, StatusCode::NOT_FOUND);
     // Its token is apps' own kind, checksummed for scanners; found leaked, the address reads
     // nothing at once and a redeploy hands the instances a new one.

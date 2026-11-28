@@ -1000,36 +1000,108 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     roll-apps:<project>:<service>:<env>`, `aud = roll-apps-dns`; "Instances' identity
     (OIDC)"), AWS STS's `AssumeRoleWithWebIdentity` swaps it for a 15-minute session of the
     customer's role, and `ChangeResourceRecordSets` is signed with it (s3-proto's SigV4). The
-    role's trust policy names roll's issuer as its OIDC provider, that audience (one of the
-    provider's client ids) and the exact subject (never `…:*`). The audience is roll's own and no
-    instance is given it, even listed in `run.oidc_audiences` (a 403), so the role trusts a
-    person's call through roll and never the app's code, whose tokens carry the same subject.
-    Its policy needs `route53:ListResourceRecordSets` and
+    account has an IAM OIDC provider for roll's issuer (`https://<roll host>/v1/secrets/oidc`)
+    with `roll-apps-dns` among its client ids, and the role's trust policy is this one, both
+    conditions under `StringEquals`:
+
+    ```json
+    {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Principal": { "Federated": "arn:aws:iam::<account>:oidc-provider/<roll host>/v1/secrets/oidc" },
+          "Action": "sts:AssumeRoleWithWebIdentity",
+          "Condition": {
+            "StringEquals": {
+              "<roll host>/v1/secrets/oidc:aud": "roll-apps-dns",
+              "<roll host>/v1/secrets/oidc:sub": "roll-apps:<project>:<service>:<env>"
+            }
+          }
+        }
+      ]
+    }
+    ```
+
+    Each condition closes what the other leaves open:
+    - `aud` says what the token was signed for. `roll-apps-dns` is roll's own, for a person's
+      `…/configure` call, and no instance is given it, even listed in `run.oidc_audiences` (a
+      403, however it's cased). Without the condition the role takes any token of the
+      environment's subject, and the app's own instances have that subject under the audiences
+      the service lists (`sts.amazonaws.com`): the app's code, and whoever can run code in it,
+      would hold the zone.
+    - `sub` says whose token it is. roll's issuer is one for every tenant, and every
+      `…/configure` call of every tenant carries `aud = roll-apps-dns`. Without the condition
+      any roll customer who names the role's ARN in their own call gets a session of it. The
+      subject is exact, its environment included: never `StringLike` with `…:*`, which takes
+      the service's other environments and trusted previews too.
+
+    The role's permissions policy needs `route53:ListResourceRecordSets` and
     `route53:ChangeResourceRecordSets` on the zone. The session lives for the call and is
     dropped with it. The addresses `replace` deletes go in the same change as the CNAME (one
     `ChangeBatch`, all or nothing), each named exactly as it was listed, so an alias to a load
     balancer or a distribution goes too.
   - **Cloud DNS**, through workload identity federation: `{provider: "clouddns",
-    workload_identity_provider, project, managed_zone, service_account?}`. The token's audience
-    is the pool's provider (`https://iam.googleapis.com/projects/<number>/locations/global/
-    workloadIdentityPools/<pool>/providers/<provider>`, Google's default for one); Google's STS
-    exchanges it for a federated access token, which writes as the pool's principal or, with
-    `service_account`, as that account (`generateAccessToken`, five minutes, the Cloud DNS
-    scope). `changes.create` deletes and adds in one change. The principal or the account holds
-    `roles/dns.admin` on the zone. A principal there is its pool and subject, whatever the
-    provider, so a pool the app's instances also log in through gives them the zone too: DNS
-    gets a pool of its own.
+    workload_identity_provider, project, managed_zone, service_account?}`. The token is the
+    same one (`aud = roll-apps-dns`, the same subject). Its audience is never the provider's
+    resource name, Google's default: that is a name a tenant knows, so an environment's writer
+    could list it in `run.oidc_audiences` and the app's instances would get a token Google
+    takes. Google's STS exchanges it for a federated access token (the exchange's `audience`
+    parameter names the pool's provider,
+    `//iam.googleapis.com/projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`:
+    which provider checks the token, not what the token was signed for), which writes as the
+    subject's principal or, with `service_account`, as that account (`generateAccessToken`,
+    five minutes, the Cloud DNS scope). `changes.create` deletes and adds in one change. The
+    trust is three things, and each is required:
+    - The provider takes only roll's DNS audience and only this environment's subject:
+
+      ```sh
+      gcloud iam workload-identity-pools providers create-oidc <provider> \
+        --location=global --workload-identity-pool=<pool> \
+        --issuer-uri=https://<roll host>/v1/secrets/oidc \
+        --allowed-audiences=roll-apps-dns \
+        --attribute-mapping=google.subject=assertion.sub \
+        --attribute-condition='assertion.sub == "roll-apps:<project>:<service>:<env>"'
+      ```
+
+      `--allowed-audiences=roll-apps-dns` takes the place of Google's default (the provider's
+      own name) and keeps the app's instances out: none is given that audience. The attribute
+      condition keeps other tenants out: roll's issuer is shared by every tenant, so a provider
+      without it federates every roll customer's every service into the pool.
+    - `roles/dns.admin` on the zone is bound to the one subject,
+      `principal://iam.googleapis.com/projects/<number>/locations/global/workloadIdentityPools/<pool>/subject/roll-apps:<project>:<service>:<env>`.
+      With `service_account`, that principal has `roles/iam.workloadIdentityUser` on the
+      account, and the account holds `roles/dns.admin` on the zone. Never the pool, and never a
+      `principalSet://…` (`…/*`, `…/attribute.…`): a set is everyone the pool's providers let
+      in, and a binding is checked after the provider, whatever its condition becomes later.
+    - DNS gets a pool of its own. A principal is its pool and subject, whatever the provider:
+      a pool the app's instances also log in through (another provider, another audience)
+      gives them the same principal, and the zone with it.
   - **DigitalOcean**, with the customer's API token: `{provider: "digitalocean",
-    digitalocean_token: "roll://…"}`, a roll secret read exactly as Cloudflare's is (`use_once`,
-    the same `apps.dns` opt-in for a sensitive key, audited, sent only to
-    `api.digitalocean.com`, never kept). The domain is the account's that holds the name.
+    digitalocean_token: "roll://…"}`, a roll secret read as Cloudflare's is (`use_once`,
+    audited, sent only to `api.digitalocean.com`, never kept), under a use of its own: a
+    `sensitive` key is opted in with `roll secrets allow-use apps.dnsdigitalocean DO_TOKEN`
+    (the tag `use-apps-dnsdigitalocean`), and Cloudflare's `apps.dns` opt-in sends nothing to
+    DigitalOcean, since a use is one fixed host. The domain is the account's that holds the
+    name. DigitalOcean's API changes one record a call, so `replace` isn't one change there as
+    it is at the two clouds: the name's addresses are deleted, then the CNAME is written. A
+    name holding anything but A, AAAA and CNAME records (mail's MX, a TXT) is therefore refused
+    before a record is touched (a 400 naming them: a CNAME can't stand beside them, and the
+    name would only go down), and a call that fails after a delete names the values it
+    deleted, for the person to put back.
   At all three the challenge is added beside what its name already holds, a record is only
   touched at the name asked for (each listing is filtered again here), and a zone's apex is
   refused for the CNAME (none of them flattens one; its TXT challenge is still written): use a
   name under it and redirect the apex. An untrusted preview's environment and a project that
   doesn't stand for the service get no token, so nothing is written (a 403 saying why). The
   hosts are fixed (`AppsConfig::dns_apis`), what a tenant names is checked before it goes in a
-  path, redirects aren't followed, and answers are bounded.
+  path, redirects aren't followed, and answers are bounded. Every call that reaches a provider,
+  Cloudflare's included, is in the service's audit trail as the caller's
+  (`audit.domain.configured`: the hostname, the provider, `replace` and its `result`, `written`,
+  `blocked` by the name's addresses or `failed`, since a refused call may have written the
+  challenge or deleted an address first; for the keyless providers the role and the zone, or the
+  pool's provider, the zone and the service account). No token is in it, nor the reference to
+  one: roll secrets audits that read (`secrets.use`).
   `api.rs::a_domains_records_are_written_at_route_53_cloud_dns_and_digitalocean`. Removing an
   environment or a service removes its domains (rows and provider records alike). Where the CNAME
   target is shared by every tenant (`cloudflare` below: `up.roll.site`), a CNAME proves nothing
@@ -3261,8 +3333,9 @@ rollback. The
 issuer gives nothing to an untrusted preview (a fork's pull request) or for a service its
 project doesn't stand for (a 403 saying why), and a deployment without roll's public URL answers
 503. An audience on the apps domain (an environment's URL, what roll's signed pushes and scheduled
-calls name) is a 403, so no service can sign a call to another, and so is `roll-apps-dns` (what
-roll writes a domain's records at Route 53 with: "Custom domains"). Trust the exact environment in a cloud's policy (`roll-apps:<project>:<service>:production`),
+calls name) is a 403, so no service can sign a call to another, and so is `roll-apps-dns`,
+however it's cased (what roll writes a domain's records at Route 53 and Cloud DNS with: "Custom
+domains"). Trust the exact environment in a cloud's policy (`roll-apps:<project>:<service>:production`),
 never `…:*`, which takes trusted previews' tokens too. Not yet: a per-request header for web
 services (Vercel's `x-vercel-oidc-token`): the URL is one local `GET`.
 `api.rs::an_instance_reads_its_oidc_token_for_an_allowed_audience`, and through the real issuer

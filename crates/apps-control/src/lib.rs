@@ -4751,7 +4751,10 @@ impl Apps {
     /// read as them for this call only (roll secrets' `use_once`); at Route 53 and Cloud DNS with
     /// no key at all: roll's issuer signs a token for the service in this environment, which the
     /// customer's role or workload identity pool trusts ([`dns`]). Nothing of either is kept.
-    pub async fn configure_domain(self: &Arc<Self>, service: &str, env: &str, host: &str, body: Value, who: integrations::Asker<'_>) -> Result<Domain> {
+    /// Every call that reaches a provider is audited as `actor`'s (`audit.domain.configured`:
+    /// the hostname, where, `replace` and what came of it), a refused one too, since one may
+    /// have written or deleted something before it was refused.
+    pub async fn configure_domain(self: &Arc<Self>, service: &str, env: &str, host: &str, body: Value, who: integrations::Asker<'_>, actor: Option<String>) -> Result<Domain> {
         let ask = dns::Ask::parse(&body)?;
         let h = host.to_ascii_lowercase();
         let d = self.domains(service, env).await?.into_iter().find(|d| d.hostname == h && d.kind == DomainKind::Custom).ok_or_else(|| Error::NotFound(format!("{h} isn't a domain of {service} in {env}")))?;
@@ -4770,44 +4773,61 @@ impl Apps {
                 let Some(writer) = self.dns_writer.get().cloned() else {
                     return Err(Error::BadRequest("writing DNS records at Cloudflare isn't set up on this node".into()));
                 };
-                let token = self.dns_token(who, &svc.project, &e, service, token, "writing a domain's records at Cloudflare", writer.api()).await?;
+                let token = self.dns_token(who, &svc.project, &e, service, token, integrations::DNS_USE, "writing a domain's records at Cloudflare", writer.api()).await?;
                 (writer, token)
             }
             dns::At::DigitalOcean { token } => {
                 let writer = Arc::new(dns::DigitalOcean::new(http(), apis));
-                let token = self.dns_token(who, &svc.project, &e, service, token, "writing a domain's records at DigitalOcean", dns::DigitalOcean::API).await?;
+                let token = self.dns_token(who, &svc.project, &e, service, token, integrations::DNS_USE_DIGITALOCEAN, "writing a domain's records at DigitalOcean", dns::DigitalOcean::API).await?;
                 (writer, token)
             }
-            dns::At::Route53 { role_arn, zone } => (Arc::new(dns::Route53::new(http(), apis, role_arn, zone, service)), self.dns_identity(&svc.project, service, &e, dns::AWS_AUDIENCE).await?),
-            dns::At::CloudDns { provider, project, zone, service_account } => (Arc::new(dns::CloudDns::new(http(), apis, provider, project, zone, service_account.as_deref())), self.dns_identity(&svc.project, service, &e, &dns::google_audience(provider)).await?),
+            dns::At::Route53 { role_arn, zone } => (Arc::new(dns::Route53::new(http(), apis, role_arn, zone, service)), self.dns_identity(&svc.project, service, &e).await?),
+            dns::At::CloudDns { provider, project, zone, service_account } => (Arc::new(dns::CloudDns::new(http(), apis, provider, project, zone, service_account.as_deref())), self.dns_identity(&svc.project, service, &e).await?),
         };
         // The TXT challenge first where `record` asks for it (it proves the name, whatever the
         // CNAME meets), then the CNAME to its target (Cloudflare flattens one at a zone's apex,
         // which plain DNS can't hold: the other providers refuse it there, by name).
-        if d.record != "cname" {
-            writer.put_record(&token, "TXT", &crate::model::challenge_name(&d.hostname), &d.token, false).await.map_err(|e| Error::BadRequest(format!("{e:#}")))?;
+        let wrote: anyhow::Result<Vec<String>> = async {
+            if d.record != "cname" {
+                writer.put_record(&token, "TXT", &crate::model::challenge_name(&d.hostname), &d.token, false).await?;
+            }
+            writer.put_record(&token, "CNAME", &d.hostname, &d.target, ask.replace).await
         }
-        let blocking = writer.put_record(&token, "CNAME", &d.hostname, &d.target, ask.replace).await.map_err(|e| Error::BadRequest(format!("{e:#}")))?;
+        .await;
+        drop((writer, token));
+        // Audited whatever came of it: a call that was refused or found addresses in the CNAME's
+        // way may have written the challenge, or deleted addresses, before that.
+        let mut entry = ask.at.audited();
+        entry["hostname"] = json!(d.hostname);
+        entry["replace"] = json!(ask.replace);
+        entry["result"] = json!(match &wrote {
+            Ok(blocking) if blocking.is_empty() => "written",
+            Ok(_) => "blocked",
+            Err(_) => "failed",
+        });
+        self.audit("domain.configured", service, env, actor, entry).await;
+        let blocking = wrote.map_err(|e| Error::BadRequest(format!("{e:#}")))?;
         if !blocking.is_empty() {
             return Err(Error::Conflict(format!("{} still points elsewhere ({}): send replace: true to swap those records for roll's CNAME", d.hostname, blocking.join(", "))));
         }
-        drop((writer, token));
         self.verify_domain(service, env, &h).await
     }
 
-    /// The customer's DNS token behind `reference`, read once as `who` for `to` alone
-    /// ([`integrations::DNS_USE`]).
+    /// The customer's DNS token behind `reference`, read once as `who` for `to` alone, under the
+    /// provider's own `use_id` ([`integrations::DNS_USE`], [`integrations::DNS_USE_DIGITALOCEAN`]:
+    /// a sensitive key is opted in for one host, never both).
     #[allow(clippy::too_many_arguments)]
-    async fn dns_token(&self, who: integrations::Asker<'_>, project: &str, env: &str, service: &str, reference: &str, purpose: &str, to: &'static str) -> Result<String> {
-        self.deps.secrets.use_once(who, project, env, service, reference, integrations::DNS_USE, purpose, Some(to)).await.map_err(|why| Error::Forbidden(format!("{reference}: {why:#} (it must be a key you may reveal)")))
+    async fn dns_token(&self, who: integrations::Asker<'_>, project: &str, env: &str, service: &str, reference: &str, use_id: &'static str, purpose: &str, to: &'static str) -> Result<String> {
+        self.deps.secrets.use_once(who, project, env, service, reference, use_id, purpose, Some(to)).await.map_err(|why| Error::Forbidden(format!("{reference}: {why:#} (it must be a key you may reveal)")))
     }
 
     /// roll's issuer token for `service` in `env` (`sub = roll-apps:<project>:<service>:<env>`)
-    /// for a DNS provider's `aud`, five minutes long: what the customer's role or workload
-    /// identity pool trusts. Refused as an instance's is (an untrusted preview, a project that
-    /// doesn't stand for the service).
-    async fn dns_identity(&self, project: &str, service: &str, env: &str, aud: &str) -> Result<String> {
-        match self.deps.secrets.issue(project, service, env, aud, dns::TOKEN_TTL).await {
+    /// for the keyless DNS providers (`aud` [`dns::DNS_AUDIENCE`], whichever the cloud: never a
+    /// name a tenant chose, which an instance could be given too), five minutes long: what the
+    /// customer's role or workload identity pool trusts. Refused as an instance's is (an
+    /// untrusted preview, a project that doesn't stand for the service).
+    async fn dns_identity(&self, project: &str, service: &str, env: &str) -> Result<String> {
+        match self.deps.secrets.issue(project, service, env, dns::DNS_AUDIENCE, dns::TOKEN_TTL).await {
             Ok(Some(token)) => Ok(token),
             Ok(None) => Err(Error::BadRequest("roll's issuer isn't on this node, so there's no token for the provider to trust".into())),
             Err(why) => Err(Error::Forbidden(format!("{why:#}"))),

@@ -1665,7 +1665,7 @@ static TOOLS: &[Tool] = &[
     t(
         "apps_configure_domain",
         "Write a domain's DNS records",
-        "Write a custom domain's records (its CNAME, and the TXT challenge where it needs one) at the customer's DNS provider, then check it. provider says where: cloudflare (the default) and digitalocean take the customer's API token as a roll:// reference (cloudflare_token: Zone:DNS:Edit on that zone; digitalocean_token: the domain scope), read as the caller (who must be able to reveal it, not marked sensitive) for this call only: where the caller's reveal there is ask, the gate asks for that folder first. route53 (role_arn, hosted_zone_id) and clouddns (workload_identity_provider, project, managed_zone, service_account to act as one) take no key: the customer's role or workload identity pool trusts roll's issuer for this environment's subject (roll-apps:<project>:<service>:<env>; for AWS the audience roll-apps-dns, which no instance is given). The name's A or AAAA records (its old host) answer a 409 naming them unless replace is true; a zone's apex takes a CNAME only at Cloudflare.",
+        "Write a custom domain's records (its CNAME, and the TXT challenge where it needs one) at the customer's DNS provider, then check it. provider says where: cloudflare (the default) and digitalocean take the customer's API token as a roll:// reference (cloudflare_token: Zone:DNS:Edit on that zone; digitalocean_token: the domain scope), read as the caller (who must be able to reveal it, not marked sensitive) for this call only: where the caller's reveal there is ask, the gate asks for that folder first. route53 (role_arn, hosted_zone_id) and clouddns (workload_identity_provider, project, managed_zone, service_account to act as one) take no key: the customer's role or workload identity pool's provider trusts roll's issuer for this environment's subject (roll-apps:<project>:<service>:<env>) and the audience roll-apps-dns, which no instance is given. At digitalocean a name holding anything but A, AAAA and CNAME records is refused before any is deleted. The name's A or AAAA records (its old host) answer a 409 naming them unless replace is true; a zone's apex takes a CNAME only at Cloudflare.",
         "apps",
         "POST",
         "/v1/apps/services/{service}/environments/{env}/domains/{host}/configure",
@@ -1681,7 +1681,7 @@ static TOOLS: &[Tool] = &[
             b("workload_identity_provider", Ty::Str, "clouddns: the pool's provider that trusts roll's issuer (projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>)"),
             b("project", Ty::Str, "clouddns: the Google Cloud project the zone is in"),
             b("managed_zone", Ty::Str, "clouddns: the zone's name"),
-            b("service_account", Ty::Str, "clouddns: a service account to act as (left out, the pool's principal writes)"),
+            b("service_account", Ty::Str, "clouddns: a service account to act as (left out, the environment's own principal in the pool writes)"),
             b("replace", Ty::Bool, "Delete the name's A and AAAA records for roll's CNAME"),
         ],
     )

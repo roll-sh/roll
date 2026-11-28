@@ -245,9 +245,10 @@ async fn oidc_token(apps: Arc<Apps>, req: Request) -> Response {
     if apps.roll_audience(&aud) {
         return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({ "error": format!("{aud} is on roll's apps domain: its pushes and scheduled calls are signed for it, and no instance may be") }))).into_response();
     }
-    // The audience of roll writing a domain's records at Route 53 (`…/configure`) is roll's alone:
-    // a role that trusts it trusts a person's call there, never the app's own code.
-    if aud == crate::dns::AWS_AUDIENCE {
+    // The audience of roll writing a domain's records at Route 53 and Cloud DNS (`…/configure`)
+    // is roll's alone: a role or a pool's provider that trusts it trusts a person's call there,
+    // never the app's own code. In any case: a trust that compares it loosely isn't opened either.
+    if aud.eq_ignore_ascii_case(crate::dns::DNS_AUDIENCE) {
         return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({ "error": format!("{aud} is the audience roll writes a domain's records with: no instance may have it") }))).into_response();
     }
     let (jwt, until) = match apps.service_token(&project, id, env, &aud).await {

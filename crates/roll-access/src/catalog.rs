@@ -202,7 +202,9 @@ fn apps_drain_bucket(b: &Value) -> Vec<Lent> {
 
 /// A domain's DNS token (`cloudflare_token`, or `digitalocean_token` when `provider` says so), a
 /// `roll://` reference apps reads once as the caller to write the records (roll secrets'
-/// `use_once`, nothing kept): reveal on its folder, so an `ask` there is an approval naming it.
+/// `use_once`, nothing kept; each provider's under its own use id, `apps.dns` and
+/// `apps.dnsdigitalocean`, so a sensitive key opted in for one host is never sent to the other):
+/// reveal on its folder, so an `ask` there is an approval naming it.
 /// Its project is the one the reference names, else the service's. Anything else lends nothing:
 /// apps refuses it before reading anything (400, "a reference, never the token"), and the keyless
 /// providers (`route53`, `clouddns`) read no secret at all.

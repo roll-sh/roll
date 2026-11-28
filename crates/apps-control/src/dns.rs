@@ -1,10 +1,11 @@
 //! A custom domain's records written at the customer's DNS provider (`…/domains/{host}/configure`
 //! with `provider`; docs/apps/README.md, "Custom domains"): Route 53 and Cloud DNS without a key
-//! (roll's issuer token for the service, swapped for a session at AWS STS's
-//! `AssumeRoleWithWebIdentity` or through Google's workload identity federation), DigitalOcean with
-//! the customer's API token (a `roll://` reference read once, as Cloudflare's is). Each is a
-//! [`DnsWriter`] made for one call: what it exchanged is held for that call and dropped with it,
-//! never stored and never logged. Cloudflare's writer is rolld's (roll-edge's client).
+//! (roll's issuer token for the service, its audience [`DNS_AUDIENCE`], swapped for a session at
+//! AWS STS's `AssumeRoleWithWebIdentity` or through Google's workload identity federation),
+//! DigitalOcean with the customer's API token (a `roll://` reference read once, as Cloudflare's
+//! is, under a use id of its own). Each is a [`DnsWriter`] made for one call: what it exchanged
+//! is held for that call and dropped with it, never stored and never logged. Cloudflare's writer
+//! is rolld's (roll-edge's client).
 //!
 //! The hosts are the operator's ([`DnsApis`]: fixed in code; tests point them at their own
 //! servers). What a tenant names (a role, a zone, a project) is checked ([`Ask::parse`]) before it
@@ -28,11 +29,15 @@ const MAX_ANSWER: usize = 1 << 20;
 const TTL: u64 = 300;
 /// How long roll's token for a provider lives: it's swapped at once.
 pub(crate) const TOKEN_TTL: Duration = Duration::from_secs(300);
-/// The audience of roll's token for AWS STS (a client id of the customer's IAM OIDC provider for
-/// roll's issuer). Its own, and never an instance's (`public.rs` refuses it there): a role whose
-/// trust names it trusts a person's `…/configure` call through roll, not the app's code, which
-/// has the same subject under the audiences `run.oidc_audiences` lists.
-pub const AWS_AUDIENCE: &str = "roll-apps-dns";
+/// The audience of roll's token for a keyless provider, both clouds': a client id of the
+/// customer's IAM OIDC provider for roll's issuer at AWS, an allowed audience of the workload
+/// identity pool's provider at Google (`--allowed-audiences`, in place of Google's default, the
+/// provider's own resource name). Its own, and never an instance's (`public.rs` refuses it
+/// there): a role or a provider that accepts only it trusts a person's `…/configure` call through
+/// roll, not the app's code, which has the same subject under the audiences `run.oidc_audiences`
+/// lists. Nothing a tenant can name is ever an audience here: an environment's writer could list
+/// that name for its instances.
+pub const DNS_AUDIENCE: &str = "roll-apps-dns";
 /// Route 53 is one global service, signed for this region.
 const AWS_REGION: &str = "us-east-1";
 
@@ -70,6 +75,21 @@ pub(crate) enum At {
     DigitalOcean { token: String },
     Route53 { role_arn: String, zone: String },
     CloudDns { provider: String, project: String, zone: String, service_account: Option<String> },
+}
+
+impl At {
+    /// What the audit trail says of where a call wrote (`audit.domain.configured`): the provider
+    /// and, for the keyless ones, what roll acted as there (the role and its zone; the pool's
+    /// provider, the zone and the service account). Never a token, nor the reference to one:
+    /// roll secrets audits that read itself (`secrets.use`).
+    pub(crate) fn audited(&self) -> Value {
+        match self {
+            At::Cloudflare { .. } => json!({ "provider": "cloudflare" }),
+            At::DigitalOcean { .. } => json!({ "provider": "digitalocean" }),
+            At::Route53 { role_arn, zone } => json!({ "provider": "route53", "role_arn": role_arn, "hosted_zone_id": zone }),
+            At::CloudDns { provider, project, zone, service_account } => json!({ "provider": "clouddns", "workload_identity_provider": provider, "project": project, "managed_zone": zone, "service_account": service_account }),
+        }
+    }
 }
 
 /// A `…/configure` body, checked.
@@ -168,12 +188,6 @@ fn service_account(s: &str) -> bool {
     label(name, 1, 64) && domain.len() <= 100 && domain.ends_with(".gserviceaccount.com") && domain.split('.').all(|l| label(l, 1, 63))
 }
 
-/// The audience of roll's token for a workload identity pool's provider (Google's default for
-/// one: its resource name under `https://iam.googleapis.com/`).
-pub(crate) fn google_audience(provider: &str) -> String {
-    format!("https://iam.googleapis.com/{provider}")
-}
-
 /// One call: its status and at most [`MAX_ANSWER`] of its answer. An error names no URL.
 async fn send(req: reqwest::RequestBuilder, what: &str) -> anyhow::Result<(reqwest::StatusCode, Vec<u8>)> {
     let res = req.send().await.map_err(|e| anyhow::anyhow!("{what}: {}", e.without_url()))?;
@@ -213,7 +227,7 @@ struct AwsSession {
 
 /// Route 53, keyless: roll's issuer token (`put_record`'s `token`) is swapped for a session of the
 /// customer's role (`AssumeRoleWithWebIdentity`), and `ChangeResourceRecordSets` is signed with it
-/// (s3-proto's SigV4). The role's trust names roll's issuer, [`AWS_AUDIENCE`] and the environment's
+/// (s3-proto's SigV4). The role's trust names roll's issuer, [`DNS_AUDIENCE`] and the environment's
 /// subject, so only that environment's calls get a session; its policy needs
 /// `route53:ListResourceRecordSets` and `route53:ChangeResourceRecordSets` on the zone.
 pub struct Route53 {
@@ -244,7 +258,7 @@ impl Route53 {
             .finish();
         let (status, body) = send(self.http.post(format!("{}/", self.sts)).header("content-type", "application/x-www-form-urlencoded").body(form), "AWS STS").await?;
         if !status.is_success() {
-            anyhow::bail!("AWS STS gave roll no session of {} ({}): its trust policy names roll's issuer, the audience {AWS_AUDIENCE} and this environment's subject", self.role_arn, said(&aws_error(&body), &[jwt]));
+            anyhow::bail!("AWS STS gave roll no session of {} ({}): its trust policy names roll's issuer, the audience {DNS_AUDIENCE} and this environment's subject", self.role_arn, said(&aws_error(&body), &[jwt]));
         }
         let root = s3_proto::xml::parse(&body).map_err(|_| anyhow::anyhow!("AWS STS's answer isn't XML"))?;
         let creds = root.child("AssumeRoleWithWebIdentityResult").and_then(|r| r.child("Credentials"));
@@ -410,12 +424,16 @@ impl DnsWriter for Route53 {
     }
 }
 
-/// Cloud DNS, keyless, through workload identity federation: roll's issuer token is exchanged at
-/// Google's STS for a federated access token (then, with `service_account`, for that account's),
-/// and `changes.create` writes with it. The pool's provider trusts roll's issuer and maps the
-/// environment's subject; the principal (or the service account) holds `roles/dns.admin` on the
-/// project or the zone. A principal there is its pool and subject, whatever the provider: a pool
-/// the app's instances also log in through gives them the zone too, so DNS gets a pool of its own.
+/// Cloud DNS, keyless, through workload identity federation: roll's issuer token (its `aud`
+/// [`DNS_AUDIENCE`], as Route 53's) is exchanged at Google's STS for a federated access token
+/// (then, with `service_account`, for that account's), and `changes.create` writes with it. The
+/// exchange names the pool's provider (its `audience` parameter: which provider checks the
+/// token), and the provider accepts only [`DNS_AUDIENCE`] (`--allowed-audiences`) and only this
+/// environment's subject (an attribute condition: roll's issuer is every tenant's). The subject's
+/// principal (`principal://…/subject/…`, never the pool or a `principalSet`), or the service
+/// account, holds `roles/dns.admin` on the zone. A principal there is its pool and subject,
+/// whatever the provider: a pool the app's instances also log in through gives them the zone too,
+/// so DNS gets a pool of its own.
 pub struct CloudDns {
     http: reqwest::Client,
     apis: DnsApis,
@@ -442,7 +460,7 @@ impl CloudDns {
             "subjectTokenType": "urn:ietf:params:oauth:token-type:jwt",
             "subjectToken": jwt,
         });
-        let trust = "its provider trusts roll's issuer and maps this environment's subject";
+        let trust = "its provider trusts roll's issuer, allows the audience roll-apps-dns and maps this environment's subject";
         let v = google(self.http.post(format!("{}/v1/token", self.apis.google_sts)).json(&ask), "Google's token exchange", &[jwt]).await.map_err(|e| anyhow::anyhow!("{e:#} ({trust})"))?;
         let federated = v["access_token"].as_str().filter(|t| !t.is_empty()).ok_or_else(|| anyhow::anyhow!("Google's token exchange answered no access token"))?.to_string();
         let Some(account) = &self.service_account else { return Ok(federated) };
@@ -521,7 +539,10 @@ impl DnsWriter for CloudDns {
 }
 
 /// DigitalOcean's DNS with the customer's API token (`put_record`'s `token`, from their `roll://`
-/// reference): the domain is the account's that holds the name.
+/// reference): the domain is the account's that holds the name. Its API changes one record a
+/// call, so `replace` (the name's addresses deleted, then the CNAME written) isn't one change as
+/// it is at Route 53 and Cloud DNS: nothing is deleted while anything else is in the CNAME's way,
+/// and a call that fails after a delete says what it deleted.
 pub struct DigitalOcean {
     http: reqwest::Client,
     api: String,
@@ -597,19 +618,40 @@ impl DnsWriter for DigitalOcean {
         if name == zone {
             return Err(apex(name, "DigitalOcean"));
         }
+        let shown = |r: &Value| format!("{} {}", r["type"].as_str().unwrap_or_default(), said(r["data"].as_str().unwrap_or_default(), &[]));
+        // A CNAME stands beside nothing. roll deletes only the name's addresses (its old host),
+        // so anything else there (mail's MX, a TXT) refuses the call before a record is touched:
+        // deleting the addresses for a CNAME that then can't be written would only take the name
+        // down.
+        let foreign: Vec<String> = all.iter().filter(|r| !matches!(r["type"].as_str(), Some("A" | "AAAA" | "CNAME"))).map(|r| shown(r)).collect();
+        anyhow::ensure!(foreign.is_empty(), "{name} also holds {} at DigitalOcean, which a CNAME can't stand beside: roll only replaces a name's A and AAAA records, so nothing was changed. Move those to another name or remove them there, then ask again", foreign.join(", "));
         let others: Vec<&Value> = all.iter().copied().filter(|r| matches!(r["type"].as_str(), Some("A" | "AAAA"))).collect();
         if !others.is_empty() && !replace {
-            return Ok(others.iter().map(|r| format!("{} {}", r["type"].as_str().unwrap_or_default(), said(r["data"].as_str().unwrap_or_default(), &[]))).collect());
+            return Ok(others.iter().map(|r| shown(r)).collect());
         }
-        for id in others.iter().filter_map(|r| r["id"].as_u64()) {
-            self.call(token, self.http.delete(format!("{base}/{id}")), &format!("delete {name}'s address")).await?;
+        // One record a call there, so not one change: what's gone when a later call fails is said,
+        // for the person to put back.
+        let mut deleted: Vec<String> = Vec::new();
+        let gone = |deleted: &[String], e: anyhow::Error| match deleted {
+            [] => e,
+            _ => anyhow::anyhow!("{e:#}. Before that, roll deleted {name}'s {} at DigitalOcean, and its CNAME isn't written: add them back there to restore the name, or ask again", deleted.join(", ")),
+        };
+        for r in &others {
+            let Some(id) = r["id"].as_u64() else { continue };
+            match self.call(token, self.http.delete(format!("{base}/{id}")), &format!("delete {name}'s address")).await {
+                // Already gone (a 404) isn't roll's delete.
+                Ok((status, _)) if status.is_success() => deleted.push(shown(r)),
+                Ok(_) => {}
+                Err(e) => return Err(gone(&deleted, e)),
+            }
         }
         // A CNAME's target there is relative to the domain unless it ends in a dot.
         let body = json!({ "type": "CNAME", "name": relative, "data": format!("{}.", content.trim_end_matches('.')), "ttl": TTL });
-        match all.iter().find(|r| r["type"] == "CNAME").and_then(|r| r["id"].as_u64()) {
+        let wrote = match all.iter().find(|r| r["type"] == "CNAME").and_then(|r| r["id"].as_u64()) {
             Some(id) => self.write(token, self.http.put(format!("{base}/{id}")), body, name).await,
             None => self.write(token, self.http.post(&base), body, name).await,
-        }
+        };
+        wrote.map_err(|e| gone(&deleted, e))
     }
 
     fn api(&self) -> &'static str {
@@ -630,7 +672,6 @@ mod tests {
         let pool = "projects/1234/locations/global/workloadIdentityPools/roll/providers/roll-apps";
         let google = json!({"provider": "clouddns", "workload_identity_provider": format!("//iam.googleapis.com/{pool}"), "project": "acme-prod", "managed_zone": "acme-dev", "service_account": "dns@acme-prod.iam.gserviceaccount.com"});
         assert_eq!(at(google).unwrap(), At::CloudDns { provider: pool.into(), project: "acme-prod".into(), zone: "acme-dev".into(), service_account: Some("dns@acme-prod.iam.gserviceaccount.com".into()) });
-        assert_eq!(google_audience(pool), format!("https://iam.googleapis.com/{pool}"));
         // Nothing a tenant names can leave its place in a path or name another host.
         for bad in [
             json!({"provider": "route53", "role_arn": role, "hosted_zone_id": "Z1/../../x"}),

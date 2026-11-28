@@ -3357,7 +3357,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/domains/{host}/configure": {
       "post": {
-        "description": "Answers \"route53\".",
+        "description": "Answers `Domain`, checked: where `record` asks, its `_roll-challenge` TXT (beside the name's other values), then its CNAME (flattened at an apex at Cloudflare; a 400 at the others, which hold none there), written there first; 409 naming the name's A and AAAA records when it has some and `replace` isn't set (the TXT is written all the same) (400 with the provider's answer when it refuses; 400 at DigitalOcean, where a replace isn't one change, when the name holds anything but A, AAAA and CNAME records, before any is deleted, and one naming the values deleted when the CNAME then fails; 400 for a wildcard, whose records are added by hand; 400 for another provider's field; 403 when roll's issuer signs nothing for the environment, an untrusted preview's). Each call that reaches a provider is audited (`domain.configured`: the hostname, provider, `replace` and `result`, with the role or the pool's provider, never a token).",
         "operationId": "postServicesIdEnvironmentsEnvDomainsHostConfigure",
         "parameters": [
           {
@@ -3393,11 +3393,11 @@
               }
             }
           },
-          "description": "`{ provider?: \"cloudflare\""
+          "description": "`{ provider?: \"cloudflare\" | \"route53\" | \"clouddns\" | \"digitalocean\" /* where the domain's DNS is; cloudflare when left out. Only the provider's own fields are taken */; cloudflare_token?: string /* cloudflare: a roll:// reference to a Cloudflare API token, Zone:DNS:Edit on the domain's zone; read as the caller (refused unless they may reveal it; a sensitive key too, since it goes only to Cloudflare's API), for this call only, never kept */; digitalocean_token?: string /* digitalocean: a roll:// reference to a DigitalOcean API token with the domain scope, read as Cloudflare's is, under its own use (apps.dnsdigitalocean), and sent only to DigitalOcean's API */; role_arn?: string /* route53: the role roll assumes (arn:aws:iam::<account>:role/<name>) with its issuer's token for this environment (sub roll-apps:<project>:<service>:<env>, aud roll-apps-dns, an audience no instance is given): no key, and the session isn't kept */; hosted_zone_id?: string /* route53: the domain's hosted zone (Z…) */; workload_identity_provider?: string /* clouddns: the workload identity pool's provider that trusts roll's issuer (projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>), allows the audience roll-apps-dns and takes this environment's subject alone; the token is Route 53's (the same sub and aud), never one for the provider's own name */; project?: string /* clouddns: the Google Cloud project the zone is in */; managed_zone?: string /* clouddns: the zone's name */; service_account?: string /* clouddns: a service account to act as; left out, the environment's own principal in the pool (its subject's, never the pool) writes */; replace?: boolean /* delete the name's A and AAAA records (its old host) for the CNAME */ }`"
         },
         "responses": {
           "200": {
-            "description": "\"route53\""
+            "description": "`Domain`, checked: where `record` asks, its `_roll-challenge` TXT (beside the name's other values), then its CNAME (flattened at an apex at Cloudflare; a 400 at the others, which hold none there), written there first; 409 naming the name's A and AAAA records when it has some and `replace` isn't set (the TXT is written all the same) (400 with the provider's answer when it refuses; 400 at DigitalOcean, where a replace isn't one change, when the name holds anything but A, AAAA and CNAME records, before any is deleted, and one naming the values deleted when the CNAME then fails; 400 for a wildcard, whose records are added by hand; 400 for another provider's field; 403 when roll's issuer signs nothing for the environment, an untrusted preview's). Each call that reaches a provider is audited (`domain.configured`: the hostname, provider, `replace` and `result`, with the role or the pool's provider, never a token)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -3407,7 +3407,7 @@
         "tags": [
           "services"
         ],
-        "x-roll-action": "\"clouddns\""
+        "x-roll-action": "deploy on production, else write"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/domains/{host}/verify": {

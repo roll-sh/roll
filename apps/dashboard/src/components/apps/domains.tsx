@@ -340,7 +340,7 @@ const PROVIDERS: { id: DnsProvider; label: string; fields: { key: string; label:
       { key: "role_arn", label: "Role ARN", placeholder: "arn:aws:iam::123456789012:role/roll-dns" },
       { key: "hosted_zone_id", label: "Hosted zone id", placeholder: "Z0123456789ABC" },
     ],
-    hint: "No key: the role trusts roll's issuer for this environment (audience roll-apps-dns) and may list and change the zone's records. Its session lasts this one call.",
+    hint: "No key: the role trusts roll's issuer for this environment alone (audience roll-apps-dns and its exact subject) and may list and change the zone's records. Its session lasts this one call.",
   },
   {
     id: "clouddns",
@@ -351,7 +351,7 @@ const PROVIDERS: { id: DnsProvider; label: string; fields: { key: string; label:
       { key: "managed_zone", label: "Managed zone", placeholder: "acme-dev" },
       { key: "service_account", label: "Service account to act as", placeholder: "dns@acme-prod.iam.gserviceaccount.com (optional)", optional: true },
     ],
-    hint: "No key: the pool's provider trusts roll's issuer for this environment, and its principal (or the service account) may change the zone's records.",
+    hint: "No key: the pool's provider trusts roll's issuer for this environment alone (allowed audience roll-apps-dns, a condition on its subject), and that subject's principal (or the service account) may change the zone's records.",
   },
   {
     id: "digitalocean",

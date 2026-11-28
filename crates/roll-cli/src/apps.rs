@@ -179,7 +179,8 @@ pub struct DnsAt {
     /// Cloud DNS: the zone's name.
     #[arg(long, value_name = "ZONE")]
     managed_zone: Option<String>,
-    /// Cloud DNS: a service account to act as (left out, the pool's principal writes).
+    /// Cloud DNS: a service account to act as (left out, the environment's own principal in the
+    /// pool writes).
     #[arg(long, value_name = "EMAIL")]
     service_account: Option<String>,
     /// Delete the name's A and AAAA records (its old host) for roll's CNAME.
