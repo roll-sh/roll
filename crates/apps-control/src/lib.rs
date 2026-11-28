@@ -3979,7 +3979,7 @@ impl Apps {
         let sid = service.to_string();
         let svc = self.db(move |s| s.service(&sid)).await?;
         let sid = service.to_string();
-        let (rows, options) = self.db(move |s| Ok((s.links_minted(&sid)?, s.link_options(&sid)?))).await?;
+        let (rows, options, pending) = self.db(move |s| Ok((s.links_minted(&sid)?, s.link_options(&sid)?, s.revocations_pending(&sid)?))).await?;
         let mut out = Vec::new();
         for (kind, r, prefix, minted) in rows {
             let rotates = minted.is_some() && kind != LinkKind::Service;
@@ -3991,7 +3991,8 @@ impl Apps {
                 })
                 .unwrap_or_default();
             let opts: integrations::LinkOptions = options.get(&(kind.as_str().to_string(), r.clone())).and_then(|o| serde_json::from_str(o).ok()).unwrap_or_default();
-            out.push(Link { kind, r#ref: r, prefix, vars, indices: None, access: None, rotates }.narrowed(&opts));
+            let revoking = pending.get(&(kind.as_str().to_string(), r.clone())).copied();
+            out.push(Link { kind, r#ref: r, prefix, vars, indices: None, access: None, rotates, revoking }.narrowed(&opts));
         }
         Ok(out)
     }
@@ -4079,7 +4080,7 @@ impl Apps {
         let mut vars = vars;
         integrations::pg_parts(kind, &mut vars);
         let rotates = minted.is_some() && kind != LinkKind::Service;
-        Ok(Link { kind, r#ref: r#ref.to_string(), vars: vars.into_iter().map(|(k, _)| format!("{prefix}{k}")).collect(), prefix, indices: None, access: None, rotates }.narrowed(&options))
+        Ok(Link { kind, r#ref: r#ref.to_string(), vars: vars.into_iter().map(|(k, _)| format!("{prefix}{k}")).collect(), prefix, indices: None, access: None, rotates, revoking: None }.narrowed(&options))
     }
 
     /// A link's variables now, as `service` gets them in `env`: another service's URLs (apps'
@@ -4771,7 +4772,7 @@ impl Apps {
         }
         let (sid, e) = (service.to_string(), env.to_string());
         let svc = self.db(move |s| s.service(&sid)).await?;
-        let token = self.deps.secrets.use_once(who, &svc.project, &e, service, reference, "writing a domain's records at Cloudflare", Some(writer.api())).await.map_err(|why| Error::Forbidden(format!("{reference}: {why:#} (it must be a key you may reveal)")))?;
+        let token = self.deps.secrets.use_once(who, &svc.project, &e, service, reference, integrations::DNS_USE, "writing a domain's records at Cloudflare", Some(writer.api())).await.map_err(|why| Error::Forbidden(format!("{reference}: {why:#} (it must be a key you may reveal)")))?;
         // The TXT challenge first where `record` asks for it (it proves the name, whatever the
         // CNAME meets), then the CNAME to its target (Cloudflare flattens one at a zone's apex,
         // which plain DNS can't hold).

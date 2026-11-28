@@ -90,6 +90,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/projects/{project}/notifications/{nid}/deliveries", get(deliveries))
         .route("/v1/apps/projects/{project}/notifications/{nid}/deliveries/{did}/redeliver", post(redeliver))
         .route("/v1/apps/projects/{project}/alerts", get(alerts))
+        .route("/v1/apps/projects/{project}/alerts/{aid}", get(alert))
         .route("/v1/apps/projects/{project}/alerts/{aid}/ack", post(ack_alert))
         .route("/v1/apps/services/{id}/registry", put(put_registry).delete(delete_registry))
         .route("/v1/apps/services/{id}/deploys", get(service_deploys))
@@ -680,10 +681,8 @@ async fn put_link(State(apps): S, Path((id, kind, r)): Path<(String, String, Str
 /// A new credential for the link, its environments redeployed with it, the old one revoked once
 /// nothing runs with it (`rotate.rs`). 202 while a redeploy is still going.
 async fn rotate_link(State(apps): S, Path((id, kind, r)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
+    // Audited by the rotation itself, once the swap commits.
     let rot = apps.rotate_link(&id, &kind, &r, if b.is_empty() { json!({}) } else { body(&b)? }, actor(&ext)).await?;
-    // Which environments, never a value.
-    let envs: Vec<&str> = rot.deployments.iter().map(|d| d.environment.as_str()).collect();
-    apps.audit("link.rotated", &id, "", actor(&ext), json!({ "kind": kind, "ref": r, "environments": envs })).await;
     Ok((if rot.live { StatusCode::OK } else { StatusCode::ACCEPTED }, Json(rot)).into_response())
 }
 
@@ -785,6 +784,10 @@ async fn redeliver(State(apps): S, Path((project, nid, did)): Path<(String, Stri
 
 async fn alerts(State(apps): S, Path(project): Path<String>) -> R {
     ok(apps.alerts(&project).await?)
+}
+
+async fn alert(State(apps): S, Path((project, aid)): Path<(String, String)>) -> R {
+    ok(apps.alert(&project, &aid).await?)
 }
 
 async fn ack_alert(State(apps): S, Path((project, aid)): Path<(String, String)>, ext: Extensions) -> R {
