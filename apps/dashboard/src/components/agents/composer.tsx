@@ -811,10 +811,11 @@ export function Composer({
                   role="switch"
                   aria-checked={worktree || fanning}
                   aria-label="Worktree"
-                  disabled={fanning}
-                  onClick={() => setWorktree((w) => !w)}
+                  // Several models always get a worktree each: on and fixed (marked, as Base UI's switch did).
+                  aria-disabled={fanning || undefined}
+                  onClick={() => !fanning && setWorktree((w) => !w)}
                   title={fanning ? "Each model starts in its own worktree." : worktree ? "Works in its own git worktree on a new branch. Press to work in the checkout" : "Works in the checkout. Press to work in its own git worktree on a new branch"}
-                  className={`${CONTROL} aria-checked:bg-fg/[0.07] aria-checked:text-fg disabled:cursor-default`}
+                  className={`${CONTROL} aria-checked:bg-fg/[0.07] aria-checked:text-fg aria-disabled:cursor-default`}
                 >
                   <GitBranch className={`size-3.5 ${worktree || fanning ? "text-accent" : "text-muted"}`} />
                   <span className="@max-[28rem]/composer:hidden">Worktree</span>
