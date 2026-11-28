@@ -7346,13 +7346,21 @@ async fn a_reference_read_once_reads_as_the_caller_and_is_audited_as_theirs() {
     assert_eq!(once.value.expose(), "fake-cf-staged");
 
     // An opt-in by change request applies once a folder's admin approves it, whoever applies it,
-    // and the audit row names the approver.
+    // and the audit row names the approver. An approving token that's revoked since counts for
+    // nothing: not toward the gate, and not as the opt-in's authority.
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
     let (_, r) = api.req(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "CF_TOKEN", "tags": ["use-apps-dns"] }] })), Some(&writer)).await;
     let id = r["id"].as_str().unwrap();
-    let lead = api.token(json!({ "name": "lead", "actions": ["read", "admin", "write"] }));
-    let (status, r) = api.req(Method::POST, &format!("/environments/production/requests/{id}/review"), Some(json!({ "verdict": "approve" })), Some(&lead)).await;
-    assert_eq!((status, r["state"].as_str()), (StatusCode::OK, Some("approved")), "{r}");
+    let approve = async |token: &str| {
+        let (status, r) = api.req(Method::POST, &format!("/environments/production/requests/{id}/review"), Some(json!({ "verdict": "approve" })), Some(token)).await;
+        assert_eq!((status, r["state"].as_str()), (StatusCode::OK, Some("approved")), "{r}");
+    };
+    let revoked = api.token(json!({ "name": "former lead", "actions": ["read", "admin", "write"] }));
+    approve(&revoked).await;
+    api.gate.tokens.lock().unwrap().remove(&revoked);
+    let (status, r) = api.req(Method::POST, &format!("/environments/production/requests/{id}/apply"), None, Some(&writer)).await;
+    assert_eq!((status, r["code"].as_str()), (StatusCode::CONFLICT, Some("approval_required")), "{r}");
+    approve(&api.token(json!({ "name": "lead", "actions": ["read", "admin", "write"] }))).await;
     let (status, r) = api.req(Method::POST, &format!("/environments/production/requests/{id}/apply"), None, Some(&writer)).await;
     assert_eq!((status, r["state"].as_str()), (StatusCode::OK, Some("applied")), "{r}");
     let applied = api.ok(Method::GET, "/audit?action=secrets.request", None).await;
