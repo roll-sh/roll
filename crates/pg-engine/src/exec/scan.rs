@@ -2412,7 +2412,12 @@ type QualValues = Option<crate::txn::toast::Reader>;
 /// `values` (rows read with their values when None).
 fn qual_row(t: &Table, key: &[u8], bytes: &[u8], need: Option<&[bool]>, values: &mut QualValues) -> Result<Row> {
     let Some(reader) = values.as_mut().filter(|_| crate::storage::toast::has_external(bytes)) else {
-        return decode_table_row(t, bytes);
+        // (The quals' columns alone where reading a row notes nothing, `sizing::note_read`:
+        // the others were made and dropped, a customer's five strings for c_nationkey.)
+        return match need {
+            Some(n) if !super::sizing::tracked(t.oid) => decode_table_row_need(t, bytes, n),
+            _ => decode_table_row(t, bytes),
+        };
     };
     let ncols = t.columns.len();
     let (_, data) = split_header(bytes)?;
