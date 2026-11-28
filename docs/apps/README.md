@@ -1136,15 +1136,24 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   named, and follows them until they're live. The old one is revoked by a pass every 10 s on the
   service's owner (`Apps::revoke_pass`), never by the request: only once no deployment made before
   the rotation is live, still to go live, or still has an instance (draining, a run, one asked for
-  at its own URL) in an environment that uses the link. An environment that wasn't redeployed
-  keeps it until its next deploy (the answer's `waiting`). A redeploy that fails, or can't start
-  (a freeze, the spend limit), puts the old credential back and answers a 409 saying so: nothing
-  is revoked that runs, and the new one waits for the same pass in its place (revoked at once
-  when nothing went live with it). The rows survive a restart, so a crash midway never leaves an
-  old key valid for good, and a revoke that fails is tried again (given up after 20 passes, in the
-  log). A kind with no credential of its own (`postgres`, `redis`, `nosql`, `service`) answers 400:
-  their variables are the resource's, read at each deploy. Audited as `audit.link.rotated`, never
-  with a value (`api.rs::a_link_puts_its_variables_in_the_instances`).
+  at its own URL) in an environment that uses the link, and no template or instance there read
+  its variables while the credential was current (each template is stamped with when it read
+  them, so a sleeping environment's template made again for its old deployment, as a renewed
+  interception CA does, counts too). An environment that wasn't redeployed keeps it until its
+  next deploy (the answer's `waiting`). A redeploy that fails, or can't start (a freeze, the spend
+  limit), puts the old credential back and answers a 409 saying so: nothing is revoked that runs,
+  and the new one waits for the same pass in its place (revoked at once when nothing went live
+  with it). The rotation runs on a task of its own that the request waits on, so a client that
+  goes away never stops it between the swap and that rollback. The rows survive a restart, so a
+  crash midway never leaves an old key valid for good. A revoke that fails is never dropped: it's
+  tried again after a wait that doubles from 10 s to an hour at most, until it works. The link
+  shows `revoking: <n>` meanwhile (a count, never which), and one failing for an hour is
+  `link.revoke_failed` (once; a target asks for it, it isn't sent by default) and a line in the
+  log of each environment that uses the link. A kind with no credential of its own (`postgres`,
+  `redis`, `nosql`, `service`) answers 400: their variables are the resource's, read at each
+  deploy. Audited as `audit.link.rotated` as soon as the new credential is stored, and again with
+  `rolled_back` when a failed redeploy puts the old one back, never with a value
+  (`api.rs::a_link_puts_its_variables_in_the_instances`).
 
 ### Secrets and environments
 
@@ -1713,14 +1722,18 @@ alerts`, MCP's `apps_list_alerts`) lists the open ones, newest first (at most 10
 stable for the incident (its key and opening event, hashed), what it's about (the message's
 title), when it opened, and who acknowledged it. `POST …/alerts/{id}/ack` (`roll apps alerts --ack
 alr_…`, `apps_ack_alert`; write on the project) acknowledges one: idempotent (who did first
-stays), a 409 once it's closed, audited (`audit.alert.acked`), and an `alert.acked` event a target
-can ask for (never an on-call page). An acknowledged alert stays open until it clears.
+stays), a 409 once it's closed, a 404 for another project's, audited (`audit.alert.acked`), and an
+`alert.acked` event a target can ask for (never an on-call page). An acknowledged alert stays open
+until it clears. `GET …/alerts/{id}` (`apps_get_alert`) reads one by id, open or closed, however
+far past the newest 100 it is: the ack page reads it so.
 
 A target's `escalate: {after_min, to}` (5–1440 minutes, another of the project's targets; never
 itself, nor a loop back through theirs: `roll apps notifications --edit ntf_… --escalate-after 15
 --escalate-to ntf_…`, the target's "Escalate" in Notifications) sends an alert it was sent that's
 still open and unacknowledged `after_min` later to `to`, once, as "Escalated: …" (a webhook's body
-says `"escalated": true`), and `to` hears it close too. One hop: what's escalated doesn't escalate
+says `"escalated": true`), and `to` hears it close too. A `to` that also got the alert first-hand
+still gets the escalated copy: a target's deliveries are one per event, and one more escalated.
+One hop: what's escalated doesn't escalate
 again. The clock starts when the alert is queued to the target (a silence's held alert: when it's
 let go), and the notifier's pass claims each escalation in one write with its delivery, so a
 restart or another node never sends it twice. Nothing escalates while its environment is silenced
@@ -1730,8 +1743,9 @@ open. Deleting a target clears escalations to it.
 Slack, Discord, Teams, Google Chat and email messages of an open alert carry an "Acknowledge"
 link to the dashboard (`https://<dashboard>/dashboard/apps/alerts?project=…&alert=…`), and a
 webhook's body its `alert` and `ack_url`: the page asks the person to sign in and acknowledges as
-them, so a link holds no token and a forwarded one acknowledges nothing by itself. An alert
-nothing closed in 30 days is dropped (its check or service is gone), a closed one after a week
+them, so a link holds no token and a forwarded one acknowledges nothing by itself. An open alert
+is kept however long it's open (its ack link keeps working), unless its environment or service is
+deleted; a closed one is dropped after a week
 (`api.rs::on_call_targets_open_and_close_incidents`).
 
 ## Commit statuses and waiting for CI
@@ -2866,11 +2880,13 @@ with nothing to run: `csp_reports: true` (the environment panel's CSP reports, `
 --csp-reports true`, MCP's `csp_reports` on `apps_set_environment`; default off) has the proxy
 (`csp.rs`):
 
-- **Name roll as the endpoint.** Every answer carries `Reporting-Endpoints: roll="/__roll/csp"`,
-  and each `Content-Security-Policy` or `Content-Security-Policy-Report-Only` policy that names
-  neither a `report-to` nor a `report-uri` (the app's own, or the environment's response
-  headers') gets `report-uri /__roll/csp; report-to roll`. A policy that names its own is left as
-  it is. Both directives, because browsers differ: one with the Reporting API (Chrome, Safari)
+- **Name roll as the endpoint.** Each `Content-Security-Policy` or
+  `Content-Security-Policy-Report-Only` policy that names neither a `report-to` nor a
+  `report-uri` (the app's own, or the environment's response headers') gets `report-uri
+  /__roll/csp; report-to roll-csp-reports`, and only an answer with such a policy also carries
+  `Reporting-Endpoints: roll-csp-reports="/__roll/csp"`: a name no app uses, so the app's own
+  `Reporting-Endpoints` keep theirs. A policy that names its own is left as it is, and so is the
+  answer. Both directives, because browsers differ: one with the Reporting API (Chrome, Safari)
   uses `report-to` and ignores `report-uri` (CSP Level 3), so nothing is reported twice; one
   without it (Firefox) still sends the legacy report; and the Reporting API sends nothing over
   plain HTTP, where `report-uri` still does. roll previews' own policy on a fork's preview isn't
@@ -2878,11 +2894,16 @@ with nothing to run: `csp_reports: true` (the environment panel's CSP reports, `
 - **Take the reports.** `POST /__roll/csp` on the environment's own hosts takes the Reporting
   API's `application/reports+json` (its `csp-violation` reports) and the legacy
   `application/csp-report`: at most 16 KiB a request (413), 50 reports read from one body, 300
-  requests a minute an environment, then 429. Off, the path is the app's.
+  requests a minute an environment, then 429. A report about a document on a host that isn't the
+  environment's own (its roll host, a custom domain, its preview host) is dropped: anyone can post
+  one naming any URL. Off, the path is the app's.
 - **Keep only what's needed.** Before anything is kept, a blocked URI becomes its origin
   (`https://cdn.example`; a scheme, `data:`; a keyword, `inline`, `eval`) and the document its
-  path, ids folded as routes are (`/users/:id`): a query string or fragment, and a token in one,
-  never lands. Only known directives count. Reports are grouped by (effective directive, blocked
+  path, ids folded as routes are (`/users/:id`), and so is any segment that could be a person's or
+  a secret: one with `@`, `.` or `%` (an email, a file name), one over 16 characters mixing letters
+  and digits, one of 16 or more with a spread of characters words rarely have, and words run
+  together past 20 letters (`/invite/:id/accept`). A query string or fragment, and a token in one
+  or in the path, never lands. Only known directives count. Reports are grouped by (effective directive, blocked
   origin, document path, disposition) with their count and first and last seen, at most 500
   groups an environment (past it, the one seen longest ago goes), kept as long as its logs
   (`log_retention_days`); a deleted environment's go with it.
@@ -3890,8 +3911,8 @@ it's on, a closed one too. Admin, as the tunnel is; the port is in `tunnel.opene
 
 ## Local development
 
-`roll apps dev [service] [-e env] [--no-tunnels] -- <command>` (`railway run`, `vercel dev`,
-`heroku local`; `roll apps exec` is the same command) runs a command on this machine with an
+`roll apps dev [service] [-e env] [--no-tunnels] [--allow NAME]… -- <command>` (`railway run`,
+`vercel dev`, `heroku local`; `roll apps exec` is the same command) runs a command on this machine with an
 environment's variables, read through `…/variables/values` (a reveal, in the audit trail: the
 caller needs `reveal`, and values from roll secrets need secrets' leave too). Link variables and
 roll secrets' values come as that route gives them. They go only into the command's
@@ -3903,9 +3924,28 @@ Left out, each named on stderr:
 - the platform's own `PORT` and `ROLL_*` (the instance's, wrong here);
 - sealed variables, which are never shown again (`…/variables/values` leaves them out for
   everyone);
-- names that steer this machine's own programs (`PATH`, `LD_PRELOAD`, `DYLD_*`, `BASH_ENV`,
-  `NODE_OPTIONS`, `PYTHONPATH` and the like): anyone who may write the environment's variables
-  could otherwise run code on the laptop running `dev`.
+- names that steer this machine's own programs: anyone who may write the environment's variables
+  could otherwise run code on the laptop running `dev` (`npm run dev` reads
+  `npm_config_node_options`, git `GIT_CONFIG_COUNT`/`KEY`/`VALUE`). Names are compared in any
+  case on every platform (`node_options` is `NODE_OPTIONS` to npm and to Windows), and whole
+  families are left out:
+  - by prefix: `LD_*`, `DYLD_*`, `GCONV_*`, `BASH_FUNC_*`, `GIT_*`, `NPM_CONFIG_*`, `YARN_*`,
+    `PNPM_*`, `BUN_*`, `DENO_*`, `COREPACK_*`, `NODE_*`, `ELECTRON_*`, `PYTHON*`, `PIP_*`, `UV_*`,
+    `PERL*`, `RUBY*`, `GEM_*`, `BUNDLE_*`, `JAVA_*`, `_JAVA_*`, `JDK_*`, `GRADLE_*`, `MAVEN_*`,
+    `CARGO_*`, `RUST*`, `CGO_*`, `DOTNET_*`, `COMPLUS_*`, `CORECLR_*`, `XDG_*`, `OPENSSL_*`,
+    `SSH_*`, `LESS*`, `PKG_CONFIG*`, `DOCKER_*`, `COMPOSE_*`;
+  - by suffix: `*_OPTS`, `*_OPTIONS`, `*_ASKPASS`, `*_WRAPPER`, `*_PAGER`, `*_EDITOR`;
+  - by name: `PATH`, `HOME`, `SHELL`, `ENV`, `BASH_ENV`, `ZDOTDIR`, `IFS`, `CDPATH`,
+    `SHELLOPTS`, `BASHOPTS`, `PS1`–`PS4`, `PROMPT_COMMAND`, `EDITOR`, `VISUAL`, `PAGER`,
+    `MANPAGER`, `BROWSER`, `TERMINAL`, `CLASSPATH`, `PHPRC`, `PHP_INI_SCAN_DIR`, the build
+    tools' `CC`, `CXX`, `CPP`, `LD`, `AR`, `AS`, `NM`, `RANLIB`, `MAKE`, `MAKEFLAGS`, `MFLAGS`,
+    `CFLAGS`, `CXXFLAGS`, `CPPFLAGS`, `LDFLAGS`, Go's `GOFLAGS`, `GOPROXY`, `GOTOOLCHAIN`,
+    `GOENV`, `GOROOT`, `GOPATH`, `GOBIN`, `GOEXPERIMENT`, and Windows' `COMSPEC`, `PATHEXT`,
+    `PSMODULEPATH`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`;
+  - except a few inert ones of those families: `NODE_ENV`, `PYTHONUNBUFFERED`,
+    `PYTHONDONTWRITEBYTECODE`, `PYTHONIOENCODING`, `RUST_LOG`, `RUST_BACKTRACE`.
+
+  `--allow NAME` (repeatable, any case) sets one anyway, on purpose; stderr says which.
 
 roll's own credentials in the shell (`ROLL_API_KEY`, `ROLL_TOKEN`, any `ROLL_*_TOKEN`, `_KEY`,
 `_PASSWORD`, `_SECRET`, a `_URL` holding a password) aren't passed on, as `roll run` keeps them
