@@ -771,6 +771,72 @@ impl ColDir {
         })
     }
 
+    /// `row::stored_tuple_len` of row `r` (the heap tuple's length its values give, the columns
+    /// `null` marks taken as nulls), from the columns' layouts, where every value is of a kind
+    /// sized so: a NULL, a fixed-size value of its column's own type, a boolean, ASCII text in a
+    /// text, varchar or char(n) column. None: one isn't (the row is made and sized as stored).
+    pub fn tuple_len(&self, d: &[u8], r: usize, types: &[crate::types::DataType], null: &[bool]) -> Option<usize> {
+        use crate::catalog::relsize::tuple_header;
+        use crate::types::DataType as T;
+        if (self.ncols as usize) < types.len() {
+            return None;
+        }
+        // (As `stored_tuple_len_with` lays them out: after a header without a null bitmap.)
+        let mut off = tuple_header(types.len(), false);
+        let mut has_null = false;
+        for (c, ty) in types.iter().enumerate() {
+            let col = &self.cols[c];
+            if col.kind == Kind::Null || is_null(d, col.nulls, r) {
+                has_null = true;
+                continue;
+            }
+            let as_null = null.get(c).copied().unwrap_or(false);
+            let at = col.at as usize;
+            let (len, al) = match (col.kind, ty) {
+                (Kind::Bool, T::Bool) if matches!(d[at + r], tag::TRUE | tag::FALSE) => (1, 1),
+                (Kind::Fixed { tag: t, .. }, _) => match (ty, t) {
+                    (T::Int2, tag::INT2) => (2, 2),
+                    (T::Int4, tag::INT4) | (T::Date, tag::DATE) | (T::Float4, tag::FLOAT4) => (4, 4),
+                    (T::Int8, tag::INT8) | (T::Float8, tag::FLOAT8) | (T::Timestamp(_), tag::TIMESTAMP) | (T::Timestamptz(_), tag::TIMESTAMPTZ) => (8, 8),
+                    _ => return None,
+                },
+                (Kind::Str { tag: tag::TEXT, .. } | Kind::Dict { tag: tag::TEXT, .. }, T::Text | T::Varchar(_) | T::Bpchar(_)) => {
+                    let v = match col.kind {
+                        Kind::Str { .. } => {
+                            let (a, b) = self.str_span(d, c, r);
+                            &d[a..b]
+                        }
+                        _ => self.dict(d, c, d[at + r]),
+                    };
+                    if !v.is_ascii() {
+                        return None;
+                    }
+                    // (A char(n)'s value is sized padded to n characters; a short varlena
+                    // unaligned, else aligned to 4.)
+                    let payload = match ty {
+                        T::Bpchar(m) if *m > 4 => v.len().max((*m - 4) as usize),
+                        _ => v.len(),
+                    };
+                    match as_null {
+                        true => has_null = true,
+                        false if payload < 127 => off += payload + 1,
+                        false => off = ((off + 3) & !3) + payload + 4,
+                    }
+                    continue;
+                }
+                _ => return None,
+            };
+            match as_null {
+                true => has_null = true,
+                false => off = ((off + al - 1) & !(al - 1)) + len,
+            }
+        }
+        if has_null {
+            off += tuple_header(types.len(), true) - tuple_header(types.len(), false);
+        }
+        Some(off)
+    }
+
     /// Row `r`'s TID (heap block, offset), in a block of rows that keep theirs.
     pub fn tid_of(&self, d: &[u8], r: usize) -> Option<(u32, u16)> {
         self.tid.then(|| (self.tb.get(d, r) as u32, self.to.get(d, r) as u16))
