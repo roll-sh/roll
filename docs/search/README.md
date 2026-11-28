@@ -1371,8 +1371,8 @@ while it sleeps and nothing through its Elasticsearch API reads or changes them.
 - **Routes** (rows in the table above): `GET …/alerts`, `POST …/alerts` (201), `GET` and
   `DELETE …/alerts/{rule}`, `POST …/alerts/{rule}/test` (202: a test delivery queued per target,
   `search.alert.test`) and `GET …/alerts/{rule}/deliveries` (the newest 50: `{id, target, event,
-  status: pending | delivered | failed | superseded, attempts, next_at, last_status, last_error, created_at,
-  delivered_at}`). `roll search alerts list|create|delete|test|deliveries`, the MCP tools
+  status: pending | delivered | failed | superseded, attempts, next_at, last_status, last_error,
+  created_at, delivered_at}`). `roll search alerts list|create|delete|test|deliveries`, the MCP tools
   `search_list_alerts`, `search_get_alert`, `search_delete_alert`, `search_test_alert` and
   `search_alert_deliveries` (making one sets a secret: no tool), and the Performance tab (each
   rule's state beside its chart, every rule with a test send) use them.
