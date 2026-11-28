@@ -1,0 +1,514 @@
+//! A table's rows written again by the statement that scans them (a bulk DELETE's scan,
+//! `exec::dml::BulkDelete`), in place of the compaction its deletions force at commit: that
+//! compaction reads every file the scan has just read (the table's rows, the versions an
+//! earlier UPDATE left in L0, the deletions) to write the rows the statement keeps.
+//!
+//! The scan hands each row it keeps, as stored, to a `Rewrite`, which writes them as the
+//! files a compaction would (`Store::sst_writer`: L1's blocks, dictionary and filter), every
+//! row at one version, the statement's snapshot. The transaction holds the files
+//! (`Prepared`) and gives them to the store with its commit (`Store::commit_sorted`), which
+//! puts them in the place of the files the scan read and of the commit's deletions of those
+//! rows (`Store::install_rewrites`, where a compaction would merge them: under `bg`, once
+//! every snapshot sees the commit).
+//!
+//! Why the swap reads the same. Let R be the table's row range, S the scan's snapshot, C
+//! the commit. When the scan starts, every entry in R is in a file wholly inside R with
+//! nothing newer than S (the base; else there is no rewrite), so every other source's
+//! entries in R are newer than S, then and later. The scan returns each key's newest
+//! version at S; the files hold those of the rows the statement left, at version S. A
+//! reader at or past C (every reader, once the horizon is C) finds a key's newest version:
+//! one newer than S in another source, as before; else the file's, the row the base held;
+//! and nothing for a row the statement deleted, as its deletion at C said: no other source
+//! holds a version of it (its row lock found it unchanged since S and was held to C; a row
+//! locked any other way stops the rewrite), so the deletion goes with the base. Any step
+//! not as described drops the files, and the store goes on as without them.
+use super::*;
+use std::sync::atomic::AtomicU64;
+
+/// Rewrites are tried (off: for tests comparing the paths).
+pub static ENABLED: AtomicBool = AtomicBool::new(true);
+/// Rewrites put in place and given up (at any point), for tests.
+pub static INSTALLED: AtomicU64 = AtomicU64::new(0);
+pub static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The rows read before it is decided whether to write (kept in memory until then), and
+/// between two looks at whether to go on.
+const WINDOW: u64 = 1 << 14;
+
+enum State {
+    /// The first `WINDOW` rows: kept ones held in `held`.
+    Sampling,
+    Writing,
+    /// Given up: nothing more is taken.
+    Off,
+}
+
+/// The rows of [start, end) a statement keeps, written as it reads them.
+pub struct Rewrite {
+    store: Arc<Store>,
+    start: Vec<u8>,
+    end: Vec<u8>,
+    /// The snapshot its scan reads at: every row's version in the files.
+    snap: u64,
+    /// The files holding the range's entries when it started: id and dead-entry set.
+    base: Vec<(u64, Option<u64>)>,
+    /// Their rows (the L1 files' live entries), and whether L0 holds values among them: the
+    /// commit's compaction then writes the table again once its deletions are due
+    /// (`deletions_due`, an eighth); with deletions alone it only marks them until they are
+    /// over half (`Store::mark_dead`).
+    rows: u64,
+    values: bool,
+    state: State,
+    /// Rows kept and deleted so far, and as of the last look.
+    kept: u64,
+    gone: u64,
+    seen: (u64, u64),
+    held: Vec<u8>,
+    held_ends: Vec<(u32, u32)>,
+    writer: Option<SstWriter>,
+    outputs: Vec<SstMeta>,
+    key: Vec<u8>,
+    last: Vec<u8>,
+}
+
+impl Store {
+    /// A rewrite of the rows in [start, end) (one table's) by a scan of all of them at
+    /// snapshot `snap`, when a compaction could put its files in the place of the ones the
+    /// scan reads: every entry in the range is in a file holding nothing else and nothing
+    /// newer than `snap`, none in a memtable, and no range deletion meets it. Only tables
+    /// with enough rows that deleting an eighth makes a compaction due.
+    pub fn rewrite_rows(self: &Arc<Self>, start: &[u8], end: &[u8], snap: u64) -> Result<Option<Rewrite>> {
+        if !ENABLED.load(Ordering::Relaxed) || self.opts.format < 2 || self.opts.colblocks || self.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let view = self.view();
+        // (The L1 files first: a small table's statement asks no more.)
+        let first = view.l1.partition_point(|s| user_key(&s.meta.last_key) < start);
+        let last = view.l1.partition_point(|s| user_key(&s.meta.first_key) < end).max(first);
+        let rows: u64 = view.l1[first..last].iter().map(|s| s.live_entries()).sum();
+        if rows < DELETIONS_MIN {
+            return Ok(None);
+        }
+        let inside = |s: &SstReader| user_key(&s.meta.first_key) >= start && user_key(&s.meta.last_key) < end && s.meta.max_ts <= snap;
+        let mut base = Vec::new();
+        let mut values = false;
+        for s in &view.l1[first..last] {
+            if !inside(s) {
+                return Ok(None);
+            }
+            base.push((s.meta.id, s.meta.dv));
+        }
+        let frozen = view.imm.iter().filter_map(|x| match x {
+            Frozen::Sst(s) => Some(s),
+            Frozen::Mem(_) => None,
+        });
+        for s in frozen.chain(&view.l0) {
+            if !s.has_user_key_in(start, end)? {
+                continue;
+            }
+            if !inside(s) {
+                return Ok(None);
+            }
+            values |= s.meta.deletes < s.meta.entries;
+            base.push((s.meta.id, s.meta.dv));
+        }
+        if view.rdels.iter().any(|r| r.overlaps(start, end))
+            || self.discard.ranges().iter().any(|(s, e)| s.as_slice() < end && (e.is_empty() || start < e.as_slice()))
+            || view.memtables().any(|m| {
+                m.map
+                    .range::<[u8], _>((Bound::Included(start), Bound::Unbounded))
+                    .next()
+                    .is_some_and(|e| user_key(e.key()) < end)
+            })
+        {
+            return Ok(None);
+        }
+        Ok(Some(Rewrite {
+            store: self.clone(),
+            start: start.to_vec(),
+            end: end.to_vec(),
+            snap,
+            base,
+            rows,
+            values,
+            state: State::Sampling,
+            kept: 0,
+            gone: 0,
+            seen: (0, 0),
+            held: Vec::new(),
+            held_ends: Vec::new(),
+            writer: None,
+            outputs: Vec::new(),
+            key: Vec::new(),
+            last: Vec::new(),
+        }))
+    }
+}
+
+impl Rewrite {
+    /// Whether it still takes rows.
+    pub fn on(&self) -> bool {
+        !matches!(self.state, State::Off)
+    }
+
+    /// Given up: its files go.
+    pub fn stop(&mut self) {
+        if self.on() {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+        self.state = State::Off;
+        self.held = Vec::new();
+        self.held_ends = Vec::new();
+        self.remove();
+    }
+
+    /// `n` more rows the statement deleted (each locked unchanged since the snapshot).
+    pub fn deleted(&mut self, n: u64) {
+        self.gone += n;
+    }
+
+    /// The fraction of rows deleted from which the commit's compaction writes the table
+    /// again: (numerator, denominator).
+    fn due(&self) -> (u64, u64) {
+        if self.values { (1, 8) } else { (1, 2) }
+    }
+
+    /// Whether the rows deleted so far make that compaction due whatever follows.
+    fn sure(&self) -> bool {
+        let (n, d) = self.due();
+        self.gone >= DELETIONS_MIN && self.gone * d >= self.rows * n + !self.values as u64
+    }
+
+    /// A row the statement keeps: its key and stored bytes, the scan's rows in key order.
+    /// (None: one the scan can't give as stored; the rewrite stops.)
+    pub fn keep(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+        if !self.on() {
+            return Ok(());
+        }
+        let Some(value) = value else {
+            self.stop();
+            return Ok(());
+        };
+        if key <= self.last.as_slice() || key < self.start.as_slice() || key >= self.end.as_slice() {
+            self.stop();
+            return Ok(());
+        }
+        self.last.clear();
+        self.last.extend_from_slice(key);
+        self.kept += 1;
+        match self.state {
+            State::Sampling => {
+                self.held.extend_from_slice(key);
+                let k = self.held.len() as u32;
+                self.held.extend_from_slice(value);
+                self.held_ends.push((k, self.held.len() as u32));
+            }
+            _ => self.write(key, value)?,
+        }
+        if self.kept + self.gone - self.seen.0 - self.seen.1 >= WINDOW {
+            self.look()?;
+        }
+        Ok(())
+    }
+
+    /// Once every `WINDOW` rows: the first time, whether to write at all (the rows deleted so
+    /// far at the rate that makes the compaction due, and as many in all as it takes); after
+    /// that, whether to go on (the last rows deleted at half that rate, unless it is due
+    /// already).
+    fn look(&mut self) -> Result<()> {
+        let (kept, gone) = (self.kept - self.seen.0, self.gone - self.seen.1);
+        self.seen = (self.kept, self.gone);
+        let (n, d) = self.due();
+        match self.state {
+            State::Sampling => {
+                let all = kept + gone;
+                if gone * d < all * n || (gone as u128 * self.rows as u128) < (DELETIONS_MIN as u128 * all as u128) {
+                    self.stop();
+                    return Ok(());
+                }
+                self.start_writing()
+            }
+            State::Writing => {
+                if !self.sure() && gone * d * 2 < (kept + gone) * n {
+                    self.stop();
+                }
+                Ok(())
+            }
+            State::Off => Ok(()),
+        }
+    }
+
+    fn start_writing(&mut self) -> Result<()> {
+        self.state = State::Writing;
+        let (held, ends) = (std::mem::take(&mut self.held), std::mem::take(&mut self.held_ends));
+        let mut at = 0;
+        for (k, e) in ends {
+            self.write(&held[at..k as usize], &held[k as usize..e as usize])?;
+            at = e as usize;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        if self.writer.is_none() {
+            // (Its id is taken as a compaction's output takes one; the file is no part of the
+            // store until the manifest names it, and goes at the next open if it never does.)
+            let id = self.store.next_id.fetch_add(1, Ordering::Relaxed);
+            self.writer = Some(self.store.sst_writer(id, true)?);
+        }
+        self.key.clear();
+        self.key.extend_from_slice(key);
+        self.key.extend_from_slice(&(!self.snap).to_be_bytes());
+        let w = self.writer.as_mut().expect("a writer");
+        w.add(&self.key, Some(value))?;
+        // (Each key once: a file may end after any of them.)
+        if w.approx_size() >= self.store.opts.target_file_bytes {
+            let w = self.writer.take().expect("a writer");
+            self.outputs.push(w.finish()?);
+        }
+        Ok(())
+    }
+
+    /// The scan is done: the files, when it wrote to the end (the rows still held written
+    /// first when the table is that small it never looked: not one it starts for).
+    pub fn finish(mut self) -> Result<Option<Prepared>> {
+        if !matches!(self.state, State::Writing) {
+            self.stop();
+            return Ok(None);
+        }
+        if let Some(w) = self.writer.take() {
+            if w.entries() > 0 {
+                self.outputs.push(w.finish()?);
+            } else {
+                w.abandon();
+            }
+        }
+        Ok(Some(Prepared {
+            store: self.store.clone(),
+            start: std::mem::take(&mut self.start),
+            end: std::mem::take(&mut self.end),
+            snap: self.snap,
+            base: std::mem::take(&mut self.base),
+            outputs: std::mem::take(&mut self.outputs),
+            deleted: self.gone,
+        }))
+    }
+
+    fn remove(&mut self) {
+        if let Some(w) = self.writer.take() {
+            w.abandon();
+        }
+        remove_outputs(&self.store, &mut self.outputs);
+    }
+}
+
+impl Drop for Rewrite {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+/// The files made and not put in place are removed, while the store that made them is the
+/// directory's (a closed store's ids may be another's by now; what it leaves, the next open
+/// removes).
+fn remove_outputs(store: &Store, outputs: &mut Vec<SstMeta>) {
+    for m in outputs.drain(..) {
+        if !store.closed.load(Ordering::Acquire) {
+            let _ = durable::remove_file(&sst::sst_path(&store.dir, m.id));
+        }
+    }
+}
+
+/// A finished rewrite's files, held by the transaction until it commits (dropped with it:
+/// the files go).
+pub struct Prepared {
+    store: Arc<Store>,
+    start: Vec<u8>,
+    end: Vec<u8>,
+    snap: u64,
+    base: Vec<(u64, Option<u64>)>,
+    outputs: Vec<SstMeta>,
+    /// The rows the statement deleted: as many deletions its commit holds in the range.
+    deleted: u64,
+}
+
+impl Prepared {
+    /// The range its rows are in.
+    pub fn range(&self) -> (&[u8], &[u8]) {
+        (&self.start, &self.end)
+    }
+
+    /// The rows the statement deleted.
+    pub fn deleted(&self) -> u64 {
+        self.deleted
+    }
+
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if !self.outputs.is_empty() || !self.base.is_empty() {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+        remove_outputs(&self.store, &mut self.outputs);
+    }
+}
+
+/// A committed transaction's rewrite waiting to be put in place (`Store::install_rewrites`):
+/// the commit's files of deletions in the range (its linked runs, by their ids in the
+/// store) and its timestamp.
+pub(super) struct Pending {
+    prepared: Prepared,
+    deletes: Vec<u64>,
+    commit_ts: u64,
+}
+
+impl Pending {
+    pub(super) fn new(prepared: Prepared, deletes: Vec<u64>, commit_ts: u64) -> Pending {
+        Pending { prepared, deletes, commit_ts }
+    }
+}
+
+/// What `Store::rewrite_state` finds of a waiting rewrite.
+enum Ready {
+    /// Its files go in now.
+    Now,
+    /// Not yet: the commit's deletions aren't in L0 yet, or a snapshot from before it is held.
+    Later,
+    /// Never: something changed under it.
+    Never,
+}
+
+impl Store {
+    /// Whether a rewrite waits (`maybe_compact` then compacts).
+    pub(super) fn rewrites_wait(&self) -> bool {
+        self.rewrites_any.load(Ordering::Acquire)
+    }
+
+    pub(super) fn add_rewrite(&self, p: Pending) {
+        self.rewrites.lock().push(p);
+        self.rewrites_any.store(true, Ordering::Release);
+    }
+
+    /// The waiting rewrites dropped (the store closes).
+    pub(super) fn drop_rewrites(&self) {
+        let all = std::mem::take(&mut *self.rewrites.lock());
+        self.rewrites_any.store(false, Ordering::Release);
+        drop(all);
+    }
+
+    /// Put each waiting rewrite's files in the place of its base files and its commit's
+    /// deletions (under `bg`, before a compaction picks its inputs): when all of them are
+    /// still the view's, the horizon is at its commit, and its files fit between L1's others.
+    /// One that can't go in any more is dropped (the compaction then merges the files as
+    /// it would have).
+    pub(super) fn install_rewrites(&self) -> Result<()> {
+        if !self.rewrites_wait() {
+            return Ok(());
+        }
+        let waiting = std::mem::take(&mut *self.rewrites.lock());
+        let mut later = Vec::new();
+        let mut result = Ok(());
+        for mut p in waiting {
+            if result.is_err() {
+                later.push(p);
+                continue;
+            }
+            let view = self.view();
+            match self.rewrite_state(&view, &p) {
+                Ready::Later => later.push(p),
+                Ready::Never => drop(p),
+                Ready::Now => match self.install(&view, &mut p) {
+                    Ok(()) => {
+                        INSTALLED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // (Its files are no part of the store: dropped with it.)
+                    Err(e) => result = Err(e),
+                },
+            }
+        }
+        let mut w = self.rewrites.lock();
+        later.append(&mut w);
+        *w = later;
+        self.rewrites_any.store(!w.is_empty(), Ordering::Release);
+        result
+    }
+
+    fn rewrite_state(&self, view: &View, p: &Pending) -> Ready {
+        let pr = &p.prepared;
+        let (start, end) = (pr.start.as_slice(), pr.end.as_slice());
+        let has = |files: &[Arc<SstReader>], id: u64, dv: Option<u64>| files.iter().any(|s| s.meta.id == id && s.meta.dv == dv);
+        if !pr.base.iter().all(|&(id, dv)| has(&view.l0, id, dv) || has(&view.l1, id, dv)) {
+            return Ready::Never;
+        }
+        for &d in &p.deletes {
+            if view.l0.iter().any(|s| s.meta.id == d) {
+                continue;
+            }
+            let frozen = view.imm.iter().any(|x| matches!(x, Frozen::Sst(s) if s.meta.id == d));
+            return if frozen { Ready::Later } else { Ready::Never };
+        }
+        if view.rdels.iter().any(|r| r.overlaps(start, end))
+            || self.discard.ranges().iter().any(|(s, e)| s.as_slice() < end && (e.is_empty() || start < e.as_slice()))
+        {
+            return Ready::Never;
+        }
+        // (A snapshot from before the commit reads the rows it deleted and the versions the
+        // files leave out. The compaction this one is part of then merges the base, and the
+        // rewrite goes at the next look.)
+        if self.gc_horizon() < p.commit_ts {
+            return Ready::Later;
+        }
+        // (L1's files don't overlap: its others in the range, a load's run past the base's
+        // last row, lie apart from the new ones.)
+        let gone = |s: &SstReader| pr.base.iter().any(|&(id, _)| id == s.meta.id);
+        for m in &pr.outputs {
+            let (a, b) = (user_key(&m.first_key), user_key(&m.last_key));
+            if view.l1.iter().any(|s| !gone(s) && user_key(&s.meta.last_key) >= a && user_key(&s.meta.first_key) <= b) {
+                return Ready::Never;
+            }
+        }
+        Ready::Now
+    }
+
+    fn install(&self, view: &View, p: &mut Pending) -> Result<()> {
+        let readers = p
+            .prepared
+            .outputs
+            .iter()
+            .map(|m| SstReader::open(&self.dir, m.clone(), self.opts.cache.clone()).map(Arc::new))
+            .collect::<Result<Vec<_>>>()?;
+        let old: std::collections::HashSet<u64> = p.prepared.base.iter().map(|b| b.0).chain(p.deletes.iter().copied()).collect();
+        let mut l1: Vec<Arc<SstReader>> = view.l1.iter().filter(|s| !old.contains(&s.meta.id)).cloned().collect();
+        l1.extend(readers);
+        l1.sort_by(|a, b| a.meta.first_key.cmp(&b.meta.first_key));
+        {
+            let mut m = self.manifest.lock();
+            let mut next = m.clone();
+            next.l0.retain(|s| !old.contains(&s.id));
+            // (Only compaction changes L1, under `bg`: the view's is the manifest's.)
+            next.l1 = l1.iter().map(|s| s.meta.clone()).collect();
+            next.next_id = self.next_id.load(Ordering::Relaxed);
+            write_manifest(&self.dir, &next)?;
+            *m = next;
+            let mut v = self.view.write();
+            let l0: Vec<_> = v.l0.iter().filter(|s| !old.contains(&s.meta.id)).cloned().collect();
+            *v = Arc::new(View {
+                mem: v.mem.clone(),
+                imm: v.imm.clone(),
+                l0,
+                l1,
+                rdels: v.rdels.clone(),
+            });
+        }
+        // (The manifest names the files: they are the store's now.)
+        let files = p.prepared.outputs.len();
+        p.prepared.outputs.clear();
+        p.prepared.base.clear();
+        for s in view.l0.iter().chain(view.l1.iter()).filter(|s| old.contains(&s.meta.id)) {
+            s.mark_obsolete();
+        }
+        info!(dir = %self.dir.display(), files, replaced = old.len(), "rewrite installed");
+        Ok(())
+    }
+}
