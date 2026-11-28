@@ -6564,9 +6564,11 @@ impl DeleteNode {
         // have to be; it starts writing only once enough rows went).
         let rewriting: Rewriting = std::cell::RefCell::new({
             let rows = crate::storage::keys::index_prefix(self.plan.table.oid, 0);
+            // (A deleted row's deletions: its own and one an index over all the rows.)
+            let per_row = 1 + self.plan.indexes.iter().filter(|b| super::scan::stores_entries(b) && b.predicate.is_none()).count() as u64;
             let txn = ctx.txn.borrow();
             match ctx.snapshot() {
-                Some(s) if !self.plan.table.temporary => txn.start_rewrite(&rows, &crate::storage::keys::prefix_end(&rows), s.ts())?,
+                Some(s) if !self.plan.table.temporary => txn.start_rewrite(&rows, &crate::storage::keys::prefix_end(&rows), s.ts(), per_row)?,
                 _ => None,
             }
         });

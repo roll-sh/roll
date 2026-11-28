@@ -3116,8 +3116,9 @@ impl TxnState {
     /// place: the statement's deletions go in as runs of their own (no savepoint open,
     /// nothing of the transaction's in the range: `put_entry_deletes_of`'s test), the
     /// snapshot is the one its row locks are checked against, and the store's files allow it
-    /// (`Store::rewrite_rows`). One a transaction.
-    pub fn start_rewrite(&self, start: &[u8], end: &[u8], snap: u64) -> Result<Option<crate::storage::rewrite::Rewrite>> {
+    /// (`Store::rewrite_rows`; `per_row`: the deletions a deleted row makes). One a
+    /// transaction.
+    pub fn start_rewrite(&self, start: &[u8], end: &[u8], snap: u64, per_row: u64) -> Result<Option<crate::storage::rewrite::Rewrite>> {
         if self.read_only
             || self.prepared
             || !self.savepoints.is_empty()
@@ -3131,7 +3132,7 @@ impl TxnState {
         {
             return Ok(None);
         }
-        self.db.store.rewrite_rows(start, end, snap)
+        self.db.store.rewrite_rows(start, end, snap, per_row)
     }
 
     /// The statement's rewrite is done (`start_rewrite`): kept for the commit.
