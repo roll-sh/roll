@@ -8612,6 +8612,7 @@ dependencies = [
  "bytes",
  "chrono",
  "chrono-tz",
+ "comrak",
  "crc32fast",
  "encoding_rs",
  "flate2",
