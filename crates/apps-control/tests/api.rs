@@ -6070,6 +6070,97 @@ async fn a_service_moves_to_another_project() {
     assert_eq!(st, StatusCode::CONFLICT);
 }
 
+/// Moving a service to another owner's project (Heroku's `apps:transfer`): offered, then accepted
+/// once by the target, where it arrives without its old owner's links and `roll://` references
+/// (each named) and with its custom domains to verify again; a grant without admin on the target
+/// can't accept it; a cancelled or expired transfer can't be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_is_transferred_to_another_owner_who_accepts_it() {
+    let w = world().await;
+    let theirs = w.ws.create("usr_bob", "bobs", "", None).unwrap().id;
+    let beta = w.ws.create("", "beta", "", None).unwrap().id;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let (web, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let web = web["id"].as_str().unwrap().to_string();
+    // What only means something to its old owner: a database link, another service's link to it,
+    // a roll:// reference; and a custom domain, verified.
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/main"), Some(json!({}))).await.0, StatusCode::OK);
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{web}/links/service/{id}"), Some(json!({}))).await.0, StatusCode::OK);
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    call(&w.api, "PATCH", &format!("{env}/variables"), Some(json!({"set": {"API_KEY": "roll://production/stripe", "PLAIN": "kept"}}))).await;
+    let (_, d) = call(&w.api, "POST", &format!("{env}/domains"), Some(json!({"hostname": "api.example.com"}))).await;
+    w.dns.add("api.example.com", "CNAME", d["target"].as_str().unwrap());
+    assert_eq!(call(&w.api, "POST", &format!("{env}/domains/api.example.com/verify"), None).await.1["status"], "active");
+
+    let offer = format!("/v1/apps/services/{id}/transfer");
+    assert_eq!(call(&w.api, "POST", &offer, Some(json!({"project": beta}))).await.0, StatusCode::CONFLICT, "the same owner's project is a move");
+    let (st, t) = call(&w.api, "POST", &offer, Some(json!({"project": theirs}))).await;
+    assert_eq!((st, t["state"].as_str()), (StatusCode::CREATED, Some("pending")), "{t}");
+    assert_eq!(t["expires_at"].as_i64().unwrap() - t["created_at"].as_i64().unwrap(), 7 * 86_400_000);
+    let tid = t["id"].as_str().unwrap().to_string();
+    assert_eq!(call(&w.api, "POST", &offer, Some(json!({"project": theirs}))).await.0, StatusCode::CONFLICT, "one offer at a time");
+    let (_, incoming) = call(&w.api, "GET", &format!("/v1/apps/projects/{theirs}/transfers"), None).await;
+    assert_eq!(incoming[0]["id"], tid.as_str(), "{incoming}");
+
+    // Its old owner's admin on apps in its own project isn't the target's.
+    let accept = format!("/v1/apps/transfers/{tid}/accept");
+    let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": [{"project": w.project}], "actions": {"admin": "allow"}}])).unwrap();
+    let grant = roll_auth::Grant { id: "tok_t".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false };
+    let mut req = Request::builder().method("POST").uri(&accept).body(Body::empty()).unwrap();
+    req.extensions_mut().insert(grant);
+    req.extensions_mut().insert(roll_auth::Operator);
+    assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+    let (st, moved) = call(&w.api, "POST", &accept, None).await;
+    assert_eq!((st, moved["project"].as_str()), (StatusCode::OK, Some(theirs.as_str())), "{moved}");
+    let said = moved.to_string();
+    assert!(said.contains("its link to postgres main") && said.contains(&format!("{web}'s link to it")), "{moved}");
+    assert!(moved["left_out"][0].as_str().unwrap().contains("API_KEY"), "{moved}");
+    assert_eq!(moved["domains"], json!(["api.example.com"]));
+    assert_eq!(call(&w.api, "POST", &accept, None).await.0, StatusCode::CONFLICT, "accepted once");
+    assert_eq!(call(&w.api, "GET", &format!("/v1/apps/services/{id}"), None).await.1["project"], theirs.as_str());
+    assert_eq!(call(&w.api, "GET", &format!("/v1/apps/services/{id}/links"), None).await.1, json!([]));
+    assert_eq!(call(&w.api, "GET", &format!("/v1/apps/services/{web}/links"), None).await.1, json!([]));
+    let vars = call(&w.api, "GET", &format!("{env}/variables"), None).await.1.to_string();
+    assert!(vars.contains("PLAIN") && !vars.contains("API_KEY"), "{vars}");
+    let domains = call(&w.api, "GET", &format!("{env}/domains"), None).await.1;
+    let custom = domains.as_array().unwrap().iter().find(|d| d["hostname"] == "api.example.com").unwrap();
+    assert_eq!(custom["status"], "pending", "the new owner verifies it again: {custom}");
+    let on = |p: &str| w.ws.get(roll_workspace::Scope::All, p).unwrap().resources.into_iter().any(|r| r.kind == roll_workspace::Kind::Service && r.r#ref == id);
+    assert!(on(&theirs) && !on(&w.project), "its card went over");
+    let (_, ours) = call(&w.api, "GET", &format!("/v1/apps/projects/{}/transfers", w.project), None).await;
+    assert_eq!(ours[0]["state"], "accepted", "the old side sees it went: {ours}");
+
+    // Offered back, then cancelled: neither side can accept or cancel it again.
+    let (_, back) = call(&w.api, "POST", &offer, Some(json!({"project": w.project}))).await;
+    let bid = back["id"].as_str().unwrap().to_string();
+    let (st, c) = call(&w.api, "POST", &format!("/v1/apps/transfers/{bid}/cancel"), None).await;
+    assert_eq!((st, c["state"].as_str()), (StatusCode::OK, Some("cancelled")), "{c}");
+    assert_eq!(call(&w.api, "POST", &format!("/v1/apps/transfers/{bid}/cancel"), None).await.0, StatusCode::CONFLICT);
+    assert_eq!(call(&w.api, "POST", &format!("/v1/apps/transfers/{bid}/accept"), None).await.0, StatusCode::CONFLICT);
+    // One past its week reads as expired and can't be accepted.
+    let now = code_sql::now_ms();
+    let old = apps_control::store::Transfer {
+        id: "trf_old".into(),
+        service: id.clone(),
+        service_name: "api".into(),
+        from_project: theirs.clone(),
+        to_project: w.project.clone(),
+        by: None,
+        created_at: now - 8 * 86_400_000,
+        expires_at: now - 86_400_000,
+        state: "pending".into(),
+        decided_by: None,
+        decided_at: None,
+    };
+    w.apps.store.offer_transfer(&old).unwrap();
+    let all = call(&w.api, "GET", &format!("/v1/apps/services/{id}/transfers"), None).await.1;
+    assert_eq!(all.as_array().unwrap().iter().find(|t| t["id"] == "trf_old").unwrap()["state"], "expired", "{all}");
+    assert_eq!(call(&w.api, "POST", "/v1/apps/transfers/trf_old/accept", None).await.0, StatusCode::CONFLICT);
+    assert_eq!(call(&w.api, "GET", &format!("/v1/apps/services/{id}"), None).await.1["project"], theirs.as_str());
+}
+
 /// Provenance on roll's builds (SLSA v1): a build's image has a DSSE envelope whose statement names
 /// the source, revision and image digest, signed with the project's `roll_key`; an image roll
 /// didn't build has none.

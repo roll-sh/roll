@@ -18,7 +18,7 @@ struct Endpoints;
 
 impl Resolver for Endpoints {
     fn resolve(&self, _kind: &str, id: &str) -> Option<Resolved> {
-        id.strip_prefix("ep_").map(|p| Resolved { id: p.to_string(), environment: None })
+        id.strip_prefix("ep_").map(|p| Resolved { id: p.to_string(), ..Default::default() })
     }
 }
 
@@ -27,7 +27,7 @@ struct DefaultBranch;
 
 impl Resolver for DefaultBranch {
     fn resolve(&self, _kind: &str, _repo: &str) -> Option<Resolved> {
-        Some(Resolved { id: "main".into(), environment: None })
+        Some(Resolved { id: "main".into(), ..Default::default() })
     }
 }
 

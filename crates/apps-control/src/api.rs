@@ -97,6 +97,9 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/services/{id}/github", put(put_github).delete(delete_github))
         .route("/v1/apps/services/{id}/environments", get(environments))
         .route("/v1/apps/services/{id}/move", post(move_service))
+        .route("/v1/apps/services/{id}/transfer", post(offer_transfer))
+        .route("/v1/apps/services/{id}/transfers", get(service_transfers))
+        .route("/v1/apps/projects/{project}/transfers", get(project_transfers))
         .route(env, get(get_env).put(put_env).delete(delete_env))
         .route(&format!("{env}/deploys"), get(deploys).post(create_deploy).layer(DefaultBodyLimit::max(apps.cfg.upload_max)))
         .route(&format!("{env}/deploys/{{dep}}"), get(get_deploy))
@@ -179,6 +182,10 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/domains/{{host}}/verify"), post(verify_domain))
         .route(&format!("{env}/domains/{{host}}"), axum::routing::delete(delete_domain).patch(patch_domain))
         .route_layer(axum::middleware::from_fn_with_state(apps.clone(), on_owner));
+    let transfer_routes = Router::new()
+        .route("/v1/apps/transfers/{tid}/accept", post(accept_transfer))
+        .route("/v1/apps/transfers/{tid}/cancel", post(cancel_transfer))
+        .route_layer(axum::middleware::from_fn_with_state(apps.clone(), on_transfer_owner));
     Router::new()
         .route("/v1/apps", get(overview))
         .route("/v1/apps/plan", post(plan))
@@ -187,6 +194,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/services", get(list_services).post(create_service))
         .route("/v1/apps/projects/{project}/services", get(project_services).post(create_project_service))
         .merge(service_routes)
+        .merge(transfer_routes)
         .with_state(apps.clone())
         .merge(hooks_router(apps))
 }
@@ -210,6 +218,37 @@ async fn on_owner(State(apps): S, req: Request, next: Next) -> Response {
     }
     let cluster = apps.deps.cluster.clone();
     cluster.dispatch(&lease_key(&id), req, |req, _guard| next.run(req)).await
+}
+
+/// Run a transfer's route on its service's owner (accepting moves the service there). A transfer
+/// that isn't known runs here, to its 404.
+async fn on_transfer_owner(State(apps): S, req: Request, next: Next) -> Response {
+    let Some(tid) = req.uri().path().strip_prefix("/v1/apps/transfers/").and_then(|r| r.split('/').next()).map(|t| percent_encoding::percent_decode_str(t).decode_utf8_lossy().into_owned()) else {
+        return next.run(req).await;
+    };
+    let Ok(t) = apps.db(move |s| s.transfer(&tid)).await else { return next.run(req).await };
+    let cluster = apps.deps.cluster.clone();
+    cluster.dispatch(&lease_key(&t.service), req, |req, _guard| next.run(req)).await
+}
+
+async fn offer_transfer(State(apps): S, Path(id): Path<String>, ext: Extensions, Json(body): Json<Value>) -> R {
+    Ok((StatusCode::CREATED, Json(apps.offer_transfer(&id, body, actor(&ext)).await?)).into_response())
+}
+
+async fn service_transfers(State(apps): S, Path(id): Path<String>) -> R {
+    ok(apps.transfers(Some(&id), None).await?)
+}
+
+async fn project_transfers(State(apps): S, Path(project): Path<String>) -> R {
+    ok(apps.transfers(None, Some(&project)).await?)
+}
+
+async fn accept_transfer(State(apps): S, Path(tid): Path<String>, ext: Extensions) -> R {
+    ok(apps.accept_transfer(&tid, [roll_auth::Grant::on(&ext), roll_auth::SessionGrant::on(&ext)], actor(&ext)).await?)
+}
+
+async fn cancel_transfer(State(apps): S, Path(tid): Path<String>, ext: Extensions) -> R {
+    ok(apps.cancel_transfer(&tid, actor(&ext)).await?)
 }
 
 async fn status_page(State(apps): S, Path(project): Path<String>) -> R {

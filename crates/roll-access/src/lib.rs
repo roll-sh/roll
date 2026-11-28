@@ -340,6 +340,10 @@ pub struct Resolved {
     /// The id the resource goes by in rules (a repo's `owner/name`, a Postgres project's id).
     pub id: String,
     pub environment: Option<String>,
+    /// The workspace projects it's in, when its resolver knows them, in place of the canvas's
+    /// (the first is its project): what a product keeps beside its resources, as an apps
+    /// transfer names the projects on each side.
+    pub projects: Option<Vec<String>>,
 }
 
 /// The workspace, as a [`Resolver`] of projects.
@@ -414,6 +418,13 @@ impl Resolvers {
     /// id, a replica to its database), or `None` to keep it. One line per product in rolld.
     pub fn by_fn(&mut self, kind: &'static str, f: impl Fn(&str) -> Option<String> + Send + Sync + 'static) {
         self.by_kind.insert(kind, Arc::new(Fns { id: Some(Box::new(f)), env: None }));
+    }
+
+    /// Register a `kind` whose id names a resource and the projects it's in: `f(id)` answers the
+    /// id rules see and those projects (the first its project), or `None` when it's not known (no
+    /// project then: only a rule on the id itself, or the operator, reaches it).
+    pub fn in_projects_fn(&mut self, kind: &'static str, f: impl Fn(&str) -> Option<(String, Vec<String>)> + Send + Sync + 'static) {
+        self.by_kind.insert(kind, Arc::new(InProjects(Box::new(f))));
     }
 
     /// Register what an environment named in `product`'s paths is: `f(id, env)` answers what rules
@@ -556,9 +567,21 @@ struct Fns {
     env: Option<EnvFn>,
 }
 
+/// [`Resolvers::in_projects_fn`]'s.
+struct InProjects(InProjectsFn);
+
+/// A resource's id and its projects, by the id a path names.
+type InProjectsFn = Box<dyn Fn(&str) -> Option<(String, Vec<String>)> + Send + Sync>;
+
+impl Resolver for InProjects {
+    fn resolve(&self, _kind: &str, id: &str) -> Option<Resolved> {
+        (self.0)(id).map(|(id, projects)| Resolved { id, environment: None, projects: Some(projects) })
+    }
+}
+
 impl Resolver for Fns {
     fn resolve(&self, _kind: &str, id: &str) -> Option<Resolved> {
-        self.id.as_ref()?(id).map(|id| Resolved { id, environment: None })
+        self.id.as_ref()?(id).map(|id| Resolved { id, ..Default::default() })
     }
 
     fn environment(&self, id: &str, env: &str) -> Option<String> {
@@ -716,6 +739,8 @@ impl Access {
         // workspace project (secrets' environments, previews' settings): their routes name it.
         let mut projects = if kind == "project" {
             vec![id.clone()]
+        } else if let Some(p) = resolved.as_ref().and_then(|r| r.projects.clone()) {
+            p
         } else if let Some(f) = self.resolvers.projects.get(product) {
             f(&id).into_iter().collect()
         } else {

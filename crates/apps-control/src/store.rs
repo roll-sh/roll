@@ -759,6 +759,24 @@ CREATE TABLE IF NOT EXISTS state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 ) WITHOUT ROWID;
+-- A service offered to another owner's project (moving.rs): `pending` until it's `accepted` or
+-- `cancelled`; a pending one past `expires_at` reads as `expired`.
+CREATE TABLE IF NOT EXISTS service_transfers (
+    id TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    service_name TEXT NOT NULL,
+    from_project TEXT NOT NULL,
+    to_project TEXT NOT NULL,
+    by_actor TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    decided_by TEXT,
+    decided_at INTEGER
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS service_transfers_service ON service_transfers (service, created_at);
+CREATE INDEX IF NOT EXISTS service_transfers_to ON service_transfers (to_project, created_at);
+CREATE INDEX IF NOT EXISTS service_transfers_from ON service_transfers (from_project, created_at);
 ";
 
 /// Variable values at rest: AES-256-GCM under a key derived from `ROLL_SECRET_KEY` (or the node's
@@ -1079,6 +1097,96 @@ const DEPLOY_COLS: &str = "id, service, env, status, cause, revision, message, i
 
 fn json<T: serde::de::DeserializeOwned>(s: &str) -> code_sql::Result<T> {
     serde_json::from_str(s).map_err(|e| code_sql::Error::Conversion(e.to_string()))
+}
+
+/// The move itself, inside a write ([`Store::move_service`], [`Store::accept_transfer`]): a
+/// service of `to` already named `name` is a conflict; what it used so far stays `from`'s; its
+/// previews' hostnames go to `to`'s preview domain.
+fn move_in(c: &code_sql::Conn<'_>, id: &str, from: &str, to: &str, name: &str) -> Result<()> {
+    let taken = c.query_row("SELECT 1 FROM services WHERE project = ? AND name = ? AND id <> ?", params![to, name, id], |_| Ok(())).optional()?.is_some();
+    if taken {
+        return Err(Error::Conflict(format!("that project already has a service named {name}")));
+    }
+    // Its previews' hostnames are the project's preview domain's: theirs in the target too.
+    let clash = c
+        .query_row("SELECT h.label FROM preview_hosts h WHERE h.service = ? AND EXISTS (SELECT 1 FROM preview_hosts o WHERE o.project = ? AND o.label = h.label)", params![id, to], |r| r.get::<_, String>(0))
+        .optional()?;
+    if let Some(label) = clash {
+        return Err(Error::Conflict(format!("its preview hostname {label} is taken in that project")));
+    }
+    c.execute("UPDATE preview_hosts SET project = ? WHERE service = ?", params![to, id])?;
+    c.execute(
+        "INSERT INTO project_usage (project, hour, cpu_seconds, gb_seconds, requests, egress_bytes, build_seconds, stored_gb_hours) \
+         SELECT ?, u.hour, SUM(u.cpu_seconds), SUM(u.gb_seconds), SUM(u.requests), SUM(u.egress_bytes), SUM(u.build_seconds), SUM(u.stored_gb_hours) \
+         FROM usage u WHERE u.service = ? GROUP BY u.hour \
+         ON CONFLICT (project, hour) DO UPDATE SET cpu_seconds = project_usage.cpu_seconds + excluded.cpu_seconds, \
+         gb_seconds = project_usage.gb_seconds + excluded.gb_seconds, requests = project_usage.requests + excluded.requests, \
+         egress_bytes = project_usage.egress_bytes + excluded.egress_bytes, build_seconds = project_usage.build_seconds + excluded.build_seconds, \
+         stored_gb_hours = project_usage.stored_gb_hours + excluded.stored_gb_hours",
+        params![from, id],
+    )?;
+    c.execute("DELETE FROM usage WHERE service = ?", [id])?;
+    match c.execute("UPDATE services SET project = ? WHERE id = ? AND project = ?", params![to, id, from])? {
+        0 => Err(Error::Conflict("the service moved meanwhile".into())),
+        _ => Ok(()),
+    }
+}
+
+const TRANSFER_COLS: &str = "id, service, service_name, from_project, to_project, by_actor, created_at, expires_at, state, decided_by, decided_at";
+
+/// A transfer as kept, a pending one past its expiry read as `expired` (`now`: the database's clock).
+fn transfer_row(r: &code_sql::Row<'_>, now: i64) -> code_sql::Result<Transfer> {
+    let expires_at: i64 = r.get(7)?;
+    let state: String = r.get(8)?;
+    Ok(Transfer {
+        id: r.get(0)?,
+        service: r.get(1)?,
+        service_name: r.get(2)?,
+        from_project: r.get(3)?,
+        to_project: r.get(4)?,
+        by: r.get(5)?,
+        created_at: r.get(6)?,
+        expires_at,
+        state: if state == "pending" && expires_at <= now { "expired".into() } else { state },
+        decided_by: r.get(9)?,
+        decided_at: r.get(10)?,
+    })
+}
+
+/// A service offered to another owner's project (`GET …/transfers`).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Transfer {
+    pub id: String,
+    pub service: String,
+    pub service_name: String,
+    pub from_project: String,
+    pub to_project: String,
+    /// Who offered it.
+    pub by: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    /// `pending`, `accepted`, `cancelled` or `expired`.
+    pub state: String,
+    pub decided_by: Option<String>,
+    pub decided_at: Option<i64>,
+}
+
+/// What an accepted transfer took off the service ([`Store::accept_transfer`]).
+#[derive(Default)]
+pub struct Dropped {
+    /// Links either way: (the service holding it, kind, ref, its own credential to revoke).
+    pub links: Vec<(String, LinkKind, String, Option<crate::integrations::Minted>)>,
+    /// `roll://` references (environment, variable).
+    pub references: Vec<(String, String)>,
+    pub logins: Vec<String>,
+    /// Environments whose deploy hook went.
+    pub hooks: Vec<String>,
+    /// Environments whose protection bypass token went.
+    pub bypass: Vec<String>,
+    /// Custom domains, pending again.
+    pub domains: Vec<String>,
+    /// The roll code repo it built from (it's an upload service now).
+    pub repo: Option<String>,
 }
 
 fn to_json<T: serde::Serialize>(v: &T) -> String {
@@ -1547,38 +1655,112 @@ impl Store {
     /// already named `name` is a conflict.
     pub fn move_service(&self, id: &str, from: &str, to: &str, name: &str) -> Result<()> {
         self.db.write(|c| {
-            let taken = c.query_row("SELECT 1 FROM services WHERE project = ? AND name = ? AND id <> ?", params![to, name, id], |_| Ok(())).optional()?.is_some();
-            if taken {
-                return Err(Error::Conflict(format!("that project already has a service named {name}")));
-            }
             // Links either way, again here: one made since they were read holds it too.
             let linked = c.query_row("SELECT 1 FROM links WHERE service = ? OR (kind = 'service' AND ref = ?) LIMIT 1", params![id, id], |_| Ok(())).optional()?.is_some();
             if linked {
                 return Err(Error::Conflict("a link was made to or from it meanwhile: remove it first".into()));
             }
-            // Its previews' hostnames are the project's preview domain's: theirs in the target too.
-            let clash = c
-                .query_row("SELECT h.label FROM preview_hosts h WHERE h.service = ? AND EXISTS (SELECT 1 FROM preview_hosts o WHERE o.project = ? AND o.label = h.label)", params![id, to], |r| r.get::<_, String>(0))
-                .optional()?;
-            if let Some(label) = clash {
-                return Err(Error::Conflict(format!("its preview hostname {label} is taken in that project")));
+            move_in(c, id, from, to, name)
+        })
+    }
+
+    // ── transfers to another owner ──
+
+    /// A new pending transfer, unless the service has one already (one offer at a time).
+    pub fn offer_transfer(&self, t: &Transfer) -> Result<()> {
+        let now = self.now()?;
+        self.db.write(|c| {
+            let open = c.query_row("SELECT id FROM service_transfers WHERE service = ? AND state = 'pending' AND expires_at > ?", params![t.service, now], |r| r.get::<_, String>(0)).optional()?;
+            if let Some(other) = open {
+                return Err(Error::Conflict(format!("it's already offered ({other}): cancel that first")));
             }
-            c.execute("UPDATE preview_hosts SET project = ? WHERE service = ?", params![to, id])?;
             c.execute(
-                "INSERT INTO project_usage (project, hour, cpu_seconds, gb_seconds, requests, egress_bytes, build_seconds, stored_gb_hours) \
-                 SELECT ?, u.hour, SUM(u.cpu_seconds), SUM(u.gb_seconds), SUM(u.requests), SUM(u.egress_bytes), SUM(u.build_seconds), SUM(u.stored_gb_hours) \
-                 FROM usage u WHERE u.service = ? GROUP BY u.hour \
-                 ON CONFLICT (project, hour) DO UPDATE SET cpu_seconds = project_usage.cpu_seconds + excluded.cpu_seconds, \
-                 gb_seconds = project_usage.gb_seconds + excluded.gb_seconds, requests = project_usage.requests + excluded.requests, \
-                 egress_bytes = project_usage.egress_bytes + excluded.egress_bytes, build_seconds = project_usage.build_seconds + excluded.build_seconds, \
-                 stored_gb_hours = project_usage.stored_gb_hours + excluded.stored_gb_hours",
-                params![from, id],
+                "INSERT INTO service_transfers (id, service, service_name, from_project, to_project, by_actor, created_at, expires_at, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
+                params![t.id, t.service, t.service_name, t.from_project, t.to_project, t.by, t.created_at, t.expires_at],
             )?;
-            c.execute("DELETE FROM usage WHERE service = ?", [id])?;
-            match c.execute("UPDATE services SET project = ? WHERE id = ? AND project = ?", params![to, id, from])? {
-                0 => Err(Error::Conflict("the service moved meanwhile".into())),
-                _ => Ok(()),
+            Ok(())
+        })
+    }
+
+    pub fn transfer(&self, id: &str) -> Result<Transfer> {
+        let now = self.now()?;
+        self.db.query_row(&format!("SELECT {TRANSFER_COLS} FROM service_transfers WHERE id = ?"), [id], |r| transfer_row(r, now)).optional()?.ok_or_else(|| Error::NotFound(format!("no transfer {id}")))
+    }
+
+    /// A service's transfers, or a project's either way (offered from it or to it), newest first.
+    pub fn transfers(&self, service: Option<&str>, project: Option<&str>) -> Result<Vec<Transfer>> {
+        let now = self.now()?;
+        let (sql, key) = match (service, project) {
+            (Some(s), _) => (format!("SELECT {TRANSFER_COLS} FROM service_transfers WHERE service = ? ORDER BY created_at DESC LIMIT 100"), s),
+            (None, Some(p)) => (format!("SELECT {TRANSFER_COLS} FROM service_transfers WHERE to_project = ?1 OR from_project = ?1 ORDER BY created_at DESC LIMIT 100"), p),
+            (None, None) => return Ok(Vec::new()),
+        };
+        Ok(self.db.query(&sql, [key], |r| transfer_row(r, now))?)
+    }
+
+    /// A pending transfer cancelled (by either side); one that isn't pending is a conflict.
+    pub fn cancel_transfer(&self, id: &str, by: Option<&str>) -> Result<Transfer> {
+        let now = self.now()?;
+        self.db.write(|c| {
+            let n = c.execute("UPDATE service_transfers SET state = 'cancelled', decided_by = ?, decided_at = ? WHERE id = ? AND state = 'pending' AND expires_at > ?", params![by, now, id, now])?;
+            let t = c.query_row(&format!("SELECT {TRANSFER_COLS} FROM service_transfers WHERE id = ?"), [id], |r| transfer_row(r, now)).optional()?.ok_or_else(|| Error::NotFound(format!("no transfer {id}")))?;
+            if n == 0 {
+                return Err(Error::Conflict(format!("that transfer is {}", t.state)));
             }
+            Ok(t)
+        })
+    }
+
+    /// Accept a transfer. In one write it's claimed (pending and unexpired to accepted, so it
+    /// happens once), what tied the service to its old owner goes (links either way, `roll://`
+    /// references, logins, deploy hooks, protection bypass tokens, a roll code repo as its source),
+    /// its custom domains go back to pending under new tokens, and it moves as
+    /// [`Store::move_service`] moves it. What went is answered, links with the credentials to
+    /// revoke once the write is in.
+    pub fn accept_transfer(&self, id: &str, by: Option<&str>, service: &str, from: &str, to: &str, name: &str) -> Result<Dropped> {
+        let now = self.now()?;
+        self.db.write(|c| {
+            let n = c.execute(
+                "UPDATE service_transfers SET state = 'accepted', decided_by = ?, decided_at = ? WHERE id = ? AND service = ? AND from_project = ? AND to_project = ? AND state = 'pending' AND expires_at > ?",
+                params![by, now, id, service, from, to, now],
+            )?;
+            if n == 0 {
+                let state = c.query_row(&format!("SELECT {TRANSFER_COLS} FROM service_transfers WHERE id = ?"), [id], |r| transfer_row(r, now)).optional()?.map_or_else(|| "gone".to_string(), |t| t.state);
+                return Err(Error::Conflict(format!("that transfer is {state}")));
+            }
+            let mut out = Dropped::default();
+            let links: Vec<(String, String, String, Option<String>)> =
+                c.query("SELECT service, kind, ref, minted FROM links WHERE service = ?1 OR (kind = 'service' AND ref = ?1) ORDER BY service, kind, ref", [service], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            for (s, k, r, m) in links {
+                let minted = m.map(|m| self.sealer.open(&format!("link:{s}:{k}:{r}"), &m)).transpose()?.and_then(|j| serde_json::from_str(&j).ok());
+                out.links.push((s, LinkKind::parse(&k)?, r, minted));
+            }
+            c.execute("DELETE FROM links WHERE service = ?1 OR (kind = 'service' AND ref = ?1)", [service])?;
+            out.references = c.query("SELECT env, name FROM variables WHERE service = ? AND reference IS NOT NULL AND reference <> '' ORDER BY env, name", [service], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for (env, n) in &out.references {
+                c.execute("DELETE FROM variables WHERE service = ? AND env = ? AND name = ?", [service, env, n])?;
+            }
+            c.execute("DELETE FROM variable_makers WHERE service = ?", [service])?;
+            for (table, what) in [("git_auth", "its Git login"), ("registry_auth", "its registry login"), ("git_github", "its GitHub App connection")] {
+                if c.execute(&format!("DELETE FROM {table} WHERE service = ?"), [service])? > 0 {
+                    out.logins.push(what.to_string());
+                }
+            }
+            out.hooks = c.query("SELECT name FROM environments WHERE service = ? AND hook_hash IS NOT NULL ORDER BY name", [service], |r| r.get(0))?;
+            c.execute("UPDATE environments SET hook_hash = NULL WHERE service = ?", [service])?;
+            out.bypass = c.query("SELECT env FROM env_access WHERE service = ? AND bypass_hash IS NOT NULL ORDER BY env", [service], |r| r.get(0))?;
+            c.execute("UPDATE env_access SET bypass_hash = NULL WHERE service = ?", [service])?;
+            out.domains = c.query("SELECT hostname FROM domains WHERE service = ? AND kind = 'custom' ORDER BY hostname", [service], |r| r.get(0))?;
+            for host in &out.domains {
+                c.execute("UPDATE domains SET status = 'pending', token = ?, error = NULL, verified_at = NULL, created_at = ? WHERE hostname = ?", params![random(24), now, host])?;
+            }
+            let source: String = c.query_row("SELECT source FROM services WHERE id = ?", [service], |r| r.get(0))?;
+            if let Ok(Source::Repo { repo, .. }) = serde_json::from_str::<Source>(&source) {
+                c.execute("UPDATE services SET source = ? WHERE id = ?", params![to_json(&Source::Upload), service])?;
+                out.repo = Some(repo);
+            }
+            move_in(c, service, from, to, name)?;
+            Ok(out)
         })
     }
 
