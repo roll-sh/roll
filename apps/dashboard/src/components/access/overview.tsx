@@ -755,7 +755,7 @@ function EditGrant({ g, onDone }: { g: Grant; onDone: () => Promise<void> }) {
         <span className="block text-[12px] text-subtle">Name</span>
         <input value={name} onChange={(e) => setName(e.target.value)} maxLength={64} className={`${input} w-full`} />
       </label>
-      {catalog ? <Builder catalog={catalog} rules={rules} onChange={(r) => setRules(r)} /> : !error && <Connecting />}
+      {catalog ? <Builder catalog={catalog} rules={rules} onChange={(r) => setRules(r)} /> : !error && <Connecting shape="lines" />}
       <ErrorNote error={error} />
       <div className="flex gap-2">
         <button onClick={save} disabled={busy || !name.trim() || rules.length === 0} className={primary}>

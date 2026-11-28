@@ -17,7 +17,7 @@
 #                             services' recent events and the stopped nodes' reasons
 #
 # Settings: ROLL_CLOUD_STACK (roll-cloud), AWS_REGION (us-east-1), BAKE_SECONDS (600),
-# ROLL_DEPLOY_STATE (where the previous revision is kept for `rollback`), CARGO_BUILD_JOBS.
+# ALARM_WAIT (2400: how long a deploy waits for alarms already in ALARM to clear), ROLL_DEPLOY_STATE (where the previous revision is kept for `rollback`), CARGO_BUILD_JOBS.
 set -euo pipefail
 
 STACK=${ROLL_CLOUD_STACK:-roll-cloud}
@@ -29,6 +29,7 @@ STATE=${ROLL_DEPLOY_STATE:-${RUNNER_TEMP:-${XDG_STATE_HOME:-$HOME/.local/state}}
 POLL=${POLL:-15}
 CANARY_TIMEOUT=${CANARY_TIMEOUT:-1500}
 NODE_TIMEOUT=${NODE_TIMEOUT:-900}
+ALARM_WAIT=${ALARM_WAIT:-2400}
 
 log() { printf '%s deploy: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die() { log "error: $*"; exit 1; }
@@ -203,9 +204,17 @@ cmd_deploy() {
     log "$SERVICE already runs $image"
     return 0
   fi
-  local current
-  current=$(alarming)
-  [ -z "$current" ] || die "alarms already in ALARM, not deploying: $current"
+  # Never start while an alarm is in ALARM; wait for it to clear (one the last deploy left, say)
+  # rather than fail, up to ALARM_WAIT.
+  local current waited=0
+  while :; do
+    current=$(alarming)
+    [ -n "$current" ] || break
+    (( waited < ALARM_WAIT )) || die "alarms in ALARM for ${ALARM_WAIT}s, not deploying: $current"
+    log "waiting for alarms in ALARM to clear before deploying: $current"
+    sleep 60
+    waited=$(( waited + 60 ))
+  done
 
   # From here on, a failure (or a cancelled job) puts the previous revision back.
   mkdir -p "$(dirname "$STATE")"
