@@ -385,6 +385,130 @@ fn parallel_joins_match_serial_inner() {
     }
 }
 
+/// A hash join probing an indexed integer column of a big table with few keys: the scan
+/// reads the keys' index entries first (`scan::probe_keys`) and its workers drop the rows of
+/// other keys before reading a column of them. The rows, their order, the errors and the
+/// table's statistics (a sequential scan of every row; no index scan) are the serial plan's.
+const KEYED_QUERIES: &[&str] = &[
+    // Aggregated above the join; rows sent; a filter that raises no error; a semi join.
+    "SELECT count(*), sum(b.v), min(b.id), max(d.name) FROM bigk b JOIN dk d ON b.k = d.k",
+    "SELECT b.id, b.k, d.name FROM bigk b JOIN dk d ON b.k = d.k WHERE b.s LIKE 'a%' OR b.v IS NULL ORDER BY b.id",
+    "SELECT count(*), sum(b.id::bigint) FROM bigk b WHERE b.k IN (SELECT k FROM dk WHERE w < 3)",
+    "SELECT b.id FROM bigk b JOIN dk d ON b.k = d.k LIMIT 5",
+    // Not read by key: a filter that can raise an error (row 77's would be passed over), a
+    // left join (a row without a match is returned), a key column without an index.
+    "SELECT count(*) FROM bigk b JOIN dk d ON b.k = d.k WHERE 100 / (b.id - 77) > -200",
+    "SELECT count(*), count(d.k) FROM bigk b LEFT JOIN dk d ON b.k = d.k",
+    "SELECT count(*), sum(b.v) FROM bigk b JOIN dk d ON b.j = d.k",
+];
+
+fn keyed_stats(s: &mut Session) -> String {
+    out(s, "SELECT pg_stat_force_next_flush()");
+    out(
+        s,
+        "SELECT seq_scan, seq_tup_read, coalesce(idx_scan, 0), coalesce(idx_tup_fetch, 0) FROM pg_stat_user_tables WHERE relname = 'bigk'",
+    )
+    .join(",")
+}
+
+#[test]
+fn probe_keys_read_from_an_index() {
+    on_session_thread(probe_keys_read_from_an_index_inner);
+}
+
+fn probe_keys_read_from_an_index_inner() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    // (About 21 rows a key of `k`; `j` has the same values and no index. `dk`: 40 keys of
+    // the table's, one past int4, one no row has. `dmany`: keys of 15% of the rows.)
+    s.query(
+        "CREATE TABLE bigk (id int NOT NULL, k int, j int, v numeric(12,2), s text); \
+         INSERT INTO bigk SELECT i, CASE WHEN i % 5003 = 0 THEN NULL ELSE i % 20000 END, i % 20000, \
+           CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 1000) / 10.0 END, md5(i::text) FROM generate_series(1, 420000) i; \
+         CREATE INDEX bigk_k ON bigk (k, id); \
+         CREATE TABLE dk (k bigint PRIMARY KEY, name text, w int); \
+         INSERT INTO dk SELECT k * 499 + 3, 'name ' || k, k % 7 FROM generate_series(0, 39) k; \
+         INSERT INTO dk VALUES (9000000000, 'past int4', 0), (-5, 'no row', 1); \
+         CREATE TABLE dmany AS SELECT g AS k FROM generate_series(0, 2999) g; \
+         ANALYZE bigk; ANALYZE dk; ANALYZE dmany",
+    )
+    .unwrap();
+    // (The plans under test are hash joins over the big table's sequential scan, as
+    // PostgreSQL costs q17's: the index stays, for the executor to read the keys from.)
+    s.query("SET enable_nestloop = off; SET enable_mergejoin = off; SET enable_indexscan = off; SET enable_bitmapscan = off; SET enable_indexonlyscan = off")
+        .unwrap();
+    let keyed = || pg_engine::exec::scan::PROBE_KEYED.load(Relaxed);
+    let passed = || pg_engine::exec::parscan::KEYED_PASSED.load(Relaxed);
+    // Each query's rows, and whether its scan read its probe's keys.
+    let run = |s: &mut Session| -> Vec<(Vec<String>, bool)> {
+        KEYED_QUERIES
+            .iter()
+            .map(|q| {
+                let k = keyed();
+                (out(s, q), keyed() > k)
+            })
+            .collect()
+    };
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {}", KEYED_QUERIES[0])).join(" ");
+    assert!(plan.contains("Hash Join") && plan.contains("Seq Scan on bigk"), "{plan}");
+    let p0 = passed();
+    let serial = run(&mut s);
+    assert!(serial.iter().all(|(_, k)| !k), "no keys read with 0 workers");
+    let stat_serial = keyed_stats(&mut s);
+    s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+    let parallel = run(&mut s);
+    assert_eq!(parallel.iter().map(|(_, k)| *k).collect::<Vec<_>>(), [true, true, true, true, false, false, false], "the scans that read their probes' keys");
+    assert!(passed() > p0 + 3 * 410_000, "rows dropped by their keys: {}", passed() - p0);
+    let stat_parallel = keyed_stats(&mut s);
+    for ((q, a), b) in KEYED_QUERIES.iter().zip(&serial).zip(&parallel) {
+        assert_eq!(a.0, b.0, "{q}");
+    }
+    assert!(serial[0].0[0].starts_with("[Int8(8"), "{:?}", serial[0]);
+    assert!(serial[4].0[0].starts_with("ERROR: division by zero"), "{:?}", serial[4]);
+    // Every row counted as read by a sequential scan, both ways; no index scan either way.
+    let n = |st: &str| -> Vec<i64> { st.split('(').skip(1).map(|x| x.split(')').next().unwrap().parse().unwrap()).collect() };
+    let (a, b) = (n(&stat_serial), n(&stat_parallel));
+    assert_eq!(a.len(), 4, "{stat_serial}");
+    assert_eq!((b[0], b[1]), (2 * a[0], 2 * a[1]), "{stat_serial} {stat_parallel}");
+    assert_eq!((a[2], a[3], b[2], b[3]), (0, 0, 0, 0), "{stat_serial} {stat_parallel}");
+    // Rows changed since: moved to a key of the table's and away from one, deleted, added.
+    s.query(
+        "UPDATE bigk SET k = 3 WHERE id IN (17, 250017); UPDATE bigk SET k = 7 WHERE k = 502 AND id < 100000; \
+         DELETE FROM bigk WHERE k = 1001 AND id > 300000; INSERT INTO bigk VALUES (500001, 1500, 1500, 1.5, 'added')",
+    )
+    .unwrap();
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    let serial = run(&mut s);
+    s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+    let parallel = run(&mut s);
+    assert!(parallel[0].1 && parallel[1].1 && parallel[2].1, "read by key after the changes");
+    // (Not the LIMIT without an ORDER BY: an updated table's serial scan reads in heap order.)
+    for (i, ((q, a), b)) in KEYED_QUERIES.iter().zip(&serial).zip(&parallel).enumerate() {
+        if i != 3 {
+            assert_eq!(a.0, b.0, "{q}: after changes");
+        }
+    }
+    // A transaction that has written reads its own rows: not by key (its entries aren't the
+    // store's), the same rows.
+    s.query("BEGIN; INSERT INTO bigk VALUES (500002, 3, 3, 2.5, 'own')").unwrap();
+    let k2 = keyed();
+    let own = out(&mut s, KEYED_QUERIES[0]);
+    assert_eq!(keyed(), k2, "not by key in a transaction that wrote");
+    s.query("SET LOCAL max_parallel_workers_per_gather = 0").unwrap();
+    assert_eq!(own, out(&mut s, KEYED_QUERIES[0]));
+    s.query("ROLLBACK").unwrap();
+    // Keys that 15% of the rows have: given up after the first of them, the same rows.
+    let q = "SELECT count(*), sum(b.id::bigint) FROM bigk b JOIN dmany d ON b.k = d.k";
+    let k3 = keyed();
+    let dense = out(&mut s, q);
+    assert_eq!(keyed(), k3, "a probe too many rows pass isn't read by key");
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    assert_eq!(dense, out(&mut s, q));
+}
+
 #[test]
 fn split_keys_cover_in_order() {
     use pg_engine::exec::parscan::split_keys;
