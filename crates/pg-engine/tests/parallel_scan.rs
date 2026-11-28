@@ -459,6 +459,7 @@ fn probe_keys_read_from_an_index_inner() {
     let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {}", KEYED_QUERIES[0])).join(" ");
     assert!(plan.contains("Hash Join") && plan.contains("Seq Scan on bigk"), "{plan}");
     let p0 = passed();
+    let stat_before = keyed_stats(&mut s);
     let serial = run(&mut s);
     assert!(serial.iter().all(|(_, k)| !k), "no keys read with 0 workers");
     let stat_serial = keyed_stats(&mut s);
@@ -476,9 +477,10 @@ fn probe_keys_read_from_an_index_inner() {
     assert!(serial[4].0[0].starts_with("ERROR: division by zero"), "{:?}", serial[4]);
     // Every row counted as read by a sequential scan, both ways; no index scan either way.
     let n = |st: &str| -> Vec<i64> { st.split('(').skip(1).map(|x| x.split(')').next().unwrap().parse().unwrap()).collect() };
-    let (a, b) = (n(&stat_serial), n(&stat_parallel));
+    let (z, a, b) = (n(&stat_before), n(&stat_serial), n(&stat_parallel));
     assert_eq!(a.len(), 4, "{stat_serial}");
-    assert_eq!((b[0], b[1]), (2 * a[0], 2 * a[1]), "{stat_serial} {stat_parallel}");
+    assert_eq!((b[0] - a[0], b[1] - a[1]), (a[0] - z[0], a[1] - z[1]), "{stat_before} {stat_serial} {stat_parallel}");
+    assert!(a[1] - z[1] > 6 * 420_000, "{stat_before} {stat_serial}");
     assert_eq!((a[2], a[3], b[2], b[3]), (0, 0, 0, 0), "{stat_serial} {stat_parallel}");
     // Rows changed since: moved to a key of the table's and away from one, deleted, added.
     s.query(

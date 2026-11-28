@@ -1986,12 +1986,14 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, kept: &mut Option<KeptRows>, note
 }
 
 /// `probe_keys` reads a probe's keys' index entries when the table has at least this many
-/// rows a key (an index range read costs about as much as passing 30 to 60 rows by).
+/// rows a key (a range that has no entry costs about 2,000 instructions).
 const PROBE_KEYS_ROWS_A_KEY: f64 = 64.0;
 /// And gives up once the entries read are over this share of the table's rows (as projected
 /// from the first `PROBE_KEYS_SAMPLE` keys, then counted): the rows the scan would still
-/// decode.
-const PROBE_KEYS_SHARE: f64 = 1.0 / 16.0;
+/// decode. An entry read costs about 1,500 instructions (TPC-H q10: 61,368 orders' 245,000
+/// lineitem entries, 0.38 G), a row dropped by its key saves 110 to 200: at 1/20 the read
+/// costs at most two thirds of what it saves.
+const PROBE_KEYS_SHARE: f64 = 1.0 / 20.0;
 const PROBE_KEYS_SAMPLE: usize = 64;
 
 /// How many scans read their probe's keys through an index (tests check they did).
