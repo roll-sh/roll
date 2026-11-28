@@ -204,24 +204,34 @@ exception it recorded) as log lines with the span's `trace_id` and `span_id`, so
 are found in the logs.
 
 Metrics land in `metrics-<dataset>.otel-<namespace>`, a time series data stream (the built-in
-`metrics-otel@template`), written as Elastic's Collector exporter writes them in its `otel`
-mode against Elasticsearch 9.5:
-- One document holds every data point that shares a resource, scope, attributes, timestamp and
-  unit, each under `metrics.<name>`, with `@timestamp`, `start_timestamp`, `unit`, `attributes.*`,
-  `resource.attributes.*` and `scope.*` beside them.
-- Gauges map as `double` or `long`, and monotonic cumulative sums as counters. Other sums map as
-  gauges.
+`metrics-otel@template`), written as Elasticsearch 9.5.5's own `/_otlp/v1/metrics` writes them:
+- One document holds every data point in the request that shares a resource, scope,
+  attributes, timestamp, unit and temporality, each under `metrics.<name>`. `@timestamp`,
+  `start_timestamp`, `unit`, `temporality`, `attributes.*`, `resource.attributes.*` and
+  `scope.*` sit beside them. A key-value list attribute stays an object, so
+  `attributes.labels.region: eu` finds it.
+- Gauges map as `double` or `long`, and monotonic sums as counters, whatever their temporality.
+  Other sums map as gauges. A NaN or infinite value is kept in `_source` and not indexed.
 - An exponential histogram becomes an `exponential_histogram` field with its own buckets. A
   histogram with explicit buckets becomes one too, with each bucket at its midpoint. Delta and
   cumulative histograms are both kept, and their `temporality` field tells them apart. A summary
-  becomes `{sum, value_count}`, without quantiles.
-- A data point without its own `data_stream.dataset` goes where the exporter sends it: a
-  Collector receiver's scope to its receiver's name (`metrics-hostmetricsreceiver.otel-default`),
-  else `generic`.
+  becomes `{sum, value_count}`, without quantiles, and so does a histogram with the
+  `aggregate_metric_double` mapping hint.
+- A point's `data_stream.dataset` and `data_stream.namespace` attributes pick its data stream,
+  else its scope's do. A resource's are dropped and don't route. Without either, a Collector
+  receiver's scope goes to its receiver's name (`metrics-hostmetricsreceiver.otel-default`),
+  else to `generic`. An `elasticsearch.index` attribute names the index outright.
 - Timestamps must be near now. A time series data stream takes 2 hours back and 30 minutes
   ahead by default, and refuses points outside that in `partial_success`.
-- A point an SDK marks as holding no recorded value (a staleness marker) is skipped, and not
-  counted as rejected.
+
+roll differs from Elasticsearch in a few places:
+- It also takes OTLP/JSON. Elasticsearch takes protobuf only.
+- It counts the points Elasticsearch drops without saying so: a point with no timestamp, a
+  metric with no name, and a key-value list inside an array attribute.
+- It refuses an exponential histogram whose scale is outside -11 to 38, instead of writing a
+  field that's then ignored.
+- `_metric_names_hash` has Elasticsearch's form but other values. A series written by both
+  gets two ids.
 
 Limits:
 - a record keeps 128 attributes, and the rest count in its `dropped_attributes_count`;

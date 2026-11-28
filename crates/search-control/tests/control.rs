@@ -8068,9 +8068,10 @@ async fn otlp_logs_land_in_otel_data_streams_with_an_otel_key() {
         assert_eq!((&v["hits"]["hits"][0]["_source"]["duration"], &v["hits"]["hits"][0]["_source"]["kind"]), (&json!(250000000), &json!("Server")), "{v}");
         let (_, v) = e.es(&u, &p, Method::POST, "/logs-*.otel-*/_search", Some(json!({"query": {"term": {"event_name": "exception"}}}))).await;
         assert_eq!(v["hits"]["hits"][0]["_source"]["trace_id"], "abababababababababababababababab", "{v}");
-        // Metrics: a gauge and a counter of one series and timestamp share a document; a cumulative
-        // histogram (what SDKs send) is its own (another unit and its temporality). Each value is
-        // mapped by its dynamic template in the time series data stream (its timestamps near now).
+        // Metrics, as Elasticsearch 9.5.5's own endpoint writes them: a gauge, a counter (its
+        // temporality keeps it apart) and a cumulative histogram (what SDKs send) in documents of
+        // their own, each value mapped by its dynamic template in the time series data stream (its
+        // timestamps near now).
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 - 60_000_000_000;
         let (t, start, attrs) = (now.to_string(), (now - 10_000_000_000).to_string(), json!([{"key": "host.name", "value": {"stringValue": "web-1"}}]));
         let metrics = json!({"resourceMetrics": [{"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "checkout"}}]}, "scopeMetrics": [{"scope": {"name": "app"}, "metrics": [
@@ -8081,10 +8082,12 @@ async fn otlp_logs_land_in_otel_data_streams_with_an_otel_key() {
         let r = e.http.post(format!("{}/_otlp/v1/metrics", e.es)).header("authorization", format!("ApiKey {key}")).json(&metrics).send().await.unwrap();
         assert_eq!((r.status().as_u16(), r.text().await.unwrap()), (200, "{}".to_string()));
         assert_eq!(e.es(&u, &p, Method::POST, "/metrics-*.otel-*/_refresh", None).await.0, 200);
-        let (_, v) = e.es(&u, &p, Method::POST, "/metrics-generic.otel-default/_search", Some(json!({"sort": [{"unit": "asc"}]}))).await;
-        let hits = &v["hits"]["hits"];
-        assert_eq!((&hits[0]["_source"]["metrics"], &hits[0]["_source"]["attributes"]["host.name"]), (&json!({"cpu.utilization": 0.25, "orders": 42}), &json!("web-1")), "{v}");
-        assert_eq!(hits[1]["_source"]["temporality"], "cumulative", "{v}");
+        let (_, v) = e.es(&u, &p, Method::POST, "/metrics-generic.otel-default/_search", None).await;
+        let hits: Vec<&serde_json::Value> = v["hits"]["hits"].as_array().unwrap().iter().map(|h| &h["_source"]).collect();
+        let doc = |m: &str| hits.iter().find(|d| d["metrics"].get(m).is_some()).copied().unwrap_or(&serde_json::Value::Null);
+        assert_eq!(hits.len(), 3, "{v}");
+        assert_eq!((&doc("cpu.utilization")["metrics"]["cpu.utilization"], &doc("cpu.utilization")["attributes"]["host.name"]), (&json!(0.25), &json!("web-1")), "{v}");
+        assert_eq!((&doc("orders")["temporality"], &doc("latency")["temporality"]), (&json!("cumulative"), &json!("cumulative")), "{v}");
         let (_, v) = e.es(&u, &p, Method::GET, "/metrics-*.otel-*/_field_caps?fields=metrics.*", None).await;
         let types: Vec<_> = ["metrics.cpu.utilization", "metrics.orders", "metrics.latency"].iter().map(|f| v["fields"][f].as_object().and_then(|o| o.keys().next().cloned())).collect();
         assert_eq!(types, [Some("double".to_string()), Some("long".into()), Some("exponential_histogram".into())], "{v}");

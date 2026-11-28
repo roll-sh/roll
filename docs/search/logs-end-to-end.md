@@ -35,44 +35,43 @@ rather than `prost`, one record at a time, off the reactor.
 - **Retries.** A request refused after part of it was written (a 429 on its second chunk) may be
   written twice when the client retries: OTLP is at least once, and `create` with generated ids
   doesn't recognise a record it already wrote.
-- **Metrics** (`otlp/metrics.rs`) follow the elasticsearch exporter's `otel` mapping mode as
-  it writes against Elasticsearch 9.5 (version detection on, its default), read from its source
-  (Apache-2.0):
-  - Data points are grouped into documents as its hasher groups them: one per data stream,
-    resource, scope, timestamp, start timestamp, unit, temporality and sorted attributes.
-    Grouping is per `ScopeMetrics`. Two blocks with the same resource and scope give two
-    documents, which a time series data stream keeps apart by `_metric_names_hash`.
-  - Each `create` line carries `dynamic_templates` (`gauge_double`, `counter_long`,
-    `exponential_histogram`, `summary`, …) and `dynamic_template_params` with the unit, for the built-in
-    `metrics-otel@mappings`, so the data stream is a time series one with each value typed.
-  - Both histogram kinds are `exponential_histogram` fields, and cumulative ones are kept with
-    `temporality: cumulative`. An exponential histogram keeps its own buckets. An explicit one
-    is converted as `ExplicitToNativeExponentialHistogram` does: centroids at scale 38, merged
-    when they share a bucket, and a delta histogram's `min` and `max` split into buckets of
-    their own. Bucket indices use the exporter's `log`-based `computeIndex`. A last-bit
-    difference between Go's and Rust's `ln` could move a centroid that sits on a bucket
-    boundary by one index.
-  - Its scope routing is followed (Collector self-telemetry, `encoding.format`,
-    `…/receiver/<name>receiver`), which logs and traces don't do yet.
-  - Attributes are written as it writes dimensions. The routing keys, `elasticsearch.mapping.hints`
-    and its control attributes (`elasticsearch.index`, `elasticsearch.document_id`,
-    `elasticsearch.ingest_pipeline`, `elastic.mapping.mode`) are left out. Key-value lists,
-    in arrays too, are written as Go's `json.Marshal` prints them (keys sorted; `<`, `>` and
-    `&` escaped). Float formatting can still differ from Go's. Its geo attribute merging isn't
-    done. Mapping hints (`_doc_count`, `aggregate_metric_double`, `histogram:raw`) aren't read,
-    and exemplars aren't written.
-  - A point flagged `FLAG_NO_RECORDED_VALUE` (a Prometheus staleness marker) is skipped, not
-    rejected. The exporter rejects a flagged number (NaN) and writes a flagged histogram
-    empty. A nameless metric's points are counted as rejected without being decoded.
-  - A point with no timestamp gets the request's time. The exporter writes 0, which a time
-    series data stream refuses.
-  - The memory and value limits are logs', per data point, and a scope's points are held until
-    its documents are written. What the grouping builds is charged before it's built: a fixed
-    `GROUP_COST` plus its strings for each new document, and both copies of a metric's name for
-    each point. Metric names and units are cut at 1 KiB, so a long name can't multiply per
-    point. A refused document counts all of its data points in `rejectedDataPoints`.
-  - Elasticsearch 9.5.5's own `/_otlp/v1/metrics` hasn't been compared with this yet. The
-    documents follow the exporter's source.
+- **Metrics** (`otlp/metrics.rs`) match what Elasticsearch 9.5.5's own `/_otlp/v1/metrics`
+  writes. That was observed from a private 9.5.5, never read from its source.
+  `otlp/fixtures/capture.py` builds one request covering every case and captures 9.5.5's
+  answer, documents and field types. `documents_are_elasticsearch_955s_own` replays it and
+  must match document for document.
+  - **Grouping.** Data points are grouped across the whole request: one document per data
+    stream, resource, scope, timestamp, start, unit, temporality and attributes. Sums carry
+    `temporality` too. A document's identity is an xxh3-128 hash streamed over its parts as
+    they're read, so no key text is built.
+  - **Values and types.** Each `create` line carries `dynamic_templates` and
+    `dynamic_template_params` (the unit) for the built-in `metrics-otel@mappings`. Any monotonic
+    sum is a counter. NaN and infinities are written as `"NaN"`, `"Infinity"` and `"-Infinity"`,
+    which the field ignores. Staleness markers aren't skipped.
+  - **Histograms.** Both kinds are `exponential_histogram` fields, cumulative ones included. An
+    explicit histogram's buckets are centroids at scale 38, a delta histogram's `min` and `max`
+    are split into buckets of their own, and the indices use a `log`-based `computeIndex`. The
+    reviewer recomputed seven cases, and every index matches 9.5.5's.
+  - **Mapping hints.** `aggregate_metric_double` (a summary) and `_doc_count` are read.
+  - **Attributes.** A key-value list stays an object (`flattened`).
+    `data_stream.*`, `elasticsearch.index` and `elasticsearch.mapping.hints` are left out of
+    attributes, a resource's included. Contexts have no `dropped_attributes_count` when it's 0.
+  - **Where roll differs.**
+    - It takes OTLP/JSON. 9.5.5 answers 406.
+    - It rejects and counts what 9.5.5 drops silently: a point with no timestamp, a nameless
+      metric, a key-value list inside an array attribute.
+    - It refuses an exponential histogram's scale outside -11 to 38, which 9.5.5 writes for the
+      field to ignore.
+    - The answer lists at most 10 distinct reasons.
+    - `_metric_names_hash` is 32 bits in unpadded hex like 9.5.5's, but the values differ. Its
+      function wasn't found from the observed values, and they aren't seeded per process.
+    - Whether `elasticsearch.index` on a scope or a resource routes wasn't checked. roll reads
+      a point's, then its scope's.
+  - **Memory.** The limits are logs', per data point. Points are held, charged, until the
+    request's documents are written (`Budget::keep`). Each new document is charged
+    `GROUP_COST` plus its strings, each point both copies of its metric's name. Names and units
+    are cut at 1 KiB. A refused document counts all of its data points in
+    `rejectedDataPoints`.
 - **Left.**
   - A per-item 429 inside the `_bulk` is reported in `partial_success` rather than retried (roll's
     `_bulk` doesn't make per-item 429s today).

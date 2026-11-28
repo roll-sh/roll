@@ -1,52 +1,59 @@
-//! OTLP metrics (`ExportMetricsServiceRequest`, protobuf or JSON) as the documents Elastic's
-//! exporter (`exporter/elasticsearchexporter`) writes in its `otel` mapping mode against
-//! Elasticsearch 9.5, for the built-in `metrics-otel@template` (a time series data stream whose
-//! `metrics-otel@mappings` holds the dynamic templates named below):
+//! OTLP metrics (`ExportMetricsServiceRequest`, protobuf or JSON) as Elasticsearch 9.5.5's own
+//! `POST /_otlp/v1/metrics` writes them, for the built-in `metrics-otel@template` (a time series
+//! data stream whose `metrics-otel@mappings` holds the dynamic templates named below). What it
+//! writes was observed from 9.5.5 (`fixtures/es955-metrics.*`, checked by this module's tests),
+//! never read from its source.
 //!
-//! One document per resource, scope, data point attributes, `@timestamp`, `start_timestamp`,
-//! `unit` and `temporality`, holding each of those data points' values under
-//! `metrics.<name>`: `@timestamp` and `start_timestamp` (epoch milliseconds; no start when the
-//! point has none), `unit`, `temporality` (`delta` or `cumulative`, on histograms),
-//! `data_stream.*`, `attributes`, `resource.*`, `scope.*`, `metrics.*`, and
-//! `_metric_names_hash` (xxHash64 of the sorted metric names, in hex: a dimension, so two
-//! documents of one series and timestamp holding other metrics don't collide). Each `create`
-//! line names each value's dynamic template (`dynamic_templates`) and its unit
-//! (`dynamic_template_params`, the templates' `{{unit}}`):
+//! One document per data stream, resource, scope, attributes, `@timestamp`, `start_timestamp`,
+//! `unit` and `temporality`, across the whole request (blocks of the same resource and scope
+//! share documents), holding each of those data points' values under `metrics.<name>`:
+//! `@timestamp` and `start_timestamp` (epoch milliseconds; no start when the point has none),
+//! `unit`, `temporality` (`delta` or `cumulative`, on sums and histograms), `data_stream.*`,
+//! `attributes` (always, a key-value list as an object), `resource.*` and `scope.*` (no
+//! `dropped_attributes_count` when it's 0), `metrics.*`, `_doc_count` (with that mapping hint)
+//! and `_metric_names_hash`. Each `create` line names each value's dynamic template
+//! (`dynamic_templates`) and its unit (`dynamic_template_params`, the templates' `{{unit}}`):
 //!
-//! - gauge: `gauge_double` or `gauge_long`;
-//! - sum: `counter_double` or `counter_long` when monotonic and cumulative, else `gauge_*`;
+//! - gauge: `gauge_double` or `gauge_long`; a NaN or infinity is written as `"NaN"`,
+//!   `"Infinity"` or `"-Infinity"` (the field ignores it, as Elasticsearch's does);
+//! - sum: `counter_double` or `counter_long` when monotonic (any temporality), else `gauge_*`;
 //! - exponential histogram: `exponential_histogram`, its own buckets (`scale`, `zero`,
 //!   `positive`/`negative` `indices` and `counts`, `sum`, `min`, `max`);
 //! - histogram: `exponential_histogram` at scale 38, each non-empty bucket at its centroid (the
 //!   first at half its upper bound when that's positive, the overflow bucket at the last bound;
 //!   no bounds: one bucket at `sum / count`, or 0 when cumulative), a delta histogram's `min`
-//!   and `max` as buckets of their own, as the exporter's `ExplicitToNativeExponentialHistogram`
-//!   converts it;
-//! - summary: `summary`, `{sum, value_count}` (quantiles aren't kept, as the exporter's).
+//!   and `max` as buckets of their own;
+//! - either histogram with the `aggregate_metric_double` hint, and a summary: `summary`,
+//!   `{sum, value_count}` (quantiles aren't kept).
 //!
-//! Delta and cumulative histograms are both kept (the exporter keeps cumulative ones from
-//! Elasticsearch 9.5 on; the data stream's `temporality` field tells them apart).
+//! Routing: a point's `elasticsearch.index`, else its scope's, names the index outright (the
+//! document then has no `data_stream`); otherwise `metrics-<dataset>.otel-<namespace>` from the
+//! point's `data_stream.*` attributes, else its scope's (a resource's are dropped, not used),
+//! else the scope's name (a Collector's own telemetry to `collectortelemetry`, an
+//! `encoding.format` scope attribute to that, `…/receiver/hostmetricsreceiver/…` to its
+//! receiver), else `generic` and `default`. The routing attributes and
+//! `elasticsearch.mapping.hints` are left out of `attributes` ([`super::logs::dimensions`]).
 //!
-//! Routing is logs' ([`super::logs`]) into `metrics-<dataset>.otel-<namespace>`, plus the
-//! exporter's scope routing when no `data_stream.dataset` is set: a Collector's own telemetry
-//! goes to `collectortelemetry`, a scope with an `encoding.format` attribute to that, and a
-//! receiver's or connector's scope (`…/receiver/hostmetricsreceiver/…`) to its name. Attributes
-//! (the point's, its scope's and its resource's) are written as the exporter writes dimensions
-//! ([`super::logs::dimensions`]). Mapping hints aren't read; exemplars aren't written.
-//!
-//! Memory: each data point's values, the group it joins or starts (a fixed [`GROUP_COST`] and
-//! its strings) and both copies of its metric's name are charged before they're built
+//! Memory: each data point's values, the document it joins or starts (a fixed [`GROUP_COST`]
+//! and its strings) and both copies of its metric's name are charged before they're built
 //! ([`super::logs::Budget`]; at most [`super::logs::MAX_VALUES`] values a point, buckets
-//! included), and held until its scope's documents are written. Metric names and units are cut
-//! at [`MAX_NAME_BYTES`] (counted with the answer's cut values). A point without a value, a
-//! non-finite one, a duplicate metric name in one document, or a histogram whose buckets don't
-//! fit its bounds is rejected (counted in the answer's `rejectedDataPoints`), as the exporter's
-//! validation does; a point flagged as holding no recorded value (a staleness marker) is
-//! skipped and not counted.
+//! included), and held ([`super::logs::Budget::keep`]) until the request's documents are
+//! written; a document's identity is hashed as it's read, never written out. Metric names and
+//! units are cut at [`MAX_NAME_BYTES`] (counted with the answer's cut values).
+//!
+//! Rejected points are counted in `rejectedDataPoints` and named in the answer's message as
+//! Elasticsearch words it (`Ignored N data points due to the following reasons: …`): a number
+//! without a value, a duplicate metric name in one document, a histogram whose buckets don't
+//! fit its bounds. Where 9.5.5 drops a point without counting it (no timestamp, no metric name,
+//! a key-value list inside an array attribute), and for an exponential histogram's scale
+//! outside -11..38 (which it writes for the field to ignore), the point is rejected and counted
+//! here. `_metric_names_hash` has Elasticsearch's form (32 bits, unpadded hex) but not its
+//! values, which aren't reproduced. Elasticsearch takes protobuf only (JSON is a 406); this
+//! intake takes OTLP/JSON too.
 
 use super::logs::{
     Batch, Budget, Context, Fail, Rejected, Rendered, Step, VALUE_COST, add_attribute, attributes_json, context_json_in, context_or, context_pb, dataset_base,
-    dimensions, drop_rendered, get, key_value_pb, push_line, render_as, target_from, text, uint_json,
+    dimensions, get, key_value_pb, push_line, render_as, target_from, text, uint_json,
 };
 use super::wire::{Fields, Wire, varint};
 use crate::json::{Map, Value};
@@ -58,11 +65,11 @@ use std::collections::HashMap;
 pub const MAX_NAME_BYTES: usize = 1024;
 /// What a new document being built costs beyond its strings: the [`Group`] in its list (which
 /// doubles as it grows), its two maps' first tables and its slot in the key index.
-pub const GROUP_COST: usize = 2 * std::mem::size_of::<Group>() + 2 * (8 * VALUE_COST) + std::mem::size_of::<(String, usize)>() + 64;
-/// The exporter's scale for explicit-bucket histograms written as exponential ones.
+pub const GROUP_COST: usize = 2 * std::mem::size_of::<Group>() + 2 * (8 * VALUE_COST) + std::mem::size_of::<(u128, usize)>() + 64;
+/// The scale explicit-bucket histograms are written at as exponential ones.
 const MAX_SCALE: i32 = 38;
-/// `DataPointFlags.FLAG_NO_RECORDED_VALUE`.
-const NO_RECORDED_VALUE: u64 = 1;
+/// The scales an `exponential_histogram` field takes.
+const SCALES: std::ops::RangeInclusive<i64> = -11..=38;
 
 /// A Collector's own telemetry scopes, routed to `collectortelemetry`.
 const SELF_TELEMETRY: [&str; 5] = [
@@ -96,10 +103,12 @@ struct Metric {
 }
 
 impl Metric {
+    /// A sum's or a histogram's temporality, as its documents carry it.
     fn temporality(&self) -> Option<&'static str> {
         match (self.shape, self.temporality) {
-            (Shape::Histogram | Shape::Exponential, DELTA) => Some("delta"),
-            (Shape::Histogram | Shape::Exponential, CUMULATIVE) => Some("cumulative"),
+            (Shape::Gauge | Shape::Summary, _) => None,
+            (_, DELTA) => Some("delta"),
+            (_, CUMULATIVE) => Some("cumulative"),
             _ => None,
         }
     }
@@ -118,7 +127,6 @@ struct Raw {
     sum: Option<f64>,
     min: Option<f64>,
     max: Option<f64>,
-    flags: u64,
     zero_threshold: f64,
     buckets: Vec<u64>,
     bounds: Vec<f64>,
@@ -131,8 +139,8 @@ struct Raw {
 /// One document being built.
 struct Group {
     index: String,
-    dataset: String,
-    namespace: String,
+    /// `(dataset, namespace)`; none for an index named outright.
+    stream: Option<(String, String)>,
     time: u64,
     start: u64,
     unit: String,
@@ -140,13 +148,31 @@ struct Group {
     attributes: Map,
     metrics: Map,
     templates: Map,
+    doc_count: Option<u64>,
+    /// Its resource and scope in [`Groups::contexts`].
+    resource: usize,
+    scope: usize,
 }
 
-/// A scope's documents, in the order their first points came.
+/// A request's documents, in the order their first points came: one per data stream, resource,
+/// scope, timestamp, start, unit, temporality and attributes, across the whole request (two
+/// blocks of the same resource and scope share their documents, as Elasticsearch's do).
 #[derive(Default)]
 struct Groups {
     list: Vec<Group>,
-    by_key: HashMap<String, usize>,
+    /// A document's identity (hashed as it's read, never written out) to its place in `list`.
+    by_key: HashMap<u128, usize>,
+    /// Every resource and scope rendered so far, each with its identity's hash; held (charged)
+    /// until the documents that splice them in are written.
+    contexts: Vec<(Rendered, u128)>,
+}
+
+/// Where a block's points go: its resource and scope (in [`Groups::contexts`], or why every
+/// point of theirs is rejected) and its scope's routing.
+struct At {
+    resource: Result<usize, String>,
+    scope: Result<usize, String>,
+    route: Option<String>,
 }
 
 const NAMELESS: &str = "a metric without a name";
@@ -259,39 +285,58 @@ fn sides(list: Vec<(i64, i64)>) -> Value {
     obj! { "indices" => Value::Arr(indices), "counts" => Value::Arr(counts) }
 }
 
+/// A double as Elasticsearch writes it: a number, or `"NaN"`, `"Infinity"`, `"-Infinity"`.
+fn num(f: f64) -> Value {
+    if f.is_finite() {
+        Value::from(f)
+    } else if f.is_nan() {
+        Value::from("NaN")
+    } else {
+        Value::from(if f > 0.0 { "Infinity" } else { "-Infinity" })
+    }
+}
+
 /// `sum`, `min` and `max`, when the point has them.
 fn statistics(raw: &Raw, m: &mut Map) {
     for (k, v) in [("sum", raw.sum), ("min", raw.min), ("max", raw.max)] {
         if let Some(v) = v {
-            m.insert(k.into(), Value::from(v));
+            m.insert(k.into(), num(v));
         }
+    }
+}
+
+/// The `elasticsearch.mapping.hints` a point names.
+fn hinted(raw: &Raw, hint: &str) -> bool {
+    raw.attributes.get("elasticsearch.mapping.hints").and_then(Value::as_array).is_some_and(|h| h.iter().any(|v| v.as_str() == Some(hint)))
+}
+
+/// Whether a value holds a key-value list inside an array (Elasticsearch drops such a point).
+fn list_in_array(v: &Value, in_array: bool) -> bool {
+    match v {
+        Value::Arr(a) => a.iter().any(|x| list_in_array(x, true)),
+        Value::Obj(o) => in_array || o.values().any(|x| list_in_array(x, false)),
+        _ => false,
     }
 }
 
 /// A point's value and its dynamic template, or why it's rejected.
 fn value_of(raw: &Raw, m: &Metric) -> Result<(Value, &'static str), String> {
     let name = m.name.as_deref().unwrap_or_default();
-    let finite = |x: Option<f64>| x.is_none_or(f64::is_finite);
     match m.shape {
         Shape::Gauge | Shape::Sum => {
-            let counter = m.shape == Shape::Sum && m.monotonic && m.temporality == CUMULATIVE;
+            // Any monotonic sum is a counter, whatever its temporality (Elasticsearch's rule).
+            let counter = m.shape == Shape::Sum && m.monotonic;
             match (raw.double, raw.int) {
-                (Some(d), _) if !d.is_finite() => Err(format!("invalid double value in number data point {name:?}, either NaN or Inf")),
-                (Some(d), _) => Ok((Value::from(d), if counter { "counter_double" } else { "gauge_double" })),
+                (Some(d), _) => Ok((num(d), if counter { "counter_double" } else { "gauge_double" })),
                 (None, Some(i)) => Ok((Value::from(i), if counter { "counter_long" } else { "gauge_long" })),
-                (None, None) => Err(format!("invalid number data point {name:?}, wrong ValueType Empty")),
+                (None, None) => Err(format!("number data point without a value, ignoring {name}")),
             }
         }
-        Shape::Summary => {
-            let sum = raw.sum.unwrap_or(0.0);
-            if !sum.is_finite() {
-                return Err(format!("summary {name:?} has a sum that isn't finite"));
-            }
-            Ok((obj! { "sum" => sum, "value_count" => clamp(raw.count) }, "summary"))
+        Shape::Summary => Ok((obj! { "sum" => num(raw.sum.unwrap_or(0.0)), "value_count" => clamp(raw.count) }, "summary")),
+        Shape::Histogram | Shape::Exponential if hinted(raw, "aggregate_metric_double") => {
+            Ok((obj! { "sum" => num(raw.sum.unwrap_or(0.0)), "value_count" => clamp(raw.count) }, "summary"))
         }
-        _ if !(finite(raw.sum) && finite(raw.min) && finite(raw.max) && raw.zero_threshold.is_finite()) => {
-            Err(format!("histogram {name:?} has a sum, min, max or zero threshold that isn't finite"))
-        }
+        Shape::Exponential if !SCALES.contains(&raw.scale) => Err(format!("exponential histogram {name} has scale {}, outside -11..38", raw.scale)),
         Shape::Exponential => {
             // `toNativeExponentialHistogram`: the point's own buckets.
             let mut out = Map::new();
@@ -299,7 +344,7 @@ fn value_of(raw: &Raw, m: &Metric) -> Result<(Value, &'static str), String> {
             if raw.zero > 0 {
                 let mut z = obj! { "count" => clamp(raw.zero) };
                 if let (Value::Obj(z), true) = (&mut z, raw.zero_threshold > 0.0) {
-                    z.insert("threshold".into(), Value::from(raw.zero_threshold));
+                    z.insert("threshold".into(), num(raw.zero_threshold));
                 }
                 out.insert("zero".into(), z);
             }
@@ -318,7 +363,7 @@ fn value_of(raw: &Raw, m: &Metric) -> Result<(Value, &'static str), String> {
             if !bc.is_empty() && bc.len() != eb.len() + 1 {
                 return Err(format!("histogram {name:?} bucket count must be one greater than explicit bounds count, ignoring"));
             }
-            if eb.windows(2).any(|w| w[0].partial_cmp(&w[1]) != Some(std::cmp::Ordering::Less)) || eb.iter().any(|b| !b.is_finite()) {
+            if eb.windows(2).any(|w| w[0].partial_cmp(&w[1]) != Some(std::cmp::Ordering::Less)) {
                 return Err(format!("histogram {name:?} bounds are not sorted or are not unique, ignoring"));
             }
             let cumulative = m.temporality == CUMULATIVE;
@@ -379,72 +424,135 @@ fn entries(v: &Value) -> usize {
     }
 }
 
-/// Adds a decoded point to its scope's documents (or rejects it).
-#[allow(clippy::too_many_arguments)]
-fn add(out: &mut Batch, budget: &mut Budget, groups: &mut Groups, m: &Metric, mut raw: Raw, scope: &Rendered, resource: &Rendered, route: Option<&str>, now_ms: i64) -> Result<(), Fail> {
+/// Streams a value into a document's identity, top-level keys sorted (nothing is written out).
+fn identity(h: &mut xxhash_rust::xxh3::Xxh3, v: &Value) {
+    let text = |h: &mut xxhash_rust::xxh3::Xxh3, s: &str| {
+        h.update(&(s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    match v {
+        Value::Null => h.update(b"n"),
+        Value::Bool(b) => h.update(if *b { b"t" } else { b"f" }),
+        Value::Str(s) => {
+            h.update(b"s");
+            text(h, s);
+        }
+        Value::Arr(a) => {
+            h.update(b"a");
+            h.update(&(a.len() as u64).to_le_bytes());
+            a.iter().for_each(|x| identity(h, x));
+        }
+        Value::Obj(o) => {
+            h.update(b"o");
+            h.update(&(o.len() as u64).to_le_bytes());
+            for (k, x) in o {
+                text(h, k);
+                identity(h, x);
+            }
+        }
+        // A number's text is a few bytes.
+        other => {
+            h.update(b"#");
+            text(h, &other.to_json());
+        }
+    }
+}
+
+/// Adds a decoded point to the request's documents; whether it was kept (else rejected).
+fn add(out: &mut Batch, budget: &mut Budget, groups: &mut Groups, m: &Metric, mut raw: Raw, at: &At, resource: usize, scope: usize) -> Result<bool, Fail> {
+    let name = m.name.as_deref().unwrap_or_default();
+    if raw.time == 0 {
+        out.reject(format!("data point without a timestamp, ignoring {name}"));
+        return Ok(false);
+    }
+    if raw.attributes.values().any(|v| list_in_array(v, false)) {
+        out.reject(format!("data point with a key-value list inside an array attribute, ignoring {name}"));
+        return Ok(false);
+    }
     let (value, template) = match value_of(&raw, m) {
         Ok(v) => v,
         Err(why) => {
             out.reject(why);
-            return Ok(());
+            return Ok(false);
         }
     };
+    let doc_count = hinted(&raw, "_doc_count").then(|| if matches!(m.shape, Shape::Gauge | Shape::Sum) { 1 } else { raw.count });
     // The value, its name twice (the `metrics` key and the `metrics.<name>` template key) and
-    // the template's value: all held until the scope's documents are written.
-    let name = m.name.as_deref().unwrap_or_default();
+    // the template's value: all held until the request's documents are written.
     budget.text(entries(&value) * VALUE_COST + 2 * (VALUE_COST + name.len()) + "metrics.".len() + VALUE_COST)?;
-    let (mut dataset, namespace) = target_from(&raw.attributes, scope, resource);
-    let explicit = raw.attributes.get("data_stream.dataset").and_then(Value::as_str).is_some_and(|d| !dataset_base(d).is_empty()) || scope.dataset.is_some() || resource.dataset.is_some();
-    if let (false, Some(r)) = (explicit, route) {
-        dataset = format!("{r}.otel");
-    }
-    let Some(index) = super::logs::admit(out, "metrics", &dataset, &namespace) else { return Ok(()) };
-    dimensions(&mut raw.attributes);
-    let time = if raw.time > 0 { raw.time } else { (now_ms.max(0) as u64) * 1_000_000 };
-    let temporality = m.temporality();
-    let mut key = format!("{index}\n{time}\n{}\n{}\n{}\n", raw.start, m.unit, temporality.unwrap_or_default());
-    let mut pairs: Vec<_> = raw.attributes.iter().collect();
-    pairs.sort_by(|a, b| a.0.cmp(b.0));
-    for (k, v) in pairs {
-        key.push_str(&Value::from(k.as_str()).to_json());
-        key.push('=');
-        key.push_str(&v.to_json());
-        key.push('\n');
-    }
-    budget.text(key.len())?;
-    let at = match groups.by_key.get(&key) {
-        Some(&at) => at,
+    let sc = &groups.contexts[scope].0;
+    // The point's own routing attributes, else its scope's (a resource's don't route), else the
+    // scope's routing, else `generic`.
+    let named = raw.attributes.get("elasticsearch.index").and_then(Value::as_str).filter(|i| !i.is_empty()).map(str::to_string).or_else(|| sc.index.clone());
+    let (index, stream) = match named {
+        Some(index) => (super::logs::admit_index(out, index), None),
         None => {
-            budget.text(GROUP_COST + index.len() + dataset.len() + namespace.len() + m.unit.len() + key.len())?;
+            let (mut dataset, namespace) = target_from(&raw.attributes, sc, &Rendered::default());
+            let explicit = raw.attributes.get("data_stream.dataset").and_then(Value::as_str).is_some_and(|d| !dataset_base(d).is_empty()) || sc.dataset.is_some();
+            if let (false, Some(r)) = (explicit, &at.route) {
+                dataset = format!("{r}.otel");
+            }
+            (super::logs::admit(out, "metrics", &dataset, &namespace), Some((dataset, namespace)))
+        }
+    };
+    let Some(index) = index else { return Ok(false) };
+    dimensions(&mut raw.attributes);
+    let temporality = m.temporality();
+    let mut h = xxhash_rust::xxh3::Xxh3::new();
+    for part in [index.as_bytes(), m.unit.as_bytes(), temporality.unwrap_or_default().as_bytes()] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    h.update(&raw.time.to_le_bytes());
+    h.update(&raw.start.to_le_bytes());
+    h.update(&groups.contexts[resource].1.to_le_bytes());
+    h.update(&groups.contexts[scope].1.to_le_bytes());
+    let mut keys: Vec<&String> = raw.attributes.keys().collect();
+    keys.sort();
+    h.update(&(keys.len() as u64).to_le_bytes());
+    for k in keys {
+        identity(&mut h, &Value::from(k.as_str()));
+        identity(&mut h, &raw.attributes[k.as_str()]);
+    }
+    let key = h.digest128();
+    let at_doc = match groups.by_key.get(&key) {
+        Some(&i) => i,
+        None => {
+            let stream_len = stream.as_ref().map_or(0, |(d, n)| d.len() + n.len());
+            budget.text(GROUP_COST + index.len() + stream_len + m.unit.len())?;
             groups.list.push(Group {
                 index,
-                dataset,
-                namespace,
-                time,
+                stream,
+                time: raw.time,
                 start: raw.start,
                 unit: m.unit.clone(),
                 temporality,
                 attributes: std::mem::take(&mut raw.attributes),
                 metrics: Map::new(),
                 templates: Map::new(),
+                doc_count: None,
+                resource,
+                scope,
             });
             groups.by_key.insert(key, groups.list.len() - 1);
             groups.list.len() - 1
         }
     };
-    let g = &mut groups.list[at];
-    let name = name.to_string();
-    if g.metrics.contains_key(&name) {
-        out.reject(format!("metric with name '{name}' has already been serialized in document with timestamp {}", super::logs::timestamp(time)));
-        return Ok(());
+    let g = &mut groups.list[at_doc];
+    if g.metrics.contains_key(name) {
+        out.reject(format!("Duplicate metric name '{name}' for timestamp {}", raw.time));
+        return Ok(false);
+    }
+    if doc_count.is_some() {
+        g.doc_count = doc_count;
     }
     g.templates.insert(format!("metrics.{name}"), Value::from(template));
-    g.metrics.insert(name, value);
-    Ok(())
+    g.metrics.insert(name.to_string(), value);
+    Ok(true)
 }
 
-/// Writes a scope's documents.
-fn flush(out: &mut Batch, budget: &mut Budget, groups: Groups, scope: &Rendered, resource: &Rendered) -> Result<(), Fail> {
+/// Writes the request's documents, then gives back what they and their contexts held.
+fn flush(out: &mut Batch, budget: &mut Budget, groups: Groups) -> Result<(), Fail> {
     for g in groups.list {
         let mut names: Vec<&String> = g.metrics.keys().collect();
         names.sort();
@@ -452,7 +560,9 @@ fn flush(out: &mut Batch, budget: &mut Budget, groups: Groups, scope: &Rendered,
         for n in &names {
             hasher.update(n.as_bytes());
         }
-        let hash = format!("{:x}", hasher.digest());
+        // 32 bits in unpadded hex, the form of Elasticsearch's values (not their value).
+        let digest = hasher.digest();
+        let hash = format!("{:x}", (digest ^ (digest >> 32)) as u32);
         let weight = g.metrics.len() as u64;
         let mut create = Map::new();
         create.insert("_index".into(), Value::from(g.index));
@@ -473,26 +583,38 @@ fn flush(out: &mut Batch, budget: &mut Budget, groups: Groups, scope: &Rendered,
         if let Some(t) = g.temporality {
             d.insert("temporality".into(), Value::from(t));
         }
-        d.insert("data_stream".into(), obj! { "type" => "metrics", "dataset" => g.dataset, "namespace" => g.namespace });
-        if !g.attributes.is_empty() {
-            d.insert("attributes".into(), Value::Obj(g.attributes));
+        if let Some((dataset, namespace)) = g.stream {
+            d.insert("data_stream".into(), obj! { "type" => "metrics", "dataset" => dataset, "namespace" => namespace });
         }
+        d.insert("attributes".into(), Value::Obj(g.attributes));
         d.insert("metrics".into(), Value::Obj(g.metrics));
+        if let Some(n) = g.doc_count {
+            d.insert("_doc_count".into(), Value::from(n));
+        }
         d.insert("_metric_names_hash".into(), Value::from(hash));
-        push_line(out, budget, action, Value::Obj(d), scope, resource)?;
+        let (res, sc) = (&groups.contexts[g.resource].0, &groups.contexts[g.scope].0);
+        push_line(out, budget, action, Value::Obj(d), sc, res)?;
         out.weights.push(weight);
+    }
+    budget.release_kept();
+    for (c, _) in &groups.contexts {
+        budget.sent(c.json.len());
     }
     Ok(())
 }
 
-/// A decoded context rendered for metrics (with its schema URL), or its rejection.
-fn finish(ctx: Result<Context, String>, schema: Option<String>, scope: bool, budget: &mut Budget) -> Result<Result<Rendered, String>, Fail> {
+/// A decoded context rendered for metrics (with its schema URL) and kept in `groups`, or its
+/// rejection.
+fn finish(ctx: Result<Context, String>, schema: Option<String>, scope: bool, budget: &mut Budget, groups: &mut Groups) -> Result<Result<usize, String>, Fail> {
     match ctx {
         Ok(mut c) => {
             if schema.is_some() {
                 c.schema_url = schema;
             }
-            Ok(Ok(render_as(c, scope, true, budget)?))
+            let r = render_as(c, scope, true, budget)?;
+            let id = xxhash_rust::xxh3::xxh3_128(r.json.as_bytes());
+            groups.contexts.push((r, id));
+            Ok(Ok(groups.contexts.len() - 1))
         }
         Err(why) => {
             budget.record_done();
@@ -501,36 +623,31 @@ fn finish(ctx: Result<Context, String>, schema: Option<String>, scope: bool, bud
     }
 }
 
-/// Where a scope's points go: its documents, and what they're added with.
-struct Scoped<'a> {
-    resource: &'a Result<Rendered, String>,
-    scope: &'a Result<Rendered, String>,
-    route: Option<&'a str>,
-    groups: Groups,
-    now_ms: i64,
+/// A point's outcome: added to its document (its charge kept) or rejected (given back).
+fn take(out: &mut Batch, budget: &mut Budget, groups: &mut Groups, at: &At, m: &Metric, raw: Step<Raw>) -> Result<(), Fail> {
+    let kept = match (raw, &at.resource, &at.scope) {
+        (Step::Stop(f), _, _) => return Err(f),
+        (_, Err(why), _) | (_, _, Err(why)) => {
+            out.reject(why.clone());
+            false
+        }
+        (Step::Reject(Rejected(why)), _, _) => {
+            out.reject(why);
+            false
+        }
+        (Step::Ok(raw), Ok(res), Ok(sc)) => add(out, budget, groups, m, raw, at, *res, *sc)?,
+    };
+    if kept { budget.keep() } else { budget.record_done() }
+    Ok(())
 }
 
-impl Scoped<'_> {
-    fn take(&mut self, out: &mut Batch, budget: &mut Budget, m: &Metric, raw: Step<Raw>) -> Result<(), Fail> {
-        match (raw, self.resource, self.scope) {
-            (Step::Stop(f), _, _) => return Err(f),
-            (_, Err(why), _) | (_, _, Err(why)) => out.reject(why.clone()),
-            (Step::Reject(Rejected(why)), _, _) => out.reject(why),
-            // A staleness marker: nothing to write, and nothing wrong with it.
-            (Step::Ok(raw), _, _) if raw.flags & NO_RECORDED_VALUE != 0 => {}
-            (Step::Ok(raw), Ok(res), Ok(sc)) => add(out, budget, &mut self.groups, m, raw, sc, res, self.route, self.now_ms)?,
-        }
-        budget.point_done();
-        Ok(())
+/// The batch, its rejections' reasons in Elasticsearch's answer.
+fn answered(mut out: Batch) -> Batch {
+    if out.rejected > 0 {
+        let reasons: String = out.reasons.iter().map(|r| format!(" - {r}\n")).collect();
+        out.reason = Some(format!("Ignored {} data points due to the following reasons:\n{reasons}", out.rejected));
     }
-
-    fn flush(self, out: &mut Batch, budget: &mut Budget) -> Result<(), Fail> {
-        if let (Ok(res), Ok(sc)) = (self.resource, self.scope) {
-            flush(out, budget, self.groups, sc, res)?;
-        }
-        budget.record_done();
-        Ok(())
-    }
+    out.finish()
 }
 
 // --- protobuf ---------------------------------------------------------------------------------
@@ -615,10 +732,10 @@ fn buckets_pb(b: &[u8], budget: &mut Budget) -> Step<(i64, Vec<u64>)> {
 /// shape, below).
 fn point_pb(b: &[u8], shape: Shape, budget: &mut Budget, batch: &mut Batch) -> Step<Raw> {
     let mut r = Raw::default();
-    let (attributes, flags) = match shape {
-        Shape::Gauge | Shape::Sum | Shape::Summary => (7, 8),
-        Shape::Histogram => (9, 10),
-        Shape::Exponential => (1, 10),
+    let attributes = match shape {
+        Shape::Gauge | Shape::Sum | Shape::Summary => 7,
+        Shape::Histogram => 9,
+        Shape::Exponential => 1,
     };
     for f in Fields::new(b) {
         let (n, w) = wire_m!(f);
@@ -628,7 +745,6 @@ fn point_pb(b: &[u8], shape: Shape, budget: &mut Budget, batch: &mut Batch) -> S
                     add_attribute(&mut r.attributes, &mut r.dropped, k, v);
                 }
             }
-            (_, n) if n == flags => r.flags = wire_m!(w.uint()),
             (_, 2) => r.start = wire_m!(w.uint()),
             (_, 3) => r.time = wire_m!(w.uint()),
             (Shape::Gauge | Shape::Sum, 4) => (r.double, r.int) = (Some(f64::from_bits(wire_m!(w.uint()))), None),
@@ -657,7 +773,7 @@ fn point_pb(b: &[u8], shape: Shape, budget: &mut Budget, batch: &mut Batch) -> S
 /// A `Metric` (`name = 1`, `unit = 3`; its data: `gauge = 5`, `sum = 7`, `histogram = 9`,
 /// `exponential_histogram = 10`, `summary = 11`, each with `data_points = 1`, and
 /// `aggregation_temporality = 2` and (a sum's) `is_monotonic = 3`).
-fn metric_pb(b: &[u8], out: &mut Batch, budget: &mut Budget, at: &mut Scoped<'_>) -> Result<(), Fail> {
+fn metric_pb(b: &[u8], out: &mut Batch, budget: &mut Budget, groups: &mut Groups, at: &At) -> Result<(), Fail> {
     let (mut name, mut unit) = (None, String::new());
     for f in Fields::new(b) {
         let (n, w) = f?;
@@ -692,7 +808,7 @@ fn metric_pb(b: &[u8], out: &mut Batch, budget: &mut Budget, at: &mut Scoped<'_>
             if gn == 1 {
                 // A nameless metric's points are counted, never decoded.
                 let raw = if m.name.is_none() { Step::Reject(Rejected(NAMELESS.into())) } else { point_pb(gw.bytes()?, shape, budget, out) };
-                at.take(out, budget, &m, raw)?;
+                take(out, budget, groups, at, &m, raw)?;
             }
         }
     }
@@ -702,8 +818,10 @@ fn metric_pb(b: &[u8], out: &mut Batch, budget: &mut Budget, at: &mut Scoped<'_>
 /// The documents of an `ExportMetricsServiceRequest` in protobuf (`resource_metrics = 1`; each
 /// `ResourceMetrics`: `resource = 1`, `scope_metrics = 2`, `schema_url = 3`; each
 /// `ScopeMetrics`: `scope = 1`, `metrics = 2`, `schema_url = 3`), a scope at a time.
-pub fn from_protobuf(body: &[u8], now_ms: i64, budget: &mut Budget) -> Result<Batch, Fail> {
+/// A point without a timestamp is rejected (counted): `_now_ms` isn't used.
+pub fn from_protobuf(body: &[u8], _now_ms: i64, budget: &mut Budget) -> Result<Batch, Fail> {
     let mut out = Batch::default();
+    let mut groups = Groups::default();
     for f in Fields::new(body) {
         let (n, w) = f?;
         if n != 1 {
@@ -720,7 +838,7 @@ pub fn from_protobuf(body: &[u8], now_ms: i64, budget: &mut Budget) -> Result<Ba
                 _ => {}
             }
         }
-        let resource = finish(ctx, schema, false, budget)?;
+        let resource = finish(ctx, schema, false, budget, &mut groups)?;
         for g in Fields::new(rm) {
             let (gn, gw) = g?;
             if gn != 2 {
@@ -738,20 +856,18 @@ pub fn from_protobuf(body: &[u8], now_ms: i64, budget: &mut Budget) -> Result<Ba
                 }
             }
             let route = ctx.as_ref().ok().and_then(scope_route);
-            let scope = finish(ctx, schema, true, budget)?;
-            let mut at = Scoped { resource: &resource, scope: &scope, route: route.as_deref(), groups: Groups::default(), now_ms };
+            let scope = finish(ctx, schema, true, budget, &mut groups)?;
+            let at = At { resource: resource.clone(), scope, route };
             for h in Fields::new(sm) {
                 let (hn, hw) = h?;
                 if hn == 2 {
-                    metric_pb(hw.bytes()?, &mut out, budget, &mut at)?;
+                    metric_pb(hw.bytes()?, &mut out, budget, &mut groups, &at)?;
                 }
             }
-            at.flush(&mut out, budget)?;
-            drop_rendered(&scope, budget);
         }
-        drop_rendered(&resource, budget);
     }
-    Ok(out.finish())
+    flush(&mut out, budget, groups)?;
+    Ok(answered(out))
 }
 
 // --- JSON -----------------------------------------------------------------------------------
@@ -796,7 +912,6 @@ fn point_json(v: &Value, budget: &mut Budget, batch: &mut Batch) -> Step<Raw> {
         zero_threshold: f64_json(get(v, "zeroThreshold", "zero_threshold")).unwrap_or(0.0),
         min: f64_json(v.get("min")),
         max: f64_json(v.get("max")),
-        flags: uint_json(v.get("flags")),
         scale: v.get("scale").and_then(Value::as_i64).unwrap_or(0),
         ..Raw::default()
     };
@@ -816,7 +931,7 @@ fn point_json(v: &Value, budget: &mut Budget, batch: &mut Batch) -> Step<Raw> {
     Step::Ok(r)
 }
 
-fn metric_json(v: &Value, out: &mut Batch, budget: &mut Budget, at: &mut Scoped<'_>) -> Result<(), Fail> {
+fn metric_json(v: &Value, out: &mut Batch, budget: &mut Budget, groups: &mut Groups, at: &At) -> Result<(), Fail> {
     let name = v.get("name").and_then(Value::as_str).map(|n| name_text(n, budget, out)).transpose()?.filter(|n| !n.is_empty());
     let unit = v.get("unit").and_then(Value::as_str).map(|u| name_text(u, budget, out)).transpose()?.unwrap_or_default();
     let shapes = [
@@ -837,34 +952,33 @@ fn metric_json(v: &Value, out: &mut Batch, budget: &mut Budget, at: &mut Scoped<
         };
         for p in get(data, "dataPoints", "data_points").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
             let raw = if m.name.is_none() { Step::Reject(Rejected(NAMELESS.into())) } else { point_json(p, budget, out) };
-            at.take(out, budget, &m, raw)?;
+            take(out, budget, groups, at, &m, raw)?;
         }
     }
     Ok(())
 }
 
 /// The documents of an `ExportMetricsServiceRequest` in OTLP/JSON, from its parsed tree.
-pub fn from_json(body: &Value, now_ms: i64, budget: &mut Budget) -> Result<Batch, Fail> {
+pub fn from_json(body: &Value, _now_ms: i64, budget: &mut Budget) -> Result<Batch, Fail> {
     let mut out = Batch::default();
+    let mut groups = Groups::default();
     let Some(list) = get(body, "resourceMetrics", "resource_metrics") else { return Ok(out.finish()) };
     let Some(list) = list.as_array() else { return Err(Fail::Malformed("resourceMetrics isn't a list".into())) };
     for rm in list {
         let ctx = context_or(context_json_in(rm.get("resource"), get(rm, "schemaUrl", "schema_url"), false, budget, &mut out))?;
-        let resource = finish(ctx, None, false, budget)?;
+        let resource = finish(ctx, None, false, budget, &mut groups)?;
         for sm in get(rm, "scopeMetrics", "scope_metrics").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
             let ctx = context_or(context_json_in(sm.get("scope"), get(sm, "schemaUrl", "schema_url"), true, budget, &mut out))?;
             let route = ctx.as_ref().ok().and_then(scope_route);
-            let scope = finish(ctx, None, true, budget)?;
-            let mut at = Scoped { resource: &resource, scope: &scope, route: route.as_deref(), groups: Groups::default(), now_ms };
+            let scope = finish(ctx, None, true, budget, &mut groups)?;
+            let at = At { resource: resource.clone(), scope, route };
             for m in sm.get("metrics").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
-                metric_json(m, &mut out, budget, &mut at)?;
+                metric_json(m, &mut out, budget, &mut groups, &at)?;
             }
-            at.flush(&mut out, budget)?;
-            drop_rendered(&scope, budget);
         }
-        drop_rendered(&resource, budget);
     }
-    Ok(out.finish())
+    flush(&mut out, budget, groups)?;
+    Ok(answered(out))
 }
 
 #[cfg(test)]
@@ -949,20 +1063,18 @@ mod tests {
         let js = from_json(&json, 0, &mut budget()).unwrap();
         let (a, b) = (docs(&pb), docs(&js));
         assert_eq!(a, b);
-        // The gauge and the counter share a document (same attributes, timestamp and unit).
-        assert_eq!((a.len(), pb.weights.clone(), pb.rejected), (2, vec![2, 1], 0));
+        // The gauge and the counter are apart: the counter carries its temporality.
+        assert_eq!((a.len(), pb.weights.clone(), pb.rejected), (3, vec![1, 1, 1], 0));
         let (action, doc) = &a[0];
         assert_eq!(action.pointer(&["create", "_index"]).and_then(Value::as_str), Some("metrics-hostmetricsreceiver.otel-default"));
         assert_eq!(action.pointer(&["create", "dynamic_templates", "metrics.cpu"]).and_then(Value::as_str), Some("gauge_double"));
-        assert_eq!(action.pointer(&["create", "dynamic_templates", "metrics.requests"]).and_then(Value::as_str), Some("counter_long"));
         assert_eq!(action.pointer(&["create", "dynamic_template_params", "metrics.cpu", "unit"]).and_then(Value::as_str), Some("1"));
         assert_eq!(doc.get("@timestamp").and_then(Value::as_i64), Some(1_700_000_000_000));
-        assert_eq!(doc.pointer(&["metrics", "requests"]).and_then(Value::as_i64), Some(7));
         assert_eq!(doc.pointer(&["attributes", "host"]).and_then(Value::as_str), Some("a"));
-        let mut h = xxhash_rust::xxh64::Xxh64::new(0);
-        h.update(b"cpurequests");
-        assert_eq!(doc.get("_metric_names_hash").and_then(Value::as_str), Some(format!("{:x}", h.digest()).as_str()));
         let (action, doc) = &a[1];
+        assert_eq!(action.pointer(&["create", "dynamic_templates", "metrics.requests"]).and_then(Value::as_str), Some("counter_long"));
+        assert_eq!((doc.pointer(&["metrics", "requests"]).and_then(Value::as_i64), doc.get("temporality").and_then(Value::as_str)), (Some(7), Some("cumulative")));
+        let (action, doc) = &a[2];
         assert_eq!(action.pointer(&["create", "dynamic_templates", "metrics.latency"]).and_then(Value::as_str), Some("exponential_histogram"));
         // Centroids 0.5 and 10 at scale 38, the delta histogram's min and max split out of the
         // first and last buckets.
@@ -971,63 +1083,95 @@ mod tests {
         assert_eq!((ints("indices"), ints("counts")), (Some(vec![at(0.2), at(0.5), at(10.0), at(12.0)]), Some(vec![1, 1, 2, 1])));
         assert_eq!(doc.pointer(&["metrics", "latency", "scale"]).and_then(Value::as_i64), Some(38));
         assert_eq!((doc.get("start_timestamp").and_then(Value::as_i64), doc.get("temporality").and_then(Value::as_str)), (Some(1_699_999_999_000), Some("delta")));
-        // Dimensions as the exporter writes them: a key-value list in an array as Go's JSON text.
-        let mut m = Map::new();
-        m.insert("a".into(), Value::Arr(vec![obj! { "z" => 1, "b" => "<" }]));
-        m.insert("elasticsearch.index".into(), Value::from("x"));
-        dimensions(&mut m);
-        assert_eq!(Value::Obj(m).to_json(), r#"{"a":["{\"b\":\"\\u003c\",\"z\":1}"]}"#);
+    }
+
+    /// A value's canonical text: keys sorted, numbers as `f64` (so `1` and `1.0` agree).
+    fn canon(v: &Value) -> String {
+        match v {
+            Value::Obj(o) => {
+                let mut parts: Vec<String> = o.iter().map(|(k, x)| format!("{}:{}", Value::from(k.as_str()).to_json(), canon(x))).collect();
+                parts.sort();
+                format!("{{{}}}", parts.join(","))
+            }
+            Value::Arr(a) => format!("[{}]", a.iter().map(canon).collect::<Vec<_>>().join(",")),
+            other => match other.as_f64() {
+                Some(f) => format!("{f:?}"),
+                None => other.to_json(),
+            },
+        }
     }
 
     #[test]
-    fn points_that_cant_be_written_are_counted_not_dropped() {
-        // A nameless metric, a NaN gauge, a duplicate name in one document, a point past
-        // MAX_VALUES buckets: each rejected and counted. A staleness marker is skipped, not
-        // counted; a cumulative histogram lands (as its count, at 0, with its sum).
-        let nameless = field(5, &field(1, &[fixed64(3, T), fixed64(6, 1)].concat()));
-        let nan = [field(1, b"g"), field(5, &field(1, &[fixed64(3, T), fixed64(4, f64::NAN.to_bits())].concat()))].concat();
-        let ok = [field(1, b"x"), field(5, &field(1, &[fixed64(3, T), fixed64(6, 1)].concat()))].concat();
-        let wide: Vec<u8> = (0..super::super::logs::MAX_VALUES + 1).flat_map(|_| 1u64.to_le_bytes()).collect();
-        let wide = [field(1, b"w"), field(9, &[field(1, &[fixed64(3, T), field(6, &wide)].concat()), uint(2, 1)].concat())].concat();
-        let stale = [field(1, b"s"), field(5, &field(1, &[fixed64(3, T), fixed64(4, f64::NAN.to_bits()), uint(8, 1)].concat()))].concat();
-        let cumulative = [field(1, b"h"), field(9, &[field(1, &[fixed64(3, T), fixed64(4, 2), fixed64(5, 10f64.to_bits())].concat()), uint(2, 2)].concat())].concat();
-        let out = from_protobuf(&request("lib", &[nameless, nan, ok.clone(), ok, wide, stale, cumulative]), 0, &mut budget()).unwrap();
-        assert_eq!((out.accepted, out.rejected), (2, 4));
-        assert_eq!(out.reason.as_deref(), Some(NAMELESS));
-        let (action, doc) = &docs(&out)[1];
-        assert_eq!(action.pointer(&["create", "dynamic_templates", "metrics.h"]).and_then(Value::as_str), Some("exponential_histogram"));
-        assert_eq!((doc.get("temporality").and_then(Value::as_str), doc.pointer(&["metrics", "h"]).map(Value::to_json)), (Some("cumulative"), Some(r#"{"scale":38,"zero":{"count":2},"sum":10.0}"#.replace("10.0", &Value::from(10.0).to_json()))));
+    fn documents_are_elasticsearch_955s_own() {
+        // The request `fixtures/capture.py` sent to Elasticsearch 9.5.5's own endpoint, and what
+        // it wrote: every document, the type each metric mapped to and the answer. Where roll
+        // counts a point 9.5.5 drops or writes for its field to ignore (no timestamp, no name, a
+        // key-value list in an array, a scale outside -11..38), the point is rejected here.
+        let es = crate::json::parse(include_bytes!("fixtures/es955-metrics.json")).unwrap().unwrap();
+        let out = from_protobuf(include_bytes!("fixtures/es955-metrics.pb"), 0, &mut budget()).unwrap();
+        let refused_here = ["exp.big"];
+        let mut expected: Vec<String> = es
+            .get("documents")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter(|d| !refused_here.iter().any(|n| d.pointer(&["source", "metrics", n]).is_some()))
+            .map(|d| {
+                let mut source = d.get("source").cloned().unwrap();
+                if let Value::Obj(o) = &mut source {
+                    o.shift_remove("_metric_names_hash");
+                }
+                format!("{} {}", d.get("index").and_then(Value::as_str).unwrap(), canon(&source))
+            })
+            .collect();
+        let types = es.get("types").and_then(Value::as_object).unwrap();
+        let mut got = Vec::new();
+        for (action, mut doc) in docs(&out) {
+            let hash = doc.get("_metric_names_hash").and_then(Value::as_str).unwrap().to_string();
+            assert!(hash.len() <= 8 && hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{hash}");
+            for (field, template) in action.pointer(&["create", "dynamic_templates"]).and_then(Value::as_object).unwrap() {
+                let mapped = match template.as_str().unwrap() {
+                    "gauge_double" => ("double", Some("gauge")),
+                    "gauge_long" => ("long", Some("gauge")),
+                    "counter_double" => ("double", Some("counter")),
+                    "counter_long" => ("long", Some("counter")),
+                    "exponential_histogram" => ("exponential_histogram", Some("histogram")),
+                    "summary" => ("aggregate_metric_double", None),
+                    t => panic!("template {t}"),
+                };
+                let es_type = types.get(field.strip_prefix("metrics.").unwrap()).and_then(Value::as_array).unwrap();
+                assert_eq!((es_type[0].as_str(), es_type[1].as_str()), (Some(mapped.0), mapped.1), "{field}");
+            }
+            if let Value::Obj(o) = &mut doc {
+                o.shift_remove("_metric_names_hash");
+            }
+            got.push(format!("{} {}", action.pointer(&["create", "_index"]).and_then(Value::as_str).unwrap(), canon(&doc)));
+        }
+        expected.sort();
+        got.sort();
+        assert_eq!(got, expected);
+        // 9.5.5's answer, plus the four points it drops uncounted or writes unchecked.
+        let es_rejected = es.pointer(&["answer", "rejected"]).and_then(Value::as_i64).unwrap() as u64;
+        assert_eq!(out.rejected, es_rejected + 4);
+        let message = out.reason.unwrap();
+        for line in es.pointer(&["answer", "message"]).and_then(Value::as_str).unwrap().lines().skip(1) {
+            assert!(message.contains(line), "{line} in {message}");
+        }
+        assert!(message.starts_with(&format!("Ignored {} data points due to the following reasons:\n", out.rejected)), "{message}");
     }
 
     #[test]
-    fn exponential_histograms_and_summaries_decode_from_protobuf() {
-        let zz = |v: i64| ((v << 1) ^ (v >> 63)) as u64;
-        let packed: Vec<u8> = [1u8, 0, 2].to_vec();
-        let point = [
-            fixed64(3, T),
-            fixed64(4, 10),
-            fixed64(5, 7.5f64.to_bits()),
-            uint(6, zz(-1)),
-            fixed64(7, 3),
-            field(8, &[uint(1, zz(-2)), field(2, &packed)].concat()),
-            field(9, &[uint(1, zz(1)), uint(2, 4)].concat()),
-            fixed64(12, (-2.5f64).to_bits()),
-            fixed64(13, 6.5f64.to_bits()),
-            fixed64(14, 0.5f64.to_bits()),
-        ]
-        .concat();
-        let exp = [field(1, b"e"), field(10, &[field(1, &point), uint(2, 2)].concat())].concat();
-        let summary = [field(1, b"q"), field(11, &field(1, &[fixed64(3, T), fixed64(4, 4), fixed64(5, 10.5f64.to_bits())].concat()))].concat();
-        let out = from_protobuf(&request("lib", &[exp, summary]), 0, &mut budget()).unwrap();
-        let d = docs(&out);
-        assert_eq!((d.len(), out.rejected), (2, 0));
-        assert_eq!(
-            d[0].1.pointer(&["metrics", "e"]).map(Value::to_json).as_deref(),
-            Some(r#"{"scale":-1,"zero":{"count":3,"threshold":0.5},"negative":{"indices":[1],"counts":[4]},"positive":{"indices":[-2,0],"counts":[1,2]},"sum":7.5,"min":-2.5,"max":6.5}"#)
-        );
-        assert_eq!(d[0].0.pointer(&["create", "dynamic_templates", "metrics.e"]).and_then(Value::as_str), Some("exponential_histogram"));
-        assert_eq!(d[1].1.pointer(&["metrics", "q"]).map(Value::to_json).as_deref(), Some(r#"{"sum":10.5,"value_count":4}"#));
-        assert_eq!(d[1].0.pointer(&["create", "dynamic_templates", "metrics.q"]).and_then(Value::as_str), Some("summary"));
+    fn a_wide_key_value_list_lands_as_an_object_within_its_charge() {
+        // A gauge point whose attribute is a key-value list of 16 values of 64 KiB of `<` (what
+        // a JSON writer may escape to six bytes each): it lands as an object, under a breaker of
+        // a few times the request, with nothing built past what's charged.
+        let list: Vec<u8> = (0..16).flat_map(|i| field(1, &string_kv(&format!("k{i}"), &"<".repeat(64 * 1024)))).collect();
+        let point = [fixed64(3, T), fixed64(6, 1), field(7, &[field(1, b"labels"), field(2, &field(6, &list))].concat())].concat();
+        let body = request("lib", &[[field(1, b"g"), field(5, &field(1, &point))].concat()]);
+        let mut b = Budget::new(Reservation::new(MemoryBudget::new(6 * body.len() as u64)));
+        let out = from_protobuf(&body, 0, &mut b).unwrap();
+        let (_, doc) = &docs(&out)[0];
+        assert_eq!(doc.pointer(&["attributes", "labels"]).and_then(Value::as_object).map(|o| o.len()), Some(16));
     }
 
     #[test]
@@ -1038,5 +1182,10 @@ mod tests {
         let metric = [field(1, &[b'n'; 4096]), field(5, &points)].concat();
         let mut b = Budget::new(Reservation::new(MemoryBudget::new(256 * 1024)));
         assert!(matches!(from_protobuf(&request("lib", &[metric]), 0, &mut b), Err(Fail::Tripped(_))));
+        // A point past MAX_VALUES (buckets included) is rejected before it's built further.
+        let wide: Vec<u8> = (0..super::super::logs::MAX_VALUES + 1).flat_map(|_| 1u64.to_le_bytes()).collect();
+        let wide = [field(1, b"w"), field(9, &[field(1, &[fixed64(3, T), field(6, &wide)].concat()), uint(2, 1)].concat())].concat();
+        let out = from_protobuf(&request("lib", &[wide]), 0, &mut budget()).unwrap();
+        assert_eq!((out.accepted, out.rejected), (0, 1));
     }
 }

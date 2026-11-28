@@ -86,11 +86,14 @@ pub struct Budget {
     /// Bytes of the record being built.
     record_bytes: u64,
     record_values: usize,
+    /// Bytes of records kept past their own record ([`Budget::keep`]: metrics' documents, held
+    /// until the request's end).
+    kept: u64,
 }
 
 impl Budget {
     pub fn new(held: Reservation) -> Budget {
-        Budget { held, owed: 0, record_bytes: 0, record_values: 0 }
+        Budget { held, owed: 0, record_bytes: 0, record_values: 0, kept: 0 }
     }
 
     fn charge(&mut self, bytes: u64) -> Result<(), Fail> {
@@ -132,10 +135,19 @@ impl Budget {
         self.charge(bytes as u64)
     }
 
-    /// One data point of a group still being built was read: the next starts its own
-    /// [`MAX_VALUES`], while what both hold stays charged until [`Budget::record_done`].
-    pub(super) fn point_done(&mut self) {
+    /// The record being built is kept (a data point in a document still being built): it stays
+    /// charged until [`Budget::release_kept`], and the next record starts its own [`MAX_VALUES`].
+    pub(super) fn keep(&mut self) {
+        self.kept += std::mem::take(&mut self.record_bytes);
         self.record_values = 0;
+    }
+
+    /// What [`Budget::keep`] held is given back (its documents were written).
+    pub(super) fn release_kept(&mut self) {
+        let n = std::mem::take(&mut self.kept);
+        let from_owed = n.min(self.owed);
+        self.owed -= from_owed;
+        self.held.release(n - from_owed);
     }
 
     /// The record was written out (or rejected): its values are given back.
@@ -175,12 +187,20 @@ pub struct Batch {
     /// How many records each document holds, in order (metrics' documents group data points);
     /// empty when each holds one.
     pub weights: Vec<u64>,
+    /// The distinct reasons of the first rejections (at most [`MAX_REASONS`]).
+    pub(super) reasons: Vec<String>,
     pub(super) targets: HashSet<String>,
 }
+
+/// Distinct rejection reasons kept for an answer.
+pub(super) const MAX_REASONS: usize = 10;
 
 impl Batch {
     pub(super) fn reject(&mut self, why: String) {
         self.rejected += 1;
+        if self.reasons.len() < MAX_REASONS && !self.reasons.contains(&why) {
+            self.reasons.push(why.clone());
+        }
         self.reason.get_or_insert(why);
     }
 
@@ -441,6 +461,8 @@ pub(super) struct Context {
 pub(super) struct Rendered {
     pub(super) dataset: Option<String>,
     pub(super) namespace: Option<String>,
+    /// Its `elasticsearch.index` attribute (metrics' documents go there when it's set).
+    pub(super) index: Option<String>,
     pub(super) json: String,
 }
 
@@ -456,55 +478,21 @@ pub(super) fn render_as(mut c: Context, scope: bool, metrics: bool, budget: &mut
     let pick = |k: &str| c.attributes.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
     let dataset = pick("data_stream.dataset").map(dataset_base).filter(|d| !d.is_empty());
     let namespace = pick("data_stream.namespace").map(|n| sanitize(n, 100)).filter(|n| !n.is_empty());
+    let index = if metrics { pick("elasticsearch.index").map(str::to_string) } else { None };
     if metrics {
         dimensions(&mut c.attributes);
     }
-    let json = context_json(c, scope).to_json();
+    let json = context_json(c, scope, metrics).to_json();
     budget.ndjson(json.len())?;
     budget.record_done();
-    Ok(Rendered { dataset, namespace, json })
+    Ok(Rendered { dataset, namespace, index, json })
 }
 
-/// Attributes as metrics' documents hold them (time series dimensions), as the exporter writes
-/// them: the routing and exporter-control ones left out, and a key-value list (in an array too)
-/// written as its JSON text the way Go's `json.Marshal` prints it (keys sorted; `<`, `>`, `&`,
-/// U+2028 and U+2029 escaped), so one list sent in two orders is one series.
+/// Attributes as Elasticsearch's own OTLP endpoint writes them on metrics' documents: its
+/// routing ones (`data_stream.*`, `elasticsearch.index`) and `elasticsearch.mapping.hints` left
+/// out; a key-value list stays an object (mapped `flattened` by `otel@mappings`).
 pub(super) fn dimensions(m: &mut Map) {
-    m.retain(|k, _| {
-        !matches!(
-            k.as_str(),
-            "data_stream.type"
-                | "data_stream.dataset"
-                | "data_stream.namespace"
-                | "elasticsearch.mapping.hints"
-                | "elasticsearch.index"
-                | "elasticsearch.document_id"
-                | "elasticsearch.ingest_pipeline"
-                | "elastic.mapping.mode"
-        )
-    });
-    fn sorted(v: &Value) -> Value {
-        match v {
-            Value::Obj(o) => {
-                let mut keys: Vec<&String> = o.keys().collect();
-                keys.sort();
-                Value::Obj(keys.into_iter().map(|k| (k.clone(), sorted(&o[k.as_str()]))).collect())
-            }
-            Value::Arr(a) => Value::Arr(a.iter().map(sorted).collect()),
-            other => other.clone(),
-        }
-    }
-    fn stringify(v: &mut Value) {
-        match v {
-            Value::Obj(_) => {
-                let text = sorted(v).to_json().replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026").replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
-                *v = Value::from(text);
-            }
-            Value::Arr(a) => a.iter_mut().for_each(stringify),
-            _ => {}
-        }
-    }
-    m.values_mut().for_each(stringify);
+    m.retain(|k, _| !matches!(k.as_str(), "data_stream.type" | "data_stream.dataset" | "data_stream.namespace" | "elasticsearch.index" | "elasticsearch.mapping.hints"));
 }
 
 /// A rendered context's charge given back (another replaces it).
@@ -577,17 +565,21 @@ pub(super) fn timestamp(nanos: u64) -> String {
     chrono::DateTime::from_timestamp(secs, sub).unwrap_or_default().format("%Y-%m-%dT%H:%M:%S%.9fZ").to_string()
 }
 
-fn context_json(c: Context, scope: bool) -> Value {
+/// A context's part of its records' documents. Metrics' is Elasticsearch's own endpoint's: no
+/// `dropped_attributes_count` when it's 0, and no empty scope name.
+fn context_json(c: Context, scope: bool, metrics: bool) -> Value {
     let mut m = Map::new();
     if scope {
-        if let Some(n) = c.name {
+        if let Some(n) = c.name.filter(|n| !(metrics && n.is_empty())) {
             m.insert("name".into(), Value::from(n));
         }
-        if let Some(v) = c.version {
+        if let Some(v) = c.version.filter(|v| !(metrics && v.is_empty())) {
             m.insert("version".into(), Value::from(v));
         }
     }
-    m.insert("dropped_attributes_count".into(), Value::from(c.dropped.min(u64::from(u32::MAX))));
+    if !metrics || c.dropped > 0 {
+        m.insert("dropped_attributes_count".into(), Value::from(c.dropped.min(u64::from(u32::MAX))));
+    }
     m.insert("attributes".into(), Value::Obj(c.attributes));
     if let Some(u) = c.schema_url {
         m.insert("schema_url".into(), Value::from(u));
@@ -642,7 +634,11 @@ fn emit(out: &mut Batch, budget: &mut Budget, rec: Record, scope: &Rendered, res
 /// The data stream a document of `kind` (`logs`, `traces`) goes to, counted against
 /// [`MAX_TARGETS`]; `None` (the record rejected) past it.
 pub(super) fn admit(out: &mut Batch, kind: &str, dataset: &str, namespace: &str) -> Option<String> {
-    let index = format!("{kind}-{dataset}-{namespace}");
+    admit_index(out, format!("{kind}-{dataset}-{namespace}"))
+}
+
+/// [`admit`] for an index named outright (a metric's `elasticsearch.index`).
+pub(super) fn admit_index(out: &mut Batch, index: String) -> Option<String> {
     if !out.targets.contains(&index) {
         if out.targets.len() >= MAX_TARGETS {
             out.reject(format!("a request writes at most {MAX_TARGETS} data streams"));
