@@ -163,7 +163,7 @@ pub struct Decode {
     pub vplan: std::sync::OnceLock<Option<Arc<VPlan>>>,
     /// The keys of the rows its first stage's hash table has a candidate for, read from an
     /// index on the probed column (`scan::probe_keys`; None: not read): a row of another key
-    /// is dropped before any of its columns is read (`Pre::decode_keyed`).
+    /// is dropped before any of its columns is read (`Pre::keyed_whole`).
     pub keyed: Option<Arc<KeySet>>,
 }
 
@@ -898,7 +898,7 @@ struct Pre<'a> {
     /// The rows `decode_split` reads whole (by place in the run).
     whole: Vec<u32>,
     /// `Decode::keyed` (with it `split` is Some: `decode` goes to `decode_split`, which goes
-    /// to `decode_keyed`), and the first of its words not below the last row's key
+    /// on to `keyed_whole`), and the first of its words not below the last row's key
     /// (`KeySet::in_run`).
     keyed: Option<Arc<KeySet>>,
     kat: usize,
@@ -979,7 +979,7 @@ impl<'a> Pre<'a> {
         let agg = spec.is_some() && d.stages.is_empty();
         let join = plan.joined.clone().map(|c| (c, vec![Value::Null; d.missing.len()]));
         // (A scan that has its probe's keys' rows by key decodes through `decode_split`'s
-        // branch of `decode`, `decode_keyed`: `split` is set, of no columns.)
+        // branch of `decode`, `keyed_whole`: `split` is set, of no columns.)
         let keyed = d.keyed.clone().filter(|_| probe.is_some());
         let split = match &keyed {
             Some(_) => Some(Vec::new()),
@@ -1163,22 +1163,47 @@ impl<'a> Pre<'a> {
         self.live_set = false;
     }
 
-    /// `decode` of a scan that has the keys of the rows its probe's table has a candidate for
-    /// (`keyed`): those rows are decoded and filtered; the others are false (`DROP`) with no
-    /// column of theirs read: each has a key column the table lacks, so the probe would drop
-    /// it, and the filter raises no error (`keyed_fits`). A run without one of them, most of
-    /// a selective probe's, costs a compare of its last row's key.
+    /// `decode_split`'s first step for a scan that has the keys of the rows its probe's table
+    /// has a candidate for (`keyed`): those rows of the run, found by their own keys, into
+    /// `whole`. The others are false (`DROP`) with no column of theirs read: each has a key
+    /// column the table lacks, so the probe would drop it, and the filter raises no error
+    /// (`keyed_fits`). A run without one of them, most of a selective probe's, costs a compare
+    /// of its last row's key. (The rows found go on through `decode_split`'s second step, its
+    /// one call of `cols::decode_cols_only`: a second call left it out of line, +0.3% on the
+    /// scans that split.)
     #[inline(never)]
-    fn decode_keyed(&mut self, b: &RowBatch, rows: std::ops::Range<usize>) -> bool {
-        use super::vector::Tri;
-        let Some(set) = self.keyed.as_deref() else { return false };
+    fn keyed_whole(&mut self, b: &RowBatch, rows: std::ops::Range<usize>) {
         let n = rows.len();
         self.whole.clear();
-        set.in_run(&mut self.kat, n, |r| b.key(rows.start + r), &mut self.whole);
+        if let Some(set) = self.keyed.as_deref() {
+            set.in_run(&mut self.kat, n, |r| b.key(rows.start + r), &mut self.whole);
+        }
         KEYED_PASSED.fetch_add((n - self.whole.len()) as u64, std::sync::atomic::Ordering::Relaxed);
         self.odd.clear();
         self.odd.resize(n, false);
-        if crate::storage::cols::decode_cols_only(b, rows, &self.whole, &self.plan.need, self.types, &self.missing, &mut self.cols).is_ok() {
+    }
+
+    /// `decode` in two steps (`split`): the columns up to the probe's, then for the rows
+    /// whose key may have a candidate (or that the batch can't tell) the rest; the others
+    /// are false (`DROP`): they would be dropped by the filter or by the probe, and the
+    /// filter raises no error. False: nothing done (the first step's decode failed, or the
+    /// rows mostly have candidates: `split` dropped), `decode` reads them as before. With
+    /// `keyed` the first step is `keyed_whole`'s.
+    #[inline(never)]
+    fn decode_split(&mut self, b: &RowBatch, rows: std::ops::Range<usize>) -> bool {
+        use super::vector::Tri;
+        use crate::storage::cols::ColData;
+        let n = rows.len();
+        if self.keyed.is_some() {
+            self.keyed_whole(b, rows.clone());
+        } else {
+            let (Some(pre), Some(kc), Some(p)) = (self.split.as_deref(), self.plan.probe, self.probe) else { return false };
+            if crate::storage::cols::decode_cols(b, rows.clone(), pre, self.types, &self.missing, &mut self.cols).is_err() {
+                return false;
+            }
+            // (Rows the first step can't tell: read whole, the batch or the row path decides.)
+            self.odd.clear();
+            self.odd.resize(n, false);
             for r in &self.cols.ext {
                 self.odd[*r as usize] = true;
             }
@@ -1187,75 +1212,28 @@ impl<'a> Pre<'a> {
                     self.odd[*r as usize] = true;
                 }
             }
-        } else {
-            for &r in &self.whole {
-                self.odd[r as usize] = true;
+            self.whole.clear();
+            let t = &p.built;
+            let maybe = |x: i64| !t.int_span(x).is_some_and(|s| s.1 == 0);
+            match self.cols.cols.get(kc).and_then(Option::as_ref).map(|c| (&c.data, &c.nulls)) {
+                Some((ColData::I32(v), nulls)) => self.whole.extend((0..n as u32).filter(|&r| {
+                    let r = r as usize;
+                    self.odd[r] || (!nulls[r] && maybe(v[r] as i64))
+                })),
+                Some((ColData::I64(v), nulls)) => self.whole.extend((0..n as u32).filter(|&r| {
+                    let r = r as usize;
+                    self.odd[r] || (!nulls[r] && maybe(v[r]))
+                })),
+                _ => return false,
             }
-        }
-        self.sel.clear();
-        self.sel.extend(self.whole.iter().copied().filter(|r| !self.odd[*r as usize]));
-        self.tri.clear();
-        self.tri.resize(n, Tri::F);
-        for &r in &self.whole {
-            self.tri[r as usize] = Tri::T;
-        }
-        if let Some(f) = &self.plan.filter {
-            f.eval(&self.cols, &self.sel, &mut self.tri);
-        }
-        self.live_set = false;
-        true
-    }
-
-    /// `decode` in two steps (`split`): the columns up to the probe's, then for the rows
-    /// whose key may have a candidate (or that the batch can't tell) the rest; the others
-    /// are false (`DROP`): they would be dropped by the filter or by the probe, and the
-    /// filter raises no error. False: nothing done (the first step's decode failed, or the
-    /// rows mostly have candidates: `split` dropped), `decode` reads them as before.
-    #[inline(never)]
-    fn decode_split(&mut self, b: &RowBatch, rows: std::ops::Range<usize>) -> bool {
-        use super::vector::Tri;
-        use crate::storage::cols::ColData;
-        // (The rows that have one of the probe's keys known by their own keys: `keyed`.)
-        if self.keyed.is_some() {
-            return self.decode_keyed(b, rows);
-        }
-        let (Some(pre), Some(kc), Some(p)) = (self.split.as_deref(), self.plan.probe, self.probe) else { return false };
-        let n = rows.len();
-        if crate::storage::cols::decode_cols(b, rows.clone(), pre, self.types, &self.missing, &mut self.cols).is_err() {
-            return false;
-        }
-        // (Rows the first step can't tell: read whole, the batch or the row path decides.)
-        self.odd.clear();
-        self.odd.resize(n, false);
-        for r in &self.cols.ext {
-            self.odd[*r as usize] = true;
-        }
-        for c in self.cols.cols.iter().flatten() {
-            for (r, _) in &c.odd {
-                self.odd[*r as usize] = true;
-            }
-        }
-        self.whole.clear();
-        let t = &p.built;
-        let maybe = |x: i64| !t.int_span(x).is_some_and(|s| s.1 == 0);
-        match self.cols.cols.get(kc).and_then(Option::as_ref).map(|c| (&c.data, &c.nulls)) {
-            Some((ColData::I32(v), nulls)) => self.whole.extend((0..n as u32).filter(|&r| {
-                let r = r as usize;
-                self.odd[r] || (!nulls[r] && maybe(v[r] as i64))
-            })),
-            Some((ColData::I64(v), nulls)) => self.whole.extend((0..n as u32).filter(|&r| {
-                let r = r as usize;
-                self.odd[r] || (!nulls[r] && maybe(v[r]))
-            })),
-            _ => return false,
-        }
-        {
-            use std::sync::atomic::Ordering::Relaxed;
-            self.vp.split_seen.fetch_add(n as u64, Relaxed);
-            self.vp.split_whole.fetch_add(self.whole.len() as u64, Relaxed);
-            SPLIT_PASSED.fetch_add((n - self.whole.len()) as u64, Relaxed);
-            if !self.vp.splits() {
-                self.split = None;
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                self.vp.split_seen.fetch_add(n as u64, Relaxed);
+                self.vp.split_whole.fetch_add(self.whole.len() as u64, Relaxed);
+                SPLIT_PASSED.fetch_add((n - self.whole.len()) as u64, Relaxed);
+                if !self.vp.splits() {
+                    self.split = None;
+                }
             }
         }
         self.odd.fill(false);
