@@ -81,6 +81,10 @@ enum Planned {
     Send(Map),
 }
 
+/// One alert's planned actions (by action id), with the key its results go under and the
+/// model they render with.
+type Delivery = (String, Vec<(String, Planned)>, Value);
+
 /// What a run gives back: the `_execute` answer, and a document-level monitor's new position.
 struct Outcome {
     answer: Value,
@@ -234,7 +238,7 @@ impl Run<'_> {
     }
 
     /// Sends planned actions, [`SEND_AT_ONCE`] at a time: every alert's results in order, by key.
-    async fn deliver(&self, plans: Vec<(String, Vec<(String, Planned)>, Value)>) -> Vec<(String, Map)> {
+    async fn deliver(&self, plans: Vec<Delivery>) -> Vec<(String, Map)> {
         let mut jobs = Vec::new();
         for (key, plan, model) in &plans {
             for (aid, p) in plan {

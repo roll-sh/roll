@@ -194,7 +194,7 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
   **Difference:** a channel's URL and headers are sealed at rest and never answered in the clear:
   `GET` prints the URL as `<scheme>://<host>[:<port>]/::es_redacted::` and header values as
   `::es_redacted::` (the plugin prints them), and an update that sends them back keeps the
-  stored ones for the same scheme, host and port. Pinned by `os_alerting.json` (N_STEPS steps
+  stored ones for the same scheme, host and port. Pinned by `os_alerting.json` (63 steps
   from a fresh OpenSearch 3.9.0; the configs' `url` and `header_params` masked where roll
   redacts them). Not yet: workflows, cluster-metrics and PPL monitors, findings and comments,
   email/SNS/SES channels, the legacy destinations API, bucket-level `action_execution_policy`
