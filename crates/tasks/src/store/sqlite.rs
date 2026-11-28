@@ -149,6 +149,16 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_name ON events (name, id);
 
+-- The event log: the order events were first stored in (`Store::event_after`). A number is taken
+-- from `counters` in the transaction that inserts its event, so numbers follow commit order, and
+-- the counter's row is never deleted, so one is never given twice, whatever the sweep removes.
+CREATE TABLE IF NOT EXISTS event_log (
+    seq INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, n INTEGER NOT NULL);
+
 CREATE TABLE IF NOT EXISTS waits (
     event TEXT NOT NULL,
     key TEXT NOT NULL,
@@ -412,14 +422,25 @@ fn step_put_on(c: &Connection, step: &Step) -> Result<()> {
         Ok(())
     }
 
+/// Store an event, on the caller's transaction: a new one takes the next place in the event log
+/// with it; one stored again (its runs, its dispatched mark) keeps its place.
 fn event_put_on(c: &Connection, e: &Event) -> Result<()> {
+        let data = serde_json::to_string(e)?;
+        if c.execute("UPDATE events SET data = ?2 WHERE id = ?1", params![e.id, data])? == 1 {
+            return Ok(());
+        }
+        c.execute("INSERT INTO events (id, name, expires_at, data) VALUES (?1, ?2, ?3, ?4)", params![e.id, e.name, e.expires_at, data])?;
+        c.execute("INSERT INTO counters (name, n) VALUES ('event_seq', 1) ON CONFLICT (name) DO UPDATE SET n = n + 1", [])?;
         c.execute(
-            "INSERT INTO events (id, name, expires_at, data) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (id) DO UPDATE SET data = excluded.data",
-            params![e.id, e.name, e.expires_at, serde_json::to_string(e)?],
+            "INSERT INTO event_log (seq, id, at) SELECT n, ?1, ?2 FROM counters WHERE name = 'event_seq'",
+            params![e.id, now_ms()],
         )?;
         Ok(())
     }
+
+fn event_seq_on(c: &Connection) -> Result<u64> {
+    Ok(c.query_row("SELECT n FROM counters WHERE name = 'event_seq'", [], |r| r.get::<_, i64>(0)).optional()?.unwrap_or(0) as u64)
+}
 
 fn wait_put_on(c: &Connection, w: &Wait) -> Result<()> {
         c.execute(
@@ -749,7 +770,12 @@ impl Store for SqliteStore {
     }
 
     async fn event_put(&self, e: &Event) -> Result<()> {
-        event_put_on(&self.db(), e)
+        let db = self.db();
+        // The event and its place in the log, or neither.
+        let tx = db.unchecked_transaction()?;
+        event_put_on(&tx, e)?;
+        tx.commit()?;
+        Ok(())
     }
 
     async fn event_get(&self, id: &str) -> Result<Option<Event>> {
@@ -771,6 +797,29 @@ impl Store for SqliteStore {
             None
         };
         Ok(Page { items, cursor })
+    }
+
+    async fn event_after(&self, after: u64, limit: usize) -> Result<EventsAfter> {
+        let limit = limit.clamp(1, 1000);
+        // One connection: every number up to the counter belongs to a committed event, so what
+        // this reads is all there will ever be at or below it.
+        let db = self.db();
+        let mut stmt = db.prepare_cached(
+            "SELECT l.seq, l.at, e.data FROM event_log l JOIN events e ON e.id = l.id WHERE l.seq > ?1 ORDER BY l.seq LIMIT ?2",
+        )?;
+        let events = stmt
+            .query_map(params![i64::try_from(after).unwrap_or(i64::MAX), limit as i64], |r| {
+                Ok(Logged { seq: r.get::<_, i64>(0)? as u64, at: r.get(1)?, event: json_row(r, "data")? })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // A full page may have more behind it. A short one read to the end: the cursor moves
+        // past what the sweep deleted too.
+        let next = if events.len() == limit { events.last().map_or(after, |l| l.seq) } else { event_seq_on(&db)?.max(after) };
+        Ok(EventsAfter { events, next })
+    }
+
+    async fn event_seq(&self) -> Result<u64> {
+        event_seq_on(&self.db())
     }
 
     async fn wait_put(&self, w: &Wait) -> Result<()> {
@@ -840,6 +889,10 @@ impl Store for SqliteStore {
             [now],
         )?;
         n += tx.execute("DELETE FROM runs WHERE expires_at IS NOT NULL AND expires_at <= ?1", [now])?;
+        tx.execute(
+            "DELETE FROM event_log WHERE id IN (SELECT id FROM events WHERE expires_at IS NOT NULL AND expires_at <= ?1)",
+            [now],
+        )?;
         n += tx.execute("DELETE FROM events WHERE expires_at IS NOT NULL AND expires_at <= ?1", [now])?;
         n += tx.execute("DELETE FROM waits WHERE expires_at <= ?1", [now])?;
         n += tx.execute("DELETE FROM kv WHERE expires_at IS NOT NULL AND expires_at <= ?1", [now])?;

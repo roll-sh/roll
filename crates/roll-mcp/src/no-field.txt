@@ -17,6 +17,9 @@ POST /v1/secrets/projects/{project}/transit/{name}/verify items                 
 POST /v1/secrets/projects/{project}/transit/{name}/hmac items                      the batch form: a tool call does one, call it once per item
 POST /v1/secrets/projects/{project}/transit/{name}/hmac/verify items               the batch form: a tool call does one, call it once per item
 GET /v1/apps/events latest                                                        only the newest cursor, no events: events/poll's start from now (apps.event)
+GET /v1/tasks/events after                                                        a feed's cursor into the event log, read by roll's MCP Events (tasks.event); the tool lists newest first
+GET /v1/tasks/events latest                                                       only the event log's newest cursor, no events: a feed's start from now (tasks.event)
+GET /v1/tasks/events wait                                                         holds a feed's read until an event comes (with after); a tool answers at once
 GET /v1/apps/services/{id}/environments/{env}/deploys/{dep}/logs follow            a live stream (server-sent events): a tool answers once; call it again for newer lines
 GET /v1/apps/services/{id}/environments/{env}/logs follow                          a live stream (server-sent events): a tool answers once; call it again with since
 GET /v1/apps/services/{id}/environments/{env}/runs/{run}/logs follow               a live stream (server-sent events): a tool answers once

@@ -14,6 +14,8 @@
 //! | document        | `doc#<kind>`           | `<id>`               |
 //! | run / step      | `r#<id>`               | `r` / `s#<step>`     |
 //! | event           | `e#<id>`               | `e`                  |
+//! | event log entry | `es`                   | `<last seq, 20>`     |
+//! | event log count | `es#n`                 | `n`                  |
 //! | wait            | `w#<event>#<key>`      | `<id>`               |
 //! | usage           | `u`                    | `<day, 10>`          |
 //!
@@ -24,6 +26,21 @@
 //! the new entry before the conditional message update and remove the old one after, and
 //! readers drop entries whose message has moved past them, so a crash at any point leaves at
 //! worst a stale entry that heals itself — never a message nobody will find.
+//!
+//! **The event log** ([`Store::event_after`]). New events take the next sequence numbers in the
+//! transaction that stores them: a compare-and-set of the count, a check that the entry before
+//! exists, and one entry holding the transaction's event ids, keyed by its last number.
+//!
+//! - Numbers are dense and never given twice (the count's condition); a writer that loses the
+//!   race reads the count again.
+//! - A transaction's items become readable one by one (plain reads are read-committed), so an
+//!   entry could show before the one below it. The check on the entry before closes that: it
+//!   passes only once that entry is applied, so *when an entry is written, every entry below it
+//!   is readable or has expired*. When the entry before is missing, a transactional read of it
+//!   with the count (serializable) tells expired from not yet applied.
+//! - A reader therefore takes the newest entry it sees as its page's end, and reads what's below
+//!   it again whenever the numbers have a hole: whatever is still missing has expired. The GSIs
+//!   are no use here, as they lag.
 
 use super::*;
 use crate::ids::ulid;
@@ -33,7 +50,7 @@ use aws_sdk_dynamodb::types::{
     AttributeDefinition, AttributeValue, BillingMode, DeleteRequest, GlobalSecondaryIndex, KeySchemaElement, KeyType, KeysAndAttributes,
     Projection, ProjectionType, ReturnValue, ScalarAttributeType, Select, TimeToLiveSpecification, WriteRequest,
 };
-use aws_sdk_dynamodb::types::{Delete as TxDelete, Put as TxPut, TransactWriteItem, Update as TxUpdate};
+use aws_sdk_dynamodb::types::{ConditionCheck, Delete as TxDelete, Get as TxGet, Put as TxPut, TransactGetItem, TransactWriteItem, Update as TxUpdate};
 use object_store::{ObjectStore, ObjectStoreExt};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -62,6 +79,9 @@ pub struct DynamoStore {
     shards: u32,
     s3: Option<(Arc<dyn ObjectStore>, String)>,
     inline_max: usize,
+    /// New events of this process take their places one at a time: only writers elsewhere race
+    /// for the count.
+    sequencing: tokio::sync::Mutex<()>,
 }
 
 const LIST_SHARDS: u32 = 16;
@@ -77,6 +97,10 @@ const ORPHAN_MS: i64 = 5 * 60_000;
 const BODY_GRACE_MS: i64 = 60 * 86_400_000;
 /// Hard cap on days kept for attempts and steps that outlive their owners' expiry bookkeeping.
 const ATTEMPT_TTL_S: i64 = 30 * 86_400;
+/// The event log's partition.
+const SEQ_PK: &str = "es";
+/// Tries at the event log's next place (each lost to a writer elsewhere) before a write fails.
+const SEQ_TRIES: u32 = 40;
 
 fn s(v: impl Into<String>) -> AttributeValue {
     AttributeValue::S(v.into())
@@ -101,6 +125,44 @@ fn index_sk(due: Ms, id: &str) -> String {
 }
 fn ttl_s(ms: Ms) -> AttributeValue {
     n(ms.div_euclid(1000))
+}
+fn seq_sk(seq: u64) -> String {
+    format!("{seq:020}")
+}
+/// The event log's count: `n` the last number given, `k` how many the last transaction took.
+fn seq_count_key() -> Item {
+    key("es#n", "n")
+}
+
+/// The reasons a transaction was canceled, one per item in order (`None`: another error).
+fn canceled<R>(e: &SdkError<aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError, R>) -> Option<Vec<Option<String>>> {
+    match e.as_service_error() {
+        Some(aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError::TransactionCanceledException(c)) => {
+            Some(c.cancellation_reasons().iter().map(|r| r.code().map(String::from)).collect())
+        }
+        _ => None,
+    }
+}
+
+/// An event log entry: the events one transaction stored, numbered up to `last`.
+fn log_item(last: u64, events: &[&Event]) -> Item {
+    let mut item = key(SEQ_PK, seq_sk(last));
+    item.insert("ids".into(), AttributeValue::L(events.iter().map(|e| s(e.id.clone())).collect()));
+    item.insert("at".into(), n(now_ms()));
+    // Gone with the last of its events.
+    if let Some(x) = events.iter().map(|e| e.expires_at).collect::<Option<Vec<_>>>().and_then(|x| x.into_iter().max()) {
+        item.insert("ttl".into(), ttl_s(x));
+    }
+    item
+}
+
+/// `(seq, at, event id)` of each event in an entry.
+fn log_entries(item: &Item) -> Vec<(u64, Ms, String)> {
+    let Some(last) = get_s(item, "sk").and_then(|v| v.parse::<u64>().ok()) else { return Vec::new() };
+    let at = get_n(item, "at").unwrap_or(0);
+    let ids: Vec<&String> = item.get("ids").and_then(|v| v.as_l().ok()).map(|l| l.iter().filter_map(|v| v.as_s().ok()).collect()).unwrap_or_default();
+    let first = (last + 1).saturating_sub(ids.len() as u64);
+    ids.into_iter().enumerate().map(|(i, id)| (first + i as u64, at, id.clone())).collect()
 }
 
 fn cond_failed<E: ProvideErrorMetadata, R>(e: &SdkError<E, R>) -> bool {
@@ -147,7 +209,7 @@ impl DynamoStore {
             }
             None => None,
         };
-        let store = Self { db, table: c.table, shards: c.shards.max(1), s3, inline_max: c.inline_max.min(350 << 10) };
+        let store = Self { db, table: c.table, shards: c.shards.max(1), s3, inline_max: c.inline_max.min(350 << 10), sequencing: tokio::sync::Mutex::new(()) };
         if c.create_table {
             store.create_table().await?;
         }
@@ -345,6 +407,98 @@ impl DynamoStore {
         all.dedup();
         all.truncate(want);
         Ok(all)
+    }
+
+    /// The event log's count: `(n, k)`, the last number given and how many its transaction took.
+    async fn seq_count(&self) -> Result<(u64, u64)> {
+        let item = self.get(seq_count_key(), true).await?;
+        let get = |k: &str| item.as_ref().and_then(|i| get_n(i, k)).unwrap_or(0).max(0) as u64;
+        Ok((get("n"), get("k")))
+    }
+
+    /// Whether the event log's entry `seq` has expired: missing in one serializable read with a
+    /// count that's at or past it, so it was written and then deleted. `false` when it's there
+    /// (or the read ran into the transaction writing it): not expired, look again.
+    async fn seq_expired(&self, seq: u64) -> Result<bool> {
+        let get = |k: Item| TxGet::builder().table_name(&self.table).set_key(Some(k)).build().map(|g| TransactGetItem::builder().get(g).build());
+        let out = match self.db.transact_get_items().transact_items(get(seq_count_key())?).transact_items(get(key(SEQ_PK, seq_sk(seq)))?).send().await {
+            Ok(out) => out,
+            Err(e) if e.as_service_error().is_some_and(|e| e.is_transaction_canceled_exception()) => return Ok(false),
+            Err(e) => return Err(anyhow::anyhow!("reading the event log: {}", e.into_service_error())),
+        };
+        let items = out.responses();
+        let count = items.first().and_then(|r| r.item()).and_then(|i| get_n(i, "n")).unwrap_or(0) as u64;
+        Ok(count >= seq && items.get(1).is_some_and(|r| r.item().is_none_or(|i| i.is_empty())))
+    }
+
+    /// Commit `others` together with `events`: each event that isn't stored yet takes the next
+    /// place in the event log, in the same transaction (see the module doc); one that is keeps
+    /// its place. `Ok(false)`: a condition among `others` failed, nothing was written.
+    async fn write_sequenced(&self, others: Vec<TransactWriteItem>, events: &[&Event]) -> Result<bool> {
+        let put = |item: Item, condition: Option<&str>| -> Result<TransactWriteItem> {
+            let p = TxPut::builder().table_name(&self.table).set_item(Some(item)).set_condition_expression(condition.map(String::from)).build()?;
+            Ok(TransactWriteItem::builder().put(p).build())
+        };
+        let _one = self.sequencing.lock().await;
+        // An entry before ours that has expired: nothing to check there.
+        let mut expired = None;
+        for attempt in 0..SEQ_TRIES {
+            if attempt > 0 {
+                let most = 10u64 << attempt.min(5);
+                tokio::time::sleep(std::time::Duration::from_millis(1 + (crate::ids::random_u128() % most as u128) as u64)).await;
+            }
+            let mut fresh = Vec::with_capacity(events.len());
+            for e in events {
+                fresh.push(self.get(key(format!("e#{}", e.id), "e"), true).await?.is_none());
+            }
+            let new: Vec<&Event> = events.iter().zip(&fresh).filter(|(_, f)| **f).map(|(e, _)| *e).collect();
+            let mut items = others.clone();
+            let mut before = None;
+            let mut at = 0;
+            if !new.is_empty() {
+                (at, _) = self.seq_count().await?;
+                let last = at + new.len() as u64;
+                let mut count = TxUpdate::builder()
+                    .table_name(&self.table)
+                    .set_key(Some(seq_count_key()))
+                    .update_expression("SET n = :last, k = :k")
+                    .expression_attribute_values(":last", n(last as i64))
+                    .expression_attribute_values(":k", n(new.len() as i64));
+                count = match at {
+                    0 => count.condition_expression("attribute_not_exists(pk)"),
+                    _ => count.condition_expression("n = :at").expression_attribute_values(":at", n(at as i64)),
+                };
+                items.push(TransactWriteItem::builder().update(count.build()?).build());
+                if at > 0 && expired != Some(at) {
+                    before = Some(items.len());
+                    let check = ConditionCheck::builder().table_name(&self.table).set_key(Some(key(SEQ_PK, seq_sk(at)))).condition_expression("attribute_exists(pk)").build()?;
+                    items.push(TransactWriteItem::builder().condition_check(check).build());
+                }
+                items.push(put(log_item(last, &new), Some("attribute_not_exists(pk)"))?);
+            }
+            for (e, fresh) in events.iter().zip(&fresh) {
+                items.push(put(event_item(e)?, fresh.then_some("attribute_not_exists(pk)"))?);
+            }
+            anyhow::ensure!(items.len() <= 100, "{} writes in one group; DynamoDB takes 100", items.len());
+            let e = match self.db.transact_write_items().set_transact_items(Some(items)).send().await {
+                Ok(_) => return Ok(true),
+                Err(e) => e,
+            };
+            let Some(reasons) = canceled(&e) else { return Err(anyhow::anyhow!("writing a group: {}", e.into_service_error())) };
+            let failed = |i: usize| reasons.get(i).is_some_and(|r| r.as_deref() == Some("ConditionalCheckFailed"));
+            if (0..others.len()).any(failed) {
+                return Ok(false);
+            }
+            // Ours to settle: a writer elsewhere took the place (or stored the event), a
+            // transaction on these items is under way, or the entry before isn't there.
+            if !reasons.iter().flatten().any(|r| matches!(r.as_str(), "ConditionalCheckFailed" | "TransactionConflict")) {
+                return Err(anyhow::anyhow!("writing a group: {}", e.into_service_error()));
+            }
+            if before.is_some_and(failed) && self.seq_expired(at).await? {
+                expired = Some(at);
+            }
+        }
+        anyhow::bail!("the event log is busy: {SEQ_TRIES} tries at its next place were lost to other writers")
     }
 
     async fn put_body(&self, id: &str, body: &[u8], expires_at: Ms) -> Result<()> {
@@ -584,7 +738,7 @@ impl Store for DynamoStore {
                 Write::Doc { kind, id, value, expect } => self.doc_put(kind, id, value, *expect).await,
                 Write::NewRun(run) => self.run_put(run, Expect::Absent).await,
                 Write::Step(step) => self.step_put(step).await.map(|_| true),
-                Write::Event(e) => self.event_put(e).await.map(|_| true),
+                Write::Event(e) => self.write_sequenced(Vec::new(), &[e]).await,
                 Write::Wait(wait) => self.wait_put(wait).await.map(|_| true),
                 Write::Msg { message, body } => {
                     let item = self.msg_insert_parts(message, body).await?;
@@ -601,6 +755,7 @@ impl Store for DynamoStore {
             Ok(TransactWriteItem::builder().put(p).build())
         };
         let mut items = Vec::with_capacity(writes.len());
+        let mut events = Vec::new();
         for w in writes {
             items.push(match w {
                 Write::Kv { key: k, value, expect, expires_at } => {
@@ -641,19 +796,21 @@ impl Store for DynamoStore {
                 Write::Msg { message, body } => put(self.msg_insert_parts(message, body).await?, Some("attribute_not_exists(pk)"))?,
                 Write::NewRun(run) => put(run_item(run, 1)?, Some("attribute_not_exists(pk)"))?,
                 Write::Step(step) => put(step_item(step)?, None)?,
-                Write::Event(e) => put(event_item(e)?, None)?,
+                Write::Event(e) => {
+                    events.push(e);
+                    continue;
+                }
                 Write::Wait(wait) => put(wait_item(wait)?, None)?,
             });
+        }
+        if !events.is_empty() {
+            return self.write_sequenced(items, &events).await;
         }
         anyhow::ensure!(items.len() <= 100, "{} writes in one group; DynamoDB takes 100", items.len());
         match self.db.transact_write_items().set_transact_items(Some(items)).send().await {
             Ok(_) => Ok(true),
             Err(e) => {
-                let failed = matches!(
-                    e.as_service_error(),
-                    Some(aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError::TransactionCanceledException(c))
-                        if c.cancellation_reasons().iter().any(|r| r.code() == Some("ConditionalCheckFailed"))
-                );
+                let failed = canceled(&e).is_some_and(|reasons| reasons.iter().flatten().any(|r| r == "ConditionalCheckFailed"));
                 if failed { Ok(false) } else { Err(anyhow::anyhow!("writing a group: {}", e.into_service_error())) }
             }
         }
@@ -1240,9 +1397,13 @@ impl Store for DynamoStore {
     }
 
     async fn event_put(&self, e: &Event) -> Result<()> {
-        let item = event_item(e)?;
-        self.db.put_item().table_name(&self.table).set_item(Some(item)).send().await?;
-        Ok(())
+        // Mostly an event stored again (its runs, its dispatched mark): one write, its place in
+        // the event log kept. A new one takes its place.
+        match self.db.put_item().table_name(&self.table).set_item(Some(event_item(e)?)).condition_expression("attribute_exists(pk)").send().await {
+            Ok(_) => Ok(()),
+            Err(err) if cond_failed(&err) => self.write_sequenced(Vec::new(), &[e]).await.map(|_| ()),
+            Err(err) => Err(anyhow::anyhow!("storing event {}: {}", e.id, err.into_service_error())),
+        }
     }
 
     async fn event_get(&self, id: &str) -> Result<Option<Event>> {
@@ -1273,6 +1434,83 @@ impl Store for DynamoStore {
             None
         };
         Ok(Page { items, cursor })
+    }
+
+    async fn event_after(&self, after: u64, limit: usize) -> Result<EventsAfter> {
+        let limit = limit.clamp(1, 1000);
+        let page = |from: u64, to: u64, most: Option<i32>, start: Option<Item>| {
+            self.db
+                .query()
+                .table_name(&self.table)
+                .consistent_read(true)
+                .key_condition_expression("pk = :pk AND sk BETWEEN :from AND :to")
+                .expression_attribute_values(":pk", s(SEQ_PK))
+                .expression_attribute_values(":from", s(seq_sk(from)))
+                .expression_attribute_values(":to", s(seq_sk(to)))
+                .set_limit(most)
+                .set_exclusive_start_key(start)
+                .send()
+        };
+        // Entries are keyed by their last number, so the one that holds `after + 1` is in.
+        let Some(from) = after.checked_add(1) else { return Ok(EventsAfter { events: Vec::new(), next: after }) };
+        let mut entries = page(from, u64::MAX, Some(limit as i32), None).await?.items.unwrap_or_default();
+        let Some(end) = entries.last().and_then(|i| get_s(i, "sk")).and_then(|v| v.parse::<u64>().ok()) else {
+            return Ok(EventsAfter { events: Vec::new(), next: after });
+        };
+        // `end` was written with every entry below it readable or expired. A hole in what came
+        // back is an expired entry, or one this read passed just before it showed: read up to
+        // `end` again, and what's still missing has expired.
+        let mut expect = from;
+        let whole = entries.iter().all(|i| {
+            let seqs = log_entries(i);
+            let follows = seqs.first().is_some_and(|(first, ..)| *first <= expect);
+            expect = seqs.last().map_or(expect, |(last, ..)| last + 1);
+            follows
+        });
+        if !whole {
+            entries.clear();
+            let mut start = None;
+            loop {
+                let resp = page(from, end, None, start.take()).await?;
+                entries.extend(resp.items.unwrap_or_default());
+                match resp.last_evaluated_key {
+                    Some(k) if !k.is_empty() => start = Some(k),
+                    _ => break,
+                }
+            }
+        }
+        let mut found: Vec<(u64, Ms, String)> = entries.iter().flat_map(log_entries).filter(|(seq, ..)| *seq > after).collect();
+        // A page cut short ends at its last event; a whole one at `end`.
+        let next = if found.len() > limit { found[limit - 1].0 } else { end };
+        found.truncate(limit);
+        let fetched = self.batch_get(found.iter().map(|(_, _, id)| key(format!("e#{id}"), "e")).collect(), true).await?;
+        let mut by_id: HashMap<String, Event> = HashMap::new();
+        for item in &fetched {
+            let e: Event = decode(item)?;
+            by_id.insert(e.id.clone(), e);
+        }
+        // An entry can outlive its event by a moment (they expire together, deleted one by one).
+        let events = found.into_iter().filter_map(|(seq, at, id)| Some(Logged { seq, at, event: by_id.remove(&id)? })).collect();
+        Ok(EventsAfter { events, next })
+    }
+
+    async fn event_seq(&self) -> Result<u64> {
+        // The newest entry that shows (everything below it is readable), or the place before
+        // the count's last transaction when its entry doesn't show yet or has expired.
+        let (count, took) = self.seq_count().await?;
+        let newest = self
+            .db
+            .query()
+            .table_name(&self.table)
+            .consistent_read(true)
+            .scan_index_forward(false)
+            .limit(1)
+            .key_condition_expression("pk = :pk")
+            .expression_attribute_values(":pk", s(SEQ_PK))
+            .send()
+            .await?;
+        let shown = newest.items().first().and_then(|i| get_s(i, "sk")).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        Ok(shown.max(count.saturating_sub(took)))
     }
 
     async fn wait_put(&self, w: &Wait) -> Result<()> {
@@ -1359,7 +1597,7 @@ mod tests {
             eprintln!("skipping: set ROLL_TASKS_E2E_DYNAMO=http://127.0.0.1:8000");
             return;
         };
-        let store = super::DynamoStore::connect(super::DynamoConfig {
+        let config = super::DynamoConfig {
             table: format!("roll-tasks-conformance-{}", crate::ids::ulid()),
             endpoint: Some(endpoint),
             region: Some("us-east-1".into()),
@@ -1368,9 +1606,27 @@ mod tests {
             s3_endpoint: None,
             inline_max: 32 << 10,
             create_table: true,
-        })
-        .await
-        .unwrap();
-        super::super::conformance::run(std::sync::Arc::new(store)).await;
+        };
+        let raw = std::sync::Arc::new(super::DynamoStore::connect(config.clone()).await.unwrap());
+        let store: std::sync::Arc<dyn super::Store> = raw.clone();
+        super::super::conformance::run(store.clone()).await;
+        // Two processes on the table: their writers race for the event log's next place.
+        let other: std::sync::Arc<dyn super::Store> = std::sync::Arc::new(super::DynamoStore::connect(config).await.unwrap());
+        super::super::conformance::event_log(&[store.clone(), other], &crate::ids::ulid()).await;
+
+        // An expired entry (deleted here, as TTL does) holds up neither the next writer, whose
+        // check of the entry before fails, nor a reader, which finds a hole below a newer entry.
+        let end = store.event_seq().await.unwrap();
+        let before = store.event_after(end - 4, 10).await.unwrap().events;
+        let newest = raw.get(super::key(super::SEQ_PK, super::seq_sk(end)), true).await.unwrap().unwrap();
+        let gone: Vec<u64> = super::log_entries(&newest).into_iter().map(|(seq, ..)| seq).collect();
+        raw.delete(super::key(super::SEQ_PK, super::seq_sk(end))).await.unwrap();
+        let e = super::Event { id: crate::ids::new_id("evt"), name: "after-a-hole".into(), dedup_id: None, data: serde_json::json!({}), user: None, ts: 1, runs: vec![], expires_at: None, undispatched: false };
+        store.event_put(&e).await.unwrap();
+        let page = store.event_after(end - 4, 10).await.unwrap();
+        let mut want: Vec<(u64, String)> = before.iter().filter(|l| !gone.contains(&l.seq)).map(|l| (l.seq, l.event.id.clone())).collect();
+        want.push((end + 1, e.id));
+        assert_eq!(page.events.iter().map(|l| (l.seq, l.event.id.clone())).collect::<Vec<_>>(), want);
+        assert_eq!(page.next, end + 1);
     }
 }
