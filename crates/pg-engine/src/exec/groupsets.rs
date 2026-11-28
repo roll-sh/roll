@@ -462,9 +462,14 @@ struct Phases {
     pi: usize,
     sorted: Sorted,
     next: Option<ExtSort>,
-    /// The phase's sets' running groups, and the last row's (normalised) grouping values.
+    /// The phase's sets' running groups; the row's grouping values and the last row's
+    /// compared ones (two vectors, swapped a row: none made), once the phase has a row.
     cur: Vec<Option<Group>>,
-    prev: Option<Vec<Value>>,
+    full: Vec<Value>,
+    prev: Vec<Value>,
+    has_prev: bool,
+    /// A collation normalises a key (`colls`).
+    nondet: bool,
     ready: VecDeque<Row>,
     /// The input's column types, and the columns the aggregates read (the others count as
     /// NULLs in a sort's tuple).
@@ -518,6 +523,7 @@ impl GroupingSetsNode {
             let full = eval_all(&self.groups, &row, ctx)?.into_boxed_slice();
             items.push(Held { row, full });
         }
+        let nondet = self.colls.iter().any(Option::is_some);
         let mut out = Vec::new();
         for (chain, cols) in &rollup_chains(&self.sets) {
             let keys: Vec<SortKey> = cols
@@ -539,12 +545,25 @@ impl GroupingSetsNode {
                 return Err(e);
             }
             let mut cur: Vec<Option<Group>> = (0..chain.len()).map(|_| None).collect();
-            let mut prev: Option<Vec<Value>> = None;
-            for Held { row, full } in &items {
+            // (A row is compared with the one before it over their grouping values where
+            // they lie: no key vector made and freed a row. That pair of an allocation and a
+            // free a row took the allocator's slow path whenever the block size's page was
+            // nearly full, which follows what earlier statements left: the sorted query read
+            // 2-4% more after hashed ones. Normalised keys, under a normalising collation,
+            // are still made a row.)
+            let mut last: Option<Vec<Value>> = None;
+            for i in 0..items.len() {
                 ctx.check()?;
-                let hk = group_key(full, &self.colls);
-                self.phase_row(chain, cols, &mut cur, prev.as_deref(), &hk, full, row, &mut out, ctx)?;
-                prev = Some(hk);
+                let Held { row, full } = &items[i];
+                let norm = nondet.then(|| group_key(full, &self.colls));
+                let (prev, hk): (Option<&[Value]>, &[Value]) = match &norm {
+                    Some(n) => (last.as_deref(), &n[..]),
+                    None => (i.checked_sub(1).map(|j| &items[j].full[..]), &full[..]),
+                };
+                self.phase_row(chain, cols, &mut cur, prev, hk, full, row, &mut out, ctx)?;
+                if norm.is_some() {
+                    last = norm;
+                }
             }
             self.phase_end(chain, &mut cur, &mut out, ctx)?;
         }
@@ -642,7 +661,10 @@ impl GroupingSetsNode {
             sorted: Sorted::default(),
             next: None,
             cur: Vec::new(),
-            prev: None,
+            full: Vec::with_capacity(self.groups.len()),
+            prev: Vec::with_capacity(self.groups.len()),
+            has_prev: false,
+            nondet: self.colls.iter().any(Option::is_some),
             ready: VecDeque::new(),
             types,
             mask,
@@ -686,10 +708,20 @@ impl GroupingSetsNode {
             match p.sorted.next(ctx)? {
                 Some(row) => {
                     ctx.check()?;
-                    let full = eval_all(&self.groups, &row, ctx)?;
-                    let hk = group_key(&full, &self.colls);
-                    self.phase_row(chain, cols, &mut p.cur, p.prev.as_deref(), &hk, &full, &row, &mut p.ready, ctx)?;
-                    p.prev = Some(hk);
+                    p.full.clear();
+                    for g in &self.groups {
+                        p.full.push(eval(g, &row, ctx)?);
+                    }
+                    let norm = p.nondet.then(|| group_key(&p.full, &self.colls));
+                    let hk: &[Value] = norm.as_deref().unwrap_or(&p.full);
+                    let prev = p.has_prev.then_some(&p.prev[..]);
+                    self.phase_row(chain, cols, &mut p.cur, prev, hk, &p.full, &row, &mut p.ready, ctx)?;
+                    // (The row's compared values are the last row's now.)
+                    match norm {
+                        Some(n) => p.prev = n,
+                        None => std::mem::swap(&mut p.prev, &mut p.full),
+                    }
+                    p.has_prev = true;
                     if let Some(n) = p.next.as_mut() {
                         n.put(row, None, ctx)?;
                     }
@@ -701,7 +733,7 @@ impl GroupingSetsNode {
                             p.sorted = sort.finish(ctx)?.0;
                             p.pi += 1;
                             p.cur = (0..p.chains[p.pi].0.len()).map(|_| None).collect();
-                            p.prev = None;
+                            p.has_prev = false;
                             p.next = p.chains.get(p.pi + 1).map(|(_, c)| self.sorter(c, &p.types, &p.mask, ctx));
                         }
                         None => p.done = true,
