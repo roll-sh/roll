@@ -76,8 +76,11 @@ GET of the same path takes that answer instead of asking again.
 - An early answer never asks for sign-in. If it failed, the page's own call goes to the network as
   usual.
 
-The routes that use it are Redis, NoSQL and search (list and database), Postgres (`/databases`)
-and Code.
+Every client goes through one wrapper, `viaEarly`: `roll-api.ts`'s `call` (Redis, NoSQL, search,
+Postgres, streams), roll code's, queues' (`prefetchQueues`) and tasks' (`prefetchTasks`). The
+routes that use it are Redis, NoSQL and search (list and database), Postgres (`/databases`), Code,
+streams, the queues overview and tasks. Storage isn't one of them yet: its calls depend on the
+console session, which can change between a hover and a click.
 
 Measured on a production build with every API call delayed 400 ms (Redis database page, two runs
 each):
@@ -129,8 +132,8 @@ draws the first frame, so the logo is there in the server's HTML.
 Ranked by what a person notices first. The top item is in progress.
 
 1. **Page-shaped skeletons** (#1340): the figures and list of a product's page, a database's page.
-2. **Prefetch for the rest:** streams, queues, tasks (#1338's follow-up), then storage (key the
-   held answers by its console session too) and the secrets page's first reads.
+2. **Prefetch for the rest:** storage (key the held answers by its console session too) and the
+   secrets page's first reads.
 3. **Product detail tabs:** the remaining tab-level "Loading…" lines, page by page as each
    product's thread touches them.
 4. **The canvas prompt bar and the thread composer:** check that they line up with the
