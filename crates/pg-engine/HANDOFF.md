@@ -16949,6 +16949,88 @@ Harness: `~/.cache/a328/bench` (`stmt.sh`: per-statement cells, custom against g
 `prof.sh`: an LBR profile of one cell; `oltp.sh` from 322 with `PCM=<plan_cache_mode>`), the probe test and
 its trace prints in `~/.cache/a328/patches/` (`a328_probe.rs`, `probe-trace2.patch`; not for landing).
 
+## Short write transactions, round 23: a range read's newer versions at about a row's cost (agent 352)
+
+BENCH "Short write transactions, round 23" has the counts. Probe: `~/.cache/a352/a352_probe.rs` (306 / 322 /
+327's as an integration test, kept out of the tree: a 400,000-row table in L1, newer versions of n of every
+1,000 rows of 64 probed ranges left in one L0 file, the memtable, both, three L0 files, three L0 files and the
+memtable; raw range reads through `fill_batch`, user instructions a read on the reading thread, a hash of the
+keys and values read; `build.sh` / `run-probe.sh` / `prof.sh` / `profagg.py` beside it).
+
+### The design, written before the code
+
+**Where a newer version's instructions go on the head** (`724d778db`, verify build, in process; a plain row
+is 223: 118 in the run loop, the rest its key's copy into the batch, which this build calls out of line).
+By symbol, a 1,000-row read with 30 newer versions against none:
+
+| | one L0 file (+35.1k) | the memtable (+60.2k) |
+|---|---|---|
+| the run loop's rows through its stop-checking instance, every row of a block that holds a newer version | +19.0k (19 a row) | +16-19k |
+| `take` at each stop (`Side::take` / `Overlay::take`) | 10.9k (363 each) | 6.0k (200 each) |
+| `zip_rows` tried after each short run | 3.1k | - |
+| `run_into`, `run_rows`' choice of instance, `Side::stop` / `Overlay::stop`, `Scan::side` | 7.3k | 4.1k |
+| the memtable's entries read: the skip list's steps (an epoch pin and a reference count each) | - | 7.5k (250 each) |
+| each entry's key in an allocation of its own, its value's reference counted twice, the buffer's queue | - | ~16k (malloc / free, memcpy, `Bytes` clones and drops, `VecDeque`) |
+| the list (`Overlay::push`, `finish`, `gather` / `ungather` in `fill_batch_rows`) | - | 6.9k |
+
+So a newer version costs 1.2k (30 of 1,000 rows, one L0 file) to 3.7k (10 of 1,000, three L0 files and the
+memtable) here, and up to 7k in a 100-row read. None of it is inherent in merging sorted sources:
+
+1. **The stop is checked at every row of the block.** The run compares each key it makes with the next
+   newer key (14-19 instructions a row, ~65 rows a block: ~1.2k for one newer version in a block). Both
+   earlier attempts to skip it (322's restart-bounded run, 327's seek to the stop) ran the block as two or
+   more runs, and a run's setting up and its end (the position's key made again, `Block::step`'s decode)
+   cost more than the checks they saved.
+2. **`take` is a call that copies the stop three times** (56-byte keys into an `Option` of a tuple, through
+   `stop_w` / `stop_in`), compares with the scan's end three times (`live`), and asks the batch for its last
+   key: 200-360 instructions for what is one key compare, one push and one step.
+3. **The memtable's entries are copied one allocation each**, then copied again into the list.
+4. **Several sources go through the list**: read once into it, stepped again after (`ungather`), merged by
+   `finish` whether or not they overlap.
+
+**What replaces it.**
+
+1. *One run, its stops known ahead* (`Block::run_rows_to`'s stop instance): the block's restart words say
+   which restart interval the stop's key falls in (`Block::below_stop`: the restart before it, checked once
+   against the stop: ~40 instructions a stop). Every entry up to that restart's is below the stop, so the
+   loop runs them as the stop-free loop does, behind one index compare (`i < lim`, 2 instructions a row), and
+   compares keys only inside the stop's interval (at most 16 entries, 8 on average). After a stop is taken
+   the next stop's `lim` is found the same way and the same loop goes on: no second run, nothing set up
+   again. The range's last block (its stop the scan's end) goes the same way, with or without newer versions.
+2. *`take` in the loop for the two cases that matter* (a visible newer version of the row the run is on: the
+   row pushed from the other source, the run's entry passed; a visible row of a key the run doesn't hold:
+   pushed, the run's entry compared again), on a stop kept as a key in place, not copied; the rest (a version
+   past the snapshot, an older version, a deletion, the limit) out of line as now.
+3. *The other sources read where they are, any number of them* (`sst::Sides`, replacing the list for memtables
+   and several files): a file's block through a position of its own (`ZipSide`, as 327's `Side`), a memtable's
+   entries from its buffer by index; the smallest head kept as the stop, picked again only when the source it
+   came from moves (k - 1 compares of keys in fixed buffers; one L0 file: none). Each source is left where the
+   run stopped reading it: nothing stepped twice, no list, no merge of lists.
+4. *A memtable's buffer without an allocation per entry* (`Cursor::Mem`): keys in one byte buffer, values
+   referenced once and moved into the batch when taken, the skip list read under one epoch pin a fill (the
+   steps' own pins then nest: no fence each).
+5. *No zip tried* while the other sources' entries come one to many rows (`zip_ok` set by the patched run's
+   rows per stop, not by a run cut short at a stop).
+
+**Expected cost of a newer version** (verify build, in process, instructions; a plain row 223):
+
+| | now | expected |
+|---|---|---|
+| finding the stop's place: checks over the block / `below_stop` + ~8 checked rows | ~1,200 (one to a block) | 40 + 8 x 12 = ~140 |
+| `take`: compare, push, pass the run's entry | 200-360 | ~80 |
+| the other source's step (a file's entry decoded; a memtable's buffer index) | in `take` / 60-80 twice | 50 / 15 |
+| picking the next stop among k sources | the list's merge, ~80 an entry | 15 x (k - 1) |
+| a memtable's entry into its buffer (skip list step, key bytes, value reference) | ~800 | ~150 |
+| **one L0 file** | 1.2-1.7k | **~270** (1.2 rows) |
+| **the memtable** | 2.2-2.7k | **~400** (1.8 rows) |
+| **three L0 files and the memtable** | 2.6-3.7k | **~450** (2 rows) |
+
+Per read that meets any newer version, once: the sources' positions made and handed back, the merge ranked
+again: ~300-500 expected (now 2-7k), which is what a 100-row read with one newer version will show.
+Not addressed by this design: what each further L0 file costs a read that finds nothing of its range in it
+(its cursor, block and seek: ~3k a file a read here); what the executor does with an updated row at the
+server (322: `count_row`), which the server pairs will show.
+
 ## Short write transactions, round 22: the estimate's change records were never restored (agent 341)
 
 **Item 1: what recovery does with the change records.** Both of the brief's possibilities were half
