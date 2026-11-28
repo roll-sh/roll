@@ -7839,6 +7839,7 @@ dependencies = [
  "roll-accounts",
  "roll-auth",
  "roll-cluster",
+ "roll-dns-update",
  "roll-edge",
  "roll-gateway",
  "roll-intercept",
