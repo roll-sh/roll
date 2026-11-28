@@ -113,6 +113,9 @@ pub enum Stored<'a> {
     Row(Row),
 }
 
+/// `Node::each_keyed`'s taker of the rows its filter leaves out: the key and the row as stored.
+pub type Rest<'a> = &'a mut dyn FnMut(&[u8], Option<&[u8]>) -> Result<()>;
+
 /// A running plan node.
 pub trait Node {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>>;
@@ -138,8 +141,11 @@ pub trait Node {
     /// filter decided over the stored values, nothing out of line), else decoded as `next`
     /// makes it (`Stored::Row`, the key after the columns). A plain sequential scan with its
     /// key, under a DELETE (`DeleteNode`'s batches). None: this node can't, and nothing was
-    /// read.
-    fn each_keyed(&mut self, _f: &mut dyn FnMut(&[u8], Stored<'_>) -> Result<()>, _ctx: &ExecCtx) -> Result<Option<()>> {
+    /// read. `rest` (when given) gets every other row the scan read, with its key and as
+    /// stored (None: one it can't give so, or a scan that isn't of all the table's rows in
+    /// key order): the rows the statement leaves, for a writer of the table's file
+    /// (`storage::rewrite`).
+    fn each_keyed(&mut self, _f: &mut dyn FnMut(&[u8], Stored<'_>) -> Result<()>, _rest: Option<Rest<'_>>, _ctx: &ExecCtx) -> Result<Option<()>> {
         Ok(None)
     }
 
