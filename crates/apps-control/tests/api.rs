@@ -547,6 +547,121 @@ async fn traces_sent_by_instances_read_back() {
     assert_eq!(got, want);
 }
 
+/// A service with `run.profiling`, live: its id, its production environment on the API, where
+/// its instances push (their `ROLL_PROFILE_URL`, as a path on the apps listener) and the live
+/// deployment.
+async fn profiled(w: &World) -> (String, String, String, String) {
+    let (svc, _) = image_service(w, "api", json!({"port": 80, "profiling": true})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"FAKE_ECHO": "ROLL_PROFILE_URL,ROLL_DEPLOYMENT"}}))).await;
+    let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+    let d = settled(w, &id, "production", d["id"].as_str().unwrap()).await;
+    let (_, body) = visit_deployment(w, &host(&svc["environments"][0]["url"]), d["id"].as_str().unwrap()).await;
+    let url = body["vars"]["ROLL_PROFILE_URL"].as_str().unwrap_or_else(|| panic!("{body}")).trim_start_matches("http://127.0.0.1:7070").to_string();
+    let dep = body["vars"]["ROLL_DEPLOYMENT"].as_str().unwrap().to_string();
+    (id, base, url, dep)
+}
+
+/// Continuous profiling (`run.profiling`, Cloud Profiler's): instances get a sealed
+/// `ROLL_PROFILE_URL` (the apps listener, the environment's instance token); the pprof they push
+/// there reads back merged, as a flamegraph, by deployment and as a pprof again. Another token is
+/// a 404, and it isn't on the API.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn profiles_pushed_by_instances_read_back_merged() {
+    use apps_control::pprof::{self, Kind, Stacks};
+    let w = world().await;
+    let (_, base, url, dep) = profiled(&w).await;
+    let (_, values) = call(&w.api, "GET", &format!("{base}/variables/values"), None).await;
+    assert!(values.get("ROLL_PROFILE_URL").is_none(), "sealed: {values}");
+    let profile = |stacks: &[(&[&str], i64)]| {
+        let mut s = Stacks::default();
+        for (frames, v) in stacks {
+            s.add(frames.iter().copied(), *v);
+        }
+        pprof::encode(Kind::Cpu, &s, 1)
+    };
+    let post = |path: String, body: Vec<u8>| {
+        let public = w.public.clone();
+        async move { public.oneshot(Request::builder().method("POST").uri(path).header("host", "anything.example").body(Body::from(body)).unwrap()).await.unwrap().status() }
+    };
+    assert_eq!(post(format!("{url}?deployment={dep}&instance=a"), profile(&[(&["main", "handle"], 5), (&["main", "handle", "parse"], 7)])).await, StatusCode::OK);
+    assert_eq!(post(format!("{url}?deployment=dep_older&instance=b"), profile(&[(&["main", "handle", "parse"], 3)])).await, StatusCode::OK);
+    let wrong = format!("{}/rlr_nope", url.rsplit_once('/').unwrap().0);
+    assert_eq!(post(wrong, profile(&[(&["main"], 1)])).await, StatusCode::NOT_FOUND);
+    assert_eq!(post(url.clone(), b"not a pprof".to_vec()).await, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&w.api, "POST", &url, Some(json!({}))).await.0, StatusCode::NOT_FOUND, "not on the API");
+    // Merged across both: main 15, handle 5 of its own, parse 10.
+    let (st, fg) = call(&w.api, "GET", &format!("{base}/profiles?type=cpu&minutes=60"), None).await;
+    assert_eq!((st, fg["profiles"].as_u64(), fg["unit"].as_str(), fg["flamegraph"]["total"].as_i64()), (StatusCode::OK, Some(2), Some("nanoseconds"), Some(15)), "{fg}");
+    let handle = &fg["flamegraph"]["children"][0]["children"][0];
+    assert_eq!((handle["name"].as_str(), handle["self"].as_i64(), handle["children"][0]["name"].as_str(), handle["children"][0]["self"].as_i64()), (Some("handle"), Some(5), Some("parse"), Some(10)), "{fg}");
+    let mut seen: Vec<String> = fg["deployments"].as_array().unwrap().iter().filter_map(|d| d["deployment"].as_str().map(str::to_string)).collect();
+    seen.sort();
+    let mut want = vec![dep.clone(), "dep_older".to_string()];
+    want.sort();
+    assert_eq!(seen, want, "{fg}");
+    let (_, one) = call(&w.api, "GET", &format!("{base}/profiles?deployment={dep}"), None).await;
+    assert_eq!((one["profiles"].as_u64(), one["flamegraph"]["total"].as_i64()), (Some(1), Some(12)), "{one}");
+    assert_eq!(call(&w.api, "GET", &format!("{base}/profiles?type=heap"), None).await.1["profiles"], json!(0));
+    // The same merge as a pprof, for `go tool pprof`.
+    let (st, raw) = call_raw(&w.api, "GET", &format!("{base}/profiles?format=pprof")).await;
+    assert_eq!(st, StatusCode::OK);
+    let (kind, merged) = pprof::decode(&raw).unwrap();
+    assert_eq!((kind, merged.total()), (Kind::Cpu, 15));
+}
+
+/// What the agents roll builds in really send, replayed with their own headers (recorded once
+/// from `@datadog/pprof` 5.20.1 under roll's push loop and from `pyroscope-io` 1.4.0, each
+/// profiling a few lines of app: `tests/fixtures/profiles/`): Node's CPU and heap pprofs and
+/// Python's gzip'd Pyroscope push are kept and read back with the app's own frames, CPU time
+/// added up and heap in use averaged over its snapshots. With `run.profiling` off, or the
+/// service deleted, the same push is a 404.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_agents_own_pushes_read_back() {
+    let w = world().await;
+    let (id, base, url, _) = profiled(&w).await;
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/profiles");
+    let recorded: Value = serde_json::from_slice(&std::fs::read(fixtures.join("requests.json")).unwrap()).unwrap();
+    let replay = |r: &Value| {
+        // As recorded, but for where it's sent: this environment's address, not the recorder's.
+        let path = r["url"].as_str().unwrap().replace("/_roll/profiles/svc_rec/production/rlr_rec", &url);
+        let mut req = Request::builder().method(r["method"].as_str().unwrap()).uri(path).header("host", "anything.example");
+        for h in r["headers"].as_array().unwrap() {
+            let (name, value) = (h[0].as_str().unwrap(), h[1].as_str().unwrap());
+            if !name.eq_ignore_ascii_case("host") {
+                req = req.header(name, value);
+            }
+        }
+        let body = std::fs::read(fixtures.join(r["body"].as_str().unwrap())).unwrap();
+        let public = w.public.clone();
+        async move { public.oneshot(req.body(Body::from(body)).unwrap()).await.unwrap().status() }
+    };
+    let of = |body: &str| recorded.as_array().unwrap().iter().find(|r| r["body"] == body).unwrap_or_else(|| panic!("no {body}")).clone();
+    let (cpu, heap, python) = (of("node-cpu.pb.gz"), of("node-heap.pb.gz"), of("python-push.bin"));
+    assert_eq!(python["headers"].as_array().unwrap().iter().find(|h| h[0] == "content-encoding").map(|h| h[1].clone()), Some(json!("gzip")), "Pyroscope's client gzips its request");
+    for r in [&cpu, &python, &heap, &heap] {
+        assert_eq!(replay(r).await, StatusCode::OK, "{}", r["body"]);
+    }
+    // Node's and Python's CPU profiles, merged: each app's hot function is there by name.
+    let (_, fg) = call(&w.api, "GET", &format!("{base}/profiles?type=cpu"), None).await;
+    assert_eq!((fg["profiles"].as_u64(), &fg["deployments"]), (Some(2), &json!([{"deployment": "dep_rec", "profiles": 2}])), "{fg}");
+    let frames = fg["flamegraph"].to_string();
+    assert!(frames.contains("parseOrders") && frames.contains("parse_orders") && fg["flamegraph"]["total"].as_i64() > Some(1_000_000_000), "{fg}");
+    // The heap snapshot sent twice is still one heap's worth in use.
+    let one = apps_control::pprof::decode(&std::fs::read(fixtures.join("node-heap.pb.gz")).unwrap()).unwrap().1.total();
+    let (_, fg) = call(&w.api, "GET", &format!("{base}/profiles?type=heap"), None).await;
+    assert!(one > 0);
+    assert_eq!((fg["profiles"].as_u64(), fg["unit"].as_str(), fg["flamegraph"]["total"].as_i64()), (Some(2), Some("bytes"), Some(one)), "{fg}");
+    // Profiling turned off: its instances' pushes are refused, as a deleted service's are.
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"profiling": false}}))).await;
+    assert_eq!(replay(&cpu).await, StatusCode::NOT_FOUND);
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"profiling": true}}))).await;
+    assert_eq!(replay(&cpu).await, StatusCode::OK);
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(replay(&python).await, StatusCode::NOT_FOUND);
+}
+
 /// Runtime config (Vercel's Edge Config): an environment's values, read by its instances at
 /// `ROLL_CONFIG_URL` (a token URL, sealed) and changed without a deploy; a long poll waits for the
 /// next version; a wrong token reads nothing.
@@ -4748,6 +4863,25 @@ async fn heartbeats_ping_and_go_missed() {
     let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
     let kinds: Vec<&str> = ev["events"].as_array().unwrap().iter().filter(|e| e["data"]["heartbeat"] == "backup").map(|e| e["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["heartbeat.missed", "alert.resolved"], "missed once, then resolved: {ev}");
+    // Missed again and removed while it is: its alert resolves (nothing would ping it now).
+    w.apps.cron_pass(code_sql::now_ms() + 7_400_000).await;
+    let alerts = format!("/v1/apps/projects/{}/alerts", w.project);
+    let open = || async { call(&w.api, "GET", &alerts, None).await.1.as_array().unwrap().len() };
+    for _ in 0..400 {
+        if open().await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(open().await, 1, "the miss opened an alert");
+    assert_eq!(call(&w.api, "PUT", &base, Some(json!({"heartbeats": []}))).await.0, StatusCode::OK);
+    for _ in 0..400 {
+        if open().await == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(open().await, 0, "the removed heartbeat's alert closed");
 }
 
 /// Images scanned for known vulnerabilities (Cloud Run's Artifact Analysis): beside the rollout,

@@ -1481,6 +1481,7 @@ previews are listed once those products are on.
 | `apps_rotate_config` | A new read token for an environment's runtime config (the old one reads until a redeploy). | `POST /v1/apps/services/{service}/environments/{env}/config/rotate` |
 | `apps_traces` | Recent traces (root span, duration, failures); `min_ms` keeps the slow ones. | `GET /v1/apps/services/{service}/environments/{env}/traces` |
 | `apps_get_trace` | One trace's spans, in start order. | `GET /v1/apps/services/{service}/environments/{env}/traces/{trace}` |
+| `apps_profiles` | The merged CPU or heap profile (`run.profiling`), as a flamegraph tree, by deployment. | `GET /v1/apps/services/{service}/environments/{env}/profiles` |
 | `apps_app_metrics` | The app's own OpenTelemetry metrics, as series. | `GET /v1/apps/services/{service}/environments/{env}/app-metrics` |
 | `apps_analytics` | Page views, visitors, top pages, referrers, countries. | `GET /v1/apps/services/{service}/environments/{env}/analytics` |
 | `apps_vitals` | What visitors' browsers measured on an environment's pages: Web Vitals p75s, rated, overall and per route. | `GET /v1/apps/services/{service}/environments/{env}/vitals` |
@@ -1648,9 +1649,11 @@ From a 2026-11-26 comparison (the spec's anniversary post, Claude's connector do
    `no-tool.txt` reasons are true. The same pass checked the conformance baseline (fixtures,
    logging and subscriptions only), a fresh `--report` sweep (1,280 calls, no failures, no
    credential shown to a reader), and the first `tools/list` (0.5 s on a fresh debug rolld).
-   - **The operator's call:** a signed-in person's cookie on `/v1/code/mcp` runs tools anonymously
-     (public reads only), in every revision, because tool calls forward no cookie. Forwarding it
-     would widen what a session's tools reach, so it waits for a decision.
+   - **Decided 2026-11-28: `/v1/code/mcp` takes bearer tokens only; a session cookie is
+     ignored** (docs/code/mcp.md, "Connect"). A person signed in to roll reaches roll code's tools
+     through `/v1/mcp?toolsets=code`, where their session decides through roll's gate (its CSRF
+     check on writes included), as on every roll route, so sessions have one way in. Reversible:
+     forwarding the cookie is a change in `code-control/src/mcp.rs`'s call path.
 2. **#1111 reads the forwarded approval (after roll search #1111 lands; #1210 landed the bit).** From roll search's
    re-check of #1111: its `IndexScope` gives an approved `ask`'s indices when the owner's outcome is
    `ask`, but on a fleet the owner skips asking for a request another node decided, Allow or an

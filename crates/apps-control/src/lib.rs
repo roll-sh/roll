@@ -61,6 +61,8 @@ pub mod model;
 pub mod net;
 pub mod notify;
 pub mod otlp;
+pub mod pprof;
+pub mod profiles;
 pub mod public;
 pub mod push;
 pub mod resp_cache;
@@ -436,6 +438,13 @@ pub struct Apps {
     pub(crate) skew: Mutex<HashMap<String, skew::Earlier>>,
     /// Long polls of each environment's runtime config held on this node ([`public`]).
     pub(crate) config_waiters: Mutex<HashMap<String, usize>>,
+    /// Profiles each environment sent this minute ([`profiles`]): the minute and how many.
+    pub(crate) profile_rate: Mutex<HashMap<String, (i64, u32)>>,
+    /// What each environment's kept profiles take by hour, as this node counts it, against
+    /// [`profiles::BUDGET`].
+    pub(crate) profile_stored: Mutex<HashMap<String, std::collections::BTreeMap<i64, u64>>>,
+    /// Merged reads of profiles at once ([`profiles::MERGES`]).
+    pub(crate) profile_merges: tokio::sync::Semaphore,
     /// `(service, name)` → the id of the service of that name in its project, as of when.
     service_names: Mutex<HashMap<(String, String), NameLookup>>,
     /// A site being loaded, per key: one load at a time (the rest wait for it).
@@ -780,6 +789,9 @@ impl Apps {
             earlier_sites: Mutex::new(HashMap::new()),
             skew: Mutex::new(HashMap::new()),
             config_waiters: Mutex::new(HashMap::new()),
+            profile_rate: Mutex::new(HashMap::new()),
+            profile_stored: Mutex::new(HashMap::new()),
+            profile_merges: tokio::sync::Semaphore::new(profiles::MERGES),
             site_loads: Mutex::new(HashMap::new()),
             service_names: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
@@ -1727,6 +1739,7 @@ impl Apps {
             for key in crate::logs::env_keys(id, &e.name) {
                 self.logs.delete(&key).await;
             }
+            self.delete_profiles(id, &e.name).await;
         }
         for j in &jobs {
             self.logs.delete(&format!("job:{j}")).await;
@@ -2845,10 +2858,19 @@ impl Apps {
         }
         if let Some(checks) = checks {
             let (sid, e, names) = (service.to_string(), env.to_string(), checks.iter().map(|c| c.name.clone()).collect::<Vec<_>>());
-            self.db(move |s| s.set_checks(&sid, &e, &checks)).await?;
+            let kept = names.clone();
+            let gone = self
+                .db(move |s| {
+                    let before = s.environment(&sid, &e)?.checks;
+                    s.set_checks(&sid, &e, &checks)?;
+                    Ok(before.into_iter().map(|c| c.name).filter(|n| !kept.contains(n)).collect::<Vec<_>>())
+                })
+                .await?;
             // A removed check's state goes with it.
             let prefix = format!("{}/", crate::env_key(service, env));
             self.check_states.lock().retain(|k, _| !k.strip_prefix(&prefix).is_some_and(|n| !names.iter().any(|x| x == n)));
+            let removed = gone.into_iter().flat_map(|n| [("check.down", "check", n.clone()), ("check.slow", "check", n)]).collect();
+            self.resolve_removed(service, env, removed).await;
             self.changed(service);
         }
         if let Some(limit) = rate_limit {
@@ -2979,16 +3001,19 @@ impl Apps {
         if let Some((beats, tokens)) = heartbeats {
             let (sid, e) = (service.to_string(), env.to_string());
             let fresh: Vec<String> = tokens.iter().map(|(n, _)| n.clone()).collect();
-            let slug = self
+            let (slug, gone) = self
                 .db(move |s| {
+                    let before = s.environment(&sid, &e)?.heartbeats;
                     s.set_heartbeats(&sid, &e, &beats)?;
                     // A new one (a name used before, an environment made again) starts with no ping.
                     for name in &fresh {
                         crate::heartbeats::forget(s, &sid, &e, name)?;
                     }
-                    Ok(s.environment(&sid, &e)?.slug)
+                    let gone: Vec<String> = before.into_iter().map(|b| b.name).filter(|n| !beats.iter().any(|b| &b.name == n)).collect();
+                    Ok((s.environment(&sid, &e)?.slug, gone))
                 })
                 .await?;
+            self.resolve_removed(service, env, gone.into_iter().map(|n| ("heartbeat.missed", "heartbeat", n)).collect()).await;
             // Where each new heartbeat pings: shown this once (only its token's hash is kept).
             new_urls = tokens.into_iter().map(|(name, token)| (name, format!("{}{}{token}", self.url(&slug), crate::heartbeats::PATH))).collect();
             self.changed(service);
@@ -3141,6 +3166,7 @@ impl Apps {
         for key in crate::logs::env_keys(service, env).into_iter().chain(jobs.iter().map(|j| format!("job:{j}"))) {
             self.logs.delete(&key).await;
         }
+        self.delete_profiles(service, env).await;
         Ok(())
     }
 
@@ -3553,6 +3579,16 @@ impl Apps {
             vars.insert("ROLL_AWAKE_URL".into(), (self.deps.runtime.reach(&url), "roll"));
             sealed.insert("ROLL_AWAKE_URL".into());
         }
+        // Where its instances push their profiles (`run.profiling`): the environment's instance
+        // token on this listener, sealed, as the OIDC address.
+        let profile_url = run.profiling && self.cfg.otlp_base.is_some();
+        if let Some(base) = self.cfg.otlp_base.as_ref().filter(|_| run.profiling) {
+            let (sid, e) = (svc.id.clone(), env.name.clone());
+            let token = self.db(move |s| s.oidc_token(&sid, &e)).await?;
+            let url = format!("{}{}{}/{}/{token}", base.trim_end_matches('/'), crate::profiles::PATH, svc.id, env.name);
+            vars.insert("ROLL_PROFILE_URL".into(), (self.deps.runtime.reach(&url), "roll"));
+            sealed.insert("ROLL_PROFILE_URL".into());
+        }
         // Where its instances read roll's OIDC tokens (`run.oidc_audiences`): a token URL on this
         // listener, sealed, as runtime config's; the first audience said too.
         if let (Some(base), Some(first)) = (&self.cfg.otlp_base, svc.run.oidc_audiences.first()) {
@@ -3671,6 +3707,26 @@ impl Apps {
                     joined("DOTNET_STARTUP_HOOKS", apps_build::otel::DOTNET_HOOK, ":", true, &mut vars);
                 }
                 _ => {}
+            }
+        }
+        // The build's profiler (`run.profiling`), started while it has an address to push to:
+        // joined after the app's own value, as the OpenTelemetry agent.
+        if profile_url && !deployment.is_empty() {
+            let d = deployment.to_string();
+            let agent = self.db(move |s| s.deployment(&d)).await.ok().and_then(|d| d.plan).and_then(|p| p["profiler"].as_str().map(str::to_string));
+            let (var, ours, sep, first) = match agent.as_deref() {
+                Some("node") => ("NODE_OPTIONS", format!("--require {}", apps_build::profiling::NODE_START), " ", false),
+                Some("python") => ("PYTHONPATH", apps_build::profiling::PYTHON_PATH.to_string(), ":", true),
+                _ => ("", String::new(), "", false),
+            };
+            if !var.is_empty() {
+                let src = vars.get(var).map_or("roll", |(_, s)| *s);
+                let v = match vars.get(var).map(|(v, _)| v.trim()).filter(|v| !v.is_empty()) {
+                    Some(v) if first => format!("{ours}{sep}{v}"),
+                    Some(v) => format!("{v}{sep}{ours}"),
+                    None => ours,
+                };
+                vars.insert(var.into(), (v, src));
             }
         }
         // After the agent's join: a value roll composed says so.

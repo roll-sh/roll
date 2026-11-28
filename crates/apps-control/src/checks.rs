@@ -61,6 +61,30 @@ pub fn passes(c: &Check, status: u16, headers: &axum::http::HeaderMap, body: &[u
 }
 
 impl Apps {
+    /// Checks and heartbeats removed while they were down: their open alerts resolve (and the
+    /// status page's incidents close), as nothing would ever ping or pass to close them.
+    /// `removed`: (the alert's kind, its subject's field, the name).
+    pub(crate) async fn resolve_removed(self: &Arc<Self>, service: &str, env: &str, removed: Vec<(&'static str, &'static str, String)>) {
+        for (alert, field, name) in removed {
+            let key = format!("roll:{service}/{env}/{alert}/{name}");
+            if !matches!(self.db(move |s| s.open_alert(&key)).await, Ok(Some(_))) {
+                continue;
+            }
+            let status = match alert {
+                "check.down" => Some(crate::status_page::check_key(service, env, &name)),
+                "heartbeat.missed" => Some(crate::status_page::heartbeat_key(service, env, &name)),
+                _ => None,
+            };
+            if let Some(k) = status {
+                self.status_incident(service, k, false).await;
+            }
+            let (sid, e, data) = (service.to_string(), env.to_string(), json!({ "alert": alert, field: name, "removed": true }));
+            if let Err(err) = self.db(move |s| s.add_event("alert.resolved", &sid, &e, None, &data)).await {
+                tracing::warn!(service, env, error = %err, "apps: a removed check's or heartbeat's alert.resolved wasn't recorded");
+            }
+        }
+    }
+
     /// The checks of every environment of an owned service that are due at `now` (deployed, not
     /// paused or in maintenance, not a preview): each runs on its own task.
     pub(crate) async fn checks_pass(self: &Arc<Self>, services: &[crate::store::ServiceRow], now: i64) {

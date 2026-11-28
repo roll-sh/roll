@@ -523,6 +523,24 @@ impl Api {
         }
         Ok(text)
     }
+    /// A `GET` whose answer is a file (a pprof), as its bytes.
+    async fn get_bytes(&self, p: &str) -> anyhow::Result<Vec<u8>> {
+        let mut req = self.http.get(format!("{}{p}", self.base));
+        if let Some(k) = &self.key {
+            req = req.bearer_auth(k);
+        }
+        for (k, v) in &self.headers {
+            req = req.header(k, v);
+        }
+        let res = req.send().await.with_context(|| unreachable(&self.base))?;
+        let status = res.status();
+        let bytes = res.bytes().await?;
+        if !status.is_success() {
+            let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            bail!("{}", value["error"].as_str().map(str::to_string).unwrap_or_else(|| format!("{status}")));
+        }
+        Ok(bytes.to_vec())
+    }
     async fn post(&self, p: &str, b: Value) -> anyhow::Result<Value> {
         self.call(reqwest::Method::POST, p, Some(b)).await
     }
