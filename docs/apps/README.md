@@ -3936,8 +3936,9 @@ Left out, each named on stderr:
     `PNPM_*`, `BUN_*`, `DENO_*`, `COREPACK_*`, `NODE_*`, `ELECTRON_*`, `PYTHON*`, `PIP_*`, `UV_*`,
     `PERL*`, `RUBY*`, `GEM_*`, `BUNDLE_*`, `JAVA_*`, `_JAVA_*`, `JDK_*`, `GRADLE_*`, `MAVEN_*`,
     `CARGO_*`, `RUST*`, `CGO_*`, `DOTNET_*`, `COMPLUS_*`, `CORECLR_*`, `XDG_*`, `OPENSSL_*`,
-    `SSH_*`, `LESS*`, `PKG_CONFIG*`, `DOCKER_*`, `COMPOSE_*`;
-  - by suffix: `*_OPTS`, `*_OPTIONS`, `*_ASKPASS`, `*_WRAPPER`, `*_PAGER`, `*_EDITOR`;
+    `SSH_*`, `LESS*`, `PKG_CONFIG*`, `DOCKER_*`, `COMPOSE_*`, `ERL_*`, `LUA_*`, `ANT_*`;
+  - by suffix: `*_OPTS`, `*_OPTIONS`, `*_ASKPASS`, `*_WRAPPER`, `*_PAGER`, `*_EDITOR`, `*_PROXY`
+    (`HTTPS_PROXY` would send this machine's requests through someone's proxy);
   - by name: `PATH`, `HOME`, `SHELL`, `ENV`, `BASH_ENV`, `ZDOTDIR`, `IFS`, `CDPATH`,
     `SHELLOPTS`, `BASHOPTS`, `PS1`–`PS4`, `PROMPT_COMMAND`, `EDITOR`, `VISUAL`, `PAGER`,
     `MANPAGER`, `BROWSER`, `TERMINAL`, `CLASSPATH`, `PHPRC`, `PHP_INI_SCAN_DIR`, the build
@@ -3946,7 +3947,7 @@ Left out, each named on stderr:
     `GOENV`, `GOROOT`, `GOPATH`, `GOBIN`, `GOEXPERIMENT`, and Windows' `COMSPEC`, `PATHEXT`,
     `PSMODULEPATH`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`;
   - except a few inert ones of those families: `NODE_ENV`, `PYTHONUNBUFFERED`,
-    `PYTHONDONTWRITEBYTECODE`, `PYTHONIOENCODING`, `RUST_LOG`, `RUST_BACKTRACE`.
+    `PYTHONDONTWRITEBYTECODE`, `PYTHONIOENCODING`, `RUST_LOG`, `RUST_BACKTRACE`, `UV_THREADPOOL_SIZE`.
 
   `--allow NAME` (repeatable, any case) sets one anyway, on purpose; stderr says which.
 
