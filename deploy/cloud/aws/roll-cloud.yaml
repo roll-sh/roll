@@ -108,7 +108,16 @@ Parameters:
   ResetsPerMinute:
     Type: Number
     Default: 300
-    Description: TCP resets per minute from targets and the NLB that count as an incident.
+    Description: TCP resets per minute from targets and the NLB that count as an incident, beyond the load balancer's own health checks of instances without a node (HealthCheckResetsPerHost).
+  HealthCheckResetsPerHost:
+    Type: Number
+    # Measured 2026-11-28: 970-975 a minute for each unhealthy instance (nine target groups,
+    # health checkers in three zones), and 0-6 with none.
+    Default: 1000
+    Description: >-
+      TCP resets a minute that the NLB's health checks of one instance without a node cause (its
+      port 7070 is closed, so every check is reset). An instance waiting for its node or for
+      scale-in has none; the tcp-resets alarm leaves them out.
   ErrorsPerMinute:
     Type: Number
     Default: 50
@@ -1635,7 +1644,10 @@ Resources:
       Threshold: !Ref Nodes
       ComparisonOperator: LessThanThreshold
       TreatMissingData: breaching
-  # Connections reset by the nodes or by the NLB (a node that dies or closes abruptly).
+  # Connections reset by the nodes or by the NLB (a node that dies or closes abruptly). Not the
+  # health checks of an instance without a node (the canary's and a deploy's spare before their
+  # node starts, an empty one before scale-in): each check of its closed port 7070 is a reset,
+  # about 970 a minute for each, which put this alarm in ALARM after every deploy until scale-in.
   ResetsAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -1660,9 +1672,20 @@ Resources:
               Dimensions: [{ Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }]
             Period: 60
             Stat: Sum
+        - Id: unhealthy
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/NetworkELB
+              MetricName: UnHealthyHostCount
+              Dimensions:
+                - { Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }
+                - { Name: TargetGroup, Value: !GetAtt Tg8443.TargetGroupFullName }
+            Period: 60
+            Stat: Maximum
         - Id: resets
-          Expression: FILL(target, 0) + FILL(elb, 0)
-          Label: resets per minute
+          Expression: !Sub "FILL(target, 0) + FILL(elb, 0) - ${HealthCheckResetsPerHost} * FILL(unhealthy, 0)"
+          Label: resets per minute beyond health checks of instances without a node
           ReturnData: true
       EvaluationPeriods: 5
       DatapointsToAlarm: 3
