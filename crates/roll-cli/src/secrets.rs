@@ -2244,6 +2244,12 @@ pub struct Run {
     /// dependencies never act as roll's operator or with the token that read its values.
     #[arg(long)]
     pub keep_roll_credentials: bool,
+    /// Set this variable even though its name steers this machine's programs (`PATH`,
+    /// `NODE_OPTIONS`, `LD_PRELOAD`, `GIT_*`, `*_OPTS`, …; repeatable, any case): you trust
+    /// whoever may write the environment's values with it. Without it, roll leaves such a value
+    /// out and names it.
+    #[arg(long = "allow", value_name = "NAME")]
+    pub allow: Vec<String>,
     /// A dotenv file whose entries join the environment's (and win over them): plain values as
     /// written, `roll://ENV/KEY` references resolved (repeatable; docs/secrets.md, "References
     /// in files").
@@ -7324,6 +7330,10 @@ fn with_env_files(env: Vec<(String, String)>, files: &[Vec<(String, String)>], r
         env.push(Var { name: k.clone(), value, from_roll });
     }
     env.retain(|v| r.override_env || std::env::var_os(&v.name).is_none());
+    // A folder's writer is often narrower than whoever runs the command here: roll's values never
+    // steer this machine's programs unless `--allow` says so (an env file's own values are this
+    // machine's, and stay).
+    crate::sys::without_steering(&mut env, |v| v.from_roll.then_some(v.name.as_str()), &r.allow);
     Ok(env)
 }
 
