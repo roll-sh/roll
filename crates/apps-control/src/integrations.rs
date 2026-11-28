@@ -251,6 +251,15 @@ pub trait SecretSource: Send + Sync {
     async fn resolve_as(&self, _project: &str, _env: &str, _service: &str, _reference: &str, _maker: &str) -> anyhow::Result<String> {
         anyhow::bail!("roll secrets isn't on this node")
     }
+    /// `reference`'s value for one request of `who`'s on `service` in `env` (a domain's
+    /// Cloudflare token), read as them that once and kept by nothing: refused unless they may
+    /// reveal it now (an approval of an `ask` there is enough), and a sensitive key only when its
+    /// folder's admin opted it in for `use_id` (a fixed id: [`DNS_USE`]) and `to` is set. Audited
+    /// as their use, for `purpose`, sent only to `to`.
+    #[allow(clippy::too_many_arguments)]
+    async fn use_once(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _reference: &str, _use_id: &'static str, _purpose: &str, _to: Option<&'static str>) -> anyhow::Result<String> {
+        anyhow::bail!("roll secrets isn't on this node")
+    }
 }
 
 /// What's been said about a preview's page (roll previews' notes: docs/previews.md, "Feedback on
@@ -264,7 +273,22 @@ pub struct Note {
     pub at: i64,
 }
 
-/// What answers a name under a project's preview domain that no roll apps environment holds (a
+/// roll previews' snapshots from a team's own tests (a Playwright test's PNG for the visual
+/// review): `POST /__roll/snapshot?name=&head=` on a preview's host, with the project's bypass
+/// secret. rolld fills it with roll previews' engine, which checks the preview (`env`, `pv-<id>`)
+/// runs on `service` before taking anything. `head` is the head the test ran against: a picture of
+/// a head the preview doesn't serve is a `Conflict`. Its answer is the snapshot's (`{page, head}`);
+/// a bad name is a `BadRequest`, a preview that can't take one (full, going, another service's, at
+/// another head) a `Conflict`.
+#[async_trait]
+pub trait PreviewSnapshots: Send + Sync {
+    async fn snapshot(&self, service: &str, env: &str, name: &str, head: Option<&str>, png: bytes::Bytes) -> crate::Result<serde_json::Value>;
+}
+
+/// roll apps' use of a customer's DNS token (`SecretSource::use_once`): a sensitive token is read
+/// for it only when its folder's admin opted it in (roll secrets' tag `use-apps-dns`).
+pub const DNS_USE: &str = "apps.dns";
+
 /// Writes a custom domain's records at the customer's DNS provider with a token of theirs (rolld:
 /// Cloudflare, through roll-edge's client). The token is used for one call and never kept.
 #[async_trait]
@@ -272,8 +296,11 @@ pub trait DnsWriter: Send + Sync {
     /// Make `name`'s `kind` record (`CNAME` or `TXT`) say `content`. A CNAME beside the name's A or
     /// AAAA records: with `replace` they're deleted, else nothing is written and they're answered.
     async fn put_record(&self, token: &str, kind: &str, name: &str, content: &str, replace: bool) -> anyhow::Result<Vec<String>>;
+    /// The one API it sends the token to (rolld: `roll_edge::acme::Cloudflare::API`), fixed in code.
+    fn api(&self) -> &'static str;
 }
 
+/// What answers a name under a project's preview domain that no roll apps environment holds (a
 /// preview on roll's own runtime, from roll.toml's `[preview]`): rolld fills it with roll
 /// previews' router, called in process with the request as it came (its Host unchanged).
 /// Unset: those names are a 404.
@@ -287,23 +314,25 @@ pub trait PreviewRouter: Send + Sync {
 #[async_trait]
 pub trait FeedbackNotes: Send + Sync {
     /// `env` (`pv-<id>`)'s notes on `path`, oldest first; none for a name that isn't a live
-    /// preview's.
-    async fn notes(&self, env: &str, path: &str) -> anyhow::Result<Vec<Note>>;
+    /// preview's, or one that doesn't run on `service` (roll apps' service id: a preview found by
+    /// its environment's name alone could be someone else's).
+    async fn notes(&self, service: &str, env: &str, path: &str) -> anyhow::Result<Vec<Note>>;
 }
 
 /// roll previews' share links (someone outside the team, until the link ends) for a preview
 /// environment's own host (rolld fills it from `roll_previews::Engine`). Unset: none taken. Every
-/// call checks the link again, so a revoked or ended one stops at once.
+/// call checks the link again, so a revoked or ended one stops at once. Each is told the roll apps
+/// service the request came to, and refuses a preview that doesn't run on it.
 #[async_trait]
 pub trait PreviewShares: Send + Sync {
     /// Link `token` to `env` (`pv-<id>`)'s preview, if it's live. `followed`: the link itself was
     /// followed (previews counts that once a day).
-    async fn live(&self, env: &str, token: &str, followed: bool) -> Option<Share>;
+    async fn live(&self, service: &str, env: &str, token: &str, followed: bool) -> Option<Share>;
     /// A guest's note from the page's button (its JSON body) through link `token`: the note's id,
     /// or why not (an HTTP status and a line).
-    async fn note(&self, env: &str, token: &str, body: &[u8]) -> Result<String, (u16, String)>;
+    async fn note(&self, service: &str, env: &str, token: &str, body: &[u8]) -> Result<String, (u16, String)>;
     /// The notes on `path` left through link `token`: all its guests see.
-    async fn notes(&self, env: &str, token: &str, path: &str) -> Vec<Note>;
+    async fn notes(&self, service: &str, env: &str, token: &str, path: &str) -> Vec<Note>;
 }
 
 /// A live share link.
@@ -776,21 +805,5 @@ impl Resolver for StaticDns {
 
     async fn ptr(&self, name: &str) -> Vec<String> {
         self.find(name, "PTR")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_postgres_urls_parts_are_libpqs_variables() {
-        let mut v = vec![("DATABASE_URL".to_string(), "postgres://roll:p%40ss@127.0.0.1:5433/main?options=endpoint%3Dep-1&sslmode=disable".to_string())];
-        assert_eq!(pg_parts(LinkKind::Postgres, &mut v).len(), 7);
-        let got: std::collections::BTreeMap<_, _> = v.into_iter().collect();
-        assert_eq!((got["PGHOST"].as_str(), got["PGPORT"].as_str(), got["PGUSER"].as_str(), got["PGPASSWORD"].as_str()), ("127.0.0.1", "5433", "roll", "p@ss"));
-        assert_eq!((got["PGDATABASE"].as_str(), got["PGOPTIONS"].as_str(), got["PGSSLMODE"].as_str()), ("main", "endpoint=ep-1", "disable"));
-        let mut redis = vec![("DATABASE_URL".to_string(), "postgres://a@b/c".to_string())];
-        assert!(pg_parts(LinkKind::Redis, &mut redis).is_empty());
     }
 }

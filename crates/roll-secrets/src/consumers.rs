@@ -13,6 +13,11 @@
 //!   imports and bases only where the maker may reveal, no protected environment for an untrusted
 //!   copy. Otherwise anyone who may write a product's settings could send any value the project's
 //!   runtime reads to a host of their choosing.
+//! - A person or a token names it for one request and nothing keeps it (roll apps' Cloudflare
+//!   token, writing a domain's records): [`Secrets::use_once`] with the request's caller, read as
+//!   them that once (an approved `ask` is enough) and audited as `secrets.use` by them. No maker.
+//!   A sensitive key only by its folder admin's opt-in for that one use (`use-apps-dns`), for the
+//!   product's fixed host.
 //! - A deployer chose it for the resource's own runtime (roll apps' git login, a deploy token a
 //!   person pasted, tagged sensitive): [`Secrets::bind_ref_runtime`] with the one environment the
 //!   product checked they may deploy to. A reference to exactly that environment is a runtime
@@ -46,8 +51,8 @@
 //! sensitive key as unusable. The hint only narrows; nothing widens a resource past its project's
 //! runtime.
 //!
-//! Every read is audited as `secrets.resolve` by the resource (`storage:bucket:<ref>`, with
-//! ` (untrusted)` after it for an untrusted copy). Nothing is cached here: a product polls
+//! Every read but a one-off is audited as `secrets.resolve` by the resource (`storage:bucket:<ref>`,
+//! with ` (untrusted)` after it for an untrusted copy). Nothing is cached here: a product polls
 //! [`Secrets::digest_for`] (no value, not audited; refused exactly as the resolve would be) and
 //! resolves again when it moves.
 
@@ -293,7 +298,44 @@ impl Secrets {
     /// as `secrets.resolve` by the resource, naming the maker.
     pub fn resolve_as(&self, resource: &ResourceRef, reference: &str, maker: &Maker) -> Result<Resolved, Refusal> {
         let (project, r, caller) = self.as_maker(resource, reference, maker)?;
-        self.resolve_one(&project, &r.env, &r.path, &r.key, &caller, resource.untrusted, resource)
+        self.resolve_one(&project, &r.env, &r.path, &r.key, &caller, resource.untrusted, resource, None)
+    }
+
+    /// `reference`'s value for one request of `caller`'s on `resource` (roll apps writing a
+    /// domain's records with a Cloudflare token): read once, as the caller, and nothing kept, so no
+    /// [`Maker`] is recorded and nothing re-checks them later. The checks [`Secrets::bind_ref`]
+    /// makes: the one project that holds and stands for `resource`, `reveal` on the folder for the
+    /// caller (an approval of an `ask` there is enough, since it's this request's: the gate lends
+    /// it), no protected environment for an untrusted copy, and no caller that's itself untrusted.
+    /// A sensitive key only with its folder admin's opt-in for this one use, and only for `to`:
+    /// otherwise a person who may reveal the folder but not read the key would have roll act with
+    /// it wherever it reaches (a DNS token writing records in every zone it can edit). `use_id` is
+    /// the product's fixed id for the use (`apps.dns`), and a key is opted in by the tag
+    /// [`crate::names::use_tag`] makes of it (`use-apps-dns`), which only an admin of its folder
+    /// adds or removes; never for an untrusted copy. `to` is the one fixed host the product sends the
+    /// value to, a constant in its code (`roll_edge::acme::Cloudflare::API`), named in the audit.
+    /// Audited as `secrets.use` by the caller, naming the resource, `purpose` (a fixed phrase of
+    /// the product's, never a value), the use when the key is sensitive, and `to`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn use_once(&self, resource: &ResourceRef, reference: &str, caller: &Caller, use_id: &'static str, purpose: &str, to: Option<&'static str>) -> Result<Resolved, Refusal> {
+        if to.is_some_and(|t| !t.starts_with("https://") || t.contains('@')) {
+            return Err(Refusal::Failed(Error::Internal("a fixed host is an https:// URL with no credentials".into())));
+        }
+        let opt_in = crate::names::use_tag(use_id).ok_or_else(|| Refusal::Failed(Error::Internal(format!("{use_id} isn't a use id (<product>.<use>, a-z and 0-9)"))))?;
+        let r = required(reference)?;
+        let project = self.project_for(resource, r.project.as_deref())?;
+        if caller.grants.untrusted() {
+            return Err(Refusal::NotAllowed(format!("{} runs code nobody vetted, so it reads no roll:// reference", caller.principal)));
+        }
+        self.may_reveal_for(&project, &r, caller)?;
+        // Read with the caller's rights, never as a runtime (so a sensitive key is refused unless
+        // it's opted in for this use and the value goes only to `to`: `consumer_entry`), and named
+        // for the resource (with a `:`, so no person's own overrides are read: `Caller::personal`).
+        let by = caller.made_by().to_string();
+        let mut reader = caller.clone().not_runtime().acting_as(format!("{} for {by}", resource.consumer()));
+        reader.maker = Some(by);
+        let resource = &ResourceRef { placeholders: false, ..resource.clone() };
+        self.resolve_one(&project, &r.env, &r.path, &r.key, &reader, resource.untrusted, resource, Some(crate::read::Once { by: caller, use_id, opt_in: &opt_in, purpose, to }))
     }
 
     /// The digest of the folder `reference` reads, as `maker` may now: refused exactly as
@@ -334,15 +376,16 @@ impl Secrets {
         }
         // While its maker may still reveal what it reads, as they are now (a member removed or
         // demoted, or no longer an admin, stops it at once).
-        if !self.maker_reaches(by, &[(crate::access::Action::Reveal, crate::access::Scope::at(project, &r.env, &r.path))])? {
+        if !self.maker_reaches(by, &[(crate::access::Action::Reveal, crate::access::Scope::at(project, &r.env, &r.path).key(&r.key))])? {
             return Err(gone());
         }
         Ok(Caller::consumer(&format!("{} (runtime read for {by})", resource.consumer())))
     }
 
-    /// Whether `caller` may reveal `r`'s folder in `project`. Never says more than a reveal's 403.
+    /// Whether `caller` may reveal `r`'s key in `project` (its folder, or a rule naming that key).
+    /// Never says more than a reveal's 403.
     pub(crate) fn may_reveal_for(&self, project: &str, r: &Reference, caller: &Caller) -> Result<(), Refusal> {
-        if caller.allows(crate::access::Action::Reveal, &crate::access::Scope::at(project, &r.env, &r.path)) {
+        if caller.allows(crate::access::Action::Reveal, &crate::access::Scope::at(project, &r.env, &r.path).key(&r.key)) {
             return Ok(());
         }
         let who = caller.maker.as_deref().unwrap_or(&caller.principal);
@@ -353,7 +396,7 @@ impl Secrets {
     pub fn resolve_for(&self, resource: &ResourceRef, reference: &str) -> Result<Resolved, Refusal> {
         let r = required(reference)?;
         let project = self.project_for(resource, r.project.as_deref())?;
-        self.resolve_one(&project, &r.env, &r.path, &r.key, &Caller::consumer(&resource.consumer()), resource.untrusted, resource)
+        self.resolve_one(&project, &r.env, &r.path, &r.key, &Caller::consumer(&resource.consumer()), resource.untrusted, resource, None)
     }
 
     /// The digest of the folder `reference` reads, under the same rules (no value, not audited):
@@ -366,7 +409,14 @@ impl Secrets {
     }
 
     fn digest_one(&self, project: &str, r: &Reference, caller: &Caller, resource: &ResourceRef) -> Result<String, Refusal> {
-        let (reader, _, _) = self.consumer_entry(project, &r.env, &r.path, &r.key, caller, resource.untrusted, resource.wants_placeholders())?;
+        let (reader, e, _) = self.consumer_entry(project, &r.env, &r.path, &r.key, caller, resource.untrusted, resource.wants_placeholders(), None)?;
+        // A reader limited to some keys never reads the folder's digest: the key's own, which moves
+        // with each version it's written at.
+        if reader.grants.limits_keys() {
+            use sha2::Digest;
+            let d = sha2::Sha256::digest(format!("key\0{}\0{}\0{}\0{}", e.row.id, e.row.version, e.row.fp, e.row.updated_at).as_bytes());
+            return Ok(d.iter().take(16).map(|b| format!("{b:02x}")).collect());
+        }
         match self.digest(project, &r.env, &r.path, &reader) {
             Err(Error::NotFound(m)) => Err(Refusal::NoSuchKey(m)),
             d => Ok(d?),

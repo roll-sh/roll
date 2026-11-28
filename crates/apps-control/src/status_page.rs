@@ -39,6 +39,11 @@ pub struct Page {
     pub items: Vec<Item>,
 }
 
+/// The reason a maintenance's silences carry (what ends them with it).
+fn maintenance_reason(id: &str) -> String {
+    format!("scheduled maintenance {id}")
+}
+
 pub(crate) fn check_key(service: &str, env: &str, name: &str) -> String {
     format!("check:{service}/{env}/{name}")
 }
@@ -102,21 +107,23 @@ impl StatusCache {
     }
 }
 
-/// One thing shown, as the page has it: who it is, whether it's up now, and its days.
+/// One thing shown, as the page has it: who it is, whether it's up now (and degraded: a slow
+/// check), and its days.
 pub(crate) struct Row {
     label: String,
     up: Option<bool>,
+    degraded: bool,
     /// (day, checks or pings that passed, that failed or were missed).
     days: Vec<(i64, i64, i64)>,
 }
 
 impl Apps {
     /// A check's run, or a heartbeat's ping (true) or miss (false), counted on today, with what
-    /// it is now (`up`): whether it was down before, when it's up now and that changed (a check
+    /// it is now (`up`, `degraded`: a slow check, or `down`): whether it was down before, when it's up now and that changed (a check
     /// back after a restart, which its memory doesn't know).
-    pub(crate) async fn status_count(self: &Arc<Self>, key: String, ok: bool, up: bool) -> bool {
+    pub(crate) async fn status_count(self: &Arc<Self>, key: String, ok: bool, now: &'static str) -> bool {
         let day = today();
-        match self.db(move |s| s.status_day_add(&key, day, ok, up)).await {
+        match self.db(move |s| s.status_day_add(&key, day, ok, now)).await {
             Ok(None) => false,
             Ok(Some(was)) => {
                 self.status_cache.forget();
@@ -142,8 +149,56 @@ impl Apps {
             let (from, text) = if next == "maintenance" { ("scheduled", "The scheduled maintenance has begun.") } else { ("maintenance", "The scheduled maintenance is over.") };
             // One that hasn't begun yet and is already over goes straight to resolved.
             let from = if next == "resolved" { None } else { Some(from) };
+            let (p2, i2) = (project.clone(), id.clone());
             if self.db(move |s| s.advance_maintenance(&project, &id, from, next, text, now)).await.unwrap_or(false) {
                 self.status_cache.forget();
+                if next == "resolved" {
+                    let (p3, i3) = (p2.clone(), i2.clone());
+                    let _ = self.db(move |s| s.end_silences_named(&p3, &maintenance_reason(&i3))).await;
+                }
+                // Its window quiets the alerts of what the page shows (a planned restart pages no one).
+                if next == "maintenance" {
+                    self.silence_for_maintenance(&p2, &i2).await;
+                }
+            }
+        }
+    }
+
+    /// A silence, until a maintenance's window ends, for each environment its page shows.
+    async fn silence_for_maintenance(self: &Arc<Self>, project: &str, id: &str) {
+        let (p, i) = (project.to_string(), id.to_string());
+        let Ok(Some(until)) = self.db(move |s| s.maintenance_until(&p, &i)).await else { return };
+        let p = project.to_string();
+        let Ok((Some(page), services, envs)) = self
+            .db(move |s| {
+                let services = s.services(Some(&p))?;
+                let mut envs = Vec::new();
+                for svc in &services {
+                    envs.extend(s.environments(&svc.id)?);
+                }
+                Ok((s.status_page(&p)?, services, envs))
+            })
+            .await
+        else {
+            return;
+        };
+        let mut done = std::collections::BTreeSet::new();
+        for (key, _, _) in shown(&page, &services, &envs, false) {
+            // `check:<service>/<env>/<name>` or `hb:…`: the environment, once.
+            let Some((svc, env)) = key.split_once(':').and_then(|(_, r)| r.split_once('/')).and_then(|(s, r)| r.split_once('/').map(|(e, _)| (s.to_string(), e.to_string()))) else { continue };
+            if !done.insert((svc.clone(), env.clone())) {
+                continue;
+            }
+            // Only what the page is about (its checks and heartbeats): a maintenance a write may
+            // post never quiets the rest of production's alerts.
+            let (s2, e2, reason) = (svc.clone(), env.clone(), maintenance_reason(id));
+            let alerts = ["check.down".to_string(), "heartbeat.missed".to_string()];
+            match self.db(move |s| s.add_silence(&s2, &e2, until, &alerts, &reason, None)).await {
+                Ok(sil) => {
+                    let (s3, e3, data) = (svc.clone(), env.clone(), json!({ "silence": sil.id, "until": sil.until, "alerts": sil.alerts, "reason": sil.reason }));
+                    let _ = self.db(move |s| s.add_event("audit.silence", &s3, &e3, None, &data)).await;
+                }
+                Err(e) => tracing::warn!(service = %svc, env = %env, error = %e, "apps: a maintenance's silence wasn't made"),
             }
         }
     }
@@ -258,10 +313,15 @@ impl Apps {
                 return Err(Error::BadRequest("maintenance is a scheduled maintenance's state: post one with state scheduled, starts_at and ends_at".into()));
             }
         }
-        let (p, i, at) = (project.to_string(), id.to_string(), code_sql::now_ms());
+        let (p, i, at, resolved) = (project.to_string(), id.to_string(), code_sql::now_ms(), state == "resolved");
         match self.db(move |s| s.update_incident(&p, Some(&i), None, &state, &text, at)).await? {
             true => {
                 self.status_cache.forget();
+                // A maintenance ended early: its silences end with it.
+                if resolved {
+                    let (p, reason) = (project.to_string(), maintenance_reason(id));
+                    let _ = self.db(move |s| s.end_silences_named(&p, &reason)).await;
+                }
                 Ok(())
             }
             false => Err(Error::NotFound(format!("no incident {id}"))),
@@ -499,7 +559,7 @@ impl Apps {
                 let mut rows = Vec::new();
                 for (key, label, _) in shown(&pg, &services, &envs, false) {
                     let last = s.get_state(&format!("status-last:{key}"))?;
-                    rows.push(Row { label, up: last.map(|l| l == "up"), days: s.status_days(&key, since)? });
+                    rows.push(Row { label, up: last.as_ref().map(|l| l != "down"), degraded: last.as_deref() == Some("degraded"), days: s.status_days(&key, since)? });
                 }
                 Ok((rows, s.incidents(&pg.project, code_sql::now_ms() - DAYS * 86_400_000)?))
             })
@@ -579,7 +639,7 @@ pub(crate) async fn serve(apps: Arc<Apps>, page: Page, path: &str) -> Response {
         (all > 0).then(|| (ok as f64 * 1000.0 / all as f64).round() / 10.0)
     };
     if path == "/status.json" {
-        let items: Vec<Value> = rows.iter().map(|r| json!({ "name": r.label, "up": r.up, "uptime": uptime(&r.days), "days": (since..=today()).map(|d| r.day(d)).collect::<Vec<_>>() })).collect();
+        let items: Vec<Value> = rows.iter().map(|r| json!({ "name": r.label, "up": r.up, "degraded": r.degraded, "uptime": uptime(&r.days), "days": (since..=today()).map(|d| r.day(d)).collect::<Vec<_>>() })).collect();
         return (StatusCode::OK, [(header::CACHE_CONTROL, "public, max-age=30")], axum::Json(json!({ "title": page.title, "up": rows.iter().all(|r| r.up != Some(false)), "items": items, "incidents": incidents }))).into_response();
     }
     let all_up = rows.iter().all(|r| r.up != Some(false));
@@ -609,6 +669,7 @@ pub(crate) async fn serve(apps: Arc<Apps>, page: Page, path: &str) -> Response {
     let mut list = String::new();
     for r in rows {
         let state = match r.up {
+            Some(true) if r.degraded => "<span class=slow>degraded</span>",
             Some(true) => "<span class=up>up</span>",
             Some(false) => "<span class=down>down</span>",
             None => "<span class=none>no data</span>",
@@ -630,7 +691,7 @@ pub(crate) async fn serve(apps: Arc<Apps>, page: Page, path: &str) -> Response {
          body{{margin:0;background:var(--bg);color:var(--fg);font:14px system-ui,sans-serif}}main{{max-width:720px;margin:0 auto;padding:40px 16px}}\
          h1{{font-size:22px;font-weight:600;letter-spacing:-.04em;margin:0 0 6px}}.all{{color:var(--muted);margin:0 0 28px}}ul{{list-style:none;margin:0;padding:0}}\
          li{{border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:0 0 12px}}.row{{display:flex;justify-content:space-between;gap:12px;margin:0 0 10px}}\
-         .up{{color:var(--accent)}}.down{{color:var(--danger)}}.none{{color:var(--muted)}}.bars{{display:flex;gap:2px}}.bars i{{flex:1;height:28px;border-radius:2px;background:var(--none)}}\
+         .up{{color:var(--accent)}}.down{{color:var(--danger)}}.slow{{color:var(--fg)}}.none{{color:var(--muted)}}.bars{{display:flex;gap:2px}}.bars i{{flex:1;height:28px;border-radius:2px;background:var(--none)}}\
          .bars i.g{{background:var(--accent)}}.bars i.b{{background:var(--danger)}}.foot{{display:flex;justify-content:space-between;color:var(--muted);font-size:12px;margin-top:6px}}\
          .inc{{border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin:0 0 12px}}.inc.open{{border-color:var(--danger)}}.inc.maint{{border-color:var(--accent)}}.inc .when{{color:var(--fg);margin:0 0 6px}}.inc h2{{font-size:14px;margin:0 0 6px}}.inc p{{color:var(--muted);margin:6px 0 0}}\
          h3{{font-size:13px;font-weight:600;margin:28px 0 10px}}footer{{color:var(--muted);font-size:12px;margin-top:24px}}</style><link rel=alternate type=application/atom+xml href=/feed.xml><main><h1>{t}</h1><p class=all>{all}</p>{plan}<ul>{list}</ul>{hist}<footer>Kept by roll · <a href=/feed.xml style=color:inherit>feed</a></footer></main>",
@@ -641,6 +702,8 @@ pub(crate) async fn serve(apps: Arc<Apps>, page: Page, path: &str) -> Response {
             "Nothing to show yet."
         } else if !all_up {
             "Something is down."
+        } else if rows.iter().any(|r| r.degraded) {
+            "Something is slow."
         } else if incidents.iter().any(|i| i["state"] == "maintenance" && i["resolved_at"].is_null()) {
             "Under scheduled maintenance."
         } else {

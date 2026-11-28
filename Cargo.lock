@@ -7358,6 +7358,7 @@ dependencies = [
  "getrandom 0.4.3",
  "qrcode",
  "ring",
+ "roll-secrets-ref",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7472,6 +7473,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "roll-debug-scan"
+version = "0.1.0"
 
 [[package]]
 name = "roll-edge"
@@ -7675,12 +7680,14 @@ dependencies = [
  "regex",
  "ring",
  "roll-auth",
+ "roll-debug-scan",
  "roll-keyshares",
  "roll-oidc",
  "roll-secrets-chain",
  "roll-secrets-ref",
  "roll-workspace",
  "rsa",
+ "rusqlite",
  "rustls-pki-types",
  "rustls-webpki 0.103.15",
  "serde",

@@ -10,8 +10,101 @@ The rules behind each step are in the reference, [docs/secrets.md](../secrets.md
 
 You need:
 
-- the address of your roll server. roll has no hosted address yet, so ask whoever runs yours.
+- the address of your roll server. roll has no hosted address yet, so ask whoever runs yours, or
+  start one on your laptop (next section).
 - an account on it, or a project someone has made you a member of.
+
+## 0. No server yet?
+
+To try roll secrets, run one rolld on your own machine. It keeps everything in SQLite in one
+directory, listens on `127.0.0.1` only, and asks for a token of its own, so neither another user of
+the machine nor a web page you open can use it.
+
+Download rolld with the CLI (Linux on x86_64 and ARM64, macOS on Apple silicon). The install script
+checks both against the release's `SHA256SUMS` and puts them in `~/.local/bin`. With
+[gh](https://cli.github.com) installed and logged in, it also checks each download's build
+provenance: a signature that roll's release workflow made, from that release's own tag, and that
+GitHub keeps outside the release. Replacing the files and `SHA256SUMS` in a release can't forge
+that, and can't pass off an older genuine build under a newer tag either. Set `ROLL_VERIFY=attestation`
+to refuse to install without the provenance check:
+
+```sh
+curl -fsSL https://roll.sh/install.sh | sh -s -- --with-rolld
+```
+
+Then start it with a key and an operator token of its own:
+
+```sh
+mkdir -p ~/roll-eval && chmod 700 ~/roll-eval
+openssl rand -hex 32 > ~/roll-eval/secrets.key && openssl rand -hex 32 > ~/roll-eval/admin.token
+chmod 600 ~/roll-eval/secrets.key ~/roll-eval/admin.token
+ROLL_SECRET_KEY="$(cat ~/roll-eval/secrets.key)" ROLL_ADMIN_TOKEN="$(cat ~/roll-eval/admin.token)" \
+  ROLL_HOME=~/roll-eval/home ROLL_PRODUCTS=tasks rolld --api 127.0.0.1:7070
+```
+
+If `~/.local/bin` isn't on your `PATH` yet, run `~/.local/bin/rolld` instead (the script tells you
+what to add to your profile). On Windows, run rolld in WSL: it has no Windows build. On an Intel
+Mac, build it from a clone (below): it has no Intel macOS build.
+
+And in the shell you'll use the CLI from:
+
+```sh
+export ROLL_ADMIN_TOKEN="$(cat ~/roll-eval/admin.token)"
+```
+
+To check a download by hand, as the script does:
+
+```sh
+gh release download cli-vX.Y.Z --repo roll-sh/roll -p 'rolld-x86_64-unknown-linux-gnu.tar.gz' -p SHA256SUMS
+gh attestation verify rolld-x86_64-unknown-linux-gnu.tar.gz --repo roll-sh/roll \
+  --signer-workflow roll-sh/roll/.github/workflows/release-cli.yml \
+  --source-ref refs/tags/cli-vX.Y.Z --deny-self-hosted-runners
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+Or build it from a clone. You need a current stable Rust, a C toolchain and libclang
+(`apt install build-essential clang libclang-dev` on Debian and Ubuntu; the Xcode command line
+tools on macOS). The first build takes a while, and `target/` grows large:
+
+```sh
+git clone https://github.com/roll-sh/roll && cd roll
+cargo build --release -p rolld -p roll-cli
+```
+
+and start it with `./target/release/rolld` in place of `rolld` above. The build gives you the CLI
+too (`./target/release/roll`).
+
+- `ROLL_SECRET_KEY` encrypts every value. Keep the file: without it, the values can't be read
+  again.
+- roll secrets is always on. `ROLL_PRODUCTS` must name at least one product, and `tasks` opens no
+  port of its own, so rolld listens on `127.0.0.1:7070` only: no Postgres, no Docker.
+- `ROLL_ADMIN_TOKEN` is the operator's token: every command that carries it runs as the operator.
+  Without one, rolld on `127.0.0.1` is open to every user and process on the machine. It still
+  answers only requests addressed to `localhost`, `127.0.0.1`, `[::1]` or a name under
+  `.localhost` (`api.localhost`, which browsers send to loopback themselves), so a web page can't
+  reach it by pointing a name of its own at your machine. Any other name gets 421 (a proxy,
+  `tailscale serve`, `ssh -R` to a name): set `ROLL_DASHBOARD_ORIGIN` to the URL you open it at,
+  or set the token. Keep the token for anything you import real values into.
+
+You have the CLI already, so skip step 1, and skip step 2 as well: `roll login` signs a person in
+through the dashboard, and this node has no dashboard and no accounts. With no login, the CLI goes
+to a local rolld on `127.0.0.1:7070`, so there's nothing to set. On another port,
+`export ROLL_API_URL=http://127.0.0.1:<port>`.
+
+Then, in your repository:
+
+```sh
+roll secrets setup -p shop -e development --create
+roll secrets set STRIPE_KEY=sk_test_example LOG_LEVEL=debug
+roll run -- sh -c 'echo "LOG_LEVEL is $LOG_LEVEL"'
+```
+
+Steps 3 to 7 work the same way. To stop, press Ctrl-C in rolld's terminal. `rm -rf ~/roll-eval`
+deletes everything it made, and `roll secrets setup` kept this directory's choice in
+`~/.config/roll/secrets.json`.
+
+For a server your team shares, with accounts, Postgres and several nodes, see ["Where it
+runs"](../secrets.md#where-it-runs).
 
 ## 1. Install the CLI
 
@@ -21,9 +114,10 @@ You need:
 curl -fsSL https://roll.sh/install.sh | sh
 ```
 
-The script picks the build for your system, checks it against the release's `SHA256SUMS`, and puts
-`roll` in `~/.local/bin`. Set `ROLL_INSTALL_DIR` to put it somewhere else, or `ROLL_VERSION` to
-install one release. If `~/.local/bin` isn't on your `PATH`, the script tells you what to add.
+The script picks the build for your system from the newest release that isn't a prerelease, checks
+it against the release's `SHA256SUMS`, and puts `roll` in `~/.local/bin`. Set `ROLL_INSTALL_DIR` to
+put it somewhere else, or `ROLL_VERSION` to install one release (a prerelease too: the script says
+it is one). If `~/.local/bin` isn't on your `PATH`, the script tells you what to add.
 
 **Windows** (x86_64 and ARM64), in PowerShell:
 
@@ -64,7 +158,7 @@ In your repository, run:
 roll secrets setup -p shop -e development
 ```
 
-If `shop` doesn't exist yet, `setup` offers to create it. roll remembers the project and environment
+If `shop` doesn't exist yet, `setup` offers to create it (`--create` makes it without asking). roll remembers the project and environment
 for this directory and the ones under it, so later commands need no flags. With no flags, `setup`
 lists the projects and environments you can see and lets you pick.
 

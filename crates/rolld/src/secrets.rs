@@ -271,7 +271,7 @@ impl RollSts {
 }
 
 impl roll_secrets::aws::Sts for RollSts {
-    fn assume(&self, role_arn: &str, external_id: &str, session_name: &str, seconds: i32) -> Result<roll_secrets::aws::Session, String> {
+    fn assume(&self, role_arn: &str, external_id: &str, session_name: &str, seconds: i32, policy: Option<&str>) -> Result<roll_secrets::aws::Session, String> {
         // The store calls from its blocking threads (and nothing else may): wait for STS there.
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
@@ -282,6 +282,7 @@ impl roll_secrets::aws::Sts for RollSts {
                     .external_id(external_id)
                     .role_session_name(session_name)
                     .duration_seconds(seconds)
+                    .set_policy(policy.map(String::from))
                     .send()
                     .await
                     .map_err(|e| aws_sdk_sts::error::ProvideErrorMetadata::code(&e).unwrap_or("no answer").to_string())?;
@@ -298,7 +299,7 @@ impl roll_secrets::aws::Sts for RollSts {
 
     /// AssumeRoleWithWebIdentity isn't signed: AWS trusts roll's issuer's token, not a credential
     /// of roll's (none is needed on the server).
-    fn assume_web_identity(&self, role_arn: &str, token: &str, session_name: &str, seconds: i32) -> Result<roll_secrets::aws::Session, String> {
+    fn assume_web_identity(&self, role_arn: &str, token: &str, session_name: &str, seconds: i32, policy: Option<&str>) -> Result<roll_secrets::aws::Session, String> {
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
                 let conf = self.conf.get_or_init(|| aws_config::load_defaults(aws_config::BehaviorVersion::latest())).await;
@@ -317,6 +318,7 @@ impl roll_secrets::aws::Sts for RollSts {
                     .web_identity_token(token)
                     .role_session_name(session_name)
                     .duration_seconds(seconds)
+                    .set_policy(policy.map(String::from))
                     .send()
                     .await
                     .map_err(|e| sts_failure(&e))?;
@@ -369,7 +371,7 @@ impl RollSts {
     /// global: us-east-1).
     fn iam(&self, role_arn: &str, external_id: &str) -> Result<aws_sdk_iam::Client, String> {
         use roll_secrets::aws::Sts;
-        let s = self.assume(role_arn, external_id, "roll-iam", 900)?;
+        let s = self.assume(role_arn, external_id, "roll-iam", 900, None)?;
         let conf = Self::wait(async { Ok(self.conf.get_or_init(|| aws_config::load_defaults(aws_config::BehaviorVersion::latest())).await.clone()) })?;
         let creds = aws_sdk_iam::config::Credentials::new(s.access_key_id.expose(), s.secret_access_key.expose(), Some(s.session_token.expose().to_string()), None, "roll-secrets");
         Ok(aws_sdk_iam::Client::from_conf(aws_sdk_iam::config::Builder::from(&conf).credentials_provider(creds).region(aws_sdk_iam::config::Region::new("us-east-1")).build()))
@@ -1352,9 +1354,10 @@ fn search_parts(k: &Json) -> roll_secrets::Result<BTreeMap<String, Value>> {
     Ok(BTreeMap::from([("user".to_string(), text(k, "/username")?), ("password".to_string(), text(k, "/password")?)]))
 }
 
-/// roll code's search for roll secrets' health (`code` check): whether a repository's default
-/// branch mentions each key, from roll code's trigram index. Any error (code search off, the
-/// index not ready, the repository not on this node) is "can't tell": nothing gets flagged.
+/// roll code for roll secrets' health: whether a repository's default branch mentions each key
+/// (`code` check), from roll code's trigram index, and where a repository is public (roll code's
+/// visibility, or its GitHub mirror's as last seen). Any error (code search off, the index not
+/// ready, the repository not on this node) is "can't tell": nothing gets flagged.
 pub struct CodeRefs(pub Arc<code_control::Code>);
 
 impl roll_secrets::health::CodeRefs for CodeRefs {
@@ -1371,6 +1374,20 @@ impl roll_secrets::health::CodeRefs for CodeRefs {
             }
             Some(found)
         })
+    }
+
+    /// From the control database every node shares (a GitHub link's `private` included), so any
+    /// node can tell. A database that doesn't answer is said in the log, not taken for private.
+    fn public(&self, repo: &str) -> Option<String> {
+        let (owner, name) = repo.split_once('/')?;
+        match self.0.find_repo(owner, name) {
+            Ok(r) => code_control::github::public_at(&r),
+            Err(code_control::Error::NotFound(_) | code_control::Error::Moved(_)) => None,
+            Err(e) => {
+                tracing::warn!(repo, error = %e, "roll secrets' Health couldn't check whether a repository is public");
+                None
+            }
+        }
     }
 }
 
@@ -1973,6 +1990,24 @@ impl apps_control::integrations::SecretSource for ForApps {
                 r = r.untrusted();
             }
             secrets.resolve_as(&r, &reference, &maker).map(|v| v.value.expose().to_string()).map_err(|e| anyhow::anyhow!("{e}"))
+        })
+        .await?
+    }
+
+    /// A reference read once for the asker's request on the service (`Secrets::use_once`: as
+    /// them, no maker kept, a sensitive key only when opted in for `use_id` and only for `to`, the
+    /// fixed host it goes to; untrusted in an untrusted preview, as `resolve_as`).
+    async fn use_once(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, reference: &str, use_id: &'static str, purpose: &str, to: Option<&'static str>) -> anyhow::Result<String> {
+        let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
+        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let (project, env, service, reference, purpose) = (project.to_string(), env.to_string(), service.to_string(), reference.to_string(), purpose.to_string());
+        tokio::task::spawn_blocking(move || {
+            let untrusted = matches!(secrets.environment(&project, &env, &roll_secrets::Caller::consumer(&format!("app:{service}"))), Ok(e) if e.kind == roll_secrets::EnvironmentKind::Ephemeral && !e.trusted);
+            let mut r = roll_secrets::ResourceRef::new(roll_workspace::Kind::Service, &service);
+            if untrusted {
+                r = r.untrusted();
+            }
+            secrets.use_once(&r, &reference, &caller, use_id, &purpose, to).map(|v| v.value.expose().to_string()).map_err(|e| anyhow::anyhow!("{e}"))
         })
         .await?
     }
@@ -2814,22 +2849,6 @@ mod tests {
         (dir, project, router, apps)
     }
 
-    /// roll apps' instance tokens through the real issuer, called as apps calls it
-    /// (`SecretSource::issue(project, service, env, aud, ttl)`): the token's `sub` and
-    /// `environment` name the instance's environment; an untrusted preview gets none. (An
-    /// operator's project stands for every service: `Workspace::trusts`.)
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_apps_instance_token_names_its_environment_and_an_untrusted_preview_gets_none() {
-        use apps_control::integrations::SecretSource;
-        use base64::Engine;
-        let (_dir, project, _router, apps) = apps_secrets().await;
-        let hour = std::time::Duration::from_secs(3600);
-        let token = apps.issue(&project, "svc_web", "production", "sts.amazonaws.com", hour).await.unwrap().expect("an issuer here");
-        let claims: Json = serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token.split('.').nth(1).unwrap()).unwrap()).unwrap();
-        assert_eq!((claims["sub"].as_str(), claims["environment"].as_str(), claims["aud"].as_str()), (Some(format!("roll-apps:{project}:svc_web:production").as_str()), Some("production"), Some("sts.amazonaws.com")), "{claims}");
-        assert!(apps.issue(&project, "svc_web", "pv-7", "sts.amazonaws.com", hour).await.is_err(), "an untrusted preview gets no token");
-    }
-
     /// A closed environment's keys through the real roll secrets: a key bound to hosts resolves
     /// to a placeholder (the project environment's consumer, made by the operator), the
     /// interception CA covers its host, and ending it leaves no CA.
@@ -2853,22 +2872,18 @@ mod tests {
         assert!(apps.intercept(&project, "production", &[]).await.unwrap().is_none(), "no placeholders left, no CA");
     }
 
-    /// A search link takes whichever credential the cluster's flavor issues.
-    #[test]
-    fn a_search_key_is_an_api_key_or_an_opensearch_user() {
+    /// A search link takes whichever credential the cluster's flavor issues (an API key, or an
+    /// OpenSearch user). Narrowed by `names` and `permission`, it refuses a key roll search made
+    /// wider than asked (another access, other indices, or one that doesn't say) and deletes it;
+    /// the key asked for is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_link_refuses_and_deletes_a_wider_key() {
+        use super::LinkProvider as _;
         let es = super::search_parts(&json!({ "id": "k1", "api_key": "abc" })).unwrap();
         assert_eq!(es.keys().collect::<Vec<_>>(), ["api_key"]);
         let os = super::search_parts(&json!({ "id": "roll-key-x", "username": "roll-key-x@logs", "password": "pw" })).unwrap();
         assert_eq!((os["user"].expose(), os["password"].expose()), ("roll-key-x@logs", "pw"));
         assert!(super::search_parts(&json!({ "id": "x" })).is_err());
-    }
-
-    /// A search link narrowed by `names` and `permission` refuses a key roll search made wider
-    /// than asked (another access, other indices, or one that doesn't say) and deletes it; the
-    /// key asked for is kept.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_search_link_refuses_and_deletes_a_wider_key() {
-        use super::LinkProvider as _;
         use axum::routing::{delete, post};
         let answer: Arc<Mutex<Json>> = Arc::new(Mutex::new(Json::Null));
         let asked: Arc<Mutex<Vec<Json>>> = Default::default();
@@ -3024,7 +3039,8 @@ mod tests {
     }
 
     /// A queue links live (where it is), managed (a user of its own, rotated by replacing it) and
-    /// dynamic (a user per lease, deleted when the lease ends).
+    /// dynamic (a user per lease, deleted when the lease ends); a linked user connects with the URL
+    /// alone, with only the access its link asked for.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_queue_links_live_managed_and_dynamic() {
         let q = Queues::start(None).await;
@@ -3056,13 +3072,9 @@ mod tests {
         assert_eq!(q.users().len(), 2);
         q.ok("DELETE", &format!("/leases/{}", r["leases"][0].as_str().unwrap()), None).await;
         assert_eq!(q.users().len(), 1, "the lease's user is deleted");
-    }
 
-    /// A linked user connects with the URL alone, with only the access its link asked for.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_linked_queue_user_connects_with_only_the_access_it_asked_for() {
-        let q = Queues::start(None).await;
-        q.ok("PUT", "/environments/production/secrets/AMQP_URL", Some(queue_link("url", "managed", json!({})))).await;
+        // A linked user connects with the URL alone, with only the access its link asked for
+        // (production's is the managed one above).
         q.ok("PUT", "/environments/staging/secrets/AMQP_URL", Some(queue_link("url", "managed", json!({ "permission": "read" })))).await;
         let (writer, reader) = (q.amqp_url("production").await, q.amqp_url("staging").await);
         let conn = lapin::Connection::connect(&writer, lapin::ConnectionProperties::default()).await.unwrap();
@@ -3160,7 +3172,7 @@ mod tests {
         let keys = ["DB_URL".to_string()];
         let ask = apps_control::integrations::Reveal { keys: &keys, refs: &[], sensitive: false };
         assert!(apps.may_reveal(operator, &project, "production", "svc_web", ask).await);
-        let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: "prj_other".into() }]), environments: None, paths: None, unprotected: false, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
+        let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: "prj_other".into() }]), environments: None, paths: None, unprotected: false, keys: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
         let grant = roll_auth::Grant { user: None, ask_otherwise: false, id: "tok_x".into(), name: "x".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
         assert!(!apps.may_reveal(apps_control::integrations::Asker { operator: true, user: None, grant: Some(&grant) }, &project, "production", "svc_web", ask).await);
         // The read is the service's in the audit log.
@@ -3397,7 +3409,7 @@ mod tests {
         let code = super::ForCode::default();
         code.set(secrets.clone(), ws);
         let grant = |id: &str, on: &str| {
-            let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: on.into() }]), environments: None, paths: None, unprotected: false, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
+            let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: on.into() }]), environments: None, paths: None, unprotected: false, keys: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
             roll_auth::Grant { user: None, ask_otherwise: false, id: id.into(), name: id.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) }
         };
         let refused = |r: anyhow::Result<code_control::Revealed>| r.err().and_then(|e| e.downcast::<code_control::Refused>().ok()).map(|r| r.0);
@@ -3456,7 +3468,7 @@ mod tests {
         let token = apps.issue(&operators, "svc_web", "production", "sts.amazonaws.com", ttl).await.unwrap().expect("a token");
         use base64::Engine as _;
         let claims: Json = serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token.split('.').nth(1).unwrap()).unwrap()).unwrap();
-        assert_eq!(claims["sub"], json!(format!("roll-apps:{operators}:svc_web:production")));
+        assert_eq!((&claims["sub"], &claims["environment"], &claims["aud"]), (&json!(format!("roll-apps:{operators}:svc_web:production")), &json!("production"), &json!("sts.amazonaws.com")), "{claims}");
         // A person's project stands only for their own services.
         assert!(apps.issue(&adas, "svc_theirs", "production", "sts.amazonaws.com", ttl).await.is_err());
         // Previews: a fork's (untrusted) gets no token, a vetted one does, under its own slug; an
@@ -3557,11 +3569,11 @@ mod tests {
             .credentials_provider(aws_sdk_sts::config::SharedCredentialsProvider::new(aws_sdk_sts::config::Credentials::new("AKIATEST", "secret", None, None, "test")))
             .build();
         let sts = super::RollSts::new(Some(conf));
-        let s = sts.assume("arn:aws:iam::123456789012:role/roll", "roll-secrets:prj_a", "roll-app-web", 1200).unwrap();
+        let s = sts.assume("arn:aws:iam::123456789012:role/roll", "roll-secrets:prj_a", "roll-app-web", 1200, Some(r#"{"Version":"2012-10-17"}"#)).unwrap();
         assert_eq!((s.access_key_id.expose(), s.session_token.expose(), s.expires_at), ("ASIATEST", "token", 1_893_456_000_000));
         let form = seen.lock().unwrap()[0].clone();
-        assert!(form.contains("RoleSessionName=roll-app-web") && form.contains("DurationSeconds=1200"), "{form}");
-        assert_eq!(sts.assume("arn:aws:iam::123456789012:role/roll", "roll-secrets:prj_other", "x", 900).err().as_deref(), Some("AccessDenied"));
+        assert!(form.contains("RoleSessionName=roll-app-web") && form.contains("DurationSeconds=1200") && form.contains("Policy=%7B%22Version%22%3A%222012-10-17%22%7D"), "{form}");
+        assert_eq!(sts.assume("arn:aws:iam::123456789012:role/roll", "roll-secrets:prj_other", "x", 900, None).err().as_deref(), Some("AccessDenied"));
     }
 
     /// A KMS that decrypts one ciphertext, and only with roll secrets' encryption context.

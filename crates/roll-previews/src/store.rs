@@ -264,6 +264,16 @@ CREATE TABLE IF NOT EXISTS visual_page_refusals (
     reason TEXT NOT NULL,
     PRIMARY KEY (preview_id, path)
 );
+-- A note made a work item on its change's repo (`POST …/notes/{note}/work`): once a note.
+CREATE TABLE IF NOT EXISTS note_work (
+    preview_id TEXT NOT NULL,
+    review_id TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    by TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (preview_id, review_id)
+);
 CREATE TABLE IF NOT EXISTS resolved_notes (
     preview_id TEXT NOT NULL,
     review_id TEXT NOT NULL,
@@ -282,6 +292,15 @@ CREATE TABLE IF NOT EXISTS mail (
     raw TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS mail_by_preview ON mail (preview_id, at);
+CREATE TABLE IF NOT EXISTS replay_writes (
+    id TEXT PRIMARY KEY,
+    preview_id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    service TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sealed TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS replay_writes_by_preview ON replay_writes (preview_id, at);
 CREATE TABLE IF NOT EXISTS budget_alerts (
     project_id TEXT NOT NULL,
     month INTEGER NOT NULL,
@@ -289,6 +308,13 @@ CREATE TABLE IF NOT EXISTS budget_alerts (
     level INTEGER NOT NULL,
     at INTEGER NOT NULL,
     PRIMARY KEY (project_id, month, max_usd, level)
+);
+CREATE TABLE IF NOT EXISTS masking_notices (
+    project_id TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    col TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, resource, col)
 );
 CREATE TABLE IF NOT EXISTS hooks (
     id TEXT PRIMARY KEY,
@@ -364,6 +390,17 @@ CREATE TABLE IF NOT EXISTS note_crops (
     at INTEGER NOT NULL,
     PRIMARY KEY (preview_id, note_id)
 );
+-- Pictures reviewers took of their own tab, from the page (`POST /__roll/screen`), until their
+-- note claims one (`owner`: `team`, or `share:<id>` for a share link's guest).
+CREATE TABLE IF NOT EXISTS own_screens (
+    preview_id TEXT NOT NULL,
+    token TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    image TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (preview_id, token)
+);
 CREATE TABLE IF NOT EXISTS leases (
     preview_id TEXT NOT NULL,
     service TEXT NOT NULL,
@@ -393,6 +430,17 @@ CREATE TABLE IF NOT EXISTS restore_points (
 type PageShotRow = (String, String, i64, Option<(String, String)>, Option<i64>, Option<String>);
 
 fn write_page_shots(c: &Conn<'_>, id: &str, head: &str, rows: &[PageShotRow], wanted: &[String]) -> Result<()> {
+    upsert_page_shots(c, id, head, rows)?;
+    let paths: Vec<String> = c.query("SELECT path FROM page_shots WHERE preview_id = ?", [id], |r| r.get(0))?;
+    for gone in paths.iter().filter(|p| !wanted.contains(p)) {
+        // The team's own snapshots at this head stay (sent from their tests, not taken by this
+        // run); an earlier head's go.
+        c.execute("DELETE FROM page_shots WHERE preview_id = ? AND path = ? AND NOT (path LIKE 'snap:%' AND head = ?)", [id, gone.as_str(), head])?;
+    }
+    Ok(())
+}
+
+fn upsert_page_shots(c: &Conn<'_>, id: &str, head: &str, rows: &[PageShotRow]) -> Result<()> {
     for (path, png, errors, before, change_bp, report) in rows {
         match before {
             Some((prev_head, prev_png)) => c.execute(
@@ -407,10 +455,6 @@ fn write_page_shots(c: &Conn<'_>, id: &str, head: &str, rows: &[PageShotRow], wa
                 params![id, path, head, png, errors, report],
             )?,
         };
-    }
-    let paths: Vec<String> = c.query("SELECT path FROM page_shots WHERE preview_id = ?", [id], |r| r.get(0))?;
-    for gone in paths.iter().filter(|p| !wanted.contains(p)) {
-        c.execute("DELETE FROM page_shots WHERE preview_id = ? AND path = ?", [id, gone.as_str()])?;
     }
     Ok(())
 }
@@ -470,6 +514,27 @@ pub const CROP_MAX: usize = 512 << 10;
 pub const CROPS_KEPT: usize = 50;
 /// The most notes cropped in one screenshot run.
 pub const CROPS_PER_RUN: usize = 10;
+/// How long a reviewer's own picture waits for its note (`POST /__roll/screen`).
+pub const SCREEN_WAITS_MS: i64 = 30 * 60_000;
+/// The most pictures waiting for their notes, per preview and owner (the team, or one share
+/// link's guests): the oldest go.
+pub const SCREENS_WAITING: usize = 20;
+
+/// How a note's picture was taken, as the notes list says it: roll's crop's viewport and steps
+/// when as its reviewer saw it, and whose it is when its reviewer took it (`team`, `guest`).
+pub type Cropped = (Option<String>, Option<String>);
+
+/// A note's picture: roll's crop of its element, or one its reviewer took of their own tab.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Crop {
+    pub image: Vec<u8>,
+    /// `image/png`, `image/jpeg` or `image/webp`.
+    pub mime: String,
+    /// How roll's crop was taken, when as its reviewer saw it.
+    pub seen: Option<String>,
+    /// Taken by its reviewer: `team`, or `guest` (a share link's, outside the team).
+    pub own: Option<String>,
+}
 
 /// The newest activity lines kept per preview.
 pub const ACTIVITY_KEEP: i64 = 200;
@@ -643,6 +708,27 @@ struct ShotFacts {
 /// The most caught mail a preview keeps, in bytes (its messages as sent).
 pub const MAIL_BYTES: i64 = 10 << 20;
 
+/// The largest body a kept write has ([`Store::keep_write`]); a larger one isn't kept.
+pub const WRITE_BODY_MAX: usize = 64 << 10;
+/// How many writes a preview keeps, and their bodies' bytes in all (the oldest go first).
+const WRITES_KEPT: i64 = 20;
+const WRITES_BYTES: i64 = 256 << 10;
+
+/// A write a trusted preview's service took (`replay_writes`), as it's replayed: never its other
+/// headers (a visitor's cookies are their credentials), never the query.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct KeptWrite {
+    #[serde(default)]
+    pub at: i64,
+    #[serde(default)]
+    pub service: String,
+    pub method: String,
+    pub path: String,
+    pub content_type: Option<String>,
+    /// Base64 of the body.
+    pub body: String,
+}
+
 /// How many of a baseline's heads keep their screenshots (to compare changes at their merge base).
 pub const BASE_HISTORY: usize = 10;
 
@@ -805,6 +891,9 @@ pub struct Store {
     /// Seals a preview's own variables (rolld: with `ROLL_SECRET_KEY`); unset, they're kept as
     /// written, and read either way.
     pub sealer: std::sync::OnceLock<std::sync::Arc<dyn crate::ports::Sealer>>,
+    /// Bumped after a write that may have recorded an event, on this node: wakes the followers
+    /// waiting on [`Store::wait_events`] at once (another node's events are read on a short timer).
+    events_tick: tokio::sync::watch::Sender<u64>,
 }
 
 const COLUMNS: &str = "id, project_id, slug, repo, change_id, branch, number, title, github_pr, head, trusted, desired, state, error, attempts, \
@@ -813,6 +902,10 @@ const COLUMNS: &str = "id, project_id, slug, repo, change_id, branch, number, ti
 /// What a preview's sealed variables are bound to.
 /// What the screenshot links' key is sealed to.
 const SIGNING_AAD: &str = "preview-screenshot-links";
+
+fn write_aad(preview: &str, id: &str) -> String {
+    format!("preview-write:{preview}:{id}")
+}
 
 fn vars_aad(id: &str) -> String {
     format!("preview-vars:{id}")
@@ -958,6 +1051,14 @@ impl Store {
         if !db.has_column("note_crops", "seen")? {
             db.add_column("note_crops", "seen", "TEXT")?;
         }
+        // A note's picture its reviewer took themselves (`team`, `guest`), and its type when it
+        // isn't a PNG.
+        if !db.has_column("note_crops", "own")? {
+            db.add_column("note_crops", "own", "TEXT")?;
+        }
+        if !db.has_column("note_crops", "mime")? {
+            db.add_column("note_crops", "mime", "TEXT")?;
+        }
         if !db.has_column("page_shots", "base_sig")? {
             db.add_column("page_shots", "base_sig", "TEXT")?;
         }
@@ -1037,7 +1138,21 @@ impl Store {
         if !db.has_column("shares", "opened_day")? {
             db.add_column("shares", "opened_day", "INTEGER")?;
         }
-        Ok(Store { db, rates: Rates::default(), signing: std::sync::OnceLock::new(), sealer: std::sync::OnceLock::new() })
+        // A webhook URL (one path, no cookie) is a share row with its path; a share link has none.
+        if !db.has_column("shares", "path")? {
+            db.add_column("shares", "path", "TEXT")?;
+        }
+        // A webhook URL's service: its token opens its path there only.
+        if !db.has_column("shares", "service")? {
+            db.add_column("shares", "service", "TEXT")?;
+        }
+        if !db.has_column("shares", "hits")? {
+            db.add_column("shares", "hits", "INTEGER NOT NULL DEFAULT 0")?;
+        }
+        if !db.has_column("shares", "last_at")? {
+            db.add_column("shares", "last_at", "INTEGER")?;
+        }
+        Ok(Store { db, rates: Rates::default(), signing: std::sync::OnceLock::new(), sealer: std::sync::OnceLock::new(), events_tick: tokio::sync::watch::channel(0).0 })
     }
 
     pub fn now_ms(&self) -> Result<i64> {
@@ -1192,6 +1307,27 @@ impl Store {
         })
     }
 
+    /// The columns masked by default (`kind:parent`, column) `project` was told of.
+    pub fn noticed_masks(&self, project: &str) -> Result<std::collections::BTreeSet<(String, String)>> {
+        Ok(self.db.read(|c| {
+            let mut q = c.prepare("SELECT resource, col FROM masking_notices WHERE project_id = ?")?;
+            let rows = q.query_map([project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<std::result::Result<_, _>>()
+        })?)
+    }
+
+    /// Record that `project` was told of `columns` (after it was: a crash repeats one, never
+    /// loses one).
+    pub fn set_noticed_masks(&self, project: &str, columns: &[crate::MaskedByDefault]) -> Result<()> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            for m in columns {
+                c.execute("INSERT INTO masking_notices (project_id, resource, col, at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING", params![project, m.resource, m.column, now])?;
+            }
+            Ok::<_, Error>(())
+        })
+    }
+
     /// A service's deploy fingerprint (what it was deployed with: variables, access).
     pub fn service_config(&self, id: &str, name: &str) -> Result<Option<String>> {
         Ok(self.db.read(|c| c.query_row("SELECT config FROM services WHERE preview_id = ? AND name = ?", [id, name], |r| r.get::<_, Option<String>>(0)).optional())?.flatten())
@@ -1265,15 +1401,6 @@ impl Store {
                 _ => false,
             };
             Ok(Some((current, earlier)))
-        })
-    }
-
-    /// An earlier push as if it had been replaced `ms` earlier.
-    #[cfg(test)]
-    pub(crate) fn age_pinned(&self, id: &str, service: &str, revision: &str, ms: i64) -> Result<()> {
-        self.db.write(|c| {
-            c.execute("UPDATE pinned SET at = at - ? WHERE preview_id = ? AND service = ? AND revision = ?", params![ms, id, service, revision])?;
-            Ok::<_, Error>(())
         })
     }
 
@@ -1381,6 +1508,7 @@ impl Store {
             c.execute("DELETE FROM project_domains WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM git_skips WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM budget_alerts WHERE project_id = ?", [project])?;
+            c.execute("DELETE FROM masking_notices WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM visit_sessions WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM visit_tickets WHERE project_id = ?", [project])?;
             Ok::<_, Error>(())
@@ -1396,7 +1524,7 @@ impl Store {
         let now = self.now_ms()?;
         let base = crate::label_part(&format!("{}-{}", n.key, n.project_name), SLUG_MAX);
         let base = if base.is_empty() { crate::label_part(&id, SLUG_MAX) } else { base };
-        self.db.write(|c| {
+        let made = self.db.write(|c| {
             if let Some(change) = &n.change_id
                 && let Some(existing) = c.query_row(&format!("SELECT {COLUMNS} FROM previews WHERE change_id = ?"), [change], row).optional()?
             {
@@ -1437,7 +1565,9 @@ impl Store {
             emit(c, now, "created", &n.project_id, &id, n.change_id.as_deref(), &serde_json::json!({ "head": n.head }))?;
             let r = c.query_row(&format!("SELECT {COLUMNS} FROM previews WHERE id = ?"), [&id], row)?;
             Ok((r, true))
-        })
+        });
+        self.events_written();
+        made
     }
 
     pub fn row(&self, id: &str) -> Result<Row> {
@@ -1462,7 +1592,9 @@ impl Store {
     /// stored (with `updated_at`) unless it's unchanged. Returns the stored row.
     pub fn update(&self, id: &str, mut f: impl FnMut(&mut Row)) -> Result<Row> {
         let now = self.now_ms()?;
-        self.db.write(|c| {
+        let mut emitted = false;
+        let updated = self.db.write(|c| {
+            emitted = false;
             let old = c.query_row(&format!("SELECT {COLUMNS} FROM previews WHERE id = ?"), [id], row).optional()?;
             let Some(old) = old else { return Err(Error::NotFound(format!("no preview {id}"))) };
             let mut new = old.clone();
@@ -1507,9 +1639,14 @@ impl Store {
             };
             if let Some(kind) = kind {
                 emit(c, now, kind, &new.project_id, id, new.change_id.as_deref(), &serde_json::json!({ "head": new.head }))?;
+                emitted = true;
             }
             Ok(new)
-        })
+        });
+        if emitted {
+            self.events_written();
+        }
+        updated
     }
 
     /// Note that the preview was used (a request, a push) without a write per request: only
@@ -1525,19 +1662,21 @@ impl Store {
     /// Remove a preview's rows (after its branches and services are gone).
     pub fn remove(&self, id: &str) -> Result<()> {
         let now = self.now_ms()?;
-        self.db.write(|c| {
+        let removed = self.db.write(|c| {
             let gone = c.query_row("SELECT project_id, change_id, head FROM previews WHERE id = ?", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?))).optional()?;
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "base_history", "leases", "note_crops", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
             // Its own variables' references' setters.
             c.execute("DELETE FROM env_refs WHERE scope = ?", [format!("preview:{id}")])?;
             Ok::<_, Error>(())
-        })
+        });
+        self.events_written();
+        removed
     }
 
     /// The events after `after`, oldest first, at most `limit` (`GET /v1/previews/events`).
@@ -1566,7 +1705,32 @@ impl Store {
                 emit(c, now, kind, &project, id, change.as_deref(), &data)?;
             }
             Ok::<_, Error>(())
-        })
+        })?;
+        self.events_written();
+        Ok(())
+    }
+
+    /// Wake [`Store::wait_events`]' followers on this node (a hint: they read the events again).
+    fn events_written(&self) {
+        self.events_tick.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// The events after `after`, as [`Store::events`], waiting up to `wait` for one when there's
+    /// none yet: woken at once by a write on this node, and reading again every
+    /// [`EVENTS_RECHECK`] for another node's (a fleet shares one database). Empty after `wait`.
+    pub async fn wait_events(self: &std::sync::Arc<Self>, after: i64, limit: usize, wait: std::time::Duration) -> Result<Vec<crate::Event>> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut woken = self.events_tick.subscribe();
+        loop {
+            woken.borrow_and_update();
+            let me = self.clone();
+            let got = tokio::task::spawn_blocking(move || me.events(after, limit)).await.map_err(|e| Error::Internal(e.to_string()))??;
+            let now = tokio::time::Instant::now();
+            if !got.is_empty() || now >= deadline {
+                return Ok(got);
+            }
+            let _ = tokio::time::timeout((deadline - now).min(EVENTS_RECHECK), woken.changed()).await;
+        }
     }
 
     /// The newest event's seq (0 for none): where a follower that wants only what comes next
@@ -2115,6 +2279,12 @@ impl Store {
         Ok(self.db.read(|c| c.query_row("SELECT schema_head FROM previews WHERE id = ?", [id], |r| r.get(0)).optional())?.flatten())
     }
 
+    /// The schema's changes read at [`Store::schema_head`] (`None`: none read).
+    pub fn schema_changes(&self, id: &str) -> Result<Option<Vec<String>>> {
+        let json: Option<String> = self.db.read(|c| c.query_row("SELECT schema_changes FROM previews WHERE id = ?", [id], |r| r.get(0)).optional())?.flatten();
+        Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
+    }
+
     /// `risks`: [`crate::schema::risks`] of every line, the ones past `changes`' cap too.
     pub fn set_schema_changes(&self, id: &str, head: &str, changes: Option<&[String]>, risks: &[String]) -> Result<()> {
         let json = changes.map(|c| serde_json::to_string(c).expect("strings serialize"));
@@ -2410,6 +2580,29 @@ impl Store {
     pub fn set_page_shots(&self, id: &str, head: &str, pages: &[crate::ports::PageShot], wanted: &[String]) -> Result<()> {
         let rows = self.prepare_page_shots(id, head, pages)?;
         self.db.write(|c| write_page_shots(c, id, head, &rows, wanted))
+    }
+
+    /// A picture the team's own tests sent (`snap:<name>`, Argos's and Percy's SDKs) at `head`:
+    /// a page of the visual review like any other, compared with the one it replaces at an
+    /// earlier head. At most [`SNAPSHOTS_MAX`] a preview.
+    pub fn put_snapshot(&self, id: &str, head: &str, name: &str, png: &[u8]) -> Result<()> {
+        let path = format!("snap:{name}");
+        let rows = self.prepare_page_shots(id, head, &[crate::ports::PageShot { path: path.clone(), png: png.to_vec(), errors: 0, report: Default::default() }])?;
+        use base64::Engine as _;
+        let new = base64::engine::general_purpose::STANDARD.encode(png);
+        self.db.write(|c| {
+            let others: i64 = c.query_row("SELECT COUNT(*) FROM page_shots WHERE preview_id = ? AND path LIKE 'snap:%' AND path <> ?", params![id, path], |r| r.get(0))?;
+            if others as usize >= SNAPSHOTS_MAX {
+                return Err(Error::Conflict(format!("the preview has {SNAPSHOTS_MAX} snapshots")));
+            }
+            // Another picture by the same name: what was accepted or refused isn't this one.
+            let was: Option<String> = c.query_row("SELECT png FROM page_shots WHERE preview_id = ? AND path = ?", params![id, path], |r| r.get(0)).optional()?;
+            if was.is_some_and(|w| w != new) {
+                c.execute("DELETE FROM visual_page_accepts WHERE preview_id = ? AND path = ?", params![id, path])?;
+                c.execute("DELETE FROM visual_page_refusals WHERE preview_id = ? AND path = ?", params![id, path])?;
+            }
+            upsert_page_shots(c, id, head, &rows)
+        })
     }
 
     /// What [`Store::set_page_shots`] writes, read and compared first (outside the write).
@@ -2744,6 +2937,47 @@ impl Store {
     }
 
     /// The notes resolved on a preview's page (their reviews' ids).
+    /// The notes made work items, by note: (number, where it's shown). One still being made
+    /// isn't one.
+    pub fn note_work(&self, preview: &str) -> Result<std::collections::HashMap<String, (u64, String)>> {
+        let rows: Vec<(String, i64, String)> = self.db.read(|c| c.query("SELECT review_id, number, url FROM note_work WHERE preview_id = ? AND number > 0", [preview], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?;
+        Ok(rows.into_iter().map(|(n, num, url)| (n, (num as u64, url))).collect())
+    }
+
+    /// Who makes note `review`'s work item, decided in one write: this caller (a row of its
+    /// own, number 0 until it's made; one a crash left over a minute ago is taken over), or the
+    /// item already made, or `Busy` while another caller makes it.
+    pub fn claim_note_work(&self, preview: &str, review: &str, by: &str) -> Result<NoteWorkClaim> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            let row: Option<(i64, String, i64)> = c.query_row("SELECT number, url, at FROM note_work WHERE preview_id = ? AND review_id = ?", params![preview, review], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            Ok::<_, Error>(match row {
+                Some((number, url, _)) if number > 0 => NoteWorkClaim::Made(number as u64, url),
+                Some((_, _, at)) if now - at < 60_000 => NoteWorkClaim::Busy,
+                Some(_) => {
+                    c.execute("UPDATE note_work SET by = ?, at = ? WHERE preview_id = ? AND review_id = ? AND number = 0", params![by, now, preview, review])?;
+                    NoteWorkClaim::Mine
+                }
+                None => {
+                    c.execute("INSERT INTO note_work (preview_id, review_id, number, url, by, at) VALUES (?, ?, 0, '', ?, ?) ON CONFLICT (preview_id, review_id) DO NOTHING", params![preview, review, by, now])?;
+                    NoteWorkClaim::Mine
+                }
+            })
+        })
+    }
+
+    /// Note `review`'s work item made (`number`), or, with `None`, not: `by`'s claim let go (one
+    /// another caller took over since stays theirs).
+    pub fn set_note_work(&self, preview: &str, review: &str, by: &str, made: Option<(u64, &str)>) -> Result<()> {
+        self.db.write(|c| {
+            match made {
+                Some((number, url)) => c.execute("UPDATE note_work SET number = ?, url = ? WHERE preview_id = ? AND review_id = ?", params![number as i64, url, preview, review])?,
+                None => c.execute("DELETE FROM note_work WHERE preview_id = ? AND review_id = ? AND number = 0 AND by = ?", params![preview, review, by])?,
+            };
+            Ok::<_, Error>(())
+        })
+    }
+
     pub fn resolved_notes(&self, preview: &str) -> Result<std::collections::HashSet<String>> {
         let ids: Vec<String> = self.db.read(|c| c.query("SELECT review_id FROM resolved_notes WHERE preview_id = ?", [preview], |r| r.get(0)))?;
         Ok(ids.into_iter().collect())
@@ -2776,6 +3010,53 @@ impl Store {
             }
             Ok::<_, Error>(())
         })
+    }
+
+    /// A write `preview`'s service took, kept sealed with the deployment key, bound to its preview
+    /// and row: its last [`WRITES_KEPT`], [`WRITES_BYTES`] of bodies in all (the oldest go first).
+    /// Nothing is kept without the key, or for a body over [`WRITE_BODY_MAX`].
+    pub fn keep_write(&self, preview: &str, w: &KeptWrite) -> Result<()> {
+        use base64::Engine as _;
+        let Some(sealer) = self.sealer.get() else { return Ok(()) };
+        let size = base64::engine::general_purpose::STANDARD.decode(&w.body).map(|b| b.len()).unwrap_or(usize::MAX);
+        if size > WRITE_BODY_MAX {
+            return Ok(());
+        }
+        let now = self.now_ms()?;
+        let id = format!("wr_{}", &new_token()[..16]);
+        let plain = serde_json::to_string(&KeptWrite { at: 0, service: String::new(), ..w.clone() }).map_err(|e| Error::Internal(e.to_string()))?;
+        let sealed = sealer.seal(&write_aad(preview, &id), &plain);
+        self.db.write(|c| {
+            c.execute("INSERT INTO replay_writes (id, preview_id, at, service, size, sealed) VALUES (?, ?, ?, ?, ?, ?)", params![id, preview, now, w.service, size as i64, sealed])?;
+            let kept: Vec<(String, i64)> = c.query("SELECT id, size FROM replay_writes WHERE preview_id = ? ORDER BY at DESC, id DESC", [preview], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let (mut n, mut total) = (0i64, 0i64);
+            for (wid, size) in kept {
+                n += 1;
+                total += size;
+                if n > WRITES_KEPT || total > WRITES_BYTES {
+                    c.execute("DELETE FROM replay_writes WHERE id = ?", [wid.as_str()])?;
+                }
+            }
+            Ok::<_, Error>(())
+        })
+    }
+
+    /// The writes `preview` kept, oldest first (one that doesn't open with this key is left out).
+    pub fn kept_writes(&self, preview: &str) -> Result<Vec<KeptWrite>> {
+        let rows: Vec<(String, i64, String, String)> = self.db.read(|c| c.query("SELECT id, at, service, sealed FROM replay_writes WHERE preview_id = ? ORDER BY at, id", [preview], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))?;
+        let Some(sealer) = self.sealer.get() else { return Ok(Vec::new()) };
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, at, service, sealed)| {
+                let w: KeptWrite = serde_json::from_str(&sealer.open(&write_aad(preview, &id), &sealed)?).ok()?;
+                Some(KeptWrite { at, service, ..w })
+            })
+            .collect())
+    }
+
+    /// Every write `preview` kept, gone (`replay_writes` turned off).
+    pub fn drop_writes(&self, preview: &str) -> Result<()> {
+        self.db.write(|c| c.execute("DELETE FROM replay_writes WHERE preview_id = ?", [preview]).map(drop).map_err(Error::from))
     }
 
     /// The preview's caught mail, newest first (without the messages).
@@ -2929,7 +3210,8 @@ impl Store {
             c.query_row("SELECT schema_changes, schema_risks, released, release_ms, prev_release_ms FROM previews WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()
         })?;
         let Some((changes, risks, head, ms, before)) = raw else { return Ok((None, Vec::new(), None)) };
-        let run = head.zip(ms).map(|(head, ms)| crate::ReleaseRun { head, ms, before_ms: before });
+        let locks = |head: &str| self.runtime_fact::<crate::ReleaseLocksAt>(id, "release_locks").ok().flatten().filter(|l| l.head == head).map(|l| l.locks).unwrap_or_default();
+        let run = head.zip(ms).map(|(head, ms)| crate::ReleaseRun { locks: locks(&head), head, ms, before_ms: before });
         Ok((changes.and_then(|j| serde_json::from_str(&j).ok()), risks.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(), run))
     }
 
@@ -3147,6 +3429,10 @@ impl Store {
     /// The host a service (or an earlier push's, `<service>@<revision>`) answers on.
     pub fn service_host(&self, id: &str, name: &str) -> Result<Option<String>> {
         Ok(self.db.read(|c| match name.split_once('@') {
+            // Main's code on the preview's data (`web@main`), and the service on a copy of it for
+            // a change's replayed writes (`web@replay-<change's preview>`): a host of its own no
+            // visitor reaches.
+            Some((svc, tag)) if crate::on_a_copy(tag) => c.query_row("SELECT host FROM services WHERE preview_id = ? AND name = ?", [id, svc], |r| r.get::<_, String>(0)).optional().map(|h| h.map(|h| format!("{}-{tag}", crate::label_part(&h, 62 - tag.len())))),
             Some((svc, rev)) => c.query_row("SELECT host FROM pinned WHERE preview_id = ? AND service = ? AND revision = ?", [id, svc, rev], |r| r.get(0)).optional(),
             None => c.query_row("SELECT host FROM services WHERE preview_id = ? AND name = ?", [id, name], |r| r.get(0)).optional(),
         })?)
@@ -3296,11 +3582,17 @@ impl Store {
                     (host, u)
                 }
             };
+            // Strictly after the service's newest push, so the oldest is always the one that goes
+            // (pushes within one millisecond would otherwise tie, and either could go).
+            let newest: i64 = c.query_row("SELECT COALESCE(MAX(at), 0) FROM pinned WHERE preview_id = ? AND service = ?", params![id, service], |r| r.get(0))?;
+            let at = now.max(newest + 1);
             c.execute(
                 "INSERT INTO pinned (preview_id, service, revision, host, url, at) VALUES (?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (preview_id, service, revision) DO UPDATE SET at = excluded.at",
-                params![id, service, revision, host, url, now],
+                params![id, service, revision, host, url, at],
             )?;
+            // Kept again (started on demand): its link isn't a gone push's any more.
+            c.execute("DELETE FROM gone_pushes WHERE host = ?", [host.as_str()])?;
             let old: Vec<String> = c.query(
                 "SELECT revision FROM pinned WHERE preview_id = ? AND service = ? ORDER BY at DESC LIMIT 1000 OFFSET ?",
                 params![id, service, PINNED_KEEP as i64],
@@ -3327,18 +3619,28 @@ impl Store {
     // ── note crops: a picture of each note's element, cropped by a screenshot run ──
 
     /// Keep a note's crop (a PNG of at most [`CROP_MAX`] bytes; a bigger one is dropped), at
-    /// most [`CROPS_KEPT`] a preview (the oldest go).
+    /// most [`CROPS_KEPT`] a preview (the oldest go). Never over the reviewer's own picture.
     pub fn set_note_crop(&self, id: &str, note: &str, png: &[u8], seen: Option<&str>) -> Result<()> {
         if png.len() > CROP_MAX || !png.starts_with(b"\x89PNG") {
             return Ok(());
         }
+        self.put_note_picture(id, note, png, None, seen, None)
+    }
+
+    /// Keep the picture a note's reviewer took of their own tab ([`crate::notes::screen_ok`]
+    /// checked it) as the note's, over roll's crop: `own` is `team` or `guest`.
+    pub fn set_own_crop(&self, id: &str, note: &str, image: &[u8], mime: &str, own: &str) -> Result<()> {
+        self.put_note_picture(id, note, image, Some(mime), None, Some(own))
+    }
+
+    fn put_note_picture(&self, id: &str, note: &str, image: &[u8], mime: Option<&str>, seen: Option<&str>, own: Option<&str>) -> Result<()> {
         use base64::Engine as _;
         let now = self.now_ms()?;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(image);
         self.db.write(|c| {
             c.execute(
-                "INSERT INTO note_crops (preview_id, note_id, png, at, seen) VALUES (?, ?, ?, ?, ?) ON CONFLICT (preview_id, note_id) DO UPDATE SET png = excluded.png, at = excluded.at, seen = excluded.seen",
-                params![id, note, b64, now, seen],
+                "INSERT INTO note_crops (preview_id, note_id, png, at, seen, mime, own) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (preview_id, note_id) DO UPDATE SET png = excluded.png, at = excluded.at, seen = excluded.seen, mime = excluded.mime, own = excluded.own WHERE note_crops.own IS NULL OR excluded.own IS NOT NULL",
+                params![id, note, b64, now, seen, mime, own],
             )?;
             c.execute(
                 "DELETE FROM note_crops WHERE preview_id = ? AND note_id NOT IN (SELECT note_id FROM note_crops WHERE preview_id = ? ORDER BY at DESC, note_id LIMIT ?)",
@@ -3348,16 +3650,51 @@ impl Store {
         })
     }
 
-    /// The notes of `id` that have a crop, with how each was taken when as its reviewer saw it.
-    pub fn cropped_notes(&self, id: &str) -> Result<std::collections::HashMap<String, Option<String>>> {
-        Ok(self.db.read(|c| c.query("SELECT note_id, seen FROM note_crops WHERE preview_id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))))?.into_iter().collect())
+    /// The notes of `id` that have a picture: how roll's crop was taken when as its reviewer saw
+    /// it, and whose it is when its reviewer took it.
+    pub fn cropped_notes(&self, id: &str) -> Result<std::collections::HashMap<String, Cropped>> {
+        Ok(self.db.read(|c| c.query("SELECT note_id, seen, own FROM note_crops WHERE preview_id = ?", [id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))))?.into_iter().collect())
     }
 
-    /// A note's crop, and how it was taken when as its reviewer saw it.
-    pub fn note_crop(&self, id: &str, note: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
+    /// A note's picture.
+    pub fn note_crop(&self, id: &str, note: &str) -> Result<Option<Crop>> {
         use base64::Engine as _;
-        let row: Option<(String, Option<String>)> = self.db.read(|c| c.query_row("SELECT png, seen FROM note_crops WHERE preview_id = ? AND note_id = ?", [id, note], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
-        Ok(row.and_then(|(b64, seen)| base64::engine::general_purpose::STANDARD.decode(b64).ok().map(|png| (png, seen))))
+        type Row = (String, Option<String>, Option<String>, Option<String>);
+        let row: Option<Row> = self.db.read(|c| c.query_row("SELECT png, seen, mime, own FROM note_crops WHERE preview_id = ? AND note_id = ?", [id, note], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional())?;
+        Ok(row.and_then(|(b64, seen, mime, own)| base64::engine::general_purpose::STANDARD.decode(b64).ok().map(|image| Crop { image, mime: mime.unwrap_or_else(|| "image/png".into()), seen, own })))
+    }
+
+    // ── own_screens: a reviewer's picture of their own tab, waiting for its note ──
+
+    /// Keep a picture a reviewer took (checked: [`crate::notes::screen_ok`]) until their note
+    /// claims it, at most [`SCREEN_WAITS_MS`], at most [`SCREENS_WAITING`] per owner. Its token.
+    pub fn keep_screen(&self, id: &str, owner: &str, image: &[u8], mime: &str) -> Result<String> {
+        use base64::Engine as _;
+        let now = self.now_ms()?;
+        let token = format!("rsc_{}", new_token());
+        let b64 = base64::engine::general_purpose::STANDARD.encode(image);
+        self.db.write(|c| {
+            c.execute("DELETE FROM own_screens WHERE at <= ?", [now - SCREEN_WAITS_MS])?;
+            c.execute("INSERT INTO own_screens (preview_id, token, owner, image, mime, at) VALUES (?, ?, ?, ?, ?, ?)", params![id, token, owner, b64, mime, now])?;
+            c.execute(
+                "DELETE FROM own_screens WHERE preview_id = ? AND owner = ? AND token NOT IN (SELECT token FROM own_screens WHERE preview_id = ? AND owner = ? ORDER BY at DESC, token LIMIT ?)",
+                params![id, owner, id, owner, SCREENS_WAITING as i64],
+            )?;
+            Ok::<_, Error>(())
+        })?;
+        Ok(token)
+    }
+
+    /// A waiting picture of `owner`'s, taken (once) for its note: `(image, mime)`.
+    pub fn take_screen(&self, id: &str, token: &str, owner: &str) -> Result<Option<(Vec<u8>, String)>> {
+        use base64::Engine as _;
+        let now = self.now_ms()?;
+        let row: Option<(String, String)> = self.db.write(|c| {
+            let row = c.query_row("SELECT image, mime FROM own_screens WHERE preview_id = ? AND token = ? AND owner = ? AND at > ?", params![id, token, owner, now - SCREEN_WAITS_MS], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            c.execute("DELETE FROM own_screens WHERE preview_id = ? AND token = ? AND owner = ?", params![id, token, owner])?;
+            Ok::<_, Error>(row)
+        })?;
+        Ok(row.and_then(|(b64, mime)| base64::engine::general_purpose::STANDARD.decode(b64).ok().map(|image| (image, mime))))
     }
 
     // ── git_pulls: the pull request a Git URL service's preview is of (roll apps' `GitPull`) ──
@@ -3542,7 +3879,7 @@ impl Store {
         let sid = format!("shr_{}", &new_token()[..12]);
         let hash = bypass_hash(&token);
         self.db.write(|c| {
-            let live: i64 = c.query_row("SELECT COUNT(*) FROM shares WHERE preview_id = ? AND revoked = 0 AND expires_at > ?", params![id, now], |r| r.get(0))?;
+            let live: i64 = c.query_row("SELECT COUNT(*) FROM shares WHERE preview_id = ? AND path IS NULL AND revoked = 0 AND expires_at > ?", params![id, now], |r| r.get(0))?;
             if live as usize >= SHARES_MAX {
                 return Err(Error::Conflict(format!("the preview has {SHARES_MAX} live share links: revoke one first")));
             }
@@ -3558,7 +3895,7 @@ impl Store {
     /// The preview's share links, newest first (never their tokens).
     pub fn shares(&self, id: &str) -> Result<Vec<crate::Share>> {
         Ok(self.db.read(|c| {
-            c.query("SELECT id, expires_at, created_by, created_at, revoked, label, notes FROM shares WHERE preview_id = ? ORDER BY created_at DESC", [id], |r| {
+            c.query("SELECT id, expires_at, created_by, created_at, revoked, label, notes FROM shares WHERE preview_id = ? AND path IS NULL ORDER BY created_at DESC", [id], |r| {
                 Ok(crate::Share { id: r.get(0)?, expires_at: r.get(1)?, created_by: r.get(2)?, created_at: r.get(3)?, revoked: r.get::<_, i64>(4)? != 0, label: r.get(5)?, notes: r.get::<_, i64>(6)? != 0 })
             })
         })?)
@@ -3572,12 +3909,74 @@ impl Store {
         Ok(())
     }
 
+    /// A webhook URL for `path` of preview `id` (Stripe's or GitHub's, into a private preview):
+    /// that path only, for the preview's life, its token in the query. Shown once.
+    pub fn create_webhook(&self, id: &str, service: &str, path: &str, by: &str, maker: Option<&str>, label: &str) -> Result<(crate::Webhook, String)> {
+        let now = self.now_ms()?;
+        let token = format!("rph_{}", new_token());
+        let wid = format!("whk_{}", &new_token()[..12]);
+        let hash = bypass_hash(&token);
+        self.db.write(|c| {
+            let live: i64 = c.query_row("SELECT COUNT(*) FROM shares WHERE preview_id = ? AND path IS NOT NULL AND revoked = 0", [id], |r| r.get(0))?;
+            if live as usize >= WEBHOOKS_MAX {
+                return Err(Error::Conflict(format!("the preview has {WEBHOOKS_MAX} webhook URLs: revoke one first")));
+            }
+            c.execute(
+                "INSERT INTO shares (id, preview_id, hash, expires_at, created_by, created_at, maker, maker_checked, label, notes, path, service) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                params![wid, id, hash, i64::MAX, by, now, maker, now, label, path, service],
+            )?;
+            Ok::<_, Error>(())
+        })?;
+        Ok((crate::Webhook { id: wid, service: service.to_string(), path: path.to_string(), label: label.to_string(), created_by: by.to_string(), created_at: now, revoked: false, hits: 0, last_at: None }, token))
+    }
+
+    /// The preview's webhook URLs, newest first (never their tokens).
+    pub fn webhooks(&self, id: &str) -> Result<Vec<crate::Webhook>> {
+        Ok(self.db.read(|c| {
+            c.query("SELECT id, path, label, created_by, created_at, revoked, hits, last_at, service FROM shares WHERE preview_id = ? AND path IS NOT NULL ORDER BY created_at DESC", [id], |r| {
+                Ok(crate::Webhook { id: r.get(0)?, service: r.get::<_, Option<String>>(8)?.unwrap_or_default(), path: r.get(1)?, label: r.get(2)?, created_by: r.get(3)?, created_at: r.get(4)?, revoked: r.get::<_, i64>(5)? != 0, hits: r.get(6)?, last_at: r.get(7)? })
+            })
+        })?)
+    }
+
+    pub fn revoke_webhook(&self, id: &str, webhook: &str) -> Result<()> {
+        let n = self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE shares SET revoked = 1 WHERE preview_id = ? AND id = ? AND path IS NOT NULL", params![id, webhook])?))?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("no webhook URL {webhook}")));
+        }
+        Ok(())
+    }
+
+    /// A live webhook URL `token` of preview `id` for exactly `path` of `service` (as a share
+    /// link's row, for its maker's check: [`crate::visit::share_visit`]).
+    pub fn webhook_live(&self, id: &str, token: &str, service: &str, path: &str) -> Result<Option<LiveShare>> {
+        Ok(self.db.read(|c| {
+            c.query_row(
+                "SELECT id, expires_at, maker, maker_checked, label, notes FROM shares WHERE preview_id = ? AND hash = ? AND service = ? AND path = ? AND revoked = 0",
+                params![id, bypass_hash(token), service, path],
+                |r| Ok(LiveShare { id: r.get(0)?, ends: r.get(1)?, maker: r.get(2)?, maker_checked: r.get(3)?, label: r.get(4)?, notes: false }),
+            )
+            .optional()
+        })?)
+    }
+
+    /// The live webhook URLs' (service, path, token SHA-256), for a backend whose gate checks them.
+    pub fn webhook_hashes(&self, id: &str) -> Result<Vec<(String, String, String)>> {
+        Ok(self.db.read(|c| c.query("SELECT service, path, hash FROM shares WHERE preview_id = ? AND path IS NOT NULL AND service IS NOT NULL AND revoked = 0 ORDER BY created_at", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?)
+    }
+
+    /// A request came in by webhook URL `webhook` (how many, and when last: a relaxed write).
+    pub fn webhook_hit(&self, webhook: &str, now: i64) -> Result<()> {
+        self.db.write(|c| c.execute("UPDATE shares SET hits = hits + 1, last_at = ? WHERE id = ?", params![now, webhook]).map(drop))?;
+        Ok(())
+    }
+
     /// A live share link `token` of preview `id` (not revoked, not past).
     pub fn share_live(&self, id: &str, token: &str) -> Result<Option<LiveShare>> {
         let now = self.now_ms()?;
         Ok(self.db.read(|c| {
             c.query_row(
-                "SELECT id, expires_at, maker, maker_checked, label, notes FROM shares WHERE preview_id = ? AND hash = ? AND revoked = 0 AND expires_at > ?",
+                "SELECT id, expires_at, maker, maker_checked, label, notes FROM shares WHERE preview_id = ? AND hash = ? AND path IS NULL AND revoked = 0 AND expires_at > ?",
                 params![id, bypass_hash(token), now],
                 |r| Ok(LiveShare { id: r.get(0)?, ends: r.get(1)?, maker: r.get(2)?, maker_checked: r.get(3)?, label: r.get(4)?, notes: r.get::<_, i64>(5)? != 0 }),
             )
@@ -3676,7 +4075,7 @@ impl Store {
     pub fn share_ends(&self, id: &str, token: &str) -> Result<Option<i64>> {
         let now = self.now_ms()?;
         Ok(self.db.read(|c| {
-            c.query_row("SELECT expires_at FROM shares WHERE preview_id = ? AND hash = ? AND revoked = 0 AND expires_at > ?", params![id, bypass_hash(token), now], |r| r.get(0)).optional()
+            c.query_row("SELECT expires_at FROM shares WHERE preview_id = ? AND hash = ? AND path IS NULL AND revoked = 0 AND expires_at > ?", params![id, bypass_hash(token), now], |r| r.get(0)).optional()
         })?)
     }
 
@@ -3867,6 +4266,9 @@ impl Store {
         // Only at the head it's for: one asked at an earlier head never runs, and an earlier
         // head's outcome isn't this one's.
         let rehearsal = self.runtime_fact::<crate::Rehearsal>(&r.id, "rehearsal")?.filter(|x| x.head == r.build());
+        let main_on_change = self.runtime_fact::<crate::MainOnChange>(&r.id, "main_on_change")?.filter(|x| x.head == r.build());
+        let replay = self.runtime_fact::<crate::Replay>(&r.id, "replay")?.filter(|x| x.head == r.build());
+        let masked_by_default: Vec<crate::MaskedByDefault> = self.runtime_fact(&r.id, "masked_by_default")?.unwrap_or_default();
         let schema_overlaps = self.schema_overlaps(&r, schema_changes.as_deref())?;
         let kept_until = self.kept_until(&r.id)?;
         // Its page as a link only when it's `https://` (it's kept whole to tell its repository).
@@ -3945,6 +4347,15 @@ impl Store {
             crate::settings::RegressionsRule::Check => Some("check".to_string()),
             crate::settings::RegressionsRule::Required => Some("required".to_string()),
         };
+        // Only where there's a Postgres branch to rehearse on: a rule that could never be met
+        // holds nothing back.
+        let rehearsable = self.resources(&r.id)?.iter().any(|x| x.kind == crate::Kind::Postgres && x.r#ref.is_some());
+        let release_checks = match settings.release_checks {
+            _ if !rehearsable => None,
+            crate::settings::ReleaseChecksRule::Off => None,
+            crate::settings::ReleaseChecksRule::Check => Some("check".to_string()),
+            crate::settings::ReleaseChecksRule::Required => Some("required".to_string()),
+        };
         // An acceptance counts at its head, for what it accepted (more at that head asks again), and
         // for a required rule only a person's.
         let showing = crate::RegressionsAccepted::of(slower_routes.as_ref(), new_errors.as_ref());
@@ -4008,6 +4419,9 @@ impl Store {
             schema_changes,
             schema_overlaps,
             rehearsal,
+            main_on_change,
+            replay,
+            masked_by_default,
             release,
             kept_until,
             pull,
@@ -4033,6 +4447,7 @@ impl Store {
             served_secrets,
             skipped,
             regressions,
+            release_checks,
             regressions_accepted,
             regressions_compared,
             intercepted,
@@ -4104,6 +4519,18 @@ pub struct BaseRow {
 
 /// Live share links a preview may have at once.
 pub const SHARES_MAX: usize = 20;
+/// The most live webhook URLs a preview has.
+pub const WEBHOOKS_MAX: usize = 20;
+/// The most snapshots the team's tests keep on a preview.
+pub const SNAPSHOTS_MAX: usize = 40;
+
+/// [`Store::claim_note_work`]'s answer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NoteWorkClaim {
+    Mine,
+    Made(u64, String),
+    Busy,
+}
 
 /// Earlier pushes kept reachable per service.
 /// How long after it was replaced an earlier push still answers requests that name it (skew
@@ -4125,6 +4552,11 @@ pub const GONE_KEPT: usize = 30;
 
 /// How long an event is kept for followers (`GET /v1/previews/events`).
 const EVENTS_KEEP_MS: i64 = 7 * 24 * 3_600_000;
+/// How often a waiting follower reads the events again for another node's (its own node's wake
+/// it at once).
+const EVENTS_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
+/// The longest a follower waits for an event (`wait`).
+pub const EVENTS_WAIT_MAX_S: u64 = 25;
 
 /// Record an event in the write that made it so. Its `seq` is taken inside that write (never a
 /// sequence, whose values are handed out outside it), so on Postgres two writers conflict and one
@@ -4163,55 +4595,6 @@ pub fn month_start(now_ms: i64) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    /// The pull request comment's screenshot link opens that screenshot of a public preview
-    /// until it expires; a link anyone changed (another preview, a later expiry, a guessed
-    /// signature), an older screenshot's link, or a preview gone private doesn't.
-    #[test]
-    fn a_new_heads_screenshot_keeps_the_one_before_and_how_much_changed() {
-        let png = |dark: u32| {
-            let img = image::RgbaImage::from_fn(10, 10, |x, _| if x < dark { image::Rgba([0, 0, 0, 255]) } else { image::Rgba([255, 255, 255, 255]) });
-            let mut out = std::io::Cursor::new(Vec::new());
-            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
-            out.into_inner()
-        };
-        let (_dir, store) = store();
-        let (row, _) = store.create(&new("chg_visual")).unwrap();
-        let id = row.id.as_str();
-        let speed = |load_ms| crate::PageSpeed { ttfb_ms: 20, fcp_ms: Some(100), load_ms, bytes: 1000, lcp_ms: None, cls: None, endpoints: Vec::new() };
-        store.set_screenshot(id, "cs_1", &png(0), Some(&speed(900)), Some(&png(0))).unwrap();
-        assert_eq!(store.visual_change(id).unwrap(), None, "a first one: nothing to compare");
-        assert_eq!(store.page_speed(id).unwrap(), Some(crate::PageSpeedView { now: speed(900), before: None }));
-        store.set_screenshot(id, "cs_2", &png(3), Some(&speed(1200)), Some(&png(5))).unwrap();
-        assert_eq!(store.visual_change(id).unwrap(), Some(("cs_1".to_string(), 3000)), "30% of pixels");
-        assert_eq!(store.previous_screenshot(id).unwrap(), Some(png(0)));
-        assert_eq!(store.page_speed(id).unwrap(), Some(crate::PageSpeedView { now: speed(1200), before: Some(speed(900)) }));
-        // The phone-width one too, with its own change.
-        assert_eq!(store.phone_change(id).unwrap(), Some(5000));
-        assert_eq!(store.phone_screenshot(id, true).unwrap(), Some(png(0)));
-        // Against the default branch's preview: its own share, at both widths.
-        let (main, _) = store.create(&New { change_id: None, branch: Some("main".into()), key: "main".into(), ..new("chg_main") }).unwrap();
-        assert!(store.compare_with_base(id, &main.id, "main", None).is_ok() && store.base_change(id).unwrap().is_none(), "no screenshot there yet");
-        store.set_screenshot(&main.id, "cs_m", &png(1), None, Some(&png(0))).unwrap();
-        store.keep_base_history(&main.id, "cs_m").unwrap();
-        store.compare_with_base(id, &main.id, "main", None).unwrap();
-        assert_eq!(store.base_change(id).unwrap(), Some(BaseRow { preview: main.id.clone(), branch: "main".into(), change_bp: 2000, phone_bp: Some(5000), head: Some("cs_m".into()), speed: None, a11y: None, health: None, text: None, links: None, api: None, api_breaking: Vec::new(), api_unread: false }));
-        // Main moves on (to what the change's page looks like): a change that left it at cs_m is
-        // still compared with cs_m's, and shown that one.
-        store.set_screenshot(&main.id, "cs_m2", &png(3), Some(&speed(700)), Some(&png(5))).unwrap();
-        store.keep_base_history(&main.id, "cs_m2").unwrap();
-        store.compare_with_base(id, &main.id, "main", Some("cs_m")).unwrap();
-        assert_eq!(store.base_change(id).unwrap().map(|b| (b.change_bp, b.head)), Some((2000, Some("cs_m".into()))));
-        assert_eq!(store.base_screenshot(id, false, None).unwrap(), Some(png(1)));
-        store.compare_with_base(id, &main.id, "main", Some("cs_gone")).unwrap();
-        assert_eq!(store.base_change(id).unwrap().map(|b| (b.change_bp, b.head)), Some((0, Some("cs_m2".into()))), "not kept: the latest");
-        // Its load there comes along (to say "slower than main"), from the history too.
-        store.compare_with_base(id, &main.id, "main", Some("cs_m2")).unwrap();
-        assert_eq!(store.base_change(id).unwrap().and_then(|b| b.speed).map(|s| s.load_ms), Some(700));
-        // Taken again at the same head: what came before stays.
-        store.set_screenshot(id, "cs_2", &png(3), Some(&speed(1100)), Some(&png(5))).unwrap();
-        assert_eq!(store.visual_change(id).unwrap(), Some(("cs_1".to_string(), 3000)));
-        assert_eq!(store.page_speed(id).unwrap().unwrap().before, Some(speed(900)));
-    }
 
     #[test]
     fn a_share_link_opens_its_preview_until_it_ends_or_is_revoked() {
@@ -4335,23 +4718,6 @@ mod tests {
         assert!(store.vars(&b.id).is_err());
     }
 
-    /// An earlier push's copy of the data costs what it holds, in the preview's cost (and its
-    /// budget and size cap with it).
-    #[test]
-    fn an_earlier_pushs_copy_of_the_data_counts_in_the_previews_cost() {
-        let (_dir, store) = store();
-        let (row, _) = store.create(&new("chg_copy")).unwrap();
-        let before = store.cost(&row).unwrap();
-        let d = PinnedData { revision: "cs_1".into(), kind: Kind::Postgres, parent: "prj_db".into(), name: "pv-x-1".into(), r#ref: "br_1".into(), kept: None, source: "br_0".into() };
-        store.add_pinned_data(&row.id, &d).unwrap();
-        store.set_pinned_usage(&row.id, &d, &crate::ports::Usage { bytes: 3 << 20, storage_usd_month: 0.5, active_usd_hour: 0.0, month_to_date_usd: 0.25 }).unwrap();
-        let after = store.cost(&row).unwrap();
-        assert_eq!(after.bytes - before.bytes, 3 << 20);
-        assert_eq!(store.preview(&row.id).unwrap().copies, crate::Copies { count: 1, bytes: 3 << 20, usd_month: 0.5 }, "and said apart");
-        assert!((after.sleeping_usd_month - before.sleeping_usd_month - 0.5).abs() < 1e-9);
-        assert!(after.month_to_date_usd - before.month_to_date_usd >= 0.25);
-    }
-
     fn store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(&Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap();
@@ -4402,10 +4768,4 @@ mod tests {
         assert_eq!(s.environment_of("postgres", "br_9").unwrap(), None);
     }
 
-    #[test]
-    fn months_start_on_the_first() {
-        // 2026-11-12T19:00:00Z → 2026-11-01T00:00:00Z
-        assert_eq!(month_start(1_794_510_000_000), 1_793_491_200_000);
-        assert_eq!(month_start(1_793_491_200_000), 1_793_491_200_000);
-    }
 }

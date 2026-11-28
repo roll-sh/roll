@@ -28,7 +28,21 @@ impl EnvSource for Engine {
             None => (service, None),
         };
         let svc = services.iter().find(|x| x.name == name).ok_or_else(|| anyhow::anyhow!("no service {name}"))?;
+        // Main's code on a copy of the preview's data (`web@main`), or the preview's own on a copy
+        // for a change's replayed writes (`web@replay-<change's preview>`): what it runs and the
+        // copy's variables, only while they run.
+        let replay = earlier.is_some_and(|t| t.starts_with("replay-"));
+        let main_run = match earlier {
+            Some(tag) if crate::on_a_copy(tag) => Some(self.main_runs.lock().get(&(preview.to_string(), service.to_string())).cloned().ok_or_else(|| anyhow::anyhow!("nothing runs on a copy of this preview's data now"))?),
+            _ => None,
+        };
         let (rev, host, url) = match earlier {
+            // Main's revision, or the preview's own, on a copy of its data (main_on_change.rs,
+            // replay.rs), trusted only.
+            Some(tag) if crate::on_a_copy(tag) && r.trusted => {
+                let host = self.store.service_host(preview, service)?.ok_or_else(|| anyhow::anyhow!("no service {name}"))?;
+                (main_run.as_ref().map(|(rev, _)| rev.clone()).unwrap_or_default(), host, svc.url.clone())
+            }
             Some(rev) => {
                 // An approval is for one head: a fork's earlier heads don't run again.
                 if !r.trusted {
@@ -76,16 +90,20 @@ impl EnvSource for Engine {
         // A reference (`roll://…`) is roll secrets' to resolve (`secrets` has its value): never set as its text.
         let own: Vec<(String, String)> = project_env(&s, r.branch.as_deref()).into_iter().chain(self.store.vars(preview)?).filter(|(_, v)| !crate::settings::is_reference(v)).collect();
         // An earlier push runs on its own copy of the data, where one was kept.
-        let branches = self.resource_env_at(preview, earlier).await?;
+        let branches = match main_run {
+            Some((_, vars)) => vars,
+            None => self.resource_env_at(preview, earlier).await?,
+        };
         // Its logs hide what this start is given (its dynamic credentials included).
         self.add_masks(preview, masks::secret_values(&secrets, &plain, &own, &branches));
         for (k, v) in secrets.into_iter().chain(own).chain(branches) {
             set(&mut env, &k, v);
         }
-        if s.mail == crate::settings::MailRule::Catch {
+        if s.mail == crate::settings::MailRule::Catch || replay {
             self.catch_mail(&r.id, &mut env)?;
         }
         if s.traces
+            && !replay
             && let Some(vars) = self.otlp_vars(&r.id, service)?
         {
             // Its token is a credential (its traces' only lock): out of what the preview shows.
@@ -103,7 +121,8 @@ impl EnvSource for Engine {
         }
         set(&mut env, "ROLL_PREVIEW", r.id.clone());
         set(&mut env, "ROLL_PREVIEW_URL", url);
-        for other in &services {
+        // A replayed write never reaches a service on the real branches through roll's URLs.
+        for other in services.iter().filter(|_| !replay) {
             set(&mut env, &format!("ROLL_PREVIEW_URL_{}", env_suffix(&other.name)), other.url.clone());
         }
         set(&mut env, "PORT", spec.port.to_string());
@@ -132,11 +151,15 @@ impl EnvSource for Engine {
             access_token: None,
             signed_in: false,
             bypass_sha256: None,
+            // The runtime's gate checks them itself.
+            webhooks: Vec::new(),
             // The runtime's proxy adds the button per request (`runtime::Tagger`).
             feedback: false,
-            egress: s.egress_for(r.trusted),
-            egress_hosts: s.egress_hosts.clone(),
-            crons: s.crons,
+            // A replayed write sends nothing outside roll twice (a payment, a webhook), and runs no
+            // schedule.
+            egress: if replay { crate::settings::EgressRule::Roll } else { s.egress_for(r.trusted) },
+            egress_hosts: if replay { Vec::new() } else { s.egress_hosts.clone() },
+            crons: s.crons && !replay,
             maker: None,
             rebuild: None,
             traces: s.traces,

@@ -1,7 +1,7 @@
 //! The rules for slugs, keys, paths, tags and labels (docs/secrets.md, "Model").
 
 use crate::{Error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 // A reference's parser holds them (`roll-secrets-ref`, re-exported as `crate::Reference`).
 pub use roll_secrets_ref::{DEPTH_MAX, KEY_MAX, SEGMENT_MAX, SLUG_MAX};
@@ -14,6 +14,25 @@ pub const SENSITIVE: &str = "sensitive";
 
 pub(crate) fn sensitive<S: AsRef<str>>(tags: &[S]) -> bool {
     tags.iter().any(|t| t.as_ref() == SENSITIVE)
+}
+
+/// Where the tags start that opt a key in for one of roll's own uses of it (docs/secrets.md,
+/// "Sensitive keys"): `use-apps-dns` lets roll apps write a domain's records with it once
+/// ([`crate::Secrets::use_once`] with `apps.dns`), even when it's sensitive. Only an admin of the
+/// key's folder adds or removes one.
+pub const USE_PREFIX: &str = "use-";
+
+/// The tag that opts a key in for the use `id` (`apps.dns` → `use-apps-dns`); None unless `id` is
+/// `<product>.<use>`, each a-z and 0-9, so no two ids share a tag.
+pub fn use_tag(id: &str) -> Option<String> {
+    let (product, what) = id.split_once('.')?;
+    let part = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    (part(product) && part(what) && USE_PREFIX.len() + id.len() <= 32).then(|| format!("{USE_PREFIX}{product}-{what}"))
+}
+
+/// The opt-in tags among `tags`.
+pub(crate) fn uses(tags: &[String]) -> BTreeSet<String> {
+    tags.iter().filter(|t| t.starts_with(USE_PREFIX)).cloned().collect()
 }
 pub const COMMENT_MAX: usize = 1000;
 pub const TAGS_MAX: usize = 16;
@@ -88,21 +107,7 @@ pub fn labels(l: &BTreeMap<String, String>) -> Result<()> {
 /// A folder path in its one spelling: `/`, or `/a/b` with 1–8 segments of `[A-Za-z0-9_-]`.
 /// A trailing `/` is dropped.
 pub fn path(p: &str) -> Result<String> {
-    let p = if p.is_empty() { "/" } else { p };
-    let err = || bad(format!("a path is / or /folder/… with up to {DEPTH_MAX} folders of A-Z, a-z, 0-9, _ and - (got {:?})", truncate(p, 80)));
-    let rest = p.strip_prefix('/').ok_or_else(err)?;
-    if rest.starts_with('/') {
-        return Err(err());
-    }
-    let rest = rest.strip_suffix('/').unwrap_or(rest);
-    if rest.is_empty() {
-        return Ok("/".into());
-    }
-    let segs: Vec<&str> = rest.split('/').collect();
-    if segs.len() > DEPTH_MAX || !segs.iter().all(|s| segment(s)) {
-        return Err(err());
-    }
-    Ok(format!("/{}", segs.join("/")))
+    roll_secrets_ref::folder(p).ok_or_else(|| bad(format!("a path is / or /folder/… with up to {DEPTH_MAX} folders of A-Z, a-z, 0-9, _ and - (got {:?})", truncate(p, 80))))
 }
 
 pub fn segment(s: &str) -> bool {

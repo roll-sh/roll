@@ -176,11 +176,27 @@ impl PublicCa for RollPublicCa {
                 let record = format!("_acme-challenge.{}", n.trim_start_matches("*."));
                 match &dns {
                     Dns::Cloudflare(cf) => cf.zone_for(&record).await.map(drop),
-                    Dns::Route53(r53) => r53.zone_for(&record).await.map(drop),
+                    // Its zone, and the TXT set read: an order keeps the set's other values.
+                    Dns::Route53(r53) => r53.check(&record).await,
                 }
                 .map_err(|e| format!("{e:#}"))?;
             }
             Ok(())
+        })
+    }
+
+    fn zones(&self, dns: &DnsCredential, records: &[String]) -> Result<Vec<String>, String> {
+        let dns = self.solver(dns)?;
+        Self::block(async {
+            let mut out = Vec::with_capacity(records.len());
+            for record in records {
+                let zone = match &dns {
+                    Dns::Cloudflare(cf) => cf.zone_for(record).await,
+                    Dns::Route53(r53) => r53.zone_for(record).await,
+                };
+                out.push(zone.map_err(|e| format!("{e:#}"))?);
+            }
+            Ok(out)
         })
     }
 

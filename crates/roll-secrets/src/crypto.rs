@@ -356,7 +356,8 @@ mod tests {
     use super::*;
 
     /// No request or answer type prints a value or a credential through `Debug` (AGENTS.md). A
-    /// type that holds one gets a line here.
+    /// type that holds one gets a line here ([`every_debug_type_with_a_credential_is_checked`]
+    /// finds those with a credential's name).
     #[test]
     fn no_debug_prints_a_credential() {
         use serde_json::json;
@@ -375,10 +376,24 @@ mod tests {
             format!("{:?}", serde_json::from_value::<crate::Policy>(json!({ "protected": true, "notify_url": format!("https://hooks.example/{CANARY}") })).unwrap()),
             format!("{:?}", crate::identities::Login { token: CANARY.into(), expires_at: 0, project: "p".into(), identity: "i".into() }),
             format!("{:?}", serde_json::from_value::<crate::aws_identity::SignedRequest>(json!({ "method": "POST", "url": "https://sts.amazonaws.com/", "headers": { "authorization": CANARY, "x-amz-security-token": CANARY }, "body": CANARY })).unwrap()),
+            format!("{:?}", crate::acme::NewKey { binding: crate::acme::Binding { id: "eab_1".into(), label: String::new(), names: None, expires_at: None, created_at: 0, created_by: "operator".into(), revoked_at: None, revoked_by: None, used_at: None, accounts: 0 }, key_id: "eab_1".into(), hmac_key: Value::new(CANARY), directory: "https://acme.example/directory".into() }),
         ];
         for p in printed {
             assert!(!p.contains(CANARY), "{p}");
         }
+    }
+
+    /// Every struct or enum in this crate's sources that derives `Debug` with a field named like a
+    /// credential is printed in [`no_debug_prints_a_credential`] or has a line in
+    /// `debug-no-credential.txt` saying why it holds none (roll-debug-scan, shared with rolld,
+    /// roll-edge and apps-control).
+    #[test]
+    fn every_debug_type_with_a_credential_is_checked() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let me = std::fs::read_to_string(src.join("crypto.rs")).unwrap();
+        let from = me.find("fn no_debug_prints_a_credential").unwrap();
+        let canary = &me[from..from + me[from..].find("for p in printed").unwrap()];
+        roll_debug_scan::check(&src, "debug-no-credential.txt", include_str!("debug-no-credential.txt"), canary);
     }
 
     #[test]

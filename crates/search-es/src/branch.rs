@@ -172,6 +172,16 @@ pub async fn mark_inherited(cluster: &Cluster) -> EsResult<()> {
                 r.insert("last_failure".into(), obj! { "snapshot_name" => name, "time" => now, "details" => reason.to_json() });
                 store::put(st, crate::xpack::slm::POLICIES, id, Value::Obj(r), now)?;
             }
+            // OpenSearch's snapshot management policies pause the same way (put again, one is
+            // the branch's own).
+            let sm: Vec<(String, Value)> = st.metadata.xpack.iter(crate::opensearch::sm::POLICIES).map(|(k, v)| (k.clone(), v.clone())).collect();
+            for (id, rec) in &sm {
+                let Value::Obj(mut r) = rec.clone() else { continue };
+                let mut roll = r.get("_roll").and_then(Value::as_object).cloned().unwrap_or_default();
+                roll.insert("inherited".into(), true.into());
+                r.insert("_roll".into(), Value::Obj(roll));
+                store::put(st, crate::opensearch::sm::POLICIES, id, Value::Obj(r), now)?;
+            }
             let watches: Vec<(String, Value)> = st.metadata.xpack.iter(crate::xpack::watcher::WATCHES).map(|(k, v)| (k.clone(), v.clone())).collect();
             for (id, w) in &watches {
                 let Value::Obj(mut w) = w.clone() else { continue };
@@ -214,4 +224,28 @@ pub async fn mark_inherited(cluster: &Cluster) -> EsResult<()> {
 /// Whether an SLM policy record came with the branch and is paused there.
 pub fn paused_policy(rec: &Value) -> bool {
     rec.pointer(&["_roll", "inherited"]).and_then(Value::as_bool) == Some(true)
+}
+
+/// The state a branch takes when it is reset in place to `from`, a copy of it made without `at`
+/// (`None`: one that never stored anything): `from`'s indices, data streams and data stream
+/// aliases, and everything else the branch's own as it is now (users, keys, roles, browser keys'
+/// settings, templates, pipelines, repositories, settings, what it marked as inherited). A reset
+/// so never brings back a key revoked or a password changed since the copy was made, nor a
+/// parent's secret. Its version moves on from the branch's.
+pub fn reset_state(branch: &[u8], from: Option<&[u8]>, dialect: crate::cluster::Dialect) -> anyhow::Result<Vec<u8>> {
+    let read = |b: &[u8]| -> anyhow::Result<ClusterState> {
+        let v = crate::json::parse(b).map_err(|e| anyhow::anyhow!("corrupt cluster state: {e}"))?.unwrap_or(Value::Null);
+        ClusterState::from_json_in(&v, dialect).map_err(|e| anyhow::anyhow!("corrupt cluster state: {}", e.reason()))
+    };
+    let mut st = read(branch)?;
+    let md = match from {
+        Some(f) => read(f)?.metadata,
+        None => ClusterState::new(&st.metadata.cluster_uuid).metadata,
+    };
+    st.metadata.indices = md.indices;
+    st.metadata.data_streams = md.data_streams;
+    st.metadata.data_stream_aliases = md.data_stream_aliases;
+    st.version += 1;
+    st.metadata.version += 1;
+    Ok(st.to_json().to_json().into_bytes())
 }

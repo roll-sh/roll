@@ -48,7 +48,7 @@ pub const RULES: &[Rule] = &[
     Rule { route: "/healthz", access: Access::Public("health: load balancers") },
     // Version, node and which products are on: the dashboard's sidebar reads it before sign-in.
     // It (and the 404s of products that are off) is merged in front of the gate in main.rs.
-    Rule { route: "/v1/info", access: Access::Public("version, node and products on, for the dashboard before sign-in") },
+    Rule { route: "/v1/info", access: Access::Public("version, node, products on and the deployed commit, for the dashboard before sign-in") },
     Rule { route: "/v1/previews/hooks", access: Access::Public("previews' deploy hooks: the secret in the URL (`rlb_`, a hash kept); anything but a live hook is a 404") },
     Rule { route: "/v1/previews/{id}/oidc", access: Access::Public("roll's word for a preview's own service (its OIDC token): the address is the service's own (derived per preview and service, masked in what it shows); anything but a live trusted preview's is a 404 or 403") },
     Rule { route: "/v1/previews/{id}/otlp", access: Access::Public("a preview's OpenTelemetry intake: its services' SDKs post spans with the token in the path (derived per preview, masked in what it shows); anything but a live preview's token is a 404") },
@@ -138,6 +138,9 @@ pub struct Auth {
     token: Option<AdminToken>,
     gate: Arc<Gate>,
     origins: Origins,
+    /// Previews' domain: others' pages on the API's listener, never a loopback name to an open
+    /// gate.
+    hosted: Vec<String>,
 }
 
 impl Auth {
@@ -145,6 +148,7 @@ impl Auth {
     /// reach this API, whose origin may send writes besides the dashboard's.
     pub fn sessions(&mut self, sessions: Arc<dyn roll_auth::Sessions>, api_url: &str) {
         self.gate = Gate::with_sessions(self.token.clone(), RULES.to_vec(), sessions, self.origins.clone(), api_url);
+        self.gate.set_hosted(self.hosted.clone());
     }
 }
 
@@ -188,7 +192,9 @@ impl Auth {
             Origins::List(l) => info!(origins = ?l, "CORS: the dashboard's origins"),
         }
         let gate = Gate::new(token.clone(), RULES.to_vec());
-        Ok(Self { token, gate, origins })
+        let hosted = vec![args.code_preview_domain.clone()];
+        gate.set_hosted(hosted.clone());
+        Ok(Self { token, gate, origins, hosted })
     }
 
     /// Whether requests need the token: products with credentials of their own then require

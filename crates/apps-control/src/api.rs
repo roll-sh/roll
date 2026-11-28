@@ -62,6 +62,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/services/{id}/links", get(links))
         .route("/v1/apps/services/{id}/activity", get(activity))
         .route("/v1/apps/services/{id}/links/{kind}/{ref}", put(put_link).delete(delete_link))
+        .route("/v1/apps/services/{id}/links/{kind}/{ref}/rotate", post(rotate_link))
         .route("/v1/apps/events", get(events))
         .route("/v1/apps/services/{id}/changes", get(changes))
         .route("/v1/apps/projects/{project}/notifications", get(targets).post(add_target))
@@ -72,6 +73,8 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/projects/{project}/export", post(export_project))
         .route("/v1/apps/projects/{project}/status-page", get(status_page).put(put_status_page).delete(delete_status_page))
         .route("/v1/apps/projects/{project}/board", get(board).put(put_board))
+        .route("/v1/apps/services/{id}/environments/{env}/silences", get(silences).post(add_silence))
+        .route("/v1/apps/services/{id}/environments/{env}/silences/{sid}", axum::routing::delete(end_silence))
         .route("/v1/apps/services/{id}/environments/{env}/domains/{host}/configure", post(configure_domain))
         .route("/v1/apps/services/{id}/environments/{env}/domains/{host}/claim", post(claim_domain))
         .route("/v1/apps/projects/{project}/status-page/domain", get(status_domain).post(set_status_domain).delete(delete_status_domain))
@@ -85,6 +88,9 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/projects/{project}/notifications/{nid}", axum::routing::delete(delete_target).patch(update_target))
         .route("/v1/apps/projects/{project}/notifications/{nid}/test", post(test_target))
         .route("/v1/apps/projects/{project}/notifications/{nid}/deliveries", get(deliveries))
+        .route("/v1/apps/projects/{project}/notifications/{nid}/deliveries/{did}/redeliver", post(redeliver))
+        .route("/v1/apps/projects/{project}/alerts", get(alerts))
+        .route("/v1/apps/projects/{project}/alerts/{aid}/ack", post(ack_alert))
         .route("/v1/apps/services/{id}/registry", put(put_registry).delete(delete_registry))
         .route("/v1/apps/services/{id}/deploys", get(service_deploys))
         .route("/v1/apps/services/{id}/git-login", put(put_git_login).delete(delete_git_login))
@@ -96,6 +102,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/deploys/{{dep}}"), get(get_deploy))
         .route(&format!("{env}/deploys/{{dep}}/logs"), get(deploy_logs))
         .route(&format!("{env}/deploys/{{dep}}/commits"), get(deploy_commits))
+        .route(&format!("{env}/deploys/{{dep}}/image"), get(deploy_image))
         .route(&format!("{env}/deploys/{{dep}}/vulnerabilities"), get(deploy_vulnerabilities))
         .route(&format!("{env}/deploys/{{dep}}/sbom"), get(deploy_sbom))
         .route(&format!("{env}/deploys/{{dep}}/provenance"), get(deploy_provenance))
@@ -138,6 +145,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/visitors/{{visitor}}"), axum::routing::delete(sign_out_visitor))
         .route(&format!("{env}/fetch"), get(fetch_page))
         .route(&format!("{env}/vitals"), get(vitals))
+        .route(&format!("{env}/csp-reports"), get(csp_reports))
         .route(&format!("{env}/app-metrics"), get(app_metrics))
         .route(&format!("{env}/errors"), get(errors))
         .route(&format!("{env}/errors/{{fingerprint}}"), axum::routing::patch(error_state))
@@ -244,6 +252,19 @@ async fn claim_domain(State(apps): S, Path((id, env, host)): Path<(String, Strin
 
 async fn configure_domain(State(apps): S, Path((id, env, host)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
     ok(apps.configure_domain(&id, &env, &host, body(&b)?, asker(&ext)).await?)
+}
+
+async fn silences(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
+    ok(apps.silences(&id, &env).await?)
+}
+
+async fn add_silence(State(apps): S, Path((id, env)): Path<(String, String)>, b: Bytes) -> R {
+    Ok((StatusCode::CREATED, Json(apps.add_silence(&id, &env, body(&b)?).await?)).into_response())
+}
+
+async fn end_silence(State(apps): S, Path((id, env, sid)): Path<(String, String, String)>) -> R {
+    apps.end_silence(&id, &env, &sid).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn board(State(apps): S, Path(project): Path<String>) -> R {
@@ -617,6 +638,16 @@ async fn put_link(State(apps): S, Path((id, kind, r)): Path<(String, String, Str
     ok(l)
 }
 
+/// A new credential for the link, its environments redeployed with it, the old one revoked once
+/// nothing runs with it (`rotate.rs`). 202 while a redeploy is still going.
+async fn rotate_link(State(apps): S, Path((id, kind, r)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
+    let rot = apps.rotate_link(&id, &kind, &r, if b.is_empty() { json!({}) } else { body(&b)? }, actor(&ext)).await?;
+    // Which environments, never a value.
+    let envs: Vec<&str> = rot.deployments.iter().map(|d| d.environment.as_str()).collect();
+    apps.audit("link.rotated", &id, "", actor(&ext), json!({ "kind": kind, "ref": r, "environments": envs })).await;
+    Ok((if rot.live { StatusCode::OK } else { StatusCode::ACCEPTED }, Json(rot)).into_response())
+}
+
 async fn delete_link(State(apps): S, Path((id, kind, r)): Path<(String, String, String)>, ext: Extensions) -> R {
     apps.delete_link(&id, &kind, &r).await?;
     apps.settings_changed();
@@ -707,6 +738,18 @@ async fn test_target(State(apps): S, Path((project, nid)): Path<(String, String)
 
 async fn deliveries(State(apps): S, Path((project, nid)): Path<(String, String)>) -> R {
     ok(apps.deliveries(&project, &nid).await?)
+}
+
+async fn redeliver(State(apps): S, Path((project, nid, did)): Path<(String, String, String)>) -> R {
+    ok(apps.redeliver(&project, &nid, &did).await?)
+}
+
+async fn alerts(State(apps): S, Path(project): Path<String>) -> R {
+    ok(apps.alerts(&project).await?)
+}
+
+async fn ack_alert(State(apps): S, Path((project, aid)): Path<(String, String)>, ext: Extensions) -> R {
+    ok(apps.ack_alert(&project, &aid, actor(&ext)).await?)
 }
 
 #[derive(Deserialize)]
@@ -851,10 +894,22 @@ async fn rotate_config(State(apps): S, Path((id, env)): Path<(String, String)>, 
 
 async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
     let put = body(&b)?;
+    let operator = roll_auth::Grant::on(&ext).is_none() && ext.get::<roll_auth::SignedIn>().is_none() && (roll_auth::Operator::on(&ext) || apps.cfg.open);
     // Naming another maker is the operator's (roll previews in process), never anyone else's.
     // No token names one, even the operator's own: it would make another's reach its code's.
-    if put.get("closed_by").is_some() && (roll_auth::Grant::on(&ext).is_some() || ext.get::<roll_auth::SignedIn>().is_some() || !(roll_auth::Operator::on(&ext) || apps.cfg.open)) {
+    if put.get("closed_by").is_some() && !operator {
         return Err(Error::Forbidden("closed_by is the operator's to set (roll previews names its rules' maker)".into()));
+    }
+    // A `pv-<id>` environment is roll previews' preview `pv_<id>` (its share links, notes and
+    // snapshots find it by that name): only roll previews (the operator, in process) makes one,
+    // so no tenant can name an environment after another's preview. A token's or a person's
+    // request is a tenant's (rolld's gate lets nothing else in but the operator).
+    let tenant = roll_auth::Grant::on(&ext).is_some() || ext.get::<roll_auth::SignedIn>().is_some();
+    if env.starts_with("pv-") && tenant {
+        let (sid, e) = (id.clone(), env.clone());
+        if apps.db(move |s| s.environment(&sid, &e)).await.is_err() {
+            return Err(Error::Forbidden(format!("{env}: a pv- environment is roll previews' own (it makes one for each preview)")));
+        }
     }
     let e = apps.put_environment_by(&id, &env, put.clone(), maker(&ext)).await?;
     apps.settings_changed();
@@ -936,6 +991,17 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
     apps.note_deploy_person(&d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
+}
+
+/// `GET …/deploys/{dep}/image`: its image as a tar for `docker load`. Layers can hold what the
+/// build had (a value baked in): roll secrets' reveal rule, as reading an instance's files.
+async fn deploy_image(State(apps): S, Path((id, env, dep)): Path<(String, String, String)>, ext: Extensions) -> R {
+    apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
+    let (image, tar) = apps.export_deployment_image(&id, &env, &dep).await?;
+    apps.audit("image.exported", &id, &env, actor(&ext), json!({ "deployment": dep, "image": image })).await;
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(tar));
+    let file = format!("attachment; filename=\"{dep}.tar\"");
+    Ok(([(header::CONTENT_TYPE, "application/x-tar".to_string()), (header::CONTENT_DISPOSITION, file)], body).into_response())
 }
 
 async fn deploy_commits(State(apps): S, Path((id, env, dep)): Path<(String, String, String)>) -> R {
@@ -1675,6 +1741,10 @@ async fn app_metrics(State(apps): S, Path((id, env)): Path<(String, String)>, Qu
 
 async fn vitals(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<VitalsQuery>) -> R {
     ok_marked(&apps, &id, &env, apps.vitals(&id, &env, q.minutes.unwrap_or(1440)).await?).await
+}
+
+async fn csp_reports(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<VitalsQuery>) -> R {
+    ok_marked(&apps, &id, &env, apps.csp_reports(&id, &env, q.minutes.unwrap_or(1440)).await?).await
 }
 
 #[derive(Deserialize)]

@@ -57,6 +57,19 @@ pub(crate) fn local_path(p: &str) -> String {
 /// the engine (`engine`), and isn't let in without one.
 pub(crate) async fn share_visit(store: &crate::store::Store, engine: Option<&std::sync::Arc<Engine>>, preview: &str, token: &str, recheck: std::time::Duration) -> Option<crate::store::LiveShare> {
     let live = store.share_live(preview, token).ok().flatten()?;
+    maker_still_reaches(store, engine, preview, live, recheck).await
+}
+
+/// Webhook URL `token` of `preview` for exactly `path`, if it's live and its maker may still
+/// open the project's previews (as [`share_visit`]).
+pub(crate) async fn webhook_visit(store: &crate::store::Store, engine: Option<&std::sync::Arc<Engine>>, preview: &str, token: &str, service: &str, path: &str, recheck: std::time::Duration) -> Option<crate::store::LiveShare> {
+    let live = store.webhook_live(preview, token, service, path).ok().flatten()?;
+    maker_still_reaches(store, engine, preview, live, recheck).await
+}
+
+/// A link a person made (a share link, a webhook URL) acts only at their rights now: checked at
+/// most once a `recheck`, and revoked once they may no longer open the project's previews.
+async fn maker_still_reaches(store: &crate::store::Store, engine: Option<&std::sync::Arc<Engine>>, preview: &str, live: crate::store::LiveShare, recheck: std::time::Duration) -> Option<crate::store::LiveShare> {
     let (share, maker_checked) = (live.id.clone(), live.maker_checked);
     let Some(maker) = live.maker.clone() else { return Some(live) };
     let now = store.now_ms().ok()?;
@@ -70,9 +83,16 @@ pub(crate) async fn share_visit(store: &crate::store::Store, engine: Option<&std
         let _ = store.share_maker_checked(&share, now);
         return Some(live);
     }
-    let by = store.shares(preview).ok().and_then(|all| all.into_iter().find(|s| s.id == share)).map(|s| s.created_by).unwrap_or_default();
-    if store.revoke_share(preview, &share).is_ok() {
-        let _ = store.log(preview, &format!("{by}'s share link ended: they may no longer open the project's previews"));
+    let webhook = store.webhooks(preview).ok().and_then(|all| all.into_iter().find(|w| w.id == share));
+    let by = match &webhook {
+        Some(w) => Some(w.created_by.clone()),
+        None => store.shares(preview).ok().and_then(|all| all.into_iter().find(|s| s.id == share)).map(|s| s.created_by),
+    }
+    .unwrap_or_default();
+    let ended = if webhook.is_some() { store.revoke_webhook(preview, &share) } else { store.revoke_share(preview, &share) };
+    if ended.is_ok() {
+        let what = if webhook.is_some() { "webhook URL" } else { "share link" };
+        let _ = store.log(preview, &format!("{by}'s {what} ended: they may no longer open the project's previews"));
     }
     None
 }
@@ -120,9 +140,10 @@ impl Engine {
     }
 
     /// `POST /v1/previews/{id}/visit {to}`, as a person signed in to roll (`session`, their roll
-    /// session): a one-use ticket to `to` (a URL at one of the preview's own hosts), as the URL
-    /// that opens it. Only a preview whose project has team access gives one. The URL is the
-    /// service's own (its scheme, host and port); only `to`'s path and query are kept.
+    /// session): a one-use ticket to `to` (a URL at one of the preview's own hosts, under roll's
+    /// preview domain or its project's own), as the URL that opens it. Only a preview whose
+    /// project has team access gives one. The URL is the service's own on the host asked for (its
+    /// scheme, host and port); only `to`'s path and query are kept.
     /// `handle` names them in the preview's activity and visitors once they're in.
     pub fn visit_ticket(&self, id: &str, user: &str, handle: &str, session: &str, to: &str) -> Result<String> {
         let row = self.store.row(id)?;
@@ -131,11 +152,19 @@ impl Engine {
         }
         let url = url::Url::parse(to).map_err(|_| Error::BadRequest("to is the URL of the page to open".into()))?;
         let host = url.host_str().unwrap_or("").to_ascii_lowercase();
-        let suffix = format!(".{}", self.cfg.domain);
-        let label = host
-            .strip_suffix(&suffix)
-            .filter(|label| matches!(url.scheme(), "http" | "https") && !label.contains('.') && self.store.service_for_host(label).ok().flatten().is_some_and(|(p, _)| p == id))
-            .ok_or_else(|| Error::BadRequest("to isn't at one of the preview's hosts".into()))?;
+        let ours = |found: Option<(String, String)>| found.is_some_and(|(p, _)| p == id);
+        // Under roll's preview domain, or under the preview's own project's (roll apps' verified
+        // wildcard): never another project's, whose names reach only its own previews.
+        let origin = if let Some(label) = host.strip_suffix(&format!(".{}", self.cfg.domain)) {
+            (!label.contains('.') && ours(self.store.service_for_host(label)?)).then(|| self.cfg.url(label))
+        } else if let Some((label, base)) = host.split_once('.')
+            && let Some(domain) = self.store.project_domain(&row.project_id)?.filter(|(b, _)| b == base)
+        {
+            ours(self.store.service_for_domain_host(label, base)?).then(|| self.cfg.url_in(Some(&domain), label))
+        } else {
+            None
+        };
+        let origin = origin.filter(|_| matches!(url.scheme(), "http" | "https")).ok_or_else(|| Error::BadRequest("to isn't at one of the preview's hosts".into()))?;
         if !self.may_open(user, session, &row.project_id) {
             return Err(Error::Forbidden("you can't open this project's previews".into()));
         }
@@ -148,7 +177,7 @@ impl Engine {
         if let Some(q) = url.query() {
             path = format!("{path}?{q}");
         }
-        Ok(format!("{}{PATH}?ticket={ticket}&to={}", self.cfg.url(label), encode(&local_path(&path))))
+        Ok(format!("{origin}{PATH}?ticket={ticket}&to={}", encode(&local_path(&path))))
     }
 }
 
@@ -182,7 +211,7 @@ mod tests {
         }
         /// Ada's note on `/hello`, as roll code names the person who posted it.
         async fn feedback(&self, _: &str) -> anyhow::Result<Vec<crate::notes::Note>> {
-            Ok(vec![crate::notes::Note { id: "rev_1".into(), path: "/hello".into(), selector: "h1".into(), note: "bigger".into(), by: "ada".into(), at: 1, replies: Vec::new(), crop: false, crop_as: None, seen: Default::default(), outside: false }])
+            Ok(vec![crate::notes::Note { id: "rev_1".into(), path: "/hello".into(), selector: "h1".into(), note: "bigger".into(), by: "ada".into(), at: 1, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None }])
         }
         async fn report(&self, _: &Preview, _: &Settings) {}
         async fn forget(&self, _: &Preview, _: Option<&str>) {}

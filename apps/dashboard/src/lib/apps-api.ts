@@ -425,6 +425,18 @@ export function toEnv(vars: Record<string, string>): string {
 /** A field set to `null` goes back to its default (apps-control's `merge`). */
 export type Reset<T> = { [K in keyof T]?: T[K] | null };
 
+/** An environment's alert silence: its alerts reach no target until `until` (ms). */
+export interface Silence {
+  id: string;
+  until: number;
+  /** The alert kinds it quiets; none: every one. */
+  alerts: string[];
+  reason: string;
+  created_at: number;
+  /** A repeating one: quiet only inside these weekly windows. */
+  every?: { windows: { from: string; to: string }[]; timezone?: string };
+}
+
 /** What a project's board charts (`board.rs`): one service's metric in one environment. */
 export const BOARD_METRICS = ["requests", "errors", "error_pct", "p50_ms", "p95_ms", "p99_ms", "cpu", "memory_bytes", "instances", "cold_starts", "egress_bytes", "over_capacity"] as const;
 export interface BoardPanel {
@@ -663,6 +675,12 @@ export interface EnvironmentDiff {
   settings: { field: string; from: unknown; to: unknown; put: EnvironmentPut }[];
 }
 
+export interface Hsts {
+  max_age: number;
+  include_subdomains?: boolean;
+  preload?: boolean;
+}
+
 export interface EnvironmentPut {
   /** Attack mode by itself: once a minute's requests reach per_minute, a challenge for every visitor without a pass for minutes; null: never by itself. */
   attack_mode?: { per_minute: number; minutes?: number } | null;
@@ -687,12 +705,18 @@ export interface EnvironmentPut {
   wait_for_ci?: boolean;
   /** Deploy when the image's tag moves (an image service with a tag). */
   follow_tag?: boolean;
+  /** A Git URL service: deploy the repository's new tags matching this (`v*`), each once; null stops it. */
+  deploy_tags?: string | null;
   /** Redeploy (same image, new values) when the project's secrets change. */
   redeploy_on_secrets?: boolean;
   /** Its instances send OpenTelemetry traces to roll (`OTEL_*` from the next deploy). */
   traces?: boolean;
   /** Its pages measure their Web Vitals (a tag roll adds). */
   vitals?: boolean;
+  /** Its answers send their Content-Security-Policy reports to roll (`/__roll/csp`). */
+  csp_reports?: boolean;
+  /** Strict-Transport-Security over HTTPS: its own, false (none) or null (the default, two years). */
+  hsts?: Hsts | false | null;
   /** How long its logs are kept (null: 7 days). */
   log_retention_days?: 7 | 30 | 90 | null;
   /** Days its built deployments stay to roll back to past the newest ten (1–90); null: only those. */
@@ -816,12 +840,18 @@ export interface Environment extends EnvironmentSummary {
   scaling?: { backlog: number | null; wanted: number } | null;
   /** An image service's tag is watched: a new digest behind it deploys. */
   follow_tag?: boolean;
+  /** A Git URL service's environment deploys the repository's new tags matching this. */
+  deploy_tags?: string;
   /** Redeploys (same image, new values) when the project's secrets change, checked each minute. */
   redeploy_on_secrets?: boolean;
   /** Its instances send OpenTelemetry traces to roll. */
   traces?: boolean;
   /** Its pages measure their Web Vitals for roll. */
   vitals?: boolean;
+  /** Its answers send their Content-Security-Policy reports to roll (`…/csp-reports`). */
+  csp_reports?: boolean;
+  /** Its Strict-Transport-Security over HTTPS (null: none sent). */
+  hsts?: Hsts | null;
   /** Days its logs are kept: 7 (default), 30 or 90; a preview's are 7. */
   log_retention_days?: number;
   /** Days its built deployments stay to roll back to past the newest ten. */
@@ -1137,6 +1167,17 @@ export interface Link {
   indices?: string[];
   /** A search link's key: read, or append (create documents on exact names); none: read and write. */
   access?: "read" | "append";
+  /** A credential of its own, which {@link appsApi.rotateLink} replaces. */
+  rotates?: true;
+}
+
+/** A link's rotation: the redeploys it made, and the environments that keep the old credential until their next deploy. */
+export interface Rotation {
+  kind: LinkKind;
+  ref: string;
+  deployments: { environment: string; id: string; status: DeployStatus }[];
+  waiting: string[];
+  live: boolean;
 }
 
 /** `reference`: one of its own with `${{ … }}` in it, filled in at the deploy. */
@@ -1281,7 +1322,10 @@ export type VitalName = "lcp" | "inp" | "cls" | "fcp" | "ttfb";
 /** An uptime check: GET `path` every `every_s` (30–3600, default 60) through the environment's own proxy; passes on `status` (any 2xx/3xx when none) and, with `contains`, an answer holding it. */
 export interface UptimeCheck {
   name: string;
-  path: string;
+  /** An HTTP check's; none for a TCP check. */
+  path?: string;
+  /** A TCP service's check: its port connected to through its own network, `contains` read in its banner. */
+  tcp?: boolean;
   every_s?: number;
   timeout_s?: number;
   status?: number;
@@ -1294,11 +1338,22 @@ export interface UptimeCheck {
   from?: "roll" | "public";
   /** A public check's host: one of its active custom domains (none: its own URL). */
   host?: string;
+  /** Its request beyond a GET: a header value's `${NAME}` is the environment's own variable. */
+  method?: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS";
+  headers?: Record<string, string>;
+  body?: string;
+  /** 50–60000 ms: two passes in a row slower than this are `check.slow` (degraded), until one isn't. Not a browser check's; a TCP check's is its connect. */
+  slow_ms?: number;
+  /** An HTTP check's, at most 5, all must hold: a JSON value at a dotted path (`$.items.0.id`), text its answer mustn't hold, or a header holding text (never a pattern). */
+  assert?: ({ json: string; equals: unknown } | { not_contains: string } | { header: string; matches: string })[];
+  /** 1–5: failures in a row before down (default 2), and passes in a row before up again (default 1). */
+  fail_after?: number;
+  recover_after?: number;
 }
 
 export interface UptimeCheckState {
   name: string;
-  /** null: not tried yet; false once it failed twice in a row. */
+  /** null: not tried yet; false once it failed `fail_after` times in a row, until `recover_after` passes. */
   up: boolean | null;
   failures: number;
   last_at: number | null;
@@ -1306,6 +1361,8 @@ export interface UptimeCheckState {
   ms: number | null;
   error: string | null;
   down_since: number | null;
+  /** Two passes in a row over its `slow_ms`, until one isn't. */
+  slow: boolean;
   /** A browser check's last failure kept (its screenshot and Playwright trace), as the owner knows. */
   failure_at?: number;
   /** A preview's: the deployment this result is of (production's browser checks, run on each of its heads). */
@@ -1368,6 +1425,25 @@ export interface Vitals {
   metrics: Partial<Record<VitalName, Vital>>;
   routes: { route: string; samples: number; metrics: Partial<Record<VitalName, Vital>> }[];
   cut: boolean;
+}
+
+/** What browsers reported an environment's CSP blocked (`csp_reports: true`), grouped. */
+export interface CspReports {
+  minutes: number;
+  on: boolean;
+  groups: CspGroup[];
+}
+
+export interface CspGroup {
+  directive: string;
+  /** An origin, a scheme (`data:`), a keyword (`inline`, `eval`) or `other`. */
+  blocked: string;
+  /** The document's path, ids folded as `:id`. */
+  path: string;
+  disposition: "enforce" | "report";
+  count: number;
+  first_seen: number;
+  last_seen: number;
 }
 
 export interface Analytics {
@@ -1447,12 +1523,36 @@ export interface NotifyTarget {
   services: string[];
   /** Preview (ephemeral) environments' events too. */
   previews: boolean;
+  /** An alert it was sent, still open and unacknowledged `after_min` on, goes to target `to` once. */
+  escalate?: NotifyEscalation;
   created_at: number;
   /** Only in the answer to its creation, for a webhook: what its requests are signed with. */
   secret?: string;
 }
 
+export interface NotifyEscalation {
+  /** 5–1440 minutes. */
+  after_min: number;
+  /** Another of the project's targets. */
+  to: string;
+}
+
+/** An open alert: from its opening event until one closing it (its resolve, a deploy that works). */
+export interface OpenAlert {
+  /** `alr_…`, the same for the whole incident. */
+  id: string;
+  kind: string;
+  service: string;
+  environment: string;
+  /** The opening message's title. */
+  about: string;
+  opened_at: number;
+  acked: { by: string; at: number } | null;
+  escalated_at: number | null;
+}
+
 export type NotifyEvent =
+  | "alert.acked"
   | "alert.anomaly"
   | "attack.mode"
   | "deploy.started"
@@ -1489,9 +1589,11 @@ export type NotifyEvent =
   | "volume.backup_failed"
   | "volume.full"
   | "check.down"
+  | "check.slow"
   | "heartbeat.missed"
   | "deploy.vulnerable"
   | "alert.slo"
+  | "alert.csp"
   /** Every `audit.*` entry: who changed what (never paged). */
   | "audit";
 
@@ -1692,6 +1794,9 @@ export const appsApi = {
   incidents: (project: string) => call<{ incidents: Incident[] }>("GET", `/v1/apps/projects/${enc(project)}/status-page/incidents`).then((r) => r.incidents),
   updateIncident: (project: string, incident: string, body: { state: IncidentState; text: string }) => call<null>("POST", `/v1/apps/projects/${enc(project)}/status-page/incidents/${enc(incident)}/updates`, body),
   deleteStatusPage: (project: string) => call<void>("DELETE", `/v1/apps/projects/${enc(project)}/status-page`),
+  silences: (id: string, e: string) => call<Silence[]>("GET", `${env(id, e)}/silences`),
+  addSilence: (id: string, e: string, body: { until?: number; reason: string; alerts?: string[]; every?: Silence["every"] }) => call<Silence>("POST", `${env(id, e)}/silences`, body),
+  endSilence: (id: string, e: string, sid: string) => call<null>("DELETE", `${env(id, e)}/silences/${enc(sid)}`),
   board: (project: string) => call<{ panels: BoardPanel[] }>("GET", `/v1/apps/projects/${enc(project)}/board`),
   putBoard: (project: string, panels: BoardPanel[]) => call<{ panels: BoardPanel[] }>("PUT", `/v1/apps/projects/${enc(project)}/board`, { panels }),
   statusDomain: (project: string) => call<Domain>("GET", `/v1/apps/projects/${enc(project)}/status-page/domain`),
@@ -1724,6 +1829,9 @@ export const appsApi = {
   link: (id: string, kind: LinkKind, ref: string, prefix?: string) =>
     call<Link>("PUT", `${svc(id)}/links/${kind}/${enc(ref)}`, prefix ? { prefix } : {}),
   unlink: (id: string, kind: LinkKind, ref: string) => call<null>("DELETE", `${svc(id)}/links/${kind}/${enc(ref)}`),
+  /** A new credential for the link, its environments redeployed with it; the old one is revoked once nothing runs with it. */
+  rotateLink: (id: string, kind: LinkKind, ref: string, environment?: string) =>
+    call<Rotation>("POST", `${svc(id)}/links/${kind}/${enc(ref)}/rotate`, environment ? { environment } : {}),
 
   environments: (id: string) => call<Environment[]>("GET", `${svc(id)}/environments`),
   environment: (id: string, e: string) => call<Environment>("GET", env(id, e)),
@@ -1750,13 +1858,18 @@ export const appsApi = {
   projectUsage: (project: string, month?: string) => call<ProjectUsage>("GET", `/v1/apps/projects/${enc(project)}/usage${qs({ month })}`),
   setLimits: (project: string, body: { alert_usd: number | null; hard_usd: number | null }) => call<SpendLimits>("PUT", `/v1/apps/projects/${enc(project)}/limits`, body),
   /** PagerDuty takes its integration's `routing_key`, Opsgenie its `api_key` (sealed, never returned), each with a `region`. */
-  addNotifyTarget: (project: string, body: { kind: NotifyTarget["kind"]; url?: string; routing_key?: string; api_key?: string; region?: "us" | "eu"; events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean }) => call<NotifyTarget>("POST", `/v1/apps/projects/${enc(project)}/notifications`, body),
+  addNotifyTarget: (project: string, body: { kind: NotifyTarget["kind"]; url?: string; routing_key?: string; api_key?: string; region?: "us" | "eu"; events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation }) => call<NotifyTarget>("POST", `/v1/apps/projects/${enc(project)}/notifications`, body),
   /** Its events and filters (given ones replace); its URL and secret stay. */
-  updateNotifyTarget: (project: string, id: string, body: { events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean }) =>
+  updateNotifyTarget: (project: string, id: string, body: { events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation | null }) =>
     call<NotifyTarget>("PATCH", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`, body),
+  alerts: (project: string) => call<OpenAlert[]>("GET", `/v1/apps/projects/${enc(project)}/alerts`),
+  ackAlert: (project: string, id: string) => call<OpenAlert>("POST", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}/ack`),
   removeNotifyTarget: (project: string, id: string) => call<null>("DELETE", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`),
   testNotifyTarget: (project: string, id: string) => call<{ ok: boolean; code: number | null; error: string | null }>("POST", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}/test`),
   notifyDeliveries: (project: string, id: string) => call<NotifyDelivery[]>("GET", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}/deliveries`),
+  /** A delivered or failed one sent again from its first try (409 for a page resolved since). */
+  redeliver: (project: string, id: string, delivery: string) =>
+    call<NotifyDelivery>("POST", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}/deliveries/${enc(delivery)}/redeliver`),
   putRegistry: (id: string, body: { username: string; password: string; server?: string }) => call<Service>("PUT", `${svc(id)}/registry`, body),
   deleteRegistry: (id: string) => call<Service>("DELETE", `${svc(id)}/registry`),
   putGitLogin: (id: string, body: { username: string; password: string } | { username: string; secret: string }) => call<Service>("PUT", `${svc(id)}/git-login`, body),
@@ -1906,6 +2019,7 @@ export const appsApi = {
   routes: (id: string, e: string, minutes = 60) => call<RouteStats>("GET", `${env(id, e)}/routes${qs({ minutes })}`),
   analytics: (id: string, e: string, minutes = 1440) => call<Analytics>("GET", `${env(id, e)}/analytics${qs({ minutes })}`),
   vitals: (id: string, e: string, minutes = 1440) => call<Vitals>("GET", `${env(id, e)}/vitals${qs({ minutes })}`),
+  cspReports: (id: string, e: string, minutes = 1440) => call<CspReports>("GET", `${env(id, e)}/csp-reports${qs({ minutes })}`),
   setErrorState: (id: string, e: string, fingerprint: string, state: "open" | "resolved" | "muted") => call<{ fingerprint: string; state: string }>("PATCH", `${env(id, e)}/errors/${encodeURIComponent(fingerprint)}`, { state }),
   errors: (id: string, e: string, minutes = 1440) => call<{ minutes: number; groups: ErrorGroup[]; scanned: number; cut: boolean }>("GET", `${env(id, e)}/errors${qs({ minutes })}`),
   appMetrics: (id: string, e: string, minutes = 60) => call<AppMetrics>("GET", `${env(id, e)}/app-metrics${qs({ minutes })}`),

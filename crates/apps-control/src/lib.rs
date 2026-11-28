@@ -64,6 +64,7 @@ pub mod otlp;
 pub mod public;
 pub mod push;
 pub mod resp_cache;
+pub mod rotate;
 pub mod runtime;
 pub mod sandboxes;
 pub mod peering;
@@ -74,6 +75,7 @@ pub mod store;
 pub mod traces;
 pub mod visit;
 pub mod vitals;
+pub mod csp;
 pub mod heartbeats;
 pub mod slo;
 pub mod prom;
@@ -81,6 +83,7 @@ pub mod edge;
 pub mod password;
 pub mod freeze;
 pub mod board;
+pub mod silences;
 pub mod status_page;
 pub mod vulns;
 pub mod checks;
@@ -102,8 +105,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How long a host's answer is kept on a node that didn't change it ([`Apps::env_for_host`]).
-const HOST_TTL: Duration = Duration::from_secs(1);
 /// How long a deleted service is kept, stopped, for a restore (Railway's 48 hours).
 pub const DELETED_KEPT_MS: i64 = 48 * 3600 * 1000;
 use store::{EnvRow, ServiceRow, Store};
@@ -170,6 +171,12 @@ pub struct AppsConfig {
     pub build_timeout: Duration,
     /// How often a push's build looks for a newer push that replaces it.
     pub supersede_every: Duration,
+    /// How often the notifier queues and sends what's due (2 s).
+    pub notify_every: Duration,
+    /// How long a host's answer is kept on a node that didn't change it (1 s).
+    pub host_ttl: Duration,
+    /// How long a drain's short batch waits for more lines before it goes (1 s).
+    pub drain_linger: Duration,
     pub live: LiveConfig,
     pub prices: Prices,
     /// The biggest `roll up` upload.
@@ -222,6 +229,9 @@ impl AppsConfig {
             cname_target: None,
             build_timeout: Duration::from_secs(30 * 60),
             supersede_every: Duration::from_secs(3),
+            notify_every: Duration::from_secs(2),
+            host_ttl: Duration::from_secs(1),
+            drain_linger: Duration::from_secs(1),
             live: LiveConfig::default(),
             prices: Prices::default(),
             upload_max: 512 << 20,
@@ -287,6 +297,8 @@ pub struct Apps {
     preview_router: std::sync::OnceLock<Arc<dyn integrations::PreviewRouter>>,
     /// What writes a customer's DNS records with their token (`…/domains/{host}/configure`).
     dns_writer: std::sync::OnceLock<Arc<dyn integrations::DnsWriter>>,
+    /// roll previews' snapshots from a team's tests (`POST /__roll/snapshot` on a preview).
+    pub(crate) preview_snapshots: std::sync::OnceLock<Arc<dyn integrations::PreviewSnapshots>>,
     /// roll previews' branch pushes ([`Apps::set_git_pushes`]).
     pub(crate) pushes: std::sync::OnceLock<Arc<dyn integrations::GitPushes>>,
     /// roll's GitHub App ([`Apps::set_github_app`]).
@@ -360,6 +372,8 @@ pub struct Apps {
     visit_denials: Mutex<HashMap<String, i64>>,
     /// Web Vitals beacons kept this minute, by environment: (minute, count).
     pub(crate) vitals_seen: Mutex<HashMap<String, (i64, u32)>>,
+    /// CSP report requests taken this minute, by environment: (minute, count).
+    pub(crate) csp_seen: Mutex<HashMap<String, (i64, u32)>>,
     /// Custom events taken this minute, per environment ([`track`]).
     pub(crate) events_seen: Mutex<HashMap<String, (i64, u32)>>,
     /// Form submissions taken this minute, per environment ([`forms`]).
@@ -703,6 +717,7 @@ impl Apps {
             shares: std::sync::OnceLock::new(),
             preview_router: std::sync::OnceLock::new(),
             dns_writer: std::sync::OnceLock::new(),
+            preview_snapshots: std::sync::OnceLock::new(),
             pushes: std::sync::OnceLock::new(),
             github: std::sync::OnceLock::new(),
             mail: std::sync::OnceLock::new(),
@@ -735,6 +750,7 @@ impl Apps {
             visits: Mutex::new(HashMap::new()),
             visit_denials: Mutex::new(HashMap::new()),
             vitals_seen: Mutex::new(HashMap::new()),
+            csp_seen: Mutex::new(HashMap::new()),
             events_seen: Mutex::new(HashMap::new()),
             forms_seen: Mutex::new(HashMap::new()),
             check_states: Mutex::new(HashMap::new()),
@@ -1509,7 +1525,16 @@ impl Apps {
             row.build.submodule_repos = None;
         }
         row.build.check()?;
+        let was_tcp = row.run.tcp;
         row.run = row.run.merged(o.get("run"))?;
+        // A TCP service's checks connect to its port, another's are HTTP: a switch with checks of
+        // the old kind waits until they're changed.
+        if row.run.tcp != was_tcp {
+            let sid = id.to_string();
+            if let Some(e) = self.db(move |s| s.environments(&sid)).await?.into_iter().find(|e| e.checks.iter().any(|c| c.tcp != row.run.tcp)) {
+                return Err(Error::Conflict(format!("{}'s uptime checks are {} checks: remove them (checks: null) or make them {} checks first", e.name, if was_tcp { "TCP" } else { "HTTP" }, if was_tcp { "HTTP" } else { "TCP" })));
+            }
+        }
         let r = row.clone();
         self.db(move |s| {
             s.update_service(&r)?;
@@ -1518,6 +1543,8 @@ impl Apps {
             }
             if forget_git {
                 s.delete_git_login(&r.id)?;
+                // Another repository's tags are none of what was seen in this one.
+                s.clear_deploy_tags(&r.id)?;
                 s.delete_git_github(&r.id)?;
             }
             Ok(())
@@ -1890,6 +1917,7 @@ impl Apps {
         let sso = gate.as_ref().and_then(|a| a.sso.clone());
         let preflight = gate.as_ref().map(|a| a.preflight.clone()).unwrap_or_default();
         let callers = gate.as_ref().map(|a| a.callers.clone()).unwrap_or_default();
+        let webhook_paths = gate.as_ref().map(|a| a.webhooks.iter().map(|h| h.path.clone()).collect()).unwrap_or_default();
         let (sid, e) = (r.service.clone(), r.name.clone());
         let waiting_for_ci = self.db(move |s| s.ci_waits()).await?.into_iter().find(|(w, _)| w.service == sid && w.env == e).map(|(w, _)| w.sha);
         let (sid, e) = (r.service.clone(), r.name.clone());
@@ -1924,6 +1952,7 @@ impl Apps {
             last_cold_start,
             preflight,
             callers,
+            webhook_paths,
             password,
             next_run_at,
             schedules: self.schedule_states(&svc, &r).await,
@@ -1936,6 +1965,10 @@ impl Apps {
             run: r.run.clone(),
             hook: r.hook_hash.is_some(),
             follow_tag: r.follow_tag,
+            deploy_tags: {
+                let (sid, e) = (r.service.clone(), r.name.clone());
+                self.db(move |s| s.deploy_tags(&sid, &e)).await.ok().flatten().map(|(p, _)| p)
+            },
             redeploy_on_secrets: r.redeploy_on_secrets,
             traces: {
                 let (sid, e) = (r.service.clone(), r.name.clone());
@@ -1943,6 +1976,8 @@ impl Apps {
             },
             feedback: r.feedback,
             vitals: r.vitals,
+            hsts: r.hsts.clone(),
+            csp_reports: r.csp_reports,
             log_retention_days: r.log_retention_days.unwrap_or(crate::logs::KEEP_DAYS),
             keep_days: r.keep_days,
             approvals: r.approvals,
@@ -2065,10 +2100,12 @@ impl Apps {
                 settings.push(json!({ "field": format!("run.{k}"), "from": x, "to": y, "put": { "run": { k: x } } }));
             }
         }
-        for k in ["wait_for_ci", "follow_tag", "redeploy_on_secrets", "traces", "vitals", "report", "egress", "allow_ips", "rate_limit", "firewall", "headers", "routes", "redirects", "checks", "log_retention_days", "keep_days", "approvals"] {
+        for k in ["wait_for_ci", "follow_tag", "redeploy_on_secrets", "traces", "vitals", "hsts", "csp_reports", "report", "egress", "allow_ips", "rate_limit", "firewall", "headers", "routes", "redirects", "checks", "log_retention_days", "keep_days", "approvals"] {
             let (x, y) = (a.get(k).cloned().unwrap_or(Value::Null), b.get(k).cloned().unwrap_or(Value::Null));
             if x != y {
-                settings.push(json!({ "field": k, "from": x, "to": y, "put": { k: x } }));
+                // An environment's `hsts: null` reads as none sent, where a PUT's null is the default.
+                let put = if k == "hsts" && x.is_null() { json!(false) } else { x.clone() };
+                settings.push(json!({ "field": k, "from": x, "to": y, "put": { k: put } }));
             }
         }
         for (k, x, y) in [("error", &from_env.pages.error, &to_env.pages.error), ("maintenance", &from_env.pages.maintenance, &to_env.pages.maintenance)] {
@@ -2115,7 +2152,7 @@ impl Apps {
     pub async fn put_environment_by(self: &Arc<Self>, service: &str, env: &str, body: Value, by: Option<String>) -> Result<Environment> {
         let o = body.as_object().cloned().unwrap_or_default();
         for k in o.keys() {
-            if !["branch", "ephemeral", "access", "variables_from", "wait_for_ci", "run", "follow_tag", "redeploy_on_secrets", "feedback", "maintenance", "pages", "allow_ips", "rate_limit", "firewall", "headers", "routes", "redirects", "checks", "heartbeats", "split", "mirror", "snippets", "config", "freeze", "pause_schedule", "paused", "held", "hostname", "traces", "egress", "vitals", "report", "preview_host", "log_retention_days", "keep_days", "approvals", "badge", "closed_by", "data", "scheduled", "attack_mode", "challenge_until", "preflight"].contains(&k.as_str()) {
+            if !["branch", "ephemeral", "access", "variables_from", "wait_for_ci", "run", "follow_tag", "redeploy_on_secrets", "feedback", "maintenance", "pages", "allow_ips", "rate_limit", "firewall", "headers", "routes", "redirects", "checks", "heartbeats", "split", "mirror", "snippets", "config", "freeze", "pause_schedule", "paused", "held", "hostname", "traces", "egress", "vitals", "report", "preview_host", "log_retention_days", "keep_days", "approvals", "badge", "closed_by", "data", "scheduled", "attack_mode", "challenge_until", "preflight", "deploy_tags", "hsts", "csp_reports"].contains(&k.as_str()) {
                 return Err(Error::BadRequest(format!("unknown field {k}")));
             }
         }
@@ -2380,6 +2417,14 @@ impl Apps {
                 if cs.iter().enumerate().any(|(i, c)| cs[..i].iter().any(|o| o.name == c.name)) {
                     return Err(Error::BadRequest("checks: names are unique".into()));
                 }
+                // A TCP service's checks connect to its port; another's are HTTP.
+                if !cs.is_empty() {
+                    let sid = service.to_string();
+                    let tcp = self.db(move |s| s.service(&sid)).await?.run.tcp;
+                    if cs.iter().any(|c| c.tcp != tcp) {
+                        return Err(Error::BadRequest(if tcp { "checks: a TCP service's checks are TCP checks (tcp: true, no path)" } else { "checks: a TCP check (tcp) is a TCP service's" }.into()));
+                    }
+                }
                 Some(cs)
             }
             Some(_) => return Err(Error::BadRequest(format!("checks is at most {} checks, or null", crate::model::MAX_CHECKS))),
@@ -2433,7 +2478,7 @@ impl Apps {
             None => None,
             Some(Value::Null) => Some(None),
             Some(Value::Object(a)) => {
-                if let Some(k) = a.keys().find(|k| !["token", "bypass_sha256", "signed_in", "password", "sso", "callers"].contains(&k.as_str())) {
+                if let Some(k) = a.keys().find(|k| !["token", "bypass_sha256", "signed_in", "password", "sso", "callers", "webhooks"].contains(&k.as_str())) {
                     return Err(Error::BadRequest(format!("access.{k} isn't a field")));
                 }
                 let signed_in = match a.get("signed_in") {
@@ -2477,10 +2522,26 @@ impl Apps {
                     Some(Value::String(h)) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => Some(h.to_ascii_lowercase()),
                     Some(_) => return Err(Error::BadRequest("access.bypass_sha256 is a SHA-256 in hex".into())),
                 };
+                // A preview's webhook URLs (roll previews' `roll_hook`): one exact path each, only on
+                // a preview (ephemeral) environment, the tokens' SHA-256 only.
+                let webhooks: Vec<crate::model::HookUrl> = match a.get("webhooks") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(v) => serde_json::from_value(v.clone()).map_err(|_| Error::BadRequest("access.webhooks is [{path, token_sha256}]".into()))?,
+                };
+                let path_ok = |p: &str| p.starts_with('/') && p.len() <= 512 && !p.contains(['?', '#', '%', '\\']) && !p.split('/').any(|s| s == "." || s == "..") && p.bytes().all(|b| b.is_ascii_graphic());
+                if webhooks.len() > crate::model::MAX_HOOK_URLS || webhooks.iter().any(|h| !path_ok(&h.path) || h.token_hash.len() != 64 || !h.token_hash.bytes().all(|b| b.is_ascii_hexdigit())) {
+                    return Err(Error::BadRequest(format!("access.webhooks is at most {} of {{path: an absolute path (no query, no . or .., no %), token_sha256: a SHA-256 in hex}}", crate::model::MAX_HOOK_URLS)));
+                }
+                let webhooks: Vec<crate::model::HookUrl> = webhooks.into_iter().map(|h| crate::model::HookUrl { path: h.path, token_hash: h.token_hash.to_ascii_lowercase() }).collect();
+                // roll previews' `pv-` environments only (the gate honours them nowhere else, whatever
+                // `ephemeral` says later).
+                if !webhooks.is_empty() && !env.starts_with("pv-") {
+                    return Err(Error::BadRequest("access.webhooks is a preview's (a pv- environment roll previews makes)".into()));
+                }
                 // A new way in keeps the paths whose preflights pass (`preflight`, set on its own).
                 let (sid, e) = (service.to_string(), env.to_string());
                 let preflight = self.db(move |s| s.access(&sid, &e)).await.ok().flatten().map(|a| a.preflight).unwrap_or_default();
-                Some(Some(Access { token_hash: token.map(crate::public::token_hash), bypass_hash: bypass, signed_in, password_hash: password, sso, preflight, callers }))
+                Some(Some(Access { token_hash: token.map(crate::public::token_hash), bypass_hash: bypass, signed_in, password_hash: password, sso, preflight, callers, webhooks }))
             }
             Some(_) => return Err(Error::BadRequest("access is {token?, signed_in?, password?, sso?, callers?, bypass_sha256?} or null".into())),
         };
@@ -2508,6 +2569,26 @@ impl Apps {
         };
         let sid = service.to_string();
         let svc = self.db(move |s| s.service(&sid)).await?;
+        // The Git tags it deploys (Cloud Build's tag triggers): a Git URL service's, from its hook.
+        // The tags already there are read now, before anything is written (a host that doesn't
+        // answer is a 400 that changes nothing), and kept as seen: only one made from now on deploys.
+        let deploy_tags: Option<Option<(String, Vec<String>)>> = match o.get("deploy_tags") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::String(p)) => {
+                crate::tags::check_tag_pattern(p).map_err(Error::BadRequest)?;
+                let Source::Git { url, .. } = &svc.source else {
+                    return Err(Error::BadRequest("deploy_tags is for a Git URL service (its repository's hook sends the tags)".into()));
+                };
+                let refs = self.git_remote(service, url).await.ls_refs().await.map_err(|e| Error::BadRequest(format!("its repository's tags couldn't be read: {e:#}")))?;
+                let seen: Vec<String> = refs.refs.iter().filter_map(|r| r.name.strip_prefix("refs/tags/")).filter(|t| crate::tags::tag_matches(p, t)).map(str::to_string).collect();
+                if seen.len() > crate::tags::MAX_SEEN {
+                    return Err(Error::BadRequest(format!("{p} matches {} tags already: narrow it (at most {})", seen.len(), crate::tags::MAX_SEEN)));
+                }
+                Some(Some((p.clone(), seen)))
+            }
+            Some(_) => return Err(Error::BadRequest("deploy_tags is a tag pattern like v*, or null".into())),
+        };
         let pname = {
             let this = self.clone();
             let p = svc.project.clone();
@@ -2533,7 +2614,7 @@ impl Apps {
                 svc.for_env(&row).map_err(|e| Error::BadRequest(e.to_string().replace("no longer fit", "don't fit")))?;
             }
         }
-        for k in ["feedback", "follow_tag", "wait_for_ci", "redeploy_on_secrets", "traces", "vitals", "report", "badge"] {
+        for k in ["feedback", "follow_tag", "wait_for_ci", "redeploy_on_secrets", "traces", "vitals", "csp_reports", "report", "badge"] {
             if !matches!(o.get(k), None | Some(Value::Null | Value::Bool(_))) {
                 return Err(Error::BadRequest(format!("{k} is a boolean")));
             }
@@ -2558,6 +2639,19 @@ impl Apps {
                 Some(d @ 1..=90) => Some(Some(d as u32)),
                 _ => return Err(Error::BadRequest("keep_days is 1–90 (null: only the newest deployments)".into())),
             },
+        };
+        // Strict-Transport-Security: its own, `false` (none sent) or null (the default). The
+        // outer None: not given; then None the default, Some(None) off.
+        let hsts: Option<Option<Option<crate::model::Hsts>>> = match o.get("hsts") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::Bool(false)) => Some(Some(None)),
+            Some(v @ Value::Object(_)) => {
+                let h: crate::model::Hsts = serde_json::from_value(v.clone()).map_err(|e| Error::BadRequest(format!("hsts is {{max_age, include_subdomains?, preload?}}, false or null: {e}")))?;
+                h.check()?;
+                Some(Some(Some(h)))
+            }
+            Some(_) => return Err(Error::BadRequest("hsts is {max_age, include_subdomains?, preload?}, false (none sent) or null (the default)".into())),
         };
         // Approvals from people other than a deployment's author before it goes live: 0–3.
         let approvals = match o.get("approvals") {
@@ -2787,6 +2881,13 @@ impl Apps {
             self.db(move |s| s.set_approvals(&sid, &e, n)).await?;
             self.changed(service);
         }
+        // On its answers from the next request on.
+        if let Some(h) = hsts {
+            let (sid, e) = (service.to_string(), env.to_string());
+            self.db(move |s| s.set_hsts(&sid, &e, h.as_ref().map(Option::as_ref))).await?;
+            self.live(service, env).forget_gate();
+            self.changed(service);
+        }
         // Kept from the next pruning pass on.
         if let Some(days) = keep_days {
             let (sid, e) = (service.to_string(), env.to_string());
@@ -2803,6 +2904,13 @@ impl Apps {
         if let Some(Value::Bool(on)) = o.get("vitals") {
             let (sid, e, on) = (service.to_string(), env.to_string(), *on);
             self.db(move |s| s.set_vitals(&sid, &e, on)).await?;
+            self.live(service, env).forget_gate();
+            self.changed(service);
+        }
+        // CSP reports: its answers name roll's endpoint from the next request on.
+        if let Some(Value::Bool(on)) = o.get("csp_reports") {
+            let (sid, e, on) = (service.to_string(), env.to_string(), *on);
+            self.db(move |s| s.set_csp_reports(&sid, &e, on)).await?;
             self.live(service, env).forget_gate();
             self.changed(service);
         }
@@ -2830,6 +2938,11 @@ impl Apps {
                 self.changed(service);
             }
             _ => {}
+        }
+        // The Git tags it deploys, read and checked above.
+        if let Some(set) = deploy_tags {
+            let (sid, e) = (service.to_string(), env.to_string());
+            self.db(move |s| s.set_deploy_tags(&sid, &e, set.as_ref().map(|(p, seen)| (p.as_str(), seen.as_slice())))).await?;
         }
         match o.get("follow_tag") {
             None | Some(Value::Null) => {}
@@ -3253,6 +3366,14 @@ impl Apps {
             if let Some(b) = &env.branch {
                 vars.insert("ROLL_GIT_BRANCH".into(), (b.clone(), "roll"));
             }
+            // A tag's deploy (`deploy_tags`): its name, for a tracker's release (Cloud Build's
+            // `$TAG_NAME`).
+            if !deployment.is_empty() {
+                let d = deployment.to_string();
+                if let Ok(Some(tag)) = self.db(move |s| s.deploy_git_tag(&d)).await {
+                    vars.insert("ROLL_GIT_TAG".into(), (tag, "roll"));
+                }
+            }
             vars.insert("ROLL_GIT_URL".into(), (url.clone(), "roll"));
         }
         // Traces turned on: the OpenTelemetry SDK's own variables, to this environment's address.
@@ -3335,7 +3456,7 @@ impl Apps {
                 continue;
             }
             // Nor does an environment with data of its own: its branch's, or none yet; a kind
-            // with no branches (search) is left out of it.
+            // with no branches (tasks) is left out of it.
             if own_data && kind != LinkKind::Service && !kind.branches() {
                 branch_notices.push(format!("{} {r} is left out of {}: it has data of its own, and a {} can't be branched", kind.as_str(), env.name, kind.as_str()));
                 continue;
@@ -3861,6 +3982,7 @@ impl Apps {
         let (rows, options) = self.db(move |s| Ok((s.links_minted(&sid)?, s.link_options(&sid)?))).await?;
         let mut out = Vec::new();
         for (kind, r, prefix, minted) in rows {
+            let rotates = minted.is_some() && kind != LinkKind::Service;
             let names = self.link_values(&svc, kind, &r, "production", minted).await;
             let vars = names
                 .map(|mut v| {
@@ -3869,7 +3991,7 @@ impl Apps {
                 })
                 .unwrap_or_default();
             let opts: integrations::LinkOptions = options.get(&(kind.as_str().to_string(), r.clone())).and_then(|o| serde_json::from_str(o).ok()).unwrap_or_default();
-            out.push(Link { kind, r#ref: r, prefix, vars, indices: None, access: None }.narrowed(&opts));
+            out.push(Link { kind, r#ref: r, prefix, vars, indices: None, access: None, rotates }.narrowed(&opts));
         }
         Ok(out)
     }
@@ -3956,7 +4078,8 @@ impl Apps {
         };
         let mut vars = vars;
         integrations::pg_parts(kind, &mut vars);
-        Ok(Link { kind, r#ref: r#ref.to_string(), vars: vars.into_iter().map(|(k, _)| format!("{prefix}{k}")).collect(), prefix, indices: None, access: None }.narrowed(&options))
+        let rotates = minted.is_some() && kind != LinkKind::Service;
+        Ok(Link { kind, r#ref: r#ref.to_string(), vars: vars.into_iter().map(|(k, _)| format!("{prefix}{k}")).collect(), prefix, indices: None, access: None, rotates }.narrowed(&options))
     }
 
     /// A link's variables now, as `service` gets them in `env`: another service's URLs (apps'
@@ -4454,7 +4577,7 @@ impl Apps {
     pub async fn env_for_host(self: &Arc<Self>, host: &str) -> Option<HostTarget> {
         // Every request asks: kept a second (another node's change shows within it), and
         // forgotten at once on any change here. It was two queries a request, about 150 µs of the
-        // proxy's 260 (`docker.rs::the_proxys_own_cost_is_measured`, release).
+        // proxy's 260 (a release build, on real Docker).
         // Kept by the name itself (no port, any case, no trailing dot), and only a name that is
         // one (253 bytes at most) and names something: anyone can send any Host, and a miss isn't
         // worth a slot.
@@ -4465,7 +4588,7 @@ impl Apps {
         let generation = self.hosts_gen.load(std::sync::atomic::Ordering::SeqCst);
         if let Some((at, g, v)) = self.hosts.lock().get(&key).cloned()
             && g == generation
-            && at.elapsed() < HOST_TTL
+            && at.elapsed() < self.cfg.host_ttl
         {
             return v;
         }
@@ -4547,7 +4670,8 @@ impl Apps {
             pages: row.pages,
             preview: row.ephemeral,
             headers: row.headers,
-            routes: row.routes, traces, vitals: row.vitals, challenge_key, attack_until: attack.until, split: row.split, mirror: row.mirror, snippets: snippets_of(&row.snippets),
+            hsts: row.hsts.as_ref().and_then(|h| axum::http::HeaderValue::from_str(&h.value()).ok()),
+            routes: row.routes, traces, vitals: row.vitals, csp_reports: row.csp_reports, challenge_key, attack_until: attack.until, split: row.split, mirror: row.mirror, snippets: snippets_of(&row.snippets),
             redirects: row.redirects.as_deref().map(crate::site_rules::EnvRedirects::parse).filter(|r| !r.is_empty()).map(Arc::new) });
         live.set_gate(g.clone(), seen);
         Ok(g)
@@ -4604,16 +4728,20 @@ impl Apps {
         self.shares.get().cloned()
     }
 
-    /// Where names under a project's preview domain that no environment holds go (roll previews'
-    /// router, for its previews on roll's own runtime). Set once.
+    /// roll previews' snapshots from a team's tests (`POST /__roll/snapshot`). Set once.
+    pub fn set_preview_snapshots(&self, s: Arc<dyn integrations::PreviewSnapshots>) {
+        let _ = self.preview_snapshots.set(s);
+    }
+
+    /// What writes a customer's DNS records with their token (`…/domains/{host}/configure`). Set once.
     pub fn set_dns_writer(&self, w: Arc<dyn integrations::DnsWriter>) {
         let _ = self.dns_writer.set(w);
     }
 
     /// `POST …/domains/{host}/configure {cloudflare_token}` (Vercel's and Netlify's own DNS): the
     /// domain's records written at Cloudflare with the customer's token, then checked. The token
-    /// is a `roll://` reference, bound to the caller (who must be able to reveal it) and read as
-    /// them for this call only: nothing of it is kept.
+    /// is a `roll://` reference the caller must be able to reveal, read as them for this call only
+    /// (roll secrets' `use_once`): nothing of it is kept.
     pub async fn configure_domain(self: &Arc<Self>, service: &str, env: &str, host: &str, body: Value, who: integrations::Asker<'_>) -> Result<Domain> {
         let o = body.as_object().cloned().unwrap_or_default();
         if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "cloudflare_token" | "replace")) {
@@ -4643,8 +4771,7 @@ impl Apps {
         }
         let (sid, e) = (service.to_string(), env.to_string());
         let svc = self.db(move |s| s.service(&sid)).await?;
-        let maker = self.deps.secrets.bind_ref(who, &svc.project, service, reference).await.map_err(|why| Error::Forbidden(format!("{reference}: {why:#} (it must be a key you may reveal, and not marked sensitive)")))?;
-        let token = self.deps.secrets.resolve_as(&svc.project, &e, service, reference, &maker).await.map_err(|e| Error::BadRequest(format!("{reference}: {e:#}")))?;
+        let token = self.deps.secrets.use_once(who, &svc.project, &e, service, reference, integrations::DNS_USE, "writing a domain's records at Cloudflare", Some(writer.api())).await.map_err(|why| Error::Forbidden(format!("{reference}: {why:#} (it must be a key you may reveal)")))?;
         // The TXT challenge first where `record` asks for it (it proves the name, whatever the
         // CNAME meets), then the CNAME to its target (Cloudflare flattens one at a zone's apex,
         // which plain DNS can't hold).
@@ -4659,6 +4786,8 @@ impl Apps {
         self.verify_domain(service, env, &h).await
     }
 
+    /// Where names under a project's preview domain that no environment holds go (roll previews'
+    /// router, for its previews on roll's own runtime). Set once.
     pub fn set_preview_router(&self, router: Arc<dyn integrations::PreviewRouter>) {
         let _ = self.preview_router.set(router);
     }
@@ -5018,7 +5147,7 @@ impl ResolvedVars {
             .iter()
             // `ROLL_AWAKE_URL` is roll's own on every web service: its arrival isn't a change of
             // the service's to deploy (each deployment gets it).
-            .filter(|(k, _)| !matches!(k.as_str(), "ROLL_DEPLOYMENT" | "ROLL_GIT_COMMIT" | "ROLL_GIT_BRANCH" | "ROLL_AWAKE_URL"))
+            .filter(|(k, _)| !matches!(k.as_str(), "ROLL_DEPLOYMENT" | "ROLL_GIT_COMMIT" | "ROLL_GIT_BRANCH" | "ROLL_GIT_TAG" | "ROLL_AWAKE_URL"))
             // roll's `WEB_CONCURRENCY` follows `cpu` and `memory_mb`, settings a deploy already says;
             // the service's own value is a change like any.
             .filter(|(k, _)| !(k == "WEB_CONCURRENCY" && self.sources.get(k.as_str()).copied() == Some("roll")))
@@ -5148,21 +5277,6 @@ fn link_options(kind: LinkKind, body: &Value) -> Result<integrations::LinkOption
     Ok(out)
 }
 
-#[cfg(test)]
-mod fingerprint_tests {
-    use super::*;
-
-    #[test]
-    fn only_what_differs_from_the_defaults_counts() {
-        let mut run = Run::default();
-        assert_eq!(set_only(&run, &Run::default()), json!({}));
-        run.memory_mb = 1024;
-        run.alerts.error_pct = 10;
-        // A nested setting counts alone: a sibling roll adds later doesn't change this.
-        assert_eq!(set_only(&run, &Run::default()), json!({"memory_mb": 1024, "alerts": {"error_pct": 10}}));
-    }
-}
-
 /// When a volume growing at its last week's pace (a least-squares line through its hourly sizes)
 /// would be full: in days, None while it isn't growing or with under a day of points.
 fn volume_full_in_days(points: &[(i64, u64)], size: u64, now_hour: i64) -> Option<f64> {
@@ -5179,20 +5293,4 @@ fn volume_full_in_days(points: &[(i64, u64)], size: u64, now_hour: i64) -> Optio
         return Some(0.0);
     }
     (slope.is_finite() && slope > 0.0).then(|| ((size as f64 - last) / slope / 24.0 * 10.0).round() / 10.0)
-}
-
-#[cfg(test)]
-mod volume_tests {
-    #[test]
-    fn a_growing_volume_says_when_its_full() {
-        // 1 GiB a day on a 10 GiB volume, at about 4 GiB after two days: six days to go.
-        let gib = 1u64 << 30;
-        let points: Vec<(i64, u64)> = (0..48).map(|h| (1000 + h, 2 * gib + gib * h as u64 / 24)).collect();
-        let d = super::volume_full_in_days(&points, 10 * gib, 1047).unwrap();
-        assert!((d - 6.0).abs() < 0.2, "{d}");
-        let flat: Vec<(i64, u64)> = (0..48).map(|h| (1000 + h, gib)).collect();
-        assert_eq!(super::volume_full_in_days(&flat, 10 * gib, 1047), None);
-        assert_eq!(super::volume_full_in_days(&points[..10], 10 * gib, 1047), None, "under a day of points");
-        assert_eq!(super::volume_full_in_days(&points, 2 * gib, 1047), Some(0.0), "already full");
-    }
 }

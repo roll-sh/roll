@@ -158,11 +158,16 @@ tarballs, and checks the x86_64 build on every pull request that touches `crates
 
 - **Installing.** `irm https://roll.sh/install.ps1 | iex` puts `roll.exe` in
   `%LOCALAPPDATA%\Programs\roll` and on your PATH, after checking it against the release's
-  `SHA256SUMS` as `install.sh` does (a mismatch installs nothing). For a server, from an
+  `SHA256SUMS` and, with gh logged in, its build provenance (`gh attestation verify`), as
+  `install.sh` does (a mismatch installs nothing; `ROLL_VERIFY=attestation` requires the
+  provenance check). For a server, from an
   administrator's PowerShell, `& ([scriptblock]::Create((irm https://roll.sh/install.ps1))) -System`
   installs into `%ProgramFiles%\roll` for every account. Each release also carries a Scoop manifest
   (`scoop install https://github.com/roll-sh/roll/releases/download/cli-v<version>/roll.json`) and
   winget's manifests (`roll-winget.zip`, `RollSh.Roll`, from the templates in `deploy/cli`).
+- **rolld** has no Windows build (it and its stores call Unix APIs directly): run it in WSL or on a
+  Linux server. Its Linux and Apple silicon macOS tarballs are in the same release (no Intel
+  macOS one: build it from a clone there), and `install.sh --with-rolld` installs one.
 - **What works as on Linux**: `roll login` (the logins in `%APPDATA%\roll\logins.json`, which
   only you and the Administrators may open), `roll run` with masking and `--watch`, `roll secrets
   scan` and `render`, every other `roll secrets` command, and `roll secrets agent`, which can be a
@@ -591,7 +596,15 @@ server](secrets/platforms.md#a-vm-or-a-server).
      `machine-<identity>.json` (0600, in a 0700 directory) under systemd's `$STATE_DIRECTORY`, else
      `$XDG_STATE_HOME/roll` (Windows: `%LOCALAPPDATA%\roll`, readable by you and the
      Administrators), else `~/.local/state/roll` (`ROLL_MACHINE_CREDENTIAL_FILE` names another),
-     and logs in with it (`POST /v1/secrets/login {identity, machine}`).
+     and logs in with it (`POST /v1/secrets/login {identity, machine}`). On Unix, a directory roll
+     makes for it is 0700, and the file and its lock (`machine-<identity>.json.lock`) must be owned by the user
+     running `roll` and writable by no one else: one that isn't is refused, naming the path and the
+     fix (`chmod 600` or `chown`). Otherwise another local user could plant a credential in a shared
+     directory, and the process would log in as their machine and run with their values; or plant
+     the lock and stop every login. The file also names the server that made it (`api_base`): with
+     `ROLL_API_URL` pointing elsewhere, the credential and its login are refused, never sent (a file
+     from before this has none and gets the current server). A machine that talks to two servers
+     needs a file for each.
   4. Every login after reads the file. Past half its life, the credential is replaced
      (`POST /v1/secrets/login/refresh {identity, credential}`): a new one is made, the old one is
      spent, and the file is written whole (a temporary file renamed over it). Replacing and logging
@@ -621,8 +634,13 @@ server](secrets/platforms.md#a-vm-or-a-server).
   after, and `POST …/identities/{id}/machines/prune` (admin, audited `identity.machine.prune`, the
   dashboard's Forget ended) forgets the ended ones at once. A project makes at most 60 bootstrap
   tokens a minute. Its
-  machines' credentials don't count toward the workload token caps that every project's logins
-  share (docs/permissions.md); their logins' tokens do, as any identity's. The bootstrap tokens and credentials are roll-access grants (docs/permissions.md,
+  machines' credentials and their logins' tokens don't count toward the workload token caps that
+  every project's logins share (docs/permissions.md): a machine holds at most 5 live login tokens
+  of its own (live now: an ended one frees its place). So `roll` keeps the login's token in the
+  same 0600 file, under the same lock, and every process on the machine (`roll run`s started
+  together at boot, a cron job a minute, `roll secrets agent`) reuses it until a quarter of its
+  life, and at least two minutes, is left; only then does one log in again. A token the server
+  refuses (revoked) isn't handed out again. The bootstrap tokens and credentials are roll-access grants (docs/permissions.md,
   "Bootstrap tokens and machine credentials"), looked up on every use, and open nothing but these
   logins. A unit that enrolls on its first start: [Bare metal and on
   premises](secrets/platforms.md#bare-metal-and-on-premises).
@@ -631,8 +649,7 @@ The Go and Python clients log in with OIDC tokens and AWS only, not yet with `gc
 machine credential.
 
 Tests: `crates/roll-cli/tests/secrets.rs` (`the_local_agent_answers_only_requests_that_carry_its_token`,
-`a_change_reaches_the_local_agents_cache_through_the_digest`,
-`a_revoked_logins_local_agent_answers_a_refusal_within_one_poll`,
+with a change through the digest, `a_revoked_logins_local_agent_answers_a_refusal_within_one_poll`,
 `the_local_agent_on_a_gce_vm_logs_in_with_the_metadata_servers_identity_token`,
 `a_bootstrap_token_becomes_a_machine_credential_kept_on_disk_and_replaced_at_half_life`); the
 identity login's renewal is `relogin_tests` in `crates/roll-cli/src/secrets.rs`, which the agent
@@ -1297,7 +1314,17 @@ it carried and what to do, re-issue a CA, rotate a credential; only for its admi
 writes a `backup.left` audit row saying the same, and that a schedule they set up stops),
 `unplaced` (a key bound to hosts without a `header` or `query`, from before a placement
 was required: a trusted reader's placeholder may ride in any header, and an untrusted consumer's
-doesn't swap; see "Using a key without seeing it"), `expiring` (within two weeks: a key's
+doesn't swap; see "Using a key without seeing it"), `public_repo_no_leak_rotation` (a warning: a
+repository the project stands for, `counts_for_repo`, that anyone may read, while its
+`leaks.rotate` is `off`, so a value pushed there is world-readable at once and roll only reports
+it; `key` is the repository, `environment` empty, and the detail says where it's public, roll code
+or the GitHub repository it mirrors, and what to do, `roll secrets leaks managed` or the dashboard's
+"Leaked keys"; roll code says where from what it already keeps, a repository's visibility and its
+GitHub link's `private` as connecting, each delivery and GitHub's `public` and `repository`
+(`publicized`, `privatized`) events last said, never by asking GitHub, on every node of a cluster
+(the control database is shared; one that doesn't answer is logged, not taken for private); for
+whoever reads the whole project; under a policy that keeps `leaks.rotate` managed it's the
+`off_policy` finding instead, never both), `expiring` (within two weeks: a key's
 `expires_at`, so a vendor's key roll hasn't rotated in time, or a SaaS rotator's
 `credential_expires_at`, listed by its name with `environment` empty, never with the credential),
 `certificate_expiring` (a certificate a project CA signed for a CSR that ends
@@ -1409,6 +1436,12 @@ A link is `{kind, ref, field, mode, options}`:
   midnight on the next day), a due rotation waits for the window to open and runs inside it, so a
   credential changes only when you expect it to; `next_due` says when that is. A window goes with
   `rotate_days`, on a managed link.
+  Keys of one environment that share a credential (a login's username and password, in any
+  folder) rotate together: rotating one rewrites them all, so a
+  person or token needs write on each of them, as for any other write of them. Without it the
+  rotation is refused before anything is issued (403 saying how many other keys share it, never
+  which), and the answer lists only the keys the caller may read. roll's own rotations (scheduled,
+  for a leak, a recovered project's) rewrite every key that shares the credential.
 - **`dynamic`** (short-lived credentials): each resolve that asks for it (`roll run`, an app's
   start) issues a fresh credential with a TTL (`ttl_minutes`, default 60, at least 15 minutes, at most 7 days), recorded
   as a **lease**. Leases are revoked when they expire, or at once with `DELETE …/leases/{id}`, and
@@ -1609,7 +1642,7 @@ gives one Twilio key. Each rotation is `rotation.succeeded` on the events feed, 
 the vendor refuses is `rotation.failed` (and `rotation_failing` in health), as for every managed key.
 
 **Keys a vendor ends by itself rotate before that.** GitLab ends each token after `expires_days`,
-Databricks after `lifetime_days`, SonarQube after `expires_days` when one is set, Entra a
+Databricks after `lifetime_days`, SonarQube, Prisma Cloud and Paddle after `expires_days` when one is set, Entra a
 password after Microsoft's two years, and Salesforce a staged consumer key and secret after 30
 days (the first one after linking stays staged until the next rotation). A link to one
 of those needs `rotate_days`, at most the lifetime less 14 days (half the lifetime below 28 days),
@@ -1663,7 +1696,10 @@ instead of at the first rotation:
 - Jenkins: `GET /whoami/api/json`, which must name `user` (Jenkins answers it for anyone);
 - Salesforce: signing in, the app's consumers (`GET …/apps/oauth/credentials/{app_id}`; the
   credential's own app is refused, as rotating it would end roll's credential) and the consumer's
-  staged sets.
+  staged sets;
+- Prisma Cloud: signing in (`POST /login`), then the access keys (`GET /access_keys`);
+- Paddle: the key's own rotations (`GET /api-keys/{api_key_id}/rotations`, made with the key,
+  which needs no permission and activates nothing); the key must be the one `api_key_id` names.
 
 | `vendor` | `target` | `credential` | Issue | Revoke |
 | --- | --- | --- | --- | --- |
@@ -1680,6 +1716,8 @@ instead of at the first rotation:
 | `confluent` | `{owner: "sa-…" \| "u-…", resource?: "lkc-…", environment?: "env-…"}` (no `resource`: a Cloud API key) | a Cloud API key as `KEY:SECRET` that may manage `owner`'s keys (OrganizationAdmin, or AccountAdmin of the owner) | `POST https://api.confluent.cloud/iam/v2/api-keys {spec: {display_name, owner: {id}, resource?: {id, environment?}}}` (basic auth) → `id` (the key), `spec.secret` | `DELETE …/api-keys/{id}` |
 | `sonarqube` | `{host?: "sonarcloud.io" \| a SonarQube Server's host, kind?: "user" (default) \| "global_analysis" \| "project_analysis", project?: the project's key (project_analysis only), expires_days?: 1-730}` (analysis tokens on a Server only) | a user token of the user whose tokens rotate (for analysis tokens, one who may run analysis there) | `POST https://{host}/api/user_tokens/generate`, form `name, type, projectKey?, expirationDate?` (the token as basic auth's login) → `token` (`id` is the name roll gave it) | `POST …/api/user_tokens/revoke`, form `name` |
 | `jenkins` | `{host: "ci.example.com", user}` | an API token of `user` (Jenkins lets only a user make their own) | `GET https://{host}/crumbIssuer/api/json` (none on a 404), then `POST https://{host}/user/{user}/descriptorByName/jenkins.security.ApiTokenProperty/generateNewToken`, form `newTokenName`, with the crumb (basic auth `user:token`) → `data.tokenUuid`, `data.tokenValue`; then `GET /whoami/api/json` with the new token, which must name `user` | the crumb, then `POST …/ApiTokenProperty/revoke`, form `tokenUuid` |
+| `prismacloud` | `{api: "api.prismacloud.io" \| another of Prisma Cloud's API hosts, service_account, prisma_id?, expires_days?: 1-730}` | a System Admin's access key as `ACCESS_KEY_ID:SECRET` | `POST https://{api}/login {username, password, prismaId?}` → `token`, then `POST https://{api}/access_keys {name, serviceAccountName, expiresOn?}` (`x-redlock-auth`) → `id`, `secretKey`; then `POST /login` with the new key | `DELETE …/access_keys/{id}` |
+| `paddle` | `{api_key_id: "apikey_…", expires_days?: 1-730}` | the rotatable API key itself (`pdl_live_apikey_…`, or `pdl_sdbx_apikey_…` for the sandbox) | self-rotating: `POST https://{api.paddle.com \| sandbox-api.paddle.com}/api-keys/{api_key_id}/rotations {grace_period_seconds, new_key_expires_at?}` with the key (Bearer) → `data.new_key` (kept as the registration's credential), then `GET …/rotations/{id}` with the new key (`id` is `api_key_id`) | nothing: Paddle ends the old secret `grace_period_seconds` after the new one is first used |
 | `salesforce` | `{domain: "acme.my.salesforce.com", app_id: "0xI…", consumer_id}` (a local external client app and its OAuth consumer) | another external client app's consumer key and secret as `KEY:SECRET`, with the client credentials flow and a run-as user that may manage the app's OAuth credentials | `POST https://{domain}/services/oauth2/token` (client credentials), then any set still staged promoted (below), then `POST https://{domain}/services/data/v65.0/apps/oauth/credentials/{app_id}/{consumer_id}/staged` (Bearer) → `key` (`id`), `secret`, `expirationDate` | a set never promoted: `DELETE …/staged/{staged id}`; the consumer's credential: `PATCH …/staged/{the next set} {command: "rotate"}`, which promotes the next set and ends it |
 
 - **Auth0 has no grace period.** `rotate-secret` replaces the app's secret at once: the old one
@@ -1754,11 +1792,78 @@ instead of at the first rotation:
   fails); only local external client apps (not packaged ones or connected apps) have staged
   credentials. The credential must be another app's, as rotating the app roll signs in with would
   end its own credential. `domain` is a hostname (no IP literal, no port).
+- **Prisma Cloud: access keys of a service account, checked before they're kept.** The credential is
+  a System Admin's access key (only an admin makes keys for a service account); each rotation adds
+  an access key to `service_account`, signs in with it, and deletes the old one after
+  `grace_minutes`. A new key that doesn't sign in is deleted at once, and the rotation fails with
+  the old key in place. A service account has two access keys at most, so one environment per
+  registration, and a rotation inside the last grace period fails (`already_have_two_access_keys`)
+  until the old key is deleted. Each key has a name of its own (Prisma Cloud refuses a name it has).
+  With `expires_days`, each key ends after that many days and a link's `rotate_days` is at most
+  `expires_days` less 14. `api` is one of Prisma Cloud's API hosts (`api.prismacloud.io`,
+  `api2.prismacloud.io`, `api3.prismacloud.io`, `api4.prismacloud.io`, `api.anz.prismacloud.io`,
+  `api.eu.prismacloud.io`, `api2.eu.prismacloud.io`, `api.gov.prismacloud.io`, `api.prismacloud.cn`,
+  `api.ca.prismacloud.io`, `api.sg.prismacloud.io`, `api.uk.prismacloud.io`,
+  `api.ind.prismacloud.io`, `api.jp.prismacloud.io`, `api.fr.prismacloud.io`,
+  `api.id.prismacloud.io`); `prisma_id` picks the tenant for a key that reaches more than one. Link
+  `PRISMA_CLOUD_ACCESS_KEY` to `id` and `PRISMA_CLOUD_SECRET_KEY` to `secret`.
+- **Paddle's keys rotate themselves (Paddle's model).** Paddle's API can't make, list for another
+  key, or revoke an API key: a rotatable key can only rotate itself, called with itself, and the old
+  secret ends on Paddle's schedule. So the registration's credential is the key itself, the one your
+  services use, and the key it names (`api_key_id`) is the one that rotates: register a key made
+  with "rotatable" on, and register it once. Linking rotates it at once. Each rotation is made with
+  the key the registration holds, and the new secret replaces it there before anything else (from
+  Paddle's answer on, it's the key every later rotation needs, whatever happens to this one); roll
+  then makes one request with the new secret, which checks it and, as Paddle takes a secret's first
+  use as its activation, starts the old secret's grace: `grace_period_seconds` is the link's
+  `grace_minutes`, and Paddle keeps an old secret a day at most, so a link with `grace_minutes` over
+  1440 is refused. Two rotations at once would undo each other at Paddle (a new rotation cancels a
+  pending one), so one claims the registration (409 for the other, for five minutes at most if its
+  node stops), and holds it until the new secret is stored in the key, not only until Paddle has
+  answered. A rotation that read the key before another's was stored, and rotated after it (from
+  the secret that one stored), finds the key moved on when it comes to store its own; for most
+  vendors that's a lost race and its credential is revoked, but Paddle ends the secret it rotated
+  from, so its new secret, the newest and the only one that keeps working, is stored over the
+  other's. It replaces only that: if the key's link or value changed since for another reason (a
+  person re-linked it, or set a value by hand), the rotation is stale (409) and leaves it alone. The key's id never changes (`id` is `api_key_id`). With `expires_days`, each new
+  secret gets `new_key_expires_at` that many days ahead, and a link's `rotate_days` is at most
+  `expires_days` less 14; without it, each keeps the key's own expiry, which the registration's
+  `credential_expires_at` can give health. One environment per registration: the registration is one
+  key.
+  - **What roll can't do for a Paddle key:** revoke it. A retired secret isn't revoked after the
+    grace period, only its lease ends (`revoked … (a saas credential can't be ended early: it
+    works until it expires)`): Paddle ends it, `grace_minutes` after the new one was first used.
+    A secret that leaks while it's in that grace (an old version's value) works until Paddle's end,
+    a day at most, whatever roll does; deleting its lease changes nothing at Paddle. To end a key at
+    once, revoke it in Paddle's dashboard (which ends rotation too: a revoked key can't rotate) and
+    register a new one.
+  - **`leaks.rotate` for a Paddle key** (managed, the current secret leaked): roll rotates it with
+    `grace_period_seconds: 0` and activates the new secret at once, so the leaked one stops working
+    as the rotation completes (Paddle's atomic rotation), `rotation.succeeded` with `via: leak`.
+    Whoever holds the leaked secret can rotate the key too (Paddle lets any holder). If they
+    rotate it and use their new secret before roll rotates, roll's secret ends with its grace and
+    roll's rotations fail (`paddle answered 401`): revoke the key in the dashboard and register a
+    new one.
+  - A backup holds the key as it was then: a restore of an older backup brings back a secret Paddle
+    has ended. Replace it (`PATCH …/saas/{id} {credential}`) after such a restore.
+
+Vendors that AWS Secrets Manager's managed external secrets cover and roll doesn't, and why (only
+public APIs that make, check and end a credential are built):
+- **Netskope** (REST API v2 service account tokens): Netskope documents no API to make or
+  regenerate a token; a service account's token is generated again in the admin console only.
+- **Cisco Security Cloud Control** (API keys): the value that would rotate is the key's OAuth
+  refresh token, which every consumer must spend at the same endpoint to get an access token, and
+  Cisco says to always use the refresh token from the most recent refresh. roll and the services
+  would race over one token, and Cisco has no API to make a second key or to end a token.
+- **Palo Alto Networks' self-rotating tenant API key** (AWS's `PaloAltoApiKey`): AWS doesn't name
+  the product, and no Palo Alto API documents a key that makes its own replacement (Cortex's
+  `api_keys/generate` can't be called with a key it made). roll rotates Prisma Cloud's access keys
+  instead (above), which Palo Alto's public API makes, checks and deletes.
 
 Requests go out from rolld's guarded client, as a rotator's calls do: HTTPS to a public address, no
 redirects, a 15-second timeout, at most 64 KiB of answer. The hosts are the vendors' own, except
 Okta's and Auth0's tenant domains, a self-managed GitLab's host, a Databricks workspace's host, a
-SonarQube Server's host, a Jenkins controller's host and a Salesforce org's My Domain host, which must be hostnames (no IP literal, no port) and then pass the same guard; Datadog's site must be one of its documented ones. The credential is sealed with the project's data key, bound to the registration's
+SonarQube Server's host, a Jenkins controller's host and a Salesforce org's My Domain host, which must be hostnames (no IP literal, no port) and then pass the same guard; Datadog's site and Prisma Cloud's API host must be one of their documented ones, and Paddle's host follows from the key (`api.paddle.com`, or `sandbox-api.paddle.com` for a sandbox key). The credential is sealed with the project's data key, bound to the registration's
 id, vendor and target, so a row pointed at another host no longer opens; it's never answered,
 logged or audited, and the list shows the vendor and target only. A vendor's answer is never part
 of an error: errors name the vendor, the step and the status (`okta answered 401 issuing a key`).
@@ -3102,11 +3207,12 @@ the names with dns-01, renews them, and keys link to the result.
     ExternalId as the role trusts roll, and only while the role's maker may still manage the project.
     Without one, `dns_credential` is an access key, `ACCESS_KEY_ID:SECRET_ACCESS_KEY`, sealed as
     Cloudflare's token is. Either way it's checked as Cloudflare's is: a public hosted zone for every
-    name. The role or the key needs this much, on the names' zones:
+    name, whose `_acme-challenge` TXT set it can read. The role or the key needs this much, on the
+    names' zones:
 
     ```json
     { "Version": "2012-10-17", "Statement": [
-      { "Effect": "Allow", "Action": "route53:ChangeResourceRecordSets", "Resource": "arn:aws:route53:::hostedzone/Z0123456789ABCDEFGHIJ" },
+      { "Effect": "Allow", "Action": ["route53:ChangeResourceRecordSets", "route53:ListResourceRecordSets"], "Resource": "arn:aws:route53:::hostedzone/Z0123456789ABCDEFGHIJ" },
       { "Effect": "Allow", "Action": ["route53:ListHostedZonesByName", "route53:GetChange"], "Resource": "*" } ] }
     ```
 
@@ -3114,11 +3220,51 @@ the names with dns-01, renews them, and keys link to the result.
     `route53:ChangeResourceRecordSetsNormalizedRecordNames` condition to `_acme-challenge.*` names.)
     roll calls `https://route53.amazonaws.com` only, signed with SigV4, through its guarded client
     (public addresses, no redirects, at most 1 MiB per answer). It finds each name's public hosted
-    zone with `ListHostedZonesByName` (a private zone of the same name is skipped), UPSERTs the
-    `_acme-challenge` TXT record set (a wildcard and its apex share one set of two values, written
-    whole), waits for each change to be `INSYNC` (`GetChange`, 3 minutes at most) before the
-    propagation wait, and deletes the set again after the order. A role in use can't be deleted (409),
-    and renaming it carries over.
+    zone with `ListHostedZonesByName` (a private zone of the same name is skipped), reads the
+    `_acme-challenge` TXT record set (`ListResourceRecordSets`), and UPSERTs it with roll's value
+    added. Other values of the set are kept: another ACME client's (cert-manager, Caddy), another
+    certificate's whose names overlap (`*.example.com` and `example.com` share one set), and the
+    other name of a wildcard and its apex. It waits for each change to be `INSYNC` (`GetChange`,
+    3 minutes at most) before the propagation wait. After the order it takes out only its own values
+    (an UPSERT of the rest), and DELETEs the set only when nothing else is left, as it stands (a set
+    that moved in between is read again and tried once more). Route 53 has no compare-and-swap, so
+    two writers of one set can drop each other's value. roll's own orders never do: an order holds
+    its `_acme-challenge` record sets in the shared database (`public_cert_dns_claims`, by hosted
+    zone id and name, taken once the order has claimed its registration and found each name's zone,
+    and released after its cleanup), across projects and nodes, and another order of a held set
+    waits for the next pass. A set is one zone's: anyone can make a public hosted zone named
+    `example.com` in their own AWS account, and its set of `_acme-challenge.example.com` is another
+    set, so an order there never holds up an order in the zone the name is delegated to. An order
+    held for over an hour (by orders of the same names in the same zone) is the registration's
+    problem: `failing`, with `last_error` saying so, `rotation.failed` on its keys, and an hour
+    before it's tried again. Another client can still write the set
+    from an older read, so once the changes are `INSYNC` roll reads each set back: a missing value
+    is added again and waited on once more, and still missing fails the order (saying so) before
+    the CA is asked to look. A role in use can't be deleted (409), and renaming it carries over.
+  - **A role's session for a certificate is its own.** Each one is named `roll-public-cert-<id>`
+    (`roll-public-cert-check` when a credential is checked), where syncs' are `roll-sync-<id>` and
+    links' leases `roll-roll-secrets-…` (roll names every session: nothing a person types can make one
+    start `roll-public-cert-`). It also carries an inline session policy, so it can only
+    find zones, read and write `_acme-challenge` TXT records and wait on changes, whatever else the
+    role allows. A role also linked into keys (`dynamic`) hands every reader of that environment
+    what the role allows, Route 53 write included. Keep the role for certificates only with
+    `sts:RoleSessionName` in its trust policy, added to the conditions "AWS" gives
+    (`sts:AssumeRoleWithWebIdentity` for roll's issuer, `sts:AssumeRole` for an ExternalId):
+
+    ```json
+    "Condition": {
+      "StringEquals": { "<issuer host>:aud": "sts.amazonaws.com", "<issuer host>:sub": "roll-secrets:<project>" },
+      "StringLike": { "sts:RoleSessionName": "roll-public-cert-*" } }
+    ```
+
+    roll checks a role when it's added, or given a new ARN or trust, as `roll-check`. Refused under
+    that name, it checks it again as `roll-public-cert-check` (its probe of a made-up project too),
+    so a role kept for certificates this way is added, and moved to roll's issuer, as any other.
+    A refusal under both names says a `sts:RoleSessionName` condition may be the cause.
+
+    A role shared with syncs or links can instead allow Route 53 to certificates' sessions only,
+    in its permission policy: `"Condition": { "StringLike": { "aws:userid": "*:roll-public-cert-*" } }`
+    on the Route 53 statements (`aws:userid` is the role's id and the session name).
   - `eab_kid` and `eab_hmac_key` (base64url) are the External Account Binding that ZeroSSL and
     Google ask for.
   - The answer is `status: "pending"`. Nothing is ordered during the request.
@@ -3307,6 +3453,11 @@ it, and leaves out dynamic keys and what doesn't resolve instead of failing the 
     the product's settings chooses where the value goes (their own S3 endpoint), so the key is
     refused when it's chosen, and at every read if it's tagged later. It reaches only
     operator-written storage targets (`resolve_for`, "Other roll products").
+  - A product's one-off use for a person's request (`Secrets::use_once`: roll apps writing a
+    domain's records) reads it only when an admin of its folder opted it in for that one use,
+    with the tag `use-<product>-<use>` (`roll secrets allow-use apps.dns CF_TOKEN` tags it
+    `use-apps-dns`), and only for the product's fixed host ("Other roll products"). A writer
+    can't add or remove a `use-…` tag.
 - Nothing tests a guess against it either: no fingerprint, weakness or typed-key misfit shows for
   it, comparing environments says `hidden`, a local file's diff skips it, and the leak scan
   (`POST …/leaks`) doesn't match it. roll code's own scans of pushed code still do: a sensitive
@@ -3374,6 +3525,7 @@ roll secrets get     KEY [--raw]
 roll secrets totp    KEY [--wait]                               # a TOTP key's current code and the seconds left
 roll secrets set     KEY=VALUE… | KEY (value from stdin) [--comment] [--tag]
 roll secrets rm      KEY…
+roll secrets allow-use apps.dns KEY… [--off]                   # a sensitive key for one of roll's uses (the folder's admin only)
 roll secrets import  .env [--overwrite]                         # one change (.env or JSON)
 roll secrets edit                                               # the folder in $EDITOR, one change
 roll secrets set     KEY --generate 48                          # a random value made locally
@@ -3385,7 +3537,7 @@ roll secrets check   [.env.example] [--strict]                # keys a template 
 roll secrets scan    [PATH…] | --staged [--allow-unstored]    # this project's values and credentials it doesn't hold: where, never what
 roll secrets scan    --store [KEY=]FILE:LINE                   # move one such credential in; prints what to write instead
 roll secrets scan    --pre-receive [--budget 4s] [--fail-open] [--breakglass-unrecorded]  # a git server's hook: refuse a push that adds a value (a scan-only token is enough)
-roll secrets breakglass [off | LOGIN… | token:ID… | *]         # who may push past the hook with `git push -o breakglass` (default: no one)
+roll secrets breakglass [off | LOGIN[@token:ID]… | token:ID… | *]  # who may push past the hook with `git push -o breakglass` (default: no one; a login is bound to the hook's token)
 roll secrets render  config.tpl [--out config.yml [--watch --exec CMD]]   # ${KEY} filled in
 roll secrets export  [--format dotenv|json|shell|yaml|docker|kubernetes] [--name N --namespace NS]
 roll secrets mount   .env [--format dotenv|json]               # a named pipe each read of which gets the current values ("A local .env")
@@ -3473,6 +3625,13 @@ roll completions bash|zsh|fish|powershell
   above, by fingerprint), and whether staged files hold any of
   the project's values (the scan, names only). It fails when a check does: a first step when
   `roll run` doesn't see what it should.
+- `roll run` never hands the command roll's own credentials: a `ROLL_*` variable named like one
+  (`_TOKEN`, `_TOKEN_FILE`, `_KEY`, `_PASSWORD`, `_SECRET`, `_CREDENTIAL_FILE`: `ROLL_ADMIN_TOKEN`,
+  `ROLL_TOKEN`, `ROLL_FALLBACK_KEY`…) is dropped from its environment unless the project sets
+  that name itself, so an app and its dependencies never act as roll's operator or with the token
+  that read its values. `--keep-roll-credentials` passes them on (a script that calls `roll`).
+  A `_URI` or `_URL` name whose value carries a password counts too. `roll apps exec` and
+  `roll secrets render --exec` drop the same names.
 - `roll run --watch [--interval 5]` keeps the command as a child and restarts it (SIGTERM, then
   SIGKILL after 10 s) when the environment changes. It polls `…/digest`, a hash of the folder's
   effective keys, versions, fingerprints and links, and of what their references reach (in this
@@ -4180,28 +4339,46 @@ refuses any push whose new commits add a value of the project, whoever pushes it
 - **A time budget.** `--budget` (default `4s`, inside GitHub Enterprise Server's 5 s). A scan that
   can't finish (the budget runs out, the push is bigger than it reads, roll doesn't answer) fails
   closed: the push is refused and the hook says why. `--fail-open` lets such a push through with
-  a warning instead. A value it found is refused either way. A spent scan budget (below: the
-  token's for this pusher, or the project's) refuses only the push that spends it, and the hook
+  a warning instead. A value it found is refused either way. A spent scan budget (below: this
+  pusher's share of the token's, the token's, or the project's) refuses only the push that spends it, and the hook
   prints which budget and when it has room again (`scan budget spent: at most 200000 candidates
   tried a minute (token:…'s budget for pusher alice) …; it has room again in 40 s`), so it's told
   apart from roll being down.
 - **Who pushed.** Each call names the pusher as the git server tells its hooks:
   `GITHUB_USER_LOGIN` (GitHub Enterprise Server), `GL_USERNAME` (GitLab), `GITEA_PUSHER_NAME`
   (Gitea, Forgejo) or `REMOTE_USER` (git over HTTP), and the refs pushed. Both go in the audit
-  row as text (`… by alice to refs/heads/main`); a pusher counts for nothing but the break-glass
-  list and the scan budget below. Never `USER`: on plain git over SSH that's the account git runs
+  row as text, always as the hook's word (`… by alice (as token:… says) to refs/heads/main`): a
+  pusher is a field of the hook's call, and counts for nothing but the break-glass list and its
+  share of the token's scan budget below. Never `USER`: on plain git over SSH that's the account git runs
   as (`git`), the same for everyone, so there the push names no pusher, and a break-glass push
   warns that the server doesn't name pushers (only `token:<id>` or `*` can let it through).
 - **Break glass.** `git push -o breakglass` (the repo needs `receive.advertisePushOptions true`)
   lets the push through when the project allows it: `roll secrets breakglass alice bob` (pushers'
-  logins), `token:<id>` (every push through that hook's token) or `*` (anyone), `off` for no one,
-  which is the default (`PATCH …` `breakglass`, audited as `scan.breakglass`; roll secrets' policy
-  can rule it out everywhere with `no_breakglass`, "Guardrails"). The hook asks roll
-  first: roll refuses a pusher the list doesn't name (403, audited), and records the push as
+  logins, each bound to the hook's token that names it), `token:<id>` (every push through that
+  hook's token) or `*` (anyone), `off` for no one, which is the default (`PATCH …` `breakglass`,
+  audited as `scan.breakglass`; roll secrets' policy can rule it out everywhere with
+  `no_breakglass`, "Guardrails"). A login is the pusher as one hook names it, so it's kept as
+  `alice@token:<id>`: any token that may scan could name alice, and only the hook's token
+  vouches for her. `roll secrets breakglass alice` binds alice to the hook's token that has
+  named her in an ordinary scan: a token that may only scan (every rule `scan`, made by an
+  admin, not a person's own). A token that may do more (a person's reveal and scan, an admin
+  role) could name anyone, so its word binds no bare login. So push once through the hook first:
+  a login no hook has named is refused (400), and so is one that several hooks' tokens have
+  named, until it's named as `alice@token:<id>`. `alice@token:<id>` is taken once that token's
+  hook has named a pusher. The answer, and `roll secrets breakglass`, print each binding with
+  its token's name (`alice@token:tok_… (git-hook)`), so a token that isn't the hook stands out.
+  "Scan-only" is the token as roll-access has it when it's asked, never as it was when it named
+  the pusher: a token's rules and name can change after it scans (`PATCH /v1/access/tokens/{id}`,
+  a remembered approval), so `roll secrets breakglass alice` looks up each token that named alice
+  now, and roll only remembers which token named whom. A list set before logins were bound keeps
+  its bare logins, each counting only through a token that is scan-only at the push and whose
+  hook named that login in an earlier scan; `roll secrets breakglass` shows them, and setting the
+  same list again binds them. The hook asks roll
+  first: roll refuses a pusher the list doesn't name through this token (403, audited), and records the push as
   `secrets.scan.breakglass` with the pusher and refs before anything is read. It's still scanned,
   and the keys it found go in the same log. What it lets through is leaked: the value is in the
   server's history and every clone, so roll reports it ("When a value leaks"): `secret.leaked`
-  with `via: "breakglass"`, the pusher and the refs as the hook said them, and on Health until
+  with `via: "breakglass"`, the pusher and the refs as the hook (`hook`, its token) said them, and on Health until
   rotated. Like a reported leak, it rotates only where the hook's token may `write` (under
   `leaks.rotate = managed`, or a change request where approvals are needed): a scan-only token
   rotates nothing, so the leak waits on Health for a writer. A token that may only scan can't
@@ -4298,11 +4475,13 @@ server's token can't read production even if it leaks. What stops it from being 
   connection string isn't confirmed. Such a value is still found by `roll secrets scan`, by a
   token that may read it, and by roll code;
 - sensitive keys and personal values never match (as with `POST …/leaks`);
-- a budget per token and pusher (as the hook names the pusher; calls naming none share one): at
-  most 60 calls and 200,000 candidates tried a minute, and 1,000,000 an hour; and the project's,
-  across every token and pusher, 2,000,000 a minute and 10,000,000 an hour, which only a token
-  naming made-up pushers reaches. One push, or one pusher, spends only its own: a hook serving a
-  whole organization's git server has one token. Past a budget the call is a 429 naming the
+- a budget per token, across every pusher its hook names: at most 600 calls and 400,000
+  candidates tried a minute, and 2,000,000 an hour. Inside it, each pusher (as the hook names
+  them; calls naming none share one) has a share: 60 calls and 200,000 candidates a minute, and
+  1,000,000 an hour, half the token's, so one push or one pusher can't spend everyone else's (a
+  hook serving a whole organization's git server has one token), and pushers made up per call buy
+  nothing past the token's own. And the project's, across every token, 2,000,000 a minute and
+  10,000,000 an hour. Past a budget the call is a 429 naming the
   budget and when it has room again (audited), and counts nothing, so a retry isn't refused for
   longer. Counted in the database every node shares; roll code's GitHub App's scans are each
   installation's and repo's own;
@@ -4671,6 +4850,14 @@ roll secrets import --from akeyless --source /prod/shop -e production
 - `--dry-run` (any `--from`) prints the folders and keys it would import, never a value, and
   imports nothing. Then the import is one change per folder, refused or opened as a change request
   where the folder is protected, as any other import.
+- `--check` (any `--from`, with `--map`, `--all-environments` and `--recursive` too) checks the copy
+  afterwards: it reads the source as the import would and compares each folder with the
+  environment through `diff --file`'s comparison (`POST …/diff`: by fingerprint on the server,
+  needing `reveal`, audited as `secrets.compare`). It prints the keys missing here, different here
+  and only here, by name, never a value, writes nothing, and fails while one is missing or
+  different. Keys with references, linked keys and sensitive keys the caller can't read are
+  listed as not compared. A Doppler or Infisical environment the project lacks counts its keys as
+  missing.
 - `--sensitive` (any `--from`) tags what the source keeps secret `sensitive`: Parameter Store's
   SecureStrings and 1Password's concealed fields, and every value of the other managers. It's
   opt-in because sensitive is for good: no person or token reads the key back, `roll run` leaves it
@@ -4970,6 +5157,33 @@ Agent's templates do).
     (`usr_…`), not `operator`. A workload identity's login can't choose one (400): it ends with its
     token. The audit row is still the resource's, naming the maker
     (`resolved KEY for search:search:logs, for usr_… (who chose it)`).
+  - **A person or a token, for one request, and nothing keeps it** (roll apps' Cloudflare token,
+    writing a domain's records): `Secrets::use_once(resource, reference, caller, purpose, to)`.
+    The checks `bind_ref` makes, as the caller now: the one project that holds and stands for the
+    resource, reveal on the folder, no protected environment for an untrusted copy, and no
+    untrusted caller. `to` is the one host the product sends the value to, fixed in its code
+    (roll apps' `roll_edge::acme::Cloudflare::API`).
+    - A sensitive key only by its owner's opt-in, as AWS resource policies and Vault's per-path
+      policies let a secret's owner name its one consumer. Otherwise someone who may reveal the
+      folder but not read the key would have roll act with it wherever it reaches (a DNS token
+      writes records in every zone it can edit).
+    - The opt-in is for one named use: `use_id`, a fixed id the product passes, a constant next
+      to its fixed host (`apps.dns`, `apps_control::integrations::DNS_USE`). A key is opted in by
+      the tag `use-<product>-<use>` (`use-apps-dns`; `roll secrets allow-use apps.dns CF_TOKEN`,
+      `--off` to take it away). A tag rather than a field because tags already travel with the
+      key's versions: history, rollback, copies and promotes, change requests and the dashboard
+      carry it with no new field in the contract.
+    - Only an admin of the key's folder adds or removes a `use-…` tag, by any write (a set, a
+      rollback, a copy, an applied change request): a writer's is a 403. The change's audit row
+      names it (`#12 1 changed; CF_TOKEN opted in for use-apps-dns`).
+    - Read only with `to`, for that exact use, and never for an untrusted copy. A person's or a
+      token's `bind_ref`/`resolve_as` never reads it, opted in or not.
+    No `Maker` is recorded, since nothing reads it later, so an approval of an `ask` there stands
+    in for reveal: the permissions catalogue lends the reference's folder (`Lend::Each`), and the
+    gate asks a person about that folder. Audited as `secrets.use` by the caller, naming the
+    resource, the purpose, the use for a sensitive key, and the host (`used KEY once for
+    apps:service:web (writing a domain's records at Cloudflare), as usr_…, a sensitive key, opted
+    in for apps.dns, sent only to https://api.cloudflare.com/client/v4`).
   - **A deployer, for the resource's own runtime** (roll apps' git login: a person pastes a deploy
     token, tagged sensitive, and the service's login refers to it):
     `Secrets::bind_ref_runtime(resource, reference, caller, runtime_env)`. The contract is the
@@ -5743,8 +5957,8 @@ verifies them all.
 
 The roll-wide permission model (docs/permissions.md, `crates/roll-access`, branch
 `feature/roll-mcp`) decides who may do what: rolld's gate classifies each request by its route
-pattern and method into the product `secrets`, a resource (`{project, environments, paths}`) and one
-action:
+pattern and method into the product `secrets`, a resource (`{project, environments, paths, keys}`)
+and one action:
 
 | Action | Routes |
 | --- | --- |
@@ -5776,6 +5990,24 @@ that follow from it:
   environment, so none reaches them through a reference, an import or a base either.
 - **Folders.** A caller limited to some folders sees only their changes, change items, requests,
   audit rows and the leases of their secrets.
+- **Keys.** A rule with `keys: ["STRIPE_KEY"]` (docs/permissions.md, "Secrets' keys") reaches
+  only those keys of its folders: one key's routes (its value, versions, TOTP code, set, delete,
+  rotate, hosts, purge) at that key, and a folder's list, values (`roll run`, an export, `?seq=`),
+  resolve and batch of changes key by key: those keys alone, and a batch naming another is
+  refused with its name. Its digest and a watch's delta are worked out over those keys too, so a
+  keyed token watches: the digest hashes only the keys it reaches (here, in what imports and the
+  base show through, and in what their references read), the required keys among them and the
+  rules about them, so a write to any other key never moves it, and it's computed for that
+  caller each time (never kept beside or taken from another reader's). `roll run --watch`,
+  `roll secrets render --watch`, `roll secrets agent` and the SDKs' watches use it as they are.
+  A `.env` import or diff, a promote, health and leaks stay the folder's (403), and that 403 says
+  why when a keyed rule would reach the folder key by key: "this token reaches only some keys of
+  production:/api; a diff reads the whole folder, so it needs a rule without keys" (the folder,
+  never a key; `roll_auth::scope::keys_only`, from the gate and from `Caller::need`).
+  `Scope::key` and `Scope::by_key` carry it to `Grants::allows`;
+  `access::reaches` asks it per key, and `Grants::limits_keys` skips that for every other caller.
+  `roll secrets tokens create … --key STRIPE_KEY` makes one. (Encryption keys are another
+  thing: `{id, index}`, below.)
 - **Fingerprints** are shown only to a caller who may reveal the value: a writer could otherwise
   test guesses against values it can't read. The grid's and compare's statuses still say whether
   two environments match, to a caller who can read both.
@@ -6715,10 +6947,10 @@ roll-workspace's records, not secrets' audit rows: they're the workspace's own f
 | --- | --- | --- |
 | `secret.changed` | a change added, changed, linked or rotated stored values (a change that only edits comments, tags or expiry isn't one) | `via`, `change` (its number in the history), `version` (one key) or `versions` (`{key: version}`), `keys` when the row names more (the change's other keys only had their metadata edited or were deleted), `deleted` (keys the same change deleted), `folders` (a change across folders) |
 | `secret.deleted` | a change only deleted keys (a folder's delete too) | `via`, `change`, `version` or `versions` (the delete's), `folders` (a change across folders) |
-| `secret.leaked` | a stored value turned up in a roll code repository (a change's added lines, a scan, or a push to its GitHub repository: "On GitHub.com: roll code's GitHub App") or in text reported published (`POST …/leaks` with `leaked: true`), or in a push a pre-receive hook let through with break glass, in the project holding the value, once a day for the same keys and place and whenever a rotation of them starts ("When a value leaks"); or GitHub's secret scanning found a placeholder (`secrets.placeholders.end`) | `repo` (and `project`, the repo's, when the value came from another's shared folder), `reported: true`, or `via: "breakglass"` with `pusher` and `refs` (and `project`, the hook's, when it's another's), with `rotatable` (roll can rotate one of the keys), `rotating` (the keys `leaks.rotate = managed` rotates now; `false` with `reason: "rotated within the hour"` when the keys rotated for a leak within the hour, or `reason: "already rotated"` when a public certificate's renewal cap holds the leak's renewal) and `requests` (the change requests opened for their rotation where approvals are needed), `revoking` (the serials of public certificates whose leaked key roll revokes at the CA first, `keyCompromise`); or `placeholder`, `consumer`, `reason` |
+| `secret.leaked` | a stored value turned up in a roll code repository (a change's added lines, a scan, or a push to its GitHub repository: "On GitHub.com: roll code's GitHub App") or in text reported published (`POST …/leaks` with `leaked: true`), or in a push a pre-receive hook let through with break glass, in the project holding the value, once a day for the same keys and place and whenever a rotation of them starts ("When a value leaks"); or GitHub's secret scanning found a placeholder (`secrets.placeholders.end`) | `repo` (and `project`, the repo's, when the value came from another's shared folder), `reported: true`, or `via: "breakglass"` with `pusher` and `refs` as the hook said them, `hook` (its token) (and `project`, the hook's, when it's another's), with `rotatable` (roll can rotate one of the keys), `rotating` (the keys `leaks.rotate = managed` rotates now; `false` with `reason: "rotated within the hour"` when the keys rotated for a leak within the hour, or `reason: "already rotated"` when a public certificate's renewal cap holds the leak's renewal) and `requests` (the change requests opened for their rotation where approvals are needed), `revoking` (the serials of public certificates whose leaked key roll revokes at the CA first, `keyCompromise`); or `placeholder`, `consumer`, `reason` |
 | `scan.finding` | `roll secrets scan` or roll MCP's credential guard (`POST …/leaks`), or a pre-receive hook (`POST …/scan`), matched values: a row per folder | `candidates`, `matched`, `guard`, and `breakglass` from a hook |
 | `rotation.failed` | a managed key's scheduled rotation failed: once as a failing run starts (health's `rotation_failing` until one works); a leaked key's rotation failed | `reason`, `via: "leak"` (a leak's) |
-| `rotation.succeeded` | a rotation worked, scheduled, `--now` or for a leak: a managed key's new credential (the row right after its `secret.changed` via `rotation`, in the same transaction), or a live link's resource credential reset | `mode` (`managed` or `live`), `scheduled`, `version` and `change` (managed), `sharing` (the keys holding the same credential, when more than one), `via: "leak"` and `grace_minutes: 0` (a leak's: the leaked credential revoked at once), `revoked: <serial>` (a public certificate's key moving off a certificate roll revoked at the CA) |
+| `rotation.succeeded` | a rotation worked, scheduled, `--now` or for a leak: a managed key's new credential (the row right after its `secret.changed` via `rotation`, in the same transaction), or a live link's resource credential reset | `mode` (`managed` or `live`), `scheduled`, `version` and `change` (managed), `sharing` (the keys holding the same credential by folder, when more than one; a reader sees only the folders it may read), `via: "leak"` and `grace_minutes: 0` (a leak's: the leaked credential revoked at once), `revoked: <serial>` (a public certificate's key moving off a certificate roll revoked at the CA) |
 | `request.pending` | a change request or a secret request opened | `request`, `type` (`change` or `value`), `expires_at` (a secret request's) |
 | `request.decided` | a change request approved or rejected (once its state moves) or closed; a secret request answered or cancelled | `request`, `type`, `state` |
 | `sync.failed` | a sync's push failed | `sync`, `target`, `reason` |
@@ -6909,7 +7141,7 @@ isn't in the workspace is 404.
 | `GET /v1/secrets/health` | | `{ok, key: "env"\|"kms"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
 | `GET`, `POST /v1/secrets/unseal` | `{share}` (`POST`) | `{sealed, have?, need?, error?}`: a sealed node's progress (public; see "Starting sealed"); 429 with `Retry-After` past the limits |
 | `GET` | | `{project, environments: Environment[], previews: number, history_days: number \| null, validity_checks: "on" \| "off", leaks: {rotate: "managed" \| "off"}, breakglass: string[], deletion: {window_days, holds: string \| null}}` (`deletion`: what deleting the workspace project takes with it, as its refusal says it, and how many days it stays recoverable; `leaks.rotate`: "When a value leaks") |
-| `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of pushers' logins, `token:<id>` and `*`; `[]` no one) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |
+| `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |
 | `GET /grid?path=` | | `Grid` |
 | `GET /environments` | | `Environment[]` in order |
 | `POST /environments` | `NewEnvironment` | 201 `Environment` |
@@ -6960,7 +7192,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/reach?path=&key=` | | `Reach` (a project admin's): tokens and identities that reach it, syncs, live leases and attributed shares, projects it's shared with, folders that import it, readers in 30 days, `frozen` |
 | `POST /environments/{env}/reach/cut-off?path=&key=` | `{why, tokens?, identities?, leases?, placeholders?, shares?, syncs?, backups?, freeze?}` | `CutOff`: what was cut, what was left to the operator (`skipped`: tokens reaching beyond the project) and what failed, with why (a project admin's; idempotent) |
 | `DELETE /environments/{env}/reach/cut-off?path=` | | 204: the folder's freeze lifted (a project admin's; 404 when it isn't frozen) |
-| `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per principal and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and the TS, Go and Python watches use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
+| `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a rule limited to some keys gets the digest of those keys alone, which no other key's write moves; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per principal and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and the TS, Go and Python watches use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
 | `POST /environments/{env}/resolve` | `{path?, consumer, seal_to?, untrusted?, dynamic?, codes?, placeholders?, placeholder_minutes?, maker?}` | `Values` or `{sealed, context, problems, leases, dynamic, linked, followed, placeholders}` (`placeholders: true`: each key bound to hosts is an `rlph_…` placeholder in `values`, named in `placeholders`, for 1 to 43,200 minutes (default 1,440); refused for a workload identity's login; `maker`: who made the consumer, who must reveal here; not a sensitive key's for a reader that couldn't read it unless its binding has `untrusted`; not a key holding a reference, which is left out as a problem; `dynamic: false`: a consumer that can't renew leases, such as a preview's service, gets no dynamic credential; those keys are left out, named in `dynamic`; a key linked to a resource the ephemeral environment branched is left out and named in `followed`, in the clear beside a sealed box: names only) |
 | `GET /environments/{env}/changes?before=&limit=` | | `Change[]` newest first |
 | `POST /environments/{env}/changes` | `Batch` | 201 `Applied` |
@@ -7026,7 +7258,7 @@ isn't in the workspace is 404.
 | `GET /v1/secrets/findings` | | `{project, project_name, findings: Finding[]}[]`: every project's findings the caller may read, projects with none left out |
 | `GET /health?code=` | | `Finding[]`, worst first: every standard environment's findings the caller may read (`read` on the project) |
 | `POST /leaks` | `{candidates: string[], leaked?: boolean}` (at most 20,000; `leaked`: the text was published, so what it matches is a leak, answered as in "When a value leaks": it rotates a managed key only where the caller may `write`; 400 with the guard header); header `X-Roll-Guard: 1` from a credential guard (roll MCP's check of what a tool call would write), audited as `secrets.guard` instead of `secrets.scan`; rolld keeps the header only on a request roll MCP's guard tool makes in process, and removes anyone else's | `{index, key, environment, path}[]`: candidates that are values the caller may reveal (`read` on the project) |
-| `POST /scan` | `{candidates: string[], breakglass?: boolean, pusher?: string, refs?: string[]}` (at most 20,000 candidates and 100 refs; `breakglass`: the push it checks goes through anyway, audited as `secrets.scan.breakglass`, 403 unless the project's `breakglass` list names the token or `pusher`; `pusher` and `refs` go in the audit row as text) | `{index, environment, key?, path?}[]`: candidates that are values, in the environments and folders the caller may `scan`, with `key` and `path` only where it may also `read` ("On the git server: a pre-receive hook"); only candidates of 16 characters or more with fair entropy, in each part someone who knows the value's shape wouldn't know, are tried, never sensitive or personal values; 429 past 60 calls or 200,000 tried candidates a minute, or 1,000,000 an hour, per token and `pusher`, or 2,000,000 a minute or 10,000,000 an hour per project, naming the budget and when it has room again |
+| `POST /scan` | `{candidates: string[], breakglass?: boolean, pusher?: string, refs?: string[]}` (at most 20,000 candidates and 100 refs; `breakglass`: the push it checks goes through anyway, audited as `secrets.scan.breakglass`, 403 unless the project's `breakglass` list names the token, or `pusher` through this token; `pusher` and `refs` go in the audit row as text, as the hook's word) | `{index, environment, key?, path?}[]`: candidates that are values, in the environments and folders the caller may `scan`, with `key` and `path` only where it may also `read` ("On the git server: a pre-receive hook"); only candidates of 16 characters or more with fair entropy, in each part someone who knows the value's shape wouldn't know, are tried, never sensitive or personal values; 429 past 600 calls or 400,000 tried candidates a minute, or 2,000,000 an hour, per token, 60 calls or 200,000 a minute, or 1,000,000 an hour, per token and `pusher`, or 2,000,000 a minute or 10,000,000 an hour per project, naming the budget and when it has room again |
 | `POST /validity` | `{credentials: {value, pair?}[]}` (at most 200; `pair`: an AWS access key id's secret access key) | `{validity_checks: "on" \| "off", results: Checked[]}`, one per credential in order (`write` on the project); while checks are off, `results` is empty and nothing is asked. `Checked` is `{fingerprint, kind, result: "live" \| "invalid" \| "unknown", account?, checked_at?, why?, rotator?: "aws-iam" \| "github-app"}` ("Is it live?") |
 | `GET /unstored/{fingerprint}` | | `Checked`: a credential's last check (`read`; 404 when it hasn't been checked) |
 | `GET /kms` | | `{key: string \| null}`: the customer-managed key wrapping the project's data key (admin) |
@@ -7216,7 +7448,7 @@ type ProjectFindings = { project: string; project_name: string; findings: Findin
 type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "operator_made" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy }; // decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
 type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
 type Rotator = { id: string; name: string; host: string; created_at: number; created_by: string };
-type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
+type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
 // PATCH …/saas/{id}: the vendor and target stay. `credential_expires_at`: absent keeps it (a new
 // credential drops the old one's), null clears it, ms in the future sets it.
 type SaasRotatorChange = { name?: string; credential?: string; credential_expires_at?: number | null };
@@ -7500,11 +7732,12 @@ That's 205–219 ms of CPU per identity down to 7–18 ms, across all runs. The 
 change, which now also works out the stamps, cost the same as before: 0.3 s on SQLite and 0.6–0.8
 + 0.9–1.0 s on Postgres, for all 1,000.
 
-`a_watchers_delta_returns_what_changed_and_is_audited` and
-`a_permission_change_since_the_answer_held_gets_the_full_set` (`tests/api.rs`) and
-`roll_run_watch_reads_a_change_through_a_delta` (`roll-cli/tests/secrets.rs`) cover it, and each
-runtime client has a watch test against its own fake rolld that reads a one-key change through the
-route and falls back to a full read on a 404 (an older rolld).
+`a_watchers_delta_returns_what_changed_and_is_audited` (`tests/api.rs`, a permission change since
+the answer held too) and
+`roll_run_watch_restarts_on_a_write_waits_out_failures_and_passes_sigterm_on`
+(`roll-cli/tests/secrets.rs`) cover it, and each runtime client has a watch test against its own
+fake rolld that reads a one-key change through the route and falls back to a full read on a 404
+(an older rolld).
 
 ### Large changes
 

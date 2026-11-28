@@ -302,6 +302,8 @@ handlers! { ctx;
     RollChatCompletions => chat::openai::completions(ctx).await,
     RollChatModels => chat::openai::models(ctx),
     RollSearchApplicationPromoteExperiment => entsearch::experiments::promote(ctx).await,
+    RollOtlpLogs => crate::otlp::logs(ctx).await,
+    RollOtlpTraces => crate::otlp::traces(ctx).await,
     InferenceGetRegionPolicy => inference::region::get(ctx),
     InferenceDeleteRegionPolicy => inference::region::delete(ctx).await,
     MlPutDataFrameAnalytics => ml::dfa::put(ctx).await,

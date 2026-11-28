@@ -3,8 +3,8 @@
 //! carry control-plane routes too): each route rolld lists at startup (from its routers, with the
 //! access `src/auth.rs` gives it) answers 401 without the token and something else with it,
 //! except the public ones; a signed-in user who isn't an admin (docs/accounts.md) gets 403 on
-//! every route that isn't theirs; CORS answers only the dashboard's origin; and rolld refuses to
-//! listen off loopback without a token.
+//! every route that isn't theirs; CORS answers only the dashboard's origin; rolld refuses to
+//! listen off loopback without a token, and without one answers only loopback names.
 
 mod common;
 
@@ -12,10 +12,7 @@ use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_rustls::rustls::pki_types::pem::PemObject;
-use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
-use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
+use futures_util::StreamExt;
 
 const TOKEN: &str = "test-operator-token-0123456789abcdef";
 const DASHBOARD: &str = "https://roll.sh";
@@ -56,27 +53,14 @@ fn concrete(pattern: &str) -> String {
     pattern.split('/').map(|seg| if seg.starts_with('{') { "0" } else { seg }).collect::<Vec<_>>().join("/")
 }
 
-/// One GET through the edge's HTTPS listener: the status (0 when nothing answered in time).
-async fn https(port: u16, roots: &RootCertStore, host: &str, path: &str, auth: Option<&str>) -> u16 {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots.clone()).with_no_client_auth();
-    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(ServerName::try_from(host.to_string()).unwrap(), tcp).await.unwrap();
-    let auth = auth.map(|a| format!("Authorization: {a}\r\n")).unwrap_or_default();
-    tls.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{auth}Connection: close\r\n\r\n").as_bytes()).await.unwrap();
-    // The status line is enough (an event stream never ends).
-    let mut head = Vec::new();
-    let read = tokio::time::timeout(Duration::from_secs(20), async {
-        let mut buf = [0u8; 1024];
-        while !head.windows(2).any(|w| w == b"\r\n") {
-            match tls.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => head.extend_from_slice(&buf[..n]),
-            }
-        }
-    });
-    let _ = read.await;
-    String::from_utf8_lossy(&head).split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0)
+/// A probe's status. The body is read so the connection serves the next probe, except an event
+/// stream's, which never ends.
+async fn status_of(r: reqwest::Response) -> u16 {
+    let status = r.status().as_u16();
+    if !r.headers().get("content-type").is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream")) {
+        let _ = r.bytes().await;
+    }
+    status
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -141,10 +125,33 @@ async fn every_control_plane_route_needs_the_operator_token() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(up, "rolld's API didn't come up:\n{}", output.lock().unwrap());
-    let mut roots = RootCertStore::empty();
-    for c in CertificateDer::pem_file_iter(certs.join("edge.crt")).unwrap() {
-        roots.add(c.unwrap()).unwrap();
-    }
+    // The MCP tool list, asked now: roll MCP builds it on the first call (seconds in a debug
+    // build), so it does that alongside the probes. Read below, with what the routes say.
+    let tools_list = tokio::spawn({
+        let (http, api) = (reqwest::Client::builder().timeout(Duration::from_secs(120)).build().unwrap(), api.clone());
+        async move {
+            http.post(format!("{api}/v1/mcp"))
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("accept", "application/json")
+                .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        }
+    });
+    // The edge's HTTPS listener, trusting only its certificate, every host it serves resolved to it:
+    // one client, so probes share connections rather than a TLS handshake each.
+    let edge_certs = reqwest::Certificate::from_pem_bundle(&std::fs::read(certs.join("edge.crt")).unwrap()).unwrap();
+    let edge = ["api.roll.test", "k0.kafka.r1.roll.test", "tasks.r1.roll.test"]
+        .into_iter()
+        .fold(reqwest::Client::builder().timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).http1_only().tls_certs_only(edge_certs), |b, host| {
+            b.resolve(host, std::net::SocketAddr::from(([127, 0, 0, 1], https_port)))
+        })
+        .build()
+        .unwrap();
 
     let routes = routes.lock().unwrap().clone();
     for prefix in ["/v1/projects", "/v1/redis", "/v1/streams", "/kafka/v3", "/v1/tasks", "/v1/code", "/git", "/v1/queues", "/v1/storage", "/v1/nosql", "/internal/wal"] {
@@ -160,24 +167,32 @@ async fn every_control_plane_route_needs_the_operator_token() {
         _ => "tasks.r1.roll.test",
     };
     let send = |via: &'static str, host: String, path: String, auth: Option<String>| {
-        let (http, api, roots) = (http.clone(), api.clone(), roots.clone());
+        let (http, edge, api) = (http.clone(), edge.clone(), api.clone());
         async move {
-            if via == "internal" {
-                let mut req = http.get(format!("{api}{path}"));
-                if let Some(a) = &auth {
-                    req = req.header("authorization", a);
-                }
-                return match req.send().await {
-                    Ok(r) => r.status().as_u16(),
-                    Err(e) if e.is_timeout() => 0,
-                    Err(e) => panic!("GET {path}: {e}"),
-                };
+            let mut req = match via {
+                "internal" => http.get(format!("{api}{path}")),
+                // The Host the edge routes on, without the port, as a client on 443 sends it.
+                _ => edge.get(format!("https://{}:{https_port}{path}", edge_host(&host))).header("host", edge_host(&host)),
+            };
+            if let Some(a) = &auth {
+                req = req.header("authorization", a);
             }
-            https(https_port, &roots, edge_host(&host), &path, auth.as_deref()).await
+            match req.send().await {
+                Ok(r) => status_of(r).await,
+                Err(e) if e.is_timeout() || via == "edge" => 0,
+                Err(e) => panic!("GET {path}: {e}"),
+            }
         }
     };
     let operator = format!("Bearer {TOKEN}");
-    let mut wrong = Vec::new();
+    // Every probe and what it must not answer, then all of them a few at a time.
+    enum Want {
+        Not401,
+        // A product's own credential gets past the gate: a wrong one must not get further than the
+        // route's method (a GET on a POST route is a 405 either way).
+        Is401 { or_405: bool },
+    }
+    let mut probes = Vec::new();
     let (mut protected, mut public) = (0, 0);
     for (host, route, access) in &routes {
         // roll code, git and internal hops decide for themselves (code takes the token as its
@@ -189,51 +204,63 @@ async fn every_control_plane_route_needs_the_operator_token() {
         let vias: &[&'static str] = if host == "api" { &["internal", "edge"] } else { &["edge"] };
         for &via in vias {
             let at = format!("{via} {host} {route} ({access})");
-            let with_token = send(via, host.clone(), path.clone(), Some(operator.clone())).await;
-            if with_token == 401 {
-                wrong.push(format!("{at}: 401 with the operator's token"));
-            }
+            let mut probe = |who: &'static str, auth: Option<&str>, want: Want| probes.push((at.clone(), who, via, host.clone(), path.clone(), auth.map(str::to_string), want));
+            probe("the operator's token", Some(&operator), Want::Not401);
             if access.starts_with("public:") {
                 public += 1;
-                if send(via, host.clone(), path.clone(), None).await == 401 {
-                    wrong.push(format!("{at}: 401 without a token"));
-                }
+                probe("no token", None, Want::Not401);
                 continue;
             }
             protected += 1;
-            // A product's own credential gets past the gate: a wrong one must not get further
-            // than the route's method (a GET on a POST route is a 405 either way).
             let credential = access.starts_with("operator or") || access.starts_with("user or");
-            for (who, auth) in [("no token", None), ("a wrong token", Some("Bearer not-the-token")), ("Basic", Some("Basic eDp5"))] {
-                let status = send(via, host.clone(), path.clone(), auth.map(str::to_string)).await;
-                if status != 401 && !(credential && auth.is_some() && status == 405) {
-                    wrong.push(format!("{at}: {status} with {who}"));
-                }
-            }
+            probe("no token", None, Want::Is401 { or_405: false });
+            probe("a wrong token", Some("Bearer not-the-token"), Want::Is401 { or_405: credential });
+            probe("Basic", Some("Basic eDp5"), Want::Is401 { or_405: credential });
         }
     }
+    let answered: Vec<_> = futures_util::stream::iter(probes)
+        .map(|(at, who, via, host, path, auth, want)| {
+            let sent = send(via, host, path, auth);
+            async move { (at, who, want, sent.await) }
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+    let mut wrong: Vec<String> = answered
+        .into_iter()
+        .filter(|(.., want, status)| match want {
+            Want::Not401 => *status == 401,
+            Want::Is401 { or_405 } => *status != 401 && !(*or_405 && *status == 405),
+        })
+        .map(|(at, who, _, status)| format!("{at}: {status} with {who}"))
+        .collect();
+    wrong.sort();
     assert!(wrong.is_empty(), "{} routes misbehave:\n{}", wrong.len(), wrong.join("\n"));
     assert!(protected > 200 && public > 0, "protected {protected}, public {public}");
 
     // A signed-in user who isn't an admin: 403 on every operator route (and on a credential
     // route without its credential), their own projects, and roll code as their own owner.
     let cookie = sign_in(&http, &api, &home.path().join("outbox"), "ada@example.com").await;
-    let mut wrong = Vec::new();
-    for (host, route, access) in routes.iter().filter(|(h, ..)| h == "api") {
-        if access.starts_with("product:") || access.starts_with("public:") {
-            continue;
-        }
-        let path = concrete(route);
-        let status = match http.get(format!("{api}{path}")).header("cookie", &cookie).send().await {
-            Ok(r) => r.status().as_u16(),
-            Err(e) if e.is_timeout() => 0,
-            Err(e) => panic!("GET {path}: {e}"),
-        };
-        let fine = if access.starts_with("user:") || access.starts_with("user or") { status != 401 && status != 403 } else { status == 403 };
-        if !fine {
-            wrong.push(format!("{host} {route} ({access}): {status} with a user's session"));
-        }
-    }
+    let as_user = routes.iter().filter(|(h, _, access)| h == "api" && !access.starts_with("product:") && !access.starts_with("public:"));
+    let mut wrong: Vec<String> = futures_util::stream::iter(as_user)
+        .map(|(host, route, access)| {
+            let (http, api, cookie) = (&http, &api, &cookie);
+            async move {
+                let path = concrete(route);
+                let status = match http.get(format!("{api}{path}")).header("cookie", cookie).send().await {
+                    Ok(r) => status_of(r).await,
+                    Err(e) if e.is_timeout() => 0,
+                    Err(e) => panic!("GET {path}: {e}"),
+                };
+                let fine = if access.starts_with("user:") || access.starts_with("user or") { status != 401 && status != 403 } else { status == 403 };
+                (!fine).then(|| format!("{host} {route} ({access}): {status} with a user's session"))
+            }
+        })
+        .buffer_unordered(8)
+        .filter_map(|wrong| async move { wrong })
+        .collect()
+        .await;
+    wrong.sort();
     assert!(wrong.is_empty(), "{} routes misbehave:\n{}", wrong.len(), wrong.join("\n"));
     let code: serde_json::Value = http.get(format!("{api}/v1/code")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
     assert_eq!((code["auth"]["caller"]["kind"].as_str(), code["auth"]["caller"]["owner"].as_str()), (Some("owner"), Some("ada")), "{code}");
@@ -542,6 +569,18 @@ async fn every_control_plane_route_needs_the_operator_token() {
         .map(|(_, r, _)| r.clone())
         .collect();
     assert!(unscoped.is_empty(), "routes no scoped token can be classified for (add catalogue rows in roll-access): {unscoped:#?}");
+    // roll-access reads a secret key (what `keys: [...]` rules reach) only from a path under
+    // `…/secrets/{key}`: every secrets route naming a `{key}` is under it, or it says why its
+    // `{key}` isn't a secret key here.
+    const SECRET_KEY: &str = "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}";
+    const NOT_A_SECRET_KEY: &[(&str, &str)] = &[];
+    let keyed: Vec<_> = routes
+        .iter()
+        .filter(|(h, r, _)| h == "api" && r.starts_with("/v1/secrets/") && r.split('/').any(|s| s == "{key}") && !r.starts_with(SECRET_KEY) && !NOT_A_SECRET_KEY.iter().any(|(p, _)| *p == r.as_str()))
+        .map(|(_, r, _)| r.clone())
+        .collect();
+    assert!(routes.iter().any(|(h, r, _)| h == "api" && r.starts_with(SECRET_KEY)), "rolld lists no {SECRET_KEY} route");
+    assert!(keyed.is_empty(), "secrets routes with a {{key}} that isn't a secret key's (name it otherwise, or list it in NOT_A_SECRET_KEY): {keyed:#?}");
     // A method a prefix row decides (no row of the route's own names it) takes the prefix's action,
     // whatever it answers: each was looked at, and a new one is (a GET that answers values is
     // reveal; the env of a preview was read until it was). Public routes aren't a grant's.
@@ -609,17 +648,7 @@ async fn every_control_plane_route_needs_the_operator_token() {
     // Every product this rolld serves routes for has its tools on MCP: one without a ROLL_PRODUCTS
     // switch of its own (previews, with roll code) once went unlisted.
     let served: std::collections::BTreeSet<String> = scoped.lock().unwrap().iter().filter(|(h, _, c)| h == "api" && roll_auth::scope::PRODUCTS.contains(&c.as_str())).map(|(_, _, c)| c.clone()).collect();
-    let list: serde_json::Value = http
-        .post(format!("{api}/v1/mcp"))
-        .header("authorization", &operator)
-        .header("accept", "application/json")
-        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let list = tools_list.await.unwrap();
     let listed: std::collections::BTreeSet<&str> = list["result"]["tools"].as_array().expect("tools").iter().filter_map(|t| t["_meta"]["roll/product"].as_str()).collect();
     let missing: Vec<&String> = served.iter().filter(|p| !listed.contains(p.as_str())).collect();
     assert!(missing.is_empty(), "products rolld serves with no MCP tools listed (rolld's MCP product list leaves them out): {missing:?}");
@@ -1003,6 +1032,44 @@ async fn a_developer_writes_a_search_cluster_only_while_it_isnt_protected() {
     assert_eq!(does(ada, reqwest::Method::GET, "/v1/search/clusters/stray".into(), None, None).await.0, 404, "nothing was made");
     let (s, v) = does(ada, reqwest::Method::POST, "/v1/search/clusters".into(), Some(serde_json::json!({ "name": "kept", "parent": parent })), Some(&project)).await;
     assert_eq!(s, 200, "a branch named into its parent's project: {v}");
+}
+
+/// Open (no token, loopback): only a loopback name is answered, so a page can't reach the API by
+/// pointing a name of its own at 127.0.0.1; the refusal names the ways forward, never the Host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_rolld_answers_loopback_hosts_only() {
+    let home = tempfile::tempdir().unwrap();
+    let mut cmd = rolld(home.path(), &[], &[("ROLL_PRODUCTS", "tasks".to_string())]);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let addrs = started.addrs(&mut child).await;
+    let _d = Rolld(child);
+    let (api, port) = (addrs.url("api"), addrs.port("api"));
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let ask = |host: String, origin: Option<&'static str>| {
+        let mut req = http.get(format!("{api}/v1/workspace/projects")).header("host", host);
+        if let Some(o) = origin {
+            req = req.header("origin", o);
+        }
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap_or_default())
+        }
+    };
+    let since = std::time::Instant::now();
+    while ask(format!("127.0.0.1:{port}"), None).await.0 != 200 {
+        assert!(since.elapsed() < Duration::from_secs(60), "rolld didn't answer:\n{}", started.tail());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (status, body) = ask("attacker.example".into(), None).await;
+    assert_eq!(status, 421, "{body}");
+    assert!(body.contains("ROLL_DASHBOARD_ORIGIN") && body.contains("ROLL_ADMIN_TOKEN") && !body.contains("attacker"), "{body}");
+    for host in [format!("localhost:{port}"), format!("[::1]:{port}"), format!("api.localhost:{port}")] {
+        assert_eq!(ask(host.clone(), None).await.0, 200, "{host}");
+    }
+    // Previews' pages are others' (`chg-….preview.localhost`), and their own Origin is refused.
+    assert_eq!(ask(format!("chg-abc.preview.localhost:{port}"), None).await.0, 421);
+    assert_eq!(ask(format!("127.0.0.1:{port}"), Some("http://chg-abc.preview.localhost:7070")).await.0, 403);
 }
 
 #[test]

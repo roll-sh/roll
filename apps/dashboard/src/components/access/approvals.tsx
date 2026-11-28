@@ -108,6 +108,15 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
             <span title={a.resource ?? undefined}>{a.resource ? resourceName(a.product, a.resource) : productName(a.product)}</span>
             {(approvalWhere(a) || (accessRequest(a) && "every environment")) && <span className="text-muted"> · {approvalWhere(a) || "every environment"}</span>}
           </h2>
+          {a.also && (
+            <p className="mt-1 text-[12px] text-subtle">
+              and <b className="font-medium text-fg">{Object.keys(a.also.actions).join(", ")}</b> in {productName(a.also.product)}
+              {Array.isArray(a.also.resources) && a.also.resources[0] && "id" in a.also.resources[0] ? (
+                <code className="font-mono"> {resourceName(a.also.product, a.also.resources[0].id)}</code>
+              ) : null}
+              <span> (the route&apos;s own: approving covers it, remembering keeps it)</span>
+            </p>
+          )}
           {accessRequest(a) ? (
             <p className="mt-1 text-[13px]">
               <span className="text-muted">asks for {forLabel(accessRequest(a)!.for)}:</span> {accessRequest(a)!.reason}
@@ -132,7 +141,7 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
               onChange={(e) => setRemember(e.target.value as Remember)}
               className={input}
               aria-label="How long this approval also allows the same action on this resource"
-              title={`Also allow ${a.action} on ${a.resource}${approvalWhere(a) ? ` (${approvalWhere(a)})` : ""}${wholeEnvironment(a) ? ", every folder of the environment," : " and every folder under it"} without asking`}
+              title={`Also allow ${a.action} on ${a.resource}${approvalWhere(a) ? ` (${approvalWhere(a)})` : ""}${a.scope_key ? `, that key in ${wholeEnvironment(a) ? "every folder of the environment" : "this folder and those under it"},` : wholeEnvironment(a) ? ", every folder of the environment," : " and every folder under it"} without asking`}
             >
               {rememberChoices(a).map((r) => (
                 <option key={r.value} value={r.value}>
