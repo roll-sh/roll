@@ -12,6 +12,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use code_sql::{Conn, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Serialize, Deserialize, Clone)]
 struct StoredOp {
@@ -601,6 +602,8 @@ impl Secrets {
             items.push(Item { path: o.path.clone(), key: o.key.clone(), owner: o.owner.clone(), action });
         }
         let message = if r.message.is_empty() { format!("applied {id}") } else { format!("{} ({id})", r.message) };
+        // Not with bypass: that's the applier's own admin.
+        let admins = if bypass { BTreeMap::new() } else { self.approving_admins(project, slug, &from_json::<Vec<Review>>(&r.reviews), &items) };
         let prepared = self.prepare(project, slug, &items, caller)?;
         let now = self.db.now_ms()?;
         // One transaction: the request is still in the state it was read in, no key it touches
@@ -626,7 +629,7 @@ impl Secrets {
                     return Err(Error::Conflict("stale", format!("{} changed after {id} was opened: open a new request", i.key)));
                 }
             }
-            let (change, diffs) = crate::write::apply(c, &dek, self.keys()?, &env, &prepared.items, crate::write::Via::Request, &message, caller, now)?;
+            let (change, diffs) = crate::write::apply_approved(c, &dek, self.keys()?, &env, &prepared.items, crate::write::Via::Request, &message, caller, now, &admins)?;
             let seq = (!diffs.is_empty()).then_some(change.seq);
             c.execute("UPDATE requests SET state = 'applied', applied_seq = ? WHERE id = ? AND state = ?", params![seq, id, r.state])?;
             if bypass && !met {
@@ -804,18 +807,12 @@ impl Secrets {
         let counts = applying.map(|(gates, reviews)| {
             let mut out = std::collections::HashSet::new();
             for r in reviews.iter().filter(|r| r.verdict == "approve") {
-                let person = crate::access::is_person(&r.by).then(|| self.person(&r.by).ok().flatten());
                 for g in gates {
                     let at = match &g.path {
                         Some(p) => Scope::at(project, slug, p),
                         None => Scope::env(project, slug),
                     };
-                    let counts = match &person {
-                        None => true,
-                        Some(None) => false,
-                        Some(Some(p)) => p.admin || crate::access::Grants::allows(&self.session_grants(&r.by), Action::Admin, &at),
-                    };
-                    if counts {
+                    if self.admin_now(&r.by, &at) {
                         out.insert((r.by.clone(), g.path.clone()));
                     }
                 }
@@ -823,6 +820,30 @@ impl Secrets {
             out
         });
         Standing { roles, counts }
+    }
+
+    /// Whether a reviewer's approval still stands as an admin's of `at`: the operator and tokens
+    /// as recorded (reviewing took admin there), a person while they're an admin account or their
+    /// session still has admin there.
+    fn admin_now(&self, by: &str, at: &Scope<'_>) -> bool {
+        if !crate::access::is_person(by) {
+            return true;
+        }
+        match self.person(by).ok().flatten() {
+            None => false,
+            Some(p) => p.admin || crate::access::Grants::allows(&self.session_grants(by), Action::Admin, at),
+        }
+    }
+
+    /// For each folder of `items`, an approver of the request who is an admin of it now: an
+    /// approved request opts that folder's keys in or out with their authority, not the
+    /// applier's (`write::tag_change`). Reviewing took admin of every folder the request changes.
+    fn approving_admins(&self, project: &str, slug: &str, reviews: &[Review], items: &[Item]) -> BTreeMap<String, String> {
+        let folders: BTreeSet<&str> = items.iter().filter(|i| matches!(i.action, ItemAction::Set { tags: Some(_), .. })).map(|i| i.path.as_str()).collect();
+        folders
+            .into_iter()
+            .filter_map(|f| reviews.iter().filter(|r| r.verdict == "approve").find(|r| self.admin_now(&r.by, &Scope::at(project, slug, f))).map(|r| (f.to_string(), r.by.clone())))
+            .collect()
     }
 }
 

@@ -1169,6 +1169,8 @@ export interface Link {
   access?: "read" | "append";
   /** A credential of its own, which {@link appsApi.rotateLink} replaces. */
   rotates?: true;
+  /** Its earlier credentials (a rotation's) still waiting to be revoked: how many. */
+  revoking?: number;
 }
 
 /** A link's rotation: the redeploys it made, and the environments that keep the old credential until their next deploy. */
@@ -1547,6 +1549,8 @@ export interface OpenAlert {
   /** The opening message's title. */
   about: string;
   opened_at: number;
+  /** Closed (only on one read by id: the list is of open ones). */
+  closed_at?: number;
   acked: { by: string; at: number } | null;
   escalated_at: number | null;
 }
@@ -1594,6 +1598,8 @@ export type NotifyEvent =
   | "deploy.vulnerable"
   | "alert.slo"
   | "alert.csp"
+  /** A rotated link's old credential still not revoked after an hour of tries. */
+  | "link.revoke_failed"
   /** Every `audit.*` entry: who changed what (never paged). */
   | "audit";
 
@@ -1863,6 +1869,7 @@ export const appsApi = {
   updateNotifyTarget: (project: string, id: string, body: { events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation | null }) =>
     call<NotifyTarget>("PATCH", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`, body),
   alerts: (project: string) => call<OpenAlert[]>("GET", `/v1/apps/projects/${enc(project)}/alerts`),
+  alert: (project: string, id: string) => call<OpenAlert>("GET", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}`),
   ackAlert: (project: string, id: string) => call<OpenAlert>("POST", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}/ack`),
   removeNotifyTarget: (project: string, id: string) => call<null>("DELETE", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`),
   testNotifyTarget: (project: string, id: string) => call<{ ok: boolean; code: number | null; error: string | null }>("POST", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}/test`),
