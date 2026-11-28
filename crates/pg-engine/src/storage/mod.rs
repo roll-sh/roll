@@ -4214,12 +4214,18 @@ pub struct Scan {
 const OV_MAX: usize = 128;
 const OV_SOURCES: usize = 64;
 
-/// Overlay entries runs took or passed, and another file's entries runs took or passed from its
-/// block (`Scan::side`) (tests: that a read went that way).
+/// Overlay entries runs took or passed, and other sources' entries put in among a block's rows
+/// (`Scan::sides`) (tests: that a read went that way).
 #[cfg(test)]
 static OV_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static SIDE_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+thread_local! {
+    /// The calling thread's scans leave `Scan::sides` out (tests: the overlay list, which
+    /// reads take only past `sst::SIDES_MAX` sources, read against the model too).
+    static NO_SIDES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// `Scan::zip` is tried while the rows go fewer than this many at a time from one source.
 const ZIP_RUN: usize = 8;
@@ -4893,6 +4899,10 @@ impl Scan {
     /// long for a run's buffers, more sources than `sst::SIDES_MAX`.
     #[inline(never)]
     fn sides(&mut self, i: usize, resolve: bool, batch: &mut batch::RowBatch, target: usize) -> Result<bool> {
+        #[cfg(test)]
+        if NO_SIDES.get() {
+            return Ok(false);
+        }
         let ts = self.ts;
         let Merge { sources, rank, end, cur, .. } = &mut self.merge;
         let (others, src) = sources.split_at_mut(i);
@@ -6711,15 +6721,18 @@ mod tests {
     #[test]
     fn runs_take_newer_versions_in_their_loop() {
         // A table in L1, sparse newer versions over it in two L0 files and the memtable (some of
-        // the same rows in two of them), read at snapshots that see none, some and all of them:
-        // runs of L1's blocks take them from the overlay list (`Scan::gather`) or, where one file
-        // alone has entries ahead, from its block (`Scan::side`), versions newer than the
-        // snapshot passed, and read as the model does.
+        // the same rows in two of them; rows the table doesn't hold; deletions), read at
+        // snapshots that see none, some and all of them: the runs of L1's blocks go without a
+        // stop and the other sources' entries are put in among their rows (`Scan::sides`),
+        // versions newer than the snapshot passed, a deletion left to the merge; and the same
+        // through the overlay list (`Scan::gather`), which reads take past `sst::SIDES_MAX`
+        // sources. Read as the model does.
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(dir.path(), StoreOptions { background: false, memtable_bytes: 1 << 20, ..opts() }).unwrap();
         let mut model = Model::new();
-        let write = |s: &Arc<Store>, model: &mut Model, rows: &mut dyn Iterator<Item = u32>, g: u32| {
-            let w: Vec<_> = rows.map(|i| (format!("acct{i:06}").into_bytes(), Some(Bytes::from(format!("v{g}-{i}"))))).collect();
+        // (Row `i` deleted when `del` says so.)
+        let write = |s: &Arc<Store>, model: &mut Model, rows: &mut dyn Iterator<Item = u32>, g: u32, del: &dyn Fn(u32) -> bool| {
+            let w: Vec<_> = rows.map(|i| (format!("acct{i:06}").into_bytes(), (!del(i)).then(|| Bytes::from(format!("v{g}-{i}"))))).collect();
             let ts = s.commit(w.clone(), |_| Ok(())).unwrap();
             for (k, v) in w {
                 model.entry(k).or_default().push((ts, v));
@@ -6727,23 +6740,24 @@ mod tests {
             ts
         };
         let n = 4000;
+        // (The table without every seventh row: the newer sources bring some of those.)
         for c in 0..4 {
-            write(&s, &mut model, &mut (c * n / 4..(c + 1) * n / 4), 0);
+            write(&s, &mut model, &mut (c * n / 4..(c + 1) * n / 4).filter(|i| i % 7 != 0), 0, &|_| false);
         }
         s.rotate().unwrap();
         s.flush_all().unwrap();
         s.compact().unwrap();
         let t0 = s.visible_ts();
-        write(&s, &mut model, &mut (0..n).step_by(13), 1);
+        write(&s, &mut model, &mut (0..n).step_by(13), 1, &|_| false);
         s.rotate().unwrap();
         s.flush_all().unwrap();
         let t1 = s.visible_ts();
-        write(&s, &mut model, &mut (0..n).step_by(29), 2);
+        write(&s, &mut model, &mut (0..n).step_by(29), 2, &|i| i % 3 == 0);
         s.rotate().unwrap();
         s.flush_all().unwrap();
         let t2 = s.visible_ts();
-        write(&s, &mut model, &mut (5..n).step_by(17), 3);
-        let t3 = write(&s, &mut model, &mut (6..n).step_by(91), 4);
+        write(&s, &mut model, &mut (5..n).step_by(17), 3, &|i| i % 11 == 0);
+        let t3 = write(&s, &mut model, &mut (6..n).step_by(91), 4, &|_| false);
         assert_eq!(s.view().l0.len(), 2);
         // (Pinned: a hot range's rows are kept trimmed to the gc horizon.)
         let pins: Vec<_> = [t0, t1, t2, t3 - 1].map(|t| s.pin(t)).into();
@@ -6751,9 +6765,14 @@ mod tests {
         for (ts, what) in [(t0, "none seen"), (t1, "one file seen"), (t2, "files seen"), (t3 - 1, "memtable partly"), (t3, "all seen")] {
             check_at(&s, &model, ts, what);
         }
+        assert!(SIDE_TAKEN.load(Ordering::Relaxed) > before.1, "no run had another source's entry put in among its rows");
+        NO_SIDES.set(true);
+        for (ts, what) in [(t0, "list: none seen"), (t2, "list: files seen"), (t3, "list: all seen")] {
+            check_at(&s, &model, ts, what);
+        }
+        NO_SIDES.set(false);
         drop(pins);
         assert!(OV_TAKEN.load(Ordering::Relaxed) > before.0, "no run took an overlay entry");
-        assert!(SIDE_TAKEN.load(Ordering::Relaxed) > before.1, "no run took a file's entry from its block");
     }
 
     /// Every version written: key -> [(ts, value)].
