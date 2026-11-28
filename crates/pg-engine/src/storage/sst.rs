@@ -1759,52 +1759,105 @@ impl Block {
         lo
     }
 
-    /// How many of its first entries are below a run's stop (`run_rows_to`: another source's
-    /// next key or the scan's end, `w`'s first `sl` bytes) without a look at them, for a run whose
-    /// next entry is `from`: those up to the last restart from there on whose user key is below
-    /// the stop at a byte both have (an entry at or before that restart is then below the stop
-    /// the same way: user keys are prefix-free, so none of them is a prefix of the stop's). 0:
-    /// none known. A run then compares only the entries after that restart with its stop, at
-    /// most a restart interval's when the stop is in the block. By the restarts' words alone
-    /// (the 4 bytes after the `common` ones all restarts' keys start with), no key decoded: a
-    /// stop that doesn't start with those bytes, or a word that differs from the stop's past the
-    /// restart's user key, says nothing (0, or the restart before).
+    /// The last restart from entry `from` on whose key is below `s`, by the restarts' words
+    /// alone (the 4 bytes after the `common` ones all restarts' keys start with; no key
+    /// decoded, no call): None when none is known to be (`s` doesn't start with those bytes, or
+    /// no restart's word is below its own).
     #[inline(always)]
-    fn below_stop(&self, w: &[u8; ZK], sl: usize, from: usize) -> usize {
+    fn restart_below(&self, s: &[u8], from: usize) -> Option<usize> {
         let (c, n) = (self.common as usize, self.nres());
         let first = (from + (1 << self.rlog) - 1) >> self.rlog;
-        if first >= n || sl <= c || c + 4 > ZK {
-            return 0;
+        if first >= n || s.len() <= c {
+            return None;
         }
         let b = &self.data[..];
         // (Restart 0 stores its key's first `common` bytes whole.)
         let mut p = self.restart(0) as u32 as usize;
         head(b, &mut p);
-        if !starts_as(w, &b[p..p + c]) {
-            return 0;
+        if !starts_as(s, &b[p..p + c]) {
+            return None;
         }
-        let mut ws = u32::from_be_bytes(w[c..c + 4].try_into().unwrap());
-        if sl < c + 4 {
-            ws &= !0u32 << (8 * (c + 4 - sl));
+        // (`s`'s word, zeros past its end as a restart's has: a restart whose word is below it
+        // has a key below `s`.)
+        let mut ws = 0u32;
+        for (j, &x) in s[c..].iter().take(4).enumerate() {
+            ws |= (x as u32) << (24 - 8 * j);
         }
         let word_of = |r: usize| (self.restart(r) >> 32) as u32;
         let mut r = first;
         while r < n && word_of(r) < ws {
             r += 1;
         }
-        while r > first {
-            r -= 1;
-            // (Where restart `r`'s key first differs from the stop, below it: inside its user
-            // key, all it stores at the block's version, else all but its version.)
-            let j = c + (word_of(r) ^ ws).leading_zeros() as usize / 8;
-            let mut p = self.restart(r) as u32 as usize;
-            let (_, us, _) = head(b, &mut p);
-            let ulen = if us & F_TS != 0 { us >> 2 } else { (us >> 2).saturating_sub(8) };
-            if j < ulen.min(sl) {
-                return (r << self.rlog) + 1;
-            }
+        (r > first).then(|| r - 1)
+    }
+
+    /// The first entry after `pos`'s whose storage key is at or past `s` (`len`: none): where a
+    /// run from `pos` stops for `s`, another source's next key or the scan's end, known before
+    /// the run. The entries before it then go as a run without a stop takes them, a count of
+    /// rows its only bound: a run comparing each key it made with its stop took ~23
+    /// instructions a row more over the whole block, for a stop met once. From the last
+    /// restart below `s` (`restart_below`), else from `pos`'s entry when its key is below `s`;
+    /// the entries' keys aren't made (as `seek_from`: each compared by what it shares with the
+    /// one before).
+    #[inline(never)]
+    fn stop_index(&self, s: &[u8], pos: &BlockPos) -> usize {
+        use std::cmp::Ordering::*;
+        let from = pos.i + 1;
+        if from >= self.len {
+            return self.len;
         }
-        0
+        let b = &self.data[..];
+        let (mut i, mut p, mut m) = match self.restart_below(s, from) {
+            Some(r) => (r << self.rlog, self.restart(r) as u32 as usize, 0),
+            None => {
+                let k = pos.key.as_slice();
+                if short_cmp(k, s).is_ge() {
+                    return from;
+                }
+                (from, pos.next as usize, common_prefix(k, s))
+            }
+        };
+        while i < self.len {
+            let (shared, us, _) = head(b, &mut p);
+            let unshared = us >> 2;
+            // (As `seek_from`: an entry sharing more than `m` bytes with the one before is below
+            // `s` too; one sharing `m` whose next byte is below `s`'s is below it there.)
+            let below = shared == m && unshared > 0 && s.get(m).is_some_and(|&k| b[p] < k);
+            if shared <= m && !below {
+                let tail = &b[p..p + unshared];
+                let rest = &s[shared.min(s.len())..];
+                let n = common_prefix(tail, rest);
+                let o = if n < tail.len() {
+                    match rest.get(n) {
+                        Some(&k) => tail[n].cmp(&k),
+                        None => Greater,
+                    }
+                } else if us & F_TS != 0 {
+                    let rest = &rest[n..];
+                    let t = common_prefix(&self.ts, rest);
+                    m = shared + n + t;
+                    match (self.ts.get(t), rest.get(t)) {
+                        (Some(x), Some(k)) => x.cmp(k),
+                        (Some(_), None) => Greater,
+                        (None, Some(_)) => Less,
+                        (None, None) => Equal,
+                    }
+                } else if n < rest.len() {
+                    Less
+                } else {
+                    Equal
+                };
+                if o != Less {
+                    return i.max(from);
+                }
+                if n < tail.len() || us & F_TS == 0 {
+                    m = shared + n;
+                }
+            }
+            p += unshared;
+            i += 1;
+        }
+        self.len
     }
 
     /// Ask for the cache lines a `seek` here reads first, its restarts' numbers and restart
@@ -2193,9 +2246,61 @@ impl Block {
         match (stop, ov) {
             // (No entry of the list in the block: none stops the run.)
             (_, Some(o)) if o.stop().is_none_or(|s| self.last_key().is_some_and(|l| short_cmp(l, s).is_lt())) => self.run_rows_to::<false, false, Overlay>(pos, ts, max, resolve, batch, &[], None, 0, None),
-            (_, Some(o)) => self.run_rows_to::<true, false, O>(pos, ts, max, resolve, batch, &[], Some(o), 0, None),
+            (_, Some(o)) => match o.run(self, pos, ts, max, resolve, batch) {
+                Some(r) => r,
+                None => self.run_rows_to::<true, false, O>(pos, ts, max, resolve, batch, &[], Some(o), 0, None),
+            },
             (None, None) => self.run_rows_to::<false, false, Overlay>(pos, ts, max, resolve, batch, &[], None, 0, None),
-            (Some(s), None) => self.run_rows_to::<true, false, Overlay>(pos, ts, max, resolve, batch, s, None, 0, None),
+            (Some(s), None) => self.run_to(pos, ts, max, resolve, batch, s),
+        }
+    }
+
+    /// `run_rows` up to a stop `s` (another source's head, or the scan's end) with no other
+    /// source's entries to take: the entries before the first one at or past `s`
+    /// (`stop_index`), as a run without a stop takes them.
+    #[inline]
+    fn run_to(&self, pos: &mut BlockPos, ts: u64, max: usize, resolve: bool, batch: &mut super::batch::RowBatch, s: &[u8]) -> (usize, u64) {
+        let want = self.stop_index(s, pos) - (pos.i + 1);
+        if want == 0 {
+            self.step(pos);
+            return (0, 0);
+        }
+        self.run_rows_to::<false, false, Overlay>(pos, ts, want.min(max), resolve, batch, &[], None, 0, None)
+    }
+
+    /// `run_rows` with other sources read where they are (`Sides`): up to each stop (the
+    /// smallest of their next keys, then their limit) the entries before the first one at or
+    /// past it (`stop_index`) go as a run without a stop takes them; there, on that entry, the
+    /// other sources' entries before it are taken (`Sides::take_at`) and the next stop is
+    /// looked for. No key is compared with a stop but the ones `stop_index` passes.
+    #[inline(never)]
+    fn run_stops(&self, pos: &mut BlockPos, ts: u64, max: usize, resolve: bool, batch: &mut super::batch::RowBatch, sides: &mut Sides) -> (usize, u64) {
+        let (mut n, mut last) = (0, 0);
+        loop {
+            let want = match sides.stop_w() {
+                Some((w, sl)) => self.stop_index(&w[..sl], pos) - (pos.i + 1),
+                None => usize::MAX,
+            };
+            if want == 0 {
+                self.step(pos);
+            } else {
+                let (m, ver) = self.run_rows_to::<false, false, Overlay>(pos, ts, want.min(max - n), resolve, batch, &[], None, 0, None);
+                if m > 0 {
+                    n += m;
+                    last = ver;
+                }
+                // (`max` rows, or an entry a run doesn't take: `pos` is on it.)
+                if m < want {
+                    return (n, last);
+                }
+            }
+            // (On the first entry at or past the stop, not taken.)
+            if pos.i >= self.len || n >= max {
+                return (n, last);
+            }
+            if let Took::Stop = sides.take_at(self, pos, batch, &mut n, max, &mut last) {
+                return (n, last);
+            }
         }
     }
 
@@ -2253,12 +2358,6 @@ impl Block {
             (true, Some(o)) => o.stop_w().map(|(w, sl)| stop_in(w, sl, &kb, short.then_some(klen))),
             (true, None) => Some(stop_at(stop, &kb, short.then_some(klen))),
         };
-        // (The entries before `lim` are below the stop, `below_stop`: taken without comparing
-        // their keys with it. Its interval's entries are compared, the first of them in whole.)
-        let mut lim = 0;
-        if STOP {
-            lim = stop_lim(self, &mut stop, pos.i + 1);
-        }
         let own = self.version() <= ts;
         // (The version of the block's last entry taken or passed, and of the last row pushed:
         // the same but for rows taken from `ov`.)
@@ -2310,7 +2409,6 @@ impl Block {
                 // (Sharing up to `d` exactly, the key's byte there decides, unless equal.)
                 let mut hit = false;
                 if STOP
-                    && i >= lim
                     && let Some((w, sl, d)) = &mut stop
                     && shared <= *d
                     && !(shared == *d && kb[shared] < w[shared])
@@ -2332,9 +2430,6 @@ impl Block {
                             {
                                 stop = None;
                             }
-                            // (The entry the run is on is compared with the new stop by `take`,
-                            // or passed: the ones after it from the new stop's `lim` on.)
-                            lim = stop_lim(self, &mut stop, i + 1);
                             t
                         }
                         None => Took::Stop,
@@ -2423,19 +2518,6 @@ fn stop_in(w: &[u8; ZK], sl: usize, kb: &[u8; ZK], klen: Option<usize>) -> ([u8;
     (*w, sl, d.unwrap_or(usize::MAX))
 }
 
-/// A run's first entry compared with its stop `stop` (`Block::below_stop`), for a run whose next
-/// entry is `next`: `usize::MAX` without a stop. Past `next`, the stop's place among the keys is
-/// no longer the last key's: unknown (every key compared) until the first one compared.
-#[inline(always)]
-fn stop_lim(blk: &Block, stop: &mut Option<([u8; ZK], usize, usize)>, next: usize) -> usize {
-    let Some((w, sl, d)) = stop else { return usize::MAX };
-    let lim = blk.below_stop(w, (*sl).min(ZK), next);
-    if lim > next {
-        *d = usize::MAX;
-    }
-    lim
-}
-
 /// What `Ov::take` did at a run's stop.
 pub(crate) enum Took {
     /// The run ends before the entry it is on.
@@ -2466,6 +2548,13 @@ pub(crate) trait Ov {
     /// entry a run doesn't take, or `max` rows).
     #[allow(clippy::too_many_arguments)]
     fn take(&mut self, kb: &[u8; ZK], nk: usize, ever: [u8; 8], batch: &mut super::batch::RowBatch, n: &mut usize, max: usize, rver: &mut [u8; 8], stop: &mut Option<([u8; ZK], usize, usize)>) -> Took;
+
+    /// A run of `blk` from `pos` in its own way (`Sides`: `Block::run_stops`); None: `take` in
+    /// the stop-checking loop.
+    fn run(&mut self, blk: &Block, pos: &mut BlockPos, ts: u64, max: usize, resolve: bool, batch: &mut super::batch::RowBatch) -> Option<(usize, u64)> {
+        let _ = (blk, pos, ts, max, resolve, batch);
+        None
+    }
 }
 
 impl Ov for Overlay {
@@ -2538,23 +2627,26 @@ impl<'a> Side<'a> {
     }
 }
 
-/// Whether `w` starts with `q` (at most `ZK` bytes), 8 bytes at a time: no call.
+/// Whether `s` starts with `q`, 8 bytes at a time: no call for a key's first bytes.
 #[inline(always)]
-fn starts_as(w: &[u8; ZK], q: &[u8]) -> bool {
-    let n = q.len().min(ZK);
-    let word = |s: &[u8], i: usize| u64::from_ne_bytes(s[i..i + 8].try_into().unwrap());
+fn starts_as(s: &[u8], q: &[u8]) -> bool {
+    let n = q.len();
+    if s.len() < n {
+        return false;
+    }
+    let word = |x: &[u8], i: usize| u64::from_ne_bytes(x[i..i + 8].try_into().unwrap());
     if n < 8 {
-        return w[..n] == q[..n];
+        return s[..n] == *q;
     }
     let mut i = 0;
     while i + 8 <= n {
-        if word(w, i) != word(q, i) {
+        if word(s, i) != word(q, i) {
             return false;
         }
         i += 8;
     }
     // (The last bytes as the word they end.)
-    word(w, n - 8) == word(q, n - 8)
+    word(s, n - 8) == word(q, n - 8)
 }
 
 /// `k` in a key buffer (`ZK` bytes at most).
@@ -2926,27 +3018,50 @@ impl Ov for Sides<'_> {
         }
     }
 
-    /// (`Overlay::take`'s, of the entry the stop is on.)
-    #[inline(never)]
-    fn take(&mut self, kb: &[u8; ZK], nk: usize, ever: [u8; 8], batch: &mut super::batch::RowBatch, n: &mut usize, max: usize, rver: &mut [u8; 8], stop: &mut Option<([u8; ZK], usize, usize)>) -> Took {
+    /// (Its runs go `run`'s way.)
+    fn take(&mut self, _: &[u8; ZK], _: usize, _: [u8; 8], _: &mut super::batch::RowBatch, _: &mut usize, _: usize, _: &mut [u8; 8], _: &mut Option<([u8; ZK], usize, usize)>) -> Took {
+        unreachable!("a run with sides takes them at its stops")
+    }
+
+    #[inline(always)]
+    fn run(&mut self, blk: &Block, pos: &mut BlockPos, ts: u64, max: usize, resolve: bool, batch: &mut super::batch::RowBatch) -> Option<(usize, u64)> {
+        debug_assert_eq!(ts, self.ts);
+        Some(blk.run_stops(pos, ts, max, resolve, batch, self))
+    }
+}
+
+impl Sides<'_> {
+    /// At a run's stop, `blk` on entry `pos` (not taken), the first at or past it: the other
+    /// sources' entries before that one taken (a version at or before the snapshot of a key
+    /// after the last row pushed: pushed, else passed), `n` counting rows up to `max`, `last`
+    /// the last row's version. `Skip`: the run's entry is an older version of a row pushed from
+    /// another source, passed (`pos` stays on it: the next run goes on from it); `Row`: it comes
+    /// before the next stop and is pushed; `Stop`: neither (the limit, an entry a run doesn't
+    /// take on either side, or `max` rows).
+    #[inline(always)]
+    fn take_at(&mut self, blk: &Block, pos: &mut BlockPos, batch: &mut super::batch::RowBatch, n: &mut usize, max: usize, last: &mut u64) -> Took {
         loop {
-            let Some(x) = self.s.get(self.cur) else { return Took::Stop };
-            let (k, kl) = x.key();
-            let ul = kl - 8;
-            let ver: [u8; 8] = k[ul..kl].try_into().unwrap();
-            let same = nk == ul && cmp_words(kb, k, nk).is_eq();
-            // (A newer version of the key than the entry's: the run's entry first.)
-            if same && ever < ver {
-                if let Some((_, _, d)) = stop {
-                    *d = usize::MAX;
+            let bk = pos.key.as_slice();
+            let Some(x) = self.s.get(self.cur) else {
+                // (Past the other sources' entries at hand: the run's up to the limit.)
+                if self.limited && short_cmp(bk, &self.limit[..self.limit_len]).is_ge() {
+                    return Took::Stop;
                 }
-                return Took::Row;
+                return self.row_at(blk, pos, batch, n, max, last);
+            };
+            let (k, kl) = x.key();
+            // (No two sources hold the same storage key.)
+            if short_cmp(bk, &k[..kl]).is_lt() {
+                return self.row_at(blk, pos, batch, n, max, last);
             }
-            let vis = !u64::from_be_bytes(ver) <= self.ts;
+            let ul = kl - 8;
+            let ver = u64::from_be_bytes(k[ul..kl].try_into().unwrap());
+            let same = bk.len() == kl && short_eq(&bk[..ul], &k[..ul]);
+            let vis = !ver <= self.ts;
             if vis {
-                // (The run's key isn't in the batch yet: only another key's entry can be an
-                // older version of the last row.)
-                let fresh = same || batch.last_key().is_none_or(|l| !short_eq(l, &k[..ul]));
+                // (An older version of the last row, from the run's block or another source,
+                // is passed.)
+                let fresh = batch.last_key().is_none_or(|l| !short_eq(l, &k[..ul]));
                 match &x.src {
                     SideSrc::File(z) => {
                         if z.vlen == TOMBSTONE || z.vlen == DERIVED || (self.resolve && super::toast::has_external(&z.blk.data[z.vat..z.vat + z.vlen as usize])) {
@@ -2975,20 +3090,33 @@ impl Ov for Sides<'_> {
                 }
                 if fresh {
                     *n += 1;
-                    *rver = ver;
+                    *last = !ver;
                 }
             }
             self.advance();
-            *stop = self.stop_w().map(|(w, sl)| stop_in(w, sl, kb, None));
             if vis && same {
                 return Took::Skip;
             }
-            let Some((w, sl, d)) = stop else { return Took::Row };
-            if let Some(i) = below_at(kb, w, nk.min(*sl)) {
-                *d = i;
-                return Took::Row;
-            }
         }
+    }
+
+    /// The run's entry `pos` as a row, when it is one a run takes: a version at or before the
+    /// snapshot with its value stored, of another key than the last row's, without out-of-line
+    /// values under `resolve`.
+    #[inline(always)]
+    fn row_at(&self, blk: &Block, pos: &BlockPos, batch: &mut super::batch::RowBatch, n: &mut usize, max: usize, last: &mut u64) -> Took {
+        let bk = pos.key.as_slice();
+        if bk.len() < 8 || *n >= max || pos.val_len == TOMBSTONE || pos.val_len == DERIVED {
+            return Took::Stop;
+        }
+        let (uk, kts) = (&bk[..bk.len() - 8], key_ts(bk));
+        if kts > self.ts || batch.last_key().is_some_and(|l| short_eq(l, uk)) || (self.resolve && blk.external(pos)) {
+            return Took::Stop;
+        }
+        blk.push_value(pos, uk, batch);
+        *n += 1;
+        *last = kts;
+        Took::Row
     }
 }
 
