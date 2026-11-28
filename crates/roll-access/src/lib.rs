@@ -755,6 +755,19 @@ impl Access {
         scope.outcome(&roll_auth::scope::Target::One(self.resource_as(true, product, kind, id)), action) == roll_auth::scope::Outcome::Allow
     }
 
+    /// Whether grant `grant` (an operator's scoped token: no person behind it), as it is now, may
+    /// `action` `product`'s resource `id`: it exists, isn't revoked or expired, has started, and its
+    /// rules allow it. What such a token set up that acts later (a search alert rule) acts only
+    /// while this holds, so a leaked token, once revoked, stops it at once. Blocking; never cached.
+    pub fn grant_reaches(&self, grant: &str, product: &str, kind: &str, id: &str, action: Action) -> bool {
+        let Ok(g) = self.store.get(grant) else { return false };
+        let now = code_sql::now_ms();
+        if g.user.is_some() || g.revoked_at.is_some() || g.expires_at.is_some_and(|e| e <= now) || g.not_before.is_some_and(|n| n > now) {
+            return false;
+        }
+        g.rules.outcome(&roll_auth::scope::Target::One(self.resource_as(false, product, kind, id)), action) == roll_auth::scope::Outcome::Allow
+    }
+
     /// The rule a person's grant gets for what they own of `product` (`Resolvers::owned_fn`):
     /// every action on each, by id. `None`: the product registers none, or they own nothing.
     pub fn own_rule(&self, product: &str, user: &str) -> Option<roll_auth::scope::Rule> {

@@ -17,9 +17,14 @@
 //!   one row per target, unique per change and target): a change is delivered once, never
 //!   inline. A test send queues rows the same way.
 //! - **Delivery.** A worker of its own (started after each metering pass and each test send,
-//!   never awaited by either) claims a few due rows at a time under a token of its own, on the
-//!   database's clock, for [`CLAIM_MS`] (well past a send's timeouts), sends them concurrently, and
-//!   records each outcome only while the row is still its claim. A webhook is a signed POST through
+//!   never awaited by either) keeps [`BATCH`] sends going, claiming more as each ends, fairly
+//!   across clusters (each one's oldest [`PER_CLUSTER`] due rows first), under a token of its own,
+//!   on the database's clock, for [`CLAIM_MS`] (well past a send's timeouts), and records each
+//!   outcome only while the row is still its claim. At least once: a node that dies between a
+//!   send and its record sends it again after the claim lapses, with the same
+//!   `x-roll-delivery`. A state change supersedes the rule's older pending ones (only the newest
+//!   state is owed), and every payload carries the rule's `seq`, so a receiver keeps the newest
+//!   whatever order things arrive in. A webhook is a signed POST through
 //!   `roll_net::PublicOnly` with no redirects (a private address is refused, by name or literal),
 //!   as roll code's webhooks are signed: `x-roll-signature-256: sha256=<hex HMAC-SHA256(secret,
 //!   "{timestamp}.{body}")>` with `x-roll-event`, `x-roll-delivery` and `x-roll-timestamp`. A chat
@@ -54,8 +59,13 @@ pub const KEPT_DELIVERIES: i64 = 50;
 /// How long a claimed delivery is the claimer's: well past a webhook's 10 s and a chat post's
 /// 30 s timeouts, so a claim never lapses while its send runs.
 pub const CLAIM_MS: i64 = 120_000;
-/// Deliveries one worker round claims and sends concurrently.
+/// Deliveries one worker sends at once.
 const BATCH: i64 = 8;
+/// A cluster's due deliveries one claim takes at most, so one tenant's backlog can't hold up
+/// another's.
+const PER_CLUSTER: i64 = 2;
+/// Why a send of a deleted rule's delivery didn't happen (its row went with the rule).
+const RULE_GONE: &str = "the rule was deleted";
 /// The least time between test sends of a rule.
 pub const TEST_EVERY_MS: i64 = 30_000;
 /// Pending deliveries past which a rule's test send is refused.
@@ -319,6 +329,9 @@ pub struct Alerts {
     http: reqwest::Client,
     /// Held while this node's worker runs.
     delivering: tokio::sync::Mutex<()>,
+    /// Something was queued since the worker last looked (a test send): it looks again before
+    /// it stops.
+    kick: std::sync::atomic::AtomicBool,
 }
 
 impl Alerts {
@@ -327,7 +340,7 @@ impl Alerts {
         if !allow_private {
             b = b.dns_resolver(roll_net::PublicOnly);
         }
-        Alerts { chat: OnceLock::new(), makers: OnceLock::new(), http: b.build().expect("the alerts' HTTP client"), delivering: tokio::sync::Mutex::new(()) }
+        Alerts { chat: OnceLock::new(), makers: OnceLock::new(), http: b.build().expect("the alerts' HTTP client"), delivering: tokio::sync::Mutex::new(()), kick: std::sync::atomic::AtomicBool::new(false) }
     }
 }
 
@@ -381,10 +394,10 @@ impl Control {
         let _ = self.alerts.makers.set(f);
     }
 
-    /// Whether `r`'s maker may still read its cluster: the operator (or an operator's token)
-    /// always; a person as roll-access decides now.
+    /// Whether `r`'s maker may still read its cluster: the operator always; a person, or an
+    /// operator's scoped token (live, not revoked), as roll-access decides now.
     async fn maker_may(&self, r: &Rule) -> bool {
-        if r.made_by == crate::remotes::OPERATOR || r.made_by.starts_with(OPERATOR_TOKEN) {
+        if r.made_by == crate::remotes::OPERATOR {
             return true;
         }
         match self.alerts.makers.get() {
@@ -392,7 +405,8 @@ impl Control {
                 let (f, maker, id) = (f.clone(), r.made_by.clone(), r.cluster_id.clone());
                 tokio::task::spawn_blocking(move || f(&maker, &id)).await.unwrap_or(false)
             }
-            None => matches!(self.store.get(&r.cluster_id).await, Ok(Some(c)) if c.owner.as_deref() == Some(r.made_by.as_str())),
+            // No way to ask: a token's rule doesn't send; a person's, while they own the cluster.
+            None => !r.made_by.starts_with(OPERATOR_TOKEN) && matches!(self.store.get(&r.cluster_id).await, Ok(Some(c)) if c.owner.as_deref() == Some(r.made_by.as_str())),
         }
     }
 
@@ -522,7 +536,7 @@ impl Control {
         let c = self.get(id).await?;
         let r = self.rule_of(&c.id, rule).await?;
         let now = self.store.db().now_ms()?;
-        let payload = payload(&c, &r, "search.alert.test", r.value, now / 1000);
+        let payload = payload(&c, &r, "search.alert.test", r.value, now / 1000, r.seq);
         let ids: Vec<String> = (0..r.targets.len()).map(|_| format!("ald_{}", crate::control::new_id().trim_start_matches("srch_"))).collect();
         let (rid, cid, rows) = (r.id.clone(), c.id.clone(), ids.clone());
         let queued = self.store.db().write(move |x| {
@@ -593,6 +607,10 @@ impl Control {
         })?;
         let now_s = now_ms() / 1000;
         let minute = now_s - now_s.rem_euclid(60);
+        // On a fleet each node hands a cluster's minutes over on its own pass, so the current
+        // minute and the last may still be missing the owner's: only whole minutes up to the one
+        // before the last count there. One node hands its own over before this pass.
+        let fleet = self.cluster_leases().is_some();
         let mut i = 0;
         while i < rules.len() {
             let cid = rules[i].cluster_id.clone();
@@ -602,16 +620,17 @@ impl Control {
             let Some(c) = self.store.get(&cid).await? else { continue };
             // The longest window's minutes, once: each rule takes its own from them.
             let longest = group.iter().map(|r| r.window_s).max().unwrap_or(0);
-            let minutes = if longest > 0 { self.store.metrics_since(&c.id, 60, minute - longest + 60).await? } else { Vec::new() };
+            let start = if fleet { minute - 60 - longest } else { minute - longest + 60 };
+            let minutes = if longest > 0 { self.store.metrics_since(&c.id, 60, start).await? } else { Vec::new() };
             for r in group.iter().filter(|r| r.known) {
                 let value = match r.metric {
                     Metric::MonthCostUsd => Some(self.month_cost(&c, now_s).await?),
                     m => {
-                        // Its whole minutes and the current one so far: a rate is over the seconds
-                        // they cover, not the window's length.
-                        let from = minute - r.window_s + 60;
-                        let mine: Vec<(i64, Stats)> = minutes.iter().filter(|(at, _)| *at >= from).cloned().collect();
-                        m.of_requests(&mine, now_s - from)
+                        // Its whole minutes and the current one so far (a rate is over the seconds
+                        // they cover), or on a fleet its whole minutes before the last.
+                        let (from, to, seconds) = if fleet { (minute - 60 - r.window_s, minute - 60, r.window_s) } else { (minute - r.window_s + 60, i64::MAX, now_s - (minute - r.window_s + 60)) };
+                        let mine: Vec<(i64, Stats)> = minutes.iter().filter(|(at, _)| *at >= from && *at < to).cloned().collect();
+                        m.of_requests(&mine, seconds)
                     }
                 };
                 self.judge(&c, r, value, now_s).await?;
@@ -633,7 +652,7 @@ impl Control {
             return Ok(());
         }
         let event = if breach { "search.alert.firing" } else { "search.alert.resolved" };
-        let body = payload(c, &Rule { firing: breach, since: now_s, value, ..r.clone() }, event, value, now_s);
+        let body = payload(c, &Rule { firing: breach, since: now_s, value, ..r.clone() }, event, value, now_s, r.seq + 1);
         let ids: Vec<String> = (0..r.targets.len()).map(|_| format!("ald_{}", crate::control::new_id().trim_start_matches("srch_"))).collect();
         let (rid, cid, seq, state) = (r.id.clone(), r.cluster_id.clone(), r.seq, if breach { "firing" } else { "ok" });
         let now = self.store.db().now_ms()?;
@@ -642,6 +661,9 @@ impl Control {
             if x.execute("UPDATE search_alert_rules SET state = ?1, since = ?2, value = ?3, evaluated_at = ?2, seq = seq + 1 WHERE id = ?4 AND seq = ?5", params![state, now_s, value, rid, seq])? == 0 {
                 return Ok::<_, code_sql::Error>(());
             }
+            // Only the newest state is owed: an older change still pending would arrive after
+            // this one (or with it) and say the opposite.
+            x.execute("UPDATE search_alert_deliveries SET status = 'superseded', claim = NULL WHERE rule_id = ?1 AND seq IS NOT NULL AND status = 'pending'", params![rid])?;
             for (i, d) in ids.iter().enumerate() {
                 x.execute(
                     "INSERT INTO search_alert_deliveries (id, rule_id, cluster_id, target, event, seq, payload, status, attempts, next_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 0, ?8, ?9) ON CONFLICT (rule_id, seq, target) DO NOTHING",
@@ -662,12 +684,20 @@ impl Control {
     }
 
     /// Starts this node's worker unless it runs already (after a metering pass, a test send):
-    /// never awaited, so one tenant's slow webhook holds up nothing else.
+    /// never awaited, so one tenant's slow webhook holds up nothing else. A worker that's about
+    /// to stop looks again first, so what was just queued doesn't wait for the next pass.
     pub(crate) fn spawn_delivery(&self) {
         let Some(me) = self.me.get().and_then(std::sync::Weak::upgrade) else { return };
+        me.alerts.kick.store(true, std::sync::atomic::Ordering::SeqCst);
         tokio::spawn(async move {
-            if let Ok(_running) = me.alerts.delivering.try_lock() {
+            loop {
+                // Another run holds it: it sees the kick before it stops.
+                let Ok(running) = me.alerts.delivering.try_lock() else { return };
                 me.run_deliveries().await;
+                drop(running);
+                if !me.alerts.kick.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
             }
         });
     }
@@ -679,32 +709,47 @@ impl Control {
         self.run_deliveries().await;
     }
 
+    /// Keeps [`BATCH`] sends going, claiming more as each ends (fairly across clusters), so one
+    /// slow send holds up only its own slot.
     async fn run_deliveries(&self) {
+        use futures::StreamExt;
         let claim = format!("alc_{}", crate::control::new_id().trim_start_matches("srch_"));
+        let mut running = futures::stream::FuturesUnordered::new();
         loop {
-            let due = match claim_deliveries(self.store.db(), &claim, CLAIM_MS, BATCH) {
-                Ok(d) => d,
-                Err(e) => {
-                    tracing::warn!(error = %e, "claiming search alert deliveries failed");
-                    return;
+            let free = BATCH - running.len() as i64;
+            if free > 0 {
+                match claim_deliveries(self.store.db(), &claim, CLAIM_MS, free) {
+                    Ok(due) => {
+                        for d in due {
+                            running.push(async move {
+                                let outcome = self.send(&d.id, &d.rule, d.target, &d.payload).await;
+                                (d, outcome)
+                            });
+                        }
+                    }
+                    Err(e) => tracing::warn!(error = %e, "claiming search alert deliveries failed"),
                 }
-            };
-            if due.is_empty() {
+            }
+            if running.is_empty() {
+                if self.alerts.kick.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    continue;
+                }
                 return;
             }
-            let tries = due.iter().map(|d| async move { (d, self.send(&d.id, &d.rule, d.target, &d.payload).await) });
-            for (d, outcome) in futures::future::join_all(tries).await {
-                let tries = d.attempts + 1;
-                let outcome = match outcome {
-                    Ok(code) => Outcome { status: "delivered", wait_ms: 0, code, error: None },
-                    Err((code, e)) if tries >= ATTEMPTS => Outcome { status: "failed", wait_ms: 0, code, error: Some(e) },
-                    Err((code, e)) => Outcome { status: "pending", wait_ms: wait_ms(self.cfg.alert_retry, tries), code, error: Some(e) },
-                };
-                match finish_delivery(self.store.db(), &d.id, &claim, tries, &outcome) {
-                    Ok(true) => {}
-                    Ok(false) => tracing::warn!(delivery = d.id, "a search alert delivery's claim lapsed before its outcome was recorded"),
-                    Err(e) => tracing::warn!(error = %e, "recording a search alert delivery failed"),
-                }
+            let Some((d, outcome)) = running.next().await else { continue };
+            let tries = d.attempts + 1;
+            let gone = matches!(&outcome, Err((_, e)) if e == RULE_GONE);
+            let outcome = match outcome {
+                Ok(code) => Outcome { status: "delivered", wait_ms: 0, code, error: None },
+                Err((code, e)) if tries >= ATTEMPTS => Outcome { status: "failed", wait_ms: 0, code, error: Some(e) },
+                Err((code, e)) => Outcome { status: "pending", wait_ms: wait_ms(self.cfg.alert_retry, tries), code, error: Some(e) },
+            };
+            match finish_delivery(self.store.db(), &d.id, &claim, tries, &outcome) {
+                Ok(true) => {}
+                // A deleted rule's rows went with it; a superseded one's state isn't owed.
+                Ok(false) if gone => {}
+                Ok(false) => tracing::info!(delivery = d.id, "a search alert delivery's outcome wasn't recorded: its claim lapsed, or a newer state superseded it"),
+                Err(e) => tracing::warn!(error = %e, "recording a search alert delivery failed"),
             }
         }
     }
@@ -714,7 +759,7 @@ impl Control {
         let rid = rule.to_string();
         let r = match self.store.db().read(move |x| x.query_row(&format!("SELECT {RULE_COLS} FROM search_alert_rules WHERE id = ?1"), params![rid], rule_row).optional()) {
             Ok(Some(r)) => r,
-            Ok(None) => return Err((None, "the rule was deleted".into())),
+            Ok(None) => return Err((None, RULE_GONE.into())),
             Err(e) => return Err((None, format!("reading the rule failed: {e}"))),
         };
         // The maker's rights now, not when they made it, whatever the target.
@@ -820,10 +865,12 @@ fn month_start(now_s: i64) -> i64 {
     (days - day) * 86_400
 }
 
-/// What a delivery carries.
-fn payload(c: &SearchCluster, r: &Rule, event: &str, value: Option<f64>, at: i64) -> String {
+/// What a delivery carries. `seq` is the rule's state version (its changes count up): a
+/// receiver that got deliveries out of order keeps the newest.
+fn payload(c: &SearchCluster, r: &Rule, event: &str, value: Option<f64>, at: i64, seq: i64) -> String {
     json!({
         "event": event,
+        "seq": seq,
         "at": at,
         "cluster": { "id": c.id, "name": c.name },
         "rule": { "id": r.id, "name": r.name, "metric": r.metric.name(), "op": r.op.name(), "threshold": r.threshold, "window": r.window() },
@@ -876,14 +923,16 @@ pub(crate) struct Outcome {
 
 /// Claims up to `limit` due deliveries under token `claim` for `claim_ms`, on the database's
 /// clock (one clock for every node): a row is due while pending and its `next_at` passed, which
-/// a claim moves on, so no two workers hold one at once.
+/// a claim moves on, so no two workers hold one at once. Fair across clusters: each one's oldest
+/// [`PER_CLUSTER`] first.
 pub(crate) fn claim_deliveries(db: &code_sql::Db, claim: &str, claim_ms: i64, limit: i64) -> code_sql::Result<Vec<Due>> {
     let now = db.now_ms()?;
     let claim = claim.to_string();
     db.write(move |x| {
+        // Each cluster's oldest due rows first, at most PER_CLUSTER of each, then by age.
         let due: Vec<(Due, i64)> = x.query(
-            "SELECT id, rule_id, target, payload, attempts, next_at FROM search_alert_deliveries WHERE status = 'pending' AND next_at <= ?1 ORDER BY next_at LIMIT ?2",
-            params![now, limit],
+            "SELECT id, rule_id, target, payload, attempts, next_at FROM (SELECT id, rule_id, target, payload, attempts, next_at, ROW_NUMBER() OVER (PARTITION BY cluster_id ORDER BY next_at, id) AS rn FROM search_alert_deliveries WHERE status = 'pending' AND next_at <= ?1) d WHERE rn <= ?3 ORDER BY rn, next_at LIMIT ?2",
+            params![now, limit, PER_CLUSTER],
             |r| Ok((Due { id: r.get(0)?, rule: r.get(1)?, target: r.get(2)?, payload: r.get(3)?, attempts: r.get(4)? }, r.get(5)?)),
         )?;
         let mut mine = Vec::new();
@@ -938,6 +987,20 @@ mod tests {
         assert!(!finish_delivery(db, "ald_1", "A", 1, &done).unwrap(), "A's claim lapsed");
         assert!(finish_delivery(db, "ald_1", "B", 1, &done).unwrap());
         assert!(!finish_delivery(db, "ald_1", "B", 2, &done).unwrap(), "recorded once");
+        // Fair: one cluster's backlog, older, doesn't keep another's row waiting.
+        db.write(|x| {
+            for (id, cluster, at) in [("ald_a1", "srch_a", 1), ("ald_a2", "srch_a", 2), ("ald_a3", "srch_a", 3), ("ald_b1", "srch_b", 9)] {
+                x.execute(
+                    "INSERT INTO search_alert_deliveries (id, rule_id, cluster_id, target, event, seq, payload, status, attempts, next_at, created_at) VALUES (?1, 'alr_x', ?2, 0, 'search.alert.test', NULL, '{}', 'pending', 0, ?3, 0)",
+                    params![id, cluster, at],
+                )?;
+            }
+            Ok::<_, code_sql::Error>(())
+        })
+        .unwrap();
+        let mut got: Vec<String> = claim_deliveries(db, "D", CLAIM_MS, 2).unwrap().into_iter().map(|d| d.id).collect();
+        got.sort();
+        assert_eq!(got, ["ald_a1", "ald_b1"]);
     }
 
     #[test]

@@ -689,7 +689,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         // may still read the cluster, as roll-access decides it on every send.
         s.control.set_alert_chat(std::sync::Arc::new(search::AlertChat { accounts: people.accounts.clone(), code: code.as_ref().map(|c| c.code.clone()) }));
         let a = access.clone();
-        s.control.set_alert_makers(std::sync::Arc::new(move |maker, cluster| a.person_reaches(maker, "search", "cluster", cluster, roll_auth::scope::Action::Read)));
+        s.control.set_alert_makers(std::sync::Arc::new(move |maker, cluster| match maker.strip_prefix(search_control::alerts::OPERATOR_TOKEN) {
+            // An operator's scoped token: while it's live and still reaches the cluster.
+            Some(grant) => a.grant_reaches(grant, "search", "cluster", cluster, roll_auth::scope::Action::Read),
+            None => a.person_reaches(maker, "search", "cluster", cluster, roll_auth::scope::Action::Read),
+        }));
         s.control.on_branch(search::home_branches(workspace.clone()));
         // A branch is made only in its parent's project: search checks a request's against it.
         s.control.set_home_of(search::home_of(workspace.clone()));

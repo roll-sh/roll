@@ -335,9 +335,9 @@ impl Egress {
 
     fn literal(&self, host: &str, own: &[IpAddr]) -> Result<(), Refused> {
         let bare = host.trim_start_matches('[').trim_end_matches(']');
-        // As `roll_net::literal_private_host` reads it; `localhost.` is a name, which the resolver
-        // checks.
-        let h = bare.to_ascii_lowercase();
+        // As `roll_net::literal_private_host` reads it: a trailing dot is the same name
+        // (`localhost.`).
+        let h = bare.trim_end_matches('.').to_ascii_lowercase();
         if !self.allow_private && (h == "localhost" || h.ends_with(".localhost")) {
             return Err(Refused::Private(host.to_string()));
         }
