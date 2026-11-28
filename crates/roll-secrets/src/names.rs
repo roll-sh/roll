@@ -1,7 +1,7 @@
 //! The rules for slugs, keys, paths, tags and labels (docs/secrets.md, "Model").
 
 use crate::{Error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 // A reference's parser holds them (`roll-secrets-ref`, re-exported as `crate::Reference`).
 pub use roll_secrets_ref::{DEPTH_MAX, KEY_MAX, SEGMENT_MAX, SLUG_MAX};
@@ -14,6 +14,41 @@ pub const SENSITIVE: &str = "sensitive";
 
 pub(crate) fn sensitive<S: AsRef<str>>(tags: &[S]) -> bool {
     tags.iter().any(|t| t.as_ref() == SENSITIVE)
+}
+
+/// Where the tags start that opt a key in for one of roll's own uses of it (docs/secrets.md,
+/// "Sensitive keys"): `use-apps-dns` lets roll apps write a domain's records with it once
+/// ([`crate::Secrets::use_once`] with `apps.dns`), even when it's sensitive. Only an admin of the
+/// key's folder adds or removes one.
+pub const USE_PREFIX: &str = "use-";
+
+/// The tag that opts a key in for the use `id` (`apps.dns` → `use-apps-dns`); None unless `id` is
+/// `<product>.<use>`, each a-z and 0-9, so no two ids share a tag.
+pub fn use_tag(id: &str) -> Option<String> {
+    let (product, what) = id.split_once('.')?;
+    let part = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    (part(product) && part(what) && USE_PREFIX.len() + id.len() <= 32).then(|| format!("{USE_PREFIX}{product}-{what}"))
+}
+
+/// The opt-in tags among `tags`.
+pub(crate) fn uses(tags: &[String]) -> BTreeSet<String> {
+    tags.iter().filter(|t| t.starts_with(USE_PREFIX)).cloned().collect()
+}
+
+/// The tags a write that carries a list from elsewhere (a promote's source, a product's chosen
+/// tags) leaves on a key that has `current`: `carried` without its opt-ins, plus the key's own
+/// opt-ins and `sensitive`. Who may use a key is the key's, not what moves between environments:
+/// such a write never opts a key in or out (`allow-use` does) and never takes `sensitive` off.
+/// `current` as it is when nothing changes, so an unchanged key compares equal.
+pub fn carried_tags(carried: &[String], current: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = carried.iter().filter(|t| !t.starts_with(USE_PREFIX)).cloned().collect();
+    for t in current.iter().filter(|t| t.starts_with(USE_PREFIX) || *t == SENSITIVE) {
+        if !out.contains(t) {
+            out.push(t.clone());
+        }
+    }
+    let same = out.len() == current.len() && out.iter().all(|t| current.contains(t));
+    if same { current.to_vec() } else { out }
 }
 pub const COMMENT_MAX: usize = 1000;
 pub const TAGS_MAX: usize = 16;
