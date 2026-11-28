@@ -3927,6 +3927,201 @@ impl ScanNode {
         Ok(true)
     }
 
+    /// `next_secondary_ref` for `each_picked_cols` (storage format 5): the rows of column blocks
+    /// left unmade in `rb` (`lz`, `fetch_dense_cols`), made only for a run of entries with one key
+    /// (they go out owned).
+    fn next_secondary_cols(&mut self, lz: &mut crate::storage::batch::LazyRows, ctx: &ExecCtx) -> Result<bool> {
+        // (`next_raw_ref`'s way once the entries weren't close together.)
+        self.one = None;
+        if self.owned {
+            self.one = self.next_raw(ctx)?;
+            return Ok(self.one.is_some());
+        }
+        if let Some(r) = self.run.pop_front() {
+            self.one = Some(r);
+            return Ok(true);
+        }
+        // (The next entry with a visible row: the others are passed unseen.)
+        loop {
+            while self.erow.get(self.epos).is_some_and(|&r| r == NO_ROW) {
+                self.epos += 1;
+            }
+            if self.epos < self.erow.len() {
+                break;
+            }
+            if !self.read_entries(ctx)? {
+                if let Some(k) = &mut self.kills {
+                    k.done();
+                }
+                return Ok(false);
+            }
+            if !self.fetch_dense_cols(lz, ctx)? {
+                self.fetch_entries(ctx)?;
+                self.owned = true;
+                self.one = self.next_raw(ctx)?;
+                return Ok(self.one.is_some());
+            }
+        }
+        let j = self.epos;
+        self.epos += 1;
+        if !self.tid_order {
+            self.rb.set_pos(self.erow[j] as usize);
+            if let Some(k) = &mut self.kills {
+                k.passed(self.rb.key(self.rb.pos()));
+            }
+            return Ok(true);
+        }
+        // (The entries after it with its key: in this batch, and when it ends them, the
+        // next batches'.)
+        let (n, mut i) = (self.erow.len(), self.epos);
+        let same = |s: &Self, i: usize, j: usize| s.one_run || entry_prefix(&s.erb, i) == entry_prefix(&s.erb, j);
+        let mut more = Vec::new();
+        loop {
+            while i < n && self.erow[i] == NO_ROW {
+                i += 1;
+            }
+            if i == n || !same(self, i, j) {
+                break;
+            }
+            more.push(i);
+            i += 1;
+        }
+        let continues = i == n && (self.iter.is_some() || self.cur_range < self.ranges.len());
+        if more.is_empty() && !continues {
+            self.rb.set_pos(self.erow[j] as usize);
+            if let Some(k) = &mut self.kills {
+                k.passed(entry_prefix(&self.erb, j));
+            }
+            return Ok(true);
+        }
+        let prefix = entry_prefix(&self.erb, j).to_vec();
+        let owned = |s: &Self, i: usize| (s.erb.get(i).1.to_vec(), s.rb.value_bytes(s.erow[i] as usize));
+        // (The run's rows made: they go out owned.)
+        if !lz.is_empty() {
+            let at: Vec<usize> = std::iter::once(j).chain(more.iter().copied()).map(|i| self.erow[i] as usize).collect();
+            lz.make(&mut self.rb, 0, &|x| at.contains(&x));
+        }
+        let mut run: Vec<(Vec<u8>, bytes::Bytes)> = std::iter::once(j).chain(more).map(|i| owned(self, i)).collect();
+        self.epos = i;
+        if continues {
+            while self.read_entries(ctx)? {
+                if !self.fetch_dense_cols(lz, ctx)? {
+                    // (The rest goes `next_raw`'s way, from the rest of this run on.)
+                    self.fetch_entries(ctx)?;
+                    self.owned = true;
+                    loop {
+                        match self.next_entry(ctx)? {
+                            Some(e) if self.one_run || e.0 == prefix => run.push((e.1, e.2)),
+                            Some(e) => {
+                                self.pending = Some(e);
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+                    break;
+                }
+                lz.make_all(&mut self.rb);
+                let (n, mut i) = (self.erow.len(), 0);
+                loop {
+                    while i < n && self.erow[i] == NO_ROW {
+                        i += 1;
+                    }
+                    if i == n || !(self.one_run || entry_prefix(&self.erb, i) == prefix.as_slice()) {
+                        break;
+                    }
+                    run.push(owned(self, i));
+                    i += 1;
+                }
+                self.epos = i;
+                if i < n {
+                    break;
+                }
+            }
+        }
+        if run.len() > 1 {
+            if self.rev {
+                backward_order(&self.plan, &prefix, &mut run, ctx);
+            } else {
+                let _ = heap_order(&self.plan.table, &mut run, true, ctx);
+            }
+        }
+        if let Some(k) = &mut self.kills {
+            k.passed(&prefix);
+        }
+        self.run = run.into();
+        self.one = self.run.pop_front();
+        Ok(true)
+    }
+
+    /// `fetch_dense_ref` for `next_secondary_cols`: the rows of column blocks left unmade in `rb`
+    /// (`lz`: `TxnScan::fill_batch_lazy`).
+    fn fetch_dense_cols(&mut self, lz: &mut crate::storage::batch::LazyRows, ctx: &ExecCtx) -> Result<bool> {
+        self.rb.clear();
+        lz.clear();
+        self.erow.clear();
+        let Some(snap) = ctx.snapshot() else { return Ok(false) };
+        if self.plan.mark.is_none() && !self.plan.sys && super::sizing::tracked(self.plan.table.oid) {
+            return Ok(false);
+        }
+        let (ents, rb, erow) = (&self.erb, &mut self.rb, &mut self.erow);
+        let n = ents.len();
+        let key = |i: usize| ents.get(i).1;
+        if !dense_keys(n, key, true) {
+            return Ok(false);
+        }
+        let (first, end) = (key(0), prefix_end(key(n - 1)));
+        rb.reserve(n, n * 16, 0);
+        let txn = ctx.txn.borrow();
+        let mut it = match self.dscan.take().and_then(|mut it| txn.reseek_snap(&mut it, first, &end, &snap).then_some(it)) {
+            Some(it) => it,
+            None => Box::new(txn.scan_snap(first, &end, &snap).raw()),
+        };
+        // (Rows of column blocks, storage format 5, made of the columns read alone.)
+        let lazy = it.has_cols();
+        if lazy {
+            it.read_cols(read_mask(&self.plan, self.need.as_deref(), self.proj.as_deref(), self.am.is_some() || self.ios_cols.is_some()));
+        }
+        let mut external = false;
+        'fill: while erow.len() < n {
+            let had = rb.len();
+            match lazy {
+                true => it.fill_batch_lazy(rb, lz, n - erow.len())?,
+                false => it.fill_batch(rb, n - erow.len())?,
+            }
+            if rb.len() == had {
+                break;
+            }
+            for i in had..rb.len() {
+                let k = rb.key(i);
+                while erow.len() < n && key(erow.len()) < k {
+                    erow.push(NO_ROW);
+                }
+                if erow.len() < n && key(erow.len()) == k {
+                    // (A row with values stored out of line: they're put back after all.)
+                    // (A column block's rows have none.)
+                    if lz.row_of(i).is_none() && crate::storage::toast::has_external(rb.get(i).1) {
+                        external = true;
+                        break 'fill;
+                    }
+                    erow.push(i as u32);
+                }
+                if erow.len() == n {
+                    break;
+                }
+            }
+        }
+        erow.resize(n, NO_ROW);
+        self.dscan = Some(it);
+        if external {
+            self.rb.clear();
+            lz.clear();
+            self.erow.clear();
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// A unique key's lookup (`point`) before its one range is opened: the range's first
     /// entry read by a point probe (`Txn::first_snap`) into `erb`, and the range done. False:
     /// read the range as a scan (another kind of scan, the probe can't tell, or its entry's
@@ -6028,8 +6223,16 @@ impl Node for ScanNode {
             Some(c) => c.clone(),
             None => (0..self.plan.table.columns.len() as u32).collect(),
         };
+        // (A store writing column blocks, storage format 5: loops of its own.)
+        let colblocks = ctx.txn.borrow().colblocks();
         if self.point {
-            return self.each_picked_point(&cols, f, ctx).map(Some);
+            return match colblocks {
+                true => self.each_picked_point_cols(&cols, f, ctx).map(Some),
+                false => self.each_picked_point(&cols, f, ctx).map(Some),
+            };
+        }
+        if !self.owned && colblocks {
+            return self.each_picked_cols(&cols, f, ctx).map(Some);
         }
         loop {
             ctx.check()?;
@@ -6597,6 +6800,141 @@ impl ScanNode {
         }
     }
 
+    /// `each_picked_point` in a store writing column blocks (storage format 5): the probe's
+    /// row a column block's row as its block and row (`point_probe_cols`), offered as
+    /// `pick_col` offers it; the rest as `each_picked_point` has it.
+    #[inline(never)]
+    fn each_picked_point_cols(&mut self, cols: &[u32], f: &mut dyn FnMut(super::Stored<'_>) -> Result<bool>, ctx: &ExecCtx) -> Result<()> {
+        use crate::storage::point::Found;
+        let (mut buf, picked) = (Vec::new(), (0..cols.len() as u32).collect::<Vec<u32>>());
+        let mut rows = self.cols_unsent(cols);
+        loop {
+            ctx.check()?;
+            if self.point && self.probe == Probe::Not && let Some((k, found)) = self.point_probe_cols(ctx)? {
+                match found {
+                    Found::Bytes(v) => self.one = Some((k, v)),
+                    Found::Col(blk, row) => {
+                        self.pick_col(&k, &blk, row, cols, &picked, &mut buf, &mut rows, f, ctx)?;
+                        debug_assert!(self.emitted <= 1, "a second visible row of a unique key");
+                        if !cfg!(debug_assertions) {
+                            self.end_point_range();
+                        }
+                        continue;
+                    }
+                }
+            } else if !self.next_raw_ref(ctx)? {
+                return Ok(());
+            }
+            let (rb, one) = (std::mem::take(&mut self.rb), self.one.take());
+            let (key, bytes) = match &one {
+                Some((k, v)) => (&k[..], &v[..]),
+                None => rb.peek().expect("a row handed out"),
+            };
+            let r = self.pick(key, bytes, cols, f, ctx);
+            self.rb = rb;
+            r?;
+            debug_assert!(self.emitted <= 1, "a second visible row of a unique key");
+            if !cfg!(debug_assertions) {
+                self.end_point_range();
+            }
+        }
+    }
+
+    /// `each_picked` in a store writing column blocks (storage format 5): the entries' rows
+    /// fetched as `next_secondary_ref` fetches them, but those of column blocks left unmade
+    /// (`next_secondary_cols`, `fetch_dense_cols`), each offered as the values of the columns
+    /// picked, read from its block (`pick_col`); the others as `pick` offers them. Format 4's
+    /// loop keeps its code: this is chosen once per execution, before a row is read.
+    #[inline(never)]
+    fn each_picked_cols(&mut self, cols: &[u32], f: &mut dyn FnMut(super::Stored<'_>) -> Result<bool>, ctx: &ExecCtx) -> Result<()> {
+        let mut lz = crate::storage::batch::LazyRows::default();
+        let (mut buf, picked) = (Vec::new(), (0..cols.len() as u32).collect::<Vec<u32>>());
+        // (Whether the rows go as rows decoded from their blocks: a column the wire writer
+        // doesn't send from stored values, or the consumer turned a row's down.)
+        let mut rows = self.cols_unsent(cols);
+        loop {
+            ctx.check()?;
+            if !self.next_secondary_cols(&mut lz, ctx)? {
+                return Ok(());
+            }
+            let (rb, one) = (std::mem::take(&mut self.rb), self.one.take());
+            let r = match &one {
+                Some((k, v)) => self.pick(k, v, cols, f, ctx),
+                None => match lz.row_of(rb.pos()) {
+                    Some((blk, row)) => self.pick_col(rb.key(rb.pos()), blk, row, cols, &picked, &mut buf, &mut rows, f, ctx),
+                    None => {
+                        let (key, bytes) = rb.peek().expect("a row handed out");
+                        self.pick(key, bytes, cols, f, ctx)
+                    }
+                },
+            };
+            self.rb = rb;
+            r?;
+        }
+    }
+
+    /// Whether one of the columns `cols` is of a type the wire writer doesn't send from its
+    /// stored value in text format (`server::put_data_row_stored`: booleans, strings,
+    /// integers, OIDs), so a column block's rows had better go decoded from the start (a
+    /// guess either way costs only an offer turned down).
+    fn cols_unsent(&self, cols: &[u32]) -> bool {
+        use crate::types::DataType as T;
+        let t = &self.plan.table.columns;
+        cols.iter().any(|&c| !t.get(c as usize).is_some_and(|c| matches!(c.ty, T::Bool | T::Text | T::Varchar(_) | T::Bpchar(_) | T::Name | T::Int2 | T::Int4 | T::Int8 | T::Oid)))
+    }
+
+    /// `pick` of a column block's row `row` (`key`, left unmade): the values of its columns
+    /// `cols` written as a row of those alone (`ColDir::picked_into`) and offered with the
+    /// columns `picked` (0, 1, ...); turned down (a type the consumer doesn't send from stored
+    /// values: a numeric), the row of those columns decoded from the block (`ColDir::decoded`),
+    /// and the rows after it so at once (`rows`). Else (a column added since the row was
+    /// stored, a table whose rows are tracked) the row made and offered as `pick` offers it.
+    #[allow(clippy::too_many_arguments)]
+    fn pick_col(
+        &mut self,
+        key: &[u8],
+        blk: &crate::storage::sst::Block,
+        row: u32,
+        cols: &[u32],
+        picked: &[u32],
+        buf: &mut Vec<u8>,
+        rows: &mut bool,
+        f: &mut dyn FnMut(super::Stored<'_>) -> Result<bool>,
+        ctx: &ExecCtx,
+    ) -> Result<()> {
+        let dir = blk.col_dir().expect("a column block");
+        let d = &blk.data()[..];
+        buf.clear();
+        if cols.iter().any(|&c| c >= dir.ncols) || super::sizing::tracked(self.plan.table.oid) {
+            blk.rows_into(&[row], None, buf, &mut Vec::with_capacity(1));
+            return self.pick(key, buf, cols, f, ctx);
+        }
+        self.count_row(ctx);
+        self.note_fetch(key, dir.tid_of(d, row as usize), ctx);
+        // (A filter the key range applies exactly holds: checked again in debug builds.)
+        #[cfg(debug_assertions)]
+        if let Some(flt) = &self.plan.filter {
+            let mut bytes = Vec::new();
+            blk.rows_into(&[row], None, &mut bytes, &mut Vec::with_capacity(1));
+            let whole = self.full_row(key, &bytes, ctx)?;
+            assert!(eval_bool(flt, &whole, ctx).unwrap_or(true), "a row outside its index range");
+        }
+        self.emitted += 1;
+        if !*rows {
+            dir.picked_into(d, row as usize, cols, buf);
+            if f(super::Stored::Cols(buf, picked))? {
+                return Ok(());
+            }
+            *rows = true;
+        }
+        let mut out = Vec::with_capacity(cols.len());
+        for &c in cols {
+            out.push(dir.decoded(d, c as usize, row as usize, buf)?);
+        }
+        f(super::Stored::Row(out))?;
+        Ok(())
+    }
+
     /// A unique key's scan (`point`) at its start: its entry read by one probe
     /// (`probe_point`'s `first_snap`) and its row fetched (`fetch_stored`), as `next_raw`'s
     /// run of one has them, the entry passed for the dead-entry marker: (data key, row).
@@ -6656,6 +6994,78 @@ impl ScanNode {
             k.passed(&ikey[..cut]);
         }
         Ok(Some((dkey.to_vec(), row)))
+    }
+
+    /// `point_probe` for `each_picked_point_cols` (storage format 5): the entry's row fetched as
+    /// `fetch_found_one` fetches it, a column block's row as its block and row.
+    fn point_probe_cols(&mut self, ctx: &ExecCtx) -> Result<Option<(Vec<u8>, crate::storage::point::Found)>> {
+        if !self.point
+            || self.probe != Probe::Not
+            || self.rev
+            || self.cur_range != 0
+            || self.iter.is_some()
+            || self.ranges.len() != 1
+            || self.skip.is_some()
+            || self.ios_cols.is_some()
+            || self.emitted != 0
+            || !self.tid_order
+            || !self.secondary
+            || self.am.is_some()
+            || self.keys.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(snap) = ctx.snapshot() else {
+            return Ok(None);
+        };
+        let found = {
+            let (start, end) = &self.ranges[0];
+            ctx.txn.borrow().first_snap(start, end, &snap)?
+        };
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        // (Debug builds: what the range's scan finds first.)
+        #[cfg(debug_assertions)]
+        {
+            let (start, end) = &self.ranges[0];
+            let mut it = ctx.txn.borrow().scan_snap(start, end, &snap);
+            let scanned = it.next().transpose()?;
+            assert_eq!(found.as_ref().map(|(k, v)| (k.as_slice(), &v[..])), scanned.as_ref().map(|(k, v)| (k.as_slice(), &v[..])), "a point probe's entry");
+        }
+        POINT_PICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.cur_range = 1;
+        self.probe = Probe::Fetching;
+        let Some((ikey, dkey)) = found else {
+            return Ok(None);
+        };
+        let row = self.fetch_found_one(&dkey, ctx)?;
+        self.probe = Probe::Done;
+        let Some(row) = row else {
+            self.cur_range = 0;
+            return Ok(None);
+        };
+        // (The entry's key columns: the entry key less the data key's suffix, `next_entry`.)
+        let cut = ikey.len().saturating_sub(dkey.len().saturating_sub(8));
+        if let Some(k) = &mut self.kills {
+            k.passed(&ikey[..cut]);
+        }
+        Ok(Some((dkey.to_vec(), row)))
+    }
+
+    /// `fetch_stored_one` for `point_probe_cols`: its first fetch of a row with its values put
+    /// back through `Txn::get_one_found_snap` (a column block's row not made); any other as
+    /// `fetch_stored_one` fetches it.
+    fn fetch_found_one(&mut self, key: &[u8], ctx: &ExecCtx) -> Result<Option<crate::storage::point::Found>> {
+        use crate::storage::point::Found;
+        let raw = self.plan.mark.is_none() && !self.plan.sys && super::sizing::tracked(self.plan.table.oid);
+        match ctx.snapshot() {
+            Some(snap) if !raw && self.fetch_calls == 0 => {
+                self.fetch_calls += 1;
+                ctx.txn.borrow().get_one_found_snap(key, &snap)
+            }
+            _ => Ok(self.fetch_stored_one(key, ctx)?.map(Found::Bytes)),
+        }
     }
 
     fn emit(&mut self, key: &[u8], bytes: &[u8], ctx: &ExecCtx) -> Result<Option<Row>> {

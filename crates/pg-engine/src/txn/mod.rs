@@ -3684,6 +3684,11 @@ impl TxnState {
         (st.prev.is_empty() && st.mark >= self.journal_base).then(|| (self.db.store.clone(), st.ts))
     }
 
+    /// Whether the store writes column blocks (storage format 5: `Store::colblocks`).
+    pub fn colblocks(&self) -> bool {
+        self.db.store.colblocks()
+    }
+
     /// Read `key` as of the snapshot `s`.
     pub fn get_snap(&self, key: &[u8], s: &Snap) -> Result<Option<Bytes>> {
         self.catch_up(s);
@@ -3719,6 +3724,23 @@ impl TxnState {
                 let store = &self.db.store;
                 let mut r = store.point_reader(st.ts, false);
                 Ok(store.get_with(&mut r, key, resolve)?.and_then(|(_, v)| v))
+            }
+        }
+    }
+
+    /// `get_one_snap` (values put back) of a store writing column blocks: a column block's
+    /// row handed back as its block and row (`point::Found::Col`, `Store::get_found_with`), not
+    /// made; the transaction's own writes and rows of row blocks as their bytes.
+    pub fn get_one_found_snap(&self, key: &[u8], s: &Snap) -> Result<Option<crate::storage::point::Found>> {
+        use crate::storage::point::Found;
+        self.catch_up(s);
+        let st = s.st.borrow();
+        match self.snap_get(key, &st)? {
+            Some(v) => Ok(self.resolve_own(key, v, Some(&st), st.ts)?.map(Found::Bytes)),
+            None => {
+                let store = &self.db.store;
+                let mut r = store.point_reader(st.ts, false);
+                store.get_found_with(&mut r, key)
             }
         }
     }
