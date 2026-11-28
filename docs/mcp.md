@@ -268,7 +268,11 @@ token to its environments). roll's workspace: `workspace.event` (who holds a rol
 changed: members added, removed, deactivated or given another role, a group's role set or removed,
 invites sent, accepted or revoked; never a token or code; `GET
 /v1/workspace/projects/{project}/events`, tied to `workspace_list_members`, so whoever sees the
-project's members). A type whose route names a resource takes it as a required argument
+project's members). roll tasks: `tasks.event` (every event in tasks' log, in the order stored: those
+sent to it and its own `roll/function.finished`, `roll/function.failed` and `roll/function.canceled`, a background run
+that ended, failed or was cancelled; filter with `kinds`, as `roll/function.failed` or `roll/function.*`; `GET
+/v1/tasks/events?after=`, tasks' sequenced log that skips none (#1346), tied to
+`tasks_list_events`, and it waits there, so an event arrives as it's stored). A type whose route names a resource takes it as a required argument
 (`owner` and `repo` for `code.landed`, `project` for `secrets.event` and `workspace.event`),
 filled into the feed's path. All three of the SEP's delivery modes:
 poll (`events/poll`), push (`events/stream`) and webhook (`events/subscribe`, `events/unsubscribe`), below. An event type is a
