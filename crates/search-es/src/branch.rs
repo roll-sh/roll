@@ -197,6 +197,15 @@ pub async fn mark_inherited(cluster: &Cluster) -> EsResult<()> {
                 w.insert("_roll".into(), Value::Obj(roll));
                 store::put(st, crate::xpack::watcher::WATCHES, id, Value::Obj(w), now)?;
             }
+            // OpenSearch alerting monitors pause the same way: a branch's copy never runs (put
+            // again, a monitor is the branch's own and runs on its schedule).
+            let monitors: Vec<(String, Value)> = st.metadata.xpack.iter(crate::opensearch::alerting::JOBS).map(|(k, v)| (k.clone(), v.clone())).collect();
+            for (id, rec) in &monitors {
+                let Value::Obj(mut r) = rec.clone() else { continue };
+                r.shift_remove("next_run");
+                r.insert("inherited".into(), true.into());
+                store::put(st, crate::opensearch::alerting::JOBS, id, Value::Obj(r), now)?;
+            }
             let connectors: Vec<Value> = st.metadata.xpack.iter(crate::xpack::entsearch::connectors::CONNECTORS).map(|(k, _)| Value::from(k.clone())).collect();
             // The parent's secrets: the stores' entries go, endpoints keep their settings.
             store::clear(st, crate::xpack::entsearch::connectors::SECRETS);

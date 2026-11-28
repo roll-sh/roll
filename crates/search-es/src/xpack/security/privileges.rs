@@ -626,6 +626,11 @@ pub fn is_restricted(index: &str) -> bool {
         || index.starts_with(".fleet-")
         || index.starts_with(".connector-secrets")
         || index.starts_with(".synonyms")
+        // OpenSearch's Alerting and Notifications indices (system indices there): only their
+        // plugins' APIs write them, so no grant on `*` reaches a monitor, its alerts or a channel.
+        || index.starts_with(".opendistro-alerting-")
+        || index.starts_with(".opensearch-alerting-")
+        || index.starts_with(".opensearch-notifications-")
 }
 
 #[cfg(test)]

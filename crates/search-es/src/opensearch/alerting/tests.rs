@@ -1,19 +1,36 @@
 //! One test per monitor type, end to end (schedules driven through [`super::run_due`] at the
-//! times the job records say), and the private-address refusal of a channel.
+//! times the job records say, each run on its own task as the job scheduler starts them), a
+//! monitor running as its creator, and the private-address refusal of a channel.
 
 use super::*;
 use crate::cluster::{ClusterConfig, Dialect, MemoryStore};
 use crate::rest::EsRequest;
 use std::sync::Arc;
 
-async fn cluster(allow_private: bool) -> Cluster {
+async fn cluster(allow_private: bool) -> Arc<Cluster> {
     let mut cfg = ClusterConfig::new("c");
     cfg.dialect = Dialect::OpenSearch;
     cfg.unsealed_secrets = true;
     if allow_private {
         cfg.node_settings.push((crate::opensearch::notifications::ALLOW_PRIVATE.into(), "true".into()));
     }
-    Cluster::open(cfg, Arc::new(MemoryStore::new())).await.unwrap()
+    Arc::new(Cluster::open(cfg, Arc::new(MemoryStore::new())).await.unwrap())
+}
+
+/// Starts the monitors due at `at` and waits for their runs: how many started.
+async fn run_at(c: &Cluster, at: i64) -> usize {
+    let n = run_due(c, at).await;
+    c.xpack.alerting_runs.settled().await;
+    n
+}
+
+async fn call_as(c: &Cluster, auth: Option<&str>, method: &str, uri: &str, body: &str) -> (u16, Value) {
+    let mut req = if body.is_empty() { EsRequest::new(method, uri) } else { EsRequest::json(method, uri, body.to_string()) };
+    if let Some(a) = auth {
+        req.headers.push(("Authorization".into(), a.into()));
+    }
+    let r = crate::rest::handle(c, req).await;
+    (r.status, crate::json::parse(&r.body).ok().flatten().unwrap_or(Value::Null))
 }
 
 async fn call(c: &Cluster, method: &str, uri: &str, body: &str) -> (u16, Value) {
@@ -84,13 +101,13 @@ async fn query_level_monitor_alerts_throttles_acknowledges_and_completes() {
           "actions":[{"id":"a","name":"page","destination_id":"hook","message_template":{"source":"{{ctx.monitor.name}}: {{ctx.results.0.hits.total.value}}"},"throttle_enabled":true,"throttle":{"value":10,"unit":"MINUTES"}}]}}]}"#;
     let id = ok(&c, "POST", "/_plugins/_alerting/monitors", monitor).await.get("_id").map(Value::to_es_string).unwrap();
     let due = next_run_of(&c, &id);
-    assert_eq!(run_due(&c, due - 1).await, 0, "not before it's due");
-    assert_eq!(run_due(&c, due).await, 1);
+    assert_eq!(run_at(&c, due - 1).await, 0, "not before it's due");
+    assert_eq!(run_at(&c, due).await, 1);
     assert_eq!(rx.try_recv().as_deref(), Ok("m: 1"));
     assert_eq!(states(&alerts_of(&c, &id).await), ["ACTIVE"]);
     // The next run is throttled: nothing sent, the throttle counted.
     let due = next_run_of(&c, &id);
-    assert_eq!(run_due(&c, due).await, 1);
+    assert_eq!(run_at(&c, due).await, 1);
     assert!(rx.try_recv().is_err(), "throttled");
     let a = &alerts_of(&c, &id).await[0];
     assert_eq!(a.pointer(&["action_execution_results"]).and_then(|r| r.as_array()).and_then(|r| r.first()).and_then(|r| r.get("throttled_count")).and_then(Value::as_i64), Some(1));
@@ -100,7 +117,7 @@ async fn query_level_monitor_alerts_throttles_acknowledges_and_completes() {
     // No errors left: the alert completes into the history.
     ok(&c, "DELETE", "/logs/_doc/1?refresh=true", "").await;
     let due = next_run_of(&c, &id);
-    assert_eq!(run_due(&c, due).await, 1);
+    assert_eq!(run_at(&c, due).await, 1);
     assert_eq!(states(&alerts_of(&c, &id).await), ["COMPLETED"]);
     assert!(c.state().metadata.indices.values().any(|i| i.aliases.contains_key(HISTORY_WRITE)));
 }
@@ -110,16 +127,16 @@ async fn query_level_monitor_alerts_throttles_acknowledges_and_completes() {
 async fn bucket_level_monitor_keeps_an_alert_per_bucket() {
     let c = cluster(false).await;
     ok(&c, "POST", "/_bulk?refresh=true", "{\"index\":{\"_index\":\"logs\",\"_id\":\"1\"}}\n{\"level\":\"warn\",\"n\":5}\n{\"index\":{\"_index\":\"logs\",\"_id\":\"2\"}}\n{\"level\":\"error\",\"n\":3}\n{\"index\":{\"_index\":\"logs\",\"_id\":\"3\"}}\n{\"level\":\"info\",\"n\":1}\n").await;
-    let monitor = r#"{"name":"b","monitor_type":"bucket_level_monitor","enabled":false,"schedule":{"period":{"interval":5,"unit":"MINUTES"}},
+    let monitor = r#"{"name":"b","monitor_type":"bucket_level_monitor","enabled":true,"schedule":{"period":{"interval":5,"unit":"MINUTES"}},
         "inputs":[{"search":{"indices":["logs"],"query":{"size":0,"aggregations":{"by":{"composite":{"sources":[{"level":{"terms":{"field":"level.keyword"}}}]},"aggs":{"total":{"sum":{"field":"n"}}}}}}}}],
         "triggers":[{"bucket_level_trigger":{"id":"bt","name":"big","severity":"2","condition":{"buckets_path":{"total":"total"},"parent_bucket_path":"by","script":{"source":"params.total > 2"}},"actions":[]}}]}"#;
     let id = ok(&c, "POST", "/_plugins/_alerting/monitors", monitor).await.get("_id").map(Value::to_es_string).unwrap();
-    let r = ok(&c, "POST", &format!("/_plugins/_alerting/monitors/{id}/_execute"), "").await;
-    let buckets = r.pointer(&["trigger_results", "bt", "agg_result_buckets"]).and_then(Value::as_object).map(|m| m.keys().cloned().collect::<Vec<_>>());
-    assert_eq!(buckets, Some(vec!["error".to_string(), "warn".to_string()]));
-    assert_eq!(states(&alerts_of(&c, &id).await), ["ACTIVE", "ACTIVE"]);
+    assert_eq!(run_at(&c, next_run_of(&c, &id)).await, 1);
+    let keys: Vec<String> = alerts_of(&c, &id).await.iter().map(|a| a.pointer(&["agg_alert_content", "bucket_keys"]).map(Value::to_json).unwrap_or_default()).collect();
+    assert_eq!(keys.len(), 2);
+    assert!(keys.contains(&r#"["error"]"#.to_string()) && keys.contains(&r#"["warn"]"#.to_string()), "{keys:?}");
     ok(&c, "DELETE", "/logs/_doc/2?refresh=true", "").await;
-    ok(&c, "POST", &format!("/_plugins/_alerting/monitors/{id}/_execute"), "").await;
+    assert_eq!(run_at(&c, next_run_of(&c, &id)).await, 1);
     let mut st = states(&alerts_of(&c, &id).await);
     st.sort();
     assert_eq!(st, ["ACTIVE", "COMPLETED"]);
@@ -129,6 +146,7 @@ async fn bucket_level_monitor_keeps_an_alert_per_bucket() {
 #[tokio::test]
 async fn doc_level_monitor_alerts_on_new_documents_only() {
     let c = cluster(false).await;
+    ok(&c, "PUT", "/logs", r#"{"settings":{"refresh_interval":"-1"}}"#).await;
     ok(&c, "PUT", "/logs/_doc/old?refresh=true", r#"{"level":"error"}"#).await;
     let monitor = r#"{"name":"d","monitor_type":"doc_level_monitor","enabled":true,"schedule":{"period":{"interval":1,"unit":"MINUTES"}},
         "inputs":[{"doc_level_input":{"indices":["logs"],"queries":[{"id":"q1","name":"errors","query":"level:error","tags":["sev1"]}]}}],
@@ -138,11 +156,62 @@ async fn doc_level_monitor_alerts_on_new_documents_only() {
     ok(&c, "PUT", "/logs/_doc/quiet?refresh=true", r#"{"level":"info"}"#).await;
     let dry = ok(&c, "POST", &format!("/_plugins/_alerting/monitors/{id}/_execute?dryrun=true"), "").await;
     assert_eq!(dry.pointer(&["trigger_results", "dt", "triggeredDocs"]).map(Value::to_json).as_deref(), Some(r#"["new|logs"]"#), "{} {:?}", dry.to_json(), c.state().metadata.xpack.get(JOBS, &id));
-    assert_eq!(run_due(&c, next_run_of(&c, &id)).await, 1);
+    assert_eq!(run_at(&c, next_run_of(&c, &id)).await, 1);
     let a = alerts_of(&c, &id).await;
     assert_eq!(a.iter().map(|a| a.get("related_doc_ids").map(Value::to_json).unwrap_or_default()).collect::<Vec<_>>(), [r#"["new|logs"]"#]);
-    assert_eq!(run_due(&c, next_run_of(&c, &id)).await, 1);
-    assert_eq!(alerts_of(&c, &id).await.len(), 1, "nothing new");
+    // A document not searchable yet (not refreshed) is read once it is, never skipped.
+    ok(&c, "PUT", "/logs/_doc/late", r#"{"level":"error"}"#).await;
+    assert_eq!(run_at(&c, next_run_of(&c, &id)).await, 1);
+    assert_eq!(alerts_of(&c, &id).await.len(), 1, "nothing new is searchable");
+    ok(&c, "POST", "/logs/_refresh", "").await;
+    assert_eq!(run_at(&c, next_run_of(&c, &id)).await, 1);
+    let docs: Vec<String> = alerts_of(&c, &id).await.iter().map(|a| a.get("related_doc_ids").map(Value::to_json).unwrap_or_default()).collect();
+    assert_eq!(docs, [r#"["new|logs"]"#, r#"["late|logs"]"#]);
+}
+
+/// A monitor runs as the user who stored it: their document level security applies to its
+/// scheduled runs, a creator who's gone gives an `ERROR` alert and no searches, and a monitor
+/// document written outside the API (changed, or planted with no record) never runs.
+#[tokio::test]
+async fn monitors_run_as_their_creator() {
+    use base64::Engine;
+    let c = cluster(false).await;
+    ok(&c, "PUT", "/logs/_doc/a?refresh=true", r#"{"k":"a"}"#).await;
+    ok(&c, "PUT", "/logs/_doc/b?refresh=true", r#"{"k":"b"}"#).await;
+    ok(&c, "PUT", "/_plugins/_security/api/internalusers/u", r#"{"password":"Esm-pass-1234!"}"#).await;
+    let role = r#"{"cluster_permissions":["cluster:admin/opendistro/alerting/*"],"index_permissions":[{"index_patterns":["logs"],"dls":"{"term":{"k":"a"}}","allowed_actions":["read"]}]}"#;
+    ok(&c, "PUT", "/_plugins/_security/api/roles/r", role).await;
+    ok(&c, "PUT", "/_plugins/_security/api/rolesmapping/r", r#"{"users":["u"]}"#).await;
+    let user = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("u:Esm-pass-1234!"));
+    // Exactly one visible document: true only under the creator's DLS (both are there).
+    let monitor = r#"{"name":"m","enabled":true,"schedule":{"period":{"interval":1,"unit":"MINUTES"}},
+        "inputs":[{"search":{"indices":["logs"],"query":{"size":0,"query":{"match_all":{}}}}}],
+        "triggers":[{"query_level_trigger":{"id":"t","name":"t","severity":"1","condition":{"script":{"source":"ctx.results[0].hits.total.value == 1"}},"actions":[]}}]}"#;
+    let (s, r) = call_as(&c, Some(&user), "POST", "/_plugins/_alerting/monitors", monitor).await;
+    assert_eq!(s, 201, "{}", r.to_json());
+    let id = r.get("_id").map(Value::to_es_string).unwrap();
+    assert_eq!(run_at(&c, next_run_of(&c, &id)).await, 1);
+    assert_eq!(states(&alerts_of(&c, &id).await), ["ACTIVE"]);
+    let refused = |r: &Value| r.pointer(&["input_results", "error"]).map(Value::to_es_string).unwrap_or_default();
+    let dry = format!("/_plugins/_alerting/monitors/{id}/_execute?dryrun=true");
+    // The document changed outside the API (by a superuser even): refused until put again.
+    let doc = format!("/{CONFIG_INDEX}/_doc/{id}?refresh=true");
+    let stored = ok(&c, "GET", &format!("/{CONFIG_INDEX}/_doc/{id}"), "").await.get("_source").cloned().unwrap();
+    ok(&c, "PUT", &doc, &stored.to_json()).await;
+    assert!(refused(&ok(&c, "POST", &dry, "").await).contains("changed outside the alerting API"));
+    // Planted with no job record: refused.
+    ok(&c, "PUT", &format!("/{CONFIG_INDEX}/_doc/planted?refresh=true"), &stored.to_json()).await;
+    let planted = ok(&c, "POST", "/_plugins/_alerting/monitors/planted/_execute?dryrun=true", "").await;
+    assert!(refused(&planted).contains("wasn't stored through the alerting API"), "{}", planted.to_json());
+    assert_eq!(planted.pointer(&["input_results", "results"]).map(Value::to_json).as_deref(), Some("[]"));
+    // Put again by its creator, then the creator goes: the next run is an error, with no search.
+    let (s, _) = call_as(&c, Some(&user), "PUT", &format!("/_plugins/_alerting/monitors/{id}"), monitor).await;
+    assert_eq!(s, 200);
+    ok(&c, "DELETE", "/_plugins/_security/api/internalusers/u", "").await;
+    assert_eq!(run_at(&c, next_run_of(&c, &id)).await, 1);
+    let a = alerts_of(&c, &id).await;
+    assert_eq!(states(&a), ["ERROR"]);
+    assert!(a[0].get("error_message").map(Value::to_es_string).unwrap_or_default().contains("no longer exists"), "{}", a[0].to_json());
 }
 
 /// A channel to a private address is refused when the action runs; nothing is sent.

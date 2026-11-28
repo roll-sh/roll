@@ -318,6 +318,27 @@ fn plan(cluster: &Cluster, st: &crate::meta::ClusterState, sealer: &Sealer, bran
             changes.push((family, id.clone(), rec.clone(), next, taken));
         }
     }
+    // Notification channels' URLs and headers (`_plugins/_notifications`).
+    {
+        use crate::opensearch::notifications as n;
+        let to = bind(cluster, n::SEAL_KIND);
+        for (id, rec) in st.metadata.xpack.iter(n::CONFIGS) {
+            let Some(Value::Obj(config)) = rec.get("config") else { continue };
+            let mut settled = config.clone();
+            let _ = n::each_secret(&mut settled, &mut |s| {
+                *s = settle(sealer, branch, copied, n::SEAL_KIND, &to, s);
+                Ok(())
+            });
+            if &settled != config {
+                let taken = Value::Obj(settled.clone()).to_json().matches(INHERITED).count() > Value::Obj(config.clone()).to_json().matches(INHERITED).count();
+                let mut r = rec.clone();
+                if let Value::Obj(m) = &mut r {
+                    m.insert("config".into(), Value::Obj(settled));
+                }
+                changes.push((n::CONFIGS, id.clone(), rec.clone(), Some(r), taken));
+            }
+        }
+    }
     for (id, rec) in st.metadata.xpack.iter(watcher::WATCHES) {
         let Some(Value::Obj(w)) = rec.get("watch") else { continue };
         let inherited = branch && crate::branch::inherited_watch(cluster, st, id);

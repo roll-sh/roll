@@ -1973,10 +1973,16 @@ pub(crate) fn is_request_cache_key(s: &str) -> bool {
 /// of the parsed parts, from their text; the sections kept as JSON and parsed per shard, such
 /// as aggregations, by [`crate::query::reads::reads_elsewhere`]).
 fn reads_other_documents(req: &SearchRequest, t: &Target) -> bool {
-    let src = &req.source;
-    let text = format!("{src:?}");
     let filter = format!("{:?}", t.filter);
-    if READS_OTHER_DOCUMENTS.iter().any(|p| text.contains(p) || filter.contains(p)) {
+    READS_OTHER_DOCUMENTS.iter().any(|p| filter.contains(p)) || source_reads_other_documents(&req.source)
+}
+
+/// Whether a search body reads documents of other indices ([`reads_other_documents`] without a
+/// shard's filter): what a search made with the cluster's authority on a caller's behalf
+/// refuses (the alerting plugin's monitor `_search`).
+pub(crate) fn source_reads_other_documents(src: &crate::search_source::SearchSource) -> bool {
+    let text = format!("{src:?}");
+    if READS_OTHER_DOCUMENTS.iter().any(|p| text.contains(p)) {
         return true;
     }
     let json = src.aggs.iter().chain(src.retriever.iter()).chain(src.highlight.iter()).chain(src.knn.iter());

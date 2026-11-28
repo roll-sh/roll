@@ -10,19 +10,27 @@
 //! write alias `.opendistro-alerting-alert-history-write`. The mappings are the plugin's.
 //!
 //! **Running.** What the scheduler needs lives in the cluster metadata, one record per monitor
-//! (family [`JOBS`]): when the monitor next runs, the user who stored it, and a document-level
-//! monitor's per-shard sequence numbers. The cluster's job scheduler
-//! ([`crate::opensearch::jobs`]) runs due monitors on the cluster's owner, sleeps until the next
-//! one and wakes a sleeping cluster for it, so monitors run on one node only and survive unloads
-//! and takeovers. [`run`] runs the three monitor types (query, bucket and document level), their
+//! (family [`JOBS`]): its schedule and next run, who stored it (a user, or `superuser`,
+//! recorded as such), the `_seq_no`/`_primary_term` of the document the API wrote, and a
+//! document-level monitor's position per shard. The cluster's job scheduler
+//! ([`crate::opensearch::jobs`]) starts due monitors on the cluster's owner, each on a task of its
+//! own (at most [`MAX_RUNNING`] at once, so ISM, ILM and Watcher never wait on a slow webhook),
+//! setting the next run first: a run that fails never makes the monitor due again at once, and
+//! repeated failures back off. It sleeps until the next one and wakes a sleeping cluster for it,
+//! so monitors run on one node only and survive unloads and takeovers. A branch's copies of its
+//! parent's monitors are paused ([`crate::branch::mark_inherited`]) until put again. [`run`] runs the three monitor types (query, bucket and document level), their
 //! painless triggers and their actions, and keeps the alerts' states (`ACTIVE`, `ACKNOWLEDGED`,
 //! `COMPLETED`, `ERROR`, `DELETED`) and throttles as the plugin does.
 //!
-//! **Security.** A monitor runs its searches as the user who stored it, at that user's rights at
-//! each run ([`crate::xpack::internal::principal_refusal`] first, then
+//! **Security.** The alerting and notification indices are restricted, as the security plugin
+//! keeps them system indices: only these APIs write them. A monitor runs its searches as the user
+//! who stored it, at that user's rights at each run
+//! ([`crate::xpack::internal::principal_refusal`] first, then
 //! [`crate::xpack::internal::as_principal`]: document and field level security and masking
-//! apply). The user is kept in the job record, never in the tenant-writable config index.
-//! Actions send through the Notifications plugin's channels ([`super::notifications`]).
+//! apply). The user is kept in the job record only (the index and the alerts keep no creator),
+//! and a monitor document without a job record, or changed since the API wrote it, never runs
+//! ([`owner`]): its run fails as refused. Actions send through the Notifications plugin's
+//! channels ([`super::notifications`]); the alert and its throttle are saved before they send.
 //!
 //! **Not yet:** workflows (composite monitors), cluster-metrics and PPL monitors, findings
 //! (`_plugins/_alerting/findings`), comments, the legacy destinations API, and bucket-level
@@ -178,20 +186,21 @@ pub(crate) fn shown(monitor: &Map) -> Value {
     Value::Obj(m)
 }
 
-/// `ChronoUnit` names, with their length in milliseconds where a period can use them.
-fn unit_ms(unit: &str) -> Option<Option<i64>> {
-    Some(match unit {
-        "NANOS" | "MICROS" => Some(1),
-        "MILLIS" => Some(1),
-        "SECONDS" => Some(1_000),
+/// `ChronoUnit`'s names and how it prints them.
+const CHRONO_UNITS: [(&str, &str); 16] = [
+    ("NANOS", "Nanos"), ("MICROS", "Micros"), ("MILLIS", "Millis"), ("SECONDS", "Seconds"), ("MINUTES", "Minutes"), ("HOURS", "Hours"), ("HALF_DAYS", "HalfDays"), ("DAYS", "Days"),
+    ("WEEKS", "Weeks"), ("MONTHS", "Months"), ("YEARS", "Years"), ("DECADES", "Decades"), ("CENTURIES", "Centuries"), ("MILLENNIA", "Millennia"), ("ERAS", "Eras"), ("FOREVER", "Forever"),
+];
+
+/// The length of an interval schedule's unit (`IntervalSchedule.SUPPORTED_UNIT`: minutes, hours
+/// and days; nothing runs more often than once a minute). Also the throttle's units.
+fn unit_ms(unit: &str) -> Option<i64> {
+    match unit {
         "MINUTES" => Some(60_000),
         "HOURS" => Some(3_600_000),
-        "HALF_DAYS" => Some(43_200_000),
         "DAYS" => Some(86_400_000),
-        "WEEKS" => Some(604_800_000),
-        "MONTHS" | "YEARS" | "DECADES" | "CENTURIES" | "MILLENNIA" | "ERAS" | "FOREVER" => None,
-        _ => return None,
-    })
+        _ => None,
+    }
 }
 
 /// A schedule as the job scheduler parses it (`ScheduleParser`).
@@ -203,8 +212,11 @@ fn schedule(v: Option<&Value>) -> EsResult<Value> {
             return Err(iae("Interval must be a positive integer"));
         }
         let unit = p.get("unit").map(Value::to_es_string).unwrap_or_else(|| "MINUTES".into());
-        if unit_ms(&unit).is_none() {
+        let Some((_, printed)) = CHRONO_UNITS.iter().find(|(n, _)| *n == unit) else {
             return Err(iae(format!("No enum constant java.time.temporal.ChronoUnit.{unit}")));
+        };
+        if unit_ms(&unit).is_none() {
+            return Err(iae(format!("Timeunit {printed} is not supported, expected [Minutes, Hours, Days]")));
         }
         return Ok(obj! { "period" => obj! { "interval" => interval, "unit" => unit } });
     }
@@ -222,7 +234,7 @@ fn schedule(v: Option<&Value>) -> EsResult<Value> {
 /// When a schedule next fires after `after` (a period counts from `enabled_time`).
 pub(crate) fn next_run(schedule: &Value, enabled_time: i64, after: i64) -> Option<i64> {
     if let Some(p) = schedule.get("period") {
-        let ms = unit_ms(&p.get("unit")?.to_es_string())??.saturating_mul(p.get("interval")?.as_i64()?);
+        let ms = unit_ms(&p.get("unit")?.to_es_string())?.saturating_mul(p.get("interval")?.as_i64()?);
         if ms <= 0 {
             return None;
         }
@@ -237,7 +249,7 @@ pub(crate) fn next_run(schedule: &Value, enabled_time: i64, after: i64) -> Optio
 pub(crate) fn period_ms(schedule: &Value, now: i64) -> i64 {
     if let Some(p) = schedule.get("period") {
         let unit = p.get("unit").map(Value::to_es_string).unwrap_or_default();
-        return unit_ms(&unit).flatten().unwrap_or(60_000).saturating_mul(p.get("interval").and_then(Value::as_i64).unwrap_or(1));
+        return unit_ms(&unit).unwrap_or(60_000).saturating_mul(p.get("interval").and_then(Value::as_i64).unwrap_or(1));
     }
     match (next_run(schedule, 0, now), next_run(schedule, 0, now).and_then(|n| next_run(schedule, 0, n))) {
         (Some(a), Some(b)) => b - a,
@@ -440,17 +452,15 @@ fn data_sources() -> Value {
     }
 }
 
-/// The `user` the plugin keeps with a monitor and its alerts (`User.toXContent`): empty for a
-/// superuser, as without security.
-pub(crate) fn user_doc(user: Option<&Value>) -> Value {
-    let name = user.and_then(|u| u.get("username")).map(Value::to_es_string).unwrap_or_default();
-    let roles = user.and_then(|u| u.get("roles")).cloned().unwrap_or(Value::Arr(vec![]));
-    obj! { "name" => name, "backend_roles" => Value::Arr(vec![]), "roles" => roles, "user_requested_tenant" => Value::Null, "user_requested_tenant_access" => Value::Null, "custom_attribute_names" => Value::Arr(vec![]) }
+/// The `monitor_user` of an alert (`User.toXContent`), always as the plugin writes it without
+/// security: who made a monitor stays in its job record, out of every index a grant can read.
+pub(crate) fn empty_user() -> Value {
+    obj! { "name" => "", "backend_roles" => Value::Arr(vec![]), "roles" => Value::Arr(vec![]), "user_requested_tenant" => Value::Null, "user_requested_tenant_access" => Value::Null, "custom_attribute_names" => Value::Arr(vec![]) }
 }
 
 /// Parses a monitor request body into the stored form (`Monitor.parse`, then the transport
 /// action's defaults). `previous`: the monitor an update replaces.
-pub(crate) fn parse_monitor(body: &Map, previous: Option<&Map>, user: Option<&Value>, now: i64) -> EsResult<Map> {
+pub(crate) fn parse_monitor(body: &Map, previous: Option<&Map>, now: i64) -> EsResult<Map> {
     let name = body.get("name").filter(|v| !v.is_null()).ok_or_else(|| iae("Monitor name is null"))?;
     let sched = schedule(body.get("schedule"))?;
     let monitor_type = body.get("monitor_type").map(Value::to_es_string).unwrap_or_else(|| "query_level_monitor".into());
@@ -468,7 +478,6 @@ pub(crate) fn parse_monitor(body: &Map, previous: Option<&Map>, user: Option<&Va
     m.insert("schema_version".into(), if previous.is_some() { 9 } else { 0 }.into());
     m.insert("name".into(), name.clone());
     m.insert("monitor_type".into(), monitor_type.into());
-    m.insert("user".into(), user_doc(user));
     m.insert("enabled".into(), enabled.into());
     m.insert("enabled_time".into(), enabled_time);
     m.insert("schedule".into(), sched);
@@ -482,13 +491,30 @@ pub(crate) fn parse_monitor(body: &Map, previous: Option<&Map>, user: Option<&Va
     Ok(m)
 }
 
-/// The job record's `next_run` for a stored monitor.
-fn job_next(monitor: &Map, now: i64) -> Option<i64> {
-    if monitor.get("enabled").and_then(Value::as_bool) != Some(true) {
-        return None;
+// ------------------------------------------------------------------------------ job records
+
+/// Who a stored monitor runs as, from its job record ([`JOBS`]): `Ok(Some(user))`, `Ok(None)`
+/// for a superuser creator (recorded as such, never inferred), or why it may not run: no record
+/// (a document the API didn't store), or a document that changed since the API wrote it.
+pub(crate) fn owner(st: &ClusterState, stored: &Stored) -> Result<Option<Value>, String> {
+    let Some(rec) = st.metadata.xpack.get(JOBS, &stored.id) else {
+        return Err(format!("monitor [{}] wasn't stored through the alerting API: put it again", stored.id));
+    };
+    let bound = rec.pointer(&["doc", "seq_no"]).and_then(Value::as_i64) == Some(stored.seq_no) && rec.pointer(&["doc", "primary_term"]).and_then(Value::as_i64) == Some(stored.primary_term);
+    if !bound {
+        return Err(format!("monitor [{}] was changed outside the alerting API: put it again", stored.id));
     }
-    let enabled_time = monitor.get("enabled_time").and_then(Value::as_i64).unwrap_or(now);
-    next_run(monitor.get("schedule")?, enabled_time, now)
+    match rec.get("owner").and_then(Value::as_str) {
+        Some("superuser") => Ok(None),
+        Some("user") => rec.get("user").cloned().map(Some).ok_or_else(|| format!("monitor [{}] has no recorded creator", stored.id)),
+        _ => Err(format!("monitor [{}] has no recorded creator", stored.id)),
+    }
+}
+
+/// When a monitor described by its job record next runs after `after` (none when disabled).
+fn job_next(rec: &Map, after: i64) -> Option<i64> {
+    let enabled_time = rec.get("enabled_time").and_then(Value::as_i64)?;
+    next_run(rec.get("schedule")?, enabled_time, after)
 }
 
 async fn put(ctx: &Ctx<'_>, update: Option<String>) -> EsResult<Reply> {
@@ -499,7 +525,7 @@ async fn put(ctx: &Ctx<'_>, update: Option<String>) -> EsResult<Reply> {
         None => None,
     };
     let user = internal::stored_user(crate::xpack::security::principal(ctx));
-    let monitor = parse_monitor(&body, previous.as_ref().map(|p| &p.monitor), user.as_ref(), now)?;
+    let monitor = parse_monitor(&body, previous.as_ref().map(|p| &p.monitor), now)?;
     ensure_indices(ctx.cluster, now).await?;
     let doc = obj! { "monitor" => Value::Obj(monitor.clone()) };
     let r = match &update {
@@ -515,25 +541,39 @@ async fn put(ctx: &Ctx<'_>, update: Option<String>) -> EsResult<Reply> {
         None => internal::call_system(ctx.cluster, "POST", &format!("/{CONFIG_INDEX}/_doc?refresh=true"), Some(&doc)).await?,
     };
     let id = r.get("_id").map(Value::to_es_string).unwrap_or_default();
-    let next = job_next(&monitor, now);
-    let job_id = id.clone();
+    let seq_no = r.get("_seq_no").and_then(Value::as_i64).unwrap_or(-1);
+    let term = r.get("_primary_term").and_then(Value::as_i64).unwrap_or(0);
     let doc_level = monitor.get("monitor_type").and_then(Value::as_str) == Some("doc_level_monitor");
-    // A document-level monitor reads the documents written after it was stored.
-    let context = if doc_level { Some(run::current_context(ctx.cluster, &monitor)) } else { None };
+    // A document-level monitor reads the documents written after it was stored (an update keeps
+    // its position on the indices it already read).
+    let context = if doc_level { Some(run::initial_context(ctx.cluster, &monitor, &id, now).await) } else { None };
+    let job_id = id.clone();
     ctx.cluster
         .update(move |st| {
-            let mut rec = st.metadata.xpack.get(JOBS, &job_id).and_then(Value::as_object).cloned().unwrap_or_default();
-            rec.shift_remove("next_run");
-            if let Some(n) = next {
+            let old = st.metadata.xpack.get(JOBS, &job_id).and_then(Value::as_object).cloned().unwrap_or_default();
+            // Two puts racing: the record follows the later document.
+            if old.get("doc").and_then(|d| d.get("seq_no")).and_then(Value::as_i64).is_some_and(|s| s > seq_no) {
+                return Ok(());
+            }
+            let mut rec = Map::new();
+            match &user {
+                Some(u) => {
+                    rec.insert("owner".into(), "user".into());
+                    rec.insert("user".into(), u.clone());
+                }
+                None => {
+                    rec.insert("owner".into(), "superuser".into());
+                }
+            }
+            rec.insert("doc".into(), obj! { "seq_no" => seq_no, "primary_term" => term });
+            rec.insert("schedule".into(), monitor.get("schedule").cloned().unwrap_or(Value::Null));
+            if let Some(t) = monitor.get("enabled_time").and_then(Value::as_i64) {
+                rec.insert("enabled_time".into(), t.into());
+            }
+            if let Some(n) = job_next(&rec, now) {
                 rec.insert("next_run".into(), n.into());
             }
-            match user {
-                Some(u) => rec.insert("user".into(), u),
-                None => rec.shift_remove("user"),
-            };
-            if let Some(c) = context
-                && !rec.contains_key("run_context")
-            {
+            if let Some(c) = context {
                 rec.insert("run_context".into(), c);
             }
             store::put(st, JOBS, &job_id, Value::Obj(rec), now).map(|_| ())
@@ -564,7 +604,6 @@ async fn delete(ctx: &Ctx<'_>) -> EsResult<Reply> {
     ctx.cluster
         .update(move |st| {
             store::remove(st, JOBS, &job);
-            let _ = now;
             Ok(())
         })
         .await?;
@@ -573,15 +612,32 @@ async fn delete(ctx: &Ctx<'_>) -> EsResult<Reply> {
     Reply::ok(obj! { "_id" => id, "_version" => r.get("_version").cloned().unwrap_or(Value::from(1)) })
 }
 
+/// The `_search` body keys the plugin's monitor search takes (`SearchSourceBuilder`'s); the
+/// others are refused.
+const SEARCH_KEYS: [&str; 13] = ["query", "from", "size", "sort", "track_total_hits", "search_after", "timeout", "terminate_after", "min_score", "version", "seq_no_primary_term", "_source", "aggregations"];
+
 /// `_search`: the request's query over the config index's monitors (never its other documents),
-/// each hit's `_source` the monitor as `GET` prints it.
+/// each hit's `_source` the monitor as `GET` prints it. The search runs with the cluster's
+/// authority over that one index, so a body that would read anything else (a terms lookup,
+/// `more_like_this` items, `percolate` by id, a `wrapper`) is refused. Monitors keep no creator
+/// in the index, so nothing here can show who made them.
 async fn search(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let mut body = ctx.body_map()?.unwrap_or_default();
+    if let Some(aggs) = body.shift_remove("aggs") {
+        body.insert("aggregations".into(), aggs);
+    }
+    if let Some(k) = body.keys().find(|k| !SEARCH_KEYS.contains(&k.as_str())) {
+        return Err(EsError::illegal_argument(format!("[{k}] is not supported in a monitor search")));
+    }
     let query = body.shift_remove("query").unwrap_or_else(|| obj! { "match_all" => obj! {} });
     body.shift_remove("_source");
     body.insert("query".into(), obj! { "bool" => obj! { "must" => crate::arr![query], "filter" => crate::arr![obj! { "exists" => obj! { "field" => "monitor" } }] } });
     body.insert("seq_no_primary_term".into(), Value::Bool(true));
     body.insert("version".into(), Value::Bool(true));
+    let parsed = crate::search_source::SearchSource::parse(&Value::Obj(body.clone()), None)?;
+    if crate::search::source_reads_other_documents(&parsed) {
+        return Err(EsError::illegal_argument("a monitor search may only read monitors"));
+    }
     if !ctx.state().metadata.indices.contains_key(CONFIG_INDEX) {
         ensure_indices(ctx.cluster, ctx.now_ms).await?;
     }
@@ -610,22 +666,102 @@ async fn search(ctx: &Ctx<'_>) -> EsResult<Reply> {
 
 // ------------------------------------------------------------------------------ scheduling
 
+/// Monitors running at once on one cluster, past which due ones wait for the next pass.
+const MAX_RUNNING: usize = 4;
+/// The longest a monitor that keeps failing waits between runs.
+const MAX_BACKOFF_MS: i64 = 3_600_000;
+
+/// Monitors running right now, each a task of its own off the job loop (the host keeps the
+/// cluster loaded meanwhile, [`Runs::busy`]).
+#[derive(Default)]
+pub struct Runs {
+    running: parking_lot::Mutex<std::collections::HashSet<String>>,
+    finished: tokio::sync::Notify,
+}
+
+impl Runs {
+    pub fn busy(&self) -> bool {
+        !self.running.lock().is_empty()
+    }
+
+    fn begin(&self, id: &str) -> bool {
+        let mut r = self.running.lock();
+        r.len() < MAX_RUNNING && r.insert(id.to_string())
+    }
+
+    fn end(&self, id: &str) {
+        self.running.lock().remove(id);
+        self.finished.notify_waiters();
+    }
+
+    /// Waits until no monitor runs.
+    pub async fn settled(&self) {
+        loop {
+            let done = self.finished.notified();
+            tokio::pin!(done);
+            done.as_mut().enable();
+            if !self.busy() {
+                return;
+            }
+            done.await;
+        }
+    }
+}
+
 /// When the next enabled monitor runs (the cluster's job scheduler sleeps until then).
 pub fn next_due(st: &ClusterState) -> Option<i64> {
     st.metadata.xpack.iter(JOBS).filter_map(|(_, j)| j.get("next_run").and_then(Value::as_i64)).min()
 }
 
-/// Runs every monitor that is due (the job scheduler's turn). Returns how many ran.
+/// Starts every monitor that is due (the job scheduler's turn), each on a task of its own: its
+/// next run is set first, so a run that fails (or never finishes) doesn't make it due again at
+/// once. Returns how many started.
 pub async fn run_due(cluster: &Cluster, now: i64) -> usize {
-    let due: Vec<(String, i64)> = cluster.state().metadata.xpack.iter(JOBS).filter_map(|(id, j)| j.get("next_run").and_then(Value::as_i64).filter(|t| *t <= now).map(|t| (id.clone(), t))).collect();
-    for (id, at) in &due {
-        run::scheduled(cluster, id, *at, now).await;
+    let runs = &cluster.xpack.alerting_runs;
+    let due: Vec<(String, i64)> = cluster
+        .state()
+        .metadata
+        .xpack
+        .iter(JOBS)
+        .filter_map(|(id, j)| j.get("next_run").and_then(Value::as_i64).filter(|t| *t <= now).map(|t| (id.clone(), t)))
+        .collect();
+    let mut started = 0;
+    for (id, at) in due {
+        if !runs.begin(&id) {
+            continue;
+        }
+        if advance(cluster, &id, at, now).await.is_err() {
+            runs.end(&id);
+            continue;
+        }
+        started += 1;
+        match cluster.handle() {
+            Some(c) => {
+                tokio::spawn(async move {
+                    struct Slot(std::sync::Arc<Cluster>, String);
+                    impl Drop for Slot {
+                        fn drop(&mut self) {
+                            self.0.xpack.alerting_runs.end(&self.1);
+                        }
+                    }
+                    let slot = Slot(c.clone(), id.clone());
+                    let _ = tokio::spawn(async move { run::scheduled(&c, &id, now).await }).await;
+                    drop(slot);
+                });
+            }
+            // A cluster not shared behind a handle (tests): run here.
+            None => {
+                run::scheduled(cluster, &id, now).await;
+                runs.end(&id);
+            }
+        }
     }
-    due.len()
+    started
 }
 
-/// Moves a monitor's `next_run` past a run that was due at `due` (unless an update moved it).
-pub(crate) async fn advance(cluster: &Cluster, id: &str, due: i64, next: Option<i64>, now: i64) -> EsResult<()> {
+/// Sets a due monitor's next run (unless an update moved it meanwhile): its schedule's next
+/// time after `now`, later while its last runs failed (doubling, up to an hour).
+async fn advance(cluster: &Cluster, id: &str, due: i64, now: i64) -> EsResult<()> {
     let id = id.to_string();
     cluster
         .update(move |st| {
@@ -634,10 +770,45 @@ pub(crate) async fn advance(cluster: &Cluster, id: &str, due: i64, next: Option<
                 return Ok(());
             }
             rec.shift_remove("next_run");
-            if let Some(n) = next {
+            if let Some(mut n) = job_next(&rec, now) {
+                let failures = rec.get("failures").and_then(Value::as_i64).unwrap_or(0).clamp(0, 20);
+                if failures > 0 {
+                    let gap = (n - now).max(60_000);
+                    n = n.max(now + gap.saturating_mul(1 << failures).min(MAX_BACKOFF_MS));
+                }
                 rec.insert("next_run".into(), n.into());
             }
             store::put(st, JOBS, &id, Value::Obj(rec), now).map(|_| ())
         })
         .await
+}
+
+/// Records how a scheduled run ended on the monitor's job record (`failures`, `last_error`), and a
+/// document-level monitor's new position when it moved.
+pub(crate) async fn finished(cluster: &Cluster, id: &str, error: Option<String>, context: Option<Value>, now: i64) {
+    let id = id.to_string();
+    let _ = cluster
+        .update(move |st| {
+            let Some(Value::Obj(mut rec)) = st.metadata.xpack.get(JOBS, &id).cloned() else { return Ok(()) };
+            let before = rec.clone();
+            match &error {
+                Some(e) => {
+                    let n = rec.get("failures").and_then(Value::as_i64).unwrap_or(0) + 1;
+                    rec.insert("failures".into(), n.into());
+                    rec.insert("last_error".into(), e.clone().into());
+                }
+                None => {
+                    rec.shift_remove("failures");
+                    rec.shift_remove("last_error");
+                }
+            }
+            if let Some(c) = context {
+                rec.insert("run_context".into(), c);
+            }
+            if rec == before {
+                return Ok(());
+            }
+            store::put(st, JOBS, &id, Value::Obj(rec), now).map(|_| ())
+        })
+        .await;
 }

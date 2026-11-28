@@ -103,12 +103,43 @@ pub(crate) fn new_alert(n: New<'_>) -> Map {
     m
 }
 
-/// A monitor's alerts in the active alerts index.
+/// How many alerts one search page reads.
+const PAGE: i64 = 1_000;
+
+/// A monitor's alerts in the active alerts index (every page; a monitor keeps at most
+/// [`super::run::MAX_ACTIVE`] of them, so this is bounded).
 pub(crate) async fn active(cluster: &Cluster, monitor_id: &str) -> EsResult<Vec<Stored>> {
     if !cluster.state().metadata.indices.contains_key(ALERTS_INDEX) {
         return Ok(Vec::new());
     }
-    let body = obj! { "size" => 10_000, "version" => true, "query" => obj! { "term" => obj! { "monitor_id" => monitor_id } }, "sort" => crate::arr![obj! { "start_time" => "asc" }] };
+    let mut out: Vec<Stored> = Vec::new();
+    let mut after: Option<Value> = None;
+    loop {
+        let mut body = obj! { "size" => PAGE, "version" => true, "query" => obj! { "term" => obj! { "monitor_id" => monitor_id } }, "sort" => crate::arr![obj! { "start_time" => "asc" }, obj! { "id" => "asc" }] };
+        if let (Some(a), Value::Obj(m)) = (&after, &mut body) {
+            m.insert("search_after".into(), a.clone());
+        }
+        let r = internal::call_system(cluster, "POST", &format!("/{ALERTS_INDEX}/_search?routing={}", enc(monitor_id)), Some(&body)).await?;
+        let page = hits(&r);
+        let last = r.pointer(&["hits", "hits"]).and_then(Value::as_array).and_then(|h| h.last()).and_then(|h| h.get("sort")).cloned();
+        let full = page.len() as i64 == PAGE;
+        out.extend(page);
+        match (full, last) {
+            (true, Some(l)) => after = Some(l),
+            _ => return Ok(out),
+        }
+    }
+}
+
+/// Some of a monitor's active alerts, by id.
+async fn by_ids(cluster: &Cluster, monitor_id: &str, ids: &[String]) -> EsResult<Vec<Stored>> {
+    if ids.is_empty() || !cluster.state().metadata.indices.contains_key(ALERTS_INDEX) {
+        return Ok(Vec::new());
+    }
+    let body = obj! {
+        "size" => ids.len(), "version" => true,
+        "query" => obj! { "bool" => obj! { "filter" => crate::arr![obj! { "term" => obj! { "monitor_id" => monitor_id } }, obj! { "ids" => obj! { "values" => Value::Arr(ids.iter().map(Value::from).collect()) } }] } },
+    };
     let r = internal::call_system(cluster, "POST", &format!("/{ALERTS_INDEX}/_search?routing={}", enc(monitor_id)), Some(&body)).await?;
     Ok(hits(&r))
 }
@@ -128,40 +159,76 @@ fn hits(r: &Value) -> Vec<Stored> {
         .collect()
 }
 
-/// Writes an alert to the active index (a new one gets an id; the `id` field holds it).
-pub(crate) async fn save(cluster: &Cluster, id: Option<&str>, mut alert: Map) -> EsResult<String> {
-    let monitor_id = alert.get("monitor_id").map(Value::to_es_string).unwrap_or_default();
-    let id = id.map(str::to_string).unwrap_or_else(|| {
-        // Document-level alerts are named by a random UUID, the others by an index id.
-        if alert.get("related_doc_ids").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) { super::run::random_uuid() } else { crate::meta::names::time_based_id() }
-    });
-    alert.insert("id".into(), id.clone().into());
-    internal::call_system(cluster, "PUT", &format!("/{ALERTS_INDEX}/_doc/{}?routing={}&refresh=true", enc(&id), enc(&monitor_id)), Some(&Value::Obj(alert))).await?;
-    Ok(id)
+/// A new alert's id: document-level alerts are named by a random UUID, the others by an index id.
+pub(crate) fn new_id(alert: &Map) -> String {
+    if alert.get("related_doc_ids").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) { super::run::random_uuid() } else { crate::meta::names::time_based_id() }
 }
 
-/// Moves an alert to the history (it completed, or its monitor went).
-pub(crate) async fn to_history(cluster: &Cluster, id: &str, alert: Map, now: i64) -> EsResult<()> {
-    super::ensure_history(cluster, now).await?;
-    let monitor_id = alert.get("monitor_id").map(Value::to_es_string).unwrap_or_default();
-    let routing = enc(&monitor_id);
-    internal::call_system(cluster, "PUT", &format!("/{HISTORY_WRITE}/_doc/{}?routing={routing}&refresh=true", enc(id)), Some(&Value::Obj(alert))).await?;
-    match internal::call_system(cluster, "DELETE", &format!("/{ALERTS_INDEX}/_doc/{}?routing={routing}&refresh=true", enc(id)), None).await {
-        Ok(_) => Ok(()),
-        Err(e) if e.status == 404 => Ok(()),
-        Err(e) => Err(e),
+/// One `_bulk` of alert writes into `index`, refreshed (each alert's `id` field set to its id).
+async fn bulk(cluster: &Cluster, index: &str, alerts: Vec<(String, Map)>) -> EsResult<()> {
+    if alerts.is_empty() {
+        return Ok(());
     }
+    let mut body = String::new();
+    for (id, mut a) in alerts {
+        let routing = a.get("monitor_id").map(Value::to_es_string).unwrap_or_default();
+        a.insert("id".into(), id.clone().into());
+        body.push_str(&obj! { "index" => obj! { "_index" => index, "_id" => id, "routing" => routing } }.to_json());
+        body.push('\n');
+        body.push_str(&Value::Obj(a).to_json());
+        body.push('\n');
+    }
+    let r = internal::call_ndjson_system(cluster, "/_bulk?refresh=true", body).await?;
+    bulk_errors(&r)
+}
+
+fn bulk_errors(r: &Value) -> EsResult<()> {
+    if r.get("errors").and_then(Value::as_bool) != Some(true) {
+        return Ok(());
+    }
+    let first = r.get("items").and_then(Value::as_array).into_iter().flatten().filter_map(|i| i.as_object()?.values().next()?.get("error")).next();
+    let reason = first.and_then(|e| e.get("reason")).map(Value::to_es_string).unwrap_or_else(|| "an alert write failed".into());
+    Err(EsError::illegal_state(format!("saving alerts failed: {reason}")))
+}
+
+/// Writes alerts to the active index in one refreshed `_bulk` (each `id` field set).
+pub(crate) async fn save_many(cluster: &Cluster, alerts: Vec<(String, Map)>) -> EsResult<()> {
+    bulk(cluster, ALERTS_INDEX, alerts).await
+}
+
+/// Moves alerts to the history (they completed, or their monitor went): written there, then
+/// removed from the active index.
+pub(crate) async fn to_history_many(cluster: &Cluster, alerts: Vec<(String, Map)>, now: i64) -> EsResult<()> {
+    if alerts.is_empty() {
+        return Ok(());
+    }
+    super::ensure_history(cluster, now).await?;
+    let mut deletes = String::new();
+    for (id, a) in &alerts {
+        let routing = a.get("monitor_id").map(Value::to_es_string).unwrap_or_default();
+        deletes.push_str(&obj! { "delete" => obj! { "_index" => ALERTS_INDEX, "_id" => id.clone(), "routing" => routing } }.to_json());
+        deletes.push('\n');
+    }
+    bulk(cluster, HISTORY_WRITE, alerts).await?;
+    let r = internal::call_ndjson_system(cluster, "/_bulk?refresh=true", deletes).await?;
+    // An alert already gone from the active index is fine.
+    let failed = r.get("items").and_then(Value::as_array).into_iter().flatten().filter_map(|i| i.get("delete")).any(|d| d.get("error").is_some() && d.get("status").and_then(Value::as_i64) != Some(404));
+    if failed { bulk_errors(&r) } else { Ok(()) }
 }
 
 /// A deleted monitor's alerts: moved to the history as `DELETED`.
 pub(crate) async fn retire_monitor(cluster: &Cluster, monitor_id: &str, now: i64) -> EsResult<()> {
-    for a in active(cluster, monitor_id).await? {
-        let mut alert = a.alert;
-        alert.insert("state".into(), "DELETED".into());
-        alert.insert("version".into(), a.version.into());
-        to_history(cluster, &a.id, alert, now).await?;
-    }
-    Ok(())
+    let moved = active(cluster, monitor_id)
+        .await?
+        .into_iter()
+        .map(|a| {
+            let mut alert = a.alert;
+            alert.insert("state".into(), "DELETED".into());
+            alert.insert("version".into(), a.version.into());
+            (a.id, alert)
+        })
+        .collect();
+    to_history_many(cluster, moved, now).await
 }
 
 /// An alert as the alerts API prints it: its document's version, no `monitor_user`.
@@ -216,7 +283,7 @@ pub async fn acknowledge(ctx: &Ctx<'_>) -> EsResult<Reply> {
     if super::read(ctx.cluster, &monitor_id).await?.is_none() {
         return Err(alerting(500, "org.opensearch.ResourceNotFoundException", format!("No monitor found with id [{monitor_id}]")));
     }
-    let found = active(ctx.cluster, &monitor_id).await?;
+    let found = by_ids(ctx.cluster, &monitor_id, &ids).await?;
     let (mut success, mut failed) = (Vec::new(), Vec::new());
     for id in &ids {
         let reason = match found.iter().find(|a| &a.id == id) {
@@ -227,7 +294,7 @@ pub async fn acknowledge(ctx: &Ctx<'_>) -> EsResult<Reply> {
                 let mut alert = a.alert.clone();
                 alert.insert("state".into(), "ACKNOWLEDGED".into());
                 alert.insert("acknowledged_time".into(), ctx.now_ms.into());
-                save(ctx.cluster, Some(id), alert).await?;
+                save_many(ctx.cluster, vec![(id.clone(), alert)]).await?;
                 success.push(Value::from(id.clone()));
                 None
             }

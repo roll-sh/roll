@@ -6,8 +6,10 @@
 //! A configuration is kept in the cluster metadata (family [`CONFIGS`]), not in the plugin's
 //! `.opensearch-notifications-config` index: its URL and header values are a channel's
 //! credentials (a Slack or Chime webhook carries its token in the URL), so they are sealed at rest
-//! ([`crate::seal`]) and opened only to send a message or to answer the configuration's own `GET`,
-//! as the plugin answers it.
+//! ([`crate::seal`], settled on branches like watches' secrets) and opened only to send a message.
+//! Unlike the plugin, no answer prints them: `GET` shows a URL as its scheme, host and port with
+//! the rest [`REDACTED`], and header values redacted. An update that sends a redacted value back
+//! keeps the stored one while the URL still names the same scheme, host and port.
 //!
 //! **Sending.** `webhook`, `slack`, `chime` and `microsoft_teams` channels send; the URL is a
 //! tenant's choice, so it goes through the node's egress check like a watch's webhook
@@ -27,7 +29,11 @@ pub const CONFIGS: &str = "notifications.config";
 /// Lifts the private-address check for channels (local development and tests only).
 pub const ALLOW_PRIVATE: &str = "roll.notifications.allow_private_hosts";
 /// The sealed values' kind.
-const SEAL_KIND: &str = "notifications.channel";
+pub(crate) const SEAL_KIND: &str = "notifications.channel";
+/// What answers print in place of a channel's secrets (Watcher's mark).
+pub const REDACTED: &str = crate::xpack::watcher::http::REDACTED;
+/// How much of a remote's answer a delivery status keeps.
+const MAX_STATUS_TEXT: usize = 2048;
 
 /// `ConfigType`'s values the plugin accepts, in `features`' order.
 const TYPES: [&str; 9] = ["slack", "chime", "microsoft_teams", "webhook", "email", "sns", "ses_account", "smtp_account", "email_group"];
@@ -139,7 +145,7 @@ fn validate(config: &Map) -> EsResult<Map> {
 }
 
 /// The secret strings of a configuration: its URL and header values.
-fn each_secret(config: &mut Map, f: &mut dyn FnMut(&mut String) -> EsResult<()>) -> EsResult<()> {
+pub(crate) fn each_secret(config: &mut Map, f: &mut dyn FnMut(&mut String) -> EsResult<()>) -> EsResult<()> {
     let ty = config.get("config_type").and_then(Value::as_str).unwrap_or_default().to_string();
     let Some(Value::Obj(d)) = config.get_mut(&ty) else { return Ok(()) };
     if let Some(Value::Str(u)) = d.get_mut("url") {
@@ -175,8 +181,14 @@ fn opened(cluster: &Cluster, mut config: Map) -> EsResult<Map> {
 
 async fn put(ctx: &Ctx<'_>, update: Option<String>) -> EsResult<Reply> {
     let body = ctx.body_map()?.unwrap_or_default();
-    let Some(Value::Obj(config)) = body.get("config") else { return Err(EsError::illegal_argument("config field absent")) };
-    let config = sealed(ctx.cluster, validate(config)?)?;
+    let Some(Value::Obj(given)) = body.get("config") else { return Err(EsError::illegal_argument("config field absent")) };
+    let mut given = given.clone();
+    if let Some(id) = &update
+        && let Some(Value::Obj(stored)) = ctx.state().metadata.xpack.get(CONFIGS, id).and_then(|r| r.get("config")).cloned()
+    {
+        keep_redacted(ctx.cluster, &mut given, &stored)?;
+    }
+    let config = sealed(ctx.cluster, validate(&given)?)?;
     let id = match &update {
         Some(id) => id.clone(),
         None => body.get("config_id").map(Value::to_es_string).filter(|s| !s.is_empty()).unwrap_or_else(crate::meta::names::time_based_id),
@@ -199,13 +211,76 @@ async fn put(ctx: &Ctx<'_>, update: Option<String>) -> EsResult<Reply> {
     Reply::ok(obj! { "config_id" => out })
 }
 
-/// A stored configuration as `GET` prints it (its secrets opened).
-fn shown(cluster: &Cluster, rec: &Value) -> EsResult<Value> {
-    let mut r = rec.as_object().cloned().unwrap_or_default();
-    if let Some(Value::Obj(c)) = r.shift_remove("config") {
-        r.insert("config".into(), Value::Obj(opened(cluster, c)?));
+/// A channel URL as answers print it: its scheme, host and port, the rest (where webhooks keep
+/// their tokens) redacted.
+fn shown_url(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(u) if u.host_str().is_some() => {
+            let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+            format!("{}://{}{port}/{REDACTED}", u.scheme(), u.host_str().unwrap_or_default())
+        }
+        _ => REDACTED.to_string(),
     }
-    Ok(Value::Obj(r))
+}
+
+/// A stored configuration as answers print it: its URL [`shown_url`], its header values
+/// redacted. A value that can't be opened here (a branch's copy of its parent's) is redacted
+/// whole; it never fails the listing.
+fn shown(cluster: &Cluster, rec: &Value) -> Value {
+    let mut r = rec.as_object().cloned().unwrap_or_default();
+    let Some(Value::Obj(mut c)) = r.shift_remove("config") else { return Value::Obj(r) };
+    let kind = crate::seal::bind(cluster, SEAL_KIND);
+    let ty = c.get("config_type").and_then(Value::as_str).unwrap_or_default().to_string();
+    if let Some(Value::Obj(d)) = c.get_mut(&ty) {
+        if let Some(Value::Str(u)) = d.get_mut("url") {
+            *u = crate::seal::open(cluster, &kind, u).map(|plain| shown_url(&plain)).unwrap_or_else(|_| REDACTED.to_string());
+        }
+        if let Some(Value::Obj(h)) = d.get_mut("header_params") {
+            for v in h.values_mut() {
+                *v = Value::from(REDACTED);
+            }
+        }
+    }
+    r.insert("config".into(), Value::Obj(c));
+    Value::Obj(r)
+}
+
+/// An update's redacted values ([`shown`]) given back: the stored ones, while the URL still names
+/// the same scheme, host and port. Elsewhere a redacted value is refused (it would send the
+/// stored secret to another place).
+fn keep_redacted(cluster: &Cluster, given: &mut Map, stored: &Map) -> EsResult<()> {
+    let ty = given.get("config_type").and_then(Value::as_str).unwrap_or_default().to_string();
+    if stored.get("config_type").and_then(Value::as_str) != Some(ty.as_str()) {
+        return Ok(());
+    }
+    let kind = crate::seal::bind(cluster, SEAL_KIND);
+    let old = stored.get(&ty).and_then(Value::as_object).cloned().unwrap_or_default();
+    let old_url = old.get("url").and_then(Value::as_str).and_then(|u| crate::seal::open(cluster, &kind, u).ok());
+    let Some(Value::Obj(d)) = given.get_mut(&ty) else { return Ok(()) };
+    let refused = |field: &str| EsError::illegal_argument(format!("found redacted value in field [{field}]: give the secret again for a new host"));
+    let given_url = d.get("url").and_then(Value::as_str).unwrap_or_default().to_string();
+    let same_place = old_url.as_deref().is_some_and(|o| shown_url(o) == shown_url(&given_url));
+    if given_url.contains(REDACTED) {
+        match (&old_url, same_place) {
+            (Some(o), true) => {
+                d.insert("url".into(), Value::from(o.clone()));
+            }
+            _ => return Err(refused("url")),
+        }
+    }
+    if let Some(Value::Obj(h)) = d.get_mut("header_params") {
+        for (name, v) in h.iter_mut() {
+            if v.as_str() != Some(REDACTED) {
+                continue;
+            }
+            let kept = old.get("header_params").and_then(|o| o.get(name)).and_then(Value::as_str).and_then(|x| crate::seal::open(cluster, &kind, x).ok());
+            match (kept, same_place) {
+                (Some(x), true) => *v = Value::from(x),
+                _ => return Err(refused(&format!("header_params.{name}"))),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn matching<'a>(ctx: &Ctx, st: &'a crate::meta::ClusterState) -> Vec<(&'a String, &'a Value)> {
@@ -248,7 +323,7 @@ fn get_configs(ctx: &Ctx, one: Option<&str>) -> EsResult<Reply> {
     let from = ctx.int_param("from_index", 0)?.max(0) as usize;
     let size = ctx.int_param("max_items", 100)?.max(0) as usize;
     let total = rows.len();
-    let list = rows.into_iter().skip(from).take(size).map(|(_, r)| shown(ctx.cluster, r)).collect::<EsResult<Vec<_>>>()?;
+    let list: Vec<Value> = rows.into_iter().skip(from).take(size).map(|(_, r)| shown(ctx.cluster, r)).collect();
     Reply::ok(obj! { "start_index" => from, "total_hits" => total, "total_hit_relation" => "eq", "config_list" => Value::Arr(list) })
 }
 
@@ -369,9 +444,21 @@ pub async fn send(cluster: &Cluster, id: &str, subject: &str, message: &str) -> 
     }
     let event = obj! {
         "event_source" => obj! { "title" => subject, "reference_id" => id, "severity" => "info", "tags" => Value::Arr(vec![]) },
-        "status_list" => crate::arr![status_entry(id, &ty, &name, resp.status, &resp.body)],
+        "status_list" => crate::arr![status_entry(id, &ty, &name, resp.status, &bounded(&resp.body))],
     };
     Ok(event.to_json())
+}
+
+/// A remote's answer as a delivery status keeps it (its first [`MAX_STATUS_TEXT`] bytes).
+fn bounded(text: &str) -> String {
+    if text.len() <= MAX_STATUS_TEXT {
+        return text.to_string();
+    }
+    let mut end = MAX_STATUS_TEXT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
 }
 
 fn http_reason(code: u16) -> &'static str {
