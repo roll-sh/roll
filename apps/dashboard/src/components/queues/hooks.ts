@@ -1,7 +1,7 @@
 import type { MarkState } from "@roll/brand";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage, OfflineError } from "@/lib/queues-api";
-import { useMarkState } from "../mark-state";
+import { useMarkBusy, useMarkState } from "../mark-state";
 
 export const POLL_MS = 5000;
 
@@ -129,26 +129,9 @@ export function useAction() {
   return { busy, error, setError, run };
 }
 
-/** Puts the shared mark into `thinking` while the first load of a page is in flight. */
+/** The shared mark thinks while the first load of a page is in flight (components/loading.tsx's rule). */
 export function useLoadingMark(loading: boolean) {
-  const { state, setState } = useMarkState();
-  const stateRef = useRef(state);
-  useEffect(() => {
-    stateRef.current = state;
-  }, [state]);
-  useEffect(() => {
-    if (loading) {
-      if (stateRef.current === "idle") setState("thinking");
-    } else if (stateRef.current === "thinking") {
-      setState("idle");
-    }
-  }, [loading, setState]);
-  useEffect(
-    () => () => {
-      if (stateRef.current === "thinking") setState("idle");
-    },
-    [setState],
-  );
+  useMarkBusy(loading);
 }
 
 export function useCopy() {

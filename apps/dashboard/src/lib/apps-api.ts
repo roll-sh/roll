@@ -237,6 +237,8 @@ export interface Run {
   rebuild_on_base?: boolean;
   /** A web service's page loaded before a deploy keeps talking to the deployment that served it, for a day (`x-deployment-id`, `?dpl=`, or the `__roll_dpl` cookie). */
   skew_protection?: boolean;
+  /** Continuous profiling: the language's profiler (Node, Python) built in and started with the instances, which push CPU and heap profiles to roll. */
+  profiling?: boolean;
   /** At max_instances with every instance at its concurrency, a request waits this long (1–60 s) for a slot, then gets a 429; unset, the least busy takes it past its concurrency. */
   queue_s?: number;
   /** A deploy whose image has a known vulnerability this severe or worse fails before it goes live (a rollback never does). */
@@ -991,6 +993,8 @@ export interface Plan {
   next_cache?: boolean;
   /** Its Node build writes source maps: it starts with `--enable-source-maps`. */
   source_maps?: boolean;
+  /** The profiler the build added (`run.profiling`). */
+  profiler?: "node" | "python";
 }
 
 export interface RootCandidate {
@@ -1169,6 +1173,8 @@ export interface Link {
   access?: "read" | "append";
   /** A credential of its own, which {@link appsApi.rotateLink} replaces. */
   rotates?: true;
+  /** Its earlier credentials (a rotation's) still waiting to be revoked: how many. */
+  revoking?: number;
 }
 
 /** A link's rotation: the redeploys it made, and the environments that keep the old credential until their next deploy. */
@@ -1306,6 +1312,29 @@ export interface AppMetrics {
   step_minutes: number;
   series: AppSeries[];
   cut: boolean;
+}
+
+/** A merged profile's frame: its own value and its subtree's, callees largest first. */
+export interface ProfileFrame {
+  name: string;
+  self: number;
+  total: number;
+  children: ProfileFrame[];
+}
+export type ProfileType = "cpu" | "heap";
+/** The profiles an environment's instances pushed (`run.profiling`), merged: a flamegraph from `root` (at most 1,000 frames named, the rest of each frame's callees one `other`). CPU time is added up over them; heap is their average snapshot (one instance's memory in use). */
+export interface Profiles {
+  type: ProfileType;
+  /** CPU nanoseconds over the profiles merged, or bytes in use in their average snapshot. */
+  unit: "nanoseconds" | "bytes";
+  minutes: number;
+  deployment: string | null;
+  /** How many profiles it merged. */
+  profiles: number;
+  /** The deployments the window has profiles of (whichever one was asked for), each one's count. */
+  deployments: { deployment: string; profiles: number }[];
+  cut: boolean;
+  flamegraph: ProfileFrame;
 }
 
 /** A file `POST /v1/apps/import` reads: roll's own, Compose, or another platform's (Heroku's
@@ -1547,6 +1576,8 @@ export interface OpenAlert {
   /** The opening message's title. */
   about: string;
   opened_at: number;
+  /** Closed (only on one read by id: the list is of open ones). */
+  closed_at?: number;
   acked: { by: string; at: number } | null;
   escalated_at: number | null;
 }
@@ -1594,6 +1625,8 @@ export type NotifyEvent =
   | "deploy.vulnerable"
   | "alert.slo"
   | "alert.csp"
+  /** A rotated link's old credential still not revoked after an hour of tries. */
+  | "link.revoke_failed"
   /** Every `audit.*` entry: who changed what (never paged). */
   | "audit";
 
@@ -1863,6 +1896,7 @@ export const appsApi = {
   updateNotifyTarget: (project: string, id: string, body: { events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation | null }) =>
     call<NotifyTarget>("PATCH", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`, body),
   alerts: (project: string) => call<OpenAlert[]>("GET", `/v1/apps/projects/${enc(project)}/alerts`),
+  alert: (project: string, id: string) => call<OpenAlert>("GET", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}`),
   ackAlert: (project: string, id: string) => call<OpenAlert>("POST", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}/ack`),
   removeNotifyTarget: (project: string, id: string) => call<null>("DELETE", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`),
   testNotifyTarget: (project: string, id: string) => call<{ ok: boolean; code: number | null; error: string | null }>("POST", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}/test`),
@@ -2024,6 +2058,8 @@ export const appsApi = {
   errors: (id: string, e: string, minutes = 1440) => call<{ minutes: number; groups: ErrorGroup[]; scanned: number; cut: boolean }>("GET", `${env(id, e)}/errors${qs({ minutes })}`),
   appMetrics: (id: string, e: string, minutes = 60) => call<AppMetrics>("GET", `${env(id, e)}/app-metrics${qs({ minutes })}`),
   traces: (id: string, e: string, minutes = 60) => call<{ minutes: number; traces: TraceSummary[]; cut: boolean }>("GET", `${env(id, e)}/traces${qs({ minutes })}`),
+  /** The environment's merged profile (`run.profiling`): one deployment's, or all. */
+  profiles: (id: string, e: string, type: ProfileType = "cpu", minutes = 60, deployment?: string) => call<Profiles>("GET", `${env(id, e)}/profiles${qs({ type, minutes, deployment })}`),
   trace: (id: string, e: string, trace: string) => call<{ trace: string; spans: Span[] }>("GET", `${env(id, e)}/traces/${enc(trace)}`),
   usage: (id: string, e: string, days = 30) => call<Usage>("GET", `${env(id, e)}/usage${qs({ days })}`),
 

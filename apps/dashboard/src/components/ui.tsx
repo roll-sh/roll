@@ -2,6 +2,8 @@ import { DotField, HorizonMark } from "@roll/brand";
 import { Check, Copy, Eye, EyeOff } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { ROLL_API } from "@/lib/roll-api";
+import { SkeletonLines, SkeletonList, SkeletonPage } from "./loading";
+import { useMarkBusy } from "./mark-state";
 
 /** Shared building blocks of the dashboard pages (Postgres, Redis). */
 
@@ -114,18 +116,28 @@ export function ErrorNote({ error }: { error: string | null }) {
   );
 }
 
-export function Connecting() {
+/**
+ * A page's content while its first answer is on the way: the shared skeleton (components/loading.tsx)
+ * in the content's shape, faded in only if the wait passes 150 ms, with the marks thinking.
+ * `shape`: `rows` a list panel (the default); `list` a product's figures and list (Redis, NoSQL,
+ * search); `detail` one database's page; `lines` rows inside a panel or form that's already drawn.
+ */
+export function Connecting({ rows = 3, shape = "rows" }: { rows?: number; shape?: "rows" | "list" | "detail" | "lines" }) {
+  useMarkBusy(true);
   return (
-    <p className="mt-10 text-[13px] text-subtle">
-      <span className="shimmer">Connecting to rolld…</span>
-    </p>
+    <div aria-busy="true" className={`skeleton-in ${shape === "lines" ? "" : shape === "detail" ? "mt-2" : "mt-6"}`}>
+      <span className="sr-only" role="status">
+        Loading
+      </span>
+      {shape === "lines" ? <SkeletonLines rows={rows} /> : shape === "rows" ? <SkeletonList rows={rows} /> : <SkeletonPage shape={shape} />}
+    </div>
   );
 }
 
 /** A quiet hero panel over the dot field, for empty and offline states. */
 export function EmptyPanel({ children }: { children: ReactNode }) {
   return (
-    <section className="relative isolate mt-6 overflow-hidden rounded-xl border border-line bg-panel">
+    <section className="arrive relative isolate mt-6 overflow-hidden rounded-xl border border-line bg-panel">
       <DotField spacing={18} radius={90} className="-z-10 text-fg" />
       <div className="flex flex-col items-start gap-3 p-8">{children}</div>
     </section>

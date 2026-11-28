@@ -90,6 +90,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/projects/{project}/notifications/{nid}/deliveries", get(deliveries))
         .route("/v1/apps/projects/{project}/notifications/{nid}/deliveries/{did}/redeliver", post(redeliver))
         .route("/v1/apps/projects/{project}/alerts", get(alerts))
+        .route("/v1/apps/projects/{project}/alerts/{aid}", get(alert))
         .route("/v1/apps/projects/{project}/alerts/{aid}/ack", post(ack_alert))
         .route("/v1/apps/services/{id}/registry", put(put_registry).delete(delete_registry))
         .route("/v1/apps/services/{id}/deploys", get(service_deploys))
@@ -153,6 +154,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/forms/{{form}}/submissions"), get(form_submissions))
         .route(&format!("{env}/forms/{{form}}/submissions/{{sub}}"), axum::routing::delete(delete_form_submission))
         .route(&format!("{env}/traces"), get(traces))
+        .route(&format!("{env}/profiles"), get(profiles))
         .route(&format!("{env}/traces/{{trace}}"), get(trace))
         .route(&format!("{env}/usage"), get(usage))
         .route(&format!("{env}/runs"), get(runs).post(run_now))
@@ -641,10 +643,8 @@ async fn put_link(State(apps): S, Path((id, kind, r)): Path<(String, String, Str
 /// A new credential for the link, its environments redeployed with it, the old one revoked once
 /// nothing runs with it (`rotate.rs`). 202 while a redeploy is still going.
 async fn rotate_link(State(apps): S, Path((id, kind, r)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
+    // Audited by the rotation itself, once the swap commits.
     let rot = apps.rotate_link(&id, &kind, &r, if b.is_empty() { json!({}) } else { body(&b)? }, actor(&ext)).await?;
-    // Which environments, never a value.
-    let envs: Vec<&str> = rot.deployments.iter().map(|d| d.environment.as_str()).collect();
-    apps.audit("link.rotated", &id, "", actor(&ext), json!({ "kind": kind, "ref": r, "environments": envs })).await;
     Ok((if rot.live { StatusCode::OK } else { StatusCode::ACCEPTED }, Json(rot)).into_response())
 }
 
@@ -746,6 +746,10 @@ async fn redeliver(State(apps): S, Path((project, nid, did)): Path<(String, Stri
 
 async fn alerts(State(apps): S, Path(project): Path<String>) -> R {
     ok(apps.alerts(&project).await?)
+}
+
+async fn alert(State(apps): S, Path((project, aid)): Path<(String, String)>) -> R {
+    ok(apps.alert(&project, &aid).await?)
 }
 
 async fn ack_alert(State(apps): S, Path((project, aid)): Path<(String, String)>, ext: Extensions) -> R {
@@ -1699,6 +1703,39 @@ async fn traces(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q
 #[derive(Deserialize)]
 struct VitalsQuery {
     minutes: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct ProfilesQuery {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    minutes: Option<i64>,
+    deployment: Option<String>,
+    format: Option<String>,
+}
+
+/// `GET …/profiles?type=cpu|heap&minutes=&deployment=&format=`: the environment's merged
+/// profile ([`crate::profiles`]): a flamegraph, or with `format=pprof` the pprof itself.
+async fn profiles(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<ProfilesQuery>) -> R {
+    let kind = match q.kind.as_deref() {
+        None => crate::pprof::Kind::Cpu,
+        Some(k) => crate::pprof::Kind::parse(k).ok_or_else(|| Error::BadRequest("type is cpu or heap".into()))?,
+    };
+    let (minutes, deployment) = (q.minutes.unwrap_or(60), q.deployment.as_deref().filter(|d| !d.is_empty()));
+    match q.format.as_deref() {
+        None | Some("json") => ok_marked(&apps, &id, &env, apps.profiles(&id, &env, kind, minutes, deployment).await?).await,
+        Some("pprof") => {
+            let body = apps.profiles_pprof(&id, &env, kind, minutes, deployment).await?;
+            let file = format!("attachment; filename=\"{}-{}.pb.gz\"", env, kind.as_str());
+            let mut r = ([(axum::http::header::CONTENT_TYPE, "application/octet-stream".to_string()), (axum::http::header::CONTENT_DISPOSITION, file), (axum::http::header::CACHE_CONTROL, "no-store".to_string())], body).into_response();
+            // Its frames' names are the app's own words, as the JSON answer's are.
+            if outside(&apps, &id, &env).await {
+                r.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, axum::http::HeaderValue::from_static("true"));
+            }
+            Ok(r)
+        }
+        Some(_) => Err(Error::BadRequest("format is json or pprof".into())),
+    }
 }
 
 async fn error_state(State(apps): S, Path((id, env, fp)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {

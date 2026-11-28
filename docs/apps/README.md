@@ -1139,15 +1139,24 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   named, and follows them until they're live. The old one is revoked by a pass every 10 s on the
   service's owner (`Apps::revoke_pass`), never by the request: only once no deployment made before
   the rotation is live, still to go live, or still has an instance (draining, a run, one asked for
-  at its own URL) in an environment that uses the link. An environment that wasn't redeployed
-  keeps it until its next deploy (the answer's `waiting`). A redeploy that fails, or can't start
-  (a freeze, the spend limit), puts the old credential back and answers a 409 saying so: nothing
-  is revoked that runs, and the new one waits for the same pass in its place (revoked at once
-  when nothing went live with it). The rows survive a restart, so a crash midway never leaves an
-  old key valid for good, and a revoke that fails is tried again (given up after 20 passes, in the
-  log). A kind with no credential of its own (`postgres`, `redis`, `nosql`, `service`) answers 400:
-  their variables are the resource's, read at each deploy. Audited as `audit.link.rotated`, never
-  with a value (`api.rs::a_link_puts_its_variables_in_the_instances`).
+  at its own URL) in an environment that uses the link, and no template or instance there read
+  its variables while the credential was current (each template is stamped with when it read
+  them, so a sleeping environment's template made again for its old deployment, as a renewed
+  interception CA does, counts too). An environment that wasn't redeployed keeps it until its
+  next deploy (the answer's `waiting`). A redeploy that fails, or can't start (a freeze, the spend
+  limit), puts the old credential back and answers a 409 saying so: nothing is revoked that runs,
+  and the new one waits for the same pass in its place (revoked at once when nothing went live
+  with it). The rotation runs on a task of its own that the request waits on, so a client that
+  goes away never stops it between the swap and that rollback. The rows survive a restart, so a
+  crash midway never leaves an old key valid for good. A revoke that fails is never dropped: it's
+  tried again after a wait that doubles from 10 s to an hour at most, until it works. The link
+  shows `revoking: <n>` meanwhile (a count, never which), and one failing for an hour is
+  `link.revoke_failed` (once; a target asks for it, it isn't sent by default) and a line in the
+  log of each environment that uses the link. A kind with no credential of its own (`postgres`,
+  `redis`, `nosql`, `service`) answers 400: their variables are the resource's, read at each
+  deploy. Audited as `audit.link.rotated` as soon as the new credential is stored, and again with
+  `rolled_back` when a failed redeploy puts the old one back, never with a value
+  (`api.rs::a_link_puts_its_variables_in_the_instances`).
 
 ### Secrets and environments
 
@@ -1716,14 +1725,18 @@ alerts`, MCP's `apps_list_alerts`) lists the open ones, newest first (at most 10
 stable for the incident (its key and opening event, hashed), what it's about (the message's
 title), when it opened, and who acknowledged it. `POST …/alerts/{id}/ack` (`roll apps alerts --ack
 alr_…`, `apps_ack_alert`; write on the project) acknowledges one: idempotent (who did first
-stays), a 409 once it's closed, audited (`audit.alert.acked`), and an `alert.acked` event a target
-can ask for (never an on-call page). An acknowledged alert stays open until it clears.
+stays), a 409 once it's closed, a 404 for another project's, audited (`audit.alert.acked`), and an
+`alert.acked` event a target can ask for (never an on-call page). An acknowledged alert stays open
+until it clears. `GET …/alerts/{id}` (`apps_get_alert`) reads one by id, open or closed, however
+far past the newest 100 it is: the ack page reads it so.
 
 A target's `escalate: {after_min, to}` (5–1440 minutes, another of the project's targets; never
 itself, nor a loop back through theirs: `roll apps notifications --edit ntf_… --escalate-after 15
 --escalate-to ntf_…`, the target's "Escalate" in Notifications) sends an alert it was sent that's
 still open and unacknowledged `after_min` later to `to`, once, as "Escalated: …" (a webhook's body
-says `"escalated": true`), and `to` hears it close too. One hop: what's escalated doesn't escalate
+says `"escalated": true`), and `to` hears it close too. A `to` that also got the alert first-hand
+still gets the escalated copy: a target's deliveries are one per event, and one more escalated.
+One hop: what's escalated doesn't escalate
 again. The clock starts when the alert is queued to the target (a silence's held alert: when it's
 let go), and the notifier's pass claims each escalation in one write with its delivery, so a
 restart or another node never sends it twice. Nothing escalates while its environment is silenced
@@ -1733,8 +1746,9 @@ open. Deleting a target clears escalations to it.
 Slack, Discord, Teams, Google Chat and email messages of an open alert carry an "Acknowledge"
 link to the dashboard (`https://<dashboard>/dashboard/apps/alerts?project=…&alert=…`), and a
 webhook's body its `alert` and `ack_url`: the page asks the person to sign in and acknowledges as
-them, so a link holds no token and a forwarded one acknowledges nothing by itself. An alert
-nothing closed in 30 days is dropped (its check or service is gone), a closed one after a week
+them, so a link holds no token and a forwarded one acknowledges nothing by itself. An open alert
+is kept however long it's open (its ack link keeps working), unless its environment or service is
+deleted; a closed one is dropped after a week
 (`api.rs::on_call_targets_open_and_close_incidents`).
 
 ## Commit statuses and waiting for CI
@@ -2839,6 +2853,70 @@ Each request's access line carries the proxy's span's trace id (`trace`, with tr
 shows "trace" beside it, opening that request's waterfall in place (Cloud Run's Logs Explorer,
 Vercel's request logs): from a slow or failing line to where its time went.
 `api.rs::traces_sent_by_instances_read_back`.
+## Profiling
+
+Where an app spends its CPU and memory, continuously, with no code for Node and Python (Cloud
+Profiler's agents, Pyroscope's): `run.profiling: true` on a service or an environment (`roll.toml`
+`[app.run]`, `roll apps set` through `run`) builds the language's profiler into a generated
+Dockerfile, pinned (`apps_build::profiling`), and the plan's `profiler` says which. Every instance
+gets `ROLL_PROFILE_URL` (sealed, never in an answer, kept out of builds): this environment's
+address on the apps listener with its `rlr_` instance token, as `ROLL_AWAKE_URL`'s, so profiling
+needs neither traces nor an SDK. The profiler starts only while that address is set, joined to the
+app's own `NODE_OPTIONS` or `PYTHONPATH`.
+
+| Language | How | What it sends |
+|---|---|---|
+| Node | Datadog's `@datadog/pprof` 5.20.1 (V8's sampling profilers, prebuilt for glibc and musl) in `/opt/roll-profiler`, and roll's push loop there, by `NODE_OPTIONS=--require /opt/roll-profiler/start.js` | each minute a CPU profile (wall and CPU time, a sample every 10 ms) and a heap profile (memory in use, a sample every 512 KiB) |
+| Python 3.10+ | Grafana's `pyroscope-io` 1.4.0 (py-spy's sampler, in process) in the app's virtualenv, started by a `sitecustomize` first on `PYTHONPATH` (which then runs the next one: OpenTelemetry's, the app's). An app on Python 3.9 or older builds without it (the package doesn't install there) and the plan's notes say so | CPU profiles, through Pyroscope's push API (gzip'd by its client) |
+| Rust | not without code: Pyroscope's `pyroscope` crate with its pprof backend, `PyroscopeAgent::builder(env::var("ROLL_PROFILE_URL")?, "app").backend(pprof_backend(PprofConfig::new().sample_rate(100))).build()?.start()?` | CPU profiles through Pyroscope's push API |
+| Go | not without code: Go profiles only from inside. Pyroscope's Go SDK speaks another API (not yet); a loop around `pprof.StartCPUProfile` that POSTs each profile to `ROLL_PROFILE_URL` works, as does any tool that pushes pprof | what it sends |
+| Java, .NET, Ruby, PHP, others | not yet (async-profiler and Pyroscope's Java agent send JFR, not pprof) | |
+
+The tree's own Dockerfile and an image service get no profiler (the plan says so), but their
+instances get `ROLL_PROFILE_URL` all the same.
+
+`POST /_roll/profiles/{id}/{env}/{token}?deployment=&instance=` on the apps listener (any host,
+never the API) takes one pprof, gzip or not, at most 1 MiB; `…/{token}/push.v1.PusherService/Push`
+takes Pyroscope's push (gzip'd by its client or not, at most 4 MiB as sent; each profile labelled
+`roll_deployment` and `roll_instance`). Another token is a 404, as is any push while `run.profiling`
+is off or after the service is deleted, and an environment takes at most 120 profiles a minute (429
+after). Each profile is read at once by a bounded decoder of its own (`apps_control::pprof`: lengths
+checked against the bytes present, nothing sized from a count in the input, 8 MiB unpacked at most,
+and its tables numbers rather than copies of the input's names, so reading one takes memory in
+proportion to its bytes whatever it repeats) into one kind's value by stack: CPU time (pprof's
+`cpu`, else `wall`, else `samples` times its period) or heap bytes in use (`inuse_space`); anything
+else is a 400. It's kept that way (at most 5,000 stacks of 128 frames, the smallest folded into
+`other`, and 10,000 distinct frame names of 256 bytes, the lightest reading `other`) in object
+storage when the node has it, else under the apps home, one object a profile under
+`apps/profiles/{service}/{env}/{kind}/{hour}/`, for as long as the environment's logs and deleted
+with the environment. The hourly pass lists an environment's profiles once and deletes the hours
+past that; one with none costs that one listing.
+
+**The budget.** An environment keeps at most **1 GiB** of profiles (`profiles::BUDGET`; each
+counted as at least 4 KiB, so at most 262,144 objects), whatever its retention: storing a profile
+past it deletes the environment's oldest hours first, so the newest are always there and the window
+it can show shortens instead. Once the current hour's own profiles are 1 GiB, no more are taken
+until the next hour (429). An instance's two profiles a minute are some tens of KB each, so a week
+of a few instances fits; at the intake's limits (120 a minute of 1 MiB) it would otherwise have
+been about 8 GB an hour. Profiles aren't metered.
+
+`GET …/environments/{env}/profiles?type=cpu|heap&minutes=&deployment=` merges the newest 600 at
+most of the deployment asked for, or of all (`cut` says when there were more), and answers a
+flamegraph: a tree from `root` of `{name, self, total, children}`, the largest frames first, at most
+1,000 named and the rest of each frame's callees one `other`, with every deployment the window has
+profiles of (the newest 100), whichever was asked for. CPU time is added up over the profiles
+merged; heap is a gauge, so its profiles are averaged: the tree is one instance's memory in use in
+an average snapshot, not sixty snapshots' sum. Merges run off the async threads, four at a time on
+a node, each within 50,000 stacks and 50,000 names. `?format=pprof` answers the same merge as a
+gzip'd pprof for `go tool pprof` (marked as from outside for a preview environment, as the JSON
+is). The Metrics tab's Profiles panel draws it (CPU or heap, the last hour to the last week, all
+deployments or one), `roll apps profiles [--type heap] [--minutes N] [--deployment ID] [--pprof
+out.pb.gz]` prints its hottest frames or writes the pprof, and the MCP tool `apps_profiles` reads
+the flamegraph. `api.rs::profiles_pushed_by_instances_read_back_merged` covers the flow,
+`api.rs::the_agents_own_pushes_read_back` what the two agents really send (recorded requests,
+`tests/fixtures/profiles/`), `pprof::tests` the decoder and its bounds, and `profiling::tests` the
+build.
+
 ## Web Vitals
 
 How fast an environment's pages are for real visitors (Vercel's Speed Insights, Netlify's Real
@@ -2869,11 +2947,13 @@ with nothing to run: `csp_reports: true` (the environment panel's CSP reports, `
 --csp-reports true`, MCP's `csp_reports` on `apps_set_environment`; default off) has the proxy
 (`csp.rs`):
 
-- **Name roll as the endpoint.** Every answer carries `Reporting-Endpoints: roll="/__roll/csp"`,
-  and each `Content-Security-Policy` or `Content-Security-Policy-Report-Only` policy that names
-  neither a `report-to` nor a `report-uri` (the app's own, or the environment's response
-  headers') gets `report-uri /__roll/csp; report-to roll`. A policy that names its own is left as
-  it is. Both directives, because browsers differ: one with the Reporting API (Chrome, Safari)
+- **Name roll as the endpoint.** Each `Content-Security-Policy` or
+  `Content-Security-Policy-Report-Only` policy that names neither a `report-to` nor a
+  `report-uri` (the app's own, or the environment's response headers') gets `report-uri
+  /__roll/csp; report-to roll-csp-reports`, and only an answer with such a policy also carries
+  `Reporting-Endpoints: roll-csp-reports="/__roll/csp"`: a name no app uses, so the app's own
+  `Reporting-Endpoints` keep theirs. A policy that names its own is left as it is, and so is the
+  answer. Both directives, because browsers differ: one with the Reporting API (Chrome, Safari)
   uses `report-to` and ignores `report-uri` (CSP Level 3), so nothing is reported twice; one
   without it (Firefox) still sends the legacy report; and the Reporting API sends nothing over
   plain HTTP, where `report-uri` still does. roll previews' own policy on a fork's preview isn't
@@ -2881,11 +2961,16 @@ with nothing to run: `csp_reports: true` (the environment panel's CSP reports, `
 - **Take the reports.** `POST /__roll/csp` on the environment's own hosts takes the Reporting
   API's `application/reports+json` (its `csp-violation` reports) and the legacy
   `application/csp-report`: at most 16 KiB a request (413), 50 reports read from one body, 300
-  requests a minute an environment, then 429. Off, the path is the app's.
+  requests a minute an environment, then 429. A report about a document on a host that isn't the
+  environment's own (its roll host, a custom domain, its preview host) is dropped: anyone can post
+  one naming any URL. Off, the path is the app's.
 - **Keep only what's needed.** Before anything is kept, a blocked URI becomes its origin
   (`https://cdn.example`; a scheme, `data:`; a keyword, `inline`, `eval`) and the document its
-  path, ids folded as routes are (`/users/:id`): a query string or fragment, and a token in one,
-  never lands. Only known directives count. Reports are grouped by (effective directive, blocked
+  path, ids folded as routes are (`/users/:id`), and so is any segment that could be a person's or
+  a secret: one with `@`, `.` or `%` (an email, a file name), one over 16 characters mixing letters
+  and digits, one of 16 or more with a spread of characters words rarely have, and words run
+  together past 20 letters (`/invite/:id/accept`). A query string or fragment, and a token in one
+  or in the path, never lands. Only known directives count. Reports are grouped by (effective directive, blocked
   origin, document path, disposition) with their count and first and last seen, at most 500
   groups an environment (past it, the one seen longest ago goes), kept as long as its logs
   (`log_retention_days`); a deleted environment's go with it.
@@ -3893,8 +3978,8 @@ it's on, a closed one too. Admin, as the tunnel is; the port is in `tunnel.opene
 
 ## Local development
 
-`roll apps dev [service] [-e env] [--no-tunnels] -- <command>` (`railway run`, `vercel dev`,
-`heroku local`; `roll apps exec` is the same command) runs a command on this machine with an
+`roll apps dev [service] [-e env] [--no-tunnels] [--allow NAME]… -- <command>` (`railway run`,
+`vercel dev`, `heroku local`; `roll apps exec` is the same command) runs a command on this machine with an
 environment's variables, read through `…/variables/values` (a reveal, in the audit trail: the
 caller needs `reveal`, and values from roll secrets need secrets' leave too). Link variables and
 roll secrets' values come as that route gives them. They go only into the command's
@@ -3906,9 +3991,29 @@ Left out, each named on stderr:
 - the platform's own `PORT` and `ROLL_*` (the instance's, wrong here);
 - sealed variables, which are never shown again (`…/variables/values` leaves them out for
   everyone);
-- names that steer this machine's own programs (`PATH`, `LD_PRELOAD`, `DYLD_*`, `BASH_ENV`,
-  `NODE_OPTIONS`, `PYTHONPATH` and the like): anyone who may write the environment's variables
-  could otherwise run code on the laptop running `dev`.
+- names that steer this machine's own programs: anyone who may write the environment's variables
+  could otherwise run code on the laptop running `dev` (`npm run dev` reads
+  `npm_config_node_options`, git `GIT_CONFIG_COUNT`/`KEY`/`VALUE`). Names are compared in any
+  case on every platform (`node_options` is `NODE_OPTIONS` to npm and to Windows), and whole
+  families are left out:
+  - by prefix: `LD_*`, `DYLD_*`, `GCONV_*`, `BASH_FUNC_*`, `GIT_*`, `NPM_CONFIG_*`, `YARN_*`,
+    `PNPM_*`, `BUN_*`, `DENO_*`, `COREPACK_*`, `NODE_*`, `ELECTRON_*`, `PYTHON*`, `PIP_*`, `UV_*`,
+    `PERL*`, `RUBY*`, `GEM_*`, `BUNDLE_*`, `JAVA_*`, `_JAVA_*`, `JDK_*`, `GRADLE_*`, `MAVEN_*`,
+    `CARGO_*`, `RUST*`, `CGO_*`, `DOTNET_*`, `COMPLUS_*`, `CORECLR_*`, `XDG_*`, `OPENSSL_*`,
+    `SSH_*`, `LESS*`, `PKG_CONFIG*`, `DOCKER_*`, `COMPOSE_*`, `ERL_*`, `LUA_*`, `ANT_*`;
+  - by suffix: `*_OPTS`, `*_OPTIONS`, `*_ASKPASS`, `*_WRAPPER`, `*_PAGER`, `*_EDITOR`, `*_PROXY`
+    (`HTTPS_PROXY` would send this machine's requests through someone's proxy);
+  - by name: `PATH`, `HOME`, `SHELL`, `ENV`, `BASH_ENV`, `ZDOTDIR`, `IFS`, `CDPATH`,
+    `SHELLOPTS`, `BASHOPTS`, `PS1`–`PS4`, `PROMPT_COMMAND`, `EDITOR`, `VISUAL`, `PAGER`,
+    `MANPAGER`, `BROWSER`, `TERMINAL`, `CLASSPATH`, `PHPRC`, `PHP_INI_SCAN_DIR`, the build
+    tools' `CC`, `CXX`, `CPP`, `LD`, `AR`, `AS`, `NM`, `RANLIB`, `MAKE`, `MAKEFLAGS`, `MFLAGS`,
+    `CFLAGS`, `CXXFLAGS`, `CPPFLAGS`, `LDFLAGS`, Go's `GOFLAGS`, `GOPROXY`, `GOTOOLCHAIN`,
+    `GOENV`, `GOROOT`, `GOPATH`, `GOBIN`, `GOEXPERIMENT`, and Windows' `COMSPEC`, `PATHEXT`,
+    `PSMODULEPATH`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`;
+  - except a few inert ones of those families: `NODE_ENV`, `PYTHONUNBUFFERED`,
+    `PYTHONDONTWRITEBYTECODE`, `PYTHONIOENCODING`, `RUST_LOG`, `RUST_BACKTRACE`, `UV_THREADPOOL_SIZE`.
+
+  `--allow NAME` (repeatable, any case) sets one anyway, on purpose; stderr says which.
 
 roll's own credentials in the shell (`ROLL_API_KEY`, `ROLL_TOKEN`, any `ROLL_*_TOKEN`, `_KEY`,
 `_PASSWORD`, `_SECRET`, a `_URL` holding a password) aren't passed on, as `roll run` keeps them
@@ -5149,103 +5254,100 @@ scanning"), then objectives ("SLOs"), then Prometheus scraping ("The app's Prome
 1. **Moving a service to another owner** (Heroku's `apps:transfer`, Vercel's, Railway's): `POST
    …/services/{id}/transfer {owner, project}` makes a pending transfer the target's admin accepts
    (`POST /v1/apps/transfers/{tid}/accept`); links dropped and secrets named, as a move does.
-2. **Continuous profiling** (Cloud Profiler): `run.profiling: true` starts the language's agent
-   as traces' do; `GET …/{env}/profiles?type=cpu|heap&minutes=` a merged pprof and a flamegraph
-   in the dashboard, by deployment.
-3. *Waiting on roll search's #1265.* **A search drain's metrics too**: OTLP metrics into
+2. *Waiting on roll search's #1265.* **A search drain's metrics too**: OTLP metrics into
    `metrics-*.otel-*` beside the ECS logs.
-4. **Checks from several locations with a quorum** (Better Stack, Checkly, Cloud Monitoring):
+3. **Checks from several locations with a quorum** (Better Stack, Checkly, Cloud Monitoring):
    `from: "public"` with `locations` and `fail_in`; per-location state. Needs probes off the owner
    node (roll cloud's edge).
-5. *Waiting on the fleet's second region (roll cloud).* **One environment in several regions**
+4. *Waiting on the fleet's second region (roll cloud).* **One environment in several regions**
    (Fly's regions, Railway's replicas, Cloud Run's multi-region): `run.regions: [{region,
    min_instances, max_instances}]`, the edge sending each request to the nearest healthy region.
-6. *Waiting on roll code (a tag event in its land log).* **A roll code repository's tags by
+5. *Waiting on roll code (a tag event in its land log).* **A roll code repository's tags by
    pattern**: `deploy_tags` for a repo service, through the same tag path once roll code says a
    tag was made (Git URL services' are done, by hook and by the watch).
-7. **DNS records at more providers** (Route 53, Cloud DNS, DigitalOcean): `provider` on
+6. **DNS records at more providers** (Route 53, Cloud DNS, DigitalOcean): `provider` on
    `…/configure` behind `DnsWriter`; Route 53 keyless (roll's issuer token for
    `AssumeRoleWithWebIdentity` on the customer's role, `ChangeResourceRecordSets` signed with
    s3-proto's SigV4), Cloud DNS through workload identity federation. Roll secrets' issuer.
-8. **Plain SSH, scp and rsync to an instance** (Render's SSH, Fly's sftp): an SSH listener in
+7. **Plain SSH, scp and rsync to an instance** (Render's SSH, Fly's sftp): an SSH listener in
    rolld mapping an account key to the shell grant; security-heavy, ranked last.
-9. *Design first, with roll-accounts' owner: mail to addresses that aren't accounts (an open relay's risk) and its abuse limits.* **Status page subscribers** (Statuspage's, Better Stack's, Instatus'): `POST /subscribe` on the
+8. *Design first, with roll-accounts' owner: mail to addresses that aren't accounts (an open relay's risk) and its abuse limits.* **Status page subscribers** (Statuspage's, Better Stack's, Instatus'): `POST /subscribe` on the
    page's host, double opt-in mail through roll-accounts' outbox, limits per address and client, an
    unsubscribe link in every mail, updates sent from a promised outbox written in the incident's
    own transaction; `GET …/status-page/subscribers` (counts for read, addresses for admin) and
    `DELETE …/subscribers/{id}`.
-10. *Waiting on the edge's owner (roll cloud): a country the edge vouches for.* **Country rules and
+9. *Waiting on the edge's owner (roll cloud): a country the edge vouches for.* **Country rules and
    location headers** (Vercel's, Cloud Armor's): `countries` on firewall rules and a normalised
    `x-roll-ip-country` for the app, from Cloudflare's header only when roll-edge vouches for it.
-11. **Approvals, waiting rollouts and rollbacks answered from Slack or Discord** (Heroku ChatOps,
+10. **Approvals, waiting rollouts and rollbacks answered from Slack or Discord** (Heroku ChatOps,
    Vercel's Slack app): buttons on `deploy.ready` and `rollout.waiting` messages, through roll
    code's chat ops (verified installs, the action queue, member checks), acting as the person.
    *A design with roll code's chat ops first:* apps' events would have to reach roll code's
    automations (an `apps` trigger), and a project's members map to an owner's install and its
    members; today chat ops know only roll code's owners.
-12. **A model gateway for apps** (Vercel AI Gateway): `ROLL_AI_*` variables and per-service keys
+11. **A model gateway for apps** (Vercel AI Gateway): `ROLL_AI_*` variables and per-service keys
    through `crates/model-gateway`, usage metered to the service. Today the gateway runs only in a
    machine's agent daemon, so hosting it for apps is a design decision first.
-13. **Keyless signatures and provenance pushed beside the image** (Fulcio certificates, Rekor's log; on the fleet, the attestation stored in ECR as an OCI referrer so `cosign verify-attestation` finds it).
-14. *Waiting on the fleet (an EC2 capacity provider: Fargate has none).* **GPUs** (Cloud Run's, Fly's), ranked down: `run.gpu`, Docker's device requests, the node's
+12. **Keyless signatures and provenance pushed beside the image** (Fulcio certificates, Rekor's log; on the fleet, the attestation stored in ECR as an OCI referrer so `cosign verify-attestation` finds it).
+13. *Waiting on the fleet (an EC2 capacity provider: Fargate has none).* **GPUs** (Cloud Run's, Fly's), ranked down: `run.gpu`, Docker's device requests, the node's
    capacity in placement, a price; Fargate refuses it.
-15. *Waiting on the user (who pays).* **"Why did it fail?" for any source and for crash loops**
+14. *Waiting on the user (who pays).* **"Why did it fail?" for any source and for crash loops**
    (Vercel's, Netlify's): a Git URL, GitHub App or upload service has no roll code owner to ask;
    the operator's provider under a per-project cap would do, and a crash loop after going live
    (`…/crashes/explain`). Also open: a service may name any repo that resolves, so its failures
    are explained on that repo owner's bill until projects and roll code owners are linked
    (#501's members).
-16. *Waiting on the user.* **Signed-in people, not just admins** (every competitor; roll search and
+15. *Waiting on the user.* **Signed-in people, not just admins** (every competitor; roll search and
    secrets do): `roll_auth::SignedIn` scoped through `Workspace::trusts`, others' services 404.
    Letting non-admins run code on a node's Docker is the user's call first.
-17. *Waiting on the fleet's first run.* **Cached answers across nodes and at the edge** (Vercel's, Netlify's): today the owner's
+16. *Waiting on the fleet's first run.* **Cached answers across nodes and at the edge** (Vercel's, Netlify's): today the owner's
    proxy alone keeps them; the storage CDN's purge outbox could carry the purges.
    Across nodes means a node that doesn't own the service answering from its own copy, which
    needs the owner's say that the environment has no gate (access, allow list, firewall, rate
    limit) on each answer, a generation per environment for purges, and hits metered and logged
    where the owner reads them: only worth it once the fleet serves traffic.
-18. **Egress on the fleet** (Fargate): a security group per closed environment's tasks with no
+17. **Egress on the fleet** (Fargate): a security group per closed environment's tasks with no
    outbound rule but the egress proxy's, and the proxy as a task or on the node; until then
    Fargate refuses `egress: roll` (409). *Waiting on the fleet's first run.*
-19. *Waiting on queues as a workspace resource.* **Workers that follow a queue's depth**, as they
+18. *Waiting on queues as a workspace resource.* **Workers that follow a queue's depth**, as they
    follow a stream group's lag now (a queue's project is what keeps another tenant's depth
    unread).
-20. **Region**: the region shown on the overview and each environment, defaulting to the project's
+19. **Region**: the region shown on the overview and each environment, defaulting to the project's
    databases', then a choice per environment once the fleet has a second region (Railway's,
    Fly's). *Waiting on the fleet.*
-21. **Static outbound IPs**: a NAT gateway with Elastic IPs on the fleet's subnets, listed in
+20. **Static outbound IPs**: a NAT gateway with Elastic IPs on the fleet's subnets, listed in
    Settings, without stopping services from sleeping (Railway's and Render's). A roll-hosted app
    linked to a search cluster with an IP allowlist (search #243) needs them on the list; until
    then such a cluster stays open (on one node, the link relay's loopback is what it sees). *Waiting on the
    user's first AWS run.*
-22. *Waiting on the edge's owner (roll cloud).* **gRPC from the internet**: roll-edge's HTTPS
+21. *Waiting on the edge's owner (roll cloud).* **gRPC from the internet**: roll-edge's HTTPS
    listener offering `h2` (ALPN `h2, http/1.1`; hyper's `http2::Builder` when `h2` is chosen,
    with the same graceful drain) and setting `Host` from `:authority` (HTTP/2 has no `Host`,
    and every product behind the edge routes on it), so Cloudflare's gRPC reaches h2c apps.
    Done here: `run.h2c` to the app, trailers through the proxy. Then TCP services.
-23. *Waiting on roll secrets (its `/services/<name>` layout).* **roll secrets as the env store**: the wiring is done (deploys resolve the project's secrets,
+22. *Waiting on roll secrets (its `/services/<name>` layout).* **roll secrets as the env store**: the wiring is done (deploys resolve the project's secrets,
    digests mark "needs deploy", roll secrets' reveal rules, linked and sensitive keys, dynamic
    credentials refused, new environments ensured); what's left is service variables kept in roll
    secrets at `/services/<name>` (one store for both), and links as per-environment secrets
    links.
-24. *Waiting on the user.* The fleet runtime in the stack: the roles, project, security group and
+23. *Waiting on the user.* The fleet runtime in the stack: the roles, project, security group and
    settings listed in "Not done yet", a first run against AWS with its cold starts measured (a
    warm window or `min_instances` 1 by default there until a wake is fast), and
    allocation-based metering for Fargate.
-25. *Waiting on the edge's owner (roll cloud).* **Wildcard certificates**: DNS-01 on a delegated
+24. *Waiting on the edge's owner (roll cloud).* **Wildcard certificates**: DNS-01 on a delegated
    `_acme-challenge.<base>` CNAME into a zone roll writes (`roll_edge::acme`'s DNS solver at
    another name), then `DomainTls::wildcards` true there; the routing and verification are done.
-26. *Waiting on the edge's owner (roll cloud).* **Bring your own certificate** (Vercel's,
+25. *Waiting on the edge's owner (roll cloud).* **Bring your own certificate** (Vercel's,
    Heroku's SNI, Fly's import): `PUT …/domains/{host}/certificate {cert_pem, key_pem}`, sealed,
    served by SNI at the edge (and Cloudflare's custom certificates), expiry through
    `domain.expiring`.
-27. *Waiting on a static build (no musl target on ai-server, and adding one is the shared toolchain's).* **A waker that takes every caller while the app starts**: busybox `nc -l` takes one, so a burst
+26. *Waiting on a static build (no musl target on ai-server, and adding one is the shared toolchain's).* **A waker that takes every caller while the app starts**: busybox `nc -l` takes one, so a burst
    of private calls to a stopped service loses all but the first (refused). A waker of roll's own
    (roll-fetch's `wake` mode, a static binary mounted read-only) that accepts each, holds them,
    and hands them over once the app listens; the cheap accept count already tells rolld.
-28. Custom domains' TLS on the fleet for real (the zone settings in "Not done yet", authenticated
+27. Custom domains' TLS on the fleet for real (the zone settings in "Not done yet", authenticated
     origin pulls for custom hostnames, then a first domain through Let's Encrypt and Cloudflare).
-29. **The rest of a cold start**: done: the network in a sandbox (258 → 175 ms); next, snapshot
+28. **The rest of a cold start**: done: the network in a sandbox (258 → 175 ms); next, snapshot
     restore (CRIU, which needs the host's Docker daemon with checkpoints on: the user's call), or
     Firecracker microVM hosts on the fleet.
-30. EFS volumes and Cloud Map private DNS on the fleet; TCP services on the fleet (the edge carrying TCP to a service's owner).
+29. EFS volumes and Cloud Map private DNS on the fleet; TCP services on the fleet (the edge carrying TCP to a service's owner).

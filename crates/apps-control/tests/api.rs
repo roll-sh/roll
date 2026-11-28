@@ -182,6 +182,8 @@ static MINTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The options each link was made with (a search key's indices and access).
 static LINK_OPTIONS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static RACING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A key whose revocation fails this many more times (its product down).
+static UNLINK_FAILS: Mutex<Option<(String, usize)>> = Mutex::new(None);
 static RACE: std::sync::LazyLock<tokio::sync::Barrier> = std::sync::LazyLock::new(|| tokio::sync::Barrier::new(2));
 
 #[async_trait]
@@ -210,7 +212,15 @@ impl apps_control::integrations::Resources for FakeResources {
     }
 
     async fn unlink(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
-        MINTED.lock().push(format!("unlink {}", kept.trim_start_matches("key:")));
+        let key = kept.trim_start_matches("key:");
+        if let Some((k, n)) = UNLINK_FAILS.lock().as_mut()
+            && k == key
+            && *n > 0
+        {
+            *n -= 1;
+            anyhow::bail!("the product is down");
+        }
+        MINTED.lock().push(format!("unlink {key}"));
         Ok(())
     }
 
@@ -535,6 +545,121 @@ async fn traces_sent_by_instances_read_back() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(got, want);
+}
+
+/// A service with `run.profiling`, live: its id, its production environment on the API, where
+/// its instances push (their `ROLL_PROFILE_URL`, as a path on the apps listener) and the live
+/// deployment.
+async fn profiled(w: &World) -> (String, String, String, String) {
+    let (svc, _) = image_service(w, "api", json!({"port": 80, "profiling": true})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"FAKE_ECHO": "ROLL_PROFILE_URL,ROLL_DEPLOYMENT"}}))).await;
+    let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+    let d = settled(w, &id, "production", d["id"].as_str().unwrap()).await;
+    let (_, body) = visit_deployment(w, &host(&svc["environments"][0]["url"]), d["id"].as_str().unwrap()).await;
+    let url = body["vars"]["ROLL_PROFILE_URL"].as_str().unwrap_or_else(|| panic!("{body}")).trim_start_matches("http://127.0.0.1:7070").to_string();
+    let dep = body["vars"]["ROLL_DEPLOYMENT"].as_str().unwrap().to_string();
+    (id, base, url, dep)
+}
+
+/// Continuous profiling (`run.profiling`, Cloud Profiler's): instances get a sealed
+/// `ROLL_PROFILE_URL` (the apps listener, the environment's instance token); the pprof they push
+/// there reads back merged, as a flamegraph, by deployment and as a pprof again. Another token is
+/// a 404, and it isn't on the API.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn profiles_pushed_by_instances_read_back_merged() {
+    use apps_control::pprof::{self, Kind, Stacks};
+    let w = world().await;
+    let (_, base, url, dep) = profiled(&w).await;
+    let (_, values) = call(&w.api, "GET", &format!("{base}/variables/values"), None).await;
+    assert!(values.get("ROLL_PROFILE_URL").is_none(), "sealed: {values}");
+    let profile = |stacks: &[(&[&str], i64)]| {
+        let mut s = Stacks::default();
+        for (frames, v) in stacks {
+            s.add(frames.iter().copied(), *v);
+        }
+        pprof::encode(Kind::Cpu, &s, 1)
+    };
+    let post = |path: String, body: Vec<u8>| {
+        let public = w.public.clone();
+        async move { public.oneshot(Request::builder().method("POST").uri(path).header("host", "anything.example").body(Body::from(body)).unwrap()).await.unwrap().status() }
+    };
+    assert_eq!(post(format!("{url}?deployment={dep}&instance=a"), profile(&[(&["main", "handle"], 5), (&["main", "handle", "parse"], 7)])).await, StatusCode::OK);
+    assert_eq!(post(format!("{url}?deployment=dep_older&instance=b"), profile(&[(&["main", "handle", "parse"], 3)])).await, StatusCode::OK);
+    let wrong = format!("{}/rlr_nope", url.rsplit_once('/').unwrap().0);
+    assert_eq!(post(wrong, profile(&[(&["main"], 1)])).await, StatusCode::NOT_FOUND);
+    assert_eq!(post(url.clone(), b"not a pprof".to_vec()).await, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&w.api, "POST", &url, Some(json!({}))).await.0, StatusCode::NOT_FOUND, "not on the API");
+    // Merged across both: main 15, handle 5 of its own, parse 10.
+    let (st, fg) = call(&w.api, "GET", &format!("{base}/profiles?type=cpu&minutes=60"), None).await;
+    assert_eq!((st, fg["profiles"].as_u64(), fg["unit"].as_str(), fg["flamegraph"]["total"].as_i64()), (StatusCode::OK, Some(2), Some("nanoseconds"), Some(15)), "{fg}");
+    let handle = &fg["flamegraph"]["children"][0]["children"][0];
+    assert_eq!((handle["name"].as_str(), handle["self"].as_i64(), handle["children"][0]["name"].as_str(), handle["children"][0]["self"].as_i64()), (Some("handle"), Some(5), Some("parse"), Some(10)), "{fg}");
+    let mut seen: Vec<String> = fg["deployments"].as_array().unwrap().iter().filter_map(|d| d["deployment"].as_str().map(str::to_string)).collect();
+    seen.sort();
+    let mut want = vec![dep.clone(), "dep_older".to_string()];
+    want.sort();
+    assert_eq!(seen, want, "{fg}");
+    let (_, one) = call(&w.api, "GET", &format!("{base}/profiles?deployment={dep}"), None).await;
+    assert_eq!((one["profiles"].as_u64(), one["flamegraph"]["total"].as_i64()), (Some(1), Some(12)), "{one}");
+    assert_eq!(call(&w.api, "GET", &format!("{base}/profiles?type=heap"), None).await.1["profiles"], json!(0));
+    // The same merge as a pprof, for `go tool pprof`.
+    let (st, raw) = call_raw(&w.api, "GET", &format!("{base}/profiles?format=pprof")).await;
+    assert_eq!(st, StatusCode::OK);
+    let (kind, merged) = pprof::decode(&raw).unwrap();
+    assert_eq!((kind, merged.total()), (Kind::Cpu, 15));
+}
+
+/// What the agents roll builds in really send, replayed with their own headers (recorded once
+/// from `@datadog/pprof` 5.20.1 under roll's push loop and from `pyroscope-io` 1.4.0, each
+/// profiling a few lines of app: `tests/fixtures/profiles/`): Node's CPU and heap pprofs and
+/// Python's gzip'd Pyroscope push are kept and read back with the app's own frames, CPU time
+/// added up and heap in use averaged over its snapshots. With `run.profiling` off, or the
+/// service deleted, the same push is a 404.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_agents_own_pushes_read_back() {
+    let w = world().await;
+    let (id, base, url, _) = profiled(&w).await;
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/profiles");
+    let recorded: Value = serde_json::from_slice(&std::fs::read(fixtures.join("requests.json")).unwrap()).unwrap();
+    let replay = |r: &Value| {
+        // As recorded, but for where it's sent: this environment's address, not the recorder's.
+        let path = r["url"].as_str().unwrap().replace("/_roll/profiles/svc_rec/production/rlr_rec", &url);
+        let mut req = Request::builder().method(r["method"].as_str().unwrap()).uri(path).header("host", "anything.example");
+        for h in r["headers"].as_array().unwrap() {
+            let (name, value) = (h[0].as_str().unwrap(), h[1].as_str().unwrap());
+            if !name.eq_ignore_ascii_case("host") {
+                req = req.header(name, value);
+            }
+        }
+        let body = std::fs::read(fixtures.join(r["body"].as_str().unwrap())).unwrap();
+        let public = w.public.clone();
+        async move { public.oneshot(req.body(Body::from(body)).unwrap()).await.unwrap().status() }
+    };
+    let of = |body: &str| recorded.as_array().unwrap().iter().find(|r| r["body"] == body).unwrap_or_else(|| panic!("no {body}")).clone();
+    let (cpu, heap, python) = (of("node-cpu.pb.gz"), of("node-heap.pb.gz"), of("python-push.bin"));
+    assert_eq!(python["headers"].as_array().unwrap().iter().find(|h| h[0] == "content-encoding").map(|h| h[1].clone()), Some(json!("gzip")), "Pyroscope's client gzips its request");
+    for r in [&cpu, &python, &heap, &heap] {
+        assert_eq!(replay(r).await, StatusCode::OK, "{}", r["body"]);
+    }
+    // Node's and Python's CPU profiles, merged: each app's hot function is there by name.
+    let (_, fg) = call(&w.api, "GET", &format!("{base}/profiles?type=cpu"), None).await;
+    assert_eq!((fg["profiles"].as_u64(), &fg["deployments"]), (Some(2), &json!([{"deployment": "dep_rec", "profiles": 2}])), "{fg}");
+    let frames = fg["flamegraph"].to_string();
+    assert!(frames.contains("parseOrders") && frames.contains("parse_orders") && fg["flamegraph"]["total"].as_i64() > Some(1_000_000_000), "{fg}");
+    // The heap snapshot sent twice is still one heap's worth in use.
+    let one = apps_control::pprof::decode(&std::fs::read(fixtures.join("node-heap.pb.gz")).unwrap()).unwrap().1.total();
+    let (_, fg) = call(&w.api, "GET", &format!("{base}/profiles?type=heap"), None).await;
+    assert!(one > 0);
+    assert_eq!((fg["profiles"].as_u64(), fg["unit"].as_str(), fg["flamegraph"]["total"].as_i64()), (Some(2), Some("bytes"), Some(one)), "{fg}");
+    // Profiling turned off: its instances' pushes are refused, as a deleted service's are.
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"profiling": false}}))).await;
+    assert_eq!(replay(&cpu).await, StatusCode::NOT_FOUND);
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"profiling": true}}))).await;
+    assert_eq!(replay(&cpu).await, StatusCode::OK);
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(replay(&python).await, StatusCode::NOT_FOUND);
 }
 
 /// Runtime config (Vercel's Edge Config): an environment's values, read by its instances at
@@ -1469,10 +1594,11 @@ async fn an_environments_headers_are_on_its_answers() {
     assert_eq!(go("/elsewhere").await, (StatusCode::OK, None), "on to the app");
 }
 
-/// CSP reports (`csp_reports`): on, every answer names roll's endpoint and a policy that reports
-/// nowhere reports there (one with its own report-to is kept); both shapes of report are kept
-/// grouped, cut to origins and paths, at most 50 a body and 16 KiB; a directive's first report is
-/// `alert.csp`, once.
+/// CSP reports (`csp_reports`): on, a policy that reports nowhere reports to roll, and only that
+/// answer names roll's endpoint (one with its own report-to is kept, and names nothing of roll's);
+/// both shapes of report are kept grouped, cut to origins and paths (an email in one folded), at
+/// most 50 a body and 16 KiB, and only about the environment's own host; a directive's first
+/// report is `alert.csp`, once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn csp_reports_are_collected_and_grouped() {
     let w = world().await;
@@ -1488,20 +1614,23 @@ async fn csp_reports_are_collected_and_grouped() {
     assert_eq!(call(&w.api, "PUT", &base, Some(json!({"headers": rules}))).await.0, StatusCode::OK);
     let r = send("GET", "/", "text/plain", String::new()).await.unwrap();
     assert_eq!((h(&r, "reporting-endpoints"), h(&r, "content-security-policy")), (vec![], vec!["default-src 'self'".to_string()]), "off: untouched");
-    let legacy = json!({"csp-report": {"document-uri": "https://site.example/checkout?token=s3cret#x", "violated-directive": "script-src-elem", "blocked-uri": "https://evil.example/x.js?k=s3cret", "disposition": "enforce"}}).to_string();
+    let legacy = json!({"csp-report": {"document-uri": format!("https://{hn}/checkout?token=s3cret#x"), "violated-directive": "script-src-elem", "blocked-uri": "https://evil.example/x.js?k=s3cret", "disposition": "enforce"}}).to_string();
     assert_eq!(send("POST", "/__roll/csp", "application/csp-report", legacy.clone()).await.unwrap().status(), StatusCode::OK, "off: the app's own path");
     let (st, env) = call(&w.api, "PUT", &base, Some(json!({"csp_reports": true}))).await;
     assert_eq!((st, &env["csp_reports"]), (StatusCode::OK, &json!(true)), "{env}");
     let r = send("GET", "/", "text/plain", String::new()).await.unwrap();
-    assert_eq!(h(&r, "reporting-endpoints"), [r#"roll="/__roll/csp""#]);
-    assert_eq!(h(&r, "content-security-policy"), ["default-src 'self'; report-uri /__roll/csp; report-to roll"]);
-    assert_eq!(h(&send("GET", "/own", "text/plain", String::new()).await.unwrap(), "content-security-policy"), ["img-src 'self'; report-to theirs"], "its own report-to kept");
+    assert_eq!(h(&r, "reporting-endpoints"), [r#"roll-csp-reports="/__roll/csp""#]);
+    assert_eq!(h(&r, "content-security-policy"), ["default-src 'self'; report-uri /__roll/csp; report-to roll-csp-reports"]);
+    let own = send("GET", "/own", "text/plain", String::new()).await.unwrap();
+    assert_eq!((h(&own, "content-security-policy"), h(&own, "reporting-endpoints")), (vec!["img-src 'self'; report-to theirs".to_string()], vec![]), "its own report-to kept, nothing of roll's named");
     // Both shapes: 60 in one Reporting API body (50 read), the legacy one, a report-only one.
-    let one = json!({"type": "csp-violation", "url": "https://site.example/checkout?token=s3cret", "body": {"documentURL": "https://site.example/checkout?token=s3cret", "blockedURL": "https://evil.example/y.js", "effectiveDirective": "script-src-elem", "disposition": "enforce"}});
+    let one = json!({"type": "csp-violation", "url": format!("https://{hn}/checkout?token=s3cret"), "body": {"documentURL": format!("https://{hn}/checkout?token=s3cret"), "blockedURL": "https://evil.example/y.js", "effectiveDirective": "script-src-elem", "disposition": "enforce"}});
     let many = serde_json::to_string(&vec![one; 60]).unwrap();
     assert!(many.len() < 16 * 1024);
-    let only = json!([{"type": "csp-violation", "body": {"documentURL": "https://site.example/users/42", "blockedURL": "data", "effectiveDirective": "img-src", "disposition": "report"}}]).to_string();
-    for (ctype, body) in [("application/reports+json", many), ("application/csp-report", legacy.clone()), ("application/reports+json", only)] {
+    let only = json!([{"type": "csp-violation", "body": {"documentURL": format!("https://{hn}/users/alice@example.com"), "blockedURL": "data", "effectiveDirective": "img-src", "disposition": "report"}}]).to_string();
+    // About another site's page: dropped (anyone can post a report naming any URL).
+    let theirs = json!({"csp-report": {"document-uri": "https://elsewhere.example/x", "violated-directive": "font-src", "blocked-uri": "https://evil.example/f.woff"}}).to_string();
+    for (ctype, body) in [("application/reports+json", many), ("application/csp-report", legacy.clone()), ("application/reports+json", only), ("application/csp-report", theirs)] {
         assert_eq!(send("POST", "/__roll/csp", ctype, body).await.unwrap().status(), StatusCode::NO_CONTENT);
     }
     assert_eq!(send("POST", "/__roll/csp", "application/reports+json", "x".repeat(17 * 1024)).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
@@ -1510,7 +1639,7 @@ async fn csp_reports_are_collected_and_grouped() {
     assert_eq!(st, StatusCode::OK, "{v}");
     let groups: Vec<Value> = v["groups"].as_array().unwrap().iter().map(|g| json!([g["directive"], g["blocked"], g["path"], g["disposition"], g["count"]])).collect();
     assert_eq!(groups, [json!(["script-src-elem", "https://evil.example", "/checkout", "enforce", 52]), json!(["img-src", "data:", "/users/:id", "report", 1])], "{v}");
-    assert!(!v.to_string().contains("s3cret"), "no query is kept: {v}");
+    assert!(!v.to_string().contains("s3cret") && !v.to_string().contains("alice"), "no query or email is kept: {v}");
     let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
     let csp: Vec<Value> = ev["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "alert.csp").map(|e| e["data"]["directive"].clone()).collect();
     assert_eq!(csp, [json!("script-src-elem"), json!("img-src")], "once a directive: {ev}");
@@ -2088,7 +2217,7 @@ async fn a_link_puts_its_variables_in_the_instances() {
         if revoked(&tried) {
             break;
         }
-        w.apps.revoke_pass().await;
+        w.apps.revoke_pass(code_sql::now_ms()).await;
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(revoked(&tried) && !revoked(&old), "{:?}", MINTED.lock());
@@ -2107,18 +2236,40 @@ async fn a_link_puts_its_variables_in_the_instances() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    w.apps.revoke_pass().await;
+    w.apps.revoke_pass(code_sql::now_ms()).await;
     assert!(!revoked(&old), "staging still runs with it");
-    // Staging deployed again: nothing runs with it, and it goes, after the new one was made.
+    // Staging deployed again: nothing runs with it, and it goes, after the new one was made. Its
+    // product fails 25 tries first: never given up, tried later and later (each pass here two
+    // hours on), `revoking` meanwhile, and after an hour of it `link.revoke_failed`, once.
+    *UNLINK_FAILS.lock() = Some((old.clone(), 25));
     let (_, sd) = call(&w.api, "POST", &format!("{rbase}/staging/redeploy"), Some(json!({}))).await;
     settled(&w, &rid, "staging", sd["id"].as_str().unwrap()).await;
-    for _ in 0..400 {
-        if revoked(&old) {
+    let fails_left = || UNLINK_FAILS.lock().as_ref().map_or(0, |(_, n)| *n);
+    let mut at = code_sql::now_ms();
+    for _ in 0..800 {
+        if fails_left() == 0 {
             break;
         }
-        w.apps.revoke_pass().await;
+        w.apps.revoke_pass(at).await;
+        if fails_left() < 25 {
+            at += 2 * 3_600_000;
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(fails_left() == 0 && !revoked(&old), "kept through 25 failures");
+    // (The last pass was two hours back; half an hour after it isn't due: its wait is an hour.)
+    w.apps.revoke_pass(at - 3 * 1_800_000).await;
+    assert!(!revoked(&old), "not due yet: its wait doubled up to an hour");
+    let rlinks = call(&w.api, "GET", &format!("/v1/apps/services/{rid}/links"), None).await.1;
+    let search = |v: &Value| v.as_array().unwrap().iter().find(|l| l["kind"] == "search").cloned().unwrap();
+    assert_eq!(search(&rlinks)["revoking"], 1, "{rlinks}");
+    let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
+    let failing: Vec<&Value> = ev["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "link.revoke_failed" && e["service"] == rid.as_str()).collect();
+    assert_eq!(failing.len(), 1, "once: {ev}");
+    assert!(!failing[0].to_string().contains(&old) && !failing[0].to_string().contains("-secret"), "never the key: {}", failing[0]);
+    w.apps.revoke_pass(at).await;
+    assert!(revoked(&old), "{:?}", MINTED.lock());
+    assert!(search(&call(&w.api, "GET", &format!("/v1/apps/services/{rid}/links"), None).await.1).get("revoking").is_none());
     let log = MINTED.lock().clone();
     let at = |l: String| log.iter().position(|x| *x == l);
     assert!(at(format!("unlink {old}")) > at(format!("link {rid} {new}")), "{log:?}");
@@ -4712,6 +4863,25 @@ async fn heartbeats_ping_and_go_missed() {
     let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
     let kinds: Vec<&str> = ev["events"].as_array().unwrap().iter().filter(|e| e["data"]["heartbeat"] == "backup").map(|e| e["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["heartbeat.missed", "alert.resolved"], "missed once, then resolved: {ev}");
+    // Missed again and removed while it is: its alert resolves (nothing would ping it now).
+    w.apps.cron_pass(code_sql::now_ms() + 7_400_000).await;
+    let alerts = format!("/v1/apps/projects/{}/alerts", w.project);
+    let open = || async { call(&w.api, "GET", &alerts, None).await.1.as_array().unwrap().len() };
+    for _ in 0..400 {
+        if open().await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(open().await, 1, "the miss opened an alert");
+    assert_eq!(call(&w.api, "PUT", &base, Some(json!({"heartbeats": []}))).await.0, StatusCode::OK);
+    for _ in 0..400 {
+        if open().await == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(open().await, 0, "the removed heartbeat's alert closed");
 }
 
 /// Images scanned for known vulnerabilities (Cloud Run's Artifact Analysis): beside the rollout,
@@ -4917,6 +5087,13 @@ async fn on_call_targets_open_and_close_incidents() {
     assert_eq!((st, a["acked"]["by"].is_string()), (StatusCode::OK, true), "{a}");
     assert_eq!(call(&w.api, "POST", &format!("{alerts}/{failed}/ack"), None).await.1["acked"], a["acked"], "who acknowledged first stays");
     assert_eq!(call(&w.api, "POST", &format!("{alerts}/alr_nope/ack"), None).await.0, StatusCode::NOT_FOUND);
+    // Another project's alert, by its id: a 404, and it stays unacknowledged. Read by id, as
+    // the ack page does (past the newest 100 too).
+    let memory = list[1]["id"].as_str().unwrap().to_string();
+    assert_eq!(call(&w.api, "POST", &format!("/v1/apps/projects/prj_other/alerts/{memory}/ack"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&w.api, "GET", &format!("/v1/apps/projects/prj_other/alerts/{memory}"), None).await.0, StatusCode::NOT_FOUND);
+    let (st, one) = call(&w.api, "GET", &format!("{alerts}/{memory}"), None).await;
+    assert_eq!((st, &one["kind"], &one["acked"]), (StatusCode::OK, &json!("alert.memory"), &Value::Null), "{one}");
     let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
     let n = |k: &str| ev["events"].as_array().unwrap().iter().filter(|e| e["kind"] == k).count();
     assert_eq!((n("alert.acked"), n("audit.alert.acked")), (1, 1), "an event targets can ask for, and the audit trail's");
@@ -4930,14 +5107,28 @@ async fn on_call_targets_open_and_close_incidents() {
     let (st, t) = call(&w.api, "PATCH", &target, Some(json!({"escalate": {"after_min": 15, "to": esc_id}}))).await;
     assert_eq!((st, t["escalate"]["to"].as_str()), (StatusCode::OK, Some(esc_id.as_str())), "{t}");
     assert_eq!(call(&w.api, "PATCH", &format!("{base}/{esc_id}"), Some(json!({"escalate": {"after_min": 15, "to": pd_id}}))).await.0, StatusCode::BAD_REQUEST, "a loop");
-    // A resolve closes the memory alert (acknowledging it now is a conflict); it opens again.
-    let memory = list[1]["id"].as_str().unwrap().to_string();
     let event = |kind: &'static str, data: Value| {
         let (apps, sid) = (w.apps.clone(), id.clone());
         async move { apps.db(move |s| s.add_event(kind, &sid, "production", None, &data)).await.unwrap() }
     };
-    event("alert.resolved", json!({"alert": "alert.memory"})).await;
+    let escalated = || async { call(&w.api, "GET", &format!("{base}/{esc_id}/deliveries"), None).await.1.as_array().unwrap().iter().map(|d| d["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>() };
     let mut list = Value::Null;
+    // Acknowledged before its 15 minutes are up: nothing escalates, however late a pass runs.
+    event("deploy.active", json!({})).await;
+    event("deploy.failed", json!({"error": "once more"})).await;
+    for _ in 0..400 {
+        list = call(&w.api, "GET", &alerts, None).await.1;
+        if list.as_array().unwrap().iter().any(|a| a["kind"] == "deploy.failed" && a["id"] != failed.as_str()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let early = list.as_array().unwrap().iter().find(|a| a["kind"] == "deploy.failed" && a["id"] != failed.as_str()).expect("a new failed-deploy alert")["id"].as_str().unwrap().to_string();
+    assert_eq!(call(&w.api, "POST", &format!("{alerts}/{early}/ack"), None).await.0, StatusCode::OK);
+    w.apps.escalate_due(code_sql::now_ms() + 16 * 60_000).await;
+    assert!(escalated().await.is_empty(), "acknowledged in time");
+    // A resolve closes the memory alert (acknowledging it now is a conflict); it opens again.
+    event("alert.resolved", json!({"alert": "alert.memory"})).await;
     for _ in 0..400 {
         list = call(&w.api, "GET", &alerts, None).await.1;
         if kinds(&list) == ["deploy.failed"] {
@@ -4947,30 +5138,32 @@ async fn on_call_targets_open_and_close_incidents() {
     }
     assert_eq!(kinds(&list), ["deploy.failed"], "{list}");
     assert_eq!(call(&w.api, "POST", &format!("{alerts}/{memory}/ack"), None).await.0, StatusCode::CONFLICT, "closed");
+    // Where it escalates gets the alert first-hand too: the escalation is still sent.
+    assert_eq!(call(&w.api, "PATCH", &format!("{base}/{esc_id}"), Some(json!({"events": ["check.down", "alert.memory"]}))).await.0, StatusCode::OK);
     event("alert.memory", json!({"value": 99, "limit_mb": 512, "threshold": 90})).await;
     for _ in 0..400 {
         list = call(&w.api, "GET", &alerts, None).await.1;
-        if kinds(&list).len() == 2 {
+        if kinds(&list).len() == 2 && escalated().await.len() == 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let again = list[0]["id"].as_str().unwrap().to_string();
     assert_eq!((list[0]["kind"].as_str(), again != memory), (Some("alert.memory"), true), "a new incident: {list}");
+    assert_eq!(escalated().await, ["alert.memory"], "first-hand");
     // Unacknowledged past its 15 minutes, but silenced: nothing escalates until it's over, then
     // once, whatever passes run.
-    let escalated = || async { call(&w.api, "GET", &format!("{base}/{esc_id}/deliveries"), None).await.1.as_array().unwrap().iter().map(|d| d["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>() };
     let (_, quiet) = call(&w.api, "POST", &silences, Some(json!({"until": until, "reason": "load test", "alerts": ["alert.memory"]}))).await;
     let later = code_sql::now_ms() + 16 * 60_000;
     w.apps.escalate_due(later).await;
-    assert!(escalated().await.is_empty(), "silenced");
+    assert_eq!(escalated().await, ["alert.memory"], "silenced");
     assert_eq!(call(&w.api, "DELETE", &format!("{silences}/{}", quiet["id"].as_str().unwrap()), None).await.0, StatusCode::NO_CONTENT);
     w.apps.escalate_due(later + 2 * 60_000).await;
     w.apps.escalate_due(later + 5 * 60_000).await;
-    assert_eq!(escalated().await, ["alert.memory"], "sent to its target once");
+    assert_eq!(escalated().await, ["alert.memory", "alert.memory"], "escalated to its target once, beside the first-hand one");
     let mut sent = None;
     for _ in 0..400 {
-        sent = got.lock().iter().find(|(u, ..)| u == "/esc").map(|(.., b)| b.clone());
+        sent = got.lock().iter().find(|(u, .., b)| u == "/esc" && b["escalated"] == true).map(|(.., b)| b.clone());
         if sent.is_some() {
             break;
         }
@@ -4986,7 +5179,7 @@ async fn on_call_targets_open_and_close_incidents() {
     let mut heard = Vec::new();
     for _ in 0..400 {
         heard = escalated().await;
-        if heard.len() == 2 {
+        if heard.contains(&"alert.resolved".to_string()) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
