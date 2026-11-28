@@ -287,7 +287,7 @@ running tag's `fetch-<tag>`; deploys don't touch them.
 | alarm | fires when | rolls a deploy back |
 | --- | --- | --- |
 | `roll-cloud-healthy-nodes` | fewer healthy nodes behind the NLB than `Nodes`, for 3 minutes | fails the bake |
-| `roll-cloud-tcp-resets` | more than `ResetsPerMinute` resets from nodes and the NLB, in 3 of 5 minutes | yes |
+| `roll-cloud-tcp-resets` | more than `ResetsPerMinute` resets from nodes and the NLB, in 3 of 5 minutes, beyond the health checks of instances without a node (`HealthCheckResetsPerHost` for each unhealthy one) | yes |
 | `roll-cloud-task-failures` | a node crashed, failed to start or failed its health checks, in the last 5 minutes | yes |
 | `roll-cloud-errors` | more than `ErrorsPerMinute` HTTP 5xx answers, in 3 of 5 minutes | yes |
 | `roll-cloud-latency` | the slowest p99 time to the response head of code, postgres, redis, storage, nosql or tasks above `LatencyP99Ms`, in 3 of 5 minutes | yes |
