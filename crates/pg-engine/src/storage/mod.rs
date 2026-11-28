@@ -4975,51 +4975,52 @@ impl Scan {
         for &j in &rank[1..] {
             others[j].top_up();
         }
-        let others = &*others;
-        let Some(mut sides) = sst::Sides::new(ts, resolve, (!end.is_empty()).then_some(end.as_slice())) else { return Ok(false) };
-        for &j in &rank[1..] {
-            let ok = match &others[j] {
-                Cursor::Level { ssts, file, block: Some(ob), block_idx, pos, .. } if pos.index() < ob.len() => {
-                    let more = *block_idx + 1 < ssts[*file].block_count() || *file + 1 < ssts.len();
-                    let buf = batch.buf_index(ob.bytes());
-                    sides.file(ob, pos, buf, more)
-                }
-                Cursor::Mem { buf, done, .. } => sides.mem(&buf.keys, &buf.ents[buf.at..], !*done),
-                Cursor::Level { .. } => false,
-            };
-            if !ok {
-                return Ok(false);
-            }
-        }
-        sides.start();
         let first = batch.len();
-        let mut pushed = true;
-        loop {
-            let (n, last) = src.run_into::<false, _>(ts, None, resolve, batch, target - batch.len(), true, Some(&mut sides), pushed, None);
-            if n > 0 {
-                let d = self.decided.get_or_insert_with(Vec::new);
-                d.clear();
-                d.extend_from_slice(batch.last_key().expect("a row"));
-                self.decided_ts = last;
+        let (left, taken) = {
+            let others = &*others;
+            let Some(mut sides) = sst::Sides::new(ts, resolve, (!end.is_empty()).then_some(end.as_slice())) else { return Ok(false) };
+            for &j in &rank[1..] {
+                let ok = match &others[j] {
+                    Cursor::Level { ssts, file, block: Some(ob), block_idx, pos, .. } if pos.index() < ob.len() => {
+                        let more = *block_idx + 1 < ssts[*file].block_count() || *file + 1 < ssts.len();
+                        let buf = batch.buf_index(ob.bytes());
+                        sides.file(ob, pos, buf, more)
+                    }
+                    Cursor::Mem { buf, done, .. } => sides.mem(&buf.keys, &buf.ents[buf.at..], !*done),
+                    Cursor::Level { .. } => false,
+                };
+                if !ok {
+                    return Ok(false);
+                }
             }
-            if batch.len() >= target || !src.block_done() {
-                break;
+            sides.start();
+            let mut pushed = true;
+            loop {
+                let (n, last) = src.run_into::<false, _>(ts, None, resolve, batch, target - batch.len(), true, Some(&mut sides), pushed, None);
+                if n > 0 {
+                    let d = self.decided.get_or_insert_with(Vec::new);
+                    d.clear();
+                    d.extend_from_slice(batch.last_key().expect("a row"));
+                    self.decided_ts = last;
+                }
+                if batch.len() >= target || !src.block_done() {
+                    break;
+                }
+                src.fill()?;
+                if src.head().is_none() {
+                    break;
+                }
+                pushed = false;
             }
-            src.fill()?;
-            if src.head().is_none() {
-                break;
-            }
-            pushed = false;
-        }
+            (sides.left(), sides.taken as usize)
+        };
         // (Sources taking turns every few rows go faster zipped; a newer version every few
         // dozen rows as these runs.)
-        self.zip_ok = batch.len() - first < ZIP_RUN * (sides.taken as usize + 1);
+        self.zip_ok = batch.len() - first < ZIP_RUN * (taken + 1);
         #[cfg(test)]
-        SIDE_TAKEN.fetch_add(sides.taken as u64, Ordering::Relaxed);
-        let left = sides.left();
-        let Merge { sources, rank, cur, .. } = &mut self.merge;
+        SIDE_TAKEN.fetch_add(taken as u64, Ordering::Relaxed);
         for (&j, l) in rank[1..].iter().zip(&left) {
-            match (&mut sources[j], l) {
+            match (&mut others[j], l) {
                 (Cursor::Level { block: Some(ob), pos, .. }, sst::SideLeft::File(Some(l))) => l.put(ob, pos),
                 (Cursor::Mem { buf, .. }, sst::SideLeft::Mem(n)) => buf.skip(*n),
                 _ => {}
