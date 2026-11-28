@@ -1759,6 +1759,30 @@ impl Block {
         lo
     }
 
+    /// How many of its first entries are below a run's stop `s` (`run_rows_to`: another source's
+    /// next key, or the scan's end) without a look at them: those up to the last restart whose
+    /// user key is below `s` at a byte both have (an entry at or before it is then below `s` the
+    /// same way: user keys are prefix-free, so none of them is a prefix of `s`'s). 0: none known.
+    /// A run compares only the entries from there on with its stop, at most a restart
+    /// interval's when the stop is in the block.
+    #[inline(never)]
+    fn below_stop(&self, s: &[u8]) -> usize {
+        let mut r = self.first_restart(s);
+        while r > 0 {
+            r -= 1;
+            let mut p = self.restart(r) as u32 as usize;
+            let (_, us, _) = head(&self.data, &mut p);
+            let stored = &self.data[p..p + (us >> 2)];
+            // (Its user key: all it stores at the block's version, else all but its version.)
+            let ulen = if us & F_TS != 0 { stored.len() } else { stored.len().saturating_sub(8) };
+            let m = ulen.min(s.len());
+            if stored[..m] < s[..m] {
+                return (r << self.rlog) + 1;
+            }
+        }
+        0
+    }
+
     /// Ask for the cache lines a `seek` here reads first, its restarts' numbers and restart
     /// 0's key, ahead of it (a hint: `PointReader::get_sorted`).
     pub fn prefetch_restarts(&self) {
@@ -2205,6 +2229,12 @@ impl Block {
             (true, Some(o)) => o.stop_w().map(|(w, sl)| stop_in(w, sl, &kb, short.then_some(klen))),
             (true, None) => Some(stop_at(stop, &kb, short.then_some(klen))),
         };
+        // (The entries before `lim` are below the stop, `below_stop`: taken without comparing
+        // their keys with it. Its interval's entries are compared, the first of them in whole.)
+        let mut lim = 0;
+        if STOP {
+            lim = stop_lim(self, &mut stop, pos.i + 1);
+        }
         let own = self.version() <= ts;
         // (The version of the block's last entry taken or passed, and of the last row pushed:
         // the same but for rows taken from `ov`.)
@@ -2256,6 +2286,7 @@ impl Block {
                 // (Sharing up to `d` exactly, the key's byte there decides, unless equal.)
                 let mut hit = false;
                 if STOP
+                    && i >= lim
                     && let Some((w, sl, d)) = &mut stop
                     && shared <= *d
                     && !(shared == *d && kb[shared] < w[shared])
@@ -2277,6 +2308,9 @@ impl Block {
                             {
                                 stop = None;
                             }
+                            // (The entry the run is on is compared with the new stop by `take`,
+                            // or passed: the ones after it from the new stop's `lim` on.)
+                            lim = stop_lim(self, &mut stop, i + 1);
                             t
                         }
                         None => Took::Stop,
@@ -2363,6 +2397,19 @@ fn stop_at(s: &[u8], kb: &[u8; ZK], klen: Option<usize>) -> ([u8; ZK], usize, us
 fn stop_in(w: &[u8; ZK], sl: usize, kb: &[u8; ZK], klen: Option<usize>) -> ([u8; ZK], usize, usize) {
     let d = klen.and_then(|k| below_at(kb, w, k.min(sl)));
     (*w, sl, d.unwrap_or(usize::MAX))
+}
+
+/// A run's first entry compared with its stop `stop` (`Block::below_stop`), for a run whose next
+/// entry is `next`: `usize::MAX` without a stop. Past `next`, the stop's place among the keys is
+/// no longer the last key's: unknown (every key compared) until the first one compared.
+#[inline(always)]
+fn stop_lim(blk: &Block, stop: &mut Option<([u8; ZK], usize, usize)>, next: usize) -> usize {
+    let Some((w, sl, d)) = stop else { return usize::MAX };
+    let lim = blk.below_stop(&w[..(*sl).min(ZK)]);
+    if lim > next {
+        *d = usize::MAX;
+    }
+    lim
 }
 
 /// What `Ov::take` did at a run's stop.
