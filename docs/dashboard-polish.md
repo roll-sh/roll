@@ -2,7 +2,7 @@
 
 The user's notes on the dashboard (2026-11-28): the loading "sometimes just appears", the project
 page "could be more clean", and the New agent popup "can look better". This file holds how each is
-done now, so other pages follow the same rules, and a ranked `## Next` list of what's still to do.
+done now, so other pages follow the same rules, and a ranked list of what's still to do (the last section).
 
 ## Loading
 
@@ -76,6 +76,32 @@ For a new page:
 Buttons that are working (`Saving…`, `Deploying…`) keep their text: that is an action's state, not
 loading.
 
+### Data before the click (`lib/prefetch.ts`)
+
+A route's `loader` starts the GETs its page makes first: `prefetch(paths)` from `lib/roll-api.ts`,
+or `codeApi.prefetch(paths)` for roll code. TanStack runs it when the pointer rests on a link to
+the route (`defaultPreload: "intent"`) and again when the navigation starts. The page's own first
+GET of the same path takes that answer instead of asking again.
+
+- Each answer is taken at most once, only within 10 s of being started.
+- Any write (a non-GET call) drops every answer held, so a page never shows data from before its
+  own change.
+- An early answer never asks for sign-in. If it failed, the page's own call goes to the network as
+  usual.
+
+The routes that use it are Redis, NoSQL and search (list and database), Postgres (`/databases`)
+and Code.
+
+Measured on a production build with every API call delayed 400 ms (Redis database page, two runs
+each):
+- Resting on the link for 300 ms before clicking: about 505 ms from click to content on main,
+  about 175 ms with this.
+- A direct click: about 500 ms either way. The loader starts at the same moment the page would.
+
+For a new page whose first GETs are known, add
+`loader: () => prefetch("/v1/…", "/v1/…")` to its route, with the paths exactly as its client
+asks for them.
+
 ## The project page
 
 - **An empty project** shows one list of what it can run (`workspace/add-list.tsx`, Railway's
@@ -113,13 +139,11 @@ draws the first frame, so the logo is there in the server's HTML.
 
 ## Next
 
-Ranked; the top item is in progress.
+Ranked by what a person notices first. The top item is in progress.
 
-1. **Product detail pages**: replace the remaining tab-level "Loading…" lines with `Loaded` and
-   skeletons, page by page as each product's thread touches them:
-   - redis, nosql and search databases;
-   - storage buckets;
-   - apps services;
-   - code repos.
-2. **The canvas prompt bar and the thread composer** after the launcher's pass: check that
-   they line up with the launcher's footer control style on real threads.
+1. **Prefetch for the rest:** streams, queues, tasks (#1338's follow-up), then storage (key the
+   held answers by its console session too) and the secrets page's first reads.
+2. **Product detail tabs:** the remaining tab-level "Loading…" lines, page by page as each
+   product's thread touches them.
+3. **The canvas prompt bar and the thread composer:** check that they line up with the
+   launcher's footer control style on real threads.
