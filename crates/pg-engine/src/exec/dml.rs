@@ -6591,7 +6591,7 @@ impl DeleteNode {
                 super::Stored::Row(src) => {
                     self.delete_batch(&mut bulk, &rewriting, ctx)?;
                     if let Some(w) = rewriting.borrow_mut().as_mut() {
-                        w.stop();
+                        w.stop("a row deleted the old way");
                     }
                     self.delete_one(src, ctx).map(|_| ())
                 }
@@ -6671,7 +6671,7 @@ impl DeleteNode {
         if let Some(w) = rewriting.borrow_mut().as_mut() {
             match gone.len() == n && newer.is_empty() {
                 true => w.deleted(n as u64),
-                false => w.stop(),
+                false => w.stop("a row changed since the snapshot"),
             }
         }
         if gone.is_empty() {

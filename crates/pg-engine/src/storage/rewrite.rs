@@ -40,14 +40,21 @@ thread_local! {
     static LIMITS: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
 }
 
+/// Why a rewrite didn't start, stopped or was dropped (debug logging; TEMP: stderr).
+macro_rules! why {
+    ($($t:tt)*) => {{
+        if std::env::var_os("ROLL_REWRITE_WHY").is_some() { eprintln!($($t)*); }
+        debug!($($t)*);
+    }};
+}
+
 /// For tests: rewrites `f` starts on this thread take `min` deletions for the number that
 /// makes a compaction due (`DELETIONS_MIN`) and look every `window` rows (`WINDOW`), so a
 /// table of a few thousand rows is rewritten as a big one is.
+#[doc(hidden)]
 pub fn with_limits<T>(min: u64, window: u64, f: impl FnOnce() -> T) -> T {
-    let old = LIMITS.replace(Some((min, window)));
-    let r = f();
-    LIMITS.set(old);
-    r
+    let _g = crate::scoped::set(&LIMITS, Some((min, window)), "storage::rewrite::LIMITS");
+    f()
 }
 
 enum State {
@@ -98,15 +105,15 @@ impl Store {
     /// A rewrite of the rows in [start, end) (one table's) by a scan of all of them at
     /// snapshot `snap`, when a compaction could put its files in the place of the ones the
     /// scan reads: every entry in the range is in a file holding nothing else and nothing
-    /// newer than `snap`, none in a memtable, no range deletion meets it, and no snapshot
-    /// older than `snap` is held. Only tables
+    /// newer than `snap`, none in a memtable, no range deletion meets it, no snapshot older
+    /// than `snap` is held, and no compaction runs or is due. Only tables
     /// with enough rows that deleting them makes a compaction due (`per_row`: the deletions
     /// a deleted row makes, its own and its index entries').
     pub fn rewrite_rows(self: &Arc<Self>, start: &[u8], end: &[u8], snap: u64, per_row: u64) -> Result<Option<Rewrite>> {
         if !self.opts.scan_rewrite || self.opts.format < 2 || self.opts.colblocks || self.closed.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let view = self.view();
+        let mut view = self.view();
         // (The L1 files first: a small table's statement asks no more.)
         let first = view.l1.partition_point(|s| user_key(&s.meta.last_key) < start);
         let last = view.l1.partition_point(|s| user_key(&s.meta.first_key) < end).max(first);
@@ -115,18 +122,34 @@ impl Store {
         if rows * per_row < min {
             return Ok(None);
         }
+        let no = |why: &str| -> Result<Option<Rewrite>> {
+            why!("no rewrite of {} rows: {why}", rows);
+            Ok(None)
+        };
         // (A snapshot older than the scan's is held: most likely still when the commit's
-        // compaction looks, and the files would be written for nothing, `rewrite_state`.)
+        // compaction looks, and the files would be written for nothing, `rewrite_state`. So
+        // they would when a compaction merges the base first: one running now, or due as
+        // the files are, `maybe_compact`.)
         if self.gc_horizon() < snap {
-            return Ok(None);
+            return no("an older snapshot is held");
         }
+        match self.bg.try_lock() {
+            Some(_) => view = self.view(),
+            None => return no("a compaction is running"),
+        }
+        if self.compaction_due(&view) {
+            return no("a compaction is due");
+        }
+        let first = view.l1.partition_point(|s| user_key(&s.meta.last_key) < start);
+        let last = view.l1.partition_point(|s| user_key(&s.meta.first_key) < end).max(first);
+        let rows: u64 = view.l1[first..last].iter().map(|s| s.live_entries()).sum();
         let inside = |s: &SstReader| user_key(&s.meta.first_key) >= start && user_key(&s.meta.last_key) < end;
         let mut base = Vec::new();
         let mut mixed = Vec::new();
         let mut values = false;
         for s in &view.l1[first..last] {
             if !inside(s) || s.meta.max_ts > snap {
-                return Ok(None);
+                return no("an L1 file holds other keys, or newer ones");
             }
             base.push((s.meta.id, s.meta.dv));
         }
@@ -139,13 +162,13 @@ impl Store {
                 continue;
             }
             if s.meta.max_ts > snap {
-                return Ok(None);
+                return no("a newer file in the range");
             }
             // (A commit's file with other entries: written again without the range's when
             // the rewrite goes in, `outside`. Not one mostly of something else.)
             if !inside(s) {
                 if s.meta.dv.is_some() || s.meta.entries > 2 * rows {
-                    return Ok(None);
+                    return no("a file mostly of other keys");
                 }
                 mixed.push(s.meta.id);
             }
@@ -161,7 +184,7 @@ impl Store {
                     .is_some_and(|e| user_key(e.key()) < end)
             })
         {
-            return Ok(None);
+            return no("a memtable's key or a range deletion in the range");
         }
         Ok(Some(Rewrite {
             store: self.clone(),
@@ -195,10 +218,11 @@ impl Rewrite {
         !matches!(self.state, State::Off)
     }
 
-    /// Given up: its files go.
-    pub fn stop(&mut self) {
+    /// Given up (`why`): its files go.
+    pub fn stop(&mut self, why: &str) {
         if self.on() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            why!("rewrite stopped after {} rows kept, {} deleted: {why}", self.kept, self.gone);
         }
         self.state = State::Off;
         self.held = Vec::new();
@@ -230,11 +254,11 @@ impl Rewrite {
             return Ok(());
         }
         let Some(value) = value else {
-            self.stop();
+            self.stop("a row not as stored, or a scan of a part");
             return Ok(());
         };
         if key <= self.last.as_slice() || key < self.start.as_slice() || key >= self.end.as_slice() {
-            self.stop();
+            self.stop("a row out of order");
             return Ok(());
         }
         self.last.clear();
@@ -267,14 +291,14 @@ impl Rewrite {
             State::Sampling => {
                 let all = kept + gone;
                 if gone * d < all * n || ((gone * self.per_row) as u128 * self.rows as u128) < (self.min as u128 * all as u128) {
-                    self.stop();
+                    self.stop("too few rows deleted for the compaction");
                     return Ok(());
                 }
                 self.start_writing()
             }
             State::Writing => {
                 if !self.sure() && gone * d * 2 < (kept + gone) * n {
-                    self.stop();
+                    self.stop("the deletions ended before the compaction was due");
                 }
                 Ok(())
             }
@@ -317,7 +341,7 @@ impl Rewrite {
     /// first when the table is that small it never looked: not one it starts for).
     pub fn finish(mut self) -> Result<Option<Prepared>> {
         if !matches!(self.state, State::Writing) {
-            self.stop();
+            self.stop("the scan ended before it wrote");
             return Ok(None);
         }
         if let Some(w) = self.writer.take() {
@@ -393,6 +417,7 @@ impl Drop for Prepared {
     fn drop(&mut self) {
         if !self.outputs.is_empty() || !self.base.is_empty() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            why!("rewrite dropped: {} files", self.outputs.len());
         }
         remove_outputs(&self.store, &mut self.outputs);
     }
@@ -424,6 +449,18 @@ enum Ready {
 }
 
 impl Store {
+    /// Whether `maybe_compact` would compact `view`'s files (or nearly: a frozen source is
+    /// an L0 file soon, and one more makes the trigger): a compaction is about to merge them.
+    fn compaction_due(&self, view: &View) -> bool {
+        let frozen = view.imm.iter().filter_map(|x| match x {
+            Frozen::Sst(s) => Some(s.meta.size),
+            Frozen::Mem(_) => None,
+        });
+        let n = view.l0.len() + view.imm.len();
+        let bytes: u64 = view.l0.iter().map(|s| s.meta.size).chain(frozen).sum();
+        n + 1 >= self.opts.l0_compaction_trigger || deletions_due(&view.l0, &view.l1) || (n > 0 && bytes <= self.small_bytes())
+    }
+
     /// Whether a rewrite waits (`maybe_compact` then compacts).
     pub(super) fn rewrites_wait(&self) -> bool {
         self.rewrites_any.load(Ordering::Acquire)
@@ -488,6 +525,7 @@ impl Store {
         let (start, end) = (pr.start.as_slice(), pr.end.as_slice());
         let has = |files: &[Arc<SstReader>], id: u64, dv: Option<u64>| files.iter().any(|s| s.meta.id == id && s.meta.dv == dv);
         if !pr.base.iter().all(|&(id, dv)| has(&view.l0, id, dv) || has(&view.l1, id, dv)) || !pr.mixed.iter().all(|&id| has(&view.l0, id, None)) {
+            why!("rewrite not installed: a base file is gone");
             return Ready::Never;
         }
         for &d in &p.deletes {
@@ -495,17 +533,20 @@ impl Store {
                 continue;
             }
             let frozen = view.imm.iter().any(|x| matches!(x, Frozen::Sst(s) if s.meta.id == d));
+            why!("rewrite not installed: a deletions' file is not in L0 (frozen: {frozen})");
             return if frozen { Ready::Later } else { Ready::Never };
         }
         if view.rdels.iter().any(|r| r.overlaps(start, end))
             || self.discard.ranges().iter().any(|(s, e)| s.as_slice() < end && (e.is_empty() || start < e.as_slice()))
         {
+            why!("rewrite not installed: a range deletion");
             return Ready::Never;
         }
         // (A snapshot from before the commit reads the rows it deleted and the versions the
         // files leave out. Not waited for past `maybe_compact`'s wait: the compaction then
         // merges the base as it would have.)
         if self.gc_horizon() < p.commit_ts {
+            why!("rewrite not installed: a snapshot from before its commit is held");
             return Ready::Never;
         }
         // (L1's files don't overlap: its others in the range, a load's run past the base's
@@ -514,6 +555,7 @@ impl Store {
         for m in &pr.outputs {
             let (a, b) = (user_key(&m.first_key), user_key(&m.last_key));
             if view.l1.iter().any(|s| !gone(s) && user_key(&s.meta.last_key) >= a && user_key(&s.meta.first_key) <= b) {
+                why!("rewrite not installed: another L1 file in its range");
                 return Ready::Never;
             }
         }
@@ -643,8 +685,10 @@ mod tests {
         (p.clone(), keys::prefix_end(&p))
     }
 
+    /// (Files of a megabyte: an L0 file of a few thousand rows isn't one of the small ones
+    /// `maybe_compact` merges at once.)
     fn opts() -> StoreOptions {
-        StoreOptions { sync: false, background: false, ..Default::default() }
+        StoreOptions { sync: false, background: false, target_file_bytes: 1 << 20, ..Default::default() }
     }
 
     /// (The tests read `INSTALLED` and `DROPPED`: one at a time.)
@@ -842,7 +886,7 @@ mod tests {
         assert_eq!(run(&|i| i % 3 != 1, None), (true, true));
         assert_eq!(files(), before, "a dropped rewrite's files are gone");
         // Values in L0 over it: from an eighth.
-        s.commit((0..n).step_by(50).map(|i| (key(9, i), Some(Bytes::from_static(b"new")))).collect(), |_| Ok(())).unwrap();
+        s.commit((0..n).step_by(5).map(|i| (key(9, i), Some(Bytes::from_static(b"new")))).collect(), |_| Ok(())).unwrap();
         s.flush_memtables().unwrap();
         let before = files();
         assert_eq!(run(&|i| i % 10 == 1, None), (false, false));

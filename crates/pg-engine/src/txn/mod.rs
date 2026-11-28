@@ -3154,6 +3154,7 @@ impl TxnState {
     ) -> Option<Vec<usize>> {
         let (start, end) = p.range();
         if writes.range::<[u8], _>((Bound::Included(start), Bound::Excluded(end))).next().is_some() || runs.scan(start, end, LATEST).next().is_some() {
+            tracing::debug!("rewrite dropped at commit: other writes of the transaction in the table");
             return None;
         }
         let mut at = Vec::new();
@@ -3164,10 +3165,14 @@ impl TxnState {
                 continue;
             }
             if first < start || last >= end || f.meta.deletes != f.meta.entries {
+                tracing::debug!("rewrite dropped at commit: a run of the table's with other entries");
                 return None;
             }
             at.push(i);
             deletes += f.meta.entries;
+        }
+        if deletes != p.deleted() {
+            tracing::debug!(deletes, deleted = p.deleted(), "rewrite dropped at commit: its deletions aren't the runs'");
         }
         (deletes == p.deleted()).then_some(at)
     }

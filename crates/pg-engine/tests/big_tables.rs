@@ -1404,11 +1404,12 @@ fn bulk_delete_rewrites_the_table() {
         same_both_ways(s, &["SELECT count(*), sum(a) FROM rw WHERE a >= 0", "SELECT count(*), sum(id) FROM rw WHERE id > 0"]);
         assert_eq!(rows(s, "SELECT count(*), sum(id) FROM rw WHERE id > 0"), [format!("[Int8({}), Int8({})]", m.len(), m.iter().map(|r| r.0).sum::<i64>())]);
     };
-    // (20,000 rows as a table of a million: `with_limits`.)
+    // (20,000 rows as a table of a million: `with_limits`. Wide ones: an UPDATE's file of
+    // 10,000 is past the megabyte of small files a compaction merges at once.)
     let go = || {
         let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
         run(&mut s, "CREATE TABLE rw (id int NOT NULL, a int NOT NULL, b text, c float8) WITH (autovacuum_enabled = off);
-             INSERT INTO rw SELECT g, g % 7, md5(g::text), g FROM generate_series(1, 20000) g;
+             INSERT INTO rw SELECT g, g % 7, md5(g::text) || md5((g + 1)::text) || md5((g + 2)::text), g FROM generate_series(1, 20000) g;
              CREATE INDEX rw_a ON rw (a);
              CREATE UNIQUE INDEX rw_id ON rw (id)");
         let mut m: Vec<(i64, i64)> = (1..=20_000).map(|g| (g, g)).collect();
