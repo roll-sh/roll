@@ -25,6 +25,10 @@ pub fn router(apps: Arc<Apps>) -> axum::Router {
             if req.uri().path().starts_with(OTLP) {
                 return otlp(apps, req).await;
             }
+            // Profiles from an environment's instances (`run.profiling`), with its token.
+            if req.uri().path().starts_with(crate::profiles::PATH) {
+                return crate::profiles::serve(apps, req).await;
+            }
             // An environment's runtime config, read by its instances with its token.
             if req.uri().path().starts_with(CONFIG) {
                 return runtime_config(apps, req).await;

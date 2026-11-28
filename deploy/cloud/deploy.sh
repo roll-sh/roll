@@ -17,7 +17,7 @@
 #                             services' recent events and the stopped nodes' reasons
 #
 # Settings: ROLL_CLOUD_STACK (roll-cloud), AWS_REGION (us-east-1), BAKE_SECONDS (600),
-# ROLL_DEPLOY_STATE (where the previous revision is kept for `rollback`), CARGO_BUILD_JOBS.
+# ALARM_WAIT (2400: how long a deploy waits for alarms already in ALARM to clear), ROLL_DEPLOY_STATE (where the previous revision is kept for `rollback`), CARGO_BUILD_JOBS.
 set -euo pipefail
 
 STACK=${ROLL_CLOUD_STACK:-roll-cloud}
@@ -29,6 +29,7 @@ STATE=${ROLL_DEPLOY_STATE:-${RUNNER_TEMP:-${XDG_STATE_HOME:-$HOME/.local/state}}
 POLL=${POLL:-15}
 CANARY_TIMEOUT=${CANARY_TIMEOUT:-1500}
 NODE_TIMEOUT=${NODE_TIMEOUT:-900}
+ALARM_WAIT=${ALARM_WAIT:-2400}
 
 log() { printf '%s deploy: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die() { log "error: $*"; exit 1; }
@@ -46,6 +47,7 @@ outputs() {
   CACHE=$(out CacheRepositoryUri)
   ALARMS=$(out DeployAlarms)
   SUPPLIED=$(out SuppliedSecrets)
+  NODE_LOGS=$(out NodeLogGroup)
   [ -n "$CLUSTER" ] && [ -n "$REPO" ] || die "stack $STACK has no outputs (is it created?)"
 }
 
@@ -187,8 +189,13 @@ cmd_deploy() {
   [ "$(jq -r '.desiredCount' <<<"$s")" -gt 0 ] || die "$SERVICE runs no nodes: bootstrap the stack first (deploy/cloud/README.md)"
   [ "$(jq '.deployments | length' <<<"$s")" = 1 ] || die "$SERVICE has a deployment in progress"
   [ "$(service "$CANARY" | jq -r '.desiredCount')" = 0 ] || die "$CANARY is running: another deploy, or one that didn't clean up (deploy.sh rollback)"
-  local secret
+  # The secrets filled in after creation that the nodes read: an OAuth client's only once its
+  # sign-in is on (its client id parameter set).
+  local secret used
+  used=$(aws ecs describe-task-definition --task-definition "$(jq -r '.taskDefinition' <<<"$s")" --output json |
+    jq -r '[.taskDefinition.containerDefinitions[].secrets[]?.valueFrom] | join(",")')
   for secret in ${SUPPLIED//,/ }; do
+    [[ ",$used," == *",$secret,"* ]] || continue
     [ "$(aws secretsmanager list-secret-version-ids --secret-id "$secret" --query 'length(Versions)' --output text)" -gt 1 ] ||
       die "secret $secret still has its placeholder (deploy/cloud/README.md, \"Fill in the secrets\")"
   done
@@ -197,9 +204,17 @@ cmd_deploy() {
     log "$SERVICE already runs $image"
     return 0
   fi
-  local current
-  current=$(alarming)
-  [ -z "$current" ] || die "alarms already in ALARM, not deploying: $current"
+  # Never start while an alarm is in ALARM; wait for it to clear (one the last deploy left, say)
+  # rather than fail, up to ALARM_WAIT.
+  local current waited=0
+  while :; do
+    current=$(alarming)
+    [ -n "$current" ] || break
+    (( waited < ALARM_WAIT )) || die "alarms in ALARM for ${ALARM_WAIT}s, not deploying: $current"
+    log "waiting for alarms in ALARM to clear before deploying: $current"
+    sleep 60
+    waited=$(( waited + 60 ))
+  done
 
   # From here on, a failure (or a cancelled job) puts the previous revision back.
   mkdir -p "$(dirname "$STATE")"
@@ -342,6 +357,26 @@ errors_by_product() {
     jq -r '.MetricDataResults[] | select(any(.Values[]; . > 0)) | "  \(.Label): \([.Values[]] | add) in \([.Values[] | select(. > 0)] | length) minute(s), last at \(.Timestamps[[.Values[]] | to_entries | map(select(.value > 0)) | last.key][0:16])"'
 }
 
+# Every series a CloudWatch SEARCH $1 finds, summed (or $2: Average, Maximum…) over 5 minutes
+# since epoch $3: one line per series and hour, oldest first, a value per 5 minutes.
+series() {
+  local queries
+  queries=$(jq -nc --arg e "SEARCH('$1', '${2:-Sum}', 300)" '[{Id: "s", Expression: $e, Period: 300, ReturnData: true}]')
+  aws cloudwatch get-metric-data --metric-data-queries "$queries" \
+    --start-time "$(iso "$3")" --end-time "$(iso "$(date -u +%s)")" --scan-by TimestampAscending --output json |
+    jq -r '.MetricDataResults[] | select(any(.Values[]; . > 0)) | "  \(.Label):",
+      ([range(0; .Values | length)] as $i | [$i[] as $j | {t: .Timestamps[$j], v: .Values[$j]}] | group_by(.t[0:13])[]
+        | "    \(.[0].t[0:13]):00 \(map(.v | floor | tostring) | join(" "))")'
+}
+
+# Where TCP resets come from (the tcp-resets alarm), and the hosts the load balancer sees as
+# unhealthy (an instance without a node still gets health checks), since epoch $1.
+resets() {
+  series '{AWS/NetworkELB,LoadBalancer} MetricName="TCP_Target_Reset_Count" OR MetricName="TCP_ELB_Reset_Count" OR MetricName="TCP_Client_Reset_Count"' Sum "$1"
+  series '{AWS/NetworkELB,AvailabilityZone,LoadBalancer} MetricName="TCP_Target_Reset_Count"' Sum "$1"
+  series '{AWS/NetworkELB,LoadBalancer,TargetGroup} MetricName="UnHealthyHostCount" OR MetricName="HealthyHostCount"' Maximum "$1"
+}
+
 # Service events since epoch $1 (ECS keeps the last 100).
 service_events() {
   local name
@@ -365,6 +400,21 @@ stopped_tasks() {
   done
 }
 
+# Nodes that crashed since epoch $1 (what the task-failures alarm counts), each with the last
+# lines it wrote: a crash's error is the plain text after its JSON log lines.
+crashes() {
+  local events ids id
+  events=$(aws logs filter-log-events --log-group-name "/aws/events/$STACK/task-failures" --start-time "$(( $1 * 1000 ))" --output json 2>/dev/null) ||
+    { echo "  (can't read /aws/events/$STACK/task-failures)"; return 0; }
+  jq -r '.events[].message | fromjson | .detail | "  \(.stoppedAt) \(.group) rev \(.taskDefinitionArn | split(":")[-1]) \(.taskArn | split("/")[-1]): \(.stopCode) \(.containers | map("\(.name) exit \(.exitCode // "none")") | join(", "))"' <<<"$events"
+  ids=$(jq -r '[.events[].message | fromjson | .detail.taskArn | split("/")[-1]] | unique | .[-3:][]' <<<"$events")
+  for id in $ids; do
+    echo "  last lines of $id:"
+    aws logs get-log-events --log-group-name "$NODE_LOGS" --log-stream-name "node/rolld/$id" --limit 200 --output json 2>/dev/null |
+      jq -r '[.events[].message | select(startswith("{") | not)] | .[-8:][] | "    \(.[0:300])"' || echo "    (no log stream)"
+  done
+}
+
 # Everything above since epoch $1: why a deploy failed (deploy prints it before rolling back).
 explain() {
   local since=$1
@@ -374,10 +424,14 @@ explain() {
   breaches "$since"
   log "5xx by product:"
   errors_by_product "$since"
+  log "resets and load balancer hosts (per 5 minutes):"
+  resets "$since"
   log "service events:"
   service_events "$since"
   log "stopped nodes:"
   stopped_tasks
+  log "crashed nodes:"
+  crashes "$since"
 }
 
 cmd_diagnose() {

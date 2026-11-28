@@ -1,5 +1,5 @@
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { ArrowLeftRight, ChevronRight, FileKey, HeartPulse, KeyRound, LayoutGrid, Lock, Plug, Radio, RefreshCw, ScrollText, Settings2, ShieldCheck, type LucideIcon } from "lucide-react";
+import { ArrowLeftRight, ChevronRight, FileKey, HeartPulse, KeyRound, Lock, Plug, Radio, RefreshCw, ScrollText, Settings2, ShieldCheck, type LucideIcon } from "lucide-react";
 import { createContext, useContext, useEffect, useMemo, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { secretsApi, type Environment, type Link as SecretLink, type Required, type SecretsApi } from "@/lib/secrets-api";
@@ -11,6 +11,7 @@ import { useWorkspace } from "@/lib/workspace-store";
 import { AppShell } from "../app-shell";
 import { ProjectIcon } from "../workspace/project-icon";
 import { MissingProject } from "../workspace/missing-project";
+import { ProjectTabs } from "../workspace/project-tabs";
 import { Skeleton, SkeletonList } from "../loading";
 import { useMarkBusy } from "../mark-state";
 import { AccessView } from "./access";
@@ -156,10 +157,7 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
         actions={
           <>
             <FindKey />
-            <Link href={`/dashboard/projects/${project.id}`} className="flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] text-muted transition-colors hover:bg-white/[0.05] hover:text-fg">
-              <LayoutGrid className="size-3.5" />
-              Canvas
-            </Link>
+            <ProjectTabs project={project.id} current="secrets" />
           </>
         }
       >
