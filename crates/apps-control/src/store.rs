@@ -250,8 +250,6 @@ CREATE TABLE IF NOT EXISTS notify_deliveries (
     at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS notify_due ON notify_deliveries (status, next_at);
-DELETE FROM notify_deliveries WHERE id NOT IN (SELECT MIN(id) FROM notify_deliveries GROUP BY target, event);
-CREATE UNIQUE INDEX IF NOT EXISTS notify_once ON notify_deliveries (target, event);
 CREATE TABLE IF NOT EXISTS ci_waits (
     service TEXT NOT NULL,
     env TEXT NOT NULL,
@@ -1319,6 +1317,19 @@ impl Store {
         db.add_column("notify_targets", "previews", "INTEGER NOT NULL DEFAULT 1")?;
         db.add_column("notify_targets", "escalate", "TEXT")?;
         db.add_column("notify_deliveries", "escalated", "INTEGER NOT NULL DEFAULT 0")?;
+        // An event is delivered to a target once, and once more escalated (its "Escalated:" copy
+        // to a target that also got it first-hand).
+        db.migrate("apps:notify_once_escalated", |c| {
+            c.execute("DELETE FROM notify_deliveries WHERE id NOT IN (SELECT MIN(id) FROM notify_deliveries GROUP BY target, event, escalated)", ())?;
+            c.execute("DROP INDEX IF EXISTS notify_once", ())?;
+            c.execute("CREATE UNIQUE INDEX IF NOT EXISTS notify_once_escalated ON notify_deliveries (target, event, escalated)", ())?;
+            Ok(())
+        })?;
+        // A link revocation that failed waits until `next_at` (doubling, an hour at most); one
+        // failing an hour is said once (`reported`).
+        db.add_column("link_revocations", "next_at", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("link_revocations", "failing_since", "INTEGER")?;
+        db.add_column("link_revocations", "reported", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("environments", "wait_for_ci", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("environments", "run", "TEXT NOT NULL DEFAULT '{}'")?;
         db.add_column("environments", "hook_hash", "TEXT")?;
@@ -1941,7 +1952,7 @@ impl Store {
                         let to: Vec<String> = c.query("SELECT to_target FROM alert_escalations WHERE alert = ? AND state = 'sent'", [&id], |r| r.get(0))?;
                         for t in to {
                             c.execute(
-                                "INSERT INTO notify_deliveries (id, target, event, kind, status, attempts, next_at, code, error, at) VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?) ON CONFLICT (target, event) DO NOTHING",
+                                "INSERT INTO notify_deliveries (id, target, event, kind, status, attempts, next_at, code, error, at) VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?) ON CONFLICT (target, event, escalated) DO NOTHING",
                                 params![new_id("dlv"), t, seq, kind, now, now],
                             )?;
                         }
@@ -1999,6 +2010,11 @@ impl Store {
         Ok(self.db.query(&format!("SELECT {ALERT_COLS} FROM apps_alerts WHERE project = ? AND closed_at IS NULL ORDER BY seq DESC LIMIT ?"), params![project, limit as i64], alert_row)?)
     }
 
+    /// A project's alert by id, open or closed (closed ones are kept a week).
+    pub fn alert(&self, project: &str, id: &str) -> Result<Alert> {
+        self.db.query(&format!("SELECT {ALERT_COLS} FROM apps_alerts WHERE id = ? AND project = ?"), [id, project], alert_row)?.pop().ok_or_else(|| Error::NotFound(format!("no alert {id}")))
+    }
+
     /// The open alert an event of `key` belongs to.
     pub fn open_alert(&self, key: &str) -> Result<Option<Alert>> {
         Ok(self.db.query(&format!("SELECT {ALERT_COLS} FROM apps_alerts WHERE alert_key = ? AND closed_at IS NULL"), [key], alert_row)?.pop())
@@ -2045,8 +2061,8 @@ impl Store {
     }
 
     /// Claim an escalation once and queue its delivery to its target, marked as escalated, in one
-    /// write: nothing when it's no longer waiting, its alert was acknowledged or closed, or the
-    /// target it goes to is gone. True when it was sent.
+    /// write: nothing when it's no longer waiting, its alert was acknowledged or closed, the
+    /// target it goes to is gone, or that target already has it escalated. True when it was sent.
     pub fn claim_escalation(&self, alert: &str, target: &str) -> Result<bool> {
         let now = self.now()?;
         self.db.write(|c| {
@@ -2067,12 +2083,16 @@ impl Store {
                 return Ok(false);
             }
             c.execute("UPDATE alert_escalations SET state = 'sent' WHERE alert = ? AND target = ?", [alert, target])?;
-            c.execute("UPDATE apps_alerts SET escalated_at = COALESCE(escalated_at, ?) WHERE id = ?", params![now, alert])?;
-            c.execute(
-                "INSERT INTO notify_deliveries (id, target, event, kind, status, attempts, next_at, code, error, at, escalated) VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?, 1) ON CONFLICT (target, event) DO NOTHING",
+            // Its own delivery beside any first-hand one of the same event (the target may have
+            // got the alert too): only once escalated, though, by whichever target escalates.
+            let queued = c.execute(
+                "INSERT INTO notify_deliveries (id, target, event, kind, status, attempts, next_at, code, error, at, escalated) VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?, 1) ON CONFLICT (target, event, escalated) DO NOTHING",
                 params![new_id("dlv"), to, seq, kind, now, now],
-            )?;
-            Ok(true)
+            )? == 1;
+            if queued {
+                c.execute("UPDATE apps_alerts SET escalated_at = COALESCE(escalated_at, ?) WHERE id = ?", params![now, alert])?;
+            }
+            Ok(queued)
         })
     }
 
@@ -2200,10 +2220,11 @@ impl Store {
         self.db.execute("DELETE FROM events WHERE at < ? AND kind NOT LIKE 'audit.%' AND seq NOT IN (SELECT seq FROM held_alerts)", [before_ms])?;
         self.db.execute("DELETE FROM events WHERE at < ? AND kind LIKE 'audit.%'", [code_sql::now_ms() - 90 * 86_400_000])?;
         self.db.execute("DELETE FROM notify_deliveries WHERE at < ? AND status <> 'pending'", [before_ms])?;
-        // Alerts closed a week ago, and any nothing closed in 30 days (its check or service gone).
-        let stale = code_sql::now_ms() - 30 * 86_400_000;
-        self.db.execute("DELETE FROM alert_escalations WHERE alert IN (SELECT id FROM apps_alerts WHERE closed_at < ? OR (closed_at IS NULL AND opened_at < ?))", [before_ms, stale])?;
-        self.db.execute("DELETE FROM apps_alerts WHERE closed_at < ? OR (closed_at IS NULL AND opened_at < ?)", [before_ms, stale])?;
+        // Alerts closed a week ago, and open ones whose environment (or service) is gone: an open
+        // alert stays open however long it lasts, so its ack link keeps working.
+        const GONE: &str = "SELECT id FROM apps_alerts a WHERE closed_at < ? OR (closed_at IS NULL AND NOT EXISTS (SELECT 1 FROM environments e WHERE e.service = a.service AND e.name = a.env))";
+        self.db.execute(&format!("DELETE FROM alert_escalations WHERE alert IN ({GONE})"), [before_ms])?;
+        self.db.execute(&format!("DELETE FROM apps_alerts WHERE id IN ({GONE})"), [before_ms])?;
         Ok(())
     }
 
@@ -3077,11 +3098,11 @@ impl Store {
         })
     }
 
-    /// Every link credential waiting to be revoked, opened.
-    pub fn link_revocations(&self) -> Result<Vec<Revocation>> {
+    /// Every link credential waiting to be revoked whose next try is due at `now`, opened.
+    pub fn link_revocations(&self, now: i64) -> Result<Vec<Revocation>> {
         let rows: Vec<(String, String, String, String, String, i64, i64)> = self.db.query(
-            "SELECT service, kind, ref, hash, sealed, since, until FROM link_revocations ORDER BY until",
-            params![],
+            "SELECT service, kind, ref, hash, sealed, since, until FROM link_revocations WHERE next_at <= ? ORDER BY until",
+            params![now],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )?;
         rows.into_iter()
@@ -3101,16 +3122,42 @@ impl Store {
         )? == 1)
     }
 
-    /// A claimed revocation done (`ok`), or failed: then let go for the next pass, and how many
-    /// times it failed.
-    pub fn finish_revocation(&self, r: &Revocation, ok: bool) -> Result<i64> {
+    /// A claimed revocation done (`ok`: the row goes), or failed at `now`: let go, tried again
+    /// after a wait that doubles from ten seconds to an hour at most, and never given up. The
+    /// first time it has been failing an hour, `link.revoke_failed` (in the same write): then
+    /// `Some(tries)`, for the caller to say so.
+    pub fn finish_revocation(&self, r: &Revocation, ok: bool, now: i64) -> Result<Option<i64>> {
         let key = params![r.service, r.kind.as_str(), r.r#ref, r.hash];
         if ok {
             self.db.execute("DELETE FROM link_revocations WHERE service = ? AND kind = ? AND ref = ? AND hash = ?", key)?;
-            return Ok(0);
+            return Ok(None);
         }
-        self.db.execute("UPDATE link_revocations SET claimed_at = NULL, tries = tries + 1 WHERE service = ? AND kind = ? AND ref = ? AND hash = ?", key)?;
-        Ok(self.db.query_row("SELECT tries FROM link_revocations WHERE service = ? AND kind = ? AND ref = ? AND hash = ?", key, |r| r.get(0)).optional()?.unwrap_or(0))
+        let at = self.now()?;
+        self.db.write(|c| {
+            let row: Option<(i64, Option<i64>, bool)> =
+                c.query_row("SELECT tries, failing_since, reported FROM link_revocations WHERE service = ? AND kind = ? AND ref = ? AND hash = ?", key, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            let Some((tries, since, reported)) = row else { return Ok(None) };
+            let (tries, since) = (tries + 1, since.unwrap_or(now));
+            let wait = (10_000i64 << (tries - 1).clamp(0, 20)).min(3_600_000);
+            let report = !reported && now - since >= 3_600_000;
+            c.execute(
+                "UPDATE link_revocations SET claimed_at = NULL, tries = ?, next_at = ?, failing_since = ?, reported = ? WHERE service = ? AND kind = ? AND ref = ? AND hash = ?",
+                params![tries, now + wait, since, reported || report, r.service, r.kind.as_str(), r.r#ref, r.hash],
+            )?;
+            if !report {
+                return Ok(None);
+            }
+            // Which link and how long, never the credential (nor the product's error, which
+            // might echo it).
+            insert_event(c, at, "link.revoke_failed", &r.service, "", None, &serde_json::json!({ "kind": r.kind.as_str(), "ref": r.r#ref, "tries": tries, "failing_since": since }))?;
+            Ok(Some(tries))
+        })
+    }
+
+    /// A service's link credentials still waiting to be revoked, by link (kind, ref): how many.
+    pub fn revocations_pending(&self, service: &str) -> Result<HashMap<(String, String), i64>> {
+        let rows: Vec<(String, String, i64)> = self.db.query("SELECT kind, ref, COUNT(*) FROM link_revocations WHERE service = ? GROUP BY kind, ref", [service], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.into_iter().map(|(k, r, n)| ((k, r), n)).collect())
     }
 
     /// A service's deployments made after `since` and up to `until` (unix ms): id, environment,
@@ -5733,7 +5780,7 @@ pub fn alert_id(key: &str, seq: i64) -> String {
 /// escalates starts the escalation's clock (one hop: an escalated delivery never does).
 fn queue_delivery(c: &code_sql::Conn<'_>, now: i64, target: &str, event: i64, kind: &str) -> code_sql::Result<()> {
     c.execute(
-        "INSERT INTO notify_deliveries (id, target, event, kind, status, attempts, next_at, code, error, at) VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?) ON CONFLICT (target, event) DO NOTHING",
+        "INSERT INTO notify_deliveries (id, target, event, kind, status, attempts, next_at, code, error, at) VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?) ON CONFLICT (target, event, escalated) DO NOTHING",
         params![new_id("dlv"), target, event, kind, now, now],
     )?;
     let esc: Option<(String, Option<String>)> = c
