@@ -3607,7 +3607,7 @@ async fn a_domains_records_are_written_at_route_53_cloud_dns_and_digitalocean() 
     let app = axum::Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri, h: axum::http::HeaderMap, b: bytes::Bytes| {
         let p = p.clone();
         async move {
-            let (path, query, body) = (uri.path().to_string(), uri.query().unwrap_or_default().to_string(), String::from_utf8_lossy(&b).to_string());
+            let (path, query) = (uri.path().to_string(), uri.query().unwrap_or_default().to_string());
             let header = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
             let dns = p.dns.get().expect("the world's DNS").clone();
             let old = |at: &'static str| *p.old.lock().entry(at).or_insert(true);
@@ -3746,8 +3746,8 @@ async fn a_domains_records_are_written_at_route_53_cloud_dns_and_digitalocean() 
     assert!(st == StatusCode::CONFLICT && v.to_string().contains("A 192.0.2.7") && !v.to_string().contains("192.0.2.8"), "{v}");
     let (st, v) = call(&w.api, "POST", &configure, Some(route53(true))).await;
     assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("active")), "{v}");
-    // roll's token for this environment and AWS's audience, swapped once a call.
-    let sts = format!("sts AssumeRoleWithWebIdentity arn:aws:iam::123456789012:role/roll-dns jwt.roll-apps:{}:{id}:production.sts.amazonaws.com", w.project);
+    // roll's token for this environment and the audience no instance gets, swapped once a call.
+    let sts = format!("sts AssumeRoleWithWebIdentity arn:aws:iam::123456789012:role/roll-dns jwt.roll-apps:{}:{id}:production.roll-apps-dns", w.project);
     assert_eq!(seen("sts"), [sts.clone(), sts]);
     // The challenge once (the second call found it there), then the address and the CNAME in one change.
     assert_eq!(seen("r53"), [format!("r53 UPSERT TXT _roll-challenge.www.aws.acme.dev \"{}\"", tokens["www.aws.acme.dev"]), "r53 DELETE A www.aws.acme.dev 192.0.2.7".to_string(), "r53 UPSERT CNAME www.aws.acme.dev up.roll.test".to_string()]);
@@ -9279,7 +9279,7 @@ async fn an_instance_reads_its_oidc_token_for_an_allowed_audience() {
     let issuer = Arc::new(FakeIssuer::default());
     let i2 = issuer.clone();
     let w = world_full(|_| {}, false, move |d| d.secrets = i2).await;
-    let run = json!({"port": 80, "oidc_audiences": ["sts.amazonaws.com", "roll"]});
+    let run = json!({"port": 80, "oidc_audiences": ["sts.amazonaws.com", "roll", "roll-apps-dns"]});
     let (svc, d) = image_service(&w, "api", run).await;
     let id = svc["id"].as_str().unwrap().to_string();
     let base = format!("/v1/apps/services/{id}/environments/production");
@@ -9307,6 +9307,7 @@ async fn an_instance_reads_its_oidc_token_for_an_allowed_audience() {
     assert_eq!(get(path.clone()).await.1["token"], t["token"], "kept");
     assert_eq!(issuer.0.load(Ordering::SeqCst), 2, "one signature an audience");
     assert_eq!(get(format!("{path}?aud=evil.example")).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(get(format!("{path}?aud=roll-apps-dns")).await.0, StatusCode::FORBIDDEN, "roll's own audience for a domain's records, even listed");
     assert_eq!(get(format!("{path}x")).await.0, StatusCode::NOT_FOUND);
     // Its token is apps' own kind, checksummed for scanners; found leaked, the address reads
     // nothing at once and a redeploy hands the instances a new one.

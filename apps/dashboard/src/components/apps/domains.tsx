@@ -340,7 +340,7 @@ const PROVIDERS: { id: DnsProvider; label: string; fields: { key: string; label:
       { key: "role_arn", label: "Role ARN", placeholder: "arn:aws:iam::123456789012:role/roll-dns" },
       { key: "hosted_zone_id", label: "Hosted zone id", placeholder: "Z0123456789ABC" },
     ],
-    hint: "No key: the role trusts roll's issuer for this environment (audience sts.amazonaws.com) and may list and change the zone's records. Its session lasts this one call.",
+    hint: "No key: the role trusts roll's issuer for this environment (audience roll-apps-dns) and may list and change the zone's records. Its session lasts this one call.",
   },
   {
     id: "clouddns",
@@ -390,7 +390,8 @@ function AtProvider({ service, env, host, runner }: { service: string; env: stri
         Its DNS is on Cloudflare, Route 53, Cloud DNS or DigitalOcean? Write the records there
       </button>
     );
-  const p = PROVIDERS.find((p) => p.id === provider) ?? PROVIDERS[0];
+  const p = PROVIDERS.find((p) => p.id === provider);
+  if (!p) return null;
   const at = dnsAt(provider, values);
   return (
     <form

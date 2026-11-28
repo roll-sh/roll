@@ -1664,7 +1664,7 @@ static TOOLS: &[Tool] = &[
     t(
         "apps_configure_domain",
         "Write a domain's DNS records",
-        "Write a custom domain's records (its CNAME, and the TXT challenge where it needs one) at the customer's DNS provider, then check it. provider says where: cloudflare (the default) and digitalocean take the customer's API token as a roll:// reference (cloudflare_token: Zone:DNS:Edit on that zone; digitalocean_token: the domain scope), read as the caller (who must be able to reveal it, not marked sensitive) for this call only: where the caller's reveal there is ask, the gate asks for that folder first. route53 (role_arn, hosted_zone_id) and clouddns (workload_identity_provider, project, managed_zone, service_account to act as one) take no key: the customer's role or workload identity pool trusts roll's issuer for this environment's subject (roll-apps:<project>:<service>:<env>). The name's A or AAAA records (its old host) answer a 409 naming them unless replace is true; a zone's apex takes a CNAME only at Cloudflare.",
+        "Write a custom domain's records (its CNAME, and the TXT challenge where it needs one) at the customer's DNS provider, then check it. provider says where: cloudflare (the default) and digitalocean take the customer's API token as a roll:// reference (cloudflare_token: Zone:DNS:Edit on that zone; digitalocean_token: the domain scope), read as the caller (who must be able to reveal it, not marked sensitive) for this call only: where the caller's reveal there is ask, the gate asks for that folder first. route53 (role_arn, hosted_zone_id) and clouddns (workload_identity_provider, project, managed_zone, service_account to act as one) take no key: the customer's role or workload identity pool trusts roll's issuer for this environment's subject (roll-apps:<project>:<service>:<env>; for AWS the audience roll-apps-dns, which no instance is given). The name's A or AAAA records (its old host) answer a 409 naming them unless replace is true; a zone's apex takes a CNAME only at Cloudflare.",
         "apps",
         "POST",
         "/v1/apps/services/{service}/environments/{env}/domains/{host}/configure",
@@ -2131,6 +2131,7 @@ mod tests {
                 ("apps_update_incident", "state", incident_update),
                 ("apps_create_incident", "state", new_incident),
                 ("apps_set_private_network", "kind", after(between(include_str!("../../apps-control/src/peering.rs"), "let kind = match o.get(\"kind\")", "};"), "Some(\"")),
+                ("apps_configure_domain", "provider", after(between(include_str!("../../apps-control/src/dns.rs"), "const FIELDS", "];"), "(\"")),
                 ("apps_add_notification", "kind", notification_kinds),
                 ("apps_add_notification", "region", after(notify, "(\"pagerduty\", \"")),
                 ("apps_deploy_vulnerabilities", "severity", severity),

@@ -245,6 +245,11 @@ async fn oidc_token(apps: Arc<Apps>, req: Request) -> Response {
     if apps.roll_audience(&aud) {
         return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({ "error": format!("{aud} is on roll's apps domain: its pushes and scheduled calls are signed for it, and no instance may be") }))).into_response();
     }
+    // The audience of roll writing a domain's records at Route 53 (`…/configure`) is roll's alone:
+    // a role that trusts it trusts a person's call there, never the app's own code.
+    if aud == crate::dns::AWS_AUDIENCE {
+        return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({ "error": format!("{aud} is the audience roll writes a domain's records with: no instance may have it") }))).into_response();
+    }
     let (jwt, until) = match apps.service_token(&project, id, env, &aud).await {
         Ok(Some(t)) => t,
         Ok(None) => return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(serde_json::json!({ "error": "roll's OIDC issuer isn't on this deployment (it needs a public URL)" }))).into_response(),

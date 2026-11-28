@@ -28,8 +28,11 @@ const MAX_ANSWER: usize = 1 << 20;
 const TTL: u64 = 300;
 /// How long roll's token for a provider lives: it's swapped at once.
 pub(crate) const TOKEN_TTL: Duration = Duration::from_secs(300);
-/// The audience of roll's token for AWS STS (the IAM OIDC provider's client id).
-pub const AWS_AUDIENCE: &str = "sts.amazonaws.com";
+/// The audience of roll's token for AWS STS (a client id of the customer's IAM OIDC provider for
+/// roll's issuer). Its own, and never an instance's (`public.rs` refuses it there): a role whose
+/// trust names it trusts a person's `…/configure` call through roll, not the app's code, which
+/// has the same subject under the audiences `run.oidc_audiences` lists.
+pub const AWS_AUDIENCE: &str = "roll-apps-dns";
 /// Route 53 is one global service, signed for this region.
 const AWS_REGION: &str = "us-east-1";
 
@@ -411,7 +414,8 @@ impl DnsWriter for Route53 {
 /// Google's STS for a federated access token (then, with `service_account`, for that account's),
 /// and `changes.create` writes with it. The pool's provider trusts roll's issuer and maps the
 /// environment's subject; the principal (or the service account) holds `roles/dns.admin` on the
-/// project or the zone.
+/// project or the zone. A principal there is its pool and subject, whatever the provider: a pool
+/// the app's instances also log in through gives them the zone too, so DNS gets a pool of its own.
 pub struct CloudDns {
     http: reqwest::Client,
     apis: DnsApis,

@@ -997,11 +997,14 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   domains verify <host> --provider …`), each behind `DnsWriter` (`apps-control/src/dns.rs`):
   - **Route 53**, with no key: `{provider: "route53", role_arn, hosted_zone_id}`. roll's issuer
     signs a five-minute token for the service in this environment (`sub =
-    roll-apps:<project>:<service>:<env>`, `aud = sts.amazonaws.com`; "Instances' identity
+    roll-apps:<project>:<service>:<env>`, `aud = roll-apps-dns`; "Instances' identity
     (OIDC)"), AWS STS's `AssumeRoleWithWebIdentity` swaps it for a 15-minute session of the
     customer's role, and `ChangeResourceRecordSets` is signed with it (s3-proto's SigV4). The
-    role's trust policy names roll's issuer as its OIDC provider, that audience and the exact
-    subject (never `…:*`); its policy needs `route53:ListResourceRecordSets` and
+    role's trust policy names roll's issuer as its OIDC provider, that audience (one of the
+    provider's client ids) and the exact subject (never `…:*`). The audience is roll's own and no
+    instance is given it, even listed in `run.oidc_audiences` (a 403), so the role trusts a
+    person's call through roll and never the app's code, whose tokens carry the same subject.
+    Its policy needs `route53:ListResourceRecordSets` and
     `route53:ChangeResourceRecordSets` on the zone. The session lives for the call and is
     dropped with it. The addresses `replace` deletes go in the same change as the CNAME (one
     `ChangeBatch`, all or nothing), each named exactly as it was listed, so an alias to a load
@@ -1013,7 +1016,9 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     exchanges it for a federated access token, which writes as the pool's principal or, with
     `service_account`, as that account (`generateAccessToken`, five minutes, the Cloud DNS
     scope). `changes.create` deletes and adds in one change. The principal or the account holds
-    `roles/dns.admin` on the zone.
+    `roles/dns.admin` on the zone. A principal there is its pool and subject, whatever the
+    provider, so a pool the app's instances also log in through gives them the zone too: DNS
+    gets a pool of its own.
   - **DigitalOcean**, with the customer's API token: `{provider: "digitalocean",
     digitalocean_token: "roll://…"}`, a roll secret read exactly as Cloudflare's is (`use_once`,
     the same `apps.dns` opt-in for a sensitive key, audited, sent only to
@@ -3235,7 +3240,8 @@ rollback. The
 issuer gives nothing to an untrusted preview (a fork's pull request) or for a service its
 project doesn't stand for (a 403 saying why), and a deployment without roll's public URL answers
 503. An audience on the apps domain (an environment's URL, what roll's signed pushes and scheduled
-calls name) is a 403, so no service can sign a call to another. Trust the exact environment in a cloud's policy (`roll-apps:<project>:<service>:production`),
+calls name) is a 403, so no service can sign a call to another, and so is `roll-apps-dns` (what
+roll writes a domain's records at Route 53 with: "Custom domains"). Trust the exact environment in a cloud's policy (`roll-apps:<project>:<service>:production`),
 never `…:*`, which takes trusted previews' tokens too. Not yet: a per-request header for web
 services (Vercel's `x-vercel-oidc-token`): the URL is one local `GET`.
 `api.rs::an_instance_reads_its_oidc_token_for_an_allowed_audience`, and through the real issuer
