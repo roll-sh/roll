@@ -4880,103 +4880,26 @@ impl Scan {
         Ok(!list.is_empty())
     }
 
-    /// With two sources ranked, `i` first (the merge's oldest: the table in L1, or the oldest L0
-    /// file without L1) and its head pushed as `batch`'s last row, the other a file whose block's
-    /// next entry is in `i`'s block: that block's entries from there on taken in the loop of `i`'s
-    /// runs where they come (`sst::Side`), read where they are, no list made of them; the runs go
-    /// on into `i`'s next blocks while the other's block lasts. Then the other is past what was
-    /// taken or passed and the two are ranked again. False (nothing done): not so, as `gather`'s
-    /// conditions but for the other's kind (range deletions, a dead-range hint looked for, a block
-    /// of derived values, keys too long for a run's buffers).
-    #[inline(never)]
-    fn side(&mut self, i: usize, resolve: bool, batch: &mut batch::RowBatch, target: usize) -> Result<bool> {
-        let m = &mut self.merge;
-        let o = m.rank[1];
-        let (ts, end) = (self.ts, m.end.as_slice());
-        let (src, oth) = pair_mut(&mut m.sources, i, o);
-        let Cursor::Level { block: Some(b), .. } = &*src else { return Ok(false) };
-        if b.derived() || b.last_key().is_none_or(|l| sst::short_cmp(&m.bound, l).is_gt()) {
-            return Ok(false);
-        }
-        let Cursor::Level { ssts, file, block: Some(ob), block_idx, pos: opos, .. } = &*oth else { return Ok(false) };
-        if ob.derived() || opos.index() >= ob.len() {
-            return Ok(false);
-        }
-        // (Its block held apart from the cursor, which takes the position back after.)
-        let ob = ob.clone();
-        let more = *block_idx + 1 < ssts[*file].block_count() || *file + 1 < ssts.len();
-        let buf = batch.buf_index(ob.bytes());
-        let Some(mut side) = sst::Side::new(&ob, opos, buf, ts, resolve, (!end.is_empty()).then_some(end), more) else { return Ok(false) };
-        let mut pushed = true;
-        loop {
-            let (n, last) = src.run_into::<false, _>(ts, None, resolve, batch, target - batch.len(), true, Some(&mut side), pushed, None);
-            if pushed || n > 0 {
-                self.zip_ok = n < ZIP_RUN;
-            }
-            if n > 0 {
-                let d = self.decided.get_or_insert_with(Vec::new);
-                d.clear();
-                d.extend_from_slice(batch.last_key().expect("a row"));
-                self.decided_ts = last;
-            }
-            if batch.len() >= target || !src.block_done() {
-                break;
-            }
-            src.fill()?;
-            if src.head().is_none() {
-                break;
-            }
-            pushed = false;
-        }
-        #[cfg(test)]
-        SIDE_TAKEN.fetch_add(side.taken as u64, Ordering::Relaxed);
-        if let Cursor::Level { pos, .. } = oth {
-            side.hand_back(pos);
-        }
-        // (The two ranked again by their heads.)
-        src.fill()?;
-        oth.fill()?;
-        let (a, b) = (src.head().map(|(k, _)| k), oth.head().map(|(k, _)| k));
-        m.rank.clear();
-        m.bound.clear();
-        match (a, b) {
-            (Some(a), Some(b)) => {
-                let (first, second, bk) = if a < b { (i, o, b) } else { (o, i, a) };
-                m.bound.extend_from_slice(bk);
-                m.rank.extend([first, second]);
-            }
-            (Some(_), None) => m.rank.push(i),
-            (None, Some(_)) => m.rank.push(o),
-            (None, None) => {}
-        }
-        m.bounded = m.rank.len() > 1;
-        m.cur = m.rank.first().copied();
-        Ok(true)
-    }
-
     /// With `i` ranked first (the merge's oldest source: the table in L1, or the oldest L0 file
-    /// without L1), its head pushed as `batch`'s last row, and the others' next entry in its
-    /// block: the other ranked sources' entries from their heads on taken in the loop of `i`'s
-    /// runs where they come, each read where it is (`sst::Sides`: files' blocks, memtables'
-    /// buffers read on to their full size), no list made of them; the runs go on into `i`'s next
-    /// blocks while the others' entries at hand last. Then each is past what was taken or passed
-    /// and the merge ranks its sources again. False (nothing done): not so (a block of derived
-    /// values, keys too long for a run's buffers, more sources than `sst::SIDES_MAX`).
+    /// without L1) and its head pushed as `batch`'s last row: its blocks' rows from there on as
+    /// runs without a stop take them, and the other ranked sources' entries among them put into
+    /// the batch after each block's (`sst::Block::run_patched`, `sst::Sides`: files' blocks and
+    /// memtables' buffers read where they are, no list made of them, no key of the block
+    /// compared with theirs). On through `i`'s next blocks while the others' entries at hand
+    /// last, up to `target` rows. Then each source is past what was taken or passed, and the
+    /// merge ranks its sources again. False (nothing done): a block of derived values, a key too
+    /// long for a run's buffers, more sources than `sst::SIDES_MAX`.
     #[inline(never)]
     fn sides(&mut self, i: usize, resolve: bool, batch: &mut batch::RowBatch, target: usize) -> Result<bool> {
         let ts = self.ts;
-        let Merge { sources, rank, bound, end, cur, .. } = &mut self.merge;
+        let Merge { sources, rank, end, cur, .. } = &mut self.merge;
         let (others, src) = sources.split_at_mut(i);
         let src = &mut src[0];
-        let Cursor::Level { block: Some(b), .. } = &*src else { return Ok(false) };
-        if b.derived() || b.last_key().is_none_or(|l| sst::short_cmp(bound, l).is_gt()) {
+        if !matches!(&*src, Cursor::Level { block: Some(b), .. } if !b.derived()) {
             return Ok(false);
         }
-        for &j in &rank[1..] {
-            others[j].top_up();
-        }
         let first = batch.len();
-        let (left, taken) = {
+        let (left, taken, undone, last) = {
             let others = &*others;
             let Some(mut sides) = sst::Sides::new(ts, resolve, (!end.is_empty()).then_some(end.as_slice())) else { return Ok(false) };
             for &j in &rank[1..] {
@@ -4994,16 +4917,36 @@ impl Scan {
                 }
             }
             sides.start();
+            sides.last = self.decided_ts;
             let mut pushed = true;
             loop {
-                let (n, last) = src.run_into::<false, _>(ts, None, resolve, batch, target - batch.len(), true, Some(&mut sides), pushed, None);
-                if n > 0 {
-                    let d = self.decided.get_or_insert_with(Vec::new);
-                    d.clear();
-                    d.extend_from_slice(batch.last_key().expect("a row"));
-                    self.decided_ts = last;
+                let Cursor::Level { ssts, file, block: Some(b), pos, .. } = &mut *src else { break };
+                if b.derived() {
+                    break;
                 }
-                if batch.len() >= target || !src.block_done() {
+                if !pushed {
+                    // (The next block's first entry, when it is a row a run takes before the
+                    // limit: pushed as its block's head, the others' entries around it put in
+                    // after as among the rest.)
+                    let k = pos.key();
+                    if k.len() < 8 || !sides.before_limit(k) {
+                        break;
+                    }
+                    let (uk, kts) = (user_key(k), key_ts(k));
+                    if kts > ts || batch.last_key() == Some(uk) {
+                        break;
+                    }
+                    let Some(v) = b.value_ref_plain(pos) else { break };
+                    if resolve && toast::has_external(v) {
+                        break;
+                    }
+                    b.push_value(pos, uk, batch);
+                    sides.last = kts;
+                }
+                let f = &ssts[*file].meta;
+                sides.base_max = f.max_ts.max(f.commit_ts.unwrap_or(0));
+                b.run_patched(pos, ts, target, resolve, batch, &mut sides);
+                if sides.undone || batch.len() >= target || !src.block_done() {
                     break;
                 }
                 src.fill()?;
@@ -5012,11 +4955,27 @@ impl Scan {
                 }
                 pushed = false;
             }
-            (sides.left(), sides.taken as usize)
+            (sides.left(), sides.taken as usize, sides.undone, sides.last)
         };
+        // (The last row is the key decided last: every entry up to it was taken or passed.
+        // After rows were taken back, the row before them, its version not known: nothing is
+        // pruned by it.)
+        match batch.last_key() {
+            Some(k) => {
+                let d = self.decided.get_or_insert_with(Vec::new);
+                d.clear();
+                d.extend_from_slice(k);
+            }
+            None => {
+                if let Some(d) = &mut self.decided {
+                    d.clear();
+                }
+            }
+        }
+        self.decided_ts = if undone { u64::MAX } else { last };
         // (Sources taking turns every few rows go faster zipped; a newer version every few
         // dozen rows as these runs.)
-        self.zip_ok = batch.len() - first < ZIP_RUN * (taken + 1);
+        self.zip_ok = batch.len().saturating_sub(first) < ZIP_RUN * (taken + 1);
         #[cfg(test)]
         SIDE_TAKEN.fetch_add(taken as u64, Ordering::Relaxed);
         for (&j, l) in rank[1..].iter().zip(&left) {
@@ -5038,22 +4997,6 @@ impl Scan {
     fn sides_ok(&self, i: usize) -> bool {
         let m = &self.merge;
         m.rank.len() >= 2 && i + 1 == m.sources.len() && m.cur == Some(i) && m.rank[0] == i && m.bounded && self.rdels.is_empty() && self.dead.is_none()
-    }
-
-    /// `side`'s conditions of the merge's shape, checked where it is called: two sources ranked,
-    /// `i` first and the oldest, the other a file's block; no range deletions, no dead-range hint
-    /// looked for.
-    #[inline(always)]
-    fn side_ok(&self, i: usize) -> bool {
-        let m = &self.merge;
-        m.rank.len() == 2
-            && i + 1 == m.sources.len()
-            && m.cur == Some(i)
-            && m.rank[0] == i
-            && m.bounded
-            && self.rdels.is_empty()
-            && self.dead.is_none()
-            && matches!(&m.sources[m.rank[1]], Cursor::Level { block: Some(_), .. })
     }
 
     /// After a run with the overlay list (`gather`): each source past its entries the run took

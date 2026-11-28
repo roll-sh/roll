@@ -433,6 +433,39 @@ impl RowBatch {
         self.ents.push(Ent { key_end: (start + n) as u32, buf, off: off as u32, len: len as u32 });
     }
 
+    /// Row `i`'s value replaced by `bufs[buf][off..off + len]` (`buf_index`): a newer version
+    /// of a row pushed, from another source (`sst::Sides::apply`).
+    #[inline(always)]
+    pub fn set_value(&mut self, i: usize, buf: u32, off: usize, len: usize) {
+        let e = &mut self.ents[i];
+        (e.buf, e.off, e.len) = (buf, off as u32, len as u32);
+    }
+
+    /// A row put in before row `i` (the rows from there on move up), its value
+    /// `bufs[buf][off..off + len]` (`buf_index`). Not past the cursor's rows.
+    pub fn insert_at(&mut self, i: usize, key: &[u8], buf: u32, off: usize, len: usize) {
+        debug_assert!(i >= self.pos);
+        let (at, n) = (self.key_start(i), key.len());
+        let old = self.keys.len();
+        self.keys.resize(old + n, 0);
+        self.keys.copy_within(at..old, at + n);
+        self.keys[at..at + n].copy_from_slice(key);
+        for e in &mut self.ents[i..] {
+            e.key_end += n as u32;
+        }
+        self.ents.insert(i, Ent { key_end: (at + n) as u32, buf, off: off as u32, len: len as u32 });
+    }
+
+    /// Cut back to its first `rows` rows (the buffers their values were in stay referenced).
+    pub fn truncate(&mut self, rows: usize) {
+        if rows < self.ents.len() {
+            debug_assert!(rows >= self.pos);
+            let at = self.key_start(rows);
+            self.keys.truncate(at);
+            self.ents.truncate(rows);
+        }
+    }
+
     /// A row whose value is `bufs[buf][off..off + len]` (`buf_index`).
     pub fn push_at(&mut self, key: &[u8], buf: u32, off: usize, len: usize) {
         self.push_ent(key, buf, off, len);

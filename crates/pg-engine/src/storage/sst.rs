@@ -2246,10 +2246,7 @@ impl Block {
         match (stop, ov) {
             // (No entry of the list in the block: none stops the run.)
             (_, Some(o)) if o.stop().is_none_or(|s| self.last_key().is_some_and(|l| short_cmp(l, s).is_lt())) => self.run_rows_to::<false, false, Overlay>(pos, ts, max, resolve, batch, &[], None, 0, None),
-            (_, Some(o)) => match o.run(self, pos, ts, max, resolve, batch) {
-                Some(r) => r,
-                None => self.run_rows_to::<true, false, O>(pos, ts, max, resolve, batch, &[], Some(o), 0, None),
-            },
+            (_, Some(o)) => self.run_rows_to::<true, false, O>(pos, ts, max, resolve, batch, &[], Some(o), 0, None),
             (None, None) => self.run_rows_to::<false, false, Overlay>(pos, ts, max, resolve, batch, &[], None, 0, None),
             (Some(s), None) => self.run_to(pos, ts, max, resolve, batch, s),
         }
@@ -2268,40 +2265,27 @@ impl Block {
         self.run_rows_to::<false, false, Overlay>(pos, ts, want.min(max), resolve, batch, &[], None, 0, None)
     }
 
-    /// `run_rows` with other sources read where they are (`Sides`): up to each stop (the
-    /// smallest of their next keys, then their limit) the entries before the first one at or
-    /// past it (`stop_index`) go as a run without a stop takes them; there, on that entry, the
-    /// other sources' entries before it are taken (`Sides::take_at`) and the next stop is
-    /// looked for. No key is compared with a stop but the ones `stop_index` passes.
+    /// `run_rows` with other sources read where they are (`Sides`): the block's rows first, as a
+    /// run without a stop takes them (up to the sources' limit, when it falls in the block:
+    /// `run_to`), then the other sources' entries up to the last row pushed put in among them
+    /// (`Sides::apply`): a newer version of a row replaces its value in the batch, a row of a key
+    /// the block doesn't hold goes in at its place. No key of the block is compared with
+    /// another source's while the rows run: finding a newer version's place in the block (a
+    /// stop checked at every row, or its entry looked for before the run) cost five to ten rows
+    /// a version, in a block whose keys are stored as differences; the batch holds them whole.
+    /// `cap`: the most rows the batch may hold. `pos`'s entry is the batch's last row.
     #[inline(never)]
-    fn run_stops(&self, pos: &mut BlockPos, ts: u64, max: usize, resolve: bool, batch: &mut super::batch::RowBatch, sides: &mut Sides) -> (usize, u64) {
-        let (mut n, mut last) = (0, 0);
-        loop {
-            let want = match sides.stop_w() {
-                Some((w, sl)) => self.stop_index(&w[..sl], pos) - (pos.i + 1),
-                None => usize::MAX,
-            };
-            if want == 0 {
-                self.step(pos);
-            } else {
-                let (m, ver) = self.run_rows_to::<false, false, Overlay>(pos, ts, want.min(max - n), resolve, batch, &[], None, 0, None);
-                if m > 0 {
-                    n += m;
-                    last = ver;
-                }
-                // (`max` rows, or an entry a run doesn't take: `pos` is on it.)
-                if m < want {
-                    return (n, last);
-                }
-            }
-            // (On the first entry at or past the stop, not taken.)
-            if pos.i >= self.len || n >= max {
-                return (n, last);
-            }
-            if let Took::Stop = sides.take_at(self, pos, batch, &mut n, max, &mut last) {
-                return (n, last);
-            }
+    pub(crate) fn run_patched(&self, pos: &mut BlockPos, ts: u64, cap: usize, resolve: bool, batch: &mut super::batch::RowBatch, sides: &mut Sides) {
+        let r0 = batch.len() - 1;
+        let max = cap.saturating_sub(batch.len());
+        let (m, ver) = match sides.limit_in(self) {
+            Some(l) => self.run_to(pos, ts, max, resolve, batch, l),
+            None => self.run_rows_to::<false, false, Overlay>(pos, ts, max, resolve, batch, &[], None, 0, None),
+        };
+        if m > 0 {
+            sides.last = ver;
         }
+        sides.apply(self, pos, batch, r0, cap);
     }
 
     /// `run_rows` of a column block, without a stop: its rows into the batch unmade, as rows
@@ -2529,8 +2513,8 @@ pub(crate) enum Took {
 }
 
 /// Where a run of the oldest source's block takes the other sources' entries from in its loop
-/// (`Block::run_rows`' `ov`): a list of them (`Overlay`), or another source's block read where its
-/// entries are (`Side`).
+/// (`Block::run_rows`' `ov`): a list of them (`Overlay`). (The sources a scan reads where they
+/// are go another way: `Sides`, `Block::run_patched`.)
 pub(crate) trait Ov {
     /// Where a run stops next (in a buffer, its length; None: nowhere in the block).
     fn stop_w(&self) -> Option<(&[u8; ZK], usize)>;
@@ -2548,13 +2532,6 @@ pub(crate) trait Ov {
     /// entry a run doesn't take, or `max` rows).
     #[allow(clippy::too_many_arguments)]
     fn take(&mut self, kb: &[u8; ZK], nk: usize, ever: [u8; 8], batch: &mut super::batch::RowBatch, n: &mut usize, max: usize, rver: &mut [u8; 8], stop: &mut Option<([u8; ZK], usize, usize)>) -> Took;
-
-    /// A run of `blk` from `pos` in its own way (`Sides`: `Block::run_stops`); None: `take` in
-    /// the stop-checking loop.
-    fn run(&mut self, blk: &Block, pos: &mut BlockPos, ts: u64, max: usize, resolve: bool, batch: &mut super::batch::RowBatch) -> Option<(usize, u64)> {
-        let _ = (blk, pos, ts, max, resolve, batch);
-        None
-    }
 }
 
 impl Ov for Overlay {
@@ -2566,64 +2543,6 @@ impl Ov for Overlay {
     #[inline(always)]
     fn take(&mut self, kb: &[u8; ZK], nk: usize, ever: [u8; 8], batch: &mut super::batch::RowBatch, n: &mut usize, max: usize, rver: &mut [u8; 8], stop: &mut Option<([u8; ZK], usize, usize)>) -> Took {
         Overlay::take(self, kb, nk, ever, batch, n, max, rver, stop)
-    }
-}
-
-/// Another source's block (a newer file's, its entries the newer versions of a few of the oldest
-/// source's rows) as a run of the oldest source's blocks takes its entries in its loop: each read
-/// where it is when the run comes to it (`ZipSide`), none copied into a list or read again after.
-/// Its entries at or past `end` (the scan's) aren't taken; past its block, the run stops at the
-/// block's last key when the source goes on after it (`more`), else at `end`, if any. At an entry
-/// a run doesn't take (a deletion, a derived value, an out-of-line value under `resolve`) the run
-/// stops, for the merge to read it.
-pub struct Side<'a> {
-    s: ZipSide<'a>,
-    ts: u64,
-    resolve: bool,
-    end: [u8; ZK],
-    end_len: usize,
-    ended_by: bool,
-    /// Where the run stops past the entries it can take: the block's last key or `end`.
-    limit: [u8; ZK],
-    limit_len: usize,
-    limited: bool,
-    /// Entries taken or passed.
-    pub taken: u32,
-}
-
-impl<'a> Side<'a> {
-    /// On `pos`'s entry of `blk` (`buf`: the batch's index of its bytes, `RowBatch::buf_index`),
-    /// for a scan at `ts` up to `end` (None: unbounded), the source going on past the block
-    /// (`more`) or not. None: a key too long for its buffers.
-    pub fn new(blk: &'a Block, pos: &BlockPos, buf: u32, ts: u64, resolve: bool, end: Option<&[u8]>, more: bool) -> Option<Side<'a>> {
-        let s = ZipSide::new(blk, pos, buf)?;
-        let (e, el) = match end {
-            Some(e) if e.len() > ZK => return None,
-            Some(e) => (key_buf(e), e.len()),
-            None => ([0u8; ZK], 0),
-        };
-        let last = blk.last_key()?;
-        if last.len() > ZK {
-            return None;
-        }
-        let (limit, limit_len, limited) = match (more, end) {
-            (true, Some(e)) if short_cmp(e, last).is_le() => (key_buf(e), e.len(), true),
-            (true, _) => (key_buf(last), last.len(), true),
-            (false, Some(e)) => (key_buf(e), e.len(), true),
-            (false, None) => ([0u8; ZK], 0, false),
-        };
-        Some(Side { s, ts, resolve, end: e, end_len: el, ended_by: end.is_some(), limit, limit_len, limited, taken: 0 })
-    }
-
-    /// `pos` on the entry it is on, as `Block::step` would have left it.
-    pub fn hand_back(&self, pos: &mut BlockPos) {
-        self.s.hand_back(pos);
-    }
-
-    /// On an entry of its block below `end`.
-    #[inline(always)]
-    fn live(&self) -> bool {
-        !self.s.ended() && !(self.ended_by && cmp_keys(&self.s.k, self.s.klen, &self.end, self.end_len).is_ge())
     }
 }
 
@@ -2655,66 +2574,6 @@ fn key_buf(k: &[u8]) -> [u8; ZK] {
     let mut w = [0u8; ZK];
     w[..k.len()].copy_from_slice(k);
     w
-}
-
-impl Ov for Side<'_> {
-    #[inline]
-    fn stop_w(&self) -> Option<(&[u8; ZK], usize)> {
-        match self.live() {
-            // (On a key too long for its buffer, the run stops at the entry before it, taken
-            // already: at a key past that one, `take` stops it.)
-            true => Some((&self.s.k, self.s.klen)),
-            false if self.s.stuck => Some((&self.s.k, self.s.klen)),
-            false => self.limited.then_some((&self.limit, self.limit_len)),
-        }
-    }
-
-    /// (`Overlay::take`'s, of the entry the block is on.)
-    #[inline(never)]
-    fn take(&mut self, kb: &[u8; ZK], nk: usize, ever: [u8; 8], batch: &mut super::batch::RowBatch, n: &mut usize, max: usize, rver: &mut [u8; 8], stop: &mut Option<([u8; ZK], usize, usize)>) -> Took {
-        loop {
-            if !self.live() {
-                return Took::Stop;
-            }
-            let s = &self.s;
-            let kl = s.klen;
-            let ul = kl - 8;
-            let ver: [u8; 8] = s.k[ul..kl].try_into().unwrap();
-            let same = nk == ul && cmp_words(kb, &s.k, nk).is_eq();
-            // (A newer version of the key than the entry's: the run's entry first.)
-            if same && ever < ver {
-                if let Some((_, _, d)) = stop {
-                    *d = usize::MAX;
-                }
-                return Took::Row;
-            }
-            let vis = !u64::from_be_bytes(ver) <= self.ts;
-            if vis {
-                if s.vlen == TOMBSTONE || s.vlen == DERIVED || (self.resolve && super::toast::has_external(&s.blk.data[s.vat..s.vat + s.vlen as usize])) {
-                    return Took::Stop;
-                }
-                if batch.last_key().is_none_or(|l| !short_eq(l, &s.k[..ul])) {
-                    if *n >= max {
-                        return Took::Stop;
-                    }
-                    batch.push_key::<KEY>(s.k[..KEY].try_into().unwrap(), ul, s.buf, s.vat, s.vlen as usize);
-                    *n += 1;
-                    *rver = ver;
-                }
-            }
-            self.s.step();
-            self.taken += 1;
-            *stop = self.stop_w().map(|(w, sl)| stop_in(w, sl, kb, None));
-            if vis && same {
-                return Took::Skip;
-            }
-            let Some((w, sl, d)) = stop else { return Took::Row };
-            if let Some(i) = below_at(kb, w, nk.min(*sl)) {
-                *d = i;
-                return Took::Row;
-            }
-        }
-    }
 }
 
 /// The most other sources a run reads where they are (`Sides`).
@@ -2813,15 +2672,15 @@ impl ZipLeft {
     }
 }
 
-/// The other sources of a run of the oldest source's blocks, each read where it is as the run
-/// comes to its entries (`Block::run_rows`' `ov`), any number up to `SIDES_MAX`: files' blocks
-/// (`ZipSide`, as `Side`) and memtables' buffered entries, newer versions of a few of the oldest
-/// source's rows, or rows it doesn't hold. The run's stop is the smallest of their next keys,
-/// picked again only when the source it came from moves; nothing is copied into a list, no
-/// source read twice. Past what the sources have at hand the run stops at the limit: the scan's
-/// end, or the smallest last key of a source that goes on past its block or buffer (that entry
-/// itself is taken). At an entry a run doesn't take (a deletion, a derived value, an out-of-line
-/// value under `resolve`, a key too long for a buffer) the run stops, for the merge to read it.
+/// The other sources of the runs of the oldest source's blocks (`Block::run_patched`), each read
+/// where it is, any number up to `SIDES_MAX`: files' blocks (`ZipSide`) and memtables' buffered
+/// entries, newer versions of a few of the oldest source's rows, or rows it doesn't hold. Their
+/// entries come smallest key first, the smallest picked again only when the source it came from
+/// moves; nothing is copied into a list, no source read twice. Past what the sources have at
+/// hand the runs stop at the limit: the scan's end, or the smallest last key of a source that
+/// goes on past its block or buffer (that entry itself is taken). An entry a run doesn't take
+/// (a deletion, a derived value, an out-of-line value under `resolve`, a key too long for a
+/// buffer) ends the runs, for the merge to read it.
 pub struct Sides<'a> {
     s: smallvec::SmallVec<[SideS<'a>; SIDES_MAX]>,
     /// The live source with the smallest key (`s.len()`: none).
@@ -2833,6 +2692,16 @@ pub struct Sides<'a> {
     limited: bool,
     /// An entry equal to the limit is taken (a source's last one at hand).
     limit_taken: bool,
+    /// The user key of the entry put in last (`apply`): its later entries are older versions.
+    done: [u8; ZK],
+    done_len: usize,
+    /// The newest version the oldest source's file holds (`SstMeta::max_ts`): a version of one
+    /// of its rows from another source is newer only when past it.
+    pub base_max: u64,
+    /// The version of the batch's last row.
+    pub last: u64,
+    /// `apply` took rows back out of the batch and moved the block's position back (`undo`).
+    pub undone: bool,
     /// Entries taken or passed.
     pub taken: u32,
 }
@@ -2841,7 +2710,7 @@ impl<'a> Sides<'a> {
     /// For a scan at `ts` up to `end` (None: unbounded), no source yet. None: `end` is too long
     /// for a buffer.
     pub fn new(ts: u64, resolve: bool, end: Option<&[u8]>) -> Option<Sides<'a>> {
-        let mut x = Sides { s: smallvec::SmallVec::new(), cur: 0, ts, resolve, limit: [0; ZK], limit_len: 0, limited: false, limit_taken: false, taken: 0 };
+        let mut x = Sides { s: smallvec::SmallVec::new(), cur: 0, ts, resolve, limit: [0; ZK], limit_len: 0, limited: false, limit_taken: false, done: [0; ZK], done_len: usize::MAX, base_max: u64::MAX, last: 0, undone: false, taken: 0 };
         if let Some(e) = end {
             if e.len() > ZK {
                 return None;
@@ -3009,114 +2878,87 @@ impl<'a> Sides<'a> {
     }
 }
 
-impl Ov for Sides<'_> {
-    #[inline]
-    fn stop_w(&self) -> Option<(&[u8; ZK], usize)> {
-        match self.s.get(self.cur) {
-            Some(x) => Some(x.key()),
-            None => self.limited.then_some((&self.limit, self.limit_len)),
-        }
-    }
-
-    /// (Its runs go `run`'s way.)
-    fn take(&mut self, _: &[u8; ZK], _: usize, _: [u8; 8], _: &mut super::batch::RowBatch, _: &mut usize, _: usize, _: &mut [u8; 8], _: &mut Option<([u8; ZK], usize, usize)>) -> Took {
-        unreachable!("a run with sides takes them at its stops")
-    }
-
-    #[inline(always)]
-    fn run(&mut self, blk: &Block, pos: &mut BlockPos, ts: u64, max: usize, resolve: bool, batch: &mut super::batch::RowBatch) -> Option<(usize, u64)> {
-        debug_assert_eq!(ts, self.ts);
-        Some(blk.run_stops(pos, ts, max, resolve, batch, self))
-    }
-}
-
 impl Sides<'_> {
-    /// At a run's stop, `blk` on entry `pos` (not taken), the first at or past it: the other
-    /// sources' entries before that one taken (a version at or before the snapshot of a key
-    /// after the last row pushed: pushed, else passed), `n` counting rows up to `max`, `last`
-    /// the last row's version. `Skip`: the run's entry is an older version of a row pushed from
-    /// another source, passed (`pos` stays on it: the next run goes on from it); `Row`: it comes
-    /// before the next stop and is pushed; `Stop`: neither (the limit, an entry a run doesn't
-    /// take on either side, or `max` rows).
+    /// The limit, when it falls in `blk` (at or before its last key): the block's run stops there.
     #[inline(always)]
-    fn take_at(&mut self, blk: &Block, pos: &mut BlockPos, batch: &mut super::batch::RowBatch, n: &mut usize, max: usize, last: &mut u64) -> Took {
+    fn limit_in(&self, blk: &Block) -> Option<&[u8]> {
+        let l = &self.limit[..self.limit_len];
+        (self.limited && blk.last_key().is_some_and(|k| short_cmp(l, k).is_le())).then_some(l)
+    }
+
+    /// Whether storage key `k` is before the limit (a row of the oldest source a run may take).
+    #[inline(always)]
+    pub fn before_limit(&self, k: &[u8]) -> bool {
+        !self.limited || short_cmp(k, &self.limit[..self.limit_len]).is_lt()
+    }
+
+    /// The other sources' entries up to the batch's last row put in among the rows from `r0` on
+    /// (a block's, pushed since its run began, in key order), each source left past them: of
+    /// each key the newest version at or before the snapshot, the others passed. A version of
+    /// a row there replaces its value (it is newer: past every version of the oldest source's
+    /// file, `base_max`); a row of a key not there goes in at its place, while the batch holds
+    /// fewer than `cap` rows. An entry that can't be put in so (a deletion, a derived value,
+    /// an out-of-line value under `resolve`, no room, a version not known to be newer) ends
+    /// it: `undo`.
+    #[inline(always)]
+    fn apply(&mut self, blk: &Block, pos: &mut BlockPos, batch: &mut super::batch::RowBatch, r0: usize, cap: usize) {
+        let mut lo = r0;
         loop {
-            let bk = pos.key.as_slice();
-            let Some(x) = self.s.get(self.cur) else {
-                // (Past the other sources' entries at hand: the run's up to the limit.)
-                if self.limited && short_cmp(bk, &self.limit[..self.limit_len]).is_ge() {
-                    return Took::Stop;
-                }
-                return self.row_at(blk, pos, batch, n, max, last);
-            };
+            let Some(x) = self.s.get(self.cur) else { return };
             let (k, kl) = x.key();
-            // (No two sources hold the same storage key.)
-            if short_cmp(bk, &k[..kl]).is_lt() {
-                return self.row_at(blk, pos, batch, n, max, last);
+            let (k, ul) = (*k, kl - 8);
+            // (Past the last row pushed: for the rows after it.)
+            if batch.last_key().is_none_or(|l| short_cmp(&k[..ul], l).is_gt()) {
+                return;
             }
-            let ul = kl - 8;
-            let ver = u64::from_be_bytes(k[ul..kl].try_into().unwrap());
-            let same = bk.len() == kl && short_eq(&bk[..ul], &k[..ul]);
-            let vis = !ver <= self.ts;
-            if vis {
-                // (An older version of the last row, from the run's block or another source,
-                // is passed.)
-                let fresh = batch.last_key().is_none_or(|l| !short_eq(l, &k[..ul]));
-                match &x.src {
-                    SideSrc::File(z) => {
-                        if z.vlen == TOMBSTONE || z.vlen == DERIVED || (self.resolve && super::toast::has_external(&z.blk.data[z.vat..z.vat + z.vlen as usize])) {
-                            return Took::Stop;
-                        }
-                        if fresh {
-                            if *n >= max {
-                                return Took::Stop;
-                            }
-                            batch.push_key::<KEY>(k[..KEY].try_into().unwrap(), ul, z.buf, z.vat, z.vlen as usize);
-                        }
-                    }
-                    SideSrc::Mem(m) => {
-                        let Some(v) = &m.ents[m.at].value else { return Took::Stop };
-                        if self.resolve && super::toast::has_external(v) {
-                            return Took::Stop;
-                        }
-                        if fresh {
-                            if *n >= max {
-                                return Took::Stop;
-                            }
-                            let buf = batch.buf_index(v);
-                            batch.push_key::<KEY>(k[..KEY].try_into().unwrap(), ul, buf, 0, v.len());
-                        }
-                    }
-                }
-                if fresh {
-                    *n += 1;
-                    *last = !ver;
+            let ver = !u64::from_be_bytes(k[ul..kl].try_into().unwrap());
+            // (A version the snapshot doesn't see, or an older one of the key taken last.)
+            if ver > self.ts || (self.done_len == ul && cmp_words(&k, &self.done, ul).is_eq()) {
+                self.advance();
+                continue;
+            }
+            let val = match &x.src {
+                SideSrc::File(z) => (z.vlen != TOMBSTONE && z.vlen != DERIVED && !(self.resolve && super::toast::has_external(&z.blk.data[z.vat..z.vat + z.vlen as usize]))).then(|| (z.buf, z.vat, z.vlen as usize)),
+                SideSrc::Mem(m) => match &m.ents[m.at].value {
+                    Some(v) if !(self.resolve && super::toast::has_external(v)) => Some((batch.buf_index(v), 0, v.len())),
+                    _ => None,
+                },
+            };
+            // (Its place among the rows: they are in key order, the ones before `lo` below it.)
+            let (mut j, mut hi) = (lo, batch.len());
+            while j < hi {
+                let mid = (j + hi) / 2;
+                if short_cmp(batch.key(mid), &k[..ul]).is_lt() {
+                    j = mid + 1;
+                } else {
+                    hi = mid;
                 }
             }
+            let found = j < batch.len() && short_eq(batch.key(j), &k[..ul]);
+            match (val, found) {
+                (Some((buf, off, len)), true) if ver > self.base_max => batch.set_value(j, buf, off, len),
+                (Some((buf, off, len)), false) if batch.len() < cap => batch.insert_at(j, &k[..ul], buf, off, len),
+                _ => return self.undo(blk, pos, batch, j, &k[..ul]),
+            }
+            if j + 1 == batch.len() {
+                self.last = ver;
+            }
+            lo = j + 1;
+            (self.done, self.done_len) = (k, ul);
             self.advance();
-            if vis && same {
-                return Took::Skip;
-            }
         }
     }
 
-    /// The run's entry `pos` as a row, when it is one a run takes: a version at or before the
-    /// snapshot with its value stored, of another key than the last row's, without out-of-line
-    /// values under `resolve`.
-    #[inline(always)]
-    fn row_at(&self, blk: &Block, pos: &BlockPos, batch: &mut super::batch::RowBatch, n: &mut usize, max: usize, last: &mut u64) -> Took {
-        let bk = pos.key.as_slice();
-        if bk.len() < 8 || *n >= max || pos.val_len == TOMBSTONE || pos.val_len == DERIVED {
-            return Took::Stop;
-        }
-        let (uk, kts) = (&bk[..bk.len() - 8], key_ts(bk));
-        if kts > self.ts || batch.last_key().is_some_and(|l| short_eq(l, uk)) || (self.resolve && blk.external(pos)) {
-            return Took::Stop;
-        }
-        blk.push_value(pos, uk, batch);
-        *n += 1;
-        *last = kts;
-        Took::Row
+    /// An entry `apply` can't put in, its place row `j`: the rows from there on are taken back
+    /// out of the batch (rows of the block alone: the other sources' entries so far were below
+    /// it) and the block's position goes back to the first entry at or past its key `u`. The
+    /// run ends there (`undone`), for the merge to read the entry.
+    #[cold]
+    #[inline(never)]
+    fn undo(&mut self, blk: &Block, pos: &mut BlockPos, batch: &mut super::batch::RowBatch, j: usize, u: &[u8]) {
+        batch.truncate(j);
+        blk.seek(u, pos);
+        self.undone = true;
     }
 }
 
