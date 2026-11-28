@@ -243,6 +243,10 @@
           "type": "boolean",
           "description": "A web service: a page loaded before a deploy keeps talking to the deployment that served it, for a day."
         },
+        "profiling": {
+          "type": "boolean",
+          "description": "Continuous profiling: the language's profiler (Node, Python) is built in and started with the instances, which push CPU and heap profiles to roll."
+        },
         "rollback_on_crash": {
           "type": "boolean",
           "description": "Roll back when a new deployment crash-loops."

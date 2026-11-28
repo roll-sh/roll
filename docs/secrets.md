@@ -6043,7 +6043,11 @@ that follow from it:
   keyed token watches: the digest hashes only the keys it reaches (here, in what imports and the
   base show through, and in what their references read), the required keys among them and the
   rules about them, so a write to any other key never moves it, and it's computed for that
-  caller each time (never kept beside or taken from another reader's). `roll run --watch`,
+  caller each time (never kept beside or taken from another reader's). Where every rule about
+  secrets names its keys (`Grants::key_names`), only those keys' rows are read, each by its key:
+  about 0.15 ms a digest however large the folder (a whole-folder read was 0.9 ms for 220 keys and
+  11 ms for 2,200, on every watcher's wake), and its time tells nothing of the other keys.
+  `roll run --watch`,
   `roll secrets render --watch`, `roll secrets agent` and the SDKs' watches use it as they are.
   A `.env` import or diff, a promote, health and leaks stay the folder's (403), and that 403 says
   why when a keyed rule would reach the folder key by key: "this token reaches only some keys of

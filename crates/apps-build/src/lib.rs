@@ -26,6 +26,7 @@ mod golang;
 mod java;
 mod node;
 pub mod otel;
+pub mod profiling;
 pub mod next_cache;
 pub mod source_maps;
 pub mod packages;
@@ -86,6 +87,9 @@ pub struct Overrides {
     pub packages: Vec<String>,
     /// The language's OpenTelemetry agent in a generated Dockerfile ([`otel`]).
     pub otel: bool,
+    /// The language's continuous profiler in a generated Dockerfile ([`profiling`];
+    /// `run.profiling`).
+    pub profiling: bool,
     /// Names of the variables the build sees (the service's, at deploy time): each install and
     /// build step mounts them as BuildKit secrets, so they're in its environment but never in a
     /// layer, the image's history or the cache's keys. `ROLL_BUILD_ENV` (a hash of the values)
@@ -164,6 +168,9 @@ pub struct Plan {
     /// The OpenTelemetry agent the build added (`node`, `python`, `java`, `dotnet`; [`otel`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub otel: Option<String>,
+    /// The profiler the build added (`node`, `python`; [`profiling`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiler: Option<String>,
     /// roll's Next.js adapter is in the image ([`next_cache`]): its instances share a cache.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub next_cache: bool,
@@ -431,6 +438,20 @@ pub fn plan(tree: &dyn Tree, overrides: &Overrides) -> Result<Plan, Error> {
             }
         }
     }
+    if overrides.profiling {
+        if own_dockerfile {
+            p.notes.push("profiling: no profiler added to the tree's own Dockerfile (one that pushes pprof to ROLL_PROFILE_URL still sends to roll)".into());
+        } else {
+            match profiling::add(&p.dockerfile, p.provider) {
+                Ok((df, kind)) => {
+                    p.dockerfile = df;
+                    p.profiler = Some(kind.to_string());
+                    p.notes.push(format!("profiling: the {kind} profiler, started with the instances"));
+                }
+                Err(why) => p.notes.push(why),
+            }
+        }
+    }
     // A Node server built with source maps: its stacks name the source's lines.
     if p.provider == Provider::Node && p.start.as_deref() != Some(static_site::START) {
         let pkg: serde_json::Value = tree.read("package.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -556,6 +577,7 @@ impl Overrides {
             output: clean(&self.output).map(|d| d.trim_start_matches("./").trim_end_matches('/').to_string()),
             packages: self.packages.clone(),
             otel: self.otel,
+            profiling: self.profiling,
             build_env: self.build_env.clone(),
             build_files: self.build_files.clone(),
             process: self.process.clone(),
@@ -630,6 +652,7 @@ impl Draft {
             functions: Vec::new(),
             edge: Vec::new(),
             otel: None,
+            profiler: None,
             next_cache: false,
             source_maps: false,
         }
