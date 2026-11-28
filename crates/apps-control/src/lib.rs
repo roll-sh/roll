@@ -2845,10 +2845,19 @@ impl Apps {
         }
         if let Some(checks) = checks {
             let (sid, e, names) = (service.to_string(), env.to_string(), checks.iter().map(|c| c.name.clone()).collect::<Vec<_>>());
-            self.db(move |s| s.set_checks(&sid, &e, &checks)).await?;
+            let kept = names.clone();
+            let gone = self
+                .db(move |s| {
+                    let before = s.environment(&sid, &e)?.checks;
+                    s.set_checks(&sid, &e, &checks)?;
+                    Ok(before.into_iter().map(|c| c.name).filter(|n| !kept.contains(n)).collect::<Vec<_>>())
+                })
+                .await?;
             // A removed check's state goes with it.
             let prefix = format!("{}/", crate::env_key(service, env));
             self.check_states.lock().retain(|k, _| !k.strip_prefix(&prefix).is_some_and(|n| !names.iter().any(|x| x == n)));
+            let removed = gone.into_iter().flat_map(|n| [("check.down", "check", n.clone()), ("check.slow", "check", n)]).collect();
+            self.resolve_removed(service, env, removed).await;
             self.changed(service);
         }
         if let Some(limit) = rate_limit {
@@ -2979,16 +2988,19 @@ impl Apps {
         if let Some((beats, tokens)) = heartbeats {
             let (sid, e) = (service.to_string(), env.to_string());
             let fresh: Vec<String> = tokens.iter().map(|(n, _)| n.clone()).collect();
-            let slug = self
+            let (slug, gone) = self
                 .db(move |s| {
+                    let before = s.environment(&sid, &e)?.heartbeats;
                     s.set_heartbeats(&sid, &e, &beats)?;
                     // A new one (a name used before, an environment made again) starts with no ping.
                     for name in &fresh {
                         crate::heartbeats::forget(s, &sid, &e, name)?;
                     }
-                    Ok(s.environment(&sid, &e)?.slug)
+                    let gone: Vec<String> = before.into_iter().map(|b| b.name).filter(|n| !beats.iter().any(|b| &b.name == n)).collect();
+                    Ok((s.environment(&sid, &e)?.slug, gone))
                 })
                 .await?;
+            self.resolve_removed(service, env, gone.into_iter().map(|n| ("heartbeat.missed", "heartbeat", n)).collect()).await;
             // Where each new heartbeat pings: shown this once (only its token's hash is kept).
             new_urls = tokens.into_iter().map(|(name, token)| (name, format!("{}{}{token}", self.url(&slug), crate::heartbeats::PATH))).collect();
             self.changed(service);
@@ -3979,7 +3991,7 @@ impl Apps {
         let sid = service.to_string();
         let svc = self.db(move |s| s.service(&sid)).await?;
         let sid = service.to_string();
-        let (rows, options) = self.db(move |s| Ok((s.links_minted(&sid)?, s.link_options(&sid)?))).await?;
+        let (rows, options, pending) = self.db(move |s| Ok((s.links_minted(&sid)?, s.link_options(&sid)?, s.revocations_pending(&sid)?))).await?;
         let mut out = Vec::new();
         for (kind, r, prefix, minted) in rows {
             let rotates = minted.is_some() && kind != LinkKind::Service;
@@ -3991,7 +4003,8 @@ impl Apps {
                 })
                 .unwrap_or_default();
             let opts: integrations::LinkOptions = options.get(&(kind.as_str().to_string(), r.clone())).and_then(|o| serde_json::from_str(o).ok()).unwrap_or_default();
-            out.push(Link { kind, r#ref: r, prefix, vars, indices: None, access: None, rotates }.narrowed(&opts));
+            let revoking = pending.get(&(kind.as_str().to_string(), r.clone())).copied();
+            out.push(Link { kind, r#ref: r, prefix, vars, indices: None, access: None, rotates, revoking }.narrowed(&opts));
         }
         Ok(out)
     }
@@ -4079,7 +4092,7 @@ impl Apps {
         let mut vars = vars;
         integrations::pg_parts(kind, &mut vars);
         let rotates = minted.is_some() && kind != LinkKind::Service;
-        Ok(Link { kind, r#ref: r#ref.to_string(), vars: vars.into_iter().map(|(k, _)| format!("{prefix}{k}")).collect(), prefix, indices: None, access: None, rotates }.narrowed(&options))
+        Ok(Link { kind, r#ref: r#ref.to_string(), vars: vars.into_iter().map(|(k, _)| format!("{prefix}{k}")).collect(), prefix, indices: None, access: None, rotates, revoking: None }.narrowed(&options))
     }
 
     /// A link's variables now, as `service` gets them in `env`: another service's URLs (apps'

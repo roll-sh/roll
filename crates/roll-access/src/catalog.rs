@@ -654,14 +654,14 @@ pub fn by_path(method: &str, path: &str) -> Option<Found> {
 /// catch-all whose real routes have rows), `operator only` (on purpose), or `None`: no row, so no
 /// grant can call it. rolld logs it for every route at startup; `rolld/tests/auth.rs` reads it.
 pub fn classified(route: &str) -> Option<&'static str> {
-    if OPERATOR_ONLY.iter().any(|(r, _)| shape(r) == shape(route)) {
+    let shape = shape(route);
+    if INDEX.operator_only.contains(&shape) {
         return Some("operator only");
     }
-    let shape = shape(route);
-    if let Some(r) = ROWS.iter().find(|r| self::shape(r.route) == shape) {
+    if let Some(r) = own_rows(&shape).next() {
         return Some(r.product);
     }
-    if let Some(r) = ROWS.iter().filter(|r| r.route.ends_with('/') && shape.starts_with(&self::shape(r.route))).max_by_key(|r| r.route.len()) {
+    if let Some((_, r)) = INDEX.prefixes.iter().filter(|(s, _)| shape.starts_with(s.as_str())).max_by_key(|(_, r)| r.route.len()) {
         return Some(r.product);
     }
     if FORWARDS.iter().any(|(r, _, _)| *r == route) {
@@ -681,8 +681,15 @@ pub fn classified(route: &str) -> Option<&'static str> {
 /// covers it.
 pub fn method_by_prefix(method: &str, route: &str) -> bool {
     let shape = shape(route);
-    let own = ROWS.iter().any(|r| self::shape(r.route) == shape && (r.method == "*" || r.method == method));
-    !own && !OPERATOR_ONLY.iter().any(|(r, _)| self::shape(r) == shape) && ROWS.iter().any(|r| r.route.ends_with('/') && shape.starts_with(&self::shape(r.route)))
+    let own = own_rows(&shape).any(|r| r.method == "*" || r.method == method);
+    !own && !INDEX.operator_only.contains(&shape) && INDEX.prefixes.iter().any(|(s, _)| shape.starts_with(s.as_str()))
+}
+
+/// The rows whose own route has this shape, in the catalogue's order: an exact route's, or a
+/// prefix row's when the route is that prefix itself (`/v1/storage/`).
+fn own_rows(shape: &str) -> impl Iterator<Item = &'static Row> {
+    let exact = INDEX.exact.get(shape).into_iter().flatten().copied();
+    exact.chain(INDEX.prefixes.iter().filter(move |(s, _)| s == shape).map(|(_, r)| *r))
 }
 
 /// Whether `method route`, decided by a prefix row, was looked at (`prefix-reviewed.txt`, one
@@ -1563,6 +1570,10 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/search/clusters/{id}/audit", "search", R, one(PG, "cluster")),
     // Search analytics: the indices' query text, aggregated; a read of the cluster's data.
     row("GET", "/v1/search/clusters/{id}/analytics", "search", R, one(PG, "cluster")),
+    // A chat profile's answer (docs/search/rag.md): a read of what the profile retrieves, run as
+    // the cluster's owner, answered by the owner's model under the profile's daily token cap.
+    // The profile names its index or search application, so it stays the cluster's.
+    row("POST", "/v1/search/clusters/{id}/chat/{profile}", "search", R, one(PG, "cluster")),
     row("*", "/v1/search/clusters/{id}/", "search", M, one(PG, "cluster")),
     // An index's routes are about those indices (`{index}`: a name, or on reads an expression),
     // so a rule can grant some of a cluster's indices. The console (`request`) and the index list
@@ -1907,6 +1918,7 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/projects/{project}/notifications/{nid}/deliveries/{did}/redeliver", "apps", W, one(&["project"], "project")),
     // A project's open alerts, and acknowledging one (it stops its escalation): read and write.
     row("GET", "/v1/apps/projects/{project}/alerts", "apps", R, one(&["project"], "project")),
+    row("GET", "/v1/apps/projects/{project}/alerts/{aid}", "apps", R, one(&["project"], "project")),
     row("POST", "/v1/apps/projects/{project}/alerts/{aid}/ack", "apps", W, one(&["project"], "project")),
     // A project's log drains: every service's output POSTed out of roll, signed. Adding one sends
     // runtime output elsewhere and its signing secret comes back once: reveal. The URL is never

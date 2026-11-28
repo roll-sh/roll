@@ -182,6 +182,8 @@ static MINTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The options each link was made with (a search key's indices and access).
 static LINK_OPTIONS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static RACING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A key whose revocation fails this many more times (its product down).
+static UNLINK_FAILS: Mutex<Option<(String, usize)>> = Mutex::new(None);
 static RACE: std::sync::LazyLock<tokio::sync::Barrier> = std::sync::LazyLock::new(|| tokio::sync::Barrier::new(2));
 
 #[async_trait]
@@ -210,7 +212,15 @@ impl apps_control::integrations::Resources for FakeResources {
     }
 
     async fn unlink(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
-        MINTED.lock().push(format!("unlink {}", kept.trim_start_matches("key:")));
+        let key = kept.trim_start_matches("key:");
+        if let Some((k, n)) = UNLINK_FAILS.lock().as_mut()
+            && k == key
+            && *n > 0
+        {
+            *n -= 1;
+            anyhow::bail!("the product is down");
+        }
+        MINTED.lock().push(format!("unlink {key}"));
         Ok(())
     }
 
@@ -1469,10 +1479,11 @@ async fn an_environments_headers_are_on_its_answers() {
     assert_eq!(go("/elsewhere").await, (StatusCode::OK, None), "on to the app");
 }
 
-/// CSP reports (`csp_reports`): on, every answer names roll's endpoint and a policy that reports
-/// nowhere reports there (one with its own report-to is kept); both shapes of report are kept
-/// grouped, cut to origins and paths, at most 50 a body and 16 KiB; a directive's first report is
-/// `alert.csp`, once.
+/// CSP reports (`csp_reports`): on, a policy that reports nowhere reports to roll, and only that
+/// answer names roll's endpoint (one with its own report-to is kept, and names nothing of roll's);
+/// both shapes of report are kept grouped, cut to origins and paths (an email in one folded), at
+/// most 50 a body and 16 KiB, and only about the environment's own host; a directive's first
+/// report is `alert.csp`, once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn csp_reports_are_collected_and_grouped() {
     let w = world().await;
@@ -1488,20 +1499,23 @@ async fn csp_reports_are_collected_and_grouped() {
     assert_eq!(call(&w.api, "PUT", &base, Some(json!({"headers": rules}))).await.0, StatusCode::OK);
     let r = send("GET", "/", "text/plain", String::new()).await.unwrap();
     assert_eq!((h(&r, "reporting-endpoints"), h(&r, "content-security-policy")), (vec![], vec!["default-src 'self'".to_string()]), "off: untouched");
-    let legacy = json!({"csp-report": {"document-uri": "https://site.example/checkout?token=s3cret#x", "violated-directive": "script-src-elem", "blocked-uri": "https://evil.example/x.js?k=s3cret", "disposition": "enforce"}}).to_string();
+    let legacy = json!({"csp-report": {"document-uri": format!("https://{hn}/checkout?token=s3cret#x"), "violated-directive": "script-src-elem", "blocked-uri": "https://evil.example/x.js?k=s3cret", "disposition": "enforce"}}).to_string();
     assert_eq!(send("POST", "/__roll/csp", "application/csp-report", legacy.clone()).await.unwrap().status(), StatusCode::OK, "off: the app's own path");
     let (st, env) = call(&w.api, "PUT", &base, Some(json!({"csp_reports": true}))).await;
     assert_eq!((st, &env["csp_reports"]), (StatusCode::OK, &json!(true)), "{env}");
     let r = send("GET", "/", "text/plain", String::new()).await.unwrap();
-    assert_eq!(h(&r, "reporting-endpoints"), [r#"roll="/__roll/csp""#]);
-    assert_eq!(h(&r, "content-security-policy"), ["default-src 'self'; report-uri /__roll/csp; report-to roll"]);
-    assert_eq!(h(&send("GET", "/own", "text/plain", String::new()).await.unwrap(), "content-security-policy"), ["img-src 'self'; report-to theirs"], "its own report-to kept");
+    assert_eq!(h(&r, "reporting-endpoints"), [r#"roll-csp-reports="/__roll/csp""#]);
+    assert_eq!(h(&r, "content-security-policy"), ["default-src 'self'; report-uri /__roll/csp; report-to roll-csp-reports"]);
+    let own = send("GET", "/own", "text/plain", String::new()).await.unwrap();
+    assert_eq!((h(&own, "content-security-policy"), h(&own, "reporting-endpoints")), (vec!["img-src 'self'; report-to theirs".to_string()], vec![]), "its own report-to kept, nothing of roll's named");
     // Both shapes: 60 in one Reporting API body (50 read), the legacy one, a report-only one.
-    let one = json!({"type": "csp-violation", "url": "https://site.example/checkout?token=s3cret", "body": {"documentURL": "https://site.example/checkout?token=s3cret", "blockedURL": "https://evil.example/y.js", "effectiveDirective": "script-src-elem", "disposition": "enforce"}});
+    let one = json!({"type": "csp-violation", "url": format!("https://{hn}/checkout?token=s3cret"), "body": {"documentURL": format!("https://{hn}/checkout?token=s3cret"), "blockedURL": "https://evil.example/y.js", "effectiveDirective": "script-src-elem", "disposition": "enforce"}});
     let many = serde_json::to_string(&vec![one; 60]).unwrap();
     assert!(many.len() < 16 * 1024);
-    let only = json!([{"type": "csp-violation", "body": {"documentURL": "https://site.example/users/42", "blockedURL": "data", "effectiveDirective": "img-src", "disposition": "report"}}]).to_string();
-    for (ctype, body) in [("application/reports+json", many), ("application/csp-report", legacy.clone()), ("application/reports+json", only)] {
+    let only = json!([{"type": "csp-violation", "body": {"documentURL": format!("https://{hn}/users/alice@example.com"), "blockedURL": "data", "effectiveDirective": "img-src", "disposition": "report"}}]).to_string();
+    // About another site's page: dropped (anyone can post a report naming any URL).
+    let theirs = json!({"csp-report": {"document-uri": "https://elsewhere.example/x", "violated-directive": "font-src", "blocked-uri": "https://evil.example/f.woff"}}).to_string();
+    for (ctype, body) in [("application/reports+json", many), ("application/csp-report", legacy.clone()), ("application/reports+json", only), ("application/csp-report", theirs)] {
         assert_eq!(send("POST", "/__roll/csp", ctype, body).await.unwrap().status(), StatusCode::NO_CONTENT);
     }
     assert_eq!(send("POST", "/__roll/csp", "application/reports+json", "x".repeat(17 * 1024)).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
@@ -1510,7 +1524,7 @@ async fn csp_reports_are_collected_and_grouped() {
     assert_eq!(st, StatusCode::OK, "{v}");
     let groups: Vec<Value> = v["groups"].as_array().unwrap().iter().map(|g| json!([g["directive"], g["blocked"], g["path"], g["disposition"], g["count"]])).collect();
     assert_eq!(groups, [json!(["script-src-elem", "https://evil.example", "/checkout", "enforce", 52]), json!(["img-src", "data:", "/users/:id", "report", 1])], "{v}");
-    assert!(!v.to_string().contains("s3cret"), "no query is kept: {v}");
+    assert!(!v.to_string().contains("s3cret") && !v.to_string().contains("alice"), "no query or email is kept: {v}");
     let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
     let csp: Vec<Value> = ev["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "alert.csp").map(|e| e["data"]["directive"].clone()).collect();
     assert_eq!(csp, [json!("script-src-elem"), json!("img-src")], "once a directive: {ev}");
@@ -2088,7 +2102,7 @@ async fn a_link_puts_its_variables_in_the_instances() {
         if revoked(&tried) {
             break;
         }
-        w.apps.revoke_pass().await;
+        w.apps.revoke_pass(code_sql::now_ms()).await;
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(revoked(&tried) && !revoked(&old), "{:?}", MINTED.lock());
@@ -2107,18 +2121,40 @@ async fn a_link_puts_its_variables_in_the_instances() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    w.apps.revoke_pass().await;
+    w.apps.revoke_pass(code_sql::now_ms()).await;
     assert!(!revoked(&old), "staging still runs with it");
-    // Staging deployed again: nothing runs with it, and it goes, after the new one was made.
+    // Staging deployed again: nothing runs with it, and it goes, after the new one was made. Its
+    // product fails 25 tries first: never given up, tried later and later (each pass here two
+    // hours on), `revoking` meanwhile, and after an hour of it `link.revoke_failed`, once.
+    *UNLINK_FAILS.lock() = Some((old.clone(), 25));
     let (_, sd) = call(&w.api, "POST", &format!("{rbase}/staging/redeploy"), Some(json!({}))).await;
     settled(&w, &rid, "staging", sd["id"].as_str().unwrap()).await;
-    for _ in 0..400 {
-        if revoked(&old) {
+    let fails_left = || UNLINK_FAILS.lock().as_ref().map_or(0, |(_, n)| *n);
+    let mut at = code_sql::now_ms();
+    for _ in 0..800 {
+        if fails_left() == 0 {
             break;
         }
-        w.apps.revoke_pass().await;
+        w.apps.revoke_pass(at).await;
+        if fails_left() < 25 {
+            at += 2 * 3_600_000;
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(fails_left() == 0 && !revoked(&old), "kept through 25 failures");
+    // (The last pass was two hours back; half an hour after it isn't due: its wait is an hour.)
+    w.apps.revoke_pass(at - 3 * 1_800_000).await;
+    assert!(!revoked(&old), "not due yet: its wait doubled up to an hour");
+    let rlinks = call(&w.api, "GET", &format!("/v1/apps/services/{rid}/links"), None).await.1;
+    let search = |v: &Value| v.as_array().unwrap().iter().find(|l| l["kind"] == "search").cloned().unwrap();
+    assert_eq!(search(&rlinks)["revoking"], 1, "{rlinks}");
+    let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
+    let failing: Vec<&Value> = ev["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "link.revoke_failed" && e["service"] == rid.as_str()).collect();
+    assert_eq!(failing.len(), 1, "once: {ev}");
+    assert!(!failing[0].to_string().contains(&old) && !failing[0].to_string().contains("-secret"), "never the key: {}", failing[0]);
+    w.apps.revoke_pass(at).await;
+    assert!(revoked(&old), "{:?}", MINTED.lock());
+    assert!(search(&call(&w.api, "GET", &format!("/v1/apps/services/{rid}/links"), None).await.1).get("revoking").is_none());
     let log = MINTED.lock().clone();
     let at = |l: String| log.iter().position(|x| *x == l);
     assert!(at(format!("unlink {old}")) > at(format!("link {rid} {new}")), "{log:?}");
@@ -4712,6 +4748,25 @@ async fn heartbeats_ping_and_go_missed() {
     let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
     let kinds: Vec<&str> = ev["events"].as_array().unwrap().iter().filter(|e| e["data"]["heartbeat"] == "backup").map(|e| e["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["heartbeat.missed", "alert.resolved"], "missed once, then resolved: {ev}");
+    // Missed again and removed while it is: its alert resolves (nothing would ping it now).
+    w.apps.cron_pass(code_sql::now_ms() + 7_400_000).await;
+    let alerts = format!("/v1/apps/projects/{}/alerts", w.project);
+    let open = || async { call(&w.api, "GET", &alerts, None).await.1.as_array().unwrap().len() };
+    for _ in 0..400 {
+        if open().await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(open().await, 1, "the miss opened an alert");
+    assert_eq!(call(&w.api, "PUT", &base, Some(json!({"heartbeats": []}))).await.0, StatusCode::OK);
+    for _ in 0..400 {
+        if open().await == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(open().await, 0, "the removed heartbeat's alert closed");
 }
 
 /// Images scanned for known vulnerabilities (Cloud Run's Artifact Analysis): beside the rollout,
@@ -4917,6 +4972,13 @@ async fn on_call_targets_open_and_close_incidents() {
     assert_eq!((st, a["acked"]["by"].is_string()), (StatusCode::OK, true), "{a}");
     assert_eq!(call(&w.api, "POST", &format!("{alerts}/{failed}/ack"), None).await.1["acked"], a["acked"], "who acknowledged first stays");
     assert_eq!(call(&w.api, "POST", &format!("{alerts}/alr_nope/ack"), None).await.0, StatusCode::NOT_FOUND);
+    // Another project's alert, by its id: a 404, and it stays unacknowledged. Read by id, as
+    // the ack page does (past the newest 100 too).
+    let memory = list[1]["id"].as_str().unwrap().to_string();
+    assert_eq!(call(&w.api, "POST", &format!("/v1/apps/projects/prj_other/alerts/{memory}/ack"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&w.api, "GET", &format!("/v1/apps/projects/prj_other/alerts/{memory}"), None).await.0, StatusCode::NOT_FOUND);
+    let (st, one) = call(&w.api, "GET", &format!("{alerts}/{memory}"), None).await;
+    assert_eq!((st, &one["kind"], &one["acked"]), (StatusCode::OK, &json!("alert.memory"), &Value::Null), "{one}");
     let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
     let n = |k: &str| ev["events"].as_array().unwrap().iter().filter(|e| e["kind"] == k).count();
     assert_eq!((n("alert.acked"), n("audit.alert.acked")), (1, 1), "an event targets can ask for, and the audit trail's");
@@ -4930,14 +4992,28 @@ async fn on_call_targets_open_and_close_incidents() {
     let (st, t) = call(&w.api, "PATCH", &target, Some(json!({"escalate": {"after_min": 15, "to": esc_id}}))).await;
     assert_eq!((st, t["escalate"]["to"].as_str()), (StatusCode::OK, Some(esc_id.as_str())), "{t}");
     assert_eq!(call(&w.api, "PATCH", &format!("{base}/{esc_id}"), Some(json!({"escalate": {"after_min": 15, "to": pd_id}}))).await.0, StatusCode::BAD_REQUEST, "a loop");
-    // A resolve closes the memory alert (acknowledging it now is a conflict); it opens again.
-    let memory = list[1]["id"].as_str().unwrap().to_string();
     let event = |kind: &'static str, data: Value| {
         let (apps, sid) = (w.apps.clone(), id.clone());
         async move { apps.db(move |s| s.add_event(kind, &sid, "production", None, &data)).await.unwrap() }
     };
-    event("alert.resolved", json!({"alert": "alert.memory"})).await;
+    let escalated = || async { call(&w.api, "GET", &format!("{base}/{esc_id}/deliveries"), None).await.1.as_array().unwrap().iter().map(|d| d["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>() };
     let mut list = Value::Null;
+    // Acknowledged before its 15 minutes are up: nothing escalates, however late a pass runs.
+    event("deploy.active", json!({})).await;
+    event("deploy.failed", json!({"error": "once more"})).await;
+    for _ in 0..400 {
+        list = call(&w.api, "GET", &alerts, None).await.1;
+        if list.as_array().unwrap().iter().any(|a| a["kind"] == "deploy.failed" && a["id"] != failed.as_str()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let early = list.as_array().unwrap().iter().find(|a| a["kind"] == "deploy.failed" && a["id"] != failed.as_str()).expect("a new failed-deploy alert")["id"].as_str().unwrap().to_string();
+    assert_eq!(call(&w.api, "POST", &format!("{alerts}/{early}/ack"), None).await.0, StatusCode::OK);
+    w.apps.escalate_due(code_sql::now_ms() + 16 * 60_000).await;
+    assert!(escalated().await.is_empty(), "acknowledged in time");
+    // A resolve closes the memory alert (acknowledging it now is a conflict); it opens again.
+    event("alert.resolved", json!({"alert": "alert.memory"})).await;
     for _ in 0..400 {
         list = call(&w.api, "GET", &alerts, None).await.1;
         if kinds(&list) == ["deploy.failed"] {
@@ -4947,30 +5023,32 @@ async fn on_call_targets_open_and_close_incidents() {
     }
     assert_eq!(kinds(&list), ["deploy.failed"], "{list}");
     assert_eq!(call(&w.api, "POST", &format!("{alerts}/{memory}/ack"), None).await.0, StatusCode::CONFLICT, "closed");
+    // Where it escalates gets the alert first-hand too: the escalation is still sent.
+    assert_eq!(call(&w.api, "PATCH", &format!("{base}/{esc_id}"), Some(json!({"events": ["check.down", "alert.memory"]}))).await.0, StatusCode::OK);
     event("alert.memory", json!({"value": 99, "limit_mb": 512, "threshold": 90})).await;
     for _ in 0..400 {
         list = call(&w.api, "GET", &alerts, None).await.1;
-        if kinds(&list).len() == 2 {
+        if kinds(&list).len() == 2 && escalated().await.len() == 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let again = list[0]["id"].as_str().unwrap().to_string();
     assert_eq!((list[0]["kind"].as_str(), again != memory), (Some("alert.memory"), true), "a new incident: {list}");
+    assert_eq!(escalated().await, ["alert.memory"], "first-hand");
     // Unacknowledged past its 15 minutes, but silenced: nothing escalates until it's over, then
     // once, whatever passes run.
-    let escalated = || async { call(&w.api, "GET", &format!("{base}/{esc_id}/deliveries"), None).await.1.as_array().unwrap().iter().map(|d| d["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>() };
     let (_, quiet) = call(&w.api, "POST", &silences, Some(json!({"until": until, "reason": "load test", "alerts": ["alert.memory"]}))).await;
     let later = code_sql::now_ms() + 16 * 60_000;
     w.apps.escalate_due(later).await;
-    assert!(escalated().await.is_empty(), "silenced");
+    assert_eq!(escalated().await, ["alert.memory"], "silenced");
     assert_eq!(call(&w.api, "DELETE", &format!("{silences}/{}", quiet["id"].as_str().unwrap()), None).await.0, StatusCode::NO_CONTENT);
     w.apps.escalate_due(later + 2 * 60_000).await;
     w.apps.escalate_due(later + 5 * 60_000).await;
-    assert_eq!(escalated().await, ["alert.memory"], "sent to its target once");
+    assert_eq!(escalated().await, ["alert.memory", "alert.memory"], "escalated to its target once, beside the first-hand one");
     let mut sent = None;
     for _ in 0..400 {
-        sent = got.lock().iter().find(|(u, ..)| u == "/esc").map(|(.., b)| b.clone());
+        sent = got.lock().iter().find(|(u, .., b)| u == "/esc" && b["escalated"] == true).map(|(.., b)| b.clone());
         if sent.is_some() {
             break;
         }
@@ -4986,7 +5064,7 @@ async fn on_call_targets_open_and_close_incidents() {
     let mut heard = Vec::new();
     for _ in 0..400 {
         heard = escalated().await;
-        if heard.len() == 2 {
+        if heard.contains(&"alert.resolved".to_string()) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;

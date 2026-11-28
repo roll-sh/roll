@@ -538,6 +538,11 @@ function Links({ service, project, runner, onChange }: { service: string; projec
             <span className="text-[12px] text-subtle">{l.kind}</span>
             {l.prefix && <span className="rounded border border-line-2 px-1.5 font-mono text-[10.5px] text-muted">{l.prefix}_</span>}
             <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-muted">{l.vars.join(" ")}</span>
+            {l.revoking ? (
+              <span className="text-[12px] text-subtle" title="Earlier credentials of this link (a rotation's) still waiting to be revoked: once nothing runs with them, retried until the product takes it">
+                revoking: {l.revoking}
+              </span>
+            ) : null}
             {l.rotates && (
               <SureButton
                 className="p-1 text-subtle hover:text-fg"
