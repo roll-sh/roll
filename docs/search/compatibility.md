@@ -176,16 +176,30 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
   write alias; `GET …/monitors/alerts` reads both with `monitorId`, `alertState`,
   `severityLevel`, `searchString`, sorting and paging. Actions render their mustache subject and
   message, send through a notification channel, and are throttled per alert
-  (`action_execution_results`). Monitors run on the cluster's job scheduler (owner only,
-  surviving unloads), as the user who stored them at that user's rights now. Notifications
-  (`_plugins/_notifications`: configs CRUD and listing, `channels`, `features`,
-  `feature/test`): webhook, Slack, Chime and Teams channels send, through the egress check
-  (public addresses only unless `roll.notifications.allow_private_hosts`); their URLs and headers
-  are sealed at rest. Pinned by `os_alerting.json` (62 steps from OpenSearch 3.9.0; the
-  reference's `_primary_term` is masked, its container having restarted). Not yet: workflows,
-  cluster-metrics and PPL monitors, findings and comments, email/SNS/SES channels, the legacy
-  destinations API, bucket-level `action_execution_policy` scopes other than per alert, and the
-  aggregation printer beyond composite defaults (other aggregations are stored as given).
+  (`action_execution_results`, saved with the alert before anything sends); at most 50 alerts
+  per trigger and run get actions (`plugins.alerting.max_actionable_alert_count`'s default), a
+  monitor keeps at most 10,000 active alerts, and a document-level run reads at most 1,000
+  documents per shard (the rest next run). Interval schedules take minutes, hours and days only,
+  as the plugin's `IntervalSchedule`. Monitors run on the cluster's job scheduler (owner only,
+  off its loop, surviving unloads; a run that fails backs off), as the user who stored them at
+  that user's rights now; a document-level monitor's position moves only over documents a search
+  returned, and after a reload resumes no later than what the shard opened with from durable
+  state. The alerting and notification indices are restricted (system indices in OpenSearch); a
+  monitor document written outside the API never runs, and the indices keep no creator (an
+  alert's `monitor_user` is always the empty user). A branch's copies of its parent's monitors
+  are paused until put again. Notifications (`_plugins/_notifications`: configs CRUD and listing,
+  `channels`, `features`, `feature/test`): webhook, Slack, Chime and Teams channels send, through
+  the egress check (public addresses only unless `roll.notifications.allow_private_hosts`).
+  **Difference:** a channel's URL and headers are sealed at rest and never answered in the clear:
+  `GET` prints the URL as `<scheme>://<host>[:<port>]/::es_redacted::` and header values as
+  `::es_redacted::` (the plugin prints them), and an update that sends them back keeps the
+  stored ones for the same scheme, host and port. Pinned by `os_alerting.json` (N_STEPS steps
+  from a fresh OpenSearch 3.9.0; the configs' `url` and `header_params` masked where roll
+  redacts them). Not yet: workflows, cluster-metrics and PPL monitors, findings and comments,
+  email/SNS/SES channels, the legacy destinations API, bucket-level `action_execution_policy`
+  scopes other than per alert, the alert history's rollover and retention (one dated index,
+  kept), and the aggregation printer beyond composite defaults (other aggregations are stored as
+  given).
 - OpenSearch search request extras (`os_search_ext.json`, 21 steps): `phase_took`,
   `cancel_after_time_interval`, the bundled plugins' `ext` sections (`rerank`, `ml_inference`,
   `ubi` with its response `query_id`; other names fail as OpenSearch fails them), the `template`

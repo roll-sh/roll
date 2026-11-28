@@ -548,6 +548,8 @@ async fn put(ctx: &Ctx<'_>, update: Option<String>) -> EsResult<Reply> {
     // its position on the indices it already read).
     let context = if doc_level { Some(run::initial_context(ctx.cluster, &monitor, &id, now).await) } else { None };
     let job_id = id.clone();
+    let schedule = monitor.get("schedule").cloned().unwrap_or(Value::Null);
+    let enabled_time = monitor.get("enabled_time").and_then(Value::as_i64);
     ctx.cluster
         .update(move |st| {
             let old = st.metadata.xpack.get(JOBS, &job_id).and_then(Value::as_object).cloned().unwrap_or_default();
@@ -566,8 +568,8 @@ async fn put(ctx: &Ctx<'_>, update: Option<String>) -> EsResult<Reply> {
                 }
             }
             rec.insert("doc".into(), obj! { "seq_no" => seq_no, "primary_term" => term });
-            rec.insert("schedule".into(), monitor.get("schedule").cloned().unwrap_or(Value::Null));
-            if let Some(t) = monitor.get("enabled_time").and_then(Value::as_i64) {
+            rec.insert("schedule".into(), schedule);
+            if let Some(t) = enabled_time {
                 rec.insert("enabled_time".into(), t.into());
             }
             if let Some(n) = job_next(&rec, now) {

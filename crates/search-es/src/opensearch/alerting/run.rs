@@ -609,17 +609,17 @@ impl Run<'_> {
             }
             let base = self.ctx(&t, &results, None, Map::new());
             let mut plans = Vec::new();
-            for i in 0..saves.len().min(MAX_ACTIONABLE) {
-                let plan = self.plan(&t, &mut saves[i].1);
+            for (alert_id, alert) in saves.iter_mut().take(MAX_ACTIONABLE) {
+                let plan = self.plan(&t, alert);
                 if plan.is_empty() {
                     continue;
                 }
-                let one = alerts::Stored { id: saves[i].0.clone(), version: 1, alert: saves[i].1.clone() };
+                let one = alerts::Stored { id: alert_id.clone(), version: 1, alert: alert.clone() };
                 let mut model = base.clone();
                 if let Value::Obj(m) = &mut model {
                     m.insert("alerts".into(), crate::arr![one.template()]);
                 }
-                plans.push((saves[i].0.clone(), plan, model));
+                plans.push((alert_id.clone(), plan, model));
             }
             self.save(saves).await?;
             let mut action_results = Map::new();
