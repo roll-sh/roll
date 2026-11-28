@@ -23605,6 +23605,60 @@ Not done, found:
 - Subquery Scan widths (remove_unused_subquery_outputs' NULLs at their types' widths), memoize:8,
   subselect:19 rows, the catalog plans (bloat), as agent 288 left them.
 
+## Analytic CPU, round 19: the second tier's plans side by side; a probe's keys read from an index (agent 354)
+
+The standing (BENCH "Standing, 2026-11-27") leaves roll PGO behind the better of PostgreSQL 18.6
+and pgrust on q05 1.41x, q16 1.33x, q08 1.26x, q17 1.23x, q10 1.20x, q04 1.19x, q07 1.16x. Base
+**b0** is origin's `d4f1f8793` (the engine's code of `724d778db`).
+
+**What roll runs is not what its EXPLAIN shows, and it is pgrust's plan.** EXPLAIN builds
+PostgreSQL's parallel plan from the plan (`sql/explain/parallel.rs`: "the executor runs the plan
+in one process: only the plan's shape and estimates are parallel"); the executor runs the plan
+itself, the one costed without workers, with its scans' work in threads. `SET
+max_parallel_workers_per_gather = 0; EXPLAIN ...` prints the plan that runs. For all seven queries
+that serial plan is node for node pgrust's (pgrust plans these without a Gather at
+`max_parallel_workers_per_gather = 2`), and roll's EXPLAIN is node for node PostgreSQL's
+(`~/.cache/a354/runs/ea7s-x0.txt` roll serial, `ea7-x0.txt` roll's EXPLAIN ANALYZE, `ea7-pg.txt`,
+`ea7-pgrust.txt`: EXPLAIN ANALYZE of each on the same TPC-H SF1 data loaded into the three,
+2026-11-28). So against pgrust every gap here is cost per row in the same plan, and against
+PostgreSQL it is its parallel plan's shape (q05, q08, q10) or its cheaper heap fetch (q04, q07).
+
+Profiles of b0's code (`instructions:upp`, period 2,000,003, LBR, plain dist; `~/.cache/a354/
+bench/nodes.py`: a sample under a hash join's build or a lookup stage is that node's, else its
+leaf-most frame's), % of the query's instructions. Rows are EXPLAIN ANALYZE's totals over loops.
+
+| query (roll PGO / PostgreSQL / pgrust, G) | the plan roll runs (= pgrust's), rows | PostgreSQL 18.6's plan where it differs | roll by node, % | where the better engine spends less |
+|---|---|---|---|---|
+| q05 (2.39 / 1.98 / **1.69**) | Bitmap Heap Scan orders by o_orderdate 243,479 -> Hash Join on o_custkey [Hash: (nation NL region 5) NL Bitmap Heap Scan customer by c_nationkey 29,672] 48,958 -> NL Index Scan lineitem_pkey 196,318 -> Hash Join supplier 10,000 on (suppkey, nationkey) 7,937 -> Sort, GroupAggregate 5 | parallel: Seq Scan customer 150,000 -> Hash Join (nation, region) 29,672 -> NL orders_o_custkey_idx 48,958 (8 of 10 removed by the date) -> NL lineitem_pkey 196,318 -> Hash Join supplier 7,937 | lookup (lineitem) 49, scan (orders) 27, hash build (customer) 15, probes 2, other 7 | pgrust runs the same plan for less in each part: roll makes all 196,318 fetched lineitem rows (~6.0k instructions each with their index reads) before the supplier probe drops 96%, passes over the 1.26M orders outside the bitmap at ~430 a row, and pays ~12k a customer for the hash build (the bitmap's rows decoded whole). |
+| q16 (2.39 / 3.60 / **1.79**) | Index Only Scan partsupp_pkey 800,000 (NOT hashed SubPlan: 799,200) -> Hash Join [Hash: Seq Scan part, 29,672 of 200,000] 118,568 -> Sort -> GroupAggregate count(DISTINCT) 18,253 | the same, parallel | scan / filter 59, probe 18, aggregate 12, sort 5, build 2, other 5 | The same plan; pgrust spends less an index entry: roll makes each of the 800,000 entries a row of values (~780 instructions) and runs the NOT IN over it (~190) before the probe drops 85% of them. |
+| q08 (1.16 / **0.93** / 1.14) | Seq Scan part 1,356 of 200,000 -> NL lineitem_l_partkey_l_suppkey_idx 40,947 -> NL orders_pkey 13,187 (date) -> Hash Join on o_custkey [Hash: (nation NL region 5) NL Bitmap Heap Scan customer by c_nationkey 30,091] 2,597 -> NL supplier_pkey 2,597 -> Hash Join nation 25 -> Sort, GroupAggregate 2 | parallel: the same to orders, then NL customer_pkey 13,187 -> Hash Join (nation, region) 5 rows -> 2,597 | lookups 48, hash build (customer) 24, scan (part) 17, other 11 | PostgreSQL's parallel plan fetches the 13,187 orders' customers by key and probes a 5-row hash; the serial plan roll and pgrust run hashes all 30,091 customers of the region first, 24% of roll's q08 (~9k instructions a customer). |
+| q17 (2.73 / 4.60 / **2.22**) | Seq Scan lineitem 5,999,795 -> Hash Join [Hash: Seq Scan part 223 of 200,000], Join Filter SubPlan 6,782 -> 601 -> Aggregate; SubPlan: Aggregate over Bitmap Heap Scan lineitem by l_partkey, 31.6 rows a run (roll: 223 runs, memoised; the others 6,782) | the same (the Hash's part scan under a Gather) | scan 77, probe 16, subplan 3, build 3, other 2 | The same plan: all three read 6M lineitem rows to find the 6,782 of 223 parts; pgrust's fused scan and probe cost ~370 instructions a row against roll's ~420 (block walk 128, the key column's decode 157, probe 70). None uses the index on l_partkey; with it (`enable_hashjoin = off`) roll's q17 is 0.30 G. |
+| q10 (5.18 / 6.58 / **4.33**) | Seq Scan lineitem, l_returnflag = 'R' 1,581,240 of 6M -> Hash Join [Hash: Bitmap Heap Scan orders by o_orderdate 61,368] 122,587 -> Sort -> Merge Join Index Scan customer_pkey 149,996 -> NL Memoize nation_pkey -> Incremental Sort -> GroupAggregate 40,162 -> top 20 | parallel: Parallel Hash Join (lineitem, orders) -> Parallel Hash; Parallel Seq Scan customer -> Hash Join nation -> Sort, Gather Merge, GroupAggregate | scan (lineitem) 63, probe 17, build 7, aggregate 6, sort 4, other 4 | The same plan as pgrust's; pgrust spends less on the 6M-row scan that finds 122,587 rows (roll ~540 instructions a lineitem row: the block walk, the key and flag columns, the probe) and on the joined rows' sort and merge with customer. |
+| q04 (1.20 / **1.01** / 1.54) | Bitmap Heap Scan orders by o_orderdate 60,705 of 1.5M -> Nested Loop Semi Join Index Scan lineitem_pkey (l_commitdate < l_receiptdate) 55,710 -> Sort, GroupAggregate 5 | the same, parallel | semi lookups 54, scan (orders) 42, other 4 | The same plan; PostgreSQL's bitmap heap scan reads the 60,705 tuples the bitmap names, where roll's dense-bitmap scan passes over all 1.5M orders by key (~235 instructions a row passed, 29% of q04); the semi lookups cost roll ~10.7k an order. |
+| q07 (2.98 / **2.57** / 3.31) | Seq Scan customer 150,000 -> Hash Join nation 2 -> 11,968 -> NL orders_o_custkey_idx 119,610 -> NL lineitem_pkey (l_shipdate 1995-96) 155,866 of ~515,000 fetched -> Hash Join [Hash: supplier, nation 784] with the nation pair 6,002 -> Sort, GroupAggregate 4 | the same, parallel | lookups 90, scan 4, other 6 | The same plan, two lookup joins in all three: 90% of roll's q07 (~4.2k instructions a fetched row: each of ~515,000 lineitem rows fetched and tested on l_shipdate, the 155,866 that pass made rows, then the supplier probe keeps 4%); PostgreSQL's heap fetch by TID costs less than roll's keyed fetch. |
+
+What the table says to cut, largest first (the measured changes follow):
+1. **q17, q10 (and q09, q19): a hash join's probe side scanned whole for the rows of a few keys.**
+   The executor knows the build side's keys before the scan starts and the probed column has an
+   index. Reading lineitem through that index instead of the scan (PostgreSQL's nested loop: 0.30
+   G for q17) changes what the statistics count (`seq_scan`, `seq_tup_read` of 6M rows:
+   PostgreSQL's plan is the Seq Scan) and no count of the table's visible rows comes cheaper than
+   the scan (`count(*)` of lineitem: 7.6 G). What keeps the scan and its counts: the keys' index
+   entries name the rows that can match, and the scan drops every other row before reading a
+   column of it (below).
+2. q07, q05: a lookup's fetched rows made before the next stage's probe drops them (q07 96% by
+   l_suppkey, q05 96% by (l_suppkey, c_nationkey)): the probe's key read from the stored row
+   first. In `exec/lookup.rs`, agent 311's file: not done.
+3. q16: the index-only scan's entries made rows before the probe (85% dropped): the entry's
+   first column probed first, as `Pre::decode_split` does for table rows. In `exec/parscan.rs`'s
+   reader of entries: not done.
+4. q04, q05, q10's orders: `KeyedFill` walks every row of a block to pass it (~235 instructions);
+   a seek to the next wanted key within the block's restarts would pass a run of 26 rows for
+   about one row's cost. In `storage/sst.rs`'s run loop, agent 352's: not done.
+5. q05, q08: the bitmap heap scan of customer under the hash build decodes every column of each
+   row it checks (`bitmap_keys`, `decode_table_row_at`: c_comment's UTF-8 check among them) and the
+   scan decodes it again: ~9-12k instructions a row for two integers. Not done.
+
 ## Analytic CPU, round 18: numeric sums of computed numbers exact, LIKE's literal patterns on stored bytes (agent 345)
 
 Round 17 (332) left roll PGO behind the better of pgrust and PostgreSQL 18.6 the most on q02

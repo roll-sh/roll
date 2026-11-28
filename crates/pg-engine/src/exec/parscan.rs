@@ -610,6 +610,60 @@ impl KeySet {
         *at = a;
         ws.get(a) == Some(&w)
     }
+
+    /// The rows of a run of `n` (`key(r)` row `r`'s key; ascending, a chunk's rows as stored)
+    /// whose keys are the set's: their places in the run, into `out`. `at` as `has` has it.
+    /// Each of the set's words within the run's first and last keys is searched for among
+    /// its rows: none there, nothing but those two keys is looked at.
+    fn in_run<'k>(&self, at: &mut usize, n: usize, key: impl Fn(usize) -> &'k [u8], out: &mut Vec<u32>) {
+        if n == 0 {
+            return;
+        }
+        let ws = &self.words[..];
+        let word = |r: usize| Self::word(self.prefix, self.len, key(r));
+        let from = out.len();
+        // (A key of another form in the run: every row asked, `has`.)
+        let each = |at: &mut usize, out: &mut Vec<u32>| {
+            out.truncate(from);
+            out.extend((0..n as u32).filter(|&r| self.has(at, key(r as usize))));
+        };
+        let (Some(lo), Some(hi)) = (word(0), word(n - 1)) else { return each(at, out) };
+        let mut a = *at;
+        if a > ws.len() || (a > 0 && ws[a - 1] >= lo) {
+            a = ws.partition_point(|x| *x < lo);
+        } else {
+            let mut steps = 0;
+            while a < ws.len() && ws[a] < lo {
+                a += 1;
+                steps += 1;
+                if steps == 8 {
+                    a += ws[a..].partition_point(|x| *x < lo);
+                    break;
+                }
+            }
+        }
+        let mut r = 0;
+        while a < ws.len() && ws[a] <= hi {
+            let w = ws[a];
+            // (The first row from `r` on whose key isn't below `w`.)
+            let (mut l, mut h) = (r, n);
+            while l < h {
+                let m = l + (h - l) / 2;
+                match word(m) {
+                    Some(x) if x < w => l = m + 1,
+                    Some(_) => h = m,
+                    None => return each(at, out),
+                }
+            }
+            r = l;
+            if l < n && word(l) == Some(w) {
+                out.push(l as u32);
+                r = l + 1;
+            }
+            a += 1;
+        }
+        *at = a;
+    }
 }
 
 /// Rows `KeyedFill` passed over by their keys (tests distinguish this path).
@@ -843,8 +897,9 @@ struct Pre<'a> {
     split: Option<Vec<bool>>,
     /// The rows `decode_split` reads whole (by place in the run).
     whole: Vec<u32>,
-    /// `Decode::keyed`, and the first of its words not below the last row's key
-    /// (`KeySet::has`).
+    /// `Decode::keyed` (with it `split` is Some: `decode` goes to `decode_split`, which goes
+    /// to `decode_keyed`), and the first of its words not below the last row's key
+    /// (`KeySet::in_run`).
     keyed: Option<Arc<KeySet>>,
     kat: usize,
 }
@@ -923,7 +978,13 @@ impl<'a> Pre<'a> {
         let plan = vp.pick().clone();
         let agg = spec.is_some() && d.stages.is_empty();
         let join = plan.joined.clone().map(|c| (c, vec![Value::Null; d.missing.len()]));
-        let split = split_need(d, &plan, agg).filter(|_| vp.splits());
+        // (A scan that has its probe's keys' rows by key decodes through `decode_split`'s
+        // branch of `decode`, `decode_keyed`: `split` is set, of no columns.)
+        let keyed = d.keyed.clone().filter(|_| probe.is_some());
+        let split = match &keyed {
+            Some(_) => Some(Vec::new()),
+            None => split_need(d, &plan, agg).filter(|_| vp.splits()),
+        };
         Some(Pre {
             plan,
             vp,
@@ -945,7 +1006,7 @@ impl<'a> Pre<'a> {
             agg,
             join,
             whole: Vec::new(),
-            keyed: d.keyed.clone().filter(|_| probe.is_some()),
+            keyed,
             kat: usize::MAX,
         })
     }
@@ -1073,9 +1134,6 @@ impl<'a> Pre<'a> {
     /// Rows `rows` of `b` decoded, `odd` and `tri` (by row of the run) filled.
     fn decode(&mut self, b: &RowBatch, rows: std::ops::Range<usize>) {
         use super::vector::Tri;
-        if self.keyed.is_some() && self.decode_keyed(b, rows.clone()) {
-            return;
-        }
         if self.split.is_some() && self.decode_split(b, rows.clone()) {
             return;
         }
@@ -1108,20 +1166,15 @@ impl<'a> Pre<'a> {
     /// `decode` of a scan that has the keys of the rows its probe's table has a candidate for
     /// (`keyed`): those rows are decoded and filtered; the others are false (`DROP`) with no
     /// column of theirs read: each has a key column the table lacks, so the probe would drop
-    /// it, and the filter raises no error (`keyed_fits`). False: nothing done.
+    /// it, and the filter raises no error (`keyed_fits`). A run without one of them, most of
+    /// a selective probe's, costs a compare of its last row's key.
     #[inline(never)]
     fn decode_keyed(&mut self, b: &RowBatch, rows: std::ops::Range<usize>) -> bool {
         use super::vector::Tri;
         let Some(set) = self.keyed.as_deref() else { return false };
         let n = rows.len();
         self.whole.clear();
-        let mut at = self.kat;
-        for (r, i) in rows.clone().enumerate() {
-            if set.has(&mut at, b.key(i)) {
-                self.whole.push(r as u32);
-            }
-        }
-        self.kat = at;
+        set.in_run(&mut self.kat, n, |r| b.key(rows.start + r), &mut self.whole);
         KEYED_PASSED.fetch_add((n - self.whole.len()) as u64, std::sync::atomic::Ordering::Relaxed);
         self.odd.clear();
         self.odd.resize(n, false);
@@ -1162,6 +1215,10 @@ impl<'a> Pre<'a> {
     fn decode_split(&mut self, b: &RowBatch, rows: std::ops::Range<usize>) -> bool {
         use super::vector::Tri;
         use crate::storage::cols::ColData;
+        // (The rows that have one of the probe's keys known by their own keys: `keyed`.)
+        if self.keyed.is_some() {
+            return self.decode_keyed(b, rows);
+        }
         let (Some(pre), Some(kc), Some(p)) = (self.split.as_deref(), self.plan.probe, self.probe) else { return false };
         let n = rows.len();
         if crate::storage::cols::decode_cols(b, rows.clone(), pre, self.types, &self.missing, &mut self.cols).is_err() {
