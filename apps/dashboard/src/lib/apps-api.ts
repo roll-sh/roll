@@ -713,6 +713,8 @@ export interface EnvironmentPut {
   traces?: boolean;
   /** Its pages measure their Web Vitals (a tag roll adds). */
   vitals?: boolean;
+  /** Its answers send their Content-Security-Policy reports to roll (`/__roll/csp`). */
+  csp_reports?: boolean;
   /** Strict-Transport-Security over HTTPS: its own, false (none) or null (the default, two years). */
   hsts?: Hsts | false | null;
   /** How long its logs are kept (null: 7 days). */
@@ -846,6 +848,8 @@ export interface Environment extends EnvironmentSummary {
   traces?: boolean;
   /** Its pages measure their Web Vitals for roll. */
   vitals?: boolean;
+  /** Its answers send their Content-Security-Policy reports to roll (`…/csp-reports`). */
+  csp_reports?: boolean;
   /** Its Strict-Transport-Security over HTTPS (null: none sent). */
   hsts?: Hsts | null;
   /** Days its logs are kept: 7 (default), 30 or 90; a preview's are 7. */
@@ -1412,6 +1416,25 @@ export interface Vitals {
   cut: boolean;
 }
 
+/** What browsers reported an environment's CSP blocked (`csp_reports: true`), grouped. */
+export interface CspReports {
+  minutes: number;
+  on: boolean;
+  groups: CspGroup[];
+}
+
+export interface CspGroup {
+  directive: string;
+  /** An origin, a scheme (`data:`), a keyword (`inline`, `eval`) or `other`. */
+  blocked: string;
+  /** The document's path, ids folded as `:id`. */
+  path: string;
+  disposition: "enforce" | "report";
+  count: number;
+  first_seen: number;
+  last_seen: number;
+}
+
 export interface Analytics {
   minutes: number;
   /** Minutes a point of `series` stands for. */
@@ -1489,12 +1512,36 @@ export interface NotifyTarget {
   services: string[];
   /** Preview (ephemeral) environments' events too. */
   previews: boolean;
+  /** An alert it was sent, still open and unacknowledged `after_min` on, goes to target `to` once. */
+  escalate?: NotifyEscalation;
   created_at: number;
   /** Only in the answer to its creation, for a webhook: what its requests are signed with. */
   secret?: string;
 }
 
+export interface NotifyEscalation {
+  /** 5–1440 minutes. */
+  after_min: number;
+  /** Another of the project's targets. */
+  to: string;
+}
+
+/** An open alert: from its opening event until one closing it (its resolve, a deploy that works). */
+export interface OpenAlert {
+  /** `alr_…`, the same for the whole incident. */
+  id: string;
+  kind: string;
+  service: string;
+  environment: string;
+  /** The opening message's title. */
+  about: string;
+  opened_at: number;
+  acked: { by: string; at: number } | null;
+  escalated_at: number | null;
+}
+
 export type NotifyEvent =
+  | "alert.acked"
   | "alert.anomaly"
   | "attack.mode"
   | "deploy.started"
@@ -1535,6 +1582,7 @@ export type NotifyEvent =
   | "heartbeat.missed"
   | "deploy.vulnerable"
   | "alert.slo"
+  | "alert.csp"
   /** Every `audit.*` entry: who changed what (never paged). */
   | "audit";
 
@@ -1796,10 +1844,12 @@ export const appsApi = {
   projectUsage: (project: string, month?: string) => call<ProjectUsage>("GET", `/v1/apps/projects/${enc(project)}/usage${qs({ month })}`),
   setLimits: (project: string, body: { alert_usd: number | null; hard_usd: number | null }) => call<SpendLimits>("PUT", `/v1/apps/projects/${enc(project)}/limits`, body),
   /** PagerDuty takes its integration's `routing_key`, Opsgenie its `api_key` (sealed, never returned), each with a `region`. */
-  addNotifyTarget: (project: string, body: { kind: NotifyTarget["kind"]; url?: string; routing_key?: string; api_key?: string; region?: "us" | "eu"; events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean }) => call<NotifyTarget>("POST", `/v1/apps/projects/${enc(project)}/notifications`, body),
+  addNotifyTarget: (project: string, body: { kind: NotifyTarget["kind"]; url?: string; routing_key?: string; api_key?: string; region?: "us" | "eu"; events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation }) => call<NotifyTarget>("POST", `/v1/apps/projects/${enc(project)}/notifications`, body),
   /** Its events and filters (given ones replace); its URL and secret stay. */
-  updateNotifyTarget: (project: string, id: string, body: { events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean }) =>
+  updateNotifyTarget: (project: string, id: string, body: { events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation | null }) =>
     call<NotifyTarget>("PATCH", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`, body),
+  alerts: (project: string) => call<OpenAlert[]>("GET", `/v1/apps/projects/${enc(project)}/alerts`),
+  ackAlert: (project: string, id: string) => call<OpenAlert>("POST", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}/ack`),
   removeNotifyTarget: (project: string, id: string) => call<null>("DELETE", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`),
   testNotifyTarget: (project: string, id: string) => call<{ ok: boolean; code: number | null; error: string | null }>("POST", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}/test`),
   notifyDeliveries: (project: string, id: string) => call<NotifyDelivery[]>("GET", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}/deliveries`),
@@ -1955,6 +2005,7 @@ export const appsApi = {
   routes: (id: string, e: string, minutes = 60) => call<RouteStats>("GET", `${env(id, e)}/routes${qs({ minutes })}`),
   analytics: (id: string, e: string, minutes = 1440) => call<Analytics>("GET", `${env(id, e)}/analytics${qs({ minutes })}`),
   vitals: (id: string, e: string, minutes = 1440) => call<Vitals>("GET", `${env(id, e)}/vitals${qs({ minutes })}`),
+  cspReports: (id: string, e: string, minutes = 1440) => call<CspReports>("GET", `${env(id, e)}/csp-reports${qs({ minutes })}`),
   setErrorState: (id: string, e: string, fingerprint: string, state: "open" | "resolved" | "muted") => call<{ fingerprint: string; state: string }>("PATCH", `${env(id, e)}/errors/${encodeURIComponent(fingerprint)}`, { state }),
   errors: (id: string, e: string, minutes = 1440) => call<{ minutes: number; groups: ErrorGroup[]; scanned: number; cut: boolean }>("GET", `${env(id, e)}/errors${qs({ minutes })}`),
   appMetrics: (id: string, e: string, minutes = 60) => call<AppMetrics>("GET", `${env(id, e)}/app-metrics${qs({ minutes })}`),
