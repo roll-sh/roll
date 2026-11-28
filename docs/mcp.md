@@ -1307,7 +1307,12 @@ previews are listed once those products are on.
 | `search_delete_site_verification` | Drop a site's verification. | `DELETE /v1/search/clusters/{cluster}/site-verifications/{site}` |
 | `search_refresh` | Make what was just indexed searchable now. | `POST /v1/search/clusters/{cluster}/indices/{index}/refresh` |
 | `search_analyze` | The tokens an index's analyzer makes of some text, or a chain tried inline (`tokenizer`, `filter`, `char_filter`, `explain`) (read). | `POST /v1/search/clusters/{cluster}/indices/{index}/analyze` |
-| `search_evaluate` | One or two search configurations (a body with `{{query}}`, or a template) scored against judged queries by `_rank_eval` (nDCG@10 by default), and compared query by query: the difference and the queries that got better or worse (read). | `POST /v1/search/clusters/{cluster}/indices/{index}/evaluate` |
+| `search_evaluate` | One or two search configurations (a body with `{{query}}`, or a template) scored against judged queries, inline or a stored list by name (`judgments_list`), by `_rank_eval` (nDCG@10 by default), and compared query by query: the difference and the queries that got better or worse (read). | `POST /v1/search/clusters/{cluster}/indices/{index}/evaluate` |
+| `search_list_judgments` | The cluster's stored judgment lists: source, queries, ratings, when built. | `GET /v1/search/clusters/{cluster}/judgments` |
+| `search_get_judgments` | A stored judgment list's judged queries, in `search_evaluate`'s shape. | `GET /v1/search/clusters/{cluster}/judgments/{name}` |
+| `search_put_judgments` | Make or replace a stored judgment list (an index, `roll-judgments-<name>`). | `PUT /v1/search/clusters/{cluster}/judgments/{name}` |
+| `search_judgments_from_clicks` | Make or replace a stored judgment list from an index's click analytics (COEC, for queries with at least `min_searches` searches; counts only). | `POST /v1/search/clusters/{cluster}/judgments/{name}/_from_clicks` |
+| `search_delete_judgments` | Delete a stored judgment list and its index. | `DELETE /v1/search/clusters/{cluster}/judgments/{name}` |
 | `search_add_document` | Index a document under a new id. | `POST /v1/search/clusters/{cluster}/indices/{index}/docs` |
 | `search_bulk` | Index, update or delete many documents (NDJSON); deleting is delete. | `POST /v1/search/clusters/{cluster}/indices/{index}/bulk` |
 | `search_delete_by_query` | Delete every document that matches a query, at most `max_docs`, stopping or going on past conflicts. | `POST /v1/search/clusters/{cluster}/indices/{index}/delete_by_query` |
@@ -1315,6 +1320,7 @@ previews are listed once those products are on.
 | `search_wait_task` | A search task once it completes (or as it is at the timeout): its response or error. | `GET /v1/search/clusters/{cluster}/tasks/{task}` |
 | `search_list_indices` | A cluster's indices. | `GET /v1/search/clusters/{cluster}/indices` |
 | `search_query` | Run an Elasticsearch _search body on an index: a query or a retriever (hybrid: `rrf` or `linear`), `knn`, aggregations, highlighting, `_source`, paging with `search_after`, `profile`. Every key roll search's parser takes is an argument or left out with why (`a_search_takes_what_a_search_body_takes`). | `POST /v1/search/clusters/{cluster}/indices/{index}/search` |
+| `search_chat` | Answer a question from a chat profile's sources, with citations (the owner's model; documents quoted as data, no tools; answer and sources withheld in lockdown). | `POST /v1/search/clusters/{cluster}/chat/{profile}` |
 | `search_get_document` | A document by id. | `GET /v1/search/clusters/{cluster}/indices/{index}/docs/{doc}` |
 | `search_index_document` | Create or replace a document. | `PUT /v1/search/clusters/{cluster}/indices/{index}/docs/{doc}` |
 | `search_delete_document` | Delete a document. | `DELETE /v1/search/clusters/{cluster}/indices/{index}/docs/{doc}` |
