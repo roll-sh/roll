@@ -1380,6 +1380,94 @@ fn bulk_delete_batches() {
     }
 }
 
+/// A bulk DELETE whose scan writes the rows it leaves as the table's file (`storage::rewrite`:
+/// every other row was updated before, so the compaction its deletions force would read the
+/// table again to write them). The file goes in once the commit's snapshot is gone: the rows
+/// by sequential scan and through both indexes are the ones left, with the UPDATE's values.
+/// A REPEATABLE READ snapshot from before the next DELETE reads every row until it ends (that
+/// rewrite is dropped: the compaction merges as before), and a transaction that writes the
+/// table again after its DELETE drops its rewrite at commit; the rows are right each time,
+/// and after a restart.
+#[test]
+fn bulk_delete_rewrites_the_table() {
+    use pg_engine::storage::rewrite::{DROPPED, INSTALLED};
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let wait = |what: &std::sync::atomic::AtomicU64, from: u64, name: &str| {
+        for _ in 0..800 {
+            if what.load(Ordering::Relaxed) > from {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("{name}: still {from}");
+    };
+    const Q: &str = "SELECT count(*), sum(id), sum(c)::bigint FROM rw";
+    // (The rows there should be: id and c.)
+    let state = |m: &[(i64, i64)]| vec![format!("[Int8({}), Int8({}), Int8({})]", m.len(), m.iter().map(|r| r.0).sum::<i64>(), m.iter().map(|r| r.1).sum::<i64>())];
+    with_max_versions(500, || {
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE rw (id int NOT NULL, a int NOT NULL, b text, c float8) WITH (autovacuum_enabled = off);
+             INSERT INTO rw SELECT g, g % 7, 'v' || g, g FROM generate_series(1, 90000) g;
+             CREATE INDEX rw_a ON rw (a);
+             CREATE UNIQUE INDEX rw_id ON rw (id)");
+        let mut m: Vec<(i64, i64)> = (1..=90_000).map(|g| (g, g)).collect();
+        let update = |s: &mut Session, m: &mut Vec<(i64, i64)>| {
+            run(s, "UPDATE rw SET c = c + 1 WHERE id % 2 = 0");
+            m.iter_mut().filter(|r| r.0 % 2 == 0).for_each(|r| r.1 += 1);
+        };
+        let by_index = |s: &mut Session, m: &[(i64, i64)]| {
+            same_both_ways(s, &["SELECT count(*), sum(a) FROM rw WHERE a >= 0", "SELECT count(*), sum(id) FROM rw WHERE id > 0"]);
+            assert_eq!(rows(s, "SELECT count(*), sum(id) FROM rw WHERE id > 0"), [format!("[Int8({}), Int8({})]", m.len(), m.iter().map(|r| r.0).sum::<i64>())]);
+        };
+        // Its file goes in.
+        update(&mut s, &mut m);
+        let installed = INSTALLED.load(Ordering::Relaxed);
+        let batched = pg_engine::exec::dml::BULK_DELETE_ROWS.load(Ordering::Relaxed);
+        let r = s.query("DELETE FROM rw WHERE id % 4 = 1").unwrap();
+        assert!(format!("{:?}", r.last().map(|r| &r.tag)).contains("DELETE 22500"));
+        assert!(pg_engine::exec::dml::BULK_DELETE_ROWS.load(Ordering::Relaxed) >= batched + 22_500);
+        m.retain(|r| r.0 % 4 != 1);
+        assert_eq!(rows(&mut s, Q), state(&m));
+        wait(&INSTALLED, installed, "installed");
+        assert_eq!(rows(&mut s, Q), state(&m));
+        by_index(&mut s, &m);
+        run(&mut s, "SELECT pg_stat_force_next_flush()");
+        assert_eq!(rows(&mut s, "SELECT n_tup_del FROM pg_stat_user_tables WHERE relname = 'rw'"), ["[Int8(22500)]"]);
+        // A snapshot from before the DELETE is held: it reads every row, and the rewrite goes.
+        update(&mut s, &mut m);
+        let mut old = eng.connect(2, "postgres", "postgres", "t").unwrap();
+        run(&mut old, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        assert_eq!(rows(&mut old, Q), state(&m));
+        let before = m.clone();
+        let dropped = DROPPED.load(Ordering::Relaxed);
+        run(&mut s, "DELETE FROM rw WHERE id % 4 = 3");
+        m.retain(|r| r.0 % 4 != 3);
+        wait(&DROPPED, dropped, "dropped");
+        assert_eq!(rows(&mut old, Q), state(&before));
+        run(&mut old, "COMMIT");
+        assert_eq!(rows(&mut s, Q), state(&m));
+        by_index(&mut s, &m);
+        // The transaction writes the table again after its DELETE: no rewrite at its commit.
+        update(&mut s, &mut m);
+        let (dropped, installed) = (DROPPED.load(Ordering::Relaxed), INSTALLED.load(Ordering::Relaxed));
+        run(&mut s, "BEGIN;\nDELETE FROM rw WHERE id % 4 = 2;\nINSERT INTO rw VALUES (90002, 1, 'n', 5);\nCOMMIT");
+        m.retain(|r| r.0 % 4 != 2);
+        m.push((90_002, 5));
+        assert_eq!((DROPPED.load(Ordering::Relaxed), INSTALLED.load(Ordering::Relaxed)), (dropped + 1, installed));
+        assert_eq!(rows(&mut s, Q), state(&m));
+        by_index(&mut s, &m);
+        run(&mut s, "VACUUM rw");
+        assert_eq!(rows(&mut s, Q), state(&m));
+        drop((s, old));
+        eng.shutdown();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        assert_eq!(rows(&mut s, Q), state(&m));
+        by_index(&mut s, &m);
+    });
+}
+
 /// pg_stat_user_tables' update counts of a table, modelled (agent 324) and too big to model
 /// (the pages its estimate keeps of the updates, `sizing::estpages`, agent 331): an update
 /// whose new version fits on its old one's page after the on-access prune is HOT, one that
