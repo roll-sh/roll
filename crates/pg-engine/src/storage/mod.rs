@@ -4195,6 +4195,8 @@ pub struct Scan {
     dead_run: u32,
     /// Whether the merge's sources take turns often enough for `zip` (`ZIP_RUN`): a newer
     /// version every few dozen rows goes faster as runs of the table's block between them.
+    /// Not until a run was short: a zip tried first cost a read with a few newer versions the
+    /// merge of its first blocks, at twice a run's cost a row.
     zip_ok: bool,
     /// The other sources' entries a run takes in its loop (`gather`), and a position their
     /// blocks are read at.
@@ -4336,7 +4338,7 @@ impl Scan {
             rdels: Default::default(),
             dead: None,
             dead_run: 0,
-            zip_ok: true,
+            zip_ok: false,
             ov: None,
             colstore: false,
             read_mask: None,
@@ -4360,7 +4362,7 @@ impl Scan {
             rows: None,
             dead: None,
             dead_run: 0,
-            zip_ok: true,
+            zip_ok: false,
             ov: None,
             colstore,
             read_mask: None,
@@ -4443,7 +4445,7 @@ impl Scan {
         self.newer = None;
         self.dead = None;
         self.dead_run = 0;
-        self.zip_ok = true;
+        self.zip_ok = false;
         true
     }
 

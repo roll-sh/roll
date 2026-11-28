@@ -302,6 +302,7 @@ impl RowBatch {
     }
 
     /// Row `i`'s key (its value not read: a row left unmade has none in the batch yet).
+    #[inline]
     pub fn key(&self, i: usize) -> &[u8] {
         &self.keys[self.key_start(i)..self.ents[i].key_end as usize]
     }

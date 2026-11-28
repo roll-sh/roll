@@ -2924,21 +2924,38 @@ impl Sides<'_> {
                     _ => None,
                 },
             };
-            // (Its place among the rows: they are in key order, the ones before `lo` below it.)
-            let (mut j, mut hi) = (lo, batch.len());
-            while j < hi {
-                let mid = (j + hi) / 2;
-                if short_cmp(batch.key(mid), &k[..ul]).is_lt() {
-                    j = mid + 1;
-                } else {
-                    hi = mid;
+            // (Its place among the rows: they are in key order, the ones before `lo` below it.
+            // First where it is when the rows' keys are numbers one after another, as a table's
+            // row ids mostly are: as far past row `lo` as its key's last 8 bytes are past that
+            // row's. Else looked for.)
+            let u = &k[..ul];
+            let at = if lo < batch.len() { batch.key(lo) } else { &[] };
+            let mut j = usize::MAX;
+            if ul >= 8 && at.len() == ul {
+                let tail = |x: &[u8]| u64::from_be_bytes(x[ul - 8..ul].try_into().unwrap());
+                let g = lo.saturating_add(tail(u).wrapping_sub(tail(at)) as usize);
+                if g < batch.len() && short_eq(batch.key(g), u) {
+                    j = g;
                 }
             }
-            let found = j < batch.len() && short_eq(batch.key(j), &k[..ul]);
+            let found = j != usize::MAX;
+            if !found {
+                let mut hi = batch.len();
+                j = lo;
+                while j < hi {
+                    let mid = (j + hi) / 2;
+                    if short_cmp(batch.key(mid), u).is_lt() {
+                        j = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+            }
+            let found = found || (j < batch.len() && short_eq(batch.key(j), u));
             match (val, found) {
                 (Some((buf, off, len)), true) if ver > self.base_max => batch.set_value(j, buf, off, len),
-                (Some((buf, off, len)), false) if batch.len() < cap => batch.insert_at(j, &k[..ul], buf, off, len),
-                _ => return self.undo(blk, pos, batch, j, &k[..ul]),
+                (Some((buf, off, len)), false) if batch.len() < cap => batch.insert_at(j, u, buf, off, len),
+                _ => return self.undo(blk, pos, batch, j, u),
             }
             if j + 1 == batch.len() {
                 self.last = ver;
