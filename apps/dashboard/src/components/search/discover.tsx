@@ -22,7 +22,7 @@ import {
   sampleBody,
   shownZone,
   stateToHash,
-  surroundingBodies,
+  surroundingBody,
   topValues,
   valuesField,
   viewFields,
@@ -31,12 +31,13 @@ import {
   viewSearch,
   withFilter,
   type DiscoverFilter,
+  type EsRequest,
   type DiscoverState,
   type FieldChart as ChartKind,
   type ViewField,
 } from "@/lib/search-discover";
 import { esJson, esRaw, formatCount, type SavedSearch, type SearchCluster, searchApi } from "@/lib/search-api";
-import { cellText, hitSources, nextSort, sortField, sourceCells, TIME_PRESETS, timeBuckets, timeFieldOf, type TimeBucket } from "@/lib/search-docs";
+import { cellText, hitSortTexts, hitSources, nextSort, sortField, sourceCells, TIME_PRESETS, timeBuckets, timeFieldOf, type TimeBucket } from "@/lib/search-docs";
 import { Segmented } from "../redis/shared";
 import { btn, input } from "../ui";
 import { FieldChart } from "./discover-chart";
@@ -48,8 +49,8 @@ interface Hit {
   _index: string;
   _id: string;
   source?: string;
-  /** Its sort values (`search_after` from it). */
-  sort?: unknown[];
+  /** Its sort values as the answer's own text (`search_after` from it, exactly). */
+  sortText?: string;
   /** The time field in epoch milliseconds (`fields`), whatever `_source` holds. */
   fields?: Record<string, unknown[]>;
 }
@@ -58,7 +59,8 @@ interface Hit {
 async function searchHits(cluster: string, path: string, body: unknown): Promise<{ took: number; total?: { value: number; relation: string }; hits: Hit[]; value: unknown }> {
   const r = await esRaw<{ took: number; hits: { total?: { value: number; relation: string }; hits: Omit<Hit, "source">[] } }>(cluster, "POST", path, body);
   const sources = hitSources(r.text);
-  return { took: r.value.took, total: r.value.hits.total, hits: r.value.hits.hits.map((h, i) => ({ ...h, source: sources[i] })), value: r.value };
+  const sorts = hitSortTexts(r.text);
+  return { took: r.value.took, total: r.value.hits.total, hits: r.value.hits.hits.map((h, i) => ({ ...h, source: sources[i], sortText: sorts[i] })), value: r.value };
 }
 
 /** What a view's query answered: a page of documents (KQL, DQL), or a piped query's table. */
@@ -157,6 +159,7 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
   };
   const openSaved = (saved: SavedSearch) => {
     const s = fromSpec(saved.search, modes.map((m) => m.value));
+    setSavedErr(null);
     setOpened(saved);
     setChart(null);
     setDraft(s.query);
@@ -352,7 +355,19 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
 
       {!piped(state.mode) && state.filters.length > 0 && <FilterPills filters={state.filters} onChange={setFilters} />}
 
-      {showSaved && <SavedSearches cluster={cluster.id} state={state} opened={opened} onOpen={openSaved} onSaved={setOpened} />}
+      {showSaved && (
+        <SavedSearches
+          cluster={cluster.id}
+          state={state}
+          opened={opened}
+          zone={zone}
+          onOpen={openSaved}
+          onSaved={(s) => {
+            setSavedErr(null);
+            setOpened(s);
+          }}
+        />
+      )}
 
       {showRequest && request && (
         <pre className="rise max-h-64 overflow-auto rounded-lg border border-line bg-panel px-4 py-3 font-mono text-[11px] leading-relaxed text-muted">{consoleText}</pre>
@@ -463,7 +478,8 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
  * The documents around one in time (Kibana's "View surrounding documents"): the anchor, the
  * newer ones above it and the older ones below, found with `search_after` from the anchor's own
  * sort values (the time field, then `_doc`) both ways. As in Kibana, the query and the range don't
- * apply and the filter pills do. More load five at a time on either side.
+ * apply and the filter pills do. Each "more" asks only its own side for five more, after the last
+ * document there.
  */
 function Surrounding({
   cluster,
@@ -484,65 +500,66 @@ function Surrounding({
   onBack: () => void;
   onOpenConsole: (text: string) => void;
 }) {
-  const [counts, setCounts] = useState({ newer: CONTEXT_STEP, older: CONTEXT_STEP });
-  const [showRequests, setShowRequests] = useState(false);
+  type Side = "newer" | "older";
+  const nanos = fields.some((f) => f.name === timeField && f.type === "date_nanos");
+  const filters = useMemo(() => (piped(state.mode) ? [] : state.filters), [state.mode, state.filters]);
   const [found, setFound] = useState<Hit | null>(null);
-  const [around, setAround] = useState<{ newer: Hit[]; older: Hit[] } | null>(null);
+  const [around, setAround] = useState<Record<Side, { hits: Hit[]; done: boolean; request: EsRequest | null }>>({
+    newer: { hits: [], done: false, request: null },
+    older: { hits: [], done: false, request: null },
+  });
+  const [ready, setReady] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState<Side | "both" | null>(null);
   const [open, setOpen] = useState<string | null>(null);
-  const filters = piped(state.mode) ? [] : state.filters;
-  const anchorRequest = useMemo(() => viewSearch(anchor._index, anchorBody(timeField, anchor._id)), [anchor._index, anchor._id, timeField]);
-  const sides = useMemo(() => {
-    if (!found?.sort) return null;
-    const bodies = surroundingBodies({ filters }, timeField, found.sort, counts);
-    return { newer: viewSearch(state.view, bodies.newer), older: viewSearch(state.view, bodies.older) };
-    // `filters` is compared by what it holds.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [found, state.view, JSON.stringify(filters), timeField, counts]);
+  const [showRequests, setShowRequests] = useState(false);
+  const anchorRequest = useMemo(() => viewSearch(anchor._index, anchorBody(timeField, anchor._id, nanos)), [anchor._index, anchor._id, timeField, nanos]);
+  const fail = (e: unknown) => setErr(e instanceof Error ? e.message : String(e));
 
-  // The anchor again, by id on its own index, for its sort values.
+  // `CONTEXT_STEP` more on one side, after `from` (the anchor, or the last document there).
+  const more = useCallback(
+    async (side: Side, from: Hit) => {
+      const request = viewSearch(state.view, surroundingBody({ filters }, timeField, from.sortText!, side, CONTEXT_STEP, nanos));
+      const r = await searchHits(cluster.id, request.path, request.body);
+      setAround((a) => ({ ...a, [side]: { hits: [...a[side].hits, ...r.hits], done: r.hits.length < CONTEXT_STEP, request } }));
+    },
+    [cluster.id, state.view, filters, timeField, nanos],
+  );
+
+  // The anchor again, by id on its own index, for its sort values; then five on each side.
   useEffect(() => {
     let live = true;
-    searchHits(cluster.id, anchorRequest.path, anchorRequest.body).then(
-      (r) => {
+    setReady(false);
+    setLoading("both");
+    searchHits(cluster.id, anchorRequest.path, anchorRequest.body)
+      .then(async (r) => {
+        const hit = r.hits[0];
+        // An anchor without a time value sorts as `missing`: there's nothing around it in time.
+        if (!hit?.sortText || hit.fields?.[timeField]?.[0] == null) throw new Error("The document is gone, or has no value in the time field.");
         if (!live) return;
-        if (r.hits[0]?.sort) setFound(r.hits[0]);
-        else setErr("The document is gone, or has no value in the time field.");
-      },
-      (e) => live && setErr(e instanceof Error ? e.message : String(e)),
-    );
+        setFound(hit);
+        setAround({ newer: { hits: [], done: false, request: null }, older: { hits: [], done: false, request: null } });
+        await Promise.all([more("newer", hit), more("older", hit)]);
+        if (live) setReady(true);
+      })
+      .catch((e) => live && fail(e))
+      .finally(() => live && setLoading(null));
     return () => {
       live = false;
     };
-  }, [cluster.id, anchorRequest]);
+  }, [cluster.id, anchorRequest, timeField, more]);
 
-  useEffect(() => {
-    if (!sides) return;
-    let live = true;
-    setLoading(true);
-    Promise.all([searchHits(cluster.id, sides.newer.path, sides.newer.body), searchHits(cluster.id, sides.older.path, sides.older.body)]).then(
-      ([newer, older]) => {
-        if (!live) return;
-        setAround({ newer: newer.hits, older: older.hits });
-        setErr(null);
-        setLoading(false);
-      },
-      (e) => {
-        if (!live) return;
-        setErr(e instanceof Error ? e.message : String(e));
-        setLoading(false);
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [cluster.id, sides]);
-
-  const requests = [anchorRequest, ...(sides ? [sides.newer, sides.older] : [])];
+  const loadMore = (side: Side) => {
+    const last = around[side].hits.at(-1) ?? found;
+    if (!last) return;
+    setLoading(side);
+    more(side, last)
+      .catch(fail)
+      .finally(() => setLoading(null));
+  };
+  const requests = [anchorRequest, ...(["newer", "older"] as const).flatMap((side) => (around[side].request ? [around[side].request!] : []))];
   const key = `${anchor._index}/${anchor._id}`;
-  const hits = found && around ? [...[...around.newer].reverse(), found, ...around.older] : [];
-  const more = (side: "newer" | "older") => setCounts((c) => ({ ...c, [side]: c[side] + CONTEXT_STEP }));
+  const hits = found ? [...[...around.newer.hits].reverse(), found, ...around.older.hits] : [];
   return (
     <section aria-label="Surrounding documents" className="rise min-w-0 overflow-hidden rounded-lg border border-line bg-panel">
       <div className="flex flex-wrap items-center gap-3 border-b border-line px-5 py-2.5">
@@ -564,15 +581,15 @@ function Surrounding({
         <p role="alert" className="px-5 py-4 font-mono text-[12px] text-danger">
           {err}
         </p>
-      ) : !around ? (
+      ) : !ready ? (
         <p className="px-5 py-6 text-[13px] text-subtle">
           <span className="shimmer">Finding the documents around it…</span>
         </p>
       ) : (
         <>
-          <ContextMore side="newer" shown={around.newer.length} asked={counts.newer} loading={loading} onMore={() => more("newer")} />
-          <Documents cluster={cluster} state={state} fields={fields} hits={hits} zone={zone} loading={loading} open={open} onOpen={setOpen} mark={key} onOpenConsole={onOpenConsole} />
-          <ContextMore side="older" shown={around.older.length} asked={counts.older} loading={loading} onMore={() => more("older")} />
+          <ContextMore side="newer" shown={around.newer.hits.length} done={around.newer.done} loading={loading !== null} onMore={() => loadMore("newer")} />
+          <Documents cluster={cluster} state={state} fields={fields} hits={hits} zone={zone} loading={loading !== null} open={open} onOpen={setOpen} mark={key} onOpenConsole={onOpenConsole} />
+          <ContextMore side="older" shown={around.older.hits.length} done={around.older.done} loading={loading !== null} onMore={() => loadMore("older")} />
         </>
       )}
     </section>
@@ -580,15 +597,14 @@ function Surrounding({
 }
 
 /** Above or below the surrounding documents: how many there are on that side, and five more. */
-function ContextMore({ side, shown, asked, loading, onMore }: { side: "newer" | "older"; shown: number; asked: number; loading: boolean; onMore: () => void }) {
-  const all = shown < asked;
+function ContextMore({ side, shown, done, loading, onMore }: { side: "newer" | "older"; shown: number; done: boolean; loading: boolean; onMore: () => void }) {
   return (
     <div className={`flex items-center justify-between gap-3 px-5 py-2 text-[12px] text-subtle ${side === "newer" ? "border-b border-line" : "border-t border-line"}`}>
       <span className="font-mono tabular-nums">
         {formatCount(shown)} {side}
-        {all ? ` (${side === "newer" ? "the newest" : "the oldest"})` : ""}
+        {done ? ` (${side === "newer" ? "the newest" : "the oldest"})` : ""}
       </span>
-      <button type="button" onClick={onMore} disabled={loading || all} className={btn}>
+      <button type="button" onClick={onMore} disabled={loading || done} className={btn}>
         <FoldVertical className="size-3.5" strokeWidth={1.5} /> {CONTEXT_STEP} more {side}
       </button>
     </div>
@@ -613,9 +629,10 @@ function FilterPills({ filters, onChange }: { filters: DiscoverFilter[]; onChang
   return (
     <ul className="flex flex-wrap items-center gap-1.5" aria-label="Filters">
       {filters.map((f, i) => (
-        <li key={`${f.field}\u0000${String(f.value)}`} className={`rise flex max-w-full items-center rounded-md border font-mono text-[11px] ${f.negate ? "border-danger/40 text-danger" : "border-line-2 text-fg"} bg-panel`}>
+        <li key={`${f.field}\u0000${typeof f.value}\u0000${String(f.value)}`} className="rise flex max-w-full items-center rounded-md border border-line-2 bg-panel font-mono text-[11px] text-fg">
           <span className="truncate py-0.5 pr-1 pl-2" title={text(f)}>
-            {text(f)}
+            {f.negate && <span className="text-subtle">NOT </span>}
+            {f.field}: {String(f.value)}
           </span>
           <button type="button" onClick={() => onChange(filters.map((x, j) => (j === i ? { ...x, negate: !x.negate } : x)))} className="rounded p-1 text-subtle transition hover:text-fg" aria-label={`Invert ${text(f)}`} title={f.negate ? "Keep these instead" : "Leave these out instead"}>
             <ArrowLeftRight className="size-3" strokeWidth={1.5} />
@@ -793,10 +810,10 @@ function TopValues({
               {isDate ? localTime(v.value, zone) : String(v.value)}
             </span>
             <span className="font-mono text-subtle tabular-nums">{values.sampled ? `${Math.round((100 * v.count) / values.sampled)}%` : formatCount(v.count)}</span>
-            <button type="button" onClick={() => onFilter(field, v.value, false)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter for ${field}: ${v.value}`}>
+            <button type="button" onClick={() => onFilter(on, v.value, false)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter for ${field}: ${v.value}`}>
               <Plus className="size-3" strokeWidth={1.5} />
             </button>
-            <button type="button" onClick={() => onFilter(field, v.value, true)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter out ${field}: ${v.value}`}>
+            <button type="button" onClick={() => onFilter(on, v.value, true)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter out ${field}: ${v.value}`}>
               <Minus className="size-3" strokeWidth={1.5} />
             </button>
           </li>

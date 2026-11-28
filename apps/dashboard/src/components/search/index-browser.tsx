@@ -964,7 +964,9 @@ export function TimeHistogram({
   const span = buckets.length > 1 ? buckets[buckets.length - 1].key - buckets[0].key : 0;
   const step = buckets.length > 1 ? buckets[1].key - buckets[0].key : 0;
   const first = buckets[0]?.key ?? Date.now();
-  const fmt = { day: span >= 86_400_000 || new Date(first).toDateString() !== new Date().toDateString(), seconds: step > 0 && step < 60_000 };
+  // "Today" is the shown zone's.
+  const dayOf = (ms: number) => new Date(ms).toLocaleDateString("en-CA", { timeZone: zone });
+  const fmt = { day: span >= 86_400_000 || dayOf(first) !== dayOf(Date.now()), seconds: step > 0 && step < 60_000 };
   const end = (i: number) => buckets[i + 1]?.key ?? buckets[i].key + (step || 1000);
   return (
     <div className="space-y-2 border-b border-line px-5 py-3">

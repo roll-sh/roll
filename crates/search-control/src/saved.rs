@@ -23,17 +23,25 @@ const MAX_QUERY: usize = 16 << 10;
 const MAX_COLUMNS: usize = 100;
 const MAX_FILTERS: usize = 50;
 const MAX_VALUE: usize = 4 << 10;
+/// A whole spec's JSON at most, so 200 of them stay a few MB however their parts add up.
+const MAX_SPEC: usize = 32 << 10;
 const KEYS: &[&str] = &["view", "time_field", "mode", "query", "filters", "range", "columns", "sort"];
 
 fn bad(why: impl Into<String>) -> ControlError {
     ControlError::Invalid(why.into())
 }
 
-/// A saved search's name: trimmed, 1 to 128 characters, no control characters.
+/// Characters that change how a name reads without showing: bidi controls and zero-width ones.
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' | '\u{061C}')
+}
+
+/// A saved search's name: trimmed, 1 to 128 characters, no control, bidi or zero-width characters
+/// (another member's search can't show under a name that reads as something else).
 pub fn check_name(name: &str) -> Result<String> {
     let n = name.trim();
-    if n.is_empty() || n.chars().count() > MAX_NAME || n.chars().any(char::is_control) {
-        return Err(bad(format!("a saved search's name is 1 to {MAX_NAME} characters, with no control characters")));
+    if n.is_empty() || n.chars().count() > MAX_NAME || n.chars().any(|c| c.is_control() || invisible(c)) {
+        return Err(bad(format!("a saved search's name is 1 to {MAX_NAME} characters, with no control, bidi or zero-width characters")));
     }
     Ok(n.to_string())
 }
@@ -82,6 +90,10 @@ pub fn check_spec(spec: &Value, flavor: &str) -> Result<Value> {
             .map_err(|()| bad(format!("[search.filters] are {{field, value, negate}}: a field name, a string of at most {MAX_VALUE} bytes, a number or a boolean, and true or false")))?,
         _ => return Err(bad(format!("[search.filters] is at most {MAX_FILTERS} filters"))),
     };
+    // A piped query (ES|QL, PPL) writes its own `WHERE`: Discover neither shows nor applies pills there.
+    if !filters.is_empty() && matches!(mode.as_str(), "esql" | "ppl") {
+        return Err(bad(format!("[search.filters] apply to {} only: a {mode} query filters with its own where", modes[0])));
+    }
     out.insert("filters".into(), Value::Array(filters));
     let range = match m.get("range") {
         None => json!({ "last": null }),
@@ -115,19 +127,34 @@ pub fn check_spec(spec: &Value, flavor: &str) -> Result<Value> {
         _ => return Err(bad("[search.sort] is null or {column, field, order: asc|desc}")),
     };
     out.insert("sort".into(), sort);
-    Ok(Value::Object(out))
+    let out = Value::Object(out);
+    if out.to_string().len() > MAX_SPEC {
+        return Err(bad(format!("[search] is at most {} KiB as JSON", MAX_SPEC >> 10)));
+    }
+    Ok(out)
 }
 
-/// A saved search as the API answers it.
-fn answer(r: &SavedRow) -> Value {
+/// A saved search as the list answers it: its name and what it's a view of, not the whole spec
+/// (up to 32 KiB each), which `GET …/saved-searches/{search}` gives.
+fn summary(r: &SavedRow) -> Value {
+    let spec = serde_json::from_str::<Value>(&r.spec).unwrap_or(Value::Null);
     json!({
         "id": r.id,
         "name": r.name,
-        "search": serde_json::from_str::<Value>(&r.spec).unwrap_or(Value::Null),
+        "view": spec["view"],
+        "mode": spec["mode"],
         "made_by": r.made_by,
+        "updated_by": r.updated_by,
         "created_at": r.created_at,
         "updated_at": r.updated_at,
     })
+}
+
+/// A saved search as the API answers it: the summary and its whole spec.
+fn answer(r: &SavedRow) -> Value {
+    let mut v = summary(r);
+    v["search"] = serde_json::from_str::<Value>(&r.spec).unwrap_or(Value::Null);
+    v
 }
 
 fn refused(r: SavedRefused, name: &str) -> ControlError {
@@ -142,7 +169,7 @@ impl Control {
     /// `GET …/saved-searches`: the cluster's saved searches, by name.
     pub async fn saved_searches(&self, c: &SearchCluster) -> Result<Value> {
         let rows = self.store.saved_searches(&c.id)?;
-        Ok(json!({ "saved_searches": rows.iter().map(answer).collect::<Vec<_>>() }))
+        Ok(json!({ "saved_searches": rows.iter().map(summary).collect::<Vec<_>>() }))
     }
 
     pub async fn saved_search(&self, c: &SearchCluster, id: &str) -> Result<Value> {
@@ -154,19 +181,19 @@ impl Control {
         let name = check_name(name)?;
         let spec = check_spec(spec, &c.flavor)?;
         let now = crate::control::now();
-        let row = SavedRow { id: format!("ss_{}", crate::control::random_string(12)), name: name.clone(), spec: spec.to_string(), made_by: made_by.map(str::to_string), created_at: now, updated_at: now };
+        let row = SavedRow { id: format!("ss_{}", crate::control::random_string(12)), name: name.clone(), spec: spec.to_string(), made_by: made_by.map(str::to_string), updated_by: made_by.map(str::to_string), created_at: now, updated_at: now };
         self.store.add_saved_search(&c.id, &row, MAX_SAVED)?.map_err(|r| refused(r, &name))?;
         Ok(answer(&row))
     }
 
-    /// `PUT …/saved-searches/{search}` `{name?, search?}`: a rename, a new spec, or both.
-    pub async fn update_saved_search(&self, c: &SearchCluster, id: &str, name: Option<&str>, spec: Option<&Value>) -> Result<Value> {
+    /// `PUT …/saved-searches/{search}` `{name?, search?}`: a rename, a new spec, or both, by `by`.
+    pub async fn update_saved_search(&self, c: &SearchCluster, id: &str, name: Option<&str>, spec: Option<&Value>, by: Option<&str>) -> Result<Value> {
         if name.is_none() && spec.is_none() {
             return Err(bad("give name, search or both"));
         }
         let name = name.map(check_name).transpose()?;
         let spec = spec.map(|s| check_spec(s, &c.flavor)).transpose()?.map(|s| s.to_string());
-        let row = self.store.update_saved_search(&c.id, id, name.as_deref(), spec.as_deref(), crate::control::now())?.map_err(|r| refused(r, name.as_deref().unwrap_or_default()))?;
+        let row = self.store.update_saved_search(&c.id, id, name.as_deref(), spec.as_deref(), by, crate::control::now())?.map_err(|r| refused(r, name.as_deref().unwrap_or_default()))?;
         Ok(answer(&row))
     }
 
@@ -194,9 +221,11 @@ mod tests {
             (json!({"view": "x", "mode": "kql", "range": {"last": "-1h"}}), "a number and a unit"),
             (json!({"view": "x", "mode": "kql", "sort": {"column": "a", "field": "a", "order": "up"}}), "asc|desc"),
             (json!({"view": "x", "mode": "kql", "filters": [{"field": "a", "value": {}, "negate": false}]}), "{field, value, negate}"),
+            (json!({"view": "x", "mode": "esql", "filters": [{"field": "a", "value": 1, "negate": false}]}), "apply to kql only"),
+            (json!({"view": "x", "mode": "kql", "query": "q".repeat(16 << 10), "columns": vec!["c".repeat(500); 40]}), "at most 32 KiB"),
         ] {
             assert!(check_spec(&bad, "elasticsearch").unwrap_err().to_string().contains(why), "{bad}");
         }
-        assert!(check_name("  errors  ").is_ok_and(|n| n == "errors") && check_name(" ").is_err() && check_name("a\nb").is_err());
+        assert!(check_name("  errors  ").is_ok_and(|n| n == "errors") && check_name(" ").is_err() && check_name("a\nb").is_err() && check_name("pay\u{202E}lmth.exe").is_err());
     }
 }

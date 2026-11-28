@@ -103,7 +103,7 @@ export function FieldChart({
       ) : data.bars.length === 0 ? (
         <p className="pt-2 text-[12px] text-subtle">No values in this range.</p>
       ) : kind === "terms" ? (
-        <TermBars data={data} field={name} onFilter={onFilter} />
+        <TermBars data={data} field={field} label={name} onFilter={onFilter} />
       ) : (
         <Columns data={data} kind={kind} label={value} onRange={onRange} />
       )}
@@ -112,10 +112,12 @@ export function FieldChart({
 }
 
 /** Top values as horizontal bars, each a share of the documents in range. */
-function TermBars({ data, field, onFilter }: { data: ChartData; field: string; onFilter: (field: string, value: string | number | boolean, exclude: boolean) => void }) {
+/** `field` is the one the values come from (a text field's keyword multi-field), which + and −
+ * filter on; `label` the field as the sidebar names it. */
+function TermBars({ data, field, label, onFilter }: { data: ChartData; field: string; label: string; onFilter: (field: string, value: string | number | boolean, exclude: boolean) => void }) {
   const max = Math.max(1, ...data.bars.map((b) => b.count));
   return (
-    <ul className="space-y-1 pt-2" aria-label={`Top values of ${field}`}>
+    <ul className="space-y-1 pt-2" aria-label={`Top values of ${label}`}>
       {data.bars.map((b) => (
         <li key={String(b.key)} className="group grid grid-cols-[minmax(0,12rem)_minmax(0,1fr)_auto_auto] items-center gap-2 text-[11px]">
           <span className="truncate font-mono" title={String(b.key)}>
@@ -128,10 +130,10 @@ function TermBars({ data, field, onFilter }: { data: ChartData; field: string; o
             {formatCount(b.count)} <span className="text-subtle/70">{pct(b.count, data.total)}</span>
           </span>
           <span className="flex">
-            <button type="button" onClick={() => onFilter(field, b.key, false)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter for ${field}: ${b.key}`}>
+            <button type="button" onClick={() => onFilter(field, b.key, false)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter for ${label}: ${b.key}`}>
               <Plus className="size-3" strokeWidth={1.5} />
             </button>
-            <button type="button" onClick={() => onFilter(field, b.key, true)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter out ${field}: ${b.key}`}>
+            <button type="button" onClick={() => onFilter(field, b.key, true)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter out ${label}: ${b.key}`}>
               <Minus className="size-3" strokeWidth={1.5} />
             </button>
           </span>
@@ -157,14 +159,14 @@ function Columns({ data, kind, label, onRange }: { data: ChartData; kind: Kind; 
           const left = (100 * (from - lo)) / span;
           const width = Math.max(0.6, (100 * (to - from)) / span);
           const title = `${label(from)}${to > from ? ` to ${label(to)}` : ""} · ${formatCount(b.count)}`;
-          const bar = <span className="w-full rounded-t-sm bg-fg/20 transition-[background-color] duration-200 ease-out group-hover:bg-accent motion-reduce:transition-none" style={{ height: `${Math.max(3, (100 * b.count) / max)}%` }} />;
+          const bar = <span className="w-full rounded-t-sm bg-fg/20 transition-[background-color] duration-200 ease-out group-hover:bg-accent group-focus-visible:bg-accent motion-reduce:transition-none" style={{ height: `${Math.max(3, (100 * b.count) / max)}%` }} />;
           const place = { left: `${left}%`, width: `calc(${Math.min(width, 100 - left)}% - 1px)` };
           return kind === "date" ? (
             <button key={String(b.key)} type="button" role="listitem" onClick={() => onRange({ gte: from, lt: to })} title={title} className="group absolute inset-y-0 flex items-end" style={place}>
               {bar}
             </button>
           ) : (
-            <span key={String(b.key)} role="listitem" title={title} className="group absolute inset-y-0 flex items-end" style={place}>
+            <span key={String(b.key)} role="listitem" tabIndex={0} aria-label={title} title={title} className="group absolute inset-y-0 flex items-end outline-none" style={place}>
               {bar}
             </span>
           );

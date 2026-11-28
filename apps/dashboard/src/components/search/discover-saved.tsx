@@ -1,7 +1,7 @@
 import { Check, Pencil, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { edited, localTime, toSpec, type DiscoverState } from "@/lib/search-discover";
-import { type SavedSearch, searchApi } from "@/lib/search-api";
+import { type SavedSearch, type SavedSearchSummary, searchApi } from "@/lib/search-api";
 import { btn, input, primary } from "../ui";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -16,6 +16,7 @@ export function SavedSearches({
   cluster,
   state,
   opened,
+  zone,
   onOpen,
   onSaved,
 }: {
@@ -23,11 +24,13 @@ export function SavedSearches({
   state: DiscoverState;
   /** The saved search the view was opened from, if any. */
   opened: SavedSearch | null;
+  /** The zone times are shown in. */
+  zone: string;
   onOpen: (s: SavedSearch) => void;
   /** The view was saved (as `s`), or the opened search was renamed or deleted (`null`). */
   onSaved: (s: SavedSearch | null) => void;
 }) {
-  const [list, setList] = useState<SavedSearch[] | null>(null);
+  const [list, setList] = useState<SavedSearchSummary[] | null>(null);
   const [name, setName] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -70,6 +73,8 @@ export function SavedSearches({
       if (opened?.id === id) onSaved(s);
       setRenaming(null);
     });
+  // The list holds names only: opening one reads its whole view.
+  const open = (id: string) => run(async () => onOpen(await searchApi.savedSearch(cluster, id)));
   const remove = (id: string) =>
     run(async () => {
       await searchApi.deleteSavedSearch(cluster, id);
@@ -103,9 +108,11 @@ export function SavedSearches({
         </p>
       )}
       {!list ? (
-        <p className="text-[12px] text-subtle">
-          <span className="shimmer">Reading saved searches…</span>
-        </p>
+        !err && (
+          <p className="text-[12px] text-subtle">
+            <span className="shimmer">Reading saved searches…</span>
+          </p>
+        )
       ) : list.length === 0 ? (
         <p className="text-[12px] text-subtle">No saved searches yet.</p>
       ) : (
@@ -129,11 +136,10 @@ export function SavedSearches({
                   </button>
                 </form>
               ) : (
-                <button type="button" onClick={() => onOpen(s)} className="flex min-w-0 flex-1 items-baseline gap-2 text-left" aria-label={`Open ${s.name}`}>
+                <button type="button" onClick={() => open(s.id)} disabled={busy} className="flex min-w-0 flex-1 items-baseline gap-2 text-left" aria-label={`Open ${s.name}`}>
                   <span className={`truncate text-[13px] ${opened?.id === s.id ? "text-accent" : "text-fg"}`}>{s.name}</span>
                   <span className="truncate font-mono text-[11px] text-subtle">
-                    {s.search.view} · {s.search.mode}
-                    {s.search.query ? ` · ${s.search.query}` : ""}
+                    {s.view} · {s.mode}
                   </span>
                 </button>
               )}
@@ -149,13 +155,13 @@ export function SavedSearches({
               ) : (
                 renaming?.id !== s.id && (
                   <span className="flex shrink-0 items-center gap-0.5">
-                    <span className="mr-1 hidden font-mono text-[11px] text-subtle sm:inline" title="Last saved, in your time zone">
-                      {localTime(s.updated_at * 1000).slice(0, 16)}
+                    <span className="mr-1 hidden font-mono text-[11px] text-subtle sm:inline" title={`Last saved${s.updated_by ? ` by ${s.updated_by}` : ""} (${zone})`}>
+                      {localTime(s.updated_at * 1000, zone).slice(0, 16)}
                     </span>
-                    <button type="button" onClick={() => setRenaming({ id: s.id, name: s.name })} className="rounded p-1 text-subtle opacity-0 transition group-hover:opacity-100 hover:text-fg focus:opacity-100" aria-label={`Rename ${s.name}`}>
+                    <button type="button" onClick={() => setRenaming({ id: s.id, name: s.name })} className="rounded p-1 text-subtle opacity-0 transition group-hover:opacity-100 hover:text-fg focus:opacity-100 [@media(hover:none)]:opacity-100" aria-label={`Rename ${s.name}`}>
                       <Pencil className="size-3.5" strokeWidth={1.5} />
                     </button>
-                    <button type="button" onClick={() => setDeleting(s.id)} className="rounded p-1 text-subtle opacity-0 transition group-hover:opacity-100 hover:text-fg focus:opacity-100" aria-label={`Delete ${s.name}`}>
+                    <button type="button" onClick={() => setDeleting(s.id)} className="rounded p-1 text-subtle opacity-0 transition group-hover:opacity-100 hover:text-fg focus:opacity-100 [@media(hover:none)]:opacity-100" aria-label={`Delete ${s.name}`}>
                       <Trash2 className="size-3.5" strokeWidth={1.5} />
                     </button>
                   </span>

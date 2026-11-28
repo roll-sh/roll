@@ -8124,8 +8124,9 @@ async fn otlp_logs_land_in_otel_data_streams_with_an_otel_key() {
 }
 
 /// Discover's saved searches are the cluster's, in roll's catalogue: kept under a unique name with
-/// who saved them, listed by name, renamed or given a new view, and removed; a view that isn't the
-/// dashboard's (an unknown key, another flavor's language, a filter of another shape) is a 400.
+/// who saved them (and who last changed them), listed by name, renamed or given a new view, and
+/// removed; a view that isn't the dashboard's (an unknown key, another flavor's language, a filter
+/// of another shape) is a 400, a name taken or a full cluster a 409.
 /// Another person's cluster has none to read or write (404 on every route), as for the cluster's
 /// other routes; read and write are the catalogue's rows (`rolld --test auth`).
 #[tokio::test]
@@ -8149,10 +8150,20 @@ async fn saved_searches_are_kept_per_cluster() {
     for (m, path, body) in [(Method::GET, &base, None), (Method::POST, &base, Some(json!({"name": "x", "search": view}))), (Method::GET, &one, None), (Method::PUT, &one, Some(json!({"name": "x"}))), (Method::DELETE, &one, None)] {
         assert_eq!(e.call_as("bob", m.clone(), path, body).await.0, 404, "{m} {path}");
     }
+    let (s, other) = e.call_as("alice", Method::POST, &base, Some(json!({"name": "Other", "search": view}))).await;
+    assert_eq!(s, 201, "{other}");
+    let (s, v) = e.call_as("alice", Method::PUT, &one, Some(json!({"name": "Other"}))).await;
+    assert_eq!(s, 409, "a rename onto another's name: {v}");
+    let (s, v) = e.call_as("bob", Method::PUT, &one, Some(json!({"name": "5xx"}))).await;
+    assert_eq!(s, 404, "{v}");
     let (s, v) = e.call_as("alice", Method::PUT, &one, Some(json!({"name": "5xx", "search": {"view": "logs-*", "mode": "esql", "query": "STATS n = COUNT(*)"}}))).await;
-    assert_eq!((s, v["name"].as_str(), v["search"]["mode"].as_str()), (200, Some("5xx"), Some("esql")), "{v}");
+    assert_eq!((s, v["name"].as_str(), v["search"]["mode"].as_str(), v["updated_by"].as_str()), (200, Some("5xx"), Some("esql"), Some("usr_alice")), "{v}");
+    // The list is names and views; the whole spec is one search's own.
     let (_, list) = e.call_as("alice", Method::GET, &base, None).await;
-    assert_eq!(list["saved_searches"].as_array().map(|a| a.iter().map(|x| x["name"].clone()).collect::<Vec<_>>()), Some(vec![json!("5xx")]), "{list}");
+    assert_eq!(list["saved_searches"].as_array().map(|a| a.iter().map(|x| (x["name"].clone(), x["view"].clone(), x.get("search").is_some())).collect::<Vec<_>>()), Some(vec![(json!("5xx"), json!("logs-*"), false), (json!("Other"), json!("logs-*"), false)]), "{list}");
+    // A full cluster refuses one more: with two kept, a cap of two refuses a third (the API's is 200).
+    let row = search_control::store::SavedRow { id: "ss_x".into(), name: "x".into(), spec: "{}".into(), made_by: None, updated_by: None, created_at: 0, updated_at: 0 };
+    assert_eq!(e.control.store.add_saved_search(c["id"].as_str().unwrap(), &row, 2).unwrap(), Err(search_control::store::SavedRefused::Full));
     assert_eq!(e.call_as("alice", Method::DELETE, &one, None).await.0, 204);
     assert_eq!(e.call_as("alice", Method::GET, &one, None).await.0, 404);
 }

@@ -1192,10 +1192,12 @@ struct UpdateSearch {
     search: Option<Value>,
 }
 
-/// `PUT /v1/search/clusters/{id}/saved-searches/{search}` `{name?, search?}`: rename, replace, or both.
-async fn update_saved_search(State(c): State<AppState>, Path((id, search)): Path<(String, String)>, Json(b): Json<UpdateSearch>) -> ApiResult<Value> {
+/// `PUT /v1/search/clusters/{id}/saved-searches/{search}` `{name?, search?}`: rename, replace, or
+/// both, recording who did (`updated_by`).
+async fn update_saved_search(State(c): State<AppState>, caller: Caller, Path((id, search)): Path<(String, String)>, ext: Extensions, Json(b): Json<UpdateSearch>) -> ApiResult<Value> {
     let d = c.get(&id).await?;
-    Ok(Json(c.update_saved_search(&d, &search, b.name.as_deref(), b.search.as_ref()).await?))
+    let by = caller.user().or_else(|| ext.get::<roll_auth::SignedIn>().map(|s| s.user.as_str()));
+    Ok(Json(c.update_saved_search(&d, &search, b.name.as_deref(), b.search.as_ref(), by).await?))
 }
 
 async fn delete_saved_search(State(c): State<AppState>, Path((id, search)): Path<(String, String)>) -> Result<Response, ControlError> {

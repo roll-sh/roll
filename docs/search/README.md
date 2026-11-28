@@ -947,8 +947,8 @@ origins (browser search), once they're on main.
 | POST | `/v1/search/clusters/{id}/unload` | sleep now (`{"unloaded": false}` while requests run) |
 | GET | `/v1/search/clusters/{id}/indices` | `_cat/indices` as JSON numbers: health, status, shards, docs, sizes; docs and sizes of open indices come from the engine (as `_stats` reports them: Lucene documents, nested ones included, unflushed writes included). Wakes the cluster |
 | POST | `/v1/search/clusters/{id}/request` | console: `{method, path, body?}` (a JSON body, sent byte for byte so `_source` keeps its key order, or a string such as NDJSON, sent as is) → `{status, headers, body, took_ms, truncated}`; an answer the cluster streams (`_inference/…/_stream`) is passed through as it comes instead, with its status and `Content-Type: text/event-stream`. Accepts bodies up to the cluster's `max_body_mb` (the request may be up to twice that plus 1 MiB, for JSON escapes) |
-| GET, POST | `/v1/search/clusters/{id}/saved-searches` | Discover's saved searches, by name: `{saved_searches: [{id, name, search, made_by, created_at, updated_at}]}`; save `{name, search}` → 201 with the saved search. `search` is the view: `{view, time_field?, mode, query?, filters?, range?, columns?, sort?}`, `mode` `kql`/`esql` on Elasticsearch-flavor clusters and `dql`/`ppl` on OpenSearch ones, `filters` at most 50 `{field, value, negate}` (a string of at most 4 KiB, a number or a boolean), `range` `{last: "15m"\|null}` or `{gte, lt}` (epoch ms), `sort` `{column, field, order}` or null; a name is 1 to 128 characters, a query at most 16 KiB. Unknown keys are 400, a name the cluster has already (trimmed) 409, at most 200 a cluster (409 past it). Read for listing, write for saving; MCP: `search_list_saved_searches`, `search_save_search` |
-| GET, PUT, DELETE | `/v1/search/clusters/{id}/saved-searches/{search}` | one; `PUT {name?, search?}` renames it, replaces its view, or both; `DELETE` → 204. MCP: `search_get_saved_search`, `search_update_saved_search`, `search_delete_saved_search` |
+| GET, POST | `/v1/search/clusters/{id}/saved-searches` | Discover's saved searches, by name: `{saved_searches: [{id, name, view, mode, made_by, updated_by, created_at, updated_at}]}` (not the whole view: that's one search's own GET); save `{name, search}` → 201 with the saved search. `search` is the view: `{view, time_field?, mode, query?, filters?, range?, columns?, sort?}`, `mode` `kql`/`esql` on Elasticsearch-flavor clusters and `dql`/`ppl` on OpenSearch ones, `filters` at most 50 `{field, value, negate}` (a string of at most 4 KiB, a number or a boolean; `kql` and `dql` only, a 400 with `esql` or `ppl`), `range` `{last: "15m"\|null}` or `{gte, lt}` (epoch ms), `sort` `{column, field, order}` or null; a name is 1 to 128 characters (no control, bidi or zero-width characters), a query at most 16 KiB, the whole view at most 32 KiB as JSON. Unknown keys are 400, a name the cluster has already (trimmed) 409, at most 200 a cluster (409 past it). Read for listing, write for saving; MCP: `search_list_saved_searches`, `search_save_search` |
+| GET, PUT, DELETE | `/v1/search/clusters/{id}/saved-searches/{search}` | one, with its whole view (`search`); `PUT {name?, search?}` renames it, replaces its view, or both, recording `updated_by`; `DELETE` → 204. MCP: `search_get_saved_search`, `search_update_saved_search`, `search_delete_saved_search` |
 | GET | `/v1/search/clusters/{id}/usage?days=30` | loaded seconds, GiB-hours, requests, stored GiB-months, provider tokens (`input_tokens`, `output_tokens`; not priced), cost, and the same workload on Elastic Cloud Hosted, an Amazon OpenSearch Service domain and OpenSearch Serverless |
 | GET | `/v1/search/clusters/{id}/metrics?range=1h\|24h\|14d` | request metrics (architecture.md, "Observability"): `{range, step_s, from, to, points, totals}`; each point (`at`, the start of its step: a minute for `1h`, 15 minutes for `24h`, 2 hours for `14d`; only steps with requests) and `totals` hold `all`, `search`, `index` and `other`, each `{requests, rate, 2xx, 4xx, 5xx, rejected, p50_ms, p95_ms, p99_ms}` (`rate` per second; `rejected`: 429s; percentiles `null` when nothing ran). Includes what the cluster's node recorded since the last metering pass |
 | GET | `/v1/search/clusters/{id}/slowlog` | the search and indexing slow logs, newest first, at most 500: `{entries, max_entries}`, each entry Elasticsearch's JSON slow log line (`@timestamp`, `log.level`, `log.logger`, `elasticsearch.index.name`, `elasticsearch.shard.id`, `elasticsearch.slowlog.{message,took,took_millis,source,total_hits,stats,search_type,total_shards,id,routing}`) |
@@ -2255,12 +2255,15 @@ deterministic (#396).
      and agents reach them through roll MCP (`search_*_saved_search*`). A branch or preview starts
      with none.
    - Filter pills (Kibana's): + and − in KQL and DQL add a `match_phrase` filter (`must_not` when
-     left out) instead of editing the query; a pill inverts or goes. ES|QL and PPL keep the
-     `WHERE` line.
+     left out) instead of editing the query; a pill inverts or goes. A text field's pill filters
+     its keyword multi-field, where the values shown come from. ES|QL and PPL keep the `WHERE`
+     line (line breaks and tabs in a value escaped), and a saved ES|QL or PPL search has no pills.
    - Surrounding documents (Kibana's context view): from an opened row, the anchor (highlighted)
-     among the 5 newer and 5 older documents, five more a click on either side. They're found by
-     `search_after` from the anchor's own sort values (the time field, then `_doc`) both ways, over
-     every time, and as in Kibana the query is dropped and the filter pills kept.
+     among the 5 newer and 5 older documents, five more a click on either side (that side alone,
+     after its last document). They're found by `search_after` from the anchor's own sort values
+     (the time field, then `_doc`) both ways, over every time, and as in Kibana the query is
+     dropped and the filter pills kept. Sort values go back as the cluster's own text, so a
+     `date_nanos` time field (past 2^53) stays exact; it sorts with `numeric_type: date_nanos`.
    - A field's chart from the sidebar's Visualize, over the whole query and range in one request
      (`components/search/discover-chart.tsx`): a keyword's top 10 values (+ and −), a number's
      spread (`variable_width_histogram`) or a date over time (a bar narrows the range). Beside it,
@@ -2273,8 +2276,8 @@ deterministic (#396).
    - The chart's and the surrounding documents' requests are shown and open in the console, one
      at a time, like the view's.
 
-   Left for later: `roll search` commands for saved searches, and Discover on several clusters at
-   once.
+   Left for later: `roll search` commands for saved searches, Kibana's disabled and pinned pills,
+   and Discover on several clusters at once.
 34. **Cross-cluster replication** (Elastic's follower indices, `_ccr`; OpenSearch's
    `_plugins/_replication`; compatibility.md lists it as none): disaster recovery in another
    region, and read-only copies near readers. roll can make a follower cheap: segments are already

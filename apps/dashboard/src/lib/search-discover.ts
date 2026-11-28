@@ -5,7 +5,7 @@
  * tab sends, what it reads from their answers, the query edits of the field sidebar's + and −,
  * and the view as the URL keeps it.
  */
-import { type MappedField, sortClause, type TableSort, timeFilter, type TimeRange } from "./search-docs";
+import { formatJson, type MappedField, sortClause, type TableSort, timeFilter, type TimeRange } from "./search-docs";
 import type { SavedSpec } from "./search-api";
 
 /** The query languages: KQL and ES|QL on Elasticsearch-flavor clusters, DQL and PPL on OpenSearch ones. */
@@ -177,18 +177,19 @@ export function pipedTable(resp: unknown): { columns: string[]; rows: unknown[][
   return { columns: cols.map((c) => c.name), rows: r.values ?? r.datarows ?? [] };
 }
 
-/** A request Discover sends, as the console takes it. */
+/** A request Discover sends, as the console takes it. A body that is text is sent as written
+ * (`search_after` with sort values kept exactly as the cluster sent them). */
 export interface EsRequest {
   method: "POST";
   path: string;
-  body: Record<string, unknown>;
+  body: Record<string, unknown> | string;
 }
 
 /** A request as the console takes it: `METHOD path`, then its body. */
-export const requestText = (r: EsRequest) => `${r.method} ${r.path}\n${JSON.stringify(r.body, null, 2)}`;
+export const requestText = (r: EsRequest) => `${r.method} ${r.path}\n${typeof r.body === "string" ? formatJson(r.body) : JSON.stringify(r.body, null, 2)}`;
 
 /** `POST /<view>/_search` with `body`. */
-export const viewSearch = (view: string, body: Record<string, unknown>): EsRequest => ({ method: "POST", path: `/${encodeURIComponent(view)}/_search`, body });
+export const viewSearch = (view: string, body: Record<string, unknown> | string): EsRequest => ({ method: "POST", path: `/${encodeURIComponent(view)}/_search`, body });
 
 /** The request a view sends. */
 export function viewRequest(s: DiscoverState, now: number, from = 0, zone = "UTC"): EsRequest {
@@ -221,8 +222,10 @@ function kqlValue(v: string | number | boolean): string {
 export function withFilter(mode: DiscoverMode, query: string, field: string, value: string | number | boolean, exclude: boolean): string {
   const q = query.trim();
   if (mode === "esql" || mode === "ppl") {
-    const v = typeof value === "string" ? `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : String(value);
-    const pplV = typeof value === "string" ? `'${value.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'` : String(value);
+    // Backslash, the quote, and line breaks and tabs (a log line's), which a literal can't hold raw.
+    const esc = (t: string, q: string) => t.replace(/[\\\n\r\t]/g, (c) => ({ "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t" })[c]!).replaceAll(q, `\\${q}`);
+    const v = typeof value === "string" ? `"${esc(value, '"')}"` : String(value);
+    const pplV = typeof value === "string" ? `'${esc(value, "'")}'` : String(value);
     const line = mode === "esql" ? `WHERE ${quoted(field)} ${exclude ? "!=" : "=="} ${v}` : `where ${quoted(field)} ${exclude ? "!=" : "="} ${pplV}`;
     return q ? `${q}\n| ${line}` : line;
   }
@@ -331,14 +334,16 @@ export function toSpec(s: DiscoverState): SavedSpec {
   return { view: s.view, time_field: s.timeField ?? null, mode: s.mode, query: s.query, filters: s.filters, range: s.range, columns: s.columns, sort: s.sort };
 }
 
-/** A saved search opened as a view; a mode this cluster's flavor hasn't falls back on its first. */
+/** A saved search opened as a view; a mode this cluster's flavor hasn't falls back on its first,
+ * and a piped one has no filter pills (the control plane refuses them there). */
 export function fromSpec(spec: SavedSpec, modes: DiscoverMode[]): DiscoverState {
+  const mode = modes.includes(spec.mode) ? spec.mode : modes[0];
   return {
     view: spec.view,
     timeField: spec.time_field,
-    mode: modes.includes(spec.mode) ? spec.mode : modes[0],
+    mode,
     query: spec.query,
-    filters: spec.filters ?? [],
+    filters: piped(mode) ? [] : (spec.filters ?? []),
     range: spec.range,
     columns: spec.columns,
     sort: spec.sort,
@@ -363,27 +368,34 @@ export const edited = (s: DiscoverState, spec: SavedSpec) => canonical(toSpec(s)
 
 /** The order around an anchor: the time field, then `_doc` (Kibana's default tiebreaker), both
  * the same way. Sort values of `_doc` are per shard, so documents of one millisecond on different
- * shards keep a stable but arbitrary order. */
-const contextSort = (tf: string, order: "asc" | "desc") => [{ [tf]: { order, unmapped_type: "date" } }, { _doc: { order } }];
+ * shards keep a stable but arbitrary order. A `date_nanos` time field sorts as nanoseconds
+ * (`numeric_type`, as Kibana's do), so a view mixing `date` and `date_nanos` indices orders as one. */
+const contextSort = (tf: string, order: "asc" | "desc", nanos: boolean) => [
+  { [tf]: { order, unmapped_type: "date", ...(nanos ? { numeric_type: "date_nanos" } : {}) } },
+  { _doc: { order } },
+];
 
 /** The time field as epoch milliseconds in each hit's `fields`, whatever its format in `_source`. */
 export const timeValue = (tf: string) => [{ field: tf, format: "epoch_millis" }];
 
 /** `POST /<index>/_search` for the anchor itself (by id on its own index): its source, its time,
  * and its sort values for `search_after`. */
-export function anchorBody(tf: string, id: string): Record<string, unknown> {
-  return { size: 1, query: { ids: { values: [id] } }, sort: contextSort(tf, "desc"), fields: timeValue(tf), track_total_hits: false };
+export function anchorBody(tf: string, id: string, nanos = false): Record<string, unknown> {
+  return { size: 1, query: { ids: { values: [id] } }, sort: contextSort(tf, "desc", nanos), fields: timeValue(tf), track_total_hits: false };
 }
 
 /**
- * `POST /<view>/_search` for the documents around an anchor: `newer` (ascending after its sort
- * values; shown reversed above it) and `older` (descending after them). As in Kibana, the query
- * and the range don't apply and the filter pills do.
+ * The body of `POST /<view>/_search` for `size` more documents on one side of an anchor, after
+ * `after` (the raw `sort` array of the last document on that side, or the anchor's): `newer`
+ * ascending (shown reversed above it), `older` descending. As in Kibana, the query and the range
+ * don't apply and the filter pills do. It's text: the sort values go back exactly as the cluster
+ * sent them (a `date_nanos` value is past 2^53, which a JavaScript number would round).
  */
-export function surroundingBodies(s: Pick<DiscoverState, "filters">, tf: string, anchorSort: unknown[], counts: { newer: number; older: number }): { newer: Record<string, unknown>; older: Record<string, unknown> } {
-  const query = pills(s.filters, []);
-  const one = (order: "asc" | "desc", size: number) => ({ size, query, sort: contextSort(tf, order), search_after: anchorSort, fields: timeValue(tf), track_total_hits: false });
-  return { newer: one("asc", counts.newer), older: one("desc", counts.older) };
+export function surroundingBody(s: Pick<DiscoverState, "filters">, tf: string, after: string, side: "newer" | "older", size: number, nanos = false): string {
+  // `search_after` goes first, so the first `"search_after":0` in the text is its own (a pill on a
+  // field of that name comes later).
+  const body = { search_after: 0, size, query: pills(s.filters, []), sort: contextSort(tf, side === "newer" ? "asc" : "desc", nanos), fields: timeValue(tf), track_total_hits: false };
+  return JSON.stringify(body).replace('"search_after":0', `"search_after":${after}`);
 }
 
 /** How many more surrounding documents a click loads. */

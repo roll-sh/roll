@@ -64,7 +64,7 @@ it("shows a view's fields, its documents over time and its rows in the viewer's 
   // − leaves a value out with a filter pill (Kibana's), not an edit of the query.
   await user.click(within(fields).getByRole("button", { name: "host (keyword)" }));
   await user.click(await within(fields).findByRole("button", { name: "Filter out host: web-2" }));
-  expect(within(screen.getByRole("list", { name: "Filters" })).getByText("NOT host: web-2")).toBeInTheDocument();
+  expect(screen.getByRole("list", { name: "Filters" })).toHaveTextContent("NOT host: web-2");
   expect(screen.getByRole("textbox", { name: "Query" })).toHaveValue("");
   await vi.waitFor(() => expect(esRaw.mock.calls.at(-1)![3].query.bool.must_not).toEqual([{ match_phrase: { host: "web-2" } }]));
   expect(window.location.hash).toContain("f=");
@@ -77,7 +77,8 @@ function fakeCluster(hits: (body: Record<string, unknown>, path: string) => unkn
     if (path.includes("/_field_caps")) return { fields: { "@timestamp": { date: { type: "date", aggregatable: true } }, host: { keyword: { type: "keyword", aggregatable: true } } } };
     return {};
   });
-  esRaw.mockImplementation(async (_id: string, _method: string, path: string, body: Record<string, unknown>) => {
+  esRaw.mockImplementation(async (_id: string, _method: string, path: string, sent: Record<string, unknown> | string) => {
+    const body = typeof sent === "string" ? JSON.parse(sent) : sent;
     const value = { took: 1, hits: { total: { value: 1, relation: "eq" }, hits: hits(body, path) }, aggregations: { over_time: { buckets: [] } } };
     return { value, text: JSON.stringify(value) };
   });
@@ -122,7 +123,10 @@ it("shows a document among the ones just before and after it in time, with the f
     if (path === "/logs-web/_search" && (body.query as { ids?: unknown }).ids) return [doc("5", T, "anchor-host")];
     if (body.search_after) {
       const asc = JSON.stringify(body.sort).includes('"asc"');
-      return asc ? [doc("6", T + 1000, "newer-host")] : [doc("4", T - 1000, "older-host")];
+      const [at] = body.search_after as number[];
+      // Five newer a second apart (newer-1 … newer-5, then 6 … 10), one older.
+      const n = (k: number) => (at - T) / 1000 + k;
+      return asc ? [1, 2, 3, 4, 5].map((k) => doc(String(100 + n(k)), at + 1000 * k, `newer-${n(k)}`)) : [doc("4", T - 1000, "older-host")];
     }
     return [doc("5", T, "anchor-host")];
   });
@@ -133,13 +137,22 @@ it("shows a document among the ones just before and after it in time, with the f
   await user.click(await screen.findByRole("button", { name: "Surrounding documents" }));
   const around = await screen.findByRole("region", { name: "Surrounding documents" });
   await within(around).findByText("older-host");
-  const rows = within(around).getAllByRole("row").slice(1).map((r) => r.textContent);
-  expect(rows.map((r) => r?.replace(/^.*\.\d{3}/, ""))).toEqual(["newer-host", "anchor-host", "older-host"]);
+  const rows = () => within(around).getAllByRole("row").slice(1).map((r) => r.textContent?.replace(/^.*\.\d{3}/, ""));
+  expect(rows()).toEqual(["newer-5", "newer-4", "newer-3", "newer-2", "newer-1", "anchor-host", "older-host"]);
   expect(within(around).getAllByRole("row").find((r) => r.getAttribute("aria-current"))).toHaveTextContent("anchor-host");
-  // Both sides search after the anchor's own sort values, over every time.
-  const after = esRaw.mock.calls.map((c) => c[3]).filter((b) => b?.search_after);
-  expect(after.map((b) => b.search_after)).toEqual([[T, 5], [T, 5]]);
-  expect(after.map((b) => b.query)).toEqual([0, 1].map(() => ({ bool: { filter: [{ match_phrase: { host: "anchor-host" } }] } })));
+  // Both sides search after the anchor's own sort values, exactly as sent, over every time.
+  const after = () => esRaw.mock.calls.map((c) => c[3]).filter((b) => typeof b === "string" && b.includes("search_after"));
+  expect(after()).toHaveLength(2);
+  expect(after().every((b) => b.startsWith(`{"search_after":[${T},5],`))).toBe(true);
+  expect(after().map((b) => JSON.parse(b).query)).toEqual([0, 1].map(() => ({ bool: { filter: [{ match_phrase: { host: "anchor-host" } }] } })));
+
+  // Five more newer asks that side alone, after the newest shown.
+  await user.click(within(around).getByRole("button", { name: "5 more newer" }));
+  await within(around).findByText("newer-10");
+  expect(after()).toHaveLength(3);
+  expect(after()[2]).toContain(`"search_after":[${T + 5000},105]`);
+  expect(rows().slice(0, 2)).toEqual(["newer-10", "newer-9"]);
+  expect(rows()).toHaveLength(12);
 
   await user.click(within(around).getByRole("button", { name: "Documents" }));
   expect(screen.queryByRole("region", { name: "Surrounding documents" })).not.toBeInTheDocument();

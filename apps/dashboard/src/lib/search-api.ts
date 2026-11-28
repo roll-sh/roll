@@ -379,14 +379,22 @@ export interface SavedSpec {
   sort: { column: string; field: string; order: "asc" | "desc" } | null;
 }
 
-/** One of a cluster's saved searches. */
-export interface SavedSearch {
+/** One of a cluster's saved searches as the list has it: its name and what it's a view of, not
+ * the whole spec (`savedSearch` reads that). */
+export interface SavedSearchSummary {
   id: string;
   name: string;
-  search: SavedSpec;
+  view: string;
+  mode: SavedSpec["mode"];
   made_by: string | null;
+  updated_by: string | null;
   created_at: number;
   updated_at: number;
+}
+
+/** One of a cluster's saved searches. */
+export interface SavedSearch extends SavedSearchSummary {
+  search: SavedSpec;
 }
 
 /**
@@ -451,7 +459,7 @@ export const searchApi = {
   crawlTest: (id: string, url: string, connector?: string) => call<CrawlTest>("POST", `${cl(id)}/crawl-test`, { url, connector }),
   siteVerifications: (id: string) => call<{ verifications: SiteVerification[] }>("GET", `${cl(id)}/site-verifications`),
   /** Discover's saved searches (docs/search/README.md, the roll API's `saved-searches` rows): the cluster's, by name. */
-  savedSearches: (id: string) => call<{ saved_searches: SavedSearch[] }>("GET", `${cl(id)}/saved-searches`),
+  savedSearches: (id: string) => call<{ saved_searches: SavedSearchSummary[] }>("GET", `${cl(id)}/saved-searches`),
   savedSearch: (id: string, saved: string) => call<SavedSearch>("GET", `${cl(id)}/saved-searches/${encodeURIComponent(saved)}`),
   saveSearch: (id: string, name: string, search: SavedSpec) => call<SavedSearch>("POST", `${cl(id)}/saved-searches`, { name, search }),
   updateSavedSearch: (id: string, saved: string, change: { name?: string; search?: SavedSpec }) =>
