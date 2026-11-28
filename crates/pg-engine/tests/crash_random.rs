@@ -1029,7 +1029,7 @@ fn power_cut_at_every_point() {
                     s.flush_memtables().unwrap();
                     s.compact().unwrap();
                     let load = run(1, true, &mut (0..TABLE).map(|i| (tkey(i), Some(tval(i, false)))));
-                    s.commit_sorted(0, &mut none(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![load], None).unwrap();
+                    s.commit_sorted(0, &mut none(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![load]).unwrap();
                     println!("table loaded");
                 }
                 // (Its update, in commit 57's file.)
@@ -1052,7 +1052,7 @@ fn power_cut_at_every_point() {
                     }
                     let prepared = rw.finish().expect("its file");
                     let deletions = run(2, false, &mut gone.into_iter());
-                    s.commit_sorted(0, &mut none(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![deletions], Some((prepared, vec![0]))).unwrap();
+                    s.commit_rewriting(0, &mut none(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![deletions], Some((prepared, vec![0]))).unwrap();
                     println!("table deleted");
                     let installed = pg_engine::storage::rewrite::INSTALLED.load(std::sync::atomic::Ordering::Relaxed);
                     s.flush_memtables().unwrap();

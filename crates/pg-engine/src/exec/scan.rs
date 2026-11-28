@@ -5994,8 +5994,9 @@ impl Node for ScanNode {
                 false if filtered => self.filter_kernel(bytes, None, ctx),
                 false => Some(true),
             };
-            // (A row left out, for `rest`: as stored only when it came in the store's batch.)
-            let stored = one.is_none().then_some(bytes);
+            // (A row left out, for `rest`: as stored only when it came in the store's batch,
+            // of a scan that leaves out-of-line values where they are, `seek`.)
+            let stored = (one.is_none() && self.toast.is_some()).then_some(bytes);
             let r = match pass {
                 Some(pass) => {
                     self.count_row(ctx);

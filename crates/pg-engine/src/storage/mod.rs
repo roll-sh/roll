@@ -2091,6 +2091,23 @@ impl Store {
         each: &dyn Fn(&Store, &[u8]) -> Result<()>,
         after: impl FnOnce(u64),
         linked: Vec<Arc<SstReader>>,
+    ) -> Result<u64> {
+        self.commit_rewriting(keys, writes, check, each, after, linked, None)
+    }
+
+    /// `commit_sorted` of a transaction that holds a statement's rewrite of its table
+    /// (`rewrite`): the files, and which of `linked` hold that statement's deletions of the
+    /// table's rows. The rewrite waits from this commit on to take the table's place
+    /// (`install_rewrites`); a commit that fails drops it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_rewriting(
+        self: &Arc<Self>,
+        keys: usize,
+        writes: &mut dyn Iterator<Item = Result<(Vec<u8>, Option<Bytes>)>>,
+        check: impl FnOnce(&Store, &mut Vec<(Vec<u8>, Option<Bytes>)>) -> Result<()>,
+        each: &dyn Fn(&Store, &[u8]) -> Result<()>,
+        after: impl FnOnce(u64),
+        linked: Vec<Arc<SstReader>>,
         rewrite: Option<(rewrite::Prepared, Vec<usize>)>,
     ) -> Result<u64> {
         let ts;
@@ -5718,11 +5735,11 @@ mod tests {
             }
             runs.push(Arc::new(SstReader::open(&spill, w.finish().unwrap(), s.opts.cache.clone()).unwrap()));
         }
-        s.commit_sorted(0, &mut std::iter::empty(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, runs, None).unwrap();
+        s.commit_sorted(0, &mut std::iter::empty(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, runs).unwrap();
         assert_eq!(s.view().l1.iter().filter(|f| f.meta.commit_ts.is_some()).count(), 2);
         // The state a concurrent ingest can leave between close's flush and rewrite:
         // its manifest L0 entry is still a Frozen::Sst, absent from view.l0.
-        s.commit_sorted(1, &mut std::iter::once(Ok((b"n0000".to_vec(), Some(Bytes::from_static(b"pending"))))), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, Vec::new(), None).unwrap();
+        s.commit_sorted(1, &mut std::iter::once(Ok((b"n0000".to_vec(), Some(Bytes::from_static(b"pending"))))), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, Vec::new()).unwrap();
         let pending: Vec<_> = s.manifest.lock().l0.iter().map(|m| m.id).collect();
         assert_eq!(pending.len(), 1);
         assert!(s.view().l0.is_empty());
@@ -5883,7 +5900,7 @@ mod tests {
         // b: alone (format 2); a: overlaps a file; d: overlaps the memtable; e: not compressed.
         let linked = vec![run("b", 3000, true), run("a", 50, true), run("d", 50, true), run("e", 50, false)];
         let ts = s
-            .commit_sorted(0, &mut std::iter::empty::<Result<(Vec<u8>, Option<Bytes>)>>(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, linked, None)
+            .commit_sorted(0, &mut std::iter::empty::<Result<(Vec<u8>, Option<Bytes>)>>(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, linked)
             .unwrap();
         assert_eq!(s.view().l1.iter().filter(|f| f.meta.commit_ts == Some(ts)).count(), 1);
         let check = |s: &Store, compacted: bool| {

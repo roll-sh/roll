@@ -8,7 +8,7 @@
 //! row at one version, the statement's snapshot. The writing is a thread's of its own
 //! (`Writer`: the compaction's was the store's background thread's), fed a megabyte of rows
 //! at a time, so the statement takes about as long as its scan did. The transaction holds the files
-//! (`Prepared`) and gives them to the store with its commit (`Store::commit_sorted`), which
+//! (`Prepared`) and gives them to the store with its commit (`Store::commit_rewriting`), which
 //! puts them in the place of the files the scan read and of the commit's deletions of those
 //! rows (`Store::install_rewrites`, where a compaction would merge them: under `bg`, once
 //! every snapshot sees the commit).
@@ -100,12 +100,15 @@ pub struct Rewrite {
     last: Vec<u8>,
 }
 
+/// How long a rewrite about to start waits for the store's background work (`Store::bg`).
+const BG_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// The rows a `Writer`'s batch holds before it goes to the thread.
 const BATCH: usize = 1 << 20;
 
 /// A rewrite's files being written by a thread of their own: rows go to it in batches (each
-/// row its key's and value's lengths, then both), a few waiting at most (the scan waits for
-/// the writer past that).
+/// row its storage key's and value's lengths, then both), a few waiting at most (the scan
+/// waits for the writer past that).
 struct Writer {
     batch: Vec<u8>,
     to: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
@@ -115,19 +118,21 @@ struct Writer {
 }
 
 impl Writer {
-    fn start(store: &Arc<Store>, snap: u64) -> Option<Writer> {
+    fn start(store: &Arc<Store>) -> Option<Writer> {
         let (to, from) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
         let stop = Arc::new(AtomicBool::new(false));
         let (store, stopped) = (store.clone(), stop.clone());
-        let thread = std::thread::Builder::new().name("roll-rewrite".into()).spawn(move || write_rows(&store, snap, from, &stopped)).ok()?;
+        let thread = std::thread::Builder::new().name("roll-rewrite".into()).spawn(move || write_rows(&store, from, &stopped)).ok()?;
         Some(Writer { batch: Vec::with_capacity(BATCH), to: Some(to), thread: Some(thread), stop })
     }
 
-    /// One more row. False: the thread is gone (it failed).
-    fn push(&mut self, key: &[u8], value: &[u8]) -> bool {
-        self.batch.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    /// One more row: its lengths, its key with `version` after it, its value. False: the
+    /// thread is gone (it failed).
+    fn push(&mut self, key: &[u8], version: &[u8; 8], value: &[u8]) -> bool {
+        self.batch.extend_from_slice(&(key.len() as u32 + 8).to_le_bytes());
         self.batch.extend_from_slice(&(value.len() as u32).to_le_bytes());
         self.batch.extend_from_slice(key);
+        self.batch.extend_from_slice(version);
         self.batch.extend_from_slice(value);
         self.batch.len() < BATCH || self.send()
     }
@@ -163,24 +168,20 @@ impl Drop for Writer {
     }
 }
 
-/// A `Writer`'s thread: the rows of each batch `from` gives, at version `snap`, into files of
-/// the store's (as a compaction's outputs: a new one past the target size, each key once, so
-/// a file may end after any of them), until the sender is gone. `stop` set, or an error:
-/// nothing is left of them.
-fn write_rows(store: &Arc<Store>, snap: u64, from: std::sync::mpsc::Receiver<Vec<u8>>, stop: &AtomicBool) -> Result<Vec<SstMeta>> {
+/// A `Writer`'s thread: the rows of each batch `from` gives into files of the store's (as a
+/// compaction's outputs: a new one past the target size, each key once, so a file may end
+/// after any of them), until the sender is gone. `stop` set, or an error: nothing is left of
+/// them.
+fn write_rows(store: &Arc<Store>, from: std::sync::mpsc::Receiver<Vec<u8>>, stop: &AtomicBool) -> Result<Vec<SstMeta>> {
     let mut w: Option<SstWriter> = None;
     let mut outputs = Vec::new();
     let write = |w: &mut Option<SstWriter>, outputs: &mut Vec<SstMeta>| -> Result<()> {
-        let (version, mut key) = ((!snap).to_be_bytes(), Vec::new());
         for batch in from.iter() {
             let mut at = 0;
             while at < batch.len() && !stop.load(Ordering::Acquire) {
                 let len = |at: usize| u32::from_le_bytes([batch[at], batch[at + 1], batch[at + 2], batch[at + 3]]) as usize;
                 let (k, v) = (len(at), len(at + 4));
                 at += 8;
-                key.clear();
-                key.extend_from_slice(&batch[at..at + k]);
-                key.extend_from_slice(&version);
                 if w.is_none() {
                     // (Its id is taken as a compaction's output takes one; the file is no part
                     // of the store until the manifest names it, and goes at the next open if
@@ -188,7 +189,7 @@ fn write_rows(store: &Arc<Store>, snap: u64, from: std::sync::mpsc::Receiver<Vec
                     *w = Some(store.sst_writer(store.next_id.fetch_add(1, Ordering::Relaxed), true)?);
                 }
                 let f = w.as_mut().expect("a writer");
-                f.add(&key, Some(&batch[at + k..at + k + v]))?;
+                f.add(&batch[at..at + k], Some(&batch[at + k..at + k + v]))?;
                 at += k + v;
                 if f.approx_size() >= store.opts.target_file_bytes {
                     outputs.push(w.take().expect("a writer").finish()?);
@@ -249,7 +250,9 @@ impl Store {
         if self.gc_horizon() < snap {
             return no("an older snapshot is held");
         }
-        match self.bg.try_lock() {
+        // (A flush of the commit before, the background thread's, is over in a moment: waited
+        // for, so a DELETE right after an UPDATE finds its file in place.)
+        match self.bg.try_lock_for(BG_WAIT) {
             Some(_) => view = self.view(),
             None => return no("a compaction is running"),
         }
@@ -419,7 +422,7 @@ impl Rewrite {
 
     /// Its writer's thread started, and the rows held given to it.
     fn start_writing(&mut self) {
-        self.writer = Writer::start(&self.store, self.snap);
+        self.writer = Writer::start(&self.store);
         if self.writer.is_none() {
             return self.stop("no thread for its writer");
         }
@@ -433,7 +436,8 @@ impl Rewrite {
     }
 
     fn write(&mut self, key: &[u8], value: &[u8]) {
-        if self.writer.as_mut().is_some_and(|w| !w.push(key, value)) {
+        let version = (!self.snap).to_be_bytes();
+        if self.writer.as_mut().is_some_and(|w| !w.push(key, &version, value)) {
             self.failed();
         }
     }
@@ -777,7 +781,8 @@ impl Store {
         for s in view.l0.iter().chain(view.l1.iter()).filter(|s| old.contains(&s.meta.id)) {
             s.mark_obsolete();
         }
-        info!(dir = %self.dir.display(), files = p.outputs.len(), replaced = old.len(), "rewrite installed");
+        let left: u64 = left.iter().map(|f| f.meta.size).sum();
+        info!(dir = %self.dir.display(), files = p.outputs.len(), replaced = old.len(), left, "rewrite installed");
         Ok(())
     }
 }
@@ -845,7 +850,7 @@ mod tests {
             }
             let run = Arc::new(SstReader::open(&spill, w.finish().unwrap(), s.opts.cache.clone()).unwrap());
             let none = || std::iter::empty::<Result<(Vec<u8>, Option<Bytes>)>>();
-            s.commit_sorted(0, &mut none(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![run], None).unwrap();
+            s.commit_sorted(0, &mut none(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![run]).unwrap();
             assert!(s.view().l1.iter().any(|f| f.meta.entries == n as u64 && f.meta.commit_ts.is_some()), "{what}");
             // The UPDATE: every other row, in its commit's L0 file with two other tables' rows.
             let mut w: Vec<_> = (0..n).step_by(2).map(|i| (key(9, i), Some(Bytes::from(format!("new {i} {}", "y".repeat(20)))))).collect();
@@ -887,7 +892,7 @@ mod tests {
                 w.add(&mvcc_key(k, 7), None).unwrap();
             }
             let run = Arc::new(SstReader::open(&spill, w.finish().unwrap(), s.opts.cache.clone()).unwrap());
-            let ts = s.commit_sorted(0, &mut none(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![run], Some((prepared, vec![0]))).unwrap();
+            let ts = s.commit_rewriting(0, &mut none(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![run], Some((prepared, vec![0]))).unwrap();
             assert!(s.rewrites_wait(), "{what}");
             // (Another commit after it: a row changed, one deleted, one new.)
             let w = vec![(key(9, 2), Some(Bytes::from_static(b"later"))), (key(9, 4), None), (key(9, n + 5), Some(Bytes::from_static(b"added")))];

@@ -4922,7 +4922,7 @@ impl TxnState {
                 Ok(())
             };
             let mut catalog_records = std::mem::take(&mut writes);
-            self.db.store.commit_sorted(
+            self.db.store.commit_rewriting(
                 keys,
                 &mut stream,
                 |s, extra| {
