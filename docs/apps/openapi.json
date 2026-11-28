@@ -355,6 +355,45 @@
         "x-roll-action": "write"
       }
     },
+    "/v1/apps/projects/{project}/chat": {
+      "post": {
+        "description": "Answers 201 `NotifyTarget` (`kind: \"chat\"`, `host` the platform and workspace): the project's events as cards in that channel, with buttons on `deploy.ready` (Approve where the environment asks for approvals, else Put live), `rollout.waiting` (Next step, Put it all live, Roll back) and `crash_loop` (Roll back); a press calls that route as the person who pressed, through the gate (README, \"Answering from Slack or Discord\"). 400 for an install that doesn't exist or that the caller doesn't administer (said the same way), or where chat isn't set up; 403 for a token (a person's call: signed in, or the operator); 409 past 20 targets. Edited, tested, listed and removed as any target.",
+        "operationId": "postProjectsProjectChat",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "`{ install: string /* one of roll code's chat installs: chi_… */, channel: string /* its id there */, events?, environments?, services?, previews?, escalate? }` (the rest as a target's)"
+        },
+        "responses": {
+          "201": {
+            "description": "201 `NotifyTarget` (`kind: \"chat\"`, `host` the platform and workspace): the project's events as cards in that channel, with buttons on `deploy.ready` (Approve where the environment asks for approvals, else Put live), `rollout.waiting` (Next step, Put it all live, Roll back) and `crash_loop` (Roll back); a press calls that route as the person who pressed, through the gate (README, \"Answering from Slack or Discord\"). 400 for an install that doesn't exist or that the caller doesn't administer (said the same way), or where chat isn't set up; 403 for a token (a person's call: signed in, or the operator); 409 past 20 targets. Edited, tested, listed and removed as any target"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Chat project",
+        "tags": [
+          "projects"
+        ],
+        "x-roll-action": "admin"
+      }
+    },
     "/v1/apps/projects/{project}/drains": {
       "get": {
         "description": "Answers `LogDrain[]` (the URL never returned, only its host).",

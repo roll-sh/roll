@@ -6414,6 +6414,13 @@ async fn a_press_in_chat_approves_a_waiting_deploy_as_the_person() {
     assert_eq!(press("usr_grace", "chi_1").await, None);
     let (_, one) = call(&w.api, "GET", &format!("{env}/deploys/{dep}"), None).await;
     assert_eq!(one["approved_by"], json!(["usr_grace"]), "{one}");
+    // The approval that makes the count puts it live as "Put live" does: a deployment of its own.
+    for _ in 0..500 {
+        if live().await != before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_ne!(live().await, before, "it went live");
     let (message, edited) = chat.edited.lock().last().cloned().expect("the card was edited");
     assert_eq!(message, posted_as);
