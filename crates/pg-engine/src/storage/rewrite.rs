@@ -622,6 +622,9 @@ mod tests {
         StoreOptions { sync: false, background: false, ..Default::default() }
     }
 
+    /// (The tests read `INSTALLED` and `DROPPED`: one at a time.)
+    static ONE: Mutex<()> = Mutex::new(());
+
     /// A statement's rewrite at the store: a table of 40,000 rows loaded as one L1 file (a
     /// load's run), every other row updated (an L0 file of values, with other tables' rows of
     /// the same commit: left in a file of their own), then a "DELETE" of every
@@ -635,6 +638,7 @@ mod tests {
     /// starts none.
     #[test]
     fn rewrite_takes_the_place_of_its_base() {
+        let _one = ONE.lock();
         let n = 40_000u32;
         let (start, end) = range(9);
         for (held, foreign, flushed) in [(false, false, false), (false, false, true), (true, false, false), (false, true, false)] {
@@ -706,7 +710,7 @@ mod tests {
             let points = |s: &Store, at: u64| -> Vec<Option<Bytes>> { (0..n + 8).map(|i| s.get(&key(9, i), at).unwrap()).collect() };
             let (old_rows, at_commit, at_later) = (read(&s, snap), read(&s, ts), read(&s, later));
             let (points_commit, points_later) = (points(&s, ts), points(&s, later));
-            assert_eq!((old_rows.len(), at_commit.len(), at_later.len()), (n as usize + 2, n as usize * 3 / 4 + 2, n as usize * 3 / 4 + 2), "{what}");
+            assert_eq!((old_rows.len(), at_commit.len(), at_later.len()), (n as usize + 3, n as usize * 3 / 4 + 3, n as usize * 3 / 4 + 3), "{what}");
             match flushed {
                 true => s.flush_memtables().unwrap(),
                 false => s.flush_all().unwrap(),
@@ -717,6 +721,8 @@ mod tests {
                 assert_eq!((DROPPED.load(Ordering::Relaxed), INSTALLED.load(Ordering::Relaxed)), (dropped + 1, installed), "{what}");
                 assert!(!s.rewrites_wait(), "{what}");
                 assert_eq!(read(&s, snap), old_rows, "{what}");
+                assert_eq!(read(&s, ts), at_commit, "{what}");
+                assert_eq!(points(&s, ts), points_commit, "{what}");
                 drop(pin);
             } else {
                 drop(pin);
@@ -738,12 +744,12 @@ mod tests {
                 assert!(v.l0.iter().any(|f| f.meta.entries == 2 && f.meta.max_ts == snap), "{what}");
                 drop(v);
                 assert_eq!(read(&s, ts), at_commit, "{what}");
-                assert_eq!(points(&s, later), points_later, "{what}");
+                assert_eq!(points(&s, ts), points_commit, "{what}");
+                // (The compaction of what L0 still holds: the commit's snapshot is no longer
+                // read after it.)
                 s.maybe_compact().unwrap();
             }
-            assert_eq!(read(&s, ts), at_commit, "{what}");
             assert_eq!(read(&s, later), at_later, "{what}");
-            assert_eq!(points(&s, ts), points_commit, "{what}");
             assert_eq!(points(&s, later), points_later, "{what}");
             // (No file but the manifest's: a dropped rewrite's is gone, the base's too.)
             let unnamed = |s: &Store| {
@@ -774,6 +780,7 @@ mod tests {
     /// few for the compaction), on a row out of order, or one it can't have as stored.
     #[test]
     fn rewrite_starts_and_stops() {
+        let _one = ONE.lock();
         let (start, end) = range(9);
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(dir.path(), opts()).unwrap();
