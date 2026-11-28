@@ -6166,13 +6166,13 @@ fn secret_from_stdin(what: &str) -> anyhow::Result<String> {
 /// case: variable names may be lowercase, npm and Windows read them in any case. Whole families,
 /// by prefix and suffix, so a new knob of one is covered; a few inert names of them aren't.
 fn steers_here(name: &str) -> bool {
-    const INERT: &[&str] = &["NODE_ENV", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE", "PYTHONIOENCODING", "RUST_LOG", "RUST_BACKTRACE"];
+    const INERT: &[&str] = &["NODE_ENV", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE", "PYTHONIOENCODING", "RUST_LOG", "RUST_BACKTRACE", "UV_THREADPOOL_SIZE"];
     const PREFIXES: &[&str] = &[
         "LD_", "DYLD_", "GCONV_", "BASH_FUNC_", "GIT_", "NPM_CONFIG_", "YARN_", "PNPM_", "BUN_", "DENO_", "COREPACK_", "NODE_", "ELECTRON_", "PYTHON", "PIP_", "UV_", "PERL",
         "RUBY", "GEM_", "BUNDLE_", "JAVA_", "_JAVA_", "JDK_", "GRADLE_", "MAVEN_", "CARGO_", "RUST", "CGO_", "DOTNET_", "COMPLUS_", "CORECLR_", "XDG_", "OPENSSL_", "SSH_", "LESS",
-        "PKG_CONFIG", "DOCKER_", "COMPOSE_",
+        "PKG_CONFIG", "DOCKER_", "COMPOSE_", "ERL_", "LUA_", "ANT_",
     ];
-    const SUFFIXES: &[&str] = &["_OPTS", "_OPTIONS", "_ASKPASS", "_WRAPPER", "_PAGER", "_EDITOR"];
+    const SUFFIXES: &[&str] = &["_OPTS", "_OPTIONS", "_ASKPASS", "_WRAPPER", "_PAGER", "_EDITOR", "_PROXY"];
     const NAMES: &[&str] = &[
         "PATH", "HOME", "SHELL", "ENV", "BASH_ENV", "ZDOTDIR", "IFS", "CDPATH", "SHELLOPTS", "BASHOPTS", "PS1", "PS2", "PS3", "PS4", "PROMPT_COMMAND", "EDITOR", "VISUAL", "PAGER",
         "MANPAGER", "BROWSER", "TERMINAL", "CLASSPATH", "PHPRC", "PHP_INI_SCAN_DIR", "CC", "CXX", "CPP", "LD", "AR", "AS", "NM", "RANLIB", "MAKE", "MAKEFLAGS", "MFLAGS", "CFLAGS",
