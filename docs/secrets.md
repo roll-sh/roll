@@ -3259,12 +3259,13 @@ the names with dns-01, renews them, and keys link to the result.
     per name. A key the server refuses is a 400 and nothing is kept. An order adds its value to
     each `_acme-challenge` name (other values there stay, another ACME client's included), waits
     until the server answers with them (a minute at most), and removes only its own values after,
-    by value. The key needs to update `_acme-challenge` TXT records in the zone, for BIND:
+    by value. The key needs to update each name's `_acme-challenge` TXT record, for BIND (a
+    wildcard's is its base name's):
 
     ```
     key "roll-acme" { algorithm hmac-sha256; secret "<base64>"; };
     zone "example.com" { type primary; file "example.com.zone";
-      update-policy { grant roll-acme wildcard _acme-challenge.*.example.com. TXT; grant roll-acme name _acme-challenge.example.com. TXT; }; };
+      update-policy { grant roll-acme name _acme-challenge.example.com. TXT; grant roll-acme name _acme-challenge.www.example.com. TXT; }; };
     ```
 
     Updates can't drop each other's values, but orders hold their names in

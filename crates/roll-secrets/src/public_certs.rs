@@ -1375,7 +1375,7 @@ impl Secrets {
     /// The token, key or secret registration `r` keeps (empty for an AWS role's), opened.
     fn stored_dns_key(&self, dek: &Dek, r: &Row) -> Result<Value> {
         let sealed: Vec<u8> = self.db.read(|c| c.query_row("SELECT dns_credential FROM public_certs WHERE id = ?", [&r.id], |x| x.get(0)))?;
-        dek.open(&aad(&r.project, &r.id, &format!("dns:{}", r.dns.as_str())), &sealed)
+        Ok(dek.open(&aad(&r.project, &r.id, &format!("dns:{}", r.dns.as_str())), &sealed)?)
     }
 
     /// `dns`'s credential from the token or key given, or a session of the project's AWS role

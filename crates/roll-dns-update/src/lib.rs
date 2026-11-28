@@ -120,7 +120,8 @@ impl Rfc2136 {
     }
 
     async fn txt_at(&self, name: &Name) -> anyhow::Result<Vec<String>> {
-        let answer = self.query(name, RecordType::TXT, &format!("read TXT {name}")).await?;
+        // A name with no records left is NXDOMAIN: no values, as an empty answer is.
+        let answer = self.query(name, RecordType::TXT, &format!("read TXT {name}"), &[ResponseCode::NoError, ResponseCode::NXDomain]).await?;
         Ok(answer
             .answers
             .iter()
@@ -151,7 +152,7 @@ impl Rfc2136 {
     /// answers the zone's SOA as its authority, and a probe value added at each name is removed
     /// again (only an update shows an update is allowed: BIND's and Knot's policies are per name).
     pub async fn check(&self, records: &[String]) -> anyhow::Result<()> {
-        let soa = self.query(&self.zone, RecordType::SOA, "read the zone's SOA").await?;
+        let soa = self.query(&self.zone, RecordType::SOA, "read the zone's SOA", &[ResponseCode::NoError]).await?;
         let has_soa = soa.answers.iter().any(|r| r.name == self.zone && matches!(r.data, RData::SOA(_)));
         ensure!(soa.metadata.authoritative && has_soa, "RFC 2136: {} isn't the authority for zone {}", self.server, self.zone);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
@@ -164,15 +165,20 @@ impl Rfc2136 {
         Ok(())
     }
 
-    async fn query(&self, name: &Name, kind: RecordType, what: &str) -> anyhow::Result<Message> {
+    async fn query(&self, name: &Name, kind: RecordType, what: &str, taken: &[ResponseCode]) -> anyhow::Result<Message> {
         let mut m = Message::query();
         m.metadata.recursion_desired = false;
         m.add_query(Query::query(name.clone(), kind));
-        self.exchange(m, what).await
+        self.exchange_taking(m, what, taken).await
     }
 
     /// Sign `msg`, send it, and the answer once its TSIG verifies (an error answer as an error).
-    async fn exchange(&self, mut msg: Message, what: &str) -> anyhow::Result<Message> {
+    async fn exchange(&self, msg: Message, what: &str) -> anyhow::Result<Message> {
+        self.exchange_taking(msg, what, &[ResponseCode::NoError]).await
+    }
+
+    /// [`Rfc2136::exchange`], taking the answers whose code is one of `taken`.
+    async fn exchange_taking(&self, mut msg: Message, what: &str, taken: &[ResponseCode]) -> anyhow::Result<Message> {
         let server = self.server;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).context("the clock")?.as_secs();
         let mut verifier = msg.finalize(&self.signer, now).map_err(|e| anyhow!("RFC 2136: {what}: signing: {e}"))?.ok_or_else(|| anyhow!("RFC 2136: {what}: signing gave no verifier"))?;
@@ -182,7 +188,7 @@ impl Rfc2136 {
         let parsed = Message::from_vec(&answer).map_err(|e| anyhow!("RFC 2136: {what}: {server}'s answer doesn't parse: {e}"))?;
         ensure!(parsed.metadata.id == msg.metadata.id && parsed.metadata.message_type == MessageType::Response, "RFC 2136: {what}: {server} answered another message");
         let code = parsed.metadata.response_code;
-        if code != ResponseCode::NoError {
+        if !taken.contains(&code) {
             let tsig = parsed.signature.as_ref().and_then(|s| s.data.error.as_ref()).map(|e| format!(", {}", tsig_error(e))).unwrap_or_default();
             bail!("RFC 2136: {what}: {server} answered {code}{tsig}");
         }

@@ -7760,7 +7760,7 @@ async fn public_certs(c: &Client<'_>, cmd: PublicCertsCmd, json_out: bool) -> an
                 bail!("--server, --zone and --tsig-key are RFC 2136's (--dns rfc2136)");
             }
             match (&aws_role, dns.as_str()) {
-                (Some(_), "route53") => body["aws_role"] = json!(aws_role),
+                (Some(role), "route53") => body["aws_role"] = json!(role),
                 (Some(_), _) => bail!("--aws-role is Route 53's"),
                 (None, "route53") => body["dns_credential"] = json!(*credential_line("Route 53 access key (ACCESS_KEY_ID:SECRET_ACCESS_KEY): ")?),
                 (None, "rfc2136") => {
