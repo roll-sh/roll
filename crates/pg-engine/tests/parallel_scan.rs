@@ -400,6 +400,8 @@ const KEYED_QUERIES: &[&str] = &[
     "SELECT count(*) FROM bigk b JOIN dk d ON b.k = d.k WHERE 100 / (b.id - 77) > -200",
     "SELECT count(*), count(d.k) FROM bigk b LEFT JOIN dk d ON b.k = d.k",
     "SELECT count(*), sum(b.v) FROM bigk b JOIN dk d ON b.j = d.k",
+    // Read by key from the primary key's index (added after the rows, as a bulk load's).
+    "SELECT count(*), sum(b.v), min(b.s) FROM bigk b JOIN dk d ON b.u = d.k WHERE b.v > 10",
 ];
 
 fn keyed_stats(s: &mut Session) -> String {
@@ -421,13 +423,15 @@ fn probe_keys_read_from_an_index_inner() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
-    // (About 21 rows a key of `k`; `j` has the same values and no index. `dk`: 40 keys of
+    // (About 21 rows a key of `k`; `j` has the same values and no index; `u` leads the
+    // primary key. `dk`: 40 keys of
     // the table's, one past int4, one no row has. `dmany`: keys of 15% of the rows.)
     s.query(
-        "CREATE TABLE bigk (id int NOT NULL, k int, j int, v numeric(12,2), s text); \
+        "CREATE TABLE bigk (id int NOT NULL, k int, j int, v numeric(12,2), s text, u int NOT NULL); \
          INSERT INTO bigk SELECT i, CASE WHEN i % 5003 = 0 THEN NULL ELSE i % 20000 END, i % 20000, \
-           CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 1000) / 10.0 END, md5(i::text) FROM generate_series(1, 420000) i; \
+           CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 1000) / 10.0 END, md5(i::text), (i + 7) % 20000 FROM generate_series(1, 420000) i; \
          CREATE INDEX bigk_k ON bigk (k, id); \
+         ALTER TABLE bigk ADD PRIMARY KEY (u, id); \
          CREATE TABLE dk (k bigint PRIMARY KEY, name text, w int); \
          INSERT INTO dk SELECT k * 499 + 3, 'name ' || k, k % 7 FROM generate_series(0, 39) k; \
          INSERT INTO dk VALUES (9000000000, 'past int4', 0), (-5, 'no row', 1); \
@@ -460,7 +464,7 @@ fn probe_keys_read_from_an_index_inner() {
     let stat_serial = keyed_stats(&mut s);
     s.query("SET max_parallel_workers_per_gather = 2").unwrap();
     let parallel = run(&mut s);
-    assert_eq!(parallel.iter().map(|(_, k)| *k).collect::<Vec<_>>(), [true, true, true, true, false, false, false], "the scans that read their probes' keys");
+    assert_eq!(parallel.iter().map(|(_, k)| *k).collect::<Vec<_>>(), [true, true, true, true, false, false, false, true], "the scans that read their probes' keys");
     assert!(passed() > p0 + 3 * 410_000, "rows dropped by their keys: {}", passed() - p0);
     let stat_parallel = keyed_stats(&mut s);
     for ((q, a), b) in KEYED_QUERIES.iter().zip(&serial).zip(&parallel) {
@@ -477,14 +481,14 @@ fn probe_keys_read_from_an_index_inner() {
     // Rows changed since: moved to a key of the table's and away from one, deleted, added.
     s.query(
         "UPDATE bigk SET k = 3 WHERE id IN (17, 250017); UPDATE bigk SET k = 7 WHERE k = 502 AND id < 100000; \
-         DELETE FROM bigk WHERE k = 1001 AND id > 300000; INSERT INTO bigk VALUES (500001, 1500, 1500, 1.5, 'added')",
+         DELETE FROM bigk WHERE k = 1001 AND id > 300000; INSERT INTO bigk VALUES (500001, 1500, 1500, 1.5, 'added', 1500)",
     )
     .unwrap();
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     let serial = run(&mut s);
     s.query("SET max_parallel_workers_per_gather = 2").unwrap();
     let parallel = run(&mut s);
-    assert!(parallel[0].1 && parallel[1].1 && parallel[2].1, "read by key after the changes");
+    assert!(parallel[0].1 && parallel[1].1 && parallel[2].1 && parallel[7].1, "read by key after the changes");
     // (Not the LIMIT without an ORDER BY: an updated table's serial scan reads in heap order.)
     for (i, ((q, a), b)) in KEYED_QUERIES.iter().zip(&serial).zip(&parallel).enumerate() {
         if i != 3 {
@@ -493,7 +497,7 @@ fn probe_keys_read_from_an_index_inner() {
     }
     // A transaction that has written reads its own rows: not by key (its entries aren't the
     // store's), the same rows.
-    s.query("BEGIN; INSERT INTO bigk VALUES (500002, 3, 3, 2.5, 'own')").unwrap();
+    s.query("BEGIN; INSERT INTO bigk VALUES (500002, 3, 3, 2.5, 'own', 3)").unwrap();
     let k2 = keyed();
     let own = out(&mut s, KEYED_QUERIES[0]);
     assert_eq!(keyed(), k2, "not by key in a transaction that wrote");
