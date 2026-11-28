@@ -2274,6 +2274,11 @@ impl Store {
             *m = next;
             // (Handed out before its versions can be read: `last_assigned_ts`.)
             self.assigned.store(ts, Ordering::Release);
+            // (The commit is in: its rewrite waits from before a view holds its files, so no
+            // compaction finds them without it.)
+            if let Some(p) = rewrite {
+                self.add_rewrite(p);
+            }
             let mut v = self.view.write();
             let mut l1 = v.l1.clone();
             let mut imm: Vec<Frozen> = Vec::new();
@@ -2297,10 +2302,6 @@ impl Store {
             });
         }
         drop(bg);
-        // (Before the commit is visible: no compaction merges its files first.)
-        if let Some(p) = rewrite {
-            self.add_rewrite(p);
-        }
         self.made_durable(ts);
         Ok(())
     }
