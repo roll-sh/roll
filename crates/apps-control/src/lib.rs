@@ -61,6 +61,8 @@ pub mod model;
 pub mod net;
 pub mod notify;
 pub mod otlp;
+pub mod pprof;
+pub mod profiles;
 pub mod public;
 pub mod push;
 pub mod resp_cache;
@@ -436,6 +438,8 @@ pub struct Apps {
     pub(crate) skew: Mutex<HashMap<String, skew::Earlier>>,
     /// Long polls of each environment's runtime config held on this node ([`public`]).
     pub(crate) config_waiters: Mutex<HashMap<String, usize>>,
+    /// Profiles each environment sent this minute ([`profiles`]): the minute and how many.
+    pub(crate) profile_rate: Mutex<HashMap<String, (i64, u32)>>,
     /// `(service, name)` → the id of the service of that name in its project, as of when.
     service_names: Mutex<HashMap<(String, String), NameLookup>>,
     /// A site being loaded, per key: one load at a time (the rest wait for it).
@@ -780,6 +784,7 @@ impl Apps {
             earlier_sites: Mutex::new(HashMap::new()),
             skew: Mutex::new(HashMap::new()),
             config_waiters: Mutex::new(HashMap::new()),
+            profile_rate: Mutex::new(HashMap::new()),
             site_loads: Mutex::new(HashMap::new()),
             service_names: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
@@ -1727,6 +1732,7 @@ impl Apps {
             for key in crate::logs::env_keys(id, &e.name) {
                 self.logs.delete(&key).await;
             }
+            self.delete_profiles(id, &e.name).await;
         }
         for j in &jobs {
             self.logs.delete(&format!("job:{j}")).await;
@@ -3141,6 +3147,7 @@ impl Apps {
         for key in crate::logs::env_keys(service, env).into_iter().chain(jobs.iter().map(|j| format!("job:{j}"))) {
             self.logs.delete(&key).await;
         }
+        self.delete_profiles(service, env).await;
         Ok(())
     }
 
@@ -3553,6 +3560,16 @@ impl Apps {
             vars.insert("ROLL_AWAKE_URL".into(), (self.deps.runtime.reach(&url), "roll"));
             sealed.insert("ROLL_AWAKE_URL".into());
         }
+        // Where its instances push their profiles (`run.profiling`): the environment's instance
+        // token on this listener, sealed, as the OIDC address.
+        let profile_url = run.profiling && self.cfg.otlp_base.is_some();
+        if let Some(base) = self.cfg.otlp_base.as_ref().filter(|_| run.profiling) {
+            let (sid, e) = (svc.id.clone(), env.name.clone());
+            let token = self.db(move |s| s.oidc_token(&sid, &e)).await?;
+            let url = format!("{}{}{}/{}/{token}", base.trim_end_matches('/'), crate::profiles::PATH, svc.id, env.name);
+            vars.insert("ROLL_PROFILE_URL".into(), (self.deps.runtime.reach(&url), "roll"));
+            sealed.insert("ROLL_PROFILE_URL".into());
+        }
         // Where its instances read roll's OIDC tokens (`run.oidc_audiences`): a token URL on this
         // listener, sealed, as runtime config's; the first audience said too.
         if let (Some(base), Some(first)) = (&self.cfg.otlp_base, svc.run.oidc_audiences.first()) {
@@ -3671,6 +3688,26 @@ impl Apps {
                     joined("DOTNET_STARTUP_HOOKS", apps_build::otel::DOTNET_HOOK, ":", true, &mut vars);
                 }
                 _ => {}
+            }
+        }
+        // The build's profiler (`run.profiling`), started while it has an address to push to:
+        // joined after the app's own value, as the OpenTelemetry agent.
+        if profile_url && !deployment.is_empty() {
+            let d = deployment.to_string();
+            let agent = self.db(move |s| s.deployment(&d)).await.ok().and_then(|d| d.plan).and_then(|p| p["profiler"].as_str().map(str::to_string));
+            let (var, ours, sep, first) = match agent.as_deref() {
+                Some("node") => ("NODE_OPTIONS", format!("--require {}", apps_build::profiling::NODE_START), " ", false),
+                Some("python") => ("PYTHONPATH", apps_build::profiling::PYTHON_PATH.to_string(), ":", true),
+                _ => ("", String::new(), "", false),
+            };
+            if !var.is_empty() {
+                let src = vars.get(var).map_or("roll", |(_, s)| *s);
+                let v = match vars.get(var).map(|(v, _)| v.trim()).filter(|v| !v.is_empty()) {
+                    Some(v) if first => format!("{ours}{sep}{v}"),
+                    Some(v) => format!("{v}{sep}{ours}"),
+                    None => ours,
+                };
+                vars.insert(var.into(), (v, src));
             }
         }
         // After the agent's join: a value roll composed says so.

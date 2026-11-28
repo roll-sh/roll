@@ -140,6 +140,7 @@ mod tests {
             rollback_on_crash: true,
             rebuild_on_base: true,
             skew_protection: true,
+            profiling: true,
             queue_s: Some(5),
             latency_target_ms: Some(300),
             oidc_audiences: vec!["roll".into()],

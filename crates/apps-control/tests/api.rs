@@ -537,6 +537,62 @@ async fn traces_sent_by_instances_read_back() {
     assert_eq!(got, want);
 }
 
+/// Continuous profiling (`run.profiling`, Cloud Profiler's): instances get a sealed
+/// `ROLL_PROFILE_URL` (the apps listener, the environment's instance token); the pprof they push
+/// there reads back merged, as a flamegraph, by deployment and as a pprof again. Another token is
+/// a 404, and it isn't on the API.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn profiles_pushed_by_instances_read_back_merged() {
+    use apps_control::pprof::{self, Kind, Stacks};
+    let w = world().await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80, "profiling": true})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"FAKE_ECHO": "ROLL_PROFILE_URL,ROLL_DEPLOYMENT"}}))).await;
+    let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+    let d = settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
+    let (_, body) = visit_deployment(&w, &host(&svc["environments"][0]["url"]), d["id"].as_str().unwrap()).await;
+    let url = body["vars"]["ROLL_PROFILE_URL"].as_str().unwrap_or_else(|| panic!("{body}")).trim_start_matches("http://127.0.0.1:7070").to_string();
+    let dep = body["vars"]["ROLL_DEPLOYMENT"].as_str().unwrap().to_string();
+    let (_, values) = call(&w.api, "GET", &format!("{base}/variables/values"), None).await;
+    assert!(values.get("ROLL_PROFILE_URL").is_none(), "sealed: {values}");
+    let profile = |stacks: &[(&[&str], i64)]| {
+        let mut s = Stacks::default();
+        for (frames, v) in stacks {
+            s.add(frames.iter().copied(), *v);
+        }
+        pprof::encode(Kind::Cpu, &s, 1)
+    };
+    let post = |path: String, body: Vec<u8>| {
+        let public = w.public.clone();
+        async move { public.oneshot(Request::builder().method("POST").uri(path).header("host", "anything.example").body(Body::from(body)).unwrap()).await.unwrap().status() }
+    };
+    assert_eq!(post(format!("{url}?deployment={dep}&instance=a"), profile(&[(&["main", "handle"], 5), (&["main", "handle", "parse"], 7)])).await, StatusCode::OK);
+    assert_eq!(post(format!("{url}?deployment=dep_older&instance=b"), profile(&[(&["main", "handle", "parse"], 3)])).await, StatusCode::OK);
+    let wrong = format!("{}/rlr_nope", url.rsplit_once('/').unwrap().0);
+    assert_eq!(post(wrong, profile(&[(&["main"], 1)])).await, StatusCode::NOT_FOUND);
+    assert_eq!(post(url.clone(), b"not a pprof".to_vec()).await, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&w.api, "POST", &url, Some(json!({}))).await.0, StatusCode::NOT_FOUND, "not on the API");
+    // Merged across both: main 15, handle 5 of its own, parse 10.
+    let (st, fg) = call(&w.api, "GET", &format!("{base}/profiles?type=cpu&minutes=60"), None).await;
+    assert_eq!((st, fg["profiles"].as_u64(), fg["unit"].as_str(), fg["flamegraph"]["total"].as_i64()), (StatusCode::OK, Some(2), Some("nanoseconds"), Some(15)), "{fg}");
+    let handle = &fg["flamegraph"]["children"][0]["children"][0];
+    assert_eq!((handle["name"].as_str(), handle["self"].as_i64(), handle["children"][0]["name"].as_str(), handle["children"][0]["self"].as_i64()), (Some("handle"), Some(5), Some("parse"), Some(10)), "{fg}");
+    let mut seen: Vec<String> = fg["deployments"].as_array().unwrap().iter().filter_map(|d| d["deployment"].as_str().map(str::to_string)).collect();
+    seen.sort();
+    let mut want = vec![dep.clone(), "dep_older".to_string()];
+    want.sort();
+    assert_eq!(seen, want, "{fg}");
+    let (_, one) = call(&w.api, "GET", &format!("{base}/profiles?deployment={dep}"), None).await;
+    assert_eq!((one["profiles"].as_u64(), one["flamegraph"]["total"].as_i64()), (Some(1), Some(12)), "{one}");
+    assert_eq!(call(&w.api, "GET", &format!("{base}/profiles?type=heap"), None).await.1["profiles"], json!(0));
+    // The same merge as a pprof, for `go tool pprof`.
+    let (st, raw) = call_raw(&w.api, "GET", &format!("{base}/profiles?format=pprof")).await;
+    assert_eq!(st, StatusCode::OK);
+    let (kind, merged) = pprof::decode(&raw).unwrap();
+    assert_eq!((kind, merged.total()), (Kind::Cpu, 15));
+}
+
 /// Runtime config (Vercel's Edge Config): an environment's values, read by its instances at
 /// `ROLL_CONFIG_URL` (a token URL, sealed) and changed without a deploy; a long poll waits for the
 /// next version; a wrong token reads nothing.
