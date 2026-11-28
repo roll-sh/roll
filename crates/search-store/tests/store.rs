@@ -35,59 +35,78 @@ fn seg_ref(id: SegmentId, bytes: usize) -> SegmentRef {
     SegmentRef { id, bytes: bytes as u64, max_doc: 10, del_count: 0, live: None }
 }
 
+/// Segments go up once, open from the cache, and are fetched once per node; a file named in
+/// upper case is cached under the canonical name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn segments_upload_open_and_fetch_once() {
-    let objects = test_objects("seg-fetch");
-    let mut cfg = fast_config("n1");
-    cfg.single_put_bytes = 64 << 10;
-    let a = open(&objects, &temp_dir("seg-a"), cfg.clone()).await;
-    let (small, small_data) = make_segment(&a, 10_000).await;
-    // Over two download parts, ending mid-part: fetched as parallel ranged reads.
-    const BIG: usize = (2 * search_store::cache::FETCH_PART as usize) + 12_345;
-    let (big, big_data) = make_segment(&a, BIG).await;
-    assert!(a.is_cached(&small) && a.is_cached(&big));
-    assert_eq!(&*a.open_segment(&small).await.unwrap(), &small_data[..]);
-    let st = a.stats();
-    assert_eq!(st.cache.hits, 1);
-    assert_eq!(st.segments_uploaded, 2);
-    assert_eq!(st.segment_bytes_uploaded, (10_000 + BIG) as u64);
-    assert_eq!(objects.get(&big.key()).await.unwrap().unwrap().len(), BIG);
 
-    // Another node: concurrent opens of a missing segment share one download.
-    let b = open(&objects, &temp_dir("seg-b"), cfg.clone()).await;
-    let mut tasks = Vec::new();
-    for _ in 0..16 {
-        let b = b.clone();
-        tasks.push(tokio::spawn(async move { b.open_segment(&big).await.unwrap() }));
+    {
+        let objects = test_objects("seg-fetch");
+        let mut cfg = fast_config("n1");
+        cfg.single_put_bytes = 64 << 10;
+        let a = open(&objects, &temp_dir("seg-a"), cfg.clone()).await;
+        let (small, small_data) = make_segment(&a, 10_000).await;
+        // Over two download parts, ending mid-part: fetched as parallel ranged reads.
+        const BIG: usize = (2 * search_store::cache::FETCH_PART as usize) + 12_345;
+        let (big, big_data) = make_segment(&a, BIG).await;
+        assert!(a.is_cached(&small) && a.is_cached(&big));
+        assert_eq!(&*a.open_segment(&small).await.unwrap(), &small_data[..]);
+        let st = a.stats();
+        assert_eq!(st.cache.hits, 1);
+        assert_eq!(st.segments_uploaded, 2);
+        assert_eq!(st.segment_bytes_uploaded, (10_000 + BIG) as u64);
+        assert_eq!(objects.get(&big.key()).await.unwrap().unwrap().len(), BIG);
+
+        // Another node: concurrent opens of a missing segment share one download.
+        let b = open(&objects, &temp_dir("seg-b"), cfg.clone()).await;
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let b = b.clone();
+            tasks.push(tokio::spawn(async move { b.open_segment(&big).await.unwrap() }));
+        }
+        let mut maps = Vec::new();
+        for t in tasks {
+            let d = t.await.unwrap();
+            assert_eq!(&*d, &big_data[..]);
+            maps.push(d);
+        }
+        let st = b.stats().cache;
+        assert_eq!(st.misses, 1, "one download for 16 concurrent opens");
+        assert_eq!(st.fetched_bytes, BIG as u64);
+        assert_eq!(st.mapped_files, 1);
+        let bytes = maps[0].to_bytes();
+        drop(maps);
+        assert_eq!(b.stats().cache.mapped_files, 1, "a Bytes view keeps the map alive");
+        assert_eq!(bytes.len(), BIG);
+        drop(bytes);
+        assert_eq!(b.stats().cache.mapped_files, 0);
+        let all = b.open_segments(&[small, big]).await.unwrap();
+        assert_eq!(&*all[0], &small_data[..]);
+        // A missing object is an error, not a hang, and isn't cached.
+        let missing = SegmentId::random();
+        assert!(b.open_segment(&missing).await.is_err());
+        assert!(!b.is_cached(&missing));
+        // Bad file names are refused.
+        let bad = b.segment_path(&missing).with_file_name("nope.seg");
+        std::fs::write(&bad, b"x").unwrap();
+        assert!(b.upload_segment(&bad).await.is_err());
+        drop(all);
+        b.close().await.unwrap();
     }
-    let mut maps = Vec::new();
-    for t in tasks {
-        let d = t.await.unwrap();
-        assert_eq!(&*d, &big_data[..]);
-        maps.push(d);
+
+    {
+        let objects = test_objects("seg-case");
+        let store = open(&objects, &temp_dir("seg-case"), fast_config("n1")).await;
+        let id = SegmentId::random();
+        let data = segment_bytes(&id, 4096);
+        let path = store.segment_path(&id).with_file_name(format!("{}.seg", id.to_hex().to_uppercase()));
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(store.upload_segment(&path).await.unwrap(), id);
+        assert!(store.is_cached(&id));
+        assert_eq!(&*store.open_segment(&id).await.unwrap(), &data[..]);
+        let st = store.stats().cache;
+        assert_eq!((st.hits, st.misses, st.files, st.used), (1, 0, 1, 4096), "{st:?}");
     }
-    let st = b.stats().cache;
-    assert_eq!(st.misses, 1, "one download for 16 concurrent opens");
-    assert_eq!(st.fetched_bytes, BIG as u64);
-    assert_eq!(st.mapped_files, 1);
-    let bytes = maps[0].to_bytes();
-    drop(maps);
-    assert_eq!(b.stats().cache.mapped_files, 1, "a Bytes view keeps the map alive");
-    assert_eq!(bytes.len(), BIG);
-    drop(bytes);
-    assert_eq!(b.stats().cache.mapped_files, 0);
-    let all = b.open_segments(&[small, big]).await.unwrap();
-    assert_eq!(&*all[0], &small_data[..]);
-    // A missing object is an error, not a hang, and isn't cached.
-    let missing = SegmentId::random();
-    assert!(b.open_segment(&missing).await.is_err());
-    assert!(!b.is_cached(&missing));
-    // Bad file names are refused.
-    let bad = b.segment_path(&missing).with_file_name("nope.seg");
-    std::fs::write(&bad, b"x").unwrap();
-    assert!(b.upload_segment(&bad).await.is_err());
-    drop(all);
-    b.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -288,40 +307,88 @@ async fn cache_evicts_lru_under_budget_but_never_mapped_files() {
     assert_eq!(&*reader.open_segment(&segs[5].0).await.unwrap(), &segs[5].1[..]);
 }
 
+/// Cluster states and shard manifests are written as numbered generations: retained, read back
+/// newest first, never silently an older one, and fenced by epoch (of any size).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn manifests_are_generational_with_retention_and_fallback() {
-    let objects = test_objects("manifests");
-    let mut cfg = fast_config("n1");
-    cfg.manifest_retain = 3;
-    let store = open(&objects, &temp_dir("manifests"), cfg).await;
-    let s = shard("idxM", 1);
-    assert!(store.read_manifest("c1", &s).await.unwrap().is_none());
-    for i in 0..10i64 {
-        let m = ShardManifest { max_seq_no: i, local_checkpoint: i, mapping_version: i as u64, ..Default::default() };
-        let w = store.write_manifest("c1", &s, &m).await.unwrap();
-        assert_eq!(w.generation, i as u64 + 1);
+async fn cluster_states_and_manifests_are_generational() {
+
+    {
+        let objects = test_objects("manifests");
+        let mut cfg = fast_config("n1");
+        cfg.manifest_retain = 3;
+        let store = open(&objects, &temp_dir("manifests"), cfg).await;
+        let s = shard("idxM", 1);
+        assert!(store.read_manifest("c1", &s).await.unwrap().is_none());
+        for i in 0..10i64 {
+            let m = ShardManifest { max_seq_no: i, local_checkpoint: i, mapping_version: i as u64, ..Default::default() };
+            let w = store.write_manifest("c1", &s, &m).await.unwrap();
+            assert_eq!(w.generation, i as u64 + 1);
+        }
+        let latest = store.read_manifest("c1", &s).await.unwrap().unwrap();
+        assert_eq!((latest.generation, latest.max_seq_no), (10, 9));
+        let all = store.read_manifests("c1", &s).await.unwrap();
+        assert_eq!(all.iter().map(|m| m.generation).collect::<Vec<_>>(), vec![8, 9, 10]);
+        assert_eq!(store.stats().manifests_deleted, 7);
+        // A damaged newer generation is an error, never silently the previous one.
+        let damaged = search_store::keys::manifest_key("c1", &s, search_store::Version::new(0, 11, 0));
+        objects.put(&damaged, Bytes::from_static(b"{garbage")).await.unwrap();
+        for err in [store.read_manifest("c1", &s).await.unwrap_err(), store.recover_shard("c1", &s).await.unwrap_err(), store.read_manifests("c1", &s).await.unwrap_err()] {
+            assert!(format!("{err:#}").contains(&format!("shard manifest {damaged} is damaged")), "{err:#}");
+        }
+        assert!(store.write_manifest("c1", &s, &ShardManifest { max_seq_no: 1, local_checkpoint: 2, ..Default::default() }).await.is_err());
+        // A fresh store (another node) continues the numbering.
+        let other = open(&objects, &temp_dir("manifests-b"), fast_config("n2")).await;
+        let w = other.write_manifest("c1", &s, &ShardManifest::default()).await.unwrap();
+        assert_eq!(w.generation, 12);
+        assert_eq!(other.list_shards("c1").await.unwrap(), vec![s.clone()]);
+        objects.delete(&damaged).await.unwrap();
+        assert_eq!(store.read_manifest("c1", &s).await.unwrap().unwrap().generation, 12);
+        other.delete_shard("c1", &s).await.unwrap();
+        assert!(other.read_manifest("c1", &s).await.unwrap().is_none());
     }
-    let latest = store.read_manifest("c1", &s).await.unwrap().unwrap();
-    assert_eq!((latest.generation, latest.max_seq_no), (10, 9));
-    let all = store.read_manifests("c1", &s).await.unwrap();
-    assert_eq!(all.iter().map(|m| m.generation).collect::<Vec<_>>(), vec![8, 9, 10]);
-    assert_eq!(store.stats().manifests_deleted, 7);
-    // A damaged newer generation is an error, never silently the previous one.
-    let damaged = search_store::keys::manifest_key("c1", &s, search_store::Version::new(0, 11, 0));
-    objects.put(&damaged, Bytes::from_static(b"{garbage")).await.unwrap();
-    for err in [store.read_manifest("c1", &s).await.unwrap_err(), store.recover_shard("c1", &s).await.unwrap_err(), store.read_manifests("c1", &s).await.unwrap_err()] {
-        assert!(format!("{err:#}").contains(&format!("shard manifest {damaged} is damaged")), "{err:#}");
+
+    {
+        let objects = test_objects("state");
+        let mut cfg = fast_config("n1");
+        cfg.state_retain = 2;
+        let store = open(&objects, &temp_dir("state"), cfg).await;
+        assert!(store.read_cluster("c1").await.unwrap().is_none());
+        assert!(!store.cluster_exists("c1").await.unwrap());
+        for i in 0..5 {
+            let g = store.write_cluster("c1", &ClusterState::from_value(&serde_json::json!({"v": i})).unwrap()).await.unwrap();
+            assert_eq!(g, i + 1);
+        }
+        let s = store.read_cluster("c1").await.unwrap().unwrap();
+        assert_eq!(s.generation, 5);
+        assert_eq!(s.parse::<serde_json::Value>().unwrap()["v"], 4);
+        assert!(s.written_ms > 0);
+        assert_eq!(store.read_cluster_history("c1").await.unwrap().len(), 2);
+        assert!(store.write_cluster("c1", &ClusterState::new("nope")).await.is_err());
+        assert!(store.write_cluster("bad/name", &ClusterState::new("{}")).await.is_err());
+        store.delete_cluster("c1").await.unwrap();
+        assert!(store.read_cluster("c1").await.unwrap().is_none());
+        assert!(objects.list("search/c/c1/").await.unwrap().is_empty());
     }
-    assert!(store.write_manifest("c1", &s, &ShardManifest { max_seq_no: 1, local_checkpoint: 2, ..Default::default() }).await.is_err());
-    // A fresh store (another node) continues the numbering.
-    let other = open(&objects, &temp_dir("manifests-b"), fast_config("n2")).await;
-    let w = other.write_manifest("c1", &s, &ShardManifest::default()).await.unwrap();
-    assert_eq!(w.generation, 12);
-    assert_eq!(other.list_shards("c1").await.unwrap(), vec![s.clone()]);
-    objects.delete(&damaged).await.unwrap();
-    assert_eq!(store.read_manifest("c1", &s).await.unwrap().unwrap().generation, 12);
-    other.delete_shard("c1", &s).await.unwrap();
-    assert!(other.read_manifest("c1", &s).await.unwrap().is_none());
+
+    {
+        let objects = test_objects("big-epoch");
+        let store = open(&objects, &temp_dir("big-epoch"), fast_config("n1")).await;
+        let s = shard("idxBIG", 0);
+        for epoch in [7, 10_000_000_000_000_000, u64::MAX] {
+            store.set_epoch("big", epoch);
+            let g = store.write_cluster("big", &ClusterState::new(format!("{{\"e\":\"{epoch}\"}}"))).await.unwrap();
+            let st = store.read_cluster("big").await.unwrap().unwrap();
+            assert_eq!((st.epoch, st.generation, st.json.clone()), (epoch, g, Bytes::from(format!("{{\"e\":\"{epoch}\"}}"))));
+            let m = store.write_manifest("big", &s, &ShardManifest::default()).await.unwrap();
+            let back = store.read_manifest("big", &s).await.unwrap().unwrap();
+            assert_eq!((back.epoch, back.generation), (epoch, m.generation));
+        }
+        assert!(store.cluster_exists("big").await.unwrap());
+        assert_eq!(store.read_cluster_history("big").await.unwrap().len(), 3);
+        // An older epoch is fenced by the largest.
+        store.set_epoch("big", 10_000_000_000_000_000);
+        assert!(store.write_cluster("big", &ClusterState::new("{}")).await.unwrap_err().downcast_ref::<search_store::Fenced>().is_some());
+    }
 }
 
 /// Makes an object unreadable (local object storage): an I/O error, not a missing object.
@@ -496,70 +563,22 @@ async fn a_flush_after_delete_does_not_bring_the_shard_back() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn epochs_of_any_size_are_readable() {
-    let objects = test_objects("big-epoch");
-    let store = open(&objects, &temp_dir("big-epoch"), fast_config("n1")).await;
-    let s = shard("idxBIG", 0);
-    for epoch in [7, 10_000_000_000_000_000, u64::MAX] {
-        store.set_epoch("big", epoch);
-        let g = store.write_cluster("big", &ClusterState::new(format!("{{\"e\":\"{epoch}\"}}"))).await.unwrap();
-        let st = store.read_cluster("big").await.unwrap().unwrap();
-        assert_eq!((st.epoch, st.generation, st.json.clone()), (epoch, g, Bytes::from(format!("{{\"e\":\"{epoch}\"}}"))));
-        let m = store.write_manifest("big", &s, &ShardManifest::default()).await.unwrap();
-        let back = store.read_manifest("big", &s).await.unwrap().unwrap();
-        assert_eq!((back.epoch, back.generation), (epoch, m.generation));
-    }
-    assert!(store.cluster_exists("big").await.unwrap());
-    assert_eq!(store.read_cluster_history("big").await.unwrap().len(), 3);
-    // An older epoch is fenced by the largest.
-    store.set_epoch("big", 10_000_000_000_000_000);
-    assert!(store.write_cluster("big", &ClusterState::new("{}")).await.unwrap_err().downcast_ref::<search_store::Fenced>().is_some());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn uppercase_segment_file_names_are_cached_under_the_canonical_name() {
-    let objects = test_objects("seg-case");
-    let store = open(&objects, &temp_dir("seg-case"), fast_config("n1")).await;
-    let id = SegmentId::random();
-    let data = segment_bytes(&id, 4096);
-    let path = store.segment_path(&id).with_file_name(format!("{}.seg", id.to_hex().to_uppercase()));
-    std::fs::write(&path, &data).unwrap();
-    assert_eq!(store.upload_segment(&path).await.unwrap(), id);
-    assert!(store.is_cached(&id));
-    assert_eq!(&*store.open_segment(&id).await.unwrap(), &data[..]);
-    let st = store.stats().cache;
-    assert_eq!((st.hits, st.misses, st.files, st.used), (1, 0, 1, 4096), "{st:?}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn point_in_time_window_retains_young_manifests() {
-    let objects = test_objects("manifest-window");
-    let mut cfg = fast_config("n1");
-    cfg.manifest_retain = 1;
-    cfg.manifest_retain_ms = 60_000;
-    let store = open(&objects, &temp_dir("manifest-window"), cfg).await;
-    let s = shard("idxW", 0);
-    for _ in 0..5 {
-        store.write_manifest("c1", &s, &ShardManifest::default()).await.unwrap();
-    }
-    assert_eq!(store.read_manifests("c1", &s).await.unwrap().len(), 5);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn window_retention_keeps_the_commit_point_current_at_the_window_start() {
     let objects = test_objects("window-edge");
     let mut cfg = fast_config("n1");
     cfg.manifest_retain = 1;
     cfg.state_retain = 1;
     // Wide enough that the branch below still falls inside it on a slow (loaded, S3) run.
-    cfg.manifest_retain_ms = 3000;
+    cfg.manifest_retain_ms = 1500;
     let store = open(&objects, &temp_dir("window-edge"), cfg).await;
     let s = shard("idxE", 0);
     for g in 1..=3 {
         store.write_manifest("c1", &s, &ShardManifest { mapping_version: g, ..Default::default() }).await.unwrap();
         store.write_cluster("c1", &ClusterState::new(format!("{{\"g\":{g}}}"))).await.unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(3500)).await;
+    // Young generations are all kept, whatever `manifest_retain` says.
+    assert_eq!(store.read_manifests("c1", &s).await.unwrap().len(), 3);
+    tokio::time::sleep(Duration::from_millis(1600)).await;
     let m4 = store.write_manifest("c1", &s, &ShardManifest { mapping_version: 4, ..Default::default() }).await.unwrap();
     store.write_cluster("c1", &ClusterState::new("{\"g\":4}")).await.unwrap();
     // Generations 1 and 2 were superseded before the window started; 3 was current at its start.
@@ -572,30 +591,6 @@ async fn window_retention_keeps_the_commit_point_current_at_the_window_start() {
     let child = store.read_manifest("c1-pit", &s).await.unwrap().unwrap();
     assert_eq!(child.mapping_version, 3);
     assert_eq!(&store.read_cluster("c1-pit").await.unwrap().unwrap().json[..], b"{\"g\":3}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cluster_state_generations() {
-    let objects = test_objects("state");
-    let mut cfg = fast_config("n1");
-    cfg.state_retain = 2;
-    let store = open(&objects, &temp_dir("state"), cfg).await;
-    assert!(store.read_cluster("c1").await.unwrap().is_none());
-    assert!(!store.cluster_exists("c1").await.unwrap());
-    for i in 0..5 {
-        let g = store.write_cluster("c1", &ClusterState::from_value(&serde_json::json!({"v": i})).unwrap()).await.unwrap();
-        assert_eq!(g, i + 1);
-    }
-    let s = store.read_cluster("c1").await.unwrap().unwrap();
-    assert_eq!(s.generation, 5);
-    assert_eq!(s.parse::<serde_json::Value>().unwrap()["v"], 4);
-    assert!(s.written_ms > 0);
-    assert_eq!(store.read_cluster_history("c1").await.unwrap().len(), 2);
-    assert!(store.write_cluster("c1", &ClusterState::new("nope")).await.is_err());
-    assert!(store.write_cluster("bad/name", &ClusterState::new("{}")).await.is_err());
-    store.delete_cluster("c1").await.unwrap();
-    assert!(store.read_cluster("c1").await.unwrap().is_none());
-    assert!(objects.list("search/c/c1/").await.unwrap().is_empty());
 }
 
 /// A cluster with one shard: segments `segs`, live docs on the first one.
@@ -1476,4 +1471,124 @@ async fn pins_keep_snapshot_segments_through_merges_deletion_and_branches() {
     for st in [store, p, q] {
         st.close().await.unwrap();
     }
+}
+
+/// A reset carries everything it applies under the cluster it resets: begun, it applies at the
+/// next load even once its source is deleted (a shard the cluster deleted since comes back, one
+/// only the cluster has goes), and says so. One the cluster outgrew (written after it was recorded,
+/// by an owner that didn't see it: no clock compared) is dropped, says so, and the cluster stays
+/// as it is. Copying a cluster with a reset waiting, resetting it again, or resetting it from a
+/// source with no state is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_needs_nothing_of_its_source_and_a_stale_one_is_dropped() {
+    use search_store::{Refused, ResetOutcome};
+    let objects = test_objects("reset");
+    let mut cfg = fast_config("n1");
+    cfg.manifest_retain_ms = 3_600_000;
+    let store = open(&objects, &temp_dir("reset"), cfg).await;
+    let m = |cp: i64| ShardManifest { max_seq_no: cp, local_checkpoint: cp, ..Default::default() };
+    let refused = |e: anyhow::Error| assert!(e.downcast_ref::<Refused>().is_some(), "{e}");
+    let (a, b, c) = (shard("idxA", 0), shard("idxB", 0), shard("idxC", 0));
+    store.write_cluster("tgt", &ClusterState::new("{\"v\":\"t\"}")).await.unwrap();
+    for (s, cp) in [(&a, 5), (&b, 1), (&c, 4)] {
+        store.write_manifest("tgt", s, &m(cp)).await.unwrap();
+    }
+    store.delete_shard("tgt", &c).await.unwrap();
+    // A source that never stored a state (or whose delete removed it) gives nothing to reset to.
+    store.write_manifest("nostate", &a, &m(1)).await.unwrap();
+    refused(store.begin_reset("tgt", "nostate", None, false, |_, _| Ok(b"{}".to_vec())).await.unwrap_err());
+    store.write_cluster("src", &ClusterState::new("{\"v\":\"s\"}")).await.unwrap();
+    for (s, cp) in [(&a, 2), (&c, 3)] {
+        store.write_manifest("src", s, &m(cp)).await.unwrap();
+    }
+    let ticket = store
+        .begin_reset("tgt", "src", None, false, |t, f| {
+            assert_eq!((t, f), (&b"{\"v\":\"t\"}"[..], Some(&b"{\"v\":\"s\"}"[..])));
+            Ok(b"{\"v\":\"merged\"}".to_vec())
+        })
+        .await
+        .unwrap();
+    refused(store.branch("tgt", "copy", None).await.unwrap_err());
+    refused(store.begin_reset("tgt", "src", None, false, |_, _| Ok(b"{}".to_vec())).await.unwrap_err());
+    assert_eq!(store.reset_outcome("tgt", ticket).await.unwrap(), ResetOutcome::Pending);
+    store.delete_cluster("src").await.unwrap();
+    let st = store.load_cluster("tgt").await.unwrap().unwrap();
+    assert_eq!(&st.json[..], b"{\"v\":\"merged\"}");
+    assert_eq!(store.reset_outcome("tgt", ticket).await.unwrap(), ResetOutcome::Applied);
+    assert_eq!(store.read_manifest("tgt", &a).await.unwrap().unwrap().local_checkpoint, 2);
+    assert_eq!(store.read_manifest("tgt", &c).await.unwrap().unwrap().local_checkpoint, 3, "deleted since, back");
+    assert!(store.read_manifest("tgt", &b).await.unwrap().is_none(), "only the cluster had it");
+    assert!(!store.reset_pending("tgt").await.unwrap());
+    // Loading again changes nothing.
+    assert_eq!(&store.load_cluster("tgt").await.unwrap().unwrap().json[..], b"{\"v\":\"merged\"}");
+
+    store.write_cluster("src2", &ClusterState::new("{}")).await.unwrap();
+    store.write_manifest("src2", &a, &m(9)).await.unwrap();
+    let ticket = store.begin_reset("tgt", "src2", None, false, |_, _| Ok(b"{\"v\":\"stale\"}".to_vec())).await.unwrap();
+    // A commit point written after the reset was recorded: what the owner that wrote it served stands.
+    store.write_manifest("tgt", &a, &m(7)).await.unwrap();
+    assert_eq!(&store.load_cluster("tgt").await.unwrap().unwrap().json[..], b"{\"v\":\"merged\"}");
+    assert_eq!(store.read_manifest("tgt", &a).await.unwrap().unwrap().local_checkpoint, 7, "as it was");
+    assert!(matches!(store.reset_outcome("tgt", ticket).await.unwrap(), ResetOutcome::Dropped(_)));
+    assert!(!store.reset_pending("tgt").await.unwrap());
+
+    // A copy made while the cluster was empty (nothing stored) resets it to no indices.
+    let ticket = store
+        .begin_reset("tgt", "never-written", None, false, |_, f| {
+            assert!(f.is_none());
+            Ok(b"{\"v\":\"empty\"}".to_vec())
+        })
+        .await
+        .unwrap();
+    assert_eq!(&store.load_cluster("tgt").await.unwrap().unwrap().json[..], b"{\"v\":\"empty\"}");
+    assert_eq!(store.reset_outcome("tgt", ticket).await.unwrap(), ResetOutcome::Applied);
+    assert!(store.read_latest_manifests("tgt").await.unwrap().is_empty());
+
+    // The reset's commit points keep the branch's lineage, even with none of its shards left
+    // carrying it: what it holds of its parent counts as shared after the reset as before, and
+    // after the copy is deleted and collected; the copy's operation that was only in its
+    // write-ahead log still replays from the branch then.
+    let p = shard("idxP", 0);
+    store.write_cluster("prod", &ClusterState::new("{}")).await.unwrap();
+    let (shared, _) = make_segment(&store, 1000).await;
+    store.write_manifest("prod", &p, &ShardManifest { segments: vec![seg_ref(shared, 1000)], ..m(0) }).await.unwrap();
+    store.branch("prod", "pv", None).await.unwrap();
+    let (wal, mm, _) = recover(&store, "pv", &p).await;
+    let (own, own_data) = make_segment(&store, 2000).await;
+    store.write_manifest("pv", &p, &ShardManifest { segments: vec![seg_ref(shared, 1000), seg_ref(own, 2000)], max_seq_no: 1, local_checkpoint: 1, ..mm.clone() }).await.unwrap();
+    let lsn = wal.append(2, b"wal-only").unwrap();
+    store.wal().wait_ack(lsn).await.unwrap();
+    let before = store.cluster_usage("pv").await.unwrap().own_bytes;
+    assert_eq!(before, 2000);
+    store.branch("pv", "pv-copy", None).await.unwrap();
+    // Written after the copy: the reset discards it.
+    let (later, _) = make_segment(&store, 500).await;
+    let segments = vec![seg_ref(shared, 1000), seg_ref(own, 2000), seg_ref(later, 500)];
+    store.write_manifest("pv", &p, &ShardManifest { segments, max_seq_no: 3, local_checkpoint: 3, ..mm.clone() }).await.unwrap();
+    store.detach_shard(wal).await.unwrap();
+    // Its indices wiped since the copy: no live shard of it carries its lineage any more, which
+    // the reset takes from its catalog parent then.
+    store.delete_shard("pv", &p).await.unwrap();
+    let ticket = store.begin_reset("pv", "pv-copy", Some("prod"), false, |t, _| Ok(t.to_vec())).await.unwrap();
+    store.load_cluster("pv").await.unwrap();
+    assert_eq!(store.reset_outcome("pv", ticket).await.unwrap(), ResetOutcome::Applied);
+    assert_eq!(store.cluster_usage("pv").await.unwrap().own_bytes, before, "counted against prod, not the copy");
+    store.delete_cluster("pv-copy").await.unwrap();
+    store.collect_garbage(Duration::ZERO).await.unwrap();
+    assert_eq!(store.cluster_usage("pv").await.unwrap().own_bytes, before, "the copy's going moves nothing");
+    let (wal, mm, replayed) = recover(&store, "pv", &p).await;
+    assert_eq!(replayed, vec![(2, b"wal-only".to_vec())], "the copy's unflushed operation, its copy collected");
+    assert!(objects.exists(&own.key()).await.unwrap());
+    assert_eq!(&*store.open_segment(&own).await.unwrap(), &own_data[..]);
+    let (new, _) = make_segment(&store, 700).await;
+    let segments = [mm.segments.clone(), vec![seg_ref(new, 700)]].concat();
+    store.write_manifest("pv", &p, &ShardManifest { segments, max_seq_no: 2, local_checkpoint: 2, ..mm }).await.unwrap();
+    assert_eq!(store.cluster_usage("pv").await.unwrap().own_bytes, before + 700, "and its own writes after it");
+    store.detach_shard(wal).await.unwrap();
+    // A reset's state left without its intent (a reset that failed before recording it) goes with
+    // garbage collection.
+    let orphan = "search/c/pv/reset/1/state.zst";
+    objects.put(orphan, Bytes::from_static(b"{}")).await.unwrap();
+    store.collect_garbage(Duration::ZERO).await.unwrap();
+    assert!(!objects.exists(orphan).await.unwrap());
 }

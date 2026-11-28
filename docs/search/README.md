@@ -201,8 +201,8 @@ them (`api::Caller`):
   default repository are rolld's flags (`--search-*`), not routes. A cluster's data plane is
   unchanged: the REST port with the cluster's own credentials, which give what any tenant gets.
 
-`crates/search-control/tests/control.rs` `people_see_only_their_own_clusters` and
-`people_are_held_to_their_cluster_caps` cover it.
+`crates/search-control/tests/control.rs`
+`people_reach_only_their_own_clusters_within_their_caps` covers it.
 
 **Branches and what they inherit.** A branch starts from a copy of its parent's state, its
 recurring jobs and outside storage included. So that it never acts as its parent, a new
@@ -251,7 +251,7 @@ are then paused too (put them again to resume them).
   key works only on its own cluster, below): a page pointed at a branch, roll previews' included,
   needs a browser key of the branch's own.
 
-`a_branch_runs_none_of_its_parents_jobs` in the same file covers it.
+`a_branch_acts_as_none_of_its_parents` in the same file covers it.
 
 **IP allowlists** (Elastic Cloud's traffic filters, AWS OpenSearch Service's IP policies). A
 cluster's `ip_allowlist` lists the networks that may reach its endpoint: at most 64 entries,
@@ -348,7 +348,7 @@ applications). A web page calls a cluster directly, with no backend of its own i
   keys wakes both clusters); and it revokes the branch's copies (every one, recorded or not)
   before the branch is deleted, as it revokes its data key (a deleted cluster is restorable with
   its keys). `crates/search-control/tests/control.rs`
-  `browser_search_works_on_a_preview_branch` and rolld's
+  `browsers_search_with_browser_keys` and rolld's
   `a_search_branch_gets_browser_keys_of_its_own_for_the_previews_pages` cover it.
 - *Keys derived without a call to roll* (Algolia's `generateSecuredApiKey`, Typesense's
   `generateScopedSearchKey`, Meilisearch's tenant tokens; `search_es::xpack::security::derived`).
@@ -437,8 +437,7 @@ applications). A web page calls a cluster directly, with no backend of its own i
     derive` (for testing; the secret from `ROLL_SEARCH_SIGNING_SECRET`). One test vector
     (`crates/search-es/tests/fixtures/derived-key-vector.json`) is checked by the verifier, the
     CLI and the TypeScript helper. `crates/search-control/tests/control.rs`
-    `derived_keys_narrow_their_parent_and_die_with_it` and
-    `derived_keys_share_their_parents_rate_by_user` cover the rest.
+    `browsers_search_with_browser_keys` covers the rest.
 - *Usage and refusals per key* (Algolia's per-key usage and logs; `search_server::browser::Usage`):
   the cluster's owner counts every request a browser key makes and why one was refused: 429s by
   the bucket that held it back (`key_rate`, `address_rate`, `user_rate`, `concurrency`,
@@ -458,7 +457,7 @@ applications). A web page calls a cluster directly, with no backend of its own i
   totals, the list a `usage_24h` summary per key, the dashboard's Browser search section a
   sparkline per key, `roll search browser-keys usage <cluster> <key>` a table, and MCP
   `search_browser_key_usage`. `crates/search-control/tests/control.rs`
-  `browser_key_usage_counts_requests_and_429s_by_reason` covers it.
+  `browsers_search_with_browser_keys` covers it.
 - *A point-in-time branch takes its parent's security as it is now*, whatever key: users and their
   passwords, API keys, tokens, service tokens, roles, mappings and profiles (OpenSearch Security's
   configuration on an OpenSearch-flavor cluster) are copied from the parent's latest state into
@@ -734,10 +733,8 @@ Elasticsearch-flavor.
   with the coordinating cluster's own policy or lookup index.
 - **Left**: suggesters over several clusters.
 
-`crates/search-control/tests/control.rs` `cross_cluster_search_between_a_persons_own_clusters`,
-`a_sleeping_remote_wakes_and_a_gone_one_is_skipped`, `aggregations_across_clusters_equal_one_clusters`,
-`scroll_and_point_in_time_across_clusters`, `esql_across_clusters_answers_as_one_cluster` and
-`esql_across_clusters_reads_as_the_link_allows`, and `tests/cluster.rs`
+`crates/search-control/tests/control.rs` `cross_cluster_search_between_linked_clusters` and
+`results_across_clusters_equal_one_clusters`, and `tests/cluster.rs`
 `a_remote_on_another_node_is_searched_through_the_signed_forward` and
 `a_scroll_over_clusters_on_two_nodes_pages_through_either_front` cover it. The dashboard lists a
 cluster's remotes in its Settings (alias, cluster, `skip_unavailable`, state), and links or
@@ -943,6 +940,7 @@ origins (browser search), once they're on main.
 | DELETE | `/v1/search/clusters/{id}` | waits for running requests and for a wake in progress (which is locked out and unloaded, never left serving); the cluster leaves the list, its REST endpoint answers as for a missing cluster and its name is free at once, but its storage is kept for `--search-deleted-retention-days` (7) and billed as storage, for `restore` (0 days: removed at once); branches keep working |
 | POST | `/v1/search/clusters/{id}/restore` | a deleted cluster (by its id) back as it was within its window: data, snapshots, settings, owner, password and API keys; under its own name, else 409 and `{"name": "…"}` restores it under another (the new name is its Basic auth user, API key id suffix and host label; the password stays). Scoped like every per-cluster route (owner, admins, the operator); 404 once purged |
 | GET, POST | `/v1/search/clusters/{id}/branches` | list; branch `{name, at?}` (`at`: Unix seconds within `--search-history`) |
+| POST | `/v1/search/clusters/{id}/reset` | a branch's indices back to `{"from": "<id or name>"}`, a copy of it made without `at` (roll previews' restore points), which the caller may write (anything else 400; one the caller can't see 404, can't write 403): `from`'s indices, data streams and their aliases, or none for a copy made while the branch was empty; everything else stays the branch's own (id, name, parent, password, data key, browser keys and origins, users, API keys, templates, settings), so a key revoked since the copy stays revoked, and its `own_bytes` counts against its parent as before. `delete` on the branch, as every reset is (it discards what was written since). It runs to its end even if the request goes away. The branch is unloaded for it and refuses requests meanwhile; the reset is recorded with everything it applies kept under the branch (`from` may go afterwards) and carried out by the branch's next load, before anything reads it. **Outcome:** the answer's `reset` says what became of this reset, so read it rather than the status alone: `200` with the cluster (as `GET`) and `"reset": "applied"`; `409` with `"reset": "dropped"` (final: the branch was written meanwhile by an owner that didn't see the reset, and stays as it was); `503` with `"reset": "pending"` (recorded; its next load applies it: don't send it again). **Any other 409, 503 or 5xx isn't known to have put this reset in place: retry, and it converges** (a reset completes one pending first, so a reset recorded just before an owner died isn't applied twice over newer writes): a reset, a delete or a branch of the branch (or a delete of `from`) running; requests that don't end within 30 s; `from` changing while it's read, being deleted, or with a reset of its own pending; an earlier reset of the branch still pending that couldn't be completed; the branch moving to another node; the node shutting down; the branch's owner unreachable. A 400 is final: a wrong `from`, or a branch that never stored anything while `from` did; so is a 404 (no such branch, or a `from` the caller can't see or that is gone, as a retry after a "deleted meanwhile" 409 finds). Its `own_bytes` is counted against its catalog parent after a reset, even when none of its shards still came from the parent (its indices all deleted or remade, or an empty point put back before). A crash midway is finished by the next load |
 | POST | `/v1/search/clusters/{id}/password` | rotate; the new password is in the answer, once. From the answer on, the old one fails, also on a cluster that was waking up. `admin` at the gate, and refused (403) to a grant that can't also reveal. With a body `{"secret": {"environment", "key", "path"?, "tags"?, "project"?}, "rotate"?}` (`project` when more than one project stands for the cluster) the password is kept in roll secrets instead, written as the caller in the project whose canvas holds the cluster (their rights, the environment's protection, guardrails and the audit apply), and the answer is `{cluster, stored: {environment, path, key, version}}` with no password: it needs `reveal` on the cluster too, as the plain rotation does (a password kept where the caller may reveal it is answered); a store roll secrets would refuse (its `check_batch`: rights, names, guardrails, types, a protected environment or a folder policy that would make it a change request) is refused before anything rotates; a write that fails after the rotation is a 409 saying so, and `"rotate": false` stores the current password without rotating again. Not for a branch (its parent's password is the one to keep). |
 | POST | `/v1/search/clusters/{id}/unload` | sleep now (`{"unloaded": false}` while requests run) |
 | GET | `/v1/search/clusters/{id}/indices` | `_cat/indices` as JSON numbers: health, status, shards, docs, sizes; docs and sizes of open indices come from the engine (as `_stats` reports them: Lucene documents, nested ones included, unflushed writes included). Wakes the cluster |
@@ -975,7 +973,12 @@ origins (browser search), once they're on main.
 | POST | `/v1/search/clusters/{id}/query_rules/{ruleset}/test` | `POST _query_rules/<ruleset>/_test` `{match_criteria}`: the rules that match |
 | POST | `/v1/search/clusters/{id}/indices/{index}/refresh` | `POST /<index>/_refresh` |
 | POST | `/v1/search/clusters/{id}/indices/{index}/analyze` | `POST /<index>/_analyze` (a read) |
-| POST | `/v1/search/clusters/{id}/indices/{index}/evaluate` | Offline relevance evaluation ([relevance-experiments.md](relevance-experiments.md), section 1): `{judgments: [{query, ratings: [{_id, rating, _index?}]}], configurations: [{name, request | template, query_param?}], metric?}`, one or two configurations, each a search body with `{{query}}` where each judged query goes (`request`), a search template (`template`: `{id}` or `{source}`, with `params`; the query goes in `query_param`, by default `query`), or a search application's own (`application`, evaluated on the application's name: each query rendered by its `_render_query` with `query_param` `query_string` unless said, and `variant: {experiment, variant}` puts that variant's params over it, so an A/B variant is scored before it takes traffic; a variant with a template of its own is a `template` configuration), up to 500 queries of 200 ratings (a rating's `_index` defaults to `{index}`; for a pattern or list each names its own, and for an alias each names its concrete index), `metric` one of `_rank_eval`'s (nDCG@10 by default). Each configuration is one `_rank_eval` on the index, run as the index's routes run. Answers `{metric, queries, configurations: [{name, score, failed, queries: [{query, score, unrated, failure?}]}], comparison?}`, with two the second against the first: `{baseline, candidate, difference, better, worse, unchanged, better_queries, worse_queries}` (50 each, the largest change first). A configuration the cluster refuses answers the cluster's error. A read |
+| POST | `/v1/search/clusters/{id}/indices/{index}/evaluate` | Offline relevance evaluation ([relevance-experiments.md](relevance-experiments.md), section 1): `{judgments: [{query, ratings: [{_id, rating, _index?}]}] | judgments_list, configurations: [{name, request | template, query_param?}], metric?}`, one or two configurations, each a search body with `{{query}}` where each judged query goes (`request`), a search template (`template`: `{id}` or `{source}`, with `params`; the query goes in `query_param`, by default `query`), or a search application's own (`application`, evaluated on the application's name: each query rendered by its `_render_query` with `query_param` `query_string` unless said, and `variant: {experiment, variant}` puts that variant's params over it, so an A/B variant is scored before it takes traffic; a variant with a template of its own is a `template` configuration), up to 500 queries of 200 ratings (a rating's `_index` defaults to `{index}`; for a pattern or list each names its own, and for an alias each names its concrete index), `metric` one of `_rank_eval`'s (nDCG@10 by default). `judgments_list` names a stored list (below), read from its index, so the caller's grant must read `roll-judgments-<name>` too. Each configuration is one `_rank_eval` on the index, run as the index's routes run. Answers `{metric, queries, configurations: [{name, score, failed, queries: [{query, score, unrated, failure?}]}], comparison?}`, with two the second against the first: `{baseline, candidate, difference, better, worse, unchanged, better_queries, worse_queries}` (50 each, the largest change first). A configuration the cluster refuses answers the cluster's error. A read |
+| GET | `/v1/search/clusters/{id}/judgments` | The cluster's judgment lists ([relevance-experiments.md](relevance-experiments.md), section 1): `{lists: [{name, index, source, queries, ratings, built_at}]}`. A list is an ordinary index, `roll-judgments-<name>` (one shard; a document per rating `{key, query, index?, doc_id, rating, source}`, `_id` a hash of query, index and document; its mapping's `_meta.roll_judgments` marks it and says how it was built), so it branches, snapshots, restores and exports with the cluster. The list routes name no index: they're for a grant on the whole cluster. A read |
+| GET | `/v1/search/clusters/{id}/judgments/{name}` | One list: `{name, index, meta, judgments}`, `judgments` in `evaluate`'s shape (sorted by query, then document). A document that isn't a rating (the index is the owner's, so anything may be written into it) answers 400 naming it, and a list holding a different number of ratings than it was written with (`_meta.roll_judgments.ratings`: being replaced right now, or a write that stopped partway) answers 409. A read |
+| PUT | `/v1/search/clusters/{id}/judgments/{name}` | Makes or replaces list `name` (1 to 64 of `a-z0-9_-`): `{judgments, source?}` (`manual`, the default, or `import`), up to 500 queries of 200 ratings; a repeated rating keeps the last. An existing list's index is deleted and made again, so replacing a list needs only write, as replacing a synonyms set does (deleting one needs delete); an index of that name that isn't a list is refused (409). Answers `{name, index, source, queries, ratings}`. A write |
+| DELETE | `/v1/search/clusters/{id}/judgments/{name}` | Deletes the list's index (404 for no such list, 409 for an index that isn't one). A delete |
+| POST | `/v1/search/clusters/{id}/judgments/{name}/_from_clicks` | Makes or replaces list `name` from an index's click analytics: `{index, min_searches?, max_rank?, days?}` (defaults 10, 20, 30; `min_searches` at least 5). CTR at each position is its clicks over its impressions over every cell kept for the window (the most searched queries') (the daily ring, plus what the owner counted since the last pass); each document shown for a query with at least `min_searches` searches is rated its clicks over Σ impressions × CTR(position) (COEC, as OpenSearch's `UBI_JUDGMENT` rates it, three decimals) in `coec`, graded 0 to 3 in `rating` (0 without a click, else COEC rounded up: any click is some evidence of relevance, and 1 means "clicked, below what its position expects"), with `searches`, `impressions`, `clicks` and `expected_clicks` beside it and no `index` (it's about the document whichever copy is evaluated: a reindexed `-v2`, an alias), `source: clicks`, and the window in `_meta.roll_judgments.clicks`. 400 for an index without analytics on, or when no query qualifies. A write |
 | POST | `/v1/search/clusters/{id}/indices/{index}/search` | `POST /<index>/_search` (reads take index expressions: `logs-*`, `a,b`) |
 | POST | `/v1/search/clusters/{id}/indices/{index}/docs` | `POST /<index>/_doc`: index a document under a new id |
 | GET, PUT, DELETE | `/v1/search/clusters/{id}/indices/{index}/docs/{doc}` | `/<index>/_doc/<id>` |
@@ -1005,7 +1008,7 @@ documents or fields the direct shard reads give way to searches, which apply the
 level security covers every read path a field's content or name can come out of: `_source`
 (hits, gets, inner hits), `fields`, scripts' `params._source` and `doc` (script fields, runtime
 fields, sort scripts), term vectors, field caps and mappings (`control.rs`
-`field_security_hides_a_field_on_every_read_path`, 22 requests and 3 listings). They answer with Elasticsearch's own status and body, and pass the query string through
+`reads_beyond_the_request_take_the_callers_privileges`, 22 requests and 3 listings). They answer with Elasticsearch's own status and body, and pass the query string through
 (`refresh`, `routing`, `size`, …). A write names exactly one index; a name starting with `_` is
 refused (those are Elasticsearch's own APIs: use the console). Bodies may be up to the cluster's
 `max_body_mb`.
@@ -1112,7 +1115,7 @@ and in the dashboard (Settings → Audit log: a table filtered by time and event
   string or request body. A failed login names the user only when Basic credentials gave one.
   Changes are built field by field (a user's `has_password`, a grant's `has_password`), never by
   copying the body. OpenSearch's `log_request_body`, `write_log_diffs` and headers are accepted
-  and never acted on. `control.rs` `audit_entries_hold_no_secrets` looks for every credential and
+  and never acted on. `control.rs` `the_audit_log_records_what_matters_for_security` looks for every credential and
   marker of its requests in the answered and the stored entries.
 - **Storage:** object storage next to the cluster's data
   (`search/c/<cluster>/audit/<first ms>-<last ms>-<token>.ndjson.zst`). A node batches a
@@ -1178,6 +1181,17 @@ query-rule editors prefilled with it (`query, ` as a rule; an `exact` `query_str
   client has them, which give the click's position). The event is still indexed into the
   collection's data stream as Elasticsearch does; a click on an index with analytics on also counts
   toward its query's click-through and average position.
+- **Shown and clicked by position**, for judgments from clicks
+  ([relevance-experiments.md](relevance-experiments.md), section 1): a search that records counts an
+  impression for each of its first 20 hits by 1-based position (`from` included), in the hit's own
+  index's bucket (a `search_after` page counts none), and a `search_click` naming a document
+  counts on that document's cell at its position (without one, where the hour showed it most),
+  only on a cell a search made, in that hour or the one before, and never past its impressions: a
+  click alone (a browser key's visitor making ids up) makes no cell and raises no rating. Cells are `(query, document id,
+  position) → (impressions, clicks)`, only for queries the bucket's top list holds (a query the list
+  evicts takes its cells with it), at most 32 a query (document ids over 512 bytes aren't counted;
+  each cell counts its id and 48 bytes toward the 4 MiB between passes).
+  The daily ring keeps them for its 100 most searched queries a day; the hourly ring keeps none.
 - **Aggregated in place.** Each index keeps one bucket per hour: exact totals and two bounded
   heavy-hitter lists (Space-Saving: 256 queries and 128 no-result queries per hour on the node; a
   query searched more than `searches / 256` times in the hour is always kept). The 60 s metering
@@ -1206,7 +1220,18 @@ query-rule editors prefilled with it (`query, ` as a rule; an `exact` `query_str
   query rows also count `roll_conversion` events (`conversions`, `conversion_rate`, `value`).
 
 **Privacy.** No `Authorization` header, credential, API key or document body is ever recorded:
-the only header read is `X-Roll-Search-Query`, and only a query's text, counted, is kept. Query
+the only header read is `X-Roll-Search-Query`, and only a query's text, counted, is kept. The
+position cells add document ids and counts beside the query text, never a user, session or
+address: the click event's `user` and `session` are not read for them, so a judgment list built
+from clicks (`…/judgments/{name}/_from_clicks`) holds counts per query and document, only for
+queries with at least `min_searches` searches (10 by default), and nothing that names a person.
+The cells follow the rest exactly (the same opt-in, the same 30 days, deleted with it), and so do
+the lists built from them: the metering pass that deletes an index's analytics deletes the lists
+built from that index (its name and uuid are in the list's `_meta`), and a list built from clicks
+expires 30 days after its window ends unless the owner saves it again as `manual` or `import`
+(then it's theirs, like any list). `min_searches` is at least 5. This keeps one person's unusual
+searches out of a list; it is not an anonymity guarantee (a query searched by five people is still
+their text, and a small site's visitors may be few). Query
 text is kept only aggregated as above, only while the index has analytics on, and for at most 30
 days. Turning it off (or deleting the index, or replacing it with another of the same name)
 deletes everything kept for it: reads stop showing it at once, the node drops what it holds, and
@@ -1380,23 +1405,37 @@ filtered listing; and the auth matrix's probe of storage's nested route (also br
 
 Ranked; the top item is in progress. Updated as work lands (the watchdog reads this list).
 
-Working order (2026-11-27, afternoon). Work in review or fixing first:
-- `ent-search` back to its minimum: #1084's API-time write check on connectors (fix in
-  progress);
-- item 32's branch reset (#1149, its third round: a dropped request's lock-out, clock-free
-  staleness);
-- item 30's read-only ES|QL (#1111, its third round in re-check);
-- item 14's semantic search on OpenSearch-flavor clusters (#1165, its second round in re-check);
-- item 11's RAG sanitizer, redesigned in its fifth round (#1068);
-- item 1's OpenSearch links (#1127, in re-check);
-- item 15's judgment lists, lists from clicks and OpenSearch's Search Relevance Workbench (#1189,
-  #1194, #1207, in review).
+Working order (2026-11-28). Work in review or fixing first:
+- item 32's branch reset (#1149, fourth round: a branch's lineage kept durably, so `own_bytes`
+  holds after its indices were recreated; roll previews' restore points wait on it);
+- item 1's OpenSearch links (#1127, third round: one parse of remote expressions, so a `-alias:`
+  exclusion is authorized as searched; the real index name on every target);
+- item 30's read-only ES|QL (#1111, third round: filtered aliases next to a wildcard or behind a
+  `::data` selector);
+- item 14's semantic search on OpenSearch-flavor clusters (#1165: approved; small fixes, then it
+  lands);
+- item 11's RAG sanitizer (#1068, fifth round: bare domains, entity-decoding clients, multi-turn
+  history);
+- item 18's health alerts (#1211, first round: fenced deliveries off the metering pass, a webhook
+  target's secret catalogued as reveal; Discord channels tied to their server landed in #1256);
+- item 15's judgment lists, lists from clicks and the Search Relevance Workbench (#1189, #1194,
+  #1207, #1235, first round: the Workbench reads as the caller, experiments pin their cluster,
+  clicks count only where shown).
 
 Then:
-- item 33's second slice (saved searches, surrounding documents, a field's chart; in its gate);
-- item 18's health alerts (in progress);
-- item 16 (cold start at size: one deciding A/B, in progress);
-- item 18's OTLP traces and metrics (the top open item).
+- item 18's OTLP metrics (#1265, in review), then OTLP over gRPC;
+- item 33's second slice (saved searches, surrounding documents, a field's chart);
+- item 18's `_plugins/_alerting` on OpenSearch-flavor clusters;
+- item 15: judgment-list routes classified by the list's index (`_from_clicks` then needs read on
+  its body index);
+- item 16 (cold start at size): download scheduling alone doesn't keep the win (first write
+  505 → 797 ms at load 120); the lazy-sections build on `feature/search-cold-start-at-size` is
+  rerun under one load before deciding.
+
+Landed 2026-11-27 (evening) and 28: lighter tests (#1245, #1255, #1260, #1262: 2,295 → 2,134
+tests, `rust (search)` on GitHub 44-56 → 31-39 s, its test step 38 → 11-16 s, `--unit` no longer
+runs other products' rolld and CLI tests); OTLP traces (#1236); connector APIs need only
+`manage_connector` again (#1227); cold start at size, measured (#1214).
 Landed 2026-11-26: the PIT and caches fix (#1021), a cluster's admin password kept in roll
 secrets and the MCP sweep's person flow (#1097), Terraform for synonyms sets and rulesets
 (#1071), inference endpoints from a secret answered redacted and limited to `api_key` services
@@ -1780,7 +1819,10 @@ deterministic (#396).
    `roll search index evaluate` for CI, `search_evaluate`, the Relevance tab's Evaluate); a
    search application's template and its experiment's variants scored the same way landed in
    #1163. Next: judgment lists kept as indices, built from clicks, and OpenSearch's Search
-   Relevance Workbench (in progress). Left: the `roll_` rule types and
+   Relevance Workbench (in progress). Then: classify the judgment-list routes by the list's
+   index (`roll-judgments-<name>`) instead of the whole cluster, so a grant limited to some
+   indices can manage its lists; `_from_clicks` then needs read on its body's `index` too,
+   through `OtherIndex`. Left: the `roll_` rule types and
    dynamic re-ranking.
 16. **Cold start at size**: the 19.8 ms cold start is a 50k-document index from local cache.
    Measured at 1M documents (docs/benchmarks/search.md, "Cold start at size"): a wake from the
@@ -1789,7 +1831,10 @@ deterministic (#396).
    downloaded before the first query because what a shard reads at open is spread over every part
    of every segment. Making doc values and points lazy, fetching waited-for ranges exactly and
    holding bulk downloads during the wake took 18% off the first query (48% off the first write):
-   kept out for now. Left: the same on S3 and for 10 and 50 GB indices, p99, Graviton, and the
+   kept out for now. Holding bulk downloads during the wake on its own, without lazy sections,
+   doesn't keep the win: at load 120, first query 425 → 439 ms and first write 505 → 797 ms
+   (opening segments got faster, WAL replay waited behind the held downloads). Left: the
+   lazy-sections build rerun under the same load as its base, then the same on S3 and for 10 and 50 GB indices, p99, Graviton, and the
    first query's own ranges after a short wake.
 17. **Private networking and customer keys** (design in
    [private-networking.md](private-networking.md); Elastic Cloud PrivateLink traffic filters and BYOK,
@@ -1809,8 +1854,8 @@ deterministic (#396).
      enforced, as Elasticsearch and OpenSearch do, on every create (explicit, auto-create, a data
      stream's backing index, rollover), on opening closed indices, and on restore, resize and
      downsample targets, so an `otel` key can't add data streams past it.
-   - OTLP metrics and OTLP over gRPC. Traces are in review (`feature/search-otlp-traces`: spans into
-     `traces-*.otel-*`, their events as log lines, on the logs intake's machinery).
+   - OTLP over gRPC. Traces landed in #1236 (spans into `traces-*.otel-*`, their events as log
+     lines); metrics are in review (#1265: data points into `metrics-*.otel-*`).
    - `_plugins/_alerting` on OpenSearch-flavor clusters.
    - Visualizations.
 19. **Vector search's footprint** (docs/benchmarks/search.md, "Vector search": 1M × 384 against
@@ -2032,8 +2077,9 @@ deterministic (#396).
    SIGKILL) is the shared lease TTL (`ClusterConfig::lease_ttl`, 10 s: redis 10.4, nosql 10.6 in
    the same run) plus ~1 s to load the cluster from S3 and replay its WAL. Search's part is the
    load; the TTL is roll cloud's fleet-wide choice.
-28. **CI**: the merge gate runs `search-codec`'s lib tests (`rust (search)`, 54 s on PR #29 with
-   main's cache: under the minute, no room for another crate). Test gaps a read-only analysis found on 2026-11-22
+28. **CI**: the merge gate runs `search-codec`'s lib tests (`rust (search)`, 31-39 s on main
+   since the test cut of 2026-11-28, its test step 11-16 s; about 20 s of the job is checkout,
+   toolchain and cache, shared by every job). Test gaps a read-only analysis found on 2026-11-22
    (main at d9aecc990), ranked; each test goes in `test:search`, not the merge gate (all landed, each
    failing against its guarded line: (1) with the egress fix in #771, 0d6daf6cc; (2), (3), (4), (7)
    and (8) in #768, 1c2b5e62c; (5), (6), (9), (10), (11) and the unused e2e file's removal in
@@ -2058,8 +2104,8 @@ deterministic (#396).
    `previews/data.rs`'s `a_masked_search_branch_shows_no_original_value` (a text field and its
    `.keyword`, an address in an array of objects, a dotted key, an index `logs.2024`: none in
    `_source`, `_terms_enum` or a terms aggregation on the branch), `tests/secrets.rs`'s
-   `an_apps_search_link_is_narrowed_and_unlinking_revokes_it` (and the drain's key revoked with the
-   drain) and `a_repository_key_follows_rotation_and_a_branch_gets_no_protected_key`, and
+   `an_apps_drain_appends_to_its_own_search_data_stream` (a service's narrowed link, and the
+   drain's key revoked with the drain) and `a_repository_key_follows_rotation_and_a_branch_gets_no_protected_key`, and
    `tests/auth.rs`'s `mcp_search_with_a_project_token`. (`search-store`'s mass-recovery
    WAL test flaked on a loaded host: a replay counted itself in the shared replay cache only
    after listing, so one could finish and empty it while the others listed; it now counts first.
@@ -2226,3 +2272,10 @@ deterministic (#396).
    documents (`search_after` both ways on the time field), a field's chart (top values, or a
    histogram over the query and range) with whole-range statistics where they're cheap, and
    timestamps in the viewer's zone.
+34. **Cross-cluster replication** (Elastic's follower indices, `_ccr`; OpenSearch's
+   `_plugins/_replication`; compatibility.md lists it as none): disaster recovery in another
+   region, and read-only copies near readers. roll can make a follower cheap: segments are already
+   in object storage and branches share them by key, so a follower in the same object store reads
+   the leader's segments and replays only its WAL tail, with no copy of the data. Design first: the
+   follower's lag and fencing on the fleet, a follower in another region's object store (copies
+   segments once), auto-follow patterns, pause and resume, and promotion when the leader is lost.

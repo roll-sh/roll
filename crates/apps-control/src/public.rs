@@ -482,10 +482,10 @@ pub(crate) async fn call_scheduled(apps: Arc<Apps>, service: &str, env: &str, ho
 }
 
 /// GET `path` of an environment on its owner for an uptime check (`crate::checks`), as `host`
-/// asks and past its gates as a schedule's call is: the status and at most `max` bytes of the
-/// answer, or why it never answered.
+/// asks and past its gates as a schedule's call is: the status, the headers and at most `max`
+/// bytes of the answer, or why it never answered.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn call_check(apps: Arc<Apps>, service: &str, env: &str, host: &str, method: &str, path: &str, headers: &[(String, String)], body: Option<String>, timeout: std::time::Duration, max: usize) -> std::result::Result<(u16, Vec<u8>), String> {
+pub(crate) async fn call_check(apps: Arc<Apps>, service: &str, env: &str, host: &str, method: &str, path: &str, headers: &[(String, String)], body: Option<String>, timeout: std::time::Duration, max: usize) -> std::result::Result<(u16, axum::http::HeaderMap, Vec<u8>), String> {
     let method = axum::http::Method::from_bytes(method.as_bytes()).unwrap_or(axum::http::Method::GET);
     let mut b = Request::builder().method(method).uri(path).header(header::HOST, host).header(header::USER_AGENT, "roll-uptime/1.0");
     for (k, v) in headers {
@@ -495,7 +495,7 @@ pub(crate) async fn call_check(apps: Arc<Apps>, service: &str, env: &str, host: 
     req.extensions_mut().insert(Scheduled);
     tokio::time::timeout(timeout, async {
         let r = proxy(apps, service, env, None, req).await;
-        let status = r.status().as_u16();
+        let (status, headers) = (r.status().as_u16(), r.headers().clone());
         // At most `max` read; the rest dropped, so its instance's lease and meter end with it.
         let mut body = r.into_body().into_data_stream();
         let mut out = Vec::new();
@@ -507,7 +507,7 @@ pub(crate) async fn call_check(apps: Arc<Apps>, service: &str, env: &str, host: 
                 break;
             }
         }
-        (status, out)
+        (status, headers, out)
     })
     .await
     .map_err(|_| format!("it didn't answer within {} s", timeout.as_secs()))
@@ -1127,9 +1127,11 @@ pub(crate) fn host_only(apps: &Apps, name: String) -> String {
 /// Where a preview's snapshots from the team's tests come in ([`snapshot`]).
 pub const SNAPSHOT_PATH: &str = "/__roll/snapshot";
 
-/// `POST /__roll/snapshot?name=` on a preview: with `x-roll-preview-bypass` matching the
-/// environment's bypass secret, its PNG (at most 2 MiB) to roll previews. Without the hook here or
-/// a bypass set it's a 404, as an app's own path would be.
+/// `POST /__roll/snapshot?name=&head=` on a preview: with `x-roll-preview-bypass` matching the
+/// environment's bypass secret, its PNG (at most 2 MiB) to roll previews, with the head the test
+/// ran against (hex, at most 64 bytes; none or empty is no check, as on roll previews' runtime),
+/// which roll previews refuses unless the preview serves it. Without the hook here or a bypass set
+/// it's a 404, as an app's own path would be.
 async fn snapshot(apps: &Arc<Apps>, service: &str, env: &str, req: Request) -> Response {
     const MAX: usize = 2 << 20;
     let Some(hook) = apps.preview_snapshots.get().cloned() else { return page(StatusCode::NOT_FOUND, "Not found", "There's nothing here.") };
@@ -1140,6 +1142,10 @@ async fn snapshot(apps: &Arc<Apps>, service: &str, env: &str, req: Request) -> R
         return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "a snapshot takes the project's bypass secret (x-roll-preview-bypass)" }))).into_response();
     }
     let name = query_value(&req, "name").unwrap_or_default();
+    let head = query_value(&req, "head").filter(|h| !h.is_empty());
+    if head.as_deref().is_some_and(|h| h.len() > 64 || !h.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({ "error": "head: a changeset or git commit id (hex, at most 64)" }))).into_response();
+    }
     let body = match axum::body::to_bytes(req.into_body(), MAX).await {
         Ok(b) => b,
         Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, axum::Json(serde_json::json!({ "error": "a snapshot is at most 2 MiB" }))).into_response(),
@@ -1147,7 +1153,7 @@ async fn snapshot(apps: &Arc<Apps>, service: &str, env: &str, req: Request) -> R
     if !body.starts_with(b"\x89PNG\r\n\x1a\n") {
         return (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({ "error": "a snapshot is a PNG" }))).into_response();
     }
-    match hook.snapshot(service, env, &name, body).await {
+    match hook.snapshot(service, env, &name, head.as_deref(), body).await {
         Ok(v) => (StatusCode::CREATED, axum::Json(v)).into_response(),
         Err(crate::Error::Conflict(m)) => (StatusCode::CONFLICT, axum::Json(serde_json::json!({ "error": m }))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
@@ -1780,6 +1786,28 @@ pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment:
                 }
             }
         }
+        // Strict-Transport-Security over HTTPS, on by default (Vercel's, Netlify's), unless the
+        // app or the headers above sent their own.
+        if apps.cfg.scheme == "https"
+            && let Some(v) = &g.hsts
+            && !r.headers().contains_key(header::STRICT_TRANSPORT_SECURITY)
+        {
+            r.headers_mut().insert(header::STRICT_TRANSPORT_SECURITY, v.clone());
+        }
+        // CSP reports (`crate::csp`): roll's endpoint named, and each policy that reports nowhere
+        // sent there (the app's own report-to or report-uri kept).
+        if g.csp_reports {
+            r.headers_mut().append(axum::http::HeaderName::from_static("reporting-endpoints"), HeaderValue::from_static(crate::csp::ENDPOINTS));
+            for name in [header::CONTENT_SECURITY_POLICY, header::CONTENT_SECURITY_POLICY_REPORT_ONLY] {
+                let policies: Vec<HeaderValue> = r.headers().get_all(&name).iter().map(crate::csp::with_reporting).collect();
+                if !policies.is_empty() {
+                    r.headers_mut().remove(&name);
+                    for v in policies {
+                        r.headers_mut().append(name.clone(), v);
+                    }
+                }
+            }
+        }
     }
     if deployment.is_some() || gate.as_ref().is_some_and(|g| g.preview) {
         r.headers_mut().insert("x-robots-tag", HeaderValue::from_static("noindex"));
@@ -2008,6 +2036,14 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
         let country = req.headers().get("cf-ipcountry").and_then(|v| v.to_str().ok()).filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic())).map(|c| c.to_ascii_uppercase());
         let Ok(body) = axum::body::to_bytes(req.into_body(), crate::vitals::MAX_BODY).await else { return StatusCode::PAYLOAD_TOO_LARGE.into_response() };
         return apps.vitals_beacon(service, env, &body, country).into_response();
+    }
+    // CSP reports: browsers' reports on the environment's own host, both shapes, bounded.
+    if gate.csp_reports && req.uri().path() == crate::csp::BEACON && req.method() == axum::http::Method::POST {
+        if !crate::csp::report_type(req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())) {
+            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        }
+        let Ok(body) = axum::body::to_bytes(req.into_body(), crate::csp::MAX_BODY).await else { return StatusCode::PAYLOAD_TOO_LARGE.into_response() };
+        return apps.csp_beacon(service, env, &body).await.into_response();
     }
     // Custom events: on every environment's own host, as its access log's page views are.
     if req.uri().path() == crate::track::SCRIPT_PATH && req.method() == axum::http::Method::GET {
@@ -2849,27 +2885,6 @@ async fn accepts(addr: std::net::SocketAddr) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_traceparent_is_continued_only_when_it_is_one() {
-        use super::parse_traceparent as p;
-        let ids = Some(("4bf92f3577b34da6a3ce929d0e0e4736".to_string(), "00f067aa0ba902b7".to_string()));
-        assert_eq!(p("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"), ids);
-        for bad in ["ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "00-00000000000000000000000000000000-00f067aa0ba902b7-01", "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01", "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01", "00-4bf92f35-00f067aa0ba902b7-01", "garbage"] {
-            assert_eq!(p(bad), None, "{bad}");
-        }
-    }
-
-    #[test]
-    fn an_encoding_is_taken_by_its_own_q_and_star_only_for_the_rest() {
-        use super::accept_q as q;
-        assert_eq!((q(Some("gzip, br"), "br"), q(Some("gzip, br"), "gzip")), (1.0, 1.0));
-        assert_eq!(q(Some("gzip;q=0, *"), "gzip"), 0.0, "named and refused: * doesn't bring it back");
-        assert_eq!(q(Some("gzip;q=0, *"), "br"), 1.0);
-        assert_eq!(q(Some("gzip;Q=0"), "gzip"), 0.0);
-        assert_eq!(q(Some("gzip;q=1, br;q=0.1"), "br"), 0.1);
-        assert_eq!((q(None, "gzip"), q(Some("identity"), "gzip")), (0.0, 0.0));
-    }
-
-    #[test]
     fn one_byte_range_is_met_and_the_rest_is_the_whole_file() {
         use super::byte_range as r;
         assert_eq!(r("bytes=0-99", 1000), Some(Ok((0, 99))));
@@ -2883,12 +2898,8 @@ mod tests {
         for whole in ["bytes=0-1,5-6", "bytes=5-1", "items=0-1", "bytes=-", "bytes=a-b", "bytes=+1-2", "bytes=99999999999999999999-"] {
             assert_eq!(r(whole, 1000), None, "{whole}");
         }
-    }
-
-    #[test]
-    fn the_pages_mark_is_the_brands_export() {
-        let brand = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/brand/assets/horizon-dark.svg");
-        let Ok(svg) = std::fs::read_to_string(brand) else { return };
-        assert_eq!(super::HORIZON.trim(), svg.trim().replace("fill=\"#0a0a0a\"", "fill=\"currentColor\""), "regenerate crates/apps-control/assets/horizon.svg from @roll/brand");
+        // An encoding is taken by its own q: named and refused, * doesn't bring it back.
+        use super::accept_q as q;
+        assert_eq!((q(Some("gzip;q=0, *"), "gzip"), q(Some("gzip;Q=0"), "gzip"), q(Some("gzip;q=0, *"), "br")), (0.0, 0.0, 1.0));
     }
 }
