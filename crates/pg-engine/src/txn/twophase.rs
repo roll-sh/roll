@@ -343,6 +343,8 @@ impl crate::txn::TxnState {
     /// as PREPARE does: PreCommit_CheckForSerializationFailure, and REPEATABLE READ /
     /// SERIALIZABLE's check that no write of it was overtaken by a concurrent commit.
     pub fn prepare_checks(&mut self) -> Result<()> {
+        // (A table's rewrite, `storage::rewrite`, goes in with a commit of this process alone.)
+        self.rewrite = None;
         // (Compact locks are recorded and moved as the rest: `expand_compact_locks`.)
         self.expand_compact_locks();
         if self.sxact

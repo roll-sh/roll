@@ -287,7 +287,6 @@ impl Rewrite {
             store: self.store.clone(),
             start: std::mem::take(&mut self.start),
             end: std::mem::take(&mut self.end),
-            snap: self.snap,
             base: std::mem::take(&mut self.base),
             outputs: std::mem::take(&mut self.outputs),
             deleted: self.gone,
@@ -325,7 +324,6 @@ pub struct Prepared {
     store: Arc<Store>,
     start: Vec<u8>,
     end: Vec<u8>,
-    snap: u64,
     base: Vec<(u64, Option<u64>)>,
     outputs: Vec<SstMeta>,
     /// The rows the statement deleted: as many deletions its commit holds in the range.
@@ -373,7 +371,7 @@ impl Pending {
 enum Ready {
     /// Its files go in now.
     Now,
-    /// Not yet: the commit's deletions aren't in L0 yet, or a snapshot from before it is held.
+    /// Not yet: the commit's deletions aren't in L0 yet.
     Later,
     /// Never: something changed under it.
     Never,
@@ -422,8 +420,13 @@ impl Store {
                     Ok(()) => {
                         INSTALLED.fetch_add(1, Ordering::Relaxed);
                     }
-                    // (Its files are no part of the store: dropped with it.)
-                    Err(e) => result = Err(e),
+                    // (Its files stay where they are, as a failed compaction's: a manifest
+                    // whose write failed may still name them. The next open removes them
+                    // if not.)
+                    Err(e) => {
+                        p.prepared.outputs.clear();
+                        result = Err(e);
+                    }
                 },
             }
         }
@@ -454,10 +457,10 @@ impl Store {
             return Ready::Never;
         }
         // (A snapshot from before the commit reads the rows it deleted and the versions the
-        // files leave out. The compaction this one is part of then merges the base, and the
-        // rewrite goes at the next look.)
+        // files leave out. Not waited for past `maybe_compact`'s wait: the compaction then
+        // merges the base as it would have.)
         if self.gc_horizon() < p.commit_ts {
-            return Ready::Later;
+            return Ready::Never;
         }
         // (L1's files don't overlap: its others in the range, a load's run past the base's
         // last row, lie apart from the new ones.)

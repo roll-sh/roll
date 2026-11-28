@@ -2628,14 +2628,26 @@ impl Store {
     /// versions no snapshot can see; or when L0 holds only small files whose keys are in small
     /// L1 files, for little (`small_bytes`).
     pub fn maybe_compact(&self) -> Result<()> {
+        // A statement's rewrite of its table (`rewrite`) goes in first, in the place of the
+        // files its deletions' compaction would merge: after the same wait for its commit's
+        // own snapshot, and whether or not a compaction is due.
+        if self.rewrites_wait() {
+            let (newest, before) = self.view.with(|v| {
+                let newest = v.l0.iter().map(|s| s.meta.max_ts).max().unwrap_or(0);
+                (newest, v.l0.iter().map(|s| s.meta.max_ts).filter(|&t| t < newest).max().unwrap_or(0))
+            });
+            self.wait_unpinned(newest, before);
+            let _g = self.bg.lock();
+            if !self.closed.load(Ordering::Acquire) {
+                self.install_rewrites()?;
+            }
+        }
         let (n, bytes, newest, before) = self.view.with(|v| {
             let newest = v.l0.iter().map(|s| s.meta.max_ts).max().unwrap_or(0);
             let before = v.l0.iter().map(|s| s.meta.max_ts).filter(|&t| t < newest).max().unwrap_or(0);
             (v.l0.len(), v.l0.iter().map(|s| s.meta.size).sum::<u64>(), newest, before)
         });
-        // (Or a statement's rewrite of its table waits to go in, `rewrite`: in the place of
-        // what its deletions' compaction would write.)
-        if n >= self.opts.l0_compaction_trigger || self.rewrites_wait() || self.view.with(|v| deletions_due(&v.l0, &v.l1)) {
+        if n >= self.opts.l0_compaction_trigger || self.view.with(|v| deletions_due(&v.l0, &v.l1)) {
             self.wait_unpinned(newest, before);
             return self.compact();
         }
