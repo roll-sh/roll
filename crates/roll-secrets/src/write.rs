@@ -587,6 +587,13 @@ fn change_event(writes: &[Write<'_>], via: Via, seq: i64, row_keys: &[String], a
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env: &EnvRow, items: &[Item], via: Via, message: &str, caller: &Caller, now: i64) -> Result<(Change, Vec<ItemDiff>)> {
+    apply_approved(c, dek, mac, env, items, via, message, caller, now, &BTreeMap::new())
+}
+
+/// [`apply`] for an approved change request: `admins` names, by folder, an approver who is an
+/// admin of it now, whose authority opts the folder's keys in or out (`tag_change`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env: &EnvRow, items: &[Item], via: Via, message: &str, caller: &Caller, now: i64, admins: &BTreeMap<String, String>) -> Result<(Change, Vec<ItemDiff>)> {
     let kind = via.kind();
     let project = &env.project_id;
     c.execute("UPDATE projects SET seq = seq + 1 WHERE project_id = ?", [project])?;
@@ -667,7 +674,7 @@ pub(crate) fn apply(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env: &EnvRow,
                 };
                 let comment_now = comment.clone().or_else(|| cur.as_ref().map(|c| c.comment.clone())).unwrap_or_default();
                 let tags_now = tags.clone().or_else(|| cur.as_ref().map(|c| c.tags.clone())).unwrap_or_default();
-                opted.extend(tag_change(&Scope::at(project, &env.slug, &item.path).key(&item.key), &item.key, cur.as_ref().map(|c| c.tags.as_slice()), &tags_now, caller)?);
+                opted.extend(tag_change(&Scope::at(project, &env.slug, &item.path).key(&item.key), &item.key, cur.as_ref().map(|c| c.tags.as_slice()), &tags_now, caller, admins.get(&item.path).map(String::as_str))?);
                 let weak = stored_value.as_ref().and_then(|v| crate::strength::weakness(&item.key, v.expose()));
                 // By the value only: a link's secret field is health's to judge (it asks the provider).
                 let public = crate::strength::browser_exposure(&item.key, stored_value.as_ref().map(|v| v.expose()), None);
@@ -822,8 +829,9 @@ pub(crate) fn apply(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env: &EnvRow,
 /// sensitive is for good, since taking the tag off would hand the value back to people, and an
 /// opt-in for one of roll's uses (`names::USE_PREFIX`: a product may then act with a sensitive
 /// key wherever it reaches) is an admin's of the key's folder to add or remove, never a writer's.
-/// What it opts in or out, for the audit row.
-fn tag_change(at: &Scope<'_>, key: &str, cur: Option<&[String]>, new: &[String], caller: &Caller) -> Result<Vec<String>> {
+/// An approved change request carries `approver`'s authority: an admin of the folder now who
+/// approved it. What it opts in or out, for the audit row (with that approver).
+fn tag_change(at: &Scope<'_>, key: &str, cur: Option<&[String]>, new: &[String], caller: &Caller, approver: Option<&str>) -> Result<Vec<String>> {
     if cur.is_some_and(names::sensitive) && !names::sensitive(new) {
         return Err(Error::BadRequest(format!("{key} is sensitive for good: delete it and set it again to have a value people can read")));
     }
@@ -831,11 +839,13 @@ fn tag_change(at: &Scope<'_>, key: &str, cur: Option<&[String]>, new: &[String],
     if before == after {
         return Ok(vec![]);
     }
-    if !caller.allows(Action::Admin, at) {
-        return Err(Error::Forbidden(format!("only an admin of {key}'s folder may opt it in or out for one of roll's uses (its {}… tags)", names::USE_PREFIX)));
-    }
-    let added = after.difference(&before).map(|t| format!("{key} opted in for {t}"));
-    Ok(added.chain(before.difference(&after).map(|t| format!("{key} no longer opted in for {t}"))).collect())
+    let by = match approver {
+        _ if caller.allows(Action::Admin, at) => String::new(),
+        Some(a) => format!(" (approved by {a})"),
+        None => return Err(Error::Forbidden(format!("only an admin of {key}'s folder may opt it in or out for one of roll's uses (its {}… tags), or approve a request that does", names::USE_PREFIX))),
+    };
+    let added = after.difference(&before).map(|t| format!("{key} opted in for {t}{by}"));
+    Ok(added.chain(before.difference(&after).map(|t| format!("{key} no longer opted in for {t}{by}"))).collect())
 }
 
 /// A credential no secret holds any more: revoked by the sweeper at `at`.
@@ -1265,7 +1275,7 @@ impl Secrets {
             for i in &items {
                 // `apply`'s own refusals: sensitive is for good, and opt-ins are an admin's.
                 if let ItemAction::Set { tags: Some(new), .. } = &i.action {
-                    tag_change(&Scope::at(project, env, &i.path).key(&i.key), &i.key, now_at.get(&i.slot()).map(|c| c.tags.as_slice()), new, caller)?;
+                    tag_change(&Scope::at(project, env, &i.path).key(&i.key), &i.key, now_at.get(&i.slot()).map(|c| c.tags.as_slice()), new, caller, None)?;
                 }
             }
             Ok(items.iter().map(|i| now_at.get(&i.slot()).map_or(SlotNow { version: 0, linked: false }, |c| SlotNow { version: c.version, linked: c.link.is_some() })).collect())
@@ -1472,7 +1482,11 @@ impl Secrets {
                 continue;
             }
             let t = shared.get(e.row.key.as_str()).copied();
-            if keys.is_none() && t.is_some_and(|t| t.row.fp == e.row.fp && t.row.comment == e.row.comment && t.row.tags == e.row.tags && t.row.expires_at == e.row.expires_at) {
+            // The target's own key keeps its opt-ins and `sensitive` (`names::carried_tags`); one
+            // it inherits or imports gets a row of its own, without the source's opt-ins.
+            let own = t.filter(|t| t.source == crate::read::Source::Own).map_or(&[][..], |t| t.row.tags.as_slice());
+            let tags = names::carried_tags(&e.row.tags, own);
+            if keys.is_none() && t.is_some_and(|t| t.row.fp == e.row.fp && t.row.comment == e.row.comment && t.row.tags == tags && t.row.expires_at == e.row.expires_at) {
                 continue;
             }
             let link = e.row.link.clone();
@@ -1485,7 +1499,7 @@ impl Secrets {
                 path: path.to_string(),
                 key: e.row.key.clone(),
                 owner: String::new(),
-                action: ItemAction::Set { value, comment: Some(e.row.comment.clone()), tags: Some(e.row.tags.clone()), link: Some(link), link_state: None, expires_at: Some(e.row.expires_at) },
+                action: ItemAction::Set { value, comment: Some(e.row.comment.clone()), tags: Some(tags), link: Some(link), link_state: None, expires_at: Some(e.row.expires_at) },
             });
         }
         if let Some(keys) = keys

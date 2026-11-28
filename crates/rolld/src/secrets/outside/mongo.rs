@@ -320,6 +320,8 @@ impl Conn {
         msg.push(0);
         msg.extend_from_slice(&body);
         self.io.write_all(&msg).await.map_err(|e| e.to_string())?;
+        // Over TLS the record may still be buffered: flushed, or the reply waits for the timeout.
+        self.io.flush().await.map_err(|e| e.to_string())?;
         let mut head = [0u8; 16];
         self.io.read_exact(&mut head).await.map_err(|e| e.to_string())?;
         let len = usize::try_from(i32::from_le_bytes(head[..4].try_into().expect("4 bytes"))).map_err(|_| "a malformed reply")?;
