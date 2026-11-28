@@ -15321,6 +15321,199 @@ objects) is returned inline by every expression evaluation; boxing it would make
 `Error { .. }` literally; the rest go through constructors. A row is still a `Vec<Value>`: 24 bytes
 of header plus the allocator's rounding over n x 24; `Box<[Value]>` would save 8 a row.
 
+## Query memory, round 10: grouping sets a node of their own, within work_mem (agent 353)
+
+BENCH.md "Query memory, round 10" has the tables. Plain dist builds (`tools/dist.sh`): **b0**
+origin's `724d778db` (the engine code of `d4f1f8793`, the base); **n1 / n2** the first two
+forms; **n3** the candidate's code on it; **b1** origin's `23080970a` and **n4** the candidate
+rebased onto it (the byte-identity comparison made again). One candidate, `cand/a353-2` on
+`23080970a` (`cand/a353` is the same two commits on `d4f1f8793`). Scripts, binaries' symbol
+tables and the comparisons: `~/.cache/a353` (`asmeq.py`, `runs/asmeq-n3.txt`, `asmeq-n4.txt`).
+
+**What changed:** `exec/groupsets.rs` (`GroupingSetsNode`) and `exec/setspill.rs`, opened by
+`open_node` for a `Plan::Agg` whose `sets` is `Some`; `AggNode` and `hashspill` are not edited
+(their grouping-sets code stays, unreached).
+- **Hashed sets** (HashAggregate / MixedAggregate): no row is buffered. Each row is hashed once
+  per set over the set's kept columns (no key vector made for a group already there) and its
+  group's aggregates advanced; the empty sets' groups are advanced beside them. PostgreSQL's
+  table is modelled per set from its first row (`GroupOrder`, a group's hash kept), sized by
+  the plan's own estimate of the set's groups (`explain::sets_tables`: estimate_num_groups
+  over the set's expressions). `set_group_estimates`, which `AggNode::hashed_sets` asks, takes
+  a key that isn't a column for 200 groups: its table was 256 buckets where PostgreSQL's is
+  16,384, which is why hashed sets over expressions came out in another order (agent 334's
+  open item): they come in PostgreSQL's now.
+- **Their memory and spill** (`SetsSpill`, nodeAgg's over several tables): the tuple and
+  per-tuple contexts as `HashAggMem` counts them, the meta context as PostgreSQL 18.6 has it
+  (its "Memory Usage" of 1, 2, 3, 4 and 8 tables of a few groups: 32, 40, 56, 64, 112 kB: each
+  table's expression context is a child of the meta context with an 8 kB block of its own,
+  its structures ~3 kB of the context's blocks, a bucket array up to 8 kB a chunk of them and
+  a block of its own past that). Past the limits (hash_agg_set_limits over all the sets'
+  groups) every table spills its misses to its own partitions (sized for its set's
+  estimate), the columns the aggregation reads; batches are read back last first, each into
+  its one table (limits from its HyperLogLog cardinality), which may spill again. EXPLAIN
+  ANALYZE shows the model's `Batches / Memory Usage / Disk Usage`.
+- **Sorted sets** (GroupAggregate): the input is buffered while its estimated tuples fit
+  work_mem (tested as the buffer's capacity doubles) and then sorted in memory, a phase per
+  rollup, as before. Past it: a phase per rollup over an `ExtSort` (the Sort below, counted
+  as tuplesort's), each row fed to the next phase's sort as it is read (sort_out), a group
+  given up as it closes; the input's columns neither an aggregate nor a grouping expression
+  reads are held as NULLs.
+- `explain::sets_strategy` / `sets_tables`: two estimates a hashed query where the base makes
+  four (`sets_sorted`, `set_group_estimates`, `agg_redundant_keys`, `agg_estimate`).
+
+
+**The choice, written before the code** (kept as written). Agents 334, 338 and 346 each
+bounded grouping sets' memory and each failed the +0.1% gate on plain GROUP BY, because every
+form changed `AggNode::run`'s text or what LLVM inlines into it (`hashed_sets`, `sorted_sets`,
+the buffering loop, the dispatch). The constraint this round: after the change, `AggNode::run`
+and every function it calls for a query without grouping sets is byte-identical machine code
+on the plain dist build. So:
+
+1. **A node of its own, `exec/groupsets.rs` (`GroupingSetsNode`)**, instantiated where the
+   executor opens a `Plan::Agg` whose `sets` is `Some` (`nodes.rs`, the one line of dispatch,
+   in an `#[inline(never)]` opener so `open_node`'s frame doesn't grow). `AggNode` is not
+   edited: its grouping-sets code (`run`'s tail, `hashed_sets`, `sorted_sets`, `set_key`,
+   `set_mask`, `finish_group`) stays in the binary, never reached. Deleting it is step (b), a
+   candidate of its own judged on its own pair, only after (a) holds.
+2. **What the node shares and what it copies.** The inliner's decision for a function changes
+   when its number of call sites goes from one to two (the last-call bonus is lost: the
+   function is no longer inlined into its one caller, whose text changes; "new caller
+   un-inlines a helper"). So the node calls only functions that already have two or more
+   call sites outside it or are a few instructions (`eval`, `eval_all`, `feed`, `new_state`,
+   `finish`, `group_key`, `nondeterministic_keys`, `rollup_chains`, `hashed_sets_order`,
+   `ExtSort`, `TempFile`, `GroupOrder`, `tuple lengths`, `explain::estimate_builder`), and
+   has copies of everything with one caller today: the planner questions (`sets_sorted`,
+   `set_group_estimates`, `agg_redundant_keys` each spell a Builder out and have one caller:
+   the node asks `explain::sets_plan`, two estimates over `estimate_builder` where the base
+   makes four), the spill (`hashspill::HashSpill` and `HashAggMem::new_group` are single-table
+   and single-caller: the node has `SetsSpill`, nodeAgg's spill over several tables, with its
+   HyperLogLog and limits), `set_key` / `set_mask` / `states`. Its group and table types are
+   its own structs, so no generic instantiation (`Vec`, `HashMap` of the old tuple types) gains
+   a caller either.
+3. **PostgreSQL's design inside the node** (nodeAgg.c). Hashed sets (AGG_HASHED / AGG_MIXED):
+   no row is buffered; each row goes into every set's table as it comes (lookup_hash_entries),
+   the empty sets' groups are the sorted phase advanced beside them; the tables' memory is
+   counted together (hash_agg_check_limits over the meta, tuple and per-tuple contexts), and
+   past the limits every set spills its misses to its own partitions (hash_agg_enter_spill_mode,
+   hashagg_spill_tuple with the columns the aggregation reads), read back a batch a set
+   (agg_refill_hash_table: the last batch first, limits from its HyperLogLog cardinality).
+   Sorted sets (AGG_SORTED): a phase per rollup over an `ExtSort` (the Sort below, then
+   sort_out feeding the next phase's sort as agg_retrieve_direct reads), groups put out as
+   they close; while the input fits work_mem the base's in-memory order is kept (its
+   `pg_qsort` of the buffered rows), tested only when the buffer's capacity doubles.
+4. **The proof.** Plain dist builds of the base and of the candidate, every function's
+   disassembly compared after normalising addresses (agent 311's asmdiff): the functions that
+   differ are listed; `AggNode::run` and its callees must not be among them. Then only the
+   grouping-sets path is measured against the base's own, and one pair of plain GROUP BY /
+   TPC-H q01 / q13 / q16 / q18 confirms.
+
+**The byte-identity evidence** (BENCH has the listing). `asmeq.py b0 n3`: every function's
+disassembly (`objdump -d`), addresses normalised as agent 311's asmdiff does and also
+RIP-relative operands, a jump within its function kept with its offset, padding after the
+last instruction dropped. b0 has 37,971 functions; all 37,971 are in n3; 37,970 are equal
+instruction for instruction; none is lost, none renamed; n3 has 48 more (17,917
+instructions). The one that differs is `exec::nodes::open_node` (the dispatch: 9,879 ->
+9,869 instructions, 54,529 -> 54,433 bytes; it runs once a plan node). `AggNode::run`:
+9,631 instructions, 50,137 bytes in both. From `run`, by direct references (calls, jumps,
+addresses taken; not through vtables), 18,251 functions are reachable: only `open_node`
+differs among them. On origin's `23080970a` (agent 348's storage changes under it), b1
+against n4: 37,974 functions, all in n4, the same one differing by the same 10 instructions,
+none lost, none renamed, `run` 50,137 bytes in both.
+- **What the first form taught** (n1: `run` 9,631 -> 9,675 instructions): (1) the opener took
+  the plan's vectors as slices and `to_vec`'d them. `Vec<Vec<usize>>::clone` had `to_vec`'s
+  instance to itself and inlined it; with a second user it became a wrapper, inlined into its
+  callers: `run`, `Plan::clone`, `bind_simple_select`. And `open_node`'s old arm knows its
+  `sets` is `None` now, so its own `sets.clone()` is gone: the opener clones the same `Vec`
+  types that arm cloned. A generic instance of std's counts as a single-caller helper too.
+  (2) A type of the node's with the layout of one of `AggNode`'s tuples (`Group` as (key,
+  states), a buffered row as (row, values), a spill's partition) gets its functions merged
+  with the tuple's by LLVM, which keeps one name: 13 old symbols were gone and their callers
+  named the new ones (the same code; asmeq reports such a pair as SAME). The node's types
+  have layouts of their own (`Box<[AggState]>`, `Box<[Value]>`, a partition without its
+  tuple count), so no existing symbol moves.
+
+**Measured** (BENCH "Query memory, round 10"; lane C; foreign load 1.3-3.8 cores in every
+window, so user instructions only, no cycles; the lane's own reading 4.5-7.6 cores).
+- *Memory*, 1M rows, work_mem 4 MB, peak anon+shmem over the level before, MB, b0 -> n3
+  (PostgreSQL 18.6): two sets 260.2 -> 15.6 (35.2), a set and () 198.7 -> 23.2 (10.3), ROLLUP
+  260.1 -> 21.0 (30.5), CUBE 214.1 -> 22.8 (14.1). All four run sorted there, in PostgreSQL
+  too; rows in order equal to PostgreSQL's in every cell (b0's too); temp files n3 /
+  PostgreSQL: 2 of 100.4 MB / 4 of 102.4 (its parallel sort's), 1 of 18.13 MB / 1 of 18.13
+  (equal to the byte), 1 of 54.2 / 3 of 51.2, 2 of 40.3 / 2 of 44.3.
+- *Fitting queries* (20,000 rows, 40 runs, M instructions a query, two pairs b0 -> n3): two
+  hashed sets 140.57 -> 108.13 and 140.33 -> 107.95 (-23.1 / -23.1%), a hashed set and ()
+  -23.2 / -23.2%, ROLLUP (MixedAggregate) -30.2 / -30.2%, CUBE -34.4 / -34.5%; plain GROUP BY
+  64.12 -> 64.12 (+0.013%; n2 +0.046%). Results equal.
+- *Sorted sets in memory* (the same queries with enable_hashagg off): the first query of a
+  server +0.04% (two sets); alone +0.17 / +0.21% (two sets) and +0.32% (ROLLUP); after 215
+  plain GROUP BY queries +0.12%, after a block of hashed sets +0.12%: +0.1 to +0.3%, not
+  within +0.1%. **In one order it read much more**: after the four hashed blocks of the gate
+  script (two sets, a set and (), ROLLUP, CUBE: 172 queries) the sorted ROLLUP was +0.7 /
+  +1.0% and the sorted two sets after it +2.1 / +4.1% (the base's own is 0.5% cheaper at that
+  place than first); the same order with a profiler attached to every query: +0.15%. So it
+  follows timing, not the query. No memory is left behind (the server's anon level is flat
+  over 1,000 queries on both builds, 32.3 MB), every instruction of the window is in the
+  query's thread (a connection is a thread of its own), and the same binary's profile
+  (`instructions:upp`) in that state against the fresh one has mimalloc's slow paths
+  (`mi_find_page`, `_mi_malloc_generic`, `mi_heap_malloc_zero_aligned_at_generic`,
+  `_mi_page_free_collect`: 0.2 -> 2.1 M instructions a query) and 2 M moved each way between
+  the node's loop, `Value::cmp_total` and `group_key`. The cause isn't found: see Left.
+- *TPC-H* SF1, q01 / q13 / q16 / q18, two pairs: q01 -0.001 / -0.001%, q16 -0.020 / -0.009%,
+  q18 +0.073 / +0.011%, hashes equal. q13 read +0.22 / +0.47%, but its count moves 0.7%
+  within an arm (its parallel workers' split): twelve windows an arm, medians 3.8621 ->
+  3.8544 G (-0.20%).
+- *PostgreSQL's hash order and EXPLAIN ANALYZE* (20,000 rows and a table of stale statistics,
+  10 groups estimated, 20,010 found): nine hashed statements that fit: rows in PostgreSQL's
+  order in nine (with the base's estimate the first of the four over expressions already
+  differs), `Memory Usage` equal in eight
+  (two sets with max(text) 665 kB against 729: `agg_state_chunks` doesn't count a by-reference
+  transition value's copy, in the GROUP BY's path alike). Spilled, Batches / Memory / Disk kB,
+  roll against PostgreSQL: two sets at 256 kB 41 / 593 / 3408 against 41 / 609 / 3408, at
+  128 kB 41 / 321 / 3424 against 41 / 329 / 3424, at 64 kB 249 / 193 / 3432 against 788 / 200
+  / 3432; a set and () at 256 kB 5 / 553 / 672 against 5 / 545 / 672, at 64 kB 85 / 169 / 752
+  against 85 / 169 / 768; three sets at 1 MB 13 / 2161 / 5144 against 13 / 1793 / 5128. One
+  temp file each as PostgreSQL's; the rows equal as a set, the batches' order not yet
+  PostgreSQL's.
+- *Found beside it:* the GROUP BY's own spill (`hashspill`, unchanged) at 64 kB on that table
+  has 21 batches / 177 kB / 704 kB where PostgreSQL has 85 / 169 / 768: its limit check
+  leaves the table's expression context (8 kB) out and adds it only to what EXPLAIN shows
+  (agent 340's "where the model departs from nodeAgg wasn't found"). With the context
+  counted, the node's one-table case has PostgreSQL's 85 batches and 169 kB.
+
+**Dropped:** n2's sort of row numbers in place of the rows (no second type to merge): sorted
+sets in memory +2.3 / +6.1% (an indirection a comparison). Step (b), deleting `AggNode`'s
+grouping-sets code, wasn't tried: it changes `run`'s text, and is a candidate of its own.
+
+**Verification:** `tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS=query_spill`, after
+the last rebase, on `9a03a5f7f` (the code commit `aebca315f` on `23080970a` with this section
+as it stood): Clippy 16 warnings, none new in a changed file; 417 tests in 11 binaries passed,
+again built `--profile verify-checked` (417 passed); regress 51,148 / 51,150, 0 newly
+differing; isolation 1,647 / 1,648; pg_dump_tap 14,609 passed. The same on `d4f1f8793` before
+(416 tests; a first run there failed in `parallel_scan` with "No space left on device": the
+disk was at 14 GB). New query_spill case `grouping_sets_spill`: ten statements, rows in order
+and temp file counts PostgreSQL 18.6's (four sorted past work_mem, four hashed that fit, two
+hashed that spill: those compared sorted).
+
+**Left** (largest first):
+- The sorted query in a server that ran the four hashed blocks (above): timing-dependent,
+  0.15% to 4.1% over five runs of that order, not seen in three other orders. What differs
+  from the base there: hashed sets hold no row (the scan's rows reuse a few blocks where the
+  base buffered 20,000), so a connection's thread leaves the allocator little; the engine's
+  `roll-trim` thread collects once a second. Until it is understood, sorted sets that fit are
+  +0.1 to +0.3% at best and the gate's +0.1% isn't met for them.
+- Spilled hashed sets: the batches' order (the spill starts a few groups from where
+  PostgreSQL's does: Memory Usage is 8 kB over or under), 249 batches for 788 at 64 kB with
+  two tables.
+- PostgreSQL's truly mixed plan (a Sort below a MixedAggregate with sorted rollups beside the
+  hashed sets: `GROUPING SETS ((a), (s), (id % 3))` on the stale table at 256 kB): roll's plan
+  is all hashed or all sorted (`sets_sorted_cheaper`), in the base alike.
+- Memory over PostgreSQL's in two cells (a set and () 23 / 10, CUBE 23 / 14): the rows
+  buffered before the switch and the sorts hold `Value` rows (agent 342's 24-byte `Value`).
+- EXPLAIN ANALYZE of the sorted phases' sorts (nothing recorded, as in the base).
+- Step (b), then one spill for both nodes (`setspill` and `hashspill` are two copies), and
+  the 8 kB in `hashspill`'s limits: each changes `run` or what it calls, so each needs the
+  plain GROUP BY's gate.
+
 ## Query memory, round 9: DISTINCT aggregates presorted as PostgreSQL's plan sorts them, a GroupAggregate over a Sort streamed, an Incremental Sort group past work_mem, extsort's Disk through merge passes; grouping sets' PGO gate settled: dropped (agent 346)
 
 BENCH.md "Query memory, round 9" has the tables. Plain dist builds (`tools/dist.sh`): **b0**
