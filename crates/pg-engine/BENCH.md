@@ -1581,6 +1581,108 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Bulk writes, round 31: the bulk DELETE's scan writes the table's file; the step by thread and function (2026-11-28, agent 351)
+
+HANDOFF "Bulk writes, round 31" has what changed and why. Lane C, agent 344's harness copied to
+`~/.cache/a351/bench` (`dpair.sh`: the bulk script through the count after the DELETE, measuring the
+UPDATE, the DELETE and the count; `wpair.sh`: the whole script; `prof2.sh`: `perf record -e
+instructions:upp -c 20011` of a step's window; `tpair.sh`, `tpcb.sh`, `tpch01.sh` below). Plain dist
+builds (`tools/dist.sh`): **b0** origin's `724d778dba` (the pg-engine code of `d4f1f8793f`: only docs
+and tools since; sha256 `401806d2...`), **n4** the candidate's code (`cand/a351`'s code commit; sha256
+`d44ee306...`), **n3** the same with the rows written on the statement's thread and before the last
+fixes (`97bc89d985`, sha256 `0a79fc36...`). G user instructions of the server's cgroup; every counter
+ran 100% of its window. Foreign load on the server CPUs 1.1-3.9 cores in the runs (lane.sh: 2.5-7.6
+on the lane's 8): instruction counts decide, which repeat to 0.001 G on a build; cycles and times
+are readings.
+
+### The UPDATE, the DELETE of 250,000 of 1M rows with its compaction, and the count after (one hold a pair)
+
+| hold | UPDATE b0 / new | DELETE b0 | DELETE new | % | count after b0 / new |
+|---|---|---:|---:|---:|---|
+| b0 / n4 | 12.283 / 12.285 | 6.678 | 6.189 | -7.32 | 0.356 / 0.347 |
+| n4 / b0 | 12.283 / 12.284 | 6.678 | 6.189 | -7.32 | 0.356 / 0.347 |
+| whole script, b0 / n4 (below) | 12.283 / 12.285 | 6.678 | 6.189 | -7.32 | 0.356 / 0.347 |
+| n3 / b0, b0 / n3 (the statement's thread writing) | 12.283 / 12.284-12.285 | 6.678 | 6.084 | -8.89 | 0.356 / 0.347 |
+
+The rows, their sums and the relation sizes after the DELETE and after VACUUM are equal (750,000 rows;
+102,408,192 / 166,289,408 bytes). The data directory after the DELETE 46.78 -> 46.41-46.42 MB, after
+VACUUM 47.81 -> 47.44-47.45 MB (the table's file 12.88 MB against the compaction's 13.2 MB: one
+version a block). MB written by the step 52.7 -> 66.7: the UPDATE's commit's records, 14 MB not
+compressed, written once more as a file of their own when the table's file goes in (HANDOFF, left
+2), and removed by the compaction that follows. Peak anon+shmem of the step 194-209 -> 192-199 MB.
+
+The statement's own time (psql's, a reading under this load): b0 0.69 / 0.71 s, n4 0.77 s in the hold
+with 1.1-1.5 foreign cores; at 2-3.7 foreign cores b0 0.69-1.58 s, n4 1.04-1.66 s, n3 1.33-2.90 s.
+The step to the server's quiet (the compaction included; 3 s of it the harness's wait) b0 4.71-6.65 s,
+n4 4.79-5.69 s.
+
+### The whole script once each (one hold a pair)
+
+| step | b0 | n4 | % | b0 | n3 | % |
+|---|---:|---:|---:|---:|---:|---:|
+| COPY in | 6.323 | 6.323 | 0.00 | 6.323 | 6.323 | 0.00 |
+| CREATE INDEX | 2.980 | 2.978 | -0.07 | 2.980 | 2.984 | +0.13 |
+| CREATE UNIQUE INDEX | 2.636 | 2.639 | +0.11 | 2.634 | 2.614 | -0.76 |
+| COPY out | 2.266 | 2.266 | 0.00 | 2.266 | 2.266 | 0.00 |
+| INSERT ... SELECT | 4.415 | 4.415 | 0.00 | 4.415 | 4.415 | 0.00 |
+| UPDATE half | 12.283 | 12.285 | +0.02 | 12.284 | 12.284 | 0.00 |
+| DELETE a quarter, with its compaction | 6.678 | 6.189 | -7.32 | 6.678 | 6.084 | -8.89 |
+| VACUUM | 1.702 | 1.660 | -2.47 | 1.702 | 1.661 | -2.41 |
+| ANALYZE | 0.456 | 0.448 | -1.75 | 0.456 | 0.452 | -0.88 |
+| count after | 0.356 | 0.347 | -2.53 | 0.356 | 0.347 | -2.53 |
+| TRUNCATE, DROP | 0.074 | 0.074 | | 0.074 | 0.071 | |
+| COPY, primary key and index | 17.939 | 17.940 | +0.01 | 17.940 | 17.956 | +0.09 |
+| COPY, index only | 12.690 | 12.690 | 0.00 | 12.693 | 12.683 | -0.08 |
+| **all steps** | 70.799 | 70.254 | -0.77 | 70.802 | 70.141 | -0.93 |
+
+The two index builds read 2.978-2.986 and 2.614-2.639 on both builds from run to run (a third pair,
+n3 then b0: CREATE INDEX 2.979 / 2.986, CREATE UNIQUE INDEX 2.639 / 2.638, every other step as in the
+table); they run none of the changed code. Rows, sums and ctid hashes equal on every run; peak
+anon+shmem 252.8-257.5 MB (b0) / 255.3-256.7 MB (n3, n4), VmHWM 293.8-293.9 / 291.1-293.5 MB, the data
+directory at the end 48 MB on all.
+
+### The DELETE step by thread and function (b0 and n4, `prof2.sh`; G user instructions)
+
+| | b0 statement | b0 background | n4 statement | n4 writer thread | n4 background |
+|---|---:|---:|---:|---:|---:|
+| **thread** | 2.620 | 4.047 | 2.824 | 2.141 | 1.215 |
+| the scan and its filter (`each_keyed`, `passes_with`, `next_plain`) | 0.747 | | 0.786 | | |
+| `zip_rows` (the scan's merge of the table with the UPDATE's file) | 0.425 | | 0.427 | | |
+| the batches: locks, marks, sizing, index entries | 0.529 | | 0.537 | | |
+| the deletion runs: `put_entry_deletes`, the sort | 0.245 | | 0.247 | | |
+| `SstWriter::add_from` | 0.224 | 0.297 | 0.217 | 0.296 | |
+| `bloom_set` | 0.046 | 0.138 | 0.046 | 0.137 | |
+| zstd compression | | 1.676 | | 1.539 | 0.092 |
+| `zip_entries`, `Compacted::entry`, its outputs' ends (the table read again) | | 0.726 | | | |
+| handing the rows over: `Rewrite::keep` / `write`, the writer's loop | | | 0.091 | 0.071 | |
+| zstd decompression (the index files' blocks, the records') | | 0.383 | | | 0.383 |
+| `Block::read` (the deletion runs read back) | | 0.220 | | | 0.212 |
+| `compact_within`'s marking loop, `Block::seek`, `DeadSet` | | 0.223 | | | 0.228 |
+| cursors, `Merge::min` | | 0.119 | | | 0.115 |
+| libc (memcpy) | 0.110 | 0.198 | 0.177 | 0.072 | 0.138 |
+
+So b0's forced compaction (4.05 G) is the table's merge, 2.8 G (compression 1.58, the writer and its
+filter 0.47, the table read again 0.73), and 1.2 G that is not the table's: marking the two index
+files (about 1.0 G: 500,000 entries) and the commit's records written again. The table's blocks are
+not decompressed again (they come from the block cache, the statement's scan put them there): agent
+344's "read side about 1.5 G" counted the index files' reads as the table's. The candidate drops the
+0.73 G and pays 0.16 G to hand the rows over and 0.07 G more in memcpy (the batches); the compression
+is 0.05 G less (one version a block).
+
+### Other workloads (plain dist, b0 against the candidate)
+
+| measure | b0 | n3 | n4 |
+|---|---:|---:|---:|
+| keyed UPDATE, pgbench scale 1, one client, user instructions a transaction (`tpair.sh`, 20,000) | 85,020 / 85,196; 85,326 / 83,751 | 84,746 / 84,064 | 85,933 / 83,299 |
+| keyed DELETE and the row put back, the same | 218,760 / 216,369; 215,535 / 218,770 | 216,913 / 218,844 | 216,794 / 220,118 |
+| TPC-B-like, scale 32, 8 clients, agent 333's measure (`tpcb.sh`), user instructions a transaction | 363,124 | 360,329 | 352,749 |
+| of it the connection threads | 289,305 | 280,610 | 283,368 |
+| TPC-H SF 0.1, the 22 once after a warm pass (`tpch01.sh`), G | 13.2658; 13.2639 | 13.2681 | 13.2623 |
+
+Single-row and TPC-B-like are level inside their run-to-run spread (the windows hold the flush
+thread's work; b0's own two runs differ by 1.5% on the keyed DELETE); TPC-H to 0.02%, hashes equal.
+None of them runs the changed path (a bulk DELETE by sequential scan).
+
 ## Bulk writes, round 30: TRUNCATE's range check, the unique build's tuple sizes; the count after the DELETE, the 1,000-row read's syscalls (2026-11-28, agent 348)
 
 HANDOFF "Bulk writes, round 30" has what it means. Lane C, agent 321's bulk script as 344 ran it
