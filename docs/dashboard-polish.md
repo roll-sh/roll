@@ -85,19 +85,28 @@ loading.
   month's meter.
 
 
+## The New agent popup (#1322)
+
+- One surface, the composer's own: `Composer` takes `bare` and draws no frame of its own.
+- The title, the text and the controls start on one left edge (16 px).
+- Every footer control shares one style (`CONTROL` in `composer.tsx`, T3's `ComposerControl`).
+- Worktree is a pressed chip (still `role="switch"`).
+- The key hints are a footer bar flush with the bottom edge, on one line.
+
+## The Horizon mark before hydration (#1326)
+
+`HorizonMark` shows the static mark (its text colour masked by `horizonSvg()`) until its canvas
+draws the first frame, so the logo is there in the server's HTML.
+
 ## Next
 
 Ranked; the top item is in progress.
 
-1. **The New agent popup** (#1322, waiting to merge): one surface, one control style in the
-   composer's footer, a flush key bar.
-2. **The Horizon mark before hydration** (#1326, waiting to merge): it's a canvas, so it's blank
-   until the client's JavaScript runs; it now shows the static mark until its first frame.
-3. **Product detail pages**: replace the remaining tab-level "Loading…" lines with `Loaded` and
+1. **Product detail pages**: replace the remaining tab-level "Loading…" lines with `Loaded` and
    skeletons, page by page as each product's thread touches them:
    - redis, nosql and search databases;
    - storage buckets;
    - apps services;
    - code repos.
-4. **The canvas prompt bar and the thread composer** after the launcher's pass: check that
+2. **The canvas prompt bar and the thread composer** after the launcher's pass: check that
    they line up with the launcher's footer control style on real threads.
