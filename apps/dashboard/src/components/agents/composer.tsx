@@ -1,4 +1,4 @@
-import { Bot, Check, CornerUpRight, ListPlus, Paperclip, PencilRuler, X } from "lucide-react";
+import { Bot, Check, CornerUpRight, GitBranch, ListPlus, Paperclip, PencilRuler, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   Attachment,
@@ -23,7 +23,6 @@ import { DEFAULT_RUNTIME_MODE, ModelPicker, modelsLabel, PermissionsMenu, resolv
 import { ImplementButton, PlanBanner, usePlanActions } from "./plan";
 import { QueuedMessages } from "./queue";
 import { pickByDigit, pill, QuestionsPanel, quiet, useQuestionFlow } from "./request-card";
-import { Switch } from "./ui";
 import { newThreadSettings } from "./new-thread";
 import { Pop } from "./pop";
 import { useAgents, usePrefs } from "./use-agents";
@@ -130,6 +129,7 @@ export function Composer({
   onSubmit,
   onCancel,
   autoFocus = true,
+  bare = false,
 }: {
   mode: ComposerMode;
   /**
@@ -139,6 +139,8 @@ export function Composer({
   onSubmit?: (fields: NewThreadFields, opts?: { open?: boolean }) => Promise<unknown>;
   onCancel?: () => void;
   autoFocus?: boolean;
+  /** Drawn on a surface that is already the card (the launcher): no frame of its own, so there's one outline. */
+  bare?: boolean;
 }) {
   const { client, openThread } = useAgents();
   const prefs = usePrefs();
@@ -631,7 +633,11 @@ export function Composer({
         ))}
       </Pop>
       <div
-        className={`@container/composer relative z-10 rounded-2xl border bg-raised shadow-float inset-shadow-highlight transition-colors duration-200 ${dragging ? "border-accent/60 ring-1 ring-accent/40 ring-inset" : "border-outline"}`}
+        className={
+          bare
+            ? `@container/composer relative z-10 rounded-xl transition-shadow duration-200 ${dragging ? "ring-1 ring-accent/40 ring-inset" : ""}`
+            : `@container/composer relative z-10 rounded-2xl border bg-raised shadow-float inset-shadow-highlight transition-colors duration-200 ${dragging ? "border-accent/60 ring-1 ring-accent/40 ring-inset" : "border-outline"}`
+        }
       >
         {attachments.length > 0 && (
           <ul className="flex flex-wrap gap-1.5 px-4 pt-3.5" aria-label="Attachments">
@@ -719,7 +725,8 @@ export function Composer({
           }}
           placeholder={placeholder}
           aria-label="Message"
-          className="block max-h-52 min-h-[3.25rem] w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[14px] leading-relaxed outline-none placeholder:text-subtle sm:pt-4"
+          // Bare, the title row above already gives it room: the text starts right under it.
+          className={`block max-h-52 min-h-[3.25rem] w-full resize-none bg-transparent px-4 pb-2 text-[14px] leading-relaxed outline-none placeholder:text-subtle ${bare ? "pt-0.5" : "pt-3.5 sm:pt-4"}`}
           style={{ fieldSizing: "content" } as React.CSSProperties}
         />
         <div className="flex min-w-0 items-center px-2 pb-2">
@@ -791,20 +798,27 @@ export function Composer({
                   // Named for what it shows (it read "Build" while it was named "Plan mode"); the title says what a press does.
                   aria-label={plan === "plan" ? "Plan mode" : "Build mode"}
                   title={plan === "plan" ? "Plan mode: plans first and changes nothing until you approve. Switch to build (Shift+Tab)" : "Build mode: works on the change. Switch to plan (Shift+Tab)"}
-                  className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[12px] font-medium transition-colors hover:bg-fg/[0.06] ${plan === "plan" ? "text-accent" : "text-soft"}`}
+                  className={`${CONTROL} ${plan === "plan" ? "text-accent hover:text-accent" : ""}`}
                 >
-                  {plan === "plan" ? <PencilRuler className="size-4" /> : <Bot className="size-4" />}
+                  {plan === "plan" ? <PencilRuler className="size-3.5" /> : <Bot className="size-3.5 text-muted" />}
                   <span className="@max-[28rem]/composer:hidden">{plan === "plan" ? "Plan" : "Build"}</span>
                 </button>
               )}
               {mode.kind === "new" && (
-                <label
-                  className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-[12px] font-medium text-soft hover:bg-fg/[0.06]"
-                  title={fanning ? "Each model starts in its own worktree." : "Work in its own git worktree on a new branch"}
+                // A chip that stays pressed, like Build beside it (Linear's toggles), not a switch's track.
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={worktree || fanning}
+                  aria-label="Worktree"
+                  disabled={fanning}
+                  onClick={() => setWorktree((w) => !w)}
+                  title={fanning ? "Each model starts in its own worktree." : worktree ? "Works in its own git worktree on a new branch. Press to work in the checkout" : "Works in the checkout. Press to work in its own git worktree on a new branch"}
+                  className={`${CONTROL} aria-checked:bg-fg/[0.07] aria-checked:text-fg disabled:cursor-default`}
                 >
-                  <Switch size="sm" checked={worktree || fanning} disabled={fanning} onCheckedChange={setWorktree} aria-label="Worktree" />
-                  Worktree
-                </label>
+                  <GitBranch className={`size-3.5 ${worktree || fanning ? "text-accent" : "text-muted"}`} />
+                  <span className="@max-[28rem]/composer:hidden">Worktree</span>
+                </button>
               )}
             </div>
             {thread?.context && <ContextMeter context={thread.context} size={18} compact={compactAction} />}
@@ -938,5 +952,9 @@ export function Composer({
     </div>
   );
 }
+
+/** A footer control: one height, padding, weight and icon size for every chip (T3's `ComposerControl`). */
+const CONTROL =
+  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium text-soft outline-none transition-colors hover:bg-fg/[0.06] hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/60";
 
 const MOD = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
