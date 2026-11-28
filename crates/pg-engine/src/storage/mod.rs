@@ -419,11 +419,20 @@ pub struct StoreOptions {
     /// the manifest when the directory is made: an existing directory keeps what it was made
     /// with, and one made without it stays format 4, readable by builds before format 5.
     pub colblocks: bool,
+    /// A bulk DELETE's scan writes the rows it leaves as the table's file, in place of the
+    /// compaction its deletions force (`rewrite`; on by default, `ROLL_SCAN_REWRITE=0` turns
+    /// it off: the compaction then merges the files as before).
+    pub scan_rewrite: bool,
 }
 
 /// `StoreOptions::colblocks`' default: `ROLL_COLBLOCKS=1`.
 fn colblocks_default() -> bool {
     std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1")
+}
+
+/// `StoreOptions::scan_rewrite`'s default: on, unless `ROLL_SCAN_REWRITE=0`.
+fn scan_rewrite_default() -> bool {
+    !std::env::var("ROLL_SCAN_REWRITE").is_ok_and(|v| v == "0")
 }
 
 /// When a store writes its marked files (`Store::mark_dead`) again without their dead
@@ -503,6 +512,7 @@ impl Default for StoreOptions {
             reclaim: Reclaim::default(),
             copy_blocks: true,
             colblocks: colblocks_default(),
+            scan_rewrite: scan_rewrite_default(),
         }
     }
 }

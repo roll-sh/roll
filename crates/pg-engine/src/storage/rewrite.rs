@@ -27,8 +27,6 @@
 use super::*;
 use std::sync::atomic::AtomicU64;
 
-/// Rewrites are tried (off: for tests comparing the paths).
-pub static ENABLED: AtomicBool = AtomicBool::new(true);
 /// Rewrites put in place and given up (at any point), for tests.
 pub static INSTALLED: AtomicU64 = AtomicU64::new(0);
 pub static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -37,8 +35,23 @@ pub static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// between two looks at whether to go on.
 const WINDOW: u64 = 1 << 14;
 
+thread_local! {
+    /// `with_limits`' (deletions, window) for rewrites started on this thread.
+    static LIMITS: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests: rewrites `f` starts on this thread take `min` deletions for the number that
+/// makes a compaction due (`DELETIONS_MIN`) and look every `window` rows (`WINDOW`), so a
+/// table of a few thousand rows is rewritten as a big one is.
+pub fn with_limits<T>(min: u64, window: u64, f: impl FnOnce() -> T) -> T {
+    let old = LIMITS.replace(Some((min, window)));
+    let r = f();
+    LIMITS.set(old);
+    r
+}
+
 enum State {
-    /// The first `WINDOW` rows: kept ones held in `held`.
+    /// The first `window` rows: kept ones held in `held`.
     Sampling,
     Writing,
     /// Given up: nothing more is taken.
@@ -65,6 +78,9 @@ pub struct Rewrite {
     /// The deletions a deleted row makes: its own and its index entries' (`deletions_due`
     /// counts them all).
     per_row: u64,
+    /// `DELETIONS_MIN` and `WINDOW` (`with_limits`).
+    min: u64,
+    window: u64,
     state: State,
     /// Rows kept and deleted so far, and as of the last look.
     kept: u64,
@@ -87,7 +103,7 @@ impl Store {
     /// with enough rows that deleting them makes a compaction due (`per_row`: the deletions
     /// a deleted row makes, its own and its index entries').
     pub fn rewrite_rows(self: &Arc<Self>, start: &[u8], end: &[u8], snap: u64, per_row: u64) -> Result<Option<Rewrite>> {
-        if !ENABLED.load(Ordering::Relaxed) || self.opts.format < 2 || self.opts.colblocks || self.closed.load(Ordering::Acquire) {
+        if !self.opts.scan_rewrite || self.opts.format < 2 || self.opts.colblocks || self.closed.load(Ordering::Acquire) {
             return Ok(None);
         }
         let view = self.view();
@@ -95,7 +111,8 @@ impl Store {
         let first = view.l1.partition_point(|s| user_key(&s.meta.last_key) < start);
         let last = view.l1.partition_point(|s| user_key(&s.meta.first_key) < end).max(first);
         let rows: u64 = view.l1[first..last].iter().map(|s| s.live_entries()).sum();
-        if rows * per_row < DELETIONS_MIN {
+        let (min, window) = LIMITS.get().unwrap_or((DELETIONS_MIN, WINDOW));
+        if rows * per_row < min {
             return Ok(None);
         }
         // (A snapshot older than the scan's is held: most likely still when the commit's
@@ -156,6 +173,8 @@ impl Store {
             rows,
             values,
             per_row,
+            min,
+            window,
             state: State::Sampling,
             kept: 0,
             gone: 0,
@@ -201,7 +220,7 @@ impl Rewrite {
     /// Whether the rows deleted so far make that compaction due whatever follows.
     fn sure(&self) -> bool {
         let (n, d) = self.due();
-        self.gone * self.per_row >= DELETIONS_MIN && self.gone * d >= self.rows * n + !self.values as u64
+        self.gone * self.per_row >= self.min && self.gone * d >= self.rows * n + !self.values as u64
     }
 
     /// A row the statement keeps: its key and stored bytes, the scan's rows in key order.
@@ -230,13 +249,13 @@ impl Rewrite {
             }
             _ => self.write(key, value)?,
         }
-        if self.kept + self.gone - self.seen.0 - self.seen.1 >= WINDOW {
+        if self.kept + self.gone - self.seen.0 - self.seen.1 >= self.window {
             self.look()?;
         }
         Ok(())
     }
 
-    /// Once every `WINDOW` rows: the first time, whether to write at all (the rows deleted so
+    /// Once every `window` rows: the first time, whether to write at all (the rows deleted so
     /// far at the rate that makes the compaction due, and as many in all as it takes); after
     /// that, whether to go on (the last rows deleted at half that rate, unless it is due
     /// already).
@@ -247,7 +266,7 @@ impl Rewrite {
         match self.state {
             State::Sampling => {
                 let all = kept + gone;
-                if gone * d < all * n || ((gone * self.per_row) as u128 * self.rows as u128) < (DELETIONS_MIN as u128 * all as u128) {
+                if gone * d < all * n || ((gone * self.per_row) as u128 * self.rows as u128) < (self.min as u128 * all as u128) {
                     self.stop();
                     return Ok(());
                 }
@@ -631,7 +650,7 @@ mod tests {
     /// (The tests read `INSTALLED` and `DROPPED`: one at a time.)
     static ONE: Mutex<()> = Mutex::new(());
 
-    /// A statement's rewrite at the store: a table of 40,000 rows loaded as one L1 file (a
+    /// A statement's rewrite at the store: a table of 8,000 rows loaded as one L1 file (a
     /// load's run), every other row updated (an L0 file of values, with other tables' rows of
     /// the same commit: left in a file of their own), then a "DELETE" of every
     /// fourth row whose scan hands the rows it leaves to a `Rewrite` and whose commit links a
@@ -645,7 +664,11 @@ mod tests {
     #[test]
     fn rewrite_takes_the_place_of_its_base() {
         let _one = ONE.lock();
-        let n = 40_000u32;
+        with_limits(1024, 2048, takes_the_place_of_its_base)
+    }
+
+    fn takes_the_place_of_its_base() {
+        let n = 8_000u32;
         let (start, end) = range(9);
         for (held, foreign, flushed) in [(false, false, false), (false, false, true), (true, false, false), (false, true, false)] {
             let what = format!("held {held}, foreign {foreign}, flushed {flushed}");
@@ -677,12 +700,12 @@ mod tests {
             if foreign {
                 s.commit((0..3000u32).map(|i| (key(9, n + i), Some(Bytes::from_static(b"other")))).collect(), |_| Ok(())).unwrap();
                 s.flush_memtables().unwrap();
-                assert!(s.rewrite_rows(&start, &end, snap, 16).unwrap().is_none(), "{what}");
+                assert!(s.rewrite_rows(&start, &end, snap, 1).unwrap().is_none(), "{what}");
                 continue;
             }
             let pin = s.pin(snap);
             let (dropped, installed) = (DROPPED.load(Ordering::Relaxed), INSTALLED.load(Ordering::Relaxed));
-            let mut rw = s.rewrite_rows(&start, &end, snap, 16).unwrap().expect("a rewrite");
+            let mut rw = s.rewrite_rows(&start, &end, snap, 1).unwrap().expect("a rewrite");
             // The scan: every row at the snapshot; every fourth goes, the others are kept.
             let mut deleted = Vec::new();
             for (at, r) in s.scan(&start, &end, snap).enumerate() {
@@ -787,10 +810,14 @@ mod tests {
     #[test]
     fn rewrite_starts_and_stops() {
         let _one = ONE.lock();
+        with_limits(4096, 2048, starts_and_stops)
+    }
+
+    fn starts_and_stops() {
         let (start, end) = range(9);
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(dir.path(), opts()).unwrap();
-        let n = 100_000u32;
+        let n = 20_000u32;
         s.commit((0..n).map(|i| (key(9, i), Some(Bytes::from_static(b"row")))).collect(), |_| Ok(())).unwrap();
         s.flush_memtables().unwrap();
         s.compact().unwrap();
@@ -799,7 +826,7 @@ mod tests {
         // (`gone`: the rows deleted; `bad`: a row handed out of order (true), or not as
         // stored. Whether it still takes rows at the end, and whether it made files.)
         let run = |gone: &dyn Fn(u32) -> bool, bad: Option<(u32, bool)>| -> (bool, bool) {
-            let mut rw = s.rewrite_rows(&start, &end, s.visible_ts(), 4).unwrap().expect("a rewrite");
+            let mut rw = s.rewrite_rows(&start, &end, s.visible_ts(), 1).unwrap().expect("a rewrite");
             for i in 0..n {
                 match (gone(i), bad) {
                     (true, _) => rw.deleted(1),
@@ -821,18 +848,22 @@ mod tests {
         assert_eq!(run(&|i| i % 10 == 1, None), (false, false));
         assert_eq!(run(&|i| i % 4 == 1, None), (true, true));
         // (The first rows alone, a tenth: it starts, and stops when they end.)
-        assert_eq!(run(&|i| i < 10_000, None), (false, false));
-        // (A fifth: the compaction is due whatever follows, and it goes on.)
-        assert_eq!(run(&|i| i < 20_000, None), (true, true));
-        assert_eq!(run(&|i| i % 4 == 1, Some((70_000, true))), (false, false));
-        assert_eq!(run(&|i| i % 4 == 1, Some((70_000, false))), (false, false));
+        assert_eq!(run(&|i| i < 2_000, None), (false, false));
+        // (A quarter: the compaction is due whatever follows, and it goes on.)
+        assert_eq!(run(&|i| i < 5_000, None), (true, true));
+        assert_eq!(run(&|i| i % 4 == 1, Some((16_000, true))), (false, false));
+        assert_eq!(run(&|i| i % 4 == 1, Some((16_000, false))), (false, false));
         assert_eq!(files(), before);
-        // (A table whose deletions can't make a compaction due: none. Nor under an older
-        // snapshot.)
+        // (None under an older snapshot, of a table whose deletions can't make a compaction
+        // due, or with the store's switch off.)
         assert!(s.rewrite_rows(&start, &end, s.visible_ts(), 1).unwrap().is_some());
         let pin = s.pin(s.visible_ts() - 1);
         assert!(s.rewrite_rows(&start, &end, s.visible_ts(), 1).unwrap().is_none());
         drop(pin);
+        assert!(with_limits(DELETIONS_MIN, WINDOW, || s.rewrite_rows(&start, &end, s.visible_ts(), 1)).unwrap().is_none());
+        drop(s);
+        let s = Store::open(dir.path(), StoreOptions { scan_rewrite: false, ..opts() }).unwrap();
+        assert!(s.rewrite_rows(&start, &end, s.visible_ts(), 1).unwrap().is_none());
         let (a, b) = range(8);
         assert!(s.rewrite_rows(&a, &b, s.visible_ts(), 1).unwrap().is_none());
     }
