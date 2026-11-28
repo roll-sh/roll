@@ -17,6 +17,15 @@ use serde_json::{Map, Value, json};
 pub const MAX_QUERIES: usize = 500;
 /// Rated documents one judged query takes.
 pub const MAX_RATINGS: usize = 200;
+/// What a Workbench judgment list held past an evaluation's bounds: its queries past the
+/// [`MAX_QUERIES`] with the most ratings, and the ratings past each query's [`MAX_RATINGS`]
+/// highest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Skipped {
+    pub queries: usize,
+    pub ratings: usize,
+}
+
 /// Queries listed as better or worse in a comparison.
 pub const LIST_ROWS: usize = 50;
 /// What a configuration's template parameter holding the query is called unless it says.
@@ -66,6 +75,8 @@ pub struct Spec {
     /// Or the Search Relevance Workbench's judgment list (`judgment_id`, OpenSearch-flavor
     /// clusters), read the same way.
     pub workbench: Option<String>,
+    /// What of the Workbench list didn't fit the evaluation's bounds.
+    pub skipped: Skipped,
     pub configurations: Vec<Configuration>,
     /// `_rank_eval`'s `metric`.
     pub metric: Value,
@@ -203,7 +214,7 @@ pub fn parse(body: &[u8]) -> Result<Spec, String> {
         Some(Value::Object(o)) if o.len() == 1 => Value::Object(o.clone()),
         Some(_) => return Err(bad("[metric] names one of _rank_eval's metrics: {\"dcg\": {\"k\": 10, \"normalize\": true}}, precision, recall, mean_reciprocal_rank or expected_reciprocal_rank")),
     };
-    Ok(Spec { judgments, list, workbench, configurations, metric })
+    Ok(Spec { judgments, list, workbench, skipped: Skipped::default(), configurations, metric })
 }
 
 /// Whether `index` names one index, alias or data stream (no pattern, list or exclusion): a
@@ -333,6 +344,9 @@ pub fn answer(spec: &Spec, answers: &[Value]) -> Value {
     }
     if let Some(id) = &spec.workbench {
         out["judgment_id"] = json!(id);
+        if spec.skipped != Skipped::default() {
+            out["skipped"] = json!({ "queries": spec.skipped.queries, "ratings": spec.skipped.ratings });
+        }
     }
     if let [a, b] = per_query.as_slice() {
         let mut changed: Vec<(usize, f64, f64)> = Vec::new();

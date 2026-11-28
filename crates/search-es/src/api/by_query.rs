@@ -1170,6 +1170,10 @@ fn count_failure(s: &mut Status, proceed: bool, index: &str, id: &str, e: &EsErr
 /// [<item>]`, the item as `IndexRequest` / `DeleteRequest.toString` print it: `source` is
 /// `None` for a delete) and, as a bulk item's cause, carries no index metadata.
 async fn check_copies(ctx: &Ctx<'_>, idx: &IndexMeta, id: &str, routing: Option<&str>, source: Option<&[u8]>) -> EsResult<()> {
+    // Nothing but the Workbench's own APIs writes its stores.
+    if crate::opensearch::srw::outside_write(idx) {
+        return crate::meta::blocks::check([idx], crate::meta::blocks::Level::Write);
+    }
     let shard = crate::meta::routing::shard_for(idx, id, routing);
     let item = match source {
         None => format!("delete {{[{}][{id}]}}", idx.name),
@@ -1468,6 +1472,11 @@ fn reject_versioned_deletes<'a>(ctx: &Ctx<'_>, p: &ReindexPlan, docs: impl Itera
 /// math resolves to, as `_bulk` authorizes it. `writes`: the caller's permissions for the batch.
 fn check_dest_write(ctx: &Ctx<'_>, writes: &crate::xpack::security::BatchWrites, index: &str, op: crate::xpack::security::WriteOp, id: &str, routing: Option<&str>) -> EsResult<()> {
     let name = crate::meta::resolve::resolve_date_math(index, ctx.now_ms)?;
+    if let Some(idx) = write::resolve_existing(&ctx.state(), &name)
+        && crate::opensearch::srw::outside_write(&idx)
+    {
+        return crate::meta::blocks::check([idx.as_ref()], crate::meta::blocks::Level::Write);
+    }
     let item = crate::xpack::security::WriteItem::new(&ctx.state(), name, op, id, routing);
     match writes.check(ctx, std::slice::from_ref(&item)).pop().flatten() {
         Some(e) => Err(e),

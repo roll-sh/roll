@@ -858,7 +858,7 @@ async fn index_evaluate(State(c): State<AppState>, Path((id, index)): Path<(Stri
         if !roll_auth::OtherIndex::reaches(&ext, store, roll_auth::scope::Action::Read) {
             return Err(ControlError::Forbidden(format!("this grant doesn't read [{store}], where the Workbench keeps judgment lists: pass the judgments inline, or grant read on it too")));
         }
-        spec.judgments = c.workbench_list(&id, &jid).await?;
+        (spec.judgments, spec.skipped) = c.workbench_list(&id, &jid).await?;
         if spec.judgments.is_empty() {
             return Err(ControlError::Invalid(format!("Workbench judgment list [{jid}] judges no queries")));
         }

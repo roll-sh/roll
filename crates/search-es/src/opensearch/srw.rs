@@ -3,10 +3,17 @@
 //! experiments. Checked against OpenSearch 3.9.0 (`tests/fixtures/rest/os_srw.json`); the design
 //! is docs/search/relevance-experiments.md, section 1.
 //!
-//! **Stores.** As the plugin does, every resource is a document in a plain index with one shard,
-//! made on first use with the plugin's mapping ([`Store`]): a client reading those indices sees
-//! the plugin's documents, and they branch, snapshot and restore with the cluster. A `GET` answers
-//! the store's own search response (newest first, or the one document), as the plugin does.
+//! **Stores.** As the plugin does, every resource is a document in an index with one shard, made
+//! on first use with the plugin's mapping ([`Store`]): a client reading those indices sees the
+//! plugin's documents, and they branch, snapshot and restore with the cluster. A `GET` answers
+//! the store's own search response (newest first, or the one document), as the plugin does. The
+//! stores change only through the Workbench's APIs, as system indices do under the security
+//! plugin: any other write, mapping or settings change is refused ([`outside_write`]); deleting
+//! a store is allowed, and the Workbench makes it again.
+//!
+//! **Bounds.** An experiment takes one of [`MAX_RUNNING`] slots before anything awaits, reads a
+//! query set within `query_set.maximum` as stored and at most [`MAX_RUN_HITS`] hits, charges
+//! what it holds to the cluster's request breaker, and writes its results in pages as it goes.
 //!
 //! **What runs.**
 //! - Query sets: `manual` (`PUT`), and `topn`, `random` and `pptss` sampled from UBI's
@@ -77,6 +84,17 @@ const QUERY_SET_MAXIMUM: &str = "plugins.search_relevance.query_set.maximum";
 const MAX_RUNNING: usize = 4;
 /// The task an experiment's run is registered as (it keeps the cluster loaded while it runs).
 const EXPERIMENT_ACTION: &str = "cluster:admin/opensearch/search_relevance/experiment/run";
+/// Hits one experiment reads at most (queries × search configurations × `size`).
+const MAX_RUN_HITS: usize = 200_000;
+/// Results and variants a run writes per bulk, as it goes, and the bytes past which a page is
+/// written sooner.
+const PAGE: usize = 500;
+const PAGE_BYTES: usize = 1 << 20;
+/// The private setting marking an index as one of the Workbench's stores: set when the Workbench
+/// makes one, never by a request.
+pub const STORE: &str = "index.roll.search_relevance.store";
+/// How [`crate::meta::blocks::check`] reports a write to a store from outside the Workbench.
+pub const STORE_BLOCK: &str = "FORBIDDEN/search relevance store: it changes only through _plugins/_search_relevance";
 /// The default UBI events and queries indices.
 const UBI_EVENTS: &str = "ubi_events";
 const UBI_QUERIES: &str = "ubi_queries";
@@ -184,18 +202,59 @@ fn sha256_hex(text: &str) -> String {
 
 // ------------------------------------------------------------------------------ stores
 
-/// Makes the store when it doesn't exist yet (one shard, as the plugin makes it).
+tokio::task_local! {
+    /// Set around the Workbench's own writes to its stores ([`as_store`]).
+    static WRITING: ();
+}
+
+/// Runs `f` as the Workbench's own write: there, and only there, its stores take writes. Nothing
+/// a client sends sets it.
+async fn as_store<F: Future>(f: F) -> F::Output {
+    WRITING.scope((), f).await
+}
+
+/// Whether a write to `idx` is one into a Workbench store from outside the Workbench's APIs
+/// (refused).
+pub fn outside_write(idx: &crate::meta::IndexMeta) -> bool {
+    idx.settings.get(STORE).is_some() && WRITING.try_with(|_| ()).is_err()
+}
+
+/// Whether store `s` has been made; an index of its name made some other way isn't it, and is
+/// refused rather than read or written.
+fn stored(cluster: &Cluster, s: Store) -> EsResult<bool> {
+    match cluster.state().metadata.indices.get(s.index) {
+        None => Ok(false),
+        Some(i) if i.settings.get(STORE).is_some() => Ok(true),
+        Some(_) => Err(not_ours(s)),
+    }
+}
+
+fn not_ours(s: Store) -> EsError {
+    srw(409, format!("index [{}] wasn't made by the Search Relevance Workbench: delete it, and the Workbench makes its store again", s.index))
+}
+
+/// Makes the store when it doesn't exist yet: one shard, as the plugin makes it, marked as the
+/// Workbench's, and with no pipeline (a template's included) running on its writes.
 async fn ensure(cluster: &Cluster, s: Store) -> EsResult<()> {
-    if cluster.state().metadata.indices.contains_key(s.index) {
+    if stored(cluster, s)? {
         return Ok(());
     }
-    let mapping = crate::json::parse(s.mapping.as_bytes()).ok().flatten().unwrap_or(Value::Obj(Map::new()));
-    let body = obj! { "settings" => obj! { "index.number_of_shards" => "1", "index.auto_expand_replicas" => "0-1" }, "mappings" => mapping };
-    match internal::call_system(cluster, "PUT", &format!("/{}", s.index), Some(&body)).await {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind == "resource_already_exists_exception" => Ok(()),
-        Err(e) => Err(e),
-    }
+    let Ok(Some(Value::Obj(mapping))) = crate::json::parse(s.mapping.as_bytes()) else { return Err(srw(500, "the store's mapping didn't parse")) };
+    let mut req = crate::api::indices::CreateRequest { mappings: Some(mapping), ..Default::default() };
+    req.settings.set("index.number_of_shards", "1");
+    req.settings.set("index.auto_expand_replicas", "0-1");
+    req.settings.set("index.default_pipeline", "_none");
+    req.settings.set("index.final_pipeline", "_none");
+    req.system.set(STORE, "true");
+    let now = crate::time::now_millis();
+    cluster
+        .update(move |st| match st.metadata.indices.get(s.index) {
+            // Another request made it meanwhile.
+            Some(i) if i.settings.get(STORE).is_some() => Ok(()),
+            Some(_) => Err(not_ours(s)),
+            None => crate::api::indices::create_index(st, s.index, s.index, req, now).map(|_| ()),
+        })
+        .await
 }
 
 /// Writes document `id` of store `index` (made on first use), refreshed.
@@ -203,12 +262,12 @@ async fn write(cluster: &Cluster, s: Option<Store>, index: &str, id: &str, doc: 
     if let Some(s) = s {
         ensure(cluster, s).await?;
     }
-    internal::call_system(cluster, "PUT", &format!("/{index}/_doc/{}?refresh=true", crate::xpack::enc(id)), Some(doc)).await
+    as_store(internal::call_system(cluster, "PUT", &format!("/{index}/_doc/{}?refresh=true", crate::xpack::enc(id)), Some(doc))).await
 }
 
 /// Document `id`'s `_source` in store `s`, if it's there.
 async fn read(cluster: &Cluster, s: Store, id: &str) -> EsResult<Option<Map>> {
-    if !cluster.state().metadata.indices.contains_key(s.index) {
+    if !stored(cluster, s)? {
         return Ok(None);
     }
     let body = obj! { "query" => obj! { "term" => obj! { "_id" => id } } };
@@ -219,7 +278,7 @@ async fn read(cluster: &Cluster, s: Store, id: &str) -> EsResult<Option<Map>> {
 /// `GET …/{collection}` (the store's search response, newest first) and `GET …/{collection}/{id}`
 /// (one hit, or 404).
 async fn get(ctx: &Ctx<'_>, s: Store, param: &str) -> EsResult<Reply> {
-    let exists = ctx.state().metadata.indices.contains_key(s.index);
+    let exists = stored(ctx.cluster, s)?;
     match ctx.path_param(param) {
         None => {
             if !exists {
@@ -255,7 +314,7 @@ async fn delete(ctx: &Ctx<'_>, s: Store, param: &str) -> EsResult<Reply> {
     }
     ensure(ctx.cluster, s).await?;
     let uri = format!("/{}/_doc/{}?refresh=true", s.index, crate::xpack::enc(&id));
-    match internal::call_system(ctx.cluster, "DELETE", &uri, None).await {
+    match as_store(internal::call_system(ctx.cluster, "DELETE", &uri, None)).await {
         Ok(v) => {
             let status = if v.get("result").and_then(Value::as_str) == Some("not_found") { 404 } else { 200 };
             Ok(Reply::Body(status, v))
@@ -280,6 +339,7 @@ async fn search(ctx: &Ctx<'_>, s: Store) -> EsResult<Reply> {
     {
         return Err(iae("a search of the Search Relevance Workbench's store reads only the store: no terms lookup, indexed shape, stored percolated document, more_like_this documents or wrapper"));
     }
+    stored(ctx.cluster, s)?;
     Reply::ok(internal::call_system(ctx.cluster, "POST", &format!("/{}/_search", s.index), body.as_ref()).await?)
 }
 
@@ -588,6 +648,26 @@ async fn put_experiment(ctx: &Ctx<'_>) -> EsResult<Reply> {
     }
     let judgments = ids("judgmentList");
     let size = m.get("size").and_then(Value::as_i64).unwrap_or(10).clamp(1, 1000) as usize;
+    // The run's slot is taken before anything awaits, so PUTs racing each other can't all pass
+    // the count. It's registered as a task until the run ends: it keeps the cluster loaded, and a
+    // delete (or the node going) cancels it.
+    let id = uuid();
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let slot = Ending(
+        ctx.cluster,
+        ctx.cluster.tasks.start_detached(crate::cluster::NewTask {
+            action: EXPERIMENT_ACTION.into(),
+            description: run_description(&id),
+            describe: None,
+            parent: None,
+            headers: Vec::new(),
+            cancellable: true,
+            cancelled: Some(cancelled.clone()),
+        }),
+    );
+    if running(ctx.cluster) > MAX_RUNNING {
+        return Err(EsError::new(429, "rejected_execution_exception", format!("{MAX_RUNNING} Search Relevance Workbench experiments are running on this cluster: start another when one ends")));
+    }
     let Some(qs) = read(ctx.cluster, QUERY_SETS, &qs_id).await? else { return Err(srw(400, format!("QuerySet [{qs_id}] does not exist"))) };
     let mut confs = Vec::new();
     for c in &configs {
@@ -606,7 +686,15 @@ async fn put_experiment(ctx: &Ctx<'_>) -> EsResult<Reply> {
     if ty == "POINTWISE_EVALUATION" && lists.is_empty() {
         return Err(iae("POINTWISE_EVALUATION needs a judgmentList"));
     }
-    let id = uuid();
+    let queries: Vec<String> = qs.get("querySetQueries").and_then(Value::as_array).map(|a| a.iter().filter_map(|q| q.get("queryText").and_then(Value::as_str).map(str::to_string)).collect()).unwrap_or_default();
+    // The plugin's limit holds for the set the run reads, however it was stored.
+    if queries.len() > query_set_maximum(ctx) {
+        return Ok(over_limit());
+    }
+    let hits = queries.len().saturating_mul(confs.len()).saturating_mul(size);
+    if hits > MAX_RUN_HITS {
+        return Err(iae(format!("an experiment reads at most [{MAX_RUN_HITS}] hits (queries × search configurations × size): this one would read [{hits}]")));
+    }
     let signature = obj! {
         "query_set" => sha256_hex(&Value::Obj(qs.clone()).to_string()),
         "judgment_list" => sha256_hex(&Value::Arr(lists.iter().cloned().map(Value::Obj).collect()).to_string()),
@@ -618,37 +706,22 @@ async fn put_experiment(ctx: &Ctx<'_>) -> EsResult<Reply> {
         "judgmentList" => Value::Arr(judgments.iter().cloned().map(Value::from).collect()), "size" => size,
         "isScheduled" => false, "scheduledExperimentJobId" => Value::Null, "results" => Value::Arr(Vec::new()), "inputSignature" => signature,
     };
-    if running(ctx.cluster) >= MAX_RUNNING {
-        return Err(EsError::new(429, "rejected_execution_exception", format!("{MAX_RUNNING} Search Relevance Workbench experiments are running on this cluster: start another when one ends")));
-    }
     write(ctx.cluster, Some(EXPERIMENTS), EXPERIMENTS.index, &id, &doc).await?;
     ctx.cluster.srw.count(Stat::Experiments);
     ctx.cluster.srw.count(if ty == "PAIRWISE_COMPARISON" { Stat::Pairwise } else { Stat::Pointwise });
-    // Registered as a task until it ends: it keeps the cluster loaded, and a delete (or the node
-    // going) cancels it.
-    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let task = ctx.cluster.tasks.start_detached(crate::cluster::NewTask {
-        action: EXPERIMENT_ACTION.into(),
-        description: run_description(&id),
-        describe: None,
-        parent: None,
-        headers: Vec::new(),
-        cancellable: true,
-        cancelled: Some(cancelled.clone()),
-    });
     let run = Run {
         id: id.clone(),
         ty,
-        queries: qs.get("querySetQueries").and_then(Value::as_array).map(|a| a.iter().filter_map(|q| q.get("queryText").and_then(Value::as_str).map(str::to_string)).collect()).unwrap_or_default(),
+        queries,
         confs,
         judgments,
-        ratings: lists,
+        lists,
         size,
         // As snapshot management keeps its user: the cluster's owner (no user of its own) runs
         // with the cluster's authority, anyone else as themselves.
         owner: internal::stored_user(crate::xpack::security::principal(ctx)).as_ref().and_then(internal::principal_of),
         cancelled,
-        task,
+        task: slot.hand_over(),
     };
     match ctx.cluster.handle() {
         Some(cluster) => {
@@ -670,7 +743,8 @@ struct Run {
     /// (id, stored configuration).
     confs: Vec<(String, Map)>,
     judgments: Vec<String>,
-    ratings: Vec<Map>,
+    /// The judgment lists, as stored.
+    lists: Vec<Map>,
     size: usize,
     owner: Option<crate::xpack::security::Principal>,
     /// Its task's cancellation (a delete, the node going).
@@ -696,8 +770,17 @@ fn cancel_run(cluster: &Cluster, id: &str) {
     }
 }
 
-/// Ends the run's task however its future ends.
+/// Ends a run's task however its future ends.
 struct Ending<'a>(&'a Cluster, u64);
+
+impl Ending<'_> {
+    /// The task, now the run's to end.
+    fn hand_over(self) -> u64 {
+        let task = self.1;
+        std::mem::forget(self);
+        task
+    }
+}
 
 impl Drop for Ending<'_> {
     fn drop(&mut self) {
@@ -705,59 +788,126 @@ impl Drop for Ending<'_> {
     }
 }
 
-/// What a run makes besides its experiment's own document: evaluation results and variants.
-#[derive(Default)]
-struct Written {
-    results: Vec<(String, Value)>,
-    variants: Vec<(String, Value)>,
+/// What a run makes besides its experiment's own document: evaluation results and variants,
+/// written in pages as they're made, and the memory it holds, charged to the cluster's request
+/// breaker until the run ends.
+struct Output<'a> {
+    cluster: &'a Cluster,
+    /// The page being filled (`_bulk` lines) and its documents.
+    page: String,
+    docs: usize,
+    /// Every (store, id) written so far: deleted again if the run ends without its experiment.
+    written: Vec<(&'static str, String)>,
+    /// Bytes held besides the page.
+    held: usize,
+    memory: search_aggs::memory::MemTracker,
+}
+
+impl<'a> Output<'a> {
+    fn new(cluster: &'a Cluster) -> Output<'a> {
+        let budget = Some(cluster.breakers.request_budget().clone());
+        Output { cluster, page: String::new(), docs: 0, written: Vec::new(), held: 0, memory: search_aggs::memory::MemTracker::with_label(budget, "<search relevance experiment>") }
+    }
+
+    /// Charges `bytes` more, held until the run ends.
+    fn hold(&mut self, bytes: usize) -> EsResult<()> {
+        self.held += bytes;
+        self.memory.ensure(self.held + self.page.len()).map_err(crate::search::aggs::agg_error)
+    }
+
+    /// Adds document `id` of store `s` to the page, writing the page once it's full.
+    async fn add(&mut self, s: Store, id: String, doc: &Value) -> EsResult<()> {
+        self.page.push_str(&obj! { "index" => obj! { "_index" => s.index, "_id" => id.clone() } }.to_json());
+        self.page.push('\n');
+        self.page.push_str(&doc.to_json());
+        self.page.push('\n');
+        self.docs += 1;
+        let kept = id.len() + 32;
+        self.written.push((s.index, id));
+        self.hold(kept)?;
+        if self.docs >= PAGE || self.page.len() >= PAGE_BYTES {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    /// Writes the page (unrefreshed: [`Output::refresh`] does that once, at the end).
+    async fn flush(&mut self) -> EsResult<()> {
+        if self.page.is_empty() {
+            return Ok(());
+        }
+        ensure(self.cluster, RESULTS).await?;
+        ensure(self.cluster, VARIANTS).await?;
+        let page = std::mem::take(&mut self.page);
+        self.docs = 0;
+        bulk_errors(&as_store(internal::call_ndjson_system(self.cluster, "/_bulk", page)).await?)
+    }
+
+    async fn refresh(&self) {
+        if !self.written.is_empty() {
+            let _ = internal::call_system(self.cluster, "POST", &format!("/{},{}/_refresh", RESULTS.index, VARIANTS.index), None).await;
+        }
+    }
+
+    /// Deletes what the run wrote: its experiment failed, or is gone.
+    async fn remove(&mut self) {
+        self.page.clear();
+        for chunk in self.written.chunks(PAGE) {
+            let mut ndjson = String::new();
+            for (index, id) in chunk {
+                ndjson.push_str(&obj! { "delete" => obj! { "_index" => *index, "_id" => id.clone() } }.to_json());
+                ndjson.push('\n');
+            }
+            let _ = as_store(internal::call_ndjson_system(self.cluster, "/_bulk?refresh=true", ndjson)).await;
+        }
+        self.written.clear();
+    }
+}
+
+/// The first failed item of a `_bulk` answer, as an error.
+fn bulk_errors(v: &Value) -> EsResult<()> {
+    if v.get("errors").and_then(Value::as_bool) != Some(true) {
+        return Ok(());
+    }
+    let items = v.get("items").and_then(Value::as_array).into_iter().flatten();
+    let reason = items.filter_map(|i| i.as_object()?.values().next()?.pointer(&["error", "reason"])?.as_str().map(str::to_string)).next();
+    Err(srw(500, format!("writing the experiment's results failed: {}", reason.unwrap_or_default())))
 }
 
 /// Runs `run` and stores its results and status in `doc`. A cancelled run stores nothing (a
 /// deleted experiment stays deleted; one the node stopped is marked when the cluster loads
-/// again). The experiment is updated in place, only while it exists, before what its results
-/// point at is written, in one bulk with one refresh.
-async fn finish(cluster: &Cluster, run: Run, doc: &mut Value) {
+/// again). Results and variants are written as they're made; the experiment is updated in
+/// place, only while it exists, once they're searchable, and what a run that ends without its
+/// experiment wrote is deleted again.
+async fn finish(cluster: &Cluster, mut run: Run, doc: &mut Value) {
     let _ending = Ending(cluster, run.task);
-    let mut written = Written::default();
+    let mut out = Output::new(cluster);
     let outcome = match run.ty.as_str() {
-        "PAIRWISE_COMPARISON" => pairwise(cluster, &run).await,
-        _ => pointwise(cluster, &run, &mut written).await,
+        "PAIRWISE_COMPARISON" => pairwise(cluster, &run, &mut out).await,
+        _ => pointwise(cluster, &mut run, &mut out).await,
     };
-    if run.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+    let cancelled = |run: &Run| run.cancelled.load(std::sync::atomic::Ordering::Relaxed);
+    let Value::Obj(d) = doc else { return };
+    if cancelled(&run) {
+        out.remove().await;
         return;
     }
-    let Value::Obj(d) = doc else { return };
     match outcome {
         Ok(results) => {
             d.insert("status".into(), Value::from("COMPLETED"));
             d.insert("results".into(), results);
+            out.refresh().await;
         }
         Err(e) => {
             d.insert("status".into(), Value::from("ERROR"));
             d.insert("results".into(), Value::Arr(vec![obj! { "error" => e.reason().to_string() }]));
-            written = Written::default();
+            out.remove().await;
         }
     }
     let uri = format!("/{}/_update/{}?refresh=true", EXPERIMENTS.index, crate::xpack::enc(&run.id));
-    if internal::call_system(cluster, "POST", &uri, Some(&obj! { "doc" => Value::Obj(d.clone()) })).await.is_err() {
-        return;
+    if cancelled(&run) || as_store(internal::call_system(cluster, "POST", &uri, Some(&obj! { "doc" => Value::Obj(d.clone()) }))).await.is_err() {
+        out.remove().await;
     }
-    if written.results.is_empty() && written.variants.is_empty() {
-        return;
-    }
-    if ensure(cluster, RESULTS).await.is_err() || ensure(cluster, VARIANTS).await.is_err() {
-        return;
-    }
-    let mut ndjson = String::new();
-    for (index, docs) in [(RESULTS.index, &written.results), (VARIANTS.index, &written.variants)] {
-        for (id, doc) in docs {
-            ndjson.push_str(&obj! { "index" => obj! { "_index" => index, "_id" => id.clone() } }.to_json());
-            ndjson.push('\n');
-            ndjson.push_str(&doc.to_json());
-            ndjson.push('\n');
-        }
-    }
-    let _ = internal::call_ndjson_system(cluster, "/_bulk?refresh=true", ndjson).await;
 }
 
 /// The ids configuration `conf` finds for query `q`: its query text with `%SearchText%` replaced
@@ -789,25 +939,56 @@ async fn search_ids(cluster: &Cluster, run: &Run, conf: &Map, q: &str) -> EsResu
     Ok(v.pointer(&["hits", "hits"]).and_then(Value::as_array).map(|h| h.iter().filter_map(|h| h.get("_id").and_then(Value::as_str).map(str::to_string)).collect()).unwrap_or_default())
 }
 
-/// The judgment lists' ratings of query `q`: document → rating (a later list's wins).
-fn ratings_of(run: &Run, q: &str) -> Vec<(String, f64)> {
-    let mut out: Vec<(String, f64)> = Vec::new();
-    for l in &run.ratings {
+/// One query's ratings, indexed for a run: document → rating, and what the metrics need of all
+/// of them.
+#[derive(Default)]
+pub struct Rated {
+    by_doc: std::collections::HashMap<String, f64>,
+    /// The highest rating: documents rated it are the relevant ones, when it's above 0.
+    max: f64,
+    relevant: usize,
+    /// The ideal DCG at the run's `k`.
+    idcg: f64,
+}
+
+impl Rated {
+    pub fn new(by_doc: std::collections::HashMap<String, f64>, k: usize) -> Rated {
+        let max = by_doc.values().copied().fold(f64::NEG_INFINITY, f64::max);
+        let relevant = if max > 0.0 { by_doc.values().filter(|r| **r >= max).count() } else { 0 };
+        // Only the best `k` count: select them, then sort those.
+        let mut ideal: Vec<f64> = by_doc.values().copied().collect();
+        let k = k.min(ideal.len());
+        if k > 0 && k < ideal.len() {
+            ideal.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
+        }
+        ideal.truncate(k);
+        ideal.sort_by(|a, b| b.total_cmp(a));
+        let idcg = ideal.iter().enumerate().map(|(i, r)| (2f64.powf(*r) - 1.0) / ((i + 2) as f64).log2()).sum();
+        Rated { by_doc, max, relevant, idcg }
+    }
+}
+
+/// The judgment lists' ratings by query (a later list's wins for a document), indexed at `k`, and
+/// about the bytes the index holds.
+fn index_ratings(lists: &[Map], k: usize) -> (std::collections::HashMap<String, Rated>, usize) {
+    let mut by_query: std::collections::HashMap<String, std::collections::HashMap<String, f64>> = std::collections::HashMap::new();
+    let mut bytes = 0;
+    for l in lists {
         for jr in l.get("judgmentRatings").and_then(Value::as_array).into_iter().flatten() {
-            if jr.get("query").and_then(Value::as_str) != Some(q) {
-                continue;
-            }
+            let Some(q) = jr.get("query").and_then(Value::as_str) else { continue };
+            let docs = by_query.entry(q.to_string()).or_insert_with(|| {
+                bytes += q.len() + 64;
+                std::collections::HashMap::new()
+            });
             for r in jr.get("ratings").and_then(Value::as_array).into_iter().flatten() {
                 let Some(d) = r.get("docId").map(Value::to_es_string) else { continue };
                 let rating = r.get("rating").and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))).unwrap_or(0.0);
-                match out.iter_mut().find(|(x, _)| *x == d) {
-                    Some(e) => e.1 = rating,
-                    None => out.push((d, rating)),
-                }
+                bytes += d.len() + 48;
+                docs.insert(d, rating);
             }
         }
     }
-    out
+    (by_query.into_iter().map(|(q, docs)| (q, Rated::new(docs, k))).collect(), bytes)
 }
 
 fn round2(v: f64) -> f64 {
@@ -815,11 +996,9 @@ fn round2(v: f64) -> f64 {
 }
 
 /// The plugin's pointwise metrics of `found` (best first) against `rated`, at `k`.
-pub fn pointwise_metrics(found: &[String], rated: &[(String, f64)], k: usize) -> Vec<(String, f64)> {
-    let rating = |d: &str| rated.iter().find(|(x, _)| x == d).map(|(_, r)| *r);
-    let max = rated.iter().map(|(_, r)| *r).fold(f64::NEG_INFINITY, f64::max);
-    let relevant = |r: f64| max > 0.0 && r >= max;
-    let relevant_total = rated.iter().filter(|(_, r)| relevant(*r)).count();
+pub fn pointwise_metrics(found: &[String], rated: &Rated, k: usize) -> Vec<(String, f64)> {
+    let rating = |d: &str| rated.by_doc.get(d).copied();
+    let relevant = |r: f64| rated.max > 0.0 && r >= rated.max;
     let n = found.len();
     let judged = found.iter().filter(|d| rating(d).is_some()).count();
     let mut hits = 0usize;
@@ -837,28 +1016,31 @@ pub fn pointwise_metrics(found: &[String], rated: &[(String, f64)], k: usize) ->
         }
         dcg += (2f64.powf(r) - 1.0) / ((i + 2) as f64).log2();
     }
-    let mut ideal: Vec<f64> = rated.iter().map(|(_, r)| *r).collect();
-    ideal.sort_by(|a, b| b.total_cmp(a));
-    let idcg: f64 = ideal.iter().take(k).enumerate().map(|(i, r)| (2f64.powf(*r) - 1.0) / ((i + 2) as f64).log2()).sum();
     let ratio = |a: f64, b: f64| if b > 0.0 { a / b } else { 0.0 };
     vec![
         (format!("Coverage@{k}"), round2(ratio(judged as f64, n as f64))),
         (format!("Precision@{k}"), round2(ratio(hits as f64, n as f64))),
-        (format!("Recall@{k}"), round2(ratio(hits as f64, relevant_total as f64))),
-        (format!("MAP@{k}"), round2(ratio(ap, relevant_total as f64))),
+        (format!("Recall@{k}"), round2(ratio(hits as f64, rated.relevant as f64))),
+        (format!("MAP@{k}"), round2(ratio(ap, rated.relevant as f64))),
         ("MRR".to_string(), round2(rr)),
         (format!("DCG@{k}"), round2(dcg)),
-        (format!("NDCG@{k}"), round2(ratio(dcg, idcg))),
+        (format!("NDCG@{k}"), round2(ratio(dcg, rated.idcg))),
     ]
 }
 
-async fn pointwise(cluster: &Cluster, run: &Run, written: &mut Written) -> EsResult<Value> {
+async fn pointwise(cluster: &Cluster, run: &mut Run, out: &mut Output<'_>) -> EsResult<Value> {
+    // Indexed once, off the async workers: a click list can rate tens of thousands of documents
+    // for one query.
+    let (lists, k) = (std::mem::take(&mut run.lists), run.size);
+    let (rated, bytes) = tokio::task::spawn_blocking(move || index_ratings(&lists, k)).await.map_err(|_| srw(500, "indexing the judgment lists failed"))?;
+    out.hold(bytes)?;
+    let unrated = Rated::default();
     let mut results = Vec::new();
     for q in &run.queries {
-        let rated = ratings_of(run, q);
+        let rated = rated.get(q).unwrap_or(&unrated);
         for (cid, conf) in &run.confs {
             let found = search_ids(cluster, run, conf, q).await?;
-            let metrics: Vec<Value> = pointwise_metrics(&found, &rated, run.size).into_iter().map(|(m, v)| obj! { "metric" => m, "value" => v }).collect();
+            let metrics: Vec<Value> = pointwise_metrics(&found, rated, run.size).into_iter().map(|(m, v)| obj! { "metric" => m, "value" => v }).collect();
             let (eval_id, variant_id) = (uuid(), uuid());
             let now = crate::time::now_millis();
             let result = obj! {
@@ -867,15 +1049,17 @@ async fn pointwise(cluster: &Cluster, run: &Run, written: &mut Written) -> EsRes
                 "documentIds" => Value::Arr(found.into_iter().map(Value::from).collect()), "metrics" => Value::Arr(metrics),
                 "experimentId" => run.id.clone(), "experimentVariantId" => variant_id.clone(),
             };
-            written.results.push((eval_id.clone(), result));
+            out.add(RESULTS, eval_id.clone(), &result).await?;
             let variant = obj! {
                 "id" => variant_id.clone(), "timestamp" => timestamp(now), "type" => run.ty.clone(), "status" => "COMPLETED", "experimentId" => run.id.clone(),
                 "parameters" => obj! { "searchConfigId" => cid.clone(), "searchPipeline" => conf.get("searchPipeline").cloned().unwrap_or(Value::from("")) }, "results" => obj! { "evaluationResultId" => eval_id.clone() },
             };
-            written.variants.push((variant_id.clone(), variant));
+            out.add(VARIANTS, variant_id, &variant).await?;
+            out.hold(eval_id.len() + q.len() + cid.len() + 96)?;
             results.push(obj! { "evaluationId" => eval_id, "queryText" => q.clone(), "searchConfigurationId" => cid.clone() });
         }
     }
+    out.flush().await?;
     Ok(Value::Arr(results))
 }
 
@@ -913,13 +1097,17 @@ pub fn pairwise_metrics(a: &[String], b: &[String]) -> Vec<(String, f64)> {
     ]
 }
 
-async fn pairwise(cluster: &Cluster, run: &Run) -> EsResult<Value> {
+async fn pairwise(cluster: &Cluster, run: &Run, out: &mut Output<'_>) -> EsResult<Value> {
     let mut results = Vec::new();
     for q in &run.queries {
         let mut lists = Vec::new();
         for (cid, conf) in &run.confs {
-            lists.push((cid.clone(), search_ids(cluster, run, conf, q).await?));
+            let ids = search_ids(cluster, run, conf, q).await?;
+            // Kept in the experiment's document until the run ends.
+            out.hold(ids.iter().map(|d| d.len() + 16).sum::<usize>() + cid.len() + 64)?;
+            lists.push((cid.clone(), ids));
         }
+        out.hold(q.len() + 160)?;
         let metrics = match lists.as_slice() {
             [(_, a), (_, b)] => pairwise_metrics(a, b),
             _ => Vec::new(),
@@ -1072,7 +1260,7 @@ fn stats(ctx: &Ctx<'_>) -> EsResult<Reply> {
 /// Marks `ERROR` the experiments still `PROCESSING` when the cluster loads: their runs ended with
 /// the node that ran them (behind the answer), and nothing runs them again.
 pub fn fail_interrupted(cluster: &Cluster) {
-    if cluster.dialect != crate::cluster::Dialect::OpenSearch || !cluster.state().metadata.indices.contains_key(EXPERIMENTS.index) {
+    if cluster.dialect != crate::cluster::Dialect::OpenSearch || !matches!(stored(cluster, EXPERIMENTS), Ok(true)) {
         return;
     }
     let Some(c) = cluster.handle() else { return };
@@ -1081,18 +1269,37 @@ pub fn fail_interrupted(cluster: &Cluster) {
     });
 }
 
-/// [`fail_interrupted`]'s work: how many it marked.
+/// [`fail_interrupted`]'s work: how many it marked. A run registered here (one started as the
+/// cluster loaded) is running, not interrupted; the runs that were registered when the search
+/// ran are read after it, so a run found `PROCESSING` and no longer registered has ended. Each
+/// mark is an update of the version the search found, so a run that ended since (its own update)
+/// or an experiment deleted since is left as it is.
 pub async fn fail_interrupted_now(cluster: &Cluster) -> EsResult<usize> {
-    let body = obj! { "size" => LIST_SIZE, "query" => obj! { "term" => obj! { "status" => "PROCESSING" } } };
+    let body = obj! { "size" => LIST_SIZE, "_source" => false, "seq_no_primary_term" => true, "query" => obj! { "term" => obj! { "status" => "PROCESSING" } } };
     let v = internal::call_system(cluster, "POST", &format!("/{}/_search", EXPERIMENTS.index), Some(&body)).await?;
+    let running: std::collections::HashSet<String> = cluster.tasks.list().into_iter().filter(|t| t.action == EXPERIMENT_ACTION).map(|t| t.description).collect();
     let mut n = 0;
     for h in v.pointer(&["hits", "hits"]).and_then(Value::as_array).cloned().unwrap_or_default() {
-        let (Some(id), Some(Value::Obj(mut doc))) = (h.get("_id").and_then(Value::as_str).map(str::to_string), h.get("_source").cloned()) else { continue };
-        doc.insert("status".into(), Value::from("ERROR"));
-        write(cluster, None, EXPERIMENTS.index, &id, &Value::Obj(doc)).await?;
-        n += 1;
+        let (Some(id), Some(seq_no), Some(term)) = (h.get("_id").and_then(Value::as_str), h.get("_seq_no").and_then(Value::as_i64), h.get("_primary_term").and_then(Value::as_i64)) else { continue };
+        if running.contains(&run_description(id)) {
+            continue;
+        }
+        if mark_error(cluster, id, seq_no, term).await? {
+            n += 1;
+        }
     }
     Ok(n)
+}
+
+/// Marks experiment `id` `ERROR` if it's still at `seq_no`/`term`: whether it did.
+async fn mark_error(cluster: &Cluster, id: &str, seq_no: i64, term: i64) -> EsResult<bool> {
+    let uri = format!("/{}/_update/{}?if_seq_no={seq_no}&if_primary_term={term}&refresh=true", EXPERIMENTS.index, crate::xpack::enc(id));
+    match as_store(internal::call_system(cluster, "POST", &uri, Some(&obj! { "doc" => obj! { "status" => "ERROR" } }))).await {
+        Ok(_) => Ok(true),
+        // Changed since (its run ended), or deleted: an update never makes it again.
+        Err(e) if e.status == 409 || e.status == 404 => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -1106,7 +1313,7 @@ mod tests {
     /// OpenSearch 3.9.0's numbers for these hits and ratings (see the module doc's fixture).
     #[test]
     fn pointwise_metrics_are_the_plugins() {
-        let get = |found: &[&str], rated: &[(&str, f64)], k| pointwise_metrics(&ids(found), &rated.iter().map(|(d, r)| (d.to_string(), *r)).collect::<Vec<_>>(), k);
+        let get = |found: &[&str], rated: &[(&str, f64)], k| pointwise_metrics(&ids(found), &Rated::new(rated.iter().map(|(d, r)| (d.to_string(), *r)).collect(), k), k);
         let v = get(&["1", "2", "3", "4", "5", "6"], &[("1", 3.0), ("2", 1.0)], 10);
         assert_eq!(v.iter().map(|(_, x)| *x).collect::<Vec<_>>(), [0.33, 0.17, 1.0, 1.0, 1.0, 7.63, 1.0]);
         let v = get(&["1", "2", "3"], &[("1", 0.0), ("2", 1.0), ("3", 2.0), ("4", 3.0), ("9", 3.0)], 3);
@@ -1118,25 +1325,36 @@ mod tests {
     }
 
     /// A run its node stopped (left `PROCESSING`) is marked `ERROR` when the cluster loads; a
-    /// finished one isn't touched.
+    /// finished one isn't touched, nor one started here as the cluster loaded (its own run marks
+    /// it), and a deleted experiment stays deleted.
     #[tokio::test]
     async fn an_interrupted_experiment_is_marked_error() {
         let cfg = crate::ClusterConfig { dialect: crate::cluster::Dialect::OpenSearch, unsealed_secrets: true, ..crate::ClusterConfig::new("t") };
         let c = Cluster::open(cfg, std::sync::Arc::new(crate::MemoryStore::new())).await.unwrap();
-        for (id, status) in [("a", "PROCESSING"), ("b", "COMPLETED")] {
+        for (id, status) in [("a", "PROCESSING"), ("b", "COMPLETED"), ("new", "PROCESSING"), ("gone", "PROCESSING")] {
             write(&c, Some(EXPERIMENTS), EXPERIMENTS.index, id, &obj! { "id" => id, "status" => status, "type" => "POINTWISE_EVALUATION" }).await.unwrap();
         }
+        let task = c.tasks.start_detached(crate::cluster::NewTask { action: EXPERIMENT_ACTION.into(), description: run_description("new"), describe: None, parent: None, headers: Vec::new(), cancellable: true, cancelled: None });
+        // Found by the search, then deleted before its mark.
+        let v = internal::call_system(&c, "GET", &format!("/{}/_doc/gone", EXPERIMENTS.index), None).await.unwrap();
+        let (seq_no, term) = (v.get("_seq_no").and_then(Value::as_i64).unwrap(), v.get("_primary_term").and_then(Value::as_i64).unwrap());
+        as_store(internal::call_system(&c, "DELETE", &format!("/{}/_doc/gone?refresh=true", EXPERIMENTS.index), None)).await.unwrap();
+        assert!(!mark_error(&c, "gone", seq_no, term).await.unwrap());
         assert_eq!(fail_interrupted_now(&c).await.unwrap(), 1);
-        for (id, status) in [("a", "ERROR"), ("b", "COMPLETED")] {
-            let doc = read(&c, EXPERIMENTS, id).await.unwrap().unwrap();
-            assert_eq!(doc.get("status").and_then(Value::as_str), Some(status), "{id}");
+        c.tasks.end(task);
+        for (id, status) in [("a", Some("ERROR")), ("b", Some("COMPLETED")), ("new", Some("PROCESSING")), ("gone", None)] {
+            let doc = read(&c, EXPERIMENTS, id).await.unwrap();
+            assert_eq!(doc.as_ref().and_then(|d| d.get("status")).and_then(Value::as_str), status, "{id}");
         }
     }
 
     /// A running experiment is a task until it ends (a task keeps its node from unloading the
-    /// cluster: `Loaded::pinned`), and deleting it cancels it: it stores nothing and stays deleted.
+    /// cluster: `Loaded::pinned`), taken before its PUT awaits anything, so racing PUTs can't
+    /// both take the last slot; deleting it cancels it: it stores nothing and stays deleted. A
+    /// query set is held to the limit as stored when a run reads it, and the stores take writes
+    /// only from the Workbench.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_running_experiment_is_a_task_a_delete_cancels() {
+    async fn an_experiment_is_a_bounded_task_a_delete_cancels() {
         let cfg = crate::ClusterConfig { dialect: crate::cluster::Dialect::OpenSearch, unsealed_secrets: true, ..crate::ClusterConfig::new("t") };
         let c = std::sync::Arc::new(Cluster::open(cfg, std::sync::Arc::new(crate::MemoryStore::new())).await.unwrap());
         c.enable_background_tasks();
@@ -1152,6 +1370,7 @@ mod tests {
         let qs = get(&call("PUT", "/_plugins/_search_relevance/query_sets", r#"{"name":"q","description":"d","sampling":"manual","querySetQueries":[{"queryText":"a"}]}"#).await.1, "query_set_id");
         let conf = get(&call("PUT", "/_plugins/_search_relevance/search_configurations", r#"{"name":"c","index":"p","query":"{\"query\":{\"match_all\":{}}}"}"#).await.1, "search_configuration_id");
         let body = format!(r#"{{"querySetId":"{qs}","searchConfigurationList":["{conf}","{conf}"],"size":3,"type":"PAIRWISE_COMPARISON"}}"#);
+        let put = || call("PUT", "/_plugins/_search_relevance/experiments", &body);
         let status = |id: String| {
             let c = c.clone();
             async move { read(&c, EXPERIMENTS, &id).await.unwrap().and_then(|d| d.get("status").and_then(Value::as_str).map(str::to_string)) }
@@ -1162,15 +1381,32 @@ mod tests {
             }
         };
         // Spawned behind the answer: on this one thread it hasn't run yet, and its task is there.
-        let kept = get(&call("PUT", "/_plugins/_search_relevance/experiments", &body).await.1, "experiment_id");
+        let kept = get(&put().await.1, "experiment_id");
         assert_eq!(running(&c), 1, "registered before it runs");
         assert!(!c.tasks.is_empty());
         settle().await;
         assert_eq!(status(kept).await.as_deref(), Some("COMPLETED"));
-        let gone = get(&call("PUT", "/_plugins/_search_relevance/experiments", &body).await.1, "experiment_id");
+        let gone = get(&put().await.1, "experiment_id");
         assert_eq!(call("DELETE", &format!("/_plugins/_search_relevance/experiments/{gone}"), "").await.0, 200);
         settle().await;
         assert_eq!(status(gone).await, None, "a deleted experiment stays deleted");
+
+        // Three slots taken: of two PUTs racing for the last, one gets it.
+        let task = || crate::cluster::NewTask { action: EXPERIMENT_ACTION.into(), description: String::new(), describe: None, parent: None, headers: Vec::new(), cancellable: true, cancelled: None };
+        let taken: Vec<u64> = (0..3).map(|_| c.tasks.start_detached(task())).collect();
+        let (a, b) = tokio::join!(put(), put());
+        let mut statuses = [a.0, b.0];
+        statuses.sort_unstable();
+        assert_eq!(statuses, [200, 429]);
+        taken.into_iter().for_each(|t| c.tasks.end(t));
+        settle().await;
+
+        // A set past the limit (lowered since it was stored) is refused when a run would read it.
+        assert_eq!(call("PUT", "/_cluster/settings", r#"{"persistent":{"plugins.search_relevance.query_set.maximum":0}}"#).await.0, 200);
+        assert_eq!(put().await.0, 403);
+        // Nothing else writes the stores.
+        assert_eq!(call("PUT", "/search-relevance-queryset/_doc/x?refresh=true", r#"{"querySetQueries":[]}"#).await.0, 403);
+        assert_eq!(call("PUT", "/search-relevance-queryset/_settings", r#"{"index.default_pipeline":"p"}"#).await.0, 403);
     }
 
     #[test]

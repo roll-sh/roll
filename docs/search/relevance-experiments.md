@@ -272,8 +272,11 @@ system indices: a client can read and write them directly.
        again (the plugin leaves it `PROCESSING`).
      - Each answer and error is a REST fixture captured from the image.
    - **evaluate.** On these clusters, `evaluate` also takes `judgment_id`, a Workbench judgment
-     list (`COMPLETED`; the grant must read its store). Its ratings are strings: whole numbers
-     from 0 to 100 as they are, fractions graded as a click list's are.
+     list (`COMPLETED`; the grant must read its store). Its ratings are strings, read by the
+     list's `type`: an imported list's as given (rounded, 0 to 100), a UBI or LLM list's graded
+     as a click list's are. Past an evaluation's bounds it keeps the 500 queries with the most
+     ratings and each query's 200 highest, and the answer's `skipped` counts the rest; no error
+     quotes a query (a click list's are its visitors').
    - **stats.** The plugin's seven counters since the cluster loaded.
 5. **Left out, and why.**
    - **`LLM_JUDGMENT`.** It needs an ML Commons model connector, and it sends documents to a model
