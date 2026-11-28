@@ -8216,8 +8216,10 @@ async fn judgments_are_built_from_clicks() {
     }
     let (s, v) = build(json!({"index": "products", "min_searches": 6})).await;
     assert!(s == 400 && v.to_string().contains("searched 6 times"), "{s} {v}");
-    // Turning analytics off deletes the lists built from them in the next pass.
+    // Turning analytics off deletes the lists built from them in the next pass, even when
+    // they're on again by then.
     es(Method::PUT, "/products/_settings", Some(json!({"index.roll.analytics.enabled": false}))).await;
+    es(Method::PUT, "/products/_settings", Some(json!({"index.roll.analytics.enabled": true}))).await;
     e.control.sample().await.unwrap();
     let (s, _) = e.call(Method::GET, &format!("/v1/search/clusters/{id}/judgments/clicked"), None).await;
     assert_eq!(s, 404);
