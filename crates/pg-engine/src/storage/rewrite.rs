@@ -525,61 +525,74 @@ impl Store {
 mod tests {
     use super::*;
 
-    /// A statement's rewrite at the store: a table of 40,000 rows loaded as one L1 file, every
-    /// other row updated (an L0 file of values), then a "DELETE" of every fourth row whose scan
-    /// hands the rows it leaves to a `Rewrite` and whose commit links a run of deletions. Once
-    /// the horizon is at the commit the files take the place of the three; reads at the commit
-    /// and after are the same before and after the swap (every key, by point read and by scan),
-    /// a later commit's rows over them too, and after a reopen. A snapshot from before the
-    /// commit still held when the compaction looks drops the rewrite, and so does another
-    /// writer's file in the range from before the scan; the compaction then merges as before.
+    /// Table `t`'s row `i` (a table's rows share their first 8 bytes), and the table's range.
+    fn key(t: u32, i: u32) -> Vec<u8> {
+        let mut k = keys::index_prefix(t, 0);
+        k.extend_from_slice(format!("{i:06}").as_bytes());
+        k
+    }
+
+    fn range(t: u32) -> (Vec<u8>, Vec<u8>) {
+        let p = keys::index_prefix(t, 0);
+        (p.clone(), keys::prefix_end(&p))
+    }
+
+    fn opts() -> StoreOptions {
+        StoreOptions { sync: false, background: false, ..Default::default() }
+    }
+
+    /// A statement's rewrite at the store: a table of 40,000 rows loaded as one L1 file (a
+    /// load's run), every other row updated (an L0 file of values), then a "DELETE" of every
+    /// fourth row whose scan hands the rows it leaves to a `Rewrite` and whose commit links a
+    /// run of deletions. Once the horizon is at the commit the file takes the place of the
+    /// three; reads at the commit and after are the same before and after the swap (every key,
+    /// by point read and by scan), a later commit's rows over them too (in the memtable, or
+    /// `flushed`: in an L0 file), and after a reopen. A snapshot from before the commit still
+    /// `held` when the compaction looks drops the rewrite, and the compaction merges as
+    /// before; a file with newer keys in the range than the scan's snapshot (`foreign`)
+    /// starts none.
     #[test]
     fn rewrite_takes_the_place_of_its_base() {
-        let key = |i: u32| format!("t{i:06}").into_bytes();
-        let (start, end) = (b"t".to_vec(), b"u".to_vec());
-        let o = || StoreOptions { sync: false, background: false, ..Default::default() };
-        // (`held`: a snapshot from before the commit is pinned when the compaction looks.
-        // `foreign`: a commit after the scan's snapshot wrote a file with keys in the range
-        // before the rewrite started.)
-        for (held, foreign) in [(false, false), (true, false), (false, true)] {
+        let n = 40_000u32;
+        let (start, end) = range(9);
+        for (held, foreign, flushed) in [(false, false, false), (false, false, true), (true, false, false), (false, true, false)] {
+            let what = format!("held {held}, foreign {foreign}, flushed {flushed}");
             let dir = tempfile::tempdir().unwrap();
-            let mut s = Store::open(dir.path(), o()).unwrap();
-            let n = 40_000u32;
-            // The table: one L1 file (another table's rows before and after it, apart).
-            let w: Vec<_> = (0..n).map(|i| (key(i), Some(Bytes::from(format!("row {i} {}", "x".repeat(20)))))).collect();
-            s.commit(vec![(b"s0".to_vec(), Some(Bytes::from_static(b"before"))), (b"v0".to_vec(), Some(Bytes::from_static(b"after")))], |_| Ok(())).unwrap();
-            s.flush_memtables().unwrap();
-            s.compact().unwrap();
-            s.commit(w, |_| Ok(())).unwrap();
-            s.flush_all().unwrap();
-            s.compact().unwrap();
+            let mut s = Store::open(dir.path(), opts()).unwrap();
+            // (Other tables' rows before and after it, in files of their own.)
+            for t in [8, 10] {
+                s.commit(vec![(key(t, 0), Some(Bytes::from_static(b"other")))], |_| Ok(())).unwrap();
+                s.flush_memtables().unwrap();
+                s.compact().unwrap();
+            }
+            let spill = dir.path().join(SPILL_DIR);
+            std::fs::create_dir_all(&spill).unwrap();
+            let mut w = SstWriter::create_run(&spill, 1, true).unwrap();
+            for i in 0..n {
+                w.add(&mvcc_key(&key(9, i), 3), Some(format!("row {i} {}", "x".repeat(20)).as_bytes())).unwrap();
+            }
+            let run = Arc::new(SstReader::open(&spill, w.finish().unwrap(), s.opts.cache.clone()).unwrap());
+            let none = || std::iter::empty::<Result<(Vec<u8>, Option<Bytes>)>>();
+            s.commit_sorted(0, &mut none(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![run], None).unwrap();
+            assert!(s.view().l1.iter().any(|f| f.meta.entries == n as u64 && f.meta.commit_ts.is_some()), "{what}");
             // The UPDATE: every other row, an L0 file of its own.
-            let w: Vec<_> = (0..n).step_by(2).map(|i| (key(i), Some(Bytes::from(format!("new {i} {}", "y".repeat(20)))))).collect();
-            let updated = s.commit(w, |_| Ok(())).unwrap();
-            s.flush_all().unwrap();
-            let v = s.view();
-            assert!(v.l0.len() == 1 && v.l0[0].meta.entries == n as u64 / 2, "{} L0 files", v.l0.len());
-            assert!(v.l1.iter().any(|f| f.meta.entries == n as u64 && user_key(&f.meta.first_key) == key(0)));
-            drop(v);
-            let snap = s.visible_ts();
-            assert_eq!(snap, updated);
+            let snap = s.commit((0..n).step_by(2).map(|i| (key(9, i), Some(Bytes::from(format!("new {i} {}", "y".repeat(20)))))).collect(), |_| Ok(())).unwrap();
+            s.flush_memtables().unwrap();
+            assert!(s.view().l0.iter().any(|f| f.has_user_key_in(&start, &end).unwrap()), "{what}");
             if foreign {
-                // (Newer than the snapshot, in a file of the view the rewrite looks at.)
-                s.commit((0..3000u32).map(|i| (key(n + i), Some(Bytes::from_static(b"other")))).collect(), |_| Ok(())).unwrap();
-                s.flush_all().unwrap();
-                assert!(s.rewrite_rows(&start, &end, snap, 16).unwrap().is_none());
+                s.commit((0..3000u32).map(|i| (key(9, n + i), Some(Bytes::from_static(b"other")))).collect(), |_| Ok(())).unwrap();
+                s.flush_memtables().unwrap();
+                assert!(s.rewrite_rows(&start, &end, snap, 16).unwrap().is_none(), "{what}");
                 continue;
             }
             let pin = s.pin(snap);
             let (dropped, installed) = (DROPPED.load(Ordering::Relaxed), INSTALLED.load(Ordering::Relaxed));
             let mut rw = s.rewrite_rows(&start, &end, snap, 16).unwrap().expect("a rewrite");
             // The scan: every row at the snapshot; every fourth goes, the others are kept.
-            let gone = |i: u32| i % 4 == 1;
             let mut deleted = Vec::new();
-            for r in s.scan(&start, &end, snap) {
+            for (at, r) in s.scan(&start, &end, snap).enumerate() {
                 let (k, v) = r.unwrap();
-                let i: u32 = std::str::from_utf8(&k[1..]).unwrap().parse().unwrap();
-                match gone(i) {
+                match at % 4 == 1 {
                     true => {
                         deleted.push(k);
                         if deleted.len() % 256 == 0 {
@@ -590,126 +603,133 @@ mod tests {
                 }
             }
             rw.deleted(deleted.len() as u64 % 256);
-            assert!(rw.on());
+            assert!(rw.on(), "{what}");
             let prepared = rw.finish().unwrap().expect("its files");
-            assert_eq!(prepared.deleted(), n as u64 / 4);
+            assert_eq!(prepared.deleted(), n as u64 / 4, "{what}");
             // The commit: the deletions as a linked run.
-            let spill = dir.path().join(SPILL_DIR);
-            std::fs::create_dir_all(&spill).unwrap();
-            let mut w = SstWriter::create_run(&spill, 1, false).unwrap();
+            let mut w = SstWriter::create_run(&spill, 2, false).unwrap();
             for k in &deleted {
                 w.add(&mvcc_key(k, 7), None).unwrap();
             }
             let run = Arc::new(SstReader::open(&spill, w.finish().unwrap(), s.opts.cache.clone()).unwrap());
-            let ts = s
-                .commit_sorted(0, &mut std::iter::empty::<Result<(Vec<u8>, Option<Bytes>)>>(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![run], Some((prepared, vec![0])))
-                .unwrap();
-            // (Another commit after it: a row changed, one deleted, one new, in the memtable.)
-            let later = s
-                .commit(vec![(key(2), Some(Bytes::from_static(b"later"))), (key(4), None), (key(n + 5), Some(Bytes::from_static(b"added")))], |_| Ok(()))
-                .unwrap();
+            let ts = s.commit_sorted(0, &mut none(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![run], Some((prepared, vec![0]))).unwrap();
+            assert!(s.rewrites_wait(), "{what}");
+            // (Another commit after it: a row changed, one deleted, one new.)
+            let w = vec![(key(9, 2), Some(Bytes::from_static(b"later"))), (key(9, 4), None), (key(9, n + 5), Some(Bytes::from_static(b"added")))];
+            let later = s.commit(w, |_| Ok(())).unwrap();
             let read = |s: &Store, at: u64| -> Vec<(Vec<u8>, Bytes)> { s.scan(b"", &[0xff], at).map(|r| r.unwrap()).collect() };
-            let points = |s: &Store, at: u64| -> Vec<Option<Bytes>> { (0..n + 8).map(|i| s.get(&key(i), at).unwrap()).collect() };
+            let points = |s: &Store, at: u64| -> Vec<Option<Bytes>> { (0..n + 8).map(|i| s.get(&key(9, i), at).unwrap()).collect() };
             let (old_rows, at_commit, at_later) = (read(&s, snap), read(&s, ts), read(&s, later));
             let (points_commit, points_later) = (points(&s, ts), points(&s, later));
-            assert_eq!(old_rows.len(), n as usize + 2);
-            assert_eq!(at_commit.len(), n as usize * 3 / 4 + 2);
-            assert_eq!(at_later.len(), n as usize * 3 / 4 + 2);
-            s.flush_all().unwrap();
+            assert_eq!((old_rows.len(), at_commit.len(), at_later.len()), (n as usize + 2, n as usize * 3 / 4 + 2, n as usize * 3 / 4 + 2), "{what}");
+            match flushed {
+                true => s.flush_memtables().unwrap(),
+                false => s.flush_all().unwrap(),
+            }
             if held {
                 // The old snapshot is still pinned: the rewrite goes, the compaction merges.
                 s.maybe_compact().unwrap();
-                assert_eq!(DROPPED.load(Ordering::Relaxed), dropped + 1);
-                assert!(!s.rewrites_wait());
-                assert_eq!(read(&s, snap), old_rows);
+                assert_eq!((DROPPED.load(Ordering::Relaxed), INSTALLED.load(Ordering::Relaxed)), (dropped + 1, installed), "{what}");
+                assert!(!s.rewrites_wait(), "{what}");
+                assert_eq!(read(&s, snap), old_rows, "{what}");
                 drop(pin);
             } else {
                 drop(pin);
                 let before: Vec<u64> = s.view().l1.iter().map(|f| f.meta.id).collect();
-                s.maybe_compact().unwrap();
-                assert_eq!(INSTALLED.load(Ordering::Relaxed), installed + 1);
-                assert_eq!(DROPPED.load(Ordering::Relaxed), dropped);
+                {
+                    let _g = s.bg.lock();
+                    s.install_rewrites().unwrap();
+                }
+                assert_eq!((DROPPED.load(Ordering::Relaxed), INSTALLED.load(Ordering::Relaxed)), (dropped, installed + 1), "{what}");
                 // One file of the rows left, every one at the snapshot's version; the files
-                // around it as they were.
+                // around it as they were; L0 holds the later commit's file alone.
                 let v = s.view();
-                let table: Vec<_> = v.l1.iter().filter(|f| user_key(&f.meta.first_key).starts_with(b"t")).collect();
-                assert_eq!(table.len(), 1);
-                assert_eq!((table[0].meta.entries, table[0].meta.deletes, table[0].meta.max_ts), (n as u64 * 3 / 4, 0, snap));
-                assert!(v.l1.iter().filter(|f| !user_key(&f.meta.first_key).starts_with(b"t")).all(|f| before.contains(&f.meta.id)));
-                assert!(v.l0.iter().all(|f| !f.has_user_key_in(&start, &end).unwrap()));
+                let table: Vec<_> = v.l1.iter().filter(|f| user_key(&f.meta.first_key).starts_with(&start)).collect();
+                assert_eq!(table.len(), 1, "{what}");
+                assert_eq!((table[0].meta.entries, table[0].meta.deletes, table[0].meta.max_ts), (n as u64 * 3 / 4, 0, snap), "{what}");
+                assert_eq!(v.l1.iter().filter(|f| before.contains(&f.meta.id)).count(), 2, "{what}");
+                assert_eq!(v.l0.iter().filter(|f| f.has_user_key_in(&start, &end).unwrap()).count(), flushed as usize, "{what}");
+                drop(v);
+                assert_eq!(read(&s, ts), at_commit, "{what}");
+                assert_eq!(points(&s, later), points_later, "{what}");
+                s.maybe_compact().unwrap();
             }
-            assert_eq!(read(&s, ts), at_commit);
-            assert_eq!(read(&s, later), at_later);
-            assert_eq!(points(&s, ts), points_commit);
-            assert_eq!(points(&s, later), points_later);
+            assert_eq!(read(&s, ts), at_commit, "{what}");
+            assert_eq!(read(&s, later), at_later, "{what}");
+            assert_eq!(points(&s, ts), points_commit, "{what}");
+            assert_eq!(points(&s, later), points_later, "{what}");
+            // (No file but the manifest's: a dropped rewrite's is gone, the base's too.)
+            let unnamed = |s: &Store| {
+                let m = s.manifest.lock();
+                let named: std::collections::HashSet<u64> = m.l0.iter().chain(m.l1.iter()).map(|m| m.id).collect();
+                std::fs::read_dir(dir.path())
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "sst" || x == "tmp"))
+                    .filter(|p| !u64::from_str_radix(&p.file_stem().unwrap().to_string_lossy(), 16).is_ok_and(|id| named.contains(&id)))
+                    .count()
+            };
+            assert_eq!(unnamed(&s), 0, "{what}");
             // A crash: the manifest's files and the WAL's commits.
             drop(s);
-            s = Store::open(dir.path(), o()).unwrap();
-            assert_eq!(read(&s, later), at_later);
-            assert_eq!(points(&s, later), points_later);
+            s = Store::open(dir.path(), opts()).unwrap();
+            assert_eq!(read(&s, later), at_later, "{what}");
+            assert_eq!(points(&s, later), points_later, "{what}");
             s.flush_memtables().unwrap();
             s.compact().unwrap();
-            assert_eq!(read(&s, later), at_later);
-            // (No file left that the manifest doesn't name.)
-            let named: std::collections::HashSet<u64> = s.manifest.lock().l0.iter().chain(s.manifest.lock().l1.iter()).map(|m| m.id).collect();
-            for e in std::fs::read_dir(dir.path()).unwrap() {
-                let p = e.unwrap().path();
-                if p.extension().is_some_and(|x| x == "sst") {
-                    let id = u64::from_str_radix(&p.file_stem().unwrap().to_string_lossy(), 16).unwrap();
-                    assert!(named.contains(&id), "{}", p.display());
-                }
-            }
+            assert_eq!(read(&s, later), at_later, "{what}");
         }
     }
 
     /// When a rewrite writes: only once the rows deleted so far make the commit's compaction
-    /// due (an eighth of a table with values in L0; over half of one without), and it stops
-    /// when they no longer do (a DELETE of the first rows alone), on a row out of order, or
-    /// one it is told it can't have as stored.
+    /// write the table again (an eighth of a table with values in L0; over half of one
+    /// without), and it stops when they no longer do (a DELETE of the first rows alone, too
+    /// few for the compaction), on a row out of order, or one it can't have as stored.
     #[test]
     fn rewrite_starts_and_stops() {
-        let key = |i: u32| format!("t{i:06}").into_bytes();
-        let (start, end) = (b"t".to_vec(), b"u".to_vec());
+        let (start, end) = range(9);
         let dir = tempfile::tempdir().unwrap();
-        let s = Store::open(dir.path(), StoreOptions { sync: false, background: false, ..Default::default() }).unwrap();
+        let s = Store::open(dir.path(), opts()).unwrap();
         let n = 100_000u32;
-        s.commit((0..n).map(|i| (key(i), Some(Bytes::from_static(b"row")))).collect(), |_| Ok(())).unwrap();
-        s.flush_all().unwrap();
+        s.commit((0..n).map(|i| (key(9, i), Some(Bytes::from_static(b"row")))).collect(), |_| Ok(())).unwrap();
+        s.flush_memtables().unwrap();
         s.compact().unwrap();
         let files = || std::fs::read_dir(dir.path()).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "sst" || x == "tmp")).count();
         let before = files();
-        // (`gone`: the rows deleted; `bad`: a row handed out of order, or not as stored.)
-        let run = |s: &Arc<Store>, gone: &dyn Fn(u32) -> bool, bad: Option<(u32, bool)>| -> (bool, bool) {
+        // (`gone`: the rows deleted; `bad`: a row handed out of order (true), or not as
+        // stored. Whether it still takes rows at the end, and whether it made files.)
+        let run = |gone: &dyn Fn(u32) -> bool, bad: Option<(u32, bool)>| -> (bool, bool) {
             let mut rw = s.rewrite_rows(&start, &end, s.visible_ts(), 4).unwrap().expect("a rewrite");
             for i in 0..n {
                 match (gone(i), bad) {
                     (true, _) => rw.deleted(1),
-                    (false, Some((at, order))) if at == i => rw.keep(&key(if order { 0 } else { i }), (!order).then_some(&b"row"[..]).filter(|_| false)).unwrap(),
-                    (false, _) => rw.keep(&key(i), Some(b"row")).unwrap(),
+                    (false, Some((at, true))) if at == i => rw.keep(&key(9, 0), Some(b"row")).unwrap(),
+                    (false, Some((at, false))) if at == i => rw.keep(&key(9, i), None).unwrap(),
+                    (false, _) => rw.keep(&key(9, i), Some(b"row")).unwrap(),
                 }
             }
-            let on = rw.on();
-            (on, rw.finish().unwrap().is_some())
+            (rw.on(), rw.finish().unwrap().is_some())
         };
         // No values in L0: only past half the rows.
-        assert_eq!(run(&s, &|i| i % 4 == 1, None), (false, false));
-        assert_eq!(run(&s, &|i| i % 3 != 1, None), (true, true));
+        assert_eq!(run(&|i| i % 4 == 1, None), (false, false));
+        assert_eq!(run(&|i| i % 3 != 1, None), (true, true));
         assert_eq!(files(), before, "a dropped rewrite's files are gone");
         // Values in L0 over it: from an eighth.
-        s.commit((0..n).step_by(50).map(|i| (key(i), Some(Bytes::from_static(b"new")))).collect(), |_| Ok(())).unwrap();
-        s.flush_all().unwrap();
+        s.commit((0..n).step_by(50).map(|i| (key(9, i), Some(Bytes::from_static(b"new")))).collect(), |_| Ok(())).unwrap();
+        s.flush_memtables().unwrap();
         let before = files();
-        assert_eq!(run(&s, &|i| i % 10 == 1, None), (false, false));
-        assert_eq!(run(&s, &|i| i % 4 == 1, None), (true, true));
-        // (The first rows alone: it starts, and stops when they end.)
-        assert_eq!(run(&s, &|i| i < 20_000, None), (false, false));
-        // (Enough of them that the compaction is due whatever follows: it goes on.)
-        assert_eq!(run(&s, &|i| i < 40_000, None), (true, true));
-        assert_eq!(run(&s, &|i| i % 4 == 1, Some((70_000, true))), (false, false));
-        assert_eq!(run(&s, &|i| i % 4 == 1, Some((70_000, false))), (false, false));
+        assert_eq!(run(&|i| i % 10 == 1, None), (false, false));
+        assert_eq!(run(&|i| i % 4 == 1, None), (true, true));
+        // (The first rows alone, a tenth: it starts, and stops when they end.)
+        assert_eq!(run(&|i| i < 10_000, None), (false, false));
+        // (A fifth: the compaction is due whatever follows, and it goes on.)
+        assert_eq!(run(&|i| i < 20_000, None), (true, true));
+        assert_eq!(run(&|i| i % 4 == 1, Some((70_000, true))), (false, false));
+        assert_eq!(run(&|i| i % 4 == 1, Some((70_000, false))), (false, false));
         assert_eq!(files(), before);
-        // A table too small for its deletions ever to be due: none.
+        // (A table whose deletions can't make a compaction due: none.)
         assert!(s.rewrite_rows(&start, &end, s.visible_ts(), 1).unwrap().is_some());
-        assert!(s.rewrite_rows(b"s", b"t", s.visible_ts(), 1).unwrap().is_none());
+        let (a, b) = range(8);
+        assert!(s.rewrite_rows(&a, &b, s.visible_ts(), 1).unwrap().is_none());
     }
 }
