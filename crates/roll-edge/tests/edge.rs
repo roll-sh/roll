@@ -82,6 +82,7 @@ async fn request(addr: SocketAddr, from: &str, host: &str, path: &str, headers: 
     }
     req.push_str("\r\n");
     tls.write_all(req.as_bytes()).await.unwrap();
+    tls.flush().await.unwrap();
     let mut out = Vec::new();
     let _ = tls.read_to_end(&mut out).await;
     let text = String::from_utf8_lossy(&out).to_string();
@@ -157,6 +158,7 @@ async fn https_routes_by_host_and_tells_handlers_the_client() {
     let refused = async {
         let mut tls = direct.connect(ServerName::try_from("api.roll.test").unwrap(), tcp).await?;
         tls.write_all(b"GET /whoami HTTP/1.1\r\nHost: api.roll.test\r\nConnection: close\r\n\r\n").await?;
+        tls.flush().await?;
         let mut out = Vec::new();
         tls.read_to_end(&mut out).await?;
         Ok::<_, std::io::Error>(out)
@@ -164,6 +166,7 @@ async fn https_routes_by_host_and_tells_handlers_the_client() {
     assert!(refused.await.is_err_or_empty(), "no handshake without the origin-pull certificate");
     let mut tls = tls_connect(addr, "203.0.113.7:1".parse().unwrap(), "git.roll.test", &direct).await;
     tls.write_all(b"GET /whoami HTTP/1.1\r\nHost: api.roll.test\r\nConnection: close\r\n\r\n").await.unwrap();
+    tls.flush().await.unwrap();
     let mut out = String::new();
     let _ = tls.read_to_string(&mut out).await;
     assert!(out.starts_with("HTTP/1.1 403"), "{out}");
