@@ -10,7 +10,11 @@
 #   deploy.sh rollback [td]   put back the revision the last deploy replaced (or the task
 #                             definition ARN given), canary to 0
 #   deploy.sh current         the image tag the fleet runs (pass it as ImageTag to stack updates)
-#   deploy.sh status          services, deployments and alarms
+#   deploy.sh status          what's live (commit, since when, what the API says), services,
+#                             deployments, alarms and an open deploy-failure issue
+#   deploy.sh diagnose [hours]  read only: each deploy alarm's state and reason, the minutes its
+#                             metric breached in the last hours (default 24, at most 360), the
+#                             services' recent events and the stopped nodes' reasons
 #
 # Settings: ROLL_CLOUD_STACK (roll-cloud), AWS_REGION (us-east-1), BAKE_SECONDS (600),
 # ROLL_DEPLOY_STATE (where the previous revision is kept for `rollback`), CARGO_BUILD_JOBS.
@@ -73,9 +77,13 @@ cmd_push() {
   [ -z "${CARGO_BUILD_JOBS:-}" ] || jobs=(--build-arg "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS")
   local root
   root=$(cd "$(dirname "$0")/../.." && pwd)
+  # What's deployed, for GET /v1/info (and the footer): the commit and when it was made.
+  local made
+  made=$(git -C "$root" show -s --format=%cI "$tag" 2>/dev/null || true)
   log "building $REPO:$tag (linux/arm64)"
   docker buildx build "${builder[@]}" "${jobs[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" \
+    --build-arg "ROLL_COMMIT=$tag" --build-arg "ROLL_COMMITTED_AT=$made" \
     --cache-from "type=registry,ref=$CACHE:main" \
     --cache-to "type=registry,ref=$CACHE:main,mode=max,image-manifest=true,oci-mediatypes=true" \
     --label "org.opencontainers.image.revision=$tag" \
@@ -159,7 +167,9 @@ on_deploy_exit() {
   local rc=$?
   trap - EXIT
   if [ "$rc" -ne 0 ]; then
-    log "deploy failed; rolling back"
+    log "deploy failed; what happened:"
+    explain "$DEPLOY_STARTED" || log "couldn't read why"
+    log "rolling back"
     cmd_rollback "$ROLLBACK_TO" || log "rollback failed: deploy.sh rollback $ROLLBACK_TO"
   fi
   exit "$rc"
@@ -195,6 +205,7 @@ cmd_deploy() {
   mkdir -p "$(dirname "$STATE")"
   printf '%s\n' "$prev" >"$STATE"
   ROLLBACK_TO=$prev
+  DEPLOY_STARTED=$(date -u +%s)
   trap on_deploy_exit EXIT
   trap 'exit 130' INT TERM
 
@@ -260,7 +271,16 @@ cmd_current() {
 
 cmd_status() {
   outputs
-  local name names
+  local name names td tag
+  td=$(task_def_of "$SERVICE")
+  tag=$(image_of "$td")
+  tag=${tag##*:}
+  log "live: $tag ($(git log -1 --format='%s, %cI' "$tag" 2>/dev/null || echo "not in this checkout"))"
+  log "since: $(aws ecs describe-task-definition --task-definition "$td" --query 'taskDefinition.registeredAt' --output text) (${td##*/} registered)"
+  log "api: $(curl -fsS --max-time 10 "https://api.${ROLL_DOMAIN:-roll.sh}/v1/info" 2>/dev/null || echo unreachable)"
+  if command -v gh >/dev/null; then
+    log "deploy-failure issue: $(gh issue list --label deploy-failure --state open --json number,url --jq '.[0].url // "none open"' 2>/dev/null || echo "gh can't say")"
+  fi
   for name in "$SERVICE" "$CANARY"; do
     service "$name" | jq -r '"\(.serviceName): \(.runningCount)/\(.desiredCount) running", (.deployments[] | "  \(.status) \(.rolloutState) \(.taskDefinition | split("/")[-1]) \(.runningCount)/\(.desiredCount)")'
   done
@@ -268,14 +288,127 @@ cmd_status() {
   aws cloudwatch describe-alarms --alarm-names "${names[@]}" --query 'MetricAlarms[].[AlarmName, StateValue]' --output text
 }
 
+# ── why: alarms, metrics, events and stopped tasks (read only; the deploy role's own rights) ──
+
+iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+
+# Every deploy alarm: its state, when it changed and why.
+alarm_reasons() {
+  local names
+  IFS=, read -r -a names <<<"$ALARMS"
+  aws cloudwatch describe-alarms --alarm-names "${names[@]}" --output json |
+    jq -r '.MetricAlarms[] | "  \(.AlarmName): \(.StateValue) since \(.StateUpdatedTimestamp)\n    \(.StateReason)"'
+}
+
+# For each deploy alarm, the minutes since epoch $1 its own metric (or metric math) breached its
+# threshold, from the alarm's definition: what tripped it, and when.
+breaches() {
+  local since=$1 names json
+  IFS=, read -r -a names <<<"$ALARMS"
+  json=$(aws cloudwatch describe-alarms --alarm-names "${names[@]}" --output json)
+  local i n
+  n=$(jq '.MetricAlarms | length' <<<"$json")
+  for (( i = 0; i < n; i++ )); do
+    local alarm queries name
+    alarm=$(jq -c ".MetricAlarms[$i]" <<<"$json")
+    name=$(jq -r '.AlarmName' <<<"$alarm")
+    queries=$(jq -c '
+      if (.Metrics // []) | length > 0 then
+        [.Metrics[] | del(.AccountId, .Period) | if .MetricStat then .MetricStat.Period = 60 else . end]
+      else
+        [{Id: "m", ReturnData: true, MetricStat: {Metric: {Namespace, MetricName, Dimensions: (.Dimensions // [])}, Period: 60, Stat: (.Statistic // .ExtendedStatistic)}}]
+      end' <<<"$alarm")
+    aws cloudwatch get-metric-data --metric-data-queries "$queries" \
+      --start-time "$(iso "$since")" --end-time "$(iso "$(date -u +%s)")" --scan-by TimestampAscending --output json |
+      jq -r --argjson a "$alarm" --arg name "$name" '
+        def breach(v): ($a.Threshold) as $t | $a.ComparisonOperator as $op
+          | if $op == "GreaterThanThreshold" then v > $t
+            elif $op == "GreaterThanOrEqualToThreshold" then v >= $t
+            elif $op == "LessThanThreshold" then v < $t
+            else v <= $t end;
+        [.MetricDataResults[] | . as $r | range(0; .Values | length) as $j
+          | select(breach($r.Values[$j])) | "\($r.Timestamps[$j][0:16]) \($r.Values[$j])"] as $hits
+        | "  \($name) (\($a.ComparisonOperator) \($a.Threshold)): \($hits | length) breaching minute(s)",
+          ($hits | if length > 60 then .[-60:] else . end | .[] | "    \(.)")'
+  done
+}
+
+# The fleet's 5xx answers by product, per minute, since epoch $1: which product the errors are.
+errors_by_product() {
+  local queries
+  queries='[{"Id":"e","Expression":"SEARCH('"'"'{RollCloud,product} MetricName=\"Http5xx\"'"'"', '"'"'Sum'"'"', 60)","Period":60,"ReturnData":true}]'
+  aws cloudwatch get-metric-data --metric-data-queries "$queries" \
+    --start-time "$(iso "$1")" --end-time "$(iso "$(date -u +%s)")" --scan-by TimestampAscending --output json |
+    jq -r '.MetricDataResults[] | select(any(.Values[]; . > 0)) | "  \(.Label): \([.Values[]] | add) in \([.Values[] | select(. > 0)] | length) minute(s), last at \(.Timestamps[[.Values[]] | to_entries | map(select(.value > 0)) | last.key][0:16])"'
+}
+
+# Service events since epoch $1 (ECS keeps the last 100).
+service_events() {
+  local name
+  for name in "$SERVICE" "$CANARY"; do
+    service "$name" | jq -r --argjson since "$1" '.serviceName as $s | .events | reverse[]
+      | select((.createdAt | sub("\\.[0-9]+"; "") | sub("[+-][0-9]{2}:[0-9]{2}$"; "Z") | fromdateiso8601) >= $since)
+      | "  \(.createdAt[0:19]) \($s): \(.message)"'
+  done
+}
+
+# Nodes that stopped (ECS keeps stopped tasks about an hour): why, and each container's exit.
+stopped_tasks() {
+  local name arns
+  for name in "$SERVICE" "$CANARY"; do
+    arns=$(aws ecs list-tasks --cluster "$CLUSTER" --service-name "$name" --desired-status STOPPED --max-items 100 --query 'taskArns' --output text)
+    [ -n "$arns" ] && [ "$arns" != None ] || continue
+    # shellcheck disable=SC2086 # one ARN per word
+    aws ecs describe-tasks --cluster "$CLUSTER" --tasks $arns --output json | jq -r --arg s "$name" '.tasks[]
+      | "  \($s) \(.taskArn | split("/")[-1]) rev \(.taskDefinitionArn | split(":")[-1]) started \(.startedAt // "never") stopped \(.stoppedAt // "?"): \(.stopCode // "") \(.stoppedReason // "")",
+        (.containers[] | "    \(.name): exit \(.exitCode // "none") \(.reason // "") health \(.healthStatus // "")")'
+  done
+}
+
+# Everything above since epoch $1: why a deploy failed (deploy prints it before rolling back).
+explain() {
+  local since=$1
+  log "alarms:"
+  alarm_reasons
+  log "breaching minutes since $(iso "$since"):"
+  breaches "$since"
+  log "5xx by product:"
+  errors_by_product "$since"
+  log "service events:"
+  service_events "$since"
+  log "stopped nodes:"
+  stopped_tasks
+}
+
+cmd_diagnose() {
+  outputs
+  local hours=${1:-24}
+  (( hours >= 1 && hours <= 360 )) || die "hours: 1 to 360 (CloudWatch keeps one-minute data for 15 days)"
+  log "fleet:"
+  cmd_status
+  log "running: $(image_of "$(task_def_of "$SERVICE")")"
+  explain $(( $(date -u +%s) - hours * 3600 ))
+}
+
+# The AWS CLI on an Actions runner that lacks it (the workflow's arm64 runners).
+cmd_aws-cli() {
+  if ! command -v aws >/dev/null; then
+    local tmp=${RUNNER_TEMP:-/tmp}
+    curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip -o "$tmp/awscli.zip"
+    unzip -q "$tmp/awscli.zip" -d "$tmp"
+    sudo "$tmp/aws/install"
+  fi
+  aws --version
+}
+
 case "${1:-}" in
-  push | deploy | rollback | current | status)
+  push | deploy | rollback | current | status | diagnose | aws-cli)
     cmd=$1
     shift
     "cmd_$cmd" "$@"
     ;;
   *)
-    sed -n '2,16p' "$0" >&2
+    sed -n '2,19p' "$0" >&2
     exit 2
     ;;
 esac
