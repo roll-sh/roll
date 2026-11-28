@@ -536,7 +536,7 @@ fn rel_size(t: &Table, ctx: &ExecCtx) -> (RelSize, f64) {
 /// commit that made them all, nor its own transaction's when the index was built from rows
 /// its snapshot doesn't see (`Txn::index_usable`; get_relation_info leaves out an index whose
 /// pg_index.indcheckxmin makes it unsafe for the snapshot).
-fn index_readable(ctx: &ExecCtx, ix: &crate::catalog::Index) -> bool {
+pub(crate) fn index_readable(ctx: &ExecCtx, ix: &crate::catalog::Index) -> bool {
     let Ok(txn) = ctx.txn.try_borrow() else {
         return true;
     };

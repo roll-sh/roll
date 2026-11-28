@@ -161,6 +161,24 @@ pub struct Decode {
     /// The batch kernels (`Pre`), compiled by the first chunk for all of them (None
     /// inside: none fit).
     pub vplan: std::sync::OnceLock<Option<Arc<VPlan>>>,
+    /// The keys of the rows its first stage's hash table has a candidate for, read from an
+    /// index on the probed column (`scan::probe_keys`; None: not read): a row of another key
+    /// is dropped before any of its columns is read (`Pre::decode_keyed`).
+    pub keyed: Option<Arc<KeySet>>,
+}
+
+/// Whether a scan's chunks would use the keys of its probe's candidates (`Decode::keyed`):
+/// its first stage probes an integer column, its filter has a batch kernel that raises no
+/// error for any row (a row of another key is dropped unchecked, as the probe's misses are:
+/// `split_need`), and its rows aren't left unmade (storage format 5 decodes from its blocks).
+pub fn keyed_fits(d: &Decode) -> bool {
+    if !vectors() {
+        return false;
+    }
+    let Some(super::pipe::Stage::Hash(p)) = d.stages.first().map(|s| &**s) else { return false };
+    let Some(c) = p.int_key_col() else { return false };
+    let vp = d.vplan.get_or_init(|| Pre::compile(d, d.spec.as_deref(), Some(c)).map(Arc::new));
+    vp.as_ref().is_some_and(|vp| vp.plan.probe == Some(c) && vp.plan.filter.as_ref().is_none_or(super::vector::VB::total))
 }
 
 /// A scan's batch kernels (`Pre::compile`), and where its one probe's joined rows could be
@@ -565,6 +583,33 @@ impl KeySet {
     pub fn is_empty(&self) -> bool {
         self.words.is_empty()
     }
+
+    /// Whether `key` is one of the set's. `at`: the first of its words not below the last
+    /// key asked about (`usize::MAX`: none asked yet): keys asked in ascending order, a
+    /// chunk's rows, step it forward; another one searches the set.
+    #[inline]
+    fn has(&self, at: &mut usize, key: &[u8]) -> bool {
+        let Some(w) = Self::word(self.prefix, self.len, key) else { return false };
+        let ws = &self.words[..];
+        let mut a = *at;
+        if a > ws.len() || (a > 0 && ws[a - 1] >= w) {
+            a = ws.partition_point(|x| *x < w);
+        } else {
+            // (The next few words, then a search of the rest: a sparse set's next word is
+            // rarely below the next row's key.)
+            let mut steps = 0;
+            while a < ws.len() && ws[a] < w {
+                a += 1;
+                steps += 1;
+                if steps == 8 {
+                    a += ws[a..].partition_point(|x| *x < w);
+                    break;
+                }
+            }
+        }
+        *at = a;
+        ws.get(a) == Some(&w)
+    }
 }
 
 /// Rows `KeyedFill` passed over by their keys (tests distinguish this path).
@@ -798,6 +843,10 @@ struct Pre<'a> {
     split: Option<Vec<bool>>,
     /// The rows `decode_split` reads whole (by place in the run).
     whole: Vec<u32>,
+    /// `Decode::keyed`, and the first of its words not below the last row's key
+    /// (`KeySet::has`).
+    keyed: Option<Arc<KeySet>>,
+    kat: usize,
 }
 
 /// Rows `Pre::decode_split` dropped by their probe key alone (tests distinguish the path).
@@ -896,6 +945,8 @@ impl<'a> Pre<'a> {
             agg,
             join,
             whole: Vec::new(),
+            keyed: d.keyed.clone().filter(|_| probe.is_some()),
+            kat: usize::MAX,
         })
     }
 
@@ -1022,6 +1073,9 @@ impl<'a> Pre<'a> {
     /// Rows `rows` of `b` decoded, `odd` and `tri` (by row of the run) filled.
     fn decode(&mut self, b: &RowBatch, rows: std::ops::Range<usize>) {
         use super::vector::Tri;
+        if self.keyed.is_some() && self.decode_keyed(b, rows.clone()) {
+            return;
+        }
         if self.split.is_some() && self.decode_split(b, rows.clone()) {
             return;
         }
@@ -1049,6 +1103,54 @@ impl<'a> Pre<'a> {
             f.eval(&self.cols, &self.sel, &mut self.tri);
         }
         self.live_set = false;
+    }
+
+    /// `decode` of a scan that has the keys of the rows its probe's table has a candidate for
+    /// (`keyed`): those rows are decoded and filtered; the others are false (`DROP`) with no
+    /// column of theirs read: each has a key column the table lacks, so the probe would drop
+    /// it, and the filter raises no error (`keyed_fits`). False: nothing done.
+    #[inline(never)]
+    fn decode_keyed(&mut self, b: &RowBatch, rows: std::ops::Range<usize>) -> bool {
+        use super::vector::Tri;
+        let Some(set) = self.keyed.as_deref() else { return false };
+        let n = rows.len();
+        self.whole.clear();
+        let mut at = self.kat;
+        for (r, i) in rows.clone().enumerate() {
+            if set.has(&mut at, b.key(i)) {
+                self.whole.push(r as u32);
+            }
+        }
+        self.kat = at;
+        KEYED_PASSED.fetch_add((n - self.whole.len()) as u64, std::sync::atomic::Ordering::Relaxed);
+        self.odd.clear();
+        self.odd.resize(n, false);
+        if crate::storage::cols::decode_cols_only(b, rows, &self.whole, &self.plan.need, self.types, &self.missing, &mut self.cols).is_ok() {
+            for r in &self.cols.ext {
+                self.odd[*r as usize] = true;
+            }
+            for c in self.cols.cols.iter().flatten() {
+                for (r, _) in &c.odd {
+                    self.odd[*r as usize] = true;
+                }
+            }
+        } else {
+            for &r in &self.whole {
+                self.odd[r as usize] = true;
+            }
+        }
+        self.sel.clear();
+        self.sel.extend(self.whole.iter().copied().filter(|r| !self.odd[*r as usize]));
+        self.tri.clear();
+        self.tri.resize(n, Tri::F);
+        for &r in &self.whole {
+            self.tri[r as usize] = Tri::T;
+        }
+        if let Some(f) = &self.plan.filter {
+            f.eval(&self.cols, &self.sel, &mut self.tri);
+        }
+        self.live_set = false;
+        true
     }
 
     /// `decode` in two steps (`split`): the columns up to the probe's, then for the rows
