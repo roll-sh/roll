@@ -7,6 +7,7 @@
  */
 
 import { getToken, requestSignIn, withSession } from "./code-token";
+import { forgetEarly, startEarly, takeEarly } from "./prefetch";
 import { ROLL_API } from "./roll-api";
 import { streamSse } from "./sse";
 
@@ -1360,7 +1361,8 @@ export function createCodeApi(
     );
   };
 
-  const call = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
+  // `quiet`: a GET started ahead of the page (`prefetch`), which must never ask for sign-in itself.
+  const send = async <T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> => {
     const res = await request(method, path, body);
     const text = await res.text();
     let data: unknown = null;
@@ -1370,11 +1372,21 @@ export function createCodeApi(
       data = text;
     }
     if (!res.ok) {
-      if (res.status === 401) onUnauthorized?.();
+      if (res.status === 401 && !quiet) onUnauthorized?.();
       const message = (data as { error?: string } | null)?.error ?? `${res.status} ${res.statusText}`;
       throw new ApiError(message, res.status, data);
     }
     return data as T;
+  };
+
+  /** A GET a route started early (`prefetch`, lib/prefetch.ts) is taken instead of asked again; any write drops those. */
+  const call = <T>(method: string, path: string, body?: unknown): Promise<T> => {
+    if (method !== "GET") forgetEarly();
+    else {
+      const early = takeEarly(`${base}${path}`);
+      if (early) return (early as Promise<T>).catch(() => send<T>(method, path, body));
+    }
+    return send<T>(method, path, body);
   };
 
   /**
@@ -1393,6 +1405,10 @@ export function createCodeApi(
   };
 
   return {
+    /** Start the GETs a page will make (a route's `loader`: on hover, and as its navigation starts). */
+    prefetch: (...paths: string[]) => {
+      for (const path of paths) startEarly(`${base}${path}`, () => send("GET", path, undefined, true));
+    },
     info: () => call<CodeInfo>("GET", "/v1/code"),
     checkName: (name: string) => call<NameCheck>("GET", `/v1/code/names/${enc(name)}`),
 
