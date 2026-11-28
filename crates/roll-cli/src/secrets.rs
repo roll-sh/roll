@@ -1370,7 +1370,8 @@ pub enum SaasCmd {
     /// [--resource [--confluent-environment]]`; sonarqube `[--host] [--sonar-kind] [--sonar-project]
     /// [--expires-days]`; jenkins `--host --jenkins-user`; salesforce `--domain --app-id
     /// --consumer-id`; prismacloud `--prisma-api --service-account [--prisma-id] [--expires-days]`;
-    /// paddle `--api-key-id [--expires-days]`. Datadog's credential is `<API key>:<application
+    /// paddle `--api-key-id [--expires-days]`; cognito `--region --user-pool-id --client-id
+    /// --aws-role` (no credential: roll acts as the project's AWS role). Datadog's credential is `<API key>:<application
     /// key>`, Confluent's `KEY:SECRET`, Jenkins' an API token of the user, Salesforce's another
     /// external client app's `KEY:SECRET`, Prisma Cloud's a System Admin's access key as
     /// `ACCESS_KEY_ID:SECRET`. Paddle's is the rotatable API key itself: Paddle can only rotate a
@@ -1381,7 +1382,7 @@ pub enum SaasCmd {
     Add {
         name: String,
         /// sendgrid, twilio, okta, entra, auth0, gitlab, openai, datadog, cloudflare, databricks,
-        /// confluent, sonarqube, jenkins, salesforce, prismacloud or paddle.
+        /// confluent, sonarqube, jenkins, salesforce, prismacloud, paddle or cognito.
         #[arg(long)]
         vendor: String,
         /// A scope each key gets: SendGrid's (none: full access), GitLab's (one at least) or a
@@ -1399,7 +1400,7 @@ pub enum SaasCmd {
         app_id: Option<String>,
         #[arg(long)]
         tenant: Option<String>,
-        /// The app roll signs in as (Entra, Auth0).
+        /// The app roll signs in as (Entra, Auth0), or the Cognito app client whose secrets rotate.
         #[arg(long)]
         client_id: Option<String>,
         /// The Entra application whose secret rotates (its object id).
@@ -1478,6 +1479,15 @@ pub enum SaasCmd {
         /// The Paddle API key (apikey_…) that rotates itself.
         #[arg(long = "api-key-id")]
         api_key_id: Option<String>,
+        /// The Cognito user pool's AWS region (eu-west-1).
+        #[arg(long)]
+        region: Option<String>,
+        /// The Cognito user pool (eu-west-1_…).
+        #[arg(long = "user-pool-id")]
+        user_pool_id: Option<String>,
+        /// The project's AWS role (awr_…) roll acts as for Cognito.
+        #[arg(long = "aws-role")]
+        aws_role: Option<String>,
         /// When the registered credential ends at the vendor: a date (2027-03-31), RFC 3339 or how
         /// long from now (90d).
         #[arg(long = "credential-expires")]
@@ -3658,7 +3668,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     println!("{}  {:<16} {:<9} {}{ends}", s(&r["id"]), s(&r["name"]), s(&r["vendor"]), target.join(" "));
                 }
             }
-            SaasCmd::Add { name, vendor, scopes, account_sid, domain, app_id, tenant, client_id, object_id, app_client_id, host, gitlab_project, gitlab_group, access_level, expires_days, openai_project, site, key, account_id, template, lifetime_days, owner, resource, confluent_environment, sonar_kind, sonar_project, jenkins_user, consumer_id, prisma_api, service_account, prisma_id, api_key_id, credential_expires } => {
+            SaasCmd::Add { name, vendor, scopes, account_sid, domain, app_id, tenant, client_id, object_id, app_client_id, host, gitlab_project, gitlab_group, access_level, expires_days, openai_project, site, key, account_id, template, lifetime_days, owner, resource, confluent_environment, sonar_kind, sonar_project, jenkins_user, consumer_id, prisma_api, service_account, prisma_id, api_key_id, region, user_pool_id, aws_role, credential_expires } => {
                 let credential_expires_at = match credential_expires.as_deref().map(expiry).transpose()? {
                     Some(None) => anyhow::bail!("--credential-expires is when the credential ends: a date, RFC 3339 or how long from now"),
                     Some(Some(t)) => Some(t),
@@ -3668,7 +3678,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 if !scopes.is_empty() {
                     target.insert("scopes".into(), json!(scopes));
                 }
-                for (k, v) in [("account_sid", account_sid), ("domain", domain), ("app_id", app_id), ("tenant", tenant), ("client_id", client_id), ("object_id", object_id), ("app_client_id", app_client_id), ("host", host), ("project", gitlab_project), ("group", gitlab_group), ("project_id", openai_project), ("site", site), ("key", key), ("account_id", account_id), ("template", template), ("owner", owner), ("resource", resource), ("environment", confluent_environment), ("kind", sonar_kind), ("project", sonar_project), ("user", jenkins_user), ("consumer_id", consumer_id), ("api", prisma_api), ("service_account", service_account), ("prisma_id", prisma_id), ("api_key_id", api_key_id)] {
+                for (k, v) in [("account_sid", account_sid), ("domain", domain), ("app_id", app_id), ("tenant", tenant), ("client_id", client_id), ("object_id", object_id), ("app_client_id", app_client_id), ("host", host), ("project", gitlab_project), ("group", gitlab_group), ("project_id", openai_project), ("site", site), ("key", key), ("account_id", account_id), ("template", template), ("owner", owner), ("resource", resource), ("environment", confluent_environment), ("kind", sonar_kind), ("project", sonar_project), ("user", jenkins_user), ("consumer_id", consumer_id), ("api", prisma_api), ("service_account", service_account), ("prisma_id", prisma_id), ("api_key_id", api_key_id), ("region", region), ("user_pool_id", user_pool_id), ("aws_role", aws_role)] {
                     if let Some(v) = v {
                         target.insert(k.into(), json!(v));
                     }
@@ -3682,13 +3692,17 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 if let Some(n) = lifetime_days {
                     target.insert("lifetime_days".into(), json!(n));
                 }
-                // The vendor credential mints keys: never an argument.
-                if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                    eprint!("The {vendor} credential roll issues keys with, then Enter and Ctrl-D: ");
-                }
+                let mut body = json!({ "name": name, "vendor": vendor, "target": target });
+                // Cognito acts as the project's AWS role: nothing to read.
                 let mut credential = zeroize::Zeroizing::new(String::new());
-                std::io::stdin().read_to_string(&mut credential).context("reading the credential from stdin")?;
-                let mut body = json!({ "name": name, "vendor": vendor, "target": target, "credential": credential.trim() });
+                if vendor != "cognito" {
+                    // The vendor credential mints keys: never an argument.
+                    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                        eprint!("The {vendor} credential roll issues keys with, then Enter and Ctrl-D: ");
+                    }
+                    std::io::stdin().read_to_string(&mut credential).context("reading the credential from stdin")?;
+                    body["credential"] = json!(credential.trim());
+                }
                 if let Some(t) = credential_expires_at {
                     body["credential_expires_at"] = json!(t);
                 }

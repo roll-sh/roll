@@ -1635,7 +1635,7 @@ use stays) and is retried, as any failed rotation or revocation is.
 For the vendors below, roll speaks the vendor's own API, so there's no endpoint to write. A project
 registers a vendor credential roll may issue and revoke keys with (`POST …/saas {name, vendor,
 target, credential, credential_expires_at?}`, `admin`; `roll secrets saas add NAME --vendor sendgrid`, the credential on
-stdin), and a key linked to it in `managed` mode (`{kind: "saas", ref: "sas_…", field: "secret" |
+stdin; Cognito takes none and acts as one of the project's AWS roles, below), and a key linked to it in `managed` mode (`{kind: "saas", ref: "sas_…", field: "secret" |
 "id", mode: "managed"}`, from the dashboard's Link a resource too) gets a fresh vendor secret on
 every rotation. It works as a rotator does: it rotates every `rotate_days` or on demand, and the
 old key is revoked after `grace_minutes`. `secret` is the vendor's secret (masked) and `id` is
@@ -1701,6 +1701,8 @@ instead of at the first rotation:
   credential's own app is refused, as rotating it would end roll's credential) and the consumer's
   staged sets;
 - Prisma Cloud: signing in (`POST /login`), then the access keys (`GET /access_keys`);
+- Cognito: no credential; the app client's secrets (`ListUserPoolClientSecrets`), as the
+  project's AWS role with the session every rotation takes (below);
 - Paddle: the key's own rotations (`GET /api-keys/{api_key_id}/rotations`, made with the key,
   which needs no permission and activates nothing); the key must be the one `api_key_id` names.
 
@@ -1721,6 +1723,7 @@ instead of at the first rotation:
 | `jenkins` | `{host: "ci.example.com", user}` | an API token of `user` (Jenkins lets only a user make their own) | `GET https://{host}/crumbIssuer/api/json` (none on a 404), then `POST https://{host}/user/{user}/descriptorByName/jenkins.security.ApiTokenProperty/generateNewToken`, form `newTokenName`, with the crumb (basic auth `user:token`) → `data.tokenUuid`, `data.tokenValue`; then `GET /whoami/api/json` with the new token, which must name `user` | the crumb, then `POST …/ApiTokenProperty/revoke`, form `tokenUuid` |
 | `prismacloud` | `{api: "api.prismacloud.io" \| another of Prisma Cloud's API hosts, service_account, prisma_id?, expires_days?: 1-730}` | a System Admin's access key as `ACCESS_KEY_ID:SECRET` | `POST https://{api}/login {username, password, prismaId?}` → `token`, then `POST https://{api}/access_keys {name, serviceAccountName, expiresOn?}` (`x-redlock-auth`) → `id`, `secretKey`; then `POST /login` with the new key | `DELETE …/access_keys/{id}` |
 | `paddle` | `{api_key_id: "apikey_…", expires_days?: 1-730}` | the rotatable API key itself (`pdl_live_apikey_…`, or `pdl_sdbx_apikey_…` for the sandbox) | self-rotating: `POST https://{api.paddle.com \| sandbox-api.paddle.com}/api-keys/{api_key_id}/rotations {grace_period_seconds, new_key_expires_at?}` with the key (Bearer) → `data.new_key` (kept as the registration's credential), then `GET …/rotations/{id}` with the new key (`id` is `api_key_id`) | nothing: Paddle ends the old secret `grace_period_seconds` after the new one is first used |
+| `cognito` | `{region: "eu-west-1", user_pool_id: "eu-west-1_…", client_id, aws_role: "awr_…"}` (a confidential app client, and the project's AWS role roll acts as) | none: a session of `aws_role` | `ListUserPoolClientSecrets {UserPoolId, ClientId}`, then `AddUserPoolClientSecret {UserPoolId, ClientId}` at `https://cognito-idp.{region}.amazonaws.com/` (AWS JSON 1.1, SigV4 with the session) → `ClientSecretDescriptor.ClientSecretId`, `.ClientSecretValue`, which Cognito generates (`id` is `client_id`) | `DeleteUserPoolClientSecret {UserPoolId, ClientId, ClientSecretId}` |
 | `salesforce` | `{domain: "acme.my.salesforce.com", app_id: "0xI…", consumer_id}` (a local external client app and its OAuth consumer) | another external client app's consumer key and secret as `KEY:SECRET`, with the client credentials flow and a run-as user that may manage the app's OAuth credentials | `POST https://{domain}/services/oauth2/token` (client credentials), then any set still staged promoted (below), then `POST https://{domain}/services/data/v65.0/apps/oauth/credentials/{app_id}/{consumer_id}/staged` (Bearer) → `key` (`id`), `secret`, `expirationDate` | a set never promoted: `DELETE …/staged/{staged id}`; the consumer's credential: `PATCH …/staged/{the next set} {command: "rotate"}`, which promotes the next set and ends it |
 
 - **Auth0 has no grace period.** `rotate-secret` replaces the app's secret at once: the old one
@@ -1849,6 +1852,30 @@ instead of at the first rotation:
     new one.
   - A backup holds the key as it was then: a restore of an older backup brings back a secret Paddle
     has ended. Replace it (`PATCH …/saas/{id} {credential}`) after such a restore.
+- **Cognito: app client secrets, through the project's AWS role.** A confidential user pool app
+  client keeps up to two client secrets
+  ([`AddUserPoolClientSecret`](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_AddUserPoolClientSecret.html),
+  [`ListUserPoolClientSecrets`](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_ListUserPoolClientSecrets.html),
+  [`DeleteUserPoolClientSecret`](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_DeleteUserPoolClientSecret.html)),
+  and they take turns as an IAM user's access keys do ("AWS"): each rotation lists the client's
+  secrets, adds one Cognito generates, and deletes the one it replaces after `grace_minutes` (at
+  once after a leak, with `leaks.rotate`). The registration stores no credential (one sent is a
+  400): roll acts as `aws_role`, one of the project's AWS roles (`…/aws-roles`, either trust), and
+  only while whoever registered the role may still manage the project, as for the rotator itself.
+  Each call takes a session of its own named `roll-cognito-<rotator id>` (a trust policy's
+  `sts:RoleSessionName` condition can take `roll-cognito-*`), with an inline session policy that
+  allows only `cognito-idp:ListUserPoolClientSecrets`, `AddUserPoolClientSecret` and
+  `DeleteUserPoolClientSecret` on `arn:aws:cognito-idp:{region}:{the role's account}:userpool/{user_pool_id}`,
+  so the role's own policy needs those three on the pool and nothing it allows besides reaches
+  roll's sessions. Requests go to Cognito's regional host, `cognito-idp.{region}.amazonaws.com`,
+  never a URL the registration names; `region` is a commercial AWS region and `user_pool_id` must be
+  in it. A client with two secrets already is refused (409 `in_use`), never pruned: a client
+  starts with the secret Cognito made with it, so linking adds roll's beside it, and the next
+  rotation fails until that first one is deleted once your apps use roll's (`aws cognito-idp
+  delete-user-pool-client-secret`), as it does inside the last grace period. One environment per
+  registration. Link `COGNITO_CLIENT_SECRET` to `secret` and `COGNITO_CLIENT_ID` to `id` (the
+  client's id, which doesn't change). The role can't be deleted while a Cognito rotator uses it,
+  and the registration's credential can't be replaced (another role is another registration).
 
 Vendors that AWS Secrets Manager's managed external secrets cover and roll doesn't, and why (only
 public APIs that make, check and end a credential are built):
@@ -1866,10 +1893,11 @@ public APIs that make, check and end a credential are built):
 Requests go out from rolld's guarded client, as a rotator's calls do: HTTPS to a public address, no
 redirects, a 15-second timeout, at most 64 KiB of answer. The hosts are the vendors' own, except
 Okta's and Auth0's tenant domains, a self-managed GitLab's host, a Databricks workspace's host, a
-SonarQube Server's host, a Jenkins controller's host and a Salesforce org's My Domain host, which must be hostnames (no IP literal, no port) and then pass the same guard; Datadog's site and Prisma Cloud's API host must be one of their documented ones, and Paddle's host follows from the key (`api.paddle.com`, or `sandbox-api.paddle.com` for a sandbox key). The credential is sealed with the project's data key, bound to the registration's
+SonarQube Server's host, a Jenkins controller's host and a Salesforce org's My Domain host, which must be hostnames (no IP literal, no port) and then pass the same guard; Datadog's site and Prisma Cloud's API host must be one of their documented ones, and Paddle's host follows from the key (`api.paddle.com`, or `sandbox-api.paddle.com` for a sandbox key), and Cognito's from the pool's region (`cognito-idp.{region}.amazonaws.com`). The credential is sealed with the project's data key, bound to the registration's
 id, vendor and target, so a row pointed at another host no longer opens; it's never answered,
 logged or audited, and the list shows the vendor and target only. A vendor's answer is never part
-of an error: errors name the vendor, the step and the status (`okta answered 401 issuing a key`).
+of an error: errors name the vendor, the step and the status (`okta answered 401 issuing a key`;
+Cognito's add AWS's error code, `cognito answered 400 (LimitExceededException) adding a client secret`).
 A key the vendor no longer has (404) counts as revoked. Deleting a registration is refused while a
 key links to it or a retired key waits out its grace period, as with rotators.
 
@@ -7324,7 +7352,7 @@ isn't in the workspace is 404.
 | `PATCH /rotators/{id}` | `{name?, url?}` | `Rotator` (`admin`; a new URL is checked first, and makes the caller the rotator's `created_by` (the audit row names both; a workload identity's login is a 400); a name change keeps the maker) |
 | `POST /rotators/{id}/rotate-secret` | | `Rotator & {secret}` (`admin`; the new signing secret, shown once) |
 | `GET /saas` | | `SaasRotator[]` (`read` on the project; never the credential) |
-| `POST /saas` | `{name, vendor, target, credential, credential_expires_at?}` (`credential_expires_at`: when the credential ends at the vendor, ms, in the future) | 201 `SaasRotator` (`admin`; never the credential; `credential_expires_at` when given) |
+| `POST /saas` | `{name, vendor, target, credential?, credential_expires_at?}` (`credential` for every vendor but `cognito`, which takes none) (`credential_expires_at`: when the credential ends at the vendor, ms, in the future) | 201 `SaasRotator` (`admin`; never the credential; `credential_expires_at` when given) |
 | `DELETE /saas/{id}` | | 204; 409 while a key links to it or a retired key waits (`admin`) |
 | `PATCH /saas/{id}` | `SaasRotatorChange` | `SaasRotator` (`admin`; a new `credential` is checked with the vendor first, read only, and a refused one is a 400 that changes nothing; a new `credential` makes the caller the registration's `created_by`, so its links act at the replacer's rights from then on, and the audit row names both (a workload identity's login is a 400); a name or date change keeps the maker; never the credential) |
 | `GET /public-certs` | | `PublicCert[]` (`read` on the project; never a credential, the EAB key or the private key; `aws_role`, `rfc2136`, `renewals_asked` and `renew_after`, the caps' state) |
@@ -7493,7 +7521,7 @@ type ProjectFindings = { project: string; project_name: string; findings: Findin
 type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "operator_made" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy }; // decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
 type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
 type Rotator = { id: string; name: string; host: string; created_at: number; created_by: string };
-type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
+type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
 // PATCH …/saas/{id}: the vendor and target stay. `credential_expires_at`: absent keeps it (a new
 // credential drops the old one's), null clears it, ms in the future sets it.
 type SaasRotatorChange = { name?: string; credential?: string; credential_expires_at?: number | null };
