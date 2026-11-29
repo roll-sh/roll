@@ -9587,8 +9587,9 @@ const FAKE_TSIG_KEY: &[u8] = b"roll-fake-tsig-key-for-tests-only";
 /// [`FAKE_TSIG_KEY`]: every message's MAC is verified and every answer signed; a message signed
 /// with another key is answered NOTAUTH with an unsigned BADSIG (RFC 8945 §5.3.2). It keeps the
 /// zone's TXT values and each update it took (`add NAME VALUE`, `remove NAME VALUE`). Its NS set
-/// is `ns1.roll-fake.test` and `ns2.roll-fake.test` ([`FakeDns::secondary`]). `stall`: it reads
-/// each message and never answers.
+/// is `ns1.roll-fake.test` and `ns2.roll-fake.test` ([`FakeDns::secondary`]). It answers every
+/// message a connection sends, in order, and counts the connections. `stall`: it reads each message
+/// and never answers.
 #[derive(Clone, Default)]
 struct FakeDns {
     txt: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
@@ -9598,6 +9599,8 @@ struct FakeDns {
     lag: Option<Arc<std::sync::atomic::AtomicUsize>>,
     /// TXT queries a secondary was asked.
     asked: Arc<std::sync::atomic::AtomicUsize>,
+    /// The connections it took.
+    connections: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl FakeDns {
@@ -9616,15 +9619,16 @@ impl FakeDns {
         let addr = listener.local_addr().unwrap().to_string();
         let served = dns.clone();
         tokio::spawn(async move {
-            while let Ok((tcp, _)) = listener.accept().await {
+            while let Ok((mut tcp, _)) = listener.accept().await {
                 let dns = served.clone();
-                tokio::spawn(async move { drop(dns.answer(tcp).await) });
+                dns.connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move { while dns.answer(&mut tcp).await.is_ok() {} });
             }
         });
         (dns, addr)
     }
 
-    async fn answer(&self, mut tcp: tokio::net::TcpStream) -> std::io::Result<()> {
+    async fn answer(&self, tcp: &mut tokio::net::TcpStream) -> std::io::Result<()> {
         use hickory_proto::op::{Message, OpCode, ResponseCode};
         use hickory_proto::rr::rdata::{NS, SOA, TXT, tsig::TsigAlgorithm};
         use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, TSigResponseContext, TSigner};
@@ -9906,7 +9910,8 @@ async fn route53_proves_public_certificates_as_the_projects_aws_role_or_an_acces
 /// tenant's own server: the key is checked by a probe value written and removed at each name (a key
 /// the server refuses is a 400 and nothing is kept), and an order's values are added, served by
 /// every nameserver of the zone (a secondary behind waited for), looked at and removed again. A
-/// server too slow fails its own order within the budget, as the registration's problem, and the
+/// step's messages share one connection to each server, so many names cost one handshake, and a name
+/// and its wildcard (one record) are probed once. A server too slow fails its own order within the budget, as the registration's problem, and the
 /// pass goes on to the next. The secret is never answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rfc2136_proves_public_certificates_with_a_tsig_key_on_the_tenants_server() {
@@ -9916,8 +9921,9 @@ async fn rfc2136_proves_public_certificates_with_a_tsig_key_on_the_tenants_serve
     api.secrets.set_public_ca(ca.clone());
     let (dns, server) = FakeDns::serve().await;
     // A hidden primary: the zone's nameservers are two secondaries, one a transfer behind.
-    let (_, ns1) = dns.secondary(0).await;
+    let (caught_up, ns1) = dns.secondary(0).await;
     let (secondary, ns2) = dns.secondary(3).await;
+    let connections = |d: &FakeDns| d.connections.load(std::sync::atomic::Ordering::SeqCst);
     *ca.nameservers.lock().unwrap() = BTreeMap::from([("ns1.roll-fake.test".to_string(), ns1.parse().unwrap()), ("ns2.roll-fake.test".to_string(), ns2.parse().unwrap())]);
     let b64 = |k: &[u8]| base64::engine::general_purpose::STANDARD.encode(k);
     let new = |domains: Value, secret: &str| json!({ "name": "self-hosted", "directory_url": roll_secrets::public_certs::PUBLIC_CAS[0], "domains": domains, "dns_provider": "rfc2136", "rfc2136": { "server": server, "zone": "Roll-Fake.test.", "key_name": "roll-acme" }, "dns_credential": secret, "eab_kid": "kid-roll-fake", "eab_hmac_key": "cm9sbC1mYWtlLWhtYWM" });
@@ -9928,15 +9934,21 @@ async fn rfc2136_proves_public_certificates_with_a_tsig_key_on_the_tenants_serve
     assert!(dns.updates.lock().unwrap().is_empty(), "nothing written");
     assert_eq!(api.ok(Method::GET, "/public-certs", None).await, json!([]), "nothing kept");
 
-    let cert = api.ok(Method::POST, "/public-certs", Some(new(json!(["www.roll-fake.test", "*.roll-fake.test"]), &b64(FAKE_TSIG_KEY)))).await;
+    let before = connections(&dns);
+    let cert = api.ok(Method::POST, "/public-certs", Some(new(json!(["www.roll-fake.test", "*.roll-fake.test", "roll-fake.test"]), &b64(FAKE_TSIG_KEY)))).await;
     assert_eq!(cert["rfc2136"], json!({ "server": server, "zone": "roll-fake.test", "key_name": "roll-acme", "algorithm": "hmac-sha256" }), "{cert}");
     assert!(!cert.to_string().contains(&b64(FAKE_TSIG_KEY)), "{cert}");
     let probes = dns.updates.lock().unwrap().clone();
-    assert_eq!(probes.len(), 4, "a probe added and removed at each name: {probes:?}");
+    assert_eq!(probes.len(), 4, "a probe added and removed at each record, the apex's once: {probes:?}");
+    assert_eq!(connections(&dns) - before, 1, "the check's SOA and every probe on one connection");
 
+    let before = connections(&dns);
     let s = api.secrets.clone();
     tokio::task::spawn_blocking(move || s.sweep_public_certs().unwrap()).await.unwrap();
     assert_eq!(api.ok(Method::GET, "/public-certs", None).await[0]["status"], "issued");
+    // The adds and the waits at the primary on one, the removals (after the CA looked) on another;
+    // each secondary asked on one, however many times.
+    assert_eq!((connections(&dns) - before, connections(&caught_up), connections(&secondary)), (2, 1, 1));
     let order: Vec<String> = dns.updates.lock().unwrap()[4..].to_vec();
     assert_eq!(order, ["add _acme-challenge.roll-fake.test order-1", "add _acme-challenge.www.roll-fake.test order-1", "remove _acme-challenge.roll-fake.test order-1", "remove _acme-challenge.www.roll-fake.test order-1"]);
     assert!(dns.txt.lock().unwrap().is_empty(), "every value removed after the order");

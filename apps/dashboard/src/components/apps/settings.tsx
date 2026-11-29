@@ -1137,7 +1137,7 @@ export function SettingsTab({
           </Section>
         )}
 
-        <div className={`sticky bottom-4 z-10 flex items-center justify-end gap-2 transition-opacity duration-150 ${dirty ? "opacity-100" : "pointer-events-none opacity-0"}`}>
+        <div aria-hidden={!dirty} inert={!dirty} className={`sticky bottom-4 z-10 flex items-center justify-end gap-2 transition-opacity duration-150 ${dirty ? "opacity-100" : "pointer-events-none opacity-0"}`}>
           <span className="mr-auto text-[12px] text-muted">{pushIncomplete ? <span className="text-danger">A pushed stream needs its topic, group and a path starting with /.</span> : "Changes apply with the next deploy."}</span>
           <button className={btn} onClick={() => setForm(formOf(service))}>
             Discard

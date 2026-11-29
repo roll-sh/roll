@@ -5398,6 +5398,17 @@ async fn on_call_targets_open_and_close_incidents() {
     }
     assert_eq!(kinds(&list), ["deploy.failed"], "{list}");
     assert_eq!(call(&w.api, "POST", &format!("{alerts}/{memory}/ack"), None).await.0, StatusCode::CONFLICT, "closed");
+    // What closed is the project's history: read back newest first, a page at a time, with when
+    // it closed and who had acknowledged it; never among the open ones.
+    let ids = |v: &Value| v.as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let (st, closed) = call(&w.api, "GET", &format!("{alerts}?state=closed&limit=1"), None).await;
+    assert_eq!((st, ids(&closed)), (StatusCode::OK, vec![failed.clone()]), "the first failed deploy, closed by the one that went live: {closed}");
+    assert!(closed[0]["closed_at"].as_i64().unwrap() >= closed[0]["opened_at"].as_i64().unwrap() && closed[0]["acked"]["by"].is_string(), "{closed}");
+    let (_, older) = call(&w.api, "GET", &format!("{alerts}?state=closed&limit=1&before={}", closed[0]["seq"]), None).await;
+    assert_eq!(ids(&older), std::slice::from_ref(&memory), "the page before it: {older}");
+    let (_, all) = call(&w.api, "GET", &format!("{alerts}?state=all&limit=3"), None).await;
+    assert_eq!(ids(&all), [early.clone(), failed.clone(), memory.clone()], "open and closed together: {all}");
+    assert_eq!(call(&w.api, "GET", &format!("{alerts}?state=shut"), None).await.0, StatusCode::BAD_REQUEST);
     // Where it escalates gets the alert first-hand too: the escalation is still sent.
     assert_eq!(call(&w.api, "PATCH", &format!("{base}/{esc_id}"), Some(json!({"events": ["check.down", "alert.memory"]}))).await.0, StatusCode::OK);
     event("alert.memory", json!({"value": 99, "limit_mb": 512, "threshold": 90})).await;
@@ -8389,6 +8400,10 @@ async fn a_deleted_service_is_restored_or_goes_for_good() {
     let net = apps_control::network_name(&w.project, "production");
     assert!(w.fake.networks().contains(&net), "{:?}", w.fake.networks());
     assert_eq!(visit(&w, &url, "/").await.0, StatusCode::OK);
+    // The list a page at a time: after a service come the ones made after it.
+    let (_, first) = call(&w.api, "GET", "/v1/apps/services?limit=1", None).await;
+    let (_, next) = call(&w.api, "GET", &format!("/v1/apps/services?limit=1&after={db}"), None).await;
+    assert_eq!((first[0]["id"].as_str(), first.as_array().unwrap().len(), next[0]["id"].as_str()), (Some(db.as_str()), 1, Some(web.as_str())), "{first} {next}");
     // Deleted: stopped, answering nothing, listed only as deleted; its name is still its own.
     assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{web}"), None).await.0, StatusCode::NO_CONTENT);
     assert!(w.fake.instances(&web).iter().all(|(_, _, st)| *st != FakeState::Running), "{:?}", w.fake.instances(&web));
