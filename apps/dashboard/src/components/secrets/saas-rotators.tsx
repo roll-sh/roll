@@ -11,8 +11,11 @@ import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field
  */
 type TargetField = { name: string; label: string; placeholder: string; optional?: boolean; kind?: "list" | "number"; options?: string[] };
 
-/** Each vendor's target fields and what its credential is (docs/secrets.md, "SaaS rotators"). */
-const VENDORS: Record<SaasVendor, { label: string; credential: string; fields: TargetField[] }> = {
+/**
+ * Each vendor's target fields and what its credential is (docs/secrets.md, "SaaS rotators"); none for
+ * a vendor that acts as one of the project's AWS roles (Cognito).
+ */
+const VENDORS: Record<SaasVendor, { label: string; credential?: string; fields: TargetField[] }> = {
   sendgrid: { label: "SendGrid", credential: "API key that may manage API keys", fields: [{ name: "scopes", label: "Scopes (optional, comma-separated)", placeholder: "mail.send", optional: true, kind: "list" }] },
   twilio: { label: "Twilio", credential: "Auth Token (or SK…:secret)", fields: [{ name: "account_sid", label: "Account SID", placeholder: "AC…" }] },
   okta: {
@@ -132,6 +135,15 @@ const VENDORS: Record<SaasVendor, { label: string; credential: string; fields: T
       { name: "expires_days", label: "Secret lifetime in days (optional)", placeholder: "90", optional: true, kind: "number" },
     ],
   },
+  cognito: {
+    label: "Amazon Cognito",
+    fields: [
+      { name: "region", label: "Region", placeholder: "eu-west-1" },
+      { name: "user_pool_id", label: "User pool id", placeholder: "eu-west-1_…" },
+      { name: "client_id", label: "App client id", placeholder: "1example23456789…" },
+      { name: "aws_role", label: "AWS role roll acts as", placeholder: "awr_…" },
+    ],
+  },
 };
 
 /** What's shown of a target: its values, never the credential (the API doesn't have it to give). */
@@ -163,7 +175,7 @@ export function SaasRotators() {
   const [fresh, setFresh] = useState("");
   const [freshEnds, setFreshEnds] = useState("");
   const spec = VENDORS[vendor];
-  const ok = /^[A-Za-z0-9_-]{1,64}$/.test(name) && credential.trim() !== "" && spec.fields.every((f) => f.optional || (target[f.name] ?? f.options?.[0] ?? "").trim() !== "");
+  const ok = /^[A-Za-z0-9_-]{1,64}$/.test(name) && (!spec.credential || credential.trim() !== "") && spec.fields.every((f) => f.optional || (target[f.name] ?? f.options?.[0] ?? "").trim() !== "");
 
   const add = async () => {
     setBusy(true);
@@ -178,7 +190,7 @@ export function SaasRotators() {
       else t[f.name] = f.kind === "number" ? Number(v) : v;
     }
     try {
-      await api.addSaasRotator({ name, vendor, target: t, credential: credential.trim(), ...(ends && { credential_expires_at: Date.parse(`${ends}T00:00:00Z`) }) });
+      await api.addSaasRotator({ name, vendor, target: t, ...(spec.credential && { credential: credential.trim() }), ...(spec.credential && ends && { credential_expires_at: Date.parse(`${ends}T00:00:00Z`) }) });
       setAdding(false);
       setName("");
       setTarget({});
@@ -223,7 +235,7 @@ export function SaasRotators() {
       }
     >
       <p className="mb-2 text-[11.5px] text-muted">
-        roll issues keys at SendGrid, Twilio, Okta, Entra, Auth0, GitLab, OpenAI, Datadog, Cloudflare, Databricks, Confluent, SonarQube, Jenkins, Salesforce or Prisma Cloud itself, with a credential you register here, and revokes the old key after the grace period. Paddle can only rotate a key with itself: register the key, and each rotation replaces it here; Paddle ends the old secret after the grace period (a day at most), and roll can't end it sooner. Auth0 replaces a secret at once, so it has no grace period; Salesforce ends the old key when it promotes the new one, at the end of the grace period. Link a key to one from Link a resource. GitLab, Databricks and Entra end their keys by themselves (SonarQube too, with an expiry, and Salesforce a staged key after 30 days): a link to one rotates at least two weeks before that.
+        roll issues keys at SendGrid, Twilio, Okta, Entra, Auth0, GitLab, OpenAI, Datadog, Cloudflare, Databricks, Confluent, SonarQube, Jenkins, Salesforce or Prisma Cloud itself, with a credential you register here, and revokes the old key after the grace period. Paddle can only rotate a key with itself: register the key, and each rotation replaces it here; Paddle ends the old secret after the grace period (a day at most), and roll can't end it sooner. Amazon Cognito needs no credential: roll acts as one of the project&apos;s AWS roles, each session allowed only the app client&apos;s secrets in that pool. Auth0 replaces a secret at once, so it has no grace period; Salesforce ends the old key when it promotes the new one, at the end of the grace period. Link a key to one from Link a resource. GitLab, Databricks and Entra end their keys by themselves (SonarQube too, with an expiry, and Salesforce a staged key after 30 days): a link to one rotates at least two weeks before that.
       </p>
       <ErrorNote error={error ?? list.error} onDismiss={error ? () => setError(null) : undefined} className="mb-2" />
       {adding && (
@@ -264,14 +276,18 @@ export function SaasRotators() {
               </label>
             ),
           )}
-          <label className="min-w-64 flex-1">
-            <span className="mb-1 block text-[11px] font-medium text-subtle">{spec.credential} (kept sealed)</span>
-            <input type="password" autoComplete="off" value={credential} onChange={(e) => setCredential(e.target.value)} spellCheck={false} className={`${field} font-mono text-[12px]`} />
-          </label>
-          <label className="w-40">
-            <span className="mb-1 block text-[11px] font-medium text-subtle">Credential expires (optional)</span>
-            <input type="date" value={ends} onChange={(e) => setEnds(e.target.value)} className={`${field} font-mono text-[12px]`} />
-          </label>
+          {spec.credential && (
+            <>
+              <label className="min-w-64 flex-1">
+                <span className="mb-1 block text-[11px] font-medium text-subtle">{spec.credential} (kept sealed)</span>
+                <input type="password" autoComplete="off" value={credential} onChange={(e) => setCredential(e.target.value)} spellCheck={false} className={`${field} font-mono text-[12px]`} />
+              </label>
+              <label className="w-40">
+                <span className="mb-1 block text-[11px] font-medium text-subtle">Credential expires (optional)</span>
+                <input type="date" value={ends} onChange={(e) => setEnds(e.target.value)} className={`${field} font-mono text-[12px]`} />
+              </label>
+            </>
+          )}
           <button type="submit" className={primary} disabled={!ok || busy}>
             {busy ? "Adding…" : "Add"}
           </button>
@@ -295,9 +311,11 @@ export function SaasRotators() {
                 <span className="ml-auto text-[11px] text-subtle">
                   added {ago(r.created_at)} · <ActorMark who={r.created_by} />
                 </span>
-                <button className={ghost} onClick={() => setReplacing((x) => (x === r.id ? null : r.id))} aria-label={`Replace the credential of ${r.name}`} title="Replace credential">
-                  <KeyRound className="size-3.5" />
-                </button>
+                {VENDORS[r.vendor]?.credential !== undefined && (
+                  <button className={ghost} onClick={() => setReplacing((x) => (x === r.id ? null : r.id))} aria-label={`Replace the credential of ${r.name}`} title="Replace credential">
+                    <KeyRound className="size-3.5" />
+                  </button>
+                )}
                 {deleting === r.id ? (
                   <span className="flex gap-1">
                     <button className={dangerButton} onClick={() => del(r)}>

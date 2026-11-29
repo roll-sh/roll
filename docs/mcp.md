@@ -268,7 +268,11 @@ token to its environments). roll's workspace: `workspace.event` (who holds a rol
 changed: members added, removed, deactivated or given another role, a group's role set or removed,
 invites sent, accepted or revoked; never a token or code; `GET
 /v1/workspace/projects/{project}/events`, tied to `workspace_list_members`, so whoever sees the
-project's members). A type whose route names a resource takes it as a required argument
+project's members). roll tasks: `tasks.event` (every event in tasks' log, in the order stored: those
+sent to it and its own `roll/function.finished`, `roll/function.failed` and `roll/function.canceled`, a background run
+that ended, failed or was cancelled; filter with `kinds`, as `roll/function.failed` or `roll/function.*`; `GET
+/v1/tasks/events?after=`, tasks' sequenced log that skips none (#1346), tied to
+`tasks_list_events`, and it waits there, so an event arrives as it's stored). A type whose route names a resource takes it as a required argument
 (`owner` and `repo` for `code.landed`, `project` for `secrets.event` and `workspace.event`),
 filled into the feed's path. All three of the SEP's delivery modes:
 poll (`events/poll`), push (`events/stream`) and webhook (`events/subscribe`, `events/unsubscribe`), below. An event type is a
@@ -988,6 +992,7 @@ is `-32602`.
 | `tune_slow_query` | `project` | A slow query made faster on a branch first (Neon's query tuning): its plan, an index tried on a copy, both plans compared, main only when you say so. | `postgres_get_project`, `postgres_slow_queries`, `postgres_explain`, `postgres_create_branch`, `postgres_execute`, `postgres_delete_branch` |
 | `security_checkup` | | Which tokens need attention, most serious first: a narrower rule set for each over-broad one, where roaming ones were used from, which to revoke or give an expiry; adds secrets' findings, a project's secrets audit log that doesn't hold (`secrets_verify_audit`), unmasked personal data, over-broad or unused S3 keys, public buckets, search clusters with no IP allowlist, previews shared outside the team and live images with high or critical vulnerabilities when the connection has those tools. Changes nothing. | `access_checkup`, `access_tighten_token`, `access_token_networks` |
 | `debug_failing_service` | `service`, `env` | Why an environment is failing (what roll already flags in its `attention`, the whole timeline, deploys, deploy logs, failing requests and routes, metrics), then a fix or a rollback it asks about first. `apps_fetch` reads a failing route past the environment's sign-in, if the connection has it. | `apps_get_environment`, `apps_activity`, `apps_route_stats`, `apps_list_deploys`, `apps_deploy_logs`, `apps_logs`, `apps_metrics` |
+| `debug_failed_run` | `run` (optional) | Why a roll tasks run failed: the failed step and its error, the event that started it, one run or a pattern, then a fix and a rerun, asking first; it ends on the `tasks.event` feed for the next one. |
 | `ship_a_service` | `project` | A new app service from a repo, a Git URL or an image: what its project file would make (`apps_import`), what it would cost a month (`apps_quote`, you say go), the service with its links and variables, a deploy outside production first, checked (environment, logs, errors), and production only when you say. | `apps_quote`, `apps_create_service`, `apps_deploy`, `apps_wait_deploy`, `apps_get_environment`, `apps_logs` |
 | `ship_from_chat` | `project`, `owner`, `name` | An app from what you describe in the chat, with no git on your side (Vercel's `deploy_to_vercel`, on roll's own tools): a new roll code repo, its files landed, what the service would cost a month (`apps_quote`, you say go), the service deploying from it, a failed build fixed from its deploy logs (three tries, then it shows you), its URL; later changes are lands production follows. `apps_fetch` checks the page answers before it says it's live, if the connection has it. | `code_create_repo`, `code_land`, `apps_quote`, `apps_create_service`, `apps_wait_deploy`, `apps_deploy_logs`, `apps_get_environment` |
 | `tune_slow_search` | `cluster` | Why a search cluster answers slowly: its slowest requests, a profile of the worst, the usual causes in mapping and query, and a fix tried on a branch (`search_branch_cluster`) before the cluster. | `search_slowlog`, `search_cluster_metrics`, `search_get_mapping`, `search_query` |
@@ -1281,6 +1286,11 @@ previews are listed once those products are on.
 | `search_slowlog` | A cluster's slowest recent requests. | `GET /v1/search/clusters/{id}/slowlog` |
 | `search_audit` | A cluster's security audit log (failed logins, access denials, changes to users, roles and keys; never a secret). | `GET /v1/search/clusters/{id}/audit` |
 | `search_analytics` | What a cluster's users search for: top queries, queries with no results, click-through (indices that opt in). | `GET /v1/search/clusters/{id}/analytics` |
+| `search_list_saved_searches` | A cluster's saved Discover searches: name, view, language, who saved and changed it. | `GET /v1/search/clusters/{cluster}/saved-searches` |
+| `search_get_saved_search` | One saved Discover search. | `GET /v1/search/clusters/{cluster}/saved-searches/{search}` |
+| `search_save_search` | Save a view under a name (at most 200 a cluster). | `POST /v1/search/clusters/{cluster}/saved-searches` |
+| `search_update_saved_search` | Rename a saved search or replace its view (destructive). | `PUT /v1/search/clusters/{cluster}/saved-searches/{search}` |
+| `search_delete_saved_search` | Delete a saved search. | `DELETE /v1/search/clusters/{cluster}/saved-searches/{search}` |
 | `search_suggestions` | An index's query suggestions from its search analytics: settings, last build, heaviest suggestions. | `GET /v1/search/clusters/{cluster}/indices/{index}/suggestions` |
 | `search_rebuild_suggestions` | Rebuild an index's suggestions index from its analytics now (write). | `POST /v1/search/clusters/{cluster}/indices/{index}/suggestions/rebuild` |
 | `search_usage` | A cluster's metering and cost against Elastic Cloud and Amazon OpenSearch. | `GET /v1/search/clusters/{cluster}/usage` |
@@ -1498,7 +1508,7 @@ previews are listed once those products are on.
 | `apps_silence_alerts` | Quiet an environment's alerts until a time (events kept, resolves still sent). | `POST /v1/apps/services/{id}/environments/{env}/silences` |
 | `apps_end_silence` | End an alert silence early. | `DELETE /v1/apps/services/{id}/environments/{env}/silences/{sid}` |
 | `apps_claim_domain` | Take a hostname another environment holds by proving it with a TXT record. | `POST /v1/apps/services/{id}/environments/{env}/domains/{host}/claim` |
-| `apps_configure_domain` | Write a custom domain's records at the customer's Cloudflare with their token (a `roll://` reference), then check it. | `POST /v1/apps/services/{id}/environments/{env}/domains/{host}/configure` |
+| `apps_configure_domain` | Write a custom domain's records at the customer's DNS provider, then check it: Cloudflare or DigitalOcean with their token (a `roll://` reference), Route 53 or Cloud DNS with no key (roll's issuer). | `POST /v1/apps/services/{id}/environments/{env}/domains/{host}/configure` |
 | `apps_verify_domain` | Check a custom domain's DNS now. | `POST /v1/apps/services/{id}/environments/{env}/domains/{host}/verify` |
 | `apps_list_backups` | An environment's volume backups. | `GET /v1/apps/services/{id}/environments/{env}/volume/backups` |
 | `apps_backup_volume` | Back up a volume now. | `POST /v1/apps/services/{id}/environments/{env}/volume/backups` |
@@ -1590,6 +1600,7 @@ previews are listed once those products are on.
 | `previews_requests` | A preview's latest 200 requests through roll (service, method, path, status, time), to find the one that failed. | `GET /v1/previews/{id}/requests` |
 | `previews_reset` | Branch a preview's resources again from their parents. | `POST /v1/previews/{id}/reset` |
 | `previews_rehearse` | A change's release once more on fresh, masked branches of its Postgres parents as they are now: its time and whether it fails on today's data (202; `previews_wait`, then its `rehearsal`). | `POST /v1/previews/{id}/rehearse` |
+| `previews_start_push` | An earlier push the preview no longer keeps (`previews_get`'s `gone`) kept again, its link starting it on the next request (write; once a minute a preview). | `POST /v1/previews/{id}/pushes/{revision}/start` |
 | `previews_keep` | Keep a preview past its time to live, for some hours. | `POST /v1/previews/{id}/keep` |
 | `previews_activity` | What happened to a preview, newest first. | `GET /v1/previews/{id}/activity` |
 | `previews_share` | A link for someone outside the team, for some hours (reveal: its token is in the answer). | `POST /v1/previews/{id}/shares` |
@@ -1684,9 +1695,11 @@ From a 2026-11-26 comparison (the spec's anniversary post, Claude's connector do
    from roll-workspace's per-project log, #813), and fair shares on one clock (#760). Next as products add a
    readable log after a cursor: storage's notifications are a delivery outbox (rows exist only for
    a configured destination and go once delivered), so a feed needs a per-bucket log in storage
-   first; search's cluster health and previews' notes are their threads' routes to add; roll
-   tasks' runs ("a background job failed") need a run-finished log in tasks' stores (each backend),
-   which no thread owns yet: `GET /v1/tasks/runs` pages newest first and can't be followed.
+   first; search's cluster health and previews' notes are their threads' routes to add. roll
+   tasks' runs ("a background job failed"): decided, this thread added the sequence to tasks' own
+   event log, which already holds `roll/function.failed` and `roll/function.finished`
+   (`GET /v1/tasks/events?after=&limit=`, read forward after a cursor with no event skipped, on
+   each backend: SQLite, the log store, DynamoDB); the `tasks.event` feed follows on it.
 8. **`search` and `fetch` (ChatGPT's deep research).** Changes, work items (#745) and files by
    content across repos (#755: each repo on its owner's index, `skipped` said; a killed owner's
    repos come back skipped in time, #758). Next: preview notes once previews has a

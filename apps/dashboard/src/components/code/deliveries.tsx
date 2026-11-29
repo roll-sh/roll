@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { Delivery } from "@/lib/code-api";
 import { formatWait } from "@/lib/queue";
-import { ago } from "../ui";
+import { ago, Connecting } from "../ui";
 
 const deliveryDot: Record<Delivery["state"], string> = {
   delivered: "bg-ok",
@@ -48,9 +48,7 @@ export function DeliveryLog({
       {error ? (
         <p className="text-[12px] text-danger">{error}</p>
       ) : !list ? (
-        <p className="text-[12px] text-subtle">
-          <span className="shimmer">Loading deliveries…</span>
-        </p>
+        <div className="text-[12px] text-subtle"><Connecting shape="lines" rows={2} label="Loading deliveries…" /></div>
       ) : list.length === 0 ? (
         <p className="text-[12px] text-subtle">No deliveries yet.</p>
       ) : (

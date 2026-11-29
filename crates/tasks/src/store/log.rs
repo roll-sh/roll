@@ -787,6 +787,11 @@ impl Log {
             self.kick.notify_one();
             return Ok(());
         }
+        self.committed().await
+    }
+
+    /// Wait for the commit that holds everything written so far.
+    async fn committed(&self) -> Result<()> {
         let batch = self.open_batch.load(Ordering::SeqCst);
         self.urgent.store(true, Ordering::SeqCst);
         self.urgent_kick.notify_one();
@@ -804,6 +809,30 @@ impl Log {
             }
             rx.changed().await.map_err(|_| anyhow::anyhow!("log store closed"))?;
         }
+    }
+
+    /// Wait until everything written to `t` so far is in the log, relaxed writes included; at
+    /// once when it already is. For a read that must never answer what a crash could take back
+    /// (the event log's numbers: a lost event's number goes to the next one).
+    async fn settled(&self, t: &Tenant) -> Result<()> {
+        self.check_open()?;
+        if t.dropped.load(Ordering::SeqCst) {
+            return Err(Unavailable(format!("tenant {} was deleted", t.id)).into());
+        }
+        // Nothing of this tenant waits for a cut, and a cut advances the batch before it takes
+        // the changes: whatever it took is in a batch below the open one.
+        if !t.db.has_changes() {
+            let open = self.open_batch.load(Ordering::SeqCst);
+            let d = self.durable.borrow();
+            if d.fenced.is_none() && d.batch + 1 >= open {
+                return Ok(());
+            }
+        }
+        // Marked as a writer marks it (one that hasn't yet may have its row in already), then
+        // the wait a strict write makes.
+        t.dirty.store(true, Ordering::SeqCst);
+        self.changed.store(true, Ordering::SeqCst);
+        self.committed().await
     }
 
     fn fence(&self, reason: String) {
@@ -1468,6 +1497,23 @@ impl Store for LogStore {
         self.t.db.event_list(q).await
     }
 
+    async fn event_after(&self, after: u64, limit: usize) -> Result<EventsAfter> {
+        let page = self.t.db.event_after(after, limit).await?;
+        // The working copy is ahead of the log: an event (or a cursor) answered from it before
+        // its commit could be lost in a crash, and the next leader would give its number to
+        // another event, which the reader would then never see. So only what's in the log.
+        if page.next > after {
+            self.log.settled(&self.t).await?;
+        }
+        Ok(page)
+    }
+
+    async fn event_seq(&self) -> Result<u64> {
+        let seq = self.t.db.event_seq().await?;
+        self.log.settled(&self.t).await?;
+        Ok(seq)
+    }
+
     async fn wait_put(&self, w: &Wait) -> Result<()> {
         self.t.db.wait_put(w).await?;
         self.written().await
@@ -1553,6 +1599,27 @@ mod tests {
         let store = LogStore::open(config(objects, &dir.path().join("work"))).await.unwrap();
         super::super::conformance::run(store.clone()).await;
         store.close().await;
+    }
+
+    /// The event log answers only what's in the log: an event a reader was given is there, with
+    /// the same number, after the node dies.
+    #[tokio::test]
+    async fn events_read_from_the_event_log_survive_a_crash() {
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = config(objects.clone(), dir.path());
+        c.relaxed_ms = 60_000;
+        let s = LogStore::open(c).await.unwrap();
+        let e = Event { id: "evt_1".into(), name: "e".into(), dedup_id: None, data: json!({}), user: None, ts: 1, runs: vec![], expires_at: None, undispatched: false };
+        // Stored without waiting for its commit, which is a minute away.
+        relaxed(s.event_put(&e)).await.unwrap();
+        let read = s.event_after(0, 10).await.unwrap();
+        assert_eq!(read.events.len(), 1);
+        s.log().fault_kill();
+        let dir = tempfile::tempdir().unwrap();
+        let s = LogStore::open(config(objects, dir.path())).await.unwrap();
+        assert_eq!(s.event_after(0, 10).await.unwrap().events, read.events);
+        s.close().await;
     }
 
     #[tokio::test]

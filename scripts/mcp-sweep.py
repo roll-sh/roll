@@ -226,6 +226,8 @@ if repo_made and ws:
 # tasks: a message (its delivery to an address that never resolves fails, which is fine).
 msg = call("tasks_publish", {"url": "https://example.invalid/sweep", "body": "{}"}) or {}
 msg_id = msg.get("id") or (msg.get("ids") or [None])[0] or msg.get("message_id")
+# And an event, which the tasks.event feed must read back from its start (in order, with its seq).
+sent_event = call("tasks_send_event", {"name": "sweep.ping", "data": {"from": "sweep"}}) or {}
 svc = None
 if ws:
     sv = call("apps_create_service", {"project": ws, "name": "sweep", "source": {"kind": "upload"}}) or by_name("apps_list_services", {}, "sweep") or {}
@@ -630,7 +632,11 @@ for t in types:
     for what, r in (("from now", first), ("from its cursor", later), ("from the start", start)):
         if "error" in r or not isinstance(r.get("result", {}).get("cursor"), str):
             ebad.append(f"events/poll {t['name']} {what}: {json.dumps(r.get('error') or r.get('result'))[:200]}")
-    seen_events += len(start.get("result", {}).get("events", []))
+    got = start.get("result", {}).get("events", [])
+    seen_events += len(got)
+    # A feed the fixtures wrote to reads that event back, as its route answers it.
+    if t["name"] == "tasks.event" and sent_event and not any(e.get("data", {}).get("name") == "sweep.ping" and isinstance(e.get("data", {}).get("seq"), int) for e in got):
+        ebad.append(f"events/poll tasks.event from the start: the fixtures' sweep.ping isn't there with its seq: {json.dumps(got)[:300]}")
 print(f"events: {len(types)} types polled, {seen_events} events read from the start, {len(ebad)} failed")
 fails += ebad
 if not types:

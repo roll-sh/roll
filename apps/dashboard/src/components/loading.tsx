@@ -207,6 +207,24 @@ export function SkeletonPage({ shape }: { shape: "list" | "detail" }) {
   );
 }
 
+/**
+ * A page's first read failed: what didn't load and why, in words, and Try again, in the place the
+ * skeleton held. The one way pages fail (docs/dashboard-polish.md, "Failing").
+ */
+export function LoadFailed({ what, error, onRetry, className = "" }: { what: string; error: string; onRetry?: () => void; className?: string }) {
+  return (
+    <div role="alert" className={`arrive rounded-xl border border-line-2 bg-sheet px-4 py-3.5 text-[13px] inset-shadow-highlight ${className}`}>
+      <p className="font-medium text-fg">{what} didn&apos;t load</p>
+      <p className="mt-0.5 text-muted">{error}</p>
+      {onRetry && (
+        <button type="button" onClick={onRetry} className="mt-3 inline-flex h-7 items-center rounded-md border border-line-2 px-2.5 text-[12px] font-medium text-fg transition-colors hover:bg-fg/[0.05]">
+          Try again
+        </button>
+      )}
+    </div>
+  );
+}
+
 /** A project's icon and name in the header while the projects load. */
 export function SkeletonCrumb() {
   return (

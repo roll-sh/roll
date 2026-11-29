@@ -151,6 +151,68 @@ pub struct Logs {
     pub by: Option<String>,
 }
 
+/// Where `roll domains verify` writes a domain's records first (`…/domains/{host}/configure`).
+#[derive(clap::Args)]
+pub struct DnsAt {
+    /// The domain's DNS provider. Left out, it's the one the other flags are for.
+    #[arg(long, value_parser = ["cloudflare", "route53", "clouddns", "digitalocean"])]
+    provider: Option<String>,
+    /// Cloudflare: a roll secret holding an API token (Zone:DNS:Edit on the domain's zone).
+    #[arg(long, value_name = "ROLL_REF")]
+    cloudflare_token: Option<String>,
+    /// DigitalOcean: a roll secret holding an API token (the domain scope).
+    #[arg(long, value_name = "ROLL_REF")]
+    digitalocean_token: Option<String>,
+    /// Route 53: the role roll assumes with its issuer's token (arn:aws:iam::…:role/…).
+    #[arg(long, value_name = "ARN")]
+    role_arn: Option<String>,
+    /// Route 53: the domain's hosted zone (Z…).
+    #[arg(long, value_name = "ID")]
+    hosted_zone_id: Option<String>,
+    /// Cloud DNS: the workload identity pool's provider that trusts roll's issuer
+    /// (projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>).
+    #[arg(long, value_name = "NAME")]
+    workload_identity_provider: Option<String>,
+    /// Cloud DNS: the Google Cloud project the zone is in.
+    #[arg(long, value_name = "PROJECT")]
+    gcp_project: Option<String>,
+    /// Cloud DNS: the zone's name.
+    #[arg(long, value_name = "ZONE")]
+    managed_zone: Option<String>,
+    /// Cloud DNS: a service account to act as (left out, the environment's own principal in the
+    /// pool writes).
+    #[arg(long, value_name = "EMAIL")]
+    service_account: Option<String>,
+    /// Delete the name's A and AAAA records (its old host) for roll's CNAME.
+    #[arg(long)]
+    replace: bool,
+}
+
+impl DnsAt {
+    /// `…/configure`'s body; none when no provider is named, so the domain is only checked.
+    fn body(self) -> anyhow::Result<Option<Value>> {
+        let fields = [("cloudflare_token", self.cloudflare_token), ("digitalocean_token", self.digitalocean_token), ("role_arn", self.role_arn), ("hosted_zone_id", self.hosted_zone_id), ("workload_identity_provider", self.workload_identity_provider), ("project", self.gcp_project), ("managed_zone", self.managed_zone), ("service_account", self.service_account)];
+        let provider = self.provider.or_else(|| {
+            let of = |f: &str| fields.iter().any(|(k, v)| *k == f && v.is_some());
+            [("cloudflare", "cloudflare_token"), ("digitalocean", "digitalocean_token"), ("route53", "role_arn"), ("clouddns", "workload_identity_provider")].into_iter().find(|(_, f)| of(f)).map(|(p, _)| p.to_string())
+        });
+        let Some(provider) = provider else {
+            anyhow::ensure!(!self.replace && fields.iter().all(|(_, v)| v.is_none()), "name where the domain's DNS is: --provider cloudflare, route53, clouddns or digitalocean");
+            return Ok(None);
+        };
+        let mut body = json!({ "provider": provider });
+        for (k, v) in fields {
+            if let Some(v) = v {
+                body[k] = json!(v);
+            }
+        }
+        if self.replace {
+            body["replace"] = json!(true);
+        }
+        Ok(Some(body))
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Domains {
     /// The service's hostnames: its own and its custom domains.
@@ -176,14 +238,18 @@ pub enum Domains {
         #[command(flatten)]
         target: Target,
     },
-    /// Check a custom domain's DNS now; with `--cloudflare-token roll://…` (a roll secret holding a
-    /// Cloudflare API token, Zone:DNS:Edit on its zone) its records are written there first.
+    /// Check a custom domain's DNS now. Where its DNS is at Cloudflare, Route 53, Cloud DNS or
+    /// DigitalOcean, its records are written there first: `--cloudflare-token roll://…` (a roll
+    /// secret holding an API token, Zone:DNS:Edit on its zone), `--provider route53 --role-arn …
+    /// --hosted-zone-id …` and `--provider clouddns --workload-identity-provider … --gcp-project …
+    /// --managed-zone …` (no key: the role or the pool trusts roll's issuer), or
+    /// `--digitalocean-token roll://…`.
     Verify {
         hostname: String,
         #[command(flatten)]
         target: Target,
-        #[arg(long, value_name = "ROLL_REF")]
-        cloudflare_token: Option<String>,
+        #[command(flatten)]
+        at: DnsAt,
     },
     /// Remove a custom domain.
     #[command(alias = "rm")]
@@ -3386,10 +3452,10 @@ pub async fn domains(api: &Api, json_out: bool, d: Domains) -> anyhow::Result<()
             }
             v
         }
-        Domains::Verify { hostname, target, cloudflare_token } => {
+        Domains::Verify { hostname, target, at } => {
             let svc = service(api, &target).await?;
-            match cloudflare_token {
-                Some(r) => api.post(&format!("{}/domains/{}/configure", env_path(&svc, &target.env), enc(&hostname)), json!({ "cloudflare_token": r })).await?,
+            match at.body()? {
+                Some(body) => api.post(&format!("{}/domains/{}/configure", env_path(&svc, &target.env), enc(&hostname)), body).await?,
                 None => api.post(&format!("{}/domains/{}/verify", env_path(&svc, &target.env), enc(&hostname)), json!({})).await?,
             }
         }
@@ -6236,29 +6302,6 @@ fn secret_from_stdin(what: &str) -> anyhow::Result<String> {
     Ok(v)
 }
 
-/// Whether a variable's name steers this machine's own programs rather than the app: a loader,
-/// a shell, a runtime's or a tool's flags and config, or a program one runs (`npm run dev` reads
-/// `npm_config_node_options`, git `GIT_CONFIG_*`, Python `PYTHONWARNINGS` with `BROWSER`). Any
-/// case: variable names may be lowercase, npm and Windows read them in any case. Whole families,
-/// by prefix and suffix, so a new knob of one is covered; a few inert names of them aren't.
-fn steers_here(name: &str) -> bool {
-    const INERT: &[&str] = &["NODE_ENV", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE", "PYTHONIOENCODING", "RUST_LOG", "RUST_BACKTRACE", "UV_THREADPOOL_SIZE"];
-    const PREFIXES: &[&str] = &[
-        "LD_", "DYLD_", "GCONV_", "BASH_FUNC_", "GIT_", "NPM_CONFIG_", "YARN_", "PNPM_", "BUN_", "DENO_", "COREPACK_", "NODE_", "ELECTRON_", "PYTHON", "PIP_", "UV_", "PERL",
-        "RUBY", "GEM_", "BUNDLE_", "JAVA_", "_JAVA_", "JDK_", "GRADLE_", "MAVEN_", "CARGO_", "RUST", "CGO_", "DOTNET_", "COMPLUS_", "CORECLR_", "XDG_", "OPENSSL_", "SSH_", "LESS",
-        "PKG_CONFIG", "DOCKER_", "COMPOSE_", "ERL_", "LUA_", "ANT_",
-    ];
-    const SUFFIXES: &[&str] = &["_OPTS", "_OPTIONS", "_ASKPASS", "_WRAPPER", "_PAGER", "_EDITOR", "_PROXY"];
-    const NAMES: &[&str] = &[
-        "PATH", "HOME", "SHELL", "ENV", "BASH_ENV", "ZDOTDIR", "IFS", "CDPATH", "SHELLOPTS", "BASHOPTS", "PS1", "PS2", "PS3", "PS4", "PROMPT_COMMAND", "EDITOR", "VISUAL", "PAGER",
-        "MANPAGER", "BROWSER", "TERMINAL", "CLASSPATH", "PHPRC", "PHP_INI_SCAN_DIR", "CC", "CXX", "CPP", "LD", "AR", "AS", "NM", "RANLIB", "MAKE", "MAKEFLAGS", "MFLAGS", "CFLAGS",
-        "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "GOFLAGS", "GOPROXY", "GOTOOLCHAIN", "GOENV", "GOROOT", "GOPATH", "GOBIN", "GOEXPERIMENT", "COMSPEC", "PATHEXT", "PSMODULEPATH",
-        "USERPROFILE", "APPDATA", "LOCALAPPDATA",
-    ];
-    let n = name.to_ascii_uppercase();
-    !INERT.contains(&n.as_str()) && (NAMES.contains(&n.as_str()) || PREFIXES.iter().any(|p| n.starts_with(p)) || SUFFIXES.iter().any(|x| n.ends_with(x)))
-}
-
 /// `roll apps dev`: `command` run here with environment `env`'s values (the reveal route's) in
 /// its environment only, never a file, argv or a log; a tunnel to each linked service a value
 /// names, unless `no_tunnels`; Ctrl-C passed on, and its exit roll's. A name that steers this
@@ -6269,28 +6312,16 @@ async fn dev(api: &Api, svc: &Value, env: &str, no_tunnels: bool, keep_roll_cred
     // `PORT`, `ROLL_*` and roll's own (`WEB_CONCURRENCY`, `OTEL_*`, an agent's
     // `JAVA_TOOL_OPTIONS`) are the instance's, wrong on this machine.
     let roll_made: Vec<String> = listed["vars"].as_array().into_iter().flatten().filter(|v| v["source"] == "roll").map(|v| s(&v["name"])).collect();
-    let (mut vars, mut left_out, mut allowed) = (Vec::new(), Vec::new(), Vec::new());
+    let mut vars = Vec::new();
     for (k, v) in values.as_object().into_iter().flatten() {
         let Some(v) = v.as_str() else { continue };
         // In any case: on Windows `port` is `PORT`.
         if k.eq_ignore_ascii_case("PORT") || k.to_ascii_uppercase().starts_with("ROLL_") || roll_made.contains(k) {
             continue;
         }
-        if steers_here(k) {
-            if !allow.iter().any(|a| a.eq_ignore_ascii_case(k)) {
-                left_out.push(k.clone());
-                continue;
-            }
-            allowed.push(k.clone());
-        }
         vars.push((k.clone(), v.to_string()));
     }
-    if !left_out.is_empty() {
-        eprintln!("not set here (they'd steer this machine's programs; --allow NAME sets one anyway): {}", left_out.join(", "));
-    }
-    if !allowed.is_empty() {
-        eprintln!("set though they steer this machine's programs (--allow): {}", allowed.join(", "));
-    }
+    crate::sys::without_steering(&mut vars, |(k, _)| Some(k.as_str()), allow);
     let sealed: Vec<String> = listed["vars"].as_array().into_iter().flatten().filter(|v| v["sealed"] == true).map(|v| s(&v["name"])).collect();
     if !sealed.is_empty() {
         eprintln!("not set here (sealed, never shown again): {}", sealed.join(", "));
