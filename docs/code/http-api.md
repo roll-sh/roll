@@ -568,7 +568,7 @@ GET   /v1/code/owners/{owner}/usage?month=YYYY-MM → {owner, month,
 ```
 WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with changes */, title, body, labels: string[],
             priority /* 0 = P0 … 3 */, state: "open" | "claimed" | "review" | "done" | "closed",
-            source: "native" | "github#123", github_url: string | null,
+            source: "native" | "github#123" | "linear#<Linear's issue id>" /* a preview note's issue roll made there */, github_url: string | null,
             outside: bool /* a GitHub issue whose author can't push (anyone could open it); MCP's lockdown withholds its text */,
             claimed_by: string | null, lease_until: number | null, changes: string[], created_at, updated_at}
 
@@ -1091,7 +1091,8 @@ POST   /v1/code/agents/{owner}/automations/{id}/webhook  (no token: the signatur
        Either `X-Roll-Signature-256: sha256=<hex HMAC-SHA256(secret, "{timestamp}.{body}")>` with
        `X-Roll-Timestamp: <unix seconds>` within 5 minutes (roll's own webhook signature), idempotent by
        `X-Roll-Delivery` (else the signature); or GitHub's `X-Hub-Signature-256` over the body with
-       `X-GitHub-Delivery` as the key. The body (JSON, else text; at most 256 KiB) is `event.data.body`,
+       `X-GitHub-Delivery` as the key; or Jira Cloud's `X-Hub-Signature: sha256=<hex>` over the body with
+       `X-Atlassian-Webhook-Identifier` as the key (docs/code/automations.md, "Jira"). The body (JSON, else text; at most 256 KiB) is `event.data.body`,
        the headers `event.data.headers` (signatures left out). 401 a bad or old signature, 404 no such
        automation or not a webhook trigger, 409 disabled, 413 too big.
 ```

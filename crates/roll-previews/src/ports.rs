@@ -623,6 +623,17 @@ pub trait Source: Send + Sync {
     fn work_changed(&self) -> WorkChanged {
         WorkChanged::default()
     }
+    /// The notes whose own issue in the team's tracker (Jira: kept by the tracker's id when the
+    /// note was sent there) the tracker said is done, that this hasn't been told of yet
+    /// ([`Source::tracked_told`]): roll code's `Code::notes_closed_by_tracker`, set only by the
+    /// tracker's signed delivery.
+    async fn tracked_closed(&self) -> anyhow::Result<Vec<TrackedClosed>> {
+        Ok(Vec::new())
+    }
+    /// That note is resolved (or gone): [`Source::tracked_closed`] stops answering it.
+    async fn tracked_told(&self, _id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// A comment on the change said by roll itself (no person): a note resolved by its fix.
     async fn say(&self, _change: &str, _body: &str) -> anyhow::Result<()> {
         Ok(())
@@ -668,6 +679,20 @@ pub struct WorkChanged {
     /// Some may have gone unheard (the feed lagged, or an event named no item): every note's
     /// item is read.
     pub missed: bool,
+    /// A tracker said a note's issue is done on this node: [`Source::tracked_closed`] is read.
+    pub tracked: bool,
+}
+
+/// A note whose tracker issue the tracker said is done ([`Source::tracked_closed`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackedClosed {
+    /// What [`Source::tracked_told`] takes.
+    pub id: String,
+    pub change: String,
+    /// The note's review.
+    pub note: String,
+    /// "Jira issue PROJ-7".
+    pub what: String,
 }
 
 /// What a service should run. (No `Debug`: `vars` holds the branches' passwords.)

@@ -1926,6 +1926,20 @@ async fn a_note_becomes_a_work_item_once() {
     e.engine.pass().await.unwrap();
     assert!(e.engine.open_notes(&p.id).await.unwrap().is_empty(), "resolved by its fix");
     assert_eq!(*e.code.said.lock(), [("chg_nw".to_string(), format!("**Reply on the preview** · `rv_n1`\n\nResolved by roll: work item #{} closed.", w.number))], "said once, by roll");
+    // A note its automation sent to Jira has no work item: Jira's own word that its issue is done
+    // (code-control's `automations.rs::a_notes_jira_issue_done_resolves_it` decides what counts)
+    // resolves it the same way, once, and is told back so it isn't read again.
+    let sent = roll_previews::notes::Note { id: "rv_n2".into(), path: "/cart".into(), selector: String::new(), note: "The total is wrong".into(), by: "ada".into(), at: 2, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None };
+    e.code.feedback.lock().get_mut("chg_nw").unwrap().push(sent);
+    let done = roll_previews::ports::TrackedClosed { id: "nis_1".into(), change: "chg_nw".into(), note: "rv_n2".into(), what: "Jira issue PROJ-7".into() };
+    for _ in 0..2 {
+        *e.code.tracked.lock() = vec![done.clone()];
+        e.code.changed.lock().tracked = true;
+        e.engine.pass().await.unwrap();
+        assert!(e.code.tracked.lock().is_empty(), "told back");
+    }
+    assert!(e.engine.open_notes(&p.id).await.unwrap().is_empty(), "resolved by Jira's word");
+    assert_eq!(e.code.said.lock()[1..], [("chg_nw".to_string(), "**Reply on the preview** · `rv_n2`\n\nResolved by roll: Jira issue PROJ-7 done.".to_string())], "said once, by roll");
     // A token that may write previews but not the repo's code makes none: it's roll code's.
     use tower::ServiceExt;
     let mut req = axum::http::Request::post(format!("/v1/previews/{}/notes/rv_n1/work", p.id)).body(axum::body::Body::empty()).unwrap();
