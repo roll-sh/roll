@@ -313,6 +313,12 @@ Fixed (2026-11-29):
   an app's Save bar are `inert` while closed now, as the account menu and secrets' history already
   were. The canvas's cards show focus with their accent border, inputs in a box with the box's.
 
+- Reduced motion (every page with "reduce" on and the API slowed, sampling
+  `document.getAnimations()`): everything holds still except a busy card's border on the agents
+  canvas, which kept breathing (1.6 s, forever). It now holds at its peak, so the card still reads
+  as busy. What's left are 150 ms colour and opacity fades on hover, which don't move anything.
+  Canvas engines and motion's springs aren't CSS animations; they read `useReducedMotion`.
+
 Left, in the agents canvas's own design: a view's options button inside the views tab list, and
 draggable cards (`role="button"`) holding buttons of their own. Both work by keyboard; fixing them
 means a different structure, not a label.
