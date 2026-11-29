@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-api";
 import { chatLinksApi, type ChatLink as Linked, type ChatLinkCode } from "@/lib/chat-links-api";
-import { btn, EmptyPanel, ErrorNote, panel, primary } from "./ui";
+import { btn, Connecting, EmptyPanel, ErrorNote, panel, primary } from "./ui";
 
 const PLATFORM = { slack: "Slack", discord: "Discord" } as const;
 const when = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
@@ -100,7 +100,7 @@ export function ChatLink({ code: linked }: { code?: string }) {
       )}
       {signedIn &&
         (mine === null ? (
-          <div className="shimmer text-[13px] text-muted">Loading…</div>
+          <Connecting shape="lines" rows={2} label="Loading your links…" />
         ) : mine.length === 0 ? (
           !code && (
             <EmptyPanel>
