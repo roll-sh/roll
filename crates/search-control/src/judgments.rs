@@ -550,11 +550,20 @@ impl Control {
         if c.flavor != "opensearch" {
             return Err(ControlError::Invalid("[judgment_id] names a Search Relevance Workbench judgment list: OpenSearch-flavor clusters keep those".into()));
         }
-        let body = json!({ "size": 1, "query": { "term": { "_id": jid } } });
-        let (status, v) = self.list_call(id, "POST", &format!("/{WORKBENCH_INDEX}/_search"), WORKBENCH_INDEX, Some(("application/json", body.to_string()))).await?;
+        // Through the plugin's own route: it reads only a store the Workbench made (an index of
+        // that name made some other way answers 409). The caller's read of the store was checked
+        // before (`evaluate`).
+        let path = format!("/_plugins/_search_relevance/judgments/{}", urlencoding::encode(jid));
+        let (status, _, out) = self.es(id, "GET", &path, None, None, bytes::Bytes::new()).await?;
+        let v: Value = serde_json::from_slice(&out).unwrap_or(Value::Null);
         let doc = v["hits"]["hits"][0]["_source"].clone();
-        if status == 404 || doc.is_null() {
+        // A list that isn't there: 404, or the plugin's 500 before its store is made.
+        let unmade = status == 500 && v["error"]["caused_by"]["type"] == "index_not_found_exception";
+        if status == 404 || unmade || (status == 200 && doc.is_null()) {
             return Err(ControlError::NotFound(format!("no Workbench judgment list [{jid}]")));
+        }
+        if status != 200 {
+            return Err(refused(status, &out));
         }
         workbench_judgments(jid, &doc)
     }

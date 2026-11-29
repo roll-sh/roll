@@ -272,7 +272,8 @@ system indices: a client can read and write them directly.
        again (the plugin leaves it `PROCESSING`).
      - Each answer and error is a REST fixture captured from the image.
    - **evaluate.** On these clusters, `evaluate` also takes `judgment_id`, a Workbench judgment
-     list (`COMPLETED`; the grant must read its store). Its ratings are strings, read by the
+     list (`COMPLETED`; the grant must read its store), read through the plugin's own route: an
+     index of the store's name the Workbench didn't make answers 409. Its ratings are strings, read by the
      list's `type`: an imported list's as given (rounded, 0 to 100), a UBI or LLM list's graded
      as a click list's are. Past an evaluation's bounds it keeps the 500 queries with the most
      ratings and each query's 200 highest, and the answer's `skipped` counts the rest; no error
