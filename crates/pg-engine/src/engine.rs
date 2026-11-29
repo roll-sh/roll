@@ -278,6 +278,10 @@ struct Backend {
 struct OpenDbs {
     dbs: HashMap<u32, Arc<Database>>,
     closing: HashSet<u32>,
+    /// The databases being opened, outside this lock (`Engine::open_db`): each by one
+    /// thread, which the others wanting that database wait for (`reopenable`). With the
+    /// database itself once its counters are in place, for `db_stats`.
+    opening: HashMap<u32, Option<Arc<Database>>>,
     /// The cumulative statistics of databases closed while idle, until they open again (a
     /// database's counters go on across its closes, as a server's do).
     kept: HashMap<u32, crate::exec::pgstat::Shared>,
@@ -297,6 +301,57 @@ impl Drop for Closing<'_> {
     }
 }
 
+/// A database being opened by this thread (`OpenDbs::opening`): open, or failed to, once
+/// this drops, and those waiting for it look again.
+struct Opening<'a> {
+    engine: &'a Engine,
+    oid: u32,
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        self.engine.open.lock().opening.remove(&self.oid);
+        self.engine.reopenable.notify_all();
+    }
+}
+
+/// A test's hold on one point of the engine ("open <database>": where a database's open
+/// starts; "shared catalog commit": a commit of the cluster-wide catalogs, `shared_lock`
+/// just taken), and how many threads wait there now.
+static HOLD: Mutex<(Option<String>, usize)> = Mutex::new((None, 0));
+
+/// Hold every thread that comes to `point` there, until this is called again (None: hold
+/// none) or a minute has passed: for tests of what waits for what.
+#[doc(hidden)]
+pub fn hold_for_test(point: Option<&str>) {
+    HOLD.lock().0 = point.map(str::to_owned);
+}
+
+/// How many threads `hold_for_test` holds now.
+#[doc(hidden)]
+pub fn held_for_test() -> usize {
+    HOLD.lock().1
+}
+
+fn hold_at(point: impl FnOnce() -> String) {
+    let mut h = HOLD.lock();
+    if h.0.is_none() {
+        return;
+    }
+    let point = point();
+    if h.0.as_deref() != Some(&point) {
+        return;
+    }
+    h.1 += 1;
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while h.0.as_deref() == Some(&point) && std::time::Instant::now() < until {
+        drop(h);
+        std::thread::sleep(Duration::from_millis(2));
+        h = HOLD.lock();
+    }
+    h.1 -= 1;
+}
+
 pub struct Engine {
     opts: EngineOptions,
     cache: Arc<BlockCache>,
@@ -310,6 +365,10 @@ pub struct Engine {
     /// Held while committing catalog changes, so the cluster-wide catalogs change one
     /// transaction at a time and reach every open database in order.
     shared_lock: Mutex<()>,
+    /// The newest version of the cluster-wide catalogs whose commit has returned (or is
+    /// about to: every open database has it by then, `sync_open`). A database whose copy is
+    /// at least this new misses no change a client was told of (`ensure_synced`).
+    shared_acked: AtomicU64,
     /// Recent versions of the cluster-wide catalogs, for merging a transaction's changes to
     /// an older one into the current one.
     shared_history: Mutex<std::collections::VecDeque<(u64, Arc<SharedCatalog>)>>,
@@ -636,6 +695,7 @@ impl Engine {
                 unlogged_reset: Mutex::new(unlogged_reset),
                 reopenable: Condvar::new(),
                 shared_lock: Mutex::new(()),
+                shared_acked: AtomicU64::new(0),
                 shared_history: Mutex::new(Default::default()),
                 oids,
                 xids,
@@ -823,32 +883,52 @@ impl Engine {
     }
 
     /// The open database for `entry`, opening (and on first use bootstrapping) it; once its
-    /// store has finished closing, if it is closing.
+    /// store has finished closing, if it is closing. The open itself (its files read, its
+    /// WAL replayed, its prepared transactions recovered) runs outside the lock, the
+    /// database marked as being opened: a connection to it waits for that one open, and a
+    /// connection to any other database doesn't. (PostgreSQL's backends start in their own
+    /// database, never waiting for another's. The lock held through the open made every
+    /// connection to the server wait for one database's recovery.)
     fn open_db(&self, entry: &DbEntry) -> Result<Arc<Database>> {
-        let mut open = self.open.lock();
-        loop {
-            if let Some(db) = open.dbs.get(&entry.oid) {
-                return Ok(db.clone());
-            }
-            if !open.closing.contains(&entry.oid) {
-                break;
-            }
-            self.reopenable.wait(&mut open);
-        }
-        // (It may have been dropped or renamed meanwhile.)
-        if !self
-            .registry
-            .lock()
-            .databases
-            .iter()
-            .any(|d| d.oid == entry.oid && d.name == entry.name)
         {
-            return Err(Error::new(
-                code::INVALID_CATALOG_NAME,
-                format!("database \"{}\" does not exist", entry.name),
-            )
-            .fatal());
+            let mut open = self.open.lock();
+            loop {
+                if let Some(db) = open.dbs.get(&entry.oid) {
+                    return Ok(db.clone());
+                }
+                if !open.closing.contains(&entry.oid) && !open.opening.contains_key(&entry.oid) {
+                    break;
+                }
+                self.reopenable.wait(&mut open);
+            }
+            // (It may have been dropped or renamed meanwhile.)
+            if !self
+                .registry
+                .lock()
+                .databases
+                .iter()
+                .any(|d| d.oid == entry.oid && d.name == entry.name)
+            {
+                return Err(Error::new(
+                    code::INVALID_CATALOG_NAME,
+                    format!("database \"{}\" does not exist", entry.name),
+                )
+                .fatal());
+            }
+            open.opening.insert(entry.oid, None);
         }
+        let _opening = Opening { engine: self, oid: entry.oid };
+        let db = self.open_closed(entry)?;
+        info!(database = %entry.name, "opened database");
+        // (Open from here; `_opening` goes after it, and wakes those waiting.)
+        self.open.lock().dbs.insert(entry.oid, db.clone());
+        Ok(db)
+    }
+
+    /// `open_db`'s open of a database nobody has open (`OpenDbs::opening` says this thread
+    /// opens it), without the open-databases lock.
+    fn open_closed(&self, entry: &DbEntry) -> Result<Arc<Database>> {
+        hold_at(|| format!("open {}", entry.name));
         let store = Store::open(&self.db_dir(entry.oid), self.store_options(entry.oid))?;
         let db = Database::open(&entry.name, entry.oid, store, &entry.owner)?;
         // CheckMyDatabase: its default collation must open (ICU rules may not).
@@ -857,8 +937,14 @@ impl Engine {
         db.set_oids(self.oids.clone());
         db.set_xids(self.xids.clone());
         db.set_twophase(self.twophase.clone());
-        if let Some(kept) = open.kept.remove(&entry.oid) {
-            *db.pgstat.lock() = kept;
+        // (Its counters go on from its last close's; from here `db_stats` reads them from
+        // the database being opened.)
+        {
+            let mut open = self.open.lock();
+            if let Some(kept) = open.kept.remove(&entry.oid) {
+                *db.pgstat.lock() = kept;
+            }
+            open.opening.insert(entry.oid, Some(db.clone()));
         }
         {
             let mut s = db.pgstat.lock();
@@ -890,8 +976,6 @@ impl Engine {
         // there was none).
         crate::exec::sizing::kept::open(&db, &reset)?;
         crate::exec::sizing::kept::build_in_background(db.clone());
-        info!(database = %entry.name, "opened database");
-        open.dbs.insert(entry.oid, db.clone());
         Ok(db)
     }
 
@@ -950,6 +1034,8 @@ impl Engine {
             if let Some(s) = &r.shared {
                 self.remember(r.shared_version, s.clone());
             }
+            // (What the last server wrote was acknowledged, or may have been.)
+            self.shared_acked.fetch_max(r.shared_version, Ordering::AcqRel);
         }
         let Some(pw) = &self.opts.password else {
             return Ok(());
@@ -995,6 +1081,7 @@ impl Engine {
             self.save(&r)?;
         }
         self.sync_open(None);
+        self.shared_acked.fetch_max(self.registry.lock().shared_version, Ordering::AcqRel);
         Ok(())
     }
 
@@ -1024,8 +1111,20 @@ impl Engine {
         }
     }
 
-    /// Bring `db`'s copy of the cluster-wide catalogs up to date.
+    /// Bring `db`'s copy of the cluster-wide catalogs up to date for a new connection: it
+    /// must have every change whose commit has returned (a role a client was told exists
+    /// can log in), and needs none still committing. Its copy has them when it is at least
+    /// as new as `shared_acked`, which is so for a database that was open through those
+    /// commits: each brings every open database up to date before it returns. No lock then.
+    /// (PostgreSQL's backends read pg_authid and pg_database under their snapshot and wait
+    /// for no one's commit. Taking `shared_lock` here made every connection, to any
+    /// database, wait out the commit holding it: its WAL fsync, the registry's and one per
+    /// open database.) Behind it, a database opened after changes made while it was closed,
+    /// or one a commit could not bring up to date: under the lock, as those commits are.
     fn ensure_synced(&self, db: &Arc<Database>) -> Result<()> {
+        if db.catalog().shared_stamp.0 >= self.shared_acked.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let _g = self.shared_lock.lock();
         self.sync_locked(db)
     }
@@ -2010,6 +2109,10 @@ impl Engine {
         }
         let dbs: Vec<(Arc<Database>, Closing<'_>)> = {
             let mut open = self.open.lock();
+            // (A database being opened is closed with the others, once it is open.)
+            while !open.opening.is_empty() {
+                self.reopenable.wait(&mut open);
+            }
             let dbs: Vec<(u32, Arc<Database>)> = open.dbs.drain().collect();
             dbs.into_iter()
                 .map(|(oid, db)| {
@@ -2073,7 +2176,7 @@ impl Engine {
     fn close_now(&self, oid: u32, busy: impl FnOnce(usize) -> Error) -> Result<Closing<'_>> {
         let db = {
             let mut open = self.open.lock();
-            while open.closing.contains(&oid) {
+            while open.closing.contains(&oid) || open.opening.contains_key(&oid) {
                 self.reopenable.wait(&mut open);
             }
             // (Sessions count themselves under this lock, once they found it still open.)
@@ -2673,6 +2776,7 @@ impl Cluster for Engine {
             }
         }
         let _g = self.shared_lock.lock();
+        hold_at(|| "shared catalog commit".into());
         let (version, shared, dbs) = {
             let r = self.registry.lock();
             (
@@ -2744,6 +2848,8 @@ impl Cluster for Engine {
             }
         }
         self.sync_open(Some(db));
+        // (Every open database has it: the client is told now.)
+        self.shared_acked.fetch_max(version + 1, Ordering::AcqRel);
         Ok(ts)
     }
 
@@ -2764,7 +2870,7 @@ impl Cluster for Engine {
         if let Some(k) = open.kept.get(&oid) {
             return Some(k.db.clone());
         }
-        let db = open.dbs.get(&oid).cloned();
+        let db = open.dbs.get(&oid).or(open.opening.get(&oid).and_then(Option::as_ref)).cloned();
         drop(open);
         db.map(|db| crate::exec::pgstat::db_entry(&db))
     }

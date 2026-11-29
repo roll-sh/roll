@@ -44,6 +44,108 @@ fn on_thread(f: impl FnOnce() + Send + 'static) {
         .unwrap();
 }
 
+/// A connection of `pid` to `db` on a thread of its own: what `sql` returns there, once it
+/// is connected and has run it.
+fn connect_and_ask(e: &Arc<Engine>, pid: i32, db: &'static str, sql: &'static str) -> std::sync::mpsc::Receiver<Vec<String>> {
+    let e = e.clone();
+    let (done, got) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let mut s = e.connect(pid, db, "postgres", "t").unwrap();
+            let _ = done.send(rows(&mut s, sql));
+        })
+        .unwrap();
+    got
+}
+
+fn wait_held(what: &str) {
+    let started = Instant::now();
+    while pg_engine::engine::held_for_test() == 0 {
+        assert!(started.elapsed() < Duration::from_secs(20), "{what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// What a connection waits for when it starts: its own database's open, and nothing of
+/// another session's or another database's (PostgreSQL's backends start in their own
+/// database under their own snapshot).
+/// - With database `held_open`'s open held where it starts (its files read and its WAL
+///   replayed after that), a second connection to it waits for that one open (it doesn't
+///   open the database again), and connections to `postgres` start, run and end meanwhile.
+///   (One lock held through the open made them wait.)
+/// - With a role change's commit held where it has taken the cluster-wide catalogs' lock,
+///   connections start and see the role as it was; one made after the commit returned sees
+///   the change. (Every connection took that lock.)
+///
+/// (Either way waiting, this stops at the 20 s it gives a connection.)
+#[test]
+fn a_connection_waits_for_its_own_database_only() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(dir.path());
+        let mut admin = e.connect(1, "postgres", "postgres", "admin").unwrap();
+        rows(&mut admin, "CREATE DATABASE held_open; CREATE ROLE held_role");
+        // (Closed, if making it left it open: the next connection opens it.)
+        e.close_idle(Duration::ZERO);
+        let limit = "SELECT rolconnlimit FROM pg_roles WHERE rolname = 'held_role'";
+        let started = |got: std::sync::mpsc::Receiver<Vec<String>>, want: &str, what: &str| {
+            assert_eq!(got.recv_timeout(Duration::from_secs(20)).as_deref(), Ok(&[want.to_string()][..]), "{what}");
+        };
+
+        pg_engine::engine::hold_for_test(Some("open held_open"));
+        let first = connect_and_ask(&e, 2, "held_open", "SELECT current_database()");
+        wait_held("the connection never came to open the database");
+        let second = connect_and_ask(&e, 3, "held_open", "SELECT current_database()");
+        for pid in 4..8 {
+            started(connect_and_ask(&e, pid, "postgres", "SELECT current_database()"), "postgres", "a connection to postgres while another database is being opened");
+        }
+        assert_eq!(rows(&mut admin, "SELECT 1"), ["1"]);
+        // (Both wait: the first in the open, the second for it.)
+        assert_eq!(pg_engine::engine::held_for_test(), 1);
+        assert!(first.try_recv().is_err() && second.try_recv().is_err());
+        pg_engine::engine::hold_for_test(None);
+        started(first, "held_open", "the connection that opened the database");
+        started(second, "held_open", "the connection that waited for the open");
+
+        pg_engine::engine::hold_for_test(Some("shared catalog commit"));
+        let change = {
+            let e = e.clone();
+            let (done, got) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn(move || {
+                    let mut s = e.connect(8, "postgres", "postgres", "t").unwrap();
+                    rows(&mut s, "ALTER ROLE held_role CONNECTION LIMIT 3");
+                    let _ = done.send(());
+                })
+                .unwrap();
+            got
+        };
+        wait_held("the role change never came to commit");
+        for (pid, db) in [(9, "postgres"), (10, "held_open"), (11, "postgres"), (12, "held_open")] {
+            started(connect_and_ask(&e, pid, db, limit), "-1", "a connection while a role change commits");
+        }
+        assert!(change.try_recv().is_err());
+        pg_engine::engine::hold_for_test(None);
+        change.recv_timeout(Duration::from_secs(20)).expect("the role change");
+        for (pid, db) in [(13, "postgres"), (14, "held_open")] {
+            started(connect_and_ask(&e, pid, db, limit), "3", "a connection after the role change");
+        }
+        // A database closed through a role change gets it when a connection opens it. (Closed
+        // once the sessions above are gone: only `postgres`, the admin's, stays open.)
+        let closing = Instant::now();
+        while e.open_databases() > 1 {
+            assert!(closing.elapsed() < Duration::from_secs(20), "held_open stays open");
+            e.close_idle(Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        rows(&mut admin, "ALTER ROLE held_role CONNECTION LIMIT 5");
+        started(connect_and_ask(&e, 15, "held_open", limit), "5", "a connection opening a database closed through a role change");
+        e.shutdown();
+    });
+}
+
 #[test]
 fn fast_own_transaction_waiters() {
     on_thread(|| {
