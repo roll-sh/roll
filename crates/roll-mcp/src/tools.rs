@@ -481,7 +481,7 @@ fn apps_area(method: &str, path: &str) -> Area {
         },
         ["services", "activity"] | ["events"] => "observe",
         ["services", "links"] | ["services", "links", "rotate"] | ["services", "restore"] | ["services", "move"] | ["services", "transfer"] | ["transfers", "cancel"] | ["projects", "transfers"] | ["import"] | ["plan"] | ["quote"] => "configure",
-        ["projects", "drains" | "notifications" | "alerts" | "limits" | "usage" | "status-page" | "preview-domain" | "export" | "signing" | "board", ..] => "project",
+        ["projects", "drains" | "notifications" | "chat" | "alerts" | "limits" | "usage" | "status-page" | "preview-domain" | "export" | "signing" | "board", ..] => "project",
         _ => return Area::Unplaced,
     };
     Area::One(area)
@@ -1568,7 +1568,13 @@ static TOOLS: &[Tool] = &[
         "apps",
         "POST",
         "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/rollout",
-        &[SERVICE, ENV, req("deploy", "Deploy id (the canary's deployment)"), breq("action", Ty::Choice(&["advance", "all", "abort"]), "What to do with it")],
+        &[
+            SERVICE,
+            ENV,
+            req("deploy", "Deploy id (the canary's deployment)"),
+            breq("action", Ty::Choice(&["advance", "all", "abort"]), "What to do with it"),
+            b("share", Ty::Int, "Only while it's still held at this share of requests (the canary's share you saw): a 409 once it's at another step"),
+        ],
     ),
     t("apps_sleep", "Sleep", "Stop an environment's instances until a request or apps_wake wakes them.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/sleep", &[SERVICE, ENV]),
     t("apps_wake", "Wake", "Start a sleeping environment's instances.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/wake", &[SERVICE, ENV]),
@@ -1809,7 +1815,12 @@ static TOOLS: &[Tool] = &[
     t("apps_deploy_output", "A static build's files", "What a static build serves (its output), from its site's index: its paths, or with path one's text (UTF-8, at most 1 MiB).", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/output", &[SERVICE, ENV, req("deploy", "The deployment's id (dep_…)"), q("path", Ty::Str, "One file's path in the output")]),
     t("apps_pin_deploy", "Pin a deployment", "Keep a deployment from pruning (its image stays, so rolling back to it stays instant), until unpinned.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/pin", &[SERVICE, ENV, req("deploy", "The deployment's id (dep_…)")]),
     t("apps_unpin_deploy", "Unpin a deployment", "Let a pinned deployment be pruned again, as the environment's kept deployments are.", "apps", "DELETE", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/pin", &[SERVICE, ENV, req("deploy", "The deployment's id (dep_…)")]),
-    t("apps_rollback_previous", "Roll back to the last deploy", "Put back the deploy that was live before this one, with its variables (keep_variables: true keeps today's).", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/rollback", &[SERVICE, ENV, b("keep_variables", Ty::Bool, "Keep the variables as they are now")]),
+    t("apps_rollback_previous", "Roll back to the last deploy", "Put back the deploy that was live before this one, with its variables (keep_variables: true keeps today's).", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/rollback", &[
+        SERVICE,
+        ENV,
+        b("keep_variables", Ty::Bool, "Keep the variables as they are now"),
+        b("from", Ty::Str, "Only while this deploy (the one you saw live) is still what's live and no rollback is on its way: a 409 otherwise, so asking twice walks back once"),
+    ]),
     t("apps_logs", "Service logs", "Recent logs of a service's environment, or with http its requests (method, path, status, ms): the quickest way to find failing or slow ones.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/logs", &[
         SERVICE,
         ENV,
