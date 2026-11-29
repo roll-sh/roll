@@ -597,6 +597,55 @@
     },
     {
       "config": {
+        "properties": {},
+        "type": "object"
+      },
+      "description": "On a delivery of Jira's webhook to this automation: when the issue is one kept for a preview note and Jira says it's done, roll resolves the note",
+      "integration": "jira",
+      "kind": "jira.note_done",
+      "output": [
+        "done",
+        "key",
+        "why"
+      ],
+      "title": "Resolve a note when its Jira issue is done"
+    },
+    {
+      "config": {
+        "properties": {
+          "issue": {
+            "description": "What Jira answered the create with (the webhook step's body)",
+            "format": "template",
+            "title": "Issue",
+            "type": "string",
+            "x-order": 0
+          },
+          "note": {
+            "description": "The note's review. Default: the event's",
+            "format": "template",
+            "title": "Note",
+            "type": "string",
+            "x-order": 1
+          }
+        },
+        "required": [
+          "issue"
+        ],
+        "type": "object"
+      },
+      "description": "Keep the Jira issue made from a preview note, so the note is resolved when Jira says it's done",
+      "integration": "jira",
+      "kind": "jira.track",
+      "output": [
+        "key",
+        "url",
+        "note",
+        "kept"
+      ],
+      "title": "Keep a note's Jira issue"
+    },
+    {
+      "config": {
         "properties": {
           "body": {
             "description": "More about it",

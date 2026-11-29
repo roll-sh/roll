@@ -47,9 +47,15 @@ impl Code {
         let Some(conn) = store::connection(self.db.sql(), &r.owner_id)? else { return Ok(None) };
         let Some(team) = team_for(&conn, r) else { return Ok(None) };
         let owner = r.owner_id.as_str();
-        let team = super::steps::team_id(self, owner, &team).await?;
         // The same note asks for the same issue.
         let id = uuid_for(&format!("note:{}:{title}\n{body}", r.id));
+        let source = source(&id);
+        // Made before: what roll kept, without asking Linear again.
+        let kept = self.db.sql().read(|c| trackers::find(c, owner, LINEAR, &conn.organization_id, &id))?;
+        if let (Some(kept), Some(w)) = (kept, self.db.work_by_source(&r.id, &source)?) {
+            return Ok(Some((w.number, kept.url)));
+        }
+        let team = super::steps::team_id(self, owner, &team).await?;
         let made = match self.linear_graphql(owner, CREATE, json!({ "input": { "id": id, "teamId": team, "title": title, "description": body } })).await {
             Ok(d) => d["issueCreate"]["issue"].clone(),
             Err(e) if already_made(&e) => self.linear_graphql(owner, ISSUE_BY_ID, json!({ "id": id })).await?["issue"].clone(),
@@ -57,7 +63,6 @@ impl Code {
         };
         let key = made["identifier"].as_str().unwrap_or(&id).to_string();
         let url = made["url"].as_str().filter(|u| u.starts_with("https://")).unwrap_or_default().to_string();
-        let source = source(&id);
         let work = match self.db.work_by_source(&r.id, &source)? {
             Some(w) => w,
             None => {

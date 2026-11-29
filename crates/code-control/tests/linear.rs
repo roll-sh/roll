@@ -1193,6 +1193,7 @@ async fn a_notes_linear_issue_completed_resolves_it_once() {
     let issue = made["id"].as_str().unwrap().to_string();
     // Asked again (a click that didn't hear back): the same issue and the same work item.
     assert_eq!(w.a.code.open_linear_issue(&row, note.0, note.1, &labels).await.unwrap(), Some((n, url)));
+    assert_eq!(w.mock.ops("RollIssueCreate").len(), 1, "Linear isn't asked again");
     let items = w.req("GET", "/v1/code/repos/acme/app/work", None).await.1;
     assert_eq!(items.as_array().unwrap().iter().filter(|i| i["source"] == format!("linear#{issue}")).count(), 1, "{items}");
 
