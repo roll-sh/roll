@@ -3343,31 +3343,21 @@ PlanetScale, Signadot and Speedscale, Chromatic, Percy and Argos, Jam and Marker
 fix landed with it: `@roll/previews`' snapshots on `pull_request` workflows carry the pull
 request's head, not GitHub's merge commit (#1252).
 
-In progress, each in a pull request of its own:
-- a leaked CI bypass secret (`rpb_`) revoked, as deploy hooks are (the review's one high finding);
-- a snapshot's head checked on roll apps too (an older push's picture could stand for the head's);
-- a note resolved when its fix lands (Marker.io's and Jam's two-way sync: its work item closing,
-  or its GitHub issue closed by someone who can push, resolves it; Jira and Asana through an
-  automation trigger after, one-way today);
-- the page's own review in the toolbar (Vercel's toolbar, Chromatic's UI Review: whether this
-  page changed against main and what it adds, Accept opening roll; #1302);
-- an earlier push started again from the sheet, the CLI and MCP (#1312: `POST
-  …/pushes/{revision}/start`, the preview's `gone`, `roll preview start-push`, `previews_start_push`).
-
 Landed from it: team access on a project's own preview domain (#1258, roll apps' side #1277), a
 live Previews list following the event feed (#1269), what a note's reviewer saw from their own
-browser (#1264), writes replayed on fresh copies of both previews' data, GETs too (#1273), and a
-member's preview of a project with a search cluster checked (#1254).
+browser (#1264), writes replayed on fresh copies of both previews' data, GETs too (#1273), a
+member's preview of a project with a search cluster checked (#1254), a leaked CI bypass secret
+revoked (#1287), a snapshot's head checked on roll apps (#1276), a note resolved when its fix
+lands (#1279), the page's own review in the toolbar (#1302), roll's reviewer reading the
+preview's results (#1330), restore points for search branches (#1327, on roll search's #1149),
+and an earlier push started again from the sheet, the CLI and MCP (#1312). A fifteenth product
+review is ranking what comes next.
 
-1. **roll's reviewer reads the visual and API results** (Percy's Visual Review Agent), in review in
-   its own pull request: which of a change's visual changes its diff explains, as the verdict's
-   first line and the review's ("The verdict" under Surfaces); model output never accepts
-   anything.
-2. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
+1. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
    refuses to delete a bucket that has branches). Search's landed, on roll search's reset from a
    copy (#1149).
-3. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
-4. **Previews for the members thread's next products**: search is a member product (#808).
+2. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
+3. **Previews for the members thread's next products**: search is a member product (#808).
    Checked on 2026-11-27: a member's previews of a project with a cluster keep their role (the
    data sheet is `reveal`, and a search branch answers 409 there; mask suggestions read only
    clusters the project trusts, which every member role reads; the columns are read as the
@@ -3385,7 +3375,7 @@ member's preview of a project with a search cluster checked (#1254).
    That isn't worth it while previews' own routes cover what members need.
 
    roll apps follows once its routes become member routes.
-5. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
+4. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
    through overlay volumes; recovery to a time seconds old (unowned).
 
 Not to build: more lab checks on the first page (each adds noise to every pull request), or a
