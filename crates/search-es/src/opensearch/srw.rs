@@ -1364,6 +1364,17 @@ mod tests {
         assert!(st == 400 && v.to_string().contains("startDate"), "{st} {v}");
         let (_, v) = call("GET", "/_plugins/_search_relevance/judgments", "").await;
         assert_eq!(v.pointer(&["hits", "total", "value"]).and_then(Value::as_i64), Some(0), "{v}");
+        // So are events of one long query over many documents: COEC copies the query per cell.
+        let long = "q".repeat(1000);
+        let events: String = (0..40).map(|d| format!("{{\"index\":{{}}}}\n{{\"query_id\":\"1\",\"action_name\":\"impression\",\"user_query\":\"{long}\",\"event_attributes\":{{\"object\":{{\"object_id\":\"{d}\"}},\"position\":{{\"ordinal\":1}}}}}}\n")).collect();
+        let mut bulk = crate::EsRequest::new("POST", "/ev2/_bulk?refresh=true");
+        bulk.headers.push(("Content-Type".into(), "application/x-ndjson".into()));
+        bulk.body = bytes::Bytes::from(events);
+        assert_eq!(crate::handle(&c, bulk).await.status, 200);
+        let (st, v) = call("PUT", "/_plugins/_search_relevance/judgments", &ubi.replace("\"ev\"", "\"ev2\"")).await;
+        assert!(st == 400 && v.to_string().contains("startDate"), "{st} {v}");
+        let (_, v) = call("GET", "/_plugins/_search_relevance/judgments", "").await;
+        assert_eq!(v.pointer(&["hits", "total", "value"]).and_then(Value::as_i64), Some(0), "{v}");
     }
 
     #[test]
