@@ -24090,6 +24090,53 @@ test: golden's and regress's bitmap heap scans of small tables run through this 
 rows and plans unchanged), and every TPC-H result hash is equal. Again on `c13fd8bca` after
 the rebase onto origin's `26bb79173` (above): green.
 
+### Round 19, third candidate: a btree bitmap's fetched rows kept for the heap scan (on the second)
+
+What the second candidate left of q08's and q05's customer hash builds (19% / 12% of the
+query, n4's profile): the bitmap index scan's fetch of each entry's row for its check (7.6% /
+4.8%) and the heap scan's fetch of the same keys again (8.7% / 4.4%), one multi-get each.
+
+**What changed** (`exec/scan.rs`): `KeptRows` (the rows a GIN, GiST, SP-GiST or BRIN bitmap
+read for its check, handed to the heap scan as fetched: `bitmap_rows`) also keeps the rows a
+btree or hash index's entries were fetched to check (`KeptRows::entries`, `bitmap_keys`),
+where they were read with their values as the heap scan reads them (`values` None: a table
+with no out-of-line reader) at the statement's snapshot. Not for a locked scan (`s.mark`: a
+lock reads the row again) or under EXPLAIN ANALYZE; past `KEPT_BYTES` (8 MB a bitmap) none is
+kept and the heap scan fetches as before; a bitmap of several indexes takes the rows only
+when each arm kept all of its (`KeptRows::take`). The heap scan's rows, order, filter and
+counts are the ones it made of its own fetch (the path a GIN bitmap already takes).
+- Test: golden `a354_bitmap_kept_rows` (recorded from PostgreSQL 18.6): bitmap heap scans of a
+  3,000-row table by a btree and a hash index, a filter past the index's conditions, a LIMIT,
+  a date index bounded by timestamps, BitmapAnd / BitmapOr, a nested loop's rescans, the
+  transaction's own updates, deletes and inserts, FOR UPDATE, and `idx_scan`, `idx_tup_read`,
+  `idx_tup_fetch` of one scan.
+
+**Measured** (BENCH "Analytic CPU, round 19", n4 against n5; user instructions a run, pairs in
+both orders, every result hash equal, peak anon+shmem 1,602-1,608 MB):
+- plain dist: **q08 1.263 -> 1.227 G (-2.80 / -2.90%), q05 2.648 -> 2.608 G (-1.50 / -1.28%)**,
+  the 22 -0.06 / -0.12%; the rest within +-0.14% but q14's spread (1.331-1.337 on every arm).
+- PGO by the rule: n5's own training, both arms (pn4c: n4's code; pn5) built from the base's,
+  n3's, n4's and n5's trainings merged (staleness 0 of 2,948 hot functions): **q08 1.104 ->
+  1.065 G (-3.49 / -3.58%), q05 2.324 -> 2.281 G (-1.84 / -1.64%)**, the 22 72.54 -> 72.45 /
+  72.56 -> 72.49 G (-0.12 / -0.09%); the rest within +-0.18% but pn5's q11 0.652 and q13 3.421
+  in pair 2 (0.634 and 3.377 in pair 1: the second pass's first runs, as pn3b's were in the
+  second candidate's pair). `tools/pgo-layout.py diff`: 0 of 300 functions differ.
+- Point select and the 100-row range read are index scans by the primary key and reach no
+  bitmap (`bitmap_rows` is a Bitmap Heap Scan's): not measured again.
+
+**Left** (pn5 PGO against the standing's others): q08 1.065 G is 1.15x PostgreSQL's 0.93 (from
+1.26x at the round's start), q05 2.28 G 1.35x pgrust's 1.69 (from 1.41x). The customer hash
+builds are ~15% of q08 still: the bitmap's one fetch of each row, the check through `eval` on
+a made row (`StoredCmps` on the stored bytes would take the row's making), the nested loop's
+joined rows; PostgreSQL's parallel plan has no such build.
+
+**Verification** (`tools/quick-check.sh` with `QC_CHECKED=1` and `parallel_scan`, on
+`565d041a4`: this commit on cand/a354-3, origin's `26bb79173`): clippy 16 warnings, none new
+in a changed file; 435 tests in 13 binaries (golden's three runs with the new case), and
+again `--profile verify-checked`; regress 51,148 / 51,150, 0 newly differing; isolation 1,647 /
+1,648; pg_dump_tap 14,609 passed. `tools/crash-binary.py` seed 1 against n5's plain binary: 7
+rounds and the clean shutdown ok (211 s).
+
 ## Analytic CPU, round 18: numeric sums of computed numbers exact, LIKE's literal patterns on stored bytes (agent 345)
 
 Round 17 (332) left roll PGO behind the better of pgrust and PostgreSQL 18.6 the most on q02
