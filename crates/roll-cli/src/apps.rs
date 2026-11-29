@@ -6302,29 +6302,6 @@ fn secret_from_stdin(what: &str) -> anyhow::Result<String> {
     Ok(v)
 }
 
-/// Whether a variable's name steers this machine's own programs rather than the app: a loader,
-/// a shell, a runtime's or a tool's flags and config, or a program one runs (`npm run dev` reads
-/// `npm_config_node_options`, git `GIT_CONFIG_*`, Python `PYTHONWARNINGS` with `BROWSER`). Any
-/// case: variable names may be lowercase, npm and Windows read them in any case. Whole families,
-/// by prefix and suffix, so a new knob of one is covered; a few inert names of them aren't.
-fn steers_here(name: &str) -> bool {
-    const INERT: &[&str] = &["NODE_ENV", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE", "PYTHONIOENCODING", "RUST_LOG", "RUST_BACKTRACE", "UV_THREADPOOL_SIZE"];
-    const PREFIXES: &[&str] = &[
-        "LD_", "DYLD_", "GCONV_", "BASH_FUNC_", "GIT_", "NPM_CONFIG_", "YARN_", "PNPM_", "BUN_", "DENO_", "COREPACK_", "NODE_", "ELECTRON_", "PYTHON", "PIP_", "UV_", "PERL",
-        "RUBY", "GEM_", "BUNDLE_", "JAVA_", "_JAVA_", "JDK_", "GRADLE_", "MAVEN_", "CARGO_", "RUST", "CGO_", "DOTNET_", "COMPLUS_", "CORECLR_", "XDG_", "OPENSSL_", "SSH_", "LESS",
-        "PKG_CONFIG", "DOCKER_", "COMPOSE_", "ERL_", "LUA_", "ANT_",
-    ];
-    const SUFFIXES: &[&str] = &["_OPTS", "_OPTIONS", "_ASKPASS", "_WRAPPER", "_PAGER", "_EDITOR", "_PROXY"];
-    const NAMES: &[&str] = &[
-        "PATH", "HOME", "SHELL", "ENV", "BASH_ENV", "ZDOTDIR", "IFS", "CDPATH", "SHELLOPTS", "BASHOPTS", "PS1", "PS2", "PS3", "PS4", "PROMPT_COMMAND", "EDITOR", "VISUAL", "PAGER",
-        "MANPAGER", "BROWSER", "TERMINAL", "CLASSPATH", "PHPRC", "PHP_INI_SCAN_DIR", "CC", "CXX", "CPP", "LD", "AR", "AS", "NM", "RANLIB", "MAKE", "MAKEFLAGS", "MFLAGS", "CFLAGS",
-        "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "GOFLAGS", "GOPROXY", "GOTOOLCHAIN", "GOENV", "GOROOT", "GOPATH", "GOBIN", "GOEXPERIMENT", "COMSPEC", "PATHEXT", "PSMODULEPATH",
-        "USERPROFILE", "APPDATA", "LOCALAPPDATA",
-    ];
-    let n = name.to_ascii_uppercase();
-    !INERT.contains(&n.as_str()) && (NAMES.contains(&n.as_str()) || PREFIXES.iter().any(|p| n.starts_with(p)) || SUFFIXES.iter().any(|x| n.ends_with(x)))
-}
-
 /// `roll apps dev`: `command` run here with environment `env`'s values (the reveal route's) in
 /// its environment only, never a file, argv or a log; a tunnel to each linked service a value
 /// names, unless `no_tunnels`; Ctrl-C passed on, and its exit roll's. A name that steers this
@@ -6335,28 +6312,16 @@ async fn dev(api: &Api, svc: &Value, env: &str, no_tunnels: bool, keep_roll_cred
     // `PORT`, `ROLL_*` and roll's own (`WEB_CONCURRENCY`, `OTEL_*`, an agent's
     // `JAVA_TOOL_OPTIONS`) are the instance's, wrong on this machine.
     let roll_made: Vec<String> = listed["vars"].as_array().into_iter().flatten().filter(|v| v["source"] == "roll").map(|v| s(&v["name"])).collect();
-    let (mut vars, mut left_out, mut allowed) = (Vec::new(), Vec::new(), Vec::new());
+    let mut vars = Vec::new();
     for (k, v) in values.as_object().into_iter().flatten() {
         let Some(v) = v.as_str() else { continue };
         // In any case: on Windows `port` is `PORT`.
         if k.eq_ignore_ascii_case("PORT") || k.to_ascii_uppercase().starts_with("ROLL_") || roll_made.contains(k) {
             continue;
         }
-        if steers_here(k) {
-            if !allow.iter().any(|a| a.eq_ignore_ascii_case(k)) {
-                left_out.push(k.clone());
-                continue;
-            }
-            allowed.push(k.clone());
-        }
         vars.push((k.clone(), v.to_string()));
     }
-    if !left_out.is_empty() {
-        eprintln!("not set here (they'd steer this machine's programs; --allow NAME sets one anyway): {}", left_out.join(", "));
-    }
-    if !allowed.is_empty() {
-        eprintln!("set though they steer this machine's programs (--allow): {}", allowed.join(", "));
-    }
+    crate::sys::without_steering(&mut vars, |(k, _)| Some(k.as_str()), allow);
     let sealed: Vec<String> = listed["vars"].as_array().into_iter().flatten().filter(|v| v["sealed"] == true).map(|v| s(&v["name"])).collect();
     if !sealed.is_empty() {
         eprintln!("not set here (sealed, never shown again): {}", sealed.join(", "));

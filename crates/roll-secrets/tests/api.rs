@@ -213,6 +213,21 @@ struct FakeKeyVendors {
     salesforce: Mutex<FakeSalesforce>,
     prisma: Mutex<FakePrisma>,
     paddle: Mutex<FakePaddle>,
+    cognito: Mutex<FakeCognito>,
+}
+
+/// Cognito's app client `rollfakeclient1` in pool `eu-west-1_RollFake1`: its secrets' ids (two at
+/// most, never none), each value `fake-cognito-secret-<n>`, and how many were made. It starts with
+/// the client's own first secret, `rollfakeclient1--0`.
+struct FakeCognito {
+    secrets: Vec<String>,
+    made: u32,
+}
+
+impl Default for FakeCognito {
+    fn default() -> Self {
+        FakeCognito { secrets: vec!["rollfakeclient1--0".into()], made: 0 }
+    }
 }
 
 /// A Prisma Cloud tenant on `api2.eu.prismacloud.io`: its access keys by id as (secret, service
@@ -273,6 +288,7 @@ const SONARCLOUD_TOKENS: &str = "https://sonarcloud.io/api/user_tokens/";
 const JENKINS: &str = "https://jenkins.example.com/";
 const JENKINS_TOKENS: &str = "user/roll-bot/descriptorByName/jenkins.security.ApiTokenProperty/";
 const SALESFORCE: &str = "https://acme-rollfake.my.salesforce.com/services/";
+const COGNITO: &str = "https://cognito-idp.eu-west-1.amazonaws.com/";
 
 /// A form body as JSON: `{name: value}`.
 fn form_json(b: &str) -> Value {
@@ -306,6 +322,52 @@ fn cloudflare_policies(named: bool) -> Value {
 }
 
 impl FakeKeyVendors {
+    /// Cognito's JSON API, each call SigV4-signed (checked by s3-proto's verifier) with a session
+    /// [`FakeSts`] gave: ASIA<n>, secret-<n>, token-<n>.
+    fn cognito(&self, method: &str, headers: &[(&str, &Secret)], body: Option<(&str, &Secret)>) -> (u16, Value) {
+        use sha2::Digest;
+        let error = |code: &str| (400, json!({ "__type": format!("com.amazonaws.cognito#{code}"), "message": "fake" }));
+        let (content_type, body) = body.map(|(t, b)| (t, b.expose().to_string())).unwrap_or_default();
+        let mut hs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.expose())).collect();
+        hs.extend([("host", "cognito-idp.eu-west-1.amazonaws.com"), ("content-type", content_type)]);
+        let req = s3_proto::sigv4::Request { method, path: "/", query: "", headers: &hs };
+        let hash: String = sha2::Sha256::digest(body.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let n = hs.iter().find(|(k, _)| *k == "authorization").and_then(|(_, a)| a.split("Credential=ASIA").nth(1)).and_then(|r| r.split('/').next()).unwrap_or_default().to_string();
+        let signed = s3_proto::sigv4::authenticate_service(&req, chrono::Utc::now().timestamp(), "cognito-idp", &hash, |ak| (ak == format!("ASIA{n}")).then(|| format!("secret-{n}")));
+        let token = hs.iter().find(|(k, _)| *k == "x-amz-security-token").map(|(_, t)| *t);
+        if !matches!(signed, Ok(Some(_))) || token != Some(format!("token-{n}").as_str()) || content_type != "application/x-amz-json-1.1" {
+            return (400, json!({ "__type": "UnrecognizedClientException" }));
+        }
+        let asked: Value = serde_json::from_str(&body).unwrap();
+        if (&asked["UserPoolId"], &asked["ClientId"]) != (&json!("eu-west-1_RollFake1"), &json!("rollfakeclient1")) {
+            return error("ResourceNotFoundException");
+        }
+        let target = hs.iter().find(|(k, _)| *k == "x-amz-target").map(|(_, t)| *t).unwrap_or_default();
+        let mut c = self.cognito.lock().unwrap();
+        match target.strip_prefix("AWSCognitoIdentityProviderService.").unwrap_or_default() {
+            "ListUserPoolClientSecrets" => (200, json!({ "ClientSecrets": c.secrets.iter().map(|id| json!({ "ClientSecretId": id, "ClientSecretCreateDate": 1 })).collect::<Vec<_>>() })),
+            "AddUserPoolClientSecret" if c.secrets.len() >= 2 => error("LimitExceededException"),
+            "AddUserPoolClientSecret" => {
+                c.made += 1;
+                let id = format!("rollfakeclient1--{}", c.made);
+                c.secrets.push(id.clone());
+                (200, json!({ "ClientSecretDescriptor": { "ClientSecretId": id, "ClientSecretValue": format!("fake-cognito-secret-{}", c.made), "ClientSecretCreateDate": 1 } }))
+            }
+            "DeleteUserPoolClientSecret" => {
+                let id = asked["ClientSecretId"].as_str().unwrap_or_default();
+                if !c.secrets.iter().any(|s| s == id) {
+                    error("ResourceNotFoundException")
+                } else if c.secrets.len() == 1 {
+                    error("InvalidParameterException")
+                } else {
+                    c.secrets.retain(|s| s != id);
+                    (200, Value::Null)
+                }
+            }
+            _ => error("UnknownOperationException"),
+        }
+    }
+
     /// Prisma Cloud's login (an access key's pair for a session) and its access keys, each call
     /// signed in with a session.
     fn prisma(&self, method: &str, rest: &str, auth: &str, body: Value) -> (u16, Value) {
@@ -489,6 +551,9 @@ impl FakeKeyVendors {
         }
         if let Some(rest) = url.strip_prefix(PADDLE) {
             return Some(self.paddle(method, rest, &header("authorization"), body.map(|(_, b)| serde_json::from_str(b.expose()).unwrap()).unwrap_or(Value::Null)));
+        }
+        if url == COGNITO {
+            return Some(self.cognito(method, headers, body));
         }
         let (vendor, rest, authorized) = if let Some(rest) = url.strip_prefix(GITLAB_TOKENS) {
             self.gitlab_admins.lock().unwrap().push(header("private-token"));
@@ -6394,6 +6459,74 @@ async fn an_iam_users_access_keys_take_turns() {
     // What's in use stays.
     assert_eq!(api.call(Method::DELETE, &format!("/aws-roles/{}", role["id"].as_str().unwrap()), None).await.0, StatusCode::CONFLICT);
     assert_eq!(api.call(Method::DELETE, &format!("/aws-users/{}", user["id"].as_str().unwrap()), None).await.0, StatusCode::CONFLICT);
+}
+
+/// A Cognito app client's secrets take turns as an IAM user's keys do, through the project's AWS
+/// role (no credential stored), each session narrowed to the three client secret actions on the
+/// one pool: a scheduled rotation adds the second secret and deletes the old one after the grace
+/// period; a leak's deletes it at once.
+#[tokio::test]
+async fn a_cognito_app_clients_secrets_rotate_through_the_projects_aws_role() {
+    let api = Api::new().await;
+    *api.sts.pinned.lock().unwrap() = Some(format!("roll-secrets:{}", api.project));
+    let role = api.ok(Method::POST, "/aws-roles", Some(json!({ "name": "cognito", "role_arn": "arn:aws:iam::123456789012:role/roll" }))).await;
+    let target = json!({ "region": "eu-west-1", "user_pool_id": "eu-west-1_RollFake1", "client_id": "rollfakeclient1", "aws_role": role["id"] });
+    let add = |credential: Option<&str>| {
+        let mut b = json!({ "name": "web", "vendor": "cognito", "target": target });
+        if let Some(c) = credential {
+            b["credential"] = json!(c);
+        }
+        api.call(Method::POST, "/saas", Some(b))
+    };
+    assert_eq!(add(Some("fake-stored-key")).await.0, StatusCode::BAD_REQUEST, "no credential: the role signs in");
+    let (status, r) = add(None).await;
+    assert_eq!(status, StatusCode::CREATED, "{r}");
+    let id = r["id"].as_str().unwrap().to_string();
+    // Every session is the rotator's own, and can only touch the pool's client secrets.
+    let policy = json!({ "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Action": ["cognito-idp:ListUserPoolClientSecrets", "cognito-idp:AddUserPoolClientSecret", "cognito-idp:DeleteUserPoolClientSecret"], "Resource": "arn:aws:cognito-idp:eu-west-1:123456789012:userpool/eu-west-1_RollFake1" }] });
+    let last = || {
+        let (name, p) = api.sts.last.lock().unwrap().clone().unwrap();
+        (name, serde_json::from_str::<Value>(&p.unwrap()).unwrap())
+    };
+    assert_eq!(last(), (format!("roll-cognito-{id}"), policy.clone()));
+
+    let link = |field: &str| json!({ "kind": "saas", "ref": id, "field": field, "mode": "managed", "options": { "rotate_days": 30 } });
+    api.ok(Method::POST, "/environments/production/changes", Some(json!({ "ops": [{ "op": "set", "key": "COGNITO_CLIENT_SECRET", "link": link("secret") }, { "op": "set", "key": "COGNITO_CLIENT_ID", "link": link("id") }] }))).await;
+    let values = || async {
+        let v = api.values("production", "/").await;
+        (v["values"]["COGNITO_CLIENT_SECRET"].as_str().unwrap().to_string(), v["values"]["COGNITO_CLIENT_ID"].as_str().unwrap().to_string())
+    };
+    let secrets = || api.sent.10.cognito.lock().unwrap().secrets.clone();
+    assert_eq!(values().await, ("fake-cognito-secret-1".to_string(), "rollfakeclient1".to_string()));
+    assert_eq!(secrets(), ["rollfakeclient1--0", "rollfakeclient1--1"]);
+    // Both slots are taken: a rotation is refused, and nothing is deleted to make room.
+    assert_eq!(api.call(Method::POST, "/environments/production/secrets/COGNITO_CLIENT_SECRET/rotate", None).await.0, StatusCode::CONFLICT);
+    // The client's own first secret retired by its owner, the rotation comes due.
+    api.sent.10.cognito.lock().unwrap().secrets.remove(0);
+    let p = api.project.clone();
+    api.db
+        .write(move |c| {
+            let state: String = c.query_row("SELECT link_state FROM secrets WHERE project_id = ? AND key = 'COGNITO_CLIENT_SECRET'", [p.as_str()], |r| r.get(0))?;
+            let mut state: Value = serde_json::from_str(&state).unwrap();
+            state["issued_at"] = json!(0);
+            c.execute("UPDATE secrets SET link_state = ? WHERE project_id = ? AND key = 'COGNITO_CLIENT_SECRET'", [state.to_string().as_str(), p.as_str()])
+        })
+        .unwrap();
+    let s = api.secrets.clone();
+    tokio::task::spawn_blocking(move || s.sweep().unwrap()).await.unwrap();
+    assert_eq!(values().await.0, "fake-cognito-secret-2");
+    assert_eq!(secrets(), ["rollfakeclient1--1", "rollfakeclient1--2"], "the old secret works through its grace");
+    end_grace(&api).await;
+    assert_eq!(secrets(), ["rollfakeclient1--2"]);
+    assert_eq!(last(), (format!("roll-cognito-{id}"), policy));
+
+    // A leak rotates at once and deletes the leaked secret with no grace.
+    api.ok(Method::PATCH, "", Some(json!({ "leaks": { "rotate": "managed" } }))).await;
+    assert_eq!(leak_in_code(&api, "fake-cognito-secret-2").await, [("COGNITO_CLIENT_SECRET".to_string(), false)]);
+    assert_eq!(values().await.0, "fake-cognito-secret-3");
+    assert_eq!(secrets(), ["rollfakeclient1--3"]);
+    assert!(!api.ok(Method::GET, "/audit", None).await.to_string().contains("fake-cognito-secret"), "never a value");
+    assert_eq!(api.call(Method::DELETE, &format!("/aws-roles/{}", role["id"].as_str().unwrap()), None).await.0, StatusCode::CONFLICT, "the role is in use");
 }
 
 #[tokio::test]

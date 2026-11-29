@@ -99,7 +99,9 @@ Every client goes through one wrapper, `viaEarly`: `roll-api.ts`'s `call` (Redis
 Postgres, streams), roll code's, queues' (`prefetchQueues`), tasks' (`prefetchTasks`), storage's
 (`prefetchStorage`) and secrets' (`prefetchSecrets`). The
 routes that use it are Redis, NoSQL and search (list and database), Postgres (`/databases`), Code,
-streams, the queues overview, tasks, storage and a project's secrets. Storage's and secrets'
+streams, the queues overview, tasks, storage, a project's secrets, MCP and access, Approvals, and a
+project's members, logs, metrics and previews. Pages that read once (members, logs, metrics, a
+project's secrets) start with `prefetchOnce`: a hover's answer, never a remembered one. Storage's and secrets'
 held answers are keyed by who's asking as well as the path (a console session, an account, a
 token), so a sign-in or a switch between a hover and a click never hands one person's answer to
 another. A storage prefetch never ends an expired console session or asks for sign-in.
@@ -124,6 +126,22 @@ delayed 400 ms. Content appears in about 478 ms on main, and 66–101 ms with no
 For a new page whose first GETs are known, add
 `loader: () => prefetch("/v1/…", "/v1/…")` to its route, with the paths exactly as its client
 asks for them.
+
+### Failing
+
+- When rolld can't be reached, `roll-api.ts` says so in words: "Can't reach rolld at ….
+  Is it running?" That's `Unreachable`, a `TypeError` as fetch's own is, so existing checks still
+  hold. Pages no longer show the browser's "Failed to fetch".
+- A page's first read that fails shows `LoadFailed` (`components/loading.tsx`) in the place the
+  skeleton held: what didn't load, why, and Try again. Home, a missing project and the account
+  page use it. The product pages keep their "rolld isn't running" panel, which says how to start
+  it.
+- Nothing pretends to have loaded:
+  - Home shows "—" for the month's figures, not `$0.00`, when the projects didn't load;
+  - MCP and access and Approvals no longer draw "No tokens…" or "Nothing waits for you" under a
+    failed read.
+- The sidebar keeps it short ("Projects didn't load. Try again"; the full reason is in its
+  tooltip and on the page).
 
 ## The project page
 
@@ -167,5 +185,7 @@ Ranked by what a person notices first. The top item is in progress.
 1. **Keep it that way:** a check that fails on a new page-level "Loading…" line or spinner in
    `apps/dashboard/src/components` and names `Connecting`/`Loaded` as the fix. Other threads add
    pages every day; agree it with them first, since it would fail their CI.
-2. **The agents surface's first load** ("Connecting…" in the centre of the canvas): the canvas's
-   frame and cards' places, as the dashboard pages now do.
+
+Looked at and left: the agents surface's first load. "Connecting…" under the thinking mark is
+its design system's full-window state (docs/code/agents-design.md). It honours the loading rules,
+and the canvas's layout isn't known until its data arrives, so a skeleton would only guess.
