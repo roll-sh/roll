@@ -685,7 +685,9 @@ behind the `Apps` trait:
      With two resources of a kind, the first one takes the plain name and the others add
      `_<NAME>` (`DATABASE_URL_ANALYTICS`).
   5. `ROLL_PREVIEW`, `ROLL_PREVIEW_URL`, and `ROLL_PREVIEW_URL_<SERVICE>` for each service, so
-     services find each other; `PORT`, `ROLL_REPO`, `ROLL_CHANGE` and `ROLL_CHANGESET`;
+     services find each other, and `ROLL_PREVIEW_KEY`, which a service sends in
+     `x-roll-preview-key` to get through a private preview's gate to another (Safety, "Its own
+     services"); `PORT`, `ROLL_REPO`, `ROLL_CHANGE` and `ROLL_CHANGESET`;
      `ROLL_DEPLOYMENT`, the push, which a request names to reach it again (skew protection).
 - **Shared images and caches.** Images are pulled once per node. Each repo has one package cache
   (a Docker volume `roll-previews-cache-<repo>`, at `/roll-cache`), shared by every preview of
@@ -1554,6 +1556,81 @@ thirty-fourth review found them in the clear.
     bypass_sha256}`, or `{signed_in: true, bypass_sha256}` under team access); their proxy checks
     it the same way. Rotating or removing the secret makes
     every preview of the project converge again, so they get the new one.
+  - **Its own services** (Vercel's OPTIONS Allowlist and the `VERCEL_AUTOMATION_BYPASS_SECRET`
+    its deployments get; Railway's and Render's private networking): a preview's services are
+    given each other's URLs, and those URLs are behind the gate, so a private preview's own
+    front end must get through it to its own API. Until 2026-11-29 it couldn't: a page rendered
+    on the server got roll's 401 page from `ROLL_PREVIEW_URL_API`, and a page's `fetch` failed
+    at its preflight. A network between a preview's services isn't the way instead: only a
+    preview under `egress: "roll"` has one of its own (the others' containers are on Docker's
+    default bridge, or are separate Fargate tasks), a call around roll's proxy finds a sleeping
+    service asleep, and the URL a service is given is the one its browser code uses too. So
+    both ways go through the gate:
+    - *One service calling another* sends the preview's key, `ROLL_PREVIEW_KEY`, in the
+      `x-roll-preview-key` header, on every request (no cookie, no redirect):
+
+      ```js
+      await fetch(`${process.env.ROLL_PREVIEW_URL_API}/orders`, {
+        headers: { "x-roll-preview-key": process.env.ROLL_PREVIEW_KEY },
+      });
+      ```
+
+      The key (`rpk_…`, 128 bits) is a keyed hash of the preview's id and its rebuild count
+      under the store's signing key, as its SMTP password and trace token are: nothing is kept,
+      it opens that preview's hosts only (another preview's gate derives another), and it's
+      compared in constant time. A rebuild (a deploy hook) restarts every service with a new one
+      and the old one stops at once; a preview being deleted has none. It reaches a service as
+      an environment value by name with the rest (never a command line), is set over any
+      variable of that name the repo or the rules chose, is hidden in what the preview shows
+      (logs, errors, the activity), and the header never reaches the service called. A replay's
+      run on a copy gets none.
+      **A fork's preview** gets a key only where the project lets a fork's server reach outside
+      roll (`egress_forks: "open"`). Under the default (`"roll"`) it gets none and its gate takes
+      none: code from outside the repo would otherwise hold something that opens its own gate
+      from anywhere, so whoever wrote it could carry the key out once (a link a reviewer
+      follows) and then read whatever that code can, from outside, for as long as the preview
+      lives, around the egress rule. Its pages' calls from the browser still work (below).
+      Either way a fork's key opens only the fork's own preview.
+    - *A page's preflight.* A browser sends a CORS preflight without credentials, so no cookie
+      could let one in. An `OPTIONS` with `Access-Control-Request-Method` whose `Origin` is one
+      of the preview's own hosts (its services', and the earlier pushes it keeps) is answered by
+      roll: 204, `Access-Control-Allow-Origin` that origin, `Allow-Credentials: true`, the method
+      and headers it asked for, cached 10 minutes. It never reaches the service and never wakes
+      it (anyone can send an `Origin`), so it says nothing about the app. The request it clears
+      still meets the gate, and the service's own answer to that request decides what the page
+      may read (`Access-Control-Allow-Origin` on it is the app's, as in production). What the
+      app's own preflight would have refused (a method, a header) is not refused here. Any other
+      preflight gets the gate's 401, with no CORS header. A public preview's preflights are the
+      app's.
+    - *The visitor's access, on every host.* The gate's cookies are host-only, and the preview
+      domain is shared by every preview, so a cookie on the parent domain would be every
+      preview's code's to read and set: there is none. A visitor let in on one host by a cookie
+      (the link's, a share link's, a signed-in person's session) is instead handed on: their
+      first page load there (a `GET` for a document) is redirected through `/__roll/pass` on
+      each of the preview's other services (at most 8) and back to the page they asked for, and
+      each host sets its own cookie on the way, as if they'd come in there: the link's or the
+      share link's token as the links roll hands out carry them, or under team access a one-use
+      ticket (a minute) for the session's person and roll session, traded for a session of that
+      host's own, which is asked about again every 5 minutes like any. Then the page's requests
+      to its sibling services get in with `credentials: "include"` (a WebSocket, an image and a
+      form's post need nothing), and the services never see the cookies. A cookie on the first
+      host (`roll_pass_<preview>`: a hash of the way in and the services, never a token)
+      remembers the round, so it happens once per link or session, and again when a service is
+      added. The redirects carry `Referrer-Policy: no-referrer` and are never cached;
+      `/__roll/pass` only ever sends on to one of the preview's own hosts (each looked up again
+      by its name, so access never goes to a name another gate answers), a token or ticket that
+      doesn't hold sets nothing, and `to` is a path on the first host (no `//`, `/\`).
+      A request from one of the preview's own pages that comes without the cookie (a `fetch`
+      that left `credentials` out) gets a 401 that page's code may read, saying so. A page
+      that can't send credentials calls its API through its own server, with the key.
+    - A fork's preview never reaches a non-fork one, and no preview another: the key, the
+      preflight's origins and the hand-off's hosts are all one preview's own.
+    - **Services on roll apps** (`pv-` environments) are behind roll apps' gate, which has none
+      of this yet: its `access.preflight` passes listed paths' preflights to the app and
+      `access.callers` takes roll's OIDC token, neither set for a preview. Until roll apps takes
+      the key's hash and the preview's origins on a `pv-` environment's access, a private
+      preview's services there don't reach each other.
+    - `runtime.rs::a_private_previews_services_reach_each_other`.
   - Services on roll apps get the same token (`PUT …/environments/pv-… {access: {token}}`), and
     roll apps' waking proxy checks it the same way: the token once, then a host-only cookie,
     else 401 without waking anything.

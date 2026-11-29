@@ -1203,7 +1203,10 @@ impl Runtime {
             return None;
         }
         let own = self.own_origins(preview);
-        own.iter().find(|(name, _)| name == service)?;
+        // Only from a host that is itself one of them.
+        if !own.iter().any(|(name, _)| name == service) {
+            return None;
+        }
         let (_, first) = others(&own, service).next()?;
         let (name, mark) = (pass_cookie(preview), came.mark(&own));
         if take_cookies(req, &name).iter().any(|v| same(v, &mark)) {
@@ -3947,7 +3950,7 @@ mod tests {
                     let n = s.read(&mut buf).await.unwrap_or(0);
                     let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
                     let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
-                    let roll = ["x-roll-preview-key", "roll_access_", "roll_pass_"].iter().any(|own| head.contains(own));
+                    let roll = ["x-roll-preview-key", "roll_access_", "roll_pass_", "roll_visit_"].iter().any(|own| head.contains(own));
                     let body = format!("service saw {path}{}", if roll { " and what is roll's" } else { "" });
                     let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
                 });
@@ -4034,6 +4037,22 @@ mod tests {
         let wrong = raw(ask("GET", "api-pr1-shop", "/__roll/pass?roll_access=nope&from=web&to=%2F%2Fevil.example", "")).await;
         assert!(wrong.starts_with("HTTP/1.1 302") && wrong.contains("location: http://web-pr1-shop.preview.test/evil.example") && !wrong.to_ascii_lowercase().contains("set-cookie"), "{wrong}");
         assert!(raw(ask("GET", "api-pr1-shop", &format!("/__roll/pass?roll_access={token}&from=nope&to=%2F"), "")).await.starts_with("HTTP/1.1 401"));
+
+        // Under team access the same round carries a one-use ticket for the person's session,
+        // which the next host trades for a session of its own.
+        rt.store.put_settings("prj_1", &crate::Settings { access: crate::settings::Access::Team, ..Default::default() }).unwrap();
+        let now = rt.store.now_ms().unwrap();
+        rt.store.put_visit_ticket(&crate::store::bypass_hash("rlv_t"), &row.id, "prj_1", "usr_ada", "ada", "ses_1", now + 60_000).unwrap();
+        let session_of = |out: &str| out.split(&format!("roll_visit_{}=", row.id)).nth(1).and_then(|rest| rest.split(';').next()).map(|v| format!("roll_visit_{}={v}", row.id));
+        let session = session_of(&raw(ask("GET", "web-pr1-shop", "/__roll/visit?ticket=rlv_t&to=%2F", "")).await).expect("signed in");
+        let sent = raw(page(&session)).await;
+        let on = sent.split("location: http://api-pr1-shop.preview.test").nth(1).and_then(|rest| rest.split("\r\n").next()).expect("handed on").to_string();
+        assert!(on.starts_with("/__roll/pass?ticket=rlv_"), "{sent}");
+        let landed = raw(ask("GET", "api-pr1-shop", &on, "")).await;
+        let theirs = session_of(&landed).expect("a session of the API host's own");
+        assert!(theirs != session && landed.contains("location: http://web-pr1-shop.preview.test/cart?x=1"), "{landed}");
+        assert!(raw(ask("GET", "api-pr1-shop", "/hello", &format!("Cookie: {theirs}\r\n"))).await.ends_with("service saw /hello"));
+        assert!(session_of(&raw(ask("GET", "api-pr1-shop", &on, "")).await).is_none(), "a ticket is used once");
     }
 
     /// A service swapped for a laptop's process (`roll preview swap`) gets its requests over the
