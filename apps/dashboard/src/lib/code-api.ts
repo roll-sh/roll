@@ -7,7 +7,7 @@
  */
 
 import { getToken, requestSignIn, withSession } from "./code-token";
-import { forgetEarly, startEarly, takeEarly } from "./prefetch";
+import { startEarly, viaEarly } from "./prefetch";
 import { ROLL_API } from "./roll-api";
 import { streamSse } from "./sse";
 
@@ -1391,14 +1391,7 @@ export function createCodeApi(
   };
 
   /** A GET a route started early (`prefetch`, lib/prefetch.ts) is taken instead of asked again; any write drops those. */
-  const call = <T>(method: string, path: string, body?: unknown): Promise<T> => {
-    if (method !== "GET") forgetEarly();
-    else {
-      const early = takeEarly(`${base}${path}`);
-      if (early) return (early as Promise<T>).catch(() => send<T>(method, path, body));
-    }
-    return send<T>(method, path, body);
-  };
+  const call = <T>(method: string, path: string, body?: unknown): Promise<T> => viaEarly(method, `${base}${path}`, () => send<T>(method, path, body));
 
   /**
    * Landing answers 409 with the conflicting paths and 422 with blockers; those are results, not
