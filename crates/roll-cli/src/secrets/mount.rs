@@ -375,7 +375,7 @@ mod unix {
                 } else {
                     crate::sys::without_steering(&mut kept, |(k, _)| Some(k.as_str()), allow);
                 }
-                kept.iter().map(|(k, v)| format!("{k}={}\n", crate::secrets::dotenv_quote(v))).collect()
+                kept.iter().map(|(k, v)| format!("{k}={}\n", roll_secrets_ref::dotenv_value(v))).collect()
             }
             Format::Json => serde_json::to_string_pretty(values).expect("strings") + "\n",
         }

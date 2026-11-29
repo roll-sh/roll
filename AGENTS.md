@@ -22,7 +22,8 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
 - The style is minimal and monochrome, Vercel-like but quieter.
   - Dark-first: `#000` background, `#ededed` foreground, with hairline borders (`--line`, `--line-2`).
   - Light mode is a full override, not an afterthought.
-- **Accent is a subtle blue, `#4c8dff`**, and is used sparingly:
+- **Accent is a subtle blue, `#4c8dff`** (`#2065df` in light mode, where `#4c8dff` is too light
+  to read as text; ok and danger darken there too), and is used sparingly:
   - one accent dot on the globe
   - active or busy states
   - the primary text link
