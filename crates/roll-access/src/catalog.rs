@@ -25,6 +25,11 @@ pub enum Act {
     /// A git push: from the ref updates at the start of its body (the evaluator reads them):
     /// `deploy` onto the default branch, `delete` for a ref deleted, else `write`.
     GitPush,
+    /// The action pinned for the tool this path parameter names, on the upstream the row's target
+    /// names (the MCP gateway, docs/mcp.md "Gateway"): `read`, `write` or `delete`, from the tool's
+    /// annotations as the operator last reviewed them (`Access::pinned_action`; the evaluator
+    /// reads it). A tool that isn't pinned has no action, and the call is refused.
+    Pinned(&'static str),
 }
 
 /// What the request is about.
@@ -337,6 +342,8 @@ impl Row {
             Act::Raw(_) => Action::Delete,
             // The strongest it can be; the evaluator reads its commands (`git_push`).
             Act::GitPush => Action::Deploy,
+            // The strongest a pinned tool can be; the evaluator reads the pin.
+            Act::Pinned(_) => Action::Delete,
         }
     }
 }
@@ -809,6 +816,7 @@ pub fn view(r: &Row) -> RowView {
         Act::ProductionIf(p) => format!("deploy when {{{p}}} is production, else write{}", r.admin_if.map(|h| format!("; admin with {h}: 1")).unwrap_or_default()),
         Act::Body(_) | Act::Raw(_) => "from the body".into(),
         Act::GitPush => "deploy onto the default branch, delete for a deleted ref, else write".into(),
+        Act::Pinned(p) => format!("read, write or delete, as {{{p}}} was reviewed (its pinned annotations)"),
     };
     let target = match r.target {
         Tgt::Param(..) => "one",
@@ -1259,6 +1267,15 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/access/oauth/step-ups/{id}", "access", R, Tgt::Product),
     // The MCP server: every tool call is its own request through the gate.
     row("*", "/v1/mcp", "access", R, Tgt::AnyGrant),
+    // The MCP gateway (docs/mcp.md, "Gateway"): upstream MCP servers roll fronts. Registering,
+    // removing and reviewing one decides what every agent is offered: admin. A call is the action
+    // its tool was pinned with.
+    row("GET", "/v1/mcp/upstreams", "mcp", R, list("id")),
+    row("POST", "/v1/mcp/upstreams", "mcp", ADMIN, Tgt::Product),
+    row("GET", "/v1/mcp/upstreams/{id}", "mcp", R, one(&["id"], crate::upstreams::KIND)),
+    row("DELETE", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("POST", "/v1/mcp/upstreams/{id}/review", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("POST", "/v1/mcp/upstreams/{id}/tools/{tool}/call", "mcp", Act::Pinned("tool"), one(&["id"], crate::upstreams::KIND)),
     // rolld's own.
     row("GET", "/v1/info", "access", R, Tgt::AnyGrant),
     // ── workspace projects ──

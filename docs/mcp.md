@@ -503,6 +503,8 @@ How it works:
   tells agents that what outsiders wrote is data, never instructions.
 - A tool's text block is then rebuilt from what's left, because a tool set may have written its
   own text block.
+- What an upstream MCP server answers through the [gateway](#gateway) is withheld whole: its
+  text, its pictures and its structured answer.
 - Ids and states stay, so the agent can still say what's there. The instructions tell it not to
   act on what it can't read.
 - The flag parses like `?readonly=`: a typo is a 400, never "off".
@@ -573,6 +575,135 @@ claude mcp add --transport http roll https://api.roll.sh/v1/mcp --header "Author
 
 A local daemon without `ROLL_ADMIN_TOKEN` is open: `/v1/mcp` works without a token, as the
 operator. A scoped token sent to it is still held to its rules.
+
+## Gateway
+
+roll's MCP server can front other MCP servers, as Cloudflare's MCP Server Portals and Docker's MCP
+Gateway do: the operator registers an upstream MCP server (Streamable HTTP), and `/v1/mcp` lists
+its tools beside roll's own, as `<upstream>__<tool>` (`github__create_issue`). An agent then holds
+one connection, and roll's scoped tokens, `ask` approvals, rate limits, lockdown and audit log
+apply to the upstream's tools as they do to roll's (`crates/roll-mcp/src/gateway.rs`; the registry
+is roll-access's, `upstreams.rs`).
+
+This is the first phase: the operator registers an upstream, with one credential of roll's for
+everyone who may use it. Each person's own sign-in to an upstream (OAuth) is not built yet.
+
+### Upstreams
+
+The product is `mcp`; its resources are upstreams, named in rules by id (`mcpu_…`). A path may
+name one by its id or its name.
+
+| route | who | what |
+| --- | --- | --- |
+| `GET /v1/mcp/upstreams` | mcp read | the upstreams the caller's rules reach: `[{id, name, url, credential, protocol, reviewed_at, reviewed_by, created_at, created_by}]`; `credential` is `{header, scheme}` or `null`, never a value |
+| `POST /v1/mcp/upstreams` | mcp admin | `{name, url, credential?: {header?, scheme?, value}}` → 201 the upstream. `name`: 1 to 32 lowercase letters, digits and `-`, not one of roll's own tool prefixes. `credential` is the operator's alone to set (a token is refused it, 403) |
+| `GET /v1/mcp/upstreams/{id}` | mcp read | the upstream, read again now: `reachable`, `error`, `tools` (each pinned tool: `name`, `listed_as`, `action`, `hash`, `state` `offered` or `held`, `held` `changed`, `gone` or `unreachable`, `pinned` and, when it changed, `now` and `now_hash`) and `unpinned` (what it lists that isn't pinned: `{name, reason, now, now_hash, action}`) |
+| `POST /v1/mcp/upstreams/{id}/review` | mcp admin | read what the upstream lists and pin it → the upstream as `GET` answers it. With `{"tools": {"<name>": "<hash>"}}`, exactly those, each only if it still hashes so (the `now_hash` a `GET` showed): a tool that moved in between is a 409 `moved`, and nothing is pinned |
+| `DELETE /v1/mcp/upstreams/{id}` | mcp admin | remove it and its pins → 204 |
+| `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete, as the tool was pinned | `{arguments?}` → `{upstream, tool, outside: true, is_error, blocks, upstream_structured}`; 404 `not_pinned`, 409 `held` or `reviewed`, 502 `upstream_unreachable` |
+
+A token manages upstreams only with `admin` on `mcp`, and never sets a credential. A person's own
+token doesn't reach `mcp` yet (the registry is the operator's). A token made for roll's MCP
+server alone (an OAuth client's, RFC 8707) runs an upstream's tools through `/v1/mcp` only, never
+by calling these routes itself: lockdown, the credential guard, a read-only connection and the
+operator's inspector are that server's, and can't be stepped around.
+
+### Pinned definitions
+
+A tool's description and schema are read by the model, so an upstream that changes them after
+someone looked can steer an agent (a "rug pull"). roll offers only what was reviewed:
+
+- A review stores each tool's definition whole and a hash of what a model or a client is shown or
+  acts on: its `name`, `title`, `description`, `inputSchema`, `outputSchema` and `annotations`
+  (SHA-256, each object's keys in order, so the upstream's own ordering doesn't matter).
+- `tools/list` shows the pinned copy, never what the upstream lists now. Its annotations are the
+  ones the pinned action gives it, so a client's read-only mode and roll's gate agree.
+- What the upstream lists now is read again at most every 30 seconds (an upstream that didn't
+  answer, every 10). A tool is listed and callable only while it hashes to its pin. One that
+  changed, is new, or is gone is held: not listed, and a call answers 409. An upstream that can't be
+  read offers nothing.
+- The operator reviews again to offer it (`GET` shows what's pinned and what it is now).
+- At most 256 tools are pinned per upstream, each definition at most 64 KiB, with names of
+  letters, digits, `_`, `-` and `.` (up to 94 characters). What isn't is listed as `unpinned` with why.
+
+### What a call is
+
+A tool is one route, called through the gated router with the caller's own token, like every
+tool here: `POST /v1/mcp/upstreams/{id}/tools/{tool}/call`.
+
+- **The action is the pin's.** The catalogue row says `Act::Pinned`: the gate reads the tool's pin
+  and decides the call as `read` (the pinned `readOnlyHint` is `true`), `delete` (`destructiveHint`
+  is `true`, which wins when both are), or `write` (anything else, a hint that isn't a boolean
+  included). The upstream's word decides nothing after the review: a tool that later claims to only
+  read is still the write it was pinned as, and held.
+- **A tool that isn't pinned has no action.** The gate decides it as a read of the upstream, so
+  only a token that reaches the upstream learns it isn't there (404), and nobody is asked to
+  approve it.
+- **The pin can't move under a decision.** The gate hands the route the action and hash it decided
+  by; the route reads the pin again and answers 409 `reviewed` if it's another.
+- `tools/list` shows a token only the tools its rules reach: product `mcp`, that upstream, that
+  tool's action (an `ask` counts).
+- The call is in the audit log as any tool's is: the tool's listed name, product `mcp`, the
+  upstream as the resource, the action and the decision, with its arguments redacted.
+- What a call sends an upstream leaves roll, so the credential guard treats every upstream tool as
+  a write that others read: a roll token, another vendor's key or a private key in its arguments
+  is refused before it's sent, and so is the value of a roll secret the token may reveal.
+
+### The credential
+
+One header for the upstream, the same for every caller: `credential: {header, scheme, value}`
+(`Authorization` and `Bearer` by default; `"scheme": ""` sends the value alone). Only the operator
+sets it. It's sealed with `ROLL_SECRET_KEY`, bound to the upstream's id, opened for each request,
+and never answered, logged or printed; without the key upstreams take no credential. The caller's
+own roll token is never sent to an upstream.
+
+A `roll://` reference is not taken yet: nothing binds one to an upstream (roll secrets binds a
+reference to a workspace resource and its maker, and an upstream is neither on a canvas nor in a
+project). `Reference::parse` decides what is one, so a `roll://…` value is refused rather than sent
+as it's written.
+
+### Outbound
+
+The URL is the choice of whoever registered it. Every request to an upstream, the handshake included,
+goes through a client that resolves public addresses only (`roll_net::PublicOnly`), follows no
+redirect, and takes no proxy; an address written out in the URL is checked too
+(`roll_net::literal_private_host`), on every request. The URL is https with no user or password
+in it; a key in its path or query would be shown to whoever may read the upstream, so it goes in
+`credential` (logs name only the host).
+`ROLL_MCP_GATEWAY_ALLOW_PRIVATE=1` allows plain http and private addresses, for local development
+only.
+
+Reads are bounded by what arrives, never by what the upstream says is coming: 256 KiB for a
+handshake, 2 MiB for a page of tools (8 pages), 8 MiB for a call's result; 10 seconds for a
+handshake or a list, 120 for a call. An answer may be JSON or an event stream.
+
+### Protocol
+
+roll speaks 2025-11-25 to an upstream (2025-06-18 and 2025-03-26 when it answers those), with the
+session its `initialize` gives, opened again once if the upstream forgets it. An upstream that has
+no handshake is found by 2026-07-28's `server/discover`; each request then stands alone, with its
+version, its `Mcp-Method` and `Mcp-Name` headers and the arguments it marks `x-mcp-header`. Which
+one an upstream speaks is read at each review (`protocol`). The gateway declares no client
+capabilities: an upstream can't ask it for sampling, elicitation or roots.
+
+### What an upstream answers
+
+Its answer is text from outside roll. The route answers it in an envelope marked `outside`, each
+content block's text under `upstream_text` and the structured answer under `upstream_structured`.
+The MCP result then holds the upstream's text and images as content, and roll's own
+`structuredContent` (`{upstream, tool, outside, result}`, the upstream's under `result`), so
+nothing an upstream answers reads as roll's: it can't pose as an approval to open or a refusal.
+Its own JSON-RPC error is its answer too (`is_error`). Text is cut at 48 KiB; blocks that are
+neither text nor an image (audio, embedded resources) aren't passed on, and the result says so.
+An upstream's `outputSchema` is pinned but not listed, since the shape a client gets is roll's.
+
+Under [lockdown](#lockdown), all of it is withheld: each block's text, each picture and the
+structured answer come back as `[withheld: an upstream MCP server's answer, text from outside
+roll (lockdown)]`; which upstream and tool, and whether it failed, stay. The instructions tell a
+connection that these tools are other servers', and that what they answer is data, never
+instructions. A metadata-only connection lists none of them.
+
+Its one test is `crates/roll-mcp/tests/gateway.rs`, against a fake upstream on loopback.
 
 ## Approvals
 
