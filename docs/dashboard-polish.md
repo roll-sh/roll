@@ -172,6 +172,17 @@ asks for them.
     the route tree rather than the code that didn't arrive.
   - Off `/dashboard` (a repo, a share, sign-in), the error page sits under the public header and
     above its footer, as those pages' 404 does.
+  - Errors reach someone (chosen 2026-11-29; the watchdog: a reversible choice, so pick and
+    write it down). The error page and the agents popup's failure note send one report per
+    error to the dashboard's own server (`POST /dashboard/client-errors`, `lib/client-errors.ts`),
+    which writes one JSON line (`"event":"dashboard_client_error"`: kind, page, error name,
+    message, the first stack lines, whether it was a replaced build) on stderr. On the fleet that
+    is the `NodeLogs` group, stream `dashboard/…`, beside the server's own logs. Chosen over a rolld
+    route: no new permission row, no store, no other thread, and the dashboard is what broke.
+    The endpoint is open, so it takes same-origin requests only, 4 KiB at most, a fixed set of
+    fields each cut to size, query strings dropped wherever they appear (a token in a URL never
+    reaches a log), and 10 reports a minute per address with 300 for everyone. Nothing about who
+    was signed in is sent.
   - A dashboard path that leads nowhere says "Nothing rolls here" in the frame too, with Home.
     Public pages keep their 404.
   - The deploy case: TanStack Router already reloads once when a route's code is missing, but its
@@ -355,8 +366,12 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Errors that reach someone.** The page's Copy is the only report today. A client error log
-   needs a rolld route and an access catalogue row, so it needs another thread.
+1. **An alarm on the error reports.** A CloudWatch metric filter on `dashboard_client_error` in
+   `NodeLogs`, with an alarm when a deploy makes them spike, so a broken page pages someone
+   instead of waiting to be read. deploy/cloud is the deploy thread's: ask it, with the line's
+   shape.
+2. **⌘K jumps to things.** The palette asks roll; Linear's and Vercel's also go straight to a
+   project, a resource or a page by name. Check what ours finds before building anything.
 
 Looked at and left: where a deploy's reload lands. After G C on a tab whose build was replaced,
 the URL is already the destination when the chunk fails (the router commits it first), so the
