@@ -671,7 +671,8 @@ async fn ubi_ratings(ctx: &Ctx<'_>, index: &str, max_rank: u32, start: &str, end
             let c = match queries[at].1.entry((d, pos as u32)) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    kept += e.key().0.len() + 48;
+                    // The document, and the query as COEC copies it for each cell.
+                    kept += q.len() + 2 * e.key().0.len() + 48;
                     e.insert((0, 0))
                 }
             };
