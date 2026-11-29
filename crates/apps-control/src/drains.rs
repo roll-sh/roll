@@ -65,6 +65,9 @@ const METRICS_DATASET: &str = "roll.apps";
 /// follows its `retention_days`).
 const DEFAULT_RETENTION_DAYS: u32 = 30;
 
+/// The drainer's services: each one's project and name (None: no such service), and when read.
+type Services = HashMap<String, (Instant, Option<(String, String)>)>;
+
 /// An environment's finished minutes, and what each instance used in them, on their way to the
 /// search drains that take metrics.
 pub(crate) struct MinuteBatch {
@@ -560,7 +563,7 @@ impl Apps {
     pub(crate) async fn drainer(self: Arc<Self>) {
         let mut tap = self.logs.tap(BUFFER);
         // service → (project, name), and project → its drains, each read again after REFRESH.
-        let mut services: HashMap<String, (Instant, Option<(String, String)>)> = HashMap::new();
+        let mut services: Services = HashMap::new();
         let mut drains: HashMap<String, (Instant, Vec<OpenedDrain>)> = HashMap::new();
         // A build's deployment → its service and environment; an environment → a preview's.
         let mut builds: HashMap<String, Option<(String, String)>> = HashMap::new();
@@ -709,7 +712,7 @@ impl Apps {
 
     /// A service's project and name as the drainer keeps them: read again after [`REFRESH`], and
     /// bounded (cleared rather than kept forever). None: there's no such service.
-    async fn drain_service(self: &Arc<Self>, services: &mut HashMap<String, (Instant, Option<(String, String)>)>, service: &str) -> Option<(String, String)> {
+    async fn drain_service(self: &Arc<Self>, services: &mut Services, service: &str) -> Option<(String, String)> {
         if services.len() > 5000 {
             services.clear();
         }

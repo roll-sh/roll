@@ -5316,7 +5316,8 @@ key appends to both.
   scrapes (`run.metrics`, `run.log_metrics`) go to the same stream as metric documents: a gauge,
   a counter, or a histogram's sum and count (`aggregate_metric_double`). They're asked for apart
   because their volume is the app's (below). A point can't route itself to another stream: its
-  `data_stream.*` and `elasticsearch.*` attributes are left out.
+  `data_stream.*` and `elasticsearch.*` attributes are left out. A drain without a metrics stream
+  writes them as it did before: lines in its logs' stream, the point as the message.
 - **How:** OTLP/HTTP JSON to the cluster's own OTLP intake (`/_otlp/v1/metrics`, beside the
   `_bulk` the lines go to: the same client, the same key), the scope's `data_stream.dataset:
   roll.apps` and `data_stream.namespace` routing every point to the drain's stream. So the
