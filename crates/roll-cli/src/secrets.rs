@@ -1373,7 +1373,7 @@ pub enum SaasCmd {
     /// [--expires-days]`; jenkins `--host --jenkins-user`; salesforce `--domain --app-id
     /// --consumer-id`; prismacloud `--prisma-api --service-account [--prisma-id] [--expires-days]`;
     /// paddle `--api-key-id [--expires-days]`; cognito `--region --user-pool-id --client-id
-    /// --aws-role` (no credential: roll acts as the project's AWS role). Datadog's credential is `<API key>:<application
+    /// --aws-role [--retire-original]` (no credential: roll acts as the project's AWS role). Datadog's credential is `<API key>:<application
     /// key>`, Confluent's `KEY:SECRET`, Jenkins' an API token of the user, Salesforce's another
     /// external client app's `KEY:SECRET`, Prisma Cloud's a System Admin's access key as
     /// `ACCESS_KEY_ID:SECRET`. Paddle's is the rotatable API key itself: Paddle can only rotate a
@@ -1490,6 +1490,11 @@ pub enum SaasCmd {
         /// The project's AWS role (awr_…) roll acts as for Cognito.
         #[arg(long = "aws-role")]
         aws_role: Option<String>,
+        /// Cognito: a rotation that finds the app client's two slots full deletes the secret that
+        /// isn't roll's current one (the client's original), once roll's has been in use for its
+        /// grace period. Without it roll never deletes a secret it didn't make.
+        #[arg(long = "retire-original")]
+        retire_original: bool,
         /// When the registered credential ends at the vendor: a date (2027-03-31), RFC 3339 or how
         /// long from now (90d).
         #[arg(long = "credential-expires")]
@@ -1509,6 +1514,13 @@ pub enum SaasCmd {
         /// now (90d), or never. A new credential without it has no end date.
         #[arg(long = "credential-expires")]
         credential_expires: Option<String>,
+        /// Cognito: turn on deleting the client's original secret when both slots are full (as
+        /// `add --retire-original`; only the registration's maker can).
+        #[arg(long = "retire-original", conflicts_with = "no_retire_original")]
+        retire_original: bool,
+        /// Cognito: turn it off again.
+        #[arg(long = "no-retire-original")]
+        no_retire_original: bool,
     },
     Rm { id: String },
 }
@@ -3672,11 +3684,14 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 }
                 for r in v.as_array().into_iter().flatten() {
                     let target: Vec<String> = r["target"].as_object().into_iter().flatten().map(|(k, v)| format!("{k}={}", v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))).collect();
-                    let ends = r["credential_expires_at"].as_i64().map(|t| format!("  credential expires {}", day(t))).unwrap_or_default();
+                    let mut ends = r["credential_expires_at"].as_i64().map(|t| format!("  credential expires {}", day(t))).unwrap_or_default();
+                    if r["retire_original"] == json!(true) {
+                        ends.push_str("  retires the original secret");
+                    }
                     println!("{}  {:<16} {:<9} {}{ends}", s(&r["id"]), s(&r["name"]), s(&r["vendor"]), target.join(" "));
                 }
             }
-            SaasCmd::Add { name, vendor, scopes, account_sid, domain, app_id, tenant, client_id, object_id, app_client_id, host, gitlab_project, gitlab_group, access_level, expires_days, openai_project, site, key, account_id, template, lifetime_days, owner, resource, confluent_environment, sonar_kind, sonar_project, jenkins_user, consumer_id, prisma_api, service_account, prisma_id, api_key_id, region, user_pool_id, aws_role, credential_expires } => {
+            SaasCmd::Add { name, vendor, scopes, account_sid, domain, app_id, tenant, client_id, object_id, app_client_id, host, gitlab_project, gitlab_group, access_level, expires_days, openai_project, site, key, account_id, template, lifetime_days, owner, resource, confluent_environment, sonar_kind, sonar_project, jenkins_user, consumer_id, prisma_api, service_account, prisma_id, api_key_id, region, user_pool_id, aws_role, retire_original, credential_expires } => {
                 let credential_expires_at = match credential_expires.as_deref().map(expiry).transpose()? {
                     Some(None) => anyhow::bail!("--credential-expires is when the credential ends: a date, RFC 3339 or how long from now"),
                     Some(Some(t)) => Some(t),
@@ -3714,14 +3729,20 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 if let Some(t) = credential_expires_at {
                     body["credential_expires_at"] = json!(t);
                 }
+                if retire_original {
+                    body["retire_original"] = json!(true);
+                }
                 let v = c.call(Method::POST, &format!("{}/saas", c.base()), Some(body)).await?;
                 if json_out {
                     return print(&v);
                 }
                 println!("Added {} ({}): link a key to its secret (and id), managed, to have roll issue and rotate it.", s(&v["name"]), s(&v["id"]));
             }
-            SaasCmd::Update { id, name, credential_stdin, credential_expires } => {
+            SaasCmd::Update { id, name, credential_stdin, credential_expires, retire_original, no_retire_original } => {
                 let mut body = json!({});
+                if retire_original || no_retire_original {
+                    body["retire_original"] = json!(retire_original);
+                }
                 if let Some(n) = name {
                     body["name"] = json!(n);
                 }
@@ -3738,7 +3759,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     body["credential"] = json!(credential.trim());
                 }
                 if body.as_object().is_some_and(|o| o.is_empty()) {
-                    anyhow::bail!("nothing to change: --name, --credential-stdin or --credential-expires");
+                    anyhow::bail!("nothing to change: --name, --credential-stdin, --credential-expires or --[no-]retire-original");
                 }
                 let v = c.call(Method::PATCH, &format!("{}/saas/{}", c.base(), enc(&id)), Some(body)).await?;
                 if json_out {

@@ -3,6 +3,9 @@ package provider
 import (
 	"fmt"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -237,4 +240,31 @@ resource "roll_secrets_folder_policy" "payments" {
 			return nil
 		},
 	})
+}
+
+// The vendor list follows roll secrets' own: docs/secrets.md's SaaS rotator table, which
+// roll-secrets checks against its vendors (saas.rs, `the_vendor_table_is_every_vendor`).
+func TestSaasVendorsAreRolls(t *testing.T) {
+	doc, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "docs", "secrets.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var documented []string
+	in := false
+	for _, line := range strings.Split(string(doc), "\n") {
+		switch {
+		case strings.HasPrefix(line, "| `vendor` | `target` |"):
+			in = true
+		case in && strings.HasPrefix(line, "| `"):
+			documented = append(documented, strings.SplitN(line, "`", 3)[1])
+		case in && !strings.HasPrefix(line, "| ---"):
+			in = false
+		}
+	}
+	got, want := append([]string(nil), saasVendors...), documented
+	sort.Strings(got)
+	sort.Strings(want)
+	if len(want) == 0 || strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("saasVendors %v, docs/secrets.md's table %v", got, want)
+	}
 }
