@@ -120,7 +120,7 @@ export function CodeRepos() {
         </div>
       )}
 
-      {offline ? (
+      {offline && repos === null ? (
         <Offline />
       ) : repos === null || info === null ? (
         <Connecting />
