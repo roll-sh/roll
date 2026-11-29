@@ -2023,7 +2023,13 @@ async fn a_projects_open_notes_across_its_previews() {
     assert_eq!(get("/v1/previews?notes=open".into(), None).await.as_array().unwrap().len(), 2, "the one with no notes left out");
 
     // A caller who reads only one of the previews: its notes, never the other's.
-    assert_eq!(ids(&get(notes, Some(a.id.clone())).await), ["rv_p2", "rv_p1"]);
+    assert_eq!(ids(&get(notes.clone(), Some(a.id.clone())).await), ["rv_p2", "rv_p1"]);
+
+    // A fork's preview's notes are its page's words (the path, the selector), whoever left them:
+    // outside, their replies too, so MCP's lockdown withholds them.
+    e.engine.store.update(&a.id, |r| r.trusted = false).unwrap();
+    let fork = get(notes, None).await;
+    assert!(fork["notes"][0]["outside"] == true && fork["notes"][2]["outside"] == true && fork["notes"][2]["replies"][0]["outside"] == true, "{fork}");
 }
 
 /// A start's dynamic credentials (roll secrets' leases) live as long as it runs: renewed near

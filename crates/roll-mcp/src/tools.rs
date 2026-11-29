@@ -2096,6 +2096,7 @@ mod tests {
             let messages = arms(include_str!("../../tasks/src/model.rs"), "impl MsgState {");
             let runs = arms(include_str!("../../tasks/src/model.rs"), "impl RunStatus {");
             let previews = arms(include_str!("../../roll-previews/src/lib.rs"), "impl State {");
+            let noted = quoted(include_str!("../../roll-previews/src/api.rs"), "fn notes_filter(", "\n}\n", "Some(\"");
             let exchanges = quoted(include_str!("../../mq-core/src/exchange.rs"), "fn name(", "\n    }\n", "=> \"");
             // `any` matches every task in a lookup; an endpoint is made for one.
             let tasks = quoted(include_str!("../../search-es/src/xpack/inference/mod.rs"), "pub fn name(self)", "\n    }\n", "=> \"").into_iter().filter(|t| t != "any").collect();
@@ -2112,6 +2113,8 @@ mod tests {
                 ("tasks_list_messages", "state", messages),
                 ("tasks_list_runs", "status", runs),
                 ("previews_list", "state", previews),
+                ("previews_list", "notes", noted.clone()),
+                ("previews_project_notes", "state", noted),
                 ("queues_declare_exchange", "type", exchanges),
                 ("search_create_inference_endpoint", "task_type", tasks),
                 ("workspace_invite_member", "role", roles.clone()),
@@ -2817,8 +2820,9 @@ mod tests {
             "previews_list", "previews_get", "previews_wait", "previews_create", "previews_refresh", "previews_keep", "previews_sleep", "previews_wake", "previews_reset", "previews_rehearse", "previews_start_push",
             "previews_errors", "previews_traces", "previews_get_trace", "previews_routes", "previews_logs", "previews_requests", "previews_activity",
             "previews_list_mail", "previews_read_mail", "previews_screenshot", "previews_fetch", "previews_try", "previews_try_screenshot", "previews_note_crop", "previews_tables",
-            // A share link's guests' notes (`by` `guest:…`).
-            "previews_list_notes",
+            // A share link's guests' notes (`by` `guest:…`); across a project, every note and reply
+            // on a fork's preview too (`a_projects_open_notes_across_its_previews`).
+            "previews_list_notes", "previews_project_notes",
         ];
         const NONE: &[(&str, &str)] = &[
             ("previews_delete", "roll's state of it"),
