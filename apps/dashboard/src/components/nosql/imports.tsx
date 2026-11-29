@@ -3,7 +3,7 @@ import { CloudDownload } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { formatCount } from "@/lib/redis-api";
 import { EVERY_OPTIONS, formatSpan, importSourceKind, nosqlApi, type NosqlDb, type NosqlImport } from "@/lib/nosql-api";
-import { ago, ErrorNote, input, Panel, primary } from "../ui";
+import { ago, Connecting, ErrorNote, input, Panel, primary } from "../ui";
 import { Field, formatTime, POLL_MS, useAction } from "./shared";
 
 function useImports(id: string) {
@@ -137,9 +137,7 @@ export function ImportsTab({ db }: { db: NosqlDb }) {
         {error ? (
           <p className="px-5 py-4 text-[13px] text-danger">{error}</p>
         ) : !list ? (
-          <p className="px-5 py-6 text-[13px] text-subtle">
-            <span className="shimmer">Loading…</span>
-          </p>
+          <div className="px-5 py-6 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
         ) : list.length === 0 ? (
           <p className="px-5 py-6 text-[13px] text-muted">No imports into {db.name} yet.</p>
         ) : (

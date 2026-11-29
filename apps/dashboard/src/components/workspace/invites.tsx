@@ -4,7 +4,7 @@ import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-api";
 import { workspaceApi, type Invite } from "@/lib/workspace-api";
 import { loadWorkspace } from "@/lib/workspace-store";
-import { btn, EmptyPanel, ErrorNote, panel, primary } from "../ui";
+import { btn, Connecting, EmptyPanel, ErrorNote, panel, primary } from "../ui";
 
 const when = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 
@@ -86,7 +86,7 @@ export function Invites({ token: linked }: { token?: string }) {
       )}
       {signedIn &&
         (list === null ? (
-          <div className="shimmer text-[13px] text-muted">Loading invites…</div>
+          <div className="text-[13px] text-muted"><Connecting shape="lines" rows={2} label="Loading invites…" /></div>
         ) : list.length === 0 ? (
           !token && (
             <EmptyPanel>

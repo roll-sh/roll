@@ -20,7 +20,7 @@ import {
   type Session,
 } from "@/lib/storage-api";
 import { iconBtn } from "../tasks/ui";
-import { btn, CopyButton, ErrorNote, input, Panel, primary, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, ErrorNote, input, Panel, primary, useCopy } from "../ui";
 import { Field, InlineConfirm, Segmented, useAction } from "./shared";
 
 const csv = (v: string[]) => v.join(", ");
@@ -61,9 +61,7 @@ export function RolesTab({ buckets }: { buckets: Bucket[] }) {
       <div className="grid gap-4 lg:grid-cols-5">
         <Panel title="Roles" aside={<span className="font-mono text-[12px] text-subtle">{roles?.length ?? "—"}</span>} className="lg:col-span-3">
           {roles === null ? (
-            <p className="px-5 py-6 text-[13px] text-subtle">
-              <span className="shimmer">Loading roles…</span>
-            </p>
+            <div className="px-5 py-6 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading roles…" /></div>
           ) : roles.length === 0 ? (
             <p className="px-5 py-6 text-[13px] text-muted">
               No roles yet. A role hands out short-lived credentials (<span className="font-mono">AWS_SESSION_TOKEN</span>) instead of a

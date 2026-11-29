@@ -30,7 +30,7 @@ import {
   type TimeRange,
 } from "@/lib/search-docs";
 import { Segmented } from "../redis/shared";
-import { btn, Confirm, CopyButton, input, Panel, primary, useCopy } from "../ui";
+import { btn, Confirm, Connecting, CopyButton, input, Panel, primary, useCopy } from "../ui";
 import { JsonText } from "./json-view";
 
 /** Documents per page of the browser. */
@@ -307,9 +307,7 @@ function Loading({ err }: { err: string | null }) {
   return err ? (
     <p className="px-5 py-4 text-[13px] text-danger">{err}</p>
   ) : (
-    <p className="px-5 py-4 text-[13px] text-subtle">
-      <span className="shimmer">Loading…</span>
-    </p>
+    <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
   );
 }
 

@@ -2,7 +2,7 @@ import { Trash2, Users } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { workspaceApi, type Group, type GroupRole, type GroupRoleName, type Role, type WorkspaceProject } from "@/lib/workspace-api";
 import { describeEnvironments, groupControlsFor, groupGrantable, manages, parseEnvironments } from "@/lib/workspace-members";
-import { btn, danger, ErrorNote, input, panel, primary } from "../ui";
+import { btn, Connecting, danger, ErrorNote, input, panel, primary } from "../ui";
 
 const when = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 
@@ -73,7 +73,7 @@ export function ProjectGroups({ project, def }: { project: WorkspaceProject; def
         />
       )}
       {roles === null ? (
-        <div className="shimmer px-4 py-6 text-[13px] text-muted">Loading groups…</div>
+        <div className="px-4 py-6 text-[13px] text-muted"><Connecting shape="lines" rows={2} label="Loading groups…" /></div>
       ) : (
         <ul className="divide-y divide-line">
           {roles.map((g) => (
