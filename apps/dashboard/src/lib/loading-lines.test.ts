@@ -10,7 +10,7 @@ import { expect, it } from "vitest";
  * whole content is a loading line. Buttons ("Load more"), <option>s and lines that mix in an
  * error aren't matched.
  */
-const TEXT = String.raw`(Loading(?: [A-Za-z ]+)?…)`;
+const TEXT = String.raw`((?:Loading|Reading|Looking)(?: [A-Za-z' ]+)?…)`;
 const PATTERNS = [
   new RegExp(String.raw`<(p|div) className="([^"]*)">\s*<span className="shimmer">` + TEXT + String.raw`</span>\s*</\1>`, "g"),
   new RegExp(String.raw`<(p|div) className="([^"]*)">\s*` + TEXT + String.raw`\s*</\1>`, "g"),
@@ -23,6 +23,8 @@ const PATTERNS = [
 const ALLOWED = new Set([
   // #1211 (roll search's health alerts) was open with this line when the check landed.
   "search/performance.tsx: Loading metrics…",
+  // The same PR's slow log, written before the check learned "Reading …" lines (2026-11-29).
+  "search/performance.tsx: Reading the slow log…",
 ]);
 
 const root = fileURLToPath(new URL("../components", import.meta.url));

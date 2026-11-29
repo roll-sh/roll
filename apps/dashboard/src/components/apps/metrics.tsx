@@ -274,7 +274,7 @@ export function TraceWaterfall({ service, env, trace }: { service: string; env: 
   const total = spans && spans.length ? Math.max(1, Math.max(...spans.map((s) => s.end)) - start) : 1;
   return (
     <div className="space-y-1">
-      {spans === null && <p className="shimmer text-[12px] text-muted">Reading its spans…</p>}
+      {spans === null && <Connecting shape="lines" rows={3} label="Reading its spans…" />}
       {spans?.length === 0 && <p className="text-[12px] text-muted">No spans for it (yet): an app's own spans come with its SDK.</p>}
       {spans?.map((s) => (
         <div key={s.span} className="grid grid-cols-[minmax(0,14rem)_1fr_4rem] items-center gap-2 text-[11.5px]">

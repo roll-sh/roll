@@ -210,6 +210,13 @@ rewrites it.
   was #1211's `search/performance.tsx: Loading metrics…`.
 - Why a test and not a lint rule: there's no ESLint in the dashboard, and the dashboard's vitest
   run is part of every gate already.
+- Widened 2026-11-29 to "Reading …" and "Looking …" lines, which pages used as much as "Loading …"
+  (Metrics' "Reading its services…", a run's "Loading the run…", a panel's "Reading rows…"). 28
+  panels and dialogs whose whole content was such a line hold the content's place with
+  `Connecting shape="lines"` now, the words kept as what a screen reader hears: 13 by hand
+  (lines inside a ternary or an early return), 15 by the codemod, which learned the same words.
+  #1211's slow log line joined `ALLOWED`. Inline status words (a select's option, "Load more"
+  turning into "Loading…", "Reading history…" beside a blame) stay words.
 
 ### Who's asking
 
@@ -370,10 +377,10 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Loading lines the ratchet doesn't see.** `loading-lines.test.ts` matches "Loading …" in a `<p>`
-   or `<div>`; pages also write "Reading its services…" and the like, inline or beside other text
-   (Metrics). Find them with a wider pattern, move them onto `Connecting`/`Loaded`, then widen the
-   check the same way (new lines only, as before).
+1. **Loading states inside lines of text.** What's left of the hand-written ones is inline: a
+   status word beside other words (a blame's "Reading history…", a select's "Loading groups…"
+   option, "Load more" turning into "Loading…"). Those are right as words. Look once more at the
+   ones that stand alone in a panel cell and would read better as a skeleton row.
 
 Looked at and fixed in a review of every page at 1440 px against Linear and Vercel (2026-11-29,
 contact sheets held and loaded): the header's crumb was lowercase on every product page ("redis",

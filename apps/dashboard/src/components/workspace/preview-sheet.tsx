@@ -2385,7 +2385,7 @@ function DataBrowser({ previewId, resource }: { previewId: string; resource: str
     };
   }, [previewId, resource, table]);
   if (error) return <p className="mt-1.5 text-[11.5px] text-danger">{error}</p>;
-  if (!tables) return <p className="mt-1.5 text-[11.5px] text-subtle">Reading its tables…</p>;
+  if (!tables) return <div className="mt-1.5"><Connecting shape="lines" rows={2} label="Reading its tables…" /></div>;
   return (
     <div className="mt-1.5 rounded-lg border border-line-2 bg-canvas p-2 text-[11.5px]">
       {!tables.length ? (
