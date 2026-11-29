@@ -1296,6 +1296,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/health", "postgres", R, Tgt::AnyGrant),
     row("GET", "/v1/projects", "postgres", R, list("id")).reveals(PG_SECRETS),
     row("POST", "/v1/projects", "postgres", W, create("postgres", "id")).reveals(PG_SECRETS),
+    // What a project would cost, before it's made: prices only, nothing made or read.
+    row("POST", "/v1/projects/quote", "postgres", R, Tgt::AnyGrant),
     row("GET", "/v1/projects/{id}", "postgres", R, one(PG, "postgres-project")).reveals(PG_SECRETS),
     row("PATCH", "/v1/projects/{id}", "postgres", W, one(PG, "postgres-project")).reveals(PG_SECRETS),
     row("DELETE", "/v1/projects/{id}", "postgres", D, one(PG, "postgres-project")),
