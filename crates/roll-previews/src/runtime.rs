@@ -965,12 +965,12 @@ impl Runtime {
         if req.method() != axum::http::Method::POST {
             return (StatusCode::METHOD_NOT_ALLOWED, "POST a PNG").into_response();
         }
-        let want = match self.store.access(preview) {
-            Ok(a) => a.and_then(|a| a.bypass),
+        let access = match self.store.access(preview) {
+            Ok(a) => a,
             Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response(),
         };
         let given = req.headers().get(BYPASS_HEADER).and_then(|v| v.to_str().ok());
-        if !matches!((&want, given), (Some(want), Some(given)) if same(&crate::store::bypass_hash(given), want)) {
+        if !self.bypassed(access.as_ref(), given).await {
             return (StatusCode::UNAUTHORIZED, "send the project's bypass secret in x-roll-preview-bypass").into_response();
         }
         let query = req.uri().query().unwrap_or("").to_string();
@@ -999,6 +999,16 @@ impl Runtime {
         ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "private, no-store")], axum::Json(here)).into_response()
     }
 
+    /// Whether `given` is the project's bypass secret (never a fork's preview's: `access` has
+    /// none) and its maker may still open the project's previews ([`crate::visit::bypass_visit`]).
+    async fn bypassed(&self, access: Option<&crate::store::Access>, given: Option<&str>) -> bool {
+        let (Some(access), Some(given)) = (access, given) else { return false };
+        if !access.bypass.as_ref().is_some_and(|want| same(&crate::store::bypass_hash(given), want)) {
+            return false;
+        }
+        crate::visit::bypass_visit(&self.store, self.engine().ok().as_deref(), &access.project, access.bypass_maker.as_deref(), access.bypass_checked, self.cfg.visitor_recheck).await
+    }
+
     /// Link access: a request carries the preview's token in its query (it gets a cookie and is
     /// sent to the same URL without it) or in that cookie. Team access: a session of the
     /// preview's own, from a ticket roll's dashboard gave a person signed in (`visit.rs`); the
@@ -1016,9 +1026,7 @@ impl Runtime {
         // Automation (end-to-end tests in CI): the project's bypass secret in a header, for every
         // request (no cookie, no redirect).
         let given = req.headers().get(BYPASS_HEADER).and_then(|v| v.to_str().ok());
-        if let (Some(want), Some(given)) = (&access.bypass, given)
-            && same(&crate::store::bypass_hash(given), want)
-        {
+        if self.bypassed(Some(&access), given).await {
             return None;
         }
         let team = access.mode == crate::settings::Access::Team;
@@ -3625,7 +3633,7 @@ mod tests {
         assert!(raw("GET /__roll/feedback.json?path=%2F HTTP/1.1\r\nHost: web-pr1-shop.preview.test\r\nConnection: close\r\n\r\n".into()).await.starts_with("HTTP/1.1 401"));
         rt.store.put_settings("prj_1", &crate::Settings { feedback: false, ..Default::default() }).unwrap();
         assert!(raw(page("text/html")).await.ends_with("<p>asked for any</p></BODY></html>"), "the rule turns it off");
-        let (secret, _) = rt.store.rotate_bypass("prj_1").unwrap();
+        let (secret, _) = rt.store.rotate_bypass("prj_1", "operator", None).unwrap();
         assert!(raw(with(&secret)).await.ends_with("service saw /hello"));
         // The team's snapshots: the project's secret only (not the link's cookie), never reaching
         // the service; past it, the engine keeps the picture (engine.rs, the_teams_snapshots_…).
@@ -3634,9 +3642,9 @@ mod tests {
         let past = raw(snap(&format!("X-Roll-Preview-Bypass: {secret}\r\n"))).await;
         assert!(!past.starts_with("HTTP/1.1 401") && !past.contains("service saw"), "{past}");
         assert!(raw(with("rpb_wrong")).await.starts_with("HTTP/1.1 401"));
-        rt.store.rotate_bypass("prj_1").unwrap();
+        rt.store.rotate_bypass("prj_1", "operator", None).unwrap();
         assert!(raw(with(&secret)).await.starts_with("HTTP/1.1 401"), "a rotated secret stops working");
-        let (secret, _) = rt.store.rotate_bypass("prj_1").unwrap();
+        let (secret, _) = rt.store.rotate_bypass("prj_1", "operator", None).unwrap();
         rt.store.update(&row.id, |r| r.trusted = false).unwrap();
         assert!(raw(with(&secret)).await.starts_with("HTTP/1.1 401"), "a fork's preview never opens to the secret");
         rt.store.update(&row.id, |r| r.trusted = true).unwrap();
@@ -3682,7 +3690,7 @@ mod tests {
         };
         let (row, _) = store.create(&new).unwrap();
         store.want_service(&row.id, "web", "acme/web", "cs_1", 512, &|h| format!("http://{h}.preview.test")).unwrap();
-        let (secret, _) = store.rotate_bypass("prj_1").unwrap();
+        let (secret, _) = store.rotate_bypass("prj_1", "operator", None).unwrap();
         let rt = Runtime::new(RuntimeConfig { domain: "preview.test".into(), ..RuntimeConfig::default() }, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store);
         // The container.
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

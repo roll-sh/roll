@@ -2480,7 +2480,7 @@ fn shell_join(args: &[String]) -> String {
 
 /// Ask before deleting `name` (typed back), unless `--yes`. Without a terminal there's nobody to
 /// ask: `--yes` is required.
-fn confirm(yes: bool, name: &str, what: &str) -> anyhow::Result<()> {
+pub(crate) fn confirm(yes: bool, name: &str, what: &str) -> anyhow::Result<()> {
     use std::io::{BufRead, IsTerminal, Write};
     if yes {
         return Ok(());
