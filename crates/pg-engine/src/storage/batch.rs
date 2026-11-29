@@ -29,6 +29,30 @@ pub trait FillRows: Send {
     fn read_cols(&mut self, mask: Option<Arc<[bool]>>) {
         let _ = mask;
     }
+
+    /// Whether `fill_lazy` may pass over the rows of keys its reader doesn't want
+    /// (`LazyRows::want`): a store scan of a table's rows in key order, and nothing between
+    /// it and the reader that counts or places rows.
+    fn keyed(&self) -> bool {
+        false
+    }
+}
+
+/// The data keys a reader wants of its scan (a probe's keys read from an index, `exec::
+/// parscan::KeySet`): keys of one length sharing their first 8 bytes.
+pub trait KeyWords: Send + Sync {
+    /// The keys' first 8 bytes (in native order) and their length.
+    fn form(&self) -> (u64, usize);
+    /// Each key's bytes after its first 8 as a big-endian number in a word's high bytes,
+    /// ascending and distinct.
+    fn words(&self) -> &[u128];
+}
+
+/// A reader's wanted keys (`LazyRows::want`) and the first of their words not below the last
+/// block passed by them.
+pub struct Want {
+    pub keys: Arc<dyn KeyWords>,
+    pub at: usize,
 }
 
 impl FillRows for super::Scan {
@@ -38,6 +62,10 @@ impl FillRows for super::Scan {
 
     fn lazy(&self) -> bool {
         self.has_cols()
+    }
+
+    fn keyed(&self) -> bool {
+        true
     }
 
     fn fill_lazy(&mut self, b: &mut RowBatch, lazy: &mut LazyRows, max: usize) -> crate::error::Result<()> {
@@ -56,6 +84,10 @@ impl<F: FillRows> FillRows for BulkFill<F> {
 
     fn lazy(&self) -> bool {
         self.0.lazy()
+    }
+
+    fn keyed(&self) -> bool {
+        self.0.keyed()
     }
 
     fn fill_lazy(&mut self, b: &mut RowBatch, lazy: &mut LazyRows, max: usize) -> crate::error::Result<()> {
@@ -77,6 +109,13 @@ impl<F: FillRows> FillRows for BulkFill<F> {
 pub struct LazyRows {
     blocks: Vec<(u32, Arc<super::sst::Block>)>,
     runs: Vec<ColRun>,
+    /// The keys its reader wants (`want`): the scan passes over a column block's rows of
+    /// other keys without pushing them (`Scan::pass_keys`), counted in `passed`. Kept from
+    /// batch to batch (`clear` leaves both).
+    want: Option<Want>,
+    passed: u64,
+    /// `Scan::pass_keys`' rows of a block (a buffer kept).
+    pub(super) found: Vec<u32>,
 }
 
 /// Rows `at..at + n` of a batch are rows `row..row + n` of the column block of buffer `buf`.
@@ -112,6 +151,33 @@ impl LazyRows {
     pub fn clear(&mut self) {
         self.blocks.clear();
         self.runs.clear();
+    }
+
+    /// Its reader wants only the rows of `keys` (a fill that is `FillRows::keyed`): the scan
+    /// may pass over any other row (it need not: the reader still tells them apart).
+    pub fn want(&mut self, keys: Arc<dyn KeyWords>) {
+        self.want = Some(Want { keys, at: 0 });
+    }
+
+    /// Whether its reader wants the rows of some keys alone (`want`).
+    #[inline]
+    pub fn wants(&self) -> bool {
+        self.want.is_some()
+    }
+
+    pub(super) fn want_mut(&mut self) -> Option<&mut Want> {
+        self.want.as_mut()
+    }
+
+    /// `n` more rows the scan passed over by their keys.
+    pub(super) fn pass(&mut self, n: u64) {
+        self.passed += n;
+    }
+
+    /// The rows the scan passed over by their keys since the last call: its reader's to count
+    /// as read.
+    pub fn take_passed(&mut self) -> u64 {
+        std::mem::take(&mut self.passed)
     }
 
     /// The runs of rows left unmade, in order.

@@ -1494,6 +1494,9 @@ pub struct ColBlk {
     pub dir: super::colblock::ColDir,
     base: u32,
     rows: std::sync::OnceLock<Bytes>,
+    /// Its key column's facts, once a scan passing rows over by their keys asked
+    /// (`Block::wanted_rows`).
+    facts: std::sync::OnceLock<Option<super::colblock::KeyFacts>>,
 }
 
 // (A block's size is what the cache counts it at (`mem_bytes`): the column section's pointer
@@ -1993,6 +1996,21 @@ impl Block {
     #[inline]
     pub fn is_cols(&self) -> bool {
         self.cols.is_some()
+    }
+
+    /// A column block's rows from entry `from` on whose user keys `want` holds, ascending
+    /// onto `out` (`ColDir::wanted_rows`), where every row from there on is one a scan at
+    /// `ts` hands out with no other source looked at but for its key: one version a key, none
+    /// newer than `ts` (a column block holds no deletion and no out-of-line value). False,
+    /// nothing done: not such a block, keys of another form, or more than `room` wanted.
+    pub fn wanted_rows(&self, from: usize, ts: u64, want: &mut super::batch::Want, room: usize, out: &mut Vec<u32>) -> bool {
+        let Some(c) = self.cols.as_deref() else { return false };
+        let Some(f) = c.facts.get_or_init(|| c.dir.key_facts(&self.data)) else { return false };
+        if !f.distinct || f.newest > ts || c.dir.n as usize != self.len {
+            return false;
+        }
+        let (prefix, ulen) = want.keys.form();
+        c.dir.wanted_rows(&self.data, from, prefix, ulen, want.keys.words(), &mut want.at, room, out)
     }
 
     /// Whether it is a column block with its keys as a column (`key_seek`).
@@ -3739,7 +3757,7 @@ impl Block {
             rlog,
             pooled,
             held,
-            cols: cdir.map(|dir| Box::new(ColBlk { dir, base: total as u32, rows: std::sync::OnceLock::new() })),
+            cols: cdir.map(|dir| Box::new(ColBlk { dir, base: total as u32, rows: std::sync::OnceLock::new(), facts: std::sync::OnceLock::new() })),
         })
     }
 
