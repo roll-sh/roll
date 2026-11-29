@@ -290,6 +290,18 @@ body {
   }
 }
 
+/* A link inside a sentence is told apart by more than its colour (WCAG 1.4.1): a faint accent
+   underline, full on hover. Links that stand alone (an action, a row) are unchanged; a sentence
+   in a div says so with `data-prose`. */
+:is(p, [data-prose]) a.text-accent {
+  text-decoration-line: underline;
+  text-decoration-color: color-mix(in oklab, var(--accent) 40%, transparent);
+  text-underline-offset: 2px;
+}
+:is(p, [data-prose]) a.text-accent:hover {
+  text-decoration-color: currentColor;
+}
+
 .shimmer {
   background: linear-gradient(90deg, var(--subtle) 0%, var(--subtle) 40%, var(--fg) 50%, var(--subtle) 60%, var(--subtle) 100%);
   background-size: 200% 100%;

@@ -132,6 +132,7 @@ export function ProjectAgents({ open, repos, onClose }: { open: boolean; repos: 
   return (
     <aside
       aria-hidden={!open}
+      inert={!open}
       className={`absolute top-2 bottom-2 left-2 z-20 flex w-[260px] flex-col overflow-hidden rounded-xl border border-line-2 bg-sheet shadow-sheet inset-shadow-highlight transition-transform duration-300 ease-drawer motion-reduce:transition-none ${
         open ? "translate-x-0" : "pointer-events-none -translate-x-[calc(100%+1rem)]"
       }`}
