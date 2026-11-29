@@ -1253,7 +1253,7 @@ export interface WorkItem {
   labels: string[];
   priority: number;
   state: WorkState;
-  /** `native` or `github#123`. */
+  /** `native`, `github#123`, or `linear#<Linear's issue id>` (a preview note's issue roll made there). */
   source: string;
   github_url: string | null;
   /** A GitHub issue whose author can't push to the repo: anyone could have opened it (MCP's lockdown withholds its text). */
