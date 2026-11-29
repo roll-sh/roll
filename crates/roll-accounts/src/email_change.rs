@@ -18,6 +18,8 @@ impl Accounts {
         if let Some(name) = self.sso_required_for(old)? {
             return Err(Error::Forbidden(format!("{name} manages your address: your organization requires its sign-in"), "sso_required"));
         }
+        // An address outside the allowed domains would stop the account the moment it moved.
+        self.domain_ok(new)?;
         if let Some(name) = self.sso_required_for(new)? {
             return Err(Error::Forbidden(format!("addresses at that domain sign in with {name}: an account can't move there"), "sso_required"));
         }
@@ -44,7 +46,7 @@ impl Accounts {
         if taken {
             // Its owner learns someone tried; the person asking learns nothing they can tell apart.
             self.db.write(|c| c.execute("DELETE FROM email_changes WHERE user_id = ? OR expires_at <= ?", params![user, now]))?;
-            return Ok(Some(Mail {
+            return Ok(Some(Mail { html: None,
                 to: email,
                 subject: "Someone tried to move a roll account to this address".into(),
                 text: "Someone asked to make this address the one their roll account uses, but it already has a roll account (yours). Nothing changed, and no code was sent.\n\nIf it was you with a second account, ask your admin.\n".into(),
@@ -60,7 +62,7 @@ impl Accounts {
                 params![challenge, user, email, hash, now, now + CODE_TTL_MS],
             )
         })?;
-        Ok(Some(Mail {
+        Ok(Some(Mail { html: None,
             to: email,
             subject: format!("{} is your code to move your roll account here", *code),
             text: format!(
@@ -101,7 +103,7 @@ impl Accounts {
         })?;
         moved?;
         self.forget(&key)?;
-        let mail = Mail {
+        let mail = Mail { html: None,
             to: old.email.clone(),
             subject: "Your roll account moved to another address".into(),
             text: format!(

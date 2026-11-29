@@ -13,6 +13,7 @@ mod alerts;
 pub mod api;
 pub mod audit;
 mod deletion;
+pub mod domains;
 mod email_change;
 mod mail;
 mod oauth;
@@ -171,6 +172,10 @@ CREATE TABLE IF NOT EXISTS network_policy (
     id INTEGER PRIMARY KEY,
     policy TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS domain_policy (
+    id INTEGER PRIMARY KEY,
+    policy TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS passkey_challenges (
     id TEXT PRIMARY KEY,
     user_id TEXT,
@@ -241,6 +246,9 @@ const SENDS_PER_HOUR: i64 = 5;
 const CODE_FAILS: i64 = 10;
 /// Tries one email code gets.
 const CODE_TRIES: i64 = 5;
+/// Sign-in mails an hour to addresses with no account and no invite, all together (people
+/// joining by their domain): a made-up address costs a mail, so they're few.
+const JOIN_MAILS_PER_HOUR: i64 = 60;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -368,6 +376,11 @@ impl Config {
 
     pub(crate) fn oauth_cookie(&self) -> &'static str {
         if self.secure() { "__Host-roll_oauth" } else { "roll_oauth" }
+    }
+
+    /// The browser that asked for a sign-in mail: its link signs that browser in at once.
+    pub(crate) fn email_cookie(&self) -> &'static str {
+        if self.secure() { "__Host-roll_email" } else { "roll_email" }
     }
 
     /// A visitor's sign-in's own browser-binding cookie: a visit and a sign-in to roll in two
@@ -569,6 +582,12 @@ impl Accounts {
         if !db.has_column("sessions", "method")? {
             db.add_column("sessions", "method", "TEXT")?;
         }
+        // A sign-in mail's link (its hash), the browser that asked for it, and where it was going.
+        if !db.has_column("email_codes", "link_hash")? {
+            db.add_column("email_codes", "link_hash", "TEXT")?;
+            db.add_column("email_codes", "browser_hash", "TEXT")?;
+            db.add_column("email_codes", "return_to", "TEXT")?;
+        }
         let doh = std::env::var("ROLL_ACCOUNTS_DOH").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "https://cloudflare-dns.com/dns-query".into());
         let txt: Arc<dyn sso::TxtLookup> = Arc::new(sso::Doh { client: sso_http.clone(), url: doh });
         Ok(Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), directory: Default::default(), visit_gate: Default::default() })
@@ -626,20 +645,22 @@ impl Accounts {
         let now = self.db.now_ms()?;
         let row = self.db.read(|c| {
             c.query_row(
-                "SELECT s.id, s.user_id, s.level, s.seen_at, s.expires_at, u.handle, u.admin, u.disabled, u.code_owner_id, s.created_at
+                "SELECT s.id, s.user_id, s.level, s.seen_at, s.expires_at, u.handle, u.admin, u.disabled, u.code_owner_id, s.created_at, u.email
                  FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
                 [hash.as_str()],
                 |r| {
                     Ok((
                         (r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?),
                         (r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(9)?),
-                        (r.get::<_, String>(5)?, r.get::<_, bool>(6)?, r.get::<_, bool>(7)?, r.get::<_, Option<String>>(8)?),
+                        (r.get::<_, String>(5)?, r.get::<_, bool>(6)?, r.get::<_, bool>(7)?, r.get::<_, Option<String>>(8)?, r.get::<_, String>(10)?),
                     ))
                 },
             )
             .optional()
         })?;
-        let Some(((id, user, level), (seen_at, expires_at, created_at), (handle, admin, disabled, code_owner))) = row else { return Ok(None) };
+        let Some(((id, user, level), (seen_at, expires_at, created_at), (handle, admin, disabled, code_owner, email))) = row else { return Ok(None) };
+        // An address outside the allowed domains is as a disabled account while the list stands.
+        let disabled = disabled || !self.domain_policy()?.allows(&email);
         let full = level == "full";
         // A company's idle timeout and longest session (its account policy), else roll's week and
         // 30 days. Read on every use: a shorter policy ends sessions already open.
@@ -666,13 +687,14 @@ impl Accounts {
         let now = self.db.now_ms()?;
         let row = self.db.read(|c| {
             c.query_row(
-                "SELECT s.seen_at, s.expires_at, u.disabled FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ? AND s.user_id = ? AND s.level = 'full'",
+                "SELECT s.seen_at, s.expires_at, u.disabled, u.email FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ? AND s.user_id = ? AND s.level = 'full'",
                 [id, user],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)),
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?, r.get::<_, String>(3)?)),
             )
             .optional()
         })?;
-        Ok(row.is_some_and(|(seen_at, expires_at, disabled)| !disabled && expires_at > now && seen_at + SESSION_IDLE_MS > now))
+        let Some((seen_at, expires_at, disabled, email)) = row else { return Ok(false) };
+        Ok(!disabled && expires_at > now && seen_at + SESSION_IDLE_MS > now && self.domain_policy()?.allows(&email))
     }
 
     /// A user as they are now, for a token of theirs (roll-access): `None` once disabled or gone.
@@ -688,12 +710,17 @@ impl Accounts {
 
     pub fn person(&self, user: &str) -> Result<Option<roll_auth::SignedIn>> {
         let row = self.db.read(|c| {
-            c.query_row("SELECT handle, admin, disabled, code_owner_id FROM users WHERE id = ?", [user], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, Option<String>>(3)?))
+            c.query_row("SELECT handle, admin, disabled, code_owner_id, email FROM users WHERE id = ?", [user], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, String>(4)?))
             })
             .optional()
         })?;
-        Ok(row.filter(|(_, _, disabled, _)| !disabled).map(|(handle, admin, _, code_owner)| roll_auth::SignedIn { user: user.to_string(), handle, admin, code_owner, session: String::new() }))
+        // Their tokens stop with their sessions while their address is outside the allowed domains.
+        let Some((handle, admin, false, code_owner, email)) = row else { return Ok(None) };
+        if !self.domain_policy()?.allows(&email) {
+            return Ok(None);
+        }
+        Ok(Some(roll_auth::SignedIn { user: user.to_string(), handle, admin, code_owner, session: String::new() }))
     }
 
     /// A new session for `user`: full, or owing a second factor when they have one on. Refused
@@ -731,6 +758,10 @@ impl Accounts {
     /// [`Self::issue_session`], its whole session lasting at most `cap_ms` (an SSO connection's
     /// session length), kept on the session so finishing a second factor keeps it.
     fn issue_capped(&self, user: &str, user_agent: &str, method: Option<&str>, both_factors: bool, cap_ms: Option<i64>) -> Result<Issued> {
+        // Every way in ends here: an address outside the allowed domains gets no session.
+        if let Some(email) = self.db.read(|c| c.query_row("SELECT email FROM users WHERE id = ?", [user], |r| r.get::<_, String>(0)).optional())? {
+            self.domain_ok(&email)?;
+        }
         self.provision_owner(user);
         let now = self.db.now_ms()?;
         let token = new_token("rls");
@@ -985,6 +1016,7 @@ impl Accounts {
 
     /// A new user from a valid invite, in one write that uses the invite up.
     pub(crate) fn create_user(&self, new: NewUser<'_>) -> Result<String> {
+        self.domain_ok(new.email)?;
         let invite_handle = self.db.read(|c| c.query_row("SELECT handle FROM invites WHERE id = ?", [new.invite_id], |r| r.get::<_, Option<String>>(0)).optional())?.flatten();
         let handle = self.pick_handle(invite_handle.as_deref().or(new.hint), new.email)?;
         let id = new_id("usr");
@@ -1023,8 +1055,10 @@ impl Accounts {
     }
 
     /// A new account for a person an SSO connection vouched for (its sign-in with `provision`, or
-    /// its SCIM): never an admin, invited by `by`, linked to `identity` when there is one.
-    pub(crate) fn provision_user(&self, email: &str, name: Option<&str>, identity: Option<(&str, &str)>, by: &str) -> Result<String> {
+    /// its SCIM), or one who joined by their address's domain (`by` `domain`): never an admin,
+    /// invited by `by`, linked to `identity` (`(provider, subject, login)`) when there is one.
+    pub(crate) fn provision_user(&self, email: &str, name: Option<&str>, identity: Option<(&str, &str, &str)>, by: &str) -> Result<String> {
+        self.domain_ok(email)?;
         let handle = self.pick_handle(None, email)?;
         let id = new_id("usr");
         let now = self.db.now_ms()?;
@@ -1037,12 +1071,12 @@ impl Accounts {
                 "INSERT INTO users (id, email, handle, name, admin, disabled, code_owner_id, invited_by, created_at) VALUES (?, ?, ?, ?, 0, 0, NULL, ?, ?)",
                 params![id, email, handle, name, by, now],
             )?;
-            if let Some((provider, subject)) = identity {
-                c.execute("INSERT INTO identities (provider, subject, user_id, email, login, created_at) VALUES (?, ?, ?, ?, ?, ?)", params![provider, subject, id, email, email, now])?;
+            if let Some((provider, subject, login)) = identity {
+                c.execute("INSERT INTO identities (provider, subject, user_id, email, login, created_at) VALUES (?, ?, ?, ?, ?, ?)", params![provider, subject, id, email, login, now])?;
             }
             Ok(())
         })?;
-        tracing::info!(user = %id, by = %by, "accounts: user provisioned by SSO");
+        tracing::info!(user = %id, by = %by, "accounts: user provisioned");
         Ok(id)
     }
 
@@ -1051,6 +1085,7 @@ impl Accounts {
     /// A new invite for `email`: it, its token (the only copy) and its link.
     pub fn invite(&self, by: &str, email: &str, admin: bool, handle: Option<&str>) -> Result<(Invite, String, String)> {
         let email = normalize_email(email)?;
+        self.domain_ok(&email)?;
         let handle = match handle.map(str::trim).filter(|h| !h.is_empty()) {
             Some(h) if slug(h) == h => Some(h.to_string()),
             Some(_) => return Err(Error::BadRequest("a handle is 1–39 characters of a-z, 0-9 and single hyphens".into(), None)),
@@ -1090,6 +1125,9 @@ impl Accounts {
     /// A fresh link for unused invite `id`, valid another 7 days; the old link stops at once (its
     /// hash is replaced in the same write).
     pub fn resend_invite(&self, id: &str) -> Result<(Invite, String, String)> {
+        if let Some(email) = self.db.read(|c| c.query_row("SELECT email FROM invites WHERE id = ?", [id], |r| r.get::<_, String>(0)).optional())? {
+            self.domain_ok(&email)?;
+        }
         let token = new_token("rli");
         let now = self.db.now_ms()?;
         self.db.write(|c| {
@@ -1141,6 +1179,16 @@ impl Accounts {
         Ok(row.filter(|r| r.3.is_none() && r.2 > now).map(|(id, email, expires, _)| (id, email, expires)))
     }
 
+    /// The newest valid invite for `email`, if an admin added that address: proving the address
+    /// (a mail that reached it, a provider that verified it) is what an invite asks, so its
+    /// person needn't open the invite's own link first.
+    pub(crate) fn invite_for(&self, email: &str) -> Result<Option<String>> {
+        let now = self.db.now_ms()?;
+        Ok(self.db.read(|c| {
+            c.query_row("SELECT id FROM invites WHERE email = ? AND used_at IS NULL AND expires_at > ? ORDER BY created_at DESC, id LIMIT 1", params![email, now], |r| r.get::<_, String>(0)).optional()
+        })?)
+    }
+
     pub fn peek_invite(&self, token: &str) -> Result<(String, i64)> {
         self.valid_invite(token)?.map(|(_, email, expires)| (email, expires)).ok_or_else(|| Error::NotFound("no such invite (used, revoked or expired?)".into()))
     }
@@ -1170,43 +1218,83 @@ impl Accounts {
         Ok(())
     }
 
-    // ── email codes ──
+    // ── email sign-in: a link and a code in one mail ──
 
-    /// Start email sign-in `challenge`: the mail to send if the address has an account (or
-    /// `invite` is a valid invite for it) and hasn't had too many codes lately. The caller answers
-    /// before running this, so neither the answer nor its timing says which it was.
-    pub fn email_start(&self, challenge: &str, email: &str, invite: Option<&str>) -> Result<Option<Mail>> {
+    /// Start email sign-in `challenge`: the mail to send (a link and a code, either of which
+    /// signs in) if the address has an account, an admin added it (`invite`'s token, or an invite
+    /// waiting for that address), or its domain lets people join, and it hasn't had too many
+    /// lately. The caller answers before running this, so neither the answer nor its timing says
+    /// which it was. `browser` is the asking browser's binding cookie (kept as its hash): the link
+    /// signs that browser in at once, and asks any other first. `return_to` is where the link lands.
+    pub fn email_start(&self, challenge: &str, email: &str, invite: Option<&str>, browser: Option<&str>, return_to: Option<&str>) -> Result<Option<Mail>> {
+        self.email_challenge(challenge, email, invite, Some((browser, return_to)))
+    }
+
+    /// A code alone, to a person's own address, to confirm it's them (sudo mode): no link, since
+    /// nothing is signing in.
+    pub(crate) fn email_code(&self, challenge: &str, email: &str) -> Result<Option<Mail>> {
+        self.email_challenge(challenge, email, None, None)
+    }
+
+    /// `link`: the mail carries a sign-in link too, for the browser and the way back given.
+    fn email_challenge(&self, challenge: &str, email: &str, invite: Option<&str>, link: Option<(Option<&str>, Option<&str>)>) -> Result<Option<Mail>> {
         let email = normalize_email(email)?;
+        let policy = self.domain_policy()?;
+        if !policy.allows(&email) {
+            return Ok(None);
+        }
         let user = self.db.read(|c| c.query_row("SELECT id, disabled FROM users WHERE email = ?", [email.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))).optional())?;
-        let (user_id, invite_id) = match (user, invite) {
+        let (user_id, invite_id) = match (user, invite.map(str::trim).filter(|t| !t.is_empty())) {
             (Some((_, true)), _) => return Ok(None),
             (Some((u, false)), _) => (Some(u), None),
             (None, Some(token)) => match self.valid_invite(token)? {
                 Some((inv, inv_email, _)) if inv_email == email => (None, Some(inv)),
                 _ => return Ok(None),
             },
-            (None, None) => return Ok(None),
+            (None, None) => match self.invite_for(&email)? {
+                Some(inv) => (None, Some(inv)),
+                // Nobody added them: their domain alone lets them in, so made-up addresses there
+                // cost mails. Few an hour go out, and the counters such addresses leave are swept.
+                None if policy.joins(&email) => {
+                    if !self.attempt("join-mails", JOIN_MAILS_PER_HOUR, 60 * MINUTE)? {
+                        return Ok(None);
+                    }
+                    let hour_ago = self.db.now_ms()? - 60 * MINUTE;
+                    self.db.write(|c| c.execute("DELETE FROM throttle WHERE key LIKE 'send:%' AND since <= ?", [hour_ago]))?;
+                    (None, None)
+                }
+                None => return Ok(None),
+            },
         };
         if !self.attempt(&format!("send:{email}"), SENDS_PER_HOUR, 60 * MINUTE)? {
             return Ok(None);
         }
         let code = zeroize::Zeroizing::new(six_digits());
         let hash = twofactor::hash_code(&code)?;
+        let token = link.map(|_| zeroize::Zeroizing::new(new_token("rll")));
+        let (browser, return_to) = link.unwrap_or_default();
+        let return_to = return_to.map(|r| oauth::safe_return(Some(r), "/dashboard"));
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             // Codes that expired go with each new one.
             c.execute("DELETE FROM email_codes WHERE expires_at <= ?", [now])?;
             c.execute(
-                "INSERT INTO email_codes (id, email, user_id, invite_id, code_hash, attempts, created_at, expires_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
-                params![challenge, email, user_id, invite_id, hash, now, now + CODE_TTL_MS],
+                "INSERT INTO email_codes (id, email, user_id, invite_id, code_hash, attempts, created_at, expires_at, link_hash, browser_hash, return_to) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+                params![challenge, email, user_id, invite_id, hash, now, now + CODE_TTL_MS, token.as_ref().map(|t| sha256_hex(t)), browser.map(sha256_hex), return_to],
             )
         })?;
-        let mail = Mail {
-            to: email,
-            subject: format!("{} is your roll sign-in code", *code),
-            text: format!("Your roll sign-in code is {}.\n\nIt works once, for the next 10 minutes. If you didn't ask for it, ignore this mail.\n", *code),
+        let foot = "Both work once, for the next 10 minutes. If you didn't ask to sign in, ignore this mail: nobody gets in without it.";
+        let (text, html) = match &token {
+            Some(t) => {
+                let url = zeroize::Zeroizing::new(format!("{}/signin?link={}", self.config.web_url, **t));
+                let text = format!("Sign in to roll with this link:\n\n{}\n\nOr enter this code where you asked for it: {}\n\n{foot}\n", *url, *code);
+                let lead = format!("Press the button to sign in as {email}.");
+                let html = mail::page(&mail::Page { heading: "Sign in to roll", lead: &lead, button: ("Sign in to roll", url.as_str()), code: Some((code.as_str(), "Or enter this code where you asked for it:")), foot });
+                (text, Some(html))
+            }
+            None => (format!("Your roll code is {}.\n\nIt works once, for the next 10 minutes. If you didn't ask for it, ignore this mail.\n", *code), None),
         };
-        Ok(Some(mail))
+        Ok(Some(Mail { to: email, subject: format!("{} is your roll sign-in code", *code), text, html }))
     }
 
     /// Whose account an email code was sent to (`None`: a sign-up's, or no such code): a wrong
@@ -1215,9 +1303,9 @@ impl Accounts {
         self.db.read(|c| c.query_row("SELECT user_id FROM email_codes WHERE id = ?", [challenge], |r| r.get::<_, Option<String>>(0)).optional()).ok().flatten().flatten()
     }
 
-    /// Check a challenge's code: the user it signs in (made from the invite on first sign-in).
-    /// The person an email code signs in, and whether their account was made now (an invite).
-    pub fn email_verify(&self, challenge: &str, code: &str) -> Result<(String, bool)> {
+    /// Check a challenge's code: the person it signs in, and how their account was made if it
+    /// was made now (`invite`: an admin added them; `joined`: their domain let them in).
+    pub fn email_verify(&self, challenge: &str, code: &str) -> Result<(String, Option<&'static str>)> {
         let now = self.db.now_ms()?;
         // A try is used up before the code is checked, in one write: guesses sent in parallel
         // can't share one.
@@ -1231,7 +1319,9 @@ impl Accounts {
             .optional()
         })?;
         let Some((email, user, invite, hash)) = row else { return Err(Error::bad_code()) };
-        let key = format!("code:{}", user.as_deref().or(invite.as_deref()).unwrap_or_default());
+        // Counted against the person, the invite, or (someone joining by their domain) the
+        // challenge itself: each exists.
+        let key = format!("code:{}", user.as_deref().or(invite.as_deref()).unwrap_or(challenge));
         if !self.attempt(&key, CODE_FAILS, 15 * MINUTE)? || !twofactor::verify_code(code.trim(), &hash) {
             return Err(Error::bad_code());
         }
@@ -1240,12 +1330,64 @@ impl Accounts {
             return Err(Error::bad_code());
         }
         self.forget(&key)?;
+        self.proved_address(&email, user, invite)
+    }
+
+    /// Open a sign-in mail's link. In the browser that asked for the mail (`browser`: its binding
+    /// cookie) it signs in at once. In any other it first answers whose sign-in it is and uses
+    /// nothing up, and signs in once that person says so (`confirm`): a link someone else sent
+    /// never signs a browser in to their account unseen, and a mail scanner that opens links
+    /// doesn't spend it. The link is 256 random bits, so a wrong one isn't counted.
+    pub fn email_link(&self, link: &str, browser: Option<&str>, confirm: bool) -> Result<LinkOpened> {
+        let bad = || Error::BadRequest("that link was used or ran out: ask for a new one".into(), Some("bad_link"));
+        let link = link.trim();
+        if !link.starts_with("rll_") || link.len() > 100 {
+            return Err(bad());
+        }
+        let hash = sha256_hex(link);
+        let now = self.db.now_ms()?;
+        let row = self.db.read(|c| {
+            c.query_row("SELECT id, email, user_id, invite_id, browser_hash, return_to FROM email_codes WHERE link_hash = ? AND expires_at > ?", params![hash, now], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?))
+            })
+            .optional()
+        })?;
+        let Some((challenge, email, user, invite, asked_from, return_to)) = row else { return Err(bad()) };
+        let same_browser = match (browser, asked_from) {
+            (Some(b), Some(a)) => roll_auth::constant_eq(sha256_hex(b).as_bytes(), a.as_bytes()),
+            _ => false,
+        };
+        if !same_browser && !confirm {
+            return Ok(LinkOpened::Confirm { email });
+        }
+        // Single use, and the code goes with it: whoever deletes the row signs in.
+        if self.db.write(|c| c.execute("DELETE FROM email_codes WHERE id = ? AND link_hash = ?", [challenge.as_str(), hash.as_str()]))? == 0 {
+            return Err(bad());
+        }
+        let (user, made) = self.proved_address(&email, user, invite)?;
+        Ok(LinkOpened::SignedIn { user, made, return_to: return_to.unwrap_or_else(|| "/dashboard".into()) })
+    }
+
+    /// `email` just proved itself (its code or link came back): the account it signs in, made now
+    /// from the invite waiting for it, or because its domain lets people join.
+    fn proved_address(&self, email: &str, user: Option<String>, invite: Option<String>) -> Result<(String, Option<&'static str>)> {
         match (user, invite) {
-            (Some(u), _) => Ok((u, false)),
-            (None, Some(inv)) => self.create_user(NewUser { invite_id: &inv, email: &email, hint: None, name: None, identity: None }).map(|u| (u, true)),
+            (Some(u), _) => Ok((u, None)),
+            (None, Some(inv)) => self.create_user(NewUser { invite_id: &inv, email, hint: None, name: None, identity: None }).map(|u| (u, Some("invite"))),
+            // Asked again now: the policy may have closed since the mail went out.
+            (None, None) if self.domain_policy()?.joins(email) => self.provision_user(email, None, None, "domain").map(|u| (u, Some("joined"))),
             (None, None) => Err(Error::bad_code()),
         }
     }
+}
+
+/// What opening a sign-in mail's link came to.
+#[derive(Debug)]
+pub enum LinkOpened {
+    /// Another browser than the one that asked: whose sign-in it is, to confirm first.
+    Confirm { email: String },
+    /// Signed in: the person, how their account was made if just now, and where they were going.
+    SignedIn { user: String, made: Option<&'static str>, return_to: String },
 }
 
 /// The session resolver rolld's gate holds.
@@ -1347,7 +1489,7 @@ impl roll_auth::Sessions for Resolver {
             .await
             .map_err(|e| e.to_string())??;
             let Some(user) = found.filter(|u| !u.disabled) else { return Ok(()) };
-            accounts.mailer.send(&Mail { to: user.email, subject: subject.to_string(), text: text.to_string() }).await.map_err(|e| e.to_string())
+            accounts.mailer.send(&Mail { html: None, to: user.email, subject: subject.to_string(), text: text.to_string() }).await.map_err(|e| e.to_string())
         })
     }
 

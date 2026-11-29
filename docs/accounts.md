@@ -1,8 +1,9 @@
 # Accounts and sign-in
 
-roll's own accounts: people sign in to roll.sh with GitHub, Google or a one-time code sent by
-email, with an authenticator app (TOTP) as a second factor. Nobody signs up without an invite.
-There are no passwords.
+roll's own accounts: people sign in to roll.sh with Google, GitHub or a link sent by email (the
+same mail carries a one-time code), with an authenticator app (TOTP) as a second factor. Nobody
+signs up unless an admin added their address, or their address's domain is open to join
+([Who can sign in](#who-can-sign-in)). There are no passwords.
 
 - Code: `crates/roll-accounts` (store, flows, mail, OAuth, the `/v1/accounts` router), mounted by
   `crates/rolld/src/accounts.rs`. The session check is part of rolld's one gate,
@@ -58,7 +59,11 @@ sessions(token_hash TEXT PRIMARY KEY,    -- sha256 of the cookie's token
 email_codes(id TEXT PRIMARY KEY,         -- chl_…
             email TEXT NOT NULL, user_id TEXT, invite_id TEXT,
             code_hash TEXT NOT NULL,     -- argon2id
-            attempts INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)
+            attempts INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+            link_hash TEXT,              -- sha256 of the mail's link token (none: a code alone)
+            browser_hash TEXT,           -- sha256 of the asking browser's binding cookie
+            return_to TEXT)              -- where the link lands
+domain_policy(id INTEGER PRIMARY KEY, policy TEXT NOT NULL)  -- {domains, open}: who can sign in
 email_changes(id TEXT PRIMARY KEY,       -- chl_…: a move to another address, one per person
               user_id TEXT NOT NULL, email TEXT NOT NULL,  -- the new address
               code_hash TEXT NOT NULL,   -- argon2id
@@ -92,6 +97,8 @@ account_offboardings(user_id TEXT PRIMARY KEY, at INTEGER NOT NULL,  -- (Deletin
 | session token (`rls_` + 64 hex) | sha256 | 30 days, 7 days idle; 10 minutes while a second factor is owed |
 | invite token (`rli_` + 64 hex) | sha256 | 7 days, single use |
 | email code (6 digits) | argon2id (19 MiB, 2 passes), salted | 10 minutes, single use, 5 tries |
+| sign-in link token (`rll_` + 64 hex) | sha256 | 10 minutes, single use, spent with its code |
+| sign-in mail's browser binding (cookie `__Host-roll_email`) | sha256 | 10 minutes |
 | recovery code (16 base32, `xxxx-xxxx-xxxx-xxxx`) | sha256 | until used or replaced |
 | TOTP seed (20 bytes) | AES-256-GCM under `ROLL_SECRET_KEY`, the user id as associated data | until disabled |
 | SSO client secret | AES-256-GCM under a key of its own from `ROLL_SECRET_KEY`, the connection's id as associated data | until changed or removed |
@@ -220,8 +227,12 @@ exist (a user, an invite, a challenge), so made-up input can't grow the table.
 Each try is counted before it's checked, in the same write as the check, so tries sent in
 parallel (to any node) can't get past a limit.
 
-- Email codes sent: 5 per address per hour. Past it, `POST /email/start` answers the same 202
+- Sign-in mails sent: 5 per address per hour. Past it, `POST /email/start` answers the same 202
   and sends nothing.
+- Sign-in mails to addresses with no account and no invite (people joining by their domain,
+  [Who can sign in](#who-can-sign-in)): 60 an hour, all together. A made-up address at an open
+  domain costs a mail and leaves a send counter, so those are few, and the counters an hour old
+  are deleted with each one. A sign-in link is 256 random bits: a wrong one isn't counted.
 - Wrong email codes: 5 per code (then it's dead), and 10 per user per 15 minutes across codes
   (then every code is refused until the window passes).
 - Wrong TOTP or recovery codes: 10 per user per 5 minutes.
@@ -235,19 +246,69 @@ parallel (to any node) can't get past a limit.
 
 ### Invite
 
-1. The operator or an admin creates an invite for an email. roll mails a link
-   `<web>/signin?invite=<token>` and returns the token once.
-2. The dashboard reads the token from the link and passes it as `invite` to whichever sign-in
-   the person picks. The account is created when that sign-in proves the invite's email (the
-   code arrived there, or GitHub's primary verified email or Google's verified email is it).
+1. The operator or an admin adds a person by their email ("Add tester" on `/dashboard/testers`,
+   `POST /v1/accounts/invites`). roll mails a link `<web>/signin?invite=<token>` and returns the
+   token once.
+2. The person signs in with that address, with or without the link: the account is created when
+   a sign-in proves the invite's email (a mail arrived there, or GitHub's primary verified email
+   or Google's verified email is it). Proving the address is all an invite asks, so the newest
+   valid invite for an address is found by the address when no token came
+   (`Accounts::invite_for`). With the link, the dashboard passes its token as `invite`, which
+   also fills in the address.
 3. The invite is used up in the same write that creates the user.
 
-### Email code
+### Email link or code
 
-1. `POST /v1/accounts/email/start {email, invite?}`. The answer is the same whether or not the
-   address has an account: `202 {challenge}`. A code goes out only to a user's address, or to
-   the address of a valid invite passed as `invite`.
-2. `POST /v1/accounts/email/verify {challenge, code}`: the session cookie and the session.
+One mail carries a link and a six-digit code; either signs in, and using one spends both.
+
+1. `POST /v1/accounts/email/start {email, invite?, return_to?}`. The answer is the same whether
+   or not the address has an account: `202 {challenge}`, with a browser-binding cookie
+   (`__Host-roll_email`, 10 minutes). The mail goes out only to a user's address, the address of
+   a valid invite, or an address whose domain is open to join. An address outside the allowed
+   domains is refused by its domain alone (`403 domain_not_allowed`).
+2. The link, `<web>/signin?link=<token>`: the dashboard takes the token off the address bar and
+   posts it, `POST /v1/accounts/email/link {link, confirm?}`.
+   - In the browser that asked for the mail (its cookie matches): the session, at once, with
+     `return_to` (where the start said the person was going).
+   - In any other browser: `200 {status: "confirm", email}`, with nothing spent. The page asks
+     "Continue as <email>?", and `confirm: true` signs in. So a link someone else sent never
+     signs a browser in to their account unseen (the sign-in CSRF the JSON rule below guards
+     codes against), and a mail scanner that opens links doesn't spend it.
+   - `400 {code: "bad_link"}` for a used, expired or unknown link.
+3. Or the code: `POST /v1/accounts/email/verify {challenge, code}`, the session cookie and the
+   session. While the code screen is open, the dashboard asks for the session every few seconds,
+   so opening the link in another tab moves the first one on too.
+
+The code that confirms it's you (sudo mode) is a mail with a code alone: nothing is signing in.
+
+### Who can sign in
+
+While roll is tested inside one company, only its addresses have accounts that work
+(`src/domains.rs`; "Who can sign in" on `/dashboard/testers`; `PUT /v1/accounts/domain-policy
+{domains, open}`, sudo mode).
+
+- **`domains`**: the only email domains that sign in (`["roll.sh"]`; none listed: any address).
+  A domain is the whole of what follows the `@`: no subdomain passes. An address anywhere else
+  is never added (`POST /invites` is 403 `domain_not_allowed`), gets no sign-in mail, makes no
+  account through a provider, and gets no session by any way in, SSO and passkeys included
+  (`issue_capped` asks). An account that already has such an address stops while the list
+  stands, as a disabled one does: `Accounts::resolve` and `Accounts::person` ask on every
+  request, so its sessions and its tokens stop at once, and work again when the list takes its
+  domain back. A move to an address outside the list is refused. SCIM can still make such an
+  account; it stays stopped.
+- **`open`**: anyone with an address at a listed domain gets an account at their first sign-in,
+  never as an admin (`invited_by` `domain`; `user.create` with `via: "joined"`). The domain is
+  all that vouches for them, so the address must be theirs today: a mail that reaches it (the
+  link or the code), or Google when its Workspace for that domain signed them in (the ID token's
+  `hd` is the address's domain). GitHub, or a personal Google account that verified the address
+  once, doesn't join them (`?error=email_first`: sign in by email first, then link it). Off (the
+  default), only people an admin added sign in. It needs a domain listed, and none of them a
+  public mail domain (gmail.com…): 400 `domains`.
+- An admin's own address must stay on the list (400 `lockout`). The operator's token is never
+  held to it, so a wrong list is always fixable.
+- `GET /v1/accounts` says `domains` and `open`, so the sign-in page tells people which address
+  to use before they try.
+- Other admins are mailed the change ([Admin alerts](#admin-alerts)).
 
 ### GitHub and Google
 
@@ -274,7 +335,9 @@ parallel (to any node) can't get past a limit.
 | `state` | the state is unknown, used, expired, or from another browser |
 | `provider` | the provider refused or failed |
 | `unverified_email` | no verified email |
-| `not_invited` | no account has this identity, and no invite came with the sign-in |
+| `not_invited` | no account has this identity, and nobody added its address |
+| `domain_not_allowed` | the address is outside the allowed domains |
+| `email_first` | the address's domain is open to join, but this provider doesn't prove the address is theirs today: sign in by email first |
 | `invite_email` | the invite is for another email address |
 | `invite_invalid` | the invite is used, revoked or expired |
 | `link_required` | an account has this email: sign in another way, then link the provider in settings |
@@ -628,7 +691,7 @@ account an admin, or quietly turns enforcement off, is seen at once.
 - Someone made an admin, or no longer one; an admin's account turned off; an invite that makes an
   admin.
 - The sign-in policy (`PUT /policy`: second factor, idle timeout, passkeys), allowed networks,
-  hardware keys only.
+  hardware keys only, who can sign in (`PUT /domain-policy`).
 - An SSO connection added, removed or changed (enforcement, provisioning, domains, its client
   credentials: what changed, never the secret), a SCIM token made or removed.
 
@@ -768,10 +831,11 @@ type MfaRequired = { status: "mfa_required"; methods: ("totp" | "recovery")[]; c
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/accounts` | | `{providers: {email: bool, github: bool, google: bool, sso: bool, passkey: bool}}`: which sign-ins are configured |
+| `GET /v1/accounts` | | `{providers: {email: bool, github: bool, google: bool, sso: bool, passkey: bool}, domains: string[], open: bool}`: which sign-ins are configured, and whose addresses they take ("Who can sign in") |
 | `GET /v1/accounts/session` | | `{status: "anonymous"}`, `MfaRequired` or `SignedIn` (always 200) |
 | `POST /v1/accounts/invites/peek` | `{token}` | `{email, expires_at}`; 404 for a used, revoked, expired or unknown invite |
-| `POST /v1/accounts/email/start` | `{email, invite?}` | 202 `{challenge}`; 400 bad email; 403 `{code: "sso_required"}` for a domain whose SSO connection enforces it; 503 `{code: "email_off"}` when mail isn't configured |
+| `POST /v1/accounts/email/start` | `{email, invite?, return_to?}` | 202 `{challenge}` and `Set-Cookie` (the browser binding); 400 bad email; 403 `{code: "domain_not_allowed"}` outside the allowed domains, `{code: "sso_required"}` for a domain whose SSO connection enforces it; 503 `{code: "email_off"}` when mail isn't configured |
+| `POST /v1/accounts/email/link` | `{link, confirm?}` | 200 `SignedIn & {return_to}` or `MfaRequired`, with `Set-Cookie`; 200 `{status: "confirm", email}` in a browser that didn't ask for the mail, until `confirm: true`; 400 `{code: "bad_link"}`; 403 `{code: "disabled"}` |
 | `POST /v1/accounts/email/verify` | `{challenge, code}` | 200 `SignedIn` or `MfaRequired`, with `Set-Cookie`; 400 `{code: "bad_code"}` (wrong, used, expired or too many tries: one answer); 400 `{code: "invite_invalid"}`; 403 `{code: "disabled"}` |
 | `POST /v1/accounts/oauth/{provider}/start` | `{intent?: "signin" \| "link", invite?, return_to?}` | `{url}` and `Set-Cookie` (the browser cookie); 400 `{code: "invite_invalid"}`; 404 provider not configured; `link` needs a session (401) |
 | `GET /v1/accounts/oauth/{provider}/callback` | query `code`, `state` (or `error`) | 303 to the dashboard, see above |
@@ -831,12 +895,14 @@ same callback; on success it redirects to `return_to` (default `/dashboard/accou
 | `PUT /v1/accounts/passkey-policy` | `{require, models}` | the policy, checked (UUIDs, names, PEM roots; a model when required); sudo mode; 400 `{code: "policy"}` |
 | `GET /v1/accounts/policy` | | `{require_second_factor, idle_minutes?, max_session_hours?, phishing_resistant?}` |
 | `PUT /v1/accounts/policy` | `{require_second_factor, idle_minutes?, max_session_hours?, phishing_resistant?: "admins" \| "everyone"}` | the policy (sudo mode; the whole of it); 400 `policy`; 409 turning on phishing-resistant sign-in from a session that hasn't used a passkey |
+| `GET /v1/accounts/domain-policy` | | `{domains, open}` (who can sign in) |
+| `PUT /v1/accounts/domain-policy` | `{domains, open?}` | the policy, domains normalised; sudo mode; 400 `domains` or `lockout` |
 | `GET /v1/accounts/network-policy` | | `{on, networks}` (allowed networks) |
 | `PUT /v1/accounts/network-policy` | `{on, networks}` | the policy, networks normalised; sudo mode; 400 `networks` or `lockout` |
 | `GET /v1/accounts/reset-requests` | | `ResetRequest[]`: `{id, user, email, handle, reason, ip, user_agent, created_at, state, decided_by, decided_at}`, pending first |
 | `POST /v1/accounts/reset-requests/{id}/approve` | | `ResetRequest`: TOTP and recovery codes gone (sudo mode; 403 `own_request` for your own; 409 decided) |
 | `POST /v1/accounts/reset-requests/{id}/deny` | | `ResetRequest` (sudo mode) |
-| `POST /v1/accounts/invites` | `{email, admin?, handle?}` | 201 `Invite & {token, url}` (the token is shown once, and mailed when mail is on); 409 an account has the email |
+| `POST /v1/accounts/invites` | `{email, admin?, handle?}` | 201 `Invite & {token, url}` (the token is shown once, and mailed when mail is on); 403 `{code: "domain_not_allowed"}`; 409 an account has the email |
 | `GET /v1/accounts/invites` | | `Invite[]`, newest first |
 | `DELETE /v1/accounts/invites/{id}` | | 204 (unused invites only; 409 once used) |
 | `POST /v1/accounts/invites/{id}/resend` | | `Invite` with a fresh `token` and `url`, valid another 7 days, mailed again; the old link stops at once, and so do sign-ins already begun with it (sudo mode for an invite that makes an admin); 409 used, or the address has an account now |
@@ -900,7 +966,8 @@ account has yet, is the operator's log only.
 - `ROLL_ACCOUNTS_OUTBOX=<dir>` writes each mail to `<dir>/<ms>-<id>.json`
   (`{to, subject, text}`) instead: local development and tests only. It's never on unless set.
 - Without either, email sign-in is off (`/email/start` is 503) and invites return their link
-  for the operator to pass on.
+  for the operator to pass on (the person can also sign in with GitHub or Google at that
+  address).
 - `POST /email/start` answers as soon as the address is valid. Everything that depends on whether
   the address has an account (lookups, the throttle, hashing the code, storing it, the mail) runs
   after that, off the request, so the answer's timing doesn't say.

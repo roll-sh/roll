@@ -1,0 +1,271 @@
+import { Copy, UserPlus } from "lucide-react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { accountsApi, atDomains, testers, useSession, type DomainPolicy, type Invite, type Tester, type User } from "@/lib/accounts-api";
+import { AppShell } from "./app-shell";
+import { Link } from "./link";
+import { LoadFailed } from "./loading";
+import { Connecting, EmptyPanel } from "./ui";
+
+const card = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
+const btn = "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
+const primary = "h-8 rounded-lg bg-fg px-3.5 text-[12.5px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40";
+const field = "h-8 rounded-lg border border-line-2 bg-canvas px-2.5 text-[12.5px] outline-none transition-colors focus:border-accent/60";
+const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const when = (ms: number) => new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+function Section({ title, lead, children }: { title: string; lead?: ReactNode; children: ReactNode }) {
+  return (
+    <section className="rise">
+      <h2 className="text-[15px] font-semibold tracking-[-0.03em]">{title}</h2>
+      {lead && <p className="mt-0.5 text-[12.5px] text-muted">{lead}</p>}
+      <div className="mt-3">{children}</div>
+    </section>
+  );
+}
+
+/** "roll.sh, @roll.dev" as domains (the API checks them). */
+const parseDomains = (text: string) => [...new Set(text.split(/[\s,]+/).map((d) => d.trim().toLowerCase().replace(/^@/, "")).filter(Boolean))];
+
+/** `/dashboard/testers` (admins): whose addresses sign in while roll is tested, the people added,
+ *  and everyone with an account. */
+export function TestersPage() {
+  const session = useSession();
+  const [users, setUsers] = useState<User[] | null>(null);
+  const [invites, setInvites] = useState<Invite[]>([]);
+  const [policy, setPolicy] = useState<DomainPolicy | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const admin = session.status === "signed_in" && session.user.admin;
+  const load = useCallback(
+    () =>
+      Promise.all([accountsApi.users(), accountsApi.invites(), accountsApi.domainPolicy()]).then(
+        ([u, i, p]) => {
+          setFailed(null);
+          setUsers(u);
+          setInvites(i);
+          setPolicy(p);
+        },
+        (e: unknown) => setFailed(errorText(e)),
+      ),
+    [],
+  );
+  useEffect(() => {
+    if (admin) void load();
+  }, [admin, load]);
+
+  return (
+    <AppShell crumb="Testers">
+      <div className="mx-auto max-w-3xl">
+        {session.status === "loading" || (admin && !users && !failed) ? (
+          <Connecting shape="rows" rows={4} />
+        ) : !admin ? (
+          <EmptyPanel>
+            <h2 className="text-[15px] font-medium">Testers</h2>
+            <p className="max-w-md text-[13px] leading-relaxed text-muted">Who can sign in to roll, and the people added to test it, are its admins&apos; to manage. Sign in as an admin to see them.</p>
+          </EmptyPanel>
+        ) : !users || !policy ? (
+          <LoadFailed what="Testers" error={failed ?? ""} onRetry={() => void load()} />
+        ) : (
+          <div className="space-y-10">
+            <WhoCanSignIn policy={policy} users={users} onSaved={setPolicy} />
+            <People users={users} invites={invites} policy={policy} me={session.status === "signed_in" ? session.user.id : ""} reload={load} />
+          </div>
+        )}
+      </div>
+    </AppShell>
+  );
+}
+
+function WhoCanSignIn({ policy, users, onSaved }: { policy: DomainPolicy; users: User[]; onSaved: (p: DomainPolicy) => void }) {
+  const [text, setText] = useState(policy.domains.join(", "));
+  const [open, setOpen] = useState(policy.open);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const domains = parseDomains(text);
+  const changed = domains.join(",") !== policy.domains.join(",") || (open && domains.length > 0) !== policy.open;
+  // Accounts the list as typed would stop: said before saving, not found out after.
+  const stops = domains.length === 0 ? [] : users.filter((u) => !u.disabled && !domains.includes(u.email.slice(u.email.lastIndexOf("@") + 1)));
+  const choice = "flex cursor-pointer items-start gap-2.5 px-4 py-3 text-[12.5px]";
+  return (
+    <Section title="Who can sign in" lead="While roll is being tested, keep it to your own company's email addresses. A change holds at once, for sessions and tokens alike.">
+      <form
+        className={card}
+        onSubmit={async (e) => {
+          e.preventDefault();
+          setError(null);
+          setSaving(true);
+          try {
+            const saved = await accountsApi.setDomainPolicy({ domains, open: open && domains.length > 0 });
+            setText(saved.domains.join(", "));
+            setOpen(saved.open);
+            onSaved(saved);
+          } catch (err) {
+            setError(errorText(err));
+          } finally {
+            setSaving(false);
+          }
+        }}
+      >
+        <div className="flex flex-wrap items-center gap-3 px-4 py-3">
+          <label htmlFor="domains" className="text-[12.5px] font-medium">
+            Email domains
+          </label>
+          <input id="domains" value={text} onChange={(e) => setText(e.target.value)} placeholder="roll.sh" spellCheck={false} autoCapitalize="none" className={`${field} min-w-48 flex-1 font-mono`} />
+        </div>
+        <p className="border-t border-line px-4 py-2.5 text-[12px] text-muted">
+          {domains.length === 0 ? "No domain listed: any address an admin adds can sign in." : `Only ${atDomains(domains)} addresses can sign in. Everyone else is turned away, whoever added them.`}
+        </p>
+        <label className={`${choice} border-t border-line`}>
+          <input type="radio" name="join" className="mt-0.5" checked={!open || domains.length === 0} onChange={() => setOpen(false)} />
+          <span>
+            <span className="block font-medium">Only people added below</span>
+            <span className="block text-muted">An admin adds each tester by their address first.</span>
+          </span>
+        </label>
+        <label className={`${choice} border-t border-line ${domains.length === 0 ? "opacity-50" : ""}`}>
+          <input type="radio" name="join" className="mt-0.5" disabled={domains.length === 0} checked={open && domains.length > 0} onChange={() => setOpen(true)} />
+          <span>
+            <span className="block font-medium">Anyone with {domains.length === 0 ? "one of these addresses" : `a ${atDomains(domains)} address`}</span>
+            <span className="block text-muted">Their first sign-in makes their account: a link sent to their address, or Google for a Workspace domain. Never as an admin.</span>
+          </span>
+        </label>
+        <div className="flex flex-wrap items-center gap-3 border-t border-line px-4 py-3">
+          <button type="submit" disabled={!changed || saving} className={primary}>
+            {saving ? "Saving…" : "Save"}
+          </button>
+          {changed && stops.length > 0 && (
+            <span className="text-[12px] text-danger">
+              Stops {stops.length === 1 ? `${stops[0].email}'s account` : `${stops.length} accounts at other addresses`} until the list takes {stops.length === 1 ? "its domain" : "their domains"} again.
+            </span>
+          )}
+          {error && <span className="text-[12px] text-danger">{error}</span>}
+        </div>
+      </form>
+    </Section>
+  );
+}
+
+const STATE: Record<Tester["state"], { label: string; tone: string }> = {
+  active: { label: "Active", tone: "text-muted" },
+  waiting: { label: "Added, hasn't signed in yet", tone: "text-accent" },
+  expired: { label: "Added more than 7 days ago", tone: "text-subtle" },
+  outside: { label: "Stopped: not at an allowed domain", tone: "text-danger" },
+  off: { label: "Turned off", tone: "text-subtle" },
+};
+
+function People({ users, invites, policy, me, reload }: { users: User[]; invites: Invite[]; policy: DomainPolicy; me: string; reload: () => Promise<void> }) {
+  const [email, setEmail] = useState("");
+  const [asAdmin, setAsAdmin] = useState(false);
+  const [added, setAdded] = useState<{ email: string; url: string } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const all = testers(users, invites, policy);
+  const q = query.trim().toLowerCase();
+  const shown = q ? all.filter((t) => [t.email, t.user?.name ?? "", t.user?.handle ?? ""].some((s) => s.toLowerCase().includes(q))) : all;
+  const still = all.filter((t) => t.state === "waiting").length;
+  const act = (p: Promise<unknown>) => {
+    setError(null);
+    return p.then(reload, (e) => setError(errorText(e)));
+  };
+  const sent = (r: { email: string; url: string }) => {
+    setAdded({ email: r.email, url: r.url });
+    return reload();
+  };
+  return (
+    <Section
+      title="Testers"
+      lead={
+        <>
+          {users.length} {users.length === 1 ? "person has" : "people have"} an account{still > 0 ? `, and ${still} ${still === 1 ? "is" : "are"} still to sign in` : ""}. Someone you add signs in with their address alone: a link we
+          mail them, or Google or GitHub with that address.
+        </>
+      }
+    >
+      <form
+        className={`${card} flex flex-wrap items-center gap-2 p-3`}
+        onSubmit={(e) => {
+          e.preventDefault();
+          setError(null);
+          void accountsApi.invite(email.trim(), { admin: asAdmin }).then(
+            (r) => {
+              setEmail("");
+              setAsAdmin(false);
+              return sent(r);
+            },
+            (err) => setError(errorText(err)),
+          );
+        }}
+      >
+        <UserPlus className="size-4 text-muted" strokeWidth={1.5} />
+        <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder={policy.domains.length === 1 ? `name@${policy.domains[0]}` : "their@email.com"} aria-label="A tester's email address" className={`${field} min-w-48 flex-1`} />
+        <label className="flex items-center gap-1.5 text-[12px] text-muted">
+          <input type="checkbox" checked={asAdmin} onChange={(e) => setAsAdmin(e.target.checked)} /> Admin
+        </label>
+        <button type="submit" disabled={!email.includes("@")} className={primary}>
+          Add tester
+        </button>
+      </form>
+      {added && (
+        <div className="mt-2 rounded-lg border border-accent/40 bg-accent/[0.05] p-3 text-[12px] text-muted">
+          Added <span className="text-fg">{added.email}</span>. They can sign in with that address now; if mail is set up they have this link too:
+          <div className="mt-1.5 flex items-center gap-2">
+            <span className="min-w-0 flex-1 truncate font-mono text-fg">{added.url}</span>
+            <button type="button" onClick={() => navigator.clipboard.writeText(added.url)} className={btn}>
+              <Copy className="size-3.5" strokeWidth={1.5} /> Copy
+            </button>
+          </div>
+        </div>
+      )}
+      {error && <p className="mt-2 text-[12px] text-danger">{error}</p>}
+      {all.length > 8 && <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find by name, handle or address" aria-label="Find testers" className={`${field} mt-3 w-full`} />}
+      {shown.length === 0 ? (
+        <p className="mt-3 text-[12.5px] text-subtle">{all.length === 0 ? "Nobody yet. Add the first tester above." : "Nobody matches."}</p>
+      ) : (
+        <div className={`${card} mt-3`}>
+          {shown.map((t) => (
+            <div key={t.key} className={`flex flex-wrap items-center gap-3 border-t border-line px-4 py-2.5 first:border-t-0 ${t.state === "off" ? "opacity-60" : ""}`}>
+              <span className="min-w-0 flex-1 leading-tight">
+                <span className="block truncate text-[12.5px]">
+                  {t.user ? t.user.name || t.user.handle : t.email}
+                  {t.admin && <span className="ml-2 text-[11px] text-accent">admin</span>}
+                </span>
+                <span className="block truncate text-[11px] text-subtle">
+                  {t.user ? `${t.email} · ` : ""}
+                  <span className={STATE[t.state].tone}>{STATE[t.state].label}</span>
+                  {t.user?.last_active_at ? ` · last here ${when(t.user.last_active_at)}` : t.invite ? ` · added ${when(t.invite.created_at)}` : ""}
+                </span>
+              </span>
+              {t.invite && (
+                <>
+                  <button onClick={() => act(accountsApi.resendInvite(t.invite!.id).then(sent))} className={btn}>
+                    Send again
+                  </button>
+                  <button onClick={() => act(accountsApi.revokeInvite(t.invite!.id))} className={btn}>
+                    Remove
+                  </button>
+                </>
+              )}
+              {t.user && t.user.id === me && <span className="text-[11px] text-accent">You</span>}
+              {t.user && t.user.id !== me && (
+                <>
+                  <button onClick={() => act(accountsApi.updateUser(t.user!.id, { admin: !t.user!.admin }))} className={btn}>
+                    {t.user.admin ? "Remove admin" : "Make admin"}
+                  </button>
+                  <button onClick={() => act(accountsApi.updateUser(t.user!.id, { disabled: !t.user!.disabled }))} className={`${btn} ${t.user.disabled ? "" : "text-danger"}`}>
+                    {t.user.disabled ? "Turn on" : "Turn off"}
+                  </button>
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      <p className="mt-3 text-[12px] text-muted">
+        Each person&apos;s security log and sessions, and the CSV export, are under People on{" "}
+        <Link href="/dashboard/account" className="text-accent hover:underline">
+          your account page
+        </Link>
+        .
+      </p>
+    </Section>
+  );
+}

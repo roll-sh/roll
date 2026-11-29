@@ -1,4 +1,4 @@
-import { Check, ChevronsUpDown, LogOut, Settings, UserRound, Users } from "lucide-react";
+import { Check, ChevronsUpDown, FlaskConical, LogOut, Settings, UserRound, Users } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { codeApi, type Owner } from "@/lib/code-api";
@@ -124,6 +124,11 @@ export function AccountMenu() {
         {user && (
           <Link href="/dashboard/account" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
             <UserRound className="size-3.5" /> Account
+          </Link>
+        )}
+        {user?.admin && (
+          <Link href="/dashboard/testers" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
+            <FlaskConical className="size-3.5" /> Testers
           </Link>
         )}
         <button

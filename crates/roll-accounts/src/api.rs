@@ -36,6 +36,7 @@ pub fn router(accounts: Arc<Accounts>) -> Router {
         .route("/v1/accounts/signout", post(sign_out))
         .route("/v1/accounts/email/start", post(email_start))
         .route("/v1/accounts/email/verify", post(email_verify))
+        .route("/v1/accounts/email/link", post(email_link))
         .route("/v1/accounts/oauth/{provider}/start", post(oauth_start))
         .route("/v1/accounts/oauth/{provider}/callback", get(oauth_callback))
         .route("/v1/accounts/oauth/{provider}/visit", get(oauth_visit))
@@ -48,6 +49,7 @@ pub fn router(accounts: Arc<Accounts>) -> Router {
         .route("/v1/accounts/passkey-policy", get(passkey_policy).put(set_passkey_policy))
         .route("/v1/accounts/policy", get(account_policy).put(set_account_policy))
         .route("/v1/accounts/network-policy", get(network_policy).put(set_network_policy))
+        .route("/v1/accounts/domain-policy", get(domain_policy).put(set_domain_policy))
         .route("/v1/accounts/reset-requests/{id}/approve", post(approve_reset))
         .route("/v1/accounts/reset-requests/{id}/deny", post(deny_reset))
         .route("/v1/accounts/me", get(me).patch(update_me).delete(delete_me))
@@ -246,7 +248,12 @@ fn signed_in_response(a: &Accounts, user: &str, issued: Issued) -> Result<Respon
 async fn info(State(a): S) -> Json<Value> {
     let sso = blocking(&a, |a| a.sso_connections()).await.is_ok_and(|c| !c.is_empty());
     let passkey = a.webauthn_site().is_ok();
-    Json(json!({ "providers": { "email": a.mail_on(), "github": a.config.github.is_some(), "google": a.config.google.is_some(), "sso": sso, "passkey": passkey } }))
+    // Which addresses sign in at all: the sign-in page says so before anyone tries.
+    let domains = blocking(&a, |a| a.domain_policy()).await.unwrap_or_default();
+    Json(json!({
+        "providers": { "email": a.mail_on(), "github": a.config.github.is_some(), "google": a.config.google.is_some(), "sso": sso, "passkey": passkey },
+        "domains": domains.domains, "open": domains.open,
+    }))
 }
 
 async fn session(State(a): S, me: Me, owed: Owed, headers: HeaderMap) -> Result<Response> {
@@ -284,14 +291,18 @@ async fn sign_out(State(a): S, me: Me, owed: Owed) -> Result<Response> {
 struct EmailStart {
     email: String,
     invite: Option<String>,
+    return_to: Option<String>,
 }
 
 async fn email_start(State(a): S, b: Bytes) -> Result<Response> {
     if !a.mail_on() {
         return Err(Error::Unavailable("email sign-in isn't configured on this server".into(), "email_off"));
     }
-    let EmailStart { email, invite } = body(&b)?;
+    let EmailStart { email, invite, return_to } = body(&b)?;
     let email = crate::normalize_email(&email)?;
+    // An address outside the allowed domains is told so, by its domain alone.
+    let e2 = email.clone();
+    blocking(&a, move |a| a.domain_ok(&e2)).await?;
     // A domain whose SSO connection enforces it signs in only there (its domain alone decides:
     // nothing about whether the address has an account).
     let e2 = email.clone();
@@ -299,18 +310,21 @@ async fn email_start(State(a): S, b: Bytes) -> Result<Response> {
         return Err(Error::Forbidden(format!("sign in with {name}: your organization requires it"), "sso_required"));
     }
     let challenge = crate::new_id("chl");
+    // The mail's link signs this browser in at once, and asks any other first.
+    let browser = hex::encode(crate::random::<32>());
     // Whether the address has an account decides only work done after the answer, off the
     // request (lookups, the throttle, argon2, the write, the mail): the answer's timing can't
     // say which it was.
-    let (a2, id) = (a.clone(), challenge.clone());
+    let (a2, id, b2) = (a.clone(), challenge.clone(), browser.clone());
     tokio::spawn(async move {
-        match blocking(&a2, move |a| a.email_start(&id, &email, invite.as_deref())).await {
-            Ok(Some(mail)) => a2.send_later(mail, "sign-in code"),
+        match blocking(&a2, move |a| a.email_start(&id, &email, invite.as_deref(), Some(&b2), return_to.as_deref())).await {
+            Ok(Some(mail)) => a2.send_later(mail, "sign-in link and code"),
             Ok(None) => {}
             Err(e) => tracing::warn!(error = %e, "accounts: starting an email sign-in failed"),
         }
     });
-    Ok((StatusCode::ACCEPTED, Json(json!({ "challenge": challenge }))).into_response())
+    let resp = (StatusCode::ACCEPTED, Json(json!({ "challenge": challenge }))).into_response();
+    Ok(with_cookies(resp, [cookie(&a, a.config.email_cookie(), &browser, crate::CODE_TTL_MS)]))
 }
 
 #[derive(Deserialize)]
@@ -325,13 +339,45 @@ async fn email_verify(State(a): S, ip: Ip, headers: HeaderMap, b: Bytes) -> Resu
     let who = Who::of(ip, &headers);
     blocking(&a, move |a| {
         let (user, made) = a.email_verify(&challenge, &code).inspect_err(|e| a.record_code_refused(a.code_owner(&challenge).as_deref(), "email", e, &who))?;
-        if made {
-            a.record_new(&user, "invite", "email", &who);
-        }
-        // Past the code, the person is known: a refusal now (disabled, SSO required) is theirs.
-        let issued = a.issue(&user, &ua, "email").inspect_err(|e| a.record_sign_in(Some(&user), "email", Some(e), false, &who))?;
-        a.record_sign_in(Some(&user), "email", None, issued.second_factor, &who);
-        signed_in_response(a, &user, issued)
+        email_signed_in(a, &user, made, &ua, &who, None)
+    })
+    .await
+}
+
+/// An address proved itself (its code or its link): the session, and what the log says of it.
+fn email_signed_in(a: &Accounts, user: &str, made: Option<&'static str>, ua: &str, who: &Who, return_to: Option<String>) -> Result<Response> {
+    if let Some(how) = made {
+        a.record_new(user, how, "email", who);
+    }
+    // Past the proof, the person is known: a refusal now (disabled, SSO required) is theirs.
+    let issued = a.issue(user, ua, "email").inspect_err(|e| a.record_sign_in(Some(user), "email", Some(e), false, who))?;
+    a.record_sign_in(Some(user), "email", None, issued.second_factor, who);
+    let mut body = session_body(a, &issued.token, user, &issued.id, issued.second_factor)?;
+    if let Some(to) = return_to {
+        body["return_to"] = to.into();
+    }
+    let ttl = if issued.second_factor { SECOND_FACTOR_TTL_MS } else { SESSION_TTL_MS };
+    // The mail's browser binding has done its work.
+    Ok(with_cookies(Json(body).into_response(), [cookie(a, a.config.session_cookie(), &issued.token, ttl), cookie(a, a.config.email_cookie(), "", 0)]))
+}
+
+#[derive(Deserialize)]
+struct OpenLink {
+    link: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// A sign-in mail's link, opened (docs/accounts.md, "Email link or code"): the session, or, in a
+/// browser that didn't ask for the mail, whose sign-in it is to confirm first.
+async fn email_link(State(a): S, ip: Ip, headers: HeaderMap, b: Bytes) -> Result<Response> {
+    let OpenLink { link, confirm } = body(&b)?;
+    let ua = user_agent(&headers);
+    let who = Who::of(ip, &headers);
+    let browser = roll_auth::cookie(&headers, a.config.email_cookie()).map(str::to_string);
+    blocking(&a, move |a| match a.email_link(&link, browser.as_deref(), confirm)? {
+        crate::LinkOpened::Confirm { email } => Ok(with_cookies(Json(json!({ "status": "confirm", "email": email })).into_response(), None)),
+        crate::LinkOpened::SignedIn { user, made, return_to } => email_signed_in(a, &user, made, &ua, &who, Some(return_to)),
     })
     .await
 }
@@ -842,6 +888,23 @@ async fn set_network_policy(State(a): S, me: Me, op: Op, ip: Ip, b: Bytes) -> Re
     Ok(Json(p).into_response())
 }
 
+/// Allowed domains (docs/accounts.md, "Who can sign in"): whose addresses have accounts that work.
+async fn domain_policy(State(a): S, me: Me, op: Op) -> Result<Response> {
+    admin(&a, &me, &op)?;
+    Ok(Json(blocking(&a, |a| a.domain_policy()).await?).into_response())
+}
+
+async fn set_domain_policy(State(a): S, me: Me, op: Op, b: Bytes) -> Result<Response> {
+    let by = admin_sudo(&a, &me, &op).await?;
+    let p: crate::domains::DomainPolicy = body(&b)?;
+    // An admin's own address must stay on it; the operator's token has no account to lock out.
+    let from = me.map(|Extension(u)| u.user);
+    let p = blocking(&a, move |a| a.set_domain_policy(p, from.as_deref())).await?;
+    let who = if p.domains.is_empty() { "any address".to_string() } else { p.domains.iter().map(|d| format!("@{d}")).collect::<Vec<_>>().join(", ") };
+    alert(&a, by, format!("who can sign in changed: {who}; {}", if p.open { "anyone there can join" } else { "only people an admin added" })).await;
+    Ok(Json(p).into_response())
+}
+
 async fn list_resets(State(a): S, me: Me, op: Op) -> Result<Response> {
     admin(&a, &me, &op)?;
     Ok(Json(blocking(&a, |a| a.reset_requests()).await?).into_response())
@@ -946,7 +1009,7 @@ async fn reauth_email(State(a): S, me: Me) -> Result<(StatusCode, Json<Value>)> 
     let (a2, id) = (a.clone(), challenge.clone());
     let mail = blocking(&a2, move |a| {
         let email = a.user(&u.user)?.email;
-        a.email_start(&id, &email, None)
+        a.email_code(&id, &email)
     })
     .await?;
     if let Some(mail) = mail {
@@ -1171,8 +1234,13 @@ async fn create_invite(State(a): S, me: Me, op: Op, b: Bytes) -> Result<Response
 /// An invite's link, mailed to it and answered once (with its token): a new invite or a resent one.
 fn invite_sent(a: &Arc<Accounts>, invite: crate::Invite, token: String, url: String, status: StatusCode) -> Result<Response> {
     if a.mail_on() {
-        let text = format!("You're invited to roll.\n\nSign in here within 7 days: {url}\n\nThe link works once, for {}.\n", invite.email);
-        a.send_later(crate::Mail { to: invite.email.clone(), subject: "You're invited to roll".into(), text }, "invite");
+        let foot = format!(
+            "The link works once, within 7 days, for {}. Or go to {}/signin and sign in with that address, by a link we mail you or a provider that knows it: you're on the list either way.",
+            invite.email, a.config.web_url
+        );
+        let text = format!("You're invited to roll.\n\nSign in here: {url}\n\n{foot}\n");
+        let html = crate::mail::page(&crate::mail::Page { heading: "You're invited to roll", lead: "Databases, storage, agents: your projects in one place.", button: ("Accept and sign in", &url), code: None, foot: &foot });
+        a.send_later(crate::Mail { to: invite.email.clone(), subject: "You're invited to roll".into(), text, html: Some(html) }, "invite");
     }
     let mut v = serde_json::to_value(&invite).map_err(|e| Error::Internal(e.to_string()))?;
     v["token"] = token.into();

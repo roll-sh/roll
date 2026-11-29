@@ -20,6 +20,55 @@ pub struct Mail {
     pub to: String,
     pub subject: String,
     pub text: String,
+    /// The same mail as HTML ([`page`]), for the ones with a button to press; mail programs that
+    /// show no HTML show `text`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+}
+
+/// What a mail with one thing to do says.
+pub(crate) struct Page<'a> {
+    pub heading: &'a str,
+    pub lead: &'a str,
+    /// The button: its words and where it goes.
+    pub button: (&'a str, &'a str),
+    /// A code to type instead, and the line that says where.
+    pub code: Option<(&'a str, &'a str)>,
+    pub foot: &'a str,
+}
+
+/// A mail as HTML: roll's name, a heading, one button, a code if there is one. Tables and inline
+/// styles only, which is what mail programs keep; no images (most block them until asked). Every
+/// value is escaped.
+pub(crate) fn page(p: &Page<'_>) -> String {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let font = "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif";
+    let code = p.code.map_or(String::new(), |(code, line)| {
+        format!(
+            "<tr><td style=\"font-size:14px;line-height:1.6;color:#525252;padding-bottom:8px\">{}</td></tr>\
+             <tr><td style=\"font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:28px;font-weight:600;letter-spacing:0.3em;color:#0a0a0a;padding-bottom:28px\">{}</td></tr>",
+            esc(line),
+            esc(code)
+        )
+    });
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta name=\"color-scheme\" content=\"light\"></head>\
+         <body style=\"margin:0;padding:0;background:#ffffff\">\
+         <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#ffffff\"><tr><td align=\"center\" style=\"padding:44px 20px\">\
+         <table role=\"presentation\" width=\"440\" cellpadding=\"0\" cellspacing=\"0\" style=\"width:100%;max-width:440px;{font};color:#0a0a0a;text-align:left\">\
+         <tr><td style=\"font-size:19px;font-weight:600;letter-spacing:-0.045em;padding-bottom:32px\">roll</td></tr>\
+         <tr><td style=\"font-size:22px;font-weight:600;letter-spacing:-0.04em;line-height:1.25;padding-bottom:10px\">{heading}</td></tr>\
+         <tr><td style=\"font-size:14px;line-height:1.6;color:#525252;padding-bottom:24px\">{lead}</td></tr>\
+         <tr><td style=\"padding-bottom:28px\"><a href=\"{url}\" style=\"display:inline-block;background:#0a0a0a;color:#ffffff;text-decoration:none;font-size:14px;font-weight:500;line-height:1;padding:13px 22px;border-radius:8px\">{label}</a></td></tr>\
+         {code}\
+         <tr><td style=\"border-top:1px solid #eaeaea;padding-top:16px;font-size:12px;line-height:1.6;color:#8f8f8f\">{foot}</td></tr>\
+         </table></td></tr></table></body></html>",
+        heading = esc(p.heading),
+        lead = esc(p.lead),
+        url = esc(p.button.1),
+        label = esc(p.button.0),
+        foot = esc(p.foot),
+    )
 }
 
 impl std::fmt::Debug for Mail {
@@ -68,7 +117,11 @@ impl Mailer {
             Mailer::Ses { client, from } => {
                 use aws_sdk_sesv2::types::{Body, Content, Destination, EmailContent, Message};
                 let content = |s: &str| Content::builder().data(s).charset("UTF-8").build();
-                let message = Message::builder().subject(content(&mail.subject)?).body(Body::builder().text(content(&mail.text)?).build()).build();
+                let mut body = Body::builder().text(content(&mail.text)?);
+                if let Some(html) = &mail.html {
+                    body = body.html(content(html)?);
+                }
+                let message = Message::builder().subject(content(&mail.subject)?).body(body.build()).build();
                 client
                     .send_email()
                     .from_email_address(from)
@@ -115,6 +168,6 @@ impl crate::Accounts {
         anyhow::ensure!(!u.email.is_empty(), "the account has no email address");
         // One line, as a header must be (a service's or a domain's name is in it).
         let subject: String = subject.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect();
-        self.mailer.send(&Mail { to: u.email, subject, text: text.to_string() }).await
+        self.mailer.send(&Mail { html: None, to: u.email, subject, text: text.to_string() }).await
     }
 }

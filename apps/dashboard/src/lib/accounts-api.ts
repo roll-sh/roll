@@ -1,6 +1,7 @@
 /**
- * Client for roll's accounts (`crates/roll-accounts`, docs/accounts.md): sign-in by email code,
- * GitHub or Google, the second factor, your account, and (admins) invites and users. The session
+ * Client for roll's accounts (`crates/roll-accounts`, docs/accounts.md): sign-in by a link or code
+ * sent by email, GitHub or Google, the second factor, your account, and (admins) who can sign in,
+ * invites and users. The session
  * is an httpOnly cookie the API sets; this side only ever sees its CSRF token. Change both together.
  */
 
@@ -41,7 +42,7 @@ export interface Session {
   passkey?: boolean;
 }
 
-const SIGNED_IN_WITH: Record<string, string> = { email: "an email code", github: "GitHub", google: "Google", sso: "your company's sign-in", passkey: "a passkey" };
+const SIGNED_IN_WITH: Record<string, string> = { email: "a link or code by email", github: "GitHub", google: "Google", sso: "your company's sign-in", passkey: "a passkey" };
 
 /** How a session signed in, in words (`null`: not recorded). */
 export function sessionMethod(s: Pick<Session, "method">): string | null {
@@ -125,7 +126,7 @@ export interface Activity {
   detail?: { method?: string; refused?: string | null; second_factor?: string | null; via?: string; set?: Record<string, unknown>; active?: boolean | null } | null;
 }
 
-const METHODS: Record<string, string> = { email: "an email code", github: "GitHub", google: "Google", totp: "your authenticator app", recovery_code: "a recovery code", passkey: "a passkey" };
+const METHODS: Record<string, string> = { email: "a link or code by email", github: "GitHub", google: "Google", totp: "your authenticator app", recovery_code: "a recovery code", passkey: "a passkey" };
 
 /** A security log line in words: what happened, by whom (`me`: your own id). */
 export function activityText(e: Activity, me: string): string {
@@ -137,7 +138,7 @@ export function activityText(e: Activity, me: string): string {
       if (!e.ok) return `A sign-in with ${how(d.method)} was refused${d.refused ? ` (${d.refused.replace(/_/g, " ")})` : ""}`;
       return d.second_factor === "owed" ? `Signed in with ${how(d.method)}, then asked for your second factor` : `Signed in with ${how(d.method)}`;
     case "user.create":
-      return d.via === "provisioned" ? "Your account was made by your company's sign-in" : "Your account was made from your invite";
+      return d.via === "provisioned" ? "Your account was made by your company's sign-in" : d.via === "joined" ? "Your account was made at your first sign-in" : "Your account was made from your invite";
     case "identity.link":
       return e.ok ? `${how(d.method) || "A sign-in"} was linked to your account` : `Linking ${how(d.method)} was refused`;
     case "account.export":
@@ -230,6 +231,48 @@ export function dormant(u: Pick<User, "last_active_at" | "created_at" | "disable
 /** Which sign-ins this roll offers (`sso`: a company's provider answers for some domains). */
 export type Providers = { email: boolean; github: boolean; google: boolean; sso?: boolean; passkey?: boolean };
 
+/** Who can sign in (docs/accounts.md, "Who can sign in"): the whole of it goes back on a change. */
+export interface DomainPolicy {
+  /** The only domains whose addresses sign in (none: any address). */
+  domains: string[];
+  /** Anyone at a listed domain gets an account at their first sign-in; off: only people an admin added. */
+  open: boolean;
+}
+
+/** What `GET /v1/accounts` says before anyone signs in: the ways in, and whose addresses they take. */
+export type SignInInfo = { providers: Providers } & Partial<DomainPolicy>;
+
+/** "@roll.sh" or "@roll.sh, @roll.dev": the allowed domains as people write addresses. */
+export const atDomains = (domains: string[]) => domains.map((d) => `@${d}`).join(", ");
+
+/** Opening a sign-in mail's link: signed in (and where they were going), or, in a browser that
+ * didn't ask for the mail, whose sign-in it is to confirm first. */
+export type LinkAnswer = (SignInAnswer & { return_to?: string }) | { status: "confirm"; email: string };
+
+/** Someone who can use roll, or was added and hasn't signed in yet: one row of the Testers list. */
+export interface Tester {
+  key: string;
+  email: string;
+  /** `waiting`: added, no sign-in yet. `expired`: added, and the 7 days ran out. `outside`: their
+   * address isn't at an allowed domain any more, so the account is stopped. */
+  state: "active" | "waiting" | "expired" | "outside" | "off";
+  admin: boolean;
+  user?: User;
+  invite?: Invite;
+}
+
+/** People and the invites still open for people who haven't signed in, as one list: those waiting
+ * first (newest first), then accounts, oldest first. */
+export function testers(users: User[], invites: Invite[], policy: DomainPolicy | null, now = Date.now()): Tester[] {
+  const allowed = (email: string) => !policy || policy.domains.length === 0 || policy.domains.includes(email.slice(email.lastIndexOf("@") + 1));
+  const has = new Set(users.map((u) => u.email));
+  const waiting: Tester[] = invites
+    .filter((i) => i.used_at == null && !has.has(i.email))
+    .map((i) => ({ key: i.id, email: i.email, state: i.expires_at < now ? "expired" : "waiting", admin: i.admin, invite: i }));
+  const people: Tester[] = users.map((u) => ({ key: u.id, email: u.email, state: u.disabled ? "off" : allowed(u.email) ? "active" : "outside", admin: u.admin, user: u }));
+  return [...waiting, ...people];
+}
+
 /** A second-factor reset someone asked an admin for (docs/accounts.md, "Recovery"). */
 export interface ResetRequest {
   id: string;
@@ -316,14 +359,17 @@ export interface SsoConnection {
 }
 
 export const accountsApi = {
-  info: () => call<{ providers: Providers }>("GET", ""),
+  info: () => call<SignInInfo>("GET", ""),
   /** Sign in through the SSO connection for the email's domain (`no_sso` when none answers). */
   ssoStart: (email: string, opts: { invite?: string; return_to?: string } = {}) => call<{ url: string }>("POST", "/sso/start", { email, ...opts }),
   /** Link the signed-in account through the SSO connection for its own email. */
   ssoLink: () => call<{ url: string }>("POST", "/sso/start", { intent: "link", return_to: "/dashboard/account" }),
   session: () => call<SessionState>("GET", "/session"),
   peekInvite: (token: string) => call<{ email: string; expires_at: number }>("POST", "/invites/peek", { token }),
-  emailStart: (email: string, invite?: string) => call<{ challenge: string }>("POST", "/email/start", { email, invite }),
+  /** Mail a sign-in link and a code to `email` (if it may sign in); `return_to` is where the link lands. */
+  emailStart: (email: string, invite?: string, return_to?: string) => call<{ challenge: string }>("POST", "/email/start", { email, invite, return_to }),
+  /** Open a sign-in mail's link; `confirm` after asking, in a browser that didn't ask for the mail. */
+  emailLink: (link: string, confirm = false) => call<LinkAnswer>("POST", "/email/link", { link, confirm }),
   emailVerify: (challenge: string, code: string) => call<SignInAnswer>("POST", "/email/verify", { challenge, code }),
   oauthStart: (provider: Provider, opts: { intent?: "signin" | "link"; invite?: string; return_to?: string } = {}) =>
     call<{ url: string }>("POST", `/oauth/${provider}/start`, opts),
@@ -363,6 +409,8 @@ export const accountsApi = {
   exportData: () => call<Record<string, unknown>>("POST", "/me/export"),
   accountPolicy: () => call<AccountPolicy>("GET", "/policy"),
   setAccountPolicy: (p: AccountPolicy) => call<AccountPolicy>("PUT", "/policy", p),
+  domainPolicy: () => call<DomainPolicy>("GET", "/domain-policy"),
+  setDomainPolicy: (p: DomainPolicy) => call<DomainPolicy>("PUT", "/domain-policy", p),
   networkPolicy: () => call<NetworkPolicy>("GET", "/network-policy"),
   setNetworkPolicy: (p: NetworkPolicy) => call<NetworkPolicy>("PUT", "/network-policy", p),
   requestReset: (reason: string) => call<{ id: string; state: string }>("POST", "/signin/reset-request", { reason }),
