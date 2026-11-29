@@ -30,11 +30,18 @@ pub struct AppAuth {
     tokens: Mutex<HashMap<u64, InstallationToken>>,
 }
 
-#[derive(Clone, Debug)]
+/// An installation's access token. Its `Debug` never shows the token.
+#[derive(Clone)]
 pub struct InstallationToken {
     pub token: String,
     /// Unix seconds.
     pub expires_at: u64,
+}
+
+impl std::fmt::Debug for InstallationToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstallationToken").field("token", &"<redacted>").field("expires_at", &self.expires_at).finish()
+    }
 }
 
 impl InstallationToken {
