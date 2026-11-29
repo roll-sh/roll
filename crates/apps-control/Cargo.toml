@@ -55,6 +55,8 @@ roll-fetch.workspace = true
 roll-workspace.workspace = true
 rustls-native-certs.workspace = true
 s3-image.workspace = true
+# SigV4 for Route 53's ChangeResourceRecordSets and AWS's XML answers (no I/O).
+s3-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
