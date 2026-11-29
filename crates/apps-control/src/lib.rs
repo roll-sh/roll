@@ -44,6 +44,7 @@ pub mod config;
 pub mod cron;
 pub mod ci_hosts;
 pub mod deploy;
+pub mod dns;
 pub mod errors;
 pub mod explain;
 pub mod drains;
@@ -61,6 +62,8 @@ pub mod model;
 pub mod net;
 pub mod notify;
 pub mod otlp;
+pub mod pprof;
+pub mod profiles;
 pub mod public;
 pub mod push;
 pub mod resp_cache;
@@ -200,6 +203,10 @@ pub struct AppsConfig {
     /// PagerDuty's Events API v2 and Opsgenie's Alert API, per region (`us`, `eu`): fixed, never
     /// a tenant's URL ([`notify`]'s on-call targets). Tests point them at their own servers.
     pub oncall_apis: OncallApis,
+    /// The DNS providers a custom domain's records are written at for the customer (AWS STS and
+    /// Route 53, Google's STS, IAM credentials and Cloud DNS, DigitalOcean): fixed, never a
+    /// tenant's URL ([`dns`]). Tests point them at their own servers.
+    pub dns_apis: dns::DnsApis,
     /// Between two passes over spend limits (`spend`).
     pub spend_every: Duration,
     /// A failed cron run's first retry waits this long, each next one twice as long (10 min at most).
@@ -241,6 +248,7 @@ impl AppsConfig {
             allow_private: false,
             open: false,
             oncall_apis: OncallApis::default(),
+            dns_apis: dns::DnsApis::default(),
             spend_every: Duration::from_secs(30),
             cron_retry_after: Duration::from_secs(30),
             ecr_endpoint: None,
@@ -436,6 +444,13 @@ pub struct Apps {
     pub(crate) skew: Mutex<HashMap<String, skew::Earlier>>,
     /// Long polls of each environment's runtime config held on this node ([`public`]).
     pub(crate) config_waiters: Mutex<HashMap<String, usize>>,
+    /// Profiles each environment sent this minute ([`profiles`]): the minute and how many.
+    pub(crate) profile_rate: Mutex<HashMap<String, (i64, u32)>>,
+    /// What each environment's kept profiles take by hour, as this node counts it, against
+    /// [`profiles::BUDGET`].
+    pub(crate) profile_stored: Mutex<HashMap<String, std::collections::BTreeMap<i64, u64>>>,
+    /// Merged reads of profiles at once ([`profiles::MERGES`]).
+    pub(crate) profile_merges: tokio::sync::Semaphore,
     /// `(service, name)` → the id of the service of that name in its project, as of when.
     service_names: Mutex<HashMap<(String, String), NameLookup>>,
     /// A site being loaded, per key: one load at a time (the rest wait for it).
@@ -780,6 +795,9 @@ impl Apps {
             earlier_sites: Mutex::new(HashMap::new()),
             skew: Mutex::new(HashMap::new()),
             config_waiters: Mutex::new(HashMap::new()),
+            profile_rate: Mutex::new(HashMap::new()),
+            profile_stored: Mutex::new(HashMap::new()),
+            profile_merges: tokio::sync::Semaphore::new(profiles::MERGES),
             site_loads: Mutex::new(HashMap::new()),
             service_names: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
@@ -1727,6 +1745,7 @@ impl Apps {
             for key in crate::logs::env_keys(id, &e.name) {
                 self.logs.delete(&key).await;
             }
+            self.delete_profiles(id, &e.name).await;
         }
         for j in &jobs {
             self.logs.delete(&format!("job:{j}")).await;
@@ -3153,6 +3172,7 @@ impl Apps {
         for key in crate::logs::env_keys(service, env).into_iter().chain(jobs.iter().map(|j| format!("job:{j}"))) {
             self.logs.delete(&key).await;
         }
+        self.delete_profiles(service, env).await;
         Ok(())
     }
 
@@ -3565,6 +3585,16 @@ impl Apps {
             vars.insert("ROLL_AWAKE_URL".into(), (self.deps.runtime.reach(&url), "roll"));
             sealed.insert("ROLL_AWAKE_URL".into());
         }
+        // Where its instances push their profiles (`run.profiling`): the environment's instance
+        // token on this listener, sealed, as the OIDC address.
+        let profile_url = run.profiling && self.cfg.otlp_base.is_some();
+        if let Some(base) = self.cfg.otlp_base.as_ref().filter(|_| run.profiling) {
+            let (sid, e) = (svc.id.clone(), env.name.clone());
+            let token = self.db(move |s| s.oidc_token(&sid, &e)).await?;
+            let url = format!("{}{}{}/{}/{token}", base.trim_end_matches('/'), crate::profiles::PATH, svc.id, env.name);
+            vars.insert("ROLL_PROFILE_URL".into(), (self.deps.runtime.reach(&url), "roll"));
+            sealed.insert("ROLL_PROFILE_URL".into());
+        }
         // Where its instances read roll's OIDC tokens (`run.oidc_audiences`): a token URL on this
         // listener, sealed, as runtime config's; the first audience said too.
         if let (Some(base), Some(first)) = (&self.cfg.otlp_base, svc.run.oidc_audiences.first()) {
@@ -3683,6 +3713,26 @@ impl Apps {
                     joined("DOTNET_STARTUP_HOOKS", apps_build::otel::DOTNET_HOOK, ":", true, &mut vars);
                 }
                 _ => {}
+            }
+        }
+        // The build's profiler (`run.profiling`), started while it has an address to push to:
+        // joined after the app's own value, as the OpenTelemetry agent.
+        if profile_url && !deployment.is_empty() {
+            let d = deployment.to_string();
+            let agent = self.db(move |s| s.deployment(&d)).await.ok().and_then(|d| d.plan).and_then(|p| p["profiler"].as_str().map(str::to_string));
+            let (var, ours, sep, first) = match agent.as_deref() {
+                Some("node") => ("NODE_OPTIONS", format!("--require {}", apps_build::profiling::NODE_START), " ", false),
+                Some("python") => ("PYTHONPATH", apps_build::profiling::PYTHON_PATH.to_string(), ":", true),
+                _ => ("", String::new(), "", false),
+            };
+            if !var.is_empty() {
+                let src = vars.get(var).map_or("roll", |(_, s)| *s);
+                let v = match vars.get(var).map(|(v, _)| v.trim()).filter(|v| !v.is_empty()) {
+                    Some(v) if first => format!("{ours}{sep}{v}"),
+                    Some(v) => format!("{v}{sep}{ours}"),
+                    None => ours,
+                };
+                vars.insert(var.into(), (v, src));
             }
         }
         // After the agent's join: a value roll composed says so.
@@ -4751,32 +4801,17 @@ impl Apps {
         let _ = self.dns_writer.set(w);
     }
 
-    /// `POST …/domains/{host}/configure {cloudflare_token}` (Vercel's and Netlify's own DNS): the
-    /// domain's records written at Cloudflare with the customer's token, then checked. The token
-    /// is a `roll://` reference the caller must be able to reveal, read as them for this call only
-    /// (roll secrets' `use_once`): nothing of it is kept.
-    pub async fn configure_domain(self: &Arc<Self>, service: &str, env: &str, host: &str, body: Value, who: integrations::Asker<'_>) -> Result<Domain> {
-        let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "cloudflare_token" | "replace")) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
-        let Some(reference) = o.get("cloudflare_token").and_then(Value::as_str) else {
-            return Err(Error::BadRequest("cloudflare_token is a roll:// reference to a Cloudflare API token (Zone:DNS:Edit on the domain's zone)".into()));
-        };
-        let replace = match o.get("replace") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => return Err(Error::BadRequest("replace is a boolean".into())),
-        };
-        // A reference by roll secrets' own rule (` roll://…` and `ROLL://…` are errors, not text).
-        match roll_secrets_ref::Reference::parse(reference) {
-            Ok(Some(_)) => {}
-            Ok(None) => return Err(Error::BadRequest("cloudflare_token is a roll:// reference, never the token itself".into())),
-            Err(e) => return Err(Error::BadRequest(format!("cloudflare_token: {e}"))),
-        }
-        let Some(writer) = self.dns_writer.get().cloned() else {
-            return Err(Error::BadRequest("writing DNS records isn't set up on this node".into()));
-        };
+    /// `POST …/domains/{host}/configure {provider, …}` (Vercel's and Netlify's own DNS): the
+    /// domain's records written at the customer's DNS provider, then checked. At Cloudflare and
+    /// DigitalOcean with their token, a `roll://` reference the caller must be able to reveal,
+    /// read as them for this call only (roll secrets' `use_once`); at Route 53 and Cloud DNS with
+    /// no key at all: roll's issuer signs a token for the service in this environment, which the
+    /// customer's role or workload identity pool trusts ([`dns`]). Nothing of either is kept.
+    /// Every call that reaches a provider is audited as `actor`'s (`audit.domain.configured`:
+    /// the hostname, where, `replace` and what came of it), a refused one too, since one may
+    /// have written or deleted something before it was refused.
+    pub async fn configure_domain(self: &Arc<Self>, service: &str, env: &str, host: &str, body: Value, who: integrations::Asker<'_>, actor: Option<String>) -> Result<Domain> {
+        let ask = dns::Ask::parse(&body)?;
         let h = host.to_ascii_lowercase();
         let d = self.domains(service, env).await?.into_iter().find(|d| d.hostname == h && d.kind == DomainKind::Custom).ok_or_else(|| Error::NotFound(format!("{h} isn't a domain of {service} in {env}")))?;
         if d.hostname.starts_with("*.") {
@@ -4784,19 +4819,75 @@ impl Apps {
         }
         let (sid, e) = (service.to_string(), env.to_string());
         let svc = self.db(move |s| s.service(&sid)).await?;
-        let token = self.deps.secrets.use_once(who, &svc.project, &e, service, reference, integrations::DNS_USE, "writing a domain's records at Cloudflare", Some(writer.api())).await.map_err(|why| Error::Forbidden(format!("{reference}: {why:#} (it must be a key you may reveal)")))?;
+        // Tenant-named ids only ever reach fixed hosts; a public address unless tests say otherwise.
+        let http = || crate::net::client(self.cfg.allow_private, Duration::from_secs(20));
+        let apis = &self.cfg.dns_apis;
+        // The writer and the token it's handed: the customer's own, or roll's for the provider to
+        // swap for a session.
+        let (writer, token): (Arc<dyn integrations::DnsWriter>, String) = match &ask.at {
+            dns::At::Cloudflare { token } => {
+                let Some(writer) = self.dns_writer.get().cloned() else {
+                    return Err(Error::BadRequest("writing DNS records at Cloudflare isn't set up on this node".into()));
+                };
+                let token = self.dns_token(who, &svc.project, &e, service, token, integrations::DNS_USE, "writing a domain's records at Cloudflare", writer.api()).await?;
+                (writer, token)
+            }
+            dns::At::DigitalOcean { token } => {
+                let writer = Arc::new(dns::DigitalOcean::new(http(), apis));
+                let token = self.dns_token(who, &svc.project, &e, service, token, integrations::DNS_USE_DIGITALOCEAN, "writing a domain's records at DigitalOcean", dns::DigitalOcean::API).await?;
+                (writer, token)
+            }
+            dns::At::Route53 { role_arn, zone } => (Arc::new(dns::Route53::new(http(), apis, role_arn, zone, service)), self.dns_identity(&svc.project, service, &e).await?),
+            dns::At::CloudDns { provider, project, zone, service_account } => (Arc::new(dns::CloudDns::new(http(), apis, provider, project, zone, service_account.as_deref())), self.dns_identity(&svc.project, service, &e).await?),
+        };
         // The TXT challenge first where `record` asks for it (it proves the name, whatever the
         // CNAME meets), then the CNAME to its target (Cloudflare flattens one at a zone's apex,
-        // which plain DNS can't hold).
-        if d.record != "cname" {
-            writer.put_record(&token, "TXT", &crate::model::challenge_name(&d.hostname), &d.token, false).await.map_err(|e| Error::BadRequest(format!("{e:#}")))?;
+        // which plain DNS can't hold: the other providers refuse it there, by name).
+        let wrote: anyhow::Result<Vec<String>> = async {
+            if d.record != "cname" {
+                writer.put_record(&token, "TXT", &crate::model::challenge_name(&d.hostname), &d.token, false).await?;
+            }
+            writer.put_record(&token, "CNAME", &d.hostname, &d.target, ask.replace).await
         }
-        let blocking = writer.put_record(&token, "CNAME", &d.hostname, &d.target, replace).await.map_err(|e| Error::BadRequest(format!("{e:#}")))?;
+        .await;
+        drop((writer, token));
+        // Audited whatever came of it: a call that was refused or found addresses in the CNAME's
+        // way may have written the challenge, or deleted addresses, before that.
+        let mut entry = ask.at.audited();
+        entry["hostname"] = json!(d.hostname);
+        entry["replace"] = json!(ask.replace);
+        entry["result"] = json!(match &wrote {
+            Ok(blocking) if blocking.is_empty() => "written",
+            Ok(_) => "blocked",
+            Err(_) => "failed",
+        });
+        self.audit("domain.configured", service, env, actor, entry).await;
+        let blocking = wrote.map_err(|e| Error::BadRequest(format!("{e:#}")))?;
         if !blocking.is_empty() {
             return Err(Error::Conflict(format!("{} still points elsewhere ({}): send replace: true to swap those records for roll's CNAME", d.hostname, blocking.join(", "))));
         }
-        drop(token);
         self.verify_domain(service, env, &h).await
+    }
+
+    /// The customer's DNS token behind `reference`, read once as `who` for `to` alone, under the
+    /// provider's own `use_id` ([`integrations::DNS_USE`], [`integrations::DNS_USE_DIGITALOCEAN`]:
+    /// a sensitive key is opted in for one host, never both).
+    #[allow(clippy::too_many_arguments)]
+    async fn dns_token(&self, who: integrations::Asker<'_>, project: &str, env: &str, service: &str, reference: &str, use_id: &'static str, purpose: &str, to: &'static str) -> Result<String> {
+        self.deps.secrets.use_once(who, project, env, service, reference, use_id, purpose, Some(to)).await.map_err(|why| Error::Forbidden(format!("{reference}: {why:#} (it must be a key you may reveal)")))
+    }
+
+    /// roll's issuer token for `service` in `env` (`sub = roll-apps:<project>:<service>:<env>`)
+    /// for the keyless DNS providers (`aud` [`dns::DNS_AUDIENCE`], whichever the cloud: never a
+    /// name a tenant chose, which an instance could be given too), five minutes long: what the
+    /// customer's role or workload identity pool trusts. Refused as an instance's is (an
+    /// untrusted preview, a project that doesn't stand for the service).
+    async fn dns_identity(&self, project: &str, service: &str, env: &str) -> Result<String> {
+        match self.deps.secrets.issue(project, service, env, dns::DNS_AUDIENCE, dns::TOKEN_TTL).await {
+            Ok(Some(token)) => Ok(token),
+            Ok(None) => Err(Error::BadRequest("roll's issuer isn't on this node, so there's no token for the provider to trust".into())),
+            Err(why) => Err(Error::Forbidden(format!("{why:#}"))),
+        }
     }
 
     /// Where names under a project's preview domain that no environment holds go (roll previews'

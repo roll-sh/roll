@@ -91,7 +91,7 @@ export type SchemaState = ReturnType<typeof useSchema>;
 export function NosqlDatabaseLoading() {
   return (
     <AppShell crumb="nosql">
-      <Connecting />
+      <Connecting shape="detail" />
     </AppShell>
   );
 }
@@ -134,7 +134,7 @@ export function NosqlDatabase({ id }: { id: string }) {
   if (!all || !info) {
     return (
       <AppShell crumb={crumb}>
-        <Connecting />
+        <Connecting shape="detail" />
       </AppShell>
     );
   }

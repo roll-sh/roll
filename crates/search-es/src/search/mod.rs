@@ -119,8 +119,10 @@ pub struct Target {
     pub security: Option<crate::xpack::security::dls::ReadSecurity>,
     /// The loopback remote a cross-cluster search reads this shard through (`None`: a local
     /// shard). Display only: `idx` keeps the real index, which security and queries on
-    /// `_index` read, as the remote's own shard would.
-    pub cluster: Option<Arc<str>>,
+    /// `_index` read, as the remote's own shard would. Set only by [`loopback_targets`], after
+    /// the loopback's expressions are authorized: a shard read through a loopback is never one
+    /// its reader wasn't checked for ([`Target::remote`] reads it).
+    cluster: Option<Arc<str>>,
 }
 
 impl SearchRequest {
@@ -136,6 +138,11 @@ fn denies_scripts(security: Option<&crate::xpack::security::dls::ReadSecurity>) 
 }
 
 impl Target {
+    /// The loopback remote the shard is read through ([`Target::cluster`]).
+    pub fn remote(&self) -> Option<Arc<str>> {
+        self.cluster.clone()
+    }
+
     /// The index as responses name it: `alias:index` for a loopback remote's shard.
     pub fn shown(&self) -> String {
         match &self.cluster {
@@ -1317,7 +1324,7 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
         None => t.searcher()?,
     };
     let table = t.table();
-    let mut qctx = QueryCtx::new(cluster, st, &t.idx, &table, &searcher, req.now_ms, t.reader()).in_remote(t.cluster.clone());
+    let mut qctx = QueryCtx::new(cluster, st, &t.idx, &table, &searcher, req.now_ms, t.reader()).in_remote(t.remote());
     qctx.shard = t.shard.id;
     qctx.runtime_mappings = src.runtime_mappings.clone();
     qctx.filter = t.filter.clone();
@@ -1451,7 +1458,7 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
         Some(a) => {
             let mut lookup = aggs::Lookup::new(cluster, st, t, &table, &searcher, req.now_ms).with_parent_fields(&src.fields).with_runtime_mappings(src.runtime_mappings.clone());
             if !src.rescore.is_empty() {
-                lookup = lookup.with_rescore(prepare_rescore(&QueryCtx::new(cluster, st, &t.idx, &table, &searcher, req.now_ms, t.reader()).in_remote(t.cluster.clone()), src));
+                lookup = lookup.with_rescore(prepare_rescore(&QueryCtx::new(cluster, st, &t.idx, &table, &searcher, req.now_ms, t.reader()).in_remote(t.remote()), src));
             }
             let max_buckets = st.metadata.cluster_setting("search.max_buckets").and_then(|v| v.parse::<usize>().ok());
             let max_buckets = match req.browser() {
@@ -2806,7 +2813,7 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
     } else {
         let t = &targets[results[0].target];
         let table = t.table();
-        let mut qctx = QueryCtx::new(cluster, &st, &t.idx, &table, &results[0].searcher, req.now_ms, t.reader()).in_remote(t.cluster.clone());
+        let mut qctx = QueryCtx::new(cluster, &st, &t.idx, &table, &results[0].searcher, req.now_ms, t.reader()).in_remote(t.remote());
         // Sorts on the request's runtime fields resolve them here too.
         qctx.runtime_mappings = src.runtime_mappings.clone();
         let b = sort::build(&qctx, &src.sort)?;
@@ -2817,7 +2824,7 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
     } else {
         let t = &targets[results[0].target];
         let table = t.table();
-        let mut qctx = QueryCtx::new(cluster, &st, &t.idx, &table, &results[0].searcher, req.now_ms, t.reader()).in_remote(t.cluster.clone());
+        let mut qctx = QueryCtx::new(cluster, &st, &t.idx, &table, &results[0].searcher, req.now_ms, t.reader()).in_remote(t.remote());
         // Sorts on the request's runtime fields resolve them here too.
         qctx.runtime_mappings = src.runtime_mappings.clone();
         sort::build(&qctx, &src.sort)?.formats
@@ -2838,7 +2845,7 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
                 return f.clone();
             }
             let table = t.table();
-            let mut qctx = QueryCtx::new(cluster, &st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.cluster.clone());
+            let mut qctx = QueryCtx::new(cluster, &st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.remote());
             // Sorts on the request's runtime fields resolve them here too.
             qctx.runtime_mappings = src.runtime_mappings.clone();
             let f = sort::build(&qctx, &src.sort).ok().map(|b| Arc::new(b.formats));
@@ -3427,7 +3434,7 @@ fn render_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t: &Tar
         spec.semantic = crate::xpack::inference::highlight::probes(src.query.as_ref());
         // The stored fields read at the top serve the highlighter too.
         let source = crate::fetch::source_bytes(&stored).map(crate::fetch::parse_source).transpose()?;
-        let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.cluster.clone());
+        let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.remote());
         let id = m.get("_id").and_then(Value::as_str).unwrap_or_default().to_string();
         let mut out = highlight::highlight_hit(&qctx, &spec, &r.query, source.as_ref(), &id, &r.searcher, Some(h.doc), Some(&stored), Some(&r.match_weights))?;
         // Percolated documents are highlighted with the stored query that matched them.
@@ -3467,7 +3474,7 @@ fn render_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t: &Tar
     if explain {
         let mut e = r.searcher.explain(&r.query, h.doc).map_err(crate::engine::convert::index_error)?;
         if !r.rescored.is_empty() {
-            let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.cluster.clone());
+            let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.remote());
             e = explain_rescored(&qctx, &r.searcher, src, &r.rescored, h.doc, e)?;
         }
         m.insert("_explanation".into(), explanation_json(&e));
@@ -3475,7 +3482,7 @@ fn render_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t: &Tar
     if !r.inner_hits.is_empty() {
         let stored = r.searcher.stored(h.doc).map_err(crate::engine::convert::index_error)?;
         let source = crate::fetch::source_bytes(&stored).map(crate::fetch::parse_source).transpose()?;
-        let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.cluster.clone());
+        let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.remote());
         let mut ih = inner::render(&qctx, t, r, h.doc, &hits::stored_id(&stored).unwrap_or_default(), source.as_ref(), vectors_kept(req).as_deref(), req.total_as_int)?;
         // `stored_fields: _none_` reaches nested inner hits (their sub-context reads the
         // search's stored fields context): they print no `_id` either.
@@ -3628,7 +3635,7 @@ fn complete_top_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t
         if let Some(root) = root {
             let stored = r.searcher.stored(root).map_err(crate::engine::convert::index_error)?;
             let source = crate::fetch::source_bytes(&stored).map(crate::fetch::parse_source).transpose()?;
-            let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.cluster.clone());
+            let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.remote());
             let id = m.get("_id").and_then(Value::as_str).unwrap_or_default().to_string();
             let out = highlight::highlight_hit(&qctx, &spec, &r.query, source.as_ref(), &id, &r.searcher, Some(root), Some(&stored), Some(&r.match_weights))?;
             if !out.is_empty() {
@@ -3670,7 +3677,7 @@ fn complete_top_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t
     if !nested && !r.inner_hits.is_empty() {
         let stored = r.searcher.stored(doc).map_err(crate::engine::convert::index_error)?;
         let source = crate::fetch::source_bytes(&stored).map(crate::fetch::parse_source).transpose()?;
-        let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.cluster.clone());
+        let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.remote());
         m.insert("inner_hits".into(), inner::render(&qctx, t, r, doc, &hits::stored_id(&stored).unwrap_or_default(), source.as_ref(), vectors_kept(req).as_deref(), req.total_as_int)?);
     }
     Ok(())
@@ -4490,13 +4497,28 @@ fn ccs_targets(ctx: &Ctx, st: &ClusterState, req: &SearchRequest, plan: &crate::
         out.extend(shard_targets(cluster, st, &r)?);
     }
     for (alias, exprs) in &plan.remote {
-        let mut r = req.clone();
-        r.indices = crate::xpack::security::authorize_loopback(ctx, st, alias, exprs.clone(), &req.opts)?;
-        let alias: Arc<str> = Arc::from(alias.as_str());
-        for mut t in shard_targets(cluster, st, &r)? {
-            t.cluster = Some(alias.clone());
-            out.push(t);
-        }
+        out.extend(loopback_targets(ctx, st, req, alias, exprs)?);
+    }
+    Ok(out)
+}
+
+/// Loopback remote `alias`'s shards for expressions `exprs`: authorized first, as the request's
+/// own action, on the state they are resolved with
+/// ([`crate::xpack::security::authorize_loopback`]). The only place a target gets its
+/// [`Target::cluster`].
+fn loopback_targets(ctx: &Ctx, st: &ClusterState, req: &SearchRequest, alias: &str, exprs: &[String]) -> EsResult<Vec<Target>> {
+    // `_search/template` and `_rank_eval` are authorized as their own actions (as the request's
+    // own check authorizes their local indices); every other search as a search.
+    let action = match ctx.api.name() {
+        api @ ("search_template" | "rank_eval") => crate::xpack::security::privileges::action_of(api).1,
+        _ => "indices:data/read/search".to_string(),
+    };
+    let mut r = req.clone();
+    r.indices = crate::xpack::security::authorize_loopback(ctx, st, alias, &action, exprs.to_vec(), &req.opts)?;
+    let alias: Arc<str> = Arc::from(alias);
+    let mut out = shard_targets(ctx.cluster, st, &r)?;
+    for t in &mut out {
+        t.cluster = Some(alias.clone());
     }
     Ok(out)
 }
@@ -4851,7 +4873,7 @@ fn complete_completion_options(cluster: &Cluster, st: &ClusterState, req: &Searc
                 let table = t.table();
                 let stored = r.searcher.stored(doc).map_err(crate::engine::convert::index_error)?;
                 let source = crate::fetch::source_bytes(&stored).map(crate::fetch::parse_source).transpose()?;
-                let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.cluster.clone());
+                let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.remote());
                 if let Some(hl) = &src.highlight {
                     let spec = match &mut spec {
                         Some(s) => s,
@@ -5015,7 +5037,7 @@ pub fn count(ctx: &Ctx) -> EsResult<Reply> {
         let r = (|| -> EsResult<u64> {
             let searcher = t.searcher()?;
             let table = t.table();
-            let qctx = QueryCtx::new(ctx.cluster, &st, &t.idx, &table, &searcher, ctx.now_ms, t.reader()).in_remote(t.cluster.clone());
+            let qctx = QueryCtx::new(ctx.cluster, &st, &t.idx, &table, &searcher, ctx.now_ms, t.reader()).in_remote(t.remote());
             check_inner_hit_names(&req.source)?;
             let q = shard_query(&qctx, t, &req.source).map_err(|e| query::shard_exception(&t.idx, e))?;
             match (req.source.min_score, req.source.terminate_after) {

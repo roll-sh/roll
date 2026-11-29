@@ -1588,22 +1588,21 @@ fn narrow_exprs(
 /// A loopback remote's expressions (`alias`'s group in [`crate::remote::plan`]), authorized
 /// where the search plans them, on the state `st` it plans with: they read this cluster's own
 /// indices, so as local names (never as the literal `alias:index` a pattern like `lo*` would
-/// match). Elasticsearch's principals get them narrowed to what they may read, as [`narrow`]
-/// narrows a request; OpenSearch's must be allowed every index they name ([`check_all`]), and a
+/// match), as `action` (the request's own). Elasticsearch's principals get them narrowed to
+/// what they may read, as [`narrow`] narrows a request; OpenSearch's must be allowed every index they name ([`check_all`]), and a
 /// linked cluster's user may name none (it would read past the link's ceiling).
-pub fn authorize_loopback(ctx: &Ctx, st: &crate::meta::ClusterState, alias: &str, exprs: Vec<String>, opts: &crate::meta::resolve::IndicesOptions) -> EsResult<Vec<String>> {
-    const SEARCH: &str = "indices:data/read/search";
+pub fn authorize_loopback(ctx: &Ctx, st: &crate::meta::ClusterState, alias: &str, action: &str, exprs: Vec<String>, opts: &crate::meta::resolve::IndicesOptions) -> EsResult<Vec<String>> {
     let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser()) else { return Ok(exprs) };
     let eff = effective(&file_roles(ctx.cluster), st, p);
     if let Some(id) = p.os() {
         if id.link.is_some() {
-            return Err(denied(p, SEARCH, Some(&[format!("{alias}:")])));
+            return Err(denied(p, action, Some(&[format!("{alias}:")])));
         }
         let names = group_names(ctx, st, &exprs, opts)?;
-        return if names.iter().all(|n| eff.allows_index(SEARCH, n)) { Ok(exprs) } else { Err(denied(p, SEARCH, Some(&names))) };
+        return if names.iter().all(|n| eff.allows_index(action, n)) { Ok(exprs) } else { Err(denied(p, action, Some(&names))) };
     }
     let ignore_unavailable = opts.ignore_unavailable && crate::xpack::internal::caller().is_none();
-    Ok(narrow_local(ctx, st, p, &eff, SEARCH, exprs.clone(), opts, ignore_unavailable)?.unwrap_or(exprs))
+    Ok(narrow_local(ctx, st, p, &eff, action, exprs.clone(), opts, ignore_unavailable)?.unwrap_or(exprs))
 }
 
 /// [`narrow_exprs`] on local expressions (a loopback's group, as local names), resolved on `st`.

@@ -268,7 +268,11 @@ token to its environments). roll's workspace: `workspace.event` (who holds a rol
 changed: members added, removed, deactivated or given another role, a group's role set or removed,
 invites sent, accepted or revoked; never a token or code; `GET
 /v1/workspace/projects/{project}/events`, tied to `workspace_list_members`, so whoever sees the
-project's members). A type whose route names a resource takes it as a required argument
+project's members). roll tasks: `tasks.event` (every event in tasks' log, in the order stored: those
+sent to it and its own `roll/function.finished`, `roll/function.failed` and `roll/function.canceled`, a background run
+that ended, failed or was cancelled; filter with `kinds`, as `roll/function.failed` or `roll/function.*`; `GET
+/v1/tasks/events?after=`, tasks' sequenced log that skips none (#1346), tied to
+`tasks_list_events`, and it waits there, so an event arrives as it's stored). A type whose route names a resource takes it as a required argument
 (`owner` and `repo` for `code.landed`, `project` for `secrets.event` and `workspace.event`),
 filled into the feed's path. All three of the SEP's delivery modes:
 poll (`events/poll`), push (`events/stream`) and webhook (`events/subscribe`, `events/unsubscribe`), below. An event type is a
@@ -1281,6 +1285,11 @@ previews are listed once those products are on.
 | `search_slowlog` | A cluster's slowest recent requests. | `GET /v1/search/clusters/{id}/slowlog` |
 | `search_audit` | A cluster's security audit log (failed logins, access denials, changes to users, roles and keys; never a secret). | `GET /v1/search/clusters/{id}/audit` |
 | `search_analytics` | What a cluster's users search for: top queries, queries with no results, click-through (indices that opt in). | `GET /v1/search/clusters/{id}/analytics` |
+| `search_list_saved_searches` | A cluster's saved Discover searches: name, view, language, who saved and changed it. | `GET /v1/search/clusters/{cluster}/saved-searches` |
+| `search_get_saved_search` | One saved Discover search. | `GET /v1/search/clusters/{cluster}/saved-searches/{search}` |
+| `search_save_search` | Save a view under a name (at most 200 a cluster). | `POST /v1/search/clusters/{cluster}/saved-searches` |
+| `search_update_saved_search` | Rename a saved search or replace its view (destructive). | `PUT /v1/search/clusters/{cluster}/saved-searches/{search}` |
+| `search_delete_saved_search` | Delete a saved search. | `DELETE /v1/search/clusters/{cluster}/saved-searches/{search}` |
 | `search_suggestions` | An index's query suggestions from its search analytics: settings, last build, heaviest suggestions. | `GET /v1/search/clusters/{cluster}/indices/{index}/suggestions` |
 | `search_rebuild_suggestions` | Rebuild an index's suggestions index from its analytics now (write). | `POST /v1/search/clusters/{cluster}/indices/{index}/suggestions/rebuild` |
 | `search_usage` | A cluster's metering and cost against Elastic Cloud and Amazon OpenSearch. | `GET /v1/search/clusters/{cluster}/usage` |
@@ -1481,6 +1490,7 @@ previews are listed once those products are on.
 | `apps_rotate_config` | A new read token for an environment's runtime config (the old one reads until a redeploy). | `POST /v1/apps/services/{service}/environments/{env}/config/rotate` |
 | `apps_traces` | Recent traces (root span, duration, failures); `min_ms` keeps the slow ones. | `GET /v1/apps/services/{service}/environments/{env}/traces` |
 | `apps_get_trace` | One trace's spans, in start order. | `GET /v1/apps/services/{service}/environments/{env}/traces/{trace}` |
+| `apps_profiles` | The merged CPU or heap profile (`run.profiling`), as a flamegraph tree, by deployment. | `GET /v1/apps/services/{service}/environments/{env}/profiles` |
 | `apps_app_metrics` | The app's own OpenTelemetry metrics, as series. | `GET /v1/apps/services/{service}/environments/{env}/app-metrics` |
 | `apps_analytics` | Page views, visitors, top pages, referrers, countries. | `GET /v1/apps/services/{service}/environments/{env}/analytics` |
 | `apps_vitals` | What visitors' browsers measured on an environment's pages: Web Vitals p75s, rated, overall and per route. | `GET /v1/apps/services/{service}/environments/{env}/vitals` |
@@ -1497,7 +1507,7 @@ previews are listed once those products are on.
 | `apps_silence_alerts` | Quiet an environment's alerts until a time (events kept, resolves still sent). | `POST /v1/apps/services/{id}/environments/{env}/silences` |
 | `apps_end_silence` | End an alert silence early. | `DELETE /v1/apps/services/{id}/environments/{env}/silences/{sid}` |
 | `apps_claim_domain` | Take a hostname another environment holds by proving it with a TXT record. | `POST /v1/apps/services/{id}/environments/{env}/domains/{host}/claim` |
-| `apps_configure_domain` | Write a custom domain's records at the customer's Cloudflare with their token (a `roll://` reference), then check it. | `POST /v1/apps/services/{id}/environments/{env}/domains/{host}/configure` |
+| `apps_configure_domain` | Write a custom domain's records at the customer's DNS provider, then check it: Cloudflare or DigitalOcean with their token (a `roll://` reference), Route 53 or Cloud DNS with no key (roll's issuer). | `POST /v1/apps/services/{id}/environments/{env}/domains/{host}/configure` |
 | `apps_verify_domain` | Check a custom domain's DNS now. | `POST /v1/apps/services/{id}/environments/{env}/domains/{host}/verify` |
 | `apps_list_backups` | An environment's volume backups. | `GET /v1/apps/services/{id}/environments/{env}/volume/backups` |
 | `apps_backup_volume` | Back up a volume now. | `POST /v1/apps/services/{id}/environments/{env}/volume/backups` |
@@ -1683,9 +1693,11 @@ From a 2026-11-26 comparison (the spec's anniversary post, Claude's connector do
    from roll-workspace's per-project log, #813), and fair shares on one clock (#760). Next as products add a
    readable log after a cursor: storage's notifications are a delivery outbox (rows exist only for
    a configured destination and go once delivered), so a feed needs a per-bucket log in storage
-   first; search's cluster health and previews' notes are their threads' routes to add; roll
-   tasks' runs ("a background job failed") need a run-finished log in tasks' stores (each backend),
-   which no thread owns yet: `GET /v1/tasks/runs` pages newest first and can't be followed.
+   first; search's cluster health and previews' notes are their threads' routes to add. roll
+   tasks' runs ("a background job failed"): decided, this thread added the sequence to tasks' own
+   event log, which already holds `roll/function.failed` and `roll/function.finished`
+   (`GET /v1/tasks/events?after=&limit=`, read forward after a cursor with no event skipped, on
+   each backend: SQLite, the log store, DynamoDB); the `tasks.event` feed follows on it.
 8. **`search` and `fetch` (ChatGPT's deep research).** Changes, work items (#745) and files by
    content across repos (#755: each repo on its owner's index, `skipped` said; a killed owner's
    repos come back skipped in time, #758). Next: preview notes once previews has a

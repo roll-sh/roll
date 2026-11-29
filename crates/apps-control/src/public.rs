@@ -25,6 +25,10 @@ pub fn router(apps: Arc<Apps>) -> axum::Router {
             if req.uri().path().starts_with(OTLP) {
                 return otlp(apps, req).await;
             }
+            // Profiles from an environment's instances (`run.profiling`), with its token.
+            if req.uri().path().starts_with(crate::profiles::PATH) {
+                return crate::profiles::serve(apps, req).await;
+            }
             // An environment's runtime config, read by its instances with its token.
             if req.uri().path().starts_with(CONFIG) {
                 return runtime_config(apps, req).await;
@@ -244,6 +248,12 @@ async fn oidc_token(apps: Arc<Apps>, req: Request) -> Response {
     // instance gets one, or any service could sign a call to another's.
     if apps.roll_audience(&aud) {
         return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({ "error": format!("{aud} is on roll's apps domain: its pushes and scheduled calls are signed for it, and no instance may be") }))).into_response();
+    }
+    // The audience of roll writing a domain's records at Route 53 and Cloud DNS (`…/configure`)
+    // is roll's alone: a role or a pool's provider that trusts it trusts a person's call there,
+    // never the app's own code. In any case: a trust that compares it loosely isn't opened either.
+    if aud.eq_ignore_ascii_case(crate::dns::DNS_AUDIENCE) {
+        return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({ "error": format!("{aud} is the audience roll writes a domain's records with: no instance may have it") }))).into_response();
     }
     let (jwt, until) = match apps.service_token(&project, id, env, &aud).await {
         Ok(Some(t)) => t,

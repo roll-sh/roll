@@ -339,7 +339,8 @@ async fn writes_are_replayed_on_copies_of_both_previews_data() {
     assert!(removed.contains(&(p.id.clone(), run.clone())) && removed.contains(&(main.id.clone(), run.clone())), "{removed:?}");
     let live: Vec<String> = e.pg.branches.lock().iter().chain(e.redis.branches.lock().iter()).cloned().collect();
     assert!(before.iter().all(|b| live.contains(b)), "{live:?}");
-    assert!(!live.iter().any(|b| b.contains("-w")), "the copies are gone: {live:?}");
+    // A copy ends `-w` (or `-wm` for main's); a preview's own id may hold `-w` anywhere else.
+    assert!(!live.iter().any(|b| b.ends_with("-w") || b.ends_with("-wm")), "the copies are gone: {live:?}");
     // A fork's preview is refused: its code never takes a write.
     e.engine.store.update(&p.id, |r| r.trusted = false).unwrap();
     assert!(matches!(e.engine.replay(&p.id, "ada").await, Err(roll_previews::Error::Conflict(_))));
@@ -1863,6 +1864,15 @@ async fn a_note_becomes_a_work_item_once() {
     assert!(body.contains("on a phone") && body.contains("/cart") && body.contains("button.pay"), "{body}");
     assert!(e.code.comments.lock().iter().any(|(c, b, _, _)| c == "chg_nw" && b.contains(&format!("work item #{}", w.number))), "said on the change");
     assert_eq!(e.engine.open_notes(&p.id).await.unwrap()[0].work.as_ref(), Some(&w), "shown with the note");
+    // Its item closed by the team (code-control's `github.rs::a_notes_issue_closed_by_the_team_resolves_it`
+    // decides who counts): resolved by roll, said once, never again.
+    e.engine.pass().await.unwrap();
+    assert_eq!(e.engine.open_notes(&p.id).await.unwrap().len(), 1, "open until its item closes");
+    e.code.closed.lock().insert(w.number, format!("work item #{}", w.number));
+    e.engine.pass().await.unwrap();
+    e.engine.pass().await.unwrap();
+    assert!(e.engine.open_notes(&p.id).await.unwrap().is_empty(), "resolved by its fix");
+    assert_eq!(*e.code.said.lock(), [("chg_nw".to_string(), format!("**Reply on the preview** · `rv_n1`\n\nResolved by roll: work item #{} closed.", w.number))], "said once, by roll");
     // A token that may write previews but not the repo's code makes none: it's roll code's.
     use tower::ServiceExt;
     let mut req = axum::http::Request::post(format!("/v1/previews/{}/notes/rv_n1/work", p.id)).body(axum::body::Body::empty()).unwrap();
