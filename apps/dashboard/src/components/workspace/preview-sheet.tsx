@@ -184,7 +184,7 @@ export function PreviewSheet({
             )}
             {resolve && p.change && (
               <div className="mb-3">
-                <NoteThread previewId={p.id} change={p.change} review={resolve} where={p} onDone={onFeedbackPosted} />
+                <NoteThread key={resolve} previewId={p.id} change={p.change} review={resolve} where={p} onDone={onFeedbackPosted} />
               </div>
             )}
             {reviewPage !== undefined && <PageFromReview p={p} page={reviewPage} busy={busy} gone={gone} run={run} />}

@@ -2213,6 +2213,44 @@ land on the change.
   anything), and a public preview's signed link to its crop (`screenshot.png?note=<id>`, a
   signature of its own per note, as the screenshot's). Resolved ones drop out on the comment's
   next update. `the_pages_notes_are_listed_as_plain_words`.
+- Open notes across a project (Vercel's comments inbox, and its count on each deployment): a
+  team with ten open previews sees which ones hold feedback nobody has answered, without opening
+  each.
+  - **The count.** Each row of `GET /v1/previews` says `notes: {open, unanswered}` when its
+    preview has any: the notes nobody has resolved, and how many of those nobody but their author
+    has said anything under. `?notes=open` keeps the previews with any, `?notes=unanswered` those
+    with one that waits.
+  - **One read, not one per preview.** The list reads its rows' notes together: one query of roll
+    code's reviews for all their changes (`Db::preview_note_reviews`: comment reviews that start
+    as a note or a reply, not dismissed; 200 changes a query) and one of what previews keeps as
+    resolved (`Engine::open_notes_in`). A preview's own `GET …/notes` reads through the same two.
+  - **The project's notes.** `GET /v1/previews/projects/{project}/notes` lists them across the
+    project's previews, newest first, a page at a time (50, at most 100; `next` is the `after` of
+    the page that follows). Each note names its preview, that preview's title, its change, repo
+    and number, and says `unanswered`. `?state=unanswered` keeps those. A preview being deleted
+    has none, and neither has a branch's (no change to hold them).
+  - **Who reads what.** A note is its preview's. A signed-in person gets the notes of the
+    projects they're a member of (another's project is a 404, as every project route is), and
+    within one only the previews their role reads. A token gets the notes of the previews its
+    grant reads: one that names two of a project's previews sees those two's notes and no
+    others. The handler narrows by the gate's own decision before it pages (`roll_auth::Reach`
+    for a person, the token's `Grant` otherwise), and the catalogue filters the answer by each
+    note's `preview` too.
+  - **Outside words.** A guest's note is `outside`, as in `GET …/notes`. So is every note on a
+    fork's preview, replies too, whoever left it: its page's code chose the path and the
+    element's selector, and its title is its author's. roll MCP's lockdown withholds them
+    (`previews_project_notes`), and the dashboard shows them as text with an "outside the team"
+    tag.
+  - **Where.** The Previews tab's rows say `2 notes`, in the accent only while one has no answer
+    yet; "Has notes" filters the list, and a note nobody answered counts for "Needs you". The
+    tab's **Notes** button (with the project's count) shows the project's open notes in the
+    list's place (`?view=notes`), All open or Unanswered. Pressing one opens its preview's sheet
+    with that note's thread, to reply or resolve; a resolve there reads the notes and the counts
+    again. `roll preview ls --notes [unanswered]` and `roll preview notes --project <project>
+    [--unanswered]` from a terminal; `previews_list` (`notes`) and `previews_project_notes` in
+    roll MCP.
+
+  `a_projects_open_notes_across_its_previews`.
 - A note is a thread (Vercel Comments' replies): its Reply opens roll (`?fb_reply=<review id>`)
   on the same view, the note with its replies, a reply box and Resolve. A reply is a `comment`
   review on the change starting "**Reply on the preview** · `<the note's id>`"
@@ -2313,7 +2351,7 @@ previews in it), the operator and admins see every project.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/previews?project=&state=` | | `Preview[]`, newest first, light (`Preview::light`): every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
+| `GET /v1/previews?project=&state=&notes=` | | `Preview[]`, newest first, light (`Preview::light`): each with `notes: {open, unanswered}` when it has open notes (counted for all rows in one read; `notes=open`: only those with any, `notes=unanswered`: only those with one nobody answered; 400 for another word), and every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
 | `POST /v1/previews` | `{project, repo, branch? , change?}` | 201 `Preview` (or 200 with the project's existing one). 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
 | `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head. Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
 | `GET /v1/previews/{id}` | | `Preview` |
@@ -2379,6 +2417,7 @@ previews in it), the operator and admins see every project.
 | `GET /v1/previews/projects/{project}/settings` | | `Settings`; `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, for every caller |
 | `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial) | `Settings`, `replay_login.body` masked as the GET's. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, and for a pasted value with no `ROLL_SECRET_KEY`; 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too) |
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
+| `GET /v1/previews/projects/{project}/notes?state=&limit=&after=` | | `{notes: ProjectNote[], next}`: the open notes across the project's previews, newest first: `state` `open` (the default) or `unanswered` (nobody but its author has said anything under it); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectNote = {id, path, selector, note, by, at, replies: [{id, note, by, at, outside?}], crop, crop_as?, crop_own?, work?: {number, url}, outside?, unanswered, preview, title, change, repo, number, github_pr}`: a note as `GET …/{id}/notes` lists it (without `requests`), with its preview's id and title and what it previews. `outside` on a guest's note, and on every note and reply of a fork's preview. Only the previews the caller reads: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each note its `preview`'s). A preview being deleted has none |
 | `GET /v1/previews/projects/{project}/usage` | | `{previews, sleeping_usd_month, active_usd_hour, month_to_date_usd, bytes, spent_usd_month, max_usd_month}` |
 | `GET /v1/previews/projects/{project}/bypass` | | `{enabled, created_at, header}` (never the secret) |
 | `POST /v1/previews/projects/{project}/bypass` | | 201 `{enabled, created_at, header, secret}`: a new secret, shown only here; the old one stops working |
@@ -2450,6 +2489,7 @@ type Preview = {
   regressions_compared?: boolean;     // compared with main's preview at its head (errors; routes too with traces)
   timeline?: { head: string; started_at: number; steps: { step: "data" | "copies" | "setup" | "deploy" | "checks" | "ready"; at: number }[] };
                                       // how its head came up: each step once, when it first finished
+  notes?: { open: number; unanswered: number }; // its open notes, counted: only on a list's rows (GET /v1/previews), and only with any; unanswered: nobody but the note's author has said anything under it
   intercepted?: { keys: { key: string; hosts: string[] }[]; swapped: number; refused: number;
                   on_apps?: { requests: number; swapped: number; refused?: string[] } };
                                       // keys it holds as placeholders, and what egress proxies swapped or refused
@@ -3135,10 +3175,12 @@ type Settings = {
     so a project that turns private takes its old comments' images down at once.
     It wakes the service once per push, so it's off by default.
 - **Dashboard**: a Previews tab on each project, with the list (a filter once there are four or
-  more: every word against title, branch, slug, repo or `#number`, and All, Needs you, Failed,
-  Awake, Asleep with their counts; `lib/preview-filter.ts`), status, cost, how many errors
-  its services wrote in the last hour, logs, and open, sleep, wake, reset and delete
-  actions. A preview's sheet has its Overview, Activity, Logs (live while a service runs; a filter
+  more: every word against title, branch, slug, repo or `#number`, and All, Needs you, Has notes,
+  Failed, Awake, Asleep with their counts; `lib/preview-filter.ts`), status, cost, how many errors
+  its services wrote in the last hour, how many notes are open on its pages (in the accent while
+  one has no answer), logs, and open, sleep, wake, reset and delete actions. Its Notes button
+  shows the project's open notes in the list's place (`components/workspace/preview-notes.tsx`),
+  each opening its preview's sheet at that note's thread. A preview's sheet has its Overview, Activity, Logs (live while a service runs; a filter
   box, text or `/regex/`, and "Problems only", warnings and worse read as roll apps reads a line's
   level, `lib/preview-logs.ts`; "stderr" while it follows, the lines the service wrote there; errors
   in red; all in the browser on the masked lines), Shell
