@@ -6,8 +6,11 @@
 //! - Every message is signed with the key, and every answer is believed only once its TSIG verifies
 //!   (its MAC over the request's, and its time within the fudge). A refusal of the key comes
 //!   unsigned (RFC 8945 §5.3.2), so an unsigned answer is only ever taken as an error.
-//! - One TCP connection per exchange, within [`TIMEOUT`]. An answer over [`MAX_MESSAGE`] bytes is
-//!   refused, and what is read is read as it arrives: the length the server sends only bounds it.
+//! - Each exchange within [`TIMEOUT`], one after another on one TCP connection to a server, kept
+//!   from one exchange to the next (RFC 1035 §4.2.2, RFC 7766 §6.2.1: each message after its
+//!   length, each signed and verified on its own), so a step over many names costs one handshake,
+//!   not one a name. An answer over [`MAX_MESSAGE`] bytes is refused, and what is read is read as
+//!   it arrives: the length the server sends only bounds it.
 //! - The server is the tenant's, so it sets how long each exchange takes: one client's exchanges,
 //!   waits and lookups all spend one budget ([`Rfc2136::with_budget`]: [`CHECK_BUDGET`] for a
 //!   check, [`ORDER_BUDGET`] for an order's DNS work), each exchange within what's left of it, and
@@ -32,6 +35,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 /// The largest message sent or answer read: a TXT name's values or a zone's SOA fit in far less.
 pub const MAX_MESSAGE: usize = 16 * 1024;
@@ -68,6 +72,8 @@ pub struct Rfc2136 {
     spent: Mutex<Duration>,
     /// Resolves the zone's nameservers, to wait for each; none: only the server is waited for.
     nameservers: Option<Resolve>,
+    /// The connection the last exchange left open, and to where ([`Rfc2136::send`]).
+    conn: Mutex<Option<(SocketAddr, TcpStream)>>,
 }
 
 impl std::fmt::Debug for Rfc2136 {
@@ -110,7 +116,7 @@ impl Rfc2136 {
         };
         ensure!(!secret.is_empty(), "RFC 2136: the TSIG secret is empty");
         let signer = TSigner::new(secret.to_vec(), algorithm, absolute(key_name)?, FUDGE).map_err(|e| anyhow!("RFC 2136: TSIG: {e}"))?;
-        Ok(Self { server, zone: absolute(zone)?, signer, pending: Mutex::default(), poll: Duration::from_secs(1), budget: ORDER_BUDGET, spent: Mutex::default(), nameservers: None })
+        Ok(Self { server, zone: absolute(zone)?, signer, pending: Mutex::default(), poll: Duration::from_secs(1), budget: ORDER_BUDGET, spent: Mutex::default(), nameservers: None, conn: Mutex::default() })
     }
 
     /// How often an added value is looked for until it's served.
@@ -208,11 +214,26 @@ impl Rfc2136 {
     /// zone's primary, so it serves them at once unless the update went somewhere else), then
     /// until each of the zone's nameservers does ([`Rfc2136::with_nameservers`]). A nameserver
     /// that hasn't by then fails the order before the CA looks.
+    /// A name added more than once (a name and its wildcard share one) is read once a look for all
+    /// of its values. The connections are closed after: the CA looks next, which takes a while.
     pub async fn settle(&self) -> anyhow::Result<()> {
-        let pending = std::mem::take(&mut *self.pending.lock().unwrap());
-        for (name, value) in &pending {
-            while !self.txt_at(name).await?.contains(value) {
-                ensure!(self.wait().await, "RFC 2136: {} doesn't answer TXT {name} with the added value within roll's {} s", self.server, self.budget.as_secs_f64());
+        let r = self.settle_inner().await;
+        self.hang_up();
+        r
+    }
+
+    async fn settle_inner(&self) -> anyhow::Result<()> {
+        let mut pending: Vec<(Name, Vec<String>)> = vec![];
+        for (name, value) in std::mem::take(&mut *self.pending.lock().unwrap()) {
+            match pending.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, values)) => values.push(value),
+                None => pending.push((name, vec![value])),
+            }
+        }
+        let all = |got: Vec<String>, values: &[String]| values.iter().all(|v| got.contains(v));
+        for (name, values) in &pending {
+            while !all(self.txt_at(name).await?, values) {
+                ensure!(self.wait().await, "RFC 2136: {} doesn't answer TXT {name} with every value added within roll's {} s", self.server, self.budget.as_secs_f64());
             }
         }
         let Some(resolve) = &self.nameservers else { return Ok(()) };
@@ -223,11 +244,11 @@ impl Rfc2136 {
         ensure!(names.len() <= MAX_NAMESERVERS, "RFC 2136: zone {} has {} nameservers, more than roll waits for ({MAX_NAMESERVERS})", self.zone, names.len());
         for host in names {
             let what = format!("find nameserver {host}");
-            let addrs = self.timed(false, &what, &host, async { resolve(host.to_string()).await.with_context(|| format!("RFC 2136: {what}")) }).await?;
+            let mut addrs = self.timed(false, &what, &host, async { resolve(host.to_string()).await.with_context(|| format!("RFC 2136: {what}")) }).await?;
             ensure!(!addrs.is_empty(), "RFC 2136: {what}: it has no address");
-            for (name, value) in &pending {
-                while !self.served_at(&host, &addrs, name).await?.contains(value) {
-                    ensure!(self.wait().await, "RFC 2136: nameserver {host} doesn't serve TXT {name} with the added value within roll's {} s (is the zone transferred to it?)", self.budget.as_secs_f64());
+            for (name, values) in &pending {
+                while !all(self.served_at(&host, &mut addrs, name).await?, values) {
+                    ensure!(self.wait().await, "RFC 2136: nameserver {host} doesn't serve TXT {name} with every value added within roll's {} s (is the zone transferred to it?)", self.budget.as_secs_f64());
                 }
             }
         }
@@ -235,17 +256,19 @@ impl Rfc2136 {
     }
 
     /// `name`'s TXT values as nameserver `host` serves them, unsigned (only ever read for the
-    /// value): from its first address that answers.
-    async fn served_at(&self, host: &Name, addrs: &[SocketAddr], name: &Name) -> anyhow::Result<Vec<String>> {
+    /// value): from its first address that answers, which goes first in `addrs` for the next read.
+    async fn served_at(&self, host: &Name, addrs: &mut [SocketAddr], name: &Name) -> anyhow::Result<Vec<String>> {
         let what = format!("read TXT {name} at nameserver {host}");
         let mut last = None;
-        for &addr in addrs {
+        for i in 0..addrs.len() {
+            let addr = addrs[i];
             let mut m = Message::query();
             m.metadata.recursion_desired = false;
             m.add_query(Query::query(name.clone(), RecordType::TXT));
             let bytes = m.to_vec().map_err(|e| anyhow!("RFC 2136: {what}: {e}"))?;
-            match self.timed(false, &what, addr, async { send(addr, &bytes).await.map_err(|e| anyhow!("RFC 2136: {what}: {addr}: {e}")) }).await {
+            match self.timed(false, &what, addr, async { self.send(addr, &bytes).await.map_err(|e| anyhow!("RFC 2136: {what}: {addr}: {e}")) }).await {
                 Ok(answer) => {
+                    addrs[..=i].rotate_right(1);
                     let parsed = Message::from_vec(&answer).map_err(|e| anyhow!("RFC 2136: {what}: {addr}'s answer doesn't parse: {e}"))?;
                     ensure!(parsed.metadata.id == m.metadata.id && parsed.metadata.message_type == MessageType::Response, "RFC 2136: {what}: {addr} answered another message");
                     let code = parsed.metadata.response_code;
@@ -264,12 +287,18 @@ impl Rfc2136 {
     /// answers the zone's SOA as its authority, and [`PROBE`] added at each name is removed again
     /// (only an update shows an update is allowed: BIND's and Knot's policies are per name). A
     /// probe an earlier check left is the same value, so adding it is nothing and this removes it.
+    /// A name given twice (a name and its wildcard share one) is probed once.
     pub async fn check(&self, records: &[String]) -> anyhow::Result<()> {
         let soa = self.query(&self.zone, RecordType::SOA, "read the zone's SOA", &[ResponseCode::NoError]).await?;
         let has_soa = soa.answers.iter().any(|r| r.name == self.zone && matches!(r.data, RData::SOA(_)));
         ensure!(soa.metadata.authoritative && has_soa, "RFC 2136: {} isn't the authority for zone {}", self.server, self.zone);
+        let mut probed: Vec<Name> = Vec::with_capacity(records.len());
         for name in records {
             let n = self.in_zone(name)?;
+            if probed.contains(&n) {
+                continue;
+            }
+            probed.push(n.clone());
             // Refused: nothing was added. Otherwise the server may have taken it whatever roll heard.
             let added = self.exchange(update_message::append(txt_set(&n, PROBE, TTL), self.zone.clone(), false, false), &format!("add a probe TXT {name}")).await.map(drop);
             if let Err(e) = &added
@@ -305,7 +334,7 @@ impl Rfc2136 {
         let mut verifier = msg.finalize(&self.signer, now).map_err(|e| anyhow!("RFC 2136: {what}: signing: {e}"))?.ok_or_else(|| anyhow!("RFC 2136: {what}: signing gave no verifier"))?;
         let bytes = msg.to_vec().map_err(|e| anyhow!("RFC 2136: {what}: {e}"))?;
         ensure!(bytes.len() <= MAX_MESSAGE, "RFC 2136: {what}: the message is over {MAX_MESSAGE} bytes");
-        let answer = self.timed(removal, what, server, async { send(server, &bytes).await.map_err(|e| anyhow!("RFC 2136: {what}: {server}: {e}")) }).await?;
+        let answer = self.timed(removal, what, server, async { self.send(server, &bytes).await.map_err(|e| anyhow!("RFC 2136: {what}: {server}: {e}")) }).await?;
         let parsed = Message::from_vec(&answer).map_err(|e| anyhow!("RFC 2136: {what}: {server}'s answer doesn't parse: {e}"))?;
         ensure!(parsed.metadata.id == msg.metadata.id && parsed.metadata.message_type == MessageType::Response, "RFC 2136: {what}: {server} answered another message");
         let code = parsed.metadata.response_code;
@@ -343,19 +372,78 @@ fn txt_values(answer: &Message, name: &Name) -> Vec<String> {
         .collect()
 }
 
-/// One exchange over TCP (RFC 1035 §4.2.2: each message after its two-byte length).
-async fn send(server: SocketAddr, bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let mut tcp = tokio::net::TcpStream::connect(server).await?;
-    let mut framed = Vec::with_capacity(bytes.len() + 2);
-    framed.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-    framed.extend_from_slice(bytes);
-    tcp.write_all(&framed).await?;
+/// Why an exchange on a connection failed: `Unanswered`, before any of an answer came (a kept
+/// connection the server closed while it was idle fails so).
+enum Failed {
+    Unanswered(std::io::Error),
+    Other(anyhow::Error),
+}
+
+impl From<Failed> for anyhow::Error {
+    fn from(f: Failed) -> Self {
+        match f {
+            Failed::Unanswered(e) => e.into(),
+            Failed::Other(e) => e,
+        }
+    }
+}
+
+impl Rfc2136 {
+    /// One exchange with `addr` over TCP, on the connection the last exchange with it left open, or
+    /// a new one. A kept connection that fails before any of the answer comes is one the server
+    /// closed (RFC 7766 §6.2.3 lets it, idle), so the message goes once more on a new connection:
+    /// reading, or adding or removing one value, twice is the same as once. A connection is kept
+    /// only once it answered whole; a failed or cancelled exchange closes it, so a late answer is
+    /// never read as the next one's.
+    async fn send(&self, addr: SocketAddr, bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let mut framed = Vec::with_capacity(bytes.len() + 2);
+        framed.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        framed.extend_from_slice(bytes);
+        let kept = self.conn.lock().unwrap().take().filter(|(a, _)| *a == addr).map(|(_, tcp)| tcp);
+        let (mut tcp, answer) = match kept {
+            Some(mut tcp) => match on(&mut tcp, &framed).await {
+                Err(Failed::Unanswered(_)) => {
+                    let mut tcp = TcpStream::connect(addr).await?;
+                    let answer = on(&mut tcp, &framed).await;
+                    (tcp, answer)
+                }
+                answer => (tcp, answer),
+            },
+            None => {
+                let mut tcp = TcpStream::connect(addr).await?;
+                let answer = on(&mut tcp, &framed).await;
+                (tcp, answer)
+            }
+        };
+        let answer = answer?;
+        // Kept only with nothing more to read: bytes no message asked for are never taken as the
+        // next one's answer, and a connection the server closed is not kept.
+        let mut more = [0u8; 1];
+        if matches!(tcp.try_read(&mut more), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock) {
+            *self.conn.lock().unwrap() = Some((addr, tcp));
+        }
+        Ok(answer)
+    }
+
+    /// Close the kept connection.
+    fn hang_up(&self) {
+        drop(self.conn.lock().unwrap().take());
+    }
+}
+
+/// One message and its answer on `tcp` (RFC 1035 §4.2.2: each after its two-byte length).
+async fn on(tcp: &mut TcpStream, framed: &[u8]) -> Result<Vec<u8>, Failed> {
+    tcp.write_all(framed).await.map_err(Failed::Unanswered)?;
     let mut len = [0u8; 2];
-    tcp.read_exact(&mut len).await?;
+    tcp.read_exact(&mut len).await.map_err(Failed::Unanswered)?;
     let len = u16::from_be_bytes(len) as usize;
-    ensure!(len <= MAX_MESSAGE, "an answer over {MAX_MESSAGE} bytes");
+    if len > MAX_MESSAGE {
+        return Err(Failed::Other(anyhow!("an answer over {MAX_MESSAGE} bytes")));
+    }
     let mut out = Vec::new();
-    (&mut tcp).take(len as u64).read_to_end(&mut out).await?;
-    ensure!(out.len() == len, "the answer ended after {} of its {len} bytes", out.len());
+    (&mut *tcp).take(len as u64).read_to_end(&mut out).await.map_err(|e| Failed::Other(e.into()))?;
+    if out.len() != len {
+        return Err(Failed::Other(anyhow!("the answer ended after {} of its {len} bytes", out.len())));
+    }
     Ok(out)
 }
