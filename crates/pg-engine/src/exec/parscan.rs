@@ -714,6 +714,11 @@ impl<F: FillRows> KeyedFill<F> {
     #[inline(never)]
     fn fill_keyed_lazy(&mut self, b: &mut RowBatch, lazy: &mut LazyRows, max: usize) -> Result<()> {
         let KeyedFill { inner, set, at, batch, done, lz } = self;
+        // (A store scan passes a column block's rows of other keys over by its key column,
+        // `Scan::pass_keys`: those never come here.)
+        if !lz.wants() && inner.keyed() {
+            lz.want(set.clone());
+        }
         let set = &**set;
         let target = b.len() + max;
         let mut passed = 0u64;
@@ -728,6 +733,7 @@ impl<F: FillRows> KeyedFill<F> {
                 batch.clear();
                 lz.clear();
                 inner.fill_lazy(batch, lz, FILL)?;
+                passed += lz.take_passed();
                 if batch.is_empty() {
                     *done = true;
                     break;

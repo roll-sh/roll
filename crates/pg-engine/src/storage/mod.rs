@@ -4926,7 +4926,12 @@ impl Scan {
             if !rows.is_empty() {
                 let buf = lazy.buf_of(batch, b);
                 for &r in &rows {
-                    b.at(r as usize, pos);
+                    // (The row after the last one taken: a step, not a restart's walk.)
+                    match r as usize - pos.index() {
+                        0 => {}
+                        1 => b.step(pos),
+                        _ => b.at(r as usize, pos),
+                    }
                     b.push_col(pos, user_key(pos.key()), buf, batch, lazy);
                 }
             }
