@@ -780,8 +780,10 @@ finds that tool held. `GET /v1/mcp/upstreams/{id}` reads it as its caller in the
 connection of the caller's it answers `reachable: false` and why.
 
 **Ending one.** A person ends their own (`DELETE …/connection`); the operator sees who is
-connected and drops one; removing the upstream drops them all. The authorization server is told
-the token is done with (RFC 7009) where it takes that, for the first two. Each connect,
+connected and drops one; someone disabled or deleted has all of theirs dropped (by `offboarding`,
+from roll accounts' outbox: docs/accounts.md, "Offboarding"; a demoted admin keeps theirs);
+removing the upstream drops them all. The authorization server is told the token is done with
+(RFC 7009) where it takes that, for all but the last. Each connect,
 disconnect, drop and `reconnect` is in the audit log (`source=gateway`): the upstream, the
 person, and who did it.
 
@@ -1942,9 +1944,7 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    for admins) and `roll mcp upstream …`; a person's tokens in roll secrets once it has a home
    for a credential that is a person's and no project's (they're sealed in roll-access until
    then, and why is written there); a `roll://` reference as the shared credential once
-   upstreams belong to a workspace project (`bind_ref` needs one); dropping a person's
-   connections when their account is deleted (today they stay sealed and unusable until the
-   operator drops them).
+   upstreams belong to a workspace project (`bind_ref` needs one).
 2. **#1111's forwarded approval: done in #1111 itself** (its head carries `approved_ask =
    outcome == Ask && (!decided_before || approved_before)`, reviewed on the PR); this line drops
    when it lands.

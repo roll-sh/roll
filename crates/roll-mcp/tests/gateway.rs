@@ -131,6 +131,7 @@ impl roll_auth::Sessions for People {
 struct Daemon {
     router: Router,
     people: Arc<People>,
+    gateway: Arc<roll_mcp::gateway::Gateway>,
     /// Every body roll answered.
     said: Mutex<Vec<String>>,
     _dir: tempfile::TempDir,
@@ -162,9 +163,9 @@ impl Daemon {
         let settings = roll_mcp::gateway::Settings { allow_private, seal: Some(Arc::new(TestSeal)), locked: true, live_for: std::time::Duration::ZERO, api_url: API.into(), web_url: WEB.into() };
         let gateway = roll_mcp::gateway::Gateway::new(access.clone(), settings).unwrap();
         let api = roll_access::api::router(access.clone()).merge(roll_mcp::gateway::routes(gateway.clone()));
-        let mcp_config = roll_mcp::Config { api_url: "http://127.0.0.1:7070".into(), web_url: "http://localhost:3000".into(), locked: true, products: Vec::new(), access: Some(access.clone()), inspector: None, gateway: Some(gateway) };
+        let mcp_config = roll_mcp::Config { api_url: "http://127.0.0.1:7070".into(), web_url: "http://localhost:3000".into(), locked: true, products: Vec::new(), access: Some(access.clone()), inspector: None, gateway: Some(gateway.clone()) };
         let mcp = roll_mcp::routes(api.clone().layer(layer()), mcp_config, Vec::new());
-        Daemon { router: api.merge(mcp).layer(layer()), people, said: Default::default(), _dir: dir }
+        Daemon { router: api.merge(mcp).layer(layer()), people, gateway, said: Default::default(), _dir: dir }
     }
 
     async fn send(&self, req: axum::http::request::Builder, body: Option<Value>) -> (StatusCode, Value, HeaderMap) {
@@ -619,8 +620,12 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     assert_eq!(d.http(&alice, Method::POST, &call("search"), Some(json!({}))).await.1["code"], "not_connected");
     assert_eq!(d.http(OPERATOR, Method::DELETE, &format!("/v1/mcp/upstreams/{id}/connections/usr_root"), None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(d.person("usr_root", Method::POST, &call("search"), Some(json!({}))).await.1["code"], "not_connected");
-    // Removing the upstream ends every connection to it.
+    // Someone offboarded (roll accounts' hook): their sign-in ends, and nobody else's.
+    assert!(d.connect(&idp, "usr_alice", "alice").await.contains("mcp_connect=connected"));
     assert!(d.connect(&idp, "usr_bob", "bob").await.contains("mcp_connect=connected"));
+    d.gateway.person_offboarded("usr_alice").await.unwrap();
+    assert!(d.connection("usr_alice").await.is_null() && !d.connection("usr_bob").await.is_null());
+    // Removing the upstream ends every connection to it.
     assert_eq!(d.http(OPERATOR, Method::DELETE, &format!("/v1/mcp/upstreams/{id}"), None).await.0, StatusCode::NO_CONTENT);
     assert!(d.person("usr_bob", Method::GET, "/v1/mcp/upstreams", None).await.1.as_array().unwrap().is_empty());
 
@@ -628,7 +633,7 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     let (_, log) = d.http(OPERATOR, Method::GET, "/v1/access/audit?source=gateway", None).await;
     let happened = |what: &str, user: &str, by: &str| log.as_array().unwrap().iter().any(|e| e["decision"] == what && e["resource"] == id.as_str() && e["args"]["user"] == user && e["args"]["by"] == by);
     assert!(happened("connect", "usr_alice", "usr_alice") && happened("reconnect", "usr_alice", "roll") && happened("disconnect", "usr_alice", "usr_alice"), "{log}");
-    assert!(happened("drop", "usr_root", "operator") && happened("drop", "usr_bob", "operator"), "{log}");
+    assert!(happened("drop", "usr_root", "operator") && happened("drop", "usr_bob", "operator") && happened("drop", "usr_alice", "offboarding"), "{log}");
     // Whose token made each call, in order, and nothing roll answered held one.
     assert_eq!(idp.lock().unwrap().calls, ["alice", "root", "alice", "root", "alice"]);
     let said = d.said.lock().unwrap().join("\n");
