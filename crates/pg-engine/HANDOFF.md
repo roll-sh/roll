@@ -24035,6 +24035,57 @@ lineitem scan still walks 6 million rows' blocks (`Block::run_rows`, 19% of it n
 0.38 G to read its keys' 245,000 entries: a range read of consecutive index keys that costs
 less an entry than `Scan::next_value`'s merge (1,500 instructions) would take most of that.
 
+### Round 19, second candidate: a bitmap index scan's fetched rows decoded for their quals (cand/a354-2, on cand/a354)
+
+The table's item 5: under q05's and q08's customer hash builds (the serial plan's `(nation NL
+region) NL Bitmap Heap Scan on customer by c_nationkey`, which the EXPLAIN doesn't show), the
+bitmap index scan fetches each of the range's rows to check its condition (`scan::bitmap_keys`:
+`customer_c_nationkey_idx`'s 6,000 rows a nation are under 1/32 of the table, so not the dense
+path, and the table is modelled, so the entries alone don't decide them), and `qual_row` decoded
+the whole row for it: eight values, five of them strings (c_name, c_address, c_phone,
+c_mktsegment, c_comment) allocated, checked as UTF-8 and dropped, to compare `c_nationkey`.
+
+**What changed** (`exec/scan.rs`, `qual_row`): a fetched row with no out-of-line value is
+decoded for the quals' columns alone (`decode_table_row_need` with `need::of` the quals, as the
+branch for primary-key rows beside it already does) where reading a row notes nothing
+(`!sizing::tracked`: a table that never stored a datum compressed or out of line;
+`sizing::note_read` returns at once there). A tracked table's rows, rows with out-of-line
+values and quals whose columns aren't known (`need` None) are decoded as before. The quals see
+the same values: they read no other column.
+
+**Measured** (BENCH "Analytic CPU, round 19", n3 against n4; user instructions a run, pairs in
+both orders, every result hash equal, peak anon+shmem 1,604-1,609 MB):
+- plain dist: **q08 1.323 -> 1.263 G (-4.54 / -4.53%), q05 2.706 -> 2.647 G (-2.17 / -2.27%)**,
+  the 22 -0.18 / -0.16%; every other query within its spread, each with both signs over the two
+  pairs (q11 +0.43 / -0.52%, q13 -0.39 / +0.24%, q02 -0.17 / +0.20%, q14 -0.34 / +0.07%).
+- PGO by the rule: n4's own training (`dist-pgo.sh --profile-only`), both arms (pn3b: n3's
+  code; pn4) built from the base's, n3's and n4's trainings merged (staleness 0 of 2,879 hot
+  functions): **q08 1.160 -> 1.105 G (-4.70 / -4.66%), q05 2.371 -> 2.319 G (-2.21 / -2.13%)**,
+  the 22 72.74 -> 72.63 / 72.80 -> 72.62 G (-0.16 / -0.24%); the rest within +-0.14% but
+  three single runs (pn3b's q11 0.652 and q13 3.428 in pair 2, its q14 1.181 in pair 1: each
+  arm's other run of the query is level). `tools/pgo-layout.py diff`: 0 of 300 functions
+  differ.
+- In process (lane A at 6.7-6.8 foreign cores), n3 / n4: point select 30,447.1 / 30,401.9 user
+  instructions an op, `range_scan_100` 378,573.6 / 378,566.0: level (neither reaches
+  `qual_row`: index scans by the primary key; only `bitmap_keys` calls it).
+- `tools/crash-binary.py` seed 1 against n4's plain binary: 7 rounds and the clean shutdown ok
+  (72 s).
+
+**Left** (pn4 PGO against the standing's others): q08 1.105 G is 1.19x PostgreSQL's 0.93 (from
+1.25x), q05 2.32 G 1.37x pgrust's 1.69 (from 1.40x). The customer hash builds are still 20% of
+q08: each row is fetched twice (the bitmap's check, then the heap scan's read of the same key)
+and the check runs through `eval` on a made row. Keeping the fetched rows for the heap scan
+(`KeptRows`, which only primary-key bitmaps use) and checking the quals on the stored bytes
+(`StoredCmps`) would take most of it; PostgreSQL's parallel plan avoids the build altogether
+(13,187 customers fetched by key against a 5-row hash).
+
+**Verification** (`tools/quick-check.sh` with `QC_CHECKED=1` and `parallel_scan`, on
+`7b9d462ec`: cand/a354 and this commit, on origin's `23080970a`): clippy 16 warnings, none new
+in a changed file; 434 tests in 13 binaries, and again `--profile verify-checked`; regress
+51,148 / 51,150, 0 newly differing; isolation 1,647 / 1,648; pg_dump_tap 14,609 passed. No new
+test: golden's and regress's bitmap heap scans of small tables run through this branch (their
+rows and plans unchanged), and every TPC-H result hash is equal.
+
 ## Analytic CPU, round 18: numeric sums of computed numbers exact, LIKE's literal patterns on stored bytes (agent 345)
 
 Round 17 (332) left roll PGO behind the better of pgrust and PostgreSQL 18.6 the most on q02
