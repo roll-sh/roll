@@ -95,6 +95,61 @@ pub(crate) struct Issuing {
     pub keys: crate::crypto::Keyring,
 }
 
+/// What a session of a project's role takes on this server: STS, and roll's issuer for roles that
+/// trust it.
+#[derive(Clone)]
+pub(crate) struct Aws {
+    pub sts: Arc<dyn Sts>,
+    pub issuing: Option<Issuing>,
+}
+
+impl Aws {
+    /// A session of the project's role `id` (`awr_…`) named `roll-<label>`, narrowed by the inline
+    /// session policy `policy` makes from the role's ARN, for STS's shortest 15 minutes. The role
+    /// must be the project's.
+    pub(crate) fn role_session(&self, db: &Db, project: &str, id: &str, label: &str, policy: impl FnOnce(&str) -> Result<String>) -> Result<Session> {
+        let (name, arn, trust): (String, String, String) = db
+            .read(|c| c.query_row("SELECT name, role_arn, COALESCE(trust, 'external_id') FROM aws_roles WHERE id = ? AND project_id = ?", [id, project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional())?
+            .ok_or_else(|| Error::Link(format!("AWS role {id} isn't one of the project's any more")))?;
+        let policy = policy(&arn)?;
+        session(&*self.sts, db, self.issuing.as_ref(), project, &arn, &trust, &session_name(label), 900, Some(&policy)).map_err(|why| Error::Link(format!("AWS didn't let roll assume {name}: {why}")))
+    }
+}
+
+/// The 12-digit account of a role's ARN (checked by [`check_role`] when it was registered).
+pub(crate) fn role_account(arn: &str) -> Option<&str> {
+    arn.split(':').nth(4).filter(|a| a.len() == 12 && a.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// SigV4 for a `POST /` to an AWS service's JSON or query API: the `Authorization` header and
+/// `X-Amz-Date`, signing content-type, host, the date and every header in `extra` (lowercase names,
+/// such as `x-amz-target` and a session's `x-amz-security-token`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sigv4(host: &str, region: &str, service: &str, content_type: &str, extra: &[(&str, &str)], body: &[u8], key_id: &str, secret: &str, now: time::OffsetDateTime) -> (Value, String) {
+    use hmac::{Hmac, Mac};
+    use sha2::{Digest, Sha256};
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let hmac = |k: &[u8], m: &str| {
+        let mut h = <Hmac<Sha256> as Mac>::new_from_slice(k).expect("any key length");
+        h.update(m.as_bytes());
+        h.finalize().into_bytes().to_vec()
+    };
+    let date = format!("{:04}{:02}{:02}", now.year(), now.month() as u8, now.day());
+    let amz = format!("{date}T{:02}{:02}{:02}Z", now.hour(), now.minute(), now.second());
+    let mut headers: Vec<(&str, &str)> = vec![("content-type", content_type), ("host", host), ("x-amz-date", &amz)];
+    headers.extend_from_slice(extra);
+    headers.sort();
+    let signed = headers.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(";");
+    let lines: String = headers.iter().map(|(k, v)| format!("{k}:{}\n", v.trim())).collect();
+    let canonical = format!("POST\n/\n\n{lines}\n{signed}\n{}", hex(&Sha256::digest(body)));
+    let scope = format!("{date}/{region}/{service}/aws4_request");
+    let to_sign = format!("AWS4-HMAC-SHA256\n{amz}\n{scope}\n{}", hex(&Sha256::digest(canonical.as_bytes())));
+    let k = zeroize::Zeroizing::new(format!("AWS4{secret}"));
+    let k = zeroize::Zeroizing::new(hmac(&hmac(&hmac(&hmac(k.as_bytes(), &date), region), service), "aws4_request"));
+    let sig = hex(&hmac(&k, &to_sign));
+    (Value::new(format!("AWS4-HMAC-SHA256 Credential={key_id}/{scope}, SignedHeaders={signed}, Signature={sig}")), amz)
+}
+
 /// A session for `project` as role `arn`, the way the role trusts roll (`policy`: STS's inline
 /// session policy, narrowing it).
 #[allow(clippy::too_many_arguments)]
@@ -360,6 +415,10 @@ impl Secrets {
             if !users.is_empty() {
                 return Err(Error::Conflict("in_use", format!("{name} still rotates the keys of {}: delete those first", users.join(", "))));
             }
+            let cognito: Vec<String> = c.query("SELECT name FROM saas_rotators WHERE project_id = ? AND vendor = 'cognito' AND target LIKE ? ORDER BY name LIMIT 5", params![project, format!("%\"aws_role\":\"{id}\"%")], |r| r.get(0))?;
+            if !cognito.is_empty() {
+                return Err(Error::Conflict("in_use", format!("{name} still rotates the Cognito client secrets of {}: delete those first", cognito.join(", "))));
+            }
             let certs: Vec<String> = c.query("SELECT name FROM public_certs WHERE project_id = ? AND aws_role = ? ORDER BY name LIMIT 5", [project, name.as_str()], |r| r.get(0))?;
             if !certs.is_empty() {
                 return Err(Error::Conflict("in_use", format!("{name} still proves the names of public certificates {} in Route 53: give them another role or key first", certs.join(", "))));
@@ -386,13 +445,18 @@ impl Secrets {
             .read(|c| c.query_row("SELECT id FROM aws_roles WHERE project_id = ? AND name = ?", [project, name], |r| r.get(0)).optional())?
             .ok_or_else(|| Error::BadRequest(format!("the project has no AWS role named {name} (…/aws-roles)")))?;
         self.provider_for(KIND, &id)?;
-        let sts = self.sts.clone().ok_or_else(|| Error::BadRequest("AWS roles aren't on this server".into()))?;
+        let aws = self.aws().ok_or_else(|| Error::BadRequest("AWS roles aren't on this server".into()))?;
         let (arn, trust): (String, String) = self.db.read(|c| c.query_row("SELECT role_arn, COALESCE(trust, 'external_id') FROM aws_roles WHERE id = ?", [&id], |r| Ok((r.get(0)?, r.get(1)?))))?;
+        session(&*aws.sts, &self.db, aws.issuing.as_ref(), project, &arn, &trust, &session_name(label), 900, policy).map_err(|why| Error::Link(format!("AWS didn't let roll assume {name}: {why}")))
+    }
+
+    /// STS and roll's issuer, when AWS roles are on this server.
+    pub(crate) fn aws(&self) -> Option<Aws> {
         let issuing = match (&self.clouds, &self.keys) {
             (Some(c), Ok(keys)) => Some(Issuing { url: c.issuer.clone(), keys: keys.clone() }),
             _ => None,
         };
-        session(&*sts, &self.db, issuing.as_ref(), project, &arn, &trust, &session_name(label), 900, policy).map_err(|why| Error::Link(format!("AWS didn't let roll assume {name}: {why}")))
+        Some(Aws { sts: self.sts.clone()?, issuing })
     }
 
     /// The project's roles, as link targets' (kind, ref).

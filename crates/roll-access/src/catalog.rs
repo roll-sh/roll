@@ -1583,6 +1583,13 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/search/clusters/{id}/audit", "search", R, one(PG, "cluster")),
     // Search analytics: the indices' query text, aggregated; a read of the cluster's data.
     row("GET", "/v1/search/clusters/{id}/analytics", "search", R, one(PG, "cluster")),
+    // Discover's saved searches (views of the cluster, kept in roll's catalogue): reading them is
+    // a read of the cluster, keeping, renaming or removing one a write (no data goes with it).
+    row("GET", "/v1/search/clusters/{id}/saved-searches", "search", R, one(PG, "cluster")),
+    row("POST", "/v1/search/clusters/{id}/saved-searches", "search", W, one(PG, "cluster")),
+    row("GET", "/v1/search/clusters/{id}/saved-searches/{search}", "search", R, one(PG, "cluster")),
+    row("PUT", "/v1/search/clusters/{id}/saved-searches/{search}", "search", W, one(PG, "cluster")),
+    row("DELETE", "/v1/search/clusters/{id}/saved-searches/{search}", "search", W, one(PG, "cluster")),
     // A chat profile's answer (docs/search/rag.md): a read of what the profile retrieves, run as
     // the cluster's owner, answered by the owner's model under the profile's daily token cap.
     // The profile names its index or search application, so it stays the cluster's.
@@ -1988,6 +1995,15 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/services/{id}/restore", "apps", DEPLOY, one(PG, "service")).env(EnvFrom::Fixed("production")),
     // Moving a service to another project: admin on it (and, asked inside, on it there too).
     row("POST", "/v1/apps/services/{id}/move", "apps", ADMIN, one(PG, "service")),
+    // Offering it to another owner's project is its admin's. Accepting is the target project's
+    // admin's, never the service's (its old owner's rule on it would match): rolld resolves a
+    // transfer to the project it's offered to (`apps-transfer`). Either side cancels: its id is
+    // the service's, in both projects (`apps-transfer-sides`).
+    row("POST", "/v1/apps/services/{id}/transfer", "apps", ADMIN, one(PG, "service")),
+    row("GET", "/v1/apps/services/{id}/transfers", "apps", R, one(PG, "service")),
+    row("GET", "/v1/apps/projects/{project}/transfers", "apps", R, one(&["project"], "project")),
+    row("POST", "/v1/apps/transfers/{tid}/accept", "apps", ADMIN, one(&["tid"], "apps-transfer")),
+    row("POST", "/v1/apps/transfers/{tid}/cancel", "apps", ADMIN, one(&["tid"], "apps-transfer-sides")),
     // `variables_from` copies another environment's values into this one: reveal there too.
     // A new heartbeat's ping URL (its token) is in the PUT's answer, once: a credential.
     // Setting or lifting a deploy freeze is admin (lifting one would get past it).
@@ -2136,6 +2152,8 @@ static ROWS: &[Row] = &[
     // Putting a restore point back replaces the data the preview has now, as a reset does.
     row("POST", "/v1/previews/{id}/restore-points/{point}/restore", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     row("POST", "/v1/previews/{id}/rehearse", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    // An earlier push it no longer keeps, started again (its 410 page's button, from roll).
+    row("POST", "/v1/previews/{id}/pushes/{revision}/start", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     // Its recent GETs, and with `replay_writes` its kept writes, asked of it and main's preview
     // again: the writes only on fresh copies of both previews' data, deleted after, so nothing
     // the previews serve from changes: write, as a visit's own write is.

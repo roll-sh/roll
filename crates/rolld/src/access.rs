@@ -86,7 +86,18 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     if let Some(apps) = p.apps {
         // A preview's own (ephemeral) environment is what rules call `preview`, so the "previews
         // only" preset reaches `pv-<id>` and not a hand-named one.
-        r.environment_fn("apps", move |id: &str, env: &str| apps.store.environment(id, env).ok().filter(|e| e.ephemeral).map(|_| "preview".to_string()));
+        let a = apps.clone();
+        r.environment_fn("apps", move |id: &str, env: &str| a.store.environment(id, env).ok().filter(|e| e.ephemeral).map(|_| "preview".to_string()));
+        // A service is in the project apps keeps it in (`services.project`), never where a canvas
+        // card says: a move, or a transfer accepted by another owner, changes who reaches it in
+        // the write that moves it. A deleted one stays its project's, for its restore.
+        let a = apps.clone();
+        r.project_fn("apps", move |id: &str| a.store.service_any(id).ok().map(|(s, _)| s.project));
+        // A transfer's accept is about the project it's offered to (admin there); its cancel
+        // about the service, in the projects on both sides (either side's admin).
+        let a = apps.clone();
+        r.in_projects_fn("apps-transfer", move |tid: &str| a.store.transfer(tid).ok().map(|t| (t.to_project.clone(), vec![t.to_project])));
+        r.in_projects_fn("apps-transfer-sides", move |tid: &str| apps.store.transfer(tid).ok().map(|t| (t.service, vec![t.from_project, t.to_project])));
     }
     r
 }

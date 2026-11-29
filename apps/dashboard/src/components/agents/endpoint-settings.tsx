@@ -20,6 +20,7 @@ import { ago } from "./shared";
 import { cn, Segmented, Select, Switch } from "./ui";
 import { Dialog, useKept } from "./ui/dialog";
 import { useAgents, useAgentsSnapshot } from "./use-agents";
+import { Connecting } from "../ui";
 
 const KINDS: EndpointKind[] = ["cliproxy", "anthropic", "openai", "custom"];
 /** The segmented control's words (the full ones are its tooltips). */
@@ -850,9 +851,7 @@ export function EndpointProfilesSection() {
       </SettingRow>
       {editing === "new" && editor()}
       {profiles === null && api && (
-        <p className="px-3.5 py-3 text-[12.5px] text-subtle">
-          <span className="shimmer">Loading…</span>
-        </p>
+        <div className="px-3.5 py-3 text-[12.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       )}
       {profiles?.length === 0 && editing !== "new" && <p className="px-3.5 py-3 text-[12.5px] text-subtle">No profiles yet. Add one to set the same endpoint on several machines.</p>}
       {(profiles ?? []).map((p) =>

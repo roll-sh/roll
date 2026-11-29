@@ -125,9 +125,9 @@ impl Apps {
         Ok(slot)
     }
 
-    /// Copy between the WebSocket and the shell until either closes or nothing crosses it for
-    /// [`IDLE`].
-    pub async fn bridge_shell(self: Arc<Self>, socket: WebSocket, target: Target, slot: Slot, cols: u16, rows: u16) {
+    /// Copy between the WebSocket and the shell until either closes, nothing crosses it for
+    /// [`IDLE`], or the service goes to another owner (`gone`: its [`Apps::open_stream`]).
+    pub async fn bridge_shell(self: Arc<Self>, socket: WebSocket, target: Target, slot: Slot, (cols, rows): (u16, u16), gone: tokio_util::sync::CancellationToken) {
         let shell = match self.deps.runtime.shell(&target.instance, target.command.as_deref(), cols, rows).await {
             Ok(s) => s,
             Err(e) => {
@@ -190,6 +190,7 @@ impl Apps {
             _ = screen => {}
             _ = keys => {}
             _ = idle => {}
+            _ = gone.cancelled() => {}
         }
         drop((target, slot));
     }

@@ -6,6 +6,7 @@ import { Field, Segmented } from "../redis/shared";
 import { btn, Confirm, danger, input, Panel, panel, primary } from "../ui";
 import { Link } from "@/components/link";
 import { ActivityPanel } from "./activity";
+import { TransferOffer } from "./transfers";
 import { DuplicatePanel } from "./duplicate";
 import { EnvironmentPanel, InstancesPanel } from "./environment";
 import { resourceKey } from "@/lib/workspace-resources";
@@ -1199,6 +1200,7 @@ export function SettingsTab({
         </Anchor>
 
         <Section id="danger" title="Danger zone">
+          <TransferOffer service={service.id} runner={runner} />
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line p-5">
             <p className="text-[13px] text-muted">Move it to another project: its live environments redeploy there; links, routes and roll:// references hold it here until removed.</p>
             <span className="flex gap-2">

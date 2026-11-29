@@ -830,6 +830,78 @@ async fn mcp_search_with_a_project_token() {
     assert!(listed.iter().any(|n| n.starts_with("search_")) && !listed.iter().any(|n| n.starts_with("postgres_") || n == "secrets_list_environments"), "{listed:?}");
 }
 
+/// A service offered to another owner's project (roll apps' transfers), decided by rolld's gate
+/// with apps' real resolvers. Accepting is the target project's admin's alone and cancelling is
+/// either side's (a transfer resolves to its projects), never a stranger's. Once it's accepted the
+/// service is its new project's at the gate, which reads the project apps keeps it in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_transfer_is_decided_by_the_projects_on_each_side() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "apps".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let began = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(began.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let call = |token: &str, method: reqwest::Method, path: String, body: serde_json::Value| {
+        let req = http.request(method, format!("{api}{path}")).bearer_auth(token);
+        let req = if body.is_null() { req } else { req.json(&body) };
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    let made = |answer: (u16, serde_json::Value), field: &str| {
+        assert!(answer.0 < 300, "{answer:?}");
+        answer.1[field].as_str().unwrap_or_else(|| panic!("{answer:?}")).to_string()
+    };
+    // Three people's projects (three owners): the service's, the one it's offered to, a stranger's.
+    // Each has a token with admin on apps in it alone.
+    let mut projects = Vec::new();
+    for (email, name) in [("ada@example.com", "old"), ("bob@example.com", "new"), ("cy@example.com", "other")] {
+        let cookie = sign_in(&http, &api, &home.path().join("outbox"), email).await;
+        let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        let r = http.post(format!("{api}/v1/workspace/projects")).header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", session["csrf"].as_str().unwrap()).json(&serde_json::json!({ "name": name })).send().await.unwrap();
+        let project = made((r.status().as_u16(), r.json().await.unwrap_or_default()), "id");
+        let rules = serde_json::json!([{ "product": "apps", "resources": [{ "project": project }], "actions": { "read": "allow", "admin": "allow" } }]);
+        let token = made(call(TOKEN, reqwest::Method::POST, "/v1/access/tokens".into(), serde_json::json!({ "name": name, "rules": rules })).await, "token");
+        projects.push((project, token));
+    }
+    let [(old, old_token), (new, new_token), (_, stranger)] = &projects[..] else { unreachable!() };
+    let svc = made(call(TOKEN, reqwest::Method::POST, "/v1/apps/services".into(), serde_json::json!({ "project": old, "name": "api", "source": { "kind": "upload" } })).await, "id");
+    let offer = || async { made(call(old_token, reqwest::Method::POST, format!("/v1/apps/services/{svc}/transfer"), serde_json::json!({ "project": new })).await, "id") };
+    let decide = |token: &str, tid: &str, what: &str| {
+        let c = call(token, reqwest::Method::POST, format!("/v1/apps/transfers/{tid}/{what}"), serde_json::json!({}));
+        async move { c.await.0 }
+    };
+    let first = offer().await;
+    assert_eq!(decide(stranger, &first, "accept").await, 403, "a stranger's project accepts nothing");
+    assert_eq!(decide(stranger, &first, "cancel").await, 403, "nor cancels it");
+    assert_eq!(decide(old_token, &first, "accept").await, 403, "its old owner's admin isn't the target's");
+    assert_eq!(decide(old_token, &first, "cancel").await, 200, "the offering side cancels");
+    let second = offer().await;
+    assert_eq!(decide(new_token, &second, "cancel").await, 200, "the receiving side declines");
+    let third = offer().await;
+    assert_eq!(decide(new_token, &third, "accept").await, 200, "the target project's admin accepts");
+    // It's the new project's from the accept's write: its old project's token has lost it.
+    let read = |token: &str| {
+        let c = call(token, reqwest::Method::GET, format!("/v1/apps/services/{svc}"), serde_json::Value::Null);
+        async move { c.await.0 }
+    };
+    assert_eq!((read(old_token).await, read(new_token).await), (403, 200));
+}
+
 /// A search cluster homed in a project its owner doesn't manage, with no hand-over ever decided for
 /// it (as a person's token could make one before members: a create in someone else's project), is
 /// never handed to that project: at start its home is dropped and the cluster stays its owner's;

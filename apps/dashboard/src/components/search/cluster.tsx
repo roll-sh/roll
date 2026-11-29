@@ -958,7 +958,7 @@ function UsageTab({ cluster, info }: { cluster: SearchCluster; info: SearchInfo 
                 </tbody>
               </table>
             ) : (
-              <p className="text-[13px] text-subtle">Loading…</p>
+              <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
             )}
           </div>
         </Panel>

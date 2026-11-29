@@ -26,6 +26,7 @@ import { UpstreamEditor, UpstreamItem } from "./upstreams";
 import { UsageCharts } from "./usage";
 import { Addresses, GatewaySetup, type Address } from "./wizard";
 import { useEscapeLayer } from "../escape-layers";
+import { Connecting } from "../../ui";
 
 const TERMS = ["gateway", "model gateway", "proxy", "cliproxy", "litellm", "upstream", "api key", "failover", "route", "alias", "usage", "cost", "log", "anthropic", "openai", "bedrock", "vertex", "azure", "openrouter"];
 
@@ -60,9 +61,7 @@ export function GatewaySection() {
         <SettingRow s={{ ...GATEWAY_SETTINGS.gateway, description: "Sign in to roll to set up a gateway." }} shownFor={GATEWAY_SETTING_IDS} />
       ) : plan === undefined ? (
         <SettingRow s={GATEWAY_SETTINGS.gateway} shownFor={GATEWAY_SETTING_IDS}>
-          <p className="mt-2 text-[12.5px] text-subtle">
-            <span className="shimmer">Loading…</span>
-          </p>
+          <div className="mt-2 text-[12.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
         </SettingRow>
       ) : plan === null ? (
         <SettingRow

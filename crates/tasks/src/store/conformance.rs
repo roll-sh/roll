@@ -50,6 +50,7 @@ pub async fn run(s: Arc<dyn Store>) {
     docs(&*s, &suffix).await;
     runs(&*s, &suffix).await;
     events_and_waits(&*s, &suffix).await;
+    event_log(std::slice::from_ref(&s), &suffix).await;
     usage(&*s).await;
 }
 
@@ -386,6 +387,80 @@ async fn events_and_waits(s: &dyn Store, sfx: &str) {
     assert!(s.waits(&name, Some("data.id=\"8\"")).await.unwrap().is_empty());
     s.wait_delete(&w("w2", Some("data.id=\"7\""))).await.unwrap();
     assert_eq!(s.waits(&name, Some("data.id=\"7\"")).await.unwrap().len(), 1);
+}
+
+/// The event log read forward while writers race. A reader that follows the cursor gets every
+/// event exactly once, numbers rising, each writer's events in the order it stored them; an
+/// event stored again keeps its place. `stores` are handles on the same data, as separate
+/// processes have (writers are spread over them; the first one reads).
+pub async fn event_log(stores: &[Arc<dyn Store>], sfx: &str) {
+    const WRITERS: usize = 6;
+    const EACH: usize = 9;
+    fn event(name: &str) -> Event {
+        Event { id: new_id("evt"), name: name.into(), dedup_id: None, data: json!({}), user: None, ts: now_ms(), runs: vec![], expires_at: Some(now_ms() + 3_600_000), undispatched: true }
+    }
+    let reader = stores[0].clone();
+    let start = reader.event_seq().await.unwrap();
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|w| {
+            let s = stores[w % stores.len()].clone();
+            let name = format!("log/{sfx}/{w}");
+            tokio::spawn(async move {
+                let mut ids = Vec::new();
+                for i in 0..EACH {
+                    let e = event(&name);
+                    ids.push(e.id.clone());
+                    // Alone, in a group behind a claim, and two in one group.
+                    match i % 3 {
+                        0 => s.event_put(&e).await.unwrap(),
+                        1 => assert!(s.write_all(&[Write::claim(format!("{name}/{i}"), json!(e.id), None), Write::Event(e.clone())]).await.unwrap()),
+                        _ => {
+                            let twin = event(&name);
+                            ids.push(twin.id.clone());
+                            assert!(s.write_all(&[Write::Event(e.clone()), Write::Event(twin)]).await.unwrap());
+                        }
+                    }
+                    // Stored again, as a dispatch does: no second place.
+                    s.event_put(&Event { undispatched: false, ..e }).await.unwrap();
+                }
+                ids
+            })
+        })
+        .collect();
+
+    let read = async {
+        let (mut seen, mut cursor) = (Vec::new(), start);
+        loop {
+            // Asked before the read: once every writer is done, a read that finds nothing new
+            // has read everything.
+            let done = writers.iter().all(|w| w.is_finished());
+            let page = reader.event_after(cursor, 7).await.unwrap();
+            assert!(page.events.len() <= 7 && page.next >= cursor, "{page:?} after {cursor}");
+            assert!(page.events.iter().all(|l| l.seq > cursor && l.seq <= page.next), "{page:?} after {cursor}");
+            let still = page.events.is_empty() && page.next == cursor;
+            cursor = page.next;
+            seen.extend(page.events);
+            if still && done {
+                return seen;
+            }
+            if still {
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    let seen: Vec<Logged> = tokio::time::timeout(std::time::Duration::from_secs(120), read).await.expect("the reader reached the end");
+    assert!(seen.windows(2).all(|p| p[0].seq < p[1].seq), "numbers rise");
+    for (w, writer) in writers.into_iter().enumerate() {
+        let name = format!("log/{sfx}/{w}");
+        let got: Vec<String> = seen.iter().filter(|l| l.event.name == name).map(|l| l.event.id.clone()).collect();
+        assert_eq!(got, writer.await.unwrap(), "writer {w}: every event once, in the order it stored them");
+    }
+    // Read again in one go: the same places, now with each event's newest copy.
+    let again = reader.event_after(start, 1000).await.unwrap().events;
+    assert_eq!(again.iter().map(|l| (l.seq, &l.event.id)).collect::<Vec<_>>(), seen.iter().map(|l| (l.seq, &l.event.id)).collect::<Vec<_>>());
+    let twins = again.iter().filter(|l| l.event.undispatched).count();
+    assert_eq!(twins, WRITERS * EACH / 3, "only the second of a pair was never stored again");
+    assert_eq!(reader.event_seq().await.unwrap(), again.last().unwrap().seq);
 }
 
 async fn usage(s: &dyn Store) {
