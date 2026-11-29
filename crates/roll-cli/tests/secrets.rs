@@ -275,6 +275,14 @@ async fn roll_run_injects_an_environments_secrets_and_refuses_unresolved_referen
     assert!(left.stderr.contains("NODE_OPTIONS") && !left.stderr.contains("fake-evil"), "{}", left.stderr);
     let allowed = ok(&api, &[], &[&node[..], &["--allow", "NODE_OPTIONS", "--", "sh", "-c", "echo $NODE_OPTIONS"]].concat(), None).await;
     assert_eq!(allowed.trim(), "--require=/tmp/fake-evil.js");
+    // So does the export a direnv `.envrc` evals into the person's shell.
+    let export = ["secrets", "-p", "shop", "-e", "production", "export", "--format", "shell"];
+    let sourced = roll(&api, &[], &export, None).await;
+    assert_eq!(sourced.code, Some(0), "{}", sourced.stderr);
+    assert!(sourced.stdout.contains("export HOST='db.internal'\n") && !sourced.stdout.contains("fake-evil"), "{}", sourced.stdout);
+    assert!(sourced.stderr.contains("NODE_OPTIONS") && !sourced.stderr.contains("fake-evil"), "{}", sourced.stderr);
+    let kept = ok(&api, &[], &[&export[..], &["--allow", "NODE_OPTIONS"]].concat(), None).await;
+    assert!(kept.contains("export NODE_OPTIONS='--require=/tmp/fake-evil.js'\n"), "{kept}");
     ok(&api, &[], &[&at[..], &["rm", "NODE_OPTIONS"]].concat(), None).await;
     // In CI, output that isn't a terminal or a file (a build log) goes through roll, which
     // conceals the values it added; the command's exit code is still roll's.
@@ -1448,7 +1456,9 @@ async fn a_mounted_env_is_a_pipe_that_follows_changes_and_goes_with_the_login() 
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     let s = start().await;
     let at = ["secrets", "-p", "shop", "-e", "production"];
-    ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake one"]].concat(), None).await;
+    // A name that would steer this machine's programs is never served (direnv's `dotenv` and Node's
+    // `--env-file` load this file too): left out, and named once on stderr.
+    ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake one", "NODE_OPTIONS=--require=/tmp/fake-evil.js"]].concat(), None).await;
     let token = ok(&s.api, &[], &["secrets", "-p", "shop", "tokens", "create", "mount", "--for-env", "production"], None).await.trim().to_string();
     let work = s._dir.path().join("app");
     std::fs::create_dir_all(&work).unwrap();
@@ -1460,6 +1470,8 @@ async fn a_mounted_env_is_a_pipe_that_follows_changes_and_goes_with_the_login() 
     assert!(std::fs::read_to_string(work.join(".gitignore")).unwrap().lines().any(|l| l == "/.env"));
     let read = || read_pipe(&env_file);
     assert_eq!(read().await, "GREETING=\"fake one\"\n");
+    let said = log.lock().unwrap().clone();
+    assert!(said.contains("NODE_OPTIONS") && !said.contains("fake-evil"), "{said}");
     ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-two"]].concat(), None).await;
     let started = std::time::Instant::now();
     loop {

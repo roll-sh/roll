@@ -1325,15 +1325,16 @@ pub enum AppsCmd {
         force: bool,
     },
     /// Another platform's file as roll.toml's `[apps]` and `[databases]`: a Compose file,
-    /// render.yaml, fly.toml, railway.json or railway.toml, or Heroku's app.json (with the Procfile
-    /// beside it), each known by its name; printed with what isn't carried over, or appended to
-    /// ./roll.toml with `--write`; `roll up --all` applies it.
+    /// render.yaml, fly.toml, railway.json or railway.toml, Heroku's app.json (with the Procfile
+    /// beside it), or a Procfile alone (a service per process), each known by its name; printed
+    /// with what isn't carried over, or appended to ./roll.toml with `--write`; `roll up --all`
+    /// applies it.
     #[command(alias = "import-compose")]
     Import {
         /// The file (default: the one of those here).
         file: Option<PathBuf>,
         /// What it is, when its name doesn't say.
-        #[arg(long, value_parser = ["compose", "render", "fly", "railway", "heroku"])]
+        #[arg(long, value_parser = ["compose", "render", "fly", "railway", "heroku", "procfile"])]
         from: Option<String>,
         #[arg(long)]
         write: bool,
@@ -2407,7 +2408,7 @@ fn parse_env(text: &str) -> (Vec<(String, String)>, Vec<usize>) {
 }
 
 /// The files `roll apps import` knows by name, and what each is.
-const IMPORTABLE: [(&str, &str); 9] = [
+const IMPORTABLE: [(&str, &str); 10] = [
     ("compose.yaml", "compose"),
     ("compose.yml", "compose"),
     ("docker-compose.yml", "compose"),
@@ -2417,6 +2418,8 @@ const IMPORTABLE: [(&str, &str); 9] = [
     ("railway.json", "railway"),
     ("railway.toml", "railway"),
     ("app.json", "heroku"),
+    // Last: read alone only when none of the others is here (app.json reads it beside itself).
+    ("Procfile", "procfile"),
 ];
 
 /// What a file is, by its name.
@@ -5370,10 +5373,15 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             let path = match file {
                 Some(f) => f,
                 None => {
-                    let here: Vec<PathBuf> = IMPORTABLE.iter().map(|(n, _)| PathBuf::from(n)).filter(|p| p.exists()).collect();
+                    let mut here: Vec<PathBuf> = IMPORTABLE.iter().map(|(n, _)| PathBuf::from(n)).filter(|p| p.exists()).collect();
+                    // A Procfile beside another platform's file is that platform's to read (or
+                    // a leftover): it's the import only when it's alone.
+                    if here.len() > 1 {
+                        here.retain(|p| p != Path::new("Procfile"));
+                    }
                     match here.as_slice() {
                         [one] => one.clone(),
-                        [] => bail!("no compose.yaml, render.yaml, fly.toml, railway.json or app.json here: name the file"),
+                        [] => bail!("no compose.yaml, render.yaml, fly.toml, railway.json, app.json or Procfile here: name the file"),
                         many => bail!("{} are here: name the one to import", many.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")),
                     }
                 }
@@ -5388,6 +5396,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 "render" => apps_build::imports::render_to_toml(&text)?,
                 "fly" => apps_build::imports::fly_to_toml(&text)?,
                 "railway" => apps_build::imports::railway_to_toml(&text)?,
+                "procfile" => apps_build::imports::procfile_to_toml(&text)?,
                 _ => {
                     let procfile = std::fs::read_to_string(path.with_file_name("Procfile")).ok();
                     apps_build::imports::heroku_to_toml(&text, procfile.as_deref())?
@@ -6649,6 +6658,7 @@ mod tests {
         use std::path::Path;
         assert_eq!(super::import_kind(Path::new("deploy/render.yaml")), Some("render"));
         assert_eq!(super::import_kind(Path::new("app.json")), Some("heroku"));
+        assert_eq!(super::import_kind(Path::new("Procfile")), Some("procfile"));
         assert_eq!(super::import_kind(Path::new("package.json")), None);
         assert_eq!(super::metric_alert("queue_depth>1000 for 5m sum").unwrap(), serde_json::json!({ "name": "queue_depth", "above": 1000.0, "minutes": 5, "sum": true }));
         assert_eq!(super::metric_alert("workers<1").unwrap(), serde_json::json!({ "name": "workers", "below": 1.0 }));
