@@ -134,7 +134,8 @@ function UnreachableNotice() {
   return (
     <div role="status" className="fade-in flex items-center gap-2 border-b border-line bg-panel-2/60 px-4 py-1.5 text-[12px] text-muted">
       <i className="size-1.5 shrink-0 rounded-full bg-danger" aria-hidden />
-      Can&apos;t reach rolld at {ROLL_API}. Showing what was last loaded; trying again.
+      {/* Only what's true on every page: one that never loaded says so itself (LoadFailed). */}
+      Can&apos;t reach rolld at {ROLL_API}. Trying again.
     </div>
   );
 }

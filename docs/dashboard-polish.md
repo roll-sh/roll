@@ -144,7 +144,7 @@ asks for them.
 - The sidebar keeps it short ("Projects didn't load. Try again"; the full reason is in its
   tooltip and on the page).
 - When rolld goes away while a page is open, the page keeps what it last loaded, and the shell says
-  so once under the header: "Can't reach rolld at …. Showing what was last loaded; trying again."
+  so once under the header: "Can't reach rolld at …. Trying again."
   That's Linear's offline line. `lib/reach.ts` is fed by every API client's requests (`reaching`):
   `roll-api`, roll code, queues, tasks, storage and secrets. A failed connection marks rolld
   unreachable and any answer clears it. The line waits 2 s, so a blip never flashes.
@@ -252,8 +252,13 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Light mode for what this round added:** the unreachable line, `LoadFailed`, the skeleton
-   shapes. Look at them on a light contact sheet and adjust tokens where they're too faint.
+1. **Re-review against the best products** with a contact sheet of every page at phone width
+   (390 px), dark and light. The polish so far was judged mostly at 1280 px. Rank what's wrong
+   there by what a person notices first.
+
+Looked at and passed: light mode for this round's pieces (the unreachable line, `LoadFailed`, the
+skeleton shapes, the keys list) reads well with the existing tokens. The pass found one wording
+problem: the unreachable line said "showing what was last loaded" on a page that never loaded.
 
 
 Looked at and left: the agents surface's first load. "Connecting…" under the thinking mark is
