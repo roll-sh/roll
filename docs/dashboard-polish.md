@@ -90,10 +90,13 @@ GET of the same path takes that answer instead of asking again.
   usual.
 
 Every client goes through one wrapper, `viaEarly`: `roll-api.ts`'s `call` (Redis, NoSQL, search,
-Postgres, streams), roll code's, queues' (`prefetchQueues`) and tasks' (`prefetchTasks`). The
+Postgres, streams), roll code's, queues' (`prefetchQueues`), tasks' (`prefetchTasks`), storage's
+(`prefetchStorage`) and secrets' (`prefetchSecrets`). The
 routes that use it are Redis, NoSQL and search (list and database), Postgres (`/databases`), Code,
-streams, the queues overview and tasks. Storage isn't one of them yet: its calls depend on the
-console session, which can change between a hover and a click.
+streams, the queues overview, tasks, storage and a project's secrets. Storage's and secrets'
+held answers are keyed by who's asking as well as the path (a console session, an account, a
+token), so a sign-in or a switch between a hover and a click never hands one person's answer to
+another. A storage prefetch never ends an expired console session or asks for sign-in.
 
 Measured on a production build with every API call delayed 400 ms (Redis database page, two runs
 each):
@@ -144,9 +147,7 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Prefetch for the rest:** storage (key the held answers by its console session too) and the
-   secrets page's first reads.
-2. **Product detail tabs:** the remaining tab-level "Loading…" lines, page by page as each
+1. **Product detail tabs:** the remaining tab-level "Loading…" lines, page by page as each
    product's thread touches them.
-3. **The canvas prompt bar and the thread composer:** check that they line up with the
+2. **The canvas prompt bar and the thread composer:** check that they line up with the
    launcher's footer control style on real threads.
