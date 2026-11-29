@@ -29,18 +29,24 @@ async fn call_scoped(c: &Cluster, method: &str, uri: &str, body: &str, scope: &s
     (r.status, parse(&r.body).ok().flatten().unwrap_or(Value::Null))
 }
 
-/// What the readers under a negated clause on `hidden` get of `shared`: `neg` by a role query,
-/// `nega` and the per-index route through alias `neg-a`, each a search and a get of `b`.
-async fn negated(c: &Cluster) -> Vec<(&'static str, (u16, Value))> {
+/// What the readers under restriction `query` get of `shared`: `neg` by a role query, `nega`
+/// and the per-index route through alias `neg-a` filtered by it. Each searches, gets `b`, and
+/// gets an id nobody holds.
+async fn negated(c: &Cluster, query: &str) -> Vec<(String, (u16, Value))> {
+    let role = format!(r#"{{"indices":[{{"names":["shared"],"privileges":["read"],"query":{query}}}]}}"#);
+    let alias = format!(r#"{{"actions":[{{"add":{{"index":"shared","alias":"neg-a","filter":{query}}}}}]}}"#);
+    for (m, u, b) in [("PUT", "/_security/role/neg", &role), ("POST", "/_aliases", &alias)] {
+        let (s, v) = call(c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u} {b}: {s} {}", v.to_json());
+    }
     let all = r#"{"query":{"match_all":{}}}"#;
-    vec![
-        ("a role query, search", call(c, "POST", "/shared/_search", all, Some("neg")).await),
-        ("a role query, get", call(c, "GET", "/shared/_doc/b", "", Some("neg")).await),
-        ("the role, search", call(c, "POST", "/neg-a/_search", all, Some("nega")).await),
-        ("the role, get", call(c, "GET", "/neg-a/_doc/b", "", Some("nega")).await),
-        ("the per-index route, search", call_scoped(c, "POST", "/neg-a/_search", all, "neg-a").await),
-        ("the per-index route, get", call_scoped(c, "GET", "/neg-a/_doc/b", "", "neg-a").await),
-    ]
+    let mut out = Vec::new();
+    for (what, m, by_name, by_alias, body) in [("search", "POST", "/shared/_search", "/neg-a/_search", all), ("get", "GET", "/shared/_doc/b", "/neg-a/_doc/b", ""), ("get of no document", "GET", "/shared/_doc/nobody", "/neg-a/_doc/nobody", "")] {
+        out.push((format!("a role query, {what}"), call(c, m, by_name, body, Some("neg")).await));
+        out.push((format!("the role, {what}"), call(c, m, by_alias, body, Some("nega")).await));
+        out.push((format!("the per-index route, {what}"), call_scoped(c, m, by_alias, body, "neg-a").await));
+    }
+    out
 }
 
 /// Index `p`: `1` is red (visible), `2` blue (hidden); `secret` is hidden on both. User `r` reads
@@ -238,7 +244,7 @@ async fn request_runtime_fields_never_widen_read_security() {
         (
             "POST",
             "/_aliases",
-            r#"{"actions":[{"add":{"index":"shared","alias":"pub-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"shared","alias":"all-a"}},{"add":{"index":"fam","alias":"fam-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"dsx-one","alias":"dsx-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"shared","alias":"neg-a","filter":{"bool":{"must_not":{"term":{"hidden":"yes"}}}}}}]}"#,
+            r#"{"actions":[{"add":{"index":"shared","alias":"pub-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"shared","alias":"all-a"}},{"add":{"index":"fam","alias":"fam-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"dsx-one","alias":"dsx-a","filter":{"term":{"tenant":"a"}}}}]}"#,
         ),
         ("PUT", "/_security/role/pub", r#"{"indices":[{"names":["pub-a","fam-a","dsx-a"],"privileges":["read","indices:admin/validate/query"]}]}"#),
         ("PUT", "/_security/role/puball", r#"{"indices":[{"names":["pub-a","all-a"],"privileges":["read"]}]}"#),
@@ -246,10 +252,9 @@ async fn request_runtime_fields_never_widen_read_security() {
         ("PUT", "/_security/role/getonly", r#"{"indices":[{"names":["pub-a"],"privileges":["indices:data/read/get"]}]}"#),
         ("PUT", "/_security/role/getname", r#"{"indices":[{"names":["pub-a"],"privileges":["read"]},{"names":["shared"],"privileges":["indices:data/read/get"]}]}"#),
         ("PUT", "/_security/role/dls", r#"{"indices":[{"names":["shared","fam"],"privileges":["read","indices:admin/validate/query"],"query":{"term":{"tenant":"a"}}}]}"#),
-        // `mgr` holds the index by its name (and the alias); `neg` and `nega` read under a
-        // negated clause on `hidden`, a field no mapping has yet.
+        // `mgr` holds the index by its name (and the alias); `nega` reads through `neg-a`
+        // (`neg` and the alias's filter are set by `negated`).
         ("PUT", "/_security/role/mgr", r#"{"indices":[{"names":["shared","pub-a"],"privileges":["manage"]}]}"#),
-        ("PUT", "/_security/role/neg", r#"{"indices":[{"names":["shared"],"privileges":["read"],"query":{"bool":{"must_not":{"term":{"hidden":"yes"}}}}}]}"#),
         ("PUT", "/_security/role/nega", r#"{"indices":[{"names":["neg-a"],"privileges":["read"]}]}"#),
     ];
     for (m, u, b) in setup {
@@ -374,16 +379,37 @@ async fn request_runtime_fields_never_widen_read_security() {
     // A restriction on a field that is only a runtime field doesn't build: it hides every
     // document, where a negated clause on a field taken for unmapped would show them all.
     // While `hidden` is in no mapping, the negated clause excludes nothing, as on Elasticsearch.
-    for (who, (s, v)) in negated(&c).await {
+    let plain = r#"{"bool":{"must_not":{"term":{"hidden":"yes"}}}}"#;
+    for (who, (s, v)) in negated(&c, plain).await.into_iter().filter(|(who, _)| !who.ends_with("no document")) {
         assert!(s == 200 && v.to_json().contains("b-only"), "{who}, hidden unmapped: {s} {}", v.to_json());
     }
-    let hidden = r#"{"runtime":{"hidden":{"type":"keyword","script":{"source":"emit(doc['note'].value == 'b-only' ? 'yes' : 'no')"}}}}"#;
-    assert_eq!(call(&c, "PUT", "/shared/_mapping", hidden, None).await.0, 200);
+    // `hidden` by its name, `comp.flag` as a composite's sub-field, `obj.flag` under a path.
+    let hidden = r#"{"runtime":{"hidden":{"type":"keyword","script":{"source":"emit(doc['note'].value == 'b-only' ? 'yes' : 'no')"}},"comp":{"type":"composite","script":{"source":"emit(['flag': 'yes'])"},"fields":{"flag":{"type":"keyword"}}},"obj.flag":{"type":"keyword","script":{"source":"emit('yes')"}}}}"#;
+    let (s, v) = call(&c, "PUT", "/shared/_mapping", hidden, None).await;
+    assert_eq!(s, 200, "{}", v.to_json());
     let (s, v) = call(&c, "POST", "/neg-a/_search", all, None).await;
     assert!(s == 200 && v.to_json().contains("a-only") && !v.to_json().contains("b-only"), "the alias's filter on the runtime field: {s} {}", v.to_json());
-    for (who, (s, v)) in negated(&c).await {
-        assert!(!v.to_json().contains("b-only") && !v.to_json().contains("a-only"), "{who}, hidden a runtime field: {s} {}", v.to_json());
+    // Every way a restriction reaches a runtime-only field: its name, a composite's sub-field,
+    // `exists` by pattern and by object path, a field pattern. No reader gets a document, and
+    // a get answers not found whether or not the id exists (it doesn't tell which ids do).
+    let shapes = [
+        ("its name", plain),
+        ("a composite's sub-field", r#"{"bool":{"must_not":{"term":{"comp.flag":"yes"}}}}"#),
+        ("exists on a composite's sub-field", r#"{"bool":{"must_not":{"exists":{"field":"comp.flag"}}}}"#),
+        ("exists by pattern", r#"{"bool":{"must_not":{"exists":{"field":"obj.fl*"}}}}"#),
+        ("exists by object path", r#"{"bool":{"must_not":{"exists":{"field":"obj"}}}}"#),
+        ("a field pattern", r#"{"bool":{"must_not":{"query_string":{"query":"yes","fields":["comp.*"]}}}}"#),
+    ];
+    let mut read = Vec::new();
+    for (shape, query) in shapes {
+        for (who, (s, v)) in negated(&c, query).await {
+            let text = v.to_json();
+            if text.contains("b-only") || text.contains("a-only") || (who.contains("get") && s != 404) {
+                read.push(format!("{shape}: {who}: {s} {text}"));
+            }
+        }
     }
+    assert!(read.is_empty(), "read under a restriction on a runtime-only field:\n{}", read.join("\n"));
 }
 
 /// A search on a point in time reads under its reader's role as it is now, as Elasticsearch's

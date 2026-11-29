@@ -1384,11 +1384,16 @@ Checked against Elasticsearch 9.5.5 (captures in
   - **Indexed fields only.** A role query reads no runtime field, where Elasticsearch's reads the
     mapping's: there a runtime field mapped over the field a role query reads decides what the
     reader sees. On roll it reads the indexed field. A role query, or the filter of an alias
-    that bounds the reader, that names a field which is only a runtime field (by its name or
-    by a pattern such as `*`) doesn't build: the
-    reader's requests on the index fail (400) and it reads nothing there, whatever the clause
-    (a negated clause on a field taken for unmapped would show every document). A field no
-    mapping has is unmapped, as on Elasticsearch.
+    that bounds the reader, that names a field which is only a runtime field doesn't build: by
+    its name, as a composite's sub-field (`comp.flag`), or by a pattern or object path that
+    reaches it (`exists` on `obj` or `obj.fl*`, a `fields` pattern such as `*`). The reader's
+    searches on the index fail (400), its reads by id answer not found for every id, and it
+    reads nothing there, whatever the clause (a negated clause on a field taken for unmapped
+    would show every document). A field no mapping has is unmapped, as on Elasticsearch. Two
+    things follow. On an index with `dynamic: runtime`, the first document that holds a field a
+    restriction negates makes it a runtime field, and the restricted reader's requests fail
+    from then on. And a `script` query in a restriction sees no runtime field either:
+    `doc['f']` fails for one, and `doc.containsKey('f')` is false.
   - **Term vectors' statistics.** `term_statistics`, `field_statistics` and `filter` are refused
     (400) for a reader some documents are hidden from, and `field_statistics` is off by default
     for it. Elasticsearch answers the shard's numbers, which say how many hidden documents hold

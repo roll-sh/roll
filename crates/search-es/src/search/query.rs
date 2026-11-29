@@ -318,12 +318,34 @@ impl<'a> QueryCtx<'a> {
         Ok(c)
     }
 
-    /// Records `name` when a security filter asks for it and it is only a runtime field of
-    /// the mapping (no indexed field under the name).
+    /// Records the first runtime field a security filter asks for, by `name` or by a pattern
+    /// (`*`) that reaches it, when no indexed field is under its name. The names are the ones
+    /// a search sees: each key of the mapping's `runtime` section (a `lookup` field too), and a
+    /// composite's sub-fields as `{key}.{sub}`.
     fn note_runtime_only(&self, name: &str) {
-        if self.indexed_only && self.idx.mapping.runtime.contains_key(name) && self.table.get(name).is_none() && self.runtime_only.borrow().is_none() {
-            *self.runtime_only.borrow_mut() = Some(name.to_string());
+        let runtime = &self.idx.mapping.runtime;
+        if !self.indexed_only || runtime.is_empty() || self.runtime_only.borrow().is_some() {
+            return;
         }
+        let pattern = name.contains('*');
+        let asked = |n: &str| if pattern { crate::xcontent::filter::glob_match(name, n) } else { n == name };
+        for (key, rf) in runtime {
+            let subs = if rf.ty == "composite" { rf.params.get("fields").and_then(Value::as_object) } else { None };
+            let mut names = std::iter::once(key.clone()).chain(subs.into_iter().flat_map(|m| m.keys()).map(|sub| format!("{key}.{sub}")));
+            if let Some(n) = names.find(|n| asked(n) && self.table.get(n).is_none()) {
+                *self.runtime_only.borrow_mut() = Some(n);
+                return;
+            }
+        }
+    }
+
+    /// The indexed fields a pattern (or a name) reaches (the field table's `matching`), as every
+    /// query that expands one asks: a security filter's pattern that reaches a runtime-only
+    /// field is noted ([`Self::note_runtime_only`]), since leaving the field out would let a
+    /// negated clause through.
+    pub fn matching(&self, pattern: &str) -> Vec<String> {
+        self.note_runtime_only(pattern);
+        self.table.matching(pattern)
     }
 
     /// The reader's document restriction on this index as a filter (`None`: it sees every
@@ -364,11 +386,7 @@ impl<'a> QueryCtx<'a> {
         }
         let keep = |rt: &super::runtime::RuntimeFields| rt.matching(pattern).into_iter().filter(|n| rt.get(n).is_some_and(|f| f.ty != super::runtime::RtType::GeoPoint)).collect();
         if let super::runtime::RuntimeSource::Fixed(scope) = &self.runtime_source {
-            if self.indexed_only {
-                for name in self.idx.mapping.runtime.keys().filter(|k| crate::xcontent::filter::glob_match(pattern, k)) {
-                    self.note_runtime_only(name);
-                }
-            }
+            self.note_runtime_only(pattern);
             return scope.as_ref().map(|s| keep(s.fields())).unwrap_or_default();
         }
         if let Some(scope) = super::runtime::RuntimeScope::ambient()
@@ -994,7 +1012,7 @@ impl<'a> QueryCtx<'a> {
             let pattern = if field.contains('*') { field.to_string() } else { format!("{field}.*") };
             // `getMatchingFieldNames`: multi-fields and search_as_you_type's subfields are field
             // types of their own; a text field's `_index_prefix` / `_index_phrase` aren't.
-            for name in self.table.matching(&pattern) {
+            for name in self.matching(&pattern) {
                 if let Some(f) = self.field(&name) {
                     let internal_of_text = f.parent.as_deref().and_then(|p| self.table.get(p)).is_some_and(|p| {
                         matches!(p.kind, Kind::Text | Kind::MatchOnlyText) && (name.ends_with("._index_prefix") || name.ends_with("._index_phrase"))
@@ -1005,7 +1023,7 @@ impl<'a> QueryCtx<'a> {
                 }
             }
             if field.contains('*') {
-                for name in self.table.matching(field) {
+                for name in self.matching(field) {
                     if let Some(f) = self.field(&name)
                         && !fields.iter().any(|x| x.number == f.number)
                     {

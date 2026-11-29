@@ -769,9 +769,15 @@ pub fn templates(ctx: &Ctx) -> EsResult<Reply> {
 pub fn count(ctx: &Ctx) -> EsResult<Reply> {
     // `RestCountAction` (cat) runs a `match_all` search: the filter of an alias the index was
     // reached through and the caller's document level security both apply.
+    // `q` (and `df`, `default_operator`…) counts the documents the query matches.
     let req = crate::search::parse_request(ctx, None, None)?;
     let st = ctx.state();
-    let source = crate::search_source::SearchSource::default();
+    let mut source = crate::search_source::SearchSource { query: req.source.query.clone(), ..Default::default() };
+    if let Some(Value::Obj(body)) = ctx.body()?
+        && let Some(q) = body.get("query")
+    {
+        source.query = Some(crate::query::parse_query(q, ctx.raw_json(), &[crate::json::locate::Seg::Key("query")])?.0);
+    }
     let mut total = 0i64;
     for t in crate::search::shard_targets(ctx.cluster, &st, &req)? {
         let searcher = t.searcher()?;

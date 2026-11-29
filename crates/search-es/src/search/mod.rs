@@ -4974,10 +4974,23 @@ pub(crate) fn lookup_source(ctx: &QueryCtx, action: &str, requested: Option<&str
 /// applies), on that searcher: the copy a request checks is the copy it reads. No request's
 /// runtime fields apply (one may be running on this thread: a `percolate` lookup's). A role
 /// query reads no other document ([`query::Reader::Unset`]), as Elasticsearch's can't.
+/// A reader's document filter `q`, built for a read by id (`None`: it names a runtime-only
+/// field, [`QueryCtx::for_security`]). The reader reads nothing of the index then, so the
+/// document is not found whether or not it exists: an error only for the ids that do exist
+/// would tell which those are. Any other failure to build stays an error.
+fn id_filter(qctx: &QueryCtx, q: &crate::query::Query) -> EsResult<Option<QueryRef>> {
+    let own = qctx.for_security()?;
+    match own.to_filter(q) {
+        Ok(f) => Ok(Some(f)),
+        Err(_) if own.runtime_only.borrow().is_some() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn doc_allowed(cluster: &Cluster, st: &ClusterState, idx: &Arc<IndexMeta>, table: &Arc<crate::engine::fields::FieldTable>, searcher: &Searcher, doc: u32, filter: Option<&crate::query::Query>) -> EsResult<bool> {
     let Some(q) = filter else { return Ok(true) };
     let qctx = QueryCtx::new(cluster, st, idx, table, searcher, crate::time::now_millis(), query::Reader::Unset);
-    let query = qctx.for_security()?.to_filter(q)?;
+    let Some(query) = id_filter(&qctx, q)? else { return Ok(false) };
     Ok(searcher.explain(&query, doc).map_err(crate::engine::convert::index_error)?.is_match())
 }
 
@@ -4994,7 +5007,7 @@ pub fn matches_doc(cluster: &Cluster, st: &ClusterState, idx: &Arc<IndexMeta>, e
     let table = engine.table();
     // A role query reads no other document ([`query::Reader::Unset`]).
     let qctx = QueryCtx::new(cluster, st, idx, &table, &searcher, crate::time::now_millis(), crate::search::query::Reader::Unset);
-    let query = qctx.for_security()?.to_filter(q)?;
+    let Some(query) = id_filter(&qctx, q)? else { return Ok(false) };
     Ok(searcher.explain(&query, doc).map_err(crate::engine::convert::index_error)?.is_match())
 }
 

@@ -1043,9 +1043,10 @@ promises only for searches. For such a caller:
 - A join stays inside the filter: `has_child` and `has_parent` (and their inner hits) and the
   `children` and `parent` aggregations don't reach a parent or child outside it.
 - The filter reads indexed fields only: a runtime field, the request's or the mapping's, can't
-  shadow a field it reads. An alias whose filter names a field that is only a runtime field
-  shows such a caller nothing: its requests fail (400), whatever the clause, since a negated
-  clause on a field taken for unmapped would show every document.
+  shadow a field it reads. An alias whose filter reaches a field that is only a runtime field
+  (by name, as a composite's sub-field, or by a pattern or object path) shows such a caller
+  nothing: its searches fail (400) and its reads by id answer not found, whatever the clause,
+  since a negated clause on a field taken for unmapped would show every document.
 - What reads every document's terms doesn't run: `suggest`, `profile` and `_validate` with
   `explain` or `rewrite` are refused (400), `_terms_enum` answers no terms, and a `terms` or
   `multi_terms` aggregation with `min_doc_count: 0` lists only the terms of documents the alias
