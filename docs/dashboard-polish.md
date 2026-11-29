@@ -332,6 +332,11 @@ Fixed (2026-11-29):
   | root, dark | `#8f8f8f` → `#959595` (5.8 → 6.3:1) | `#5c5c5c` → `#7e7e7e` (2.8 → 4.65:1) |
   | root, light | `#6b6b6b` → `#5a5a5a` (4.9 → 6.3:1) | `#9a9a9a` → `#6e6e6e` (2.6 → 4.64:1) |
 
+  In light mode the accent, ok and danger colours were too light to read as text on white
+  (`#4c8dff` 3.2:1, `#3ddc84` 1.6:1, `#ff3b30` 3.1:1). Light mode takes the same hues a step
+  darker: `#2065df` (4.66:1, and 5.27:1 under white text), `#167b43` (4.71:1), `#d61c11`
+  (4.61:1). Dark mode keeps `#4c8dff`, which passes there.
+
   Ratios are the worst case over the surfaces each sits on. To go back, restore the left-hand
   values in globals.css (four lines a mode) and docs/code/agents-design.md's "Text levels"; the
   review page has before and after.
@@ -344,11 +349,7 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The accent as text in light mode.** `#4c8dff` on white is 3.2:1, so accent text (the
-   primary link, a "Manage" link, a selected state's label) fails AA in light mode only; the dark
-   ladder passes. A text shade of the accent for light mode (about `#2563d9`, 5.2:1), leaving
-   dots, borders and pulses on `#4c8dff`.
-2. **Errors that reach someone.** The page's Copy is the only report today. A client error log
+1. **Errors that reach someone.** The page's Copy is the only report today. A client error log
    needs a rolld route and an access catalogue row, so it needs another thread.
 
 Looked at and left: where a deploy's reload lands. After G C on a tab whose build was replaced,
