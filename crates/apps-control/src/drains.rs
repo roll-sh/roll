@@ -417,12 +417,25 @@ impl Apps {
     }
 
     /// `POST …/drains/{did}/test`: one line sent now, as a batch is (signed, with its headers),
-    /// tried once: how it answered.
+    /// tried once: how it answered. A search drain with a metrics data stream gets one data
+    /// point too (`roll_apps_drain_test`), so the answer is both streams'.
     pub async fn test_drain(self: &Arc<Self>, project: &str, id: &str) -> Result<Value> {
         let p = project.to_string();
         let d = self.db(move |s| s.drain_secrets(&p)).await?.into_iter().find(|d| d.drain.id == id).ok_or_else(|| Error::NotFound(format!("no log drain {id}")))?;
-        let line = json!({ "t": code_sql::now_ms(), "source": "test", "text": "a test line from roll apps" });
-        Ok(match self.post_batch(&d, &[line], &format!("lgb_{}", crate::model::random(12)), Signal::Logs).await {
+        let now = code_sql::now_ms();
+        let line = json!({ "t": now, "source": "test", "text": "a test line from roll apps" });
+        let sent = match self.post_batch(&d, &[line], &format!("lgb_{}", crate::model::random(12)), Signal::Logs).await {
+            Ok(code) if code.is_none_or(|c| (200..300).contains(&c)) && d.drain.format == "search" && d.drain.metrics_stream.is_some() => {
+                let point = crate::otlp::Point { name: "roll_apps_drain_test".into(), kind: "gauge".into(), unit: String::new(), time: now.max(0) as u64 * 1_000_000, value: 1.0, count: None, counter: false, attrs: Vec::new() };
+                match self.post_points(&d, &[json!({ "t": now, "source": "metrics", "points": [point] })]).await {
+                    Ok((code, 0, _)) => Ok(Some(code)),
+                    Ok((_, _, why)) => Err(format!("its metrics data stream refused the point: {why}")),
+                    Err(e) => Err(e),
+                }
+            }
+            sent => sent,
+        };
+        Ok(match sent {
             Ok(code) => json!({ "ok": code.is_none_or(|c| (200..300).contains(&c)), "code": code, "error": Value::Null }),
             Err(e) => json!({ "ok": false, "code": Value::Null, "error": e }),
         })
@@ -776,7 +789,13 @@ impl Apps {
         let (body, content_type) = match o.drain.format.as_str() {
             "syslog" => return self.send_syslog(&o.url, batch).await.map(|()| None),
             "s3" => return self.put_s3(o, batch, delivery).await.map(Some),
-            "search" if signal == Signal::Metrics => return self.post_points(o, batch).await.map(Some),
+            "search" if signal == Signal::Metrics => {
+                let (status, refused, why) = self.post_points(o, batch).await?;
+                if refused > 0 {
+                    tracing::warn!(drain = %o.drain.id, refused, why, "apps: a search drain's cluster refused data points");
+                }
+                return Ok(Some(status));
+            }
             "search" => return self.post_bulk(o, batch).await.map(Some),
             "otlp" => {
                 url = signal_url(&o.url, signal);
@@ -846,9 +865,9 @@ impl Apps {
 
     /// A search drain's points: one OTLP/HTTP JSON request to its cluster's intake
     /// (`/_otlp/v1/metrics`, beside the `_bulk` its lines go to) with its key, which appends to
-    /// its metrics data stream and nowhere else. Points the intake refused are counted in the
-    /// log, never retried alone.
-    async fn post_points(&self, o: &OpenedDrain, batch: &[Value]) -> std::result::Result<u16, String> {
+    /// its metrics data stream and nowhere else. Its status, and how many points the intake
+    /// refused and why (they're counted in the log, never retried alone).
+    async fn post_points(&self, o: &OpenedDrain, batch: &[Value]) -> std::result::Result<(u16, u64, String), String> {
         let (Some((endpoint, _)), Some(namespace)) = (search_target(&o.url), o.drain.metrics_stream.as_deref().and_then(|s| s.strip_prefix(METRICS_STREAM))) else { return Err("the drain has no metrics data stream".into()) };
         let mut req = self.scrape_client.post(format!("{endpoint}/_otlp/v1/metrics")).header("content-type", "application/json");
         for (k, v) in o.headers.iter().filter(|(k, _)| k != OWN) {
@@ -856,15 +875,11 @@ impl Apps {
         }
         let r = req.body(serde_json::to_vec(&search_metrics(batch, namespace)).expect("JSON")).send().await.map_err(|e| e.without_url().to_string())?;
         let status = r.status().as_u16();
-        if status == 200 && let Ok(v) = r.json::<Value>().await {
-            let part = &v["partialSuccess"];
-            // A count as OTLP/JSON writes it: a number, or an int64 as text.
-            let refused = part["rejectedDataPoints"].as_u64().or_else(|| part["rejectedDataPoints"].as_str().and_then(|n| n.parse().ok())).unwrap_or(0);
-            if refused > 0 {
-                tracing::warn!(drain = %o.drain.id, refused, why = part["errorMessage"].as_str().unwrap_or_default(), "apps: a search drain's cluster refused data points");
-            }
-        }
-        Ok(status)
+        let Some(v) = (if status == 200 { r.json::<Value>().await.ok() } else { None }) else { return Ok((status, 0, String::new())) };
+        let part = &v["partialSuccess"];
+        // A count as OTLP/JSON writes it: a number, or an int64 as text.
+        let refused = part["rejectedDataPoints"].as_u64().or_else(|| part["rejectedDataPoints"].as_str().and_then(|n| n.parse().ok())).unwrap_or(0);
+        Ok((status, refused, part["errorMessage"].as_str().unwrap_or_default().chars().take(300).collect()))
     }
 
     /// An `s3` drain's batch: one NDJSON object, `<prefix>/YYYY/MM/DD/HH/<time>-<delivery>.ndjson`,

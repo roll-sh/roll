@@ -5290,6 +5290,64 @@ key is revoked with the drain; the stream stays until its retention ends. An Ope
 cluster has no append-only key, so it's refused
 (`api.rs::a_drain_into_the_projects_bucket_has_a_key_of_its_own`, and end to end against roll
 search in `rolld/tests/secrets.rs::an_apps_drain_appends_to_its_own_search_data_stream`).
+
+**A search drain's metrics** (`metrics`, on for a new search drain; `roll apps drains --search
+<cluster> --metrics false` leaves them out, `--edit <id> --metrics true` or `false` changes it,
+the dashboard's Edit has the switch): beside its logs' stream the drain gets
+`metrics-roll.apps.otel-<namespace>`, a time series data stream with the same retention, and its
+key appends to both.
+- **What goes:** each minute an environment ran, as its meter writes it (the Metrics tab's
+  numbers, within about 10 s of the minute's end), as gauges:
+  `roll_apps_requests_per_minute`, `roll_apps_errors_per_minute` (5xx answers),
+  `roll_apps_latency_p50_ms`, `_p95_ms` and `_p99_ms` (only a minute with requests),
+  `roll_apps_cpu_cores` (cores used on average), `roll_apps_memory_bytes`, `roll_apps_instances`,
+  `roll_apps_cold_starts_per_minute`, `roll_apps_cold_start_ms` (only a minute with cold starts),
+  `roll_apps_egress_bytes_per_minute` and `roll_apps_over_capacity_per_minute`. And each
+  instance's minute: `roll_apps_instance_cpu_cores` and `roll_apps_instance_memory_bytes`
+  (instances the runtime measures; one that stopped before its minute was written isn't in it).
+  `@timestamp` is the minute's start. The names are the scraper endpoint's ("Metrics for a
+  scraper") where they say the same thing, each with its unit in its name, not in OTLP's
+  `unit`: the intake writes a document per unit, so one minute stays one document.
+- **Whose:** a resource names the service and environment as an OTLP drain's does
+  (`service.name`, `deployment.environment.name`, `roll.service.id`), and an instance's points
+  its deployment and itself too (`roll.deployment`, `roll.instance`). An environment's own
+  minute names no deployment: two can share a minute (a rollout).
+- **The app's own:** with the `metrics` source, the data points the app sends over OTLP or roll
+  scrapes (`run.metrics`, `run.log_metrics`) go to the same stream as metric documents: a gauge,
+  a counter, or a histogram's sum and count (`aggregate_metric_double`). They're asked for apart
+  because their volume is the app's (below). A point can't route itself to another stream: its
+  `data_stream.*` and `elasticsearch.*` attributes are left out.
+- **How:** OTLP/HTTP JSON to the cluster's own OTLP intake (`/_otlp/v1/metrics`, beside the
+  `_bulk` the lines go to: the same client, the same key), the scope's `data_stream.dataset:
+  roll.apps` and `data_stream.namespace` routing every point to the drain's stream. So the
+  documents are what the intake writes for any OpenTelemetry sender (`metrics.<name>`,
+  `resource.attributes.*`), and Kibana and ES|QL read them as any OTel metrics; roll apps knows
+  nothing of their shape. The stream's template (`roll-apps-metrics`) is Elastic's
+  `metrics-otel@template` without `metrics@tsdb-settings`, whose ILM policy would keep the points
+  forever and outrank the stream's retention. Filters (`environments`, `services`, `previews`)
+  apply as to lines; a batch is tried three times, then dropped; points the cluster refuses are
+  counted in the node's log. A minute written twice (a handover between nodes within it) keeps
+  its first document. Test sends a point too (`roll_apps_drain_test`), so its answer is both
+  streams'.
+- **On by default, for new drains only.** A drain made before this (or with `metrics: false`)
+  has no metrics stream, and its key appends to its logs' stream only: nothing changes for it,
+  and nobody is billed for storage they didn't ask for. Turning it on (`PATCH {metrics: true}`)
+  makes the stream (30 days; the cluster's owner changes it with the stream's lifecycle) and
+  swaps the drain's key for one that appends to both, the old one revoked once the new one is
+  kept. Off again stops the minutes; the stream stays until its retention ends.
+- **What it costs.** roll apps charges nothing for a drain; the cluster meters it as any other
+  write (roll search's usage: stored GiB-months, requests, loaded time). One document a minute
+  for each environment that ran and one for each instance measured, none while a service
+  sleeps: a service with two instances up all day writes 3 a minute, 4,320 a day, about 130,000
+  kept at 30 days' retention. A request a batch, a few a minute from each node at most. What
+  can cost more than the bytes: a cluster that sleeps after five minutes without requests
+  (`idle_timeout_s`) stays loaded for as long as a service the drain covers runs, since a batch
+  comes every minute. The app's own points are a document for each series at each scrape (every
+  15 s) or export: 100 series are 400 documents a minute, 130 times a service's own.
+
+`api.rs::a_drain_into_the_projects_bucket_has_a_key_of_its_own`, and against roll search's intake
+in `rolld/tests/secrets.rs::an_apps_drain_appends_to_its_own_search_data_stream`.
+
 ## Spend limits
 
 A project can have a monthly alert and a hard limit (`PUT /v1/apps/projects/{project}/limits`,
