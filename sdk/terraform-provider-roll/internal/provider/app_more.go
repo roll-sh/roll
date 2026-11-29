@@ -139,14 +139,14 @@ func (r *appEnvironmentResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"settings": schema.StringAttribute{Optional: true, PlanModifiers: []planmodifier.String{sameJSONText{}}, Description: "Any other setting the environment takes, as JSON (`jsonencode({...})`; docs/apps/http-api.md's `EnvironmentPut`): `rate_limit`, `firewall`, `allow_ips`, `headers`, `checks`, `freeze`, `run` (its own size)… " +
 				"Compared by meaning, so key order and spacing make no change. Sent when it changes and never read back (the API answers some settings in another shape than it takes them), so a change made elsewhere isn't seen. " +
 				"A key taken out is left as it is: set it to null (or false) first to turn it off. Not `branch`, `wait_for_ci` or `variables_from`: those are attributes. " +
-					"Not `access.password` or `access.token` either (the plan and the state would show them): those are access_password_wo and access_token_wo."},
+				"Not `access.password` or `access.token` either (the plan and the state would show them): those are access_password_wo and access_token_wo."},
 			"url": schema.StringAttribute{Computed: true, Description: "Its URL on the roll domain."},
 			"access_password_wo": writeOnly("access_password_wo", "The password its visitors type (8–200 characters; `access.password`). Write-only (Terraform 1.11+): sent to roll, which keeps its hash, and never in the plan or the state. "+
 				"roll takes an environment's `access` whole, so with this or access_token_wo set the environment's access is this resource's: the rest of it (`signed_in`, `sso`, `callers`…) goes in `settings`' `access`, and every apply that changes the environment sends them together. "+
 				"Change access_password_wo_version to send a new one. Taken out with its version, the password goes, and with no `access` in `settings` the environment is open again."),
 			"access_password_wo_version": schema.Int64Attribute{Optional: true, Description: "Bump it to send access_password_wo again (Terraform can't see a write-only value change)."},
-			"access_token_wo": writeOnly("access_token_wo", "The token its visitors' links carry (20–200 of A-Z, a-z, 0-9, - and _; `access.token`). Write-only, as access_password_wo is; change access_token_wo_version to send a new one."),
-			"access_token_wo_version": schema.Int64Attribute{Optional: true, Description: "Bump it to send access_token_wo again."},
+			"access_token_wo":            writeOnly("access_token_wo", "The token its visitors' links carry (20–200 of A-Z, a-z, 0-9, - and _; `access.token`). Write-only, as access_password_wo is; change access_token_wo_version to send a new one."),
+			"access_token_wo_version":    schema.Int64Attribute{Optional: true, Description: "Bump it to send access_token_wo again."},
 		},
 	}
 }

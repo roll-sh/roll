@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -11,7 +12,11 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
+	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
@@ -738,4 +743,36 @@ resource "roll_app_environment" "open" {
 			return nil
 		},
 	})
+}
+
+// A drain's state from before headers_wo: its headers leave it, and so does a URL with a login in
+// it; the rest (its id, its signing secret) stays.
+func TestAppLogDrainStateUpgrade(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	r := &appLogDrainResource{}
+	upgrade := r.UpgradeState(ctx)[0]
+	var now fwresource.SchemaResponse
+	r.Schema(ctx, fwresource.SchemaRequest{}, &now)
+	none := types.ListValueMust(types.StringType, []attr.Value{})
+	for url, kept := range map[string]bool{"https://user:pw@logs.example.com/in": false, "https://logs.example.com/in": true} {
+		old := tfsdk.State{Schema: *upgrade.PriorSchema}
+		d := old.Set(ctx, appLogDrainV0{ID: types.StringValue("drn_1"), Project: types.StringValue("prj_a"), URL: types.StringValue(url), Format: types.StringValue("ndjson"),
+			Headers: types.MapValueMust(types.StringType, map[string]attr.Value{"authorization": types.StringValue("Bearer k1")}),
+			Sources: none, Environments: none, Services: none, Previews: types.BoolValue(false), Host: types.StringValue("logs.example.com"), Stream: types.StringValue(""), Secret: types.StringValue("whsec_1")})
+		resp := fwresource.UpgradeStateResponse{State: tfsdk.State{Schema: now.Schema}}
+		upgrade.StateUpgrader(ctx, fwresource.UpgradeStateRequest{State: &old}, &resp)
+		var m appLogDrainModel
+		d.Append(resp.Diagnostics...)
+		d.Append(resp.State.Get(ctx, &m)...)
+		if d.HasError() {
+			t.Fatalf("%s: %v", url, d)
+		}
+		if m.URL.IsNull() == kept || m.ID.ValueString() != "drn_1" || m.Secret.ValueString() != "whsec_1" || m.Host.ValueString() != "logs.example.com" || !m.HeadersWOVersion.IsNull() {
+			t.Fatalf("%s: upgraded to %+v", url, m)
+		}
+		if strings.Contains(fmt.Sprint(resp.State.Raw), "Bearer k1") {
+			t.Fatalf("%s: the headers are still in the state: %v", url, resp.State.Raw)
+		}
+	}
 }
