@@ -1494,9 +1494,6 @@ pub struct ColBlk {
     pub dir: super::colblock::ColDir,
     base: u32,
     rows: std::sync::OnceLock<Bytes>,
-    /// Its key column's facts, once a scan passing rows over by their keys asked
-    /// (`Block::wanted_rows`).
-    facts: std::sync::OnceLock<Option<super::colblock::KeyFacts>>,
 }
 
 // (A block's size is what the cache counts it at (`mem_bytes`): the column section's pointer
@@ -1766,6 +1763,26 @@ impl Block {
         }
     }
 
+    /// `at`, for a scan passing a column block's rows over by their keys (`Scan::pass_keys`: a
+    /// function of its own, so `at` keeps its one caller and its place in it).
+    #[inline(never)]
+    pub fn at_col(&self, i: usize, pos: &mut BlockPos) {
+        if i >= self.len {
+            pos.i = self.len;
+            return;
+        }
+        let r = i >> self.rlog;
+        pos.next = self.restart(r) as u32;
+        pos.vnext = self.rval(r);
+        pos.key.clear();
+        pos.i = r << self.rlog;
+        self.read(pos);
+        while pos.i < i {
+            pos.i += 1;
+            self.read(pos);
+        }
+    }
+
     /// `pos` on to the next entry.
     pub fn step(&self, pos: &mut BlockPos) {
         pos.i += 1;
@@ -2005,7 +2022,7 @@ impl Block {
     /// nothing done: not such a block, keys of another form, or more than `room` wanted.
     pub fn wanted_rows(&self, from: usize, ts: u64, want: &mut super::batch::Want, room: usize, out: &mut Vec<u32>) -> bool {
         let Some(c) = self.cols.as_deref() else { return false };
-        let Some(f) = c.facts.get_or_init(|| c.dir.key_facts(&self.data)) else { return false };
+        let Some(f) = c.dir.key_facts(&self.data) else { return false };
         if !f.distinct || f.newest > ts || c.dir.n as usize != self.len {
             return false;
         }
@@ -3757,7 +3774,7 @@ impl Block {
             rlog,
             pooled,
             held,
-            cols: cdir.map(|dir| Box::new(ColBlk { dir, base: total as u32, rows: std::sync::OnceLock::new(), facts: std::sync::OnceLock::new() })),
+            cols: cdir.map(|dir| Box::new(ColBlk { dir, base: total as u32, rows: std::sync::OnceLock::new() })),
         })
     }
 

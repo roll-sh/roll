@@ -3579,20 +3579,42 @@ impl ScanNode {
                 && self.only.is_none()
                 && !self.plan.sys
                 && !matches!(self.plan.access, Access::Tid { .. } | Access::TidRange(_));
-            let mut it = match it.source() {
+            StoreIter::Fwd(Box::new(match it.source() {
                 Some(src) if plain => {
                     self.toast = Some(std::cell::RefCell::new(crate::txn::toast::Reader::new(src.clone())));
                     it.raw()
                 }
                 _ => it,
-            };
-            // (A table's rows read in their order from column blocks, storage format 5: made of
-            // the columns read alone, as a heap fetch's are, `read_mask`.)
-            if plain && !self.secondary && self.keys.is_none() && it.has_cols() {
-                it.read_cols(read_mask(&self.plan, self.need.as_deref(), self.proj.as_deref(), self.am.is_some() || self.ios_cols.is_some()));
-            }
-            StoreIter::Fwd(Box::new(it))
+            }))
         });
+        if ctx.sess.db.store.colblocks() {
+            self.seek_cols();
+        }
+    }
+
+    /// `seek`'s scan of a table's rows in their order, in a store writing column blocks (storage
+    /// format 5): rows of column blocks are made of the columns read alone, as a heap fetch's
+    /// are (`read_mask`). (Out of line: `seek` stays as it was, inlined where it was.)
+    #[cold]
+    #[inline(never)]
+    fn seek_cols(&mut self) {
+        let plain = !self.rev
+            && self.plan.mark.is_none()
+            && self.sample.is_none()
+            && self.only.is_none()
+            && !self.plan.sys
+            && !matches!(self.plan.access, Access::Tid { .. } | Access::TidRange(_))
+            && !self.secondary
+            && self.keys.is_none();
+        if !plain {
+            return;
+        }
+        let mask = read_mask(&self.plan, self.need.as_deref(), self.proj.as_deref(), self.am.is_some() || self.ios_cols.is_some());
+        if let Some(StoreIter::Fwd(it)) = &mut self.iter
+            && it.has_cols()
+        {
+            it.read_cols(mask);
+        }
     }
 
     /// The current range's next entry (a skip scan's: the next one its bounds hold for).
