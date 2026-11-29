@@ -10,8 +10,8 @@ use nosql_proto::client::{Client, ClientConfig, ClientError, TlsConfig};
 use nosql_proto::error_body::{ErrorBody, ErrorDetail, code};
 use nosql_proto::{Compression, Consistency, Query, QueryParams, Request, RequestFrame, Response, ResultBody, Rows, Version};
 
-/// How to reach a server.
-#[derive(Clone, Debug)]
+/// How to reach a server. No `Debug`: it holds the password.
+#[derive(Clone)]
 pub struct Target {
     pub host: String,
     pub port: u16,

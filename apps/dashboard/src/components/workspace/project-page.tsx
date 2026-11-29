@@ -349,7 +349,10 @@ function AddMenu({
   onAttach: (v: ResourceView) => void;
 }) {
   return (
+    // Closed, it stays mounted to fade out, but out of the Tab order and the screen reader's view.
     <div
+      aria-hidden={!open}
+      inert={!open}
       className={`absolute top-2 right-2 z-30 w-[310px] origin-top-right overflow-hidden rounded-xl border border-line-2 bg-popover shadow-pop inset-shadow-highlight transition-[opacity,transform] duration-150 ease-out-soft motion-reduce:transition-none ${
         open ? "scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"
       }`}

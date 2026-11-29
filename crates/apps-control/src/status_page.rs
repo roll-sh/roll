@@ -247,9 +247,7 @@ impl Apps {
     /// or changed; no items: every check and heartbeat of the project's environments.
     pub async fn put_status_page(self: &Arc<Self>, project: &str, body: Value) -> Result<Value> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["title", "items"].contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["title", "items"])?;
         let title = match o.get("title") {
             None | Some(Value::Null) => "Status".to_string(),
             Some(Value::String(t)) if (1..=80).contains(&t.chars().count()) && !t.contains(['\n', '\r']) => t.clone(),
@@ -603,9 +601,7 @@ pub(crate) const UPDATE_STATES: [&str; 5] = ["investigating", "identified", "mon
 fn incident_fields(body: &Value, new: bool) -> Result<(String, String, String)> {
     let o = body.as_object().cloned().unwrap_or_default();
     let allowed: &[&str] = if new { &["title", "state", "text", "starts_at", "ends_at"] } else { &["state", "text"] };
-    if let Some(k) = o.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(Error::BadRequest(format!("unknown field {k}")));
-    }
+    crate::only_fields(&o, allowed)?;
     let text_of = |k: &str, max: usize, need: bool| -> Result<String> {
         match o.get(k) {
             Some(Value::String(t)) if !t.trim().is_empty() && t.chars().count() <= max => Ok(t.trim().to_string()),

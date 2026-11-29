@@ -118,7 +118,7 @@ impl Ask {
         if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "provider" | "replace") && !mine.contains(&k.as_str())) {
             return Err(bad(match FIELDS.iter().find(|(_, fs)| fs.contains(&k.as_str())) {
                 Some((other, _)) => format!("{k} is {other}'s, and provider is {provider}"),
-                None => format!("unknown field {k}"),
+                None => crate::unknown_field(k, &[&["provider", "replace"], *mine].concat()),
             }));
         }
         let replace = match o.get("replace") {

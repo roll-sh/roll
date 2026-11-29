@@ -1,6 +1,6 @@
 import { ExternalLink, Globe, Lock, Pencil, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { appsApi, type DnsAt, type DnsProvider, type Domain, type Environment } from "@/lib/apps-api";
+import { appsApi, refused, type DnsAt, type DnsProvider, type Domain, type Environment } from "@/lib/apps-api";
 import { btn, CopyButton, input, panel, primary, useCopy } from "../ui";
 import { SureButton, type Runner } from "./shared";
 
@@ -105,7 +105,7 @@ export function DomainsTab({ service, env, runner }: { service: string; env: Env
     setClaiming(null);
     const done = await runner.run("domain", async () => {
       await appsApi.addDomain(service, env.name, h).catch((e: unknown) => {
-        if (e instanceof Error && e.message.includes("/claim")) setClaiming(h);
+        if (refused(e, "domain_held")) setClaiming(h);
         throw e;
       });
       if (pairNew && pairToo) {

@@ -647,6 +647,9 @@ impl Secrets {
         db.add_column("leak_rotations", "key", "TEXT")?;
         db.add_column("requests", "credential", "TEXT")?;
         db.add_column("requests", "outcome", "TEXT")?;
+        // The person behind a request's author (`Secrets::approver_of`): approvals are kept from them
+        // and counted once per person. NULL on rows from before it: the author is `by`.
+        db.add_column("requests", "person", "TEXT")?;
         db.ensure_schema(alerts::SCHEMA)?;
         db.ensure_schema(decoys::SCHEMA)?;
         db.ensure_schema(intercept::SCHEMA)?;

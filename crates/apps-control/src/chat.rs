@@ -25,7 +25,7 @@
 use crate::integrations::{ChatBinder, ChatButton, ChatCard, ChatError, ChatPress};
 use crate::model::{Event, NotifyTarget};
 use crate::store::ChatCardRow;
-use crate::{Apps, Error, Result};
+use crate::{Apps, Code, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -65,9 +65,7 @@ impl Apps {
     pub async fn bind_chat(self: &Arc<Self>, project: &str, by: Option<ChatBinder>, body: Value) -> Result<NotifyTarget> {
         let by = by.ok_or_else(|| Error::Forbidden("connecting a chat install to a project is a person's call: signed in, or the operator, never a token".into()))?;
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["install", "channel", "events", "environments", "services", "previews", "escalate"].contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["install", "channel", "events", "environments", "services", "previews", "escalate"])?;
         let field = |k: &str| o.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
         let (install, channel) = (field("install"), field("channel"));
         if !id_ok(&install, 64) {
@@ -88,7 +86,7 @@ impl Apps {
         }
         let pp = p.clone();
         if self.db(move |s| s.targets(&pp)).await?.len() >= crate::notify::MAX_TARGETS {
-            return Err(Error::Conflict(format!("a project has at most {} notification targets", crate::notify::MAX_TARGETS)));
+            return Err(Error::Refused(Code::LimitReached, format!("a project has at most {} notification targets", crate::notify::MAX_TARGETS)));
         }
         let host = format!("{}: {}", found.platform, found.team);
         let place = serde_json::to_string(&Place { install, channel }).expect("JSON");
