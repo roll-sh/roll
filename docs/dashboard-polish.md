@@ -183,6 +183,10 @@ asks for them.
     fields each cut to size, query strings dropped wherever they appear (a token in a URL never
     reaches a log), and 10 reports a minute per address with 300 for everyone. Nothing about who
     was signed in is sent.
+    The fleet counts them (deploy thread, #1424): metric filters `RollCloud/DashboardErrors` and
+    `DashboardStaleErrors` on `NodeLogs`, with alarms over 20 in each of two 5-minute periods and
+    over 5 stale ones in one, outside the deploy rollback alarms. They need the line to stay one
+    JSON object, `event` exactly `dashboard_client_error`, `stale` a boolean.
   - A dashboard path that leads nowhere says "Nothing rolls here" in the frame too, with Home.
     Public pages keep their 404.
   - The deploy case: TanStack Router already reloads once when a route's code is missing, but its
@@ -366,12 +370,9 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **An alarm on the error reports.** A CloudWatch metric filter on `dashboard_client_error` in
-   `NodeLogs`, with an alarm when a deploy makes them spike, so a broken page pages someone
-   instead of waiting to be read. deploy/cloud is the deploy thread's: ask it, with the line's
-   shape.
-2. **⌘K jumps to things.** The palette asks roll; Linear's and Vercel's also go straight to a
-   project, a resource or a page by name. Check what ours finds before building anything.
+1. **A last review of the frame against Linear and Vercel at 1440 px:** the header's buttons, the
+   sidebar's order and density, what each page's first screen says. Contact sheets of every page,
+   then only what a person would notice.
 
 Looked at and left: where a deploy's reload lands. After G C on a tab whose build was replaced,
 the URL is already the destination when the chunk fails (the router commits it first), so the
