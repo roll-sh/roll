@@ -8065,6 +8065,8 @@ async fn esql_reads_only_the_indices_the_grant_reaches() {
         (Method::PUT, "/shared", json!({"mappings": {"properties": {"tenant": {"type": "keyword"}, "secret": {"type": "keyword"}}}})),
         (Method::PUT, "/shared/_doc/1?refresh=true", json!({"tenant": "a"})),
         (Method::PUT, "/shared/_doc/2?refresh=true", json!({"tenant": "b", "secret": "s-of-b"})),
+        // The view's case is done: a `*` below would splice it in (and its `ENRICH` over tenant-b).
+        (Method::DELETE, "/_query/view/v", Value::Null),
         // `pub-all` (unfiltered) and `sh-a` are aliases the grant doesn't reach.
         (Method::POST, "/_aliases", json!({"actions": [
             {"add": {"index": "shared", "alias": "pub-a", "filter": {"term": {"tenant": "a"}}}},
