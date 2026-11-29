@@ -30,6 +30,7 @@ roll-cluster.workspace = true
 roll-intercept.workspace = true
 roll-workspace.workspace = true
 roll-auth.workspace = true
+roll-secrets-ref.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

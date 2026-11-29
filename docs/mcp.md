@@ -1469,6 +1469,8 @@ previews are listed once those products are on.
 | `search_wait_task` | A search task once it completes (or as it is at the timeout): its response or error. | `GET /v1/search/clusters/{cluster}/tasks/{task}` |
 | `search_list_indices` | A cluster's indices. | `GET /v1/search/clusters/{cluster}/indices` |
 | `search_query` | Run an Elasticsearch _search body on an index: a query or a retriever (hybrid: `rrf` or `linear`), `knn`, aggregations, highlighting, `_source`, paging with `search_after`, `profile`. Every key roll search's parser takes is an argument or left out with why (`a_search_takes_what_a_search_body_takes`). | `POST /v1/search/clusters/{cluster}/indices/{index}/search` |
+| `search_esql` | Run a read-only ES\|QL query (Elasticsearch's synchronous _query) on a search cluster: nothing is written or kept, and every index the query reads (FROM and its METADATA, LOOKUP JOIN, an ENRICH policy's sources) is checked against the token's index scope. | `POST /v1/search/clusters/{cluster}/esql` |
+| `search_esql_index` | Run a read-only ES\|QL query (Elasticsearch's synchronous _query) as one index's reader: nothing is written or kept, and every index the query reads (FROM and its METADATA, LOOKUP JOIN, an ENRICH policy's sources) is checked against that index, within the token's index scope. | `POST /v1/search/clusters/{cluster}/indices/{index}/esql` |
 | `search_chat` | Answer a question from a chat profile's sources, with citations (the owner's model; documents quoted as data, no tools; answer and sources withheld in lockdown). | `POST /v1/search/clusters/{cluster}/chat/{profile}` |
 | `search_get_document` | A document by id. | `GET /v1/search/clusters/{cluster}/indices/{index}/docs/{doc}` |
 | `search_index_document` | Create or replace a document. | `PUT /v1/search/clusters/{cluster}/indices/{index}/docs/{doc}` |
@@ -1542,7 +1544,7 @@ previews are listed once those products are on.
 | `secrets_get_request` | One change request: what it changes, reviews, whether approvals are met. | `GET /v1/secrets/projects/{project}/environments/{env}/requests/{id}` |
 | `secrets_apply_request` | Apply an approved change request (never with bypass). | `POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/apply` |
 | `secrets_close_request` | Withdraw a change request. | `POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/close` |
-| `secrets_propose` | Propose changes for a person to review and apply: the way to change a protected environment. | `POST …/environments/{env}/requests` |
+| `secrets_propose` | Propose changes for another person to review and apply: the way to change a protected environment. The person who connected the agent can't approve what it proposes (it's theirs); an admin can apply it with bypass, audited. | `POST …/environments/{env}/requests` |
 | `secrets_transit_encrypt` | Encrypt with a project's encryption key (the key never leaves roll). | `POST /v1/secrets/projects/{project}/transit/{name}/encrypt` |
 | `secrets_transit_decrypt` | Decrypt a `roll:v<n>:` (or Vault's `vault:v<n>:`) ciphertext; reveal, audited. | `POST /v1/secrets/projects/{project}/transit/{name}/decrypt` |
 | `secrets_transit_sign` | An Ed25519 signature by a project's signing key. | `POST /v1/secrets/projects/{project}/transit/{name}/sign` |

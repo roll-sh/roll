@@ -172,6 +172,21 @@ asks for them.
     the route tree rather than the code that didn't arrive.
   - Off `/dashboard` (a repo, a share, sign-in), the error page sits under the public header and
     above its footer, as those pages' 404 does.
+  - Errors reach someone (chosen 2026-11-29; the watchdog: a reversible choice, so pick and
+    write it down). The error page and the agents popup's failure note send one report per
+    error to the dashboard's own server (`POST /dashboard/client-errors`, `lib/client-errors.ts`),
+    which writes one JSON line (`"event":"dashboard_client_error"`: kind, page, error name,
+    message, the first stack lines, whether it was a replaced build) on stderr. On the fleet that
+    is the `NodeLogs` group, stream `dashboard/…`, beside the server's own logs. Chosen over a rolld
+    route: no new permission row, no store, no other thread, and the dashboard is what broke.
+    The endpoint is open, so it takes same-origin requests only, 4 KiB at most, a fixed set of
+    fields each cut to size, query strings dropped wherever they appear (a token in a URL never
+    reaches a log), and 10 reports a minute per address with 300 for everyone. Nothing about who
+    was signed in is sent.
+    The fleet counts them (deploy thread, #1424): metric filters `RollCloud/DashboardErrors` and
+    `DashboardStaleErrors` on `NodeLogs`, with alarms over 20 in each of two 5-minute periods and
+    over 5 stale ones in one, outside the deploy rollback alarms. They need the line to stay one
+    JSON object, `event` exactly `dashboard_client_error`, `stale` a boolean.
   - A dashboard path that leads nowhere says "Nothing rolls here" in the frame too, with Home.
     Public pages keep their 404.
   - The deploy case: TanStack Router already reloads once when a route's code is missing, but its
@@ -251,6 +266,12 @@ Linear's "G then H", in every page's frame:
 Never while typing in a field or a terminal, and never over the agents, which have their own keys.
 The letter after `G` is caught before the page's own handlers (in the capture phase), so it never
 also acts on the page: a change's `A` approves and secrets' `H` opens its history.
+
+⌘K goes places too (`lib/jump.ts`), as Linear's and Vercel's do: before, its "Search or ask" only
+asked. Typing lists the pages of the products this rolld runs, every project and its secrets, and
+every resource (with its project), each matched by the start of any word ("shop sec", "cache"), from
+the workspace store the sidebar already holds, so nothing is fetched. ↑ ↓ pick, Enter opens, and the
+last row still asks roll. The input is a combobox over a listbox, so a screen reader follows the pick.
 
 ## The project page
 
@@ -332,6 +353,11 @@ Fixed (2026-11-29):
   | root, dark | `#8f8f8f` → `#959595` (5.8 → 6.3:1) | `#5c5c5c` → `#7e7e7e` (2.8 → 4.65:1) |
   | root, light | `#6b6b6b` → `#5a5a5a` (4.9 → 6.3:1) | `#9a9a9a` → `#6e6e6e` (2.6 → 4.64:1) |
 
+  In light mode the accent, ok and danger colours were too light to read as text on white
+  (`#4c8dff` 3.2:1, `#3ddc84` 1.6:1, `#ff3b30` 3.1:1). Light mode takes the same hues a step
+  darker: `#2065df` (4.66:1, and 5.27:1 under white text), `#167b43` (4.71:1), `#d61c11`
+  (4.61:1). Dark mode keeps `#4c8dff`, which passes there.
+
   Ratios are the worst case over the surfaces each sits on. To go back, restore the left-hand
   values in globals.css (four lines a mode) and docs/code/agents-design.md's "Text levels"; the
   review page has before and after.
@@ -344,12 +370,9 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The accent as text in light mode.** `#4c8dff` on white is 3.2:1, so accent text (the
-   primary link, a "Manage" link, a selected state's label) fails AA in light mode only; the dark
-   ladder passes. A text shade of the accent for light mode (about `#2563d9`, 5.2:1), leaving
-   dots, borders and pulses on `#4c8dff`.
-2. **Errors that reach someone.** The page's Copy is the only report today. A client error log
-   needs a rolld route and an access catalogue row, so it needs another thread.
+1. **A last review of the frame against Linear and Vercel at 1440 px:** the header's buttons, the
+   sidebar's order and density, what each page's first screen says. Contact sheets of every page,
+   then only what a person would notice.
 
 Looked at and left: where a deploy's reload lands. After G C on a tab whose build was replaced,
 the URL is already the destination when the chunk fails (the router commits it first), so the

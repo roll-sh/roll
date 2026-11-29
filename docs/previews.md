@@ -1115,12 +1115,15 @@ fails the start with the reason rather than falling back.
 What previews keeps that's a credential is sealed with the deployment key (`ROLL_SECRET_KEY`,
 AES-256-GCM, as roll's reviewer keys are), each bound to its row: a preview's own variables (to
 the preview), the rules' pasted `env`/`env_for` values (to the project, scope and name; a
-`roll://` reference isn't a secret and stays as it is), the screenshot links' signing key, and
+`roll://` reference isn't a secret and stays as it is), a replay's sign-in's body
+(`replay_login.body`, whole, to the project: a value in it may be a pasted password; roll secrets'
+forty-ninth review found it in the clear), the screenshot links' signing key, and
 what a branch's product handed out once (`kept`: a stream's SASL secret, a queue user's password,
 a bucket key's secret, a search branch's keys; to the preview, the resource and the earlier push
 or restore point it's a copy for; roll search's review of #1054 found it in the clear). They
 open inside the store as they're read. With no key, a pasted value is refused (400, naming
-`ROLL_SECRET_KEY`), never written in the clear; the signing key is then this process's own, kept
+`ROLL_SECRET_KEY`), never written in the clear (a sign-in's body of nothing but `$NAME`s and
+references holds no value and is kept); the signing key is then this process's own, kept
 in memory only (its links stop at a restart: local development); a branch's `kept` is written as
 it is, since its services need it (local development too). A database from before is sealed
 the moment the key comes (`Store::set_sealer`), in one write with SQLite's `secure_delete` on and
@@ -2057,6 +2060,12 @@ land on the change.
   to GitHub Issues), made the repo's work item at once (GitHub's `issues` webhook finds it), by
   roll's own number, as the team's words (an issue roll's App opened is never someone outside
   the team's, whatever GitHub says of its bot);
+  where the owner has Linear connected and a Linear team's issues are set to the repo (the Linear
+  card's team → repo setting), a team member's note opens an issue in that team instead, as the
+  owner's connection, and that issue is the note's work item (`source: "linear#<Linear's issue
+  id>"`; roll code keeps the issue by Linear's id, `note_issues`): a team that names its Linear
+  team for a repo tracks its work there, mirrored to GitHub or not. Asked again, the same issue
+  (its id is made from the note's words);
   elsewhere, and always for a guest's note (its words are never published to GitHub, and stay
   marked as outside the team's), a work item in the change's repo,
   titled by the note's first line, its body the note with its page, element and link, labelled
@@ -2073,12 +2082,17 @@ land on the change.
   trackers): once its work item is done or closed in roll (a change that fixes it landing, or a
   writer closing it), or its GitHub issue is closed by someone GitHub says can push (the `issues`
   webhook's `closed`, its sender's collaborator permission admin, maintain or write: an
-  `OWNER`, `MEMBER` or `COLLABORATOR`), roll resolves the note, says "Resolved by roll: work item
-  #N closed." (or "GitHub issue #N") as the note's reply on the change, by roll itself, never a
+  `OWNER`, `MEMBER` or `COLLABORATOR`), or its Linear issue is completed or cancelled in the
+  owner's workspace (Linear's `Issue` webhook, checked as every Linear delivery is: its
+  `Linear-Signature` and the one-minute window; the delivery's own write finishes the work
+  item), roll resolves the note, says "Resolved by roll: work item
+  #N closed." (or "GitHub issue #N", "Linear issue ENG-12") as the note's reply on the change, by roll itself, never a
   person, and the pull request's comment and the sheet stop listing it. Only the item made from
   the note counts, matched by the number previews keeps for it (never by text), and only an issue
-  roll's App opened; a close GitHub can't vouch for (a triager, someone without access) leaves
-  the note open, and no one's words resolve one. Roll code keeps who closed it with the issue's
+  roll's App opened, or one roll made in Linear for the note (matched by Linear's own id for it:
+  another issue with the note's title or identifier moves nothing); a close GitHub can't vouch for (a triager, someone without access) leaves
+  the note open, and no one's words resolve one: a close only counts when the platform says the
+  issue reached a done state. Roll code keeps who closed it with the issue's
   close (`issue-closed:` marks: a later edit keeps it); previews reads that state when roll code
   says the item finished (`Engine::tend_fixed_notes`: a `work` event of an item done or closed
   names it, and the next pass, on the node that heard it, reads only the notes of the items
@@ -2088,9 +2102,27 @@ land on the change.
   batched call for their items (`Source::works_closed`, roll code's `Code::works_closed_by_team`:
   three queries for each 200 items), and a pass with no such event and no sweep due reads
   nothing. A reopen leaves the
-  note resolved. `a_notes_issue_closed_by_the_team_resolves_it`, `a_note_becomes_a_work_item_once`.
-  Jira and Asana are one-way: their notes don't come back resolved yet (`## Next`: through an
-  automation trigger).
+  note resolved (in Linear too: the work item goes back to open, the note stays as it is).
+  `a_notes_issue_closed_by_the_team_resolves_it`, `a_notes_linear_issue_completed_resolves_it_once`,
+  `a_note_becomes_a_work_item_once`.
+- Jira, both ways, through automations (docs/code/automations.md, "Jira"; roll holds no Jira
+  connection). The gallery's "Preview notes as Jira issues" makes the issue and keeps which one
+  it is: its `jira.track` step takes what Jira answered the create with and keeps the issue's
+  own id and its site with the note, and the note gets the reply "Sent to Jira as PROJ-7". The
+  gallery's "Resolve preview notes when Jira says done" is an automation with a webhook: the
+  team's Jira admin adds a webhook for issue updates to its URL, with the automation's secret as
+  the webhook's. Jira Cloud signs each delivery with that secret (`X-Hub-Signature`, checked
+  before anything is read) and names it (`X-Atlassian-Webhook-Identifier`, recorded before the
+  202, so a retry runs nothing twice). The automation's `jira.note_done` step reads the delivery
+  as Jira sent it: when the issue is one kept for a note and its status is in Jira's done
+  category, roll resolves the note as roll, once, saying "Resolved by roll: Jira issue PROJ-7
+  done." (`Engine::tend_tracked_notes`: on the node the delivery reached at its next pass, else
+  the leader's sweep, three minutes at most). Only an issue kept for a note counts, by Jira's id
+  and site; a status named "Done" in another category, a delivery with a bad signature, and a
+  run of that automation made by hand (someone's words, not Jira's) resolve nothing. A reopen in
+  Jira leaves the note resolved. `a_notes_jira_issue_done_resolves_it`.
+  Asana is one-way: its webhooks need a handshake roll doesn't answer, and Jira Data Center's
+  aren't signed.
 - A note is resolved from the page too (Vercel Comments): its Resolve opens roll
   (`?fb_resolve=<review id>`), where the sheet shows the note and anyone on the project resolves
   it (`POST …/notes/{review}/resolve`, kept by previews: roll code's comment reviews aren't
@@ -2323,8 +2355,8 @@ previews in it), the operator and admins see every project.
 | `GET /v1/previews/{id}/errors/count?minutes=` | | `{minutes, count}`: how many errors those groups hold. Nothing in them leaves, so nothing is masked and no values are read. Kept as long. A row of the Previews tab shows the last hour's once it's on screen, three rows at a time |
 | `GET /v1/previews/{id}/activity` | | `Activity[]`, newest first |
 | `GET /v1/previews/{id}/visitors` | | `[{who, last_at}]`: the last 8 people signed in to roll who opened it (`access: "team"`), by their handle, latest first; `last_at` is as of their session's last 5-minute recheck. Share links and the CI bypass aren't people and aren't listed |
-| `GET /v1/previews/projects/{project}/settings` | | `Settings` |
-| `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial) | `Settings` |
+| `GET /v1/previews/projects/{project}/settings` | | `Settings`; `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, for every caller |
+| `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial) | `Settings`, `replay_login.body` masked as the GET's. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, and for a pasted value with no `ROLL_SECRET_KEY`; 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too) |
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
 | `GET /v1/previews/projects/{project}/usage` | | `{previews, sleeping_usd_month, active_usd_hour, month_to_date_usd, bytes, spent_usd_month, max_usd_month}` |
 | `GET /v1/previews/projects/{project}/bypass` | | `{enabled, created_at, header}` (never the secret) |
@@ -2448,7 +2480,7 @@ type Settings = {
   seed: Job | null;                   // once on fresh data
   release: Job | null;                // at each new head, before services deploy (migrations)
   replay_writes?: boolean;            // trusted changes' previews' writes (POST, PUT, PATCH, DELETE) kept with their bodies on roll's runtime, sealed (64 KiB each, 20 and 256 KiB a preview), so …/replay replays them on fresh copies of both previews' data (false)
-  replay_login?: { service?: string; method?: "POST" | "PUT" | "PATCH"; path: string; body: object; bearer?: string } | null; // the request a replay signs in with first, once on each side's run on its copy: a JSON body (4 KiB at most) whose strings may be $NAME, a variable of the preview's own environment; service's requests (unset: the first's) then carry the answer's cookies and its Authorization header, or with bearer that top-level field of its JSON answer as a bearer token (null: replays are signed out; github.login's browser steps aren't taken); a patch replaces it whole
+  replay_login?: { service?: string; method?: "POST" | "PUT" | "PATCH"; path: string; body: object; bearer?: string } | null; // the request a replay signs in with first, once on each side's run on its copy: a JSON body (4 KiB at most) whose strings may be $NAME, a variable of the preview's own environment, or roll://ENV[/folder]/KEY, a key in roll secrets read as whoever wrote it; every other value in it is sealed at rest and answered as "***", never as written (a "***" sent back is a 400); service's requests (unset: the first's) then carry the answer's cookies and its Authorization header, or with bearer that top-level field of its JSON answer as a bearer token (null: replays are signed out; github.login's browser steps aren't taken); a patch replaces it whole, and one that leaves it out keeps it
   rehearse_when_queued?: boolean;      // when a change is queued to land, its release rehearsed on today's data by roll (false)
   release_checks?: "off" | "check" | "required"; // check: its release rehearsed on today's data at every head; required: also keeps it from landing until, at its head, that passed and main's code didn't break on its migrated data (needs release; "off")
   teardown: Job | null;               // once when the preview goes, before its services and branches
@@ -2476,7 +2508,9 @@ type Settings = {
   note left on a change's preview (the `review` trigger, a body that's a note's, not a reply's;
   never one someone outside the team wrote, a share link's guest or a stranger's review on a
   public mirror, nor a dismissal)
-  to the team's tracker with automations' `webhook` step: public addresses only, no redirects,
+  to the team's tracker with automations' `webhook` step (Jira's then keeps the issue with
+  `jira.track`, and "Resolve preview notes when Jira says done" brings its close back: "Feedback
+  on the preview page"; Linear takes notes natively, as a note's work item): public addresses only, no redirects,
   the answer read up to 1 MiB, and the credential an automation secret (`{{ secrets.jira }}`,
   base64 of email:API token; `{{ secrets.asana }}`, a personal access token), never in the
   spec. The owner sets their site or project; the issue's summary and description are the note
@@ -2552,7 +2586,24 @@ type Settings = {
     `<service>@replay-…` on its copy. A string in the body may be `$NAME`, read from that
     preview's own environment as `github.login`'s are (its secrets without dynamic credentials,
     then the project's and its own variables; the change's run gets the change's preview's, main's
-    run main's preview's, never the other's) and masked as they are. The session is what the
+    run main's preview's, never the other's) and masked as they are. A string may also be a
+    reference into roll secrets (`roll://ENV/KEY`, `roll://ENV/folder/KEY`, as the rules'
+    variables take), so a test user's password is in neither the rules nor a service's
+    environment: saving one needs its writer's reveal on that folder (403 otherwise; the base's
+    too, since it's read as them, and a base key is a `$NAME` already), who wrote it is kept
+    (`env_refs`, scope `replay_login`, named by its JSON pointer), and each side's sign-in reads it
+    through roll secrets as that writer may then (`Secrets::resolve_as`: the check and the read in
+    one, audited there, untrusted unless the project allows production), so a writer who can no
+    longer sign in, lost the project or its reveal, or a key made sensitive since leaves the
+    replay signed out, `sign_in.why` saying so. What decides "is this a reference" is roll
+    secrets' own parser (`roll_secrets::Reference::parse`) everywhere in previews: a look-alike
+    (` roll://…`, `ROLL://…`) is a 400, never text. Any other value in the body is a literal,
+    which may be a password someone pasted: the body is sealed whole at rest ("Credentials at
+    rest"; one written before is sealed when the key comes or at the rules' next write, and reads
+    until then), opened only for a sign-in, and `GET`/`PUT …/settings` answer each literal as
+    `"***"` to every caller (a `$NAME` and a reference say nothing by themselves and stay), so a
+    patch that sends `"***"` back is refused rather than kept as the password, and one that
+    leaves `replay_login` out keeps it. The session is what the
     answer (a 2xx or 3xx) holds: its cookies (`Set-Cookie`, at most 20, 4 KiB each; never one it
     clears, never roll's own `roll_…` and `__roll…`), and its `Authorization` header when it
     answers one (devise-jwt's way) or, with `bearer`, that top-level field of its JSON answer as
@@ -3476,7 +3527,10 @@ about five queries for each unresolved note (#1393, #1279's).
    keeps traces), tied to their visit by a random id in the preview's own cookie, never to the
    person ("Feedback on the preview page").
 3. **The toolbar's Review outlining issues on the page.**
-4. **Two-way note sync with Linear and Jira.**
+4. **Two-way note sync with Linear and Jira**: in review (#1408). A note's work item is a Linear
+   issue where a Linear team's issues are set to the repo, and Linear's signed webhook completing
+   or cancelling it resolves the note; Jira's template keeps the issue it made (`jira.track`) and
+   Jira Cloud's signed webhook resolves the note through `jira.note_done`. Asana stays one-way.
 5. **Session replay on a note.**
 6. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.

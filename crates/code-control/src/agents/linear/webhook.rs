@@ -16,6 +16,8 @@
 //! - **One write.** The events, a session's bookkeeping (its thread, its prompts) and the
 //!   delivery's log line are one transaction; a prompt for a session a run is showing wakes that
 //!   run in it. Linear wants an answer within 5 seconds: nothing here calls out.
+//! - **Preview notes.** An `Issue` delivery about an issue roll made from a preview note
+//!   ([`super::notes`]) moves that note's work item in the same write.
 
 
 use super::store::{self, Connection, Kind};
@@ -119,14 +121,17 @@ pub fn receive(code: &Arc<Code>, at: Endpoint<'_>, delivery: &str, signature: Op
     let log_id = crate::new_id("ldl");
     let delivery = delivery.chars().take(64).collect::<String>();
     let mut ack = None;
-    let out = db.write(|c| -> code_sql::Result<(Received, bool)> {
+    let out = db.write(|c| -> code_sql::Result<(Received, bool, Option<String>)> {
         let mut r = Received { recorded: 0, duplicates: 0, ignored: None };
         let mut summary = String::new();
         if kind == "OAuthApp" && action == "revoked" {
             // The workspace removed roll's app: the connection is over.
             c.execute("DELETE FROM linear_connections WHERE owner_id = ?", [&conn.owner_id])?;
-            return Ok((r, false));
+            return Ok((r, false, None));
         }
+        // A preview note's issue completed, cancelled or opened again: its work item follows,
+        // whatever automations listen for.
+        let noted = if kind == "Issue" && matches!(action.as_str(), "create" | "update") { super::notes::issue_moved(c, &conn, &payload["data"])? } else { None };
         let events = events_of(c, &conn, &payload)?;
         if events.is_empty() {
             r.ignored = Some(format!("{kind} {action}"));
@@ -159,9 +164,12 @@ pub fn receive(code: &Arc<Code>, at: Endpoint<'_>, delivery: &str, signature: Op
         )?;
         // A session nothing will answer: say so in Linear, or it shows roll as unresponsive.
         let unanswered = session_created && !listens(c, &conn.owner_id, SOURCE, "agent_session.created")?;
-        Ok((r, unanswered))
+        Ok((r, unanswered, noted))
     })?;
-    let (r, unanswered) = out;
+    let (r, unanswered, noted) = out;
+    if let Some(w) = noted.and_then(|id| code.db.work(&id).ok().flatten()).and_then(|w| code.work_view(w).ok()) {
+        code.emit(&w.repo_id, "work", serde_json::to_value(&w).unwrap_or_default());
+    }
     if r.recorded > 0 {
         code.wake_automations(&conn.owner_id);
     }

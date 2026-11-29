@@ -19,7 +19,7 @@ export const DEVELOPERS: { name: string; links: NavLink[] }[] = [
     name: "Get started",
     links: [
       { title: "Dashboard", body: "A project's products on one canvas.", href: "/dashboard", icon: LayoutGrid },
-      { title: "Sign in", body: "GitHub, Google or an email code.", href: "/signin", icon: LogIn },
+      { title: "Sign in", body: "Google, GitHub or a link by email.", href: "/signin", icon: LogIn },
     ],
   },
   {
