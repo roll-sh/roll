@@ -28,8 +28,8 @@ export function Approvals({ focus }: { focus?: string }) {
         <NotifyMe />
         <ChatSetting />
         <ErrorNote error={pending.error} />
-        {pending.data === null && !pending.error ? (
-          <Connecting />
+        {pending.data === null ? (
+          !pending.error && <Connecting />
         ) : waiting.length === 0 ? (
           <EmptyPanel>
             <Hand className="size-6 text-muted" />

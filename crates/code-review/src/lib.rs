@@ -11,12 +11,14 @@
 //! - [`pricing`]: what a review costs the provider and what roll charges for it.
 //! - [`secret`]: bring-your-own keys, encrypted at rest.
 //! - [`commands`]: `@roll …` in a thread.
+//! - [`preview`]: a change's preview results as facts, and which changed pages the diff explains.
 
 pub mod commands;
 pub mod engine;
 pub mod glob;
 pub mod mode;
 pub mod pricing;
+pub mod preview;
 pub mod prompt;
 pub mod provider;
 pub mod schema;

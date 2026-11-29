@@ -212,6 +212,27 @@ const FEEDS: &[Feed] = &[
         },
         waits: false,
     },
+    Feed {
+        name: "tasks.event",
+        description: "An event in roll tasks' log, in the order it was stored: those sent to it (tasks_send_event, a source's ingest URL) and its own lifecycle events, roll/function.finished, roll/function.failed and roll/function.canceled (a background run that ended, failed or was cancelled: function_id, run_id, output or error, and the event that started it). Filter by kinds, the event names (roll/function.failed, or roll/function.* for both).",
+        tool: "tasks_list_events",
+        product: "tasks",
+        path: &[],
+        after: "/v1/tasks/events?limit=100&after=",
+        latest: "/v1/tasks/events?latest=1",
+        filters: &[("kinds", "name", "Only these event names (roll/function.failed), or a family ending in .* (roll/function.*); all when left out")],
+        payload: || {
+            json!({ "type": "object", "properties": {
+                "seq": { "type": "integer" },
+                "at": { "type": "integer", "description": "Unix milliseconds" },
+                "id": { "type": "string", "description": "The event (tasks_get_event)" },
+                "name": { "type": "string" },
+                "data": { "description": "What it carries: for roll/function.*, function_id, run_id, output, error and the event that started it" },
+                "runs": { "type": "array", "items": { "type": "string" }, "description": "The runs it started (tasks_get_run)" },
+            } })
+        },
+        waits: true,
+    },
 ];
 
 fn feed(name: &str) -> Option<&'static Feed> {

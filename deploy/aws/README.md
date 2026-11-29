@@ -242,7 +242,9 @@ reach the leader differ.
   with the event, a timer's claim with its message, a resolved step with the step, a function's
   idempotency key with the run it starts, a batch with its flush, a new schedule with its first
   tick. A crash between them can't happen, so a retry never answers `deduplicated` for something
-  that was lost. An event whose waits and triggers didn't all run before a crash runs them when
+  that was lost. A new event's place in the event log (`GET /v1/tasks/events?after=`) is taken in
+  the same group, and the log is answered only from what's committed: a reader never holds a
+  cursor past an event a crash took back. An event whose waits and triggers didn't all run before a crash runs them when
   it's sent again with its id, and a run's end (its parent's step, its lifecycle event) is finished
   by whoever sees the run next.
 - **Single node** (no cluster): rolld leads from the start with the log in its object storage (the
@@ -310,6 +312,12 @@ below) and places tenants by hand, as before.
   large bodies. Both are retained if the stack is deleted.
 - **Cost.** About 10 write units per message, which is $6.25 of DynamoDB writes plus reads, Lambda
   and egress: **≈ $6.90 per million messages**, plus about $2.20/month per Spot worker.
+- **The event log.** A new event takes the next sequence number in one transaction with the event
+  (a compare-and-set of the table's count, a check of the entry before, the entry and the event:
+  transactions bill twice the write units), so events are stored one at a time per table: a few
+  hundred a second at most, where they used to be independent writes. A writer that loses the
+  count to another retries (40 times, then the write fails and is retried as any failed write
+  is). Messages, queues and runs aren't affected. The log store has no such limit.
 
 ```sh
 aws cloudformation deploy --region $REGION --stack-name roll-tasks \

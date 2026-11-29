@@ -2,7 +2,7 @@ import { KeyRound, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 import { codeApi, type CodeInfo, type OwnerTokenInfo } from "@/lib/code-api";
 import { mcpCommand, mcpJson, tokenLine } from "@/lib/ci";
-import { ago, btn, CopyButton, input, Panel, useCopy } from "../ui";
+import { ago, btn, Connecting, CopyButton, input, Panel, useCopy } from "../ui";
 import { Segmented } from "./shared";
 
 /**
@@ -137,9 +137,7 @@ export function AccessTokens({ owner, reload }: { owner: string; reload: number 
     <Panel title="Access tokens" aside={tokens && <span className="font-mono text-[12px] text-subtle">{tokens.length}</span>}>
       {error && <p className="px-5 pt-3 text-[12px] text-danger">{error}</p>}
       {tokens === null ? (
-        <p className="px-5 py-4 text-[12px] text-subtle">
-          <span className="shimmer">Loading…</span>
-        </p>
+        <div className="px-5 py-4 text-[12px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       ) : tokens.length === 0 ? (
         <p className="px-5 py-4 text-[12px] text-subtle">
           No tokens yet. Agents, CI and git use one: <span className="font-mono">roll code token create {owner} agent</span>.

@@ -30,6 +30,7 @@ pub mod aws_identity;
 pub mod iam;
 pub mod rotators;
 pub mod saas;
+mod cognito;
 mod strength;
 mod audit;
 pub mod audit_key;
@@ -779,7 +780,14 @@ impl Secrets {
         db.ensure_schema(kubernetes::SCHEMA)?;
         if let (Some(deliver), Ok(keys)) = (&opts.deliver, &opts.keyring) {
             links.register(Arc::new(rotators::Provider { db: db.clone(), keys: keys.clone(), unwrap: unwrap.clone(), deliver: deliver.clone() }));
-            links.register(Arc::new(saas::Provider { db: db.clone(), keys: keys.clone(), unwrap: unwrap.clone(), deliver: deliver.clone() }));
+            let aws = opts.sts.clone().map(|sts| aws::Aws {
+                sts,
+                issuing: match (&opts.clouds, &opts.keyring) {
+                    (Some(c), Ok(keys)) => Some(aws::Issuing { url: c.issuer.clone(), keys: keys.clone() }),
+                    _ => None,
+                },
+            });
+            links.register(Arc::new(saas::Provider { db: db.clone(), keys: keys.clone(), unwrap: unwrap.clone(), deliver: deliver.clone(), aws }));
             links.register(Arc::new(kubernetes::Provider { db: db.clone(), keys: keys.clone(), unwrap: unwrap.clone(), deliver: deliver.clone() }));
         }
         // A project's CAs are roll secrets' own: nothing to reach outside.
