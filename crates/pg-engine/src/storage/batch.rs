@@ -54,6 +54,35 @@ pub trait FillRows: Send {
     fn read_cols(&mut self, mask: Option<Arc<[bool]>>) {
         let _ = mask;
     }
+
+    /// Whether `fill_lazy` may pass over the rows of keys its reader doesn't want
+    /// (`LazyRows::want`): a store scan of a table's rows in key order, and nothing between
+    /// it and the reader that counts or places rows.
+    fn keyed(&self) -> bool {
+        false
+    }
+}
+
+/// The data keys a reader wants of its scan (a probe's keys read from an index, `exec::
+/// parscan::KeySet`): keys of one length sharing their first 8 bytes.
+pub trait KeyWords: Send + Sync {
+    /// The keys' first 8 bytes (in native order) and their length.
+    fn form(&self) -> (u64, usize);
+    /// Each key's bytes after its first 8 as a big-endian number in a word's high bytes,
+    /// ascending and distinct.
+    fn words(&self) -> &[u128];
+    /// `n` rows of other keys a scan passed over for its reader (`LazyRows::report_passed`):
+    /// kept by a set whose scan counts the rows it reads.
+    fn passed(&self, n: u64) {
+        let _ = n;
+    }
+}
+
+/// A reader's wanted keys (`LazyRows::want`) and the first of their words not below the last
+/// block passed by them.
+pub struct Want {
+    pub keys: Arc<dyn KeyWords>,
+    pub at: usize,
 }
 
 impl FillRows for super::Scan {
@@ -67,6 +96,10 @@ impl FillRows for super::Scan {
 
     fn lazy(&self) -> bool {
         self.has_cols()
+    }
+
+    fn keyed(&self) -> bool {
+        true
     }
 
     fn fill_lazy(&mut self, b: &mut RowBatch, lazy: &mut LazyRows, max: usize) -> crate::error::Result<()> {
@@ -91,6 +124,10 @@ impl<F: FillRows> FillRows for BulkFill<F> {
         self.0.lazy()
     }
 
+    fn keyed(&self) -> bool {
+        self.0.keyed()
+    }
+
     fn fill_lazy(&mut self, b: &mut RowBatch, lazy: &mut LazyRows, max: usize) -> crate::error::Result<()> {
         super::bulk_read(|| self.0.fill_lazy(b, lazy, max))
     }
@@ -110,6 +147,13 @@ impl<F: FillRows> FillRows for BulkFill<F> {
 pub struct LazyRows {
     blocks: Vec<(u32, Arc<super::sst::Block>)>,
     runs: Vec<ColRun>,
+    /// The keys its reader wants (`want`): the scan passes over a column block's rows of
+    /// other keys without pushing them (`Scan::pass_keys`), counted in `passed`. Kept from
+    /// batch to batch (`clear` leaves both).
+    want: Option<Want>,
+    passed: u64,
+    /// `Scan::pass_keys`' rows of a block (a buffer kept).
+    pub(super) found: Vec<u32>,
 }
 
 /// Rows `at..at + n` of a batch are rows `row..row + n` of the column block of buffer `buf`.
@@ -145,6 +189,45 @@ impl LazyRows {
     pub fn clear(&mut self) {
         self.blocks.clear();
         self.runs.clear();
+    }
+
+    /// Its reader wants only the rows of `keys` (a fill that is `FillRows::keyed`): the scan
+    /// may pass over any other row (it need not: the reader still tells them apart).
+    pub fn want(&mut self, keys: Arc<dyn KeyWords>) {
+        self.want = Some(Want { keys, at: 0 });
+    }
+
+    /// Whether its reader wants the rows of some keys alone (`want`).
+    #[inline]
+    pub fn wants(&self) -> bool {
+        self.want.is_some()
+    }
+
+    pub(super) fn want_mut(&mut self) -> Option<&mut Want> {
+        self.want.as_mut()
+    }
+
+    /// `n` more rows the scan passed over by their keys.
+    pub(super) fn pass(&mut self, n: u64) {
+        self.passed += n;
+    }
+
+    /// The rows the scan passed over by their keys since the last call: its reader's to count
+    /// as read.
+    pub fn take_passed(&mut self) -> u64 {
+        std::mem::take(&mut self.passed)
+    }
+
+    /// `take_passed`, told to the wanted keys' set (`KeyWords::passed`): a reader whose scan's
+    /// rows read are counted where the set is read at the scan's end.
+    pub fn report_passed(&mut self) -> u64 {
+        let n = std::mem::take(&mut self.passed);
+        if n > 0
+            && let Some(w) = &self.want
+        {
+            w.keys.passed(n);
+        }
+        n
     }
 
     /// The runs of rows left unmade, in order.
@@ -218,30 +301,49 @@ impl LazyRows {
 
     /// `make`, the columns `mask` doesn't mark NULL (a reader of those alone: `Scan::read_cols`).
     pub fn make_cols(&mut self, batch: &mut RowBatch, from: usize, keep: &dyn Fn(usize) -> bool, mask: Option<&[bool]>) {
+        self.make_cols_with(batch, from, keep, mask)
+    }
+
+    /// `make_cols`, an instance a caller with `keep` inlined in it (a reader that makes every
+    /// row, or drops most: a test a row left unmade, their stretches noted at once). Never
+    /// inlined itself: its callers' code stays as it is.
+    #[inline(never)]
+    pub fn make_cols_with<F: Fn(usize) -> bool>(&mut self, batch: &mut RowBatch, from: usize, keep: F, mask: Option<&[bool]>) {
+        // (`n` rows of `run` from its row `j0` on stay unmade: the last such run goes on, or one starts.)
+        fn stay(left: &mut Vec<ColRun>, run: &ColRun, j0: usize, n: usize) {
+            let (at, row) = (run.at + j0 as u32, run.row + j0 as u32);
+            match left.last_mut() {
+                Some(ColRun { at: la, n: ln, buf: lb, row: lr }) if *lb == run.buf && *la + *ln == at && *lr + *ln == row => *ln += n as u32,
+                _ => left.push(ColRun { at, n: n as u32, buf: run.buf, row }),
+            }
+        }
         let mut left = Vec::with_capacity(self.runs.len());
         let (mut at, mut rows, mut ends) = (Vec::new(), Vec::new(), Vec::new());
         for run in std::mem::take(&mut self.runs) {
-            let blk = self.block(run.buf).clone();
             let (a, n) = (run.at as usize, run.n as usize);
             at.clear();
             rows.clear();
             ends.clear();
-            for j in 0..n {
+            // (The first row of the stretch left unmade that the next kept row ends.)
+            let mut j0 = 0;
+            for j in a.max(from) - a..n {
                 let i = a + j;
-                if i >= from && keep(i) {
+                if keep(i) {
+                    if j > j0 {
+                        stay(&mut left, &run, j0, j - j0);
+                    }
+                    j0 = j + 1;
                     at.push(i);
                     rows.push(run.row + j as u32);
-                    continue;
                 }
-                // (Left unmade: the run of them goes on, or one starts.)
-                match left.last_mut() {
-                    Some(ColRun { at: la, n: ln, buf: lb, row: lr }) if *lb == run.buf && *la + *ln == i as u32 && *lr + *ln == run.row + j as u32 => *ln += 1,
-                    _ => left.push(ColRun { at: i as u32, n: 1, buf: run.buf, row: run.row + j as u32 }),
-                }
+            }
+            if n > j0 {
+                stay(&mut left, &run, j0, n - j0);
             }
             if at.is_empty() {
                 continue;
             }
+            let blk = self.block(run.buf).clone();
             // (The run's rows made a column at a time, into one buffer.)
             let mut buf = Vec::with_capacity(at.iter().map(|&i| batch.ents[i].len as usize).sum());
             blk.rows_into(&rows, mask, &mut buf, &mut ends);

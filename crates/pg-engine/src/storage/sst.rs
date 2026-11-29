@@ -1765,6 +1765,26 @@ impl Block {
         }
     }
 
+    /// `at`, for a scan passing a column block's rows over by their keys (`Scan::pass_keys`: a
+    /// function of its own, so `at` keeps its one caller and its place in it).
+    #[inline(never)]
+    pub fn at_col(&self, i: usize, pos: &mut BlockPos) {
+        if i >= self.len {
+            pos.i = self.len;
+            return;
+        }
+        let r = i >> self.rlog;
+        pos.next = self.restart(r) as u32;
+        pos.vnext = self.rval(r);
+        pos.key.clear();
+        pos.i = r << self.rlog;
+        self.read(pos);
+        while pos.i < i {
+            pos.i += 1;
+            self.read(pos);
+        }
+    }
+
     /// `pos` on to the next entry.
     pub fn step(&self, pos: &mut BlockPos) {
         pos.i += 1;
@@ -2025,6 +2045,21 @@ impl Block {
     #[inline]
     pub fn is_cols(&self) -> bool {
         self.cols.is_some()
+    }
+
+    /// A column block's rows from entry `from` on whose user keys `want` holds, ascending
+    /// onto `out` (`ColDir::wanted_rows`), where every row from there on is one a scan at
+    /// `ts` hands out with no other source looked at but for its key: one version a key, none
+    /// newer than `ts` (a column block holds no deletion and no out-of-line value). False,
+    /// nothing done: not such a block, keys of another form, or more than `room` wanted.
+    pub fn wanted_rows(&self, from: usize, ts: u64, want: &mut super::batch::Want, room: usize, out: &mut Vec<u32>) -> bool {
+        let Some(c) = self.cols.as_deref() else { return false };
+        let Some(f) = c.dir.key_facts(&self.data) else { return false };
+        if !f.distinct || f.newest > ts || c.dir.n as usize != self.len {
+            return false;
+        }
+        let (prefix, ulen) = want.keys.form();
+        c.dir.wanted_rows(&self.data, from, prefix, ulen, want.keys.words(), &mut want.at, room, out)
     }
 
     /// Whether it is a column block with its keys as a column (`key_seek`).
