@@ -1592,14 +1592,18 @@ fn fill_reads(src: &mut Source, mask: &Option<Arc<[bool]>>) {
     }
 }
 
-/// A lazy reader of a scan whose probe's keys were read from an index (`Decode::keyed`) tells
-/// its fill it wants the rows of those keys alone, where the fill can pass the others over
-/// (`FillRows::keyed`: a store scan of column blocks, by their key columns). The rows it
-/// passes over are the ones `Pre::keyed_whole` drops: counted as read, `Reader::passed`.
+/// A lazy reader of an aggregating scan whose probe's keys were read from an index (`Decode::
+/// keyed`) tells its fill it wants the rows of those keys alone, where the fill can pass the
+/// others over (`FillRows::keyed`: a store scan of column blocks, by their key columns). The
+/// rows it passes over are the ones `Pre::keyed_whole` drops: counted as read, a fill's at
+/// once (`took_passed`). Only where every row of the scan is read whatever is above it (an
+/// aggregate's input, `Decode::spec`): a scan whose rows go on one by one is read as far as
+/// its consumer takes them (a LIMIT), each row counted with those dropped before it, and the
+/// rows passed over in a block aren't told apart by where they lie.
 #[cold]
 #[inline(never)]
 fn fill_wants(src: &Source, lazy: &mut LazyRows, d: &Decode) {
-    if let (Source::Fill(f), Some(set)) = (src, &d.keyed)
+    if let (Source::Fill(f), Some(set), Some(_)) = (src, &d.keyed, &d.spec)
         && f.keyed()
     {
         lazy.want(set.clone());
