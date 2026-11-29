@@ -36,6 +36,20 @@ export function takeEarly(path: string, now = Date.now()): Promise<unknown> | nu
   return now - h.at < FRESH_MS ? h.answer : null;
 }
 
+/**
+ * A client's call, through what was started early: a GET (keyed by `key`, the client's base and
+ * path) takes a held answer, or falls back to `fresh` when it failed or there's none; any other
+ * method drops everything held first.
+ */
+export function viaEarly<T>(method: string, key: string, fresh: () => Promise<T>): Promise<T> {
+  if (method !== "GET") {
+    forgetEarly();
+    return fresh();
+  }
+  const early = takeEarly(key);
+  return early ? (early as Promise<T>).catch(fresh) : fresh();
+}
+
 /** A write happened: nothing started before it may be shown after it. */
 export function forgetEarly() {
   held.clear();
