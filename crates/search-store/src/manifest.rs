@@ -18,7 +18,7 @@
 //! checkpoint, mapping version, free-form user data, and the WAL ranges that may still hold
 //! operations past the checkpoint ([`WalSource`], maintained by the store).
 
-use crate::keys::{LiveGen, SegmentId};
+use crate::keys::{LiveGen, SegmentId, ShardId, Version};
 use crate::wal::WalSource;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,87 @@ pub struct ShardManifest {
     /// past it, which lets garbage collection cap the ranges of retained older manifests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_head: Option<WalHead>,
+    /// The history of its cluster it belongs to (set by the store, see
+    /// [`crate::Store::history`]): random, set when the cluster first needs one, new after
+    /// every restore and every reset, copied by a branch. `None`: written before the cluster
+    /// had one. A follower tells a restored or reset leader from a newer write by it (epochs
+    /// start over after a delete and restore).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<String>,
+    /// A follower index's shard: where its state comes from ([`Follow`]). While it follows,
+    /// `segments` are the leader manifest's and `wal` its ranges, unchanged (records there are
+    /// the leader's: its cluster name, its index uuid).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<Follow>,
+}
+
+/// How a follower shard's commit point relates to its leader's WAL ranges (`ShardManifest::wal`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowState {
+    /// Following: `wal` is the leader manifest's ranges, open ones included, and garbage
+    /// collection keeps them only while [`Follow::held_at`] is recent.
+    Following,
+    /// Stopping (a pause, a failure, an unfollow's close): `wal` is the leader's ranges closed
+    /// at the cursor, exactly what the follower applied. The next step replays them (a reload)
+    /// or flushes what is in memory, then writes a commit point without them.
+    Stopping,
+    /// Stopped: the applied tail is in segments of the follower's own and `wal` names nothing
+    /// of the leader. An ordinary shard.
+    Stopped,
+}
+
+/// A follower shard's place in its leader (docs/search/cross-cluster-replication.md, "The
+/// invariant"): its state is always the leader manifest `base` plus the replay of that
+/// manifest's own WAL ranges up to `cursor`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Follow {
+    /// The leader cluster's name when this was written. Objects are keyed by name, and a name
+    /// can be freed and taken again: the index's follow record holds the leader's identity.
+    pub leader: String,
+    /// The leader shard (the follower index has a uuid of its own).
+    pub shard: ShardId,
+    /// The leader's history id `base` belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<String>,
+    /// The leader manifest the state comes from: its full version, token included (two puts
+    /// can share an epoch and a generation).
+    pub base: Version,
+    /// Per range of `wal`, in its order: the highest file with everything at or below it
+    /// applied or known skipped (`None`: nothing of the range yet). A prefix, never "the last
+    /// file seen": uploads complete out of order.
+    #[serde(default)]
+    pub cursor: Vec<Option<u64>>,
+    /// Unix ms (the follower owner's clock) the cursor or `base` last moved: progress, not a
+    /// heartbeat. Garbage collection honours a following commit point's ranges only while
+    /// this is younger than [`FOLLOW_HOLD_MS`].
+    pub held_at: u64,
+    pub state: FollowState,
+}
+
+impl Follow {
+    /// Whether `wal` still names leader ranges (the collector's hold, and a load's replay).
+    pub fn holds_wal(&self) -> bool {
+        self.state != FollowState::Stopped
+    }
+}
+
+/// How long garbage collection honours a following commit point's leader ranges past
+/// [`Follow::held_at`]: a follower that stopped making progress (its owner gone, a wedged
+/// cursor) holds a node's WAL for this long at most, then rebases when it runs again.
+pub const FOLLOW_HOLD_MS: u64 = 3_600_000;
+
+/// Clock skew allowed between a follower's owner and the collector: the follower stops
+/// counting on its hold this much before the collector lets go of it
+/// ([`Follow::hold_expired`]).
+pub const FOLLOW_HOLD_SKEW_MS: u64 = 600_000;
+
+impl Follow {
+    /// Whether the follower should no longer count on the collector keeping the files past its
+    /// cursor, by its own clock: a missing file is then a reason to rebase, not to wait.
+    pub fn hold_expired(&self, now_ms: u64) -> bool {
+        self.held_at.saturating_add(FOLLOW_HOLD_MS - FOLLOW_HOLD_SKEW_MS) <= now_ms
+    }
 }
 
 /// The last WAL file of `node` that an older commit point's open-ended range on that node can
@@ -134,6 +215,8 @@ impl Default for ShardManifest {
             wal: Vec::new(),
             base: None,
             wal_head: None,
+            history: None,
+            follow: None,
         }
     }
 }
@@ -171,12 +254,20 @@ pub struct ClusterState {
     /// The ownership epoch it was written under (set by the store).
     pub epoch: u64,
     pub written_ms: u64,
+    /// The cluster's history id ([`ShardManifest::history`]); the store fills it in when it
+    /// knows the cluster's ([`crate::Store::history`]).
+    pub history: Option<String>,
     pub json: Bytes,
 }
 
 impl ClusterState {
     pub fn new(json: impl Into<Bytes>) -> Self {
-        Self { generation: 0, epoch: 0, written_ms: 0, json: json.into() }
+        Self { generation: 0, epoch: 0, written_ms: 0, history: None, json: json.into() }
+    }
+
+    /// [`ClusterState::new`] of history `history`.
+    pub fn of_history(json: impl Into<Bytes>, history: Option<String>) -> Self {
+        Self { history, ..Self::new(json) }
     }
 
     pub fn from_value<T: Serialize>(v: &T) -> anyhow::Result<Self> {
@@ -187,14 +278,19 @@ impl ClusterState {
         Ok(serde_json::from_slice(&self.json)?)
     }
 
-    /// The stored form: zstd of `{"generation":…,"epoch":…,"written_ms":…,"state":<json>}`.
+    /// The stored form: zstd of
+    /// `{"generation":…,"epoch":…,"written_ms":…,["history":"…",]"state":<json>}`.
     pub(crate) fn encode(&self, level: i32) -> anyhow::Result<Vec<u8>> {
         // Never write what `decode` would refuse.
         anyhow::ensure!((self.json.len() as u64) < MAX_STATE - 256, "cluster state of {} bytes is over the {MAX_STATE} byte limit", self.json.len());
         // Fails on anything that isn't one JSON value, so the wrapper is always valid JSON.
         let raw: &serde_json::value::RawValue = serde_json::from_slice(&self.json)?;
         let mut out = Vec::with_capacity(self.json.len() + 64);
-        out.extend_from_slice(format!("{{\"generation\":{},\"epoch\":{},\"written_ms\":{},\"state\":", self.generation, self.epoch, self.written_ms).as_bytes());
+        out.extend_from_slice(format!("{{\"generation\":{},\"epoch\":{},\"written_ms\":{},", self.generation, self.epoch, self.written_ms).as_bytes());
+        if let Some(h) = &self.history {
+            out.extend_from_slice(format!("\"history\":{},", serde_json::to_string(h)?).as_bytes());
+        }
+        out.extend_from_slice(b"\"state\":");
         out.extend_from_slice(raw.get().as_bytes());
         out.push(b'}');
         Ok(zstd::bulk::compress(&out, level)?)
@@ -207,12 +303,14 @@ impl ClusterState {
             #[serde(default)]
             epoch: u64,
             written_ms: u64,
+            #[serde(default)]
+            history: Option<String>,
             #[serde(borrow)]
             state: &'a serde_json::value::RawValue,
         }
         let raw = inflate_bounded(data, MAX_STATE)?;
         let w: Wrapper = serde_json::from_slice(&raw)?;
-        Ok(Self { generation: w.generation, epoch: w.epoch, written_ms: w.written_ms, json: Bytes::copy_from_slice(w.state.get().as_bytes()) })
+        Ok(Self { generation: w.generation, epoch: w.epoch, written_ms: w.written_ms, history: w.history, json: Bytes::copy_from_slice(w.state.get().as_bytes()) })
     }
 }
 
@@ -248,6 +346,16 @@ mod tests {
             wal: vec![WalSource { skip: vec![[4, 5]], ..WalSource::open("n", "c", 2) }],
             base: None,
             wal_head: Some(WalHead { node: "n".into(), file: 9 }),
+            history: Some("h1".into()),
+            follow: Some(Follow {
+                leader: "lead".into(),
+                shard: ShardId::new("leader-uuid", 0),
+                history: Some("h0".into()),
+                base: Version::new(4, 7, 0xfeed),
+                cursor: vec![Some(6)],
+                held_at: 1234,
+                state: FollowState::Following,
+            }),
         };
         let back = ShardManifest::from_json(&m.to_json()).unwrap();
         assert_eq!(back, m);
@@ -258,13 +366,20 @@ mod tests {
         let minimal = ShardManifest::from_json(br#"{"segments":[],"max_seq_no":-1,"local_checkpoint":-1}"#).unwrap();
         assert_eq!(minimal.wal, vec![]);
         assert_eq!(minimal.generation, 0);
+        // A commit point from before followers and history ids existed reads as neither.
+        assert_eq!((minimal.history, minimal.follow), (None, None));
+        let f = m.follow.unwrap();
+        assert!(f.holds_wal() && !f.hold_expired(1234 + FOLLOW_HOLD_MS - FOLLOW_HOLD_SKEW_MS - 1) && f.hold_expired(1234 + FOLLOW_HOLD_MS - FOLLOW_HOLD_SKEW_MS));
+        assert!(!Follow { state: FollowState::Stopped, ..f }.holds_wal());
     }
 
     #[test]
     fn cluster_state_round_trip() {
-        let s = ClusterState { generation: 7, epoch: 3, written_ms: 123, json: Bytes::from_static(b"{\"indices\":{\"a\":{\"x\":[1,2,\"\\u00e9\"]}}}") };
+        let s = ClusterState { generation: 7, epoch: 3, written_ms: 123, history: None, json: Bytes::from_static(b"{\"indices\":{\"a\":{\"x\":[1,2,\"\\u00e9\"]}}}") };
         let back = ClusterState::decode(&s.encode(3).unwrap()).unwrap();
         assert_eq!(back, s);
+        let h = ClusterState { history: Some("h\"1".into()), ..s.clone() };
+        assert_eq!(ClusterState::decode(&h.encode(3).unwrap()).unwrap(), h);
         assert!(ClusterState::new("not json").encode(1).is_err());
         assert!(ClusterState::new("{} {}").encode(1).is_err());
         // A frame that inflates past the limit is refused without inflating it all.
