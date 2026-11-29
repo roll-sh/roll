@@ -527,8 +527,13 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     let links = modern || header_version.as_deref().is_some_and(|v| v >= "2025-06-18");
     let session = roll_auth::SessionGrant::on(&ext).cloned();
     // The upstream servers' tools offered now, read once for the request, and only for one that
-    // lists or runs tools (each upstream is asked what it lists at most every half minute).
-    let wants_tools = messages.iter().any(|m| matches!(m["method"].as_str(), Some("tools/list" | "tools/call" | "subscriptions/listen")));
+    // lists or runs them (each upstream is asked what it lists at most every half minute). A call
+    // of roll's own tool never waits on an upstream that's down.
+    let wants_tools = messages.iter().any(|m| match m["method"].as_str() {
+        Some("tools/list" | "subscriptions/listen") => true,
+        Some("tools/call") => m["params"]["name"].as_str().is_some_and(|n| n.contains(roll_access::upstreams::SEPARATOR) || [search::FIND, search::RUN, search::RUN_READ].contains(&n)),
+        _ => false,
+    });
     let upstream = offered(&m, wants_tools).await;
     // Whether to tell the model about them: asked of the registry alone as a connection opens.
     let opens = messages.iter().any(|m| matches!(m["method"].as_str(), Some("initialize" | "server/discover")));

@@ -595,7 +595,7 @@ name one by its id or its name.
 
 | route | who | what |
 | --- | --- | --- |
-| `GET /v1/mcp/upstreams` | mcp read | the upstreams the caller's rules reach: `[{id, name, url, credential, protocol, reviewed_at, reviewed_by, created_at, created_by}]`; `credential` is `{header, scheme}` or `null`, never a value |
+| `GET /v1/mcp/upstreams` | mcp read | the upstreams the caller's rules reach: `[{id, name, origin, credential, protocol, reviewed_at, reviewed_by, created_at, created_by}]`; `origin` is the URL's scheme, host and port (a path or query can hold a key, so neither is answered); `credential` is `{header, scheme}` or `null`, never a value |
 | `POST /v1/mcp/upstreams` | mcp admin | `{name, url, credential?: {header?, scheme?, value}}` → 201 the upstream. `name`: 1 to 32 lowercase letters, digits and `-`, not one of roll's own tool prefixes. `credential` is the operator's alone to set (a token is refused it, 403) |
 | `GET /v1/mcp/upstreams/{id}` | mcp read | the upstream, read again now: `reachable`, `error`, `tools` (each pinned tool: `name`, `listed_as`, `action`, `hash`, `state` `offered` or `held`, `held` `changed`, `gone` or `unreachable`, `pinned` and, when it changed, `now` and `now_hash`) and `unpinned` (what it lists that isn't pinned: `{name, reason, now, now_hash, action}`) |
 | `POST /v1/mcp/upstreams/{id}/review` | mcp admin | read what the upstream lists and pin it → the upstream as `GET` answers it. With `{"tools": {"<name>": "<hash>"}}`, exactly those, each only if it still hashes so (the `now_hash` a `GET` showed): a tool that moved in between is a 409 `moved`, and nothing is pinned |
@@ -1201,7 +1201,7 @@ previews are listed once those products are on.
 | `access_get_token` | One token. | `GET /v1/access/tokens/{id}` |
 | `access_tighten_token` | A token's rules narrowed to what it used (a proposal; applying it is the operator's). | `GET /v1/access/tokens/{id}/tighten` |
 | `access_token_networks` | The networks a token was used from, first and last seen. | `GET /v1/access/tokens/{id}/networks` |
-| `mcp_list_upstreams` | The other MCP servers roll fronts that this connection reaches (the [gateway](#gateway)): id, name, address, where its credential goes (never the value), protocol and when its tools were last reviewed. | `GET /v1/mcp/upstreams` |
+| `mcp_list_upstreams` | The other MCP servers roll fronts that this connection reaches (the [gateway](#gateway)): id, name, origin (never the path), where its credential goes (never the value), protocol and when its tools were last reviewed. | `GET /v1/mcp/upstreams` |
 | `workspace_list_projects` | Workspace projects, each with the resources on its canvas (kind, ref, position). | `GET /v1/workspace/projects` |
 | `workspace_get_project` | A workspace project and its resources. | `GET /v1/workspace/projects/{id}` |
 | `workspace_create_project` | A new workspace project to group resources. | `POST /v1/workspace/projects` |
@@ -1803,21 +1803,18 @@ production on `admin` alone, fixed before it merged). Decided 2026-11-28: `/v1/c
 bearer tokens only, a session cookie ignored (docs/code/mcp.md, "Connect"); people reach roll
 code's tools through `/v1/mcp?toolsets=code`, where their session decides through roll's gate.
 
-1. **roll as an MCP gateway: the other MCP servers an agent uses, behind roll's tokens (in
-   progress).** As Cloudflare's MCP Server Portals and Docker's MCP Gateway do, and nothing else
-   with approvals and lockdown does: the operator registers an upstream MCP server (Streamable
-   HTTP; GitHub's, Linear's, Sentry's, an internal one), its credential a `roll://` reference to
-   roll secrets (bound with its maker, never shown, never in an argument), and `/v1/mcp` lists
-   its tools beside roll's own (`<upstream>__<tool>`). Each call is one route through roll's gate
-   (`POST /v1/mcp/upstreams/{id}/tools/{tool}/call`, as every tool is), so a token's rules,
-   `ask` approvals, step-up, rate limits and the audit log hold for it; a new product `mcp`
-   whose resources are upstreams. A tool's action comes from its annotations as the operator
-   last reviewed them (read-only → `read`, destructive → `delete`, else `write`): definitions
-   are pinned at review, and one that changes or appears later stays unlisted until the operator
-   reviews it again (an upstream can't rug-pull a tool into a read-only token). Upstream answers
-   are outside text (lockdown withholds them); the URL goes through `roll_net::PublicOnly` with no
-   redirects and bounded reads. Phase 1: operator-registered upstreams with a shared credential;
-   phase 2: each person's own OAuth to an upstream (their GitHub, their Linear).
+1. **The MCP gateway, phase 2: each person's own OAuth to an upstream.** Phase 1 (#1411, the
+   [gateway](#gateway)) fronts operator-registered upstreams with one shared credential, sealed
+   to the upstream. Next, as Cloudflare's MCP Server Portals do: an upstream that speaks MCP's
+   OAuth gets each signed-in person's own authorization (their GitHub, their Linear). roll runs
+   the client side of the upstream's OAuth: its metadata is fetched through `roll_net::PublicOnly`,
+   and each person's tokens are kept as roll secrets (sealed, the maker re-checked on every use,
+   through `bind_ref` or a link provider; the secrets thread offered to shape it), never in a
+   store of the gateway's own. A call then goes out as the person the
+   grant acts for, never as another's. A token with no person (a machine client) keeps the shared
+   credential or is refused. After it: a `roll://` reference as the shared credential once
+   upstreams belong to a workspace project (`bind_ref` needs one), and the dashboard's page for
+   registering and reviewing upstreams, and `roll mcp upstream …` (today it's the API alone).
 2. **#1111's forwarded approval: done in #1111 itself** (its head carries `approved_ask =
    outcome == Ask && (!decided_before || approved_before)`, reviewed on the PR); this line drops
    when it lands.

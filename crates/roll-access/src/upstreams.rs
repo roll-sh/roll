@@ -58,6 +58,8 @@ const TOOL_NAME_MAX: usize = 128 - NAME_MAX - 2;
 pub struct Upstream {
     pub id: String,
     pub name: String,
+    /// Answered as its origin alone (`origin`): hosted MCP servers put a key in the path.
+    #[serde(rename = "origin", serialize_with = "origin")]
     pub url: String,
     /// Where its credential goes (never the value).
     pub credential: Option<CredentialView>,
@@ -66,6 +68,12 @@ pub struct Upstream {
     pub reviewed_by: Option<String>,
     pub created_at: i64,
     pub created_by: String,
+}
+
+/// An upstream's address as an answer shows it: scheme, host and port. A path or query can hold a
+/// key (a hosted server's per-user URL), so neither leaves roll once it's registered.
+fn origin<S: serde::Serializer>(url: &str, s: S) -> std::result::Result<S::Ok, S::Error> {
+    s.serialize_str(&url::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_default())
 }
 
 /// A credential as an answer shows it: the header and scheme, never the value.

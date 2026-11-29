@@ -172,6 +172,8 @@ async fn an_upstreams_tools_run_through_rolls_gate_as_they_were_reviewed() {
     assert_eq!(d.http(&admin, Method::POST, "/v1/mcp/upstreams", Some(upstream(json!({ "value": UPSTREAM_KEY })))).await.0, StatusCode::FORBIDDEN);
     let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(upstream(json!({ "value": UPSTREAM_KEY })))).await;
     assert_eq!((s, made["credential"]["header"].as_str(), made["credential"]["scheme"].as_str()), (StatusCode::CREATED, Some("Authorization"), Some("Bearer")), "{made}");
+    // Its path is never answered: a hosted server's can hold a key.
+    assert_eq!((made["origin"].as_str(), made.get("url")), (Some(base.as_str()), None), "{made}");
     let id = made["id"].as_str().unwrap().to_string();
 
     // Nothing is offered before a review; the review pins exactly what was read.
