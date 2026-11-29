@@ -428,6 +428,14 @@ impl Source for CodeSource {
         Ok(crate::notes::thread(comments))
     }
 
+    async fn feedback_of(&self, changes: &[String]) -> anyhow::Result<std::collections::HashMap<String, Vec<crate::notes::Note>>> {
+        let mut by: std::collections::HashMap<String, Vec<crate::notes::Comment>> = std::collections::HashMap::new();
+        for r in self.code.db.preview_note_reviews(changes)? {
+            by.entry(r.change).or_default().push(crate::notes::Comment { id: r.id, body: r.body, by: r.reviewer.name, at: r.created_at, outside: r.outside });
+        }
+        Ok(by.into_iter().map(|(change, comments)| (change, crate::notes::thread(comments))).collect())
+    }
+
     async fn comment(&self, change: &str, body: &str, by: &str, outside: bool) -> anyhow::Result<Option<String>> {
         let Some(c) = self.code.db.change(change)? else { return Ok(None) };
         let Some(r) = self.code.db.repo_by_id(&c.repo_id)? else { return Ok(None) };

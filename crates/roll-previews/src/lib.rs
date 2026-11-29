@@ -549,6 +549,10 @@ pub struct Preview {
     /// (docs/previews.md, "Keys a preview never holds"). Never a value or a placeholder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intercepted: Option<Intercepted>,
+    /// Its open notes, counted: only a list's rows carry it (`GET /v1/previews`, read for all of
+    /// them at once), and only one with any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<notes::NoteCount>,
     /// How its head came up, step by step (Vercel's and Render's deploy steps): when converging
     /// that head started, and when each step first finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]

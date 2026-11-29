@@ -47,11 +47,7 @@ impl Engine {
     /// 500, oldest first): `GET …/notes`, and the page's button by path.
     pub async fn open_notes(&self, preview: &str) -> anyhow::Result<Vec<crate::notes::Note>> {
         let Ok(row) = self.store.row(preview) else { return Ok(Vec::new()) };
-        let Some(change) = &row.change_id else { return Ok(Vec::new()) };
-        let resolved = self.store.resolved_notes(preview)?;
-        let mut here: Vec<crate::notes::Note> = self.source.feedback(change).await?.into_iter().filter(|n| !resolved.contains(&n.id)).collect();
-        let skip = here.len().saturating_sub(500);
-        here.drain(..skip);
+        let mut here = self.open_notes_in(std::slice::from_ref(&row)).await?.remove(preview).unwrap_or_default();
         let cropped = self.store.cropped_notes(preview)?;
         let work = self.store.note_work(preview)?;
         for n in &mut here {
@@ -62,6 +58,83 @@ impl Engine {
             n.crop_own = own.flatten().is_some();
         }
         Ok(here)
+    }
+
+    /// Which notes are open on each of `rows`' previews, by preview (one with none is left out):
+    /// its change's notes nobody has resolved, the latest 500, oldest first. Read for all of them
+    /// at once, however many: one batched read of their changes' notes
+    /// ([`Source::feedback_of`]) and one of what's resolved, so a list counts its rows' notes
+    /// without a read per row. A branch's preview has no change to hold notes.
+    ///
+    /// [`Source::feedback_of`]: crate::ports::Source::feedback_of
+    pub async fn open_notes_in(&self, rows: &[crate::store::Row]) -> anyhow::Result<std::collections::HashMap<String, Vec<crate::notes::Note>>> {
+        let with: Vec<(&str, &str)> = rows.iter().filter_map(|r| Some((r.id.as_str(), r.change_id.as_deref()?))).collect();
+        if with.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let mut feedback = self.source.feedback_of(&with.iter().map(|(_, change)| change.to_string()).collect::<Vec<_>>()).await?;
+        let resolved = self.store.resolved_notes_of(&with.iter().map(|(id, _)| id.to_string()).collect::<Vec<_>>())?;
+        let mut open = std::collections::HashMap::new();
+        for (id, change) in with {
+            let mut here: Vec<crate::notes::Note> = feedback.remove(change).unwrap_or_default().into_iter().filter(|n| !resolved.contains(&(id.to_string(), n.id.clone()))).collect();
+            let skip = here.len().saturating_sub(500);
+            here.drain(..skip);
+            if !here.is_empty() {
+                open.insert(id.to_string(), here);
+            }
+        }
+        Ok(open)
+    }
+
+    /// The open notes across `rows` (a project's previews the caller reads), newest first, each
+    /// naming its preview and change: `GET /v1/previews/projects/{project}/notes`. `unanswered`:
+    /// only those nobody but their author has said anything under. One page of at most `limit`,
+    /// from after the cursor `after` ([`crate::notes::cursor`]), and where the next starts
+    /// (`None`: that was the last). Read as [`Engine::open_notes_in`] reads them, plus two reads
+    /// for the page's work items and pictures.
+    ///
+    /// A fork's preview's notes are outside text whoever left them (its page's code chose the
+    /// path and the element's selector, and its title is its author's), as a guest's are
+    /// anywhere: marked `outside`, replies too, so roll MCP's lockdown withholds them and the
+    /// dashboard says so.
+    pub async fn project_notes(&self, rows: &[crate::store::Row], unanswered: bool, after: Option<(i64, String)>, limit: usize) -> anyhow::Result<(Vec<crate::notes::ProjectNote>, Option<String>)> {
+        let rows: Vec<crate::store::Row> = rows.iter().filter(|r| r.desired != crate::Desired::Deleted).cloned().collect();
+        let mut open = self.open_notes_in(&rows).await?;
+        let mut all: Vec<crate::notes::ProjectNote> = Vec::new();
+        for r in &rows {
+            let Some(change) = &r.change_id else { continue };
+            for mut note in open.remove(&r.id).unwrap_or_default() {
+                let waits = note.unanswered();
+                if unanswered && !waits {
+                    continue;
+                }
+                if !r.trusted {
+                    note.outside = true;
+                    for reply in &mut note.replies {
+                        reply.outside = true;
+                    }
+                }
+                all.push(crate::notes::ProjectNote { note, unanswered: waits, preview: r.id.clone(), title: r.title.clone(), change: change.clone(), repo: r.repo.clone(), number: r.number, github_pr: r.github_pr });
+            }
+        }
+        // Newest first; two at one millisecond by id, so a cursor names one place.
+        all.sort_by(|a, b| (b.note.at, &b.note.id).cmp(&(a.note.at, &a.note.id)));
+        if let Some((at, id)) = &after {
+            all.retain(|n| (n.note.at, &n.note.id) < (*at, id));
+        }
+        let more = all.len() > limit;
+        all.truncate(limit);
+        let next = more.then(|| all.last().map(|n| crate::notes::cursor(n.note.at, &n.note.id))).flatten();
+        let (work, cropped) = self.store.note_extras_of(&all.iter().map(|n| n.preview.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>())?;
+        for n in &mut all {
+            let key = (n.preview.clone(), n.note.id.clone());
+            n.note.work = work.get(&key).map(|(number, url)| crate::notes::NoteWork { number: *number, url: url.clone() });
+            let (seen, own) = cropped.get(&key).cloned().unzip();
+            n.note.crop = seen.is_some();
+            n.note.crop_as = seen.flatten();
+            n.note.crop_own = own.flatten().is_some();
+        }
+        Ok((all, next))
     }
 
     /// `by` resolves a note on a change's preview page (Vercel Comments): it must be one of the

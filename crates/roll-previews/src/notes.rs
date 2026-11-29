@@ -42,6 +42,60 @@ pub struct Note {
     pub work: Option<NoteWork>,
 }
 
+impl Note {
+    /// Nobody but its author has said anything under it yet: it waits for an answer.
+    pub fn unanswered(&self) -> bool {
+        self.replies.iter().all(|r| r.by == self.by)
+    }
+}
+
+/// A preview's open notes as a list's row counts them (`GET /v1/previews`, `Preview.notes`):
+/// how many nobody has resolved, and how many of those nobody has answered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct NoteCount {
+    pub open: u32,
+    pub unanswered: u32,
+}
+
+impl NoteCount {
+    pub fn of(notes: &[Note]) -> NoteCount {
+        NoteCount { open: notes.len() as u32, unanswered: notes.iter().filter(|n| n.unanswered()).count() as u32 }
+    }
+}
+
+/// An open note among a project's (`GET /v1/previews/projects/{project}/notes`): the note, and
+/// the preview and change it's on.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ProjectNote {
+    #[serde(flatten)]
+    pub note: Note,
+    pub unanswered: bool,
+    /// Its preview's id, title (a fork's is outside text, as the note then is), and what it
+    /// previews.
+    pub preview: String,
+    pub title: String,
+    pub change: String,
+    pub repo: String,
+    pub number: Option<i64>,
+    pub github_pr: Option<i64>,
+}
+
+/// The most notes one page of a project's holds.
+pub const PROJECT_NOTES_MAX: usize = 100;
+
+/// Where a page of a project's notes ended (`next`, given back as `after`): the last note's time
+/// and id, as `<at>.<id>`.
+pub fn cursor(at: i64, id: &str) -> String {
+    format!("{at}.{id}")
+}
+
+/// A cursor read back: `None` for anything [`cursor`] didn't write.
+pub fn parse_cursor(s: &str) -> Option<(i64, String)> {
+    let (at, id) = s.split_once('.')?;
+    (crate::store::note_id_ok(id)).then_some(())?;
+    Some((at.parse().ok()?, id.to_string()))
+}
+
 /// A note's work item: its number on the repo, and where the repo's work is shown.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NoteWork {
