@@ -573,7 +573,7 @@
     },
     "/v1/apps/projects/{project}/drains/{did}/test": {
       "post": {
-        "description": "Answers `{ ok, code, error }` (one line sent now, signed and with its headers, not retried; `code` null for syslog).",
+        "description": "Answers `{ ok, code, error }` (one line sent now, signed and with its headers, not retried; `code` null for syslog; a search drain with a metrics data stream is sent one data point too, `roll_apps_drain_test`, and the answer is both streams').",
         "operationId": "postProjectsProjectDrainsDidTest",
         "parameters": [
           {
@@ -595,7 +595,7 @@
         ],
         "responses": {
           "200": {
-            "description": "`{ ok, code, error }` (one line sent now, signed and with its headers, not retried; `code` null for syslog)"
+            "description": "`{ ok, code, error }` (one line sent now, signed and with its headers, not retried; `code` null for syslog; a search drain with a metrics data stream is sent one data point too, `roll_apps_drain_test`, and the answer is both streams')"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
