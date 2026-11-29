@@ -31,7 +31,7 @@ export function Users() {
   return (
     <QueuesShell
       title="Users"
-      crumb="users"
+      crumb="Users"
       description="Broker users, their tags and per-vhost permissions (configure, write and read patterns)."
       loading={poll.loading && !poll.error}
       offline={poll.offline && !poll.data}
