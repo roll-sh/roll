@@ -400,7 +400,7 @@ impl Rfc2136 {
         framed.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
         framed.extend_from_slice(bytes);
         let kept = self.conn.lock().unwrap().take().filter(|(a, _)| *a == addr).map(|(_, tcp)| tcp);
-        let (mut tcp, answer) = match kept {
+        let (tcp, answer) = match kept {
             Some(mut tcp) => match on(&mut tcp, &framed).await {
                 Err(Failed::Unanswered(_)) => {
                     let mut tcp = TcpStream::connect(addr).await?;
