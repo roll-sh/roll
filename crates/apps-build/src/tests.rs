@@ -734,6 +734,26 @@ fn a_procfile_names_the_start_command_and_the_release_phase() {
 }
 
 #[test]
+fn a_plan_names_the_procfiles_processes_it_leaves_out() {
+    let files = [("package.json", r#"{"scripts":{"start":"node index.js"}}"#), ("Procfile", "web: node server.js\nworker: node jobs.js\nclock: node clock.js\nrelease: node migrate.js\n")];
+    let of = |process: &str, start: Option<&str>| {
+        let p = plan(&tree(&files), &Overrides { process: Some(process.into()), start: start.map(str::to_string), ..Default::default() }).unwrap();
+        p.notes.into_iter().filter(|n| n.contains("run by this service")).collect::<Vec<_>>()
+    };
+    // The web service runs `web` and the release phase: the other two are named, with what to do.
+    let web = of("web", None);
+    assert_eq!(web.len(), 1, "{web:?}");
+    assert!(web[0].starts_with("the Procfile's clock, worker aren't run by this service") && web[0].contains("start command") && web[0].contains("roll apps import"), "{web:?}");
+    // A worker is told of the release phase it doesn't run, too.
+    let worker = of("worker", None);
+    assert!(worker[0].starts_with("the Procfile's clock, web aren't run") && worker[1].starts_with("the Procfile's release isn't run"), "{worker:?}");
+    // A service with its own start command reads no Procfile, and one process leaves nothing out.
+    assert!(of("worker", Some("node clock.js")).is_empty());
+    let alone = plan(&tree(&[files[0], ("Procfile", "web: node index.js\n")]), &Overrides { process: Some("web".into()), ..Default::default() }).unwrap();
+    assert!(!alone.notes.iter().any(|n| n.contains("run by this service")), "{:?}", alone.notes);
+}
+
+#[test]
 fn every_other_language_builds_and_runs() {
     // Deno: its start task or its entry module; a package.json beside it is still Deno.
     let p = detect(&[("deno.json", r#"{"tasks": {"start": "deno run -A main.ts", "build": "deno task bundle"}}"#), ("main.ts", "Deno.serve(() => new Response('hi'))"), ("deno.lock", "{}")]);
