@@ -2033,6 +2033,82 @@ foreign cores by `lane.sh` (1.4-2.2 on the server's CPUs).
   22 72.6 G against pgrust's 86.56 (0.84x). Unchanged: q05 2.37 (1.40x pgrust), q16 2.31 (1.29x
   pgrust), q08 1.16 (1.25x PostgreSQL), q04 1.21 (1.20x PostgreSQL), q07 2.95 (1.15x PostgreSQL).
 
+### Plain dist, G user instructions a run, n3 against n4 (cand/a354-2: `qual_row` decodes its quals' columns)
+
+**n4** is n3 with the second candidate's change (HANDOFF "Round 19, second candidate"). Lane C,
+6.2-7.0 foreign cores by `lane.sh` (2.4-3.4 on the server's CPUs).
+
+| query | n3 / n4 pair 1 (G) | n4 / n3 pair 2 (G) | % per pair |
+|---|---|---|---|
+| q01 | 7.391 / 7.391 | 7.392 / 7.392 | -0.00, +0.00 |
+| q02 | 2.188 / 2.185 | 2.189 / 2.185 | -0.17, +0.20 |
+| q03 | 4.020 / 4.020 | 4.021 / 4.021 | -0.02, -0.01 |
+| q04 | 1.324 / 1.323 | 1.323 / 1.323 | -0.07, +0.02 |
+| q05 | 2.706 / 2.647 | 2.644 / 2.706 | -2.17, -2.27 |
+| q06 | 3.398 / 3.398 | 3.397 / 3.398 | +0.00, -0.00 |
+| q07 | 3.365 / 3.365 | 3.361 / 3.365 | -0.00, -0.12 |
+| q08 | 1.323 / 1.263 | 1.263 / 1.323 | -4.54, -4.53 |
+| q09 | 7.450 / 7.452 | 7.450 / 7.451 | +0.04, -0.02 |
+| q10 | 5.123 / 5.122 | 5.126 / 5.129 | -0.02, -0.06 |
+| q11 | 0.734 / 0.737 | 0.733 / 0.737 | +0.43, -0.52 |
+| q12 | 5.920 / 5.920 | 5.920 / 5.919 | +0.00, +0.02 |
+| q13 | 3.858 / 3.843 | 3.862 / 3.852 | -0.39, +0.24 |
+| q14 | 1.338 / 1.333 | 1.337 / 1.336 | -0.34, +0.07 |
+| q15 | 2.316 / 2.316 | 2.316 / 2.318 | +0.00, -0.06 |
+| q16 | 2.770 / 2.770 | 2.767 / 2.770 | -0.02, -0.08 |
+| q17 | 1.634 / 1.635 | 1.635 / 1.634 | +0.02, +0.03 |
+| q18 | 15.043 / 15.044 | 15.057 / 15.059 | +0.01, -0.01 |
+| q19 | 0.468 / 0.468 | 0.468 / 0.468 | -0.02, -0.07 |
+| q20 | 0.838 / 0.837 | 0.837 / 0.838 | -0.09, -0.05 |
+| q21 | 5.194 / 5.191 | 5.191 / 5.192 | -0.05, -0.01 |
+| q22 | 0.618 / 0.618 | 0.619 / 0.618 | -0.03, +0.04 |
+| the 22 | 79.02 / 78.88 | 78.91 / 79.03 | -0.18, -0.16 |
+
+- n4 against n3: **q08 -4.54 / -4.53%, q05 -2.17 / -2.27%**, the 22 -0.18 / -0.16%: the 30,091
+  (q08) and 29,672 (q05) customer rows the bitmap heap scan under their hash builds fetches to
+  check `c_nationkey = n_nationkey` are decoded for that column, not all eight (c_comment's and
+  four more strings made, checked as UTF-8 and dropped). The others within their spread, each
+  with both signs over the two pairs (q11 +0.43 / -0.52%, q13 -0.39 / +0.24%, q02 -0.17 /
+  +0.20%, q14 -0.34 / +0.07%).
+
+### PGO (both arms built from the base's, n3's and n4's trainings merged), pn3b against pn4
+
+| query | pn3b / pn4 pair 1 (G) | pn4 / pn3b pair 2 (G) | % per pair |
+|---|---|---|---|
+| q01 | 7.406 / 7.406 | 7.406 / 7.406 | -0.00, -0.00 |
+| q02 | 1.888 / 1.889 | 1.888 / 1.887 | +0.07, +0.06 |
+| q03 | 3.652 / 3.654 | 3.653 / 3.653 | +0.06, -0.01 |
+| q04 | 1.218 / 1.218 | 1.218 / 1.218 | -0.00, +0.00 |
+| q05 | 2.371 / 2.319 | 2.320 / 2.370 | -2.21, -2.13 |
+| q06 | 3.272 / 3.272 | 3.272 / 3.271 | +0.00, +0.01 |
+| q07 | 2.946 / 2.949 | 2.949 / 2.949 | +0.11, +0.01 |
+| q08 | 1.160 / 1.105 | 1.106 / 1.160 | -4.70, -4.66 |
+| q09 | 6.540 / 6.542 | 6.543 / 6.541 | +0.03, +0.02 |
+| q10 | 4.821 / 4.823 | 4.821 / 4.827 | +0.03, -0.14 |
+| q11 | 0.639 / 0.639 | 0.636 / 0.652 | -0.03, -2.45 |
+| q12 | 5.970 / 5.970 | 5.969 / 5.970 | -0.01, -0.00 |
+| q13 | 3.406 / 3.401 | 3.392 / 3.428 | -0.14, -1.06 |
+| q14 | 1.181 / 1.170 | 1.180 / 1.180 | -0.92, -0.02 |
+| q15 | 2.277 / 2.277 | 2.278 / 2.277 | +0.01, +0.07 |
+| q16 | 2.305 / 2.306 | 2.306 / 2.306 | +0.03, +0.00 |
+| q17 | 1.654 / 1.654 | 1.653 / 1.654 | +0.01, -0.02 |
+| q18 | 13.501 / 13.500 | 13.497 / 13.513 | -0.01, -0.12 |
+| q19 | 0.432 / 0.432 | 0.432 / 0.432 | +0.04, -0.02 |
+| q20 | 0.726 / 0.725 | 0.725 / 0.726 | -0.11, -0.08 |
+| q21 | 4.832 / 4.830 | 4.831 / 4.832 | -0.04, -0.01 |
+| q22 | 0.547 / 0.548 | 0.547 / 0.548 | +0.08, -0.06 |
+| the 22 | 72.74 / 72.63 | 72.62 / 72.80 | -0.16, -0.24 |
+
+- pn4 against pn3b: **q08 -4.70 / -4.66%, q05 -2.21 / -2.13%**, the 22 -0.16 / -0.24%. Three
+  single runs stand out, all of the base arm: pn3b's q11 0.652 G and q13 3.428 G in pair 2
+  (0.639 and 3.406 in pair 1), its q14 1.181 in pair 1 (1.180 / 1.180 in pair 2): not the
+  change. Every hash equal; peak anon+shmem 1,606-1,609 MB; 6.0-6.1 foreign cores by `lane.sh`.
+  `tools/pgo-layout.py diff`: 0 of 300 functions differ.
+- Against the standing's others (not rerun): q08 1.105 G is 1.19x PostgreSQL's 0.93 (from
+  1.25x), q05 2.32 G 1.37x pgrust's 1.69 (from 1.40x).
+- In process (lane A, 6.7-6.8 foreign cores), n3 / n4: point select 30,447.1 / 30,401.9 user
+  instructions an op, `range_scan_100` 378,573.6 / 378,566.0.
+
 ## Analytic CPU, round 18: numeric sums of computed numbers, LIKE's literal patterns on stored bytes (2026-11-27, agent 345)
 
 HANDOFF "Analytic CPU, round 18" has what changed. Lane C, TPC-H SF1 (loaded by b0, origin's
