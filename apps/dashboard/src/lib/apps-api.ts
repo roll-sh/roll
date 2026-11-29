@@ -1959,7 +1959,8 @@ export const appsApi = {
   pin: (id: string, e: string, d: string, on: boolean) => call<Deployment>(on ? "POST" : "DELETE", `${dep(id, e, d)}/pin`),
   rollback: (id: string, e: string, d: string, keepVariables = false) => call<Deployment>("POST", `${dep(id, e, d)}/rollback`, keepVariables ? { keep_variables: true } : undefined),
   /** Back to the one live before what runs (the server walks back through rollbacks). */
-  rollbackPrevious: (id: string, e: string) => call<Deployment>("POST", `${env(id, e)}/rollback`),
+  /** `from`: the deployment the caller saw live; a 409 once another is, or while a rollback is on its way. */
+  rollbackPrevious: (id: string, e: string, from?: string) => call<Deployment>("POST", `${env(id, e)}/rollback`, from ? { from } : undefined),
   /** A person's approval of a deployment waiting at ready; the last one needed puts it live. */
   approve: (id: string, e: string, d: string) => call<{ deployment: string; approved_by: string[]; needed: number; live: string | null; waiting?: string }>("POST", `${dep(id, e, d)}/approve`),
   /** The live image again with the current variables and settings: no build, same revision. */
@@ -1978,7 +1979,8 @@ export const appsApi = {
   restore: (id: string, e: string, b: string, from?: string) => call<Backup>("POST", `${env(id, e)}/volume/backups/${encodeURIComponent(b)}/restore`, from ? { from } : undefined),
   cancel: (id: string, e: string, d: string) => call<Deployment>("POST", `${dep(id, e, d)}/cancel`),
   /** What a person says to a manual rollout waiting for them. */
-  rollout: (id: string, e: string, d: string, action: "advance" | "all" | "abort") => call<{ deployment: string }>("POST", `${dep(id, e, d)}/rollout`, { action }),
+  /** `share`: the step the caller saw it held at; a 409 once it's at another. */
+  rollout: (id: string, e: string, d: string, action: "advance" | "all" | "abort", share?: number) => call<{ deployment: string }>("POST", `${dep(id, e, d)}/rollout`, share === undefined ? { action } : { action, share }),
 
   restart: (id: string, e: string) => call<Environment>("POST", `${env(id, e)}/restart`),
   /** Just this one: a fresh instance answers before it leaves (a web service's), the others stay. */

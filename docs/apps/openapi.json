@@ -2441,7 +2441,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/deploys/{dep}/approve": {
       "post": {
-        "description": "Answers 200 `{deployment, approved_by, needed, live, waiting?}`: a person's approval (signed in or the operator; a token's is 403) of a deployment waiting at `ready` where the environment asks for `approvals`, never its own author's (403); the one that makes the count puts it live (`live`: the new deployment), unless a freeze still stops it (`waiting` says why); 409 when the environment asks for none or it isn't waiting.",
+        "description": "Answers 200 `{deployment, approved_by, needed, live, waiting?}`: a person's approval (signed in or the operator; a token's is 403) of a deployment waiting at `ready` where the environment asks for `approvals`, never its own author's (403); the one that makes the count puts it live (`live`: the new deployment), unless a freeze still stops it (`waiting` says why); 409 when the environment asks for none, it isn't waiting, or a newer deployment went live after it.",
         "operationId": "postServicesIdEnvironmentsEnvDeploysDepApprove",
         "parameters": [
           {
@@ -2471,7 +2471,7 @@
         ],
         "responses": {
           "200": {
-            "description": "200 `{deployment, approved_by, needed, live, waiting?}`: a person's approval (signed in or the operator; a token's is 403) of a deployment waiting at `ready` where the environment asks for `approvals`, never its own author's (403); the one that makes the count puts it live (`live`: the new deployment), unless a freeze still stops it (`waiting` says why); 409 when the environment asks for none or it isn't waiting"
+            "description": "200 `{deployment, approved_by, needed, live, waiting?}`: a person's approval (signed in or the operator; a token's is 403) of a deployment waiting at `ready` where the environment asks for `approvals`, never its own author's (403); the one that makes the count puts it live (`live`: the new deployment), unless a freeze still stops it (`waiting` says why); 409 when the environment asks for none, it isn't waiting, or a newer deployment went live after it"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -2925,7 +2925,7 @@
               }
             }
           },
-          "description": "`{ keep_variables? }` (default false: the variables come back as they were when it was live); `X-Roll-Override: 1` puts a never-live `ready` build live during a freeze, audited; or `{ no_traffic: true, variables: {NAME: value} }`: a view of `dep` at its own URL with some of the environment's variables given values of its own (1–50 of its names, each ≤ 64 KiB; `variables` without `no_traffic`, or `no_traffic` without `variables`, is a 400): sealed, never listed, never put live (no `deploy.ready`), not counted toward what's kept, pruned a day after its URL was last visited"
+          "description": "`{ keep_variables? }` (default false: the variables come back as they were when it was live); a build waiting at `ready` goes live only while it's still what's next (409 once a newer deployment went live after it, or while it's live or on its way there already); `X-Roll-Override: 1` puts a never-live `ready` build live during a freeze, or an older one back over a newer, audited; or `{ no_traffic: true, variables: {NAME: value} }`: a view of `dep` at its own URL with some of the environment's variables given values of its own (1–50 of its names, each ≤ 64 KiB; `variables` without `no_traffic`, or `no_traffic` without `variables`, is a 400): sealed, never listed, never put live (no `deploy.ready`), not counted toward what's kept, pruned a day after its URL was last visited"
         },
         "responses": {
           "202": {
@@ -2944,7 +2944,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/deploys/{dep}/rollout": {
       "post": {
-        "description": "Answers 202 `{deployment}`; 409 when it isn't waiting.",
+        "description": "Answers 202 `{deployment}`; 409 when it isn't waiting, and with `share` when it's held at another step by now.",
         "operationId": "postServicesIdEnvironmentsEnvDeploysDepRollout",
         "parameters": [
           {
@@ -2980,11 +2980,11 @@
               }
             }
           },
-          "description": "`{action: \"advance\" | \"all\" | \"abort\"}`"
+          "description": "`{action: \"advance\" | \"all\" | \"abort\", share?: number /* the step the caller saw it held at */ }`"
         },
         "responses": {
           "202": {
-            "description": "202 `{deployment}`; 409 when it isn't waiting"
+            "description": "202 `{deployment}`; 409 when it isn't waiting, and with `share` when it's held at another step by now"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -4609,7 +4609,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/rollback": {
       "post": {
-        "description": "Answers 202 `Deployment`: back to the deployment live before what runs, walking back through rollbacks (after B → A the next goes before A, never forward to B); 409 when there's none.",
+        "description": "Answers 202 `Deployment`: back to the deployment live before what runs, walking back through rollbacks (after B → A the next goes before A, never forward to B); 409 when there's none, and with `from` when that deployment isn't what's live any more or a rollback is on its way (so asking twice walks back once: a crash loop's card in chat sends it).",
         "operationId": "postServicesIdEnvironmentsEnvRollback",
         "parameters": [
           {
@@ -4637,11 +4637,11 @@
               }
             }
           },
-          "description": "`{ keep_variables? }`"
+          "description": "`{ keep_variables?, from?: string /* the deployment the caller saw live */ }`"
         },
         "responses": {
           "202": {
-            "description": "202 `Deployment`: back to the deployment live before what runs, walking back through rollbacks (after B → A the next goes before A, never forward to B); 409 when there's none"
+            "description": "202 `Deployment`: back to the deployment live before what runs, walking back through rollbacks (after B → A the next goes before A, never forward to B); 409 when there's none, and with `from` when that deployment isn't what's live any more or a rollback is on its way (so asking twice walks back once: a crash loop's card in chat sends it)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"

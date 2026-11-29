@@ -6863,6 +6863,9 @@ async fn a_press_in_chat_approves_a_waiting_deploy_as_the_person() {
     let (older, newer) = (&held[0], &held[1]);
     let (a, b) = tokio::join!(press_on(&newer.1, "usr_grace", "chi_1"), press_on(&newer.1, "usr_ada", "chi_1"));
     assert_eq!([&a, &b].iter().filter(|said| said.is_none()).count(), 1, "one press acts: {a:?} {b:?}");
+    // The other never called: the card was taken (or answered) before it could.
+    let other = a.or(b).unwrap_or_default();
+    assert!(other.contains("Another press") || other.contains("already answered"), "{other}");
     let put = of(&newer.0).await;
     assert_eq!(put.len(), 1, "one deployment for two presses: {put:?}");
     assert_eq!(settled(&w, &id, "production", &put[0]).await["status"], "active");

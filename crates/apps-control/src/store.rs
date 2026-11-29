@@ -1341,6 +1341,10 @@ impl Store {
         db.add_column("notify_targets", "previews", "INTEGER NOT NULL DEFAULT 1")?;
         db.add_column("notify_targets", "escalate", "TEXT")?;
         db.add_column("notify_deliveries", "escalated", "INTEGER NOT NULL DEFAULT 0")?;
+        // A card's step and the press that holds it (a database made before cards were claimed).
+        db.add_column("chat_cards", "share", "INTEGER")?;
+        db.add_column("chat_cards", "claim", "TEXT")?;
+        db.add_column("chat_cards", "claimed_at", "INTEGER")?;
         // An event is delivered to a target once, and once more escalated (its "Escalated:" copy
         // to a target that also got it first-hand).
         db.migrate("apps:notify_once_escalated", |c| {

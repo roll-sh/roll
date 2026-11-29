@@ -385,7 +385,9 @@ impl Apps {
             // admin's override says they mean it.
             let (sid, e) = (service.to_string(), env.to_string());
             let row = self.db(move |s| s.environment(&sid, &e)).await?;
-            self.still_next(&old, &row, over).await?;
+            if let Some(newer) = self.still_next(&old, &row, over).await? {
+                self.audit("deploy.older_put_live", service, env, actor.clone(), json!({ "deployment": dep, "over": newer })).await;
+            }
             self.refuse_frozen(service, env, over, actor.clone()).await?;
             // A never-live build goes live with its approvals (rolling back to what was live
             // needs none), or an admin's override, said in the audit log.
@@ -757,11 +759,23 @@ impl Apps {
         }
     }
 
+    /// The deployment that went live after `d` was made, when one did (what's live now, or what
+    /// it's a rollback to): putting `d` live would put an older build back over it.
+    async fn newer_live(self: &Arc<Self>, d: &Deployment, row: &crate::store::EnvRow) -> Result<Option<String>> {
+        let Some(a) = row.active.clone() else { return Ok(None) };
+        let live = self.db(move |s| s.deployment(&a)).await?;
+        let since = live.rollback_of.clone().unwrap_or(live.id.clone());
+        let (s_id, dc) = (since.clone(), d.created_at);
+        let newer = since != d.id && self.db(move |s| s.deployment(&s_id)).await.is_ok_and(|o| o.created_at > dc);
+        Ok(newer.then_some(since))
+    }
+
     /// Whether a build waiting at `ready` is still what goes live next, for whoever puts it live
-    /// (`rollback` to it, an approval): not once something newer went live after it (`newer_ok`:
-    /// an admin's override puts the older build back anyway), and not while it's live or on its
-    /// way there already (one "Put live" is one deployment).
-    async fn still_next(self: &Arc<Self>, d: &Deployment, row: &crate::store::EnvRow, newer_ok: bool) -> Result<()> {
+    /// (a rollback to it: "Put live", the approval that makes the count): not once something newer
+    /// went live after it (`newer_ok`: an admin's override puts the older build back anyway, and
+    /// the newer one it goes over is answered for the audit log), and not while it's live or on
+    /// its way there already (one "Put live" is one deployment).
+    async fn still_next(self: &Arc<Self>, d: &Deployment, row: &crate::store::EnvRow, newer_ok: bool) -> Result<Option<String>> {
         let dep = &d.id;
         let (sid, e, id) = (d.service.clone(), row.name.clone(), d.id.clone());
         // (A view of it at its own URL, `no_traffic`, puts nothing live.)
@@ -778,17 +792,16 @@ impl Apps {
         if let Some(p) = coming {
             return Err(Error::Conflict(format!("{dep} is on its way live already ({p})")));
         }
-        let Some(a) = row.active.clone() else { return Ok(()) };
-        let live = self.db(move |s| s.deployment(&a)).await?;
-        let since = live.rollback_of.clone().unwrap_or(live.id.clone());
-        if since == *dep {
-            return Err(Error::Conflict(format!("{dep} is live already ({})", live.id)));
+        if let Some(a) = row.active.clone() {
+            let live = self.db(move |s| s.deployment(&a)).await?;
+            if live.rollback_of.as_deref() == Some(dep.as_str()) {
+                return Err(Error::Conflict(format!("{dep} is live already ({})", live.id)));
+            }
         }
-        let (s_id, dc) = (since.clone(), d.created_at);
-        if !newer_ok && self.db(move |s| s.deployment(&s_id)).await.is_ok_and(|o| o.created_at > dc) {
-            return Err(Error::Conflict(format!("a newer deployment ({since}) went live after {dep}: deploy again to put live what's next")));
+        match self.newer_live(d, row).await? {
+            Some(since) if !newer_ok => Err(Error::Conflict(format!("a newer deployment ({since}) went live after {dep}: deploy again to put live what's next"))),
+            newer => Ok(newer),
         }
-        Ok(())
     }
 
     /// `POST …/deploys/{dep}/approve` (GitHub Environments' required reviewers): a person who
@@ -805,9 +818,10 @@ impl Apps {
         if d.status != DeployStatus::Ready {
             return Err(Error::Conflict(format!("{dep} isn't waiting at ready to go live")));
         }
-        // Something newer went live since (approving this one would put an older build back), or
-        // it's live or on its way already.
-        self.still_next(&d, &row, false).await?;
+        // Something newer went live since: approving this one would put an older build back.
+        if let Some(since) = self.newer_live(&d, &row).await? {
+            return Err(Error::Conflict(format!("a newer deployment ({since}) went live after {dep}: deploy again to approve what's next")));
+        }
         let who = who.ok_or_else(|| Error::Forbidden("an approval is a person's: signed in, or the operator, never a token".into()))?;
         // Its author, as a person: whoever started it however they did (their own token is them).
         let author = self.deploy_person(dep).await.or(d.actor.clone());

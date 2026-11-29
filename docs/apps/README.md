@@ -2094,7 +2094,10 @@ being the person behind the deploy however it was made (their session, their own
 operator; a push's is its committer's claimed name, so anyone may approve a push).
 Putting a `ready` build live without its approvals is a 409, unless an admin sends
 `X-Roll-Override: 1` (audited `approvals.bypassed`, as a freeze's override is); rolling back to
-what was live before needs none. Approvals are audited (`deploy.approved`) and shown on the
+what was live before needs none. A `ready` build goes live (approved, or put live by a person)
+only while it's still what's next: once a newer deployment went live after it, or while it's
+live or on its way there already, putting it live is a 409, so a page or a card left open puts
+no older build back (the same override does, audited `deploy.older_put_live`). Approvals are audited (`deploy.approved`) and shown on the
 deployment (`approved_by`). A preview asks for none.
 `api.rs::a_deploy_waits_for_another_persons_approval`.
 
@@ -2215,8 +2218,8 @@ with buttons on the ones a person can act on:
 | --- | --- | --- |
 | `deploy.ready`, where the environment asks for approvals | Approve | `POST …/deploys/{dep}/approve` |
 | `deploy.ready` otherwise (a hold, `no_traffic`) | Put live | `POST …/deploys/{dep}/rollback` |
-| `rollout.waiting` | Next step, Put it all live, Roll back | `POST …/deploys/{dep}/rollout` `advance`, `all`, `abort` |
-| `crash_loop` | Roll back | `POST …/environments/{env}/rollback` |
+| `rollout.waiting` | Next step, Put it all live, Roll back | `POST …/deploys/{dep}/rollout` `advance`, `all`, `abort`, with `share`: the step the card is about |
+| `crash_loop` | Roll back | `POST …/environments/{env}/rollback` with `from`: the deployment that was crashing |
 
 Every other event the target asks for is a card without buttons. The design, decided 2026-11-28:
 
@@ -2235,6 +2238,11 @@ Every other event the target asks for is a card without buttons. The design, dec
   minutes, and the dashboard's page behind it (signed in) names the workspace and chat user it
   would link before they confirm. Nobody links someone else's identity, so nobody can press as
   someone else: an admin who could name who a chat user is could approve their own deploys.
+  A link is a standing credential (that chat user acts as the account until it's unlinked), so
+  making one takes what making a token does: a session that proved who it is in the last two
+  hours (sudo mode, 403 `reauth_required` otherwise), the account is mailed, an account has one
+  chat user an install, and the link is in the audit log with the install and the chat user
+  (docs/code/chatops.md, "Other products' cards").
 - **As that person, decided now.** A press becomes the route in the table, called through rolld's
   gated API in process with `roll_auth::ActAsPerson(usr_…)`: the gate looks the person up as they
   are now (disabled or gone: refused) and goes on exactly as their session would, without a
@@ -2244,14 +2252,37 @@ Every other event the target asks for is a card without buttons. The design, dec
   address, is refused too. So what a press may do is
   whatever that person may do signed in, today an admin's reach (a member's once apps serves
   members), an approval is theirs (`approved_by` names them, their own deploy's is a 403), and the
-  audit entries name them. Nothing in roll apps checks a scope or a token for it. On a fleet the
+  audit entries name them. An admin's press acts as the operator, as their session does: it may
+  do whatever an admin may signed in, on any project. A person signing in only through their
+  company's SSO is their provider's to check, as their sessions are: no second factor at roll is
+  asked of them. Nothing in roll apps checks a scope or a token for it. On a fleet the
   call is forwarded to the service's owner as any is, the person carried in the signed hop
-  (`x-roll-code-acting: person:usr_…`) and looked up again there.
+  (`x-roll-code-acting: person:usr_…`) and looked up again there. Every press that reached the
+  API is an `audit.chat.pressed` entry on the service (the person, the card, the action, the
+  install, the platform and the chat user, and the status it got), beside the route's own entry.
+- **Once, for what the card showed.** A card is `open`, `answering` or `done` (`chat_cards.state`).
+  A press takes it in one write before it calls (`open` → `answering`), so of two presses at once
+  one calls and the other is told so; a refusal gives the card back, an answer makes it `done`
+  (an approval that isn't the last gives it back for the next person). And a press does nothing
+  once what its card showed is no longer so, wherever the card was left:
+  - Put live and the approval that makes the count go through `rollback`'s check for a build at
+    `ready` (`still_next`): 409 once a newer deployment went live after it (an approval is
+    refused for that before it's recorded), and while it's live or on its way there already. An admin's `X-Roll-Override: 1` still
+    puts an older build back from the dashboard or the CLI (audited `deploy.older_put_live`); a
+    card never sends it.
+  - A crash loop's Roll back names the deployment that was live then (`from`): 409 once another
+    is live, or while a rollback is on its way, so two presses walk back once.
+  - A rollout's buttons name the step it was held at (`share`): 409 once it's at another.
+  A call whose end isn't known (502–504: on a fleet the service's owner may have run it) is never
+  made again. The person is told to look in roll, and the card stays taken for five minutes
+  (`HOLD_MS`), after which the checks above decide what a press still does. The same holds for a
+  press whose node died mid-call. Cards are kept two weeks.
 - **What's shown.** A press that worked edits the card (who, and what: "approved, 1 of 2", "put
   live", "rolled back"); an Approve card keeps its button until the count is reached. A refusal
   (a freeze, a deploy that's no longer waiting, someone who may not) is told to the person who
-  pressed and changes nothing. A press is tried again only when the API didn't answer (502–504),
-  never after it did, so one press acts once.
+  pressed, alone (Slack: an ephemeral message; Discord: a follow-up through the interaction's
+  token), and changes nothing. A press is tried again only when it never reached the API (the
+  database or the API not there yet), never after the call was made, so one press acts once.
 
 Code: `apps_control::chat` (cards, presses), `integrations::ChatOps` (the seam rolld wires to
 `code_control::chatops::product`), `rolld/src/apps.rs` (`CodeChat`).
