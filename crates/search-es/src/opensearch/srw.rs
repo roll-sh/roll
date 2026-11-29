@@ -79,6 +79,12 @@ const MAX_RUNNING: usize = 4;
 const EXPERIMENT_ACTION: &str = "cluster:admin/opensearch/search_relevance/experiment/run";
 /// Hits one experiment reads at most (queries × search configurations × `size`).
 const MAX_RUN_HITS: usize = 200_000;
+/// Judgment lists one experiment names at most, and the bytes of one list (as JSON) a run reads
+/// or an import stores: what a run holds of them stays bounded before it's read.
+const MAX_LISTS: usize = 10;
+const MAX_LIST_BYTES: usize = 32 << 20;
+/// About how many times its JSON text a parsed JSON tree takes in memory.
+const PARSED: usize = 3;
 /// Results and variants a run writes per bulk, as it goes, and the bytes past which a page is
 /// written sooner.
 const PAGE: usize = 500;
@@ -236,6 +242,7 @@ async fn ensure(cluster: &Cluster, s: Store) -> EsResult<()> {
     req.settings.set("index.auto_expand_replicas", "0-1");
     req.settings.set("index.default_pipeline", "_none");
     req.settings.set("index.final_pipeline", "_none");
+    req.settings.set("index.search.default_pipeline", "_none");
     req.system.set(STORE, "true");
     let now = crate::time::now_millis();
     cluster
@@ -483,6 +490,10 @@ async fn put_judgment(ctx: &Ctx<'_>) -> EsResult<Reply> {
     match ty.as_str() {
         "IMPORT_JUDGMENT" => {
             let ratings = m.get("judgmentRatings").cloned().ok_or_else(|| missing("judgmentRatings"))?;
+            let bytes = ratings.to_json().len();
+            if bytes > MAX_LIST_BYTES {
+                return Err(iae(format!("[judgmentRatings] is [{bytes}] bytes: a judgment list holds at most [{MAX_LIST_BYTES}]")));
+            }
             write(ctx.cluster, Some(JUDGMENTS), JUDGMENTS.index, &id, &base("COMPLETED", obj! {}, ratings)).await?;
         }
         "UBI_JUDGMENT" => {
@@ -636,6 +647,13 @@ async fn put_experiment(ctx: &Ctx<'_>) -> EsResult<Reply> {
         _ => {}
     }
     let judgments = ids("judgmentList");
+    // Bounded before anything is read: each list is read whole.
+    if judgments.len() > MAX_LISTS {
+        return Err(iae(format!("[judgmentList] names at most [{MAX_LISTS}] judgments, not [{}]", judgments.len())));
+    }
+    if let Some(j) = judgments.iter().enumerate().find_map(|(i, j)| judgments[..i].contains(j).then_some(j)) {
+        return Err(iae(format!("[judgmentList] names judgment [{j}] twice")));
+    }
     let size = m.get("size").and_then(Value::as_i64).unwrap_or(10).clamp(1, 1000) as usize;
     // The run's slot is taken before anything awaits, so PUTs racing each other can't all pass
     // the count. It's registered as a task until the run ends: it keeps the cluster loaded, and a
@@ -665,13 +683,30 @@ async fn put_experiment(ctx: &Ctx<'_>) -> EsResult<Reply> {
             None => return Err(srw(400, format!("SearchConfig [{c}] does not exist"))),
         }
     }
+    // Each list is charged as it's read, before the next, and hashed for the signature from its
+    // text; only a pointwise run keeps them.
+    let mut memory = search_aggs::memory::MemTracker::with_label(Some(ctx.cluster.breakers.request_budget().clone()), "<search relevance experiment>");
+    let (mut held, mut hashed) = (0usize, <sha2::Sha256 as sha2::Digest>::new());
+    sha2::Digest::update(&mut hashed, b"[");
     let mut lists = Vec::new();
-    for j in &judgments {
-        match read(ctx.cluster, JUDGMENTS, j).await? {
-            Some(s) => lists.push(s),
-            None => return Err(srw(400, format!("Judgment [{j}] does not exist"))),
+    for (i, j) in judgments.iter().enumerate() {
+        let Some(list) = read(ctx.cluster, JUDGMENTS, j).await? else { return Err(srw(400, format!("Judgment [{j}] does not exist"))) };
+        let list = Value::Obj(list);
+        let text = list.to_string();
+        if text.len() > MAX_LIST_BYTES {
+            return Err(iae(format!("judgment [{j}] is [{}] bytes: an experiment reads lists of at most [{MAX_LIST_BYTES}]", text.len())));
+        }
+        held += text.len() * PARSED;
+        memory.ensure(held).map_err(crate::search::aggs::agg_error)?;
+        if i > 0 {
+            sha2::Digest::update(&mut hashed, b",");
+        }
+        sha2::Digest::update(&mut hashed, text.as_bytes());
+        if let (Value::Obj(list), "POINTWISE_EVALUATION") = (list, ty.as_str()) {
+            lists.push(list);
         }
     }
+    sha2::Digest::update(&mut hashed, b"]");
     if ty == "POINTWISE_EVALUATION" && lists.is_empty() {
         return Err(iae("POINTWISE_EVALUATION needs a judgmentList"));
     }
@@ -686,7 +721,7 @@ async fn put_experiment(ctx: &Ctx<'_>) -> EsResult<Reply> {
     }
     let signature = obj! {
         "query_set" => sha256_hex(&Value::Obj(qs.clone()).to_string()),
-        "judgment_list" => sha256_hex(&Value::Arr(lists.iter().cloned().map(Value::Obj).collect()).to_string()),
+        "judgment_list" => sha2::Digest::finalize(hashed).iter().map(|b| format!("{b:02x}")).collect::<String>(),
         "search_configurations" => sha256_hex(&Value::Arr(confs.iter().map(|(_, c)| Value::Obj(c.clone())).collect()).to_string()),
     };
     let mut doc = obj! {
@@ -709,6 +744,7 @@ async fn put_experiment(ctx: &Ctx<'_>) -> EsResult<Reply> {
         owner: internal::stored_user(crate::xpack::security::principal(ctx)).as_ref().and_then(internal::principal_of),
         cancelled,
         task: slot.hand_over(),
+        _memory: memory,
     };
     match ctx.cluster.handle() {
         Some(cluster) => {
@@ -737,6 +773,8 @@ struct Run {
     /// Its task's cancellation (a delete, the node going).
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     task: u64,
+    /// What reading its judgment lists charged, held until the run ends.
+    _memory: search_aggs::memory::MemTracker,
 }
 
 /// The task description an experiment's run is registered under.
@@ -892,7 +930,8 @@ async fn finish(cluster: &Cluster, mut run: Run, doc: &mut Value) {
         }
     }
     let uri = format!("/{}/_update/{}?refresh=true", EXPERIMENTS.index, crate::xpack::enc(&run.id));
-    if cancelled(&run) || as_store(internal::call_system(cluster, "POST", &uri, Some(&obj! { "doc" => Value::Obj(d.clone()) }))).await.is_err() {
+    // A store deleted meanwhile took the experiment with it (an update would make the index).
+    if cancelled(&run) || !matches!(stored(cluster, EXPERIMENTS), Ok(true)) || as_store(internal::call_system(cluster, "POST", &uri, Some(&obj! { "doc" => Value::Obj(d.clone()) }))).await.is_err() {
         out.remove().await;
     }
 }
@@ -1134,8 +1173,9 @@ mod tests {
     /// A running experiment is a task until it ends (a task keeps its node from unloading the
     /// cluster: `Loaded::pinned`), taken before its PUT awaits anything, so racing PUTs can't
     /// both take the last slot; deleting it cancels it: it stores nothing and stays deleted. A
-    /// query set is held to the limit as stored when a run reads it, and the stores take writes
-    /// only from the Workbench.
+    /// query set is held to the limit as stored when a run reads it, judgment lists are bounded
+    /// before they're read, and the stores change only through the Workbench (no template or
+    /// restore marks another index as one).
     #[tokio::test(flavor = "current_thread")]
     async fn an_experiment_is_a_bounded_task_a_delete_cancels() {
         let cfg = crate::ClusterConfig { dialect: crate::cluster::Dialect::OpenSearch, unsealed_secrets: true, ..crate::ClusterConfig::new("t") };
@@ -1184,12 +1224,25 @@ mod tests {
         taken.into_iter().for_each(|t| c.tasks.end(t));
         settle().await;
 
+        // Judgment lists are bounded before any is read (these don't exist).
+        let lists = |ids: &[String]| format!(r#"{{"querySetId":"{qs}","searchConfigurationList":["{conf}"],"judgmentList":{},"size":3,"type":"POINTWISE_EVALUATION"}}"#, Value::Arr(ids.iter().map(|i| Value::from(i.as_str())).collect()));
+        for (ids, says) in [(vec!["x".to_string(); 2], "twice"), ((0..11).map(|i| i.to_string()).collect(), "at most [10]")] {
+            let (s, v) = call("PUT", "/_plugins/_search_relevance/experiments", &lists(&ids)).await;
+            assert!(s == 400 && v.to_string().contains(says), "{s} {v}");
+        }
+
         // A set past the limit (lowered since it was stored) is refused when a run would read it.
         assert_eq!(call("PUT", "/_cluster/settings", r#"{"persistent":{"plugins.search_relevance.query_set.maximum":0}}"#).await.0, 200);
         assert_eq!(put().await.0, 403);
         // Nothing else writes the stores.
         assert_eq!(call("PUT", "/search-relevance-queryset/_doc/x?refresh=true", r#"{"querySetQueries":[]}"#).await.0, 403);
         assert_eq!(call("PUT", "/search-relevance-queryset/_settings", r#"{"index.default_pipeline":"p"}"#).await.0, 403);
+        assert_eq!(call("PUT", "/search-relevance-queryset/_block/write", "").await.0, 403);
+        assert_eq!(call("POST", "/search-relevance-queryset/_clone/copy", "").await.0, 400);
+        // Nor does a template or a restore set the marker on another index.
+        let marker = r#"{"index.roll.search_relevance.store":"true"}"#;
+        assert_eq!(call("PUT", "/_index_template/t", &format!(r#"{{"index_patterns":["x-*"],"template":{{"settings":{marker}}}}}"#)).await.0, 400);
+        assert_eq!(call("POST", "/_snapshot/r/s/_restore", &format!(r#"{{"index_settings":{marker}}}"#)).await.0, 400);
     }
 
     #[test]
