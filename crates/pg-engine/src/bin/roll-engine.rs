@@ -119,6 +119,13 @@ struct Args {
     /// postgresql.conf and ALTER SYSTEM's postgresql.auto.conf, pg_settings' "command line".
     #[arg(short = 'c', long = "set", value_name = "NAME=VALUE", value_parser = parse_setting)]
     settings: Vec<(String, String)>,
+    /// For tools/bench/lsm-states.sh, which measures reads in states a load does not leave: a
+    /// memtable is frozen at this many KiB (default: by memory, 8 to 32 MiB) ...
+    #[arg(long, hide = true, value_name = "KIB")]
+    memtable_kb: Option<usize>,
+    /// ... and a frozen memtable is written this many milliseconds after it could be.
+    #[arg(long, hide = true, value_name = "MS")]
+    flush_delay_ms: Option<u64>,
     /// Client authentication rules in pg_hba.conf's format, read again by pg_reload_conf
     /// and SIGHUP (shown by pg_hba_file_rules). Without it (or --hba), every connection
     /// authenticates with --auth.
@@ -268,10 +275,13 @@ fn main() -> anyhow::Result<()> {
             Some(s) => Duration::from_secs(s),
         },
     );
+    if let Some(ms) = a.flush_delay_ms {
+        pg_engine::storage::set_flush_delay(Duration::from_millis(ms));
+    }
     let engine = Engine::open(EngineOptions {
         data_dir: a.data,
         cache_bytes: profile.cache_bytes,
-        memtable_bytes: profile.memtable_bytes,
+        memtable_bytes: a.memtable_kb.map_or(profile.memtable_bytes, |kb| kb << 10),
         sync: !a.no_sync,
         idle_close: profile.idle_close,
         superuser: a.user,
