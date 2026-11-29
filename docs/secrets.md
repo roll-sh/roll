@@ -1869,7 +1869,9 @@ instead of at the first rotation:
   [`DeleteUserPoolClientSecret`](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_DeleteUserPoolClientSecret.html)),
   and they take turns as an IAM user's access keys do ("AWS"): each rotation lists the client's
   secrets, adds one Cognito generates, and deletes the one it replaces after `grace_minutes` (at
-  once after a leak, with `leaks.rotate`). The registration stores no credential (one sent is a
+  once after a leak, with `leaks.rotate`; with both slots full, a leak's rotation, or any with
+  `grace_minutes` 0, deletes roll's current secret first to make room, so the client's original
+  stays and the rotation isn't blocked). The registration stores no credential (one sent is a
   400): roll acts as `aws_role`, one of the project's AWS roles (`…/aws-roles`, either trust), and
   only while whoever registered the role may still manage the project, as for the rotator itself.
   Each call takes a session of its own named `roll-cognito-<rotator id>` (a trust policy's
@@ -1879,8 +1881,8 @@ instead of at the first rotation:
   so the role's own policy needs those three on the pool and nothing it allows besides reaches
   roll's sessions. Requests go to Cognito's regional host, `cognito-idp.{region}.amazonaws.com`,
   never a URL the registration names; `region` is a commercial AWS region and `user_pool_id` must be
-  in it. A client with two secrets already is refused (409 `in_use`, naming `--retire-original`),
-  never pruned, unless the registration has `retire_original`: a client starts with the secret
+  in it. Otherwise a client with two secrets already is refused (409 `in_use`, naming
+  `--retire-original`), never pruned, unless the registration has `retire_original`: a client starts with the secret
   Cognito made with it, so linking adds roll's beside it, and the next rotation fails until that
   first one is deleted once your apps use roll's (`aws cognito-idp
   delete-user-pool-client-secret`), as it does inside the last grace period. One environment per
@@ -1891,8 +1893,9 @@ instead of at the first rotation:
     sas_… --retire-original` / `--no-retire-original`, the Terraform attribute, the dashboard's
     checkbox), a rotation that finds both slots full deletes the one secret that isn't roll's
     current one, and only when the stored current value is roll's own (its `secret_id` is one of
-    the two Cognito lists) and its grace period (`grace_minutes`, 0 after a leak) has passed since
-    roll issued it; earlier, it's the 409, saying how long to wait. Then it adds the new secret, and
+    the two Cognito lists) and its grace period has passed since roll issued it; earlier, it's the
+    409, saying how long to wait. A leak's rotation never deletes the original (above). This is
+    the only way roll deletes a secret it didn't make. Then it adds the new secret, and
     roll's previous one is deleted after the grace period as usual. Only the registration's maker
     (`created_by`) turns it on, while they may still manage the project, as every rotation checks
     (403 for anyone else; any admin turns it off). Turning it on or off is in the registration's

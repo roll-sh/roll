@@ -805,8 +805,8 @@ impl Provider {
     }
 
     /// A new secret in the app client's free slot. `id` is the client's id, which an app needs
-    /// beside the secret. Two slots full is a 409, unless the registration has `retire_original`
-    /// ([`Provider::retire_other`]).
+    /// beside the secret. Two slots full is a 409, unless a leak's rotation or the registration's
+    /// `retire_original` makes room ([`Provider::retire_other`]).
     fn cognito_issue(&self, id: &str, client: &cognito::Client, link: &Link) -> Result<Issued> {
         let s = self.cognito_session(id, client)?;
         let d = self.deliver.as_ref();
@@ -818,10 +818,14 @@ impl Provider {
         Ok(Issued { parts: BTreeMap::from([("secret".to_string(), secret), ("id".to_string(), Value::new(client.client))]), handle: json!({ "secret_id": secret_id }), expires_at: None })
     }
 
-    /// Both of the app client's slots are full (`secrets`): with the registration's
-    /// `retire_original`, delete the one that isn't roll's current secret, only if the stored
-    /// current one is among them and its grace period (`link`'s) has passed since roll issued it.
-    /// The deletion is audited. Anything else is the 409 that names the flag.
+    /// Both of the app client's slots are full (`secrets`): make room, or refuse with the 409 that
+    /// names the flag. roll's stored current secret must be one of the two (its `secret_id`), so
+    /// roll knows which is its own.
+    /// - A rotation with no grace (a leak's): delete roll's current secret, which ends at once
+    ///   anyway. The other one (the client's original) stays.
+    /// - With the registration's `retire_original`, once the current secret's grace period has
+    ///   passed since roll issued it: delete the other one. Audited. This is the only way roll
+    ///   deletes a secret it didn't make.
     fn retire_other(&self, id: &str, client: &cognito::Client, s: &crate::aws::Session, secrets: &[String], link: &Link) -> Result<()> {
         let name = self.name(id).unwrap_or_else(|| id.to_string());
         let full = |why: &str| {
@@ -831,9 +835,7 @@ impl Provider {
             )
         };
         let row: Option<(String, bool, String)> = self.db.read(|c| c.query_row("SELECT project_id, retire_original, created_by FROM saas_rotators WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?))).optional())?;
-        let Some((project, true, maker)) = row else {
-            return Err(full("The previous secret's grace period may not have ended yet; otherwise delete the one that isn't in use (the client's first secret, once roll's is), or have the registration's maker turn on retire_original (roll secrets saas update --retire-original) so roll deletes it"));
-        };
+        let (project, retire, maker) = row.ok_or_else(|| Error::Link(format!("SaaS rotator {id} doesn't exist any more")))?;
         // Roll's current secret: what the keys linked to this registration's `secret` hold (one
         // environment).
         let (kind_like, ref_like) = (format!("%\"kind\":\"{KIND}\"%"), format!("%\"ref\":\"{id}\"%"));
@@ -851,12 +853,22 @@ impl Provider {
             .collect();
         current.sort();
         current.dedup();
-        let [(ours, issued_at)] = current.as_slice() else {
-            return Err(full("roll keeps no one current secret of this client, so it can't tell which is the original: delete the one that isn't in use"));
+        let ours = match current.as_slice() {
+            [(ours, issued_at)] if secrets.contains(ours) => Some((ours, *issued_at)),
+            _ => None,
         };
-        if !secrets.contains(ours) {
-            return Err(full(&format!("Neither is roll's current secret ({ours}), so roll deletes neither: delete the one that isn't in use")));
+        // No grace: the secret being replaced ends now, so it makes the room.
+        if let Some((ours, _)) = ours
+            && link.grace_minutes() == 0
+        {
+            return client.delete(self.deliver.as_ref(), s, ours);
         }
+        if !retire {
+            return Err(full("The previous secret's grace period may not have ended yet; otherwise delete the one that isn't in use (the client's first secret, once roll's is), or have the registration's maker turn on retire_original (roll secrets saas update --retire-original) so roll deletes it"));
+        }
+        let Some((ours, issued_at)) = ours else {
+            return Err(full("Neither is a current secret roll keeps for this client, so it can't tell which is the original: delete the one that isn't in use"));
+        };
         let ready = issued_at.saturating_add(i64::try_from(link.grace_minutes()).unwrap_or(i64::MAX).saturating_mul(60_000));
         let now = now_ms();
         if now < ready {

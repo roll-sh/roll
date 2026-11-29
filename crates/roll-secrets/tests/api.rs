@@ -6464,8 +6464,9 @@ async fn an_iam_users_access_keys_take_turns() {
 /// A Cognito app client's secrets take turns as an IAM user's keys do, through the project's AWS
 /// role (no credential stored), each session narrowed to the three client secret actions on the
 /// one pool: a scheduled rotation adds the second secret and deletes the old one after the grace
-/// period; a leak's deletes it at once. The client's original secret is deleted only with the
-/// maker's `retire_original`, once roll's has been in use for its grace period.
+/// period. With both slots full a leak's rotation deletes the leaked secret first (the client's
+/// original stays); the original is deleted only with the maker's `retire_original`, once roll's
+/// has been in use for its grace period.
 #[tokio::test]
 async fn a_cognito_app_clients_secrets_rotate_through_the_projects_aws_role() {
     let api = Api::new().await;
@@ -6506,10 +6507,16 @@ async fn a_cognito_app_clients_secrets_rotate_through_the_projects_aws_role() {
     let (status, refused) = rotate().await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(refused.to_string().contains("--retire-original"), "{refused}");
+    // A leak's rotation makes room by deleting the leaked secret (roll's, ending at once anyway),
+    // even without the opt-in: the client's original is untouched.
+    api.ok(Method::PATCH, "", Some(json!({ "leaks": { "rotate": "managed" } }))).await;
+    assert_eq!(leak_in_code(&api, "fake-cognito-secret-1").await, [("COGNITO_CLIENT_SECRET".to_string(), false)]);
+    assert_eq!(values().await.0, "fake-cognito-secret-2");
+    assert_eq!(secrets(), ["rollfakeclient1--0", "rollfakeclient1--2"]);
     let r = api.ok(Method::PATCH, &format!("/saas/{id}"), Some(json!({ "retire_original": true }))).await;
     assert_eq!(r["retire_original"], true);
     assert_eq!(rotate().await.0, StatusCode::CONFLICT);
-    assert_eq!(secrets(), ["rollfakeclient1--0", "rollfakeclient1--1"]);
+    assert_eq!(secrets(), ["rollfakeclient1--0", "rollfakeclient1--2"]);
     // Once it's due, the rotation deletes the client's original and adds a new secret.
     let p = api.project.clone();
     api.db
@@ -6522,18 +6529,12 @@ async fn a_cognito_app_clients_secrets_rotate_through_the_projects_aws_role() {
         .unwrap();
     let s = api.secrets.clone();
     tokio::task::spawn_blocking(move || s.sweep().unwrap()).await.unwrap();
-    assert_eq!(values().await.0, "fake-cognito-secret-2");
-    assert_eq!(secrets(), ["rollfakeclient1--1", "rollfakeclient1--2"], "the original is gone; roll's previous works through its grace");
+    assert_eq!(values().await.0, "fake-cognito-secret-3");
+    assert_eq!(secrets(), ["rollfakeclient1--2", "rollfakeclient1--3"], "the original is gone; roll's previous works through its grace");
     assert!(api.ok(Method::GET, "/audit", None).await.to_string().contains("deleted client secret rollfakeclient1--0"));
     end_grace(&api).await;
-    assert_eq!(secrets(), ["rollfakeclient1--2"]);
-    assert_eq!(last(), (format!("roll-cognito-{id}"), policy));
-
-    // A leak rotates at once and deletes the leaked secret with no grace.
-    api.ok(Method::PATCH, "", Some(json!({ "leaks": { "rotate": "managed" } }))).await;
-    assert_eq!(leak_in_code(&api, "fake-cognito-secret-2").await, [("COGNITO_CLIENT_SECRET".to_string(), false)]);
-    assert_eq!(values().await.0, "fake-cognito-secret-3");
     assert_eq!(secrets(), ["rollfakeclient1--3"]);
+    assert_eq!(last(), (format!("roll-cognito-{id}"), policy));
     assert!(!api.ok(Method::GET, "/audit", None).await.to_string().contains("fake-cognito-secret"), "never a value");
     assert_eq!(api.call(Method::DELETE, &format!("/aws-roles/{}", role["id"].as_str().unwrap()), None).await.0, StatusCode::CONFLICT, "the role is in use");
 }
