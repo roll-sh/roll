@@ -13,6 +13,7 @@ import { formatBytes } from "@/lib/roll-api";
 import { Head, Label, Rows, Stat, Tabs } from "./inspector";
 import { FeedbackForm, replyBody, replyOf, type PreviewFeedback } from "./preview-feedback";
 import { errorText, host, money, previewOf, since, STATE_LABEL, StateDot } from "./previews-common";
+import { Connecting } from "../ui";
 
 /** Refuse a visual change (Chromatic's Deny): asks why in one line first, then refuses every page. */
 function RefuseButton({ disabled, busy, onRefuse }: { disabled: boolean; busy: boolean; onRefuse: (why: string) => void }) {
@@ -1055,7 +1056,7 @@ function ActivityList({ id, updated }: { id: string; updated: number }) {
     };
   }, [id, updated]);
   if (error) return <p className="text-[11.5px] text-danger">{error}</p>;
-  if (!items) return <p className="text-[11.5px] text-subtle">Loading…</p>;
+  if (!items) return <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>;
   return (
     <>
       {visitors.length > 0 && (
@@ -1910,7 +1911,7 @@ function Requests({ preview: p }: { preview: Preview }) {
       {error ? (
         <p className="text-[11.5px] text-danger">{error}</p>
       ) : !list ? (
-        <p className="text-[11.5px] text-subtle">Loading…</p>
+        <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       ) : !shown.length ? (
         <p className="text-[11.5px] text-subtle">{list.length ? "No errors among its latest requests." : "No requests through roll yet (services on roll apps keep their own)."}</p>
       ) : (
@@ -2124,7 +2125,7 @@ function Errors({ preview: p }: { preview: Preview }) {
       {error ? (
         <p className="text-[11.5px] text-danger">{error}</p>
       ) : !list ? (
-        <p className="text-[11.5px] text-subtle">Loading…</p>
+        <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       ) : !list.length ? (
         <p className="text-[11.5px] text-subtle">No errors in its output.</p>
       ) : (
@@ -2625,7 +2626,7 @@ function Logs({ preview: p }: { preview: Preview }) {
       {error ? (
         <p className="text-[11.5px] text-danger">{error}</p>
       ) : !lines ? (
-        <p className="text-[11.5px] text-subtle">Loading…</p>
+        <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       ) : (
         <>
           {(q.trim() || problems || stderrOnly) && lines.length > 0 && (

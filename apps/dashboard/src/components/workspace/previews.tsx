@@ -9,6 +9,7 @@ import type { PreviewFeedback } from "./preview-feedback";
 import { PreviewSettingsDialog } from "./preview-settings";
 import { PreviewSheet } from "./preview-sheet";
 import { errorText, host, money, previewOf, since, STATE_LABEL, StateDot, usePreviewMark, usePreviews } from "./previews-common";
+import { Connecting } from "../ui";
 
 const btn =
   "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium whitespace-nowrap inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
@@ -195,7 +196,7 @@ export function ProjectPreviews({
             );
           })()}
           {list && list.length === 0 && <Empty repos={repos} onBranch={() => setBranching(true)} />}
-          {!list && !error && <p className="mt-6 text-[12.5px] text-subtle">Loading…</p>}
+          {!list && !error && <div className="mt-6 text-[12.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>}
         </div>
       </div>
 

@@ -14,7 +14,7 @@ import { Table2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { appsApi, formatMs, type Analytics, type CspReports, type Deployment, type Metrics as MetricsData, type RouteStat, type RouteStats, type Span, type TraceSummary, type Vital, type VitalName, type Vitals, type AppMetrics, type AppSeries, type ErrorGroup, type SplitStat, type InstanceSeries, type SloIndicator, type SloReport } from "@/lib/apps-api";
 import { formatBytes } from "@/lib/roll-api";
-import { btn, CopyButton, panel, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, panel, useCopy } from "../ui";
 import { usePageVisible } from "./live";
 import { ProfilesPanel } from "./profiles";
 import { clock, message, since } from "./shared";
@@ -937,7 +937,7 @@ export function MetricsTab({
   }, [m, range, per, memoryMb, maxInstances, latencyTarget]);
 
   if (error && !m) return <p className="text-[13px] text-danger">Metrics didn't load: {error}</p>;
-  if (!m) return <p className="text-[13px] text-subtle"><span className="shimmer">Loading metrics…</span></p>;
+  if (!m) return <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading metrics…" /></div>;
 
   return (
     <div className="space-y-3">

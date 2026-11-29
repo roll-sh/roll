@@ -24,7 +24,7 @@ import {
   type WatchRow,
   type WatchRun,
 } from "@/lib/search-watcher";
-import { btn, Confirm, input, Panel, primary } from "../ui";
+import { btn, Confirm, Connecting, input, Panel, primary } from "../ui";
 import { errText } from "./relevance-shared";
 
 const enc = encodeURIComponent;
@@ -132,9 +132,7 @@ export function WatcherTab({ cluster, onOpenConsole }: { cluster: SearchCluster;
       <Panel title="Watches" aside={watches && watches.length > 0 && newButton}>
         {error && <p className="px-5 pt-4 text-[13px] text-danger">{error}</p>}
         {!watches && !error && (
-          <p className="px-5 py-4 text-[13px] text-subtle">
-            <span className="shimmer">Loading watches…</span>
-          </p>
+          <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading watches…" /></div>
         )}
         {watches && watches.length === 0 && !creating && (
           <div className="flex flex-col items-start gap-2 px-5 pt-8 pb-6">
@@ -227,9 +225,7 @@ export function WatcherTab({ cluster, onOpenConsole }: { cluster: SearchCluster;
       {history && (
         <Panel title={`Last runs of ${history.id}`} aside={<button className={btn} onClick={() => setHistory(null)}>Close</button>}>
           {history.runs === null ? (
-            <p className="px-5 py-4 text-[13px] text-subtle">
-              <span className="shimmer">Loading runs…</span>
-            </p>
+            <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading runs…" /></div>
           ) : history.runs.length === 0 ? (
             <p className="px-5 py-4 text-[13px] text-subtle">No runs recorded yet.</p>
           ) : (

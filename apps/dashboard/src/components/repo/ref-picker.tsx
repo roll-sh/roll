@@ -2,6 +2,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { ChevronDown, GitBranch } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { codeApi, shortId, type Ref } from "@/lib/code-api";
+import { Connecting } from "../ui";
 
 /** Switch the page to another ref, keeping the section and path. `to` builds the URL for a rev. */
 export function RefPicker({ repo, rev, kind, path = "" }: { repo: string; rev: string; kind: "tree" | "blob" | "commits"; path?: string }) {
@@ -51,9 +52,7 @@ export function RefPicker({ repo, rev, kind, path = "" }: { repo: string; rev: s
         <div className="rise absolute top-full left-0 z-20 mt-1 w-64 overflow-hidden rounded-lg border border-line bg-panel">
           <p className="border-b border-line px-3 py-2 text-[11px] text-subtle">Switch ref</p>
           {!refs ? (
-            <p className="px-3 py-2 text-[12px] text-subtle">
-              <span className="shimmer">Loading…</span>
-            </p>
+            <div className="px-3 py-2 text-[12px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
           ) : (
             <ul className="max-h-72 overflow-y-auto py-1" role="listbox">
               {refs.map((r) => (
