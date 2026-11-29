@@ -105,12 +105,39 @@ const checkIn = check;
 // only Storybook's own preview there knows. What it answers is the page's word about its own test
 // (a forged "passed" only hides its own failure): bounded to 2 s, and read as one of two words.
 const pageSays = (params, sessionId) => Promise.race([send("Runtime.evaluate", params, sessionId).catch(() => null), sleep(2000).then(() => null)]);
+// Where an element is, so the toolbar's Review can outline it on the page a visitor is on: an id,
+// or tags, two classes and places from four levels up (feedback.js's `selector`), further up
+// while something else matches first; null when nothing short of 200 characters finds it. It
+// only ever writes letters, digits, `_`, `-` and its own punctuation, whatever the page named
+// things.
+const WHERE = `(el) => {
+  const parts = [];
+  for (let n = el; n && n.nodeType === 1 && parts.length < 12; n = n.parentElement) {
+    if (!/^[a-z][a-z0-9-]*$/.test(n.localName)) return null;
+    const id = n.id && /^[A-Za-z][A-Za-z0-9_-]*$/.test(n.id);
+    let s = id ? "#" + n.id : n.localName;
+    if (!id) {
+      const cls = [...n.classList].filter((c) => /^[A-Za-z_][A-Za-z0-9_-]*$/.test(c)).slice(0, 2);
+      if (cls.length) s += "." + cls.join(".");
+      const same = n.parentElement ? [...n.parentElement.children].filter((c) => c.localName === n.localName) : [];
+      if (same.length > 1) s += ":nth-of-type(" + (same.indexOf(n) + 1) + ")";
+    }
+    parts.unshift(s);
+    const all = parts.join(" > ");
+    if (all.length > 200) return null;
+    const top = id || n.localName === "body";
+    if ((top || parts.length >= 4) && document.querySelector(all) === el) return all;
+    if (top) return null;
+  }
+  return null;
+}`;
 // What a screen reader can't name, and what a document misses (WCAG's most common failures).
 const A11Y = `JSON.stringify((() => {
+  const where = ${WHERE};
   const named = (el) => (el.getAttribute("aria-label") || "").trim() || el.getAttribute("aria-labelledby") || (el.getAttribute("title") || "").trim();
   const text = (el) => (el.textContent || "").trim() || [...el.querySelectorAll("img[alt]")].some((i) => i.alt.trim());
   const snip = (el) => el.outerHTML.slice(0, 120);
-  const out = (list) => ({ count: list.length, first: list[0] ? snip(list[0]) : null });
+  const out = (list) => ({ count: list.length, first: list[0] ? snip(list[0]) : null, selector: list[0] ? where(list[0]) : null });
   const images = [...document.querySelectorAll("img:not([alt])")].filter((i) => !named(i));
   const fields = [...document.querySelectorAll("input, select, textarea")].filter((f) => {
     if (["hidden", "submit", "button", "reset", "image"].includes((f.getAttribute("type") || "").toLowerCase())) return false;
@@ -315,12 +342,27 @@ const AXE_SRC = (() => {
     return "";
   }
 })();
-const AXE_RUN = `axe.run(document, { resultTypes: ["violations"] }).then((r) => JSON.stringify({
-  issues: r.violations.filter((v) => v.id !== "html-has-lang" && v.id !== "document-title").slice(0, 50).map((v) => ({
-    kind: v.id, count: v.nodes.length, first: v.nodes[0] ? String(v.nodes[0].html).slice(0, 120) : null, impact: v.impact || null, help: String(v.help || "").slice(0, 200),
-  })),
-  lang: !!document.documentElement.getAttribute("lang"), title: !!document.title.trim(),
-}))`;
+// A rule's first element by roll's own selector (WHERE), found through axe's: one in this
+// document (axe's target for a frame's or a shadow tree's element is a list, and has none).
+const AXE_RUN = `axe.run(document, { resultTypes: ["violations"] }).then((r) => {
+  const where = ${WHERE};
+  const at = (node) => {
+    const t = node && node.target;
+    if (!Array.isArray(t) || t.length !== 1 || typeof t[0] !== "string") return null;
+    try {
+      const el = document.querySelector(t[0]);
+      return el ? where(el) : null;
+    } catch {
+      return null;
+    }
+  };
+  return JSON.stringify({
+    issues: r.violations.filter((v) => v.id !== "html-has-lang" && v.id !== "document-title").slice(0, 50).map((v) => ({
+      kind: v.id, count: v.nodes.length, first: v.nodes[0] ? String(v.nodes[0].html).slice(0, 120) : null, impact: v.impact || null, help: String(v.help || "").slice(0, 200), selector: at(v.nodes[0]),
+    })),
+    lang: !!document.documentElement.getAttribute("lang"), title: !!document.title.trim(),
+  });
+})`;
 const axeReport = async (sessionId) => {
   if (!AXE_SRC) return null;
   const loaded = await check({ expression: AXE_SRC + "\n;typeof axe === 'object'", returnByValue: true }, sessionId);
@@ -647,8 +689,10 @@ const stories = async (sessionId) => {
     if (!shot) continue;
     fs.writeFileSync(`${process.env.OUT}.story.${out.length}.png`, Buffer.from(shot.data, "base64"));
     // Its accessibility too (Chromatic's accessibility tests): axe on the story alone, while more
-    // than 30 s of the run are left, so a big Storybook still gets its pictures. 8 KB at most.
+    // than 30 s of the run are left, so a big Storybook still gets its pictures. 8 KB at most,
+    // without the elements' places (nobody visits a story through the toolbar).
     const a11y = until - Date.now() > 30000 ? await axeReport(sessionId).catch(() => null) : null;
+    if (a11y && Array.isArray(a11y.issues)) for (const i of a11y.issues) delete i.selector;
     const said = { id: e.id, errors: errors.length + failed.length - before };
     if (play) said.play = play;
     // What it threw, as Storybook's frame shows it (its error display, `#error-message`: the DOM,

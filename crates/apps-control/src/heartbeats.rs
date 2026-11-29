@@ -36,6 +36,12 @@ pub(crate) fn forget(s: &crate::store::Store, service: &str, env: &str, name: &s
     Ok(())
 }
 
+/// A removed heartbeat's missed mark, taken: whether it was missed (one caller gets true, as a
+/// ping's take does, so its alert resolves once).
+pub(crate) fn take_missed(s: &crate::store::Store, service: &str, env: &str, name: &str) -> Result<bool> {
+    s.take_state(&missed_key(service, env, name))
+}
+
 /// A heartbeat's due time: its last ping (or when it was added) and its period, before the grace.
 fn due_at(h: &Heartbeat, last: Option<i64>) -> i64 {
     last.unwrap_or(h.added_at) + h.every_s as i64 * 1000
@@ -54,8 +60,9 @@ impl Apps {
         let mut tokens = Vec::new();
         for item in list {
             let o = item.as_object().ok_or_else(|| Error::BadRequest("heartbeats: each is {name, every_s, grace_s?}".into()))?;
-            if let Some(k) = o.keys().find(|k| !["name", "every_s", "grace_s"].contains(&k.as_str())) {
-                return Err(Error::BadRequest(format!("heartbeats: unknown field {k}")));
+            const TAKES: [&str; 3] = ["name", "every_s", "grace_s"];
+            if let Some(k) = o.keys().find(|k| !TAKES.contains(&k.as_str())) {
+                return Err(Error::BadRequest(format!("heartbeats: {}", crate::unknown_field(k, &TAKES))));
             }
             let name = o.get("name").and_then(Value::as_str).unwrap_or("").to_string();
             let every_s = o.get("every_s").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| Error::BadRequest("heartbeats: every_s is a number of seconds".into()))?;

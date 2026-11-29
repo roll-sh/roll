@@ -229,7 +229,8 @@ pub const DRAIN_SOURCES: [&str; 6] = ["runtime", "http", "build", "audit", "trac
 pub struct NotifyTarget {
     pub id: String,
     pub project: String,
-    /// `webhook`, `slack`, `discord`, `email` (the project's owner).
+    /// `webhook`, `slack`, `discord`, `teams`, `googlechat`, `pagerduty`, `opsgenie`, `email` (the
+    /// project's owner), or `chat` (cards with buttons through one of roll code's chat installs).
     pub kind: String,
     /// The URL's host, for recognising it (the URL itself is a secret).
     pub host: String,
@@ -254,8 +255,8 @@ pub struct Escalation {
     pub to: String,
 }
 
-/// An open alert (docs/apps/README.md, "Acknowledging and escalating"): from its opening event
-/// until an event closing its key ([`crate::notify`]'s `oncall_of`).
+/// An alert (docs/apps/README.md, "Acknowledging and escalating"): open from its opening event
+/// until an event closing its key ([`crate::notify`]'s `oncall_of`), then kept as history.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Alert {
     /// Stable for the incident: its key and its opening event's seq, hashed.
@@ -271,10 +272,9 @@ pub struct Alert {
     pub escalated_at: Option<i64>,
     #[serde(skip)]
     pub project: String,
-    /// Its opening event.
-    #[serde(skip)]
+    /// Its opening event: what a list's next page is `before`.
     pub seq: i64,
-    /// When it closed (only ever on one read by id: the list is of open ones).
+    /// When it closed (a closed one only: read by id, or listed with `state=closed|all`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<i64>,
 }

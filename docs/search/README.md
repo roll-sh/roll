@@ -1004,6 +1004,8 @@ origins (browser search), once they're on main.
 | DELETE | `/v1/search/clusters/{id}/judgments/{name}` | Deletes the list's index (404 for no such list, 409 for an index that isn't one). A delete |
 | POST | `/v1/search/clusters/{id}/judgments/{name}/_from_clicks` | Makes or replaces list `name` from an index's click analytics: `{index, min_searches?, max_rank?, days?}` (defaults 10, 20, 30; `min_searches` at least 5). CTR at each position is its clicks over its impressions over every cell kept for the window (the most searched queries') (the daily ring, plus what the owner counted since the last pass); each document shown for a query with at least `min_searches` searches is rated its clicks over Σ impressions × CTR(position) (COEC, as OpenSearch's `UBI_JUDGMENT` rates it, three decimals) in `coec`, graded 0 to 3 in `rating` (0 without a click, else COEC rounded up: any click is some evidence of relevance, and 1 means "clicked, below what its position expects"), with `searches`, `impressions`, `clicks` and `expected_clicks` beside it and no `index` (it's about the document whichever copy is evaluated: a reindexed `-v2`, an alias), `source: clicks`, and the window in `_meta.roll_judgments.clicks`. 400 for an index without analytics on, or when no query qualifies. A write |
 | POST | `/v1/search/clusters/{id}/indices/{index}/search` | `POST /<index>/_search` (reads take index expressions: `logs-*`, `a,b`) |
+| POST | `/v1/search/clusters/{id}/esql` | `POST /_query` `{query, params, columnar, filter, locale}` (`?format`, `delimiter`, `drop_null_columns`): read-only ES\|QL, synchronous, nothing kept, as the indices the caller's grant reaches (every index the query reads is checked: `FROM` and `METADATA`, `LOOKUP JOIN`, an `ENRICH` policy's sources; remote clusters refused). Elasticsearch-flavor clusters |
+| POST | `/v1/search/clusters/{id}/indices/{index}/esql` | the same, as `<index>`'s reader (an index expression) |
 | POST | `/v1/search/clusters/{id}/indices/{index}/docs` | `POST /<index>/_doc`: index a document under a new id |
 | GET, PUT, DELETE | `/v1/search/clusters/{id}/indices/{index}/docs/{doc}` | `/<index>/_doc/<id>` |
 | POST | `/v1/search/clusters/{id}/indices/{index}/bulk` | `POST /<index>/_bulk` (NDJSON) |
@@ -1890,7 +1892,9 @@ deterministic (#396).
      stream's backing index, rollover), on opening closed indices, and on restore, resize and
      downsample targets, so an `otel` key can't add data streams past it.
    - OTLP over gRPC. Traces landed in #1236 (spans into `traces-*.otel-*`, their events as log
-     lines); metrics are in review (#1265: data points into `metrics-*.otel-*`).
+     lines); metrics are in review (#1265: data points grouped into `metrics-*.otel-*` time series
+     documents as Elasticsearch 9.5.5's own `/_otlp/v1/metrics` writes them, checked
+     against a fixture captured from it).
    - `_plugins/_alerting` on OpenSearch-flavor clusters.
    - Visualizations.
 19. **Vector search's footprint** (docs/benchmarks/search.md, "Vector search": 1M × 384 against
@@ -2353,6 +2357,8 @@ deterministic (#396).
    `_plugins/_replication`; compatibility.md lists it as none): disaster recovery in another
    region, and read-only copies near readers. roll can make a follower cheap: segments are already
    in object storage and branches share them by key, so a follower in the same object store reads
-   the leader's segments and replays only its WAL tail, with no copy of the data. Design first: the
-   follower's lag and fencing on the fleet, a follower in another region's object store (copies
-   segments once), auto-follow patterns, pause and resume, and promotion when the leader is lost.
+   the leader's segments and replays only its WAL tail, with no copy of the data. The design is
+   [cross-cluster-replication.md](cross-cluster-replication.md): the surface to match (both
+   references, observed), the follower in the same store, another region's store, promotion,
+   security, metering, and the slices to build, starting with a same-store, same-owner follower
+   on Elasticsearch's flavor.

@@ -314,6 +314,7 @@ export function PreviewSheet({
             )}
             {!!p.browser_checks?.length && (
               <>
+                <span data-section="browser" />
                 <Label>Browser checks</Label>
                 <ul className="space-y-1" title="Production's browser checks, run on this head's deployment as it went live (roll apps)">
                   {p.browser_checks.map((c) => (
@@ -331,11 +332,11 @@ export function PreviewSheet({
                 </ul>
               </>
             )}
-            {!!p.earlier?.length && (
+            {(!!p.earlier?.length || !!p.gone?.some((x) => x.startable)) && (
               <>
                 <Label>Earlier pushes</Label>
                 <ul className="space-y-1">
-                  {p.earlier.map((x) => (
+                  {p.earlier?.map((x) => (
                     <li key={`${x.service}@${x.revision}`} className="flex items-center gap-2 text-[12px]">
                       <span className="shrink-0 text-soft">{x.service}</span>
                       <span className="shrink-0 font-mono text-[10.5px] text-subtle">{x.revision.replace(/^cs_/, "").slice(0, 10)}</span>
@@ -350,6 +351,24 @@ export function PreviewSheet({
                       </a>
                     </li>
                   ))}
+                  {p.gone
+                    ?.filter((x) => x.startable)
+                    .slice(0, 5)
+                    .map((x) => (
+                      <li key={`gone:${x.service}@${x.revision}`} className="flex items-center gap-2 text-[12px]">
+                        <span className="shrink-0 text-soft">{x.service}</span>
+                        <span className="shrink-0 font-mono text-[10.5px] text-subtle">{x.revision.replace(/^cs_/, "").slice(0, 10)}</span>
+                        <span className="shrink-0 text-[10.5px] text-subtle">not kept</span>
+                        <button
+                          disabled={busy !== null || gone}
+                          onClick={() => run(`start:${x.service}@${x.revision}`, () => previewsApi.startPush(p.id, x.revision, x.service))}
+                          className="ml-auto shrink-0 text-[11px] text-muted hover:text-fg disabled:opacity-40"
+                          title={`Kept again in place of the oldest kept push of ${x.service}, on the preview's data; its link starts it on the next visit`}
+                        >
+                          {busy === `start:${x.service}@${x.revision}` ? <span className="shimmer">Starting…</span> : "Start again"}
+                        </button>
+                      </li>
+                    ))}
                 </ul>
               </>
             )}
@@ -1567,6 +1586,54 @@ export function ApiBreaking({ items }: { items: string[] }) {
   );
 }
 
+/** A note's reviewer's own requests through roll in the two minutes before it (Jam's backend
+ * logs): newest first, each with its status and time, and one whose trace the preview keeps
+ * opens its spans under it. A guest's, and a fork's preview's, say whose words their paths are. */
+function NoteRequests({ previewId, requests }: { previewId: string; requests: RequestLine[] }) {
+  const [open, setOpen] = useState<number | null>(null);
+  const several = new Set(requests.map((r) => r.service)).size > 1;
+  const failed = requests.filter((r) => r.status >= 400).length;
+  return (
+    <details className="mt-1.5" open={failed > 0}>
+      <summary className="cursor-pointer text-subtle hover:text-soft">
+        Their {requests.length === 1 ? "request" : `${requests.length} requests`} through roll before it
+        {failed > 0 && <span className="text-danger"> · {failed} failed</span>}
+        {requests.some((r) => r.outside) && " · paths from outside the team"}
+      </summary>
+      <div className="mt-1 max-h-56 overflow-auto rounded-md border border-line-2 bg-canvas [scrollbar-width:thin]">
+        {requests.map((r, i) => {
+          const row = (
+            <>
+              <span className="text-subtle">{new Date(r.at).toLocaleTimeString()}</span>
+              <span className={r.status >= 500 ? "text-danger" : r.status >= 400 ? "text-fg" : "text-muted"}>{r.status}</span>
+              <span className="text-muted">{r.method}</span>
+              <span className="min-w-0 flex-1 truncate text-left text-soft" title={r.path}>
+                {r.path}
+              </span>
+              {several && <span className="text-subtle">{r.service}</span>}
+              <span className="text-subtle">{r.ms} ms</span>
+            </>
+          );
+          const line = "flex w-full items-baseline gap-2 px-2.5 py-1 font-mono text-[10.5px]";
+          return (
+            <div key={`${r.at}-${i}`} className="border-b border-line last:border-b-0">
+              {r.trace ? (
+                <button type="button" aria-expanded={open === i} aria-label={`${r.method} ${r.path}: its trace`} onClick={() => setOpen(open === i ? null : i)} className={`${line} hover:bg-white/[0.04]`}>
+                  {row}
+                  <span className="text-accent">trace</span>
+                </button>
+              ) : (
+                <div className={line}>{row}</div>
+              )}
+              {open === i && r.trace && <ErrorTrace preview={{ id: previewId }} trace={r.trace} />}
+            </div>
+          );
+        })}
+      </div>
+    </details>
+  );
+}
+
 /** A note from the preview's page with its replies (Vercel Comments' threads): anyone on the
  * project replies (a comment review naming the note, which the page lists under it) or resolves
  * it (`POST …/notes/{review}/resolve`, kept by previews), and the page stops listing it. */
@@ -1574,6 +1641,8 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
   const [note, setNote] = useState<string | null>(null);
   // The work item roll made of it (`POST …/notes/{review}/work`), if any.
   const [made, setMade] = useState<number | null>(null);
+  // Its reviewer's own requests through roll before it, when they kept them.
+  const [requests, setRequests] = useState<RequestLine[]>([]);
   const [replies, setReplies] = useState<{ id: string; by: string; text: string }[]>([]);
   const [reply, setReply] = useState("");
   const [state, setState] = useState<"idle" | "busy" | "done">("idle");
@@ -1604,7 +1673,11 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
         if (!r) return setError("That note isn't on this change.");
         setNote(r.body.split("\n\n")[1] ?? r.body);
         previewsApi.notes(previewId).then(
-          (n) => setMade(n.notes.find((x) => x.id === review)?.work?.number ?? null),
+          (n) => {
+            const mine = n.notes.find((x) => x.id === review);
+            setMade(mine?.work?.number ?? null);
+            setRequests(mine?.requests ?? []);
+          },
           () => {},
         );
         setReplies(
@@ -1637,6 +1710,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
           )}
         </figure>
       )}
+      {requests.length > 0 && <NoteRequests previewId={previewId} requests={requests} />}
       {replies.map((r) => (
         <div key={r.id} className="mt-1.5 border-l border-line-2 pl-2">
           <p className="text-subtle">{r.by}</p>
@@ -1865,12 +1939,15 @@ function Replay({ preview: p }: { preview: Preview }) {
   const [error, setError] = useState<string | null>(null);
   const r = p.replay;
   const differs = (r?.requests ?? []).filter((q) => q.status !== q.main_status || q.removed.length > 0);
+  // Both sides refused it (401 or 403): not exercised, never "as main's did".
+  const refused = (r?.requests ?? []).filter((q) => q.exercised === false).length;
+  const ran = (r?.requests.length ?? 0) - refused;
   const said = (s: number) => (s === 0 ? "no answer" : String(s));
   return (
     <div className="mb-3 flex flex-col gap-1.5 rounded-lg border border-line-2 bg-canvas px-2.5 py-2 text-[11.5px]">
       <div className="flex items-center gap-2">
         <span className="min-w-0 flex-1 text-muted">
-          {!r ? "Replay its recent requests against main's preview." : r.ok === null ? "Replaying against main's preview…" : r.error ? `Couldn't replay: ${r.error}` : differs.length ? `${differs.length} of ${r.requests.length} answered differently from main's` : `All ${r.requests.length} answered as main's did`}
+          {!r ? "Replay its recent requests against main's preview." : r.ok === null ? "Replaying against main's preview…" : r.error ? `Couldn't replay: ${r.error}` : differs.length ? `${differs.length} of ${r.requests.length} answered differently from main's` : ran === 0 ? "Nothing was exercised: both sides refused every request" : `All ${ran} exercised answered as main's did`}
         </span>
         <button
           type="button"
@@ -1896,6 +1973,8 @@ function Replay({ preview: p }: { preview: Preview }) {
           {q.method && q.method !== "GET" ? `${q.method} ` : ""}{q.path} {said(q.status)} (main {said(q.main_status)}){q.removed.length ? ` · lost ${q.removed.slice(0, 4).join(", ")}` : ""}
         </p>
       ))}
+      {r && r.ok !== null && refused > 0 && <p className="text-muted">{refused} not exercised: 401 or 403 on both sides.</p>}
+      {r?.sign_in && <p className="text-muted">{r.sign_in.signed_in ? "Both runs signed in first." : `Replayed signed out: ${r.sign_in.why ?? "its sign-in said nothing"}`}</p>}
       {r?.copies_error && <p className="text-muted">Not on copies of the data (GETs asked as they serve, writes not replayed): {r.copies_error}</p>}
       {error && <p className="text-danger">{error}</p>}
     </div>
@@ -2076,7 +2155,7 @@ function Waterfall({ spans }: { spans: TraceSpan[] }) {
 }
 
 /** The trace an error's sample names: its request's spans, under the sample. */
-function ErrorTrace({ preview: p, trace }: { preview: Preview; trace: string }) {
+function ErrorTrace({ preview: p, trace }: { preview: Pick<Preview, "id">; trace: string }) {
   const [spans, setSpans] = useState<TraceSpan[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -2307,7 +2386,7 @@ function DataBrowser({ previewId, resource }: { previewId: string; resource: str
     };
   }, [previewId, resource, table]);
   if (error) return <p className="mt-1.5 text-[11.5px] text-danger">{error}</p>;
-  if (!tables) return <p className="mt-1.5 text-[11.5px] text-subtle">Reading its tables…</p>;
+  if (!tables) return <div className="mt-1.5"><Connecting shape="lines" rows={2} label="Reading its tables…" /></div>;
   return (
     <div className="mt-1.5 rounded-lg border border-line-2 bg-canvas p-2 text-[11.5px]">
       {!tables.length ? (

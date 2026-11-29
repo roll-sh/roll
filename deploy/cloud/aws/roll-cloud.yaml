@@ -15,7 +15,7 @@ Metadata:
       - Label: { default: Edge }
         Parameters: [Domain, SiteDomain, AcmeEmail, UseElasticIps]
       - Label: { default: Alarms and scaling }
-        Parameters: [ResetsPerMinute, ErrorsPerMinute, LatencyP99Ms, ConnectionsPerNode]
+        Parameters: [ResetsPerMinute, ErrorsPerMinute, LatencyP99Ms, ConnectionsPerNode, DashboardErrorsPer5Min, DashboardStaleErrorsPer5Min]
       - Label: { default: GitHub }
         Parameters: [GitHubRepo, GitHubOidcProviderArn]
       - Label: { default: Isolated work }
@@ -105,6 +105,14 @@ Parameters:
     Description: >-
       Give the NLB one Elastic IP per zone, so origin.<region>.<Domain> can be A records that
       never change. An NLB has a public address per zone either way; EIPs add no cost.
+  DashboardErrorsPer5Min:
+    Type: Number
+    Default: 20
+    Description: Broken dashboard pages browsers report in five minutes, fleet-wide, that count as an incident (two periods in a row).
+  DashboardStaleErrorsPer5Min:
+    Type: Number
+    Default: 5
+    Description: Reports in five minutes of a replaced build's chunk that failed after the tab's reload (stale) that count as an incident.
   ResetsPerMinute:
     Type: Number
     Default: 300
@@ -652,8 +660,13 @@ Resources:
           # Not isolated work: a failing check is customer code failing.
           group: [{ prefix: "service:" }]
           lastStatus: [STOPPED]
+          # Not a placement that lost its resources ("TaskFailedToStart: RESOURCE:CPU" when ECS
+          # rebalances zones while instances come and go): no node ran, none crashed. A pull or
+          # start error still counts.
           $or:
-            - stopCode: [EssentialContainerExited, TaskFailedToStart]
+            - stopCode: [EssentialContainerExited]
+            - stopCode: [TaskFailedToStart]
+              stoppedReason: [{ anything-but: { prefix: "TaskFailedToStart: RESOURCE:" } }]
             - stoppedReason: [{ prefix: Task failed container health checks }]
       Targets:
         - { Id: logs, Arn: !GetAtt TaskEventLogs.Arn }
@@ -1831,6 +1844,54 @@ Resources:
       EvaluationPeriods: 3
       DatapointsToAlarm: 3
       Threshold: 0.5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+  # Broken dashboard pages, as browsers report them: the dashboard's Node server writes one JSON
+  # line per report on stderr (`event: dashboard_client_error`, at most 10 a minute per address).
+  # `stale` is a chunk of a build a deploy replaced that still failed after the tab's one reload:
+  # the assets path (apps/dashboard/assets.mjs) is what to look at. Neither rolls a deploy back.
+  DashboardErrorsMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref NodeLogs
+      FilterPattern: '{ $.event = "dashboard_client_error" }'
+      MetricTransformations:
+        - { MetricNamespace: RollCloud, MetricName: DashboardErrors, MetricValue: "1", DefaultValue: 0 }
+  DashboardStaleErrorsMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref NodeLogs
+      FilterPattern: '{ ($.event = "dashboard_client_error") && ($.stale IS TRUE) }'
+      MetricTransformations:
+        - { MetricNamespace: RollCloud, MetricName: DashboardStaleErrors, MetricValue: "1", DefaultValue: 0 }
+  DashboardErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-dashboard-errors
+      AlarmDescription: Browsers reported more than DashboardErrorsPer5Min broken dashboard pages in each of two 5-minute periods.
+      Namespace: RollCloud
+      MetricName: DashboardErrors
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: !Ref DashboardErrorsPer5Min
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+  # A replaced build's chunk that failed after its reload: the last builds' assets didn't reach a
+  # tab that should have had them.
+  DashboardStaleErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-dashboard-stale-chunks
+      AlarmDescription: Tabs failed to load a replaced build's chunk even after reloading (the dashboard's assets across deploys).
+      Namespace: RollCloud
+      MetricName: DashboardStaleErrors
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: !Ref DashboardStaleErrorsPer5Min
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
 

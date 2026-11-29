@@ -161,8 +161,8 @@ cluster accepts bodies up to `max_body_mb` (100 MB by default; `--max-body-mb` o
 
 ## Send OpenTelemetry logs over OTLP
 
-A cluster takes OTLP/HTTP logs at `/_otlp/v1/logs` and traces at `/_otlp/v1/traces`, in protobuf
-or JSON, gzip allowed, as Elastic's managed OTLP endpoint does. Make a key that can only write OpenTelemetry's data streams:
+A cluster takes OTLP/HTTP logs at `/_otlp/v1/logs`, traces at `/_otlp/v1/traces` and metrics at
+`/_otlp/v1/metrics`, in protobuf or JSON, gzip allowed, as Elastic's managed OTLP endpoint does. Make a key that can only write OpenTelemetry's data streams:
 
 ```sh
 roll search keys create logs collector --access otel
@@ -184,6 +184,9 @@ service:
     traces:
       receivers: [otlp]
       exporters: [otlphttp/roll]
+    metrics:
+      receivers: [otlp]
+      exporters: [otlphttp/roll]
 ```
 
 An SDK's OTLP/HTTP log exporter works the same way, with `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` set
@@ -200,12 +203,45 @@ Spans land in `traces-<dataset>.otel-<namespace>` (`name`, `kind`, `duration` in
 exception it recorded) as log lines with the span's `trace_id` and `span_id`, so a trace's errors
 are found in the logs.
 
+Metrics land in `metrics-<dataset>.otel-<namespace>`, a time series data stream (the built-in
+`metrics-otel@template`), written as Elasticsearch 9.5.5's own `/_otlp/v1/metrics` writes them:
+- One document holds every data point in the request that shares a resource, scope,
+  attributes, timestamp, unit and temporality, each under `metrics.<name>`. `@timestamp`,
+  `start_timestamp`, `unit`, `temporality`, `attributes.*`, `resource.attributes.*` and
+  `scope.*` sit beside them. A key-value list attribute stays an object, so
+  `attributes.labels.region: eu` finds it.
+- Gauges map as `double` or `long`, and monotonic sums as counters, whatever their temporality.
+  Other sums map as gauges. A NaN or infinite value is kept in `_source` and not indexed.
+- An exponential histogram becomes an `exponential_histogram` field with its own buckets. A
+  histogram with explicit buckets becomes one too, with each bucket at its midpoint. Delta and
+  cumulative histograms are both kept, and their `temporality` field tells them apart. A summary
+  becomes `{sum, value_count}`, without quantiles, and so does a histogram with the
+  `aggregate_metric_double` mapping hint.
+- A point's `data_stream.dataset` and `data_stream.namespace` attributes pick its data stream,
+  else its scope's do. A resource's are dropped and don't route. Without either, a Collector
+  receiver's scope goes to its receiver's name (`metrics-hostmetricsreceiver.otel-default`),
+  else to `generic`. An `elasticsearch.index` attribute names the index outright.
+- Timestamps must be near now. A time series data stream takes 2 hours back and 30 minutes
+  ahead by default, and refuses points outside that in `partial_success`.
+
+roll differs from Elasticsearch in a few places:
+- It also takes OTLP/JSON. Elasticsearch takes protobuf only.
+- It counts the points Elasticsearch drops without saying so: a point with no timestamp, a
+  metric with no name, and a key-value list inside an array attribute.
+- It refuses an exponential histogram whose scale is outside -11 to 38, instead of writing a
+  field that's then ignored.
+- `_metric_names_hash` has Elasticsearch's form but other values. A series written by both
+  gets two ids.
+
 Limits:
 - a record keeps 128 attributes, and the rest count in its `dropped_attributes_count`;
 - a value over 1 MiB is cut there, and the answer's `partial_success` says how many were;
 - a record nested more than 8 deep or holding more than 10,000 values is rejected, and
-  `partial_success` counts it;
-- one request writes at most 64 data streams;
+  `partial_success` counts it (for metrics, a data point, buckets included);
+- one request writes at most 64 data streams (a metrics data stream's past backing indices,
+  when `data_stream.past_tsdb_index_creation_enabled` is on, aren't counted; the shard limit
+  below still bounds them);
+- a metric's name or unit over 1 KiB is cut there, and counted with the cut values;
 - an OTLP/JSON body is at most 4 MiB, while protobuf, which Collectors send, goes to the cluster's
   `max_body_mb`;
 - a key that may not write a record's data stream gets a 403, and a busy cluster a 429 with

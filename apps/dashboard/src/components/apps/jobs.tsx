@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { appsApi, followChanges, followLog, runStatus, type CronRun, type Environment, type Job, type LogLine, type Scheduled } from "@/lib/apps-api";
 import { btn, EmptyPanel, input, Panel, primary } from "../ui";
 import { usePageVisible } from "./live";
+import { SandboxesPanel } from "./sandboxes";
 import { clock, LogView, message, SureButton, until, type Runner } from "./shared";
 
 const MAX_LINES = 5000;
@@ -273,6 +274,7 @@ export function JobsTab({ service, env, runner, cron = false, schedules, states 
           </div>
         )
       )}
+      <SandboxesPanel service={service} env={env} runner={runner} />
     </div>
   );
 }

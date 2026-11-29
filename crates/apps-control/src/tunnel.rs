@@ -6,7 +6,7 @@
 //! come), and the tunnel closes once both have ended. Only the service's own port.
 
 use crate::live::Lease;
-use crate::{Apps, Error, Result};
+use crate::{Apps, Code, Error, Result};
 use axum::extract::ws::{Message, WebSocket};
 use futures::{SinkExt, StreamExt};
 use std::sync::Arc;
@@ -52,7 +52,7 @@ impl Apps {
         let count = self.tunnels.lock().entry(crate::env_key(service, env)).or_default().clone();
         let slot = TunnelSlot(count.clone());
         if count.fetch_add(1, Ordering::SeqCst) + 1 > MAX_TUNNELS {
-            return Err(Error::Conflict(format!("{MAX_TUNNELS} tunnels are open to {env}: close one first")));
+            return Err(Error::Refused(Code::LimitReached, format!("{MAX_TUNNELS} tunnels are open to {env}: close one first")));
         }
         Ok(slot)
     }
@@ -60,17 +60,18 @@ impl Apps {
     /// An instance of the environment's web service, woken if need be, held while the lease is.
     pub async fn tunnel_target(self: &Arc<Self>, service: &str, env: &str) -> Result<Lease> {
         let live = self.load_live(service, env).await?;
-        let Some(tpl) = live.template() else { return Err(Error::Conflict(format!("{env} has no deployment yet"))) };
+        let Some(tpl) = live.template() else { return Err(Error::Refused(Code::NotDeployed, format!("{env} has no deployment yet"))) };
         if tpl.run.kind != crate::model::RunType::Web || tpl.site.is_some() {
             return Err(Error::Conflict("only a web service that runs an instance has a port to reach".into()));
         }
-        live.may_wake().map_err(|e| Error::Conflict(format!("the service can't wake: {e}")))?;
-        live.acquire_tpl(tpl).await.map_err(|e| Error::Conflict(format!("the service didn't wake: {e}")))
+        live.may_wake().map_err(|e| Error::wake(&e, format!("the service can't wake: {e}")))?;
+        live.acquire_tpl(tpl).await.map_err(|e| Error::wake(&e, format!("the service didn't wake: {e}")))
     }
 
     /// Copy between the WebSocket and the instance's port (or, with `port`, another port of the
     /// app: a debugger's, Fly's `fly proxy`) until either side closes.
-    pub async fn bridge_tunnel(self: Arc<Self>, socket: WebSocket, lease: Lease, slot: TunnelSlot, port: Option<u16>) {
+    /// `gone`: the service's [`Apps::open_stream`]: it closes when the service goes to another owner.
+    pub async fn bridge_tunnel(self: Arc<Self>, socket: WebSocket, lease: Lease, slot: TunnelSlot, port: Option<u16>, gone: tokio_util::sync::CancellationToken) {
         let _slot = slot;
         let (mut tx, mut rx) = socket.split();
         let conn: std::result::Result<Box<dyn crate::runtime::ShellStream>, String> = match port {
@@ -95,6 +96,7 @@ impl Apps {
         let (mut from_client, mut from_app) = (true, true);
         while from_client || from_app {
             tokio::select! {
+                _ = gone.cancelled() => break,
                 // Watched after its half-close too: a client that goes away ends the tunnel.
                 m = rx.next() => match m {
                     // The client is done sending: the app sees its end, and may still answer.

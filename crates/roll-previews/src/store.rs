@@ -401,6 +401,18 @@ CREATE TABLE IF NOT EXISTS own_screens (
     at INTEGER NOT NULL,
     PRIMARY KEY (preview_id, token)
 );
+-- A note's reviewer's own requests through roll (`POST /__roll/requests`): kept under a token
+-- until their note claims them (`note_id` empty; `owner`: `team`, or `share:<id>` for a share
+-- link's guest), then that note's. Their paths are kept masked.
+CREATE TABLE IF NOT EXISTS note_requests (
+    preview_id TEXT NOT NULL,
+    token TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    lines TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    note_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (preview_id, token)
+);
 CREATE TABLE IF NOT EXISTS leases (
     preview_id TEXT NOT NULL,
     service TEXT NOT NULL,
@@ -519,6 +531,9 @@ pub const SCREEN_WAITS_MS: i64 = 30 * 60_000;
 /// The most pictures waiting for their notes, per preview and owner (the team, or one share
 /// link's guests): the oldest go.
 pub const SCREENS_WAITING: usize = 20;
+
+/// The most notes whose own requests through roll are kept, per preview: the oldest go.
+pub const NOTE_REQUESTS_KEPT: usize = 500;
 
 /// How a note's picture was taken, as the notes list says it: roll's crop's viewport and steps
 /// when as its reviewer saw it, and whose it is when its reviewer took it (`team`, `guest`).
@@ -1174,6 +1189,9 @@ impl Store {
     /// The rules' variables (`env`, `env_for`) with each pasted value sealed (`v1:…`, bound to
     /// the project, its scope and its name) or, `open`, opened. A reference isn't a secret and
     /// stays as it is. Sealing with no key refuses: a pasted value is never written in the clear.
+    /// A replay's sign-in's body (`replay_login.body`) is sealed whole, bound to the project: a
+    /// value in it may be a password. With no key, only a body of nothing but `$NAME`s and
+    /// references is kept (as it is: it holds no value of its own).
     fn rules_values(&self, project: &str, mut s: Settings, open: bool) -> Result<Settings> {
         let aad = |scope: &str, name: &str| format!("preview-rules:{project}:{scope}:{name}");
         let each = |scope: &str, vars: &mut std::collections::BTreeMap<String, String>| -> Result<()> {
@@ -1196,6 +1214,21 @@ impl Store {
         each("env", &mut s.env)?;
         for (pattern, vars) in s.env_for.iter_mut() {
             each(&format!("env_for {pattern}"), vars)?;
+        }
+        if let Some(login) = &mut s.replay_login {
+            let aad = aad(crate::settings::REPLAY_LOGIN_SCOPE, "body");
+            match (open, login.body.sealed(), self.sealer.get()) {
+                (true, Some(sealed), Some(sealer)) => {
+                    let opened = sealer.open(&aad, sealed).and_then(|json| crate::settings::LoginBody::from_json(&json));
+                    login.body = opened.ok_or_else(|| Error::Internal(format!("{project}'s replay_login doesn't open with this ROLL_SECRET_KEY")))?;
+                }
+                (true, Some(_), None) => return Err(Error::Internal(format!("{project}'s replay_login is sealed with ROLL_SECRET_KEY, which this node doesn't have"))),
+                (false, None, Some(sealer)) => login.body = crate::settings::LoginBody::at_rest(sealer.seal(&aad, &login.body.json())),
+                (false, None, None) if login.body.has_literal() => {
+                    return Err(Error::BadRequest("replay_login: body: a value in it is kept sealed with ROLL_SECRET_KEY, which this node doesn't have: set it, or name the value as a variable of the preview's ($NAME) or in roll secrets (roll://ENV/KEY)".into()));
+                }
+                _ => {}
+            }
         }
         Ok(s)
     }
@@ -1667,7 +1700,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -1715,21 +1748,31 @@ impl Store {
         self.events_tick.send_modify(|n| *n = n.wrapping_add(1));
     }
 
-    /// The events after `after`, as [`Store::events`], waiting up to `wait` for one when there's
-    /// none yet: woken at once by a write on this node, and reading again every
-    /// [`EVENTS_RECHECK`] for another node's (a fleet shares one database). Empty after `wait`.
-    pub async fn wait_events(self: &std::sync::Arc<Self>, after: i64, limit: usize, wait: std::time::Duration) -> Result<Vec<crate::Event>> {
+    /// The events after `after` of the projects the caller `sees`, as [`Store::events`], waiting
+    /// up to `wait` for one when there's none yet, and where to ask from again (the newest seq
+    /// read, past the events the caller doesn't see): woken by a write on this node, and reading
+    /// again every [`EVENTS_RECHECK`] for another node's (a fleet shares one database). Another
+    /// project's event never ends the wait: its followers aren't told when others' previews
+    /// change, and don't ask again at once on a busy node. Empty after `wait`.
+    pub async fn wait_events(self: &std::sync::Arc<Self>, after: i64, limit: usize, wait: std::time::Duration, sees: impl Fn(&str) -> bool) -> Result<(Vec<crate::Event>, i64)> {
         let deadline = tokio::time::Instant::now() + wait;
         let mut woken = self.events_tick.subscribe();
+        let mut next = after;
         loop {
             woken.borrow_and_update();
             let me = self.clone();
-            let got = tokio::task::spawn_blocking(move || me.events(after, limit)).await.map_err(|e| Error::Internal(e.to_string()))??;
+            let got = tokio::task::spawn_blocking(move || me.events(next, limit)).await.map_err(|e| Error::Internal(e.to_string()))??;
+            let full = got.len() >= limit;
+            next = got.last().map_or(next, |x| x.seq);
+            let seen: Vec<crate::Event> = got.into_iter().filter(|x| sees(&x.project)).collect();
             let now = tokio::time::Instant::now();
-            if !got.is_empty() || now >= deadline {
-                return Ok(got);
+            if !seen.is_empty() || now >= deadline {
+                return Ok((seen, next));
             }
-            let _ = tokio::time::timeout((deadline - now).min(EVENTS_RECHECK), woken.changed()).await;
+            // A full page of others' events: there may be more to read already.
+            if !full {
+                let _ = tokio::time::timeout((deadline - now).min(EVENTS_RECHECK), woken.changed()).await;
+            }
         }
     }
 
@@ -2937,17 +2980,25 @@ impl Store {
     }
 
     /// The notes made work items that nobody has resolved, on a change's preview: (preview,
-    /// note, change, the item's number).
-    pub fn open_note_work(&self) -> Result<Vec<(String, String, String, u64)>> {
-        let rows: Vec<(String, String, String, i64)> = self.db.read(|c| {
-            c.query(
-                "SELECT w.preview_id, w.review_id, p.change_id, w.number FROM note_work w JOIN previews p ON p.id = w.preview_id \
-                 WHERE w.number > 0 AND p.change_id IS NOT NULL \
-                 AND NOT EXISTS (SELECT 1 FROM resolved_notes r WHERE r.preview_id = w.preview_id AND r.review_id = w.review_id) ORDER BY w.at",
-                params![],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-        })?;
+    /// note, change, the item's number). `numbers`: only those of items with these numbers.
+    pub fn open_note_work(&self, numbers: Option<&[u64]>) -> Result<Vec<(String, String, String, u64)>> {
+        const OPEN: &str = "SELECT w.preview_id, w.review_id, p.change_id, w.number FROM note_work w JOIN previews p ON p.id = w.preview_id \
+             WHERE w.number > 0 AND p.change_id IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM resolved_notes r WHERE r.preview_id = w.preview_id AND r.review_id = w.review_id)";
+        let read = |only: &str, args: Vec<i64>| -> Result<Vec<(String, String, String, i64)>> {
+            Ok(self.db.read(|c| c.query(&format!("{OPEN}{only} ORDER BY w.at"), &args, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))?)
+        };
+        let rows = match numbers {
+            None => read("", Vec::new())?,
+            Some(numbers) => {
+                let mut rows = Vec::new();
+                for chunk in numbers.chunks(200) {
+                    let marks = vec!["?"; chunk.len()].join(", ");
+                    rows.extend(read(&format!(" AND w.number IN ({marks})"), chunk.iter().map(|n| *n as i64).collect())?);
+                }
+                rows
+            }
+        };
         Ok(rows.into_iter().map(|(p, n, c, num)| (p, n, c, num as u64)).collect())
     }
 
@@ -3444,6 +3495,12 @@ impl Store {
         })?)
     }
 
+    /// A preview's earlier pushes it no longer keeps (the latest [`GONE_KEPT`]), newest first:
+    /// each one's host (`apps:…` for a roll apps build), service, revision and when it went.
+    pub fn gone_pushes(&self, id: &str) -> Result<Vec<(String, String, String, i64)>> {
+        Ok(self.db.read(|c| c.query("SELECT host, service, revision, at FROM gone_pushes WHERE preview_id = ? ORDER BY at DESC, host", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))?)
+    }
+
     /// [`Store::gone_push`] under a project's own preview domain (`base`): only that project's.
     pub fn gone_domain_push(&self, label: &str, base: &str) -> Result<Option<GonePush>> {
         let Some(project) = self.db.read(|c| c.query_row("SELECT project_id FROM project_domains WHERE base = ?", [base], |r| r.get::<_, String>(0)).optional())? else { return Ok(None) };
@@ -3721,6 +3778,52 @@ impl Store {
             Ok::<_, Error>(row)
         })?;
         Ok(row.and_then(|(b64, mime)| base64::engine::general_purpose::STANDARD.decode(b64).ok().map(|image| (image, mime))))
+    }
+
+    // ── note_requests: a reviewer's own requests through roll, waiting for their note, then its ──
+
+    /// Keep a visitor's own request lines (masked already) until their note claims them, as
+    /// long as a picture waits ([`SCREEN_WAITS_MS`]), at most [`SCREENS_WAITING`] waiting per
+    /// owner. Their token.
+    pub fn keep_requests(&self, id: &str, owner: &str, lines: &[crate::RequestLine]) -> Result<String> {
+        let now = self.now_ms()?;
+        let token = format!("rrq_{}", new_token());
+        let json = serde_json::to_string(lines).map_err(|e| Error::Internal(e.to_string()))?;
+        self.db.write(|c| {
+            c.execute("DELETE FROM note_requests WHERE note_id = '' AND at <= ?", [now - SCREEN_WAITS_MS])?;
+            c.execute("INSERT INTO note_requests (preview_id, token, owner, lines, at) VALUES (?, ?, ?, ?, ?)", params![id, token, owner, json, now])?;
+            c.execute(
+                "DELETE FROM note_requests WHERE preview_id = ? AND owner = ? AND note_id = '' AND token NOT IN (SELECT token FROM note_requests WHERE preview_id = ? AND owner = ? AND note_id = '' ORDER BY at DESC, token LIMIT ?)",
+                params![id, owner, id, owner, SCREENS_WAITING as i64],
+            )?;
+            Ok::<_, Error>(())
+        })?;
+        Ok(token)
+    }
+
+    /// `owner`'s waiting lines become `note`'s: a token once, a note once (its first), the
+    /// latest [`NOTE_REQUESTS_KEPT`] notes' kept per preview. Whether they did.
+    pub fn claim_requests(&self, id: &str, token: &str, owner: &str, note: &str) -> Result<bool> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            let claimed = c.execute(
+                "UPDATE note_requests SET note_id = ?1 WHERE preview_id = ?2 AND token = ?3 AND owner = ?4 AND note_id = '' AND at > ?5 AND NOT EXISTS (SELECT 1 FROM note_requests n WHERE n.preview_id = ?2 AND n.note_id = ?1)",
+                params![note, id, token, owner, now - SCREEN_WAITS_MS],
+            )? > 0;
+            if claimed {
+                c.execute(
+                    "DELETE FROM note_requests WHERE preview_id = ?1 AND note_id <> '' AND token NOT IN (SELECT token FROM note_requests WHERE preview_id = ?1 AND note_id <> '' ORDER BY at DESC, token LIMIT ?2)",
+                    params![id, NOTE_REQUESTS_KEPT as i64],
+                )?;
+            }
+            Ok::<_, Error>(claimed)
+        })
+    }
+
+    /// Each note's own requests through roll (by the note's id), newest first.
+    pub fn note_requests(&self, id: &str) -> Result<std::collections::HashMap<String, Vec<crate::RequestLine>>> {
+        let rows: Vec<(String, String)> = self.db.read(|c| c.query("SELECT note_id, lines FROM note_requests WHERE preview_id = ? AND note_id <> ''", [id], |r| Ok((r.get(0)?, r.get(1)?))))?;
+        Ok(rows.into_iter().filter_map(|(note, lines)| serde_json::from_str(&lines).ok().map(|l| (note, l))).collect())
     }
 
     // ── git_pulls: the pull request a Git URL service's preview is of (roll apps' `GitPull`) ──
@@ -4406,6 +4509,16 @@ impl Store {
             p
         });
         let earlier = earlier.collect();
+        // A roll apps build's (`apps:` host) is roll apps' to keep; one of a service the preview
+        // no longer runs has nothing to start in.
+        let gone = self
+            .gone_pushes(&r.id)?
+            .into_iter()
+            .map(|(host, service, revision, at)| {
+                let startable = r.trusted && r.desired != Desired::Deleted && !host.starts_with("apps:") && services.iter().any(|(s, _)| s.name == service);
+                crate::Gone { service, revision, at, startable }
+            })
+            .collect();
         Ok(Preview {
             id: r.id,
             project: r.project_id,
@@ -4454,6 +4567,7 @@ impl Store {
             goes_at,
             reported_by,
             earlier,
+            gone,
             browser_checks,
             browser_checks_rule: match settings.browser_checks {
                 crate::settings::BrowserChecksRule::Report => None,
@@ -4580,7 +4694,7 @@ pub const GONE_KEPT: usize = 30;
 const EVENTS_KEEP_MS: i64 = 7 * 24 * 3_600_000;
 /// How often a waiting follower reads the events again for another node's (its own node's wake
 /// it at once).
-const EVENTS_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
+const EVENTS_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
 /// The longest a follower waits for an event (`wait`).
 pub const EVENTS_WAIT_MAX_S: u64 = 25;
 
@@ -4704,13 +4818,16 @@ mod tests {
         assert!(matches!(store.put_settings("prj_1", &rules), Err(Error::BadRequest(_))));
         rules.env.insert("TOKEN".into(), "roll://staging/TOKEN".into());
         store.put_settings("prj_1", &rules).unwrap();
-        // An upgraded database: what an older version wrote in the clear.
+        // An upgraded database: what an older version wrote in the clear, a replay's sign-in's
+        // body with a pasted password among it.
         let mut old = Settings::default();
         old.env.insert("TOKEN".into(), "tok_rules_77".into());
+        let mut old = serde_json::to_value(&old).unwrap();
+        old["replay_login"] = serde_json::json!({ "path": "/login", "body": { "user": "$QA_USER", "password": "pw_login_88" } });
         store
             .db
             .write(|c| {
-                c.execute("UPDATE settings SET json = ? WHERE project_id = 'prj_1'", [serde_json::to_string(&old).unwrap()])?;
+                c.execute("UPDATE settings SET json = ? WHERE project_id = 'prj_1'", [old.to_string()])?;
                 c.execute("UPDATE previews SET vars = ? WHERE id = ?", params![r#"{"STRIPE_KEY":"sk_test_51Hx9"}"#, a.id])?;
                 // A stream branch's SASL secret, as its product handed it out once.
                 c.execute(
@@ -4727,6 +4844,10 @@ mod tests {
         // Read back as written, through the key.
         assert_eq!(store.vars(&a.id).unwrap()["STRIPE_KEY"], "sk_test_51Hx9");
         assert_eq!(store.settings("prj_1").unwrap().env["TOKEN"], "tok_rules_77");
+        // The sign-in's body opens for a replay.
+        let login = store.settings("prj_1").unwrap().replay_login.unwrap();
+        let sent: serde_json::Value = serde_json::from_slice(&login.body_with(|_| Some("qa".into()), |_| None).unwrap().0).unwrap();
+        assert_eq!(sent, serde_json::json!({ "user": "qa", "password": "pw_login_88" }));
         assert_eq!(store.resources(&a.id).unwrap()[0].kept.as_deref(), Some("sasl_secret_42"));
         // And what a product hands out from now on.
         store.set_resource(&a.id, Kind::Stream, "st_1", |r| r.kept = Some("sasl_secret_43".into())).unwrap();
@@ -4734,7 +4855,7 @@ mod tests {
         // Nothing of it in the file, its free pages or its WAL.
         for f in ["p.db", "p.db-wal"] {
             let bytes = std::fs::read(dir.path().join(f)).unwrap_or_default();
-            for v in ["sk_test_51Hx9", "tok_rules_77", "5c4e7f00aa11bb22", "sasl_secret_42", "sasl_secret_43"] {
+            for v in ["sk_test_51Hx9", "tok_rules_77", "pw_login_88", "5c4e7f00aa11bb22", "sasl_secret_42", "sasl_secret_43"] {
                 assert!(!bytes.windows(v.len()).any(|w| w == v.as_bytes()), "{v} in {f}");
             }
         }

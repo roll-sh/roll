@@ -24,6 +24,11 @@ pub struct Mount {
     /// every read. Past it with no answer from roll, a read gets no values and a line saying why.
     #[arg(long, env = "ROLL_CACHE_TTL", default_value = "300")]
     ttl: String,
+    /// Serve a name that steers this machine's programs (`NODE_OPTIONS`, `LD_PRELOAD`…) in the
+    /// dotenv format anyway; repeatable. Without it such a name is left out, as `roll run` and
+    /// `export --format dotenv` do: direnv's `dotenv` and Node's `--env-file` load this file too.
+    #[arg(long, value_name = "NAME")]
+    allow: Vec<String>,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy)]
@@ -82,7 +87,7 @@ mod unix {
         };
         eprintln!("roll secrets mount: {} serves {f} of {} as {format}; each read gets the current values. Ctrl-C removes it.", target.display(), at.label.as_deref().unwrap_or(&project));
         let ended = tokio::select! {
-            r = serve(&store, &f, &pipe, m.format) => r,
+            r = serve(&store, &f, &pipe, m.format, Arc::new(m.allow.clone())) => r,
             why = refusal(&mut refusals) => Err(anyhow::anyhow!("{why}")),
             r = stop_signal() => r,
         };
@@ -307,7 +312,8 @@ mod unix {
 
     /// One copy of the current values to each reader, each served on its own (a slow one holds up no
     /// other), until a read is refused.
-    async fn serve(store: &Arc<Store>, f: &Folder, pipe: &Arc<Mutex<Pipe>>, format: Format) -> anyhow::Result<()> {
+    async fn serve(store: &Arc<Store>, f: &Folder, pipe: &Arc<Mutex<Pipe>>, format: Format, allow: Arc<Vec<String>>) -> anyhow::Result<()> {
+        let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, mut readers) = tokio::sync::mpsc::unbounded_channel();
         accept(pipe.clone(), tx);
         let mut reads = tokio::task::JoinSet::new();
@@ -316,7 +322,8 @@ mod unix {
                 file = readers.recv() => {
                     let file = file.context("the pipe stopped taking readers")??;
                     let (store, f) = (store.clone(), f.clone());
-                    reads.spawn(async move { answer(&store, &f, file, format).await });
+                    let (allow, told) = (allow.clone(), told.clone());
+                    reads.spawn(async move { answer(&store, &f, file, format, &allow, &told).await });
                 }
                 Some(done) = reads.join_next() => done.context("serving a read")??,
             }
@@ -325,10 +332,10 @@ mod unix {
 
     /// One reader's copy, or, when there are no values to give it, a line that says why (dotenv) or an
     /// empty object (json), never part of the folder; roll's refusal ends the mount.
-    async fn answer(store: &Arc<Store>, f: &Folder, file: std::fs::File, format: Format) -> anyhow::Result<()> {
+    async fn answer(store: &Arc<Store>, f: &Folder, file: std::fs::File, format: Format, allow: &[String], told: &std::sync::atomic::AtomicBool) -> anyhow::Result<()> {
         use tokio::io::AsyncWriteExt;
         let text = match tokio::time::timeout(READ_TIMEOUT, store.read(f)).await {
-            Ok(Ok(r)) if r.problems.is_empty() => render(&r.values, format),
+            Ok(Ok(r)) if r.problems.is_empty() => render(&r.values, format, allow, told),
             Ok(Ok(r)) => no_values(&unresolved(f, &r), format),
             Ok(Err(e)) if refused(&e) => return Err(e.context(format!("roll refused reading {f}"))),
             Ok(Err(e)) => no_values(&format!("reading {f}: {e:#}"), format),
@@ -356,9 +363,20 @@ mod unix {
         }
     }
 
-    fn render(values: &std::collections::BTreeMap<String, String>, format: Format) -> String {
+    /// The dotenv format leaves out names that steer this machine's programs (said once a mount,
+    /// on stderr, by name): direnv's `dotenv` and Node's `--env-file` load it into an environment.
+    /// JSON is a file a program parses, so it's served whole.
+    fn render(values: &std::collections::BTreeMap<String, String>, format: Format, allow: &[String], told: &std::sync::atomic::AtomicBool) -> String {
         match format {
-            Format::Dotenv => values.iter().map(|(k, v)| format!("{k}={}\n", crate::secrets::dotenv_quote(v))).collect(),
+            Format::Dotenv => {
+                let mut kept: Vec<(&String, &String)> = values.iter().collect();
+                if told.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    kept.retain(|(k, _)| !crate::sys::steers_here(k) || allow.iter().any(|a| a.eq_ignore_ascii_case(k)));
+                } else {
+                    crate::sys::without_steering(&mut kept, |(k, _)| Some(k.as_str()), allow);
+                }
+                kept.iter().map(|(k, v)| format!("{k}={}\n", roll_secrets_ref::dotenv_value(v))).collect()
+            }
             Format::Json => serde_json::to_string_pretty(values).expect("strings") + "\n",
         }
     }

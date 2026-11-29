@@ -191,6 +191,7 @@ POST /v1/previews/{id}/notes/{note}/resolve
 POST /v1/previews/{id}/notes/{note}/work
 GET /v1/previews/{id}/notes/{note}/crop
 POST /v1/previews/{id}/notes/{note}/screen
+POST /v1/previews/{id}/notes/{note}/requests
 GET /v1/previews/{id}/logs
 POST /v1/previews/{id}/refresh
 GET /v1/previews/{id}/requests

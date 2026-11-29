@@ -156,13 +156,33 @@ resource "roll_secrets_project" "shop" {
   validity_checks = "on"
 }
 
-# roll apps: a service, a variable, a custom domain, an environment, a link and a notification
-# target (docs/apps/http-api.md).
+# roll apps: a whole service (its run and build settings), a cron service, a variable, a custom
+# domain, environments and their settings, a link, a log drain and a notification target
+# (docs/apps/http-api.md).
 resource "roll_app_service" "web" {
   name          = "web"
   git_url       = "https://github.com/acme/web"   # or image, or repo (roll code); none: roll up
   # git_username = "deploy"; git_token = var.gitlab_token   # a private repository's login
   max_instances = 3
+
+  # Any other run setting, as the API's `Run` names it. Only these keys are Terraform's.
+  run = jsonencode({
+    cpu            = 1
+    health_path    = "/healthz"
+    health_every_s = 15
+    pre_deploy     = "bin/migrate"
+    volume         = { mount = "/data", size_gb = 10 }
+    schedules      = [{ name = "sweep", schedule = "0 * * * *", command = "bin/sweep" }]
+  })
+  build = jsonencode({ watch = ["web/**"], timeout_s = 900 })   # the API's `Build`
+}
+
+resource "roll_app_service" "nightly" {
+  name     = "nightly"
+  image    = "ghcr.io/acme/jobs:1"
+  type     = "cron"
+  schedule = "0 3 * * *"                           # or in run, with its timezone and retries
+  run      = jsonencode({ timezone = "Europe/Budapest", retries = 2 })
 }
 
 resource "roll_app_variable" "level" {
@@ -180,6 +200,29 @@ resource "roll_app_environment" "staging" {
   service = roll_app_service.web.id
   name    = "staging"
   branch  = "develop"            # none: it deploys only when asked
+  # Any other setting its PUT takes (the API's `EnvironmentPut`): sent when it changes.
+  settings = jsonencode({ run = { max_instances = 1 }, rate_limit = { per_minute = 600 } })
+  # A password for its visitors: write-only (Terraform 1.11+), never in the plan or the state.
+  access_password_wo         = var.staging_password
+  access_password_wo_version = 1   # bump it to send a new one
+}
+
+# Production comes with the service: naming it here sets its settings.
+resource "roll_app_environment" "production" {
+  service  = roll_app_service.web.id
+  name     = "production"
+  settings = jsonencode({ allow_ips = ["203.0.113.0/24"], log_retention_days = 30 })
+}
+
+# Where the project's logs go. Its headers are write-only (Terraform 1.11+): sealed by roll,
+# never read back, never in the plan or the state.
+resource "roll_app_log_drain" "datadog" {
+  url                = "https://http-intake.logs.datadoghq.com/api/v2/logs"
+  headers_wo         = { "dd-api-key" = var.datadog_key }
+  headers_wo_version = 1          # bump it to send them again
+  sources            = ["runtime", "http"]   # also build, audit, traces, metrics
+  # A URL that carries a token: url_wo = var.drain_url, url_wo_version = 1, instead of url.
+  # Or bucket = "logs" (roll storage), or search = "sc_…" (roll search).
 }
 
 resource "roll_app_link" "orders" {
@@ -352,6 +395,68 @@ provider "elasticstack" {
 
 - An app's variable isn't read back (a sealed one never shows again): a change made outside
   Terraform is put back only when the value in the file changes. Its value lands in the state.
+
+- A service's `run` and `build` are JSON (`jsonencode({...})`) with the API's own field names
+  (docs/apps/http-api.md's `Run` and `Build`), sent as `roll apps set --set FIELD=JSON` sends
+  them. They're compared by meaning: other key order, other spacing or `15.0` for `15` plans no
+  change. Only the keys the file names are read back, at any depth: one of them changed outside
+  Terraform shows as a change and is put back, while roll's defaults for everything else (and a
+  key roll adds inside an object the file wrote) never show as one. A key taken out of the file,
+  or set to `null`, goes back to roll's default at the next apply. `type`, `port`, `start`,
+  `min_instances`, `max_instances` and `memory_mb` are attributes and refused in `run`;
+  `schedule` goes in either, not both. An imported service comes in with `run` and `build`
+  unset, so the first apply after it sends the file's.
+
+- An environment's `settings` is JSON with its PUT's own field names (`EnvironmentPut`),
+  compared by meaning as `run` is, and sent when it changes. It's never read back: the API
+  answers some settings in another shape than it takes them (`maintenance`, `allow_ips`,
+  `access`) and leaves others out while they're off, so a setting changed outside Terraform
+  isn't seen until the file changes. A key taken out is left as it is: set it to `null` (or
+  `false`) first to turn it off.
+
+- An environment's password and access token aren't `settings`' to hold, since the plan shows
+  `settings` and the state keeps it: `access.password` and `access.token` are refused there and
+  go in `access_password_wo` and `access_token_wo` (write-only, Terraform 1.11+; bump
+  `access_password_wo_version` or `access_token_wo_version` to send a new one). roll takes an
+  environment's `access` whole, so with either set the environment's access is this resource's:
+  write the rest of it (`signed_in`, `sso`, `callers`…) in `settings`' `access`, and every apply
+  that changes the environment sends them together. Taken out with its version, the password
+  goes; with no `access` left in `settings` either, the environment is open again. A state made
+  before this (a password inside `settings`) loses it at the next apply, once the file has moved
+  it.
+
+- `name = "production"` takes over the environment the service came with: its branch stays
+  `roll_app_service`'s, and destroying the resource leaves production and its settings as they
+  are. `wait_for_ci` is sent only when the file sets it, on any environment: left out, it's read
+  and never written, so taking production over leaves it waiting for CI if it was, and taking
+  the line out of the file changes nothing (set `false` to turn it off).
+
+- A service's `run` settings roll leaves out of its answers at their default (`public = true`,
+  `restart = "always"`, `rollout.overlap = true`) plan no change when the file names them.
+
+- A log drain's URL and headers are sealed by roll, which answers only the host and the headers'
+  names. `headers_wo` is write-only (Terraform 1.11+): never in the plan or the state, and sent
+  whenever `headers_wo_version` changes, replacing every header the drain has. `url` is for a
+  URL that carries no credential: it's kept in the state as written (sensitive) and a login in it
+  (`https://user:password@…`) is refused; a URL with a login or a token goes in `url_wo`
+  (write-only, with `url_wo_version`). A new `url`, a bumped `url_wo_version`, a new `format`,
+  `bucket` or `search` is a new drain, with a new id and signing secret. `bucket`, `prefix`,
+  `search`, `namespace` and `retention_days` aren't read back either. A change made to any of
+  these outside Terraform isn't detected.
+  - Its signing secret (`.secret`, sensitive) is kept in the state: roll gives it once, when the
+    drain is made, and whoever receives an `ndjson` or `otlp` drain's batches needs it to check
+    `X-Roll-Signature-256`. The token needs reveal on the project's apps: the answer carries it.
+  - Import it as `prj_…/<id>`: its URL, headers and secret don't come with it. The first apply
+    after it takes the file's URL as it is without sending it (roll changes none in place),
+    unless its host isn't the one roll answers, which plans a new drain. It sends the file's
+    `headers_wo`, if there are any, replacing the headers the drain came with; leave
+    `headers_wo` out to keep them. A `url_wo_version` set for the first time on a drain that's
+    there (after an import, or moving from `url`) makes nothing again either.
+  - `services` (here and on `roll_app_notification`) takes ids (`svc_…`): a name is refused,
+    since roll answers its id and Terraform would call that an inconsistent result.
+  - A state made before `headers_wo` (`headers` in the state) is upgraded: the headers leave it,
+    and so does a `url` with a login in it. Rename `headers` to `headers_wo` and add
+    `headers_wo_version`; the next apply sends them once more.
 
 - Identities, syncs and tokens don't change in place: every attribute replaces them, and so do
   `roll_secrets_ca`, `roll_secrets_ssh_ca`, `roll_secrets_transit_key` and

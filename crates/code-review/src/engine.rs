@@ -169,7 +169,7 @@ impl Default for Limits {
 
 pub struct Engine {
     pub provider: Arc<dyn Provider>,
-    /// For `fast` and the classifier; `None`: the provider's own model.
+    /// For `fast`, the classifier and a late preview read; `None`: the provider's own model.
     pub secondary_model: Option<String>,
     pub limits: Limits,
 }
@@ -204,9 +204,15 @@ impl Engine {
         Engine { provider, secondary_model, limits: Limits::default() }
     }
 
+    /// The cheaper model, for `fast`, the classifier and a late preview read: the repo's
+    /// `secondary_model`, else the provider's; empty (the provider's own model) without either.
+    pub(crate) fn secondary_for(&self, settings: &ReviewerSettings) -> String {
+        settings.secondary_model.clone().or_else(|| self.secondary_model.clone()).unwrap_or_default()
+    }
+
     fn model_for(&self, speed: Speed, settings: &ReviewerSettings) -> String {
         match speed {
-            Speed::Fast => settings.secondary_model.clone().or_else(|| self.secondary_model.clone()).unwrap_or_default(),
+            Speed::Fast => self.secondary_for(settings),
             _ => settings.model.clone().unwrap_or_default(),
         }
     }
@@ -624,7 +630,7 @@ impl Engine {
              money). Give short reasons.\n\n{summary}"
         );
         let req = Request {
-            model: settings.secondary_model.clone().or_else(|| self.secondary_model.clone()).unwrap_or_default(),
+            model: self.secondary_for(settings),
             system: system.to_vec(),
             user,
             schema: schema::classify(),

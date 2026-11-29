@@ -18,7 +18,7 @@ struct Endpoints;
 
 impl Resolver for Endpoints {
     fn resolve(&self, _kind: &str, id: &str) -> Option<Resolved> {
-        id.strip_prefix("ep_").map(|p| Resolved { id: p.to_string(), environment: None })
+        id.strip_prefix("ep_").map(|p| Resolved { id: p.to_string(), ..Default::default() })
     }
 }
 
@@ -27,7 +27,7 @@ struct DefaultBranch;
 
 impl Resolver for DefaultBranch {
     fn resolve(&self, _kind: &str, _repo: &str) -> Option<Resolved> {
-        Some(Resolved { id: "main".into(), environment: None })
+        Some(Resolved { id: "main".into(), ..Default::default() })
     }
 }
 
@@ -138,6 +138,7 @@ fn postgres() -> Router {
         .route("/v1/endpoints/{id}/query", post(|body: String| async move { axum::Json(json!({ "ran": body })) }))
         .route("/v1/queues/overview", get(|| async { "{}" }))
         .route("/v1/unclassified", get(|| async { "{}" }))
+        .route("/v1/mcp/upstreams", get(|| async { "[]" }))
         .route("/v1/previews/{id}", get(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/previews/{id}/connect", get(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/previews/{id}/shell/sessions", post(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
@@ -154,6 +155,7 @@ fn postgres() -> Router {
         .route("/v1/apps/services/{id}/environments/{env}/redeploy", post(|| async { axum::Json(json!({ "ok": true })) }))
         .route("/v1/apps/services/{id}/environments/{env}/domains/{host}/configure", post(|| async { axum::Json(json!({ "status": "active" })) }))
         .route("/v1/search/clusters/{id}/indices/{index}/search", post(|| async { axum::Json(json!({ "hits": [] })) }))
+        .route("/v1/search/clusters/{id}/esql", post(|ext: axum::http::Extensions| async move { axum::Json(json!({ "index_scope": roll_auth::IndexScope::on(&ext).map(|s| s.0.clone()) })) }))
         // Search's evaluate reads a judgment list's index beside the one it evaluates.
         .route("/v1/search/clusters/{id}/indices/{index}/evaluate", post(|ext: axum::http::Extensions| async move { axum::Json(json!({ "list": roll_auth::OtherIndex::reaches(&ext, "roll-judgments-q", roll_auth::scope::Action::Read) })) }))
         .route(
@@ -2952,6 +2954,8 @@ async fn an_enterprise_idp_signs_a_person_in_to_an_app() {
     let mcp_token = mcp_only["access_token"].as_str().unwrap_or_else(|| panic!("{mcp_only}")).to_string();
     assert_eq!(d.via_mcp(&mcp_token, Method::GET, "/v1/workspace/projects").await, StatusCode::OK);
     assert_eq!(d.call(&mcp_token, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::UNAUTHORIZED, "the MCP server's only");
+    // The gateway's routes sit under the server's path, and are the API's all the same.
+    assert_eq!(d.call(&mcp_token, Method::GET, "/v1/mcp/upstreams", None).await.0, StatusCode::UNAUTHORIZED, "an upstream called directly would skip lockdown and the guard");
     // Refusals: a replay, the wrong secret, no client authentication, another client's assertion,
     // another audience, someone with no account.
     assert_eq!(sign_in(idjag(claims("j1", "alice@acme.test", &api, &client_id)), secret.clone()).await.1["error"], "invalid_grant");
@@ -3514,6 +3518,23 @@ async fn an_agents_activity_and_feedback_reach_the_operator() {
         assert_eq!(d.call(&token, Method::POST, "/v1/access/feedback", Some(note)).await.0, StatusCode::TOO_MANY_REQUESTS, "20 an hour");
         assert_eq!(d.call(&token, Method::POST, "/v1/access/feedback", Some(json!({ "task": "", "actual": "x" }))).await.0, StatusCode::BAD_REQUEST);
     }
+}
+
+/// ES|QL's route names no index of its cluster (`filters_index`): a token whose read there is
+/// `ask` and limited to some indices, approved once, reaches those indices for that request; it
+/// can't be approved for good, which would remember a rule for every index of the cluster.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_ask_reaches_its_indices_on_a_route_naming_none() {
+    let d = Daemon::new(50);
+    let (token, _) = d.token(json!([{ "product": "search", "resources": [{ "id": "cl_1", "index": "tenant-a-*" }], "actions": { "read": "ask" } }]), json!({})).await;
+    let path = "/v1/search/clusters/cl_1/esql";
+    let (s, out) = d.call(&token, Method::POST, path, Some(json!({ "query": "FROM tenant-a-1" }))).await;
+    assert_eq!((s, out["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{out}");
+    let id = out["approval"].as_str().unwrap().to_string();
+    assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{id}/approve"), Some(json!({ "remember": "1h" }))).await.0, StatusCode::BAD_REQUEST, "never remembered");
+    assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{id}/approve"), None).await.0, StatusCode::OK);
+    let (s, out) = d.send(&token, Method::POST, path, Some(json!({ "query": "FROM tenant-a-1" })), &[("x-roll-approval", &id)]).await;
+    assert_eq!((s, &out["index_scope"]), (StatusCode::OK, &json!(["tenant-a-*"])), "{out}");
 }
 
 /// A credential a route reads or writes once as the caller (search's admin password rotated into a

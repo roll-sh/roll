@@ -16,11 +16,14 @@ import { Route as OwnerIndexRouteImport } from './routes/$owner/index'
 import { Route as OwnerRepoRouteRouteImport } from './routes/$owner/$repo/route'
 import { Route as DashboardIndexRouteImport } from './routes/dashboard/index'
 import { Route as DashboardAccountRouteImport } from './routes/dashboard/account'
+import { Route as DashboardChatLinkRouteImport } from './routes/dashboard/chat-link'
+import { Route as DashboardClientErrorsRouteImport } from './routes/dashboard/client-errors'
 import { Route as DashboardDatabasesRouteImport } from './routes/dashboard/databases'
 import { Route as DashboardDeployRouteImport } from './routes/dashboard/deploy'
 import { Route as DashboardInvitesRouteImport } from './routes/dashboard/invites'
 import { Route as DashboardStreamsRouteImport } from './routes/dashboard/streams'
 import { Route as DashboardTasksRouteImport } from './routes/dashboard/tasks'
+import { Route as DashboardTestersRouteImport } from './routes/dashboard/testers'
 import { Route as OauthAuthorizeRouteImport } from './routes/oauth/authorize'
 import { Route as OauthDeviceRouteImport } from './routes/oauth/device'
 import { Route as ProductsIndexRouteImport } from './routes/products/index'
@@ -123,6 +126,16 @@ const DashboardAccountRoute = DashboardAccountRouteImport.update({
   path: '/dashboard/account',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DashboardChatLinkRoute = DashboardChatLinkRouteImport.update({
+  id: '/dashboard/chat-link',
+  path: '/dashboard/chat-link',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DashboardClientErrorsRoute = DashboardClientErrorsRouteImport.update({
+  id: '/dashboard/client-errors',
+  path: '/dashboard/client-errors',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DashboardDatabasesRoute = DashboardDatabasesRouteImport.update({
   id: '/dashboard/databases',
   path: '/dashboard/databases',
@@ -146,6 +159,11 @@ const DashboardStreamsRoute = DashboardStreamsRouteImport.update({
 const DashboardTasksRoute = DashboardTasksRouteImport.update({
   id: '/dashboard/tasks',
   path: '/dashboard/tasks',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DashboardTestersRoute = DashboardTestersRouteImport.update({
+  id: '/dashboard/testers',
+  path: '/dashboard/testers',
   getParentRoute: () => rootRouteImport,
 } as any)
 const OauthAuthorizeRoute = OauthAuthorizeRouteImport.update({
@@ -501,11 +519,14 @@ export interface FileRoutesByFullPath {
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
   '/dashboard/account': typeof DashboardAccountRoute
+  '/dashboard/chat-link': typeof DashboardChatLinkRoute
+  '/dashboard/client-errors': typeof DashboardClientErrorsRoute
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
   '/dashboard/tasks': typeof DashboardTasksRoute
+  '/dashboard/testers': typeof DashboardTestersRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
   '/products/$product': typeof ProductsProductRoute
@@ -580,11 +601,14 @@ export interface FileRoutesByTo {
   '/brand': typeof BrandRoute
   '/signin': typeof SigninRoute
   '/dashboard/account': typeof DashboardAccountRoute
+  '/dashboard/chat-link': typeof DashboardChatLinkRoute
+  '/dashboard/client-errors': typeof DashboardClientErrorsRoute
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
   '/dashboard/tasks': typeof DashboardTasksRoute
+  '/dashboard/testers': typeof DashboardTestersRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
   '/products/$product': typeof ProductsProductRoute
@@ -661,11 +685,14 @@ export interface FileRoutesById {
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
   '/dashboard/account': typeof DashboardAccountRoute
+  '/dashboard/chat-link': typeof DashboardChatLinkRoute
+  '/dashboard/client-errors': typeof DashboardClientErrorsRoute
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
   '/dashboard/tasks': typeof DashboardTasksRoute
+  '/dashboard/testers': typeof DashboardTestersRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
   '/products/$product': typeof ProductsProductRoute
@@ -743,11 +770,14 @@ export interface FileRouteTypes {
     | '/signin'
     | '/$owner/$repo'
     | '/dashboard/account'
+    | '/dashboard/chat-link'
+    | '/dashboard/client-errors'
     | '/dashboard/databases'
     | '/dashboard/deploy'
     | '/dashboard/invites'
     | '/dashboard/streams'
     | '/dashboard/tasks'
+    | '/dashboard/testers'
     | '/oauth/authorize'
     | '/oauth/device'
     | '/products/$product'
@@ -822,11 +852,14 @@ export interface FileRouteTypes {
     | '/brand'
     | '/signin'
     | '/dashboard/account'
+    | '/dashboard/chat-link'
+    | '/dashboard/client-errors'
     | '/dashboard/databases'
     | '/dashboard/deploy'
     | '/dashboard/invites'
     | '/dashboard/streams'
     | '/dashboard/tasks'
+    | '/dashboard/testers'
     | '/oauth/authorize'
     | '/oauth/device'
     | '/products/$product'
@@ -902,11 +935,14 @@ export interface FileRouteTypes {
     | '/signin'
     | '/$owner/$repo'
     | '/dashboard/account'
+    | '/dashboard/chat-link'
+    | '/dashboard/client-errors'
     | '/dashboard/databases'
     | '/dashboard/deploy'
     | '/dashboard/invites'
     | '/dashboard/streams'
     | '/dashboard/tasks'
+    | '/dashboard/testers'
     | '/oauth/authorize'
     | '/oauth/device'
     | '/products/$product'
@@ -983,11 +1019,14 @@ export interface RootRouteChildren {
   SigninRoute: typeof SigninRoute
   OwnerRepoRouteRoute: typeof OwnerRepoRouteRouteWithChildren
   DashboardAccountRoute: typeof DashboardAccountRoute
+  DashboardChatLinkRoute: typeof DashboardChatLinkRoute
+  DashboardClientErrorsRoute: typeof DashboardClientErrorsRoute
   DashboardDatabasesRoute: typeof DashboardDatabasesRoute
   DashboardDeployRoute: typeof DashboardDeployRoute
   DashboardInvitesRoute: typeof DashboardInvitesRoute
   DashboardStreamsRoute: typeof DashboardStreamsRoute
   DashboardTasksRoute: typeof DashboardTasksRoute
+  DashboardTestersRoute: typeof DashboardTestersRoute
   OauthAuthorizeRoute: typeof OauthAuthorizeRoute
   OauthDeviceRoute: typeof OauthDeviceRoute
   ProductsProductRoute: typeof ProductsProductRoute
@@ -1093,6 +1132,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardAccountRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/dashboard/chat-link': {
+      id: '/dashboard/chat-link'
+      path: '/dashboard/chat-link'
+      fullPath: '/dashboard/chat-link'
+      preLoaderRoute: typeof DashboardChatLinkRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard/client-errors': {
+      id: '/dashboard/client-errors'
+      path: '/dashboard/client-errors'
+      fullPath: '/dashboard/client-errors'
+      preLoaderRoute: typeof DashboardClientErrorsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/dashboard/databases': {
       id: '/dashboard/databases'
       path: '/dashboard/databases'
@@ -1126,6 +1179,13 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/tasks'
       fullPath: '/dashboard/tasks'
       preLoaderRoute: typeof DashboardTasksRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard/testers': {
+      id: '/dashboard/testers'
+      path: '/dashboard/testers'
+      fullPath: '/dashboard/testers'
+      preLoaderRoute: typeof DashboardTestersRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/oauth/authorize': {
@@ -1650,11 +1710,14 @@ const rootRouteChildren: RootRouteChildren = {
   SigninRoute: SigninRoute,
   OwnerRepoRouteRoute: OwnerRepoRouteRouteWithChildren,
   DashboardAccountRoute: DashboardAccountRoute,
+  DashboardChatLinkRoute: DashboardChatLinkRoute,
+  DashboardClientErrorsRoute: DashboardClientErrorsRoute,
   DashboardDatabasesRoute: DashboardDatabasesRoute,
   DashboardDeployRoute: DashboardDeployRoute,
   DashboardInvitesRoute: DashboardInvitesRoute,
   DashboardStreamsRoute: DashboardStreamsRoute,
   DashboardTasksRoute: DashboardTasksRoute,
+  DashboardTestersRoute: DashboardTestersRoute,
   OauthAuthorizeRoute: OauthAuthorizeRoute,
   OauthDeviceRoute: OauthDeviceRoute,
   ProductsProductRoute: ProductsProductRoute,

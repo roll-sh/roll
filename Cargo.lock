@@ -7601,8 +7601,11 @@ dependencies = [
  "futures",
  "http-body-util",
  "percent-encoding",
+ "reqwest",
  "roll-access",
  "roll-auth",
+ "roll-net",
+ "roll-secrets-ref",
  "roll-workspace",
  "serde_json",
  "sha2 0.10.9",
@@ -7658,6 +7661,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-intercept",
+ "roll-secrets-ref",
  "roll-workspace",
  "serde",
  "serde_json",
@@ -7739,6 +7743,9 @@ dependencies = [
 [[package]]
 name = "roll-secrets-ref"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "roll-workspace"
@@ -7842,6 +7849,7 @@ dependencies = [
  "roll-accounts",
  "roll-auth",
  "roll-cluster",
+ "roll-dns-update",
  "roll-edge",
  "roll-gateway",
  "roll-intercept",

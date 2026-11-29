@@ -3,7 +3,7 @@ import { useMemo, useState } from "react";
 import { type Connection, formatBytes, formatDuration, qapi } from "@/lib/queues-api";
 import { useAction, usePoll } from "./hooks";
 import { QueuesShell } from "./shell";
-import { Badge, Busy, dangerIconBtn, Empty, ErrorNote, ICON, input, num, Panel, Pending, td, th } from "./ui";
+import { Badge, Busy, dangerIconBtn, Empty, EmptyLoading, ErrorNote, ICON, input, num, Panel, td, th } from "./ui";
 
 export function Connections() {
   const conns = usePoll("connections", qapi.connections);
@@ -38,7 +38,7 @@ export function Connections() {
   return (
     <QueuesShell
       title="Connections"
-      crumb="connections"
+      crumb="Connections"
       description="Every client connection across protocols, and the channels open on them."
       loading={conns.loading && !conns.error}
       offline={conns.offline && !conns.data}
@@ -128,9 +128,7 @@ export function Connections() {
         }
       >
         {chans.data === null ? (
-          <Empty>
-            <Pending>Loading channels…</Pending>
-          </Empty>
+          <EmptyLoading label="Loading channels…" />
         ) : channels.length === 0 ? (
           <Empty>No channels{focus !== null ? " on this connection" : ""}.</Empty>
         ) : (

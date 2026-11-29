@@ -7,26 +7,7 @@ import { useAction, usePoll } from "./hooks";
 import { PublishForm } from "./publish-form";
 import { useInitialVhost } from "./queue-list";
 import { QueuesShell } from "./shell";
-import {
-  Badge,
-  btn,
-  dangerIconBtn,
-  Empty,
-  ErrorNote,
-  Field,
-  ICON,
-  input,
-  JsonInline,
-  num,
-  Panel,
-  Pending,
-  primary,
-  Segmented,
-  td,
-  th,
-  Toggle,
-  VhostSelect,
-} from "./ui";
+import { Badge, btn, dangerIconBtn, Empty, EmptyLoading, ErrorNote, Field, ICON, input, JsonInline, num, Panel, Pending, primary, Segmented, td, th, Toggle, VhostSelect } from "./ui";
 
 const TYPES = ["direct", "fanout", "topic", "headers", "x-delayed-message"];
 
@@ -72,7 +53,7 @@ export function Exchanges() {
   return (
     <QueuesShell
       title="Exchanges"
-      crumb="exchanges"
+      crumb="Exchanges"
       description="Exchanges route published messages to queues and other exchanges through bindings."
       loading={vhostsPoll.loading && !vhostsPoll.error}
       offline={vhostsPoll.offline && !names}
@@ -102,9 +83,7 @@ export function Exchanges() {
 
       <Panel title="Exchanges" meta={xs.data ? `${exchanges.length} shown` : undefined}>
         {xs.data === null ? (
-          <Empty>
-            <Pending>Loading exchanges…</Pending>
-          </Empty>
+          <EmptyLoading label="Loading exchanges…" />
         ) : exchanges.length === 0 ? (
           <Empty>No exchanges{hideSystem ? " besides the built-in ones" : ""}.</Empty>
         ) : (
@@ -177,9 +156,7 @@ export function Exchanges() {
           className="lg:col-span-3"
         >
           {bs.data === null ? (
-            <Empty>
-              <Pending>Loading bindings…</Pending>
-            </Empty>
+            <EmptyLoading label="Loading bindings…" />
           ) : bindings.length === 0 ? (
             <Empty>No bindings{focus !== null ? " from this exchange" : ""}.</Empty>
           ) : (
@@ -226,9 +203,7 @@ export function Exchanges() {
           {xs.data ? (
             <PublishForm key={`${vhost}:${focus ?? ""}`} vhost={vhost} exchanges={orderFor(xs.data.map((x) => x.name), focus)} />
           ) : (
-            <Empty>
-              <Pending>Loading…</Pending>
-            </Empty>
+            <EmptyLoading label="Loading…" />
           )}
         </Panel>
       </div>

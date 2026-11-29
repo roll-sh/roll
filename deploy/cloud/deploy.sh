@@ -17,7 +17,10 @@
 #                             services' recent events and the stopped nodes' reasons
 #
 # Settings: ROLL_CLOUD_STACK (roll-cloud), AWS_REGION (us-east-1), BAKE_SECONDS (600),
-# ALARM_WAIT (2400: how long a deploy waits for alarms already in ALARM to clear), ROLL_DEPLOY_STATE (where the previous revision is kept for `rollback`), CARGO_BUILD_JOBS.
+# ALARM_WAIT (3600: how long a deploy waits for alarms in ALARM, or instances without a node,
+# to clear), SETTLE_SECONDS (1200: how long the canary may take to settle before its bake on a
+# stack from before #1337), ROLL_DEPLOY_STATE (where the previous revision is kept for
+# `rollback`), CARGO_BUILD_JOBS.
 set -euo pipefail
 
 STACK=${ROLL_CLOUD_STACK:-roll-cloud}
@@ -29,7 +32,8 @@ STATE=${ROLL_DEPLOY_STATE:-${RUNNER_TEMP:-${XDG_STATE_HOME:-$HOME/.local/state}}
 POLL=${POLL:-15}
 CANARY_TIMEOUT=${CANARY_TIMEOUT:-1500}
 NODE_TIMEOUT=${NODE_TIMEOUT:-900}
-ALARM_WAIT=${ALARM_WAIT:-2400}
+ALARM_WAIT=${ALARM_WAIT:-3600}
+SETTLE_SECONDS=${SETTLE_SECONDS:-1200}
 
 log() { printf '%s deploy: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die() { log "error: $*"; exit 1; }
@@ -82,8 +86,16 @@ cmd_push() {
   # What's deployed, for GET /v1/info (and the footer): the commit and when it was made.
   local made
   made=$(git -C "$root" show -s --format=%cI "$tag" 2>/dev/null || true)
+  # The dashboard assets of the last builds, which open tabs still load (apps/dashboard/assets.mjs):
+  # the previous build's, carried forward in one image in the cache repository.
+  local history=()
+  if aws ecr describe-images --repository-name "${CACHE#*/}" --image-ids imageTag=dashboard-assets >/dev/null 2>&1; then
+    history=(--build-arg "DASHBOARD_ASSETS=$CACHE:dashboard-assets")
+  else
+    log "no dashboard-assets image yet: this build carries its own assets only"
+  fi
   log "building $REPO:$tag (linux/arm64)"
-  docker buildx build "${builder[@]}" "${jobs[@]}" --platform linux/arm64 \
+  docker buildx build "${builder[@]}" "${jobs[@]}" "${history[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" \
     --build-arg "ROLL_COMMIT=$tag" --build-arg "ROLL_COMMITTED_AT=$made" \
     --cache-from "type=registry,ref=$CACHE:main" \
@@ -99,6 +111,14 @@ cmd_push() {
     --label "org.opencontainers.image.revision=$tag" \
     -t "$REPO:fetch-$tag" --push "$root"
   log "pushed $REPO:fetch-$tag"
+  # The assets this image carries, for the next build to carry forward. Only after the image is
+  # pushed: a build that failed never drops the last builds' assets.
+  docker buildx build "${builder[@]}" "${jobs[@]}" "${history[@]}" --platform linux/arm64 \
+    -f "$root/deploy/cloud/Dockerfile" --target dashboard-assets \
+    --cache-from "type=registry,ref=$CACHE:main" \
+    --build-arg "ROLL_COMMIT=$tag" \
+    -t "$CACHE:dashboard-assets" --push "$root"
+  log "pushed $CACHE:dashboard-assets"
 }
 
 # ── waiting ──
@@ -141,6 +161,35 @@ alarming() {
 }
 
 # ── deploy ──
+
+# Whether the tcp-resets alarm counts the NLB's health checks of instances without a node: its
+# definition before #1337 has no UnHealthyHostCount term to take them out.
+resets_count_health_checks() {
+  aws cloudwatch describe-alarms --alarm-names "$STACK-tcp-resets" --output json |
+    jq -e '.MetricAlarms[0] and ([.MetricAlarms[0].Metrics[]? | .MetricStat.Metric.MetricName // empty] | index("UnHealthyHostCount") == null)' >/dev/null
+}
+
+# When either service's newest deployment last changed (epoch): a roll's end, a rollback, the
+# canary scaled to 0.
+last_fleet_change() {
+  local name t latest=0
+  for name in "$SERVICE" "$CANARY"; do
+    t=$(service "$name" | jq -r '[.deployments[].updatedAt | sub("\\.[0-9]+"; "") | sub("[+-][0-9]{2}:[0-9]{2}$"; "Z") | fromdateiso8601] | max // 0')
+    (( t > latest )) && latest=$t
+  done
+  echo "$latest"
+}
+
+# The most unhealthy hosts behind the load balancer in any of the last 5 minutes (the healthy-nodes
+# alarm's target group): instances without a node, waiting for one or for scale-in.
+unhealthy_hosts() {
+  local dims queries now
+  dims=$(aws cloudwatch describe-alarms --alarm-names "$STACK-healthy-nodes" --query 'MetricAlarms[0].Dimensions' --output json)
+  queries=$(jq -nc --argjson d "$dims" '[{Id: "u", ReturnData: true, MetricStat: {Metric: {Namespace: "AWS/NetworkELB", MetricName: "UnHealthyHostCount", Dimensions: $d}, Period: 60, Stat: "Maximum"}}]')
+  now=$(date -u +%s)
+  aws cloudwatch get-metric-data --metric-data-queries "$queries" --start-time "$(iso $(( now - 300 )))" --end-time "$(iso "$now")" --output json |
+    jq '[.MetricDataResults[0].Values[]] | max // 0 | floor'
+}
 
 # Registers task definition $1 again with every container on image $2; prints the new ARN.
 register_with_image() {
@@ -205,13 +254,36 @@ cmd_deploy() {
     return 0
   fi
   # Never start while an alarm is in ALARM; wait for it to clear (one the last deploy left, say)
-  # rather than fail, up to ALARM_WAIT.
-  local current waited=0
+  # rather than fail, up to ALARM_WAIT. While the tcp-resets alarm still counts the health checks
+  # of instances without a node (a stack from before #1337), also wait until there are none: the
+  # last deploy's leftovers would trip it during this one's bake.
+  local current said="" waited=0 hosts=0 unhealthy since
+  resets_count_health_checks && hosts=1
   while :; do
     current=$(alarming)
+    if [ -z "$current" ] && (( hosts )); then
+      # A roll or rollback that just ended leaves instances without a node, which the load
+      # balancer's metrics show a minute or two later: give them 5 minutes to show first.
+      since=$(( $(date -u +%s) - $(last_fleet_change) ))
+      if (( since < 300 )); then
+        current="the last deploy changed the fleet ${since}s ago (its instances without a node show within 5 minutes)"
+      else
+        unhealthy=$(unhealthy_hosts)
+        [ "$unhealthy" = 0 ] || current="$unhealthy instance(s) without a node behind the load balancer in the last 5 minutes (their health checks count as resets)"
+      fi
+    fi
     [ -n "$current" ] || break
-    (( waited < ALARM_WAIT )) || die "alarms in ALARM for ${ALARM_WAIT}s, not deploying: $current"
-    log "waiting for alarms in ALARM to clear before deploying: $current"
+    if (( waited >= ALARM_WAIT )); then
+      # Nothing was deployed: say why it isn't clear (the issue a failure opens carries it).
+      log "deploy failed; what happened:"
+      explain $(( $(date -u +%s) - ALARM_WAIT - 600 )) || log "couldn't read why"
+      die "still not clear after ${ALARM_WAIT}s, not deploying: $current"
+    fi
+    # Once when it changes, then every 10 minutes.
+    if [ "$current" != "$said" ] || (( waited % 600 == 0 )); then
+      log "waiting before deploying (${waited}s so far): $current"
+      said=$current
+    fi
     sleep 60
     waited=$(( waited + 60 ))
   done
@@ -233,9 +305,40 @@ cmd_deploy() {
   aws ecs update-service --cluster "$CLUSTER" --service "$CANARY" --task-definition "$next" --desired-count 1 >/dev/null
   wait_rolled_out "$CANARY" "$next" "$CANARY_TIMEOUT"
 
+  # 1b. settle, before a stack from before #1337 only: the canary's instance stood behind the load
+  # balancer without a node until the canary started (and the last deploy may have left one), and
+  # each health check of such an instance counts as a tcp reset there. Wait until no instance is
+  # without a node and tcp-resets is quiet again, so the bake measures the canary serving. Any
+  # other alarm fails the deploy here as in the bake, and so does tcp-resets still in ALARM 5
+  # minutes after every instance is healthy (its window is 5 minutes): those resets are real. The
+  # bake that follows still watches everything for its full length.
+  local bad
+  if (( hosts )); then
+    local settle_until=$(( SECONDS + SETTLE_SECONDS )) healthy_at=0 why all
+    while :; do
+      all=$(alarming)
+      bad=$(tr '\t' '\n' <<<"$all" | grep -v -x -e "$STACK-tcp-resets" -e '' | paste -sd ' ' -) || true
+      [ -z "$bad" ] || die "in ALARM while the canary settles: $bad"
+      [ "$(service "$CANARY" | jq -r '.runningCount')" = 1 ] || die "the canary stopped while it settled"
+      unhealthy=$(unhealthy_hosts)
+      if [ "$unhealthy" = 0 ]; then
+        (( healthy_at )) || healthy_at=$SECONDS
+        [ -n "$all" ] || break
+        (( SECONDS - healthy_at < 300 )) || die "in ALARM with every instance healthy for 5 minutes: $STACK-tcp-resets"
+        why="tcp-resets in ALARM, every instance healthy for $(( SECONDS - healthy_at ))s"
+      else
+        healthy_at=0
+        why="$unhealthy instance(s) without a node behind the load balancer"
+      fi
+      (( SECONDS < settle_until )) || die "the canary didn't settle in ${SETTLE_SECONDS}s: $why"
+      log "settling before the bake: $why"
+      sleep 30
+    done
+  fi
+
   # 2. bake: the alarms stay quiet and the canary stays up.
   log "baking for ${BAKE_SECONDS}s, watching: $ALARMS"
-  local until=$(( SECONDS + BAKE_SECONDS )) bad
+  local until=$(( SECONDS + BAKE_SECONDS ))
   while (( SECONDS < until )); do
     bad=$(alarming)
     [ -z "$bad" ] || die "in ALARM during the bake: $bad"
@@ -462,7 +565,7 @@ case "${1:-}" in
     "cmd_$cmd" "$@"
     ;;
   *)
-    sed -n '2,19p' "$0" >&2
+    sed -n '2,23p' "$0" >&2
     exit 2
     ;;
 esac
