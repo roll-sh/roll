@@ -2415,7 +2415,8 @@ from the file stays until removed by hand. The file is checked before anything i
 or `redis`. `roll apps import [file] [--write]` turns another platform's file into these entries
 locally, knowing each by its name (a Compose file, render.yaml, fly.toml, railway.json or
 railway.toml, Heroku's app.json with the Procfile beside it, or a Procfile alone; `--from` when
-the name doesn't say; `import-compose` is the same command), with the converters the API's import uses. A Compose file goes in like this
+the name doesn't say; `--from heroku --app NAME` reads a running Heroku app, "From another
+platform"; `import-compose` is the same command), with the converters the API's import uses. A Compose file goes in like this
 (Railway's Compose import): image and build services become `[apps]` (the container's port,
 its environment as variables), Postgres and Redis containers become roll databases linked from
 what `depends_on` them, and what isn't carried over (volumes, networks, commands, health checks)
@@ -2464,6 +2465,45 @@ and the file is checked as `roll up --all` checks it before it's answered. The c
 test reads one of each; `api.rs::a_compose_file_is_read_as_a_project_without_making_anything`
 reads a Render Blueprint over the API. `roll apps import` also reads a Procfile with no
 `app.json` ("A Procfile's other processes", below).
+
+**A running Heroku app**: `roll apps import --from heroku --app NAME [--write] [--vars-out FILE [--force]]` reads the app
+through Heroku's Platform API v3, from the CLI only (`roll-cli/src/heroku.rs`): the Heroku token
+never reaches rolld, so the API's import and the dashboard don't have it. The token is
+`HEROKU_API_KEY`, else the password of the netrc entry for `api.heroku.com` that `heroku login`
+writes (`~/.netrc`, `_netrc` on Windows); with neither, the command says how to get one
+(`heroku auth:token`, or `heroku authorizations:create --scope read-protected` for one that only
+reads). It reads the app (stack, region), its formation, add-ons, domains, the latest release
+with its slug's commit (left out if they can't be read) and, only with `--vars-out`, its config
+vars. `apps_build::imports::heroku_app_to_toml` builds what the `app.json` importer builds, and
+is given the config vars' names only, so no value can reach roll.toml or a note:
+
+- each formation type is a service (`<app>-web`, `<app>-worker`; `<app>` alone for one), its
+  command `start`, its quantity `run.min_instances` (and `max_instances` past 3; an Eco dyno
+  sleeps, so none is kept), its dyno size `run.memory_mb` and `run.cpu` (Standard-1X 512 MB and
+  0.5 vCPU, Standard-2X 1024 and 1, Performance-M 2560 and 2, Performance-L 14336 and 8, a Fir
+  `dyno-2c-4gb` by its name; over an instance's most, the most and a note; an unknown size, a
+  note);
+- `release` (the formation's, else the Procfile's here) is the web service's `run.pre_deploy`;
+- Heroku Postgres and Redis are roll's databases linked from every service, one of each kind;
+  any other add-on, and a second of a kind, is a note;
+- each custom domain is a note with its `roll domains add <host> -s <web service>`;
+- the stack, the region and the release that runs (version and commit) are notes;
+- the variables an add-on set (its `config_vars`) and Heroku's own (`PORT`, `HEROKU_*`;
+  `imports::HEROKU_OWN` has each one's `ROLL_*`) are notes, and stay out of the variables.
+
+`--vars-out FILE` writes the remaining config vars as a `.env` file `roll apps vars --from-file`
+reads back: a new file only its user can open (0600; on Windows an access list of the user and
+the Administrators before its first byte), refused if the file exists unless `--force` (checked
+before Heroku is asked anything), written last so a refusal leaves no values behind, with a
+warning if git doesn't ignore it. Config vars are never printed and never in roll.toml. Every
+answer is read up to 4 MiB with a 30 s timeout and no redirects, and its body is never quoted in
+an error: a 401, 403 or 404 says what to check (the token, the token's scope or the account's
+access, the app's name). `ROLL_HEROKU_API` points the CLI at another API for roll's own tests,
+and only takes plain http on a loopback address, so it can't send a token off the machine.
+`roll-cli/tests/apps.rs::a_running_heroku_app_is_imported_through_its_api` runs the CLI against a
+fake API. Render isn't read this way yet: its API has services and env vars, but the mapping
+(env groups, disks, a Blueprint's `fromDatabase`) is the Blueprint importer's, so `render.yaml`
+stays the way in.
 
 ## A Procfile's other processes
 

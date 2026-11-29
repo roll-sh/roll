@@ -334,7 +334,6 @@ async fn a_project_is_promoted_whole() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_running_heroku_app_is_imported_through_its_api() {
     use axum::http::{HeaderMap, StatusCode};
-    use axum::routing::get;
     const TOKEN: &str = "HRKU-fake-token-1f2e3d";
     // Heroku's answers, only to its media type and this token.
     async fn answer(headers: HeaderMap, uri: axum::http::Uri) -> (StatusCode, axum::Json<Value>) {
@@ -373,7 +372,7 @@ async fn a_running_heroku_app_is_imported_through_its_api() {
     }
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let heroku = format!("http://{}", l.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(l, axum::Router::new().fallback(get(answer))).await.unwrap() });
+    tokio::spawn(async move { axum::serve(l, axum::Router::new().fallback(answer)).await.unwrap() });
     // The token is the Heroku CLI's login: its netrc entry, in a home of this test's own.
     let work = tempfile::tempdir().unwrap();
     std::fs::write(work.path().join(".netrc"), format!("machine git.heroku.com\n  login me@example.com\n  password not-this-one\nmachine api.heroku.com\n  login me@example.com\n  password {TOKEN}\n")).unwrap();
