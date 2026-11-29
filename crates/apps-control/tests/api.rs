@@ -5704,6 +5704,9 @@ async fn a_gradual_rollout_shares_requests_and_rolls_back_a_deployment_that_erro
         let (api, base) = (w.api.clone(), base.clone());
         async move { call(&api, "POST", &format!("{base}/deploys/{dep}/rollout"), Some(json!({ "action": action }))).await.0 }
     };
+    // An answer to another step than the one it's held at (a card in chat left from before)
+    // moves nothing.
+    assert_eq!(call(&w.api, "POST", &format!("{base}/deploys/{d4}/rollout"), Some(json!({ "action": "abort", "share": 10 }))).await.0, StatusCode::CONFLICT, "held at 50, not 10");
     assert_eq!(act(d4.clone(), "advance").await, StatusCode::ACCEPTED);
     assert_eq!(settled(&w, &id, "production", &d4).await["status"], "active");
     assert_eq!(act(d4.clone(), "advance").await, StatusCode::CONFLICT, "not waiting any more");
@@ -6151,9 +6154,15 @@ async fn a_rollback_restores_its_deployments_variables() {
         async move { call(&api, "GET", &format!("{base}/variables/values"), None).await.1 }
     };
     // "Roll back" with no deployment: the one before; then nothing before d1, never forward to d2.
-    let (st, r) = call(&w.api, "POST", &format!("{base}/rollback"), None).await;
+    // Asked from what was seen live (`from`: a crash loop's card in chat), it walks back once:
+    // not from a deployment that isn't live, and not again while the rollback is on its way or
+    // after it went live.
+    assert_eq!(call(&w.api, "POST", &format!("{base}/rollback"), Some(json!({"from": d1["id"]}))).await.0, StatusCode::CONFLICT, "d1 isn't what's live");
+    let (st, r) = call(&w.api, "POST", &format!("{base}/rollback"), Some(json!({"from": d2["id"]}))).await;
     assert_eq!((st, &r["rollback_of"]), (StatusCode::ACCEPTED, &d1["id"]), "{r}");
+    assert_eq!(call(&w.api, "POST", &format!("{base}/rollback"), Some(json!({"from": d2["id"]}))).await.0, StatusCode::CONFLICT, "asked twice, once");
     assert_eq!(settled(&w, &id, "production", r["id"].as_str().unwrap()).await["status"], "active");
+    assert_eq!(call(&w.api, "POST", &format!("{base}/rollback"), Some(json!({"from": d2["id"]}))).await.0, StatusCode::CONFLICT, "d2 isn't live any more");
     assert_eq!(call(&w.api, "POST", &format!("{base}/rollback"), None).await.0, StatusCode::CONFLICT);
     // The volume is the service's as it is now: rolled back past its addition, still mounted.
     let row = w.apps.store.deployment(r["id"].as_str().unwrap()).unwrap();
@@ -6904,6 +6913,194 @@ async fn a_deploy_waits_for_another_persons_approval() {
     let (st, again) = as_person("POST", format!("{env}/deploys/{dep}/approve"), Some("usr_bob"), json!({})).await;
     assert_eq!((st, &again["live"]), (StatusCode::OK, &Value::Null), "{again}");
     assert_eq!(call(&w.api, "GET", &env, None).await.1["active"]["id"], json!(live));
+}
+
+/// Answering from Slack or Discord: a project's `chat` target posts a waiting deployment as a card
+/// with Approve, and a press (verified, and named a person, by roll code's chat ops) is the
+/// approve route called through the gate as that person: the author's is refused as their own,
+/// someone the gate doesn't let call roll apps (or whose company requires a sign-in a press isn't)
+/// changes nothing, and another person's puts it live. A card answers once, for what it showed:
+/// two presses at once make one deployment, and a build's card found after a newer one went live
+/// puts nothing back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_press_in_chat_approves_a_waiting_deploy_as_the_person() {
+    use apps_control::integrations::{ChatBinder, ChatCard, ChatError, ChatInstall, ChatOps, ChatPress};
+    #[derive(Default)]
+    struct FakeChat {
+        posted: Mutex<Vec<(String, String, ChatCard)>>,
+        edited: Mutex<Vec<(String, ChatCard)>>,
+    }
+    #[async_trait]
+    impl ChatOps for FakeChat {
+        async fn install(&self, install: &str, by: &ChatBinder) -> anyhow::Result<Option<ChatInstall>> {
+            Ok((install == "chi_1" && *by == ChatBinder::Operator).then(|| ChatInstall { platform: "slack".into(), team: "Acme".into() }))
+        }
+        async fn post(&self, install: &str, channel: &str, card: &ChatCard) -> Result<String, ChatError> {
+            let mut posted = self.posted.lock();
+            posted.push((install.into(), channel.into(), card.clone()));
+            Ok(format!("msg-{}", posted.len()))
+        }
+        async fn update(&self, _install: &str, _channel: &str, message: &str, card: &ChatCard) -> Result<(), ChatError> {
+            self.edited.lock().push((message.into(), card.clone()));
+            Ok(())
+        }
+    }
+    // The people roll's accounts know: admins (who may use roll apps), someone who may not, and
+    // nobody else.
+    struct People;
+    impl roll_auth::Sessions for People {
+        fn cookie(&self) -> &str {
+            "roll_session"
+        }
+        fn resolve<'a>(&'a self, _: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Session>, String>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
+            let p = |admin| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin, code_owner: None, session: String::new() };
+            Box::pin(async move {
+                Ok(match user {
+                    "usr_ada" | "usr_grace" | "usr_keyed" => Some(p(true)),
+                    "usr_mallory" => Some(p(false)),
+                    _ => None,
+                })
+            })
+        }
+        // Keyed's company requires signing in with a passkey.
+        fn acting_lacks<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Missing>, String>> {
+            Box::pin(async move { Ok((user == "usr_keyed").then_some(roll_auth::Missing::Passkey)) })
+        }
+    }
+    let w = world().await;
+    let chat = Arc::new(FakeChat::default());
+    w.apps.set_chat(chat.clone());
+    // The API behind a gate, as rolld's is: the operator's token, or a person it looks up.
+    let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new("an-operator-token-of-32-characters").unwrap()), Vec::new(), Arc::new(People), roll_auth::Origins::List(Vec::new()), "http://127.0.0.1:1");
+    w.apps.set_gated(w.api.clone().layer(axum::middleware::from_fn_with_state(gate, roll_auth::check)));
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let with = |method: &'static str, path: String, body: Value, ext: Option<roll_auth::SignedIn>| {
+        let mut req = Request::builder().method(method).uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+        match ext {
+            Some(person) => drop(req.extensions_mut().insert(person)),
+            None => drop(req.extensions_mut().insert(roll_auth::Operator)),
+        }
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(req).await.unwrap();
+            let st = resp.status();
+            (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"approvals": 1}))).await.0, StatusCode::OK);
+    // The target is made only by its own route, for an install whoever asks administers.
+    let targets = format!("/v1/apps/projects/{}/notifications", w.project);
+    assert_eq!(call(&w.api, "POST", &targets, Some(json!({"kind": "chat", "url": "https://hooks.slack.com/x"}))).await.0, StatusCode::BAD_REQUEST);
+    let bind = format!("/v1/apps/projects/{}/chat", w.project);
+    assert_eq!(with("POST", bind.clone(), json!({"install": "chi_other", "channel": "C1"}), None).await.0, StatusCode::BAD_REQUEST, "an install that isn't theirs");
+    let (st, t) = with("POST", bind, json!({"install": "chi_1", "channel": "C1"}), None).await;
+    assert_eq!((st, t["kind"].as_str(), t["host"].as_str()), (StatusCode::CREATED, Some("chat"), Some("slack: Acme")), "{t}");
+    // Ada deploys: it waits at ready, and the channel gets its card with Approve.
+    let ada = roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() };
+    let (st, d) = with("POST", format!("{env}/deploys"), json!({}), Some(ada)).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+    let dep = d["id"].as_str().unwrap().to_string();
+    assert_eq!(settled(&w, &id, "production", &dep).await["status"], "ready");
+    let mut card = None;
+    for _ in 0..500 {
+        card = chat.posted.lock().iter().enumerate().find(|(_, (_, _, c))| c.title.contains("waiting to go live")).map(|(i, c)| (format!("msg-{}", i + 1), c.clone()));
+        if card.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (posted_as, (install, channel, card)) = card.expect("the waiting deployment's card");
+    assert_eq!((install.as_str(), channel.as_str()), ("chi_1", "C1"));
+    assert_eq!(card.buttons.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), ["Approve"], "{card:?}");
+    let value = card.buttons[0].value.clone();
+    let press_on = |value: &str, person: &str, install: &str| {
+        let (apps, p) = (w.apps.clone(), ChatPress { value: value.into(), person: person.into(), install: install.into(), platform: "slack".into(), user: format!("U-{person}"), mention: format!("<@{person}>") });
+        async move { apps.chat_press(p).await.expect("not worth another try") }
+    };
+    let press = |person: &str, install: &str| press_on(&value, person, install);
+    let live = || async { call(&w.api, "GET", &env, None).await.1["active"]["id"].clone() };
+    let before = live().await;
+    // Its author's press is their own approval; someone who may not use roll apps signed in may
+    // not from chat; someone who can't sign in any more is nobody; another install's press isn't
+    // this card's. Each is told why, and nothing changes.
+    let told = press("usr_ada", "chi_1").await.expect("told why");
+    assert!(told.contains("someone else approves it"), "{told}");
+    let told = press("usr_mallory", "chi_1").await.expect("told why");
+    assert!(told.contains("roll's admins"), "{told}");
+    let told = press("usr_gone", "chi_1").await.expect("told why");
+    assert!(told.contains("can't sign in"), "{told}");
+    let told = press("usr_keyed", "chi_1").await.expect("told why");
+    assert!(told.contains("passkey"), "a press isn't the sign-in their company requires: {told}");
+    assert!(press("usr_grace", "chi_2").await.expect("told why").contains("wasn't posted from here"));
+    assert_eq!(live().await, before);
+    assert!(chat.edited.lock().is_empty());
+    // Grace's puts it live, approved by her, and the card says so and loses its button.
+    assert_eq!(press("usr_grace", "chi_1").await, None);
+    let (_, one) = call(&w.api, "GET", &format!("{env}/deploys/{dep}"), None).await;
+    assert_eq!(one["approved_by"], json!(["usr_grace"]), "{one}");
+    // The approval that makes the count puts it live as "Put live" does: a deployment of its own.
+    for _ in 0..500 {
+        if live().await != before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_ne!(live().await, before, "it went live");
+    let (message, edited) = chat.edited.lock().last().cloned().expect("the card was edited");
+    assert_eq!(message, posted_as);
+    assert_eq!((edited.buttons.len(), edited.decided), (0, Some(("<@usr_grace>".into(), "approved (1 of 1) and put live".into()))));
+    assert!(press("usr_grace", "chi_1").await.expect("told").contains("already answered"));
+    // Who pressed is in the trail with the chat user and install it came through, refusals too.
+    let (_, trail) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
+    let pressed: Vec<&Value> = trail.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.chat.pressed").collect();
+    assert!(pressed.iter().any(|e| e["data"]["actor"] == "usr_grace" && e["data"]["chat_user"] == "U-usr_grace" && e["data"]["install"] == "chi_1" && e["data"]["status"] == 200), "{trail}");
+    assert!(pressed.iter().any(|e| e["data"]["actor"] == "usr_mallory" && e["data"]["status"] == 403), "{trail}");
+
+    // Without approvals a build held at ready gets "Put live". Two are held, the older's card
+    // left unanswered.
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"approvals": 0}))).await.0, StatusCode::OK);
+    let mut held = Vec::new();
+    for n in 1..=2 {
+        let (st, d) = call(&w.api, "POST", &format!("{env}/deploys"), Some(json!({"no_traffic": true}))).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+        let dep = d["id"].as_str().unwrap().to_string();
+        assert_eq!(settled(&w, &id, "production", &dep).await["status"], "ready");
+        let mut button = None;
+        for _ in 0..500 {
+            button = chat.posted.lock().iter().flat_map(|(_, _, c)| c.buttons.clone()).filter(|b| b.label == "Put live").nth(n - 1).map(|b| b.value);
+            if button.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        held.push((dep, button.expect("its card, with Put live")));
+    }
+    let of = |dep: &str| {
+        let (api, path, dep) = (w.api.clone(), format!("{env}/deploys"), dep.to_string());
+        async move { call(&api, "GET", &path, None).await.1.as_array().unwrap().iter().filter(|d| d["rollback_of"] == dep.as_str()).map(|d| d["id"].as_str().unwrap().to_string()).collect::<Vec<_>>() }
+    };
+    // Two presses at once on the newer one's card: one puts it live, as one deployment; the
+    // other is told, and changes nothing.
+    let (older, newer) = (&held[0], &held[1]);
+    let (a, b) = tokio::join!(press_on(&newer.1, "usr_grace", "chi_1"), press_on(&newer.1, "usr_ada", "chi_1"));
+    assert_eq!([&a, &b].iter().filter(|said| said.is_none()).count(), 1, "one press acts: {a:?} {b:?}");
+    // The other never called: the card was taken (or answered) before it could.
+    let other = a.or(b).unwrap_or_default();
+    assert!(other.contains("Another press") || other.contains("already answered"), "{other}");
+    let put = of(&newer.0).await;
+    assert_eq!(put.len(), 1, "one deployment for two presses: {put:?}");
+    assert_eq!(settled(&w, &id, "production", &put[0]).await["status"], "active");
+    assert!(press_on(&newer.1, "usr_grace", "chi_1").await.expect("told").contains("already answered"));
+    // The older build's card, found now: something newer went live since, so it puts nothing back.
+    let told = press_on(&older.1, "usr_grace", "chi_1").await.expect("told why");
+    assert!(told.contains("newer deployment"), "{told}");
+    assert!(of(&older.0).await.is_empty(), "nothing was deployed for the stale card");
+    assert_eq!(live().await, put[0].as_str());
 }
 
 /// A status badge (Netlify's): off, a 404; on, an SVG saying the environment is live, cached a

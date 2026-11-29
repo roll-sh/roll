@@ -14,6 +14,7 @@
 
 pub mod api;
 pub mod challenge;
+pub mod chat;
 pub mod bots;
 pub mod attacks;
 pub mod attack_mode;
@@ -413,6 +414,10 @@ pub struct Apps {
     github: std::sync::OnceLock<Arc<dyn integrations::GitHubApp>>,
     /// Email to projects' owners (`notify`), once rolld has accounts.
     mail: std::sync::OnceLock<Arc<dyn integrations::Mailbox>>,
+    /// roll code's chat ops (`chat` targets), once rolld has roll code.
+    chat: std::sync::OnceLock<Arc<dyn integrations::ChatOps>>,
+    /// rolld's whole API behind its gate: what a press in chat calls, as the person who pressed.
+    gated: std::sync::OnceLock<axum::Router>,
     explainer: std::sync::OnceLock<Arc<dyn integrations::Explainer>>,
     /// ECR logins' tokens by service: (the token, when it expires, unix ms).
     ecr_tokens: Mutex<HashMap<String, (String, i64)>>,
@@ -508,7 +513,7 @@ pub struct Apps {
     /// When each environment's log was last looked at for new errors ([`errors`]).
     pub(crate) errors_seen: Mutex<HashMap<String, i64>>,
     /// Manual rollouts waiting for a person, by deployment: what they say, and the wake.
-    pub(crate) rollout_waits: Mutex<HashMap<String, deploy::RolloutGate>>,
+    pub(crate) rollout_waits: Mutex<HashMap<String, deploy::RolloutWait>>,
     /// Path schedules whose call is still out (`sched:<service>/<env>/<name>`): the next due
     /// time is skipped, as a command's is while its job runs.
     pub(crate) calling: Mutex<std::collections::HashSet<String>>,
@@ -851,6 +856,8 @@ impl Apps {
             pushes: std::sync::OnceLock::new(),
             github: std::sync::OnceLock::new(),
             mail: std::sync::OnceLock::new(),
+            chat: std::sync::OnceLock::new(),
+            gated: std::sync::OnceLock::new(),
             explainer: std::sync::OnceLock::new(),
             ecr_tokens: Mutex::new(HashMap::new()),
             oidc_tokens: Mutex::new(HashMap::new()),
@@ -5061,6 +5068,25 @@ impl Apps {
     /// How email reaches people (roll-accounts' mailer). Set once.
     pub fn set_mailbox(&self, mail: Arc<dyn integrations::Mailbox>) {
         let _ = self.mail.set(mail);
+    }
+
+    /// roll code's chat ops, for `chat` targets (rolld). Set once.
+    pub fn set_chat(&self, chat: Arc<dyn integrations::ChatOps>) {
+        let _ = self.chat.set(chat);
+    }
+
+    pub(crate) fn chat_ops(&self) -> Option<Arc<dyn integrations::ChatOps>> {
+        self.chat.get().cloned()
+    }
+
+    /// The API behind the host's gate (rolld's, with every product's routes): a press in chat is
+    /// a request through it as the person who pressed, so the gate decides it. Set once.
+    pub fn set_gated(&self, api: axum::Router) {
+        let _ = self.gated.set(api);
+    }
+
+    pub(crate) fn gated(&self) -> Option<axum::Router> {
+        self.gated.get().cloned()
     }
 
     /// The mailbox, when mail goes out.

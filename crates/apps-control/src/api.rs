@@ -90,6 +90,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/projects/{project}/preview-domain/verify", post(verify_preview_domain))
         .route("/v1/apps/projects/{project}/drains/{did}", axum::routing::delete(delete_drain).patch(update_drain))
         .route("/v1/apps/projects/{project}/drains/{did}/test", post(test_drain))
+        .route("/v1/apps/projects/{project}/chat", post(bind_chat))
         .route("/v1/apps/projects/{project}/notifications/{nid}", axum::routing::delete(delete_target).patch(update_target))
         .route("/v1/apps/projects/{project}/notifications/{nid}/test", post(test_target))
         .route("/v1/apps/projects/{project}/notifications/{nid}/deliveries", get(deliveries))
@@ -767,6 +768,23 @@ async fn add_target(State(apps): S, Path(project): Path<String>, b: Bytes) -> R 
     Ok((StatusCode::CREATED, Json(t)).into_response())
 }
 
+/// A `chat` target: one of roll code's chat installs posting a project's events, with buttons a
+/// person presses to act as themselves. A person's call (who administers the install is asked),
+/// never a token's.
+async fn bind_chat(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
+    use crate::integrations::ChatBinder;
+    let operator = roll_auth::Operator::on(&ext);
+    let by = match (token(&ext), ext.get::<roll_auth::SignedIn>()) {
+        (Some(_), _) => None,
+        (None, Some(u)) if !operator => Some(ChatBinder::Person(u.user.clone())),
+        (None, _) if operator || apps.cfg.open => Some(ChatBinder::Operator),
+        _ => None,
+    };
+    let t = apps.bind_chat(&project, by, body(&b)?).await?;
+    apps.audit("chat.bound", "", "", actor(&ext), json!({ "project": project, "target": t.id, "to": t.host })).await;
+    Ok((StatusCode::CREATED, Json(t)).into_response())
+}
+
 async fn update_target(State(apps): S, Path((project, nid)): Path<(String, String)>, b: Bytes) -> R {
     ok(apps.update_target(&project, &nid, body(&b)?).await?)
 }
@@ -1097,7 +1115,7 @@ async fn unpin_deploy(State(apps): S, Path((id, env, dep)): Path<(String, String
 /// A deployment waiting at ready approved by a person (never a token: an agent's or a CI's
 /// approval would defeat it); the last approval needed puts it live.
 async fn approve_deploy(State(apps): S, Path((id, env, dep)): Path<(String, String, String)>, ext: Extensions) -> R {
-    let person = roll_auth::Grant::on(&ext).is_none().then(|| person(&ext)).flatten();
+    let person = token(&ext).is_none().then(|| person(&ext)).flatten();
     ok(apps.approve(&id, &env, &dep, person).await?)
 }
 
@@ -1454,10 +1472,18 @@ fn asker(ext: &Extensions) -> crate::integrations::Asker<'_> {
     crate::integrations::Asker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>(), grant: roll_auth::Grant::on(ext) }
 }
 
+/// The token a request was made with, if one was. A signed-in person's request carries a grant
+/// too (their memberships' rules, `GrantKind::Session`): that's the person, never a token, so
+/// what's a person's call (an approval, binding a chat install) and who an audit entry names go by
+/// this, not by a grant being there.
+fn token(ext: &Extensions) -> Option<&roll_auth::Grant> {
+    roll_auth::Grant::on(ext).filter(|g| g.kind != roll_auth::GrantKind::Session)
+}
+
 /// The person behind a request: a signed-in user, a user's own token (it acts as them), or the
 /// operator (its token or session). What an approval is checked against.
 fn person(ext: &Extensions) -> Option<String> {
-    if let Some(g) = roll_auth::Grant::on(ext) {
+    if let Some(g) = token(ext) {
         return Some(g.user.as_deref().map(str::to_string).unwrap_or_else(|| "operator".into()));
     }
     if let Some(u) = ext.get::<roll_auth::SignedIn>() {
@@ -1470,14 +1496,14 @@ fn person(ext: &Extensions) -> Option<String> {
 /// the token itself when one asks (`token:<id>`: revoking or narrowing it stops what it made, as
 /// roll secrets' `maker_reaches` checks), else the signed-in person or the operator.
 fn maker(ext: &Extensions) -> Option<String> {
-    if let Some(g) = roll_auth::Grant::on(ext) {
+    if let Some(g) = token(ext) {
         return Some(format!("token:{}", g.id));
     }
     person(ext)
 }
 
 fn actor(ext: &Extensions) -> Option<String> {
-    if let Some(g) = roll_auth::Grant::on(ext) {
+    if let Some(g) = token(ext) {
         return Some(format!("token:{}", g.name));
     }
     if let Some(u) = ext.get::<roll_auth::SignedIn>() {
@@ -1621,18 +1647,25 @@ async fn rollback(State(apps): S, Path((id, env, dep)): Path<(String, String, St
 #[derive(Deserialize)]
 struct RolloutBody {
     action: crate::model::RolloutAction,
+    /// The step the caller saw it held at: a 409 when it's at another by now.
+    share: Option<u8>,
 }
 
 async fn rollout_action(State(apps): S, Path((id, env, dep)): Path<(String, String, String)>, ext: Extensions, Json(b): Json<RolloutBody>) -> R {
     apps.deployment(&id, &env, &dep).await?;
-    apps.rollout_action(&dep, b.action)?;
+    apps.rollout_action(&dep, b.action, b.share)?;
     apps.audit("rollout.decided", &id, &env, actor(&ext), json!({ "deployment": dep, "action": format!("{:?}", b.action).to_ascii_lowercase() })).await;
     Ok((StatusCode::ACCEPTED, Json(json!({ "deployment": dep }))).into_response())
 }
 
 async fn rollback_previous(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
-    let keep = body(&b)?.get("keep_variables").and_then(Value::as_bool).unwrap_or(false);
-    let d = apps.rollback_previous(&id, &env, actor(&ext), keep).await?;
+    let o = body(&b)?;
+    let keep = o.get("keep_variables").and_then(Value::as_bool).unwrap_or(false);
+    let from = match o.get("from").filter(|f| !f.is_null()) {
+        Some(f) => Some(f.as_str().filter(|f| !f.is_empty() && f.len() <= 80).ok_or_else(|| Error::BadRequest("from is the deployment you saw live (dep_…)".into()))?),
+        None => None,
+    };
+    let d = apps.rollback_previous(&id, &env, actor(&ext), keep, from).await?;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
 }
 

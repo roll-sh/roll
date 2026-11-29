@@ -657,10 +657,10 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
           </span>
           {env.canary.waiting && (
             <>
-              <button type="button" className={btn} disabled={busy} onClick={() => runner.run("advance", () => appsApi.rollout(service.id, envName, env.canary!.deployment, "advance"))}>
+              <button type="button" className={btn} disabled={busy} onClick={() => runner.run("advance", () => appsApi.rollout(service.id, envName, env.canary!.deployment, "advance", env.canary!.share))}>
                 Next step
               </button>
-              <button type="button" className={btn} disabled={busy} onClick={() => runner.run("all", () => appsApi.rollout(service.id, envName, env.canary!.deployment, "all"))}>
+              <button type="button" className={btn} disabled={busy} onClick={() => runner.run("all", () => appsApi.rollout(service.id, envName, env.canary!.deployment, "all", env.canary!.share))}>
                 Put it all live
               </button>
             </>
