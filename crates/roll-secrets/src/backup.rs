@@ -629,10 +629,11 @@ impl Secrets {
                 if !self.public_ca()?.allows(r.text("directory")) {
                     return bad("its CA isn't one this server orders from (ROLL_SECRETS_ACME_ALLOW)");
                 }
-                if crate::public_certs::DnsProvider::parse(r.text("dns_provider")).is_none() {
-                    return bad("its DNS provider isn't one roll takes");
-                }
-                needs(&["dns_credential"]).map(|_| vec![])
+                let Some(dns) = crate::public_certs::DnsProvider::parse(r.text("dns_provider")) else { return bad("its DNS provider isn't one roll takes") };
+                needs(&["dns_credential"])?;
+                // RFC 2136's server and zone, checked as registering them checks them.
+                crate::public_certs::restored_target(dns, r.columns.get("dns_target").and_then(Json::as_str), &serde_json::from_value::<Vec<String>>(json("domains")?).unwrap_or_default())
+                    .map(|t| vec![("dns_target", t.map_or(Cell::Null, |t| Cell::Text(crate::json(&t))))])
             }
             "rotators" => {
                 needs(&["url", "secret"])?;

@@ -677,6 +677,7 @@ impl Build {
             output: self.output.clone(),
             packages: self.packages.clone().unwrap_or_default(),
             otel: self.otel.unwrap_or(false),
+            profiling: false,
             build_env: Vec::new(),
             build_files: Vec::new(),
             process: None,
@@ -873,6 +874,11 @@ pub struct Run {
     /// it, for a day (Vercel's skew protection; [`crate::skew`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub skew_protection: bool,
+    /// The language's continuous profiler (Cloud Profiler's, Pyroscope's): built into a
+    /// generated Dockerfile (`apps_build::profiling`, Node's and Python's) and started with the
+    /// instances, which push CPU and heap profiles to roll ([`crate::profiles`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub profiling: bool,
     /// A web service's hard limit (Cloud Run's, Fly's `hard_limit`): with every instance at its
     /// `concurrency` and `max_instances` of them, a request waits up to this long (1–60 s) for a
     /// slot, then gets a 429. Without it the least busy instance takes it past its concurrency.
@@ -1560,6 +1566,7 @@ impl Default for Run {
             rollback_on_crash: false,
             rebuild_on_base: false,
             skew_protection: false,
+            profiling: false,
             queue_s: None,
             latency_target_ms: None,
             oidc_audiences: Vec::new(),

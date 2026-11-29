@@ -2,7 +2,7 @@
 
 The user's notes on the dashboard (2026-11-28): the loading "sometimes just appears", the project
 page "could be more clean", and the New agent popup "can look better". This file holds how each is
-done now, so other pages follow the same rules, and a ranked `## Next` list of what's still to do.
+done now, so other pages follow the same rules, and a ranked list of what's still to do (the last section).
 
 ## Loading
 
@@ -50,6 +50,19 @@ answering normally and with every call held back by 1.5 s:
   them:
   - `Connecting` in `components/ui.tsx`;
   - `Loading` in `tasks/ui.tsx` and `storage/iam/common.tsx`.
+- **Shapes.** `Connecting` takes the page's shape (`SkeletonPage`), built from the same classes as
+  the content:
+  - `rows` (the default): a list panel;
+  - `list`: a product's figures and list (Redis, NoSQL, search, streams, queues, tasks, Postgres);
+  - `detail`: one database's name, tabs, figures and two panels;
+  - `lines`: rows inside a panel or a form that's already drawn.
+
+  Measured loading → loaded on the Redis and NoSQL lists and their database pages: 0 px of shift
+  for the figures and the first panel. Before, the content moved 28 px (lists) and 12–24 px
+  (database pages).
+- **No page writes its own "Connecting to …" line any more.** Streams, queues, tasks and Postgres
+  use `Connecting`. Queues' own "mark thinks" hook is `useMarkBusy`. The account page shows rows
+  while the session loads, and says so (with Try again) when the account doesn't load.
 - **Late sections** that are "nothing when none" go below everything that is already there, and
   arrive with `.arrive`.
 - **Reduced motion**: skeletons don't breathe, nothing fades or sweeps, and the marks draw their
@@ -63,21 +76,74 @@ For a new page:
 Buttons that are working (`Saving…`, `Deploying…`) keep their text: that is an action's state, not
 loading.
 
+### Data before the click (`lib/prefetch.ts`)
+
+A route's `loader` starts the GETs its page makes first: `prefetch(paths)` from `lib/roll-api.ts`,
+or `codeApi.prefetch(paths)` for roll code. TanStack runs it when the pointer rests on a link to
+the route (`defaultPreload: "intent"`) and again when the navigation starts. The page's own first
+GET of the same path takes that answer instead of asking again.
+
+- Each answer is taken at most once, only within 10 s of being started.
+- Any write (a non-GET call) drops every answer held, so a page never shows data from before its
+  own change.
+- An early answer never asks for sign-in. If it failed, the page's own call goes to the network as
+  usual.
+
+The routes that use it are Redis, NoSQL and search (list and database), Postgres (`/databases`)
+and Code.
+
+Measured on a production build with every API call delayed 400 ms (Redis database page, two runs
+each):
+- Resting on the link for 300 ms before clicking: about 505 ms from click to content on main,
+  about 175 ms with this.
+- A direct click: about 500 ms either way. The loader starts at the same moment the page would.
+
+For a new page whose first GETs are known, add
+`loader: () => prefetch("/v1/…", "/v1/…")` to its route, with the paths exactly as its client
+asks for them.
+
+## The project page
+
+- **An empty project** shows one list of what it can run (`workspace/add-list.tsx`, Railway's
+  "What can we help with?"):
+  - search;
+  - "Deploy your code": a service, or a template;
+  - "Databases and storage";
+  - "Secrets and variables", with its three environments.
+
+  A folder dropped below the list deploys it. "Add" in the header opens the same list as a menu,
+  which also offers resources that are in no project yet.
+- **The project's views** are one set of tabs (`workspace/project-tabs.tsx`): Canvas, Secrets,
+  Previews, Logs, Metrics and Members. They show the same on the canvas and on the secrets page,
+  so secrets are always one click away. Below `md` they're one native select, so the header's
+  buttons stay in reach on a phone.
+- **The header** holds those tabs, an icon to show previews on the canvas, Agents, Add and the
+  settings gear. It no longer has a separate Secrets button or a second "Previews" button.
+- **No footer strip.** Its counts and spend repeated the sidebar.
+- **The sidebar's usage card** is two lines: the month, its spend and the projection, then the
+  month's meter.
+
+
+## The New agent popup (#1322)
+
+- One surface, the composer's own: `Composer` takes `bare` and draws no frame of its own.
+- The title, the text and the controls start on one left edge (16 px).
+- Every footer control shares one style (`CONTROL` in `composer.tsx`, T3's `ComposerControl`).
+- Worktree is a pressed chip (still `role="switch"`).
+- The key hints are a footer bar flush with the bottom edge, on one line.
+
+## The Horizon mark before hydration (#1326)
+
+`HorizonMark` shows the static mark (its text colour masked by `horizonSvg()`) until its canvas
+draws the first frame, so the logo is there in the server's HTML.
+
 ## Next
 
-Ranked; the top item is in progress.
+Ranked by what a person notices first. The top item is in progress.
 
-1. **The project page**: the empty state and the frame.
-   - One obvious first action.
-   - Secrets and environments easy to find.
-   - Less in the header: the `Previews` tab and the `Previews` toggle are both there today.
-   - The footer strip and the usage card.
-2. **The New agent popup**: spacing, one control height, the title row's pickers, the key hints.
-3. **The Horizon mark before hydration**: it's a canvas, so it's blank until the client's
-   JavaScript runs. Render the static mark (`horizonSvg`) under the canvas until its first frame.
-4. **Product detail pages**: replace the remaining tab-level "Loading…" lines with `Loaded` and
-   skeletons, page by page as each product's thread touches them:
-   - redis, nosql and search databases;
-   - storage buckets;
-   - apps services;
-   - code repos.
+1. **Prefetch for the rest:** streams, queues, tasks (#1338's follow-up), then storage (key the
+   held answers by its console session too) and the secrets page's first reads.
+2. **Product detail tabs:** the remaining tab-level "Loading…" lines, page by page as each
+   product's thread touches them.
+3. **The canvas prompt bar and the thread composer:** check that they line up with the
+   launcher's footer control style on real threads.
