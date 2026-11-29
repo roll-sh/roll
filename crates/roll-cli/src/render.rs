@@ -279,12 +279,14 @@ struct Group {
     files: Vec<String>,
 }
 
+/// A variable as it was read: its name, its value, and the database (an index) it connects to
+/// with what of it the value is.
+type ReadVar = (String, String, Option<(usize, apps_build::imports::RenderPart)>);
+
 /// A service as it was read: what [`apps_build::imports::RenderService`] borrows.
 struct Read {
     domains: Vec<Value>,
-    /// Each variable's name, its value, and the database (an index) it connects to, with what of
-    /// it the value is.
-    vars: Vec<(String, String, Option<(usize, apps_build::imports::RenderPart)>)>,
+    vars: Vec<ReadVar>,
     groups: Vec<String>,
     files: Vec<String>,
 }
@@ -347,7 +349,7 @@ pub async fn read(select: &Select) -> anyhow::Result<Live> {
         let mut files: Vec<String> = r.list(&format!("/services/{id}/secret-files"), &[], "secretFile", &format!("{name}'s secret files")).await?.iter().filter_map(|f| f["name"].as_str()).map(str::to_string).collect();
         let linked: Vec<&Group> = groups.iter().filter(|g| g.of.iter().any(|of| of == id)).collect();
         // The service's own value wins over an env group's, and an earlier group's over a later's.
-        let mut vars: Vec<(String, String, Option<(usize, apps_build::imports::RenderPart)>)> = Vec::new();
+        let mut vars: Vec<ReadVar> = Vec::new();
         for (from, list) in std::iter::once((None, &own)).chain(linked.iter().filter_map(|g| Some((Some(g.name.as_str()), g.vars.as_ref()?)))) {
             for (k, v) in list {
                 match v {

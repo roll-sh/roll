@@ -385,9 +385,12 @@ pub fn render_services_to_toml(r: &RenderLive<'_>) -> Result<RenderImport, Proje
         // value would replace the link's, so nothing of that kind is linked here.
         let mut linked: BTreeMap<&str, &str> = BTreeMap::new();
         for kind in ["postgres", "redis"] {
-            let of_kind = |var: &RenderVar<'_>| var.database.filter(|id| dbs.get(id).is_some_and(|(_, k)| *k == kind));
-            let own = s.vars.iter().find(|var| var.name == link_sets(kind)[0]);
-            if let Some(id) = own.map_or_else(|| s.vars.iter().find_map(of_kind), of_kind) {
+            let of_kind = |id: &&str| dbs.get(*id).is_some_and(|(_, k)| *k == kind);
+            let id = match s.vars.iter().find(|var| var.name == link_sets(kind)[0]) {
+                Some(own) => own.database.filter(of_kind),
+                None => s.vars.iter().filter_map(|var| var.database).find(of_kind),
+            };
+            if let Some(id) = id {
                 linked.insert(kind, id);
                 link(t, &dbs[id].0);
             }
