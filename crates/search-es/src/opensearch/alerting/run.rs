@@ -115,7 +115,7 @@ impl Run<'_> {
 
     /// Runs `f` as the monitor's owner (its searches authorized, and filtered, as that user).
     async fn as_owner<F: std::future::Future>(&self, f: F) -> F::Output {
-        internal::as_principal(self.owner.as_ref().and_then(internal::principal_of), f).await
+        internal::as_principal(self.owner.as_ref().and_then(|u| internal::principal_now(self.cluster, u)), f).await
     }
 
     /// Why this run may not search: the monitor is refused, or its creator can't act now.
@@ -124,7 +124,11 @@ impl Run<'_> {
             return Some(d.clone());
         }
         let p = self.owner.as_ref().and_then(internal::principal_of);
-        internal::principal_refusal(self.cluster, p.as_ref()).map(|e| str_of(&e))
+        if let Some(e) = internal::principal_refusal(self.cluster, p.as_ref()) {
+            return Some(str_of(&e));
+        }
+        // A user that is still there, but no longer as one this could run as.
+        (self.owner.is_some() && self.owner.as_ref().and_then(|u| internal::principal_now(self.cluster, u)).is_none()).then(|| "the user this monitor runs as can no longer act".to_string())
     }
 
     fn new_alert<'s>(&'s self, trigger: &'s Map, state: &'s str, error: Option<String>) -> New<'s> {

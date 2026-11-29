@@ -191,7 +191,8 @@ async fn monitors_run_as_their_creator() {
     assert_eq!(s, 201, "{}", r.to_json());
     let id = r.get("_id").map(Value::to_es_string).unwrap();
     assert_eq!(run_at(&c, next_run_of(&c, &id)).await, 1);
-    assert_eq!(states(&alerts_of(&c, &id).await), ["ACTIVE"]);
+    let a = alerts_of(&c, &id).await;
+    assert_eq!(states(&a), ["ACTIVE"], "{a:?}");
     let refused = |r: &Value| r.pointer(&["input_results", "error"]).map(Value::to_es_string).unwrap_or_default();
     let dry = format!("/_plugins/_alerting/monitors/{id}/_execute?dryrun=true");
     // The document changed outside the API (by a superuser even): refused until put again.
