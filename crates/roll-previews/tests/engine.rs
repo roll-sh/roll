@@ -59,8 +59,9 @@ async fn a_change_gets_a_full_preview_that_follows_pushes_and_goes_when_it_lands
 }
 
 /// A roll code event wakes only the previews of the projects whose repo it names: another
-/// project's change, pushed to at the same moment with no event heard of it, waits for the sweep.
-/// A preview that's due converges on any pass, whoever woke it.
+/// project's change, pushed to at the same moment with no event heard of it, waits for the sweep
+/// (or for a feed that lagged, which discovers every project). A preview that's due converges on
+/// any pass, whatever woke it.
 #[tokio::test]
 async fn a_roll_code_event_wakes_only_its_repos_previews() {
     // The sweep is far off: only what an event names is discovered.
@@ -85,17 +86,16 @@ async fn a_roll_code_event_wakes_only_its_repos_previews() {
     assert_eq!(e.engine.store.row(&blog_pv.id).unwrap().head, "cs_2a", "another repo's preview isn't looked at");
     assert_eq!(deployed(&blog_pv.id, "blog"), "cs_2a");
 
-    // Something asked of the other project's preview makes it due: it converges on the next
-    // pass, with no event (and its project is discovered, so it follows its push too).
-    e.engine.refresh(&blog_pv.id).unwrap();
-    e.engine.tick().await.unwrap();
-    assert_eq!(deployed(&blog_pv.id, "blog"), "cs_2b", "a due preview converges whoever woke the pass");
-
-    // An event that may have gone unheard (the feed lagged) discovers every project.
-    e.code.edit("chg_blog", |c| c.head = "cs_2c".into());
+    // An event that may have gone unheard (roll code's feed lagged) discovers every project.
     e.code.repos_changed.lock().missed = true;
     e.engine.tick().await.unwrap();
-    assert_eq!(deployed(&blog_pv.id, "blog"), "cs_2c");
+    assert_eq!(deployed(&blog_pv.id, "blog"), "cs_2b");
+
+    // A preview that's due converges on the next pass, whatever woke it and with no event.
+    let converged = e.engine.stats().converges;
+    e.engine.store.update(&blog_pv.id, |row| row.next_at = 0).unwrap();
+    e.engine.tick().await.unwrap();
+    assert_eq!(e.engine.stats().converges, converged + 1, "a due preview converges whoever woke the pass");
 }
 
 /// A follower of the event feed (the dashboard, roll MCP's feeds) waiting for what comes next
