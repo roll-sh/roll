@@ -297,7 +297,7 @@ async fn list(AxState(e): S, axum::Extension(visible): axum::Extension<Visible>,
                 _ => {}
             }
             let mut p = e.store.view(r)?.light();
-            p.note_count = count;
+            p.notes = count;
             out.push(p);
         }
         Ok(out)

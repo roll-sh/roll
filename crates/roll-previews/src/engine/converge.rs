@@ -2150,7 +2150,7 @@ impl Engine {
                 let mut notes = self.open_notes(&p.id).await.unwrap_or_default();
                 notes.reverse();
                 notes.truncate(10);
-                p.notes = notes.into_iter().map(|n| {
+                p.note_links = notes.into_iter().map(|n| {
                     // Not a picture someone outside the team sent of their own (a pull request shows no
                     // image of theirs, as their words have none).
                     let link = if n.crop && !(n.crop_own && n.outside) { self.store.note_crop_link(&p.id, &n.id).ok().flatten() } else { None };

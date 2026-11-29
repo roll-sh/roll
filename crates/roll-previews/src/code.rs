@@ -292,7 +292,7 @@ impl CodeSource {
                     .map(|(exp, sig)| format!("{}/v1/previews/{}/screenshot.png?diff=base&exp={exp}&sig={sig}", self.code.config.api_url.trim_end_matches('/'), p.id)),
                 issues: linear_issues(&p.title, p.branch.as_deref()),
                 notes: p
-                    .notes
+                    .note_links
                     .iter()
                     .map(|(n, link)| code_control::model::PreviewNoteLink {
                         path: n.path.clone(),
