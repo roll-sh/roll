@@ -2,7 +2,7 @@ import type { PreviewRead } from "./code-api";
 import { checkSummary, endpointSlower, type Preview } from "./previews-api";
 
 /** A section of the preview's sheet a verdict item jumps to. */
-export type VerdictTarget = "secrets" | "services" | "visual" | "api" | "schema" | "checks" | "endpoints" | "routes" | "errors";
+export type VerdictTarget = "secrets" | "services" | "browser" | "visual" | "api" | "schema" | "checks" | "endpoints" | "routes" | "errors";
 
 export interface VerdictItem {
   target: VerdictTarget;
@@ -17,7 +17,12 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
  * what changed against main and what waits on someone, most serious first, each pointing at its
  * section. Empty when nothing is new. Built from the preview's record, led by roll's reviewer's
  * read of its changed pages (`read`, the change's latest roll review's) when it's about this head:
- * advice, so it never says a page is accepted. */
+ * advice, so it never says a page is accepted.
+ *
+ * The pull request comment leads with the same items in one line
+ * (`crates/code-control/src/github/verdict.rs`, all but the reviewer's read): change both together.
+ * Both tests read `crates/code-control/tests/fixtures/preview-verdict.json`, so a rule moved,
+ * reworded or added on one side only fails the other's. */
 export function verdict(p: Preview, read?: PreviewRead | null): VerdictItem[] {
   const out: VerdictItem[] = [];
   if (read && read.head === p.head && p.visual_review?.state === "changed") {
@@ -33,6 +38,8 @@ export function verdict(p: Preview, read?: PreviewRead | null): VerdictItem[] {
   if (served) out.push({ target: "secrets", text: `${plural(served, "secret value")} in what it serves`, tone: "danger" });
   const failed = p.services.filter((s) => s.state === "failed").length;
   if (failed) out.push({ target: "services", text: `${plural(failed, "service")} failed`, tone: "danger" });
+  const checks = p.browser_checks?.filter((c) => c.state === "failed").length ?? 0;
+  if (checks) out.push({ target: "browser", text: `${plural(checks, "browser check")} failed`, tone: "danger" });
   const breaking = p.base_change?.api_breaking?.length ?? 0;
   if (breaking) out.push({ target: "api", text: `${plural(breaking, "breaking API change")}`, tone: "danger" });
   const reshaped = p.base_change?.endpoints?.filter((e) => e.shape_changes?.length).length ?? 0;
@@ -44,6 +51,7 @@ export function verdict(p: Preview, read?: PreviewRead | null): VerdictItem[] {
   const newErrors = p.new_errors?.total ?? 0;
   if (newErrors) out.push({ target: "errors", text: `${plural(newErrors, "new error")} against ${p.new_errors?.branch}`, tone: "danger" });
   const v = p.visual_review;
+  if (v?.state === "refused") out.push({ target: "visual", text: "the visual review was refused", tone: "danger" });
   if (v?.state === "changed") {
     // The pages nobody accepted yet (all of them when none says).
     const n = v.pages.filter((x) => !x.by).length || v.pages.length || 1;

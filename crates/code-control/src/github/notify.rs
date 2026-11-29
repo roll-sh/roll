@@ -931,7 +931,7 @@ fn page_path(p: &str) -> String {
 }
 
 /// A branch's name as the comment may show it (no markup).
-fn branch_name(b: &str) -> String {
+pub(super) fn branch_name(b: &str) -> String {
     b.chars().filter(|c| c.is_ascii_alphanumeric() || "-_./".contains(*c)).take(60).collect()
 }
 
@@ -1047,7 +1047,9 @@ fn preview_comment(c: &Change, teardown: Option<&str>) -> String {
 }
 
 /// The preview's pull request comment, for a change's preview or another one's (a Git URL
-/// service's on roll apps: roll previews posts it there itself), ended by `marker`.
+/// service's on roll apps: roll previews posts it there itself), ended by `marker`. It leads with
+/// what needs a person (`verdict.rs`: the sheet's strip, in one line), says each of those in
+/// full, and only then the details: services, data, the picture, the folded checks, the cost.
 pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&str>) -> String {
     let Some(p) = p else {
         return match teardown {
@@ -1063,6 +1065,27 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
             // Asleep or awake, it's ready: the comment only changes when something real does.
             let state = if e.state == "sleeping" { "ready" } else { e.state.as_str() };
             out.push_str(&format!("**roll preview** · {}{link}\n\n", word(state)));
+            // What needs a person, in one line (the sheet's strip: `verdict.rs`), then each of
+            // those said in full, most serious first; the details come after.
+            if let Some(line) = super::verdict::line(e) {
+                out.push_str(&line);
+            }
+            // Each part with whether it waits on someone: said once, above the details or among them.
+            let checks = browser_checks_line(&e.browser_checks).map(|l| (l, e.browser_checks.iter().any(|c| c.state == "failed")));
+            let api = e.base_change.as_ref().and_then(|b| Some((b, b.api.as_ref()?))).map(|(b, api)| (api_line(api, &b.api_breaking, &branch_name(&b.branch)), api.removed_n > 0 || !b.api_breaking.is_empty()));
+            let schema = e.schema_changes.as_ref().filter(|l| !l.is_empty());
+            let on_main = main_on_change_line(e).map(|l| (l, e.main_on_change.as_ref().is_some_and(|m| !m.broke.is_empty())));
+            let review = e.visual_review.as_ref().and_then(|v| Some((review_line(v, e.dashboard_url.as_deref())?, v.state != "accepted")));
+            let part = |out: &mut String, x: &Option<(String, bool)>, waits: bool| out.push_str(x.as_ref().filter(|(_, w)| *w == waits).map_or("", |(l, _)| l));
+            part(&mut out, &checks, true);
+            part(&mut out, &api, true);
+            if schema.is_some() {
+                out.push_str(&risks_line(&e.schema_risks));
+                out.push_str(&overlaps_line(&e.schema_overlaps));
+            }
+            part(&mut out, &on_main, true);
+            part(&mut out, &review, true);
+            out.push_str(&notes_block(&e.notes));
             if !e.services.is_empty() {
                 out.push_str("| Service | URL |\n| --- | --- |\n");
                 for s in &e.services {
@@ -1087,37 +1110,26 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
                     out.push_str(&format!("![The preview's first page]({url})\n\n"));
                 }
             }
-            if let Some((b, api)) = e.base_change.as_ref().and_then(|b| Some((b, b.api.as_ref()?))) {
-                out.push_str(&api_line(api, &b.api_breaking, &branch_name(&b.branch)));
-            }
+            part(&mut out, &api, false);
             if let Some(b) = e.base_change.as_ref().filter(|b| b.api_unread) {
                 out.push_str(&format!("**Its API against `{}`:** its OpenAPI document couldn't be read (gone, broken, or too big or slow), so nothing is compared.\n\n", branch_name(&b.branch)));
             }
-            if let Some(lines) = e.schema_changes.as_ref().filter(|l| !l.is_empty()) {
-                out.push_str(&risks_line(&e.schema_risks));
+            if let Some(lines) = schema {
                 out.push_str(&schema_block(lines));
-                out.push_str(&overlaps_line(&e.schema_overlaps));
             }
             if let Some(line) = release_line(e) {
                 out.push_str(&line);
             }
-            if let Some(line) = main_on_change_line(e) {
-                out.push_str(&line);
+            part(&mut out, &on_main, false);
+            part(&mut out, &review, false);
+            part(&mut out, &checks, false);
+            if let Some(block) = page_checks(e) {
+                out.push_str(&block);
             }
-            out.push_str(&notes_block(&e.notes));
             out.push_str(&format!(
                 "Costs about ${:.2} a month asleep and ${:.3} an hour in use. It sleeps when nobody visits; the first request wakes it.\n",
                 e.sleeping_usd_month, e.active_usd_hour
             ));
-            if let Some(line) = e.visual_review.as_ref().and_then(|v| review_line(v, e.dashboard_url.as_deref())) {
-                out.push_str(&line);
-            }
-            if let Some(block) = page_checks(e) {
-                out.push_str(&block);
-            }
-            if let Some(line) = browser_checks_line(&e.browser_checks) {
-                out.push_str(&line);
-            }
             if let Some(line) = earlier_line(&e.earlier) {
                 out.push_str(&line);
             }
