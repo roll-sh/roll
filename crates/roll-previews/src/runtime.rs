@@ -1216,18 +1216,18 @@ impl Runtime {
     /// parent is roll's proxy ([`crate::engine::traces::PROXY_SPAN`]: the intake takes it off, so
     /// the service's span stays the trace's root). Its request line names it.
     fn trace_of(&self, preview: &str, req: &mut Request) -> Option<String> {
-        const TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
+        let traceparent = HeaderName::from_static("traceparent");
         if !self.store.row(preview).ok().and_then(|r| self.store.settings(&r.project_id).ok()).is_some_and(|s| s.traces) {
             return None;
         }
-        if let Some(named) = req.headers().get(TRACEPARENT).and_then(|v| v.to_str().ok()).and_then(crate::engine::traces::traceparent_trace) {
+        if let Some(named) = req.headers().get(&traceparent).and_then(|v| v.to_str().ok()).and_then(crate::engine::traces::traceparent_trace) {
             return Some(named);
         }
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).ok()?;
         let trace = hex::encode(id);
         let header = HeaderValue::from_str(&format!("00-{trace}-{}-01", crate::engine::traces::PROXY_SPAN)).ok()?;
-        req.headers_mut().insert(TRACEPARENT, header);
+        req.headers_mut().insert(traceparent, header);
         Some(trace)
     }
 
@@ -1235,11 +1235,9 @@ impl Runtime {
     /// own requests through roll in the last [`crate::notes::NOTE_REQUESTS_MS`] (the lines this
     /// node kept under their visit's id, newest first, at most [`crate::notes::NOTE_REQUESTS`]),
     /// kept for their note under a token ([`crate::Engine::keep_requests`]). From this page only
-    /// (its own origin); the lines themselves never go back to the page.
-    async fn own_requests(&self, preview: &str, guest: Option<&crate::store::LiveShare>, visitor: Option<&OwnVisit>, req: &Request) -> Response {
-        let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
-        let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
-        if origin.split_once("://").map(|(_, h)| h) != Some(host) {
+    /// (`own_origin`: its `Origin` is this host); the lines themselves never go back to the page.
+    async fn own_requests(&self, preview: &str, guest: Option<&crate::store::LiveShare>, visitor: Option<&OwnVisit>, own_origin: bool) -> Response {
+        if !own_origin {
             return (StatusCode::FORBIDDEN, "asked from the preview's own pages").into_response();
         }
         let Ok(now) = self.store.now_ms() else { return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response() };
@@ -3300,7 +3298,10 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
             Feedback::Guest(share) => Some(share.clone()),
             Feedback::Team(_) => None,
         };
-        return rt.own_requests(&preview, guest.as_ref(), own.as_ref(), &req).await;
+        let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+        let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
+        let own_origin = origin.split_once("://").map(|(_, h)| h) == Some(host);
+        return rt.own_requests(&preview, guest.as_ref(), own.as_ref(), own_origin).await;
     }
     if req.uri().path() == GUEST_NOTE_PATH
         && req.method() == axum::http::Method::POST
@@ -3311,6 +3312,7 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
     }
     let feedback = target.is_some() && req.method() == axum::http::Method::GET && is_page_load(&req);
     let (service, skew_cookie) = rt.skew(&preview, service, &mut req);
+    let own_name = own_cookie(&preview);
     let resp = match rt.cluster.get().cloned() {
         Some(cluster) => {
             let rt2 = rt.clone();
@@ -3327,7 +3329,7 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
     let mut resp = with_skew_cookie(resp, skew_cookie, rt.cfg.scheme == "https");
     // A visit that started with this page: its id, for the browser's session, on this host only.
     if let Some((id, _)) = started
-        && let Ok(v) = HeaderValue::from_str(&format!("{}={id}; Path=/; HttpOnly; SameSite=Lax{}", own_cookie(&preview), if rt.cfg.scheme == "https" { "; Secure" } else { "" }))
+        && let Ok(v) = HeaderValue::from_str(&format!("{}={id}; Path=/; HttpOnly; SameSite=Lax{}", own_name, if rt.cfg.scheme == "https" { "; Secure" } else { "" }))
     {
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
