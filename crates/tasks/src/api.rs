@@ -675,10 +675,62 @@ struct EventParams {
     name: Option<String>,
     cursor: Option<String>,
     limit: Option<usize>,
+    /// Read the event log forward after this sequence number, instead of listing newest first.
+    after: Option<u64>,
+    /// `1`: no events, only the log's newest cursor (a reader that starts from now).
+    latest: Option<u8>,
+    /// With `after`: wait up to this many seconds (at most 15) for an event before answering none.
+    wait: Option<u64>,
 }
 
+/// `GET /events`: events newest first (`name`, `cursor`, `limit`), or with `after` the event log
+/// read forward ([`events_after`]).
 async fn list_events(State(t): S, Query(p): Query<EventParams>) -> ApiResult {
+    if p.after.is_some() || p.latest.is_some() {
+        return events_after(&t, p).await;
+    }
+    if p.wait.is_some() {
+        return Err(TaskError::Invalid("wait goes with after".into()));
+    }
     ok(t.store.event_list(&EventQuery { name: p.name, cursor: p.cursor, limit: p.limit.unwrap_or(50) }).await.map_err(TaskError::from)?)
+}
+
+/// `GET /events?after=<seq>&limit=<n>`: the events stored after a cursor, oldest first, as
+/// `{ events: [{ seq, at, …the event }], next }`. Reading on from `next` each time sees every
+/// event exactly once (the store's promise: `Store::event_after`), `roll/function.*` included.
+/// `?latest=1` answers only the newest cursor. `wait` holds the answer until there is an event.
+async fn events_after(t: &Tasks, p: EventParams) -> ApiResult {
+    if p.name.is_some() || p.cursor.is_some() {
+        return Err(TaskError::Invalid("after reads every event in order: leave out name and cursor (they page newest first)".into()));
+    }
+    match (p.latest, p.after) {
+        (Some(1), None) => return ok(json!({ "events": [], "next": t.store.event_seq().await.map_err(TaskError::from)? })),
+        (Some(1), Some(_)) => return Err(TaskError::Invalid("latest=1 starts from now: leave out after".into())),
+        (Some(_), _) => return Err(TaskError::Invalid("latest is 1 or left out".into())),
+        (None, _) => {}
+    }
+    let after = p.after.unwrap_or(0);
+    let limit = p.limit.unwrap_or(100).clamp(1, 1000);
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(p.wait.unwrap_or(0).min(15));
+    let page = loop {
+        let page = t.store.event_after(after, limit).await.map_err(TaskError::from)?;
+        if !page.events.is_empty() || tokio::time::Instant::now() >= until {
+            break page;
+        }
+        // Any node may have stored the next one, so the store is asked again.
+        tokio::time::sleep_until((tokio::time::Instant::now() + std::time::Duration::from_millis(500)).min(until)).await;
+    };
+    let events: Vec<Value> = page
+        .events
+        .into_iter()
+        .map(|l| {
+            let mut e = serde_json::to_value(&l.event).unwrap_or_default();
+            e["seq"] = json!(l.seq);
+            e["at"] = json!(l.at);
+            e
+        })
+        .collect();
+    ok(json!({ "events": events, "next": page.next }))
 }
 
 async fn get_event(State(t): S, Path(id): Path<String>) -> ApiResult {

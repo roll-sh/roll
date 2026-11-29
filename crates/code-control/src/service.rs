@@ -1087,6 +1087,9 @@ impl Code {
     fn report_environment_with(&self, change_id: &str, preview: Option<&Preview>, teardown: Option<&str>) -> Result<()> {
         let Some((repo, mut promised, data)) = self.db.set_change_preview_promised(change_id, preview, teardown)? else { return Ok(()) };
         self.emit_kept(&mut promised, &repo, "preview", data);
+        if preview.and_then(|p| p.environment.as_ref()).and_then(|e| e.visual_review.as_ref()).is_some_and(|v| !v.pages.is_empty()) {
+            self.ai_on_preview(change_id);
+        }
         Ok(())
     }
 

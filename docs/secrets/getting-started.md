@@ -114,9 +114,10 @@ runs"](../secrets.md#where-it-runs).
 curl -fsSL https://roll.sh/install.sh | sh
 ```
 
-The script picks the build for your system, checks it against the release's `SHA256SUMS`, and puts
-`roll` in `~/.local/bin`. Set `ROLL_INSTALL_DIR` to put it somewhere else, or `ROLL_VERSION` to
-install one release. If `~/.local/bin` isn't on your `PATH`, the script tells you what to add.
+The script picks the build for your system from the newest release that isn't a prerelease, checks
+it against the release's `SHA256SUMS`, and puts `roll` in `~/.local/bin`. Set `ROLL_INSTALL_DIR` to
+put it somewhere else, or `ROLL_VERSION` to install one release (a prerelease too: the script says
+it is one). If `~/.local/bin` isn't on your `PATH`, the script tells you what to add.
 
 **Windows** (x86_64 and ARM64), in PowerShell:
 
@@ -210,6 +211,8 @@ roll run -- npm run dev
 ```
 
 `roll run` adds the environment's values to the command's environment. Nothing is written to disk.
+A value whose name would steer your machine's own programs (`PATH`, `NODE_OPTIONS`, `LD_PRELOAD`,
+`GIT_*`, `*_OPTS` and the like) is left out and named; `--allow NAME` sets one for that run.
 To restart the command when a value changes, add `--watch`:
 
 ```sh

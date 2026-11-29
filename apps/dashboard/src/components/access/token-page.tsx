@@ -316,7 +316,7 @@ function Requests({ id, events }: { id: string; events: AuditEvent[] | null }) {
     >
       {events === null ? (
         <div className="p-5">
-          <Connecting />
+          <Connecting shape="lines" />
         </div>
       ) : events.length === 0 ? (
         <p className="p-5 text-[12px] text-subtle">None yet.</p>

@@ -65,7 +65,8 @@ export function Launcher({
       container={container}
       backdropClassName={`${container ? "absolute" : "fixed"} inset-0 z-40 bg-black/25`}
       viewportClassName={`${container ? "absolute" : "fixed"} inset-0 z-50`}
-      className={`absolute w-[min(640px,calc(100%-24px))] rounded-2xl border border-line-2 bg-panel p-2 shadow-[0_24px_64px_-24px_rgb(0_0_0/0.7)] ${pos ? "" : "top-[min(14vh,120px)] left-1/2 -ml-[min(320px,calc(50%-12px))]"}`}
+      // One surface, the composer's own (T3's new thread, Linear's new issue): no card inside a card.
+      className={`absolute w-[min(640px,calc(100%-24px))] overflow-hidden rounded-2xl border border-outline bg-raised shadow-sheet inset-shadow-highlight ${pos ? "" : "top-[min(14vh,120px)] left-1/2 -ml-[min(320px,calc(50%-12px))]"}`}
       // Retargeted, it glides to the new point on the same curve.
       style={pos ? { left: pos.left, top: pos.top, transformOrigin: "24px 20px", transitionProperty: "scale, opacity, left, top" } : undefined}
     >
@@ -106,8 +107,9 @@ function LauncherBody({ project: wanted, machine: wantedMachine, onClose }: { pr
 
   return (
     <>
-        <div className="flex items-center gap-0.5 px-1 pb-2 text-[12px] text-subtle">
-          <DialogTitle className="pr-1.5 pl-1.5 text-[13px] font-semibold tracking-[-0.02em] text-fg">New agent</DialogTitle>
+        {/* The title, then where it runs; every row starts on the text's left edge (16px). */}
+        <div className="flex h-11 items-center gap-0.5 pr-2 pl-4 text-[12px] text-subtle">
+          <DialogTitle className="pr-2 text-[13px] font-semibold tracking-[-0.02em] text-fg">New agent</DialogTitle>
           {machines.length > 0 && (
             <>
               <Select
@@ -122,7 +124,7 @@ function LauncherBody({ project: wanted, machine: wantedMachine, onClose }: { pr
                 }}
                 options={machines.map((m) => ({ value: m.id, label: m.name, hint: m.online ? "online" : m.sandbox ? "asleep" : "offline", icon: <MachineIcon machine={m} className="size-3.5" /> }))}
               />
-              <span aria-hidden>/</span>
+              <span aria-hidden className="text-faint">/</span>
               <Select
                 label="Project"
                 variant="ghost"
@@ -138,12 +140,12 @@ function LauncherBody({ project: wanted, machine: wantedMachine, onClose }: { pr
               />
             </>
           )}
-          <button type="button" onClick={onClose} aria-label="Close (Esc)" title="Close (Esc)" className="ml-auto grid size-7 place-items-center rounded-md hover:bg-fg/[0.06] hover:text-fg">
-            <X className="size-4" />
+          <button type="button" onClick={onClose} aria-label="Close (Esc)" title="Close (Esc)" className="ml-auto grid size-7 shrink-0 place-items-center rounded-md hover:bg-fg/[0.06] hover:text-fg">
+            <X className="size-3.5" />
           </button>
         </div>
         {machines.length === 0 ? (
-          <div className="space-y-4 px-2 pt-2 pb-3 text-center">
+          <div className="space-y-4 px-4 pt-2 pb-4 text-center">
             <h3 className="text-[20px] leading-tight font-semibold tracking-[-0.045em]">Connect a machine first</h3>
             <p className="mx-auto max-w-md text-[13px] text-muted">Agents run on your own computer or on a sandbox roll hosts.</p>
             <AddMachinePaths
@@ -155,30 +157,36 @@ function LauncherBody({ project: wanted, machine: wantedMachine, onClose }: { pr
           </div>
         ) : machine && needsSetup(machine) ? (
           // Nothing could run the prompt there yet: the next step instead of a composer that fails.
-          <ProviderSetup machine={machine} className="mx-1" />
+          <ProviderSetup machine={machine} className="mx-3 mb-3" />
         ) : inProject && machine ? (
           <Composer
             key={inProject.id}
+            bare
             mode={{ kind: "new", project: inProject, machine }}
             onSubmit={(c, opts) => start(machine, { type: "thread.create", project: inProject.id, ...c }, undefined, opts?.open !== false)}
           />
         ) : (
-          <Offline machine={machine} onAdd={addProject} />
+          <div className="px-3 pb-3">
+            <Offline machine={machine} onAdd={addProject} />
+          </div>
         )}
         {inProject && machine && !needsSetup(machine) && (
           // Keys, for a keyboard: not on a touch screen.
-          <p className="flex flex-wrap gap-x-3 px-2 pt-2 text-[11px] text-subtle pointer-coarse:hidden">
-            <span>
-              <Kbd>Enter</Kbd> starts it
+          // A footer flush with the surface's bottom (Raycast's action bar), one line at every width.
+          <p className="flex h-9 items-center gap-4 overflow-hidden border-t border-line px-4 text-[11.5px] whitespace-nowrap text-subtle pointer-coarse:hidden">
+            <span className="flex items-center gap-1.5">
+              <Kbd>↵</Kbd> start
             </span>
-            <span>
-              <Kbd>⇧ Enter</Kbd> new line
+            <span className="flex items-center gap-1.5 max-sm:hidden">
+              <Kbd>⇧</Kbd>
+              <Kbd>↵</Kbd> new line
             </span>
-            <span>
-              <Kbd>⇧ Tab</Kbd> plan first
+            <span className="flex items-center gap-1.5 max-sm:hidden">
+              <Kbd>⇧</Kbd>
+              <Kbd>⇥</Kbd> plan first
             </span>
-            <span className="ml-auto">
-              <Kbd>Esc</Kbd> close
+            <span className="ml-auto flex items-center gap-1.5">
+              <Kbd>esc</Kbd> close
             </span>
           </p>
         )}
@@ -186,8 +194,9 @@ function LauncherBody({ project: wanted, machine: wantedMachine, onClose }: { pr
   );
 }
 
+/** One key: a square cap (wider for a word), the same height for every key. */
 function Kbd({ children }: { children: string }) {
-  return <kbd className="rounded border border-line px-1 font-sans text-[10.5px] text-muted">{children}</kbd>;
+  return <kbd className="inline-grid h-[18px] min-w-[18px] place-items-center rounded-[5px] border border-line-2 bg-fg/[0.03] px-1 font-sans text-[11px] leading-none text-muted">{children}</kbd>;
 }
 
 /** Online, but no provider installed or none logged in. */

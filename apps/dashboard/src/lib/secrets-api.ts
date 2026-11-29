@@ -12,6 +12,7 @@ import type { Grant } from "./access-api";
 import { withSession } from "./code-token";
 import { grantFor, tokenOf } from "./secrets-tokens";
 import { apiHeaders, onApiStatus, ROLL_API } from "./roll-api";
+import { startEarly, viaEarly } from "./prefetch";
 
 /** The API's shapes live in the `@roll/secrets` package, shared with services. */
 export type * from "@roll/secrets/types";
@@ -35,7 +36,22 @@ export class SecretsError extends Error {
 export const needsApproval = (e: unknown): e is SecretsError => e instanceof SecretsError && e.code === "approval_required";
 
 /** Like `call` in roll-api.ts, but keeps the error's `code`, which the approval flow needs. */
-async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
+/** Through `viaEarly` (lib/prefetch.ts), keyed by who's asking too: another token never takes an answer started for someone else. */
+function req<T>(method: string, path: string, body?: unknown): Promise<T> {
+  return viaEarly(method, earlyKey(path), () => send<T>(method, path, body));
+}
+
+const earlyKey = (path: string) => `${ROLL_API}${path}|${JSON.stringify(apiHeaders())}`;
+
+/** Start the reads a project's secrets page makes first (its route's `loader`: on hover, and as its navigation starts). */
+export function prefetchSecrets(project: string) {
+  const P = `/v1/secrets/projects/${enc(project)}`;
+  // Not instant: the secrets page doesn't poll, so a remembered answer would stay on screen.
+  for (const path of [P, `${P}/required`, `${P}/health`]) startEarly(earlyKey(path), () => send("GET", path, undefined, true), false);
+}
+
+// `quiet`: started early, so it never asks for sign-in itself.
+async function send<T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> {
   const res = await fetch(
     `${ROLL_API}${path}`,
     withSession({
@@ -45,7 +61,7 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
       cache: "no-store",
     }),
   );
-  onApiStatus(res.status);
+  if (!quiet) onApiStatus(res.status);
   const text = await res.text();
   let data: unknown = null;
   try {
