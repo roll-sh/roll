@@ -84,8 +84,16 @@ cmd_push() {
   # What's deployed, for GET /v1/info (and the footer): the commit and when it was made.
   local made
   made=$(git -C "$root" show -s --format=%cI "$tag" 2>/dev/null || true)
+  # The dashboard assets of the last builds, which open tabs still load (apps/dashboard/assets.mjs):
+  # the previous build's, carried forward in one image in the cache repository.
+  local history=()
+  if aws ecr describe-images --repository-name "${CACHE#*/}" --image-ids imageTag=dashboard-assets >/dev/null 2>&1; then
+    history=(--build-arg "DASHBOARD_ASSETS=$CACHE:dashboard-assets")
+  else
+    log "no dashboard-assets image yet: this build carries its own assets only"
+  fi
   log "building $REPO:$tag (linux/arm64)"
-  docker buildx build "${builder[@]}" "${jobs[@]}" --platform linux/arm64 \
+  docker buildx build "${builder[@]}" "${jobs[@]}" "${history[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" \
     --build-arg "ROLL_COMMIT=$tag" --build-arg "ROLL_COMMITTED_AT=$made" \
     --cache-from "type=registry,ref=$CACHE:main" \
@@ -101,6 +109,14 @@ cmd_push() {
     --label "org.opencontainers.image.revision=$tag" \
     -t "$REPO:fetch-$tag" --push "$root"
   log "pushed $REPO:fetch-$tag"
+  # The assets this image carries, for the next build to carry forward. Only after the image is
+  # pushed: a build that failed never drops the last builds' assets.
+  docker buildx build "${builder[@]}" "${jobs[@]}" "${history[@]}" --platform linux/arm64 \
+    -f "$root/deploy/cloud/Dockerfile" --target dashboard-assets \
+    --cache-from "type=registry,ref=$CACHE:main" \
+    --build-arg "ROLL_COMMIT=$tag" \
+    -t "$CACHE:dashboard-assets" --push "$root"
+  log "pushed $CACHE:dashboard-assets"
 }
 
 # ── waiting ──

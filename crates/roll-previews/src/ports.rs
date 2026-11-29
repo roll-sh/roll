@@ -601,6 +601,28 @@ pub trait Source: Send + Sync {
     async fn work_closed(&self, _change: &str, _number: u64) -> anyhow::Result<Option<String>> {
         Ok(None)
     }
+    /// [`Source::work_closed`] for many notes' items at once (`(change, number)`, answered in
+    /// that order): one batched read where the source has one (roll code's
+    /// `Code::works_closed_by_team`). Otherwise one by one, as here; an item that can't be read
+    /// counts as open.
+    async fn works_closed(&self, items: &[(String, u64)]) -> anyhow::Result<Vec<Option<String>>> {
+        let mut closed = Vec::new();
+        for (change, number) in items {
+            closed.push(match self.work_closed(change, *number).await {
+                Ok(what) => what,
+                Err(e) => {
+                    tracing::warn!(%change, number, error = %e, "previews: reading a note's work item");
+                    None
+                }
+            });
+        }
+        Ok(closed)
+    }
+    /// The work items the source said changed since this was last asked (roll code's `work`
+    /// events): only their notes are looked at until the next sweep.
+    fn work_changed(&self) -> WorkChanged {
+        WorkChanged::default()
+    }
     /// A comment on the change said by roll itself (no person): a note resolved by its fix.
     async fn say(&self, _change: &str, _body: &str) -> anyhow::Result<()> {
         Ok(())
@@ -635,6 +657,17 @@ pub trait Source: Send + Sync {
     }
     /// A receiver that fires when roll code changed something (a nudge to converge sooner).
     fn nudges(&self) -> Option<tokio::sync::broadcast::Receiver<()>>;
+}
+
+/// The work items a [`Source`] said changed ([`Source::work_changed`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkChanged {
+    /// Their numbers, in whichever repo: a note of another repo's item with the same number is
+    /// read too, and stays as it is.
+    pub numbers: Vec<u64>,
+    /// Some may have gone unheard (the feed lagged, or an event named no item): every note's
+    /// item is read.
+    pub missed: bool,
 }
 
 /// What a service should run. (No `Debug`: `vars` holds the branches' passwords.)

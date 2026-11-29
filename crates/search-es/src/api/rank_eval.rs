@@ -308,6 +308,11 @@ pub fn rank_eval(ctx: &Ctx) -> EsResult<Reply> {
             .map_err(|e| failed_field("rank_eval", "requests", failed_field("request", "request", e)))?;
         rated.push((rr, req));
     }
+    // A loopback remote's indices the caller may not read refuse the whole request, as its
+    // local indices' check does (each search checks them again when it runs).
+    for (_, req) in &rated {
+        crate::search::check_loopbacks(ctx, req)?;
+    }
     let mut details: Vec<(String, Value, f64)> = Vec::new();
     let mut failures: Vec<(String, Value)> = Vec::new();
     for (rr, req) in rated {

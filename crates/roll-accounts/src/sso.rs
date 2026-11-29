@@ -285,6 +285,13 @@ impl Accounts {
         }
     }
 
+    /// Whether `user` signs in only through SSO: their email's domain is a connection's that
+    /// enforces it, so every session of theirs is an SSO one.
+    pub(crate) fn sso_only(&self, user: &str) -> Result<bool> {
+        let email = self.db.read(|c| c.query_row("SELECT email FROM users WHERE id = ?", [user], |r| r.get::<_, String>(0)).optional())?;
+        Ok(email.map(|e| self.sso_for(&e)).transpose()?.flatten().is_some_and(|c| c.enforce))
+    }
+
     /// The same check for an address (an email code's start): the domain alone decides.
     pub(crate) fn sso_required_for(&self, email: &str) -> Result<Option<String>> {
         Ok(self.sso_for(email)?.filter(|c| c.enforce).map(|c| c.name))

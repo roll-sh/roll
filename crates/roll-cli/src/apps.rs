@@ -1325,15 +1325,16 @@ pub enum AppsCmd {
         force: bool,
     },
     /// Another platform's file as roll.toml's `[apps]` and `[databases]`: a Compose file,
-    /// render.yaml, fly.toml, railway.json or railway.toml, or Heroku's app.json (with the Procfile
-    /// beside it), each known by its name; printed with what isn't carried over, or appended to
-    /// ./roll.toml with `--write`; `roll up --all` applies it.
+    /// render.yaml, fly.toml, railway.json or railway.toml, Heroku's app.json (with the Procfile
+    /// beside it), or a Procfile alone (a service per process), each known by its name; printed
+    /// with what isn't carried over, or appended to ./roll.toml with `--write`; `roll up --all`
+    /// applies it.
     #[command(alias = "import-compose")]
     Import {
         /// The file (default: the one of those here).
         file: Option<PathBuf>,
         /// What it is, when its name doesn't say.
-        #[arg(long, value_parser = ["compose", "render", "fly", "railway", "heroku"])]
+        #[arg(long, value_parser = ["compose", "render", "fly", "railway", "heroku", "procfile"])]
         from: Option<String>,
         #[arg(long)]
         write: bool,
@@ -1426,10 +1427,20 @@ pub enum AppsCmd {
         remove: Option<String>,
     },
     /// The project's notification targets: list them, `--add <url>` (`--kind slack|discord|teams|googlechat|webhook`,
-    /// a webhook's secret printed once), or `--remove <id>`.
+    /// a webhook's secret printed once), `--chat <install> --channel <id>` (cards with buttons in
+    /// Slack or Discord, answered as the person who presses), or `--remove <id>`.
     Notifications {
         #[command(flatten)]
         target: Target,
+        /// One of roll code's chat installs (`chi_…`, the agents settings' Integrations) to post
+        /// the project's events through, as cards with Approve, Put live, Next step and Roll back
+        /// where a person can act. Yours to connect only as a person who administers the install
+        /// (the operator's token, or signed in): never a scoped token.
+        #[arg(long, value_name = "INSTALL", requires = "channel", conflicts_with_all = ["add", "remove", "edit", "email"])]
+        chat: Option<String>,
+        /// With `--chat`: the channel's id there (Slack: `C…`; Discord: its number).
+        #[arg(long, value_name = "ID", requires = "chat")]
+        channel: Option<String>,
         /// A webhook's, Slack's or Discord's URL; PagerDuty's integration key or Opsgenie's API key
         /// for those kinds (read from stdin when it's `-`, so it stays out of the shell's history).
         #[arg(long, conflicts_with = "remove")]
@@ -2376,7 +2387,7 @@ fn parse_env(text: &str) -> (Vec<(String, String)>, Vec<usize>) {
 }
 
 /// The files `roll apps import` knows by name, and what each is.
-const IMPORTABLE: [(&str, &str); 9] = [
+const IMPORTABLE: [(&str, &str); 10] = [
     ("compose.yaml", "compose"),
     ("compose.yml", "compose"),
     ("docker-compose.yml", "compose"),
@@ -2386,6 +2397,8 @@ const IMPORTABLE: [(&str, &str); 9] = [
     ("railway.json", "railway"),
     ("railway.toml", "railway"),
     ("app.json", "heroku"),
+    // Last: read alone only when none of the others is here (app.json reads it beside itself).
+    ("Procfile", "procfile"),
 ];
 
 /// What a file is, by its name.
@@ -5336,10 +5349,15 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             let path = match file {
                 Some(f) => f,
                 None => {
-                    let here: Vec<PathBuf> = IMPORTABLE.iter().map(|(n, _)| PathBuf::from(n)).filter(|p| p.exists()).collect();
+                    let mut here: Vec<PathBuf> = IMPORTABLE.iter().map(|(n, _)| PathBuf::from(n)).filter(|p| p.exists()).collect();
+                    // A Procfile beside another platform's file is that platform's to read (or
+                    // a leftover): it's the import only when it's alone.
+                    if here.len() > 1 {
+                        here.retain(|p| p != Path::new("Procfile"));
+                    }
                     match here.as_slice() {
                         [one] => one.clone(),
-                        [] => bail!("no compose.yaml, render.yaml, fly.toml, railway.json or app.json here: name the file"),
+                        [] => bail!("no compose.yaml, render.yaml, fly.toml, railway.json, app.json or Procfile here: name the file"),
                         many => bail!("{} are here: name the one to import", many.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")),
                     }
                 }
@@ -5354,6 +5372,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 "render" => apps_build::imports::render_to_toml(&text)?,
                 "fly" => apps_build::imports::fly_to_toml(&text)?,
                 "railway" => apps_build::imports::railway_to_toml(&text)?,
+                "procfile" => apps_build::imports::procfile_to_toml(&text)?,
                 _ => {
                     let procfile = std::fs::read_to_string(path.with_file_name("Procfile")).ok();
                     apps_build::imports::heroku_to_toml(&text, procfile.as_deref())?
@@ -5610,16 +5629,31 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 v
             }
         }
-        AppsCmd::Notifications { target, add, kind, region, events, only_env, only_service, previews, every_env, every_service, remove, test, edit, deliveries, redeliver, email, escalate_after, escalate_to, no_escalate } => {
-            if add.is_none() && edit.is_none() && !email && (events.is_some() || !only_env.is_empty() || !only_service.is_empty() || previews.is_some() || escalate_after.is_some()) {
-                bail!("--events, --only-env, --only-service, --previews and --escalate-after go with --add, --email or --edit");
+        AppsCmd::Notifications { target, chat, channel, add, kind, region, events, only_env, only_service, previews, every_env, every_service, remove, test, edit, deliveries, redeliver, email, escalate_after, escalate_to, no_escalate } => {
+            if add.is_none() && edit.is_none() && !email && chat.is_none() && (events.is_some() || !only_env.is_empty() || !only_service.is_empty() || previews.is_some() || escalate_after.is_some()) {
+                bail!("--events, --only-env, --only-service, --previews and --escalate-after go with --add, --chat, --email or --edit");
             }
             let escalate = escalate_after.zip(escalate_to).map(|(after_min, to)| json!({ "after_min": after_min, "to": to }));
             let (add, kind) = if email { (Some(String::new()), "email".to_string()) } else { (add, kind) };
             let svc = service(api, &target).await?;
             let path = format!("/v1/apps/projects/{}/notifications", enc(&s(&svc["project"])));
             let events: Option<Vec<String>> = events.map(|e| e.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
-            if let Some(id) = edit {
+            if let Some(install) = chat {
+                let mut body = json!({ "install": install, "channel": channel, "environments": only_env, "services": only_service, "previews": previews.unwrap_or(false) });
+                if let Some(e) = events {
+                    body["events"] = json!(e);
+                }
+                if let Some(e) = escalate {
+                    body["escalate"] = e;
+                }
+                let t = api.post(&format!("/v1/apps/projects/{}/chat", enc(&s(&svc["project"]))), body).await?;
+                if !json_out {
+                    println!("{}  {} {}  events {}", s(&t["id"]), s(&t["kind"]), s(&t["host"]), t["events"]);
+                    eprintln!("a press there acts as the person who pressed: each links their roll account once, from the link roll gives them in chat");
+                    return Ok(());
+                }
+                t
+            } else if let Some(id) = edit {
                 let mut body = serde_json::Map::new();
                 if let Some(e) = events {
                     body.insert("events".into(), json!(e));
@@ -6600,6 +6634,7 @@ mod tests {
         use std::path::Path;
         assert_eq!(super::import_kind(Path::new("deploy/render.yaml")), Some("render"));
         assert_eq!(super::import_kind(Path::new("app.json")), Some("heroku"));
+        assert_eq!(super::import_kind(Path::new("Procfile")), Some("procfile"));
         assert_eq!(super::import_kind(Path::new("package.json")), None);
         assert_eq!(super::metric_alert("queue_depth>1000 for 5m sum").unwrap(), serde_json::json!({ "name": "queue_depth", "above": 1000.0, "minutes": 5, "sum": true }));
         assert_eq!(super::metric_alert("workers<1").unwrap(), serde_json::json!({ "name": "workers", "below": 1.0 }));

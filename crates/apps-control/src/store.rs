@@ -593,6 +593,30 @@ CREATE TABLE IF NOT EXISTS apps_alerts (
     escalated_at INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS apps_alerts_key ON apps_alerts (alert_key, closed_at);
+-- An event posted as a card to a `chat` target (docs/apps/README.md, Answering from Slack or
+-- Discord): one per target and event, so a delivery tried again posts nothing twice, and a press
+-- finds what it answers.
+CREATE TABLE IF NOT EXISTS chat_cards (
+    id TEXT PRIMARY KEY,
+    target TEXT NOT NULL,
+    event INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    deployment TEXT,
+    title TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    -- The posted message's id ('' until it's posted).
+    message TEXT NOT NULL,
+    -- The share a `rollout.waiting` card's rollout was held at: its buttons answer that step only.
+    share INTEGER,
+    -- open | answering (the press `claim` holds it, since `claimed_at`) | done
+    state TEXT NOT NULL,
+    claim TEXT,
+    claimed_at INTEGER,
+    created_at INTEGER NOT NULL,
+    UNIQUE (target, event)
+);
 CREATE INDEX IF NOT EXISTS apps_alerts_project ON apps_alerts (project, closed_at, seq);
 -- An alert sent to a target that escalates: due at `due_at`, then `sent` (claimed once) or
 -- `dropped` (acknowledged or closed first).
@@ -1491,6 +1515,10 @@ impl Store {
         db.add_column("notify_targets", "previews", "INTEGER NOT NULL DEFAULT 1")?;
         db.add_column("notify_targets", "escalate", "TEXT")?;
         db.add_column("notify_deliveries", "escalated", "INTEGER NOT NULL DEFAULT 0")?;
+        // A card's step and the press that holds it (a database made before cards were claimed).
+        db.add_column("chat_cards", "share", "INTEGER")?;
+        db.add_column("chat_cards", "claim", "TEXT")?;
+        db.add_column("chat_cards", "claimed_at", "INTEGER")?;
         // An event is delivered to a target once, and once more escalated (its "Escalated:" copy
         // to a target that also got it first-hand).
         db.migrate("apps:notify_once_escalated", |c| {
@@ -2358,6 +2386,49 @@ impl Store {
         self.targets(project)?.into_iter().find(|t| t.id == id).ok_or_else(|| Error::NotFound(format!("no notification target {id}")))
     }
 
+    /// The card of `event` at `target`: made (unposted) the first time, the same one after.
+    #[allow(clippy::too_many_arguments)]
+    pub fn chat_card_for(&self, target: &str, event: i64, kind: &str, service: &str, env: &str, deployment: Option<&str>, share: Option<i64>, title: &str, detail: &str) -> Result<ChatCardRow> {
+        let (id, now) = (new_id("crd"), self.now()?);
+        self.db.execute(
+            "INSERT INTO chat_cards (id, target, event, kind, service, env, deployment, share, title, detail, message, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'open', ?) ON CONFLICT (target, event) DO NOTHING",
+            params![id, target, event, kind, service, env, deployment, share, title, detail, now],
+        )?;
+        // Cards are kept two weeks: what one could still answer has long gone live or been replaced.
+        self.db.execute("DELETE FROM chat_cards WHERE created_at < ?", [now - CHAT_CARD_KEPT_MS])?;
+        self.db.query(&format!("SELECT {CHAT_CARD_COLS} FROM chat_cards WHERE target = ? AND event = ?"), params![target, event], chat_card_row)?.pop().ok_or_else(|| Error::Internal("the card wasn't kept".into()))
+    }
+
+    pub fn chat_card(&self, id: &str) -> Result<Option<ChatCardRow>> {
+        Ok(self.db.query(&format!("SELECT {CHAT_CARD_COLS} FROM chat_cards WHERE id = ?"), [id], chat_card_row)?.pop())
+    }
+
+    /// A card's posted message.
+    pub fn set_chat_card_message(&self, id: &str, message: &str) -> Result<()> {
+        self.db.execute("UPDATE chat_cards SET message = ? WHERE id = ?", params![message, id])?;
+        Ok(())
+    }
+
+    /// One press takes a card (one statement: of two presses at once, one gets it): an open one,
+    /// or one whose press never said how it ended in `hold_ms`. The claim, for
+    /// [`Store::release_chat_card`]; `None`: answered already, or another press holds it.
+    pub fn claim_chat_card(&self, id: &str, hold_ms: i64) -> Result<Option<String>> {
+        let (claim, now) = (new_id("clm"), self.now()?);
+        // (Its own claim matches too: the statement run again takes nothing from itself.)
+        let taken = self.db.execute(
+            "UPDATE chat_cards SET state = 'answering', claim = ?, claimed_at = ? WHERE id = ? AND (state = 'open' OR (state = 'answering' AND (claimed_at < ? OR claim = ?)))",
+            params![claim, now, id, now - hold_ms, claim],
+        )?;
+        Ok((taken > 0).then_some(claim))
+    }
+
+    /// The press that holds `claim` ended: the card is answered (`done`), or takes presses again.
+    /// Only its own claim: a press that outlived it changes nothing of the next one's.
+    pub fn release_chat_card(&self, id: &str, claim: &str, done: bool) -> Result<()> {
+        self.db.execute("UPDATE chat_cards SET state = ?, claim = NULL, claimed_at = NULL WHERE id = ? AND state = 'answering' AND claim = ?", params![if done { "done" } else { "open" }, id, claim])?;
+        Ok(())
+    }
+
     pub fn targets(&self, project: &str) -> Result<Vec<NotifyTarget>> {
         Ok(self.db.query(&format!("SELECT {TARGET_COLS} FROM notify_targets WHERE project = ? ORDER BY created_at"), [project], target_row)?)
     }
@@ -2382,6 +2453,7 @@ impl Store {
                 return Err(Error::NotFound(format!("no notification target {id}")));
             }
             c.execute("DELETE FROM notify_deliveries WHERE target = ?", [id])?;
+            c.execute("DELETE FROM chat_cards WHERE target = ?", [id])?;
             c.execute("DELETE FROM alert_escalations WHERE target = ? AND state = 'waiting'", [id])?;
             // Who escalated to it escalates nowhere now (an edit can't name a gone target).
             let escalating: Vec<(String, String)> = c.query("SELECT id, escalate FROM notify_targets WHERE project = ? AND escalate IS NOT NULL", [project], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -6257,6 +6329,32 @@ pub struct OpenedDrain {
     pub url: String,
     pub secret: String,
     pub headers: Vec<(String, String)>,
+}
+
+/// An event's card at a `chat` target.
+#[derive(Clone, Debug)]
+pub struct ChatCardRow {
+    pub id: String,
+    pub target: String,
+    pub kind: String,
+    pub service: String,
+    pub env: String,
+    pub deployment: Option<String>,
+    /// The share its rollout was held at (`rollout.waiting`).
+    pub share: Option<i64>,
+    pub title: String,
+    pub detail: String,
+    pub message: String,
+    pub done: bool,
+}
+
+/// How long a card is kept (and answers presses).
+const CHAT_CARD_KEPT_MS: i64 = 14 * 86_400_000;
+
+const CHAT_CARD_COLS: &str = "id, target, kind, service, env, deployment, share, title, detail, message, state";
+
+fn chat_card_row(r: &code_sql::Row<'_>) -> code_sql::Result<ChatCardRow> {
+    Ok(ChatCardRow { id: r.get(0)?, target: r.get(1)?, kind: r.get(2)?, service: r.get(3)?, env: r.get(4)?, deployment: r.get(5)?, share: r.get(6)?, title: r.get(7)?, detail: r.get(8)?, message: r.get(9)?, done: r.get::<_, String>(10)? == "done" })
 }
 
 /// What a target follows ([`NotifyTarget::follows`]), and where it escalates.

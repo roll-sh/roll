@@ -1101,7 +1101,8 @@ fn apps_git_login_action(b: &Value) -> Action {
 fn apps_notification_action(b: &Value) -> Action {
     match b["kind"].as_str() {
         // Nothing comes back from these (an on-call key was the caller's to begin with).
-        Some("slack" | "discord" | "teams" | "googlechat" | "email" | "pagerduty" | "opsgenie") => Action::Write,
+        // (`chat` is refused here: its own route makes one.)
+        Some("slack" | "discord" | "teams" | "googlechat" | "email" | "pagerduty" | "opsgenie" | "chat") => Action::Write,
         _ => Action::Reveal,
     }
 }
@@ -1935,6 +1936,9 @@ static ROWS: &[Row] = &[
     // An edit can send a webhook more (events, environments, services): reveal, as a drain's edit is.
     row("PATCH", "/v1/apps/projects/{project}/notifications/{nid}", "apps", REVEAL, one(&["project"], "project")),
     row("POST", "/v1/apps/projects/{project}/notifications/{nid}/test", "apps", W, one(&["project"], "project")),
+    // A chat install posting the project's events with buttons people answer as themselves: admin,
+    // and a person's call besides (roll apps refuses a token: who administers the install is asked).
+    row("POST", "/v1/apps/projects/{project}/chat", "apps", ADMIN, one(&["project"], "project")),
     row("GET", "/v1/apps/projects/{project}/notifications/{nid}/deliveries", "apps", R, one(&["project"], "project")),
     row("POST", "/v1/apps/projects/{project}/notifications/{nid}/deliveries/{did}/redeliver", "apps", W, one(&["project"], "project")),
     // A project's open alerts, and acknowledging one (it stops its escalation): read and write.

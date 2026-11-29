@@ -11,9 +11,10 @@ export function FindKey() {
   const [open, setOpen] = useState(false);
   return (
     <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger className="flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] text-muted transition-colors hover:bg-white/[0.05] hover:text-fg" title="Find a key in every project">
+      <PopoverTrigger className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] whitespace-nowrap text-muted transition-colors hover:bg-white/[0.05] hover:text-fg" title="Find a key in every project" aria-label="Find a key">
         <Search className="size-3.5" />
-        <span className="max-md:hidden">Find a key</span>
+        {/* The label only where the header has room beside the project's tabs. */}
+        <span className="max-xl:hidden">Find a key</span>
       </PopoverTrigger>
       <PopoverPopup align="end" className="w-[min(30rem,calc(100vw-2rem))] flex-col p-2">
         {open && <Finder onPick={() => setOpen(false)} />}

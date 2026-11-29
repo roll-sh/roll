@@ -153,6 +153,35 @@ asks for them.
   - The panel now shows only when nothing has loaded yet (`offline && <nothing>`, as the queues
     pages already did).
 
+- A page that breaks is roll's own page, not TanStack's "Something went wrong!" with a raw red box
+  (seen on roll.sh/dashboard/code during a deploy, 2026-11-29; `components/error-page.tsx`):
+  - The sidebar and the header stay; only the content area says "This page didn't load", with
+    Try again (`router.invalidate()`) and Reload. Every Horizon mark shows `error` while it's up
+    (`MarkStateProvider`). What the error said, the page and the first lines of its stack are
+    folded under Details, with Copy for a bug report.
+  - Two places catch: `ContentBoundary` around the content inside `AppShell` (a page's own render),
+    and `RouteError`, the router's `defaultErrorComponent` (a loader that threw, or a route's code
+    that didn't arrive). The route one draws the frame itself (`InFrame`), loaded lazily so it
+    costs public pages nothing; if even that code won't load, the page stands alone.
+  - The agents surface loads on demand, from the header, outside `ContentBoundary`. If its code
+    doesn't arrive, the popup says so in its own place ("The agents didn't load…", Reload) and the
+    page under it stays. Before, the failure reached the route's error page. The sealing crypto
+    (`agents-seal.ts`) loads on demand too, but it fails as a rejected promise that its callers
+    already show as an error, so it needs nothing more.
+  - The crumb names the page that broke ("Code", "Project"), from the route's own head, which is in
+    the route tree rather than the code that didn't arrive.
+  - Off `/dashboard` (a repo, a share, sign-in), the error page sits under the public header and
+    above its footer, as those pages' 404 does.
+  - A dashboard path that leads nowhere says "Nothing rolls here" in the frame too, with Home.
+    Public pages keep their 404.
+  - The deploy case: TanStack Router already reloads once when a route's code is missing, but its
+    guard is per error message for the whole tab session, and Safari's message ("Importing a
+    module script failed.") names no file, so after one deploy Safari never reloads again. The
+    deploy thread's `lib/stale-build.ts` (#1385) reloads once a minute at most. This page is what
+    shows when that reload didn't help: it says roll was probably updated since the tab opened, or
+    the connection dropped, and offers only Reload (the browser remembers a module that failed, so
+    Try again in the same tab can't work).
+
 ### Keeping it that way
 
 Decided 2026-11-29: a ratchet, not a rule for everyone at once. `src/lib/loading-lines.test.ts`
@@ -207,6 +236,9 @@ and the sidebar's running agents render.
   column), full width. Cards are tapped to open, never dragged, so the finger scrolls the list. At
   their desktop positions they sat half off a 390 px screen, and dragging fought scrolling. The link
   lines and the previews overlay are canvas-only.
+- **The secrets page's views are one select** below `md`: Overview, each environment (with its
+  count), then the project's views (Health with what's to fix). The bar ran off the right edge
+  with no sign of the rest.
 
 ## Keys (`components/go-keys.tsx`)
 
@@ -259,8 +291,22 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The secrets page's tabs on a phone:** the environment and view tabs run off the right edge
-   with no sign there are more. Show the overflow, as the project tabs do with one select.
+1. **The deploy reload lands on the page being left.** `lib/stale-build.ts` reloads on
+   `vite:preloadError`, which fires before the navigation commits, so the tab reloads the old page
+   and the person clicks again. Told the deploy thread (2026-11-29); if it stays, reload to the
+   destination's href instead.
+2. **Errors that reach someone.** The page's Copy is the only report today. A client error log
+   needs a rolld route and an access catalogue row, so it needs another thread.
+
+Looked at and fixed at first run (a fresh rolld with nothing made, every list page, desktop and
+phone): every product page already has an empty state with a first action. The account page,
+signed out, was one grey line with nothing to press; it now says what it's for and offers Sign in,
+back to the account after (#1396).
+
+Looked at and fixed at tablet width (820 px and 1024 px, every page): the project's header cut off
+Add and the gear. The six project tabs and the header's buttons only fit side by side from 1280
+px, so the tabs are one select below `xl` (it was `md`). "Find a key" wrapped onto two lines; it's
+an icon below `xl` now, kept on one line.
 
 Looked at and fixed at phone width (390 px, every page, dark): MCP and access → New token opened
 scrolled to its Name field, its `autoFocus` hid the heading and "What it may do" (at 1280 px too).

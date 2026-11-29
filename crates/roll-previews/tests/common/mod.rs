@@ -35,6 +35,8 @@ pub struct FakeCode {
     pub works: Mutex<Vec<MadeWork>>,
     /// Work items closed by the team, by number: what closed.
     pub closed: Mutex<HashMap<u64, String>>,
+    /// The work items roll code's events named since the engine last asked.
+    pub changed: Mutex<roll_previews::ports::WorkChanged>,
     /// Comments roll itself said on changes: (change, body).
     pub said: Mutex<Vec<(String, String)>>,
     /// The `health` path every service says it has.
@@ -110,6 +112,9 @@ impl Source for FakeCode {
     }
     async fn work_closed(&self, _change: &str, number: u64) -> anyhow::Result<Option<String>> {
         Ok(self.closed.lock().get(&number).cloned())
+    }
+    fn work_changed(&self) -> roll_previews::ports::WorkChanged {
+        std::mem::take(&mut *self.changed.lock())
     }
     async fn say(&self, change: &str, body: &str) -> anyhow::Result<()> {
         self.said.lock().push((change.into(), body.into()));

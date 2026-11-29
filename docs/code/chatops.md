@@ -6,7 +6,7 @@ when someone types `/roll`" is an automation the owner can read and change, not 
 
 Code: `crates/code-chat` (the platforms' wire: signatures, OAuth, Web API clients, payload parsing,
 Block Kit and Discord components; no roll types) and `crates/code-control/src/chatops/` (installs,
-the durable action queue, bindings, triggers, steps, routes). GitHub's side reuses the App in
+the durable action queue, bindings, triggers, steps, routes, other products' cards). GitHub's side reuses the App in
 `crates/code-github` and `crates/code-control/src/github/`.
 
 ## The key flow
@@ -109,6 +109,57 @@ so a retried action sends the same command once.
   for exactly the request's decisions (Approve, Approve for session, Decline, Stop). Questions
   become selects (multi-selects when `multi`) or free-text inputs, plus Submit. Discord sends one
   component per interaction, so its picks are remembered until Submit.
+
+## Other products' cards
+
+Another product of roll's can post a card with buttons through an install and get the presses
+back (`chatops/product.rs`): roll apps does, for deployments waiting to go live, held rollouts and
+crash loops (docs/apps/README.md, "Answering from Slack or Discord"). roll code knows nothing of
+what a button does: it carries the product's value (`p:<product>:<value>`, at most 100 bytes) and
+hands a press to the hook the host set (`Code::on_product_press`).
+
+- **A press** is verified, recorded and handled like every action. It counts only from the
+  install's members (as above), and only once the member's chat identity is linked to a roll
+  account.
+- **Linking** is the person's own. A member roll doesn't know yet is answered, alone (Slack: an
+  ephemeral message; Discord: the interaction's ephemeral answer), with a link that works once, for
+  fifteen minutes (`chat_link_codes`, only its hash kept; a new one replaces the last). It opens
+  `{web}/dashboard/chat-link?code=…`, which names the workspace and the chat user it would tie to
+  the signed-in account before they confirm (`GET /v1/code/chat/link-codes/{code}`, then `POST
+  /v1/code/chat/links`): a link someone else sent ties nothing unseen. A session only, never a
+  token (a leaked one would tie an attacker's chat user to the account for good; a session's own
+  grant, `GrantKind::Session`, is the person). The owner who
+  manages the install can't name who a chat user is: whoever could might press as someone else.
+  A person sees and removes their links on the same page (`GET`, `DELETE /v1/code/chat/links`);
+  removing the install, or taking the member off it, ends their presses too.
+- **A link is a standing credential**: whoever uses that chat user acts as the account until it's
+  unlinked. So making one takes what making a roll token does, and tells the account:
+  - a session that proved who it is in the last two hours (sudo mode, docs/accounts.md): 403
+    `{code: "reauth_required"}` otherwise, which the dashboard answers with "Confirm it's you" and
+    runs once more (`withReauth`). A stolen cookie, or a moment at someone's unlocked browser,
+    links nothing. Without accounts (`Code::set_chat_accounts` unset) nothing links at all;
+  - one chat user an install for an account (`chat_people`'s unique `(install_id, account)`): a
+    second is a 409 until the first is unlinked, and the confirm page says so before they try
+    (`linked` on the code's preview);
+  - mail to the account (`Sessions::tell`: the chat user, the workspace, where to unlink it), and
+    to the account that chat user was linked to before, when it was someone else's;
+  - an entry in roll's audit log and the person's own security log (`chat.link`, `chat.unlink`,
+    product `accounts`): the link, the install, the platform, the workspace and the chat user.
+  Slack's profile email isn't compared with the account's: reading it needs the
+  `users:read.email` scope, which installs don't have.
+- **The product** gets the press with the person's account (`usr_…`), the install it came from,
+  the chat user's id and how the platform names them, and acts as that person: roll apps calls its
+  own route through rolld's gate with `roll_auth::ActAsPerson`, so what the person may do signed
+  in, as they are now, is what the press may do. An admin's press acts as the operator, as an
+  admin's session does: whatever an admin may do signed in, on any project, not only what the
+  card is about. The product records who pressed with the install and the chat user (roll apps:
+  `audit.chat.pressed`). What it returns is told to the person who pressed, alone (Slack: an
+  ephemeral message; Discord, where the press was acknowledged already: a follow-up through the
+  interaction's token, `POST /webhooks/{application}/{token}` with `flags: 64`); a failure it
+  calls transient is tried again as any action is, so a product never calls one once it acted
+  (roll apps takes its card first and never repeats a call whose end it doesn't know).
+- Access approvals (docs/permissions.md, "Approvals in chat") are older and stay as they are: the
+  operator names their approvers and, for those who have one, their accounts.
 
 ## Triggers
 
