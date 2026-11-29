@@ -4,7 +4,7 @@ import { useSession } from "@/lib/accounts-api";
 import { ROLES, workspaceApi, type Invite, type Member, type Role, type RoleRules, type WorkspaceProject } from "@/lib/workspace-api";
 import { secretsApi } from "@/lib/secrets-api";
 import { controlsFor, describeEnvironments, developerReach, grantable, manages, parseEnvironments, type ReachedEnvironment } from "@/lib/workspace-members";
-import { btn, danger, ErrorNote, input, panel, primary, useCopy } from "../ui";
+import { btn, Connecting, danger, ErrorNote, input, panel, primary, useCopy } from "../ui";
 import { ProjectGroups } from "./groups";
 
 const ROLE_NOTE: Record<Role, string> = {
@@ -126,7 +126,7 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
           <span className="w-16" />
         </div>
         {members === null ? (
-          <div className="shimmer px-4 py-6 text-[13px] text-muted">Loading members…</div>
+          <div className="px-4 py-6 text-[13px] text-muted"><Connecting shape="lines" rows={2} label="Loading members…" /></div>
         ) : members.length === 0 ? (
           <div className="px-4 py-6 text-[13px] text-muted">No members yet. {manages(me) ? "Invite someone to share this project." : ""}</div>
         ) : (

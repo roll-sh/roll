@@ -256,6 +256,27 @@ const PROMPTS: &[Prompt] = &[
             )
         },
     },    Prompt {
+        name: "debug_failed_run",
+        title: "Debug a failed background run",
+        description: "Why a roll tasks run failed: the step that failed and its error, the event that started it, whether it's one run or a pattern, then a fix and a rerun (asking first).",
+        args: &[Arg { name: "run", description: "The run (run_…), if you know which (else the latest failed ones are looked at)", required: false }],
+        needs: &["tasks_get_run", "tasks_list_runs", "tasks_get_event", "tasks_get_function", "tasks_rerun"],
+        text: |a| {
+            format!(
+                "A roll tasks run failed; it's {} (empty: start with tasks_list_runs with status failed and take the \
+                 newest). tasks_get_run says which step failed, its error and its attempts, and the calls it made \
+                 (messages, with their answers); tasks_get_event on the event that started it shows the data it was \
+                 given. tasks_get_function for the function's retries, concurrency and triggers. Then tasks_list_runs \
+                 with its function and status failed: one run, or a pattern since some time (if its app runs on roll \
+                 apps, compare with apps_list_deploys, if you have it). Tell me the most likely cause with the \
+                 evidence: a step's own error, the event's data, a timeout, or retries running out. Once the cause is \
+                 fixed, offer tasks_rerun: it runs the same input again. Don't rerun without asking me. To hear of the \
+                 next one as it happens, subscribe to the tasks.event feed with kinds roll/function.failed.",
+                a("run")
+            )
+        },
+    },
+    Prompt {
         name: "hand_to_agent",
         title: "Hand a problem to a coding agent",
         description: "Turn a problem (an error, a slow query, a bug you describe) into a work item, hand it to a coding agent on one of your machines, and bring its change back for review before the merge queue.",

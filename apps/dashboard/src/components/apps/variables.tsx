@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { appsApi, describePending, parseEnv, toEnv, VARIABLE_NAME, type Environment, type Link, type LinkKind, type VariableSource, type Variables } from "@/lib/apps-api";
 import { KIND_LABEL, resourceKey, type ResourceView } from "@/lib/workspace-resources";
 import { useWorkspace } from "@/lib/workspace-store";
-import { btn, input, panel, primary } from "../ui";
+import { btn, Connecting, input, panel, primary } from "../ui";
 import { looksSecret } from "@/lib/secret-names";
 import { needsApproval, secretsApi } from "@/lib/secrets-api";
 import type { RefCatalog } from "@/lib/var-refs";
@@ -282,7 +282,7 @@ export function VariablesTab({
           </div>
         )}
         {error && <p className="px-5 py-4 text-[13px] text-danger">{error}</p>}
-        {!vars && !error && <p className="px-5 py-4 text-[13px] text-subtle"><span className="shimmer">Loading…</span></p>}
+        {!vars && !error && <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>}
         {vars && raw && rawParsed && (
           <div className="rise space-y-2 px-5 py-4">
             <textarea

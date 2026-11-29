@@ -1,6 +1,7 @@
 /** Client for the rolld control-plane API (Postgres: crates/pg-control/src/api.rs; streams: crates/stream-broker/src/http; Redis: redis-api.ts). */
 
 import { operatorHeaders, requestSignIn, withSession } from "./code-token";
+import { startEarly, viaEarly } from "./prefetch";
 import { withReauth } from "./reauth";
 
 /** The API as browsers reach it (`VITE_ROLL_API`, built in), and the server's default. */
@@ -111,22 +112,51 @@ export class ApiError extends Error {
   }
 }
 
-/** A product API call; sudo mode's refusal asks the person to confirm, then runs it once more. */
+/**
+ * A product API call; sudo mode's refusal asks the person to confirm, then runs it once more. A GET
+ * a route started early (`prefetch`) is taken instead of asked again; any write drops those.
+ */
 export function call<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
-  return withReauth(() => callOnce<T>(method, path, body, headers));
+  const fresh = () => withReauth(() => callOnce<T>(method, path, body, headers));
+  // A GET with headers of its own isn't the one a route started.
+  return headers && method === "GET" ? fresh() : viaEarly(method, `${ROLL_API}${path}`, fresh);
 }
 
-async function callOnce<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
-  const res = await fetch(
-    `${ROLL_API}${path}`,
-    withSession({
-      method,
-      headers: headers ? { ...apiHeaders(body), ...headers } : apiHeaders(body),
-      body: body === undefined ? undefined : JSON.stringify(body),
-      cache: "no-store",
-    }),
-  );
-  onApiStatus(res.status);
+/** Start the GETs a page will make (a route's `loader`: on hover, and as its navigation starts).
+ *  The page polls, so a revisit shows its last answer at once (lib/prefetch.ts). */
+export function prefetch(...paths: string[]) {
+  for (const path of paths) startEarly(`${ROLL_API}${path}`, () => callOnce("GET", path, undefined, undefined, true));
+}
+
+/** `prefetch` for a page that reads once: never a remembered answer, which would stay on screen. */
+export function prefetchOnce(...paths: string[]) {
+  for (const path of paths) startEarly(`${ROLL_API}${path}`, () => callOnce("GET", path, undefined, undefined, true), false);
+}
+
+/** rolld couldn't be reached at all (not running, the network, CORS): the browser's own words
+ *  ("Failed to fetch", "Load failed") said as what they mean. A `TypeError`, as fetch's is. */
+export class Unreachable extends TypeError {
+  constructor() {
+    super(`Can't reach rolld at ${ROLL_API}. Is it running?`);
+  }
+}
+
+async function callOnce<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>, quiet = false): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(
+      `${ROLL_API}${path}`,
+      withSession({
+        method,
+        headers: headers ? { ...apiHeaders(body), ...headers } : apiHeaders(body),
+        body: body === undefined ? undefined : JSON.stringify(body),
+        cache: "no-store",
+      }),
+    );
+  } catch (e) {
+    throw e instanceof TypeError ? new Unreachable() : e;
+  }
+  if (!quiet) onApiStatus(res.status);
   const text = await res.text();
   let data = null;
   try {

@@ -188,6 +188,16 @@ impl Store for Crashy {
         self.inner.event_list(q).await
     }
 
+    async fn event_after(&self, after: u64, limit: usize) -> Result<EventsAfter> {
+        self.alive()?;
+        self.inner.event_after(after, limit).await
+    }
+
+    async fn event_seq(&self) -> Result<u64> {
+        self.alive()?;
+        self.inner.event_seq().await
+    }
+
     async fn wait_put(&self, w: &Wait) -> Result<()> {
         self.write()?;
         self.inner.wait_put(w).await

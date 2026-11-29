@@ -126,6 +126,44 @@ impl Engine {
         Ok(crate::notes::NoteWork { number, url: at })
     }
 
+    /// Notes whose work item (or its GitHub issue) someone who speaks for the team closed,
+    /// resolved by roll and said on the change once (Marker.io's and Jam's two-way sync): only
+    /// from that state, never from anyone's words; a reopen leaves the note resolved. roll
+    /// code's `work` events nudge a pass; the state is read again every pass, so none is missed.
+    pub async fn tend_fixed_notes(&self) {
+        let open = match self.store.open_note_work() {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::warn!(error = %e, "previews: reading the notes' work items");
+                return;
+            }
+        };
+        for (preview, note, change, number) in open {
+            let closed = match self.source.work_closed(&change, number).await {
+                Ok(Some(what)) => what,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(preview = %preview, error = %e, "previews: reading a note's work item");
+                    continue;
+                }
+            };
+            // Once: only the write that resolves it says so.
+            match self.store.resolve_note(&preview, &note, crate::notes::ROLL) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    tracing::warn!(preview = %preview, error = %e, "previews: resolving a fixed note");
+                    continue;
+                }
+            }
+            let _ = self.store.log(&preview, &format!("roll resolved a note: {closed} closed"));
+            let said = code_control::review::preview_note::reply_body(&note, &format!("Resolved by roll: {closed} closed."));
+            if let Err(e) = self.source.say(&change, &said).await {
+                tracing::warn!(preview = %preview, error = %e, "previews: saying a note was resolved by its fix");
+            }
+        }
+    }
+
     /// [`Engine::notes_of`] by the preview's environment name (`pv-<id>`, as roll apps knows it).
     pub async fn notes_for(&self, env: &str, path: &str) -> anyhow::Result<Vec<crate::notes::Note>> {
         match Engine::preview_of_env(env) {
@@ -485,6 +523,15 @@ impl Engine {
         Some(format!("previews' deploy hook {:?} of project {}", hook.name, hook.project))
     }
 
+    /// A project's bypass secret found where it shouldn't be (roll-access's leak scanning): it
+    /// stops opening the project's previews at once. Says whose it was, or `None` when it's no
+    /// live one.
+    pub fn revoke_leaked_bypass(&self, secret: &str) -> Option<String> {
+        let project = self.store.delete_bypass_by_secret(secret).ok()??;
+        tracing::warn!(project = %project, "previews: a leaked bypass secret was revoked");
+        Some(format!("previews' bypass secret of project {project}"))
+    }
+
     /// A link to the preview for someone outside the team, open for `hours` (1–720), on its own
     /// token: the answer is the only time the link is shown. Only where the preview isn't public
     /// (`access: link` or `team`); a public one needs none.
@@ -584,7 +631,7 @@ impl Engine {
     /// again, the oldest kept push of that service going in its place, and its link starts it
     /// on the next request (on the preview's data: its own copy went when it was dropped). A
     /// trusted preview's only: a fork's earlier heads don't run.
-    pub async fn restart_push(&self, gone: &crate::store::GonePush, by: &str) -> Result<String> {
+    pub async fn restart_push(&self, gone: &crate::store::GonePush, by: &str, from: &str) -> Result<String> {
         let r = self.store.row(&gone.preview)?;
         if r.desired == Desired::Deleted {
             return Err(Error::Conflict("the preview is being deleted".into()));
@@ -612,8 +659,27 @@ impl Engine {
         }
         let url = self.store.pinned(&r.id)?.into_iter().find(|p| p.service == gone.service && p.revision == gone.revision).map(|p| p.url).unwrap_or_default();
         let short: String = gone.revision.strip_prefix("cs_").unwrap_or(&gone.revision).chars().take(10).collect();
-        self.store.log(&r.id, &format!("{by} started {}'s earlier push {short} again from its link", gone.service))?;
+        self.store.log(&r.id, &format!("{by} started {}'s earlier push {short} again {from}", gone.service))?;
         Ok(url)
+    }
+
+    /// `POST …/pushes/{revision}/start`: [`Self::restart_push`] from roll (the sheet, `roll
+    /// preview start-push`, MCP) for one of this preview's gone pushes ([`crate::Preview::gone`])
+    /// at `revision` (of `service`, needed when several services' pushes at it went). The same
+    /// rules as its link's page, but the caller's grant is the gate, so a public preview's too.
+    pub async fn start_push(&self, id: &str, revision: &str, service: Option<&str>, by: &str) -> Result<crate::Preview> {
+        let gone: Vec<_> = self.store.gone_pushes(id)?.into_iter().filter(|(_, s, rev, _)| rev == revision && service.is_none_or(|w| w == s)).collect();
+        let (host, service) = match gone.as_slice() {
+            [] if self.store.pinned(id)?.iter().any(|p| p.revision == revision && service.is_none_or(|w| w == p.service)) => return Err(Error::Conflict(format!("the preview still keeps {revision}: open its link"))),
+            [] => return Err(Error::NotFound(format!("no earlier push {revision} the preview no longer keeps"))),
+            [(host, s, _, _)] => (host.clone(), s.clone()),
+            many => return Err(Error::BadRequest(format!("pushes of {} went at {revision}: name the service", many.iter().map(|g| g.1.as_str()).collect::<Vec<_>>().join(", ")))),
+        };
+        if host.starts_with("apps:") {
+            return Err(Error::Conflict(format!("{service} is a roll apps service: its earlier builds are roll apps' own")));
+        }
+        self.restart_push(&crate::store::GonePush { preview: id.to_string(), service, revision: revision.to_string(), current_url: None }, by, "from roll").await?;
+        self.store.preview(id)
     }
 
     /// A note a guest left through share link `share` (its `notes` on): posted on the change as

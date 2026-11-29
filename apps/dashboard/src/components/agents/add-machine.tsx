@@ -7,7 +7,7 @@ import { NewSandboxGatewayNotice } from "./gateway/machine";
 import { KIND_LABEL } from "@/lib/agents-endpoints";
 import { formatHourly, type SandboxSize } from "@/lib/sandboxes-api";
 import { SandboxesProblem } from "./sandbox";
-import { CopyButton, primary, useCopy } from "../ui";
+import { Connecting, CopyButton, primary, useCopy } from "../ui";
 import { useAutomationsStore } from "./automations/shared";
 import { useInstallLine } from "@/lib/install-line";
 import { apiFlag } from "./connect";
@@ -172,9 +172,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
   if (!services || (!list && !sandboxes?.error))
     return (
       <Path icon={<Cloud className="size-4 text-muted" />} title="Rent a sandbox" lead={lead} page="loading">
-        <p className="text-[12.5px] text-subtle">
-          <span className="shimmer">Loading sizes…</span>
-        </p>
+        <div className="text-[12.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading sizes…" /></div>
       </Path>
     );
   if (!list || !list.backend)
