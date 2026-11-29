@@ -14,6 +14,10 @@
   // This page on main's preview (Vercel's deployment switcher): a team visitor's, where roll
   // previews serves the page (`/__roll/main`); elsewhere (roll apps' hosts) the name is unset.
   const MAIN = typeof __ROLL_MAIN__ !== "undefined" && __ROLL_MAIN__;
+  // "Attach my screen": only where roll previews takes the picture (`/__roll/screen`) and the
+  // page's code is the team's own. The capture runs in this page, so on a fork's preview its
+  // code would be the one taking it; elsewhere (roll apps' hosts) the name is unset.
+  const SCREEN = typeof __ROLL_SCREEN__ !== "undefined" && __ROLL_SCREEN__;
   // What went wrong on the page, sent with a note (the person sees it in roll before posting it):
   // uncaught errors since this script ran, and requests answered 400 or more, earlier ones too
   // (the browser's own resource timings, buffered). Paths only, never a query, each cut short.
@@ -129,6 +133,7 @@ textarea{min-height:72px;resize:vertical}
   // goes. Sent to this preview's host straight away, which keeps it for the note (its token).
   const attach = $(".attach"), bar = $(".bar"), thumb = $(".shot img"), shotSaid = $(".shotsaid");
   let screen = null;
+  $(".shot").hidden = !SCREEN;
   const SIDE = 1600, MAX = 1 << 20;
   const frame = async (stream) => {
     const video = document.createElement("video");
@@ -149,7 +154,7 @@ textarea{min-height:72px;resize:vertical}
     if (b && b.size > MAX) b = await blob("image/jpeg", 0.5);
     return b;
   };
-  attach.addEventListener("click", async () => {
+  if (SCREEN) attach.addEventListener("click", async () => {
     if (!navigator.mediaDevices?.getDisplayMedia) { shotSaid.textContent = "This browser can't take one"; return; }
     attach.disabled = true;
     shotSaid.textContent = "";
