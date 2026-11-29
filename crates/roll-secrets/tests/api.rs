@@ -9738,8 +9738,10 @@ async fn rfc2136_proves_public_certificates_with_a_tsig_key_on_the_tenants_serve
     let ca = Arc::new(FakeCa::new());
     api.secrets.set_public_ca(ca.clone());
     let (dns, server) = FakeDns::serve().await;
+    // A hidden primary: the zone's nameservers are two secondaries, one a transfer behind.
+    let (_, ns1) = dns.secondary(0).await;
     let (secondary, ns2) = dns.secondary(3).await;
-    *ca.nameservers.lock().unwrap() = BTreeMap::from([("ns1.roll-fake.test".to_string(), server.parse().unwrap()), ("ns2.roll-fake.test".to_string(), ns2.parse().unwrap())]);
+    *ca.nameservers.lock().unwrap() = BTreeMap::from([("ns1.roll-fake.test".to_string(), ns1.parse().unwrap()), ("ns2.roll-fake.test".to_string(), ns2.parse().unwrap())]);
     let b64 = |k: &[u8]| base64::engine::general_purpose::STANDARD.encode(k);
     let new = |domains: Value, secret: &str| json!({ "name": "self-hosted", "directory_url": roll_secrets::public_certs::PUBLIC_CAS[0], "domains": domains, "dns_provider": "rfc2136", "rfc2136": { "server": server, "zone": "Roll-Fake.test.", "key_name": "roll-acme" }, "dns_credential": secret, "eab_kid": "kid-roll-fake", "eab_hmac_key": "cm9sbC1mYWtlLWhtYWM" });
     let (s, e) = api.call(Method::POST, "/public-certs", Some(new(json!(["www.roll-fake.test"]), &b64(b"roll-fake-tsig-key-the-wrong-one")))).await;
