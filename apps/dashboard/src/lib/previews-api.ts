@@ -530,7 +530,7 @@ export interface PreviewSettings {
   seed: PreviewJob | null;
   /** Run at each new head, after the seed and before services deploy (migrations). */
   release?: PreviewJob | null;
-  /** Trusted previews' writes kept with their bodies (sealed, bounded), so `…/replay` replays them on copies of both previews' data. */
+  /** Trusted changes' previews' writes kept with their bodies (sealed, bounded), so `…/replay` replays them on copies of both previews' data (never main's preview's). */
   replay_writes?: boolean;
   /** When a change is queued to land, its release is rehearsed on today's data (`…/rehearse`, by roll). */
   rehearse_when_queued?: boolean;
