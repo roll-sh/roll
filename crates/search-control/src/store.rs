@@ -686,6 +686,7 @@ impl Store {
         db.ensure_schema("CREATE INDEX IF NOT EXISTS search_alert_deliveries_due ON search_alert_deliveries (status, next_at)")?;
         // The token of the worker holding a delivery: only it records the try.
         db.add_column("search_alert_deliveries", "claim", "TEXT")?;
+        db.add_column("search_alert_rules", "maker_lost", "TEXT")?;
         // Whose the cluster is (its owner, or the cluster itself without one): claims are fair
         // between them.
         db.add_column("search_alert_deliveries", "tenant", "TEXT")?;

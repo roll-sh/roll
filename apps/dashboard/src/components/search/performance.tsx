@@ -59,13 +59,15 @@ function when(at: number, long: boolean) {
   return long ? `${d.toLocaleDateString("en-US", { month: "short", day: "numeric" })} ${time}` : time;
 }
 
-/** A rule's state, as a dot and a word (firing in the danger colour; its rule on hover). */
+/** A rule's state, as a dot and a word (firing in the danger colour; a stopped rule says why on
+ * hover; its rule on hover). */
 function RuleState({ rule }: { rule: AlertRule }) {
   const firing = rule.state === "firing";
+  const stopped = rule.state === "maker_lost";
   return (
-    <span title={`${rule.name ? `${rule.name}: ` : ""}${ruleText(rule)}`} className={`inline-flex items-center gap-1 text-[11px] ${firing ? "text-danger" : "text-subtle"}`}>
-      <i className={`inline-block size-1.5 rounded-full ${firing ? "bg-danger" : "bg-line-2"}`} aria-hidden />
-      {firing ? "firing" : "ok"}
+    <span title={`${rule.name ? `${rule.name}: ` : ""}${ruleText(rule)}${stopped && rule.reason ? ` (stopped: ${rule.reason})` : ""}`} className={`inline-flex items-center gap-1 text-[11px] ${firing || stopped ? "text-danger" : "text-subtle"}`}>
+      <i className={`inline-block size-1.5 rounded-full ${firing ? "bg-danger" : stopped ? "border border-danger" : "bg-line-2"}`} aria-hidden />
+      {stopped ? "stopped" : firing ? "firing" : "ok"}
       <span className="sr-only">: {ruleText(rule)}</span>
     </span>
   );

@@ -1288,9 +1288,9 @@ async fn alerts(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<
 }
 
 /// Adds a rule. It sends as far as its maker may, asked again on every send: a person by
-/// roll-access now (and their own roll code chat installs only), the operator always. An
-/// operator's scoped token (no person behind it) is the operator's for webhooks but uses no one's
-/// chat install.
+/// roll-access now (and their own roll code chat installs only), the operator always, an
+/// operator's scoped token (no person behind it) while roll-access would honour it and it reads
+/// the cluster (and no one's chat install).
 async fn create_alert(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, ext: Extensions, Json(b): Json<crate::alerts::NewRule>) -> Result<(StatusCode, Json<Value>), ControlError> {
     let person = caller.user().or_else(|| ext.get::<roll_auth::SignedIn>().map(|s| s.user.as_str()));
     let made_by = match (person, ext.get::<roll_auth::Grant>()) {

@@ -957,7 +957,7 @@ origins (browser search), once they're on main.
 | GET | `/v1/search/clusters/{id}/browser-keys/{key}/usage?window=1h\|24h\|14d` | one browser key's usage (above; 24h by default): `{key, window, step_s, from, to, points: [{at, requests, throttled, refused, reasons}], totals: {requests, throttled, refused, reasons, users: [{user, requests, throttled}], origins: [{origin, refused}]}}`. `throttled` counts 429s, `refused` the other refusals, `reasons` both by name (`key_rate`, `address_rate`, `user_rate`, `concurrency`, `cluster_ceiling`, `origin`, `policy`, `body_too_large`, `invalid_key`); points only where the key made requests. 404 for a key that isn't one of the cluster's browser keys; 400 for another window |
 | POST | `/v1/search/clusters/{id}/browser-keys` | a key a web page ships (above) `{name, indices or application, filter?, expires_in_s?, rate_limit?: {per_minute?, per_ip_per_minute?}, limits?: {max_concurrent?, max_result_window?, max_buckets?, max_items?, max_inference?, max_rerank_window?, max_body_bytes?, inference_endpoints?, allow_scripts?, allow_expensive_queries?, events?}}` → the same fields plus `api_key` (once) and `url`. `limits.events` lets the page post `search_click` and `roll_conversion` events about what the key reaches (counted for its own visitor, never stored: relevance-experiments.md). 400 on an OpenSearch-flavor cluster; 409 past 20 browser keys |
 | DELETE | `/v1/search/clusters/{id}/browser-keys/{key}` | revoke a browser key (204; 404 for any other key of the cluster; on a deleted cluster, a browser key of it is kept for the restore, which revokes it: 202) |
-| GET | `/v1/search/clusters/{id}/alerts` | health alert rules with their state ("Health alerts"): `{rules: [{id, name, metric, op, threshold, window, targets, state, since, value, evaluated_at, created_at}]}`; a webhook target shows its origin only |
+| GET | `/v1/search/clusters/{id}/alerts` | health alert rules with their state ("Health alerts"): `{rules: [{id, name, metric, op, threshold, window, targets, state, reason, since, value, evaluated_at, created_at}]}` (`state`: ok, firing or maker_lost); a webhook target shows its origin only |
 | POST | `/v1/search/clusters/{id}/alerts` | `{name?, metric, op, threshold, window?, targets: [{type: webhook, url, secret} \| {type: slack \| discord, install, channel}]}` → 201 the rule; 400 for a private address, an install that isn't the caller's, or a bad window; 409 past 20 rules |
 | GET, DELETE | `/v1/search/clusters/{id}/alerts/{rule}` | one rule; deleting it drops what it still owed (204) |
 | POST | `/v1/search/clusters/{id}/alerts/{rule}/test` | 202 `{queued: [delivery ids]}`: a `search.alert.test` delivery per target, sent by the worker at once |
@@ -1327,10 +1327,14 @@ while it sleeps and nothing through its Elasticsearch API reads or changes them.
   and the current one so far, and `request_rate` is over the seconds that covers (not the window's
   length, which made a 1-minute rule see a few seconds as a whole minute). On a fleet a window is
   complete minutes only, ending a minute before the current one (every node's pass has written
-  those), so a rule sees a change 1 to 2 minutes late and never fires on half a minute. A window
-  without requests gives latency and the error rates no value, which never fires; its request rate is 0 (so
-  `request_rate < 0.1 over 10m` tells a cluster nobody reaches any more). Answers show each
-  rule's `state` (`ok` or `firing`), `since`, the last `value` and `evaluated_at`.
+  those), so a rule sees a change 1 to 2 minutes late and never fires on half a minute (a 24h
+  window there is the 1,438 minutes the ring still holds). A node that dies loses up to one pass of
+  its minutes for good, which can change a 1-minute rule once falsely (a firing `p99_ms` rule reads
+  no value, resolves, and fires again a minute later). A window without requests gives latency and
+  the error rates no value, which never fires; its request rate is 0 (so `request_rate < 0.1 over
+  10m` tells a cluster nobody reaches any more). Answers show each rule's `state` (`ok`, `firing`,
+  or `maker_lost` with its `reason`: see "Who it sends as"), `since`, the last `value` and
+  `evaluated_at`.
 - **Changes are delivered at least once.** `ok` to `firing` (`search.alert.firing`) and back
   (`search.alert.resolved`) are each a compare-and-swap on the rule in one catalog write that also
   queues a delivery per target (search's own outbox, `search_alert_deliveries`: roll code's
@@ -1339,10 +1343,14 @@ while it sleeps and nothing through its Elasticsearch API reads or changes them.
   own, started after each pass and each test send and awaited by neither, claims due rows under a
   token of its own for 2 minutes (well past a send's timeouts), on the database's clock (one
   clock for every node), and records each try only while the row is still its claim. Claims are
-  fair: at most 2 rows of one cluster in a claim, its oldest first, 8 sends at once, and a slot is
-  claimed again as each send ends, so one slow receiver holds neither the others nor the batch. A
-  change still owed when the rule changes again is `superseded` (never sent: the newer state is
-  what counts), so a receiver that was down gets the rule's state, not its history. A send whose
+  fair between tenants (a cluster's owner, or an operator's cluster on its own): 8 sends at once
+  on a node, a slot claimed again as each send ends, and at most 2 of a tenant's sends in flight
+  on every node together, the tenants with the fewest in flight first, each its oldest first. So
+  one tenant's backlog, or receivers that never answer, holds at most its 2 sends however busy the
+  worker is, and another tenant's alert takes the next free slot. A change still owed when the
+  rule changes again is `superseded`: no longer owed, so not tried again (it may have been tried
+  already, or be in flight), and a receiver that was down gets the rule's state, not its
+  history. A send whose
   answer was lost (a timeout after the receiver took it, a claim that lapsed mid-send) is tried
   again: receivers dedupe on `x-roll-delivery` and keep the highest `seq` (the rule's change
   number, rising with each change; a test send carries the current one). A rule keeps its newest
@@ -1360,10 +1368,16 @@ while it sleeps and nothing through its Elasticsearch API reads or changes them.
 - **Who it sends as.** A rule sends only as far as its maker still may: every send, webhook or
   chat, asks roll-access whether the person who made it may still read the cluster (the
   operator's rules always send), and a chat send whether the install is still theirs. A rule
-  made with an operator's scoped token sends only while that token is live (not revoked or
-  expired) and may still read the cluster, asked of roll-access on every send, and uses no one's
-  chat install. A send its maker may no longer make records why and sends nothing.
-- **Chat** posts one line through roll code's install, as roll secrets' notices do. A Discord
+  made with an operator's scoped token sends only while roll-access would honour the token (the
+  gate's own test, `Access::standing`: not revoked, expired, idle past `max_idle_days` or of a
+  client the policy no longer allows) and it may still read the cluster, and uses no one's chat
+  install. Every pass asks too: a rule whose maker may no longer read the cluster isn't evaluated
+  and shows `state: maker_lost` with its `reason` (a rule made with a token that expires stops
+  when it does, saying so), and starts again if they may again; a send it still owed records why
+  and sends nothing.
+- **Chat** posts one line through roll code's install, as roll secrets' notices do, saying when
+    its state began (`firing at 2026-11-29 09:41 UTC`): chat has no `seq`, so a line that arrives
+    late reads as the older one. A Discord
   channel must be in the install's own guild: roll code's shared helper checks it (roll
   secrets' change to `post_access_notice`).
 - **Test sends** are a person's click, not a way to post in a loop: one a rule every 30 s, and

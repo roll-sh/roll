@@ -6415,8 +6415,9 @@ async fn the_embedding_pool_takes_turns_caps_queues_and_meters_cpu() {
 /// channel of the maker's own install (never another's), each change once whatever the passes,
 /// and a change still owed superseded by the newer one (the webhook refused its first try, so
 /// only the recovery is sent again, with the newer `seq`); every send asks again whether the
-/// rule's maker (a person, an operator's token) may still read the cluster, and a chat send
-/// whether the install is still theirs; test sends are limited; and with private addresses
+/// rule's maker (a person, an operator's token, each asked as what it is) may still read the
+/// cluster, a rule whose maker may not stops and says so, and a chat send asks whether the
+/// install is still theirs (its line saying when its state began); test sends are limited; and with private addresses
 /// refused, a webhook at one is refused when made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn health_alerts_fire_and_recover_once_each() {
@@ -6455,10 +6456,11 @@ async fn health_alerts_fire_and_recover_once_each() {
     let e = env_with(|c| c.alerts_allow_private = true).await;
     let chat = Arc::new(Chat::default());
     e.control.set_alert_chat(chat.clone());
-    // Whether a rule's maker may still read the cluster: rolld asks roll-access; here a switch.
-    let may_read = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let reads = may_read.clone();
-    e.control.set_alert_makers(Arc::new(move |_maker: &str, _cluster: &str| reads.load(std::sync::atomic::Ordering::SeqCst)));
+    // Who may still read the cluster: rolld asks roll-access (a person's rights, a token's); here a
+    // list of makers as the hook is told them.
+    let readers = Arc::new(Mutex::new(vec!["Person(\"usr_pat\")".to_string(), "Token(\"tok_ci\")".to_string()]));
+    let reads = readers.clone();
+    e.control.set_alert_makers(Arc::new(move |maker: search_control::alerts::Maker<'_>, _cluster: &str| reads.lock().unwrap().contains(&format!("{maker:?}"))));
     let c = e.post("/v1/search/clusters", json!({"name": "watched"})).await;
     let id = c["id"].as_str().unwrap().to_string();
     let (u, p) = creds(&c);
@@ -6508,7 +6510,8 @@ async fn health_alerts_fire_and_recover_once_each() {
     }
     let posted = chat.0.lock().unwrap().clone();
     assert_eq!(posted.len(), 2, "{posted:?}");
-    assert!(posted[0].1.contains("firing") && posted[1].1.contains("resolved") && posted.iter().all(|(ch, t)| ch == "C1" && t.contains("watched")), "{posted:?}");
+    // Each line says when its state began (chat has no `seq`: a late line reads as the older one).
+    assert!(posted[0].1.contains("firing at ") && posted[1].1.contains("resolved at ") && posted.iter().all(|(ch, t)| ch == "C1" && t.contains("watched") && t.contains(" UTC")), "{posted:?}");
     let d = e.get(&format!("/v1/search/clusters/{id}/alerts/{rule_id}/deliveries")).await;
     let count = |status: &str| d["deliveries"].as_array().unwrap().iter().filter(|d| d["status"] == status).count();
     assert_eq!((count("delivered"), count("superseded")), (3, 1), "{d}");
@@ -6526,30 +6529,37 @@ async fn health_alerts_fire_and_recover_once_each() {
     let chat_test = d["deliveries"].as_array().unwrap().iter().find(|d| d["event"] == "search.alert.test" && d["target"] == 1).cloned().unwrap_or_default();
     assert!(chat_test["last_error"].as_str().is_some_and(|e| e.contains("no longer")), "{d}");
 
-    // A person's rule and an operator token's: they send while their maker may read the cluster,
-    // and nothing once it may not (a person removed, a token revoked).
+    // A person's rule and an operator token's send while their maker may read the cluster, each
+    // asked as who they are; once one may not (a person removed, a token revoked), its rules send
+    // nothing, and say they stopped.
     let rule_by = |maker: &'static str| {
         let (e, id) = (&e, id.clone());
         let body = json!({"metric": "month_cost_usd", "op": ">", "threshold": 1000, "targets": [{"type": "webhook", "url": format!("http://127.0.0.1:{port}/hooks/roll"), "secret": secret}]});
         async move { e.control.create_alert(&id, maker, serde_json::from_value(body).unwrap()).await.unwrap()["id"].as_str().unwrap().to_string() }
     };
-    let test = |rule: String| {
-        let (e, id) = (&e, id.clone());
-        async move { assert_eq!(e.call(Method::POST, &format!("/v1/search/clusters/{id}/alerts/{rule}/test"), Some(json!({}))).await.0, 202) }
+    let sent = |rule: String| {
+        let (e, id, seen) = (&e, id.clone(), seen.clone());
+        async move {
+            let before = seen.lock().unwrap().len();
+            assert_eq!(e.call(Method::POST, &format!("/v1/search/clusters/{id}/alerts/{rule}/test"), Some(json!({}))).await.0, 202);
+            e.control.deliver_alerts().await;
+            let d = e.get(&format!("/v1/search/clusters/{id}/alerts/{rule}/deliveries")).await;
+            let sent = seen.lock().unwrap().len() > before;
+            assert!(sent || d["deliveries"][0]["last_error"].as_str().is_some_and(|e| e.contains("may no longer read")), "{d}");
+            sent
+        }
     };
-    let before = seen.lock().unwrap().len();
-    test(rule_by("usr_pat").await).await;
-    e.control.deliver_alerts().await;
-    assert_eq!(seen.lock().unwrap().len(), before + 1, "a person who may read the cluster");
-    may_read.store(false, std::sync::atomic::Ordering::SeqCst);
-    for maker in ["usr_pat", "operator-token:tok_ci"] {
-        let rule = rule_by(maker).await;
-        test(rule.clone()).await;
-        e.control.deliver_alerts().await;
-        let d = e.get(&format!("/v1/search/clusters/{id}/alerts/{rule}/deliveries")).await;
-        assert!(d["deliveries"][0]["last_error"].as_str().is_some_and(|e| e.contains("may no longer read")), "{maker}: {d}");
-    }
-    assert_eq!(seen.lock().unwrap().len(), before + 1, "sent for a maker who may no longer read the cluster");
+    assert!(sent(rule_by("usr_pat").await).await, "a person who may read the cluster");
+    readers.lock().unwrap().retain(|m| m != "Person(\"usr_pat\")");
+    assert!(!sent(rule_by("usr_pat").await).await, "a person who may no longer");
+    assert!(sent(rule_by("operator-token:tok_ci").await).await, "a token, asked as a token, that may");
+    readers.lock().unwrap().clear();
+    assert!(!sent(rule_by("operator-token:tok_ci").await).await, "a token that may no longer");
+    e.control.sample().await.unwrap();
+    let rules = e.get(&format!("/v1/search/clusters/{id}/alerts")).await;
+    let all = rules["rules"].as_array().unwrap();
+    assert_eq!(all.iter().filter(|r| r["state"] == "maker_lost" && r["reason"].as_str().is_some_and(|why| why.contains("may no longer read"))).count(), 4, "{rules}");
+    assert_eq!(all.iter().find(|r| r["id"] == rule_id.as_str()).map(|r| r["state"].clone()), Some(json!("ok")), "the operator's rule runs on: {rules}");
 
     // Private addresses refused when made, written as an address or a name that is one.
     let e = env().await;

@@ -68,6 +68,9 @@ const BATCH: i64 = 8;
 const PER_TENANT: i64 = 2;
 /// Why a send of a deleted rule's delivery didn't happen (its row went with the rule).
 const RULE_GONE: &str = "the rule was deleted";
+/// Why a rule stopped: its maker lost the cluster (a person removed, a token revoked, expired or
+/// idle). It's shown on the rule, and it starts again if they get it back.
+const MAKER_LOST: &str = "the rule's maker may no longer read the cluster";
 /// The least time between test sends of a rule.
 pub const TEST_EVERY_MS: i64 = 30_000;
 /// Pending deliveries past which a rule's test send is refused.
@@ -77,6 +80,18 @@ const VALUE_EVERY_S: i64 = 600;
 /// Who made a rule with an operator's scoped token: the operator's authority for webhooks, but
 /// no one's chat installs.
 pub const OPERATOR_TOKEN: &str = "operator-token:";
+
+/// A rule's maker, as [`Control::set_alert_makers`]'s hook is asked about them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Maker<'a> {
+    /// A person (`usr_…`).
+    Person(&'a str),
+    /// An operator's scoped token, by its grant's id.
+    Token(&'a str),
+}
+
+/// Whether a rule's maker may still read a cluster (rolld's: roll-access, now).
+pub type AlertMakers = Arc<dyn Fn(Maker<'_>, &str) -> bool + Send + Sync>;
 /// The longest wait between tries.
 const MAX_WAIT_MS: i64 = 6 * 3600 * 1000;
 
@@ -234,11 +249,13 @@ pub struct Rule {
     pub evaluated_at: Option<i64>,
     /// Bumped by each state change.
     pub seq: i64,
+    /// Why it's stopped ([`MAKER_LOST`]): it isn't evaluated, and nothing it owes is sent.
+    pub maker_lost: Option<String>,
     /// Its metric and op are ones this build knows (a rule from a later build is skipped).
     pub known: bool,
 }
 
-const RULE_COLS: &str = "id, cluster_id, name, metric, op, threshold, window_s, targets, made_by, created_at, state, since, value, evaluated_at, seq";
+const RULE_COLS: &str = "id, cluster_id, name, metric, op, threshold, window_s, targets, made_by, created_at, state, since, value, evaluated_at, seq, maker_lost";
 
 fn rule_row(r: &Row<'_>) -> code_sql::Result<Rule> {
     let metric: String = r.get(3)?;
@@ -263,6 +280,7 @@ fn rule_row(r: &Row<'_>) -> code_sql::Result<Rule> {
         value: r.get(12)?,
         evaluated_at: r.get(13)?,
         seq: r.get(14)?,
+        maker_lost: r.get(15)?,
     })
 }
 
@@ -281,7 +299,8 @@ impl Rule {
             "threshold": self.threshold,
             "window": self.window(),
             "targets": self.targets.iter().map(Target::shown).collect::<Vec<_>>(),
-            "state": if self.firing { "firing" } else { "ok" },
+            "state": if self.maker_lost.is_some() { "maker_lost" } else if self.firing { "firing" } else { "ok" },
+            "reason": self.maker_lost,
             "since": self.since,
             "value": self.value,
             "evaluated_at": self.evaluated_at,
@@ -327,7 +346,7 @@ pub trait AlertChat: Send + Sync {
 pub struct Alerts {
     chat: OnceLock<Arc<dyn AlertChat>>,
     /// Whether a rule's maker may still read its cluster (rolld's, roll-access's answer now).
-    makers: OnceLock<crate::remotes::LinkMakers>,
+    makers: OnceLock<AlertMakers>,
     http: reqwest::Client,
     /// Held while this node's worker runs.
     delivering: tokio::sync::Mutex<()>,
@@ -390,9 +409,10 @@ impl Control {
         let _ = self.alerts.chat.set(chat);
     }
 
-    /// How a rule's maker's rights are asked on every send (rolld's: roll-access's `read` on the
-    /// cluster now). Without it, a person's rule sends only while they own the cluster.
-    pub fn set_alert_makers(&self, f: crate::remotes::LinkMakers) {
+    /// How a rule's maker's rights are asked on every send and every pass (rolld's: roll-access's
+    /// `read` on the cluster now, a person's or a token's). Without it, a person's rule sends only
+    /// while they own the cluster, and a token's never.
+    pub fn set_alert_makers(&self, f: AlertMakers) {
         let _ = self.alerts.makers.set(f);
     }
 
@@ -405,11 +425,25 @@ impl Control {
         match self.alerts.makers.get() {
             Some(f) => {
                 let (f, maker, id) = (f.clone(), r.made_by.clone(), r.cluster_id.clone());
-                tokio::task::spawn_blocking(move || f(&maker, &id)).await.unwrap_or(false)
+                tokio::task::spawn_blocking(move || f(maker.strip_prefix(OPERATOR_TOKEN).map_or(Maker::Person(&maker), Maker::Token), &id)).await.unwrap_or(false)
             }
             // No way to ask: a token's rule doesn't send; a person's, while they own the cluster.
             None => !r.made_by.starts_with(OPERATOR_TOKEN) && matches!(self.store.get(&r.cluster_id).await, Ok(Some(c)) if c.owner.as_deref() == Some(r.made_by.as_str())),
         }
+    }
+
+    /// Whether `r`'s maker may still read its cluster ([`Control::maker_may`]), recorded on the
+    /// rule when that changed (its `maker_lost`, shown as its state).
+    async fn maker_noted(&self, r: &Rule) -> bool {
+        let may = self.maker_may(r).await;
+        if may == r.maker_lost.is_none() {
+            return may;
+        }
+        let (rid, lost) = (r.id.clone(), (!may).then_some(MAKER_LOST));
+        if let Err(e) = self.store.db().write(move |x| x.execute("UPDATE search_alert_rules SET maker_lost = ?1 WHERE id = ?2", params![lost, rid]).map(drop)) {
+            tracing::warn!(rule = r.id, error = %e, "recording a search alert rule's maker failed");
+        }
+        may
     }
 
     /// A webhook URL a rule may name: http(s), a host, no credentials, and not a private address
@@ -489,7 +523,7 @@ impl Control {
                 return Ok::<_, code_sql::Error>(false);
             }
             x.execute(
-                &format!("INSERT INTO search_alert_rules ({RULE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'ok', ?11, NULL, NULL, 0)"),
+                &format!("INSERT INTO search_alert_rules ({RULE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'ok', ?11, NULL, NULL, 0, NULL)"),
                 params![r.id, r.cluster_id, r.name, r.metric.name(), r.op.name(), r.threshold, r.window_s, stored, r.made_by, r.created_at, r.since],
             )?;
             Ok(true)
@@ -625,13 +659,21 @@ impl Control {
             let start = if fleet { minute - 60 - longest } else { minute - longest + 60 };
             let minutes = if longest > 0 { self.store.metrics_since(&c.id, 60, start).await? } else { Vec::new() };
             for r in group.iter().filter(|r| r.known) {
+                // A rule whose maker lost the cluster stops (and says so) until they have it back.
+                if !self.maker_noted(r).await {
+                    continue;
+                }
                 let value = match r.metric {
                     Metric::MonthCostUsd => Some(self.month_cost(&c, now_s).await?),
                     m => {
                         // Its whole minutes and the current one so far (a rate is over the seconds
-                        // they cover), or on a fleet its whole minutes before the last.
-                        let (from, to, seconds) = if fleet { (minute - 60 - r.window_s, minute - 60, r.window_s) } else { (minute - r.window_s + 60, i64::MAX, now_s - (minute - r.window_s + 60)) };
-                        let mine: Vec<(i64, Stats)> = minutes.iter().filter(|(at, _)| *at >= from && *at < to).cloned().collect();
+                        // they cover), or on a fleet its whole minutes before the last, as many of
+                        // them as the ring still holds (a 24h window's two oldest share slots with
+                        // the newest two).
+                        let oldest = minute - (crate::store::MINUTE_SLOTS - 1) * 60;
+                        let (from, to) = if fleet { ((minute - 60 - r.window_s).max(oldest), minute - 60) } else { (minute - r.window_s + 60, now_s) };
+                        let seconds = to - from;
+                        let mine: Vec<(i64, Stats)> = minutes.iter().filter(|(at, _)| *at >= from && (!fleet || *at < to)).cloned().collect();
                         m.of_requests(&mine, seconds)
                     }
                 };
@@ -766,8 +808,8 @@ impl Control {
             Err(e) => return Err((None, format!("reading the rule failed: {e}"))),
         };
         // The maker's rights now, not when they made it, whatever the target.
-        if !self.maker_may(&r).await {
-            return Err((None, "the rule's maker may no longer read the cluster".into()));
+        if !self.maker_noted(&r).await {
+            return Err((None, MAKER_LOST.into()));
         }
         let event: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
         match r.targets.get(target as usize) {
@@ -884,7 +926,8 @@ fn payload(c: &SearchCluster, r: &Rule, event: &str, value: Option<f64>, at: i64
     .to_string()
 }
 
-/// A delivery as a chat line.
+/// A delivery as a chat line, saying when its state began: chat has no `seq`, so a line that
+/// arrives late (a retry, a send in flight when the state changed again) reads as the older one.
 fn chat_text(event: &Value) -> String {
     let s = |p: &[&str]| p.iter().try_fold(event, |v, k| v.get(*k)).and_then(Value::as_str).unwrap_or_default().to_string();
     let what = match event.get("event").and_then(Value::as_str) {
@@ -893,7 +936,8 @@ fn chat_text(event: &Value) -> String {
         _ => "test",
     };
     let value = event.get("value").and_then(Value::as_f64).map(|v| format!(", now {}", (v * 100.0).round() / 100.0)).unwrap_or_default();
-    format!("roll search alert {what}: cluster {}: {}{value}", s(&["cluster", "name"]), s(&["text"]))
+    let at = event.get("at").and_then(Value::as_i64).and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|t| t.format(" at %Y-%m-%d %H:%M UTC").to_string()).unwrap_or_default();
+    format!("roll search alert {what}{at}: cluster {}: {}{value}", s(&["cluster", "name"]), s(&["text"]))
 }
 
 /// Keeps a rule's newest [`KEPT_DELIVERIES`] finished deliveries; a pending one never goes (a

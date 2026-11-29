@@ -20,7 +20,10 @@ export interface AlertRule {
   window: string | null;
   /** A webhook shows its origin only, never its path or secret. */
   targets: AlertTarget[];
-  state: "ok" | "firing";
+  /** `maker_lost`: whoever made it may no longer read the cluster (a person removed, a token
+   * revoked, expired or idle), so it isn't evaluated or sent until they may again (`reason`). */
+  state: "ok" | "firing" | "maker_lost";
+  reason?: string | null;
   /** Unix seconds of the last change (the creation at first). */
   since: number;
   /** The last evaluation's value; null when the window had nothing to measure. */
@@ -34,7 +37,8 @@ export interface AlertDelivery {
   /** The target's place in the rule's `targets`. */
   target: number;
   event: "search.alert.firing" | "search.alert.resolved" | "search.alert.test";
-  /** `superseded`: a newer state of the rule was queued before this one was sent (never sent). */
+  /** `superseded`: a newer state of the rule was queued while this one was still owed, so it isn't
+   * tried again (it may have been tried already, or be in flight). */
   status: "pending" | "delivered" | "failed" | "superseded";
   attempts: number;
   /** Unix seconds of the next try (pending only). */
