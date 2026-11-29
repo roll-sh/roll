@@ -314,9 +314,10 @@ fn credential_fields(text: &str, aliases: &BTreeSet<String>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    /// rolld, roll-edge, apps-control, code-github and code-review hold credentials too (clap's
-    /// flags, Cloudflare's and AWS's keys, gates' passwords, GitHub's installation tokens, model
-    /// providers' keys): each crate's sources against the list next to them. roll-secrets runs
+    /// rolld, roll-edge, apps-control, code-github, code-review and roll-cli hold credentials too
+    /// (clap's flags, Cloudflare's and AWS's keys, gates' passwords, GitHub's installation tokens,
+    /// model providers' keys, the CLI's logins and connection strings): each crate's sources
+    /// against the list next to them. roll-secrets runs
     /// [`super::check`] itself, beside its canary test.
     #[test]
     fn beyond_roll_secrets() {
@@ -327,6 +328,7 @@ mod tests {
             ("apps-control", include_str!("../../apps-control/src/debug-no-credential.txt")),
             ("code-github", include_str!("../../code-github/src/debug-no-credential.txt")),
             ("code-review", include_str!("../../code-review/src/debug-no-credential.txt")),
+            ("roll-cli", include_str!("../../roll-cli/src/debug-no-credential.txt")),
         ] {
             super::check(&crates.join(name).join("src"), &format!("{name}/src/debug-no-credential.txt"), list, "");
         }
