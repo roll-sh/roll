@@ -690,6 +690,9 @@ fn lookups_below_a_hash_join(s: &mut Session) {
          ANALYZE dsel; ANALYZE dall; RESET enable_hashjoin",
     )
     .unwrap();
+    // (The joins in the order written, big2 by its index: TPC-H q05's and q07's shape, where
+    // the hash join's other side is the bigger table's.)
+    s.query("SET join_collapse_limit = 1; SET random_page_cost = 0; SET cpu_index_tuple_cost = 0").unwrap();
     let workers = |s: &mut Session, n: u32| s.query(&format!("SET max_parallel_workers_per_gather = {n}")).unwrap();
     workers(s, 0);
     for q in AHEAD_QUERIES {
