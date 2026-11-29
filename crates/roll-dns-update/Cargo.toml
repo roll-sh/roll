@@ -1,0 +1,13 @@
+[package]
+name = "roll-dns-update"
+description = "RFC 2136 DNS UPDATE signed with TSIG (RFC 8945) over TCP, bounded: ACME dns-01 records on BIND, Knot, PowerDNS and other self-hosted DNS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+# Messages and TSIG (with ring's HMAC): the resolver's own protocol crate.
+hickory-proto.workspace = true
+tokio.workspace = true

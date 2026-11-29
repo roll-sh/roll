@@ -134,6 +134,12 @@ pub trait Grants: Send + Sync + std::fmt::Debug {
     /// `reaches` say yes to every key, so a list or a values read answered the whole folder.
     /// Every implementation says what it forwards.
     fn limits_keys(&self) -> bool;
+    /// Every key it could reach in any folder, when each of its rules about secrets names its
+    /// keys: then a key-scoped digest reads those keys' rows alone, not the folder. More than it
+    /// reaches is fine (each is asked again, [`reaches`]); fewer never is. `None`: any key.
+    fn key_names(&self) -> Option<std::collections::BTreeSet<String>> {
+        None
+    }
     /// The token's name when it may only scan: a pre-receive hook's (an admin's token whose every
     /// rule is `scan`, asking nothing otherwise), the only kind whose word about a pusher binds a
     /// bare break-glass login (leaks.rs). Anything that may do more, or acts as a person, `None`.
@@ -233,6 +239,12 @@ impl Grants for Within {
     fn limits_keys(&self) -> bool {
         self.0.limits_keys() || self.1.limits_keys()
     }
+    fn key_names(&self) -> Option<std::collections::BTreeSet<String>> {
+        match (self.0.key_names(), self.1.key_names()) {
+            (Some(a), Some(b)) => Some(a.intersection(&b).cloned().collect()),
+            (a, b) => a.or(b),
+        }
+    }
 }
 
 /// The operator: everything.
@@ -290,6 +302,9 @@ impl Grants for Narrowed {
     }
     fn limits_keys(&self) -> bool {
         self.0.limits_keys()
+    }
+    fn key_names(&self) -> Option<std::collections::BTreeSet<String>> {
+        self.0.key_names()
     }
 }
 
@@ -529,6 +544,15 @@ impl Grants for GrantGrants {
         self.0.scope.0.iter().any(|r| r.keys.is_some())
     }
 
+    /// A key is reached only through a rule about secrets (or `*`) that lists it, or one that lists none.
+    fn key_names(&self) -> Option<std::collections::BTreeSet<String>> {
+        let mut names = std::collections::BTreeSet::new();
+        for r in self.0.scope.0.iter().filter(|r| r.product == "secrets" || r.product == "*") {
+            names.extend(r.keys.as_ref()?.iter().cloned());
+        }
+        Some(names)
+    }
+
     /// Code read on the repository, as it sits on `project`'s canvas.
     fn reads_code(&self, project: &str, repo: &str) -> bool {
         use roll_auth::scope;
@@ -731,6 +755,13 @@ impl Caller {
     /// admin's session or a person's own token, else the principal.
     pub fn made_by(&self) -> &str {
         self.maker.as_deref().unwrap_or(&self.principal)
+    }
+
+    /// The person behind this caller: a signed-in person, the one behind an admin's session or
+    /// behind their own token. `None` for the operator itself, a token of the operator's, a
+    /// consumer or a sync (a workload identity's login: its maker, `Secrets::approver_of`).
+    pub fn behind(&self) -> Option<&str> {
+        if crate::access::is_person(&self.principal) { Some(&self.principal) } else { self.maker.as_deref() }
     }
 
     /// Whether the caller can own personal overrides (people, not tokens or services).

@@ -8,11 +8,13 @@ import { PromotePanel } from "./promote-project";
 import { DrainsPanel } from "./drains";
 import { NotificationsPanel } from "./notifications";
 import { RunnerError, useRunner } from "./shared";
+import { SigningPanel } from "./signing";
 import { SpendPanel } from "./spend";
 import { StatusPagePanel } from "./status-page";
+import { TransfersPanel } from "./transfers";
 
 /** A project's roll apps settings, which cover all of its services: promoting them together, where its notifications
- *  go, its log drains, its spending limits, and its recently deleted services. The same panels as a service's Settings → The
+ *  go, its log drains, its spending limits, its image signing rule, services offered to it by other owners, and its recently deleted services. The same panels as a service's Settings → The
  *  project. */
 export function ProjectApps({ project, projectName }: { project: string; projectName: string }) {
   const runner = useRunner(() => {});
@@ -49,7 +51,9 @@ export function ProjectApps({ project, projectName }: { project: string; project
       <DrainsPanel project={project} projectName={projectName} runner={runner} />
       <StatusPagePanel project={project} projectName={projectName} runner={runner} />
       <SpendPanel project={project} projectName={projectName} runner={runner} />
+      <SigningPanel project={project} projectName={projectName} runner={runner} />
       <PreviewDomainPanel project={project} projectName={projectName} runner={runner} />
+      <TransfersPanel project={project} projectName={projectName} runner={runner} />
       <DeletedPanel project={project} projectName={projectName} runner={runner} />
       <RunnerError runner={runner} />
     </div>

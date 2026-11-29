@@ -1570,7 +1570,9 @@ async fn events_promised_by_a_state_change_survive_a_crash_after_its_commit() {
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(outbox(&a), 0, "every promise kept");
-    assert_eq!(rx.ok.lock().len() - before, promised as usize, "one delivery per promise, none twice");
+    // What arrived after the crash, by event and subject: an extra one names itself.
+    let after: Vec<String> = rx.ok.lock()[before..].iter().map(|v| format!("{} {}", v["event"].as_str().unwrap_or("?"), v["data"]["id"].as_str().or(v["data"]["change"].as_str()).unwrap_or("?"))).collect();
+    assert_eq!(after.len(), promised as usize, "one delivery per promise, none twice: {after:?}");
     assert_eq!(rx.answered("review").iter().filter(|v| v["data"]["id"] == review["id"]).count(), 1, "the review, once");
     let checks = rx.answered("check");
     assert_eq!(checks.iter().filter(|v| v["data"]["change"] == id1.as_str() && v["data"]["check"]["name"] == "ci").count(), 1, "{checks:?}");

@@ -14,6 +14,10 @@
   // This page on main's preview (Vercel's deployment switcher): a team visitor's, where roll
   // previews serves the page (`/__roll/main`); elsewhere (roll apps' hosts) the name is unset.
   const MAIN = typeof __ROLL_MAIN__ !== "undefined" && __ROLL_MAIN__;
+  // "Attach my screen": only where roll previews takes the picture (`/__roll/screen`) and the
+  // page's code is the team's own. The capture runs in this page, so on a fork's preview its
+  // code would be the one taking it; elsewhere (roll apps' hosts) the name is unset.
+  const SCREEN = typeof __ROLL_SCREEN__ !== "undefined" && __ROLL_SCREEN__;
   // What went wrong on the page, sent with a note (the person sees it in roll before posting it):
   // uncaught errors since this script ran, and requests answered 400 or more, earlier ones too
   // (the browser's own resource timings, buffered). Paths only, never a query, each cut short.
@@ -96,24 +100,35 @@ textarea{min-height:72px;resize:vertical}
 .reply{margin:6px 0 0 8px;padding-left:8px;border-left:1px solid rgba(255,255,255,.14)}
 .acts{display:flex;gap:6px;margin-top:6px}
 .shot{display:flex;align-items:center;gap:8px}
+.thru{display:flex;align-items:center;gap:6px}
+.thru input{accent-color:#4c8dff;margin:0}
 .shot img{height:40px;max-width:96px;border-radius:4px;border:1px solid rgba(255,255,255,.14);object-fit:cover}
+.review .head{display:flex;align-items:center;gap:8px}
+.review .pct{margin-left:auto;font-variant-numeric:tabular-nums;color:#ededed}
+.review .pics{display:flex;gap:6px;margin-top:6px}
+.review .pics a{flex:1;min-width:0;display:grid;gap:2px;color:#8f8f8f;text-decoration:none;font-size:10.5px}
+.review .pics img{width:100%;height:64px;object-fit:cover;object-position:top;border-radius:4px;border:1px solid rgba(255,255,255,.14);background:#000}
+.review .bad{color:#ff6166}
+.review .accept{color:#4c8dff}
 .box{position:fixed;pointer-events:none;border:2px solid #4c8dff;border-radius:4px;background:rgba(76,141,255,.08);display:none}
 @media (prefers-reduced-motion:no-preference){.box{transition:all .12s ease-out}}
 </style>
 <div class="box"></div>
 <div class="list" hidden role="list" aria-label="Feedback on this page"></div>
 <form class="list flags" hidden aria-label="Flags for your view"></form>
-<div class="bar"><button class="count mainbtn" type="button" hidden aria-label="This page on main's preview">Main</button><button class="count flagbtn" type="button" hidden aria-label="Flags for your view">Flags</button><button class="count" type="button" hidden aria-label="Feedback on this page"></button><button class="btn" type="button" aria-label="Leave feedback on this page"><span class="dot"></span>Feedback</button></div>
+<div class="list review" hidden role="list" aria-label="This page against main's"></div>
+<div class="bar"><button class="count reviewbtn" type="button" hidden aria-label="This page against main's" aria-expanded="false">Review</button><button class="count mainbtn" type="button" hidden aria-label="This page on main's preview">Main</button><button class="count flagbtn" type="button" hidden aria-label="Flags for your view">Flags</button><button class="count" type="button" hidden aria-label="Feedback on this page"></button><button class="btn" type="button" aria-label="Leave feedback on this page"><span class="dot"></span>Feedback</button></div>
 <form class="card" hidden>
   <div class="muted">On <code class="where"></code></div>
   <input class="name" placeholder="Your name" aria-label="Your name" maxlength="40" hidden>
   <textarea placeholder="What should change here?" aria-label="Your feedback" required maxlength="4000"></textarea>
   <div class="shot"><button type="button" class="resolve attach">Attach my screen</button><img alt="Your screen" hidden><span class="muted shotsaid"></span></div>
+  <label class="muted thru" hidden><input type="checkbox" checked><span></span></label>
   <div class="muted said" hidden></div>
   <div class="row"><button type="button" class="cancel">Cancel</button><button type="submit" class="go">Post in roll</button></div>
 </form>`;
   const $ = (s) => root.querySelector(s);
-  const btn = $(".btn"), form = $("form.card"), box = $(".box"), note = $("textarea"), where = $(".where"), count = $(".count:not(.flagbtn):not(.mainbtn)"), list = $("div.list");
+  const btn = $(".btn"), form = $("form.card"), box = $(".box"), note = $("textarea"), where = $(".where"), count = $(".count:not(.flagbtn):not(.mainbtn):not(.reviewbtn)"), list = $("div.list");
   let picking = false, picked = null;
   const name = $("input.name"), said = $(".said");
   // The reviewer's own picture of this tab (Jam's, Marker.io's), only when they click: the
@@ -121,6 +136,28 @@ textarea{min-height:72px;resize:vertical}
   // goes. Sent to this preview's host straight away, which keeps it for the note (its token).
   const attach = $(".attach"), bar = $(".bar"), thumb = $(".shot img"), shotSaid = $(".shotsaid");
   let screen = null;
+  $(".shot").hidden = !SCREEN;
+  // Their own requests through roll in the last two minutes (Jam's backend logs): asked of this
+  // preview's host as the note's form opens, so time spent writing doesn't push them out. It
+  // keeps them for the note and answers a token and how many, never the lines; the reviewer may
+  // leave them out. Only where roll previews' own proxy serves the page (it keeps the log);
+  // elsewhere (roll apps' hosts) the name is unset, and the app is never asked.
+  const OWN = typeof __ROLL_OWN__ !== "undefined" && __ROLL_OWN__;
+  const thru = $(".thru");
+  let through = null;
+  const ask = () => {
+    if (!OWN) return;
+    const asked = fetch("/__roll/requests", { method: "POST", credentials: "same-origin" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => (j && typeof j.through === "string" && j.count > 0 ? j : null))
+      .catch(() => null);
+    through = asked;
+    asked.then((j) => {
+      if (through !== asked || !j) return;
+      thru.querySelector("span").textContent = `Attach my last ${j.count === 1 ? "request" : `${j.count} requests`} through roll`;
+      thru.hidden = false;
+    });
+  };
   const SIDE = 1600, MAX = 1 << 20;
   const frame = async (stream) => {
     const video = document.createElement("video");
@@ -141,7 +178,7 @@ textarea{min-height:72px;resize:vertical}
     if (b && b.size > MAX) b = await blob("image/jpeg", 0.5);
     return b;
   };
-  attach.addEventListener("click", async () => {
+  if (SCREEN) attach.addEventListener("click", async () => {
     if (!navigator.mediaDevices?.getDisplayMedia) { shotSaid.textContent = "This browser can't take one"; return; }
     attach.disabled = true;
     shotSaid.textContent = "";
@@ -195,6 +232,96 @@ textarea{min-height:72px;resize:vertical}
       if (url) window.open(url, "_blank", "noopener");
       else mainBtn.textContent = "No main preview";
     });
+  }
+  // Review (Chromatic's UI Review, on the page): this page against main's preview, as roll's
+  // record has it: how much each of its entries differs (the first page's widths, modes and
+  // browsers too, a state that starts here), main's picture and this one's, and the problems it
+  // has that main's page doesn't. Accepting is roll's: "Accept in roll" opens the sheet at that
+  // page, so nothing on this page (its own script included) can accept for anyone.
+  const reviewBtn = $(".reviewbtn"), reviewList = $("div.review");
+  const LABEL = (k) => (k === "" ? "This page" : k.startsWith("@") ? `At ${k.slice(1)}px` : k.startsWith("mode:") ? `Mode ${k.slice(5)}` : k.startsWith("browser:") ? `In ${k.slice(8)}` : k.startsWith("state:") ? `State ${k.slice(6)}` : k);
+  const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+  const plural = (n, one, many) => `${n} new ${n === 1 ? one : many}`;
+  const reviewEntry = (pg, branch) => {
+    const item = el("div", "note");
+    item.setAttribute("role", "listitem");
+    const head = el("div", "head");
+    head.append(el("code", null, LABEL(String(pg.page || ""))));
+    const pct = typeof pg.percent === "number" ? pg.percent : null;
+    head.append(el("span", "pct", pct === null ? "not compared" : pct > 0 ? `${Math.max(pct, 0.1).toFixed(1)}% changed` : `same as ${branch}`));
+    item.append(head);
+    const added = pg.added || {}, problems = pg.problems || {};
+    const said = [];
+    if (added.a11y > 0) said.push(plural(added.a11y, "accessibility problem", "accessibility problems"));
+    if (added.errors > 0) said.push(plural(added.errors, "console error or failed request", "console errors or failed requests"));
+    if (added.links > 0) said.push(plural(added.links, "broken link", "broken links"));
+    if (added.seo > 0) said.push(plural(added.seo, "SEO problem", "SEO problems"));
+    if (said.length) item.append(el("p", "bad", `${said.join(" · ")} against ${branch}`));
+    const detail = [];
+    if (added.a11y > 0) for (const i of problems.a11y || []) detail.push(`${i.kind} ×${i.count}`);
+    if (added.links > 0) for (const b of problems.links || []) detail.push(`${b.path} ${b.status || "no answer"}`);
+    if (added.errors > 0) for (const e of [problems.first_error, problems.first_failed]) if (e) detail.push(e);
+    if (problems.errors > 0) detail.push(`${problems.errors} ${problems.errors === 1 ? "error" : "errors"} while it loaded`);
+    for (const d of detail.slice(0, 6)) item.append(el("div", "muted", d));
+    if (pg.unstable) item.append(el("div", "muted", "It moves by itself: the difference may be only that"));
+    const pics = pg.pictures || {};
+    if (pct > 0 && pics.after) {
+      const row = el("div", "pics");
+      for (const [k, name] of [["before", branch], ["after", "This push"], ["diff", "Where it differs"]]) {
+        if (typeof pics[k] !== "string" || !pics[k].startsWith("/__roll/")) continue;
+        const a = el("a");
+        a.href = pics[k];
+        a.target = "_blank";
+        a.rel = "noopener";
+        const img = el("img");
+        img.alt = `${name}: ${LABEL(String(pg.page || ""))}`;
+        img.loading = "lazy";
+        img.src = pics[k];
+        a.append(img, el("span", null, name));
+        row.append(a);
+      }
+      item.append(row);
+    }
+    const acts = el("div", "acts");
+    if (pg.accepted_by) acts.append(el("span", "muted", `Accepted by ${pg.accepted_by}`));
+    else if (pg.refused) acts.append(el("span", "muted", `Refused by ${pg.refused.by}${pg.refused.reason ? `: ${pg.refused.reason}` : ""}`));
+    if (pct > 0 && !pg.accepted_by && TARGET) {
+      const b = el("button", "resolve accept", "Accept in roll");
+      b.type = "button";
+      b.addEventListener("click", () => window.open(`${TARGET}&${new URLSearchParams({ fb_page: String(pg.page || "") })}`, "_blank", "noopener"));
+      acts.append(b);
+    }
+    if (acts.childNodes.length) item.append(acts);
+    return item;
+  };
+  const review = (r) => {
+    if (!r || !r.compared || !Array.isArray(r.pages) || !r.pages.length) return;
+    const branch = typeof r.branch === "string" ? r.branch : "main";
+    const most = Math.max(0, ...r.pages.map((p) => (typeof p.percent === "number" ? p.percent : 0)));
+    const added = r.pages.reduce((n, p) => n + Object.values(p.added || {}).reduce((m, k) => m + (k > 0 ? k : 0), 0), 0);
+    reviewBtn.textContent = `Review${most > 0 ? ` · ${Math.max(most, 0.1).toFixed(1)}%` : ""}${added ? ` · ${added} new` : ""}`;
+    reviewBtn.title = most > 0 || added ? `This page differs from ${branch}'s preview${added ? `: ${added} new ${added === 1 ? "problem" : "problems"}` : ""}` : `This page looks like ${branch}'s preview`;
+    reviewBtn.hidden = false;
+    reviewList.replaceChildren(...r.pages.map((p) => reviewEntry(p, branch)));
+  };
+  if (MAIN && !GUEST) {
+    reviewBtn.addEventListener("click", () => {
+      reviewList.hidden = !reviewList.hidden;
+      reviewBtn.setAttribute("aria-expanded", String(!reviewList.hidden));
+    });
+    let seen = null;
+    const loadReview = () => {
+      if (seen === location.pathname) return;
+      seen = location.pathname;
+      reviewBtn.hidden = reviewList.hidden = true;
+      fetch(`/__roll/review.json?path=${encodeURIComponent(location.pathname)}`, { credentials: "same-origin" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then(review)
+        .catch(() => {});
+    };
+    loadReview();
+    // A client-side page change: this page's review, not the last one's.
+    setInterval(loadReview, 1000);
   }
   // Flags: each a select (the app's own choice, or one of its options); applied for this
   // browser only, by reloading with the cookie set.
@@ -272,6 +399,9 @@ textarea{min-height:72px;resize:vertical}
     stop();
     picked = null;
     screen = null;
+    through = null;
+    thru.hidden = true;
+    thru.querySelector("input").checked = true;
     thumb.hidden = true;
     thumb.removeAttribute("src");
     attach.textContent = "Attach my screen";
@@ -295,6 +425,7 @@ textarea{min-height:72px;resize:vertical}
     where.textContent = `${location.pathname} · ${picked.selector}`;
     btn.hidden = true;
     form.hidden = false;
+    ask();
     note.focus();
   };
   btn.addEventListener("click", () => {
@@ -310,6 +441,7 @@ textarea{min-height:72px;resize:vertical}
     if (!picked || !note.value.trim()) return;
     // Its picture's token (sent when it was taken; waited for only if it's still on its way).
     const shot = screen ? await screen : "";
+    const own = through && thru.querySelector("input").checked ? await through : null;
     const ctx = {
       steps: steps.map(([t, what]) => `${Math.max(0, Math.round((Date.now() - t) / 1000))}s before · ${what}`),
       errors,
@@ -323,7 +455,7 @@ textarea{min-height:72px;resize:vertical}
         method: "POST",
         credentials: "same-origin",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: name.value.trim(), path: location.pathname, selector: picked.selector, viewport: `${innerWidth}x${innerHeight}`, note: note.value.trim(), screen: shot, ...ctx }),
+        body: JSON.stringify({ name: name.value.trim(), path: location.pathname, selector: picked.selector, viewport: `${innerWidth}x${innerHeight}`, note: note.value.trim(), screen: shot, through: own ? own.through : "", ...ctx }),
       })
         .then(async (r) => {
           if (!r.ok) throw new Error((await r.text()).slice(0, 200) || `${r.status}`);
@@ -348,6 +480,7 @@ textarea{min-height:72px;resize:vertical}
       fb_ua: navigator.userAgent.slice(0, 300),
     });
     if (shot) q.set("fb_screen", shot);
+    if (own) q.set("fb_through", own.through);
     // In a small window of roll's that posts it and closes (its form alone), the page's own list
     // read again when this one has the focus back; the whole dashboard where a popup can't open.
     // `noopener` either way: the page gets no handle on roll's window.

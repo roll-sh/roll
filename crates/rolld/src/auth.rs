@@ -32,6 +32,9 @@ pub const RULES: &[Rule] = &[
     // roll's MCP server answers 401 itself, naming the OAuth metadata; grants are decided by the
     // evaluator before it, and each tool call goes through the gate again.
     Rule { route: "/v1/mcp", access: Access::Product("MCP: 401 with OAuth discovery without a token") },
+    // The MCP gateway's registry and its calls: the operator's, or a scoped token's as the
+    // catalogue decides (a call is the action its tool was pinned with).
+    Rule { route: "/v1/mcp/upstreams", access: Access::Operator },
     Rule { route: "/v1/mcp/server-card", access: Access::Public("MCP's server card: who roll's MCP server is and where to connect, before connecting") },
     // Scoped tokens: the operator's, and each signed-in user's own (the routes check which).
     Rule { route: "/v1/access", access: Access::User("access: a user's own tokens, approvals and audit") },
@@ -328,11 +331,16 @@ pub fn route_patterns(router: &axum::Router) -> Vec<String> {
 /// an MCP Events delivery reading a feed whose route runs on its owner here) is that work here too:
 /// the gate acts for the grant, looked up again as it is now. Only a verified hop carries it
 /// (`accept_forwarded` refuses an unsigned `x-roll-code-*` header), and never beside a token.
+/// What a person did in chat (`person:usr_…`: a press on one of roll apps' cards, sent on to the
+/// service's owner) is theirs here too: the gate looks the person up again, as their session.
 pub async fn act_as_from_hop(mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     if !req.headers().contains_key(axum::http::header::AUTHORIZATION)
-        && let Some(grant) = req.extensions().get::<roll_cluster::Forwarded>().and_then(|f| f.acting.clone())
+        && let Some(acting) = req.extensions().get::<roll_cluster::Forwarded>().and_then(|f| f.acting.clone())
     {
-        req.extensions_mut().insert(roll_auth::ActAs(grant.into()));
+        match roll_auth::ActAsPerson::from_hop(&acting) {
+            Some(person) => drop(req.extensions_mut().insert(person)),
+            None => drop(req.extensions_mut().insert(roll_auth::ActAs(acting.into()))),
+        }
     }
     next.run(req).await
 }

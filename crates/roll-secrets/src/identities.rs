@@ -1074,6 +1074,24 @@ impl Secrets {
 
 }
 
+impl Secrets {
+    /// Whether identity `id`'s own rule, as it is now, allows `action` at `at`: none once it's
+    /// deleted or disabled, or its project isn't `at`'s (an approval it gave counts only while
+    /// this and its maker both say so, `Secrets::admin_now`).
+    pub(crate) fn identity_allows(&self, id: &str, action: Action, at: &Scope<'_>) -> bool {
+        let Ok(Some((i, project, _))) = self.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM identities WHERE id = ?"), [id], identity_row).optional()) else { return false };
+        if i.disabled_at.is_some() || project != at.project {
+            return false;
+        }
+        let rule = match &i.gateway {
+            Some(g) => crate::gateways::rule(g),
+            None => crate::access::rule(&project, i.environments.clone(), i.paths.clone(), &i.actions),
+        };
+        let grant = roll_auth::Grant { id: format!("identity:{id}").into(), name: i.name.as_str().into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(roll_auth::scope::Scope(vec![rule])), user: None, ask_otherwise: false };
+        crate::access::Grants::allows(&crate::access::GrantGrants(grant, self.protected()), action, at)
+    }
+}
+
 /// What an identity's login gives, as checks on its maker (`Secrets::maker_reaches`): each of its
 /// actions in each of its environments and folders, every environment where it names none. A
 /// gateway's identity opens that gateway's link, which is its project admin's.

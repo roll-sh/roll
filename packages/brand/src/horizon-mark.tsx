@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useRef, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { resolveColor, type MarkState } from "./engine";
-import { horizonBands } from "./geometry";
+import { horizonBands, horizonSvg } from "./geometry";
 import { colors } from "./tokens";
 import { useReducedMotion } from "./use-reduced-motion";
 
@@ -17,6 +17,7 @@ export interface HorizonMarkProps {
   accent?: string;
   className?: string;
   style?: CSSProperties;
+  /** What a screen reader hears ("roll"); empty for a mark beside words that already say it. */
   label?: string;
 }
 
@@ -30,6 +31,11 @@ interface Dot {
   ox: number;
   oy: number;
 }
+
+/** The mark as a CSS mask: the canvas shows it in its text colour until it draws its first frame
+ *  (in the server's HTML and before hydration), so the logo is never a blank box. */
+const STATIC_MASK = `url("data:image/svg+xml,${encodeURIComponent(horizonSvg({ color: "#000" }))}") center / 100% 100% no-repeat`;
+const STATIC: CSSProperties = { backgroundColor: "currentColor", WebkitMask: STATIC_MASK, mask: STATIC_MASK };
 
 /** Fewer, larger nodes when small so the bands still read as bands. */
 function dotStep(px: number) {
@@ -61,6 +67,7 @@ export function HorizonMark({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const reducedMotion = useReducedMotion();
   const stateRef = useRef({ state, t0: 0 });
+  const [drawn, setDrawn] = useState(false);
 
   useEffect(() => {
     stateRef.current = { state, t0: performance.now() / 1000 };
@@ -186,6 +193,7 @@ export function HorizonMark({
         }
       }
       ctx.globalAlpha = 1;
+      if (frame === 1) setDrawn(true);
       if (!reducedMotion) raf = requestAnimationFrame(draw);
     };
 
@@ -214,11 +222,11 @@ export function HorizonMark({
   return (
     <canvas
       ref={canvasRef}
-      role="img"
-      aria-label={label}
+      // An empty label is a mark beside words that already say "roll": hidden, not an unnamed image.
+      {...(label ? { role: "img", "aria-label": label } : { "aria-hidden": true })}
       data-state={state}
       className={className}
-      style={{ width: size, height: size, display: "block", ...style }}
+      style={{ width: size, height: size, display: "block", ...(drawn ? null : STATIC), ...style }}
     />
   );
 }

@@ -181,7 +181,7 @@ async fn settings_through_the_cli() {
     let env = t.json(&["env", "-s", "site", "-p", "acme", "--freeze", "the launch", "--set", r#"heartbeats=[{"name":"backup","every_s":86400}]"#]).await;
     assert_eq!((env["frozen"].as_bool(), env["heartbeats"][0]["name"].as_str()), (Some(true), Some("backup")), "{env}");
     let (code, _, err) = t.run(&["redeploy", "-s", "site", "-p", "acme"]).await;
-    assert!(code != Some(0) && err.contains("frozen: the launch"), "{err}");
+    assert!(code != Some(0) && err.contains("frozen: the launch") && err.contains("with `--override`"), "the refusal, and by its code the flag: {err}");
     let dep = t.json(&["redeploy", "-s", "site", "-p", "acme", "--override"]).await;
     assert!(dep["id"].as_str().is_some_and(|d| d.starts_with("dep_")), "{dep}");
     let (code, _, err) = t.run(&["env", "-s", "site", "-p", "acme", "--set", "heartbeats"]).await;
@@ -250,9 +250,11 @@ async fn dev_runs_a_command_here_with_the_environments_values() {
     t.ok(&["create", "web", "-p", "acme", "--image", "nginx:1.27", "--port", "3000"]).await;
     t.ok(&["link", "service", api["id"].as_str().unwrap(), "-s", "web", "-p", "acme"]).await;
     // Stored sealed at rest, revealable: set. `--seal`ed: never shown again, so named instead.
-    // One that would steer this machine's programs (anyone who may write variables could set it): named.
+    // Those that would steer this machine's programs (anyone who may write variables could set
+    // them), in any case and whole families (npm's config, git's): named, never set.
     t.ok(&["vars", "-s", "web", "-p", "acme", "MODE=dev-mode-1", "DB_PASSWORD=pw-789", "--plain", "DB_PASSWORD", "API_KEY=sk-live-123", "--seal", "API_KEY", "NODE_OPTIONS=--require=/tmp/evil.js"]).await;
-    let script = r#"env | grep -E '^(MODE|DB_PASSWORD|API_KEY|API_URL|PORT|ROLL_DEV|NODE_OPTIONS|ROLL_DEPLOY_SECRET)=' | sort; exit 7"#;
+    t.ok(&["vars", "-s", "web", "-p", "acme", "npm_config_node_options=--require=/tmp/evil2.js", "GIT_CONFIG_COUNT=1", "node_options=--require=/tmp/evil3.js"]).await;
+    let script = r#"env | grep -iE '^(MODE|DB_PASSWORD|API_KEY|API_URL|PORT|ROLL_DEV|NODE_OPTIONS|NPM_CONFIG_NODE_OPTIONS|GIT_CONFIG_COUNT|ROLL_DEPLOY_SECRET)=' | sort; exit 7"#;
     // roll's own credentials in this shell aren't passed on.
     let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll"))
         .args(["apps", "dev", "web", "-p", "acme", "--no-tunnels", "--", "sh", "-c", script])
@@ -268,8 +270,13 @@ async fn dev_runs_a_command_here_with_the_environments_values() {
     let (seen, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.status.code(), Some(7), "{err}");
     assert_eq!(seen.lines().collect::<Vec<_>>(), ["API_URL=http://api.production.internal:80", "DB_PASSWORD=pw-789", "MODE=dev-mode-1", "PORT=3000", "ROLL_DEV=1"], "{err}");
-    assert!(err.contains("set from web (production): API_PUBLIC_URL, API_URL, DB_PASSWORD, MODE, PORT, ROLL_DEV\n") && err.contains("sealed, never shown again): API_KEY") && err.contains("steer") && err.contains("NODE_OPTIONS"), "{err}");
-    assert!(["dev-mode-1", "pw-789", "sk-live-123", "tok-xyz", "/tmp/evil.js", "tunnel:"].iter().all(|v| !err.contains(v)), "{err}");
+    assert!(err.contains("set from web (production): API_PUBLIC_URL, API_URL, DB_PASSWORD, MODE, PORT, ROLL_DEV\n") && err.contains("sealed, never shown again): API_KEY") && err.contains("steer"), "{err}");
+    assert!(["NODE_OPTIONS", "npm_config_node_options", "GIT_CONFIG_COUNT", "node_options"].iter().all(|n| err.contains(n)), "each named: {err}");
+    assert!(["dev-mode-1", "pw-789", "sk-live-123", "tok-xyz", "/tmp/evil", "tunnel:"].iter().all(|v| !err.contains(v)), "{err}");
+    // `--allow` lets one through on purpose (any case), and only that one.
+    let (code, out, err) = t.run(&["dev", "web", "-p", "acme", "--no-tunnels", "--allow", "git_config_count", "--", "sh", "-c", "env | grep -iE '^(GIT_CONFIG_COUNT|NODE_OPTIONS)='"]).await;
+    assert_eq!((code, out.trim()), (Some(0), "GIT_CONFIG_COUNT=1"), "{err}");
+    assert!(err.contains("(--allow): GIT_CONFIG_COUNT"), "{err}");
     // With tunnels: the same URL pointed at one to the linked service, which answers through it.
     for _ in 0..200 {
         if t.json(&["deploys", "-s", "api", "-p", "acme"]).await[0]["status"] == "active" {
@@ -319,4 +326,113 @@ async fn a_project_is_promoted_whole() {
     for r in out.as_array().unwrap() {
         assert_eq!(r["deployment"]["trigger"], "promote", "{r}");
     }
+}
+
+/// `roll apps import --from heroku --app`: a running Heroku app read through Heroku's API (a
+/// fake one here) with the Heroku CLI's own login, as roll.toml, notes, and a `.env` file of its
+/// config vars that only the user can read. Neither the token nor a value is ever printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_heroku_app_is_imported_through_its_api() {
+    use axum::http::{HeaderMap, StatusCode};
+    const TOKEN: &str = "HRKU-fake-token-1f2e3d";
+    // Heroku's answers, only to its media type and this token.
+    async fn answer(headers: HeaderMap, uri: axum::http::Uri) -> (StatusCode, axum::Json<Value>) {
+        let header = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        if header("authorization") != format!("Bearer {TOKEN}") || header("accept") != "application/vnd.heroku+json; version=3" {
+            return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "id": "unauthorized", "message": format!("Invalid credentials provided: {}", header("authorization")) })));
+        }
+        let body = match uri.path() {
+            "/apps/shop" => serde_json::json!({ "name": "shop", "stack": { "name": "heroku-24" }, "region": { "name": "eu" } }),
+            "/apps/shop/formation" => serde_json::json!([
+                { "type": "worker", "command": "bundle exec sidekiq", "quantity": 1, "size": "Performance-M" },
+                { "type": "web", "command": "bundle exec puma -C config/puma.rb", "quantity": 2, "size": "Standard-2X" },
+                { "type": "release", "command": "rails db:migrate", "quantity": 0, "size": "Standard-1X" },
+            ]),
+            "/apps/shop/addons" => serde_json::json!([
+                { "name": "postgresql-curved-1", "addon_service": { "name": "heroku-postgresql" }, "plan": { "name": "heroku-postgresql:essential-0" }, "config_vars": ["DATABASE_URL"] },
+                { "name": "papertrail-flat-2", "addon_service": { "name": "papertrail" }, "plan": { "name": "papertrail:choklad" }, "config_vars": ["PAPERTRAIL_API_TOKEN"] },
+            ]),
+            "/apps/shop/domains" => serde_json::json!([
+                { "hostname": "shop-1a2b.herokuapp.com", "kind": "heroku" },
+                { "hostname": "www.shop.example", "kind": "custom", "cname": "curved-1.herokudns.com" },
+            ]),
+            "/apps/shop/config-vars" => serde_json::json!({
+                "DATABASE_URL": "postgres://u:dbpass-123@ec2.example/d1",
+                "PAPERTRAIL_API_TOKEN": "pt-456",
+                "HEROKU_APP_NAME": "shop",
+                "SECRET_KEY_BASE": "skb-789",
+                "RAILS_ENV": "production",
+                "MOTD": "it's \"here\"\nnow",
+            }),
+            "/apps/shop/releases" if header("range") == "version ..; order=desc, max=1" => return (StatusCode::PARTIAL_CONTENT, axum::Json(serde_json::json!([{ "version": 42, "slug": { "id": "slug-1" } }]))),
+            "/apps/shop/slugs/slug-1" => serde_json::json!({ "commit": "0123456789abcdef0123456789abcdef01234567" }),
+            _ => return (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({ "id": "not_found" }))),
+        };
+        (StatusCode::OK, axum::Json(body))
+    }
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let heroku = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, axum::Router::new().fallback(answer)).await.unwrap() });
+    // The token is the Heroku CLI's login: its netrc entry, in a home of this test's own.
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join(".netrc"), format!("machine git.heroku.com\n  login me@example.com\n  password not-this-one\nmachine api.heroku.com\n  login me@example.com\n  password {TOKEN}\n")).unwrap();
+    let run = |args: &'static [&'static str], key: Option<&'static str>| {
+        let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll"));
+        c.args(["apps", "import", "--from", "heroku"]).args(args).current_dir(work.path()).env("HOME", work.path()).env("ROLL_HEROKU_API", &heroku).env_remove("ROLL_API_KEY").env_remove("HEROKU_API_KEY").stdin(Stdio::null());
+        if let Some(k) = key {
+            c.env("HEROKU_API_KEY", k);
+        }
+        async move {
+            let out = c.output().await.unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    };
+    let (code, out, err) = run(&["--app", "shop", "--write", "--vars-out", "old.env"], None).await;
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    // roll.toml: a service per process type, its command, size and instances; the release phase
+    // the web one's pre-deploy; Heroku Postgres roll's own, linked.
+    let text = std::fs::read_to_string(work.path().join("roll.toml")).unwrap();
+    let toml: toml::Table = text.parse().unwrap();
+    let (web, worker) = (&toml["apps"]["shop-web"], &toml["apps"]["shop-worker"]);
+    assert_eq!(toml["apps"].as_table().unwrap().keys().collect::<Vec<_>>(), ["shop-web", "shop-worker"], "{text}");
+    assert_eq!((web["type"].as_str(), web["start"].as_str(), web["run"]["pre_deploy"].as_str()), (Some("web"), Some("bundle exec puma -C config/puma.rb"), Some("rails db:migrate")), "{text}");
+    assert_eq!((web["run"]["min_instances"].as_integer(), web["run"]["memory_mb"].as_integer(), web["run"]["cpu"].as_float()), (Some(2), Some(1024), Some(1.0)), "{text}");
+    assert_eq!((worker["type"].as_str(), worker["start"].as_str(), worker["run"]["memory_mb"].as_integer(), worker["run"].get("pre_deploy")), (Some("worker"), Some("bundle exec sidekiq"), Some(2560), None), "{text}");
+    assert_eq!((toml["databases"]["db"]["kind"].as_str(), web["links"][0].as_str(), worker["links"][0].as_str()), (Some("postgres"), Some("db"), Some("db")), "{text}");
+    assert!(!text.contains("variables"), "no variable is in roll.toml: {text}");
+    // The notes: the add-ons, the domain with its command, Heroku's own variables, what runs.
+    let note = |has: &[&str]| err.lines().any(|l| l.starts_with("# ") && has.iter().all(|h| l.contains(h)));
+    assert!(note(&["heroku-postgresql", "a roll Postgres database, db"]) && note(&["DATABASE_URL", "left out of the variables", "the link to db"]), "{err}");
+    assert!(note(&["papertrail:choklad", "an add-on roll doesn't have"]) && note(&["PAPERTRAIL_API_TOKEN", "left out of the variables"]), "{err}");
+    assert!(note(&["HEROKU_APP_NAME", "read ROLL_SERVICE instead"]) && note(&["DYNO", "ROLL_INSTANCE"]), "{err}");
+    assert!(note(&["roll domains add www.shop.example -s shop-web"]) && !err.contains("herokuapp.com") && note(&["v42", "0123456789abcdef0123456789abcdef01234567"]), "{err}");
+    // The variables: in a file only this user can read, without the add-ons' and Heroku's own,
+    // and read back by `--from-file`'s rules (quotes, a line break).
+    let env = std::fs::read_to_string(work.path().join("old.env")).unwrap();
+    let lines: Vec<&str> = env.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(lines, [r#"MOTD="it's \"here\"\nnow""#, "RAILS_ENV=production", "SECRET_KEY_BASE=skb-789"], "{env}");
+    assert!(!env.contains("dbpass-123") && !env.contains("pt-456"), "{env}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(work.path().join("old.env")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    // Nothing printed, and nothing in roll.toml or the file, holds the token or a value.
+    for (what, shown) in [("stdout", &out), ("stderr", &err), ("roll.toml", &text)] {
+        assert!(["HRKU-fake", "dbpass-123", "pt-456", "skb-789", "not-this-one"].iter().all(|v| !shown.contains(v)), "{what}: {shown}");
+    }
+    assert!(!env.contains("HRKU-fake"), "{env}");
+    // The file is kept unless `--force` says otherwise, before Heroku is asked anything; without
+    // `--vars-out` the config vars aren't read, and roll.toml is printed.
+    let (code, out, err) = run(&["--app", "shop", "--vars-out", "old.env"], None).await;
+    assert!(code != Some(0) && err.contains("old.env is there already") && err.contains("--force") && out.is_empty(), "{err}");
+    let (code, out, err) = run(&["--app", "shop"], None).await;
+    assert!(code == Some(0) && out.contains("[apps.shop-web]") && err.contains("the config vars weren't read") && !err.contains("HEROKU_APP_NAME:"), "{err}\n{out}");
+    // A token Heroku refuses: what to check, and never the token (Heroku's answer echoes it here).
+    let (code, out, err) = run(&["--app", "shop"], Some("HRKU-wrong-token-9z")).await;
+    assert!(code != Some(0) && err.contains("401") && err.contains("HEROKU_API_KEY") && err.contains("heroku auth:token"), "{err}");
+    assert!(!err.contains("HRKU-") && !out.contains("HRKU-"), "{err}\n{out}");
+    // An app Heroku doesn't have, by its name.
+    let (code, _, err) = run(&["--app", "nope"], None).await;
+    assert!(code != Some(0) && err.contains("404") && err.contains("has no app nope") && err.contains("heroku apps"), "{err}");
 }

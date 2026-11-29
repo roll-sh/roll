@@ -2,7 +2,7 @@ import { BellRing, Check, Send, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { appsApi, type NotifyDelivery, type NotifyEscalation, type NotifyEvent, type NotifyTarget, type OpenAlert } from "@/lib/apps-api";
 import { btn, CopyButton, input, Panel, primary, useCopy } from "../ui";
-import { since, SureButton, type Runner } from "./shared";
+import { clock, lasted, since, SureButton, type Runner } from "./shared";
 
 const EVENTS: { value: NotifyEvent; label: string }[] = [
   { value: "deploy.failed", label: "Deploy failed" },
@@ -47,6 +47,7 @@ const EVENTS: { value: NotifyEvent; label: string }[] = [
   { value: "heartbeat.missed", label: "Heartbeat missed" },
   { value: "deploy.vulnerable", label: "New known vulnerabilities" },
   { value: "alert.acked", label: "Someone acknowledged an alert" },
+  { value: "link.revoke_failed", label: "A rotated credential wasn't revoked for an hour" },
   { value: "audit", label: "Every change people make (audit log)" },
 ];
 
@@ -119,13 +120,14 @@ export function NotificationsPanel({ project, projectName, runner }: { project: 
     <Panel title={`Notifications for ${projectName}`} aside={<span className="text-[12px] text-muted">the project's services</span>}>
       {failed && <p className="border-b border-line px-5 py-3 text-[12.5px] text-danger">Its targets couldn't be read: {failed}</p>}
       <OpenAlerts project={project} runner={runner} />
+      <AlertHistory project={project} />
       {targets && targets.length > 0 && (
         <ul className="divide-y divide-line border-b border-line">
           {targets.map((t) => (
             <li key={t.id} className="px-5 py-3">
               <div className="flex flex-wrap items-center gap-2 text-[13px]">
                 <BellRing className="size-3.5 text-muted" />
-                <span className="font-medium">{KINDS.find((k) => k.value === t.kind)?.label}</span>
+                <span className="font-medium">{KINDS.find((k) => k.value === t.kind)?.label ?? (t.kind === "chat" ? "Chat" : t.kind)}</span>
                 <span className="font-mono text-[12px] text-muted">{t.host}</span>
                 <span className="text-[12px] text-subtle">{t.events.map((e) => EVENTS.find((x) => x.value === e)?.label ?? e).join(", ")}</span>
                 <span className="text-[12px] text-subtle">
@@ -364,6 +366,80 @@ function OpenAlerts({ project, runner }: { project: string; runner: Runner }) {
         ))}
       </ul>
     </div>
+  );
+}
+
+/** Closed alerts read at a time. */
+const HISTORY_PAGE = 20;
+
+/** The project's alerts that closed (kept 30 days), newest first: when each opened and closed,
+ *  how long it lasted and who acknowledged it. "Earlier" reads the next page. */
+function AlertHistory({ project }: { project: string }) {
+  const [alerts, setAlerts] = useState<OpenAlert[]>([]);
+  const [more, setMore] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
+  const load = useCallback(
+    (before?: number) => {
+      setBusy(true);
+      return appsApi
+        .alerts(project, { state: "closed", before, limit: HISTORY_PAGE })
+        .then(
+          (page) => {
+            setAlerts((had) => (before === undefined ? page : [...had, ...page]));
+            setMore(page.length === HISTORY_PAGE);
+            setFailed(null);
+          },
+          (e: unknown) => setFailed(e instanceof Error ? e.message : String(e)),
+        )
+        .finally(() => setBusy(false));
+    },
+    [project],
+  );
+  useEffect(() => {
+    void load();
+  }, [load]);
+  if (!alerts.length) return null;
+  return (
+    <div className="border-b border-line px-5 py-3">
+      <p className="mb-2 text-[12px] font-medium text-muted">
+        History <span className="font-normal text-subtle">· closed alerts, kept 30 days</span>
+      </p>
+      <ul className="space-y-2">
+        {alerts.map((a) => (
+          <HistoryRow key={a.id} alert={a} />
+        ))}
+      </ul>
+      {failed && <p className="mt-2 text-[12px] text-danger">The next ones couldn't be read: {failed}</p>}
+      {more && (
+        <button type="button" className={`${btn} mt-3`} disabled={busy} onClick={() => void load(alerts[alerts.length - 1].seq)}>
+          Earlier
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** One closed alert: what it was about, from when to when, how long, and who acknowledged it. */
+function HistoryRow({ alert: a }: { alert: OpenAlert }) {
+  const closed = a.closed_at ?? a.opened_at;
+  return (
+    <li className="text-[13px]">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="size-1.5 rounded-full bg-subtle" aria-hidden />
+        <span className="min-w-0 flex-1 truncate">{a.about}</span>
+        {a.acked && (
+          <span className="inline-flex items-center gap-1 text-[12px] text-muted" title={`Acknowledged ${clock(a.acked.at, true)}`}>
+            <Check className="size-3.5" /> {a.acked.by}
+          </span>
+        )}
+      </div>
+      <p className="pl-3.5 text-[12px] text-subtle">
+        <span className="font-mono">{clock(a.opened_at, true)}</span> to <span className="font-mono">{clock(closed, true)}</span> · lasted {lasted(closed - a.opened_at)}
+        {a.escalated_at !== null && " · escalated"}
+        {!a.acked && " · no one acknowledged it"}
+      </p>
+    </li>
   );
 }
 

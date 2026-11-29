@@ -370,7 +370,7 @@ type Selector =
 
 type Product = "workspace" | "postgres" | "redis" | "storage" | "streams" | "nosql" | "queues"
   | "tasks" | "code" | "agents" | "secrets" | "apps" | "previews" | "search" | "observability"
-  | "access";
+  | "access" | "mcp";
 type Action = "read" | "write" | "delete" | "reveal" | "deploy" | "admin" | "scan";
 ```
 
@@ -389,6 +389,12 @@ the usual combinations, so this stays explicit without being tedious.
 | `deploy` | change production | land a change on a default branch, deploy, roll back or promote to production, bypass a merge queue |
 | `admin` | manage access and settings | IAM users and policies, API keys, stream ACLs, owner settings, webhooks, tokens (product `access`) |
 | `scan` | ask whether text holds a stored value, never see one | roll secrets' `POST …/scan` (a git server's pre-receive hook, docs/secrets.md): whole candidates of 16 characters or more only |
+
+A call of an upstream MCP server's tool through roll's gateway
+(`POST /v1/mcp/upstreams/{id}/tools/{tool}/call`) is classified from the tool's pin, never from
+what the request or the upstream says: `read` when its annotations said `readOnlyHint: true` at
+its last review, `delete` when they said `destructiveHint: true`, else `write`
+([mcp.md](mcp.md#what-a-call-is)). A tool that isn't pinned can't be called.
 
 A route whose effect depends on its body is classified from the body. Comments are stripped
 first, so they can't hide what runs, and anything that makes or changes credentials or privileges
@@ -472,7 +478,7 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   when several linked resources aren't allowed outright, the approval names them all and is
   approved once. Each linked resource's reveal is its own audit row.
 - A roll secret another product writes or reads once as the caller is lent the same way:
-  - **The routes:** search's admin password rotated into one (`POST …/password` with `secret: {environment, path?, project?}`, `write`; the project left out is the one the cluster is on), and roll apps' Cloudflare token for writing a domain's records (`POST …/domains/{host}/configure` with `cloudflare_token: "roll://[PROJECT@]ENV[/folder]/KEY"`, `reveal` on its folder, read once with `Secrets::use_once`; the project left out is the service's).
+  - **The routes:** search's admin password rotated into one (`POST …/password` with `secret: {environment, path?, project?}`, `write`; the project left out is the one the cluster is on), and roll apps' Cloudflare or DigitalOcean token for writing a domain's records (`POST …/domains/{host}/configure` with `cloudflare_token: "roll://[PROJECT@]ENV[/folder]/KEY"`, or `digitalocean_token` with `provider: "digitalocean"`: `reveal` on its folder, read once with `Secrets::use_once`; the project left out is the service's; `route53` and `clouddns` read no secret).
   - **What's checked:** `write` (or `reveal`) on that folder as roll secrets decides it, protected environments included. The environment and path are checked as roll secrets names them, so a pattern like `prod*` is refused rather than remembered as a wildcard.
   - **An approval** names that folder, even when the route's own action asks too. Remembering it allows that folder and its subfolders in that environment (a folder's rule reaches every folder under it). `/`, the default, is the whole environment, so a secrets approval at the root (or naming no folder) is remembered for 8 hours at most, and the approval screen offers only that. A secret lent to another product's route names its key (apps' DNS token as `roll://production/CF_TOKEN`, search's rotated password's `key`): the rule handed to the product and the one remembering its approval reach that key name only (`keys`), in that folder and the folders under it (a folder's rule reaches them), so a lend at the root is remembered for that key name across the environment, 8 hours at most there, and another key asks again. One naming no key at the root is approved once only (remembered, every later call would reach every key there). Reading the folder to find the secret stays the folder's. The card names the lent key. A folder has one spelling, roll secrets' (`/api/` is `/api`, `roll_secrets_ref::folder` for both): one secrets would refuse (`//`, `/a//b`, `.` or `..`) is refused at the gate before anyone is asked, a rule's `paths` read `/api/` as `/api` and refuse the rest, and anything deciding the whole environment counts `/` spelled with more slashes as the root. A rule stored with `//` before that reaches no folder. The folder is the one the request reads: `?path=` for most routes (a batch's items may each name their own, which roll secrets checks again one by one), the body's `path` for resolving, comparing and importing a `.env` (absent is `/`), and an import source's own `path`. An import with `replace` (deleting the folder's keys the file lacks) needs `delete` and `write`. A body the gate decides from must be the JSON object (or, for imports, the array) the route reads: a product parsing into a typed struct would take an array field by field, where the gate reading by name sees nothing.
   - **The grant the product gets** carries one exact rule (that folder: `write` or `reveal`) for this request, plus `read` on that folder whenever the action passes, allowed outright or approved, since the product reads the version back. roll secrets checks the caller again inside, and nothing else in the project opens.
@@ -559,7 +565,9 @@ and **environment** where the product says (a secrets environment, an app enviro
   its id, a Postgres endpoint under its project, a Redis replica under its database, and a code
   change, thread or work item under its repo (`owner/name`). tasks' queues, topics, schedules and
   functions are `queue:<name>`, `topic:<name>`, `schedule:<id>` and `function:<id>`, so a rule for
-  a queue never matches a topic of the same name.
+  a queue never matches a topic of the same name. An upstream MCP server (product `mcp`) named by
+  its name is checked under its id (`mcpu_…`): removed and registered again under the same name,
+  it's a new resource that no old rule reaches.
 
 Moving a resource into or out of a workspace project changes which tokens reach it, so the
 workspace's membership routes (`PUT`/`DELETE …/projects/{id}/resources/{kind}/{ref}`) need
@@ -785,7 +793,10 @@ token's: the row, the resource, the rules. Making a project is the person's own
   project trusts it (`Workspace::trusts`: its home, or one of the project's owners' own;
   `Access::resource_as`). A resource in none of their projects is a 404 worded as for a missing
   one, with no role hint (that's only for a project they're in). Products that aren't member
-  products yet keep the canvas as it is.
+  products yet keep the canvas as it is, except where the product keeps the project itself
+  (`Resolvers::project_fn`): a preview is in its project, and a roll apps service is in the
+  project apps has it in (`services.project`), whatever canvas its card is on, so a move or an
+  accepted transfer changes who reaches it in the write that moves it.
 - A person's token is held within their session on a create too, whatever its own rules say: it
   never makes anything in a project its person isn't in (404), nor where their role doesn't let
   them (403). A create naming no project is refused the same way (previews'), except where it's
@@ -1371,7 +1382,7 @@ look (an old repo, a wiki page, a backup's config):
 ## Leaked tokens
 
 Other products' secrets made the same way are found and revoked the same way: apps' deploy hooks
-(`rlk_`, the secret in a hook's URL), previews' deploy hooks (`rlb_`), SSO connections' SCIM tokens (`rlp_`, docs/accounts.md)
+(`rlk_`, the secret in a hook's URL), previews' deploy hooks (`rlb_`) and bypass secrets (`rpb_`), SSO connections' SCIM tokens (`rlp_`, docs/accounts.md)
 and roll secrets' request links' answer tokens (`rlq_`, cancelling the request; docs/secrets.md)
 are in `SECRET_PREFIXES`, and a product registers how to revoke its own with `Access::on_leaked`
 (rolld wires apps' when apps is in, previews' when they are, and accounts' and secrets' always). The audit log has each revocation.
@@ -1487,6 +1498,18 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `DELETE /v1/access/oauth/devices/{code}` | operator or person | refuse it: its next poll answers `access_denied` |
 
 OAuth's public endpoints (discovery, registration, token, revocation) are in [mcp.md](mcp.md#authorization).
+
+The MCP gateway's routes are product `mcp` (its resources are upstream MCP servers, `mcpu_…`;
+[mcp.md](mcp.md#gateway) has their bodies and answers):
+
+| route | who | what |
+| --- | --- | --- |
+| `GET /v1/mcp/upstreams` | mcp read | the upstreams the caller's rules reach (never a credential) |
+| `POST /v1/mcp/upstreams` | mcp admin | register one; its credential is the operator's alone to set |
+| `GET /v1/mcp/upstreams/{id}` | mcp read | one, with its pinned tools and which are held |
+| `POST /v1/mcp/upstreams/{id}/review` | mcp admin | pin what it lists now |
+| `DELETE /v1/mcp/upstreams/{id}` | mcp admin | remove it |
+| `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete | one call of a pinned tool, as the action it was pinned with |
 
 ## Classification
 

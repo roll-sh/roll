@@ -58,9 +58,7 @@ impl Apps {
     /// days, or a repeating one's (`every: {windows, timezone?}`) within a year, a year by default.
     pub async fn add_silence(self: &Arc<Self>, service: &str, env: &str, body: Value) -> Result<Silence> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "until" | "alerts" | "reason" | "every")) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["until", "alerts", "reason", "every"])?;
         let now = code_sql::now_ms();
         let every = match o.get("every") {
             None | Some(Value::Null) => None,

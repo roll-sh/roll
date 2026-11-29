@@ -232,6 +232,7 @@ async fn tls_with_sni_routing() {
     let mut tls = connector.connect(ServerName::try_from("beta.redis.test").unwrap(), tcp).await.unwrap();
     // Plain password: the database comes from SNI.
     tls.write_all(b"AUTH pb\r\nCLIENT INFO\r\n").await.unwrap();
+    tls.flush().await.unwrap();
     let mut buf = vec![0u8; 4096];
     let mut got = Vec::new();
     // +OK, the bulk header and the CLIENT INFO line.

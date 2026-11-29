@@ -13,6 +13,10 @@ use std::sync::Arc;
 /// isn't worth issuing, and renewals stay calm.
 pub const TTL_MIN: u64 = 15;
 
+/// The option a leak's rotation sets on the link it asks a provider to issue with
+/// ([`Link::leak`]). Never a stored link's: [`Links::check`] refuses it as an unknown option.
+pub const LEAK: &str = "leak";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -64,6 +68,13 @@ impl Link {
     /// Minutes the previous managed credential keeps working after a rotation (default 60).
     pub fn grace_minutes(&self) -> u64 {
         self.option_u64("grace_minutes").unwrap_or(60).min(7 * 24 * 60)
+    }
+
+    /// Whether this is the link a leak's rotation asks a provider to issue with ([`LEAK`]), not a
+    /// link a person set: the old credential is compromised, so a provider may end it before the
+    /// new one exists. A configured `grace_minutes` of 0 never means that.
+    pub fn leak(&self) -> bool {
+        self.options.get(LEAK) == Some(&Json::Bool(true))
     }
 
     /// Days between rotations of a managed credential (ten years at most).
@@ -150,6 +161,12 @@ pub trait LinkProvider: Send + Sync {
     /// in roll secrets (a rotator, a SaaS rotator, an outside database, a directory): roll calls it
     /// only while they may still manage that project (`Secrets::provider_for`).
     fn maker(&self, r#ref: &str) -> Option<(String, String)> {
+        let _ = r#ref;
+        None
+    }
+    /// Another of the project's records `ref` acts through, as (kind, ref): a Cognito rotator's AWS
+    /// role. `Secrets::provider_for` asks that one's maker too.
+    fn through(&self, r#ref: &str) -> Option<(String, String)> {
         let _ = r#ref;
         None
     }

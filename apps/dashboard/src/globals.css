@@ -25,8 +25,10 @@
 :root {
   --bg: #000000;
   --fg: #ededed;
-  --muted: #8f8f8f;
-  --subtle: #5c5c5c;
+  /* Text levels pass WCAG AA on every surface they sit on: muted ≥ 6.3:1, subtle ≥ 4.6:1
+     (docs/dashboard-polish.md, "Accessibility"). */
+  --muted: #959595;
+  --subtle: #7e7e7e;
   --panel: #0a0a0a;
   --panel-2: #111111;
   --line: #1f1f1f;
@@ -43,8 +45,8 @@
   :root {
     --bg: #fafafa;
     --fg: #0a0a0a;
-    --muted: #6b6b6b;
-    --subtle: #9a9a9a;
+    --muted: #5a5a5a;
+    --subtle: #6e6e6e;
     --panel: #ffffff;
     --panel-2: #f4f4f4;
     --line: #ebebeb;
@@ -126,8 +128,8 @@
 [data-agents] {
   --bg: #08090a;
   --fg: #f7f8f8;
-  --muted: #8a8f98;
-  --subtle: #62666d;
+  --muted: #989da6;
+  --subtle: #81858c;
   --panel: #141518;
   --panel-2: #1a1b1e;
   --line: rgb(255 255 255 / 5.5%);
@@ -171,8 +173,8 @@
   [data-agents] {
     --bg: #f1f1f2;
     --fg: #121316;
-    --muted: #63666d;
-    --subtle: #8f9299;
+    --muted: #55585f;
+    --subtle: #696c73;
     --panel: #ffffff;
     --panel-2: #f2f2f4;
     --line: rgb(16 17 20 / 6.5%);
@@ -290,6 +292,18 @@ body {
   }
 }
 
+/* A link inside a sentence is told apart by more than its colour (WCAG 1.4.1): a faint accent
+   underline, full on hover. Links that stand alone (an action, a row) are unchanged; a sentence
+   in a div says so with `data-prose`. */
+:is(p, [data-prose]) a.text-accent {
+  text-decoration-line: underline;
+  text-decoration-color: color-mix(in oklab, var(--accent) 40%, transparent);
+  text-underline-offset: 2px;
+}
+:is(p, [data-prose]) a.text-accent:hover {
+  text-decoration-color: currentColor;
+}
+
 .shimmer {
   background: linear-gradient(90deg, var(--subtle) 0%, var(--subtle) 40%, var(--fg) 50%, var(--subtle) 60%, var(--subtle) 100%);
   background-size: 200% 100%;
@@ -327,6 +341,72 @@ body {
   animation: rise 0.35s ease-out backwards;
 }
 
+/* Loading (components/loading.tsx). A skeleton breathes slowly; its wrapper fades in only after
+   150 ms, so a fast load shows nothing; content that was waited for arrives (200 ms, ease-out).
+   All filled backwards only: an animation held at its end keeps its element a layer. */
+.skeleton {
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+  animation: skeleton-breathe 2s ease-in-out infinite;
+}
+@keyframes skeleton-breathe {
+  50% {
+    opacity: 0.55;
+  }
+}
+.skeleton-in {
+  animation: fade-in 0.2s ease-out 0.15s backwards;
+}
+@keyframes arrive {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+.arrive {
+  animation: arrive 0.2s cubic-bezier(0.23, 1, 0.32, 1) backwards;
+}
+/* A navigation that takes a while: a short accent run along the header's bottom border. */
+.nav-progress {
+  opacity: 0;
+  transition: opacity 0.2s ease-out;
+}
+.nav-progress[data-shown] {
+  opacity: 1;
+}
+.nav-progress i {
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  width: 28%;
+  background: var(--accent);
+}
+.nav-progress[data-shown] i {
+  animation: nav-sweep 1.4s cubic-bezier(0.45, 0, 0.25, 1) infinite;
+}
+@keyframes nav-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(360%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .skeleton,
+  .skeleton-in,
+  .arrive,
+  .nav-progress[data-shown] i {
+    animation: none;
+  }
+  .nav-progress {
+    transition: none;
+  }
+  .nav-progress i {
+    width: 100%;
+    opacity: 0.5;
+  }
+}
+
 /* Marketing: a strip that scrolls forever (its content is doubled, so -50% is one full loop). */
 @keyframes marquee {
   to {
@@ -359,7 +439,7 @@ body {
  * so what's laid over them (the shade around the part in focus) doesn't follow the page's scheme.
  */
 :root {
-  --shot-shade: rgb(0 0 0 / 46%);
+  --shot-shade: rgb(0 0 0 / 40%);
   --shot-ease: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -728,6 +808,14 @@ body {
   pointer-events: none;
   opacity: 0;
   animation: busy-border 1.6s ease-in-out infinite;
+}
+
+/* Reduced motion: the border holds at its peak, so a busy card still reads as busy. */
+@media (prefers-reduced-motion: reduce) {
+  [data-card]:not([data-selected]) [data-drag][data-tone="busy"]::after {
+    animation: none;
+    opacity: 1;
+  }
 }
 
 /* A card well off screen (the engine's `data-off`) drops its animations: nothing out of sight repaints,

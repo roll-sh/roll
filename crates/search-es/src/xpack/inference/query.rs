@@ -108,6 +108,9 @@ pub async fn rewrite(ctx: &Ctx<'_>, q: &mut Query, targets: &Targets, size: Opti
             distinct.push(t);
         }
     }
+    if !distinct.is_empty() {
+        super::refuse_over_link(ctx)?;
+    }
     admit(ctx, targets, &distinct)?;
     let mut embedded: Vec<((String, String), super::results::Results)> = Vec::new();
     for Wanted { id, text, what, field } in distinct {
@@ -478,7 +481,11 @@ fn apply(q: &mut Query, targets: &Targets, embedded: &[((String, String), super:
 /// every compound retriever's children (and the queries their totals are matched with), when
 /// the targets hold `semantic_text` fields or a query embeds a text.
 pub async fn rewrite_request(ctx: &Ctx<'_>, req: &mut crate::search::SearchRequest) -> EsResult<()> {
-    if ctx.cluster.dialect != crate::cluster::Dialect::Elasticsearch || (req.source.query.is_none() && req.source.fusion.is_none()) {
+    // OpenSearch's `neural` queries.
+    if ctx.cluster.dialect == crate::cluster::Dialect::OpenSearch {
+        return crate::opensearch::neural::rewrite_request(ctx, req).await;
+    }
+    if req.source.query.is_none() && req.source.fusion.is_none() {
         return Ok(());
     }
     let st = ctx.state();

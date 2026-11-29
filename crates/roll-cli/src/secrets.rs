@@ -355,10 +355,12 @@ pub enum Secrets {
         request: bool,
     },
     /// Let one of roll's own uses read keys once, sensitive ones too, for its fixed host:
-    /// `roll secrets allow-use apps.dns CF_TOKEN` (roll apps writing a domain's records). Adds the
-    /// tag `use-apps-dns`; only an admin of the folder may. `--off` takes it away.
+    /// `roll secrets allow-use apps.dns CF_TOKEN` (roll apps writing a domain's records at
+    /// Cloudflare; `apps.dnsdigitalocean` for a DigitalOcean token: a use is one host). Adds the
+    /// tag `use-apps-dns` (`use-apps-dnsdigitalocean`); only an admin of the folder may. `--off`
+    /// takes it away.
     AllowUse {
-        /// The use: `apps.dns`.
+        /// The use: `apps.dns` (Cloudflare) or `apps.dnsdigitalocean`.
         #[arg(value_name = "USE")]
         use_id: String,
         #[arg(required = true)]
@@ -564,6 +566,7 @@ pub enum Secrets {
         unfreeze: bool,
     },
     /// Print the resolved values: dotenv, json, shell, yaml, docker (`--env-file`) or kubernetes (a Secret manifest).
+    /// shell and dotenv leave out a name that steers this machine's programs, as `roll run` does.
     Export {
         #[arg(long, default_value = "dotenv")]
         format: String,
@@ -579,6 +582,10 @@ pub enum Secrets {
         /// ...or at this time (RFC 3339, unix seconds, or how long ago: 2h).
         #[arg(long, value_name = "TIME")]
         at: Option<String>,
+        /// shell and dotenv: print this value although its name steers this machine's programs
+        /// (`PATH`, `NODE_OPTIONS`…, as `roll run --allow`); repeat it.
+        #[arg(long = "allow", value_name = "NAME", num_args = 1)]
+        allow: Vec<String>,
     },
     /// Environments: list, add, rename, delete, order, protect.
     #[command(subcommand, alias = "env")]
@@ -656,7 +663,7 @@ pub enum Secrets {
     #[command(subcommand, name = "ssh-cas")]
     SshCas(SshCasCmd),
     /// Publicly trusted certificates from Let's Encrypt, ZeroSSL or Google (ACME, dns-01 through
-    /// Cloudflare or Route 53): list, add (the DNS credential on stdin), show, change, renew,
+    /// Cloudflare, Route 53 or RFC 2136): list, add (the DNS credential on stdin), show, change, renew,
     /// revoke, remove.
     #[command(subcommand, name = "public-certs", alias = "public-cert")]
     PublicCerts(PublicCertsCmd),
@@ -950,7 +957,7 @@ pub enum Secrets {
 pub(crate) const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Everyday", &["setup", "ls", "get", "set", "rm", "edit", "import", "export", "render", "check", "scan", "doctor", "find", "totp", "mount", "agent"]),
     ("Environments and changes", &["envs", "history", "diff", "promote", "rollback", "requests", "expire", "required"]),
-    ("Access", &["tokens", "identities", "reach", "share", "shares", "open", "request", "imports", "exports", "bind", "unbind"]),
+    ("Access", &["tokens", "identities", "reach", "share", "shares", "open", "request", "imports", "exports", "bind", "unbind", "allow-use"]),
     (
         "Resources and rotation",
         &[
@@ -1370,7 +1377,8 @@ pub enum SaasCmd {
     /// [--resource [--confluent-environment]]`; sonarqube `[--host] [--sonar-kind] [--sonar-project]
     /// [--expires-days]`; jenkins `--host --jenkins-user`; salesforce `--domain --app-id
     /// --consumer-id`; prismacloud `--prisma-api --service-account [--prisma-id] [--expires-days]`;
-    /// paddle `--api-key-id [--expires-days]`. Datadog's credential is `<API key>:<application
+    /// paddle `--api-key-id [--expires-days]`; cognito `--region --user-pool-id --client-id
+    /// --aws-role [--retire-original]` (no credential: roll acts as the project's AWS role). Datadog's credential is `<API key>:<application
     /// key>`, Confluent's `KEY:SECRET`, Jenkins' an API token of the user, Salesforce's another
     /// external client app's `KEY:SECRET`, Prisma Cloud's a System Admin's access key as
     /// `ACCESS_KEY_ID:SECRET`. Paddle's is the rotatable API key itself: Paddle can only rotate a
@@ -1381,7 +1389,7 @@ pub enum SaasCmd {
     Add {
         name: String,
         /// sendgrid, twilio, okta, entra, auth0, gitlab, openai, datadog, cloudflare, databricks,
-        /// confluent, sonarqube, jenkins, salesforce, prismacloud or paddle.
+        /// confluent, sonarqube, jenkins, salesforce, prismacloud, paddle or cognito.
         #[arg(long)]
         vendor: String,
         /// A scope each key gets: SendGrid's (none: full access), GitLab's (one at least) or a
@@ -1399,7 +1407,7 @@ pub enum SaasCmd {
         app_id: Option<String>,
         #[arg(long)]
         tenant: Option<String>,
-        /// The app roll signs in as (Entra, Auth0).
+        /// The app roll signs in as (Entra, Auth0), or the Cognito app client whose secrets rotate.
         #[arg(long)]
         client_id: Option<String>,
         /// The Entra application whose secret rotates (its object id).
@@ -1478,6 +1486,20 @@ pub enum SaasCmd {
         /// The Paddle API key (apikey_…) that rotates itself.
         #[arg(long = "api-key-id")]
         api_key_id: Option<String>,
+        /// The Cognito user pool's AWS region (eu-west-1).
+        #[arg(long)]
+        region: Option<String>,
+        /// The Cognito user pool (eu-west-1_…).
+        #[arg(long = "user-pool-id")]
+        user_pool_id: Option<String>,
+        /// The project's AWS role (awr_…) roll acts as for Cognito.
+        #[arg(long = "aws-role")]
+        aws_role: Option<String>,
+        /// Cognito: a rotation that finds the app client's two slots full deletes the secret that
+        /// isn't roll's current one (the client's original), once roll's has been in use for its
+        /// grace period. Without it roll never deletes a secret it didn't make.
+        #[arg(long = "retire-original")]
+        retire_original: bool,
         /// When the registered credential ends at the vendor: a date (2027-03-31), RFC 3339 or how
         /// long from now (90d).
         #[arg(long = "credential-expires")]
@@ -1497,6 +1519,13 @@ pub enum SaasCmd {
         /// now (90d), or never. A new credential without it has no end date.
         #[arg(long = "credential-expires")]
         credential_expires: Option<String>,
+        /// Cognito: turn on deleting the client's original secret when both slots are full (as
+        /// `add --retire-original`; only the registration's maker can).
+        #[arg(long = "retire-original", conflicts_with = "no_retire_original")]
+        retire_original: bool,
+        /// Cognito: turn it off again.
+        #[arg(long = "no-retire-original")]
+        no_retire_original: bool,
     },
     Rm { id: String },
 }
@@ -1774,6 +1803,42 @@ pub enum CasCmd {
     Rm { id: String },
 }
 
+/// RFC 2136's server, zone and TSIG key (`--dns rfc2136`).
+#[derive(clap::Args, Default)]
+pub struct Rfc2136Args {
+    /// RFC 2136: the DNS server that takes the updates (the zone's primary), HOST[:PORT].
+    #[arg(long, value_name = "HOST:PORT")]
+    server: Option<String>,
+    /// RFC 2136: the zone every name is in.
+    #[arg(long)]
+    zone: Option<String>,
+    /// RFC 2136: the TSIG key's name, as the server has it.
+    #[arg(long, value_name = "NAME")]
+    tsig_key: Option<String>,
+    /// RFC 2136: hmac-sha256 (the default) or hmac-sha512.
+    #[arg(long, value_name = "ALGORITHM", value_parser = ["hmac-sha256", "hmac-sha512"])]
+    tsig_algorithm: Option<String>,
+}
+
+impl Rfc2136Args {
+    fn given(&self) -> bool {
+        self.server.is_some() || self.zone.is_some() || self.tsig_key.is_some() || self.tsig_algorithm.is_some()
+    }
+
+    /// The target these flags make over `current` (a registration's, or none for a new one).
+    fn over(self, current: &Value) -> anyhow::Result<Value> {
+        let pick = |flag: Option<String>, field: &str, what: &str| match flag.or_else(|| current[field].as_str().map(String::from)) {
+            Some(v) => Ok(v),
+            None => bail!("RFC 2136 needs {what}"),
+        };
+        let mut t = json!({ "server": pick(self.server, "server", "--server")?, "zone": pick(self.zone, "zone", "--zone")?, "key_name": pick(self.tsig_key, "key_name", "--tsig-key")? });
+        if let Some(a) = self.tsig_algorithm.or_else(|| current["algorithm"].as_str().map(String::from)) {
+            t["algorithm"] = json!(a);
+        }
+        Ok(t)
+    }
+}
+
 #[derive(Subcommand)]
 pub enum PublicCertsCmd {
     /// Each one's names, status, end, next renewal and the renewal caps.
@@ -1781,19 +1846,22 @@ pub enum PublicCertsCmd {
     Ls,
     /// Register a certificate for these names; roll orders it in the background (minutes) and
     /// renews it. The DNS provider's credential comes on stdin (asked for without echo on a
-    /// terminal): Cloudflare's API token, or Route 53's ACCESS_KEY_ID:SECRET_ACCESS_KEY unless
-    /// --aws-role names one of the project's AWS roles (no key kept). With --eab-kid, the EAB HMAC
-    /// key comes next (another line).
+    /// terminal): Cloudflare's API token, Route 53's ACCESS_KEY_ID:SECRET_ACCESS_KEY unless
+    /// --aws-role names one of the project's AWS roles (no key kept), or RFC 2136's TSIG secret
+    /// (base64, as tsig-keygen prints it). With --eab-kid, the EAB HMAC key comes next (another
+    /// line).
     Add {
         name: String,
         /// A DNS name or a wildcard (*.example.com); repeatable.
         #[arg(long = "domain", required = true, value_name = "NAME")]
         domains: Vec<String>,
-        #[arg(long, value_parser = ["cloudflare", "route53"])]
+        #[arg(long, value_parser = ["cloudflare", "route53", "rfc2136"])]
         dns: String,
         /// Route 53 as this project AWS role (`roll secrets aws-roles`) instead of an access key.
         #[arg(long, value_name = "ROLE")]
         aws_role: Option<String>,
+        #[command(flatten)]
+        rfc2136: Rfc2136Args,
         /// letsencrypt (the default), letsencrypt-staging, zerossl, google, google-test, or a
         /// directory URL the operator allows.
         #[arg(long, default_value = "letsencrypt")]
@@ -1824,6 +1892,10 @@ pub enum PublicCertsCmd {
         credential: bool,
         #[arg(long, value_name = "ROLE")]
         aws_role: Option<String>,
+        /// RFC 2136: another server, zone or key (the rest stay; the secret too, unless
+        /// --credential).
+        #[command(flatten)]
+        rfc2136: Rfc2136Args,
     },
     /// Order a new certificate now (one an hour, three a week: each spends the CA's limit for the
     /// names); every linked key rotates once it's issued.
@@ -2199,6 +2271,12 @@ pub struct Run {
     /// dependencies never act as roll's operator or with the token that read its values.
     #[arg(long)]
     pub keep_roll_credentials: bool,
+    /// Set this variable even though its name steers this machine's programs (`PATH`,
+    /// `NODE_OPTIONS`, `LD_PRELOAD`, `GIT_*`, `*_OPTS`, …; repeatable, any case): you trust
+    /// whoever may write the environment's values with it. Without it, roll leaves such a value
+    /// out and names it.
+    #[arg(long = "allow", value_name = "NAME")]
+    pub allow: Vec<String>,
     /// A dotenv file whose entries join the environment's (and win over them): plain values as
     /// written, `roll://ENV/KEY` references resolved (repeatable; docs/secrets.md, "References
     /// in files").
@@ -2715,7 +2793,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             // roll secrets' `names::use_tag`: `<product>.<use>`, each a-z and 0-9.
             let tag = match use_id.split_once('.') {
                 Some((p, u)) if [p, u].iter().all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())) => format!("use-{p}-{u}"),
-                _ => bail!("{use_id} isn't a use (one is apps.dns)"),
+                _ => bail!("{use_id} isn't a use (they are apps.dns and apps.dnsdigitalocean)"),
             };
             let list = c.call(Method::GET, &format!("{env}/secrets?{}", c.q()), None).await?;
             let mut ops = vec![];
@@ -3204,9 +3282,19 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             eprintln!("Not counted: {}.", s(&v["uncounted"]));
         }
-        Secrets::Export { format, name, namespace, change, at } => {
+        Secrets::Export { format, name, namespace, change, at, allow } => {
             let at = at.as_deref().map(when).transpose()?;
-            let mut url = format!("{}{env}/values?{}&format={}", c.api.base, c.q(), enc(&format));
+            // shell and dotenv are loaded as this machine's environment (`eval` in a direnv
+            // `.envrc`, direnv's `dotenv`, `set -a; .`, Node's `--env-file`), so they leave out
+            // what steers its programs, as `roll run` does: rendered here from the JSON. docker is
+            // a container's environment, and json, yaml and kubernetes start nothing.
+            let sourced = match format.as_str() {
+                "shell" | "sh" => Some(true),
+                "dotenv" | "env" => Some(false),
+                _ => None,
+            };
+            let asked = if sourced.is_some() { "json" } else { format.as_str() };
+            let mut url = format!("{}{env}/values?{}&format={}", c.api.base, c.q(), enc(asked));
             for (k, v) in [("name", name), ("namespace", namespace), ("seq", change.map(|c| c.to_string())), ("at", at.map(|t| t.to_string()))] {
                 if let Some(v) = v {
                     url.push_str(&format!("&{k}={}", enc(&v)));
@@ -3218,12 +3306,44 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             let res = req.send().await?;
             let status = res.status();
-            let text = res.text().await?;
+            let text = zeroize::Zeroizing::new(res.text().await?);
             if !status.is_success() {
                 let e: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
                 bail!("{}", e["error"].as_str().unwrap_or(status.as_str()));
             }
-            print!("{text}");
+            let Some(shell) = sourced else {
+                print!("{}", text.as_str());
+                return Ok(());
+            };
+            let values: std::collections::BTreeMap<String, String> = serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("rolld's values aren't a JSON object of strings"))?;
+            let mut vars: Vec<_> = values.into_iter().map(|(k, v)| (k, zeroize::Zeroizing::new(v))).collect();
+            crate::sys::without_steering(&mut vars, |(k, _)| Some(k.as_str()), &allow);
+            let mut out = zeroize::Zeroizing::new(String::with_capacity(text.len() * 2));
+            for (k, v) in &vars {
+                // As rolld writes them (roll-secrets' dotenv.rs): single quotes for a shell, and
+                // dotenv's double quotes only when the value needs them.
+                out.push_str(if shell { "export " } else { "" });
+                out.push_str(k);
+                out.push_str(if shell { "='" } else { "=" });
+                let plain = !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@+,=%".contains(c));
+                if !shell && !plain {
+                    out.push('"');
+                }
+                for c in v.chars() {
+                    match c {
+                        '\'' if shell => out.push_str("'\\''"),
+                        '"' | '\\' | '$' if !shell => {
+                            out.push('\\');
+                            out.push(c);
+                        }
+                        '\n' if !shell => out.push_str("\\n"),
+                        '\r' if !shell => out.push_str("\\r"),
+                        o => out.push(o),
+                    }
+                }
+                out.push_str(if shell { "'\n" } else if plain { "\n" } else { "\"\n" });
+            }
+            print!("{}", out.as_str());
         }
         Secrets::Envs(e) => envs(&c, e, json_out).await?,
         Secrets::History { key } => {
@@ -3611,11 +3731,14 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 }
                 for r in v.as_array().into_iter().flatten() {
                     let target: Vec<String> = r["target"].as_object().into_iter().flatten().map(|(k, v)| format!("{k}={}", v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))).collect();
-                    let ends = r["credential_expires_at"].as_i64().map(|t| format!("  credential expires {}", day(t))).unwrap_or_default();
+                    let mut ends = r["credential_expires_at"].as_i64().map(|t| format!("  credential expires {}", day(t))).unwrap_or_default();
+                    if r["retire_original"] == json!(true) {
+                        ends.push_str("  retires the original secret");
+                    }
                     println!("{}  {:<16} {:<9} {}{ends}", s(&r["id"]), s(&r["name"]), s(&r["vendor"]), target.join(" "));
                 }
             }
-            SaasCmd::Add { name, vendor, scopes, account_sid, domain, app_id, tenant, client_id, object_id, app_client_id, host, gitlab_project, gitlab_group, access_level, expires_days, openai_project, site, key, account_id, template, lifetime_days, owner, resource, confluent_environment, sonar_kind, sonar_project, jenkins_user, consumer_id, prisma_api, service_account, prisma_id, api_key_id, credential_expires } => {
+            SaasCmd::Add { name, vendor, scopes, account_sid, domain, app_id, tenant, client_id, object_id, app_client_id, host, gitlab_project, gitlab_group, access_level, expires_days, openai_project, site, key, account_id, template, lifetime_days, owner, resource, confluent_environment, sonar_kind, sonar_project, jenkins_user, consumer_id, prisma_api, service_account, prisma_id, api_key_id, region, user_pool_id, aws_role, retire_original, credential_expires } => {
                 let credential_expires_at = match credential_expires.as_deref().map(expiry).transpose()? {
                     Some(None) => anyhow::bail!("--credential-expires is when the credential ends: a date, RFC 3339 or how long from now"),
                     Some(Some(t)) => Some(t),
@@ -3625,7 +3748,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 if !scopes.is_empty() {
                     target.insert("scopes".into(), json!(scopes));
                 }
-                for (k, v) in [("account_sid", account_sid), ("domain", domain), ("app_id", app_id), ("tenant", tenant), ("client_id", client_id), ("object_id", object_id), ("app_client_id", app_client_id), ("host", host), ("project", gitlab_project), ("group", gitlab_group), ("project_id", openai_project), ("site", site), ("key", key), ("account_id", account_id), ("template", template), ("owner", owner), ("resource", resource), ("environment", confluent_environment), ("kind", sonar_kind), ("project", sonar_project), ("user", jenkins_user), ("consumer_id", consumer_id), ("api", prisma_api), ("service_account", service_account), ("prisma_id", prisma_id), ("api_key_id", api_key_id)] {
+                for (k, v) in [("account_sid", account_sid), ("domain", domain), ("app_id", app_id), ("tenant", tenant), ("client_id", client_id), ("object_id", object_id), ("app_client_id", app_client_id), ("host", host), ("project", gitlab_project), ("group", gitlab_group), ("project_id", openai_project), ("site", site), ("key", key), ("account_id", account_id), ("template", template), ("owner", owner), ("resource", resource), ("environment", confluent_environment), ("kind", sonar_kind), ("project", sonar_project), ("user", jenkins_user), ("consumer_id", consumer_id), ("api", prisma_api), ("service_account", service_account), ("prisma_id", prisma_id), ("api_key_id", api_key_id), ("region", region), ("user_pool_id", user_pool_id), ("aws_role", aws_role)] {
                     if let Some(v) = v {
                         target.insert(k.into(), json!(v));
                     }
@@ -3639,15 +3762,22 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 if let Some(n) = lifetime_days {
                     target.insert("lifetime_days".into(), json!(n));
                 }
-                // The vendor credential mints keys: never an argument.
-                if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                    eprint!("The {vendor} credential roll issues keys with, then Enter and Ctrl-D: ");
-                }
+                let mut body = json!({ "name": name, "vendor": vendor, "target": target });
+                // Cognito acts as the project's AWS role: nothing to read.
                 let mut credential = zeroize::Zeroizing::new(String::new());
-                std::io::stdin().read_to_string(&mut credential).context("reading the credential from stdin")?;
-                let mut body = json!({ "name": name, "vendor": vendor, "target": target, "credential": credential.trim() });
+                if vendor != "cognito" {
+                    // The vendor credential mints keys: never an argument.
+                    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                        eprint!("The {vendor} credential roll issues keys with, then Enter and Ctrl-D: ");
+                    }
+                    std::io::stdin().read_to_string(&mut credential).context("reading the credential from stdin")?;
+                    body["credential"] = json!(credential.trim());
+                }
                 if let Some(t) = credential_expires_at {
                     body["credential_expires_at"] = json!(t);
+                }
+                if retire_original {
+                    body["retire_original"] = json!(true);
                 }
                 let v = c.call(Method::POST, &format!("{}/saas", c.base()), Some(body)).await?;
                 if json_out {
@@ -3655,8 +3785,11 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 }
                 println!("Added {} ({}): link a key to its secret (and id), managed, to have roll issue and rotate it.", s(&v["name"]), s(&v["id"]));
             }
-            SaasCmd::Update { id, name, credential_stdin, credential_expires } => {
+            SaasCmd::Update { id, name, credential_stdin, credential_expires, retire_original, no_retire_original } => {
                 let mut body = json!({});
+                if retire_original || no_retire_original {
+                    body["retire_original"] = json!(retire_original);
+                }
                 if let Some(n) = name {
                     body["name"] = json!(n);
                 }
@@ -3673,7 +3806,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     body["credential"] = json!(credential.trim());
                 }
                 if body.as_object().is_some_and(|o| o.is_empty()) {
-                    anyhow::bail!("nothing to change: --name, --credential-stdin or --credential-expires");
+                    anyhow::bail!("nothing to change: --name, --credential-stdin, --credential-expires or --[no-]retire-original");
                 }
                 let v = c.call(Method::PATCH, &format!("{}/saas/{}", c.base(), enc(&id)), Some(body)).await?;
                 if json_out {
@@ -5704,7 +5837,9 @@ fn read_hidden(prompt: &str) -> anyhow::Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
-fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
+/// `text` into a new file at `path` that only this user can open: 0600, or on Windows an access
+/// list of the user and the Administrators set before its first byte. Never an existing file.
+pub(crate) fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
     use std::io::Write;
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
@@ -5769,7 +5904,7 @@ async fn post_login(api: &Api, proof: Value) -> anyhow::Result<(String, i64)> {
     if !status.is_success() {
         // Kept as a status: a failing server (5xx) is no answer to `--fallback`, a refusal isn't.
         let message = format!("logging in with the workload identity: {}", v["error"].as_str().map(String::from).unwrap_or_else(|| status.to_string()));
-        return Err(anyhow::Error::new(crate::ApiStatus { status, message }));
+        return Err(anyhow::Error::new(crate::ApiStatus { status, message, code: None }));
     }
     let token = v["token"].as_str().map(str::to_string).context("the login answered no token")?;
     // Without it every request would log in again: an answer that isn't roll's.
@@ -7279,6 +7414,10 @@ fn with_env_files(env: Vec<(String, String)>, files: &[Vec<(String, String)>], r
         env.push(Var { name: k.clone(), value, from_roll });
     }
     env.retain(|v| r.override_env || std::env::var_os(&v.name).is_none());
+    // A folder's writer is often narrower than whoever runs the command here: roll's values never
+    // steer this machine's programs unless `--allow` says so (an env file's own values are this
+    // machine's, and stay).
+    crate::sys::without_steering(&mut env, |v| v.from_roll.then_some(v.name.as_str()), &r.allow);
     Ok(env)
 }
 
@@ -7710,13 +7849,20 @@ async fn public_certs(c: &Client<'_>, cmd: PublicCertsCmd, json_out: bool) -> an
                 println!("{}  {:<16} {:<8} {}  {until}{}  {}", s(&p["id"]), s(&p["name"]), s(&p["status"]), names(p), renews(p), caps(p));
             }
         }
-        PublicCertsCmd::Add { name, domains, dns, aws_role, ca, eab_kid, rotate_days } => {
+        PublicCertsCmd::Add { name, domains, dns, aws_role, rfc2136, ca, eab_kid, rotate_days } => {
             let directory = PUBLIC_CAS.iter().find(|(n, _)| *n == ca).map_or(ca.clone(), |(_, url)| url.to_string());
             let mut body = json!({ "name": name, "directory_url": directory, "domains": domains, "dns_provider": dns });
+            if rfc2136.given() && dns != "rfc2136" {
+                bail!("--server, --zone and --tsig-key are RFC 2136's (--dns rfc2136)");
+            }
             match (&aws_role, dns.as_str()) {
-                (Some(_), "cloudflare") => bail!("--aws-role is Route 53's"),
-                (Some(role), _) => body["aws_role"] = json!(role),
+                (Some(role), "route53") => body["aws_role"] = json!(role),
+                (Some(_), _) => bail!("--aws-role is Route 53's"),
                 (None, "route53") => body["dns_credential"] = json!(*credential_line("Route 53 access key (ACCESS_KEY_ID:SECRET_ACCESS_KEY): ")?),
+                (None, "rfc2136") => {
+                    body["rfc2136"] = rfc2136.over(&Value::Null)?;
+                    body["dns_credential"] = json!(*credential_line("TSIG secret (base64, as tsig-keygen prints it): ")?);
+                }
                 (None, _) => body["dns_credential"] = json!(*credential_line("Cloudflare API token (Zone DNS edit on the names' zones): ")?),
             }
             if let Some(kid) = eab_kid {
@@ -7739,9 +7885,11 @@ async fn public_certs(c: &Client<'_>, cmd: PublicCertsCmd, json_out: bool) -> an
             if json_out {
                 return print(&p);
             }
-            let dns = match p["aws_role"].as_str() {
-                Some(role) => format!("route53 as AWS role {role}"),
-                None => s(&p["dns_provider"]),
+            let t = &p["rfc2136"];
+            let dns = match (p["aws_role"].as_str(), t.is_object()) {
+                (Some(role), _) => format!("route53 as AWS role {role}"),
+                (None, true) => format!("rfc2136 at {}, zone {}, TSIG key {} ({})", s(&t["server"]), s(&t["zone"]), s(&t["key_name"]), s(&t["algorithm"])),
+                (None, false) => s(&p["dns_provider"]),
             };
             println!("{}  {}  {}", s(&p["id"]), s(&p["name"]), s(&p["status"]));
             println!("  names     {}", names(&p).replace(',', ", "));
@@ -7763,9 +7911,15 @@ async fn public_certs(c: &Client<'_>, cmd: PublicCertsCmd, json_out: bool) -> an
             }
             println!("  made by   {}, {}", s(&p["created_by"]), day(p["created_at"].as_i64().unwrap_or_default()));
         }
-        PublicCertsCmd::Set { id, name, domains, rotate_days, credential, aws_role } => {
+        PublicCertsCmd::Set { id, name, domains, rotate_days, credential, aws_role, rfc2136 } => {
             let id = public_cert_id(c, &id).await?;
             let mut body = json!({});
+            if rfc2136.given() {
+                let list = c.call(Method::GET, &base, None).await?;
+                let current = list.as_array().into_iter().flatten().find(|p| p["id"] == id.as_str()).map(|p| p["rfc2136"].clone()).unwrap_or_default();
+                anyhow::ensure!(current.is_object(), "--server, --zone and --tsig-key are an RFC 2136 registration's");
+                body["rfc2136"] = rfc2136.over(&current)?;
+            }
             if let Some(n) = name {
                 body["name"] = json!(n);
             }
@@ -7783,7 +7937,7 @@ async fn public_certs(c: &Client<'_>, cmd: PublicCertsCmd, json_out: bool) -> an
             if credential {
                 body["dns_credential"] = json!(*credential_line("The DNS provider's new credential: ")?);
             }
-            anyhow::ensure!(body.as_object().is_some_and(|b| !b.is_empty()), "nothing to change: --name, --domain, --rotate-days, --credential or --aws-role");
+            anyhow::ensure!(body.as_object().is_some_and(|b| !b.is_empty()), "nothing to change: --name, --domain, --rotate-days, --credential, --aws-role, --server, --zone or --tsig-key");
             let v = c.call(Method::PATCH, &format!("{base}/{}", enc(&id)), Some(body)).await?;
             if json_out {
                 return print(&v);

@@ -254,7 +254,8 @@ pub trait SecretSource: Send + Sync {
     /// `reference`'s value for one request of `who`'s on `service` in `env` (a domain's
     /// Cloudflare token), read as them that once and kept by nothing: refused unless they may
     /// reveal it now (an approval of an `ask` there is enough), and a sensitive key only when its
-    /// folder's admin opted it in for `use_id` (a fixed id: [`DNS_USE`]) and `to` is set. Audited
+    /// folder's admin opted it in for `use_id` (a fixed id, one for each host a token goes to:
+    /// [`DNS_USE`], [`DNS_USE_DIGITALOCEAN`]) and `to` is set. Audited
     /// as their use, for `purpose`, sent only to `to`.
     #[allow(clippy::too_many_arguments)]
     async fn use_once(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _reference: &str, _use_id: &'static str, _purpose: &str, _to: Option<&'static str>) -> anyhow::Result<String> {
@@ -285,18 +286,26 @@ pub trait PreviewSnapshots: Send + Sync {
     async fn snapshot(&self, service: &str, env: &str, name: &str, head: Option<&str>, png: bytes::Bytes) -> crate::Result<serde_json::Value>;
 }
 
-/// roll apps' use of a customer's DNS token (`SecretSource::use_once`): a sensitive token is read
-/// for it only when its folder's admin opted it in (roll secrets' tag `use-apps-dns`).
+/// roll apps' use of a customer's Cloudflare DNS token (`SecretSource::use_once`): a sensitive
+/// token is read for it only when its folder's admin opted it in (roll secrets' tag
+/// `use-apps-dns`), and it goes to Cloudflare's API alone.
 pub const DNS_USE: &str = "apps.dns";
+/// The same for a DigitalOcean API token (the tag `use-apps-dnsdigitalocean`), sent to
+/// DigitalOcean's API alone. A use of its own, since a use is one fixed host: a key opted in for
+/// Cloudflare's is never sent to DigitalOcean, nor the other way.
+pub const DNS_USE_DIGITALOCEAN: &str = "apps.dnsdigitalocean";
 
-/// Writes a custom domain's records at the customer's DNS provider with a token of theirs (rolld:
-/// Cloudflare, through roll-edge's client). The token is used for one call and never kept.
+/// Writes a custom domain's records at the customer's DNS provider (rolld: Cloudflare, through
+/// roll-edge's client; Route 53, Cloud DNS and DigitalOcean: [`crate::dns`]) with a token used for
+/// one call and never kept: the customer's own (Cloudflare, DigitalOcean), or roll's issuer token
+/// for the service, which a keyless provider swaps for a session of the customer's.
 #[async_trait]
 pub trait DnsWriter: Send + Sync {
     /// Make `name`'s `kind` record (`CNAME` or `TXT`) say `content`. A CNAME beside the name's A or
     /// AAAA records: with `replace` they're deleted, else nothing is written and they're answered.
     async fn put_record(&self, token: &str, kind: &str, name: &str, content: &str, replace: bool) -> anyhow::Result<Vec<String>>;
-    /// The one API it sends the token to (rolld: `roll_edge::acme::Cloudflare::API`), fixed in code.
+    /// The one API it sends a customer's token to (rolld: `roll_edge::acme::Cloudflare::API`),
+    /// fixed in code.
     fn api(&self) -> &'static str;
 }
 
@@ -435,6 +444,18 @@ pub trait Visitors: Send + Sync {
     fn session_live(&self, user: &str, session: &str) -> bool;
 }
 
+/// The tokens that name a service by its id (rolld answers from roll-access, the one place
+/// tokens are decided). A rule on an id matches the service in whatever project it's in, so such
+/// a token would follow it to another owner: an offer and an accept are held while there are any,
+/// and what was made in between is revoked as the service lands. Unset: there are no scoped
+/// tokens here. Both read and write the access store: call them off the async threads.
+pub trait ServiceGrants: Send + Sync {
+    /// Each live one, as its owner reads it (`ci (tok_…)`).
+    fn naming(&self, service: &str) -> anyhow::Result<Vec<String>>;
+    /// Revoke each, with why: how many.
+    fn revoke_naming(&self, service: &str, why: &str) -> anyhow::Result<usize>;
+}
+
 /// Signing in visitors who needn't be roll's (rolld: roll-accounts' GitHub and Google, as a
 /// visit only; `access.sso`).
 pub trait VisitorSignIn: Send + Sync {
@@ -472,6 +493,80 @@ pub trait Explainer: Send + Sync {
     async fn ask(&self, repo: &str, system: &str, user: &str, schema: &serde_json::Value) -> crate::Result<Option<(serde_json::Value, String)>>;
 }
 
+/// roll code's chat ops, for a project's `chat` targets (docs/apps/README.md, "Answering from
+/// Slack or Discord"): rolld fills it with roll code's installs. Unset: no chat targets.
+#[async_trait]
+pub trait ChatOps: Send + Sync {
+    /// The install, when `by` administers it (the operator, or a person whose roll code owner
+    /// connected it). `None`: there's none, or it isn't theirs (said the same way).
+    async fn install(&self, install: &str, by: &ChatBinder) -> anyhow::Result<Option<ChatInstall>>;
+    /// Post a card to a channel of the install; the message's id there.
+    async fn post(&self, install: &str, channel: &str, card: &ChatCard) -> std::result::Result<String, ChatError>;
+    /// Edit a posted card.
+    async fn update(&self, install: &str, channel: &str, message: &str, card: &ChatCard) -> std::result::Result<(), ChatError>;
+}
+
+/// Who binds a chat install to a project: never a token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatBinder {
+    /// The operator's token, an admin's session, or an open daemon.
+    Operator,
+    /// A signed-in person (`usr_…`).
+    Person(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatInstall {
+    /// `slack` or `discord`.
+    pub platform: String,
+    /// The workspace's or server's name.
+    pub team: String,
+}
+
+/// An event as a card in chat: its words, and what a person can do about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatCard {
+    pub title: String,
+    pub detail: String,
+    pub buttons: Vec<ChatButton>,
+    /// Decided: who (as the platform names them) and what. No buttons then.
+    pub decided: Option<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatButton {
+    pub label: String,
+    /// `<card>.<action>`: what comes back in a [`ChatPress`].
+    pub value: String,
+    pub primary: bool,
+    pub danger: bool,
+}
+
+/// A press on a card's button, from roll code's chat ops: verified, from a member of the install,
+/// whose chat identity they linked to `person` themselves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatPress {
+    pub value: String,
+    /// The roll account (`usr_…`) of who pressed.
+    pub person: String,
+    /// The install it was pressed in.
+    pub install: String,
+    /// `slack` or `discord`.
+    pub platform: String,
+    /// The chat user who pressed: the platform's id (Slack `U…`, a Discord snowflake), for the
+    /// audit trail.
+    pub user: String,
+    /// Who pressed, as the platform shows them (`<@U…>`).
+    pub mention: String,
+}
+
+/// Why a card wasn't posted or a press did nothing; `transient`: worth another try.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatError {
+    pub transient: bool,
+    pub message: String,
+}
+
 /// Email to a person through their account (rolld fills it with roll-accounts' mailer). Unset or
 /// off: no email targets.
 #[async_trait]
@@ -498,8 +593,8 @@ pub struct Intercept {
     pub interception: std::sync::Arc<dyn roll_intercept::Interception>,
 }
 
-/// One of a project's secrets as a variable.
-#[derive(Clone, Debug, PartialEq)]
+/// One of a project's secrets as a variable. Its `Debug` never shows the value.
+#[derive(Clone, PartialEq)]
 pub struct SecretVar {
     pub name: String,
     pub value: String,
@@ -518,6 +613,19 @@ pub struct SecretVar {
     /// A closed environment's placeholder: the hosts it's bound to (sorted, `,` between). What
     /// decides whether a deployment is stale, never the placeholder's text (a new one each time).
     pub binding: Option<String>,
+}
+
+impl std::fmt::Debug for SecretVar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretVar")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .field("link", &self.link)
+            .field("sensitive", &self.sensitive)
+            .field("plain", &self.plain)
+            .field("binding", &self.binding)
+            .finish()
+    }
 }
 
 /// A link's options, as roll secrets' links take them (`roll_secrets::links::Link::options`).

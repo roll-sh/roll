@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use roll_previews::engine::Config;
-use roll_previews::ports::{Apps, Branched, Brancher, ChangeInfo, ServiceSpec, Source, Target, Usage};
+use roll_previews::ports::{Apps, Branched, Brancher, ChangeInfo, PutBack, ServiceSpec, Source, Target, Usage};
 use roll_previews::{Engine, Kind, Mode, Preview, ServiceState, Settings, Store};
 use roll_workspace::Workspace;
 
@@ -33,6 +33,12 @@ pub struct FakeCode {
     pub comments: Mutex<Vec<(String, String, String, bool)>>,
     /// Work items made on changes' repos.
     pub works: Mutex<Vec<MadeWork>>,
+    /// Work items closed by the team, by number: what closed.
+    pub closed: Mutex<HashMap<u64, String>>,
+    /// The work items roll code's events named since the engine last asked.
+    pub changed: Mutex<roll_previews::ports::WorkChanged>,
+    /// Comments roll itself said on changes: (change, body).
+    pub said: Mutex<Vec<(String, String)>>,
     /// The `health` path every service says it has.
     pub health: Mutex<Option<String>>,
     /// The page states every service's `roll.toml` names (`[[preview.states]]`).
@@ -103,6 +109,16 @@ impl Source for FakeCode {
         let mut all = self.works.lock();
         all.push((change.into(), title.into(), body.into(), labels.iter().map(|l| l.to_string()).collect(), outside));
         Ok(Some((all.len() as u64, "https://roll.test/acme/web/work".into())))
+    }
+    async fn work_closed(&self, _change: &str, number: u64) -> anyhow::Result<Option<String>> {
+        Ok(self.closed.lock().get(&number).cloned())
+    }
+    fn work_changed(&self) -> roll_previews::ports::WorkChanged {
+        std::mem::take(&mut *self.changed.lock())
+    }
+    async fn say(&self, change: &str, body: &str) -> anyhow::Result<()> {
+        self.said.lock().push((change.into(), body.into()));
+        Ok(())
     }
     async fn paths_between(&self, _repo: &str, from: &str, to: &str) -> anyhow::Result<Option<Vec<String>>> {
         Ok(self.between.lock().get(&format!("{from}..{to}")).cloned())
@@ -268,10 +284,10 @@ impl Brancher for FakeData {
         let live = self.branches.lock().clone();
         Ok(self.from.lock().iter().filter(|(child, of)| *of == branch && live.contains(*child)).count())
     }
-    async fn restore(&self, _parent: &str, branch: &str, _kept: Option<&str>, point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<Branched>> {
+    async fn restore(&self, _parent: &str, branch: &str, _kept: Option<&str>, point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<PutBack>> {
         anyhow::ensure!(self.branches.lock().contains(point), "no restore point {point}");
         self.restored.lock().push((branch.to_string(), point.to_string()));
-        Ok(Some(Branched::plain(branch.to_string())))
+        Ok(Some(PutBack::Done(Branched::plain(branch.to_string()))))
     }
     async fn delete_snapshot(&self, parent: &str, _from: &str, snapshot: &str, _kept: Option<&str>, name: &str) -> anyhow::Result<()> {
         if self.fail_snapshot_deletes.load(Ordering::SeqCst) > 0 {
@@ -372,6 +388,8 @@ pub struct FakeApps {
     pub views: Mutex<Vec<(String, String, Vars)>>,
     /// The webhook URLs each service was last deployed with: (path, token SHA-256).
     pub hooks: Mutex<HashMap<(String, String), Vars>>,
+    /// The bypass secret's SHA-256 each service was last deployed with (roll apps' own copy).
+    pub bypass: Mutex<HashMap<(String, String), Option<String>>>,
     /// Each preview's request log (newest first), and JSON answers by `<preview> <path>`.
     pub request_log: Mutex<HashMap<String, Vec<roll_previews::RequestLine>>>,
     pub json: Mutex<HashMap<String, String>>,
@@ -387,6 +405,11 @@ pub struct FakeApps {
     /// `<preview> <method> <path>` (unset: 200).
     pub sent: Mutex<Vec<(String, String, String)>>,
     pub sent_status: Mutex<HashMap<String, u16>>,
+    /// A replay's sign-ins (`sign_in`): (preview, service, the body it sent). Each is answered
+    /// with a session cookie of that preview's own, and `private` paths answer 401 to a request
+    /// that doesn't carry it.
+    pub sign_ins: Mutex<Vec<(String, String, String)>>,
+    pub private: Mutex<Vec<String>>,
     /// What a service answers on its health path (unset: the backend can't tell).
     pub answers: Mutex<Option<(u16, String)>>,
     /// How many health checks find the service still starting (asked again later).
@@ -489,6 +512,7 @@ impl Apps for FakeApps {
         // What the backend was sent, whatever it answers.
         self.vars.lock().insert((t.preview.clone(), t.service.clone()), t.vars.clone());
         self.hooks.lock().insert((t.preview.clone(), t.service.clone()), t.webhooks.clone());
+        self.bypass.lock().insert((t.preview.clone(), t.service.clone()), t.bypass_sha256.clone());
         if self.still.load(Ordering::SeqCst) > 0 {
             self.still.fetch_sub(1, Ordering::SeqCst);
             return Err(roll_previews::ports::StillDeploying("building".into()).into());
@@ -534,7 +558,14 @@ impl Apps for FakeApps {
         }
         Ok(Some(roll_previews::ports::Fetched { status, headers: Vec::new(), body: Vec::new(), truncated: false }))
     }
-    async fn send(&self, preview: &str, service: &str, method: &str, path: &str, _: Option<&str>, _: Vec<u8>) -> anyhow::Result<Option<roll_previews::ports::Fetched>> {
+    async fn sign_in(&self, preview: &str, service: &str, _: &str, _: &str, body: Vec<u8>) -> anyhow::Result<Option<roll_previews::ports::SignInAnswer>> {
+        self.sign_ins.lock().push((preview.to_string(), service.to_string(), String::from_utf8_lossy(&body).into_owned()));
+        // The session, a cookie it clears, and roll's own (never the app's to carry).
+        let set_cookies = vec![format!("sid=session-of-{preview}; Path=/; HttpOnly"), "flash=; Max-Age=0".to_string(), "__roll_dpl=cs_1; Path=/".to_string()];
+        Ok(Some(roll_previews::ports::SignInAnswer { status: 200, set_cookies, authorization: None, body: Vec::new() }))
+    }
+    async fn send(&self, preview: &str, service: &str, ask: roll_previews::ports::Ask<'_>) -> anyhow::Result<Option<roll_previews::ports::Fetched>> {
+        let roll_previews::ports::Ask { method, path, session, .. } = ask;
         if !self.runtime.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -544,6 +575,11 @@ impl Apps for FakeApps {
             self.started.lock().push((preview.to_string(), service.to_string(), t.revision, vars));
         }
         self.sent.lock().push((preview.to_string(), service.to_string(), method.to_string()));
+        // Signed out (or with another run's session) on a private path.
+        let own = format!("sid=session-of-{preview}");
+        if self.private.lock().iter().any(|p| p == path) && session.and_then(|s| s.cookie.as_deref()) != Some(own.as_str()) {
+            return Ok(Some(roll_previews::ports::Fetched { status: 401, headers: Vec::new(), body: Vec::new(), truncated: false }));
+        }
         let status = self.sent_status.lock().get(&format!("{preview} {method} {path}")).copied().unwrap_or(200);
         Ok(Some(roll_previews::ports::Fetched { status, headers: Vec::new(), body: Vec::new(), truncated: false }))
     }

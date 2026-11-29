@@ -7,6 +7,8 @@
  */
 
 import { getToken, requestSignIn, withSession } from "./code-token";
+import { startEarly, viaEarly } from "./prefetch";
+import { reaching } from "./reach";
 import { ROLL_API } from "./roll-api";
 import { streamSse } from "./sse";
 
@@ -872,6 +874,33 @@ export interface ReviewAi {
     dropped: { invalid: number; duplicates: number; unverified: number; low_confidence: number };
     skipped_files: SkippedFile[] | number;
   };
+  /** Which of the change's preview's changed pages the diff explains, when it read preview results (advice; a person still reviews them). */
+  preview?: PreviewRead | null;
+  /** Set when `preview` was read after the review, by a small job of its own from the diff's file list and hunk headers. */
+  preview_read?: LatePreviewRead | null;
+}
+
+/** How a preview's results were read once they came after the review, and what of the diff that read wasn't shown. */
+export interface LatePreviewRead {
+  provider: AiProvider;
+  model: string;
+  key: KeySource;
+  tokens: AiTokens;
+  /** Charged: what its tokens cost, a chat reply at most. */
+  price_usd: number;
+  list_price_usd: number;
+  /** Why the model gave no answer (every page is unjudged then). */
+  unanswered: string | null;
+  left_out: SkippedFile[];
+}
+
+/** roll's reviewer's read of a preview at `head` (a changeset's hex, as the preview's `head`). The first page is `/`. */
+export interface PreviewRead {
+  head: string;
+  explained: { page: string; why: string }[];
+  unexplained: { page: string; why: string }[];
+  /** Changed pages it didn't judge (past the 40 it's shown, or nothing said). */
+  unjudged: string[];
 }
 
 export interface ReviewerSettings {
@@ -901,7 +930,8 @@ export interface AiJob {
   id: string;
   repo_id: string;
   change_id: string;
-  kind: "review" | "command";
+  /** `preview_read`: a preview's results that came after the review, read onto it. */
+  kind: "review" | "command" | "preview_read";
   mode: string | null;
   full: boolean;
   state: AiJobState;
@@ -1159,7 +1189,8 @@ export interface UsageRow {
   repo_id: string;
   change_id: string;
   review_id: string | null;
-  kind: "review" | "chat";
+  /** `explain`: another product's question; `preview_read`: a late read of a preview's results. Both count as chats. */
+  kind: "review" | "chat" | "explain" | "preview_read";
   mode: AiMode | null;
   chosen_by: ChosenBy | null;
   reasons: string[];
@@ -1349,7 +1380,7 @@ export function createCodeApi(
     await before?.();
     const headers: Record<string, string> = auth();
     if (body !== undefined) headers["content-type"] = "application/json";
-    return fetch(
+    return reaching(fetch(
       `${base}${path}`,
       withSession({
         method,
@@ -1357,10 +1388,11 @@ export function createCodeApi(
         body: body === undefined ? undefined : JSON.stringify(body),
         cache: "no-store",
       }),
-    );
+    ));
   };
 
-  const call = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
+  // `quiet`: a GET started ahead of the page (`prefetch`), which must never ask for sign-in itself.
+  const send = async <T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> => {
     const res = await request(method, path, body);
     const text = await res.text();
     let data: unknown = null;
@@ -1370,12 +1402,15 @@ export function createCodeApi(
       data = text;
     }
     if (!res.ok) {
-      if (res.status === 401) onUnauthorized?.();
+      if (res.status === 401 && !quiet) onUnauthorized?.();
       const message = (data as { error?: string } | null)?.error ?? `${res.status} ${res.statusText}`;
       throw new ApiError(message, res.status, data);
     }
     return data as T;
   };
+
+  /** A GET a route started early (`prefetch`, lib/prefetch.ts) is taken instead of asked again; any write drops those. */
+  const call = <T>(method: string, path: string, body?: unknown): Promise<T> => viaEarly(method, `${base}${path}`, () => send<T>(method, path, body));
 
   /**
    * Landing answers 409 with the conflicting paths and 422 with blockers; those are results, not
@@ -1393,6 +1428,10 @@ export function createCodeApi(
   };
 
   return {
+    /** Start the GETs a page will make (a route's `loader`: on hover, and as its navigation starts). */
+    prefetch: (...paths: string[]) => {
+      for (const path of paths) startEarly(`${base}${path}`, () => send("GET", path, undefined, true));
+    },
     info: () => call<CodeInfo>("GET", "/v1/code"),
     checkName: (name: string) => call<NameCheck>("GET", `/v1/code/names/${enc(name)}`),
 

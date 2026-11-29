@@ -25,6 +25,11 @@ pub enum Act {
     /// A git push: from the ref updates at the start of its body (the evaluator reads them):
     /// `deploy` onto the default branch, `delete` for a ref deleted, else `write`.
     GitPush,
+    /// The action pinned for the tool this path parameter names, on the upstream the row's target
+    /// names (the MCP gateway, docs/mcp.md "Gateway"): `read`, `write` or `delete`, from the tool's
+    /// annotations as the operator last reviewed them (`Access::pinned_action`; the evaluator
+    /// reads it). A tool that isn't pinned has no action, and the call is refused.
+    Pinned(&'static str),
 }
 
 /// What the request is about.
@@ -200,13 +205,25 @@ fn apps_drain_bucket(b: &Value) -> Vec<Lent> {
     b.get("bucket").and_then(Value::as_str).map(|r| Lent { kind: "bucket".into(), r#ref: r.into(), action: Action::Write, folder: None, key: None }).into_iter().collect()
 }
 
-/// A domain's `cloudflare_token`, a `roll://` reference apps reads once as the caller to write the
-/// records (roll secrets' `use_once`, nothing kept): reveal on its folder, so an `ask` there is an
-/// approval naming it. Its project is the one the reference names, else the service's. Anything
-/// else lends nothing: apps refuses it before reading anything (400, "a reference, never the
-/// token").
+/// A domain's DNS token (`cloudflare_token`, or `digitalocean_token` when `provider` says so), a
+/// `roll://` reference apps reads once as the caller to write the records (roll secrets'
+/// `use_once`, nothing kept; each provider's under its own use id, `apps.dns` and
+/// `apps.dnsdigitalocean`, so a sensitive key opted in for one host is never sent to the other):
+/// reveal on its folder, so an `ask` there is an approval naming it.
+/// Its project is the one the reference names, else the service's. Anything else lends nothing:
+/// apps refuses it before reading anything (400, "a reference, never the token"), and the keyless
+/// providers (`route53`, `clouddns`) read no secret at all.
 fn apps_dns_token(b: &Value) -> Vec<Lent> {
-    let Some(Ok(Some(r))) = b.get("cloudflare_token").and_then(Value::as_str).map(roll_secrets_ref::Reference::parse) else { return Vec::new() };
+    // The field apps reads for the provider named (none named: Cloudflare), never another's.
+    let field = match b.get("provider") {
+        None | Some(Value::Null) => "cloudflare_token",
+        Some(p) => match p.as_str() {
+            Some("cloudflare") => "cloudflare_token",
+            Some("digitalocean") => "digitalocean_token",
+            _ => return Vec::new(),
+        },
+    };
+    let Some(Ok(Some(r))) = b.get(field).and_then(Value::as_str).map(roll_secrets_ref::Reference::parse) else { return Vec::new() };
     vec![Lent { kind: "secret".into(), r#ref: r.project.unwrap_or_default(), action: Action::Reveal, folder: Some((r.env, r.path)), key: Some(r.key) }]
 }
 
@@ -325,6 +342,8 @@ impl Row {
             Act::Raw(_) => Action::Delete,
             // The strongest it can be; the evaluator reads its commands (`git_push`).
             Act::GitPush => Action::Deploy,
+            // The strongest a pinned tool can be; the evaluator reads the pin.
+            Act::Pinned(_) => Action::Delete,
         }
     }
 }
@@ -797,6 +816,7 @@ pub fn view(r: &Row) -> RowView {
         Act::ProductionIf(p) => format!("deploy when {{{p}}} is production, else write{}", r.admin_if.map(|h| format!("; admin with {h}: 1")).unwrap_or_default()),
         Act::Body(_) | Act::Raw(_) => "from the body".into(),
         Act::GitPush => "deploy onto the default branch, delete for a deleted ref, else write".into(),
+        Act::Pinned(p) => format!("read, write or delete, as {{{p}}} was reviewed (its pinned annotations)"),
     };
     let target = match r.target {
         Tgt::Param(..) => "one",
@@ -1089,7 +1109,8 @@ fn apps_git_login_action(b: &Value) -> Action {
 fn apps_notification_action(b: &Value) -> Action {
     match b["kind"].as_str() {
         // Nothing comes back from these (an on-call key was the caller's to begin with).
-        Some("slack" | "discord" | "teams" | "googlechat" | "email" | "pagerduty" | "opsgenie") => Action::Write,
+        // (`chat` is refused here: its own route makes one.)
+        Some("slack" | "discord" | "teams" | "googlechat" | "email" | "pagerduty" | "opsgenie" | "chat") => Action::Write,
         _ => Action::Reveal,
     }
 }
@@ -1246,6 +1267,15 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/access/oauth/step-ups/{id}", "access", R, Tgt::Product),
     // The MCP server: every tool call is its own request through the gate.
     row("*", "/v1/mcp", "access", R, Tgt::AnyGrant),
+    // The MCP gateway (docs/mcp.md, "Gateway"): upstream MCP servers roll fronts. Registering,
+    // removing and reviewing one decides what every agent is offered: admin. A call is the action
+    // its tool was pinned with.
+    row("GET", "/v1/mcp/upstreams", "mcp", R, list("id")),
+    row("POST", "/v1/mcp/upstreams", "mcp", ADMIN, Tgt::Product),
+    row("GET", "/v1/mcp/upstreams/{id}", "mcp", R, one(&["id"], crate::upstreams::KIND)),
+    row("DELETE", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("POST", "/v1/mcp/upstreams/{id}/review", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("POST", "/v1/mcp/upstreams/{id}/tools/{tool}/call", "mcp", Act::Pinned("tool"), one(&["id"], crate::upstreams::KIND)),
     // rolld's own.
     row("GET", "/v1/info", "access", R, Tgt::AnyGrant),
     // ── workspace projects ──
@@ -1284,6 +1314,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/health", "postgres", R, Tgt::AnyGrant),
     row("GET", "/v1/projects", "postgres", R, list("id")).reveals(PG_SECRETS),
     row("POST", "/v1/projects", "postgres", W, create("postgres", "id")).reveals(PG_SECRETS),
+    // What a project would cost, before it's made: prices only, nothing made or read.
+    row("POST", "/v1/projects/quote", "postgres", R, Tgt::AnyGrant),
     row("GET", "/v1/projects/{id}", "postgres", R, one(PG, "postgres-project")).reveals(PG_SECRETS),
     row("PATCH", "/v1/projects/{id}", "postgres", W, one(PG, "postgres-project")).reveals(PG_SECRETS),
     row("DELETE", "/v1/projects/{id}", "postgres", D, one(PG, "postgres-project")),
@@ -1570,6 +1602,17 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/search/clusters/{id}/audit", "search", R, one(PG, "cluster")),
     // Search analytics: the indices' query text, aggregated; a read of the cluster's data.
     row("GET", "/v1/search/clusters/{id}/analytics", "search", R, one(PG, "cluster")),
+    // Discover's saved searches (views of the cluster, kept in roll's catalogue): reading them is
+    // a read of the cluster, keeping, renaming or removing one a write (no data goes with it).
+    row("GET", "/v1/search/clusters/{id}/saved-searches", "search", R, one(PG, "cluster")),
+    row("POST", "/v1/search/clusters/{id}/saved-searches", "search", W, one(PG, "cluster")),
+    row("GET", "/v1/search/clusters/{id}/saved-searches/{search}", "search", R, one(PG, "cluster")),
+    row("PUT", "/v1/search/clusters/{id}/saved-searches/{search}", "search", W, one(PG, "cluster")),
+    row("DELETE", "/v1/search/clusters/{id}/saved-searches/{search}", "search", W, one(PG, "cluster")),
+    // A chat profile's answer (docs/search/rag.md): a read of what the profile retrieves, run as
+    // the cluster's owner, answered by the owner's model under the profile's daily token cap.
+    // The profile names its index or search application, so it stays the cluster's.
+    row("POST", "/v1/search/clusters/{id}/chat/{profile}", "search", R, one(PG, "cluster")),
     row("*", "/v1/search/clusters/{id}/", "search", M, one(PG, "cluster")),
     // An index's routes are about those indices (`{index}`: a name, or on reads an expression),
     // so a rule can grant some of a cluster's indices. The console (`request`) and the index list
@@ -1910,10 +1953,14 @@ static ROWS: &[Row] = &[
     // An edit can send a webhook more (events, environments, services): reveal, as a drain's edit is.
     row("PATCH", "/v1/apps/projects/{project}/notifications/{nid}", "apps", REVEAL, one(&["project"], "project")),
     row("POST", "/v1/apps/projects/{project}/notifications/{nid}/test", "apps", W, one(&["project"], "project")),
+    // A chat install posting the project's events with buttons people answer as themselves: admin,
+    // and a person's call besides (roll apps refuses a token: who administers the install is asked).
+    row("POST", "/v1/apps/projects/{project}/chat", "apps", ADMIN, one(&["project"], "project")),
     row("GET", "/v1/apps/projects/{project}/notifications/{nid}/deliveries", "apps", R, one(&["project"], "project")),
     row("POST", "/v1/apps/projects/{project}/notifications/{nid}/deliveries/{did}/redeliver", "apps", W, one(&["project"], "project")),
     // A project's open alerts, and acknowledging one (it stops its escalation): read and write.
     row("GET", "/v1/apps/projects/{project}/alerts", "apps", R, one(&["project"], "project")),
+    row("GET", "/v1/apps/projects/{project}/alerts/{aid}", "apps", R, one(&["project"], "project")),
     row("POST", "/v1/apps/projects/{project}/alerts/{aid}/ack", "apps", W, one(&["project"], "project")),
     // A project's log drains: every service's output POSTed out of roll, signed. Adding one sends
     // runtime output elsewhere and its signing secret comes back once: reveal. The URL is never
@@ -1967,6 +2014,15 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/services/{id}/restore", "apps", DEPLOY, one(PG, "service")).env(EnvFrom::Fixed("production")),
     // Moving a service to another project: admin on it (and, asked inside, on it there too).
     row("POST", "/v1/apps/services/{id}/move", "apps", ADMIN, one(PG, "service")),
+    // Offering it to another owner's project is its admin's. Accepting is the target project's
+    // admin's, never the service's (its old owner's rule on it would match): rolld resolves a
+    // transfer to the project it's offered to (`apps-transfer`). Either side cancels: its id is
+    // the service's, in both projects (`apps-transfer-sides`).
+    row("POST", "/v1/apps/services/{id}/transfer", "apps", ADMIN, one(PG, "service")),
+    row("GET", "/v1/apps/services/{id}/transfers", "apps", R, one(PG, "service")),
+    row("GET", "/v1/apps/projects/{project}/transfers", "apps", R, one(&["project"], "project")),
+    row("POST", "/v1/apps/transfers/{tid}/accept", "apps", ADMIN, one(&["tid"], "apps-transfer")),
+    row("POST", "/v1/apps/transfers/{tid}/cancel", "apps", ADMIN, one(&["tid"], "apps-transfer-sides")),
     // `variables_from` copies another environment's values into this one: reveal there too.
     // A new heartbeat's ping URL (its token) is in the PUT's answer, once: a credential.
     // Setting or lifting a deploy freeze is admin (lifting one would get past it).
@@ -2040,8 +2096,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/services/{id}/environments/{env}/wake", "apps", W, one(PG, "service")).env(EnvFrom::Param("env")),
     // Checking a domain changes nothing a person sees.
     row("POST", "/v1/apps/services/{id}/environments/{env}/domains/{host}/verify", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
-    // Writing a domain's records at the customer's Cloudflare with their token (a `roll://`
-    // reference roll secrets checks they may reveal): what pointing the domain here is.
+    // Writing a domain's records at the customer's DNS provider, with their token where it takes
+    // one (a `roll://` reference roll secrets checks they may reveal): what pointing the domain
+    // here is.
     row("POST", "/v1/apps/services/{id}/environments/{env}/domains/{host}/configure", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).lends(Lend::Each(apps_dns_token)),
     // Quieting an environment's alerts for a while: what changing its alerts is (deploy on
     // production, else write); ending one only lets them out again.
@@ -2114,9 +2171,13 @@ static ROWS: &[Row] = &[
     // Putting a restore point back replaces the data the preview has now, as a reset does.
     row("POST", "/v1/previews/{id}/restore-points/{point}/restore", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     row("POST", "/v1/previews/{id}/rehearse", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    // An earlier push it no longer keeps, started again (its 410 page's button, from roll).
+    row("POST", "/v1/previews/{id}/pushes/{revision}/start", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     // Its recent GETs, and with `replay_writes` its kept writes, asked of it and main's preview
     // again: the writes only on fresh copies of both previews' data, deleted after, so nothing
-    // the previews serve from changes: write, as a visit's own write is.
+    // the previews serve from changes: write, as a visit's own write is. With `replay_login` it
+    // signs in on those copies' runs with the previews' own variables; the session is never in
+    // an answer.
     row("POST", "/v1/previews/{id}/replay", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     // A share link lets someone outside the team in, its token only in the answer: reveal, as the
     // bypass secret is. Listing (no tokens) is read and revoking one is delete, by the prefix.

@@ -30,6 +30,7 @@ pub mod aws_identity;
 pub mod iam;
 pub mod rotators;
 pub mod saas;
+mod cognito;
 mod strength;
 mod audit;
 pub mod audit_key;
@@ -646,6 +647,9 @@ impl Secrets {
         db.add_column("leak_rotations", "key", "TEXT")?;
         db.add_column("requests", "credential", "TEXT")?;
         db.add_column("requests", "outcome", "TEXT")?;
+        // The person behind a request's author (`Secrets::approver_of`): approvals are kept from them
+        // and counted once per person. NULL on rows from before it: the author is `by`.
+        db.add_column("requests", "person", "TEXT")?;
         db.ensure_schema(alerts::SCHEMA)?;
         db.ensure_schema(decoys::SCHEMA)?;
         db.ensure_schema(intercept::SCHEMA)?;
@@ -660,6 +664,8 @@ impl Secrets {
         db.add_column("saas_rotators", "credential_expires_at", "INTEGER")?;
         // A self-rotating vendor's rotation in progress (saas.rs, `Provider::self_rotate`).
         db.add_column("saas_rotators", "rotating_at", "INTEGER")?;
+        // Cognito's opt-in to delete the client's original secret (saas.rs, `Provider::retire_other`).
+        db.add_column("saas_rotators", "retire_original", "INTEGER NOT NULL DEFAULT 0")?;
         db.ensure_schema(transit::SCHEMA)?;
         db.ensure_schema(pki::SCHEMA)?;
         // An intermediate CA (pki.rs): its CSR while it's pending, then the certificates above it.
@@ -779,7 +785,14 @@ impl Secrets {
         db.ensure_schema(kubernetes::SCHEMA)?;
         if let (Some(deliver), Ok(keys)) = (&opts.deliver, &opts.keyring) {
             links.register(Arc::new(rotators::Provider { db: db.clone(), keys: keys.clone(), unwrap: unwrap.clone(), deliver: deliver.clone() }));
-            links.register(Arc::new(saas::Provider { db: db.clone(), keys: keys.clone(), unwrap: unwrap.clone(), deliver: deliver.clone() }));
+            let aws = opts.sts.clone().map(|sts| aws::Aws {
+                sts,
+                issuing: match (&opts.clouds, &opts.keyring) {
+                    (Some(c), Ok(keys)) => Some(aws::Issuing { url: c.issuer.clone(), keys: keys.clone() }),
+                    _ => None,
+                },
+            });
+            links.register(Arc::new(saas::Provider { db: db.clone(), keys: keys.clone(), unwrap: unwrap.clone(), deliver: deliver.clone(), aws }));
             links.register(Arc::new(kubernetes::Provider { db: db.clone(), keys: keys.clone(), unwrap: unwrap.clone(), deliver: deliver.clone() }));
         }
         // A project's CAs are roll secrets' own: nothing to reach outside.

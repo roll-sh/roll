@@ -16,7 +16,7 @@ use code_preview::isolation::{Isolation, Job};
 use code_preview::RollToml;
 use code_preview::config::PreviewSpec;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::broadcast;
@@ -24,34 +24,57 @@ use tokio::sync::broadcast;
 /// Services read from a revision's `roll.toml`, kept per (repo, revision).
 const SPEC_CACHE: usize = 512;
 
+/// Work items named by `work` events and not asked about yet: past this many, every note's item
+/// is read instead.
+const WORK_CHANGED_KEPT: usize = 1024;
+
 pub struct CodeSource {
     code: Arc<Code>,
     nudge: broadcast::Sender<()>,
     specs: Mutex<HashMap<(String, String), Vec<ServiceSpec>>>,
+    /// The work items that finished since the engine last asked ([`Source::work_changed`]):
+    /// their numbers, and whether some went unheard.
+    work_changed: Arc<Mutex<(HashSet<u64>, bool)>>,
 }
 
 impl CodeSource {
-    /// Follow roll code: its `change` events nudge the engine (the reconciler reads the
-    /// database itself, so a dropped event costs one interval at most).
+    /// Follow roll code: its `change` and `work` events nudge the engine (the reconciler reads
+    /// the database itself, so a dropped event costs one interval at most), and a `work` event
+    /// of an item done or closed names it for the next pass (a dropped one costs the notes'
+    /// sweep, `FIXED_NOTES_SWEPT_EVERY`).
     pub fn new(code: Arc<Code>) -> Arc<CodeSource> {
         let (nudge, _) = broadcast::channel(16);
         let mut events = code.subscribe();
         let tx = nudge.clone();
+        let work_changed: Arc<Mutex<(HashSet<u64>, bool)>> = Arc::default();
+        let changed = work_changed.clone();
         tokio::spawn(async move {
             loop {
                 match events.recv().await {
-                    Ok(e) if e.kind == "change" => {
+                    Ok(e) if e.kind == "change" || e.kind == "work" => {
+                        // Only a finished item resolves a note: claims, leases and edits name
+                        // nothing. An event that doesn't say counts as one that might.
+                        if e.kind == "work" && e.data["state"].as_str().is_none_or(|s| s == "done" || s == "closed") {
+                            let mut changed = changed.lock();
+                            match e.data["number"].as_u64() {
+                                Some(n) if changed.0.len() < WORK_CHANGED_KEPT => {
+                                    changed.0.insert(n);
+                                }
+                                _ => changed.1 = true,
+                            }
+                        }
                         let _ = tx.send(());
                     }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {
+                        changed.lock().1 = true;
                         let _ = tx.send(());
                     }
                     Err(broadcast::error::RecvError::Closed) => return,
                 }
             }
         });
-        Arc::new(CodeSource { code, nudge, specs: Mutex::new(HashMap::new()) })
+        Arc::new(CodeSource { code, nudge, specs: Mutex::new(HashMap::new()), work_changed })
     }
 
     fn repo(&self, full: &str) -> anyhow::Result<RepoRow> {
@@ -424,6 +447,27 @@ impl Source for CodeSource {
         let w = self.code.create_work_from(&r, &serde_json::json!({ "title": title, "body": body, "labels": labels }), outside)?;
         let web = self.code.config.web_url.trim_end_matches('/');
         Ok(Some((w.number, format!("{web}/{}/work", r.full_name()))))
+    }
+
+    async fn work_closed(&self, change: &str, number: u64) -> anyhow::Result<Option<String>> {
+        Ok(self.works_closed(&[(change.to_string(), number)]).await?.pop().flatten())
+    }
+
+    async fn works_closed(&self, items: &[(String, u64)]) -> anyhow::Result<Vec<Option<String>>> {
+        Ok(self.code.works_closed_by_team(items)?)
+    }
+
+    fn work_changed(&self) -> crate::ports::WorkChanged {
+        let (numbers, missed) = std::mem::take(&mut *self.work_changed.lock());
+        crate::ports::WorkChanged { numbers: numbers.into_iter().collect(), missed }
+    }
+
+    async fn say(&self, change: &str, body: &str) -> anyhow::Result<()> {
+        let Some(c) = self.code.db.change(change)? else { return Ok(()) };
+        let Some(r) = self.code.db.repo_by_id(&c.repo_id)? else { return Ok(()) };
+        let input = serde_json::json!({ "verdict": "comment", "body": body });
+        self.code.submit_review(&r, &c, &code_control::review::Reviewer::roll(), &input, &code_control::review::Origin::ROLL).await?;
+        Ok(())
     }
 
     async fn git_commit(&self, repo: &str, revision: &str) -> anyhow::Result<Option<String>> {

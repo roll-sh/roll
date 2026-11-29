@@ -41,6 +41,18 @@ impl Branched {
     }
 }
 
+/// What [`Brancher::restore`] did.
+#[derive(Debug)]
+pub enum PutBack {
+    /// The branch is as the point left it.
+    Done(Branched),
+    /// Recorded by the product, carried out when the branch next loads (as the services start):
+    /// never asked again.
+    Later(Branched),
+    /// Final: not put back, and the branch stays as it was (why).
+    Not(String),
+}
+
 /// What [`Brancher::columns`] fails with when the parent sleeps: reading its columns would wake
 /// it (and keep it awake), which suggestions aren't worth.
 #[derive(Debug)]
@@ -113,14 +125,16 @@ pub trait Brancher: Send + Sync {
     }
 
     /// Whether a restore point goes back only into the very branch it was saved from (put back
-    /// from that branch's own history: NoSQL, Redis), so a reset that makes a new branch drops it.
+    /// from that branch's own history: NoSQL, Redis; or from a copy only that branch can be reset
+    /// to: search), so a reset that makes a new branch drops it.
     fn points_need_their_branch(&self) -> bool {
         false
     }
 
     /// Put `branch` back as `point` (a [`Self::snapshot`] of it) left it, in place where the
-    /// product can (its ref and credentials kept). `None` where it can't.
-    async fn restore(&self, _parent: &str, _branch: &str, _kept: Option<&str>, _point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<Branched>> {
+    /// product can (its ref and credentials kept). `None` where it can't. An error is tried
+    /// again at the next converge; [`PutBack::Not`] is final.
+    async fn restore(&self, _parent: &str, _branch: &str, _kept: Option<&str>, _point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<PutBack>> {
         Ok(None)
     }
 
@@ -580,6 +594,39 @@ pub trait Source: Send + Sync {
     async fn work_item(&self, _change: &str, _title: &str, _body: &str, _labels: &[&str], _outside: bool) -> anyhow::Result<Option<(u64, String)>> {
         Ok(None)
     }
+    /// What closed work item `number` of the change's repo, when someone who speaks for the team
+    /// did (roll code's `Code::work_closed_by_team`: done or closed in roll, or its GitHub issue
+    /// closed by someone who can push): a note made that item is resolved by it. `None` while
+    /// it's open, for anyone else's close, and where this source can't tell.
+    async fn work_closed(&self, _change: &str, _number: u64) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+    /// [`Source::work_closed`] for many notes' items at once (`(change, number)`, answered in
+    /// that order): one batched read where the source has one (roll code's
+    /// `Code::works_closed_by_team`). Otherwise one by one, as here; an item that can't be read
+    /// counts as open.
+    async fn works_closed(&self, items: &[(String, u64)]) -> anyhow::Result<Vec<Option<String>>> {
+        let mut closed = Vec::new();
+        for (change, number) in items {
+            closed.push(match self.work_closed(change, *number).await {
+                Ok(what) => what,
+                Err(e) => {
+                    tracing::warn!(%change, number, error = %e, "previews: reading a note's work item");
+                    None
+                }
+            });
+        }
+        Ok(closed)
+    }
+    /// The work items the source said changed since this was last asked (roll code's `work`
+    /// events): only their notes are looked at until the next sweep.
+    fn work_changed(&self) -> WorkChanged {
+        WorkChanged::default()
+    }
+    /// A comment on the change said by roll itself (no person): a note resolved by its fix.
+    async fn say(&self, _change: &str, _body: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// The git commit of a changeset.
     async fn git_commit(&self, _repo: &str, _revision: &str) -> anyhow::Result<Option<String>> {
         Ok(None)
@@ -610,6 +657,17 @@ pub trait Source: Send + Sync {
     }
     /// A receiver that fires when roll code changed something (a nudge to converge sooner).
     fn nudges(&self) -> Option<tokio::sync::broadcast::Receiver<()>>;
+}
+
+/// The work items a [`Source`] said changed ([`Source::work_changed`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkChanged {
+    /// Their numbers, in whichever repo: a note of another repo's item with the same number is
+    /// read too, and stays as it is.
+    pub numbers: Vec<u64>,
+    /// Some may have gone unheard (the feed lagged, or an event named no item): every note's
+    /// item is read.
+    pub missed: bool,
 }
 
 /// What a service should run. (No `Debug`: `vars` holds the branches' passwords.)
@@ -836,6 +894,55 @@ pub struct Fetched {
     pub body: Vec<u8>,
     pub truncated: bool,
 }
+
+/// The session a replay's sign-in made on one side's run (`replay_login`): what that run's
+/// replayed requests carry. Held only while the replay runs: never stored, logged or shown, and
+/// never on the replay's record (its `Debug` says only what it holds).
+#[derive(Clone, Default, PartialEq)]
+pub struct Session {
+    /// A `Cookie` header's value (`a=1; b=2`).
+    pub cookie: Option<String>,
+    /// An `Authorization` header's value.
+    pub authorization: Option<String>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session").field("cookie", &self.cookie.is_some()).field("authorization", &self.authorization.is_some()).finish()
+    }
+}
+
+/// A request replayed on a copy of a preview's data ([`Apps::send`]): a GET, or a kept write,
+/// with the session its run's sign-in made when the replay signed in there.
+pub struct Ask<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub content_type: Option<&'a str>,
+    pub body: Vec<u8>,
+    pub session: Option<&'a Session>,
+}
+
+/// A replay's sign-in as the service answered it ([`Apps::sign_in`]): its status, and what a
+/// session is made of. Credentials, as a [`Session`] is.
+pub struct SignInAnswer {
+    pub status: u16,
+    /// Its `Set-Cookie` headers, at most [`SIGN_IN_COOKIES`], each up to [`SIGN_IN_HEADER_MAX`].
+    pub set_cookies: Vec<String>,
+    /// Its `Authorization` header, when the app answers one (devise-jwt's way).
+    pub authorization: Option<String>,
+    /// Its body, read as [`Fetched`]'s is (a token in a JSON answer).
+    pub body: Vec<u8>,
+}
+
+impl std::fmt::Debug for SignInAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignInAnswer").field("status", &self.status).field("set_cookies", &self.set_cookies.len()).field("authorization", &self.authorization.is_some()).finish_non_exhaustive()
+    }
+}
+
+/// The most cookies a replay's sign-in keeps, and the longest header it reads.
+pub const SIGN_IN_COOKIES: usize = 20;
+pub const SIGN_IN_HEADER_MAX: usize = 4 << 10;
 
 /// The most of a page `GET …/fetch` reads.
 pub const FETCH_MAX: usize = 256 << 10;
@@ -1118,10 +1225,17 @@ pub trait Apps: Send + Sync {
     async fn fetch(&self, _preview: &str, _service: &str, _url: &str, _access: Option<&str>, _path: &str, _head: bool) -> anyhow::Result<Option<Fetched>> {
         Ok(None)
     }
-    /// `method` `path` with `body` sent to the service as [`Self::fetch`] reads it (a write replayed
-    /// on a copy of the preview's data): its answer, read as `fetch` reads one. `None` where this
-    /// backend can't (roll apps' services: roll apps' proxy).
-    async fn send(&self, _preview: &str, _service: &str, _method: &str, _path: &str, _content_type: Option<&str>, _body: Vec<u8>) -> anyhow::Result<Option<Fetched>> {
+    /// A request sent to the service as [`Self::fetch`] reads it (one replayed on a copy of the
+    /// preview's data: a GET, or a kept write), carrying its session when the replay signed in
+    /// on that run: its answer, read as `fetch` reads one. `None` where this backend can't (roll
+    /// apps' services: roll apps' proxy).
+    async fn send(&self, _preview: &str, _service: &str, _ask: Ask<'_>) -> anyhow::Result<Option<Fetched>> {
+        Ok(None)
+    }
+    /// A replay's sign-in (`replay_login`: `method` `path` with a JSON `body`) sent to a replay's
+    /// run on a copy (`<name>@replay-…`, never a service as it serves), as [`Self::send`] sends a
+    /// write: its answer, with what a session is made of. `None` where this backend can't.
+    async fn sign_in(&self, _preview: &str, _service: &str, _method: &str, _path: &str, _body: Vec<u8>) -> anyhow::Result<Option<SignInAnswer>> {
         Ok(None)
     }
     /// Whether `service` can be swapped for a laptop's process here (`roll preview swap`): roll's

@@ -27,6 +27,7 @@ mod clients_api;
 pub mod redact;
 pub mod store;
 pub mod tighten;
+pub mod upstreams;
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -340,6 +341,10 @@ pub struct Resolved {
     /// The id the resource goes by in rules (a repo's `owner/name`, a Postgres project's id).
     pub id: String,
     pub environment: Option<String>,
+    /// The workspace projects it's in, when its resolver knows them, in place of the canvas's
+    /// (the first is its project): what a product keeps beside its resources, as an apps
+    /// transfer names the projects on each side.
+    pub projects: Option<Vec<String>>,
 }
 
 /// The workspace, as a [`Resolver`] of projects.
@@ -414,6 +419,15 @@ impl Resolvers {
     /// id, a replica to its database), or `None` to keep it. One line per product in rolld.
     pub fn by_fn(&mut self, kind: &'static str, f: impl Fn(&str) -> Option<String> + Send + Sync + 'static) {
         self.by_kind.insert(kind, Arc::new(Fns { id: Some(Box::new(f)), env: None }));
+    }
+
+    /// Register a `kind` whose id names a resource and the projects it's in: `f(id)` answers the
+    /// id rules see and those projects (the first its project), or `None` when it's not known.
+    /// Then the id stays the path's and it's in no project, so no rule on a project reaches it;
+    /// a rule on every resource of the product, or on that very id, still does, and the product
+    /// answers its 404.
+    pub fn in_projects_fn(&mut self, kind: &'static str, f: impl Fn(&str) -> Option<(String, Vec<String>)> + Send + Sync + 'static) {
+        self.by_kind.insert(kind, Arc::new(InProjects(Box::new(f))));
     }
 
     /// Register what an environment named in `product`'s paths is: `f(id, env)` answers what rules
@@ -556,9 +570,21 @@ struct Fns {
     env: Option<EnvFn>,
 }
 
+/// [`Resolvers::in_projects_fn`]'s.
+struct InProjects(InProjectsFn);
+
+/// A resource's id and its projects, by the id a path names.
+type InProjectsFn = Box<dyn Fn(&str) -> Option<(String, Vec<String>)> + Send + Sync>;
+
+impl Resolver for InProjects {
+    fn resolve(&self, _kind: &str, id: &str) -> Option<Resolved> {
+        (self.0)(id).map(|(id, projects)| Resolved { id, environment: None, projects: Some(projects) })
+    }
+}
+
 impl Resolver for Fns {
     fn resolve(&self, _kind: &str, id: &str) -> Option<Resolved> {
-        self.id.as_ref()?(id).map(|id| Resolved { id, environment: None })
+        self.id.as_ref()?(id).map(|id| Resolved { id, ..Default::default() })
     }
 
     fn environment(&self, id: &str, env: &str) -> Option<String> {
@@ -710,12 +736,20 @@ impl Access {
         if let Some(what) = kind.strip_prefix("tasks-") {
             return Resource { product: product.into(), id: Some(format!("{what}:{id}")), ..Default::default() };
         }
+        // An MCP upstream by its id or its name: the registry is this store's own (upstreams.rs),
+        // so no product resolves it. One that isn't there keeps the name the path gave it.
+        if kind == upstreams::KIND {
+            let id = self.upstream_id(id).ok().flatten().unwrap_or_else(|| id.to_string());
+            return Resource { product: product.into(), id: Some(id), ..Default::default() };
+        }
         let resolved = self.resolvers.resolve(kind, id);
         let id = resolved.as_ref().map_or_else(|| id.to_string(), |r| r.id.clone());
         // A workspace project (kind `project`) is in itself, and so is what a product keeps per
         // workspace project (secrets' environments, previews' settings): their routes name it.
         let mut projects = if kind == "project" {
             vec![id.clone()]
+        } else if let Some(p) = resolved.as_ref().and_then(|r| r.projects.clone()) {
+            p
         } else if let Some(f) = self.resolvers.projects.get(product) {
             f(&id).into_iter().collect()
         } else {
@@ -770,6 +804,53 @@ impl Access {
 }
 
 impl Access {
+    /// The live tokens and connections with a rule that names `product`'s resource `id` by its
+    /// id (rules an approval allowed for a while too). A rule on an id matches the resource in
+    /// whatever project it's in (`roll_auth::scope`), so such a grant follows it when it goes to
+    /// another owner: a product asks before one does (apps' transfers). Decoys allow nothing,
+    /// and workload grants last minutes on an identity's rule: neither counts. One indexed read
+    /// of the unrevoked grants whose rules name `id` at all ([`store::Store::naming_only`]: a
+    /// superset, a project of that name among them), judged here. Blocking.
+    pub fn naming(&self, product: &str, id: &str) -> Result<Vec<store::Grant>> {
+        use roll_auth::scope::{Resources, Rule, Selector};
+        let now = code_sql::now_ms();
+        let names = |r: &Rule| (r.product == product || r.product == "*") && matches!(&r.resources, Resources::Some(some) if some.iter().any(|s| matches!(s, Selector::Id { id: named, .. } if named == id)));
+        Ok(self.store.naming_only(product, id)?.into_iter().filter(|g| g.live(now) && !g.decoy && (g.rules.0.iter().any(names) || g.temporary.iter().any(|t| t.until > now && names(&t.rule)))).collect())
+    }
+
+    /// Revoke each of them ([`Access::naming`]), with why and an audit row each: the resource
+    /// went to another owner, and they'd still reach it there. What was revoked. Blocking.
+    pub fn revoke_naming(&self, product: &str, id: &str, why: &str) -> Result<Vec<store::Grant>> {
+        let ids: Vec<String> = self.naming(product, id)?.into_iter().map(|g| g.id).collect();
+        let mut out = Vec::new();
+        for ids in ids.chunks(store::MAX_REVOKE) {
+            for g in self.store.revoke_many(ids, why)? {
+                self.store.audit(&store::AuditEvent {
+                    id: new_id("aud"),
+                    at: code_sql::now_ms(),
+                    grant_id: Some(g.id.clone()),
+                    grant_name: Some(g.name.clone()),
+                    source: product.into(),
+                    tool: None,
+                    method: String::new(),
+                    route: String::new(),
+                    product: Some("access".into()),
+                    action: Some("admin".into()),
+                    resource: Some(plain(why).chars().take(200).collect()),
+                    decision: "revoke".into(),
+                    approval: None,
+                    status: 200,
+                    args: None,
+                    ip: None,
+                    duration_ms: 0,
+                    client: None,
+                });
+                out.push(g);
+            }
+        }
+        Ok(out)
+    }
+
     /// This node's share of a grant's `rate_per_minute`: the rate over the nodes serving requests,
     /// rounded up (at least one a minute). Counted in memory on each node, so the fleet as a whole
     /// allows about the rate, with no shared write per request; a client whose requests all reach
@@ -779,7 +860,7 @@ impl Access {
         rate.div_ceil(nodes).max(1)
     }
 
-    /// A product's own leaked secrets (apps' deploy hooks, `rlk_`; previews', `rlb_`): found wherever roll's are
+    /// A product's own leaked secrets (apps' deploy hooks, `rlk_`; previews', `rlb_` and `rpb_`): found wherever roll's are
     /// (roll code's landings, GitHub's secret scanning), revoked by `revoke`, which says what it
     /// revoked (`None`: nothing live).
     pub fn on_leaked(&self, prefix: &'static str, revoke: impl Fn(&str, &str) -> Option<String> + Send + Sync + 'static) {
@@ -877,7 +958,7 @@ impl Access {
                         route: "leaked".into(),
                         product: s.get(..4).and_then(|p| match p {
                             "rlk_" => Some("apps".to_string()),
-                            "rlb_" => Some("previews".to_string()),
+                            "rlb_" | "rpb_" => Some("previews".to_string()),
                             "rlp_" => Some("accounts".to_string()),
                             "rlq_" => Some("secrets".to_string()),
                             "rlph" => Some("secrets".to_string()),

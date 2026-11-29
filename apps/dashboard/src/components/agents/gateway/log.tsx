@@ -12,6 +12,7 @@ import type { LogBody, LogEntry } from "@/lib/agents-api";
 import { compact, isFailover, mergeLog, usd, type GatewayCommands } from "@/lib/agents-gateway";
 import { cn, Switch } from "../ui";
 import { message, Problem, textBtn, usePoll, useVisible } from "./shared";
+import { Connecting } from "../../ui";
 
 /** How often the tail asks for what's new. */
 export const TAIL_MS = 2000;
@@ -93,9 +94,7 @@ export function RequestLog({
       {problem && <Problem>{problem}</Problem>}
       <div className="overflow-hidden rounded-lg border border-line-2 bg-panel-2/40">
         {entries === null ? (
-          <p className="px-3 py-3 text-[12.5px] text-subtle">
-            <span className="shimmer">Loading requests…</span>
-          </p>
+          <div className="px-3 py-3 text-[12.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading requests…" /></div>
         ) : entries.length === 0 ? (
           <p className="px-3 py-3 text-[12.5px] text-subtle">{errors ? "No errors or failovers in the last 7 days." : "No requests yet. They show here as they happen."}</p>
         ) : (
@@ -214,7 +213,7 @@ function LogDetail({ e, gw, upstreamName, machineName }: { e: LogEntry; gw: Gate
           <FileText className="size-3" /> Show the bodies
         </button>
       )}
-      {body === "busy" && <p className="shimmer text-[11.5px] text-subtle">Loading the bodies…</p>}
+      {body === "busy" && <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading the bodies…" /></div>}
       {body && body !== "busy" && (
         <div className="grid gap-2 lg:grid-cols-2">
           {(["request", "response"] as const).map((k) => (

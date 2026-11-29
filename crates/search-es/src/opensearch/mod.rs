@@ -28,6 +28,8 @@ pub mod ism_run;
 pub mod jobs;
 pub mod knn;
 pub mod knn_api;
+pub mod ml;
+pub mod neural;
 pub mod notifications;
 pub mod pit;
 pub mod ppl;
@@ -65,6 +67,7 @@ pub fn implemented(api: Api) -> bool {
     ) || ism::implemented(api)
         || alerting::implemented(api)
         || notifications::implemented(api)
+        || ml::implemented(api)
         || sm::implemented(api)
         || crate::xpack::security::opensearch::api::implemented(api)
 }
@@ -95,6 +98,7 @@ async fn dispatch_api(ctx: &Ctx<'_>) -> EsResult<Reply> {
         Api::PplGrammar => ppl::grammar(ctx),
         Api::QuerySettings => ppl::settings(ctx).await,
         api if ism::implemented(api) => ism::dispatch(ctx).await,
+        api if ml::implemented(api) => ml::dispatch(ctx).await,
         api if sm::implemented(api) => sm::dispatch(ctx).await,
         api if alerting::implemented(api) => alerting::dispatch(ctx).await,
         api if notifications::implemented(api) => notifications::dispatch(ctx).await,

@@ -399,8 +399,66 @@ mod tests {
         assert_eq!(visit("/__roll/feedback.js", "*/*", None).await.0, 401);
         assert_eq!(visit("/__roll/feedback.json?path=%2Fhello", "*/*", None).await.0, 401);
         // A session holder's page load carries the button's tag.
-        let (status, _, _, page) = visit("/page.html", "text/html", Some(&session)).await;
+        let (status, _, own, page) = visit("/page.html", "text/html", Some(&session)).await;
         assert!(status == 200 && page.contains(std::str::from_utf8(crate::runtime::FEEDBACK_TAG).unwrap()), "{status} {page}");
+        // And starts their visit: a random id in a cookie of this host, for the browser's session,
+        // which ties their requests through roll to a note they leave. The app never sees it.
+        assert!(own.starts_with(&format!("roll_own_{id}=")) && own.contains("HttpOnly") && !own.contains("Max-Age"), "{own}");
+        let mine = format!("{session}; {}", own.split(';').next().unwrap());
+        let (_, _, again, body) = visit("/cart", "application/json", Some(&mine)).await;
+        assert_eq!((again.as_str(), body.as_str()), ("", "service saw /cart with cookies []"));
+        visit("/api/pay", "application/json", Some(&mine)).await;
+        // Someone else's visit (the same person in another browser, even), and a request with none.
+        let (_, _, other, _) = visit("/page.html", "text/html", Some(&session)).await;
+        visit("/account", "application/json", Some(&format!("{session}; {}", other.split(';').next().unwrap()))).await;
+        visit("/nobody", "application/json", Some(&session)).await;
+        // The page's button asks roll to keep theirs for the note being written: from the page's
+        // own origin only, and what comes back is a token and a count, never the lines.
+        let ask_own = |cookie: &str, origin: &str| send(Request::post(crate::runtime::OWN_REQUESTS_PATH).header(header::HOST, host).header(header::ORIGIN, origin).header(header::COOKIE, cookie).body(axum::body::Body::empty()).unwrap());
+        assert_eq!(ask_own(&mine, "https://evil.example").await.0, 403);
+        let (status, _, _, body) = ask_own(&mine, &format!("http://{host}")).await;
+        let kept: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((status, kept["count"].as_u64()), (201, Some(3)), "{body}");
+        assert!(!body.contains("/cart"), "{body}");
+        let through = kept["through"].as_str().unwrap().to_string();
+        // Ada's note (`rev_1`) takes them: its author only, a token once, newest first, nobody
+        // else's among them.
+        let attach = |who: &str, through: &str| {
+            let mut req = Request::post(format!("/v1/previews/{id}/notes/rev_1/requests")).header(header::CONTENT_TYPE, "application/json").body(axum::body::Body::from(serde_json::json!({ "through": through }).to_string())).unwrap();
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            send(req)
+        };
+        assert!(matches!(engine.attach_requests(&id, "rev_1", &through, Some(&["bob".to_string()])).await, Err(crate::Error::Forbidden(_))), "someone else's note");
+        let (status, _, _, body) = attach("ada", &through).await;
+        assert_eq!((status, serde_json::from_str::<serde_json::Value>(&body).unwrap()["requests"].as_u64()), (200, Some(3)), "{body}");
+        assert_eq!(attach("ada", &through).await.0, 404, "a token is taken once");
+        let notes = || async {
+            let (_, _, _, body) = send(Request::get(format!("/v1/previews/{id}/notes")).body(axum::body::Body::empty()).unwrap()).await;
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["notes"][0]["requests"].clone()
+        };
+        let lines = notes().await;
+        let paths: Vec<&str> = lines.as_array().unwrap().iter().map(|l| l["path"].as_str().unwrap()).collect();
+        assert_eq!(paths, ["/api/pay", "/cart", "/page.html"], "{lines}");
+        assert_eq!((lines[0]["method"].as_str(), lines[0]["status"].as_u64(), lines[0]["service"].as_str(), lines[0].get("outside")), (Some("GET"), Some(200), Some("web"), None), "{lines}");
+        // At most 50 of them, however many there were.
+        for n in 0..55 {
+            visit(&format!("/n/{n}"), "application/json", Some(&mine)).await;
+        }
+        let (_, _, _, body) = ask_own(&mine, &format!("http://{host}")).await;
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["count"].as_u64(), Some(50), "{body}");
+        // Where the project keeps traces, a request without a trace of its own gets one from
+        // roll's proxy, and its line names it; a note's line only while the preview keeps it.
+        store.put_settings(&project, &Settings { traces: true, ..team.clone() }).unwrap();
+        visit("/traced", "application/json", Some(&mine)).await;
+        let (_, _, _, body) = send(Request::get(format!("/v1/previews/{id}/requests")).body(axum::body::Body::empty()).unwrap()).await;
+        let traced = serde_json::from_str::<serde_json::Value>(&body).unwrap()["requests"][0].clone();
+        assert!(traced["path"] == "/traced" && traced["trace"].as_str().is_some_and(|t| t.len() == 32 && crate::engine::traces::traceparent_trace(&format!("00-{t}-{}-01", crate::engine::traces::PROXY_SPAN)).as_deref() == Some(t)), "{traced}");
+        assert_eq!(crate::engine::traces::traceparent_trace("00-00000000000000000000000000000000-0000000000000001-01"), None);
+        store.put_settings(&project, &team).unwrap();
+        // A fork's preview's paths are its code's words: marked outside, as its request log is.
+        store.update(&id, |r| r.trusted = false).unwrap();
+        assert_eq!(notes().await[0]["outside"], true);
+        store.update(&id, |r| r.trusted = true).unwrap();
         // A URL with the link's token is the same URL without it.
         let (status, location, ..) = visit(&format!("/hello?roll_access={token}&y=2"), "text/html", Some(&session)).await;
         assert_eq!((status, location.as_str()), (302, "/hello?y=2"));
@@ -454,5 +512,109 @@ mod tests {
         assert_eq!(visit("/hello", "application/json", Some(&shared)).await.0, 401);
         assert!(store.shares(&id).unwrap().iter().all(|s| s.revoked), "ended for good");
         assert_eq!(opened("ada's share link ended: they may no longer open the project's previews"), 1);
+    }
+
+    /// The toolbar's Review: someone in through roll (here the link's cookie) gets the page's own
+    /// review against main's (its share of pixels changed, the problems main's page doesn't
+    /// have, the pictures), a fork's without main's pictures; nobody without access, nor another
+    /// preview's visitor, gets any of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_toolbar_shows_the_pages_own_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
+        let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+        let project = ws.create("usr_ada", "shop", "", None).unwrap().id;
+        let new = crate::store::New {
+            project_id: project.clone(),
+            key: "pr1".into(),
+            project_name: "shop".into(),
+            repo: "acme/web".into(),
+            change_id: Some("chg_1".into()),
+            branch: None,
+            number: Some(1),
+            title: "t".into(),
+            github_pr: Some(1),
+            head: "cs_1".into(),
+            trusted: true,
+            state: crate::State::Ready,
+            expires_at: None,
+            created_by: "roll".into(),
+        };
+        let mut previews = Vec::new();
+        for (key, change) in [("pr1", Some("chg_1")), ("pr2", Some("chg_2")), ("main", None)] {
+            let (row, _) = store.create(&crate::store::New { key: key.into(), change_id: change.map(Into::into), branch: change.is_none().then(|| "main".into()), ..new.clone() }).unwrap();
+            store.want_service(&row.id, "web", "acme/web", "cs_1", 512, &|h| format!("http://{h}.preview.test")).unwrap();
+            previews.push(row.id);
+        }
+        let (id, other, main) = (previews[0].clone(), previews[1].clone(), previews[2].clone());
+        let rules: Settings = serde_json::from_value(serde_json::json!({ "enabled": true, "visual_review": "check", "github": { "screenshot": true, "pages": ["/pricing"] } })).unwrap();
+        store.put_settings(&project, &rules).unwrap();
+        // Main's pages, and the change's: its /pricing all changed, with two images main's lacks.
+        let png = |v: u8| {
+            let mut out = Vec::new();
+            image::RgbaImage::from_pixel(4, 4, image::Rgba([v, v, v, 255])).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+            out
+        };
+        let pricing = |v: u8, missing_alt: u32| {
+            let issues = (missing_alt > 0).then(|| crate::A11yIssue { kind: "images".into(), count: missing_alt, first: None, impact: None, help: None }).into_iter().collect();
+            let report = crate::PageReport { a11y: Some(crate::PageA11y { issues, lang: true, title: true, seo: None }), ..Default::default() };
+            vec![crate::ports::PageShot { path: "/pricing".into(), png: png(v), errors: 0, report }]
+        };
+        for (preview, shade, missing) in [(&main, 0, 0), (&id, 255, 2)] {
+            store.set_screenshot(preview, "cs_1", &png(0), None, None).unwrap();
+            store.set_page_shots(preview, "cs_1", &pricing(shade, missing), &["/pricing".into()]).unwrap();
+        }
+        store.compare_with_base(&id, &main, "main", None).unwrap();
+        let cfg = RuntimeConfig { domain: "preview.test".into(), dashboard: Some("https://roll.test".into()), ..Default::default() };
+        let rt = Runtime::new(cfg, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store.clone());
+        let engine = Engine::new(crate::engine::Config { domain: "preview.test".into(), ..Default::default() }, store.clone(), ws, Arc::new(NoCode), Vec::new(), rt.clone(), Arc::new(NoSecrets), Box::new(|| false));
+        rt.attach(&engine);
+        let app = crate::api::router(engine.clone()).layer(axum::middleware::from_fn_with_state(rt.clone(), crate::runtime::route));
+        // As someone in through `preview`'s link (its cookie), or nobody.
+        let get = |host: &str, path: String, preview: Option<&str>| {
+            let mut b = Request::get(path).header(header::HOST, host);
+            if let Some(p) = preview {
+                b = b.header(header::COOKIE, format!("roll_access_{p}={}", store.access(p).unwrap().unwrap().token));
+            }
+            let req = b.body(axum::body::Body::empty()).unwrap();
+            let app = app.clone();
+            async move {
+                let r = app.oneshot(req).await.unwrap();
+                let status = r.status().as_u16();
+                (status, axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap().to_vec())
+            }
+        };
+        let (host, elsewhere) = ("web-pr1-shop.preview.test", "web-pr2-shop.preview.test");
+        let review = |host: &str, path: &str, who: Option<&str>| {
+            let asked = get(host, format!("/__roll/review.json?path={}", super::encode(path)), who);
+            async move {
+                let (status, body) = asked.await;
+                (status, serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default())
+            }
+        };
+        let (id_s, other_s) = (id.as_str(), other.as_str());
+        // In through roll: /pricing changed whole, with the two problems main's page doesn't have.
+        let (status, r) = review(host, "/pricing", Some(id_s)).await;
+        assert_eq!(status, 200, "{r}");
+        let page = &r["pages"][0];
+        assert_eq!((r["pages"].as_array().map(Vec::len), page["page"].as_str(), page["percent"].as_f64(), page["added"]["a11y"].as_u64()), (Some(1), Some("/pricing"), Some(100.0), Some(2)), "{r}");
+        let before = page["pictures"]["before"].as_str().unwrap().to_string();
+        let (status, picture) = get(host, before.clone(), Some(id_s)).await;
+        assert!(status == 200 && picture.starts_with(b"\x89PNG"), "main's picture: {status}");
+        // The first page is the same as main's; a path that's none of its pages has nothing.
+        let (_, r) = review(host, "/", Some(id_s)).await;
+        assert_eq!((r["pages"][0]["page"].as_str(), r["pages"][0]["percent"].as_f64()), (Some(""), Some(0.0)), "{r}");
+        assert_eq!(review(host, "/elsewhere", Some(id_s)).await.1["pages"], serde_json::json!([]));
+        // A fork's page script reads what the panel does: never main's pictures.
+        store.update(&id, |r| r.trusted = false).unwrap();
+        assert!(review(host, "/pricing", Some(id_s)).await.1["pages"][0]["pictures"]["before"].is_null());
+        assert_eq!(get(host, before.clone(), Some(id_s)).await.0, 404);
+        // Nobody without access; another preview's link doesn't open this one's, and its own
+        // visitor gets its own page (nothing compared), never this one's.
+        assert_eq!(review(host, "/pricing", None).await.0, 401);
+        assert_eq!(review(host, "/pricing", Some(other_s)).await.0, 401);
+        let (status, r) = review(elsewhere, "/pricing", Some(other_s)).await;
+        assert_eq!((status, r["pages"].clone()), (200, serde_json::json!([])), "{r}");
+        assert_eq!(get(elsewhere, before, Some(other_s)).await.0, 404);
     }
 }

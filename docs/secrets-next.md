@@ -4,6 +4,66 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-11-29 11:50.** The forty-eighth review is done. It found two live bugs, both fixed. Landed since 06:40, each with main's CI green and after a check of the merged tree wherever main had moved under it:
+- #1394 (2d1fdcba2): item 1, live and pre-existing. Approvals count per person, not per credential.
+  - A person's session and their own tokens are one approver, and their own token can't approve their own request.
+  - An admin account's review is recorded as the person, so it stops counting on demotion.
+  - An identity's approval needs its own current rule too.
+  - roll-cli is under the `Debug` scan, and the reviewed lists name their file.
+- #1384 (487f24077): items 2 and 3. `export --format shell|dotenv` leaves out the names that steer this machine's programs (live: `eval "$(roll secrets export …)"` in an `.envrc`). The list grows by the command-valued names (`GNUMAKEFLAGS`, `CMAKE_*`, `GOCACHEPROG`, `RSYNC_RSH`, D-Bus addresses…), and the Action by `ACTIONS_*`, `RUNNER_*` and `INPUT_*`.
+- #1395 (003e13c9b): the mount's dotenv pipe leaves them out too (`--allow`).
+- #1389 (a024dcec7): items 4 and 5.
+  - RFC 2136 reuses one connection per step and deduplicates the apex and wildcard, so 100 names at 150 ms fit the budgets.
+  - A Cognito link's grace 0 adds before it deletes (only a leak deletes first).
+  - The certificate sweep is ordered.
+  - SigV4's signing keys are zeroed.
+
+In flight:
+- the forty-ninth review.
+
+Left:
+- items 7 and 8 of the 11:30 ranking (the user's call).
+
+
+**State, 2026-11-29 06:40.** The forty-seventh review is done. It found three live bugs, all fixed. Landed since 00:20, each with main's CI green and after a check of the merged tree wherever main had moved under it:
+- #1353 (123089c3d): item 1, live. `roll run` and the GitHub Action never put a name that steers the machine's own programs (`NODE_OPTIONS`, `LD_PRELOAD`, `BASH_ENV`, `PATH`…) into a command's environment from a folder. There's one list (`crates/roll-cli/src/steering.json`) with roll apps' `exec`, a byte-equal copy in the Action guarded by its test, and `--allow NAME`.
+- #1363 (5bcf8c796): items 2 and 4.
+  - A token's or identity's approval counts, and opts keys in, only while its grant still reaches admin there now.
+  - The `Debug` scanner sees `&str`/`Box<str>`/`Bytes`/`Value` fields, tuple and one-line shapes, and `value`/`*_key` names, over code-github and code-review too. apps-control's `SecretVar` and `Gate` and code-github's installation tokens print without their secrets.
+- #1360 (1fba0296b): items 3 and 5, live. One time budget per RFC 2136 check (60 s) and order (3 min), so a slow tenant server fails its own order and not the node's sweep. Orders wait for every nameserver before the CA looks. The probe and the 16-tag cap from item 6 are also done.
+- #1347 (e4edaf482) and #1367 (ebdb6bbfd): managed rotation for Amazon Cognito app client secrets, through a project's AWS role.
+  - `retire_original` (the maker's opt-in) gets a new client past its two full slots.
+  - A leak deletes the leaked secret, never the original.
+  - The Terraform provider knows every SaaS vendor, checked against the rotator table.
+- #1348 (319910e7b): `roll secrets allow-use` gets its help heading. #1297 had broken roll-cli's binary tests for every thread; roll search reported it.
+
+In flight:
+- an admin's session approval recorded as the person, so it stops counting on demotion; roll-cli under the `Debug` scan;
+- the forty-eighth review.
+
+Left:
+- items 7 and 8 of the 11:30 ranking (the user's call).
+
+
+**State, 2026-11-29 00:20.** The forty-sixth review is done. It found no live security bug and one live correctness bug, which is fixed. Landed since 19:10, each with main's CI green and after a check of the merged tree wherever main had moved under it:
+- #1323 (4dc8d9944): items 1 and 2.
+  - A promote, Compare and roll search's `store_batch` keep the target key's `use-…` opt-ins and its `sensitive` tag (`names::carried_tags`). Before, a writer's promote onto an opted-in key failed, and an admin's silently dropped the opt-in.
+  - An approved opt-in request applies on an approving admin's authority, named in the audit row.
+- #1339 (e689171e4): item 3. A key-scoped token's digest reads only the keys its rules name (`Grants::key_names`), not the whole folder. 100 such watchers on a 2,200-key folder went from 1.25 s to 15 ms a wake. Nothing is cached, so the time doesn't depend on keys the token can't reach.
+- #1332 (0ef4a27d6): items 4 and 5.
+  - Every parent of the machine credential's directory is checked. A parent may be group-writable by the user's own group.
+  - Every `ROLL_*_URL`/`_URI` but roll's own addresses counts as a credential.
+  - The DM check runs in the right order.
+- #1329 (4121a3d00): the category item. An RFC 2136 (TSIG) DNS provider for ACME (`roll-dns-update`, on hickory-proto), checked against a real BIND 9.20 once.
+- #1316 (4b07109a5): roll MCP found that the Redis and MongoDB outside links didn't flush a TLS write before reading the reply. They do now.
+
+In flight:
+- managed rotation for Amazon Cognito app client secrets;
+- the forty-seventh review.
+
+Left:
+- items 7 and 8 of the 11:30 ranking (the user's call).
+
 **State, 2026-11-28 19:10.** The forty-fifth review is done, and so are items 1–6 of the 11:30 ranking below. The forty-sixth review (cold, read only) is running. Landed since 07:20, each with main's CI green and after a check of the merged tree wherever main had moved under it:
 - The forty-fifth review:
   - #1286 (421929374): items 1 and 6.

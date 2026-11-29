@@ -34,6 +34,27 @@ pub fn use_tag(id: &str) -> Option<String> {
 pub(crate) fn uses(tags: &[String]) -> BTreeSet<String> {
     tags.iter().filter(|t| t.starts_with(USE_PREFIX)).cloned().collect()
 }
+
+/// The tags a write that carries a list from elsewhere (a promote's source, a product's chosen
+/// tags) leaves on a key that has `current`: `carried` without its opt-ins, plus the key's own
+/// opt-ins and `sensitive`. Who may use a key is the key's, not what moves between environments:
+/// such a write never opts a key in or out (`allow-use` does) and never takes `sensitive` off.
+/// `current` as it is when nothing changes, so an unchanged key compares equal. Past
+/// [`TAGS_MAX`], the carried tags go first, from the last (never `sensitive`).
+pub fn carried_tags(carried: &[String], current: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = carried.iter().filter(|t| !t.starts_with(USE_PREFIX)).cloned().collect();
+    for t in current.iter().filter(|t| t.starts_with(USE_PREFIX) || *t == SENSITIVE) {
+        if !out.contains(t) {
+            out.push(t.clone());
+        }
+    }
+    while out.len() > TAGS_MAX {
+        let Some(i) = out.iter().rposition(|t| !t.starts_with(USE_PREFIX) && t != SENSITIVE) else { break };
+        out.remove(i);
+    }
+    let same = out.len() == current.len() && out.iter().all(|t| current.contains(t));
+    if same { current.to_vec() } else { out }
+}
 pub const COMMENT_MAX: usize = 1000;
 pub const TAGS_MAX: usize = 16;
 pub const LABELS_MAX: usize = 16;

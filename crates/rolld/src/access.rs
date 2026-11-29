@@ -86,7 +86,18 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     if let Some(apps) = p.apps {
         // A preview's own (ephemeral) environment is what rules call `preview`, so the "previews
         // only" preset reaches `pv-<id>` and not a hand-named one.
-        r.environment_fn("apps", move |id: &str, env: &str| apps.store.environment(id, env).ok().filter(|e| e.ephemeral).map(|_| "preview".to_string()));
+        let a = apps.clone();
+        r.environment_fn("apps", move |id: &str, env: &str| a.store.environment(id, env).ok().filter(|e| e.ephemeral).map(|_| "preview".to_string()));
+        // A service is in the project apps keeps it in (`services.project`), never where a canvas
+        // card says: a move, or a transfer accepted by another owner, changes who reaches it in
+        // the write that moves it. A deleted one stays its project's, for its restore.
+        let a = apps.clone();
+        r.project_fn("apps", move |id: &str| a.store.service_any(id).ok().map(|(s, _)| s.project));
+        // A transfer's accept is about the project it's offered to (admin there); its cancel
+        // about the service, in the projects on both sides (either side's admin).
+        let a = apps.clone();
+        r.in_projects_fn("apps-transfer", move |tid: &str| a.store.transfer(tid).ok().map(|t| (t.to_project.clone(), vec![t.to_project])));
+        r.in_projects_fn("apps-transfer-sides", move |tid: &str| apps.store.transfer(tid).ok().map(|t| (t.service, vec![t.from_project, t.to_project])));
     }
     r
 }
@@ -359,6 +370,42 @@ impl roll_access::sinks::SinkTransport for SinkPost {
             }
             Ok((status, answer))
         })
+    }
+}
+
+/// The MCP gateway (roll_mcp::gateway; docs/mcp.md, "Gateway"): upstream MCP servers fronted by
+/// `/v1/mcp`. Its client resolves public addresses only and follows no redirect;
+/// `ROLL_MCP_GATEWAY_ALLOW_PRIVATE` lets an upstream be plain http on a private address (local
+/// development only). An upstream's credential is sealed with the deployment key
+/// (`Args::secret_key`), bound to the upstream's id; without the key upstreams take none.
+pub fn mcp_gateway(access: &Arc<Access>, secret_key: Option<&str>, locked: bool) -> Option<Arc<roll_mcp::gateway::Gateway>> {
+    let seal = match secret_key.map(code_review::secret::Sealer::new) {
+        Some(Ok(s)) => Some(Arc::new(UpstreamSeal(s)) as Arc<dyn roll_mcp::gateway::Seal>),
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "MCP upstreams take no credential");
+            None
+        }
+        None => None,
+    };
+    let allow_private = std::env::var("ROLL_MCP_GATEWAY_ALLOW_PRIVATE").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    match roll_mcp::gateway::Gateway::new(access.clone(), roll_mcp::gateway::Settings { allow_private, seal, locked, live_for: roll_mcp::gateway::LIVE_FOR }) {
+        Ok(g) => Some(g),
+        Err(e) => {
+            tracing::warn!(error = %e, "the MCP gateway is off");
+            None
+        }
+    }
+}
+
+struct UpstreamSeal(code_review::secret::Sealer);
+
+impl roll_mcp::gateway::Seal for UpstreamSeal {
+    fn seal(&self, upstream: &str, value: &str) -> Result<String, String> {
+        Ok(self.0.seal(&sink_aad("roll-mcp:upstream", upstream), value))
+    }
+
+    fn open(&self, upstream: &str, sealed: &str) -> Result<String, String> {
+        self.0.open(&sink_aad("roll-mcp:upstream", upstream), sealed).map_err(|e| e.to_string())
     }
 }
 

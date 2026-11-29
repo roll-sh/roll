@@ -44,6 +44,7 @@ GET /v1/apps/services/{id}/environments/{env}/app-metrics
 GET /v1/apps/services/{id}/environments/{env}/errors
 GET /v1/apps/services/{id}/environments/{env}/traces
 GET /v1/apps/services/{id}/environments/{env}/traces/{trace}
+GET /v1/apps/services/{id}/environments/{env}/profiles
 GET /v1/apps/services/{id}/environments/{env}/runs
 POST /v1/apps/services/{id}/environments/{env}/runs
 POST /v1/apps/services/{id}/environments/{env}/shell/sessions/{sh}/resize
@@ -190,6 +191,7 @@ POST /v1/previews/{id}/notes/{note}/resolve
 POST /v1/previews/{id}/notes/{note}/work
 GET /v1/previews/{id}/notes/{note}/crop
 POST /v1/previews/{id}/notes/{note}/screen
+POST /v1/previews/{id}/notes/{note}/requests
 GET /v1/previews/{id}/logs
 POST /v1/previews/{id}/refresh
 GET /v1/previews/{id}/requests

@@ -14,6 +14,7 @@
 
 pub mod api;
 pub mod challenge;
+pub mod chat;
 pub mod bots;
 pub mod attacks;
 pub mod attack_mode;
@@ -44,6 +45,7 @@ pub mod config;
 pub mod cron;
 pub mod ci_hosts;
 pub mod deploy;
+pub mod dns;
 pub mod errors;
 pub mod explain;
 pub mod drains;
@@ -61,6 +63,8 @@ pub mod model;
 pub mod net;
 pub mod notify;
 pub mod otlp;
+pub mod pprof;
+pub mod profiles;
 pub mod public;
 pub mod push;
 pub mod resp_cache;
@@ -105,6 +109,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// A page of `GET /v1/apps/services` holds at most this many.
+pub const MAX_SERVICES_PAGE: usize = 500;
 /// How long a deleted service is kept, stopped, for a restore (Railway's 48 hours).
 pub const DELETED_KEPT_MS: i64 = 48 * 3600 * 1000;
 use store::{EnvRow, ServiceRow, Store};
@@ -121,6 +127,9 @@ pub enum Error {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    /// A 409 a client acts on: why, as the answer's `code`, beside what it says.
+    #[error("{1}")]
+    Refused(Code, String),
     #[error("{0}")]
     TooLarge(String),
     /// Allowed into the route, but not to what it would show (another product's rule).
@@ -138,6 +147,147 @@ pub enum Error {
 impl From<anyhow::Error> for Error {
     fn from(e: anyhow::Error) -> Self {
         Error::Internal(e.to_string())
+    }
+}
+
+impl Error {
+    /// Its words for someone outside roll: an answer, a deployment's `error`, a commit status. A
+    /// database failure's own are SQL, table names and values, so they go to the log with a
+    /// reference and only `internal error (ref …)` goes out, to find the line by.
+    pub fn outward(&self) -> String {
+        match self {
+            Error::Db(e) => db_failed(e),
+            e => e.to_string(),
+        }
+    }
+}
+
+fn db_failed(e: &code_sql::Error) -> String {
+    let reference = model::random(10);
+    tracing::error!(%reference, error = %e, "apps: a database error");
+    format!("internal error (ref {reference})")
+}
+
+/// [`Error::outward`] for an error on its way through `anyhow` (a deploy's).
+pub(crate) fn outward(e: &anyhow::Error) -> String {
+    match e.chain().find_map(|c| c.downcast_ref::<code_sql::Error>()) {
+        Some(db) => db_failed(db),
+        None => e.to_string(),
+    }
+}
+
+/// Refuse a body's field that isn't one of `accepted`, naming them: a typo's answer says what
+/// the route takes.
+pub(crate) fn only_fields(o: &serde_json::Map<String, Value>, accepted: &[&str]) -> Result<()> {
+    match o.keys().find(|k| !accepted.contains(&k.as_str())) {
+        Some(k) => Err(Error::BadRequest(unknown_field(k, accepted))),
+        None => Ok(()),
+    }
+}
+
+/// "unknown field x: this takes a, b or c".
+pub(crate) fn unknown_field(k: &str, accepted: &[&str]) -> String {
+    match accepted {
+        [] => format!("unknown field {k}: this takes none"),
+        [one] => format!("unknown field {k}: this takes only {one}"),
+        [most @ .., last] => format!("unknown field {k}: this takes {} or {last}", most.join(", ")),
+    }
+}
+
+/// Why a refusal was refused, for a client to act on without reading its words: the `code`
+/// beside `error` (docs/apps/http-api.md, "Error codes", which lists these and what to do about
+/// each). Only where the status doesn't already say what to do: a 404, a 400 and a 503 carry
+/// none. Each is a 409.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code {
+    /// A deploy freeze is on: wait for it, or an admin's `X-Roll-Override: 1`.
+    Frozen,
+    /// Deploys are held (a person's hold, or the hold after a rollback) and automation's can't
+    /// wait beside the live one.
+    Held,
+    /// The deployment waits for its environment's approvals.
+    NeedsApproval,
+    /// The environment is paused.
+    Paused,
+    /// The project is at its spending limit for the month.
+    SpendLimit,
+    /// Nothing is deployed in the environment yet.
+    NotDeployed,
+    /// The deployment's image is gone (never built, or pruned).
+    ImageGone,
+    /// What the request acts on moved on since it was read.
+    Stale,
+    /// The name (a service's, a hostname) is taken.
+    NameTaken,
+    /// The domain is another service's: `…/claim` takes it.
+    DomainHeld,
+    /// The domain's records point elsewhere: `replace: true` swaps them.
+    DnsConflict,
+    /// What ties the service to its project keeps it there.
+    MoveBlocked,
+    /// The move changes which project's secrets its environments get: `secrets: "switch"`.
+    SecretsSwitch,
+    /// The service is offered to another project already.
+    AlreadyOffered,
+    /// A fixed cap is reached (drains, targets, domains, silences, shells, tunnels, sandboxes,
+    /// jobs at once).
+    LimitReached,
+    /// The `Idempotency-Key` was used for another deploy.
+    IdempotencyKeyReused,
+}
+
+impl Code {
+    pub const ALL: [Code; 16] = [
+        Code::Frozen,
+        Code::Held,
+        Code::NeedsApproval,
+        Code::Paused,
+        Code::SpendLimit,
+        Code::NotDeployed,
+        Code::ImageGone,
+        Code::Stale,
+        Code::NameTaken,
+        Code::DomainHeld,
+        Code::DnsConflict,
+        Code::MoveBlocked,
+        Code::SecretsSwitch,
+        Code::AlreadyOffered,
+        Code::LimitReached,
+        Code::IdempotencyKeyReused,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Code::Frozen => "frozen",
+            Code::Held => "held",
+            Code::NeedsApproval => "needs_approval",
+            Code::Paused => "paused",
+            Code::SpendLimit => "spend_limit",
+            Code::NotDeployed => "not_deployed",
+            Code::ImageGone => "image_gone",
+            Code::Stale => "stale",
+            Code::NameTaken => "name_taken",
+            Code::DomainHeld => "domain_held",
+            Code::DnsConflict => "dns_conflict",
+            Code::MoveBlocked => "move_blocked",
+            Code::SecretsSwitch => "secrets_switch",
+            Code::AlreadyOffered => "already_offered",
+            Code::LimitReached => "limit_reached",
+            Code::IdempotencyKeyReused => "idempotency_key_reused",
+        }
+    }
+}
+
+impl Error {
+    /// A service that didn't wake, as a 409 saying `text`, with the code of why when it's one a
+    /// client acts on (capped, paused, nothing deployed).
+    pub(crate) fn wake(e: &live::WakeError, text: String) -> Error {
+        match e {
+            live::WakeError::NoDeployment => Error::Refused(Code::NotDeployed, text),
+            live::WakeError::Capped => Error::Refused(Code::SpendLimit, text),
+            live::WakeError::Paused => Error::Refused(Code::Paused, text),
+            _ => Error::Conflict(text),
+        }
     }
 }
 
@@ -200,6 +350,10 @@ pub struct AppsConfig {
     /// PagerDuty's Events API v2 and Opsgenie's Alert API, per region (`us`, `eu`): fixed, never
     /// a tenant's URL ([`notify`]'s on-call targets). Tests point them at their own servers.
     pub oncall_apis: OncallApis,
+    /// The DNS providers a custom domain's records are written at for the customer (AWS STS and
+    /// Route 53, Google's STS, IAM credentials and Cloud DNS, DigitalOcean): fixed, never a
+    /// tenant's URL ([`dns`]). Tests point them at their own servers.
+    pub dns_apis: dns::DnsApis,
     /// Between two passes over spend limits (`spend`).
     pub spend_every: Duration,
     /// A failed cron run's first retry waits this long, each next one twice as long (10 min at most).
@@ -241,6 +395,7 @@ impl AppsConfig {
             allow_private: false,
             open: false,
             oncall_apis: OncallApis::default(),
+            dns_apis: dns::DnsApis::default(),
             spend_every: Duration::from_secs(30),
             cron_retry_after: Duration::from_secs(30),
             ecr_endpoint: None,
@@ -305,6 +460,10 @@ pub struct Apps {
     github: std::sync::OnceLock<Arc<dyn integrations::GitHubApp>>,
     /// Email to projects' owners (`notify`), once rolld has accounts.
     mail: std::sync::OnceLock<Arc<dyn integrations::Mailbox>>,
+    /// roll code's chat ops (`chat` targets), once rolld has roll code.
+    chat: std::sync::OnceLock<Arc<dyn integrations::ChatOps>>,
+    /// rolld's whole API behind its gate: what a press in chat calls, as the person who pressed.
+    gated: std::sync::OnceLock<axum::Router>,
     explainer: std::sync::OnceLock<Arc<dyn integrations::Explainer>>,
     /// ECR logins' tokens by service: (the token, when it expires, unix ms).
     ecr_tokens: Mutex<HashMap<String, (String, i64)>>,
@@ -316,6 +475,8 @@ pub struct Apps {
     pushers: push::Pushers,
     /// Who may still open a project's environments ([`Apps::set_visitors`]).
     pub(crate) visitors: std::sync::OnceLock<Arc<dyn integrations::Visitors>>,
+    /// The tokens that name a service by its id ([`Apps::set_service_grants`]).
+    pub(crate) service_grants: std::sync::OnceLock<Arc<dyn integrations::ServiceGrants>>,
     /// Where visitors a provider vouches for start signing in (`access.sso`); none: not here.
     pub(crate) visitor_sign_in: std::sync::OnceLock<Arc<dyn integrations::VisitorSignIn>>,
     /// Log drains whose batch came back (the drainer sends the next).
@@ -398,7 +559,7 @@ pub struct Apps {
     /// When each environment's log was last looked at for new errors ([`errors`]).
     pub(crate) errors_seen: Mutex<HashMap<String, i64>>,
     /// Manual rollouts waiting for a person, by deployment: what they say, and the wake.
-    pub(crate) rollout_waits: Mutex<HashMap<String, deploy::RolloutGate>>,
+    pub(crate) rollout_waits: Mutex<HashMap<String, deploy::RolloutWait>>,
     /// Path schedules whose call is still out (`sched:<service>/<env>/<name>`): the next due
     /// time is skipped, as a command's is while its job runs.
     pub(crate) calling: Mutex<std::collections::HashSet<String>>,
@@ -436,6 +597,13 @@ pub struct Apps {
     pub(crate) skew: Mutex<HashMap<String, skew::Earlier>>,
     /// Long polls of each environment's runtime config held on this node ([`public`]).
     pub(crate) config_waiters: Mutex<HashMap<String, usize>>,
+    /// Profiles each environment sent this minute ([`profiles`]): the minute and how many.
+    pub(crate) profile_rate: Mutex<HashMap<String, (i64, u32)>>,
+    /// What each environment's kept profiles take by hour, as this node counts it, against
+    /// [`profiles::BUDGET`].
+    pub(crate) profile_stored: Mutex<HashMap<String, std::collections::BTreeMap<i64, u64>>>,
+    /// Merged reads of profiles at once ([`profiles::MERGES`]).
+    pub(crate) profile_merges: tokio::sync::Semaphore,
     /// `(service, name)` → the id of the service of that name in its project, as of when.
     service_names: Mutex<HashMap<(String, String), NameLookup>>,
     /// A site being loaded, per key: one load at a time (the rest wait for it).
@@ -472,6 +640,15 @@ pub struct Apps {
     ws_shells: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicUsize>>>,
     /// Open tunnels per environment ([`tunnel::MAX_TUNNELS`]).
     tunnels: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicUsize>>>,
+    /// What ends a service's open streams (log follows, its change events, shells, tunnels) when
+    /// it goes to another owner ([`Apps::streams_of`], [`Apps::end_streams_of`]).
+    streams: Mutex<HashMap<String, CancellationToken>>,
+    /// One at a time per service: a transfer's accept and what follows it, and an environment's
+    /// resume ([`Apps::transfer_lock`]).
+    transfer_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Counted up when a service changes project: the drainer forgets which project each
+    /// service's lines go to ([`drains`]).
+    pub(crate) services_moved: std::sync::atomic::AtomicU64,
     pub(crate) client: hyper_util::client::legacy::Client<hyper_util::client::legacy::connect::HttpConnector, axum::body::Body>,
     /// HTTP/2 without TLS (prior knowledge), for h2c apps ([`model::Run::h2c`]).
     pub(crate) client_h2: hyper_util::client::legacy::Client<hyper_util::client::legacy::connect::HttpConnector, axum::body::Body>,
@@ -497,6 +674,10 @@ impl Default for OncallApis {
         }
     }
 }
+
+/// How long after a service went to another owner none of its streams opens
+/// ([`Apps::open_stream`]): longer than a request waits between rolld's gate and its handler.
+const STREAM_HOLD_MS: i64 = 30_000;
 
 pub(crate) fn env_key(service: &str, env: &str) -> String {
     format!("{service}/{env}")
@@ -721,12 +902,15 @@ impl Apps {
             pushes: std::sync::OnceLock::new(),
             github: std::sync::OnceLock::new(),
             mail: std::sync::OnceLock::new(),
+            chat: std::sync::OnceLock::new(),
+            gated: std::sync::OnceLock::new(),
             explainer: std::sync::OnceLock::new(),
             ecr_tokens: Mutex::new(HashMap::new()),
             oidc_tokens: Mutex::new(HashMap::new()),
             explain_failed: Mutex::new(HashMap::new()),
             pushers: push::Pushers::default(),
             visitors: std::sync::OnceLock::new(),
+            service_grants: std::sync::OnceLock::new(),
             visitor_sign_in: std::sync::OnceLock::new(),
             drain_done: Arc::new(Mutex::new(Vec::new())),
             drains_dirty: Mutex::new(Default::default()),
@@ -780,11 +964,17 @@ impl Apps {
             earlier_sites: Mutex::new(HashMap::new()),
             skew: Mutex::new(HashMap::new()),
             config_waiters: Mutex::new(HashMap::new()),
+            profile_rate: Mutex::new(HashMap::new()),
+            profile_stored: Mutex::new(HashMap::new()),
+            profile_merges: tokio::sync::Semaphore::new(profiles::MERGES),
             site_loads: Mutex::new(HashMap::new()),
             service_names: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             ws_shells: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
+            transfer_locks: Mutex::new(HashMap::new()),
+            services_moved: Default::default(),
             notify_client: net::client(cfg_allow, Duration::from_secs(10)),
             site_proxy_client: net::client(cfg_allow, Duration::from_secs(30)),
             scrape_client: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().timeout(Duration::from_secs(10)).build().expect("a client"),
@@ -839,11 +1029,7 @@ impl Apps {
 
     pub async fn create_service(self: &Arc<Self>, body: Value, actor: Option<String>) -> Result<Service> {
         let o = body.as_object().ok_or_else(|| Error::BadRequest("the body is an object".into()))?;
-        for k in o.keys() {
-            if !["project", "name", "source", "build", "run", "variables", "sealed", "registry", "git_login", "links", "branch", "x", "y"].contains(&k.as_str()) {
-                return Err(Error::BadRequest(format!("unknown field {k}")));
-            }
-        }
+        only_fields(o, &["project", "name", "source", "build", "run", "variables", "sealed", "registry", "git_login", "links", "branch", "x", "y"])?;
         let project = o.get("project").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("project is a workspace project id".into()))?.to_string();
         let name = o.get("name").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("name is required".into()))?.to_string();
         check_name("a service name", &name)?;
@@ -913,7 +1099,7 @@ impl Apps {
         // A paused project makes nothing new (its first deploy would be refused anyway).
         let (p, month) = (project.clone(), crate::spend::month_of(code_sql::now_ms()).0);
         if self.db(move |s| s.project_capped(&p, month)).await? {
-            return Err(Error::Conflict("this project reached its spending limit for the month: raise the limit to add services".into()));
+            return Err(Error::Refused(Code::SpendLimit, "this project reached its spending limit for the month: raise the limit to add services".into()));
         }
         let this = self.clone();
         let pname = {
@@ -1037,11 +1223,15 @@ impl Apps {
 
     pub async fn services(self: &Arc<Self>, project: Option<String>) -> Result<Vec<Service>> {
         let rows = self.db(move |s| s.services(project.as_deref())).await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            out.push(self.view(r).await?);
-        }
-        Ok(out)
+        self.views(rows).await
+    }
+
+    /// `GET /v1/apps/services?limit=&after=`: a page of [`Apps::services`] in the same order,
+    /// at most `limit` (1–500) after the service `after`.
+    pub async fn services_page(self: &Arc<Self>, project: Option<String>, after: Option<String>, limit: usize) -> Result<Vec<Service>> {
+        let limit = limit.clamp(1, MAX_SERVICES_PAGE);
+        let rows = self.db(move |s| s.services_page(project.as_deref(), after.as_deref(), limit)).await?;
+        self.views(rows).await
     }
 
     pub async fn service(self: &Arc<Self>, id: &str) -> Result<Service> {
@@ -1051,16 +1241,27 @@ impl Apps {
     }
 
     async fn view(self: &Arc<Self>, r: ServiceRow) -> Result<Service> {
-        let id = r.id.clone();
-        let envs = self.db(move |s| s.environments(&id)).await?;
-        let mut summaries = Vec::new();
-        for e in &envs {
-            summaries.push(self.summary(e).await?);
+        Ok(self.views(vec![r]).await?.pop().expect("a view per row"))
+    }
+
+    /// Services as they're answered: their environments, deployments, logins and links read a
+    /// table at a time for all of them ([`Store::service_parts`]), in one trip to the store.
+    async fn views(self: &Arc<Self>, rows: Vec<ServiceRow>) -> Result<Vec<Service>> {
+        let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        let mut parts = self.db(move |s| s.service_parts(&ids)).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let mut summaries = Vec::new();
+            for e in parts.environments.remove(&r.id).unwrap_or_default() {
+                let latest = parts.latest.remove(&(e.service.clone(), e.name.clone()));
+                let active = e.active.as_ref().and_then(|a| parts.active.remove(a));
+                summaries.push(self.summarize(&e, Some(&r), latest, active).await?);
+            }
+            let (registry, git_login, github) = (parts.registry.remove(&r.id), parts.git_login.remove(&r.id), parts.github.remove(&r.id));
+            let links = parts.links.remove(&r.id).unwrap_or_default();
+            out.push(Service { id: r.id, project: r.project, name: r.name, source: r.source, build: r.build, run: r.run, registry, git_login, github, links, created_at: r.created_at, environments: summaries });
         }
-        let id = r.id.clone();
-        let (registry, git_login, github, links) = self.db(move |s| Ok((s.registry(&id)?, s.git_login(&id)?, s.git_github(&id)?, s.links(&id)?))).await?;
-        let links = links.into_iter().map(|(kind, r#ref, _)| LinkRef { kind, r#ref }).collect();
-        Ok(Service { id: r.id, project: r.project, name: r.name, source: r.source, build: r.build, run: r.run, registry, git_login, github, links, created_at: r.created_at, environments: summaries })
+        Ok(out)
     }
 
     /// `PUT …/registry`: the login a service's image pulls with. `server` defaults to the image's
@@ -1069,9 +1270,7 @@ impl Apps {
         let o = body.as_object().cloned().unwrap_or_default();
         let ecr = o.get("kind").and_then(Value::as_str) == Some("ecr");
         let fields: &[&str] = if ecr { &["kind", "access_key_id", "secret_access_key", "region"] } else { &["kind", "server", "username", "password"] };
-        if let Some(k) = o.keys().find(|k| !fields.contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        only_fields(&o, fields)?;
         if o.get("kind").is_some_and(|k| !matches!(k.as_str(), Some("basic" | "ecr"))) {
             return Err(Error::BadRequest("kind is basic (a username and password) or ecr (an AWS access key)".into()));
         }
@@ -1128,9 +1327,7 @@ impl Apps {
     /// `who`: who sets it (a `roll://` secret is bound to them).
     pub async fn put_git_login(self: &Arc<Self>, service: &str, body: Value, who: Option<crate::integrations::Asker<'_>>) -> Result<Service> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["username", "password", "secret"].contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        only_fields(&o, &["username", "password", "secret"])?;
         let text = |k: &str, max: usize| -> Result<String> {
             match o.get(k) {
                 Some(Value::String(v)) if !v.is_empty() && v.len() <= max && !v.contains(['\0', '\n', '\r']) => Ok(v.clone()),
@@ -1430,21 +1627,23 @@ impl Apps {
         }
     }
 
+    /// One environment's summary, its service and deployments read for it.
     async fn summary(self: &Arc<Self>, e: &EnvRow) -> Result<EnvironmentSummary> {
-        let sid = e.service.clone();
-        let svc_row = self.db(move |s| s.service(&sid)).await.ok();
-        let public = svc_row.as_ref().map(|s| s.run.public).unwrap_or(true);
-        let (svc, env) = (e.service.clone(), e.name.clone());
-        let recent = self.db(move |s| s.deployments(&svc, &env, 1, None)).await?;
-        let active = match &e.active {
-            Some(a) => {
-                let a = a.clone();
-                let d = self.db(move |s| s.deployment(&a)).await.ok();
-                d.map(|d| DeployRef { id: d.id, revision: d.revision, created_at: d.created_at })
-            }
-            None => None,
-        };
-        let latest = recent.first().map(|d| LatestRef { id: d.id.clone(), status: d.status });
+        let (sid, env, active) = (e.service.clone(), e.name.clone(), e.active.clone());
+        let (svc_row, latest, active) = self
+            .db(move |s| {
+                let latest = s.deployments(&sid, &env, 1, None)?.pop().map(|d| LatestRef { id: d.id, status: d.status });
+                let active = active.and_then(|a| s.deployment(&a).ok()).map(|d| DeployRef { id: d.id, revision: d.revision, created_at: d.created_at });
+                Ok((s.service(&sid).ok(), latest, active))
+            })
+            .await?;
+        self.summarize(e, svc_row.as_ref(), latest, active).await
+    }
+
+    /// An environment's summary from what was read of it: its service's row, its newest
+    /// deployment and its live one.
+    async fn summarize(self: &Arc<Self>, e: &EnvRow, svc_row: Option<&ServiceRow>, latest: Option<LatestRef>, active: Option<DeployRef>) -> Result<EnvironmentSummary> {
+        let public = svc_row.map(|s| s.run.public).unwrap_or(true);
         let state = if latest.as_ref().is_some_and(|l| l.status.pending()) {
             InstanceState::Deploying
         } else {
@@ -1477,7 +1676,7 @@ impl Apps {
         }
         // Cached for a minute per environment ([`Apps::needs_deploy`]), so a list stays cheap.
         let needs_deploy = match (&e.active, svc_row) {
-            (Some(a), Some(svc)) => self.needs_deploy(&svc.for_env(e).unwrap_or(svc), e, a).await?,
+            (Some(a), Some(svc)) => self.needs_deploy(&svc.for_env(e).unwrap_or_else(|_| svc.clone()), e, a).await?,
             _ => false,
         };
         Ok(EnvironmentSummary { name: e.name.clone(), state, url: public.then(|| self.url(&e.slug)), active, latest, attention, needs_deploy, ephemeral: e.ephemeral })
@@ -1485,11 +1684,7 @@ impl Apps {
 
     pub async fn patch_service(self: &Arc<Self>, id: &str, body: Value) -> Result<Service> {
         let o = body.as_object().ok_or_else(|| Error::BadRequest("the body is an object".into()))?.clone();
-        for k in o.keys() {
-            if !["name", "source", "build", "run"].contains(&k.as_str()) {
-                return Err(Error::BadRequest(format!("unknown field {k}")));
-            }
-        }
+        only_fields(&o, &["name", "source", "build", "run"])?;
         let sid = id.to_string();
         let mut row = self.db(move |s| s.service(&sid)).await?;
         if let Some(n) = o.get("name") {
@@ -1598,11 +1793,11 @@ impl Apps {
         let sid = id.to_string();
         let (row, deleted) = self.db(move |s| s.service_any(&sid)).await?;
         if deleted.is_none() {
-            return Err(Error::Conflict(format!("{} isn't deleted", row.name)));
+            return Err(Error::Refused(Code::Stale, format!("{} isn't deleted", row.name)));
         }
         let sid = id.to_string();
         if !self.db(move |s| s.set_deleted(&sid, None)).await? {
-            return Err(Error::Conflict(format!("{} isn't deleted", row.name)));
+            return Err(Error::Refused(Code::Stale, format!("{} isn't deleted", row.name)));
         }
         self.hosts_changed();
         self.settings_changed();
@@ -1727,6 +1922,7 @@ impl Apps {
             for key in crate::logs::env_keys(id, &e.name) {
                 self.logs.delete(&key).await;
             }
+            self.delete_profiles(id, &e.name).await;
         }
         for j in &jobs {
             self.logs.delete(&format!("job:{j}")).await;
@@ -2151,11 +2347,7 @@ impl Apps {
     /// a closed environment's placeholders are made by them).
     pub async fn put_environment_by(self: &Arc<Self>, service: &str, env: &str, body: Value, by: Option<String>) -> Result<Environment> {
         let o = body.as_object().cloned().unwrap_or_default();
-        for k in o.keys() {
-            if !["branch", "ephemeral", "access", "variables_from", "wait_for_ci", "run", "follow_tag", "redeploy_on_secrets", "feedback", "maintenance", "pages", "allow_ips", "rate_limit", "firewall", "headers", "routes", "redirects", "checks", "heartbeats", "split", "mirror", "snippets", "config", "freeze", "pause_schedule", "paused", "held", "hostname", "traces", "egress", "vitals", "report", "preview_host", "log_retention_days", "keep_days", "approvals", "badge", "closed_by", "data", "scheduled", "attack_mode", "challenge_until", "preflight", "deploy_tags", "hsts", "csp_reports"].contains(&k.as_str()) {
-                return Err(Error::BadRequest(format!("unknown field {k}")));
-            }
-        }
+        only_fields(&o, &["branch", "ephemeral", "access", "variables_from", "wait_for_ci", "run", "follow_tag", "redeploy_on_secrets", "feedback", "maintenance", "pages", "allow_ips", "rate_limit", "firewall", "headers", "routes", "redirects", "checks", "heartbeats", "split", "mirror", "snippets", "config", "freeze", "pause_schedule", "paused", "held", "hostname", "traces", "egress", "vitals", "report", "preview_host", "log_retention_days", "keep_days", "approvals", "badge", "closed_by", "data", "scheduled", "attack_mode", "challenge_until", "preflight", "deploy_tags", "hsts", "csp_reports"])?;
         // The new settings are checked before anything is written: a 400 changes nothing.
         let hostname = match o.get("hostname") {
             None | Some(Value::Null) => None,
@@ -2689,7 +2881,7 @@ impl Apps {
         if let Some(h) = hostname.clone() {
             let (sid, e) = (service.to_string(), env.to_string());
             if self.db(move |s| s.environment_by_slug(&h)).await?.is_some_and(|r| r.service != sid || r.name != e) {
-                return Err(Error::Conflict(format!("{} is taken", hostname.as_deref().unwrap_or(""))));
+                return Err(Error::Refused(Code::NameTaken, format!("{} is taken", hostname.as_deref().unwrap_or(""))));
             }
         }
         self.ensure_environment(&svc, env, branch.as_ref().map(|b| b.as_deref()), ephemeral, &pname).await?;
@@ -2845,10 +3037,19 @@ impl Apps {
         }
         if let Some(checks) = checks {
             let (sid, e, names) = (service.to_string(), env.to_string(), checks.iter().map(|c| c.name.clone()).collect::<Vec<_>>());
-            self.db(move |s| s.set_checks(&sid, &e, &checks)).await?;
+            let kept = names.clone();
+            let gone = self
+                .db(move |s| {
+                    let before = s.environment(&sid, &e)?.checks;
+                    s.set_checks(&sid, &e, &checks)?;
+                    Ok(before.into_iter().map(|c| c.name).filter(|n| !kept.contains(n)).collect::<Vec<_>>())
+                })
+                .await?;
             // A removed check's state goes with it.
             let prefix = format!("{}/", crate::env_key(service, env));
             self.check_states.lock().retain(|k, _| !k.strip_prefix(&prefix).is_some_and(|n| !names.iter().any(|x| x == n)));
+            let removed = gone.into_iter().flat_map(|n| [("check.down", "check", n.clone()), ("check.slow", "check", n)]).collect();
+            self.resolve_removed(service, env, removed).await;
             self.changed(service);
         }
         if let Some(limit) = rate_limit {
@@ -2979,16 +3180,19 @@ impl Apps {
         if let Some((beats, tokens)) = heartbeats {
             let (sid, e) = (service.to_string(), env.to_string());
             let fresh: Vec<String> = tokens.iter().map(|(n, _)| n.clone()).collect();
-            let slug = self
+            let (slug, gone) = self
                 .db(move |s| {
+                    let before = s.environment(&sid, &e)?.heartbeats;
                     s.set_heartbeats(&sid, &e, &beats)?;
                     // A new one (a name used before, an environment made again) starts with no ping.
                     for name in &fresh {
                         crate::heartbeats::forget(s, &sid, &e, name)?;
                     }
-                    Ok(s.environment(&sid, &e)?.slug)
+                    let gone: Vec<String> = before.into_iter().map(|b| b.name).filter(|n| !beats.iter().any(|b| &b.name == n)).collect();
+                    Ok((s.environment(&sid, &e)?.slug, gone))
                 })
                 .await?;
+            self.resolve_removed(service, env, gone.into_iter().map(|n| ("heartbeat.missed", "heartbeat", n)).collect()).await;
             // Where each new heartbeat pings: shown this once (only its token's hash is kept).
             new_urls = tokens.into_iter().map(|(name, token)| (name, format!("{}{}{token}", self.url(&slug), crate::heartbeats::PATH))).collect();
             self.changed(service);
@@ -3141,6 +3345,7 @@ impl Apps {
         for key in crate::logs::env_keys(service, env).into_iter().chain(jobs.iter().map(|j| format!("job:{j}"))) {
             self.logs.delete(&key).await;
         }
+        self.delete_profiles(service, env).await;
         Ok(())
     }
 
@@ -3225,7 +3430,7 @@ impl Apps {
         self.environment(service, env).await?;
         self.load_live(service, env).await?;
         let live = self.live(service, env);
-        live.acquire().await.map_err(|e| Error::Conflict(e.to_string()))?;
+        live.acquire().await.map_err(|e| Error::wake(&e, e.to_string()))?;
         self.environment(service, env).await
     }
 
@@ -3553,6 +3758,16 @@ impl Apps {
             vars.insert("ROLL_AWAKE_URL".into(), (self.deps.runtime.reach(&url), "roll"));
             sealed.insert("ROLL_AWAKE_URL".into());
         }
+        // Where its instances push their profiles (`run.profiling`): the environment's instance
+        // token on this listener, sealed, as the OIDC address.
+        let profile_url = run.profiling && self.cfg.otlp_base.is_some();
+        if let Some(base) = self.cfg.otlp_base.as_ref().filter(|_| run.profiling) {
+            let (sid, e) = (svc.id.clone(), env.name.clone());
+            let token = self.db(move |s| s.oidc_token(&sid, &e)).await?;
+            let url = format!("{}{}{}/{}/{token}", base.trim_end_matches('/'), crate::profiles::PATH, svc.id, env.name);
+            vars.insert("ROLL_PROFILE_URL".into(), (self.deps.runtime.reach(&url), "roll"));
+            sealed.insert("ROLL_PROFILE_URL".into());
+        }
         // Where its instances read roll's OIDC tokens (`run.oidc_audiences`): a token URL on this
         // listener, sealed, as runtime config's; the first audience said too.
         if let (Some(base), Some(first)) = (&self.cfg.otlp_base, svc.run.oidc_audiences.first()) {
@@ -3671,6 +3886,26 @@ impl Apps {
                     joined("DOTNET_STARTUP_HOOKS", apps_build::otel::DOTNET_HOOK, ":", true, &mut vars);
                 }
                 _ => {}
+            }
+        }
+        // The build's profiler (`run.profiling`), started while it has an address to push to:
+        // joined after the app's own value, as the OpenTelemetry agent.
+        if profile_url && !deployment.is_empty() {
+            let d = deployment.to_string();
+            let agent = self.db(move |s| s.deployment(&d)).await.ok().and_then(|d| d.plan).and_then(|p| p["profiler"].as_str().map(str::to_string));
+            let (var, ours, sep, first) = match agent.as_deref() {
+                Some("node") => ("NODE_OPTIONS", format!("--require {}", apps_build::profiling::NODE_START), " ", false),
+                Some("python") => ("PYTHONPATH", apps_build::profiling::PYTHON_PATH.to_string(), ":", true),
+                _ => ("", String::new(), "", false),
+            };
+            if !var.is_empty() {
+                let src = vars.get(var).map_or("roll", |(_, s)| *s);
+                let v = match vars.get(var).map(|(v, _)| v.trim()).filter(|v| !v.is_empty()) {
+                    Some(v) if first => format!("{ours}{sep}{v}"),
+                    Some(v) => format!("{v}{sep}{ours}"),
+                    None => ours,
+                };
+                vars.insert(var.into(), (v, src));
             }
         }
         // After the agent's join: a value roll composed says so.
@@ -3979,7 +4214,7 @@ impl Apps {
         let sid = service.to_string();
         let svc = self.db(move |s| s.service(&sid)).await?;
         let sid = service.to_string();
-        let (rows, options) = self.db(move |s| Ok((s.links_minted(&sid)?, s.link_options(&sid)?))).await?;
+        let (rows, options, pending) = self.db(move |s| Ok((s.links_minted(&sid)?, s.link_options(&sid)?, s.revocations_pending(&sid)?))).await?;
         let mut out = Vec::new();
         for (kind, r, prefix, minted) in rows {
             let rotates = minted.is_some() && kind != LinkKind::Service;
@@ -3991,7 +4226,8 @@ impl Apps {
                 })
                 .unwrap_or_default();
             let opts: integrations::LinkOptions = options.get(&(kind.as_str().to_string(), r.clone())).and_then(|o| serde_json::from_str(o).ok()).unwrap_or_default();
-            out.push(Link { kind, r#ref: r, prefix, vars, indices: None, access: None, rotates }.narrowed(&opts));
+            let revoking = pending.get(&(kind.as_str().to_string(), r.clone())).copied();
+            out.push(Link { kind, r#ref: r, prefix, vars, indices: None, access: None, rotates, revoking }.narrowed(&opts));
         }
         Ok(out)
     }
@@ -4044,7 +4280,7 @@ impl Apps {
             let (sid, r, was, n, o) = (service.to_string(), r#ref.to_string(), old.kept.clone(), new.clone(), opts_text.clone());
             if !self.db(move |s| s.swap_link_minted(&sid, kind, &r, &was, &n, &o)).await? {
                 let _ = self.deps.resources.unlink(kind, r#ref, &new.kept).await;
-                return Err(Error::Conflict("the link changed meanwhile: try again".into()));
+                return Err(Error::Refused(Code::Stale, "the link changed meanwhile: try again".into()));
             }
             self.revoke_link(service, kind, r#ref, &old.kept).await;
         }
@@ -4079,7 +4315,7 @@ impl Apps {
         let mut vars = vars;
         integrations::pg_parts(kind, &mut vars);
         let rotates = minted.is_some() && kind != LinkKind::Service;
-        Ok(Link { kind, r#ref: r#ref.to_string(), vars: vars.into_iter().map(|(k, _)| format!("{prefix}{k}")).collect(), prefix, indices: None, access: None, rotates }.narrowed(&options))
+        Ok(Link { kind, r#ref: r#ref.to_string(), vars: vars.into_iter().map(|(k, _)| format!("{prefix}{k}")).collect(), prefix, indices: None, access: None, rotates, revoking: None }.narrowed(&options))
     }
 
     /// A link's variables now, as `service` gets them in `env`: another service's URLs (apps'
@@ -4172,12 +4408,16 @@ impl Apps {
         let (sid, e) = (service.to_string(), env.to_string());
         let row = self.db(move |s| s.environment(&sid, &e)).await?;
         let (sid, e) = (service.to_string(), env.to_string());
-        let mut custom = self.db(move |s| s.domains(&sid, &e)).await?;
+        let (mut custom, proving) = self.db(move |s| Ok((s.domains(&sid, &e)?, s.domains_proving_txt(&sid)?))).await?;
         let target = self.target(&row.slug);
         let issues = self.deps.tls.issues();
         for d in &mut custom {
             d.target = target.clone();
             d.record = self.record(&d.hostname);
+            // Pending since its service came from another owner: its TXT record too.
+            if proving.contains(&d.hostname) && d.record == "cname" {
+                d.record = "both";
+            }
             if !issues {
                 (d.tls, d.tls_error) = (TlsStatus::None, None);
             }
@@ -4268,13 +4508,18 @@ impl Apps {
         let Some((_, _, mut d)) = found.filter(|(s, e, _)| s == service && e == env) else {
             return Err(Error::NotFound(format!("{h} isn't a domain of {service} in {env}")));
         };
+        let svc_id = service.to_string();
         let target = self.target(&row.slug);
         let cnames = self.deps.resolver.cname(&h).await;
         let cname_ok = cnames.contains(&target);
         let challenge = crate::model::challenge_name(&h);
         let txts = self.deps.resolver.txt(&challenge).await;
         let txt_ok = txts.contains(&d.token);
-        let shared = self.cfg.cname_target.is_some();
+        // A domain that came with its service from another owner is proved by its new token's
+        // TXT record alone, as on a shared target: its CNAME still points here from before, and
+        // whoever holds its DNS hasn't said yes to the new owner.
+        let proving = self.db(move |s| s.domains_proving_txt(&svc_id)).await?.contains(&h);
+        let shared = self.cfg.cname_target.is_some() || proving;
         let (status, error) = if txt_ok || (cname_ok && !shared) {
             (DomainStatus::Active, None)
         } else {
@@ -4299,6 +4544,9 @@ impl Apps {
         d.error = error;
         d.target = target;
         d.record = self.record(&d.hostname);
+        if proving && status != DomainStatus::Active && d.record == "cname" {
+            d.record = "both";
+        }
         Ok(d)
     }
 
@@ -4326,7 +4574,7 @@ impl Apps {
         let tls = if self.deps.tls.issues() { TlsStatus::Pending } else { TlsStatus::None };
         let (sid, e, hh, t) = (service.to_string(), env.to_string(), h.clone(), token.clone());
         let Some((from_svc, from_env)) = self.db(move |s| s.take_domain(&hh, &sid, &e, &t, tls)).await? else {
-            return Err(Error::Conflict(format!("{h} moved meanwhile: ask again")));
+            return Err(Error::Refused(Code::Stale, format!("{h} moved meanwhile: ask again")));
         };
         self.hosts_changed();
         tracing::info!(host = %h, from_service = %from_svc, from_env = %from_env, service, env, "apps: a domain was claimed by proving it");
@@ -4463,9 +4711,7 @@ impl Apps {
     /// next deploy (`null`: the service's own). A field left out stays as it is.
     pub async fn patch_domain(self: &Arc<Self>, service: &str, env: &str, host: &str, body: Value) -> Result<Domain> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "redirect_to" | "port")) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        only_fields(&o, &["redirect_to", "port"])?;
         let h = host.to_ascii_lowercase();
         let all = self.domains(service, env).await?;
         if !all.iter().any(|d| d.kind == DomainKind::Custom && d.hostname == h) {
@@ -4738,32 +4984,17 @@ impl Apps {
         let _ = self.dns_writer.set(w);
     }
 
-    /// `POST …/domains/{host}/configure {cloudflare_token}` (Vercel's and Netlify's own DNS): the
-    /// domain's records written at Cloudflare with the customer's token, then checked. The token
-    /// is a `roll://` reference the caller must be able to reveal, read as them for this call only
-    /// (roll secrets' `use_once`): nothing of it is kept.
-    pub async fn configure_domain(self: &Arc<Self>, service: &str, env: &str, host: &str, body: Value, who: integrations::Asker<'_>) -> Result<Domain> {
-        let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "cloudflare_token" | "replace")) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
-        let Some(reference) = o.get("cloudflare_token").and_then(Value::as_str) else {
-            return Err(Error::BadRequest("cloudflare_token is a roll:// reference to a Cloudflare API token (Zone:DNS:Edit on the domain's zone)".into()));
-        };
-        let replace = match o.get("replace") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => return Err(Error::BadRequest("replace is a boolean".into())),
-        };
-        // A reference by roll secrets' own rule (` roll://…` and `ROLL://…` are errors, not text).
-        match roll_secrets_ref::Reference::parse(reference) {
-            Ok(Some(_)) => {}
-            Ok(None) => return Err(Error::BadRequest("cloudflare_token is a roll:// reference, never the token itself".into())),
-            Err(e) => return Err(Error::BadRequest(format!("cloudflare_token: {e}"))),
-        }
-        let Some(writer) = self.dns_writer.get().cloned() else {
-            return Err(Error::BadRequest("writing DNS records isn't set up on this node".into()));
-        };
+    /// `POST …/domains/{host}/configure {provider, …}` (Vercel's and Netlify's own DNS): the
+    /// domain's records written at the customer's DNS provider, then checked. At Cloudflare and
+    /// DigitalOcean with their token, a `roll://` reference the caller must be able to reveal,
+    /// read as them for this call only (roll secrets' `use_once`); at Route 53 and Cloud DNS with
+    /// no key at all: roll's issuer signs a token for the service in this environment, which the
+    /// customer's role or workload identity pool trusts ([`dns`]). Nothing of either is kept.
+    /// Every call that reaches a provider is audited as `actor`'s (`audit.domain.configured`:
+    /// the hostname, where, `replace` and what came of it), a refused one too, since one may
+    /// have written or deleted something before it was refused.
+    pub async fn configure_domain(self: &Arc<Self>, service: &str, env: &str, host: &str, body: Value, who: integrations::Asker<'_>, actor: Option<String>) -> Result<Domain> {
+        let ask = dns::Ask::parse(&body)?;
         let h = host.to_ascii_lowercase();
         let d = self.domains(service, env).await?.into_iter().find(|d| d.hostname == h && d.kind == DomainKind::Custom).ok_or_else(|| Error::NotFound(format!("{h} isn't a domain of {service} in {env}")))?;
         if d.hostname.starts_with("*.") {
@@ -4771,19 +5002,75 @@ impl Apps {
         }
         let (sid, e) = (service.to_string(), env.to_string());
         let svc = self.db(move |s| s.service(&sid)).await?;
-        let token = self.deps.secrets.use_once(who, &svc.project, &e, service, reference, integrations::DNS_USE, "writing a domain's records at Cloudflare", Some(writer.api())).await.map_err(|why| Error::Forbidden(format!("{reference}: {why:#} (it must be a key you may reveal)")))?;
+        // Tenant-named ids only ever reach fixed hosts; a public address unless tests say otherwise.
+        let http = || crate::net::client(self.cfg.allow_private, Duration::from_secs(20));
+        let apis = &self.cfg.dns_apis;
+        // The writer and the token it's handed: the customer's own, or roll's for the provider to
+        // swap for a session.
+        let (writer, token): (Arc<dyn integrations::DnsWriter>, String) = match &ask.at {
+            dns::At::Cloudflare { token } => {
+                let Some(writer) = self.dns_writer.get().cloned() else {
+                    return Err(Error::BadRequest("writing DNS records at Cloudflare isn't set up on this node".into()));
+                };
+                let token = self.dns_token(who, &svc.project, &e, service, token, integrations::DNS_USE, "writing a domain's records at Cloudflare", writer.api()).await?;
+                (writer, token)
+            }
+            dns::At::DigitalOcean { token } => {
+                let writer = Arc::new(dns::DigitalOcean::new(http(), apis));
+                let token = self.dns_token(who, &svc.project, &e, service, token, integrations::DNS_USE_DIGITALOCEAN, "writing a domain's records at DigitalOcean", dns::DigitalOcean::API).await?;
+                (writer, token)
+            }
+            dns::At::Route53 { role_arn, zone } => (Arc::new(dns::Route53::new(http(), apis, role_arn, zone, service)), self.dns_identity(&svc.project, service, &e).await?),
+            dns::At::CloudDns { provider, project, zone, service_account } => (Arc::new(dns::CloudDns::new(http(), apis, provider, project, zone, service_account.as_deref())), self.dns_identity(&svc.project, service, &e).await?),
+        };
         // The TXT challenge first where `record` asks for it (it proves the name, whatever the
         // CNAME meets), then the CNAME to its target (Cloudflare flattens one at a zone's apex,
-        // which plain DNS can't hold).
-        if d.record != "cname" {
-            writer.put_record(&token, "TXT", &crate::model::challenge_name(&d.hostname), &d.token, false).await.map_err(|e| Error::BadRequest(format!("{e:#}")))?;
+        // which plain DNS can't hold: the other providers refuse it there, by name).
+        let wrote: anyhow::Result<Vec<String>> = async {
+            if d.record != "cname" {
+                writer.put_record(&token, "TXT", &crate::model::challenge_name(&d.hostname), &d.token, false).await?;
+            }
+            writer.put_record(&token, "CNAME", &d.hostname, &d.target, ask.replace).await
         }
-        let blocking = writer.put_record(&token, "CNAME", &d.hostname, &d.target, replace).await.map_err(|e| Error::BadRequest(format!("{e:#}")))?;
+        .await;
+        drop((writer, token));
+        // Audited whatever came of it: a call that was refused or found addresses in the CNAME's
+        // way may have written the challenge, or deleted addresses, before that.
+        let mut entry = ask.at.audited();
+        entry["hostname"] = json!(d.hostname);
+        entry["replace"] = json!(ask.replace);
+        entry["result"] = json!(match &wrote {
+            Ok(blocking) if blocking.is_empty() => "written",
+            Ok(_) => "blocked",
+            Err(_) => "failed",
+        });
+        self.audit("domain.configured", service, env, actor, entry).await;
+        let blocking = wrote.map_err(|e| Error::BadRequest(format!("{e:#}")))?;
         if !blocking.is_empty() {
-            return Err(Error::Conflict(format!("{} still points elsewhere ({}): send replace: true to swap those records for roll's CNAME", d.hostname, blocking.join(", "))));
+            return Err(Error::Refused(Code::DnsConflict, format!("{} still points elsewhere ({}): send replace: true to swap those records for roll's CNAME", d.hostname, blocking.join(", "))));
         }
-        drop(token);
         self.verify_domain(service, env, &h).await
+    }
+
+    /// The customer's DNS token behind `reference`, read once as `who` for `to` alone, under the
+    /// provider's own `use_id` ([`integrations::DNS_USE`], [`integrations::DNS_USE_DIGITALOCEAN`]:
+    /// a sensitive key is opted in for one host, never both).
+    #[allow(clippy::too_many_arguments)]
+    async fn dns_token(&self, who: integrations::Asker<'_>, project: &str, env: &str, service: &str, reference: &str, use_id: &'static str, purpose: &str, to: &'static str) -> Result<String> {
+        self.deps.secrets.use_once(who, project, env, service, reference, use_id, purpose, Some(to)).await.map_err(|why| Error::Forbidden(format!("{reference}: {why:#} (it must be a key you may reveal)")))
+    }
+
+    /// roll's issuer token for `service` in `env` (`sub = roll-apps:<project>:<service>:<env>`)
+    /// for the keyless DNS providers (`aud` [`dns::DNS_AUDIENCE`], whichever the cloud: never a
+    /// name a tenant chose, which an instance could be given too), five minutes long: what the
+    /// customer's role or workload identity pool trusts. Refused as an instance's is (an
+    /// untrusted preview, a project that doesn't stand for the service).
+    async fn dns_identity(&self, project: &str, service: &str, env: &str) -> Result<String> {
+        match self.deps.secrets.issue(project, service, env, dns::DNS_AUDIENCE, dns::TOKEN_TTL).await {
+            Ok(Some(token)) => Ok(token),
+            Ok(None) => Err(Error::BadRequest("roll's issuer isn't on this node, so there's no token for the provider to trust".into())),
+            Err(why) => Err(Error::Forbidden(format!("{why:#}"))),
+        }
     }
 
     /// Where names under a project's preview domain that no environment holds go (roll previews'
@@ -4807,6 +5094,12 @@ impl Apps {
         let _ = self.pushes.set(pushes);
     }
 
+    /// The tokens that name a service by its id (roll-access): what holds a transfer to another
+    /// owner, and what's revoked as one lands. Set once.
+    pub fn set_service_grants(&self, g: Arc<dyn integrations::ServiceGrants>) {
+        let _ = self.service_grants.set(g);
+    }
+
     /// Who may still open a project's environments (roll-accounts). Set once.
     pub fn set_visitors(&self, v: Arc<dyn integrations::Visitors>) {
         let _ = self.visitors.set(v);
@@ -4820,6 +5113,25 @@ impl Apps {
     /// How email reaches people (roll-accounts' mailer). Set once.
     pub fn set_mailbox(&self, mail: Arc<dyn integrations::Mailbox>) {
         let _ = self.mail.set(mail);
+    }
+
+    /// roll code's chat ops, for `chat` targets (rolld). Set once.
+    pub fn set_chat(&self, chat: Arc<dyn integrations::ChatOps>) {
+        let _ = self.chat.set(chat);
+    }
+
+    pub(crate) fn chat_ops(&self) -> Option<Arc<dyn integrations::ChatOps>> {
+        self.chat.get().cloned()
+    }
+
+    /// The API behind the host's gate (rolld's, with every product's routes): a press in chat is
+    /// a request through it as the person who pressed, so the gate decides it. Set once.
+    pub fn set_gated(&self, api: axum::Router) {
+        let _ = self.gated.set(api);
+    }
+
+    pub(crate) fn gated(&self) -> Option<axum::Router> {
+        self.gated.get().cloned()
     }
 
     /// The mailbox, when mail goes out.
@@ -4861,7 +5173,7 @@ impl Apps {
         }
         // Waiting for its approvals: nothing of it runs (with the environment's values) before.
         if row.approvals > 0 && d.status == DeployStatus::Ready {
-            return Err(Error::Conflict(format!("{dep} waits for {} approval(s): it runs once approved", row.approvals)));
+            return Err(Error::Refused(Code::NeedsApproval, format!("{dep} waits for {} approval(s): it runs once approved", row.approvals)));
         }
         // A view with values of its own is kept while its URL is visited (once an hour is enough).
         let touch = { let mut seen = self.viewed_touched.lock(); let stale = seen.get(dep).is_none_or(|at| at.elapsed() > Duration::from_secs(3600)); if stale { if seen.len() > 4096 { seen.retain(|_, at| at.elapsed() < Duration::from_secs(3600)); } seen.insert(dep.to_string(), std::time::Instant::now()); } stale };
@@ -4968,18 +5280,92 @@ impl Apps {
         Ok(json!({ "slo": slo, "availability": show(avail), "latency": latency, "burning": burning, "routes": routes }))
     }
 
-    /// Pause or resume an environment (`PUT … {paused}`, its pause schedule): at once on its
-    /// owner, what runs stops; resumed, the next tick starts what it wants again.
+    /// What a stream of `service`'s (a log follow, its change events, a shell, a tunnel) ends on:
+    /// cancelled when it goes to another owner.
+    fn streams_of(&self, service: &str) -> CancellationToken {
+        self.streams.lock().entry(service.to_string()).or_default().clone()
+    }
+
+    /// A stream of `service`'s is about to open: what it ends on ([`Apps::streams_of`]), or a 503
+    /// while the service is going to another owner and for [`STREAM_HOLD_MS`] after. rolld's gate
+    /// decided who may open it before this ran, by the project the service was in then: a request
+    /// let through as its old owner's, arriving just after their streams were ended, opens none.
+    /// (One let through before the accept's write holds a token that the accept then cancels.)
+    pub(crate) async fn open_stream(self: &Arc<Self>, service: &str) -> Result<CancellationToken> {
+        let gone = self.streams_of(service);
+        let sid = service.to_string();
+        if self.db(move |s| s.just_transferred(&sid, STREAM_HOLD_MS)).await? {
+            return Err(Error::Unavailable("the service is moving to another owner; try again in a moment".into()));
+        }
+        Ok(gone)
+    }
+
+    /// Every open stream of `service`'s ends ([`Apps::streams_of`]); ones opened from here on
+    /// are its new owner's.
+    pub(crate) fn end_streams_of(&self, service: &str) {
+        if let Some(t) = self.streams.lock().remove(service) {
+            t.cancel();
+        }
+        self.close_sessions_of(service);
+    }
+
+    /// Held by a transfer's accept from its write until what follows is done, by each later try
+    /// at finishing it, and by an environment's resume: a resume never runs beside the stopping
+    /// of what ran before, and two tries never stop and start the same instances.
+    pub(crate) fn transfer_lock(&self, service: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.transfer_locks.lock().entry(service.to_string()).or_default().clone()
+    }
+
+    /// Pause or resume an environment (`PUT … {paused}`): at once on its owner, what runs stops;
+    /// resumed, the next tick starts what it wants again.
     pub(crate) async fn set_env_paused(self: &Arc<Self>, service: &str, env: &str, on: bool) -> Result<()> {
+        self.pause_env(service, env, on, None).await.map(|_| ())
+    }
+
+    /// [`Apps::set_env_paused`]. `scheduled`: its pause schedule's resume, with the schedule's
+    /// mark (key, value) as it was read; it resumes only while that mark is still there
+    /// ([`store::Store::resume_scheduled`]). Whether it changed.
+    pub(crate) async fn pause_env(self: &Arc<Self>, service: &str, env: &str, on: bool, scheduled: Option<(&str, &str)>) -> Result<bool> {
+        // A resume waits for a transfer's accept to finish, and holds off the next one.
+        let lock = self.transfer_lock(service);
+        let _one = if on { None } else { Some(lock.lock().await) };
+        // Resumed after it came from another owner: what its accept left to do is done first,
+        // and until all of it is (what ran before stopped, the tokens that named it revoked, its
+        // card moved) nothing of it starts.
+        if !on {
+            self.settle_transfers_locked(service).await;
+            let sid = service.to_string();
+            if !self.db(move |s| s.unsettled_transfers(&sid)).await?.is_empty() {
+                return Err(Error::Unavailable("its transfer from another owner is still being finished; try again in a moment".into()));
+            }
+        }
         let (sid, e) = (service.to_string(), env.to_string());
-        self.db(move |s| s.set_paused(&sid, &e, on)).await?;
+        match scheduled.map(|(k, m)| (k.to_string(), m.to_string())) {
+            Some((key, mark)) => {
+                if !self.db(move |s| s.resume_scheduled(&sid, &e, &key, &mark)).await? {
+                    return Ok(false);
+                }
+            }
+            None => self.db(move |s| s.set_paused(&sid, &e, on)).await?,
+        }
         // Resumed: its secrets are watched again (a watch ends itself while it's paused).
         if !on {
             self.watch_secrets_of(service).await;
         }
         // At once on its owner: what runs stops, and the next tick keeps no floor; resumed,
-        // the next tick (or request) starts what it wants again.
-        let live = self.live(service, env);
+        // the next tick (or request) starts what it wants again. Resumed with nothing loaded
+        // (a service that came from another owner lands paused, torn down), its live deployment
+        // is loaded now, with its project's variables as they are.
+        let live = match on {
+            true => self.live(service, env),
+            false => match self.load_live(service, env).await {
+                Ok(l) => l,
+                Err(e) => {
+                    self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System).line(format!("resumed, but its live deployment didn't load ({e}): deploy it again"));
+                    self.live(service, env)
+                }
+            },
+        };
         live.set_paused(on);
         if on {
             live.sleep().await;
@@ -4995,7 +5381,7 @@ impl Apps {
             live.tick().await;
         }
         self.changed(service);
-        Ok(())
+        Ok(true)
     }
 
     /// An environment's metrics over the last `minutes`: a point a minute for up to a week, a

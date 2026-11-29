@@ -91,7 +91,7 @@ export type SchemaState = ReturnType<typeof useSchema>;
 export function NosqlDatabaseLoading() {
   return (
     <AppShell crumb="nosql">
-      <Connecting />
+      <Connecting shape="detail" />
     </AppShell>
   );
 }
@@ -124,7 +124,8 @@ export function NosqlDatabase({ id }: { id: string }) {
     </>
   );
 
-  if (offline) {
+  // Once it has loaded, the page keeps its data while rolld is away (the shell says so).
+  if (offline && !db) {
     return (
       <AppShell crumb={crumb}>
         <Offline />
@@ -134,7 +135,7 @@ export function NosqlDatabase({ id }: { id: string }) {
   if (!all || !info) {
     return (
       <AppShell crumb={crumb}>
-        <Connecting />
+        <Connecting shape="detail" />
       </AppShell>
     );
   }

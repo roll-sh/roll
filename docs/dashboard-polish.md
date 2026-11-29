@@ -1,0 +1,382 @@
+# Dashboard polish
+
+The user's notes on the dashboard (2026-11-28): the loading "sometimes just appears", the project
+page "could be more clean", and the New agent popup "can look better". This file holds how each is
+done now, so other pages follow the same rules, and a ranked list of what's still to do (the last section).
+
+## Loading
+
+### What was wrong (current main, 2026-11-28)
+
+These were recorded as frame sequences on a local rolld with fixture projects, with the API
+answering normally and with every call held back by 1.5 s:
+
+- **No feedback on a click.** When a page's code or data took a while, the old page stayed on
+  screen with nothing showing that the click registered. Then the new page appeared all at once.
+  Under load this lasted up to 4 s in development.
+- **Blank frames.** On a first load the project page was an empty panel with no header until the
+  workspace loaded. The secrets page body was blank until its environments arrived. The sidebar
+  had no project rows.
+- **Text placeholders.** About 100 places said "Loading…" or "Connecting to rolld…" in a shimmer,
+  each in its own spot and size, and the content then replaced them in one frame.
+- **Layout shift.** Home's "Secrets to fix" and "Recently deleted" arrived after the page showed
+  and pushed the month's spend down.
+- **Misleading values.** Home showed `$0.00` and `0 projects` while loading, and the sidebar
+  showed `—`.
+
+### The system (`apps/dashboard/src/components/loading.tsx`)
+
+- **Navigations** keep the current page on screen. If a navigation is still pending after 150 ms:
+  - every Horizon mark thinks (`RouteBusy` in `__root.tsx`, through `MarkStateProvider`);
+  - the header's bottom border carries a short accent sweep (`NavProgress` in `AppShell`).
+
+  A fast navigation shows neither.
+- **A page's data**:
+  - `Loaded` holds the content's place with a skeleton shaped like it. The skeleton fades in only
+    after 150 ms (`.skeleton-in`), so a fast load shows nothing.
+  - The content then arrives with `.arrive` (a 200 ms fade and a 4 px rise, ease-out).
+  - Content that was already there when the page opened, such as the workspace store on a later
+    visit, shows at once with no animation.
+- **Skeletons** are built from `Skeleton` blocks in the page's own layout, so nothing moves when
+  the content arrives. The shared shapes are:
+  - `SkeletonList`: a list panel's rows;
+  - `SkeletonCards`: a grid of cards;
+  - `SkeletonLines`: rows inside a drawn panel;
+  - `SkeletonHeading`;
+  - `SkeletonCrumb`: a project's icon and name in the header.
+- **The marks think** while anything loads: `useMarkBusy(active)` (`mark-state.tsx`) holds the
+  thinking state, but only after 200 ms. A deploy or an answer that is playing wins over loading.
+- **Shared placeholders now draw skeletons**, which covers most product pages without touching
+  them:
+  - `Connecting` in `components/ui.tsx`;
+  - `Loading` in `tasks/ui.tsx` and `storage/iam/common.tsx`.
+- **Shapes.** `Connecting` takes the page's shape (`SkeletonPage`), built from the same classes as
+  the content:
+  - `rows` (the default): a list panel;
+  - `list`: a product's figures and list (Redis, NoSQL, search, streams, queues, tasks, Postgres);
+  - `detail`: one database's name, tabs, figures and two panels;
+  - `lines`: rows inside a panel or a form that's already drawn.
+
+  Measured loading → loaded on the Redis and NoSQL lists and their database pages: 0 px of shift
+  for the figures and the first panel. Before, the content moved 28 px (lists) and 12–24 px
+  (database pages).
+- **No page writes its own "Connecting to …" line any more.** Streams, queues, tasks and Postgres
+  use `Connecting`. Queues' own "mark thinks" hook is `useMarkBusy`. The account page shows rows
+  while the session loads, and says so (with Try again) when the account doesn't load.
+- **Late sections** that are "nothing when none" go below everything that is already there, and
+  arrive with `.arrive`.
+- **Reduced motion**: skeletons don't breathe, nothing fades or sweeps, and the marks draw their
+  static frame for the state.
+
+For a new page:
+1. Wrap what waits for data in `<Loaded ready={…} skeleton={…}>`.
+2. Build the skeleton from the same layout classes as the content.
+3. Never write a "Loading…" line or a spinner for a page's first load.
+
+Buttons that are working (`Saving…`, `Deploying…`) keep their text: that is an action's state, not
+loading.
+
+The tabs' own "Loading …" lines went the same way in one pass (`loading-codemod.py`, kept with the
+review pack): an element whose whole content was a loading line became
+`<Connecting shape="lines" rows={2} label="Loading rules…" />` inside a `div` with the old classes.
+That was 65 lines in 50 files, and the label keeps the words for screen readers. "Load more" and
+"Older entries" buttons, `<option>`s and lines that mix in an error keep their text.
+
+### Data before the click (`lib/prefetch.ts`)
+
+A route's `loader` starts the GETs its page makes first: `prefetch(paths)` from `lib/roll-api.ts`,
+or `codeApi.prefetch(paths)` for roll code. TanStack runs it when the pointer rests on a link to
+the route (`defaultPreload: "intent"`) and again when the navigation starts. The page's own first
+GET of the same path takes that answer instead of asking again.
+
+- Each answer is taken at most once, only within 10 s of being started.
+- Any write (a non-GET call) drops every answer held, so a page never shows data from before its
+  own change.
+- An early answer never asks for sign-in. If it failed, the page's own call goes to the network as
+  usual.
+
+Every client goes through one wrapper, `viaEarly`: `roll-api.ts`'s `call` (Redis, NoSQL, search,
+Postgres, streams), roll code's, queues' (`prefetchQueues`), tasks' (`prefetchTasks`), storage's
+(`prefetchStorage`) and secrets' (`prefetchSecrets`). The
+routes that use it are Redis, NoSQL and search (list and database), Postgres (`/databases`), Code,
+streams, the queues overview, tasks, storage, a project's secrets, MCP and access, Approvals, and a
+project's members, logs, metrics and previews, and roll code's repo pages (a repo, a change)
+and owner pages. Pages that read once (members, logs, metrics, a
+project's secrets) start with `prefetchOnce`: a hover's answer, never a remembered one. Storage's and secrets'
+held answers are keyed by who's asking as well as the path (a console session, an account, a
+token), so a sign-in or a switch between a hover and a click never hands one person's answer to
+another. A storage prefetch never ends an expired console session or asks for sign-in.
+
+Measured on a production build with every API call delayed 400 ms (Redis database page, two runs
+each):
+- Resting on the link for 300 ms before clicking: about 505 ms from click to content on main,
+  about 175 ms with this.
+- A direct click: about 500 ms either way. The loader starts at the same moment the page would.
+
+**Going back to a page** (Linear's instant revisits): when a route's path was answered within the
+last 60 s, the page's first GET takes that last answer at once, and the request started on the
+way in is held for its next round. A page that polls shows the fresh data a moment later.
+- Only paths a route prefetches with `instant` on are remembered. That's a fixed set of list
+  reads, never a reveal.
+- The secrets page doesn't poll, so it starts with `instant` off.
+- A write forgets every remembered answer.
+
+Measured: a Redis database page opened a second time with a direct click, every API call
+delayed 400 ms. Content appears in about 478 ms on main, and 66–101 ms with no skeleton with this.
+
+For a new page whose first GETs are known, add
+`loader: () => prefetch("/v1/…", "/v1/…")` to its route, with the paths exactly as its client
+asks for them.
+
+### Failing
+
+- When rolld can't be reached, `roll-api.ts` says so in words: "Can't reach rolld at ….
+  Is it running?" That's `Unreachable`, a `TypeError` as fetch's own is, so existing checks still
+  hold. Pages no longer show the browser's "Failed to fetch".
+- A page's first read that fails shows `LoadFailed` (`components/loading.tsx`) in the place the
+  skeleton held: what didn't load, why, and Try again. Home, a missing project and the account
+  page use it. The product pages keep their "rolld isn't running" panel, which says how to start
+  it.
+- Nothing pretends to have loaded:
+  - Home shows "—" for the month's figures, not `$0.00`, when the projects didn't load;
+  - MCP and access and Approvals no longer draw "No tokens…" or "Nothing waits for you" under a
+    failed read.
+- The sidebar keeps it short ("Projects didn't load. Try again"; the full reason is in its
+  tooltip and on the page).
+- When rolld goes away while a page is open, the page keeps what it last loaded, and the shell says
+  so once under the header: "Can't reach rolld at …. Trying again."
+  That's Linear's offline line. `lib/reach.ts` is fed by every API client's requests (`reaching`):
+  `roll-api`, roll code, queues, tasks, storage and secrets. A failed connection marks rolld
+  unreachable and any answer clears it. The line waits 2 s, so a blip never flashes.
+  - Before, the product pages swapped everything for their "rolld isn't running" panel, and the
+    others kept old data with no word.
+  - The panel now shows only when nothing has loaded yet (`offline && <nothing>`, as the queues
+    pages already did).
+
+- A page that breaks is roll's own page, not TanStack's "Something went wrong!" with a raw red box
+  (seen on roll.sh/dashboard/code during a deploy, 2026-11-29; `components/error-page.tsx`):
+  - The sidebar and the header stay; only the content area says "This page didn't load", with
+    Try again (`router.invalidate()`) and Reload. Every Horizon mark shows `error` while it's up
+    (`MarkStateProvider`). What the error said, the page and the first lines of its stack are
+    folded under Details, with Copy for a bug report.
+  - Two places catch: `ContentBoundary` around the content inside `AppShell` (a page's own render),
+    and `RouteError`, the router's `defaultErrorComponent` (a loader that threw, or a route's code
+    that didn't arrive). The route one draws the frame itself (`InFrame`), loaded lazily so it
+    costs public pages nothing; if even that code won't load, the page stands alone.
+  - The agents surface loads on demand, from the header, outside `ContentBoundary`. If its code
+    doesn't arrive, the popup says so in its own place ("The agents didn't load…", Reload) and the
+    page under it stays. Before, the failure reached the route's error page. The sealing crypto
+    (`agents-seal.ts`) loads on demand too, but it fails as a rejected promise that its callers
+    already show as an error, so it needs nothing more.
+  - The crumb names the page that broke ("Code", "Project"), from the route's own head, which is in
+    the route tree rather than the code that didn't arrive.
+  - Off `/dashboard` (a repo, a share, sign-in), the error page sits under the public header and
+    above its footer, as those pages' 404 does.
+  - A dashboard path that leads nowhere says "Nothing rolls here" in the frame too, with Home.
+    Public pages keep their 404.
+  - The deploy case: TanStack Router already reloads once when a route's code is missing, but its
+    guard is per error message for the whole tab session, and Safari's message ("Importing a
+    module script failed.") names no file, so after one deploy Safari never reloads again. The
+    deploy thread's `lib/stale-build.ts` (#1385) reloads once a minute at most. This page is what
+    shows when that reload didn't help: it says roll was probably updated since the tab opened, or
+    the connection dropped, and offers only Reload (the browser remembers a module that failed, so
+    Try again in the same tab can't work).
+
+### Keeping it that way
+
+Decided 2026-11-29: a ratchet, not a rule for everyone at once. `src/lib/loading-lines.test.ts`
+fails on a page's own loading line in `src/components` and names the fix:
+`python3 apps/dashboard/scripts/loading-codemod.py apps/dashboard/src/components --write`
+rewrites it.
+- The test matches what that script rewrites: a `<p>` or `<div>` whose whole content is a
+  "Loading …" line. Buttons, `<option>`s and lines mixing in an error don't count.
+- It was green on main when it landed. Lines in other threads' open PRs that predate it are in
+  its `ALLOWED` set, so it never turns someone's CI red for work that predates it. At landing that
+  was #1211's `search/performance.tsx: Loading metrics…`.
+- Why a test and not a lint rule: there's no ESLint in the dashboard, and the dashboard's vitest
+  run is part of every gate already.
+
+### Who's asking
+
+Everything `lib/prefetch.ts` holds or remembers is dropped whenever the caller changes: sign-in,
+sign-out, another token, another account, or the storage console's session (`notifyTokenChanged`,
+`setToken`, `setSession`, `clearSession`). Signed-in people use a session cookie, so the keys alone
+can't tell two people apart. Before this, signing in as someone else within a minute could show the
+last person's list for a moment.
+
+### Weight
+
+Every dashboard page used to download the agents canvas, about 336 KiB compressed of its 800 KiB of
+scripts, before its own content showed: the header's `AgentsControl` imported it statically. Now
+it loads the canvas lazily:
+- 3 s after the page loads, once the browser is idle (idle alone came while the page still waited
+  for its data);
+- or when the pointer rests on the agents pill;
+- or when the agents open.
+
+Measured on Home with a production build (alternating runs):
+
+| | main | now |
+| --- | --- | --- |
+| scripts before the projects show | 800 KiB | 402 KiB |
+| to content on a 1.6 Mbit/s, 150 ms link | 6.2 s | 4.2 s |
+| to content on a 9 Mbit/s link | about 1.4 s | about 1.4 s (the API's round trips dominate) |
+
+Opening the agents after that warm-up is unchanged. Opening them within the first 3 s waits for the
+canvas's code, a trade made on purpose.
+
+The sealing crypto (`@noble/*` in `lib/agents-seal.ts`, for keys set on a machine, a gateway or a
+secret request) now loads on the first seal: 402 → 386 KiB before content. What's left of the
+agents in the shell (`layer`, `agents-store`, `identity`, about 61 KiB) is what the header's counts
+and the sidebar's running agents render.
+
+## On a phone
+
+- **A project's canvas is one column of cards** below 640 px, in reading order (by row, then
+  column), full width. Cards are tapped to open, never dragged, so the finger scrolls the list. At
+  their desktop positions they sat half off a 390 px screen, and dragging fought scrolling. The link
+  lines and the previews overlay are canvas-only.
+- **The secrets page's views are one select** below `md`: Overview, each environment (with its
+  count), then the project's views (Health with what's to fix). The bar ran off the right edge
+  with no sign of the rest.
+
+## Keys (`components/go-keys.tsx`)
+
+Linear's "G then H", in every page's frame:
+- `G` then `H`, `C` or `A` goes to Home, Code, or MCP and access.
+- In a project, `G` then `P`, `S`, `V`, `L` or `M` goes to its canvas, secrets, previews, logs or
+  metrics.
+- `?` lists them, with ⌘K and ⌘J.
+
+Never while typing in a field or a terminal, and never over the agents, which have their own keys.
+The letter after `G` is caught before the page's own handlers (in the capture phase), so it never
+also acts on the page: a change's `A` approves and secrets' `H` opens its history.
+
+## The project page
+
+- **An empty project** shows one list of what it can run (`workspace/add-list.tsx`, Railway's
+  "What can we help with?"):
+  - search;
+  - "Deploy your code": a service, or a template;
+  - "Databases and storage";
+  - "Secrets and variables", with its three environments.
+
+  A folder dropped below the list deploys it. "Add" in the header opens the same list as a menu,
+  which also offers resources that are in no project yet.
+- **The project's views** are one set of tabs (`workspace/project-tabs.tsx`): Canvas, Secrets,
+  Previews, Logs, Metrics and Members. They show the same on the canvas and on the secrets page,
+  so secrets are always one click away. Below `md` they're one native select, so the header's
+  buttons stay in reach on a phone.
+- **The header** holds those tabs, an icon to show previews on the canvas, Agents, Add and the
+  settings gear. It no longer has a separate Secrets button or a second "Previews" button.
+- **No footer strip.** Its counts and spend repeated the sidebar.
+- **The sidebar's usage card** is two lines: the month, its spend and the projection, then the
+  month's meter.
+
+
+## The New agent popup (#1322)
+
+- One surface, the composer's own: `Composer` takes `bare` and draws no frame of its own.
+- The title, the text and the controls start on one left edge (16 px).
+- Every footer control shares one style (`CONTROL` in `composer.tsx`, T3's `ComposerControl`).
+- Worktree is a pressed chip (still `role="switch"`).
+- The key hints are a footer bar flush with the bottom edge, on one line.
+
+## The Horizon mark before hydration (#1326)
+
+`HorizonMark` shows the static mark (its text colour masked by `horizonSvg()`) until its canvas
+draws the first frame, so the logo is there in the server's HTML.
+
+## Accessibility (axe-core, WCAG 2.1 A and AA, every page, dark and light)
+
+Fixed (2026-11-29):
+
+- A Horizon mark or globe passed `label=""` (beside words that already say roll) was an image with
+  no name on every page; an empty label now hides it (`aria-hidden`), a label still names it.
+- The project page's closed agents drawer was hidden from screen readers but still took focus;
+  it's `inert` while closed.
+- An accent link inside a sentence differed from the text by colour alone (1.8:1). Links in a
+  `<p>`, or a div marked `data-prose`, get a faint accent underline, full on hover.
+- Streams' partitions select had no name; the queues overview's figures were links inside a `<dl>`
+  (not allowed there); two status dots in the agents canvas had a label on a plain span.
+
+- Dialogs (axe and a Tab walk with each one open): the ⌘K palette and the keys list (`?`) weren't
+  dialogs to a screen reader and Tab walked out of them onto the page behind. Both are the shared
+  `DialogSheet` now (agents/ui/dialog.tsx): named, focus kept inside and given back, Escape and a
+  press outside close them. The agents popup isn't modal on purpose (the sidebar stays in reach),
+  so it dropped `aria-modal`; opening it from a link left focus on the page, and now it takes the
+  keyboard (unless a field inside already did) and gives it back on close.
+
+- Focus you can't see (a Tab walk over the main pages, checking each focused control shows a ring
+  or a border): every control does, but three closed panels faded to nothing while their controls
+  stayed in the Tab order. The project's Add menu, the header's "waiting for approval" popover and
+  an app's Save bar are `inert` while closed now, as the account menu and secrets' history already
+  were. The canvas's cards show focus with their accent border, inputs in a box with the box's.
+
+- Reduced motion (every page with "reduce" on and the API slowed, sampling
+  `document.getAnimations()`): everything holds still except a busy card's border on the agents
+  canvas, which kept breathing (1.6 s, forever). It now holds at its peak, so the card still reads
+  as busy. What's left are 150 ms colour and opacity fades on hover, which don't move anything.
+  Canvas engines and motion's springs aren't CSS animations; they read `useReducedMotion`.
+
+- Text contrast, chosen 2026-11-29 (the watchdog: a reversible choice, so pick and write it
+  down). Nearly every axe failure left was `--subtle`, 2.6 to 3.5:1 against AA's 4.5:1, on the
+  agents ladder (Linear's values) and on the public pages' root tokens alike. The choice: pass AA
+  everywhere, and lift `--muted` with it so the two levels stay a step apart, rather than keep
+  Linear's values (they fail) or raise subtle only for small text (two greys for one meaning).
+
+  | tokens | `--muted` | `--subtle` |
+  | --- | --- | --- |
+  | agents, dark | `#8a8f98` → `#989da6` (5.3 → 6.3:1) | `#62666d` → `#81858c` (3.0 → 4.65:1) |
+  | agents, light | `#63666d` → `#55585f` (5.1 → 6.3:1) | `#8f9299` → `#696c73` (2.8 → 4.66:1) |
+  | root, dark | `#8f8f8f` → `#959595` (5.8 → 6.3:1) | `#5c5c5c` → `#7e7e7e` (2.8 → 4.65:1) |
+  | root, light | `#6b6b6b` → `#5a5a5a` (4.9 → 6.3:1) | `#9a9a9a` → `#6e6e6e` (2.6 → 4.64:1) |
+
+  Ratios are the worst case over the surfaces each sits on. To go back, restore the left-hand
+  values in globals.css (four lines a mode) and docs/code/agents-design.md's "Text levels"; the
+  review page has before and after.
+
+Left, in the agents canvas's own design: a view's options button inside the views tab list, and
+draggable cards (`role="button"`) holding buttons of their own. Both work by keyboard; fixing them
+means a different structure, not a label.
+
+## Next
+
+Ranked by what a person notices first. The top item is in progress.
+
+1. **The accent as text in light mode.** `#4c8dff` on white is 3.2:1, so accent text (the
+   primary link, a "Manage" link, a selected state's label) fails AA in light mode only; the dark
+   ladder passes. A text shade of the accent for light mode (about `#2563d9`, 5.2:1), leaving
+   dots, borders and pulses on `#4c8dff`.
+2. **Errors that reach someone.** The page's Copy is the only report today. A client error log
+   needs a rolld route and an access catalogue row, so it needs another thread.
+
+Looked at and left: where a deploy's reload lands. After G C on a tab whose build was replaced,
+the URL is already the destination when the chunk fails (the router commits it first), so the
+reload opens Code, a second reload (TanStack's own) opens it again, then the error page shows.
+Logged per load, 2026-11-29.
+
+Looked at and fixed at first run (a fresh rolld with nothing made, every list page, desktop and
+phone): every product page already has an empty state with a first action. The account page,
+signed out, was one grey line with nothing to press; it now says what it's for and offers Sign in,
+back to the account after (#1396).
+
+Looked at and fixed at tablet width (820 px and 1024 px, every page): the project's header cut off
+Add and the gear. The six project tabs and the header's buttons only fit side by side from 1280
+px, so the tabs are one select below `xl` (it was `md`). "Find a key" wrapped onto two lines; it's
+an icon below `xl` now, kept on one line.
+
+Looked at and fixed at phone width (390 px, every page, dark): MCP and access → New token opened
+scrolled to its Name field, its `autoFocus` hid the heading and "What it may do" (at 1280 px too).
+It now focuses with `preventScroll`. The queues overview's hero broke one word a line beside the
+globe, which a `hidden` class couldn't hide (the mark's inline `display: block` won). It's now
+wrapped, with phone-sized type.
+
+Looked at and passed: light mode for this round's pieces (the unreachable line, `LoadFailed`, the
+skeleton shapes, the keys list) reads well with the existing tokens. The pass found one wording
+problem: the unreachable line said "showing what was last loaded" on a page that never loaded.
+
+
+Looked at and left: the agents surface's first load. "Connecting…" under the thinking mark is
+its design system's full-window state (docs/code/agents-design.md). It honours the loading rules,
+and the canvas's layout isn't known until its data arrives, so a skeleton would only guess.

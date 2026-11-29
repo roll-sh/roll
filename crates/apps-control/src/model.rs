@@ -229,7 +229,8 @@ pub const DRAIN_SOURCES: [&str; 6] = ["runtime", "http", "build", "audit", "trac
 pub struct NotifyTarget {
     pub id: String,
     pub project: String,
-    /// `webhook`, `slack`, `discord`, `email` (the project's owner).
+    /// `webhook`, `slack`, `discord`, `teams`, `googlechat`, `pagerduty`, `opsgenie`, `email` (the
+    /// project's owner), or `chat` (cards with buttons through one of roll code's chat installs).
     pub kind: String,
     /// The URL's host, for recognising it (the URL itself is a secret).
     pub host: String,
@@ -254,8 +255,8 @@ pub struct Escalation {
     pub to: String,
 }
 
-/// An open alert (docs/apps/README.md, "Acknowledging and escalating"): from its opening event
-/// until an event closing its key ([`crate::notify`]'s `oncall_of`).
+/// An alert (docs/apps/README.md, "Acknowledging and escalating"): open from its opening event
+/// until an event closing its key ([`crate::notify`]'s `oncall_of`), then kept as history.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Alert {
     /// Stable for the incident: its key and its opening event's seq, hashed.
@@ -271,10 +272,10 @@ pub struct Alert {
     pub escalated_at: Option<i64>,
     #[serde(skip)]
     pub project: String,
-    /// Its opening event.
-    #[serde(skip)]
+    /// Its opening event: what a list's next page is `before`.
     pub seq: i64,
-    #[serde(skip)]
+    /// When it closed (a closed one only: read by id, or listed with `state=closed|all`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<i64>,
 }
 
@@ -675,6 +676,7 @@ impl Build {
             output: self.output.clone(),
             packages: self.packages.clone().unwrap_or_default(),
             otel: self.otel.unwrap_or(false),
+            profiling: false,
             build_env: Vec::new(),
             build_files: Vec::new(),
             process: None,
@@ -871,6 +873,11 @@ pub struct Run {
     /// it, for a day (Vercel's skew protection; [`crate::skew`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub skew_protection: bool,
+    /// The language's continuous profiler (Cloud Profiler's, Pyroscope's): built into a
+    /// generated Dockerfile (`apps_build::profiling`, Node's and Python's) and started with the
+    /// instances, which push CPU and heap profiles to roll ([`crate::profiles`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub profiling: bool,
     /// A web service's hard limit (Cloud Run's, Fly's `hard_limit`): with every instance at its
     /// `concurrency` and `max_instances` of them, a request waits up to this long (1–60 s) for a
     /// slot, then gets a 429. Without it the least busy instance takes it past its concurrency.
@@ -1558,6 +1565,7 @@ impl Default for Run {
             rollback_on_crash: false,
             rebuild_on_base: false,
             skew_protection: false,
+            profiling: false,
             queue_s: None,
             latency_target_ms: None,
             oidc_audiences: Vec::new(),
@@ -3843,6 +3851,9 @@ pub struct Link {
     /// It has a credential of its own, which `POST …/rotate` replaces.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub rotates: bool,
+    /// Its earlier credentials (a rotation's) still waiting to be revoked: how many, never which.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoking: Option<i64>,
 }
 
 impl Link {

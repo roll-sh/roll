@@ -24,6 +24,9 @@ export interface PreviewFeedback {
   /** The picture the reviewer took of their own tab, waiting on the preview for this note (its
    * token, `rsc_…`). */
   screen?: string;
+  /** Their own requests through roll before the note, waiting on the preview for it (their
+   * token, `rrq_…`): the lines themselves stay on roll. */
+  through?: string;
 }
 
 /** The page's own words, kept to one inert line each. */
@@ -83,7 +86,15 @@ export function feedbackFrom(query: string): PreviewFeedback | undefined {
     requests: contextList(params.get("fb_requests")),
     browser: browserOf(s("fb_ua").slice(0, 300)),
     screen: /^rsc_[a-z2-7]{24}$/.test(s("fb_screen")) ? s("fb_screen") : undefined,
+    through: /^rrq_[a-z2-7]{24}$/.test(s("fb_through")) ? s("fb_through") : undefined,
   };
+}
+
+/** The page a preview page's Review opened roll for (`?fb_page=<page key>`, `""` the first page),
+ * or none: the sheet shows that page's review with its Accept. */
+export function reviewPageFrom(query: string): string | undefined {
+  const page = new URLSearchParams(query).get("fb_page");
+  return page !== null && page.length <= 2000 && ![...page].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127) ? page : undefined;
 }
 
 /** The note a preview page's Reply or Resolve opened roll for (`?fb_reply=` / `?fb_resolve=<review
@@ -137,6 +148,7 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
   const [posted, setPosted] = useState(false);
   const [withContext, setWithContext] = useState(true);
   const [withScreen, setWithScreen] = useState(true);
+  const [withThrough, setWithThrough] = useState(true);
   // Posted, but its picture didn't stay with it (gone past its half hour): said, the note stands.
   const [screenLost, setScreenLost] = useState<string | null>(null);
   const summary = contextSummary(f);
@@ -167,6 +179,8 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
           const review = await codeApi.submitReview(p.change, { verdict: "comment", body: feedbackBody(p, f, note, withContext) });
           let lost: string | null = null;
           if (f.screen && withScreen) await previewsApi.attachScreen(p.id, review.id, f.screen).catch((err: unknown) => (lost = errorText(err)));
+          // Their requests through roll: the note stands without them (gone past their half hour).
+          if (f.through && withThrough) await previewsApi.attachRequests(p.id, review.id, f.through).catch(() => {});
           setScreenLost(lost);
           setPosted(true);
           if (!lost) onPosted?.();
@@ -208,6 +222,12 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
         <label className="flex items-center gap-2 text-[11.5px] text-soft">
           <input type="checkbox" checked={withScreen} onChange={(e) => setWithScreen(e.target.checked)} className="accent-accent" />
           Attach the picture you took of your screen
+        </label>
+      )}
+      {f.through && (
+        <label className="flex items-center gap-2 text-[11.5px] text-soft">
+          <input type="checkbox" checked={withThrough} onChange={(e) => setWithThrough(e.target.checked)} className="accent-accent" />
+          Attach your requests through roll (the two minutes before the note)
         </label>
       )}
       <div className="flex items-center justify-end gap-2">

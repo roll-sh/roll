@@ -2,7 +2,7 @@ import { Globe, Play, Plus, Square } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { esJson, formatCount, type SearchCluster } from "@/lib/search-api";
 import { POLL_MS } from "../redis/shared";
-import { ago, btn, ErrorNote, Panel } from "../ui";
+import { ago, btn, Connecting, ErrorNote, Panel } from "../ui";
 import { CrawlSite } from "./crawl-site";
 import { Empty, errText, LoadError, useLoad } from "./relevance-shared";
 
@@ -139,9 +139,7 @@ export function ConnectorsTab({ cluster, onOpenConsole }: { cluster: SearchClust
         {error ? (
           <LoadError error={error} onRetry={reload} />
         ) : !rows ? (
-          <p className="px-5 py-4 text-[13px] text-subtle">
-            <span className="shimmer">Loading connectors…</span>
-          </p>
+          <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading connectors…" /></div>
         ) : rows.length === 0 ? (
           <>
             <Empty title="Crawl a site" action={createButton}>

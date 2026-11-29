@@ -1062,6 +1062,19 @@ async fn chatops_routes_follow_the_auth_matrix() {
     for p in ["/v1/code/chat/slack/oauth?code=x&state=y", "/v1/code/chat/discord/oauth?code=x&state=y"] {
         assert_eq!(call(a, "GET", p, None, None).await, NOT_FOUND, "{p}: no such platform here");
     }
+    // A person's chat links: their own session only. Nobody has none, and the operator's token
+    // (any token) is nobody to link a chat user to; a session reads its own, and a code or a link
+    // that isn't there is a 404 like any other's.
+    a.code.set_chat_accounts(code_control::chatops::product::ChatAccounts { sessions: std::sync::Arc::new(common::People::default()), record: std::sync::Arc::new(|_| {}) });
+    let links = [("GET", "/v1/code/chat/links", StatusCode::OK), ("POST", "/v1/code/chat/links", NOT_FOUND), ("DELETE", "/v1/code/chat/links/chl_x", NOT_FOUND), ("GET", "/v1/code/chat/link-codes/nope", NOT_FOUND)];
+    for (m, p, as_person) in links {
+        for (who, token) in [("nobody", None), ("the operator", Some(ADMIN)), ("an owner's token", acme)] {
+            assert_eq!(call(a, m, p, Some(&json!({ "code": "nope" })), token).await, FORBIDDEN, "{who}: {m} {p}");
+        }
+        let mut req = Request::builder().method(m).uri(p).header("content-type", "application/json").body(Body::from(json!({ "code": "nope" }).to_string())).unwrap();
+        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, session: "ses_1".into() });
+        assert_eq!(a.send(req).await.status(), as_person, "a person's own session: {m} {p}");
+    }
 }
 
 /// Linear's routes: the owner's are Code::manages (they hold the workspace's credentials); the

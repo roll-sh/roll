@@ -112,10 +112,10 @@ export function NosqlDatabases() {
         />
       )}
 
-      {offline ? (
+      {offline && dbs === null ? (
         <Offline />
       ) : dbs === null || info === null ? (
-        <Connecting />
+        <Connecting shape="list" />
       ) : dbs.length === 0 ? (
         !creating && (
           <EmptyPanel>
@@ -131,10 +131,10 @@ export function NosqlDatabases() {
           </EmptyPanel>
         )
       ) : (
-        <>
+        <div className="arrive">
           <Overview info={info} dbs={dbs} />
           <DatabaseList dbs={dbs} info={info} busy={busy} onUnload={(d) => run(`unload-${d.id}`, () => nosqlApi.unload(d.id))} />
-        </>
+        </div>
       )}
     </AppShell>
   );

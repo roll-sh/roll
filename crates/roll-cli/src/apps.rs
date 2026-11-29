@@ -6,7 +6,7 @@
 //! `roll apps use` (a service made elsewhere: the dashboard, a repo). Commands other than
 //! `roll up` find it in a parent directory too, as git finds its repo.
 
-use crate::{Api, s};
+use crate::{Api, ApiStatus, s};
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -151,6 +151,68 @@ pub struct Logs {
     pub by: Option<String>,
 }
 
+/// Where `roll domains verify` writes a domain's records first (`…/domains/{host}/configure`).
+#[derive(clap::Args)]
+pub struct DnsAt {
+    /// The domain's DNS provider. Left out, it's the one the other flags are for.
+    #[arg(long, value_parser = ["cloudflare", "route53", "clouddns", "digitalocean"])]
+    provider: Option<String>,
+    /// Cloudflare: a roll secret holding an API token (Zone:DNS:Edit on the domain's zone).
+    #[arg(long, value_name = "ROLL_REF")]
+    cloudflare_token: Option<String>,
+    /// DigitalOcean: a roll secret holding an API token (the domain scope).
+    #[arg(long, value_name = "ROLL_REF")]
+    digitalocean_token: Option<String>,
+    /// Route 53: the role roll assumes with its issuer's token (arn:aws:iam::…:role/…).
+    #[arg(long, value_name = "ARN")]
+    role_arn: Option<String>,
+    /// Route 53: the domain's hosted zone (Z…).
+    #[arg(long, value_name = "ID")]
+    hosted_zone_id: Option<String>,
+    /// Cloud DNS: the workload identity pool's provider that trusts roll's issuer
+    /// (projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>).
+    #[arg(long, value_name = "NAME")]
+    workload_identity_provider: Option<String>,
+    /// Cloud DNS: the Google Cloud project the zone is in.
+    #[arg(long, value_name = "PROJECT")]
+    gcp_project: Option<String>,
+    /// Cloud DNS: the zone's name.
+    #[arg(long, value_name = "ZONE")]
+    managed_zone: Option<String>,
+    /// Cloud DNS: a service account to act as (left out, the environment's own principal in the
+    /// pool writes).
+    #[arg(long, value_name = "EMAIL")]
+    service_account: Option<String>,
+    /// Delete the name's A and AAAA records (its old host) for roll's CNAME.
+    #[arg(long)]
+    replace: bool,
+}
+
+impl DnsAt {
+    /// `…/configure`'s body; none when no provider is named, so the domain is only checked.
+    fn body(self) -> anyhow::Result<Option<Value>> {
+        let fields = [("cloudflare_token", self.cloudflare_token), ("digitalocean_token", self.digitalocean_token), ("role_arn", self.role_arn), ("hosted_zone_id", self.hosted_zone_id), ("workload_identity_provider", self.workload_identity_provider), ("project", self.gcp_project), ("managed_zone", self.managed_zone), ("service_account", self.service_account)];
+        let provider = self.provider.or_else(|| {
+            let of = |f: &str| fields.iter().any(|(k, v)| *k == f && v.is_some());
+            [("cloudflare", "cloudflare_token"), ("digitalocean", "digitalocean_token"), ("route53", "role_arn"), ("clouddns", "workload_identity_provider")].into_iter().find(|(_, f)| of(f)).map(|(p, _)| p.to_string())
+        });
+        let Some(provider) = provider else {
+            anyhow::ensure!(!self.replace && fields.iter().all(|(_, v)| v.is_none()), "name where the domain's DNS is: --provider cloudflare, route53, clouddns or digitalocean");
+            return Ok(None);
+        };
+        let mut body = json!({ "provider": provider });
+        for (k, v) in fields {
+            if let Some(v) = v {
+                body[k] = json!(v);
+            }
+        }
+        if self.replace {
+            body["replace"] = json!(true);
+        }
+        Ok(Some(body))
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Domains {
     /// The service's hostnames: its own and its custom domains.
@@ -176,14 +238,18 @@ pub enum Domains {
         #[command(flatten)]
         target: Target,
     },
-    /// Check a custom domain's DNS now; with `--cloudflare-token roll://…` (a roll secret holding a
-    /// Cloudflare API token, Zone:DNS:Edit on its zone) its records are written there first.
+    /// Check a custom domain's DNS now. Where its DNS is at Cloudflare, Route 53, Cloud DNS or
+    /// DigitalOcean, its records are written there first: `--cloudflare-token roll://…` (a roll
+    /// secret holding an API token, Zone:DNS:Edit on its zone), `--provider route53 --role-arn …
+    /// --hosted-zone-id …` and `--provider clouddns --workload-identity-provider … --gcp-project …
+    /// --managed-zone …` (no key: the role or the pool trusts roll's issuer), or
+    /// `--digitalocean-token roll://…`.
     Verify {
         hostname: String,
         #[command(flatten)]
         target: Target,
-        #[arg(long, value_name = "ROLL_REF")]
-        cloudflare_token: Option<String>,
+        #[command(flatten)]
+        at: DnsAt,
     },
     /// Remove a custom domain.
     #[command(alias = "rm")]
@@ -601,6 +667,12 @@ pub enum AppsCmd {
         #[arg(long, value_name = "PROJECT")]
         to: String,
     },
+    /// Move a service to another owner's project, with their consent (Heroku's `apps:transfer`):
+    /// `offer` it, the other side's admin `accept`s within 7 days, either side `cancel`s.
+    Transfer {
+        #[command(subcommand)]
+        cmd: TransferCmd,
+    },
     /// Restore a deleted service as it was (within 48 hours of its delete); `--list`: the
     /// deleted services, and when each goes for good.
     Restore {
@@ -613,6 +685,9 @@ pub enum AppsCmd {
     /// live before it, newest first; `--vulnerabilities DEP`: its image's known vulnerabilities,
     /// most severe first (`--severity high`: high or worse); `--explain DEP`: why a failed
     /// deployment failed, read by the model of the repo's owner (kept; `--again` asks anew).
+    /// `--source DEP`: a folder upload's files as deployed, and `--build-output DEP`: a static
+    /// build's files as served; each lists them, or with `--path FILE` reads one (`--out` writes
+    /// it to a file).
     Deploys {
         #[command(flatten)]
         target: Target,
@@ -629,7 +704,17 @@ pub enum AppsCmd {
         /// A deployment's SBOM (CycloneDX JSON, from its image scan): printed, or written with `-o`.
         #[arg(long, value_name = "DEPLOYMENT", conflicts_with_all = ["commits", "vulnerabilities", "explain"])]
         sbom: Option<String>,
-        #[arg(long, short = 'o', requires = "sbom")]
+        /// The files a folder upload deployed (kept until the deployment is pruned).
+        #[arg(long, value_name = "DEPLOYMENT", conflicts_with_all = ["commits", "vulnerabilities", "explain", "sbom", "build_output"])]
+        source: Option<String>,
+        /// The files a static build serves.
+        #[arg(long, value_name = "DEPLOYMENT", conflicts_with_all = ["commits", "vulnerabilities", "explain", "sbom"])]
+        build_output: Option<String>,
+        /// With `--source` or `--build-output`: this file, not the list.
+        #[arg(long, value_name = "FILE")]
+        path: Option<String>,
+        /// Where `--sbom`, or a file read with `--path`, is written.
+        #[arg(long, short = 'o', visible_alias = "out", value_name = "FILE")]
         output: Option<PathBuf>,
         /// Keep a deployment from pruning, so rolling back to it stays instant.
         #[arg(long, value_name = "DEPLOYMENT", conflicts_with_all = ["commits", "vulnerabilities", "explain", "sbom", "unpin"])]
@@ -883,8 +968,9 @@ pub enum AppsCmd {
     /// (a reveal, audited) go only into the command's environment, with `ROLL_DEV=1` and `PORT`
     /// (the service's, unless this shell sets one); stderr names what's set, never a value. The
     /// platform's `ROLL_*`, sealed variables (never shown again) and names that steer this
-    /// machine's programs (`PATH`, `NODE_OPTIONS`, …) are left out and named, and so is roll's own
-    /// token (`ROLL_API_KEY` and the like). A linked service's `*.internal` URL points at a local
+    /// machine's programs (`PATH`, `NODE_OPTIONS`, `npm_config_*`, `GIT_*`, `*_OPTS`, …, in any
+    /// case; `--allow NAME` lets one through) are left out and named, and so is roll's own token
+    /// (`ROLL_API_KEY` and the like). A linked service's `*.internal` URL points at a local
     /// tunnel to it while the command runs (`--no-tunnels`: left as it is). Ctrl-C goes to the
     /// command; roll exits with its exit code.
     #[command(alias = "exec")]
@@ -901,6 +987,10 @@ pub enum AppsCmd {
         /// command; by default it gets none unless the service sets that name itself.
         #[arg(long)]
         keep_roll_credentials: bool,
+        /// Set this variable even though its name steers this machine's programs (repeatable; any
+        /// case): you trust whoever may write the environment's variables with it.
+        #[arg(long = "allow", value_name = "NAME")]
+        allow: Vec<String>,
         /// The command, after `--`.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -1171,6 +1261,25 @@ pub enum AppsCmd {
         #[arg(long)]
         trace: Option<String>,
     },
+    /// Where its CPU or memory goes (`run.profiling` on): the merged profile's hottest frames,
+    /// each one's own share and its callees' (CPU time added up, heap in use averaged over its
+    /// snapshots); `--pprof FILE` writes the merged pprof for `go tool pprof`.
+    Profiles {
+        #[command(flatten)]
+        target: Target,
+        /// cpu (CPU time) or heap (memory in use).
+        #[arg(long = "type", default_value = "cpu", value_parser = ["cpu", "heap"])]
+        kind: String,
+        /// How far back, in minutes (5–10080).
+        #[arg(long, default_value_t = 60)]
+        minutes: i64,
+        /// Only this deployment's profiles.
+        #[arg(long)]
+        deployment: Option<String>,
+        /// Write the merged pprof (gzip'd) here instead.
+        #[arg(long)]
+        pprof: Option<std::path::PathBuf>,
+    },
     /// Replace the instances with fresh ones (the same deployment).
     Restart {
         #[command(flatten)]
@@ -1229,18 +1338,32 @@ pub enum AppsCmd {
         force: bool,
     },
     /// Another platform's file as roll.toml's `[apps]` and `[databases]`: a Compose file,
-    /// render.yaml, fly.toml, railway.json or railway.toml, or Heroku's app.json (with the Procfile
-    /// beside it), each known by its name; printed with what isn't carried over, or appended to
-    /// ./roll.toml with `--write`; `roll up --all` applies it.
+    /// render.yaml, fly.toml, railway.json or railway.toml, Heroku's app.json (with the Procfile
+    /// beside it), or a Procfile alone (a service per process), each known by its name; printed
+    /// with what isn't carried over, or appended to ./roll.toml with `--write`; `roll up --all`
+    /// applies it. `--from heroku --app NAME` reads a running Heroku app instead of a file,
+    /// through Heroku's API from this machine with your Heroku token (`HEROKU_API_KEY`, or the
+    /// Heroku CLI's login): its process types, dyno sizes, add-ons and domains.
     #[command(alias = "import-compose")]
     Import {
         /// The file (default: the one of those here).
         file: Option<PathBuf>,
         /// What it is, when its name doesn't say.
-        #[arg(long, value_parser = ["compose", "render", "fly", "railway", "heroku"])]
+        #[arg(long, value_parser = ["compose", "render", "fly", "railway", "heroku", "procfile"])]
         from: Option<String>,
         #[arg(long)]
         write: bool,
+        /// With `--from heroku`: the running Heroku app to read, by its name.
+        #[arg(long, value_name = "NAME", conflicts_with = "file")]
+        app: Option<String>,
+        /// With `--app`: write the app's config vars to this `.env` file, which only you can
+        /// read (0600), for `roll apps vars --from-file`. Without it they aren't read at all.
+        /// They're never printed and never in roll.toml; an add-on's and Heroku's own are left out.
+        #[arg(long, value_name = "FILE", requires = "app")]
+        vars_out: Option<PathBuf>,
+        /// Replace `--vars-out`'s file if it exists.
+        #[arg(long, requires = "vars_out")]
+        force: bool,
     },
     /// The environment's deploy hook: a new secret URL that deploys it (printed once; the old
     /// one stops working), or `--remove`.
@@ -1330,10 +1453,20 @@ pub enum AppsCmd {
         remove: Option<String>,
     },
     /// The project's notification targets: list them, `--add <url>` (`--kind slack|discord|teams|googlechat|webhook`,
-    /// a webhook's secret printed once), or `--remove <id>`.
+    /// a webhook's secret printed once), `--chat <install> --channel <id>` (cards with buttons in
+    /// Slack or Discord, answered as the person who presses), or `--remove <id>`.
     Notifications {
         #[command(flatten)]
         target: Target,
+        /// One of roll code's chat installs (`chi_…`, the agents settings' Integrations) to post
+        /// the project's events through, as cards with Approve, Put live, Next step and Roll back
+        /// where a person can act. Yours to connect only as a person who administers the install
+        /// (the operator's token, or signed in): never a scoped token.
+        #[arg(long, value_name = "INSTALL", requires = "channel", conflicts_with_all = ["add", "remove", "edit", "email"])]
+        chat: Option<String>,
+        /// With `--chat`: the channel's id there (Slack: `C…`; Discord: its number).
+        #[arg(long, value_name = "ID", requires = "chat")]
+        channel: Option<String>,
         /// A webhook's, Slack's or Discord's URL; PagerDuty's integration key or Opsgenie's API key
         /// for those kinds (read from stdin when it's `-`, so it stays out of the shell's history).
         #[arg(long, conflicts_with = "remove")]
@@ -1395,12 +1528,38 @@ pub enum AppsCmd {
         no_escalate: bool,
     },
     /// The project's open alerts, newest first (who acknowledged each); `--ack ID` acknowledges
-    /// one, so it isn't escalated (it stays open until it clears).
+    /// one, so it isn't escalated (it stays open until it clears). `--closed`: its history, the
+    /// alerts that closed (kept 30 days), with how long each lasted; `--all`: both.
     Alerts {
         #[command(flatten)]
         target: Target,
         #[arg(long, value_name = "ID")]
         ack: Option<String>,
+        /// The alerts that closed, newest first, instead of the open ones.
+        #[arg(long, conflicts_with_all = ["ack", "all"])]
+        closed: bool,
+        /// Open and closed ones together.
+        #[arg(long, conflicts_with = "ack")]
+        all: bool,
+        /// The next page: alerts older than this one (the `seq` the page before ended at).
+        #[arg(long, value_name = "SEQ", conflicts_with = "ack")]
+        before: Option<i64>,
+        /// At most this many (1–100).
+        #[arg(long, conflicts_with = "ack")]
+        limit: Option<u32>,
+    },
+    /// The environment's uptime and browser checks as they stand. `--screenshot NAME`: a browser
+    /// check's last failure as the page looked (a PNG); `--trace NAME`: its Playwright trace (a
+    /// zip for `npx playwright show-trace`). Both are binary: written to `--out`, or piped.
+    Checks {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, value_name = "CHECK", conflicts_with = "trace")]
+        screenshot: Option<String>,
+        #[arg(long, value_name = "CHECK")]
+        trace: Option<String>,
+        #[arg(long, short = 'o', value_name = "FILE")]
+        out: Option<PathBuf>,
     },
     /// The project's status page: shown (its address and incidents); made or changed (`--title`,
     /// `--item SERVICE/ENV/check:NAME` or `…/heartbeat:NAME`: every check and heartbeat without
@@ -1756,6 +1915,27 @@ fn write_link(dir: &Path, v: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What `roll` adds to a refusal, by its code (docs/apps/http-api.md, "Error codes"): where the
+/// API's words name a header, a field or a route, the flag or the command that is it here.
+fn hint(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "frozen" => "an admin deploys through the freeze with `--override`; `roll apps rollback` is never frozen",
+        "needs_approval" => "`roll apps approve <deployment>` approves it (someone who didn't start it), or an admin's `--override`",
+        "paused" => "`roll apps env --resume` resumes it",
+        "spend_limit" => "`roll apps limits --hard <usd>` raises the limit",
+        "dns_conflict" => "`--replace` swaps those records for roll's CNAME",
+        _ => return None,
+    })
+}
+
+/// A command's result, a refusal with a code `roll` has a hint for said with it.
+pub(crate) fn hinted<T>(r: anyhow::Result<T>) -> anyhow::Result<T> {
+    r.map_err(|e| match ApiStatus::code_of(&e).and_then(hint) {
+        Some(h) => anyhow::anyhow!("{e:#}\n{h}"),
+        None => e,
+    })
+}
+
 /// The project id `p` names (an id, or a project's name).
 /// `api`, with `X-Roll-Override: 1` when `over`: a deploy past the environment's freeze, which
 /// needs admin (a deploy token can't).
@@ -1814,13 +1994,55 @@ async fn service(api: &Api, t: &Target) -> anyhow::Result<Value> {
         Some(p) => format!("/v1/apps/services?project={}", enc(&project_id(api, p).await?)),
         None => "/v1/apps/services".into(),
     };
-    let all = api.get(&path).await?;
+    let all = all_services(api, &path).await?;
     let found: Vec<&Value> = all.as_array().into_iter().flatten().filter(|x| x["name"] == key.as_str()).collect();
     match found.as_slice() {
         [one] => Ok((*one).clone()),
         [] => bail!("no service named {key}"),
         _ => bail!("{} services are named {key}: pass --project", found.len()),
     }
+}
+
+/// Every service `path` lists (`/v1/apps/services`, with its own query if any), read a page at
+/// a time so no one answer holds them all.
+async fn all_services(api: &Api, path: &str) -> anyhow::Result<Value> {
+    const PAGE: usize = 200;
+    let sep = if path.contains('?') { '&' } else { '?' };
+    let (mut all, mut after): (Vec<Value>, Option<String>) = (Vec::new(), None);
+    loop {
+        let cursor = after.as_deref().map(|a| format!("&after={}", enc(a))).unwrap_or_default();
+        let page = api.get(&format!("{path}{sep}limit={PAGE}{cursor}")).await?.as_array().cloned().unwrap_or_default();
+        let last = page.last().map(|l| s(&l["id"]));
+        // A roll from before pages answers them all each time: once is the list.
+        if after.is_some() && last == after {
+            break;
+        }
+        let n = page.len();
+        all.extend(page);
+        if n != PAGE {
+            break;
+        }
+        after = last;
+    }
+    Ok(Value::Array(all))
+}
+
+/// A file a route answers as it is (an image, a zip): written to `out`, or to a pipe, never to a
+/// terminal. `what` names it in the refusal and the note.
+async fn save_binary(api: &Api, path: &str, out: Option<&Path>, what: &str) -> anyhow::Result<()> {
+    use std::io::{IsTerminal, Write};
+    if out.is_none() && std::io::stdout().is_terminal() {
+        bail!("{what} is binary: write it with --out FILE, or pipe it");
+    }
+    let bytes = api.open_stream(path).await?.bytes().await?;
+    match out {
+        Some(p) => {
+            std::fs::write(p, &bytes).with_context(|| format!("can't write {}", p.display()))?;
+            eprintln!("wrote {} ({} bytes)", p.display(), bytes.len());
+        }
+        None => std::io::stdout().lock().write_all(&bytes)?,
+    }
+    Ok(())
 }
 
 /// The deleted service a target names (by id or name, among the deleted ones).
@@ -2280,7 +2502,7 @@ fn parse_env(text: &str) -> (Vec<(String, String)>, Vec<usize>) {
 }
 
 /// The files `roll apps import` knows by name, and what each is.
-const IMPORTABLE: [(&str, &str); 9] = [
+const IMPORTABLE: [(&str, &str); 10] = [
     ("compose.yaml", "compose"),
     ("compose.yml", "compose"),
     ("docker-compose.yml", "compose"),
@@ -2290,7 +2512,21 @@ const IMPORTABLE: [(&str, &str); 9] = [
     ("railway.json", "railway"),
     ("railway.toml", "railway"),
     ("app.json", "heroku"),
+    // Last: read alone only when none of the others is here (app.json reads it beside itself).
+    ("Procfile", "procfile"),
 ];
+
+/// An import's `[apps]` and `[databases]` appended to ./roll.toml (`roll apps import --write`).
+fn write_imported(toml_text: &str) -> anyhow::Result<()> {
+    let existing = std::fs::read_to_string("roll.toml").unwrap_or_default();
+    anyhow::ensure!(!existing.contains("[apps.") && !existing.contains("[databases."), "roll.toml declares [apps] or [databases] already: merge by hand (print without --write)");
+    let joined = if existing.trim().is_empty() { toml_text.to_string() } else { format!("{}\n\n{toml_text}", existing.trim_end()) };
+    // Written only if it reads back as a project.
+    parse_project(&joined).context("the joined roll.toml wouldn't parse; print without --write and merge by hand")?;
+    std::fs::write("roll.toml", joined)?;
+    eprintln!("wrote roll.toml: `roll up --all --dry-run` shows what it would do");
+    Ok(())
+}
 
 /// What a file is, by its name.
 fn import_kind(path: &Path) -> Option<&'static str> {
@@ -2521,6 +2757,28 @@ fn print_line(l: &Value) {
 
 /// A read log's lines with each stack trace's lines together, at its first line (another
 /// instance's lines that fell between come after it).
+/// A flamegraph's frames by their own value, summed over where they appear (with the most a
+/// subtree of theirs holds), the hottest `n`.
+fn hottest_frames(tree: &Value, n: usize) -> Vec<(String, i64, i64)> {
+    let mut by: Vec<(String, i64, i64)> = Vec::new();
+    let mut stack: Vec<&Value> = tree["children"].as_array().into_iter().flatten().collect();
+    while let Some(f) = stack.pop() {
+        let name = f["name"].as_str().unwrap_or("").to_string();
+        let (own, total) = (f["self"].as_i64().unwrap_or(0), f["total"].as_i64().unwrap_or(0));
+        match by.iter_mut().find(|(n, ..)| *n == name) {
+            Some(e) => {
+                e.1 += own;
+                e.2 = e.2.max(total);
+            }
+            None => by.push((name, own, total)),
+        }
+        stack.extend(f["children"].as_array().into_iter().flatten());
+    }
+    by.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    by.truncate(n);
+    by
+}
+
 fn traces_together(lines: &[Value]) -> Vec<&Value> {
     let mut out: Vec<Vec<&Value>> = Vec::new();
     let mut open: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
@@ -2589,9 +2847,10 @@ pub async fn up(api: &Api, json_out: bool, u: Up) -> anyhow::Result<()> {
     let git = git_head(&dir);
     let svc = match (&u.target.service, &link) {
         (Some(_), _) => service(api, &u.target).await?,
-        (None, Some(l)) => api.get(&format!("/v1/apps/services/{}", enc(&s(&l["service"])))).await.map_err(|e| {
+        (None, Some(l)) => api.get(&format!("/v1/apps/services/{}", enc(&s(&l["service"])))).await.map_err(|e| match ApiStatus::status_of(&e) {
             // Linked to a service that's gone: say what brings it back or links another.
-            anyhow::anyhow!("{e:#}\nthis directory is linked (.roll/app.json) to {}, which isn't there: `roll apps restore -s {}` if it was deleted in the last 48 hours, or `roll apps use <name>` to link another", s(&l["service"]), s(&l["service"]))
+            Some(reqwest::StatusCode::NOT_FOUND) => anyhow::anyhow!("{e:#}\nthis directory is linked (.roll/app.json) to {}, which isn't there: `roll apps restore -s {}` if it was deleted in the last 48 hours, or `roll apps use <name>` to link another", s(&l["service"]), s(&l["service"])),
+            _ => e,
         })?,
         (None, None) => {
             // Read here first: a tree nothing builds makes no service (a roll.toml `[app]` can
@@ -2644,9 +2903,10 @@ pub async fn up(api: &Api, json_out: bool, u: Up) -> anyhow::Result<()> {
                     None => s(&api.post("/v1/workspace/projects", json!({ "name": name })).await?["id"]),
                 },
             };
-            let svc = api.post("/v1/apps/services", json!({ "project": project, "name": name, "source": { "kind": "upload" } })).await.map_err(|e| {
+            let svc = api.post("/v1/apps/services", json!({ "project": project, "name": name, "source": { "kind": "upload" } })).await.map_err(|e| match ApiStatus::code_of(&e) {
                 // Another machine already made it: link to it rather than make a second.
-                anyhow::anyhow!("{e:#}\nif that's this directory's service made from another machine, `roll apps use {name} -p {project}` links it here")
+                Some("name_taken") => anyhow::anyhow!("{e:#}\nif that's this directory's service made from another machine, `roll apps use {name} -p {project}` links it here"),
+                _ => e,
             })?;
             eprintln!("made service {} in project {}", s(&svc["name"]), project);
             // What the code talks to, said once: roll apps links the database's variables in.
@@ -2733,7 +2993,8 @@ pub async fn up(api: &Api, json_out: bool, u: Up) -> anyhow::Result<()> {
     let status = res.status();
     let dep: Value = res.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
-        bail!("{}", dep["error"].as_str().unwrap_or(status.as_str()));
+        // A refusal as `Api::call`'s is: its code too (a freeze's `--override`).
+        return Err(anyhow::Error::new(ApiStatus { status, message: dep["error"].as_str().unwrap_or(status.as_str()).to_string(), code: dep["code"].as_str().map(str::to_string) }));
     }
     if json_out || u.detach {
         println!("{}", serde_json::to_string_pretty(&dep)?);
@@ -2865,6 +3126,17 @@ fn looks_secret(name: &str) -> bool {
 }
 
 /// How long ago, as a person reads it (`12s ago`, `3m ago`, `5h ago`, `2d ago`).
+/// How long something lasted: `45s`, `12m`, `3h 5m`, `2d 4h`.
+fn lasted(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        3600..86400 => format!("{}h {}m", s / 3600, s % 3600 / 60),
+        _ => format!("{}d {}h", s / 86400, s % 86400 / 3600),
+    }
+}
+
 fn ago(ms: i64) -> String {
     let s = ms.max(0) / 1000;
     match s {
@@ -3156,7 +3428,8 @@ fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
 fn git_ignores(path: &std::path::Path) -> bool {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     let name = path.file_name().map(std::path::Path::new).unwrap_or(path);
-    match std::process::Command::new("git").arg("-C").arg(dir).args(["check-ignore", "-q"]).arg(name).status() {
+    // Outside a repository git says so on stderr: not this command's to print.
+    match std::process::Command::new("git").arg("-C").arg(dir).args(["check-ignore", "-q"]).arg(name).stderr(std::process::Stdio::null()).status() {
         // 0: ignored; 1: not ignored; 128: not a repository.
         Ok(s) => s.code() != Some(1),
         Err(_) => true,
@@ -3340,10 +3613,10 @@ pub async fn domains(api: &Api, json_out: bool, d: Domains) -> anyhow::Result<()
             }
             v
         }
-        Domains::Verify { hostname, target, cloudflare_token } => {
+        Domains::Verify { hostname, target, at } => {
             let svc = service(api, &target).await?;
-            match cloudflare_token {
-                Some(r) => api.post(&format!("{}/domains/{}/configure", env_path(&svc, &target.env), enc(&hostname)), json!({ "cloudflare_token": r })).await?,
+            match at.body()? {
+                Some(body) => api.post(&format!("{}/domains/{}/configure", env_path(&svc, &target.env), enc(&hostname)), body).await?,
                 None => api.post(&format!("{}/domains/{}/verify", env_path(&svc, &target.env), enc(&hostname)), json!({})).await?,
             }
         }
@@ -3437,6 +3710,96 @@ fn print_service(v: &Value) {
         let state = if s(&e["state"]) == "none" && !e["active"].is_null() { "serving files".to_string() } else { state_word(&s(&e["state"]), &kind) };
         println!("  {:<12} {:<13} {url}{latest}", s(&e["name"]), state);
     }
+}
+
+#[derive(Subcommand)]
+pub enum TransferCmd {
+    /// Offer the service to another owner's project (`--to`, its id): prints the transfer's id.
+    Offer {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, value_name = "PROJECT")]
+        to: String,
+    },
+    /// Accept a transfer offered to one of your projects: the service moves there stopped (every
+    /// environment paused until you resume it, when it gets this project's secrets); what it had
+    /// of its old owner's (links, roll:// references, logins, hooks, tokens) is dropped, a Git
+    /// repository's branch is no longer followed, and its custom domains wait for their new TXT
+    /// records.
+    Accept { id: String },
+    /// Cancel a transfer you offered, or decline one offered to you.
+    Cancel { id: String },
+    /// A project's transfers, both ways (`-p`), or a service's (`-s`).
+    #[command(alias = "ls")]
+    List {
+        #[command(flatten)]
+        target: Target,
+    },
+}
+
+async fn transfer(api: &Api, json_out: bool, cmd: TransferCmd) -> anyhow::Result<()> {
+    let v = match cmd {
+        TransferCmd::Offer { target, to } => {
+            let svc = service(api, &target).await?;
+            let to = project_id(api, &to).await?;
+            let t = api.post(&format!("/v1/apps/services/{}/transfer", enc(&s(&svc["id"]))), json!({ "project": to })).await?;
+            if !json_out {
+                println!("{}: {} offered to {}; its admin accepts it within 7 days (roll apps transfer accept {})", s(&t["id"]), s(&svc["name"]), s(&t["to_project"]), s(&t["id"]));
+                return Ok(());
+            }
+            t
+        }
+        TransferCmd::Accept { id } => {
+            let v = api.post(&format!("/v1/apps/transfers/{}/accept", enc(&id)), json!({})).await?;
+            if !json_out {
+                println!("{} is in {} now, stopped", s(&v["id"]), s(&v["project"]));
+                for (what, key) in [("dropped", "dropped"), ("left out", "left_out"), ("to prove again (its new TXT record)", "domains")] {
+                    for x in v[key].as_array().into_iter().flatten() {
+                        println!("  {what}: {}", s(x));
+                    }
+                }
+                let src = &v["source"];
+                match src["kind"].as_str() {
+                    Some("image") => println!("  it deploys the image {}", s(&src["image"])),
+                    Some("git") => println!("  it deploys the Git repository {}, following no branch: nothing pushed there deploys until you give an environment one (roll apps env -e <env> --branch <name>)", s(&src["url"])),
+                    _ => println!("  it deploys what you upload (roll up)"),
+                }
+                let paused: Vec<String> = v["paused"].as_array().into_iter().flatten().map(s).collect();
+                if !paused.is_empty() {
+                    println!("  paused: {}. Nothing runs until you resume one (roll apps env -e <env> --resume): it starts with this project's secrets", paused.join(", "));
+                }
+                return Ok(());
+            }
+            v
+        }
+        TransferCmd::Cancel { id } => {
+            let t = api.post(&format!("/v1/apps/transfers/{}/cancel", enc(&id)), json!({})).await?;
+            if !json_out {
+                println!("{id} cancelled");
+                return Ok(());
+            }
+            t
+        }
+        TransferCmd::List { target } => {
+            let v = match (&target.service, &target.project) {
+                (None, Some(p)) => api.get(&format!("/v1/apps/projects/{}/transfers", enc(&project_id(api, p).await?))).await?,
+                _ => {
+                    let svc = service(api, &target).await?;
+                    api.get(&format!("/v1/apps/services/{}/transfers", enc(&s(&svc["id"])))).await?
+                }
+            };
+            if !json_out {
+                for t in v.as_array().into_iter().flatten() {
+                    let by = t["by"].as_str().map(|b| format!("  by {b}")).unwrap_or_default();
+                    println!("{}  {:<9} {}  {} -> {}{by}", s(&t["id"]), s(&t["state"]), s(&t["service_name"]), s(&t["from_project"]), s(&t["to_project"]));
+                }
+                return Ok(());
+            }
+            v
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&v)?);
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -3605,6 +3968,7 @@ async fn sandbox(api: &Api, json_out: bool, cmd: SandboxCmd) -> anyhow::Result<(
 pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> {
     let out = match cmd {
         AppsCmd::Sandbox { cmd } => return sandbox(api, json_out, cmd).await,
+        AppsCmd::Transfer { cmd } => return transfer(api, json_out, cmd).await,
         AppsCmd::PrivateNetwork { target, secret, tailscale, login_server, route, remove } => {
             let svc = service(api, &target).await?;
             let path = format!("{}/private-network", env_path(&svc, &target.env));
@@ -3642,7 +4006,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 Some(p) => format!("/v1/apps/services?project={}", enc(&project_id(api, &p).await?)),
                 None => "/v1/apps/services".into(),
             };
-            let v = api.get(&path).await?;
+            let v = all_services(api, &path).await?;
             if !json_out {
                 for svc in v.as_array().into_iter().flatten() {
                     print_service(svc);
@@ -4021,10 +4385,10 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             svc
         }
-        AppsCmd::Dev { name, mut target, no_tunnels, keep_roll_credentials, command } => {
+        AppsCmd::Dev { name, mut target, no_tunnels, keep_roll_credentials, allow, command } => {
             target.service = name.or(target.service);
             let svc = service(api, &target).await?;
-            return dev(api, &svc, &target.env, no_tunnels, keep_roll_credentials, &command).await;
+            return dev(api, &svc, &target.env, no_tunnels, keep_roll_credentials, &allow, &command).await;
         }
         AppsCmd::Export { project, output, force } => {
             let project = match project {
@@ -4125,6 +4489,79 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 None => println!("{text}"),
             }
             return Ok(());
+        }
+        AppsCmd::Deploys { target, source, build_output, path: file, output, .. } if source.is_some() || build_output.is_some() => {
+            let svc = service(api, &target).await?;
+            let (dep, what) = match (source, build_output) {
+                (Some(d), _) => (d, "source"),
+                (_, Some(d)) => (d, "output"),
+                _ => unreachable!("the arm's guard"),
+            };
+            let base = format!("{}/deploys/{}/{what}", env_path(&svc, &target.env), enc(&dep));
+            let Some(file) = file else {
+                anyhow::ensure!(output.is_none(), "--out writes one file: name it with --path");
+                let v = api.get(&base).await?;
+                if !json_out {
+                    for f in v["files"].as_array().into_iter().flatten() {
+                        let link = f["link"].as_str().map(|l| format!(" -> {l}")).unwrap_or_default();
+                        println!("{:>10}  {}{link}", f["bytes"].as_u64().unwrap_or(0), s(&f["path"]));
+                    }
+                    if v["truncated"] == true {
+                        eprintln!("(more files than one answer lists)");
+                    }
+                    if let Some(n) = v["hidden"].as_u64().filter(|n| *n > 0) {
+                        eprintln!("({n} not shown: named as a secret's)");
+                    }
+                    return Ok(());
+                }
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            };
+            let v = api.get(&format!("{base}?path={}", enc(&file))).await?;
+            // The API reads text back (UTF-8, at most 1 MiB): anything else it only sizes.
+            let Some(text) = v["text"].as_str() else {
+                bail!("{file} is {} bytes and binary or over 1 MiB: roll reads back text only", v["bytes"].as_u64().unwrap_or(0));
+            };
+            match output {
+                Some(p) => {
+                    std::fs::write(&p, text).with_context(|| format!("can't write {}", p.display()))?;
+                    eprintln!("wrote {} ({} bytes)", p.display(), text.len());
+                }
+                None => print!("{text}"),
+            }
+            return Ok(());
+        }
+        AppsCmd::Checks { target, screenshot, trace, out } => {
+            let svc = service(api, &target).await?;
+            let base = env_path(&svc, &target.env);
+            if let Some(check) = &screenshot {
+                save_binary(api, &format!("{base}/checks/{}/screenshot", enc(check)), out.as_deref(), "a screenshot").await?;
+                return Ok(());
+            }
+            if let Some(check) = &trace {
+                save_binary(api, &format!("{base}/checks/{}/trace", enc(check)), out.as_deref(), "a trace").await?;
+                return Ok(());
+            }
+            anyhow::ensure!(out.is_none(), "--out goes with --screenshot or --trace");
+            let env = api.get(&base).await?;
+            let states = env["check_states"].clone();
+            if !json_out {
+                for c in states.as_array().into_iter().flatten() {
+                    let state = match c["up"].as_bool() {
+                        None => "not tried",
+                        Some(false) => "down",
+                        Some(true) if c["slow"] == true => "slow",
+                        Some(true) => "up",
+                    };
+                    let took = c["ms"].as_u64().map(|ms| format!("{ms} ms")).unwrap_or_default();
+                    let error = c["error"].as_str().map(|e| format!("  {e}")).unwrap_or_default();
+                    // A browser check's last failure is kept: say how to read it.
+                    let kept = if c["failure_at"].is_i64() { "  (a failure is kept: --screenshot, --trace)" } else { "" };
+                    println!("{:<24} {state:<10} {took:>8}{error}{kept}", s(&c["name"]));
+                }
+                return Ok(());
+            }
+            if states.is_null() { json!([]) } else { states }
         }
         AppsCmd::Slo { target } => {
             let svc = service(api, &target).await?;
@@ -4380,7 +4817,8 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             json!({ "url": url })
         }
-        AppsCmd::Deploys { target, commits: None, status, actor, search, every_env, .. } => {
+        AppsCmd::Deploys { target, commits: None, status, actor, search, every_env, path, output, .. } => {
+            anyhow::ensure!(path.is_none() && output.is_none(), "--path and --out go with --source or --build-output (--out with --sbom too)");
             let svc = service(api, &target).await?;
             let q: Vec<String> = [("status", status), ("actor", actor), ("q", search)].into_iter().filter_map(|(k, v)| v.map(|v| format!("{k}={}", enc(&v)))).collect();
             let qs = if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) };
@@ -5008,6 +5446,41 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
+        AppsCmd::Profiles { target, kind, minutes, deployment, pprof } => {
+            let svc = service(api, &target).await?;
+            let mut path = format!("{}/profiles?type={kind}&minutes={minutes}", env_path(&svc, &target.env));
+            if let Some(d) = &deployment {
+                path.push_str(&format!("&deployment={}", enc(d)));
+            }
+            if let Some(file) = &pprof {
+                let bytes = api.get_bytes(&format!("{path}&format=pprof")).await?;
+                std::fs::write(file, &bytes).with_context(|| format!("writing {}", file.display()))?;
+                let v = json!({ "to": file.display().to_string(), "bytes": bytes.len() });
+                if !json_out {
+                    println!("wrote {} ({} bytes): go tool pprof -http=: {}", file.display(), bytes.len(), file.display());
+                    return Ok(());
+                }
+                v
+            } else {
+                let v = api.get(&path).await?;
+                if !json_out {
+                    let total = v["flamegraph"]["total"].as_i64().unwrap_or(0);
+                    if v["profiles"] == 0 {
+                        println!("no {kind} profiles in the last {minutes} minutes (run.profiling on, and a profiler pushing to ROLL_PROFILE_URL)");
+                        return Ok(());
+                    }
+                    let shown = |n: i64| if kind == "cpu" { format!("{:.2} s", n as f64 / 1e9) } else { format!("{:.1} MiB", n as f64 / 1048576.0) };
+                    // CPU time is added up over the profiles; heap is their average snapshot.
+                    println!("{} profiles, {} {}{}", v["profiles"], shown(total), if kind == "cpu" { "in all" } else { "in use on average" }, if v["cut"] == true { " (the newest 600)" } else { "" });
+                    for (name, own, sub) in hottest_frames(&v["flamegraph"], 20) {
+                        let pct = |n: i64| if total > 0 { n as f64 * 100.0 / total as f64 } else { 0.0 };
+                        println!("{:>6.1}% self {:>6.1}% with callees  {}", pct(own), pct(sub), name);
+                    }
+                    return Ok(());
+                }
+                v
+            }
+        }
         AppsCmd::Purge { target, paths, tags } => {
             let svc = service(api, &target).await?;
             let mut body = serde_json::json!({});
@@ -5088,14 +5561,62 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
-        AppsCmd::Import { file, from, write } => {
+        AppsCmd::Import { from, write, app: Some(app), vars_out, force, .. } => {
+            anyhow::ensure!(from.as_deref() == Some("heroku"), "--app reads a running Heroku app: say `--from heroku --app {app}`");
+            // Before Heroku is asked anything: a file that's there is kept.
+            if let Some(f) = vars_out.as_deref().filter(|f| !force && f.symlink_metadata().is_ok()) {
+                bail!("{} is there already: name another file, or replace it with --force", f.display());
+            }
+            let procfile = std::fs::read_to_string("Procfile").ok();
+            let live = crate::heroku::read(&app, vars_out.is_some(), procfile.as_deref()).await?;
+            for n in &live.notes {
+                eprintln!("# {n}");
+            }
+            if write {
+                write_imported(&live.toml)?;
+            }
+            // Last, so a refusal above leaves no file of values behind.
+            let written: Vec<&str> = live.vars.iter().flatten().map(|(k, _)| k.as_str()).collect();
+            if let (Some(file), Some(vars)) = (&vars_out, &live.vars) {
+                let to = live.services.first().map(String::as_str).unwrap_or("<service>");
+                let mut header = format!("{app} on Heroku (roll apps import --from heroku): set them with `roll apps vars --from-file {} -s {to}`, then delete this file", file.display());
+                if !live.left_out.is_empty() {
+                    header.push_str(&format!("\n# left out (an add-on's, or Heroku's own): {}", live.left_out.join(", ")));
+                }
+                if force && file.symlink_metadata().is_ok() {
+                    std::fs::remove_file(file).with_context(|| format!("replacing {}", file.display()))?;
+                }
+                // Made new, for this user only: never written through a link someone left there.
+                crate::secrets::write_private(file, &dotenv(&header, vars, &[]))?;
+                eprintln!("wrote {} {} to {} (only you can read it){}", vars.len(), if vars.len() == 1 { "variable" } else { "variables" }, file.display(), if live.left_out.is_empty() { String::new() } else { format!("; left out: {}", live.left_out.join(", ")) });
+                for svc in &live.services {
+                    eprintln!("  roll apps vars --from-file {} -s {svc}", file.display());
+                }
+                if !git_ignores(file) {
+                    eprintln!("warning: git doesn't ignore {}: add it to .gitignore before a commit takes it", file.display());
+                }
+            }
+            if !json_out {
+                if !write {
+                    print!("{}", live.toml);
+                }
+                return Ok(());
+            }
+            json!({ "toml": live.toml, "notes": live.notes, "services": live.services, "vars_file": vars_out, "written": written, "left_out": live.left_out })
+        }
+        AppsCmd::Import { file, from, write, .. } => {
             let path = match file {
                 Some(f) => f,
                 None => {
-                    let here: Vec<PathBuf> = IMPORTABLE.iter().map(|(n, _)| PathBuf::from(n)).filter(|p| p.exists()).collect();
+                    let mut here: Vec<PathBuf> = IMPORTABLE.iter().map(|(n, _)| PathBuf::from(n)).filter(|p| p.exists()).collect();
+                    // A Procfile beside another platform's file is that platform's to read (or
+                    // a leftover): it's the import only when it's alone.
+                    if here.len() > 1 {
+                        here.retain(|p| p != Path::new("Procfile"));
+                    }
                     match here.as_slice() {
                         [one] => one.clone(),
-                        [] => bail!("no compose.yaml, render.yaml, fly.toml, railway.json or app.json here: name the file"),
+                        [] => bail!("no compose.yaml, render.yaml, fly.toml, railway.json, app.json or Procfile here: name the file"),
                         many => bail!("{} are here: name the one to import", many.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")),
                     }
                 }
@@ -5110,6 +5631,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 "render" => apps_build::imports::render_to_toml(&text)?,
                 "fly" => apps_build::imports::fly_to_toml(&text)?,
                 "railway" => apps_build::imports::railway_to_toml(&text)?,
+                "procfile" => apps_build::imports::procfile_to_toml(&text)?,
                 _ => {
                     let procfile = std::fs::read_to_string(path.with_file_name("Procfile")).ok();
                     apps_build::imports::heroku_to_toml(&text, procfile.as_deref())?
@@ -5132,13 +5654,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 eprintln!("# {n}");
             }
             if write {
-                let existing = std::fs::read_to_string("roll.toml").unwrap_or_default();
-                anyhow::ensure!(!existing.contains("[apps.") && !existing.contains("[databases."), "roll.toml declares [apps] or [databases] already: merge by hand (print without --write)");
-                let joined = if existing.trim().is_empty() { toml_text.clone() } else { format!("{}\n\n{toml_text}", existing.trim_end()) };
-                // Written only if it reads back as a project.
-                parse_project(&joined).context("the joined roll.toml wouldn't parse; print without --write and merge by hand")?;
-                std::fs::write("roll.toml", joined)?;
-                eprintln!("wrote roll.toml: `roll up --all --dry-run` shows what it would do");
+                write_imported(&toml_text)?;
                 return Ok(());
             }
             if !json_out {
@@ -5366,16 +5882,31 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 v
             }
         }
-        AppsCmd::Notifications { target, add, kind, region, events, only_env, only_service, previews, every_env, every_service, remove, test, edit, deliveries, redeliver, email, escalate_after, escalate_to, no_escalate } => {
-            if add.is_none() && edit.is_none() && !email && (events.is_some() || !only_env.is_empty() || !only_service.is_empty() || previews.is_some() || escalate_after.is_some()) {
-                bail!("--events, --only-env, --only-service, --previews and --escalate-after go with --add, --email or --edit");
+        AppsCmd::Notifications { target, chat, channel, add, kind, region, events, only_env, only_service, previews, every_env, every_service, remove, test, edit, deliveries, redeliver, email, escalate_after, escalate_to, no_escalate } => {
+            if add.is_none() && edit.is_none() && !email && chat.is_none() && (events.is_some() || !only_env.is_empty() || !only_service.is_empty() || previews.is_some() || escalate_after.is_some()) {
+                bail!("--events, --only-env, --only-service, --previews and --escalate-after go with --add, --chat, --email or --edit");
             }
             let escalate = escalate_after.zip(escalate_to).map(|(after_min, to)| json!({ "after_min": after_min, "to": to }));
             let (add, kind) = if email { (Some(String::new()), "email".to_string()) } else { (add, kind) };
             let svc = service(api, &target).await?;
             let path = format!("/v1/apps/projects/{}/notifications", enc(&s(&svc["project"])));
             let events: Option<Vec<String>> = events.map(|e| e.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
-            if let Some(id) = edit {
+            if let Some(install) = chat {
+                let mut body = json!({ "install": install, "channel": channel, "environments": only_env, "services": only_service, "previews": previews.unwrap_or(false) });
+                if let Some(e) = events {
+                    body["events"] = json!(e);
+                }
+                if let Some(e) = escalate {
+                    body["escalate"] = e;
+                }
+                let t = api.post(&format!("/v1/apps/projects/{}/chat", enc(&s(&svc["project"]))), body).await?;
+                if !json_out {
+                    println!("{}  {} {}  events {}", s(&t["id"]), s(&t["kind"]), s(&t["host"]), t["events"]);
+                    eprintln!("a press there acts as the person who pressed: each links their roll account once, from the link roll gives them in chat");
+                    return Ok(());
+                }
+                t
+            } else if let Some(id) = edit {
                 let mut body = serde_json::Map::new();
                 if let Some(e) = events {
                     body.insert("events".into(), json!(e));
@@ -5628,7 +6159,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             eprintln!("{} MiB of {deployment}'s image", n >> 20);
             return Ok(());
         }
-        AppsCmd::Alerts { target, ack } => {
+        AppsCmd::Alerts { target, ack, closed, all, before, limit } => {
             let svc = service(api, &target).await?;
             let path = format!("/v1/apps/projects/{}/alerts", enc(&s(&svc["project"])));
             let when = |v: &Value| v.as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or_default();
@@ -5640,15 +6171,28 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 }
                 a
             } else {
-                let v = api.get(&path).await?;
+                let state = if all { "all" } else if closed { "closed" } else { "open" };
+                let q: Vec<String> = [(state != "open").then(|| format!("state={state}")), before.map(|b| format!("before={b}")), limit.map(|l| format!("limit={l}"))].into_iter().flatten().collect();
+                let v = api.get(&if q.is_empty() { path } else { format!("{path}?{}", q.join("&")) }).await?;
                 if !json_out {
-                    for a in v.as_array().into_iter().flatten() {
-                        let state = match a["acked"]["by"].as_str() {
-                            Some(by) => format!("acked by {by}"),
-                            None if a["escalated_at"].is_i64() => "escalated".into(),
-                            None => "open".into(),
+                    let rows = v.as_array().cloned().unwrap_or_default();
+                    for a in &rows {
+                        let acked = a["acked"]["by"].as_str();
+                        let state = match (a["closed_at"].as_i64(), a["opened_at"].as_i64()) {
+                            // A closed one: how long it lasted, and who had acknowledged it.
+                            (Some(end), Some(start)) => format!("closed after {}{}", lasted(end - start), acked.map(|by| format!(", acked by {by}")).unwrap_or_default()),
+                            _ => match acked {
+                                Some(by) => format!("acked by {by}"),
+                                None if a["escalated_at"].is_i64() => "escalated".into(),
+                                None => "open".into(),
+                            },
                         };
                         println!("{}  {}  {:<16} {}  {}", s(&a["id"]), when(&a["opened_at"]), state, s(&a["kind"]), s(&a["about"]));
+                    }
+                    // A full page may have more behind it: say how to read on.
+                    if let Some(last) = rows.last().and_then(|a| a["seq"].as_i64()).filter(|_| rows.len() as u32 >= limit.unwrap_or(100).clamp(1, 100)) {
+                        let which = if all { " --all" } else if closed { " --closed" } else { "" };
+                        eprintln!("older: roll apps alerts{which} --before {last}");
                     }
                     return Ok(());
                 }
@@ -6157,33 +6701,24 @@ fn secret_from_stdin(what: &str) -> anyhow::Result<String> {
 
 /// `roll apps dev`: `command` run here with environment `env`'s values (the reveal route's) in
 /// its environment only, never a file, argv or a log; a tunnel to each linked service a value
-/// names, unless `no_tunnels`; Ctrl-C passed on, and its exit roll's.
-async fn dev(api: &Api, svc: &Value, env: &str, no_tunnels: bool, keep_roll_credentials: bool, command: &[String]) -> anyhow::Result<()> {
+/// names, unless `no_tunnels`; Ctrl-C passed on, and its exit roll's. A name that steers this
+/// machine's programs is left out unless `allow` names it.
+async fn dev(api: &Api, svc: &Value, env: &str, no_tunnels: bool, keep_roll_credentials: bool, allow: &[String], command: &[String]) -> anyhow::Result<()> {
     let base = env_path(svc, env);
     let (values, listed) = (api.get(&format!("{base}/variables/values")).await?, api.get(&format!("{base}/variables")).await?);
-    // Names that steer this machine's own programs (a loader, a shell, a runtime's flags): an
-    // environment's variables are anyone-who-can-write-them's, so they're never set here.
-    let steering = |k: &str| {
-        ["PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "BASH_ENV", "ENV", "IFS", "SHELLOPTS", "BASHOPTS", "PS4", "PROMPT_COMMAND", "NODE_OPTIONS", "NODE_PATH", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "HOME", "SHELL", "EDITOR", "COMSPEC", "PATHEXT"].contains(&k) || k.starts_with("DYLD_")
-    };
     // `PORT`, `ROLL_*` and roll's own (`WEB_CONCURRENCY`, `OTEL_*`, an agent's
     // `JAVA_TOOL_OPTIONS`) are the instance's, wrong on this machine.
     let roll_made: Vec<String> = listed["vars"].as_array().into_iter().flatten().filter(|v| v["source"] == "roll").map(|v| s(&v["name"])).collect();
-    let (mut vars, mut left_out) = (Vec::new(), Vec::new());
+    let mut vars = Vec::new();
     for (k, v) in values.as_object().into_iter().flatten() {
         let Some(v) = v.as_str() else { continue };
-        if k == "PORT" || k.starts_with("ROLL_") || roll_made.contains(k) {
-            continue;
-        }
-        if steering(k) {
-            left_out.push(k.clone());
+        // In any case: on Windows `port` is `PORT`.
+        if k.eq_ignore_ascii_case("PORT") || k.to_ascii_uppercase().starts_with("ROLL_") || roll_made.contains(k) {
             continue;
         }
         vars.push((k.clone(), v.to_string()));
     }
-    if !left_out.is_empty() {
-        eprintln!("not set here (they'd steer this machine's programs): {}", left_out.join(", "));
-    }
+    crate::sys::without_steering(&mut vars, |(k, _)| Some(k.as_str()), allow);
     let sealed: Vec<String> = listed["vars"].as_array().into_iter().flatten().filter(|v| v["sealed"] == true).map(|v| s(&v["name"])).collect();
     if !sealed.is_empty() {
         eprintln!("not set here (sealed, never shown again): {}", sealed.join(", "));
@@ -6365,6 +6900,7 @@ mod tests {
         use std::path::Path;
         assert_eq!(super::import_kind(Path::new("deploy/render.yaml")), Some("render"));
         assert_eq!(super::import_kind(Path::new("app.json")), Some("heroku"));
+        assert_eq!(super::import_kind(Path::new("Procfile")), Some("procfile"));
         assert_eq!(super::import_kind(Path::new("package.json")), None);
         assert_eq!(super::metric_alert("queue_depth>1000 for 5m sum").unwrap(), serde_json::json!({ "name": "queue_depth", "above": 1000.0, "minutes": 5, "sum": true }));
         assert_eq!(super::metric_alert("workers<1").unwrap(), serde_json::json!({ "name": "workers", "below": 1.0 }));

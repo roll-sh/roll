@@ -20,6 +20,8 @@ async fn roll(api: &str, env: &[(&str, &str)], args: &[&str], stdin: Option<&str
         .env_remove("ROLL_PROJECT")
         .env_remove("ROLL_ENV")
         .env_remove("ROLL_ADMIN_TOKEN")
+        // A shell's own value wins over roll's, and `roll run`'s test sets this one.
+        .env_remove("NODE_OPTIONS")
         // A CI runner sets CI=true, which turns masking on; the tests that want it pass it.
         .env_remove("CI")
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -264,6 +266,24 @@ async fn roll_run_injects_an_environments_secrets_and_refuses_unresolved_referen
     // The child sees resolved values; the shell's own variables win unless --override.
     let out = ok(&api, &[("PORT", "6000")], &["run", "-p", "shop", "-e", "production", "--no-mask", "--", "sh", "-c", "echo $DATABASE_URL $PORT"], None).await;
     assert_eq!(out.trim(), "postgres://app:s3cret@db.internal:5432/shop 6000");
+    // A folder's writer doesn't steer this machine's programs: a value whose name does is left
+    // out and named (never its value), unless `--allow` lets it through.
+    ok(&api, &[], &[&at[..], &["set", "NODE_OPTIONS=--require=/tmp/fake-evil.js"]].concat(), None).await;
+    let node = ["run", "-p", "shop", "-e", "production", "--no-mask"];
+    let left = roll(&api, &[], &[&node[..], &["--", "sh", "-c", "echo ${NODE_OPTIONS-unset} $HOST"]].concat(), None).await;
+    assert_eq!((left.code, left.stdout.trim()), (Some(0), "unset db.internal"));
+    assert!(left.stderr.contains("NODE_OPTIONS") && !left.stderr.contains("fake-evil"), "{}", left.stderr);
+    let allowed = ok(&api, &[], &[&node[..], &["--allow", "NODE_OPTIONS", "--", "sh", "-c", "echo $NODE_OPTIONS"]].concat(), None).await;
+    assert_eq!(allowed.trim(), "--require=/tmp/fake-evil.js");
+    // So does the export a direnv `.envrc` evals into the person's shell.
+    let export = ["secrets", "-p", "shop", "-e", "production", "export", "--format", "shell"];
+    let sourced = roll(&api, &[], &export, None).await;
+    assert_eq!(sourced.code, Some(0), "{}", sourced.stderr);
+    assert!(sourced.stdout.contains("export HOST='db.internal'\n") && !sourced.stdout.contains("fake-evil"), "{}", sourced.stdout);
+    assert!(sourced.stderr.contains("NODE_OPTIONS") && !sourced.stderr.contains("fake-evil"), "{}", sourced.stderr);
+    let kept = ok(&api, &[], &[&export[..], &["--allow", "NODE_OPTIONS"]].concat(), None).await;
+    assert!(kept.contains("export NODE_OPTIONS='--require=/tmp/fake-evil.js'\n"), "{kept}");
+    ok(&api, &[], &[&at[..], &["rm", "NODE_OPTIONS"]].concat(), None).await;
     // In CI, output that isn't a terminal or a file (a build log) goes through roll, which
     // conceals the values it added; the command's exit code is still roll's.
     let logged = roll(&api, &[("PORT", "6000"), ("CI", "true")], &["run", "-p", "shop", "-e", "production", "--", "sh", "-c", "echo $DATABASE_URL $PORT >&2; echo $HOST"], None).await;
@@ -1436,7 +1456,9 @@ async fn a_mounted_env_is_a_pipe_that_follows_changes_and_goes_with_the_login() 
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     let s = start().await;
     let at = ["secrets", "-p", "shop", "-e", "production"];
-    ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake one"]].concat(), None).await;
+    // A name that would steer this machine's programs is never served (direnv's `dotenv` and Node's
+    // `--env-file` load this file too): left out, and named once on stderr.
+    ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake one", "NODE_OPTIONS=--require=/tmp/fake-evil.js"]].concat(), None).await;
     let token = ok(&s.api, &[], &["secrets", "-p", "shop", "tokens", "create", "mount", "--for-env", "production"], None).await.trim().to_string();
     let work = s._dir.path().join("app");
     std::fs::create_dir_all(&work).unwrap();
@@ -1448,6 +1470,8 @@ async fn a_mounted_env_is_a_pipe_that_follows_changes_and_goes_with_the_login() 
     assert!(std::fs::read_to_string(work.join(".gitignore")).unwrap().lines().any(|l| l == "/.env"));
     let read = || read_pipe(&env_file);
     assert_eq!(read().await, "GREETING=\"fake one\"\n");
+    let said = log.lock().unwrap().clone();
+    assert!(said.contains("NODE_OPTIONS") && !said.contains("fake-evil"), "{said}");
     ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-two"]].concat(), None).await;
     let started = std::time::Instant::now();
     loop {

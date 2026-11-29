@@ -1,5 +1,6 @@
 //! Notifications (docs/apps/README.md, "Notifications"): a project's events go to its targets, a
-//! webhook (JSON, signed with HMAC-SHA256), a Slack or a Discord incoming webhook, or email to the
+//! webhook (JSON, signed with HMAC-SHA256), a Slack or a Discord incoming webhook, a card through
+//! one of roll code's chat installs ([`crate::chat`]), or email to the
 //! project's owner (on by default: a project's first service adds it, once; Render's and Vercel's).
 //! Email only ever goes to the owner's own account address ([`crate::integrations::Mailbox`]),
 //! never to one a caller names, so no tenant can make roll mail a stranger.
@@ -12,12 +13,12 @@
 //! redirects, a timeout), HTTPS only, and what an answer says is read bounded.
 
 use crate::model::{Alert, Delivery, Escalation, Event, NotifyTarget};
-use crate::{Apps, Error, Result};
+use crate::{Apps, Code, Error, Result};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// What a target can ask for; a new one gets the two that need someone.
-pub const EVENTS: [&str; 44] = [
+pub const EVENTS: [&str; 45] = [
     "deploy.started",
     "deploy.failed",
     "deploy.base_updated",
@@ -62,6 +63,9 @@ pub const EVENTS: [&str; 44] = [
     "instance.crashed",
     // Someone acknowledged an open alert (not by default; never an on-call page).
     "alert.acked",
+    // A rotated link's old credential still not revoked after an hour of tries (not by default;
+    // roll keeps trying).
+    "link.revoke_failed",
     // Who signed in to a gated environment, and who was turned away (for a SIEM; not by default).
     "visit.admitted",
     "visit.denied",
@@ -86,11 +90,11 @@ fn wants(events: &[String], kind: &str, data: &Value, oncall: bool) -> bool {
 /// that goes live for a failed one): what's listed, acknowledged and escalated.
 pub const ALERT_KINDS: [&str; 13] = ["check.down", "heartbeat.missed", "deploy.failed", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "alert.slo", "alert.anomaly"];
 
-/// Open alerts listed at most.
+/// Alerts listed at most, a page.
 const MAX_ALERTS: usize = 100;
 
 /// Targets per project.
-const MAX_TARGETS: usize = 20;
+pub(crate) const MAX_TARGETS: usize = 20;
 /// After the first try: the waits before the next ones.
 const RETRY_S: [i64; 5] = [30, 120, 600, 1800, 3600];
 
@@ -99,10 +103,12 @@ impl Apps {
     /// answer this once.
     pub async fn add_target(self: &Arc<Self>, project: &str, body: Value) -> Result<Value> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["kind", "url", "events", "environments", "services", "previews", "routing_key", "api_key", "region", "escalate"].contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["kind", "url", "events", "environments", "services", "previews", "routing_key", "api_key", "region", "escalate"])?;
         let kind = o.get("kind").and_then(Value::as_str).unwrap_or("webhook").to_string();
+        // Who administers the install decides that: its own route asks them.
+        if kind == "chat" {
+            return Err(Error::BadRequest("a chat target is made with POST …/projects/{project}/chat (an install and a channel)".into()));
+        }
         // An on-call service's key: the target's secret, sealed, never shown again.
         let mut key = None;
         let (url, host) = if kind == "pagerduty" || kind == "opsgenie" {
@@ -152,7 +158,7 @@ impl Apps {
         }
         let pp = p.clone();
         if self.db(move |s| s.targets(&pp)).await?.len() >= MAX_TARGETS {
-            return Err(Error::Conflict(format!("a project has at most {MAX_TARGETS} notification targets")));
+            return Err(Error::Refused(Code::LimitReached, format!("a project has at most {MAX_TARGETS} notification targets")));
         }
         let secret = (kind == "webhook").then(|| format!("whsec_{}", crate::model::random(32)));
         let (k, u, s2, ev) = (kind.clone(), url.clone(), secret.clone().or(key), events.clone());
@@ -181,7 +187,7 @@ impl Apps {
 
     /// A target's events and filters from a body: what's absent is `current`'s (an edit), else
     /// the defaults (a new one). A service by its name or id, kept by id; only the project's.
-    async fn target_fields(self: &Arc<Self>, project: &str, o: &serde_json::Map<String, Value>, current: Option<&NotifyTarget>) -> Result<(Vec<String>, crate::store::TargetFilters)> {
+    pub(crate) async fn target_fields(self: &Arc<Self>, project: &str, o: &serde_json::Map<String, Value>, current: Option<&NotifyTarget>) -> Result<(Vec<String>, crate::store::TargetFilters)> {
         let events: Vec<String> = match o.get("events") {
             // Absent: what it had (an edit) or the defaults (a new one); null: the defaults, as POST's.
             None => current.map_or_else(|| DEFAULT_EVENTS.map(String::from).to_vec(), |c| c.events.clone()),
@@ -485,10 +491,20 @@ impl Apps {
         }
     }
 
-    /// `GET …/projects/{project}/alerts`: its open alerts, newest first.
-    pub async fn alerts(self: &Arc<Self>, project: &str) -> Result<Vec<Alert>> {
+    /// `GET …/projects/{project}/alerts?state=&before=&limit=`: its alerts in `state` (open
+    /// ones unless asked), newest first, a page of at most `limit` (1–100, 100 unless given)
+    /// opened before the event `before`.
+    pub async fn alerts(self: &Arc<Self>, project: &str, state: crate::store::AlertState, before: Option<i64>, limit: Option<usize>) -> Result<Vec<Alert>> {
         let p = project.to_string();
-        self.db(move |s| s.open_alerts(&p, MAX_ALERTS)).await
+        let limit = limit.unwrap_or(MAX_ALERTS).clamp(1, MAX_ALERTS);
+        self.db(move |s| s.alerts(&p, state, before, limit)).await
+    }
+
+    /// `GET …/projects/{project}/alerts/{id}`: one of its alerts, open or closed (30 days after
+    /// it closed, a 404, as another project's is).
+    pub async fn alert(self: &Arc<Self>, project: &str, id: &str) -> Result<Alert> {
+        let (p, i) = (project.to_string(), id.to_string());
+        self.db(move |s| s.alert(&p, &i)).await
     }
 
     /// `POST …/projects/{project}/alerts/{id}/ack`: idempotent (who acknowledged first stays);
@@ -535,7 +551,7 @@ impl Apps {
             if let Some(e) = self.db(move |s| s.event(seq)).await?
                 && self.later_with_key(&e, false).await
             {
-                return Err(Error::Conflict("a later event of this alert went out since: sent again, this one would undo it (open a resolved incident or close an open one)".into()));
+                return Err(Error::Refused(Code::Stale, "a later event of this alert went out since: sent again, this one would undo it (open a resolved incident or close an open one)".into()));
             }
         }
         let (ti, di) = (target.to_string(), id.to_string());
@@ -836,6 +852,11 @@ impl Apps {
         }
         if t.kind == "pagerduty" || t.kind == "opsgenie" {
             return self.send_oncall(t, url, secret.unwrap_or(""), e, title, text, link.as_deref()).await;
+        }
+        // A card through one of roll code's chat installs, with buttons where a person can act.
+        if t.kind == "chat" {
+            let links: Vec<(&str, &str)> = [("Open in roll", link.as_deref()), ("Acknowledge", ack.as_deref())].into_iter().filter_map(|(l, u)| u.map(|u| (l, u))).collect();
+            return self.send_chat(t, url, e, title, text, &links).await;
         }
         let body = match t.kind.as_str() {
             // Slack reads `<…>` as links and mentions (`<!channel>`) and `&` as an entity start:
