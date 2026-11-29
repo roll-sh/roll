@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -45,10 +46,16 @@ type appServiceModel struct {
 	MinInstances types.Int64  `tfsdk:"min_instances"`
 	MaxInstances types.Int64  `tfsdk:"max_instances"`
 	MemoryMB     types.Int64  `tfsdk:"memory_mb"`
+	Schedule     types.String `tfsdk:"schedule"`
+	Run          types.String `tfsdk:"run"`
+	Build        types.String `tfsdk:"build"`
 	URL          types.String `tfsdk:"url"`
 	GitUsername  types.String `tfsdk:"git_username"`
 	GitToken     types.String `tfsdk:"git_token"`
 }
+
+// The run settings with an attribute of their own: `run` refuses them, so each has one place.
+var appRunAttributes = map[string]string{"type": "type", "port": "port", "start": "start", "min_instances": "min_instances", "max_instances": "max_instances", "memory_mb": "memory_mb"}
 
 // The API's service, as much of it as the resource keeps.
 type appServiceAnswer struct {
@@ -66,6 +73,7 @@ type appServiceAnswer struct {
 		Type         string `json:"type"`
 		Port         *int64 `json:"port"`
 		Start        string `json:"start"`
+		Schedule     string `json:"schedule"`
 		MinInstances int64  `json:"min_instances"`
 		MaxInstances int64  `json:"max_instances"`
 		MemoryMB     int64  `json:"memory_mb"`
@@ -77,6 +85,24 @@ type appServiceAnswer struct {
 	GitLogin *struct {
 		Username string `json:"username"`
 	} `json:"git_login"`
+	// Its whole run and build settings as answered, for `run` and `build` to be read against.
+	run, build json.RawMessage
+}
+
+func (s *appServiceAnswer) UnmarshalJSON(b []byte) error {
+	type fields appServiceAnswer
+	var raw struct {
+		Run   json.RawMessage `json:"run"`
+		Build json.RawMessage `json:"build"`
+	}
+	if err := json.Unmarshal(b, (*fields)(s)); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	s.run, s.build = raw.Run, raw.Build
+	return nil
 }
 
 func newAppServiceResource() resource.Resource { return &appServiceResource{} }
@@ -106,9 +132,15 @@ func (r *appServiceResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"min_instances": schema.Int64Attribute{Optional: true, Computed: true, PlanModifiers: keepInt, Description: "0 sleeps when idle."},
 			"max_instances": schema.Int64Attribute{Optional: true, Computed: true, PlanModifiers: keepInt},
 			"memory_mb":     schema.Int64Attribute{Optional: true, Computed: true, PlanModifiers: keepInt},
-			"url":           schema.StringAttribute{Computed: true, PlanModifiers: keep, Description: "Production's URL."},
-			"git_username":  schema.StringAttribute{Optional: true, Description: "With git_url: a private repository's login (a deploy token's user, say)."},
-			"git_token":     schema.StringAttribute{Optional: true, Sensitive: true, Description: "With git_username: its token or app password. Sealed by roll, sent only to the URL's host, never read back."},
+			"schedule":      schema.StringAttribute{Optional: true, Description: "A cron service's schedule: five fields, UTC unless `run` sets `timezone`. Or leave it out and set it in `run`."},
+			"run": schema.StringAttribute{Optional: true, PlanModifiers: []planmodifier.String{sameJSONText{}}, Description: "Any other run setting, as JSON (`jsonencode({...})`; docs/apps/http-api.md's `Run`): `cpu`, `health_path`, `pre_deploy`, `volume`, `schedules`, `rollout`… " +
+				"Compared by meaning, so key order and spacing make no change. Only the keys it names are read back: one changed elsewhere shows as a change, and roll's defaults for the rest never do. " +
+				"A key taken out, or set to null, goes back to its default. Not `type`, `port`, `start`, `min_instances`, `max_instances` or `memory_mb`: those are attributes."},
+			"build": schema.StringAttribute{Optional: true, PlanModifiers: []planmodifier.String{sameJSONText{}}, Description: "Its build settings, as JSON (`jsonencode({...})`; docs/apps/http-api.md's `Build`): `builder`, `dockerfile`, `install`, `build`, `watch`, `packages`, `timeout_s`, `size`… " +
+				"Compared, read back and reset as `run` is."},
+			"url":          schema.StringAttribute{Computed: true, PlanModifiers: keep, Description: "Production's URL."},
+			"git_username": schema.StringAttribute{Optional: true, Description: "With git_url: a private repository's login (a deploy token's user, say)."},
+			"git_token":    schema.StringAttribute{Optional: true, Sensitive: true, Description: "With git_username: its token or app password. Sealed by roll, sent only to the URL's host, never read back."},
 		},
 	}
 }
@@ -117,6 +149,20 @@ func (r *appServiceResource) Configure(_ context.Context, req resource.Configure
 	if c, ok := req.ProviderData.(*client); ok {
 		r.c = c
 	}
+}
+
+// ValidateConfig: `run` and `build` are JSON objects, and a run setting has one place.
+func (r *appServiceResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var m appServiceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	run := checkJSONObject(&resp.Diagnostics, "run", m.Run, appRunAttributes)
+	if _, both := run["schedule"]; both && !m.Schedule.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("schedule"), "schedule", "set it here or in run, not both")
+	}
+	checkJSONObject(&resp.Diagnostics, "build", m.Build, nil)
 }
 
 func given(v types.String) bool { return !v.IsNull() && !v.IsUnknown() && v.ValueString() != "" }
@@ -159,20 +205,44 @@ func (m *appServiceModel) gitLogin() map[string]any {
 	return map[string]any{"username": m.GitUsername.ValueString(), "password": m.GitToken.ValueString()}
 }
 
-func (m *appServiceModel) run() map[string]any {
+// run is the body's run settings: the attributes, then `run`'s own keys. On a change (`prior`
+// the state) a start command, a schedule or a key of `run` that's gone is null: its default.
+func (m *appServiceModel) run(prior *appServiceModel) map[string]any {
 	run := map[string]any{"type": m.Type.ValueString()}
 	if givenInt(m.Port) {
 		run["port"] = m.Port.ValueInt64()
 	}
-	if given(m.Start) {
-		run["start"] = m.Start.ValueString()
+	for k, v := range map[string]types.String{"start": m.Start, "schedule": m.Schedule} {
+		if given(v) {
+			run[k] = v.ValueString()
+		} else if prior != nil {
+			run[k] = nil
+		}
 	}
 	for k, v := range map[string]types.Int64{"min_instances": m.MinInstances, "max_instances": m.MaxInstances, "memory_mb": m.MemoryMB} {
 		if givenInt(v) {
 			run[k] = v.ValueInt64()
 		}
 	}
+	before := types.StringNull()
+	if prior != nil {
+		before = prior.Run
+	}
+	patchJSON(run, m.Run, before)
 	return run
+}
+
+// body adds the run and build settings to a create's or a change's body.
+func (m *appServiceModel) body(body map[string]any, prior *appServiceModel) map[string]any {
+	body["run"] = m.run(prior)
+	build, before := map[string]any{}, types.StringNull()
+	if prior != nil {
+		before = prior.Build
+	}
+	if patchJSON(build, m.Build, before); len(build) > 0 {
+		body["build"] = build
+	}
+	return body
 }
 
 func optional(v string) types.String {
@@ -194,6 +264,13 @@ func (m *appServiceModel) fill(s *appServiceAnswer) {
 	m.MinInstances, m.MaxInstances, m.MemoryMB = types.Int64Value(s.Run.MinInstances), types.Int64Value(s.Run.MaxInstances), types.Int64Value(s.Run.MemoryMB)
 	m.Image, m.Repo, m.GitURL, m.Root = optional(s.Source.Image), optional(s.Source.Repo), optional(s.Source.URL), optional(s.Source.Root)
 	m.Start = optional(s.Run.Start)
+	// A schedule set in `run` is read back there, not here.
+	m.Schedule = optional(s.Run.Schedule)
+	if run, _ := jsonObject(m.Run); run != nil {
+		if _, there := run["schedule"]; there {
+			m.Schedule = types.StringNull()
+		}
+	}
 	// A login removed elsewhere shows as a change (its token is never read back: the state's stays).
 	if s.GitLogin != nil {
 		m.GitUsername = types.StringValue(s.GitLogin.Username)
@@ -219,7 +296,7 @@ func (r *appServiceResource) Create(ctx context.Context, req resource.CreateRequ
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	body := map[string]any{"project": p, "name": m.Name.ValueString(), "source": m.source(), "run": m.run()}
+	body := m.body(map[string]any{"project": p, "name": m.Name.ValueString(), "source": m.source()}, nil)
 	if login := m.gitLogin(); login != nil {
 		body["git_login"] = login
 	}
@@ -253,6 +330,7 @@ func (r *appServiceResource) Read(ctx context.Context, req resource.ReadRequest,
 	if m.Type.ValueString() == "" {
 		m.Type = types.StringValue("web")
 	}
+	m.Run, m.Build = readBackJSON(m.Run, s.run), readBackJSON(m.Build, s.build)
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
 
@@ -265,7 +343,7 @@ func (r *appServiceResource) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 	var s appServiceAnswer
-	body := map[string]any{"name": m.Name.ValueString(), "source": m.source(), "run": m.run()}
+	body := m.body(map[string]any{"name": m.Name.ValueString(), "source": m.source()}, &prior)
 	if err := r.c.call(ctx, http.MethodPatch, appService(prior.ID.ValueString()), body, &s); err != nil {
 		resp.Diagnostics.AddError("updating the service", err.Error())
 		return
@@ -301,6 +379,8 @@ func (r *appServiceResource) Delete(ctx context.Context, req resource.DeleteRequ
 	}
 }
 
+// ImportState takes its id. `run` and `build` come in unset (nothing says which keys are the
+// configuration's): the first apply after it sends the configuration's.
 func (r *appServiceResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
 }
