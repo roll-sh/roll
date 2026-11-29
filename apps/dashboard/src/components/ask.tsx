@@ -1,7 +1,8 @@
 import { HorizonMark } from "@roll/brand";
-import { ArrowUp, Check } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowUp, Check, CornerDownLeft } from "lucide-react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { answerFor, suggestions } from "@/lib/ask";
+import type { Jump } from "@/lib/jump";
 import { useMarkState } from "./mark-state";
 
 type Phase = "idle" | "thinking" | "answering" | "done";
@@ -74,11 +75,21 @@ export function useAsk() {
   return { phase, question, steps, step, text, ask, reset };
 }
 
-export function AskPanel({ autoFocus = false }: { autoFocus?: boolean }) {
+/**
+ * Ask roll; in the dashboard's ⌘K palette, also go places: `jumps` lists the places a query names
+ * (lib/jump.ts), ↑ ↓ pick one, Enter opens it, and the last row asks roll instead.
+ */
+export function AskPanel({ autoFocus = false, jumps, onJump }: { autoFocus?: boolean; jumps?: (query: string) => Jump[]; onJump?: (href: string) => void }) {
   const { state } = useMarkState();
   const { phase, question, steps, step, text, ask, reset } = useAsk();
   const [value, setValue] = useState("");
+  const [active, setActive] = useState(0);
+  const list = useId();
   const busy = phase === "thinking" || phase === "answering";
+  const found = jumps && phase === "idle" ? jumps(value) : [];
+  // The places, then "Ask roll" as the last row.
+  const rows = found.length ? found.length + 1 : 0;
+  const pick = Math.min(active, Math.max(rows - 1, 0));
 
   const submit = (q: string) => {
     if (busy) return;
@@ -91,7 +102,8 @@ export function AskPanel({ autoFocus = false }: { autoFocus?: boolean }) {
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          submit(value);
+          if (pick < found.length) onJump?.(found[pick].href);
+          else submit(value);
         }}
         className="flex items-center gap-3 rounded-2xl border border-line-2 bg-panel/80 py-2 pr-2 pl-3 shadow-[0_8px_40px_-12px_rgba(0,0,0,0.6)] backdrop-blur focus-within:border-subtle"
       >
@@ -99,8 +111,17 @@ export function AskPanel({ autoFocus = false }: { autoFocus?: boolean }) {
         <input
           autoFocus={autoFocus}
           value={value}
-          onChange={(e) => setValue(e.target.value)}
-          placeholder={busy ? "roll is thinking…" : "Ask roll anything about your infrastructure"}
+          onChange={(e) => {
+            setValue(e.target.value);
+            setActive(0);
+          }}
+          onKeyDown={(e) => {
+            if (!rows || (e.key !== "ArrowDown" && e.key !== "ArrowUp")) return;
+            e.preventDefault();
+            setActive((pick + (e.key === "ArrowDown" ? 1 : rows - 1)) % rows);
+          }}
+          {...(jumps ? { role: "combobox", "aria-expanded": rows > 0, "aria-controls": list, "aria-activedescendant": rows ? `${list}-${pick}` : undefined, "aria-label": "Go to or ask" } : {})}
+          placeholder={busy ? "roll is thinking…" : jumps ? "Go to a project or resource, or ask roll" : "Ask roll anything about your infrastructure"}
           disabled={busy}
           className="min-w-0 flex-1 bg-transparent text-[15px] outline-none placeholder:text-subtle disabled:opacity-60"
         />
@@ -114,7 +135,28 @@ export function AskPanel({ autoFocus = false }: { autoFocus?: boolean }) {
         </button>
       </form>
 
-      {phase === "idle" ? (
+      {rows > 0 ? (
+        <ul id={list} role="listbox" aria-label="Places" className="rise mt-3 rounded-2xl border border-line bg-panel/80 p-1.5 text-left backdrop-blur">
+          {[...found.map((j) => ({ key: j.id, label: j.label, hint: j.hint, go: () => onJump?.(j.href) })), { key: "ask", label: `Ask roll “${value.trim()}”`, hint: "", go: () => submit(value) }].map((r, i) => (
+            <li
+              key={r.key}
+              id={`${list}-${i}`}
+              role="option"
+              aria-selected={i === pick}
+              onMouseEnter={() => setActive(i)}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={r.go}
+              className={`flex cursor-pointer items-center justify-between gap-3 rounded-lg px-3 py-2 text-[13.5px] ${i === pick ? "bg-fg/[0.06] text-fg" : "text-muted"}`}
+            >
+              <span className="min-w-0 truncate">{r.label}</span>
+              <span className="flex shrink-0 items-center gap-2 text-[12px] text-subtle">
+                {r.hint}
+                {i === pick && <CornerDownLeft className="size-3.5" aria-hidden />}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : phase === "idle" ? (
         <div className="mt-3 flex flex-wrap justify-center gap-2">
           {suggestions.map((s) => (
             <button

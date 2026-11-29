@@ -255,6 +255,9 @@ impl Secrets {
         if !(5..=30 * 24 * 60).contains(&ttl) || !(1..=10).contains(&answers) {
             return Err(Error::BadRequest("ttl_minutes is 5–43200 (30 days) and answers 1–10".into()));
         }
+        // Answered later as whoever asked, as they are then (`maker_caller`): an admin's session
+        // as its person, never the operator account.
+        let by = caller.did().to_string();
         let dek = self.project(project)?;
         let now = self.db.now_ms()?;
         let id = names::new_id("vrq", 24);
@@ -271,7 +274,7 @@ impl Secrets {
             c.execute(
                 "INSERT INTO value_requests (id, project_id, env_id, path, keys, note, public_key, seal_key, answers_left, created_by, created_at, expires_at, answered_at, cancelled_at, outcome, token_hash)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)",
-                params![id, project, env.id, path, json(&keys), n.note, public_key, sealed, answers, caller.principal, now, expires_at, token_hash(&token)],
+                params![id, project, env.id, path, json(&keys), n.note, public_key, sealed, answers, by, now, expires_at, token_hash(&token)],
             )?;
             let note = if n.note.is_empty() { String::new() } else { format!(": {}", n.note) };
             let event = crate::events::Event::new(crate::events::Kind::RequestPending, serde_json::json!({ "request": id, "type": "value", "expires_at": expires_at }));
@@ -287,7 +290,7 @@ impl Secrets {
             keys,
             note: n.note,
             answers_left: answers,
-            created_by: caller.principal.clone(),
+            created_by: by,
             created_at: now,
             expires_at,
             answered_at: None,
@@ -323,7 +326,7 @@ impl Secrets {
                 .optional()?;
             let r = found.ok_or_else(|| Error::NotFound(format!("no secret request {id}")))?;
             let admin = if r.environment.is_empty() { caller.allows(Action::Admin, &Scope::project(project)) } else { caller.allows(Action::Admin, &Scope::at(project, &r.environment, &r.path)) };
-            if r.created_by != caller.principal && !admin {
+            if r.created_by != caller.did() && !admin {
                 return Err(Error::Forbidden("only whoever asked, or an admin, cancels a secret request".into()));
             }
             if c.execute("UPDATE value_requests SET seal_key = NULL, answers_left = 0, cancelled_at = ? WHERE id = ? AND seal_key IS NOT NULL", params![now, id])? == 1 {
@@ -422,7 +425,12 @@ impl Secrets {
         })?;
         let mut landing = landing;
         landing.ip = ip.clone();
-        self.check_items(&project, &slug, &items, &landing)?;
+        // Where they may no longer write (a demoted admin, a member removed): gone, naming nothing
+        // of the project to whoever has the link.
+        self.check_items(&project, &slug, &items, &landing).map_err(|e| match e {
+            Error::Forbidden(_) | Error::NotFound(_) => Error::Gone(format!("{requester} asked for this and can't write it here any more")),
+            e => e,
+        })?;
         let mut answerer = Caller::acting("request-link".into(), Arc::new(Everything));
         answerer.ip = ip;
         let claim = |c: &Conn<'_>, outcome: Json, summary: String| -> Result<()> {

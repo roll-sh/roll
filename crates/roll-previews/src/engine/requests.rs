@@ -1232,8 +1232,12 @@ impl Engine {
             if v.as_ref().is_some_and(|v| v.len() > MAX_VAR_BYTES) {
                 return Err(Error::BadRequest(format!("{k}: at most {MAX_VAR_BYTES} bytes")));
             }
-            // A reference: roll secrets' to read, as whoever set it. A look-alike isn't kept as text.
-            if let Some(v) = v.as_deref().filter(|v| v.trim_start().to_ascii_lowercase().starts_with("roll://")) {
+            // A look-alike of a reference (` roll://…`, `ROLL://…`) isn't kept as text.
+            if let Some(Err(m)) = v.as_deref().map(crate::settings::check_reference) {
+                return Err(Error::BadRequest(format!("{k}: {m}")));
+            }
+            // A reference: roll secrets' to read, as whoever set it.
+            if let Some(v) = v.as_deref().filter(|v| crate::settings::is_reference(v)) {
                 let reveal = self.reveal.get().ok_or_else(|| Error::BadRequest("roll:// references need roll secrets on this node".into()))?;
                 let (env, folder) = reveal.place(v).map_err(|e| Error::BadRequest(format!("{k}: {e}")))?;
                 let base = self.store.settings(&r.project_id)?.secrets.base;
