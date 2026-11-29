@@ -2954,7 +2954,8 @@ and keeps the credential; `svc_…/<kind>/<ref>`), `roll_app_notification` (a we
 Discord or email target and its filters; the URL is never read back, a webhook's secret is kept from
 when it's made; `prj_…/<id>`), `roll_app_log_drain` (below), and the data source
 `roll_app_service` (by id, or by name in a project: its URLs). `TestAppsAsCode` drives Terraform
-against a fake API: create, change in place, import, destroy.
+against a fake API: create, change in place, import, destroy, with what's write-only checked to
+be in no resource's state.
 
 A whole service fits in one file. `roll_app_service` takes every other run and build setting as
 JSON, under the API's own names (`Run` and `Build` in http-api.md), the way `roll apps set --set
