@@ -17275,6 +17275,153 @@ Harness: `~/.cache/a328/bench` (`stmt.sh`: per-statement cells, custom against g
 `prof.sh`: an LBR profile of one cell; `oltp.sh` from 322 with `PCM=<plan_cache_mode>`), the probe test and
 its trace prints in `~/.cache/a328/patches/` (`a328_probe.rs`, `probe-trace2.patch`; not for landing).
 
+## Short write transactions, round 23: a range read's newer versions put into the batch after the rows (agent 352)
+
+BENCH "Short write transactions, round 23" has the counts. Probe: `~/.cache/a352/a352_probe.rs` (306 / 322 /
+327's as an integration test, kept out of the tree: a 400,000-row table in L1, newer versions of n of every
+1,000 rows of 64 probed ranges left in one L0 file, the memtable, both, three L0 files, three L0 files and the
+memtable; raw range reads through `fill_batch`, user instructions a read on the reading thread, a hash of the
+keys and values read; `build.sh` / `run-probe.sh` / `prof.sh` / `profagg.py` / `annot.sh` / `cmp.sh` beside it).
+
+**What a newer version cost, and why** (the head `724d778db`, in process, verify build; a plain row 223
+instructions: 118 in the run loop, the rest its key's copy into the batch, calls in this build). By symbol, a
+1,000-row read with 30 newer versions against none: one L0 file +35.1k, the memtable +60.2k:
+
+| | one L0 file | the memtable |
+|---|---|---|
+| the run loop's rows through its stop-checking instance, every row of a block that holds a newer version | +19.0k (19 a row) | +16-19k |
+| `take` at each stop (`Side::take` / `Overlay::take`) | 10.9k (363 each) | 6.0k (200 each) |
+| `zip_rows` tried at the read's first rows | 3.1k | - |
+| `run_into`, `run_rows`' choice of instance, the stop made again, `Scan::side` | 7.3k | 4.1k |
+| the skip list's steps (an epoch pin and a reference count each) | - | 7.5k (250 each) |
+| each entry's key in an allocation of its own, its value's reference counted twice, a queue | - | ~16k |
+| the list (`Overlay::push`, `finish`, `gather` / `ungather`) | - | 6.9k |
+
+Two things in that table are not what the rounds before took them for:
+
+- **The probe's first newer version sat on the range's first row** (306 / 322 / 327's probe, and 327's
+  server script: `a + j * len / n`, j from 0). That row goes through the general merge (the other source is
+  ranked first: `position`, `push_head`, `overlay`, the sources ranked twice more: ~2.8k), which a read meets
+  only when its first row is an updated one: once in 30 to 1,000 reads, not once a read. With 10 newer
+  versions a range it was ~280 of each version's cost, and a 100-row read with one newer version measured
+  nothing else. The probe now puts them half a step into the range (`A352_HEAD=1`: as before).
+- **The stop-checking loop's cost is not its checks.** With the engine built as one codegen unit (the dist
+  build's inlining) the stop instance still takes 23 instructions a row more than the stop-free one, over
+  every row of the block, whether or not a row is compared: the loop is compiled around the stop's handling
+  (the stop, the snapshot and the version on the stack). Checks skipped up to the stop's restart interval
+  (the first design below) moved nothing.
+
+**The design as first written** (before the code): one run with its stops known ahead (the restart words say
+which restart interval the stop falls in; keys compared only there), `take` in the loop for the two common
+cases, the other sources read where they are, a memtable buffer without an allocation an entry. Expected:
+~270 instructions a version from one L0 file, ~400 from the memtable. What the measurements made of it:
+
+1. *Checks skipped before the stop's interval, in the stop instance* (`i < lim`): +0.4 to +2% (the stop
+   instance's 23 a row stayed; finding the interval cost ~190 a stop with its key compares). Dropped.
+2. *The stop's entry index found before the run* (the restart below it by the restart words, then the
+   entries' keys compared without making them, as `seek_from`; the rows before it through the stop-free loop
+   with a count, the stop's entry handled outside any loop): correct, but the scan costs ~25 instructions an
+   entry, ~10 entries a stop, and each stop two runs' setting up: 1.8-2.4k a version, worse than the head.
+   Dropped. (Tried for a range's last block too, whose stop is the scan's end: +0.1 to +0.4% on reads with
+   no newer version. That block goes as before.)
+
+So finding a newer version's place *in the block* is the cost, whichever way it is done: the block stores its
+keys as differences, and every way to find a key in it either decodes the entries before it or watches for
+it while the rows run.
+
+**What was built instead: rows first, newer versions put into the batch after** (`cand/a352`;
+`storage/sst.rs`, `storage/mod.rs`, `storage/batch.rs`). The batch holds whole keys.
+
+- `Scan::sides` (in place of `Scan::side`, and of the list for up to `sst::SIDES_MAX` other sources): with the
+  merge's oldest source ranked first and its head pushed, each of its blocks runs through the stop-free loop
+  (`Block::run_patched`; the block the sources' limit falls in, the scan's end mostly, as a run up to a stop,
+  as before), and then the other ranked sources' entries up to the last row pushed are put in among the
+  block's rows (`sst::Sides::apply`): a newer version of a row replaces that row's value reference in the
+  batch (`RowBatch::set_value`), a row of a key the block doesn't hold goes in at its place
+  (`RowBatch::insert_at`), a version the snapshot doesn't see or an older one of a key taken is passed. The
+  row is found where it is when the keys are numbers one after another (as far past the last place as its
+  key's last 8 bytes say: a table's row ids), else by a binary search of the block's rows.
+- `sst::Sides`: the other sources read where they are, any number of them: a file's block through a position
+  of its own (`ZipSide`), a memtable's entries from its buffer by index; the smallest head picked again only
+  when its source moves (one L0 file: nothing to pick). Each is left where the run stopped reading it
+  (`Sides::left`): nothing stepped twice, no list. Past what the sources have at hand the runs stop at the
+  limit (the scan's end, a file's block's last key, a memtable buffer's).
+- What a run doesn't put in: a deletion, a derived value, an out-of-line value under `resolve`, a row with no
+  room left in the batch, a version not past every version of the oldest source's file (`SstMeta::max_ts`: a
+  newer source holding an older version than the oldest, which a linked run alone at the bottom can't make).
+  Then the rows from its place on are taken back out of the batch (`RowBatch::truncate`), the block's position
+  goes back to its key (`Block::seek`), the run ends (`Sides::undo`), and the next row goes the merge's other
+  ways once (`Scan::sides_off`), which read that entry as before.
+- `Cursor::Mem`'s buffer (`MemBuf`): keys in one byte buffer, each entry its place and value: no allocation
+  an entry, no queue.
+- No zip is tried before a run was short (`zip_ok` starts false, and after `sides` follows its rows per
+  entry): a read with a few newer versions paid the zip of its first blocks (3.1k).
+
+Rows, their order, the versions read and `decided` are the merge's as before: the probe's hashes are equal
+in every case, and `storage::tests::runs_take_newer_versions_in_their_loop` now has rows the table doesn't
+hold and deletions among the newer sources, reads through `sides` at five pinned snapshots (whole scans,
+batches of 1 / 3 / 64, ranges ending inside blocks) against the model, and the same through the overlay
+list (`NO_SIDES`, a test thread's switch: reads take the list only past `SIDES_MAX` sources).
+
+**Measured** (BENCH "Short write transactions, round 23"). **b7** = the head `23080970a`, **n7** = the change on
+it (`3a82ecf54`).
+
+- In process (verify builds of both, the probe above; hashes equal in every case; a plain row 223). A newer
+  version, in instructions over the same read without it: one L0 file 1,172-1,587 -> 384-505 (5.3-7.1 rows ->
+  1.7-2.3); the memtable 2,174-2,629 -> 1,023-1,185 (4.6-5.3 rows); an L0 file and the memtable 2,259-2,742 ->
+  907-917 (4.1); three L0 files 2,034-2,561 -> 788-813 (3.5); three L0 files and the memtable 2,301-3,224 ->
+  1,013-1,176 (4.5-5.3). The reads: 1,000 rows with 10 / 30 newer -5.0 to -8.0% / -7.7 to -13.9%; 100 rows with
+  1 / 3 newer -3.5 to -10.7% / -4.1 to -14.7% (2.1-2.6k / 1.2-2.0k a version: mostly what a read that meets any
+  pays once); none newer level (-0.1 to +0.1%; one cell +0.6%, three L0 files, 100 rows); every row newer +1.0%
+  (100 rows in an L0 file: the zip's case, now `sides` first), every other row -1.6%, every row in the memtable
+  -7.8%.
+- At the server (plain dist, `tools/dist.sh`; the base binary is agent 353's build of `23080970a`, the same
+  commit and script, `~/.cache/a353/bin/b1`; `~/.cache/a352/bench/l0probe.sh`: 327's, the newer versions half a
+  step into each range, a memtable phase, and the load's compactions waited for; lane B at 4.5-5.7 foreign cores:
+  instructions only; three pairs, both orders, the same flushes and compactions in both arms, sums equal): none
+  newer -0.07 to -0.09% (1,000 rows), -0.33 to +0.08% (100 rows); 30 of 1,000 (3 of 100) in an L0 file -1.12 /
+  -1.12 / -1.16% (-0.81 / -0.91 / -0.97%); as many again in the memtable -1.76 / -1.78 / -1.79% (-1.34 / -1.48
+  / -1.62%). A newer version at the server: in an L0 file 1,983 -> 1,234 instructions, in the memtable 1,956 ->
+  1,465 (a row there is 2,075 all told). A fourth pair is not counted: in one arm the load's second compaction
+  had not run before the first read, so that arm read over three L0 files and its update's flush compacted the
+  newer versions away (the script now waits for the two compactions and prints the state at each phase).
+- TPC-H SF 0.1 (plain dist, my own builds of both commits, lane C, two alternating passes of the 22 over the
+  wire): 13.7452 / 13.7461 G -> 13.7471 / 13.7468 G user instructions (+0.01%), the load 59.560 / 59.555 ->
+  59.557 / 59.571 G, every query's hash equal.
+
+**What is left of a newer version** (the server's profile of the 1,000-row read with 30 in an L0 file, +37k):
+`run_patched` 13.1k (437 a version: the other source's step, the row's place, the entry taken; as in process),
+`Scan::sides` 6.0k, `Block::seek` +3.1k and `Block::read` +8.7k, the stop instance +2.4k. The last three are
+per fetch, not per version: the executor reads a 1,000-row range as about four fetches of up to 256 index
+entries' keys (`fetch_dense_ref`), each a reseek of the scan, so each one seeks the L0 file's block again, sets
+the sides up, runs its last block up to a stop and hands the positions back (~3k a fetch). From the memtable,
+the skip list's step is 240 instructions an entry (a pin and a reference count each: `crossbeam_skiplist`'s
+map; its base list read under one guard would not count references), the value's reference is counted twice
+(the buffer, then the batch), and a range holding more than 16 entries of it takes a second round (the
+buffer's first fill).
+
+**Checks.** `tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS="crash_bulk storage_linked_gc crash_ctids
+big_tables parallel_scan heap_order_scan pk_clustered stored_filters"` on `3a82ecf54` (on `23080970a`, after the
+last rebase): 28 test binaries, clippy 16 warnings, none new in a changed file, tests 451 passed in 24 binaries,
+crash seeds 1-3 x 2 rounds and `power_cut_at_every_point`, checked 451 passed (verify-checked), regress 51,148
+/ 51,150 (0 newly differing), isolation 1,647 / 1,648, pg_dump 14,609 passed. `tools/crash-binary.py` seeds 1-3
+and `--power drop` seed 1 against the plain dist build of `3a82ecf54`: ok. `updated_rows_read_once_across_sources`
+found two faults of the first form, both where another source comes to a key too long for its buffer while
+its entries are being put in (the rows were pushed before the limit moved): the rows past the last entry are
+now taken back (`undo_past`), and that entry's own row too when no version of it was taken yet.
+
+**Tried and dropped** (in the branch's history on `wip/a352`; `~/.cache/a352/patches/`): the stop's place from
+the restart words inside the stop instance (`stop-lim.patch`), the stop's entry index found before the run
+(`stop-index.patch`), both above.
+
+**Left.** (1) The per-fetch cost: the sides kept across a scan's reseeks (the same sources, the next keys:
+nothing to seek when the L0 block's position is already past the fetch's start), or the executor's fetches of
+a dense range as one scan. (2) The memtable's entries read under one guard from the base skip list, their
+values moved, the buffer read on at once. (3) A deletion among the newer sources still ends the run for the
+merge (`undo`): a bulk DELETE's tombstones over L1 go the old way, a row each (agents 348 / 351 have that
+path). (4) What each further L0 file costs a read that finds nothing of its range in it: ~3.5k a file a read
+in process (its cursor, block and seek).
+
 ## Short write transactions, round 22: the estimate's change records were never restored (agent 341)
 
 **Item 1: what recovery does with the change records.** Both of the brief's possibilities were half

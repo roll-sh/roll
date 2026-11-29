@@ -424,6 +424,94 @@ All 22 queries' user instructions -0.00% / -0.04%; per query within +-0.26% (q03
 / -0.15, q16 -0.10 / -0.13, the rest within 0.1%); hashes equal; peak anon+shmem 1,620.9 / 1,620.3 MB
 against 1,616.0 / 1,615.6. Foreign load 0.8-2.5 cores (wall times not compared).
 
+## Short write transactions, round 23: a range read's newer versions put into the batch after the rows (2026-11-29, agent 352)
+
+HANDOFF "Short write transactions, round 23" has what it means. **b7** = the head `23080970a`, **n7** = the change
+on it (`3a82ecf54`, cand/a352).
+
+### In process (verify builds; `~/.cache/a352/a352_probe.rs`; user instructions a read on the reading thread)
+
+A 400,000-row table in L1 (66 rows a block); newer versions of 10 / 30 of every 1,000 rows of 64 probed ranges (1 /
+3 of every 100), evenly spread from half a step into each range, in one L0 file, the memtable, both (half each),
+three L0 files (a third each), three L0 files and the memtable (a quarter each); every L0 file and the memtable
+hold other rows outside the ranges, so each is a source of every read. 2,000 reads a cell. Hashes of the keys and
+values read are equal in every cell. A plain row: 223 instructions in both builds.
+
+| newer versions in | read | none | 10 (1) of 1,000 (100) | 30 (3) | a newer version: base -> new (rows) |
+|---|---|---|---|---|---|
+| one L0 file | 1,000 rows | 222,837 -> 222,876 (+0.0%) | 238,711 -> 226,711 (-5.0%) | 258,004 -> 238,026 (-7.7%) | 1,587 -> 384 (7.1 -> 1.7); 1,172 -> 505 (5.3 -> 2.3) |
+| one L0 file | 100 rows | 35,487 -> 35,459 (-0.1%) | 39,448 -> 37,812 (-4.1%) | 40,574 -> 38,910 (-4.1%) | 3,961 -> 2,353 (17.8 -> 10.6); 1,696 -> 1,150 (7.6 -> 5.2) |
+| the memtable | 1,000 rows | 222,836 -> 222,876 (+0.0%) | 249,128 -> 233,104 (-6.4%) | 288,055 -> 258,438 (-10.3%) | 2,629 -> 1,023 (11.8 -> 4.6); 2,174 -> 1,185 (9.8 -> 5.3) |
+| the memtable | 100 rows | 35,487 -> 35,459 (-0.1%) | 42,610 -> 38,032 (-10.7%) | 45,823 -> 40,706 (-11.2%) | 7,123 -> 2,573 (32.0 -> 11.5); 3,445 -> 1,749 (15.5 -> 7.8) |
+| an L0 file and the memtable | 1,000 rows | 222,837 -> 222,877 (+0.0%) | 250,255 -> 232,046 (-7.3%) | 290,593 -> 250,083 (-13.9%) | 2,742 -> 917 (12.3 -> 4.1); 2,259 -> 907 (10.1 -> 4.1) |
+| an L0 file and the memtable | 100 rows | 35,486 -> 35,459 (-0.1%) | 40,094 -> 38,063 (-5.1%) | 47,528 -> 40,962 (-13.8%) | 4,608 -> 2,604 (20.7 -> 11.7); 4,014 -> 1,834 (18.0 -> 8.2) |
+| three L0 files | 1,000 rows | 229,775 -> 229,997 (+0.1%) | 255,388 -> 237,873 (-6.9%) | 290,804 -> 254,380 (-12.5%) | 2,561 -> 788 (11.5 -> 3.5); 2,034 -> 813 (9.1 -> 3.6) |
+| three L0 files | 100 rows | 42,300 -> 42,548 (+0.6%) | 46,455 -> 44,821 (-3.5%) | 52,635 -> 48,370 (-8.1%) | 4,155 -> 2,273 (18.6 -> 10.2); 3,445 -> 1,941 (15.5 -> 8.7) |
+| three L0 files and the memtable | 1,000 rows | 229,777 -> 229,997 (+0.1%) | 262,019 -> 241,756 (-7.7%) | 298,799 -> 260,394 (-12.9%) | 3,224 -> 1,176 (14.5 -> 5.3); 2,301 -> 1,013 (10.3 -> 4.5) |
+| three L0 files and the memtable | 100 rows | 42,393 -> 42,365 (-0.1%) | 46,339 -> 44,499 (-4.0%) | 56,864 -> 48,491 (-14.7%) | 3,946 -> 2,134 (17.7 -> 9.6); 4,824 -> 2,042 (21.6 -> 9.2) |
+
+Every row newer (100 rows, in an L0 file: the zip's case before) 217,771 -> 219,999 (+1.0%); every other row (1,000
+rows, an L0 file) 568,167 -> 558,919 (-1.6%); every row, in the memtable (100 rows) 268,261 -> 247,459 (-7.8%).
+
+With the first newer version on the range's first row (`A352_HEAD=1`, as 306 / 322 / 327's probe had it; the earlier
+head `724d778db` against the change's first rows-first form, the rows' places by a binary search; one L0 file): 1,000 rows with 10 / 30 newer
+240,215 -> 233,224 / 258,998 -> 254,414; 100 rows with 1 newer 38,208 -> 38,450 (that read's one newer version is
+the first row, which goes through the general merge in both builds: the cell measures nothing of the change).
+
+Where the head's instructions went, a 1,000-row read with 30 newer versions against none, by symbol (b0 =
+`724d778db`, the storage code of b7 but for agent 348's later change): HANDOFF's table. Along the way (the same
+probe, the first newer version on the first row, 1,000 rows with 10 / 30 newer in one L0 file; base 240,215 /
+258,998): the stop's restart interval found by its key compares, the checks before it skipped 241,188 / 263,562;
+the other sources read in place with the stop's interval by the restart words 238,164 / 257,846; the same code as
+one codegen unit (`--config profile.verify.package.pg-engine.codegen-units=1`: a plain row 173) 187,334 / 206,254
+with the stop instance at 144 instructions a row against the stop-free loop's 121; the stop's entry index found
+before the run 246,587 / 275,855 (`stop_index` ~500 a call: ~25 instructions an entry scanned); rows first, the
+entries put in by a binary search of the block's rows 233,224 / 254,414 (the search ~340 a version); with the row's
+place guessed from its key's number: the table above.
+
+### At the server (plain dist; lane B; `~/.cache/a352/bench/l0probe.sh`)
+
+pgbench scale 32 loaded, CHECKPOINT, the load's two compactions waited for; 64 fixed 100-row ranges and 64 fixed
+1,000-row ranges read at 8 clients for 3 s each (`-M prepared`): none newer; then 3 of every 100 and 30 of every
+1,000 rows of the ranges updated (evenly spread from half a step in), another table's 45 MB written (the memtable
+rotated) and CHECKPOINT (the updates in one L0 file); then as many other rows of each range updated and left in
+the memtable. User instructions a read of the server's cgroup. Base: agent 353's `tools/dist.sh` build of
+`23080970a` (`~/.cache/a353/bin/b1`); new: `tools/dist.sh` of `3a82ecf54`. Foreign load 4.5-5.7 cores in every hold
+(cycles and tps not compared). Sums of the ranges' balances equal in both arms at every phase; flushes and
+compactions the same (3 / 2 before the first phase, 4 / 2 after).
+
+| | 100 rows: base -> new | | 1,000 rows: base -> new | |
+|---|---|---|---|---|
+| none newer, pair 1 (base first) | 309,570 -> 309,832 | +0.08% | 2,076,815 -> 2,074,879 | -0.09% |
+| pair 3 (base first) | 310,431 -> 309,404 | -0.33% | 2,075,840 -> 2,074,317 | -0.07% |
+| pair 4 (new first) | 310,227 -> 309,563 | -0.21% | 2,075,693 -> 2,073,884 | -0.09% |
+| 3 / 30 in an L0 file, pair 1 | 318,238 -> 315,653 | -0.81% | 2,135,686 -> 2,110,978 | -1.16% |
+| pair 3 | 318,263 -> 315,367 | -0.91% | 2,135,806 -> 2,111,904 | -1.12% |
+| pair 4 | 318,517 -> 315,437 | -0.97% | 2,135,245 -> 2,111,234 | -1.12% |
+| and 3 / 30 in the memtable, pair 1 | 326,233 -> 321,877 | -1.34% | 2,194,513 -> 2,155,260 | -1.79% |
+| pair 3 | 326,548 -> 321,260 | -1.62% | 2,194,264 -> 2,155,238 | -1.78% |
+| pair 4 | 326,294 -> 321,465 | -1.48% | 2,194,024 -> 2,155,437 | -1.76% |
+
+A newer version at the server (1,000-row reads, the three pairs' means): in an L0 file 1,983 -> 1,234 instructions,
+in the memtable 1,956 -> 1,465; in 100-row reads 2,750 -> 1,967 and 2,670 -> 1,970. Pair 2 (new first) is not
+counted: its new arm's first reads began before the load's second compaction (318,377 / 2,094,633 with none newer,
+over three L0 files) and its update's flush made a fourth L0 file, which compacted the newer versions into L1
+(307,529 / 2,073,469 at the "L0" phase); the script waits for the compactions since.
+
+The new build's profile over the 1,000-row read (`l0prof.sh`, instructions:u by symbol, a read): `run_patched`
+13.1k with 30 newer in an L0 file, `Scan::sides` 6.0k, `Block::seek` 0.6k -> 3.7k, `Block::read` 112.7k -> 121.4k,
+the stop instance 24.9k -> 27.3k, `Scan::position` 2.8k -> 1.3k; no `Sides::undo`.
+
+### TPC-H SF 0.1 (plain dist, both built here; lane C at 3-4 foreign cores; the 22 once after the load, over the wire)
+
+| | b7 | n7 |
+|---|---|---|
+| the 22 queries, user instructions, pass 1 / 2 | 13,745,199,099 / 13,746,139,205 | 13,747,094,029 / 13,746,810,978 (+0.01%) |
+| the load | 59.560 / 59.555 G | 59.557 / 59.571 G |
+| peak anon+shmem | 218.5 / 223.6 MB | 223.0 / 224.3 MB |
+
+Every query's result hash is equal in the four passes.
+
 ## Short write transactions, round 21: the 32 MB memtable's memory; compact estimate change records (2026-11-27, agent 337)
 
 HANDOFF "Short write transactions, round 21" has what it means. Builds: plain dist (`tools/dist.sh`). **b0** =
