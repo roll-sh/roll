@@ -40,7 +40,8 @@ export function verdict(p: Preview, read?: PreviewRead | null): VerdictItem[] {
   if (failed) out.push({ target: "services", text: `${plural(failed, "service")} failed`, tone: "danger" });
   const checks = p.browser_checks?.filter((c) => c.state === "failed").length ?? 0;
   if (checks) out.push({ target: "browser", text: `${plural(checks, "browser check")} failed`, tone: "danger" });
-  const breaking = p.base_change?.api_breaking?.length ?? 0;
+  // What breaks inside the operations it keeps, and the operations it removes.
+  const breaking = (p.base_change?.api_breaking?.length ?? 0) + (p.base_change?.api?.removed_n ?? 0);
   if (breaking) out.push({ target: "api", text: `${plural(breaking, "breaking API change")}`, tone: "danger" });
   const reshaped = p.base_change?.endpoints?.filter((e) => e.shape_changes?.length).length ?? 0;
   if (reshaped) out.push({ target: "endpoints", text: reshaped === 1 ? "1 endpoint's answer changed shape" : `${reshaped} endpoints' answers changed shape`, tone: "danger" });

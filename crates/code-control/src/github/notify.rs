@@ -846,8 +846,8 @@ fn page_checks(e: &crate::model::PreviewEnvironment) -> Option<String> {
         details.push_str(&new_errors_line(n, &branch));
     }
     if !e.served_secrets.is_empty() {
+        // Which, and where, is said above the details: it can't wait in a fold.
         summary.push(format!("serves {}", plural(e.served_secrets.len() as u64, "secret value", "secret values")));
-        details.push_str(&served_line(&e.served_secrets));
     }
     if let Some(s) = e.skipped.as_ref().filter(|s| !s.pages.is_empty() || s.stories > 0) {
         details.push_str(&skipped_line(s));
@@ -1048,8 +1048,9 @@ fn preview_comment(c: &Change, teardown: Option<&str>) -> String {
 
 /// The preview's pull request comment, for a change's preview or another one's (a Git URL
 /// service's on roll apps: roll previews posts it there itself), ended by `marker`. It leads with
-/// what needs a person (`verdict.rs`: the sheet's strip, in one line), says each of those in
-/// full, and only then the details: services, data, the picture, the folded checks, the cost.
+/// what needs a person (`verdict.rs`: the sheet's strip, in one line), says in full what stopped
+/// it or waits on someone, and only then the details: services, data, the picture, the folded
+/// checks, the cost. Each part is said once.
 pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&str>) -> String {
     let Some(p) = p else {
         return match teardown {
@@ -1070,20 +1071,28 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
             if let Some(line) = super::verdict::line(e) {
                 out.push_str(&line);
             }
+            // What stopped it (a failed seed's or release's output) is what there is to read.
+            if let Some(err) = &p.error {
+                out.push_str(&format!("{}
+
+", output_fence(err)));
+            }
             // Each part with whether it waits on someone: said once, above the details or among them.
             let checks = browser_checks_line(&e.browser_checks).map(|l| (l, e.browser_checks.iter().any(|c| c.state == "failed")));
             let api = e.base_change.as_ref().and_then(|b| Some((b, b.api.as_ref()?))).map(|(b, api)| (api_line(api, &b.api_breaking, &branch_name(&b.branch)), api.removed_n > 0 || !b.api_breaking.is_empty()));
             let schema = e.schema_changes.as_ref().filter(|l| !l.is_empty());
             let on_main = main_on_change_line(e).map(|l| (l, e.main_on_change.as_ref().is_some_and(|m| !m.broke.is_empty())));
             let review = e.visual_review.as_ref().and_then(|v| Some((review_line(v, e.dashboard_url.as_deref())?, v.state != "accepted")));
-            let part = |out: &mut String, x: &Option<(String, bool)>, waits: bool| out.push_str(x.as_ref().filter(|(_, w)| *w == waits).map_or("", |(l, _)| l));
+            let part = |out: &mut String, x: &Option<(String, bool)>, waits: bool| out.push_str(x.as_ref().filter(|(_, w)| *w == waits).map_or("", |(l, _)| l.as_str()));
+            part(&mut out, &on_main, true);
+            if !e.served_secrets.is_empty() {
+                out.push_str(&served_line(&e.served_secrets));
+            }
             part(&mut out, &checks, true);
             part(&mut out, &api, true);
             if schema.is_some() {
                 out.push_str(&risks_line(&e.schema_risks));
-                out.push_str(&overlaps_line(&e.schema_overlaps));
             }
-            part(&mut out, &on_main, true);
             part(&mut out, &review, true);
             out.push_str(&notes_block(&e.notes));
             if !e.services.is_empty() {
@@ -1116,6 +1125,7 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
             }
             if let Some(lines) = schema {
                 out.push_str(&schema_block(lines));
+                out.push_str(&overlaps_line(&e.schema_overlaps));
             }
             if let Some(line) = release_line(e) {
                 out.push_str(&line);
@@ -1145,7 +1155,7 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
             out.push('\n');
         }
     }
-    if let Some(err) = &p.error {
+    if let Some(err) = p.error.as_ref().filter(|_| p.environment.is_none()) {
         out.push_str(&format!("\n{}\n", output_fence(err)));
     }
     out.push_str(&format!("\n{marker}"));

@@ -2677,15 +2677,17 @@ type Settings = {
     `crates/code-control/tests/fixtures/preview-verdict.json`, so a rule changed on one side
     fails the other's), all but roll's reviewer's read, plus what only the comment's record
     carries and the line would otherwise deny: a preview that failed or waits for a writer,
-    main's code breaking on the change's migrated data, and the open notes on its pages. Those
-    are counts and branch names only, never a page's or a person's words. Then each of them in
-    full, in that order (failed browser checks, an API that breaks callers, migration risks and
-    changes to the same tables, main's code breaking, a visual review that waits or was
-    refused, the notes), and only then the details: the table of services and URLs, the data
-    branches, the picture, schema changes, the release's time, the folded page checks and the
-    cost. A part is said once: a visual review someone accepted, browser checks that passed
-    and an API that only gained operations stay among the details. A GitLab or Bitbucket merge
-    request's note is the same text
+    main's code breaking on the change's migrated data, and the open notes on its pages. The
+    line is counts and branch names only, never a page's or a person's words. Under it, in the
+    line's order, what stopped it or waits on someone in full: a failed preview's output, main's
+    code breaking, the secret values it serves, failed browser checks, an API that removes
+    operations or breaks callers, migration risks, a visual review that waits or was refused,
+    the notes. Only then the details: the table of services and URLs, the data branches, the
+    picture, schema changes, the release's time, the folded page checks (the line's new
+    problems, new errors, endpoints and routes are in its counts) and the cost. A part is said
+    once: a visual review someone accepted, browser checks that passed and an API that only
+    gained operations stay among the details. A GitLab or Bitbucket merge request's note is
+    the same text
     (`github::verdict::tests::a_preview_comment_leads_with_what_needs_a_person`);
   - a commit status `roll/preview` on the head. A preview removed before it was ready (the change
     landed or closed) settles its pending status to success, so a commit now on the default branch
@@ -3168,7 +3170,7 @@ type Settings = {
   preview's branches next to their parents.
 - **The verdict** (`lib/preview-verdict.ts`, the strip a preview's sheet leads with): what changed
   against main and what waits on someone, most serious first, each jumping to its section
-  (failed browser checks and a refused visual review among them). The pull request's comment
+  (failed browser checks, removed API operations and a refused visual review among them). The pull request's comment
   leads with the same items in one line (`github/verdict.rs`; one fixture checks both). When
   the change has roll's reviewer on, its read of the preview leads (Percy's Visual Review Agent):
   "roll's reviewer: the diff explains 9 of 12 changed pages; 3 it doesn't". roll's reviewer gets,

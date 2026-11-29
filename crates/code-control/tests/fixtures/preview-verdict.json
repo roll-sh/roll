@@ -57,6 +57,7 @@
           "branch": "main",
           "percent": 0.3,
           "phone_percent": null,
+          "api": { "added": [], "removed": ["DELETE /users/{id}"], "added_n": 0, "removed_n": 1 },
           "api_breaking": ["GET /users: limit becomes required"],
           "errors_added": 1,
           "links_added": 1,
@@ -82,7 +83,7 @@
       "verdict": [
         { "target": "secrets", "text": "1 secret value in what it serves", "tone": "danger" },
         { "target": "services", "text": "1 service failed", "tone": "danger" },
-        { "target": "api", "text": "1 breaking API change", "tone": "danger" },
+        { "target": "api", "text": "2 breaking API changes", "tone": "danger" },
         { "target": "endpoints", "text": "1 endpoint's answer changed shape", "tone": "danger" },
         { "target": "schema", "text": "1 migration risk", "tone": "danger" },
         { "target": "checks", "text": "2 new problems against main", "tone": "danger" },
@@ -92,7 +93,7 @@
         { "target": "routes", "text": "1 route slower than main", "tone": "note" },
         { "target": "visual", "text": "1 page moves by itself", "tone": "note" }
       ],
-      "line": "**8 things need you:** 1 secret value in what it serves; 1 service failed; 1 breaking API change; 1 endpoint's answer changed shape; 1 migration risk; 2 new problems against main; 2 new errors against main; 1 page differs from main: review before it lands. Worth a look: 1 endpoint slower than main; 1 route slower than main; 1 page moves by itself."
+      "line": "**8 things need you:** 1 secret value in what it serves; 1 service failed; 2 breaking API changes; 1 endpoint's answer changed shape; 1 migration risk; 2 new problems against main; 2 new errors against main; 1 page differs from main: review before it lands. Worth a look: 1 endpoint slower than main; 1 route slower than main; 1 page moves by itself."
     },
     {
       "name": "a refused review, and what only the comment's record carries",

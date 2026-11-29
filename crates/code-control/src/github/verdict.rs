@@ -39,7 +39,8 @@ pub(super) fn verdict(e: &PreviewEnvironment) -> Vec<(Tone, String)> {
     if checks > 0 {
         out.push((Tone::Danger, format!("{} failed", plural(checks, "browser check"))));
     }
-    let breaking = b.map_or(0, |b| b.api_breaking.len());
+    // What breaks inside the operations it keeps, and the operations it removes.
+    let breaking = b.map_or(0, |b| b.api_breaking.len() + b.api.as_ref().map_or(0, |a| a.removed_n));
     if breaking > 0 {
         out.push((Tone::Danger, plural(breaking, "breaking API change")));
     }
@@ -92,7 +93,8 @@ pub(super) fn line(e: &PreviewEnvironment) -> Option<String> {
     let items = verdict(e);
     let mut needs: Vec<String> = Vec::new();
     match e.state.as_str() {
-        "failed" => needs.push("the preview failed".into()),
+        // (A failed service is the sheet's item below.)
+        "failed" if !e.services.iter().any(|s| s.state == "failed") => needs.push("the preview failed".into()),
         "awaiting_approval" => needs.push("a writer approves running this fork's code".into()),
         _ => {}
     }
@@ -155,6 +157,7 @@ mod tests {
         // What the line names is said next, above the services, the picture and the cost.
         let at = |what: &str| failed.find(what).unwrap_or_else(|| panic!("no {what:?} in: {failed}"));
         let checks = at("Production's browser checks on this head: **1 failed** (`web: checkout`), 1 passed.");
+        assert_eq!(failed.matches("Production's browser checks").count(), 1, "said once: {failed}");
         let review = at("**Visual review:** its pages differ from `main` by 8.0%. [Review it in roll](https://roll.sh/dashboard/projects/prj_x/previews?preview=pv_1)");
         let services = at("| web | https://web-pr7-shop.preview.roll.site |");
         let picture = at("![The preview's first page](https://api.roll.sh/v1/previews/pv_1/screenshot.png?exp=1&sig=ab)");
