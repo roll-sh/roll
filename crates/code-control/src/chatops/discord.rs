@@ -447,8 +447,9 @@ impl StepKind for DiscordStep {
         let channel = match (c.user.clone().filter(|u| !u.is_empty()), c.channel.clone().filter(|c| !c.is_empty()).or_else(|| evs("channel"))) {
             // A DM only to a member of the install's own server: one bot serves every install, and
             // it can open a DM with anyone who shares any server with it.
+            (Some(_), _) if install.team_id.is_empty() => return StepOutcome::Fail(format!("{kind}: this Discord install has no server, so it DMs no one")),
             (Some(u), _) => match client.guild_member(&install.team_id, &u).await {
-                Ok(Some(_)) if !install.team_id.is_empty() => match client.dm_channel(&u).await {
+                Ok(Some(_)) => match client.dm_channel(&u).await {
                     Ok(ch) => ch,
                     Err(e) => return fail(e),
                 },

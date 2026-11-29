@@ -151,6 +151,68 @@ pub struct Logs {
     pub by: Option<String>,
 }
 
+/// Where `roll domains verify` writes a domain's records first (`…/domains/{host}/configure`).
+#[derive(clap::Args)]
+pub struct DnsAt {
+    /// The domain's DNS provider. Left out, it's the one the other flags are for.
+    #[arg(long, value_parser = ["cloudflare", "route53", "clouddns", "digitalocean"])]
+    provider: Option<String>,
+    /// Cloudflare: a roll secret holding an API token (Zone:DNS:Edit on the domain's zone).
+    #[arg(long, value_name = "ROLL_REF")]
+    cloudflare_token: Option<String>,
+    /// DigitalOcean: a roll secret holding an API token (the domain scope).
+    #[arg(long, value_name = "ROLL_REF")]
+    digitalocean_token: Option<String>,
+    /// Route 53: the role roll assumes with its issuer's token (arn:aws:iam::…:role/…).
+    #[arg(long, value_name = "ARN")]
+    role_arn: Option<String>,
+    /// Route 53: the domain's hosted zone (Z…).
+    #[arg(long, value_name = "ID")]
+    hosted_zone_id: Option<String>,
+    /// Cloud DNS: the workload identity pool's provider that trusts roll's issuer
+    /// (projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>).
+    #[arg(long, value_name = "NAME")]
+    workload_identity_provider: Option<String>,
+    /// Cloud DNS: the Google Cloud project the zone is in.
+    #[arg(long, value_name = "PROJECT")]
+    gcp_project: Option<String>,
+    /// Cloud DNS: the zone's name.
+    #[arg(long, value_name = "ZONE")]
+    managed_zone: Option<String>,
+    /// Cloud DNS: a service account to act as (left out, the environment's own principal in the
+    /// pool writes).
+    #[arg(long, value_name = "EMAIL")]
+    service_account: Option<String>,
+    /// Delete the name's A and AAAA records (its old host) for roll's CNAME.
+    #[arg(long)]
+    replace: bool,
+}
+
+impl DnsAt {
+    /// `…/configure`'s body; none when no provider is named, so the domain is only checked.
+    fn body(self) -> anyhow::Result<Option<Value>> {
+        let fields = [("cloudflare_token", self.cloudflare_token), ("digitalocean_token", self.digitalocean_token), ("role_arn", self.role_arn), ("hosted_zone_id", self.hosted_zone_id), ("workload_identity_provider", self.workload_identity_provider), ("project", self.gcp_project), ("managed_zone", self.managed_zone), ("service_account", self.service_account)];
+        let provider = self.provider.or_else(|| {
+            let of = |f: &str| fields.iter().any(|(k, v)| *k == f && v.is_some());
+            [("cloudflare", "cloudflare_token"), ("digitalocean", "digitalocean_token"), ("route53", "role_arn"), ("clouddns", "workload_identity_provider")].into_iter().find(|(_, f)| of(f)).map(|(p, _)| p.to_string())
+        });
+        let Some(provider) = provider else {
+            anyhow::ensure!(!self.replace && fields.iter().all(|(_, v)| v.is_none()), "name where the domain's DNS is: --provider cloudflare, route53, clouddns or digitalocean");
+            return Ok(None);
+        };
+        let mut body = json!({ "provider": provider });
+        for (k, v) in fields {
+            if let Some(v) = v {
+                body[k] = json!(v);
+            }
+        }
+        if self.replace {
+            body["replace"] = json!(true);
+        }
+        Ok(Some(body))
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Domains {
     /// The service's hostnames: its own and its custom domains.
@@ -176,14 +238,18 @@ pub enum Domains {
         #[command(flatten)]
         target: Target,
     },
-    /// Check a custom domain's DNS now; with `--cloudflare-token roll://…` (a roll secret holding a
-    /// Cloudflare API token, Zone:DNS:Edit on its zone) its records are written there first.
+    /// Check a custom domain's DNS now. Where its DNS is at Cloudflare, Route 53, Cloud DNS or
+    /// DigitalOcean, its records are written there first: `--cloudflare-token roll://…` (a roll
+    /// secret holding an API token, Zone:DNS:Edit on its zone), `--provider route53 --role-arn …
+    /// --hosted-zone-id …` and `--provider clouddns --workload-identity-provider … --gcp-project …
+    /// --managed-zone …` (no key: the role or the pool trusts roll's issuer), or
+    /// `--digitalocean-token roll://…`.
     Verify {
         hostname: String,
         #[command(flatten)]
         target: Target,
-        #[arg(long, value_name = "ROLL_REF")]
-        cloudflare_token: Option<String>,
+        #[command(flatten)]
+        at: DnsAt,
     },
     /// Remove a custom domain.
     #[command(alias = "rm")]
@@ -1175,6 +1241,25 @@ pub enum AppsCmd {
         min_ms: Option<u64>,
         #[arg(long)]
         trace: Option<String>,
+    },
+    /// Where its CPU or memory goes (`run.profiling` on): the merged profile's hottest frames,
+    /// each one's own share and its callees' (CPU time added up, heap in use averaged over its
+    /// snapshots); `--pprof FILE` writes the merged pprof for `go tool pprof`.
+    Profiles {
+        #[command(flatten)]
+        target: Target,
+        /// cpu (CPU time) or heap (memory in use).
+        #[arg(long = "type", default_value = "cpu", value_parser = ["cpu", "heap"])]
+        kind: String,
+        /// How far back, in minutes (5–10080).
+        #[arg(long, default_value_t = 60)]
+        minutes: i64,
+        /// Only this deployment's profiles.
+        #[arg(long)]
+        deployment: Option<String>,
+        /// Write the merged pprof (gzip'd) here instead.
+        #[arg(long)]
+        pprof: Option<std::path::PathBuf>,
     },
     /// Replace the instances with fresh ones (the same deployment).
     Restart {
@@ -2526,6 +2611,28 @@ fn print_line(l: &Value) {
 
 /// A read log's lines with each stack trace's lines together, at its first line (another
 /// instance's lines that fell between come after it).
+/// A flamegraph's frames by their own value, summed over where they appear (with the most a
+/// subtree of theirs holds), the hottest `n`.
+fn hottest_frames(tree: &Value, n: usize) -> Vec<(String, i64, i64)> {
+    let mut by: Vec<(String, i64, i64)> = Vec::new();
+    let mut stack: Vec<&Value> = tree["children"].as_array().into_iter().flatten().collect();
+    while let Some(f) = stack.pop() {
+        let name = f["name"].as_str().unwrap_or("").to_string();
+        let (own, total) = (f["self"].as_i64().unwrap_or(0), f["total"].as_i64().unwrap_or(0));
+        match by.iter_mut().find(|(n, ..)| *n == name) {
+            Some(e) => {
+                e.1 += own;
+                e.2 = e.2.max(total);
+            }
+            None => by.push((name, own, total)),
+        }
+        stack.extend(f["children"].as_array().into_iter().flatten());
+    }
+    by.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    by.truncate(n);
+    by
+}
+
 fn traces_together(lines: &[Value]) -> Vec<&Value> {
     let mut out: Vec<Vec<&Value>> = Vec::new();
     let mut open: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
@@ -3345,10 +3452,10 @@ pub async fn domains(api: &Api, json_out: bool, d: Domains) -> anyhow::Result<()
             }
             v
         }
-        Domains::Verify { hostname, target, cloudflare_token } => {
+        Domains::Verify { hostname, target, at } => {
             let svc = service(api, &target).await?;
-            match cloudflare_token {
-                Some(r) => api.post(&format!("{}/domains/{}/configure", env_path(&svc, &target.env), enc(&hostname)), json!({ "cloudflare_token": r })).await?,
+            match at.body()? {
+                Some(body) => api.post(&format!("{}/domains/{}/configure", env_path(&svc, &target.env), enc(&hostname)), body).await?,
                 None => api.post(&format!("{}/domains/{}/verify", env_path(&svc, &target.env), enc(&hostname)), json!({})).await?,
             }
         }
@@ -5012,6 +5119,41 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 return Ok(());
             }
             v
+        }
+        AppsCmd::Profiles { target, kind, minutes, deployment, pprof } => {
+            let svc = service(api, &target).await?;
+            let mut path = format!("{}/profiles?type={kind}&minutes={minutes}", env_path(&svc, &target.env));
+            if let Some(d) = &deployment {
+                path.push_str(&format!("&deployment={}", enc(d)));
+            }
+            if let Some(file) = &pprof {
+                let bytes = api.get_bytes(&format!("{path}&format=pprof")).await?;
+                std::fs::write(file, &bytes).with_context(|| format!("writing {}", file.display()))?;
+                let v = json!({ "to": file.display().to_string(), "bytes": bytes.len() });
+                if !json_out {
+                    println!("wrote {} ({} bytes): go tool pprof -http=: {}", file.display(), bytes.len(), file.display());
+                    return Ok(());
+                }
+                v
+            } else {
+                let v = api.get(&path).await?;
+                if !json_out {
+                    let total = v["flamegraph"]["total"].as_i64().unwrap_or(0);
+                    if v["profiles"] == 0 {
+                        println!("no {kind} profiles in the last {minutes} minutes (run.profiling on, and a profiler pushing to ROLL_PROFILE_URL)");
+                        return Ok(());
+                    }
+                    let shown = |n: i64| if kind == "cpu" { format!("{:.2} s", n as f64 / 1e9) } else { format!("{:.1} MiB", n as f64 / 1048576.0) };
+                    // CPU time is added up over the profiles; heap is their average snapshot.
+                    println!("{} profiles, {} {}{}", v["profiles"], shown(total), if kind == "cpu" { "in all" } else { "in use on average" }, if v["cut"] == true { " (the newest 600)" } else { "" });
+                    for (name, own, sub) in hottest_frames(&v["flamegraph"], 20) {
+                        let pct = |n: i64| if total > 0 { n as f64 * 100.0 / total as f64 } else { 0.0 };
+                        println!("{:>6.1}% self {:>6.1}% with callees  {}", pct(own), pct(sub), name);
+                    }
+                    return Ok(());
+                }
+                v
+            }
         }
         AppsCmd::Purge { target, paths, tags } => {
             let svc = service(api, &target).await?;

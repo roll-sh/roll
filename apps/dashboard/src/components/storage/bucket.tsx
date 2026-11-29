@@ -258,9 +258,7 @@ function TrashTab({ bucket, onRestored }: { bucket: Bucket; onRestored: () => vo
           </button>
         </div>
         {entries === null ? (
-          <p className="px-5 py-6 text-[13px] text-subtle">
-            <span className="shimmer">Loading…</span>
-          </p>
+          <div className="px-5 py-6 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
         ) : entries.length === 0 ? (
           <p className="px-5 py-10 text-center text-[13px] text-muted">
             {prefix ? "Nothing deleted under that prefix." : "Nothing deleted recently."}

@@ -1957,6 +1957,29 @@ land on the change.
   button then says "No main preview"); a path that isn't one on that host (`//…`) is none. The
   script reads whether it's served by roll previews (`__ROLL_MAIN__`: `false` on roll apps' hosts,
   whose pages keep the button hidden and never send it to the app).
+- The toolbar's **Review** shows the page the reviewer is on against main's preview, without going
+  back to roll's sheet (Vercel's toolbar, Chromatic's UI Review). It lists each of the page's
+  entries in the change's visual review: the first page at `/` with its widths, modes and
+  browsers; another page by its path (`svc:/path` on another service); a state by the page it
+  starts on. For each entry it shows:
+  - its share of pixels changed against main's, and who accepted or refused it at this head;
+  - the accessibility, console, link and SEO problems it has that main's page doesn't, with the
+    page's own examples (the record's `page_health`, `page_a11y`, `page_links` and each page's
+    `against`: masked and cut as the sheet shows them);
+  - main's picture, this push's, and where they differ.
+
+  The button reads `Review · 2.4% · 2 new` once the page differs or adds problems. `GET /__roll/review.json?path=` on the
+  preview's own host answers it, and `GET /__roll/review.png?page=&pic=after|before|diff` serves
+  the pictures behind the same gate. Main's screenshots open only for signed-in sessions, so these
+  aren't the sheet's public signed links. Both are for a team visitor only, as Main is: someone in
+  through the link's cookie or a team session. A share link's guest, the CI bypass, a public
+  preview's visitor and another preview's visitor get a 404 or 401, and the request never reaches
+  the app. At most 12 entries per page, each with at most 10 accessibility kinds and 5 broken
+  links. A fork's preview gets its own picture only: its page script reads whatever this answers,
+  and main's pictures are main's data. **Accept in roll** opens roll's sheet at that page
+  (`?fb_page=<page>`), where the signed-in person accepts it with "Accept this page", as Resolve
+  does. The page only opens a link, so the page's own script can't accept for anyone.
+  `the_toolbar_shows_the_pages_own_review`.
 - A reviewer sets the project's feature flags for their own view (Vercel's Flags Explorer): with
   `flags` (`[{name, options}]`, at most 20, each name and option 1-60 letters, digits, `-`, `_` or
   `.`), the page's toolbar gets "Flags": each flag a choice (the app's own, or one of its
@@ -1999,6 +2022,22 @@ land on the change.
   without write on the repo gets its refusal). It takes its service
   and title, and its sample as the preview shows it (masked), in a block nothing in it can close,
   labelled `preview-error` (`lib/preview-work.ts`).
+- A note resolves itself when its fix lands (Marker.io's and Jam's two-way sync with their
+  trackers): once its work item is done or closed in roll (a change that fixes it landing, or a
+  writer closing it), or its GitHub issue is closed by someone GitHub says can push (the `issues`
+  webhook's `closed`, its sender's collaborator permission admin, maintain or write: an
+  `OWNER`, `MEMBER` or `COLLABORATOR`), roll resolves the note, says "Resolved by roll: work item
+  #N closed." (or "GitHub issue #N") as the note's reply on the change, by roll itself, never a
+  person, and the pull request's comment and the sheet stop listing it. Only the item made from
+  the note counts, matched by the number previews keeps for it (never by text), and only an issue
+  roll's App opened; a close GitHub can't vouch for (a triager, someone without access) leaves
+  the note open, and no one's words resolve one. Roll code keeps who closed it with the issue's
+  close (`issue-closed:` marks: a later edit keeps it); previews reads that state every pass
+  (`Engine::tend_fixed_notes`, nudged by roll code's `work` events, so a dropped event costs one
+  interval, never the resolve), resolves each note once and says it once. A reopen leaves the
+  note resolved. `a_notes_issue_closed_by_the_team_resolves_it`, `a_note_becomes_a_work_item_once`.
+  Jira and Asana are one-way: their notes don't come back resolved yet (`## Next`: through an
+  automation trigger).
 - A note is resolved from the page too (Vercel Comments): its Resolve opens roll
   (`?fb_resolve=<review id>`), where the sheet shows the note and anyone on the project resolves
   it (`POST …/notes/{review}/resolve`, kept by previews: roll code's comment reviews aren't
@@ -3275,10 +3314,11 @@ request's head, not GitHub's merge commit (#1252).
 In progress, each in a pull request of its own:
 - a leaked CI bypass secret (`rpb_`) revoked, as deploy hooks are (the review's one high finding);
 - a snapshot's head checked on roll apps too (an older push's picture could stand for the head's);
-- a note resolved when its fix lands (Marker.io's and Jam's two-way sync: its work item or
-  GitHub issue closing resolves it; Jira and Asana through an automation trigger after);
+- a note resolved when its fix lands (Marker.io's and Jam's two-way sync: its work item closing,
+  or its GitHub issue closed by someone who can push, resolves it; Jira and Asana through an
+  automation trigger after, one-way today);
 - the page's own review in the toolbar (Vercel's toolbar, Chromatic's UI Review: whether this
-  page changed against main and what it adds, Accept opening roll);
+  page changed against main and what it adds, Accept opening roll; #1302);
 - an earlier push started again from the sheet, the CLI and MCP.
 
 Landed from it: team access on a project's own preview domain (#1258, roll apps' side #1277), a

@@ -584,9 +584,7 @@ function RulesPanel({ view }: { view: StorageApiView }) {
         <ErrorNote error={bucketsErr ?? error} />
         {buckets === null ? (
           !bucketsErr && (
-            <p className="text-[13px] text-subtle">
-              <span className="shimmer">Loading buckets…</span>
-            </p>
+            <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading buckets…" /></div>
           )
         ) : buckets.length === 0 ? (
           <p className="text-[13px] text-muted">
