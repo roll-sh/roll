@@ -1,33 +1,66 @@
-import { ChevronLeft, ChevronRight, Code2, Columns3, Minus, Plus, Search, SquareTerminal, X } from "lucide-react";
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { ArrowLeft, ArrowLeftRight, Bookmark, ChartColumn, ChevronLeft, ChevronRight, Code2, Columns3, FoldVertical, Globe, Minus, Plus, Search, SquareTerminal, X } from "lucide-react";
+import { Fragment, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  addFilter,
+  anchorBody,
+  chartOf,
+  countedOver,
+  CONTEXT_STEP,
   dateFields,
   DISCOVER_PAGE,
+  edited,
+  fromSpec,
+  hashSaved,
   hashToState,
   initialState,
+  keepZone,
+  localTime,
   MODES,
   piped,
   pipedTable,
+  requestText,
   sampleBody,
+  shownZone,
   stateToHash,
+  surroundingBody,
   topValues,
   valuesField,
   viewFields,
+  viewerZone,
   viewRequest,
+  viewSearch,
   withFilter,
+  type DiscoverFilter,
+  type EsRequest,
   type DiscoverState,
+  type FieldChart as ChartKind,
   type ViewField,
 } from "@/lib/search-discover";
-import { esJson, esRaw, formatCount, type SearchCluster } from "@/lib/search-api";
-import { cellText, hitSources, nextSort, sortField, sourceCells, TIME_PRESETS, timeBuckets, timeFieldOf, type TimeBucket } from "@/lib/search-docs";
+import { esJson, esRaw, formatCount, type SavedSearch, type SearchCluster, searchApi } from "@/lib/search-api";
+import { cellText, hitSortTexts, hitSources, nextSort, sortField, sourceCells, TIME_PRESETS, timeBuckets, timeFieldOf, type TimeBucket } from "@/lib/search-docs";
 import { Segmented } from "../redis/shared";
 import { btn, input } from "../ui";
+import { FieldChart } from "./discover-chart";
+import { RequestList, RequestsButton } from "./discover-requests";
+import { SavedSearches } from "./discover-saved";
 import { JsonDoc, TimeHistogram } from "./index-browser";
 
 interface Hit {
   _index: string;
   _id: string;
   source?: string;
+  /** Its sort values as the answer's own text (`search_after` from it, exactly). */
+  sortText?: string;
+  /** The time field in epoch milliseconds (`fields`), whatever `_source` holds. */
+  fields?: Record<string, unknown[]>;
+}
+
+/** A search's hits with their `_source` text as sent (`hitSources`). */
+async function searchHits(cluster: string, path: string, body: unknown): Promise<{ took: number; total?: { value: number; relation: string }; hits: Hit[]; value: unknown }> {
+  const r = await esRaw<{ took: number; hits: { total?: { value: number; relation: string }; hits: Omit<Hit, "source">[] } }>(cluster, "POST", path, body);
+  const sources = hitSources(r.text);
+  const sorts = hitSortTexts(r.text);
+  return { took: r.value.took, total: r.value.hits.total, hits: r.value.hits.hits.map((h, i) => ({ ...h, source: sources[i], sortText: sorts[i] })), value: r.value };
 }
 
 /** What a view's query answered: a page of documents (KQL, DQL), or a piped query's table. */
@@ -42,20 +75,23 @@ async function viewNames(cluster: string): Promise<string[]> {
   return [...new Set(names)].filter((n) => !n.startsWith(".")).sort();
 }
 
-const requestText = (r: { method: string; path: string; body: unknown }) => `${r.method} ${r.path}\n${JSON.stringify(r.body, null, 2)}`;
-
 /**
  * Discover (Kibana's and OpenSearch Dashboards' first screen for logs): a view of an index
  * pattern, alias or data stream over a time range, its documents over time, its fields with their
  * top values, and a table of the chosen columns. The query is KQL (or ES|QL) on Elasticsearch-flavor
  * clusters, DQL (or PPL) on OpenSearch ones. The whole view lives in the URL's hash, so it can be
- * bookmarked and shared, and every request it sends can be opened in the console.
+ * bookmarked and shared, and every request it sends can be opened in the console. A view can be
+ * saved under a name (`SavedSearches`; `#discover?saved=<id>` opens one), a document shown among
+ * the ones around it in time (`Surrounding`), and a field drawn over the whole range
+ * (`FieldChart`). The sidebar's + and − add filter pills (Kibana's), which surrounding documents
+ * keep. Times are the viewer's zone's, or UTC, and say which.
  */
 export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster; onOpenConsole: (text: string) => void }) {
   const modes = MODES[cluster.flavor === "opensearch" ? "opensearch" : "elasticsearch"];
   const [state, setStateRaw] = useState<DiscoverState>(() => initialState(cluster.flavor === "opensearch" ? "opensearch" : "elasticsearch"));
   const [ready, setReady] = useState(false);
   const [draft, setDraft] = useState("");
+  const [viewDraft, setViewDraft] = useState("");
   const [names, setNames] = useState<string[]>([]);
   const [fields, setFields] = useState<ViewField[] | null>(null);
   const [fieldsErr, setFieldsErr] = useState<string | null>(null);
@@ -66,26 +102,75 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
   const [open, setOpen] = useState<string | null>(null);
   const [showRequest, setShowRequest] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const [opened, setOpened] = useState<SavedSearch | null>(null);
+  const [showSaved, setShowSaved] = useState(false);
+  const [savedErr, setSavedErr] = useState<string | null>(null);
+  const [chart, setChart] = useState<{ name: string; kind: ChartKind; field: string } | null>(null);
+  const [context, setContext] = useState<Hit | null>(null);
+  // The server renders in its own zone: the viewer's is read once mounted.
+  const [zone, setZone] = useState("UTC");
 
-  // The view in the URL is read once mounted (the server render has no hash).
+  // The view in the URL is read once mounted (the server render has no hash). A saved search it
+  // names is read first: its own view opens unless the URL holds one (its edits).
   useEffect(() => {
-    const s = hashToState(window.location.hash, state, modes.map((m) => m.value));
-    setStateRaw(s);
-    setDraft(s.query);
-    setReady(true);
+    let live = true;
+    const hash = window.location.hash;
+    const s = hashToState(hash, state, modes.map((m) => m.value));
+    const saved = hashSaved(hash);
+    const start = (v: DiscoverState) => {
+      setStateRaw(v);
+      setDraft(v.query);
+      setViewDraft(v.view);
+      setReady(true);
+    };
+    setZone(shownZone());
+    if (!saved) start(s);
+    else
+      searchApi.savedSearch(cluster.id, saved.id).then(
+        (found) => {
+          if (!live) return;
+          setOpened(found);
+          start(saved.ownView ? s : fromSpec(found.search, modes.map((m) => m.value)));
+        },
+        (e) => {
+          if (!live) return;
+          setSavedErr(`The saved search ${saved.id} didn't open: ${e instanceof Error ? e.message : String(e)}`);
+          start(s);
+        },
+      );
+    return () => {
+      live = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const setState = useCallback((f: (s: DiscoverState) => DiscoverState) => {
     setStateRaw(f);
     setFrom(0);
     setOpen(null);
+    setContext(null);
     setNow(Date.now());
   }, []);
+  // A new view starts over: its own time field, no columns, no sort, no chart.
+  const commitView = (v: string) => {
+    const view = v.trim();
+    if (view === state.view) return;
+    setChart(null);
+    setState((s) => ({ ...s, view, timeField: undefined, columns: [], sort: null }));
+  };
+  const openSaved = (saved: SavedSearch) => {
+    const s = fromSpec(saved.search, modes.map((m) => m.value));
+    setSavedErr(null);
+    setOpened(saved);
+    setChart(null);
+    setDraft(s.query);
+    setViewDraft(s.view);
+    setState(() => s);
+  };
   // The view goes in the URL once it's rendered (an updater runs during a render, where the
   // router mustn't hear of a new URL).
   useEffect(() => {
-    if (ready) window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${stateToHash(state)}`);
-  }, [ready, state]);
+    if (ready) window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${stateToHash(state, opened?.id)}`);
+  }, [ready, state, opened]);
 
   useEffect(() => {
     let live = true;
@@ -123,7 +208,7 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cluster.id, ready, state.view]);
 
-  const request = useMemo(() => (state.view && state.timeField !== undefined ? viewRequest(state, now, from) : null), [state, now, from]);
+  const request = useMemo(() => (state.view && state.timeField !== undefined ? viewRequest(state, now, from, zone) : null), [state, now, from, zone]);
 
   const load = useCallback(async () => {
     if (!request) return;
@@ -133,13 +218,12 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
         const r = await esJson(cluster.id, request.method, request.path, request.body);
         setResult({ kind: "table", ...pipedTable(r) });
       } else {
-        const r = await esRaw<{ took: number; hits: { total?: { value: number; relation: string }; hits: Omit<Hit, "source">[] } }>(cluster.id, request.method, request.path, request.body);
-        const sources = hitSources(r.text);
+        const r = await searchHits(cluster.id, request.path, request.body);
         setResult((prev) => ({
           kind: "hits",
-          took: r.value.took,
-          total: r.value.hits.total,
-          hits: r.value.hits.hits.map((h, i) => ({ ...h, source: sources[i] })),
+          took: r.took,
+          total: r.total,
+          hits: r.hits,
           // Later pages keep the first page's histogram.
           buckets: from === 0 ? timeBuckets(r.value) : prev?.kind === "hits" ? prev.buckets : [],
         }));
@@ -158,13 +242,22 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
   }, [load]);
 
   const consoleText = request ? requestText(request) : "";
+  const utc = zone === "UTC";
+  const toggleZone = () => {
+    keepZone(!utc);
+    setZone(utc ? viewerZone() : "UTC");
+  };
   const dates = fields ? dateFields(fields) : [];
   const toggleColumn = (name: string) => setState((s) => ({ ...s, columns: s.columns.includes(name) ? s.columns.filter((c) => c !== name) : [...s.columns, name] }));
+  // + and −: a filter pill in KQL and DQL (Kibana's), a `WHERE` line in a piped query.
   const filter = (field: string, value: string | number | boolean, exclude: boolean) => {
+    if (!piped(state.mode)) return setState((s) => ({ ...s, filters: addFilter(s.filters, { field, value, negate: exclude }) }));
     const q = withFilter(state.mode, state.query, field, value, exclude);
     setDraft(q);
     setState((s) => ({ ...s, query: q }));
   };
+  const setFilters = (filters: DiscoverFilter[]) => setState((s) => ({ ...s, filters }));
+  const zoneToggle = <ZoneToggle zone={zone} onToggle={toggleZone} />;
 
   return (
     <div className="space-y-4">
@@ -172,17 +265,20 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
         className="flex flex-wrap items-center gap-2"
         onSubmit={(e) => {
           e.preventDefault();
+          commitView(viewDraft);
           setState((s) => ({ ...s, query: draft }));
         }}
       >
         <input
           aria-label="View"
           list={`views-${cluster.id}`}
-          value={state.view}
+          value={viewDraft}
           onChange={(e) => {
-            const view = e.target.value.trim();
-            setState((s) => ({ ...s, view, timeField: undefined, columns: [], sort: null }));
+            setViewDraft(e.target.value);
+            // A pick from the list is a choice; typing waits for Enter or leaving the field.
+            if (names.includes(e.target.value)) commitView(e.target.value);
           }}
+          onBlur={() => commitView(viewDraft)}
           placeholder="Index, alias, data stream or pattern (logs-*)"
           spellCheck={false}
           className={`${input} w-64 max-w-full font-mono text-[12px]`}
@@ -208,7 +304,14 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
           </select>
         )}
         <div className="w-36">
-          <Segmented value={state.mode} options={modes} onChange={(mode) => setState((s) => ({ ...s, mode, query: "" }))} />
+          <Segmented
+            value={state.mode}
+            options={modes}
+            onChange={(mode) => {
+              setDraft("");
+              setState((s) => ({ ...s, mode, query: "", filters: [] }));
+            }}
+          />
         </div>
         {/* A row of its own on a phone. */}
         <div className="relative min-w-0 flex-1 basis-full sm:basis-0">
@@ -228,7 +331,7 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
             className={`${input} w-full pl-8 font-mono text-[12px]`}
           />
         </div>
-        <button type="submit" disabled={loading || !state.view} className={btn}>
+        <button type="submit" disabled={loading || !viewDraft.trim()} className={btn}>
           Search
         </button>
         <button type="button" onClick={() => setShowRequest((v) => !v)} disabled={!request} className={btn} aria-pressed={showRequest} title="Show the request this view sends">
@@ -237,7 +340,34 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
         <button type="button" onClick={() => onOpenConsole(consoleText)} disabled={!request} className={btn} title="Open this request in the console">
           <SquareTerminal className="size-3.5" strokeWidth={1.5} /> Console
         </button>
+        <button type="button" onClick={() => setShowSaved((v) => !v)} className={btn} aria-pressed={showSaved} aria-label="Saved searches" title={opened ? `Opened from ${opened.name}` : "Open or save a saved search"}>
+          <Bookmark className="size-3.5" strokeWidth={1.5} />
+          <span className="max-w-40 truncate">{opened ? opened.name : "Saved"}</span>
+          {opened && edited(state, opened.search) && <span className="size-1.5 rounded-full bg-accent" title="Changed since it was saved" />}
+        </button>
       </form>
+
+      {savedErr && (
+        <p role="alert" className="font-mono text-[12px] text-danger">
+          {savedErr}
+        </p>
+      )}
+
+      {!piped(state.mode) && state.filters.length > 0 && <FilterPills filters={state.filters} onChange={setFilters} />}
+
+      {showSaved && (
+        <SavedSearches
+          cluster={cluster.id}
+          state={state}
+          opened={opened}
+          zone={zone}
+          onOpen={openSaved}
+          onSaved={(s) => {
+            setSavedErr(null);
+            setOpened(s);
+          }}
+        />
+      )}
 
       {showRequest && request && (
         <pre className="rise max-h-64 overflow-auto rounded-lg border border-line bg-panel px-4 py-3 font-mono text-[11px] leading-relaxed text-muted">{consoleText}</pre>
@@ -249,70 +379,290 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
         </div>
       ) : (
         <div className="grid gap-4 lg:grid-cols-[16rem_minmax(0,1fr)]">
-          <FieldList cluster={cluster} state={state} fields={fields} error={fieldsErr} onFilter={filter} onToggleColumn={toggleColumn} />
-          <div className="min-w-0 overflow-hidden rounded-lg border border-line bg-panel">
-            {state.timeField && !piped(state.mode) && result?.kind === "hits" && (
-              <TimeHistogram field={state.timeField} range={state.range} buckets={result.buckets} total={result.total} onRange={(range) => setState((s) => ({ ...s, range }))} />
-            )}
-            {state.timeField && (piped(state.mode) || !result) && (
-              <div className="border-b border-line px-5 py-3">
-                <RangeOnly state={state} onRange={(range) => setState((s) => ({ ...s, range }))} />
-              </div>
-            )}
-            {err ? (
-              <p role="alert" className="px-5 py-4 font-mono text-[12px] text-danger">
-                {err}
-              </p>
-            ) : !result ? (
-              <p className="px-5 py-6 text-[13px] text-subtle">
-                <span className="shimmer">Searching…</span>
-              </p>
-            ) : result.kind === "table" ? (
-              <PipedTable result={result} />
-            ) : (
-              <Documents
-                cluster={cluster}
-                state={state}
-                fields={fields ?? []}
-                hits={result.hits}
-                loading={loading}
-                open={open}
-                onOpen={setOpen}
-                onSort={(column, field) => setState((s) => ({ ...s, sort: nextSort(s.sort, column, field) }))}
-                onRemoveColumn={toggleColumn}
-                onOpenConsole={onOpenConsole}
-              />
-            )}
-            {result?.kind === "hits" && result.total && (
-              <div className="flex items-center justify-between gap-3 border-t border-line px-5 py-2.5 text-[12px] text-subtle">
-                <span className="font-mono tabular-nums">
-                  {result.hits.length ? `${formatCount(from + 1)}–${formatCount(from + result.hits.length)}` : "0"} of {result.total.relation === "gte" ? "≥" : ""}
-                  {formatCount(result.total.value)} · {result.took} ms
-                </span>
-                <span className="flex gap-1">
-                  <button onClick={() => setFrom(Math.max(0, from - DISCOVER_PAGE))} disabled={loading || from === 0} className={btn} aria-label="Previous page">
-                    <ChevronLeft className="size-3.5" strokeWidth={1.5} />
-                  </button>
-                  <button
-                    onClick={() => setFrom(from + DISCOVER_PAGE)}
-                    disabled={loading || result.hits.length < DISCOVER_PAGE || from + DISCOVER_PAGE >= Math.min(result.total.value, 10_000)}
-                    className={btn}
-                    aria-label="Next page"
-                  >
-                    <ChevronRight className="size-3.5" strokeWidth={1.5} />
-                  </button>
-                </span>
-              </div>
-            )}
-          </div>
+          <FieldList
+            cluster={cluster}
+            state={state}
+            fields={fields}
+            error={fieldsErr}
+            zone={zone}
+            chart={chart?.name ?? null}
+            onFilter={filter}
+            onToggleColumn={toggleColumn}
+            onVisualize={(name) => {
+              const c = fields && chartOf(fields, name);
+              setChart(c && chart?.name !== name ? { name, ...c } : null);
+            }}
+          />
+          {context && state.timeField ? (
+            <Surrounding cluster={cluster} state={state} fields={fields ?? []} timeField={state.timeField} anchor={context} zone={zone} onBack={() => setContext(null)} onOpenConsole={onOpenConsole} />
+          ) : (
+            <div className="min-w-0 overflow-hidden rounded-lg border border-line bg-panel">
+              {state.timeField && !piped(state.mode) && result?.kind === "hits" && (
+                <TimeHistogram field={state.timeField} range={state.range} buckets={result.buckets} total={result.total} zone={zone} extra={zoneToggle} onRange={(range) => setState((s) => ({ ...s, range }))} />
+              )}
+              {state.timeField && (piped(state.mode) || !result) && (
+                <div className="border-b border-line px-5 py-3">
+                  <RangeOnly state={state} zone={zone} extra={zoneToggle} onRange={(range) => setState((s) => ({ ...s, range }))} />
+                </div>
+              )}
+              {chart && (
+                <FieldChart
+                  cluster={cluster.id}
+                  state={state}
+                  kind={chart.kind}
+                  field={chart.field}
+                  name={chart.name}
+                  zone={zone}
+                  onFilter={filter}
+                  onRange={(range) => setState((s) => ({ ...s, range }))}
+                  onClose={() => setChart(null)}
+                  onOpenConsole={onOpenConsole}
+                />
+              )}
+              {err ? (
+                <p role="alert" className="px-5 py-4 font-mono text-[12px] text-danger">
+                  {err}
+                </p>
+              ) : !result ? (
+                <p className="px-5 py-6 text-[13px] text-subtle">
+                  <span className="shimmer">Searching…</span>
+                </p>
+              ) : result.kind === "table" ? (
+                <PipedTable result={result} />
+              ) : (
+                <Documents
+                  cluster={cluster}
+                  state={state}
+                  fields={fields ?? []}
+                  hits={result.hits}
+                  zone={zone}
+                  loading={loading}
+                  open={open}
+                  onOpen={setOpen}
+                  onSort={(column, field) => setState((s) => ({ ...s, sort: nextSort(s.sort, column, field) }))}
+                  onRemoveColumn={toggleColumn}
+                  onSurround={state.timeField ? setContext : undefined}
+                  onOpenConsole={onOpenConsole}
+                />
+              )}
+              {result?.kind === "hits" && result.total && (
+                <div className="flex items-center justify-between gap-3 border-t border-line px-5 py-2.5 text-[12px] text-subtle">
+                  <span className="font-mono tabular-nums">
+                    {result.hits.length ? `${formatCount(from + 1)}–${formatCount(from + result.hits.length)}` : "0"} of {result.total.relation === "gte" ? "≥" : ""}
+                    {formatCount(result.total.value)} · {result.took} ms
+                  </span>
+                  <span className="flex gap-1">
+                    <button onClick={() => setFrom(Math.max(0, from - DISCOVER_PAGE))} disabled={loading || from === 0} className={btn} aria-label="Previous page">
+                      <ChevronLeft className="size-3.5" strokeWidth={1.5} />
+                    </button>
+                    <button
+                      onClick={() => setFrom(from + DISCOVER_PAGE)}
+                      disabled={loading || result.hits.length < DISCOVER_PAGE || from + DISCOVER_PAGE >= Math.min(result.total.value, 10_000)}
+                      className={btn}
+                      aria-label="Next page"
+                    >
+                      <ChevronRight className="size-3.5" strokeWidth={1.5} />
+                    </button>
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>
   );
 }
 
+/**
+ * The documents around one in time (Kibana's "View surrounding documents"): the anchor, the
+ * newer ones above it and the older ones below, found with `search_after` from the anchor's own
+ * sort values (the time field, then `_doc`) both ways. As in Kibana, the query and the range don't
+ * apply and the filter pills do. Each "more" asks only its own side for five more, after the last
+ * document there.
+ */
+function Surrounding({
+  cluster,
+  state,
+  fields,
+  timeField,
+  anchor,
+  zone,
+  onBack,
+  onOpenConsole,
+}: {
+  cluster: SearchCluster;
+  state: DiscoverState;
+  fields: ViewField[];
+  timeField: string;
+  anchor: Hit;
+  zone: string;
+  onBack: () => void;
+  onOpenConsole: (text: string) => void;
+}) {
+  type Side = "newer" | "older";
+  // `date_nanos` when any of the view's indices map it so (Kibana's test).
+  const nanos = fields.some((f) => f.name === timeField && f.types.includes("date_nanos"));
+  const filters = useMemo(() => (piped(state.mode) ? [] : state.filters), [state.mode, state.filters]);
+  const [found, setFound] = useState<Hit | null>(null);
+  const [around, setAround] = useState<Record<Side, { hits: Hit[]; done: boolean; request: EsRequest | null }>>({
+    newer: { hits: [], done: false, request: null },
+    older: { hits: [], done: false, request: null },
+  });
+  const [ready, setReady] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [loading, setLoading] = useState<Side | "both" | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
+  const [showRequests, setShowRequests] = useState(false);
+  const anchorRequest = useMemo(() => viewSearch(anchor._index, anchorBody(timeField, anchor._id, nanos)), [anchor._index, anchor._id, timeField, nanos]);
+  const fail = (e: unknown) => setErr(e instanceof Error ? e.message : String(e));
+  // Each start of the view counts up: an answer of an earlier one (its fields changed under it)
+  // never lands in this one's list.
+  const run = useRef(0);
+
+  // `CONTEXT_STEP` more on one side, after `from` (the anchor, or the last document there).
+  const more = useCallback(
+    async (side: Side, from: Hit) => {
+      const mine = run.current;
+      const request = viewSearch(state.view, surroundingBody({ filters }, timeField, from.sortText!, side, CONTEXT_STEP, nanos));
+      const r = await searchHits(cluster.id, request.path, request.body);
+      if (mine !== run.current) return;
+      setAround((a) => ({ ...a, [side]: { hits: [...a[side].hits, ...r.hits], done: r.hits.length < CONTEXT_STEP, request } }));
+    },
+    [cluster.id, state.view, filters, timeField, nanos],
+  );
+
+  // The anchor again, by id on its own index, for its sort values; then five on each side.
+  useEffect(() => {
+    let live = true;
+    run.current += 1;
+    setReady(false);
+    setLoading("both");
+    searchHits(cluster.id, anchorRequest.path, anchorRequest.body)
+      .then(async (r) => {
+        const hit = r.hits[0];
+        // An anchor without a time value sorts as `missing`: there's nothing around it in time.
+        if (!hit?.sortText || hit.fields?.[timeField]?.[0] == null) throw new Error("The document is gone, or has no value in the time field.");
+        if (!live) return;
+        setFound(hit);
+        setAround({ newer: { hits: [], done: false, request: null }, older: { hits: [], done: false, request: null } });
+        await Promise.all([more("newer", hit), more("older", hit)]);
+        if (live) setReady(true);
+      })
+      .catch((e) => live && fail(e))
+      .finally(() => live && setLoading(null));
+    return () => {
+      live = false;
+    };
+  }, [cluster.id, anchorRequest, timeField, more]);
+
+  const loadMore = (side: Side) => {
+    const last = around[side].hits.at(-1) ?? found;
+    if (!last) return;
+    setLoading(side);
+    more(side, last)
+      .catch(fail)
+      .finally(() => setLoading(null));
+  };
+  const requests = [anchorRequest, ...(["newer", "older"] as const).flatMap((side) => (around[side].request ? [around[side].request!] : []))];
+  const key = `${anchor._index}/${anchor._id}`;
+  const hits = found ? [...[...around.newer.hits].reverse(), found, ...around.older.hits] : [];
+  return (
+    <section aria-label="Surrounding documents" className="rise min-w-0 overflow-hidden rounded-lg border border-line bg-panel">
+      <div className="flex flex-wrap items-center gap-3 border-b border-line px-5 py-2.5">
+        <button type="button" onClick={onBack} className={btn}>
+          <ArrowLeft className="size-3.5" strokeWidth={1.5} /> Documents
+        </button>
+        {/* A row of its own on a phone, where it would truncate to its first words. */}
+        <span className="order-last min-w-0 basis-full text-[12px] text-muted sm:order-none sm:flex-1 sm:basis-0 sm:truncate">
+          Around <span className="font-mono break-all text-fg">{anchor._id}</span> by <span className="font-mono">{timeField}</span>, in every time
+          {filters.length ? `, with the ${filters.length === 1 ? "filter" : `${filters.length} filters`} (not the query)` : ", without the query"}
+        </span>
+        <RequestsButton count={requests.length} shown={showRequests} onToggle={() => setShowRequests((v) => !v)} />
+      </div>
+      {showRequests && (
+        <div className="border-b border-line px-5 py-3">
+          <RequestList requests={requests} onOpenConsole={onOpenConsole} />
+        </div>
+      )}
+      {err ? (
+        <p role="alert" className="px-5 py-4 font-mono text-[12px] text-danger">
+          {err}
+        </p>
+      ) : !ready ? (
+        <p className="px-5 py-6 text-[13px] text-subtle">
+          <span className="shimmer">Finding the documents around it…</span>
+        </p>
+      ) : (
+        <>
+          <ContextMore side="newer" shown={around.newer.hits.length} done={around.newer.done} loading={loading !== null} onMore={() => loadMore("newer")} />
+          <Documents cluster={cluster} state={state} fields={fields} hits={hits} zone={zone} loading={loading !== null} open={open} onOpen={setOpen} mark={key} onOpenConsole={onOpenConsole} />
+          <ContextMore side="older" shown={around.older.hits.length} done={around.older.done} loading={loading !== null} onMore={() => loadMore("older")} />
+        </>
+      )}
+    </section>
+  );
+}
+
+/** Above or below the surrounding documents: how many there are on that side, and five more. */
+function ContextMore({ side, shown, done, loading, onMore }: { side: "newer" | "older"; shown: number; done: boolean; loading: boolean; onMore: () => void }) {
+  return (
+    <div className={`flex items-center justify-between gap-3 px-5 py-2 text-[12px] text-subtle ${side === "newer" ? "border-b border-line" : "border-t border-line"}`}>
+      <span className="font-mono tabular-nums">
+        {formatCount(shown)} {side}
+        {done ? ` (${side === "newer" ? "the newest" : "the oldest"})` : ""}
+      </span>
+      <button type="button" onClick={onMore} disabled={loading || done} className={btn}>
+        <FoldVertical className="size-3.5" strokeWidth={1.5} /> {CONTEXT_STEP} more {side}
+      </button>
+    </div>
+  );
+}
+
+/** The zone times are shown in, and a switch between the viewer's and UTC. */
+function ZoneToggle({ zone, onToggle }: { zone: string; onToggle: () => void }) {
+  const own = viewerZone();
+  if (own === "UTC") return <span className="font-mono text-[11px] text-subtle">UTC</span>;
+  return (
+    <button type="button" onClick={onToggle} className={`${btn} py-0.5 font-mono text-[11px]`} aria-label={`Times in ${zone}: show them in ${zone === "UTC" ? own : "UTC"}`} title={`Show times in ${zone === "UTC" ? `your zone (${own})` : "UTC"}`}>
+      <Globe className="size-3" strokeWidth={1.5} /> {zone}
+    </button>
+  );
+}
+
+/** The filter pills (Kibana's): each keeps or leaves out a field's value; a click inverts one,
+ * × removes it. */
+function FilterPills({ filters, onChange }: { filters: DiscoverFilter[]; onChange: (f: DiscoverFilter[]) => void }) {
+  const text = (f: DiscoverFilter) => `${f.negate ? "NOT " : ""}${f.field}: ${String(f.value)}`;
+  return (
+    <ul className="flex flex-wrap items-center gap-1.5" aria-label="Filters">
+      {filters.map((f, i) => (
+        <li key={`${f.field}\u0000${typeof f.value}\u0000${String(f.value)}`} className="rise flex max-w-full items-center rounded-md border border-line-2 bg-panel font-mono text-[11px] text-fg">
+          <span className="truncate py-0.5 pr-1 pl-2" title={text(f)}>
+            {f.negate && <span className="text-subtle">NOT </span>}
+            {f.field}: {String(f.value)}
+          </span>
+          <button type="button" onClick={() => onChange(filters.map((x, j) => (j === i ? { ...x, negate: !x.negate } : x)))} className="rounded p-1 text-subtle transition hover:text-fg" aria-label={`Invert ${text(f)}`} title={f.negate ? "Keep these instead" : "Leave these out instead"}>
+            <ArrowLeftRight className="size-3" strokeWidth={1.5} />
+          </button>
+          <button type="button" onClick={() => onChange(filters.filter((_, j) => j !== i))} className="rounded p-1 text-subtle transition hover:text-fg" aria-label={`Remove ${text(f)}`}>
+            <X className="size-3" strokeWidth={1.5} />
+          </button>
+        </li>
+      ))}
+      {filters.length > 1 && (
+        <li>
+          <button type="button" onClick={() => onChange([])} className="px-1 text-[11px] text-subtle transition hover:text-fg">
+            Clear filters
+          </button>
+        </li>
+      )}
+    </ul>
+  );
+}
+
 /** The range presets alone, where no histogram is drawn (a piped query, or before the first answer). */
-function RangeOnly({ state, onRange }: { state: DiscoverState; onRange: (r: DiscoverState["range"]) => void }) {
+function RangeOnly({ state, zone, extra, onRange }: { state: DiscoverState; zone: string; extra: ReactNode; onRange: (r: DiscoverState["range"]) => void }) {
   const r = state.range;
   return (
     <div className="flex flex-wrap items-center gap-3">
@@ -321,30 +671,38 @@ function RangeOnly({ state, onRange }: { state: DiscoverState; onRange: (r: Disc
       </div>
       {"gte" in r && (
         <button type="button" onClick={() => onRange({ last: null })} className={btn} title="Back to all time">
-          {new Date(r.gte).toLocaleString()} – {new Date(r.lt).toLocaleString()} <X className="size-3" strokeWidth={1.5} />
+          {localTime(r.gte, zone).slice(0, 19)} – {localTime(r.lt, zone).slice(0, 19)} <X className="size-3" strokeWidth={1.5} />
         </button>
       )}
       <span className="ml-auto font-mono text-[11px] text-subtle">by {state.timeField}</span>
+      {extra}
     </div>
   );
 }
 
 /** The view's fields: a click shows a field's top values over a sample, with + and − to keep or
- * leave out a value, and the field can be added to the table. */
+ * leave out a value; the field can be added to the table, or drawn over the whole range. */
 function FieldList({
   cluster,
   state,
   fields,
   error,
+  zone,
+  chart,
   onFilter,
   onToggleColumn,
+  onVisualize,
 }: {
   cluster: SearchCluster;
   state: DiscoverState;
   fields: ViewField[] | null;
   error: string | null;
+  zone: string;
+  /** The field the chart draws. */
+  chart: string | null;
   onFilter: (field: string, value: string | number | boolean, exclude: boolean) => void;
   onToggleColumn: (field: string) => void;
+  onVisualize: (field: string) => void;
 }) {
   const [filter, setFilter] = useState("");
   const [open, setOpen] = useState<string | null>(null);
@@ -377,14 +735,14 @@ function FieldList({
                 <button
                   type="button"
                   onClick={() => onToggleColumn(x.name)}
-                  className={`rounded p-1 transition hover:text-fg ${state.columns.includes(x.name) ? "text-accent" : "text-subtle opacity-0 group-hover:opacity-100 focus:opacity-100"}`}
+                  className={`rounded p-1 transition hover:text-fg ${state.columns.includes(x.name) ? "text-accent" : "text-subtle opacity-0 group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100"}`}
                   aria-label={state.columns.includes(x.name) ? `Remove column ${x.name}` : `Add column ${x.name}`}
                   title={state.columns.includes(x.name) ? "Remove the column" : "Add a column"}
                 >
                   <Columns3 className="size-3.5" strokeWidth={1.5} />
                 </button>
               </div>
-              {open === x.name && <TopValues cluster={cluster} state={state} fields={fields} field={x.name} onFilter={onFilter} />}
+              {open === x.name && <TopValues cluster={cluster} state={state} fields={fields} field={x.name} zone={zone} charted={chart === x.name} onFilter={onFilter} onVisualize={onVisualize} />}
             </li>
           ))}
           {list.length === 0 && <li className="px-3 py-2 text-[12px] text-subtle">No field matches.</li>}
@@ -394,36 +752,44 @@ function FieldList({
   );
 }
 
-/** One field's top 5 values over a sample of the view's matching documents. In ES|QL and PPL
- * modes the sample is of the range alone (their query isn't a filter). */
+/** One field's top 5 values over a sample of the view's matching documents (its query and
+ * filters; in ES|QL and PPL modes the range alone, their query isn't a filter). */
 function TopValues({
   cluster,
   state,
   fields,
   field,
+  zone,
+  charted,
   onFilter,
+  onVisualize,
 }: {
   cluster: SearchCluster;
   state: DiscoverState;
   fields: ViewField[];
   field: string;
+  zone: string;
+  charted: boolean;
   onFilter: (field: string, value: string | number | boolean, exclude: boolean) => void;
+  onVisualize: (field: string) => void;
 }) {
   const on = valuesField(fields, field);
+  const chartable = chartOf(fields, field) !== null;
+  const isDate = fields.some((f) => f.name === field && (f.type === "date" || f.type === "date_nanos"));
   const [values, setValues] = useState<ReturnType<typeof topValues> | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const query = piped(state.mode) ? "" : state.query;
+  const body = on ? JSON.stringify(sampleBody(countedOver(state), on)) : null;
   useEffect(() => {
-    if (!on) return;
+    if (!body) return;
     let live = true;
-    esJson(cluster.id, "POST", `/${encodeURIComponent(state.view)}/_search`, sampleBody({ query, range: state.range, timeField: state.timeField }, on)).then(
+    esJson(cluster.id, "POST", `/${encodeURIComponent(state.view)}/_search`, JSON.parse(body)).then(
       (r) => live && setValues(topValues(r)),
       (e) => live && setErr(e instanceof Error ? e.message : String(e)),
     );
     return () => {
       live = false;
     };
-  }, [cluster.id, state.view, state.range, state.timeField, query, on]);
+  }, [cluster.id, state.view, body]);
   if (!on) return <p className="px-4 pb-2 text-[11px] text-subtle">Not aggregatable: no top values.</p>;
   if (err) return <p className="px-4 pb-2 text-[11px] text-danger">{err}</p>;
   if (!values)
@@ -434,19 +800,28 @@ function TopValues({
     );
   return (
     <div className="rise px-3 pb-2">
-      <p className="px-1 pb-1 text-[10px] text-subtle">Top values in {formatCount(values.sampled)} sampled documents</p>
+      <p className="flex items-center gap-2 px-1 pb-1 text-[10px] text-subtle">
+        <span className="flex-1">
+          Top values in {formatCount(values.sampled)} sampled documents{isDate ? ` (${zone})` : ""}
+        </span>
+        {chartable && (
+          <button type="button" onClick={() => onVisualize(field)} className={`flex items-center gap-1 rounded px-1 py-0.5 transition hover:text-fg ${charted ? "text-accent" : ""}`} aria-pressed={charted} title="Draw it over the whole range">
+            <ChartColumn className="size-3" strokeWidth={1.5} /> Visualize
+          </button>
+        )}
+      </p>
       {values.values.length === 0 && <p className="px-1 text-[11px] text-subtle">No values.</p>}
       <ul>
         {values.values.map((v) => (
           <li key={String(v.value)} className="flex items-center gap-1 px-1 py-0.5 text-[11px]">
             <span className="min-w-0 flex-1 truncate font-mono" title={String(v.value)}>
-              {String(v.value)}
+              {isDate ? localTime(v.value, zone) : String(v.value)}
             </span>
             <span className="font-mono text-subtle tabular-nums">{values.sampled ? `${Math.round((100 * v.count) / values.sampled)}%` : formatCount(v.count)}</span>
-            <button type="button" onClick={() => onFilter(field, v.value, false)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter for ${field}: ${v.value}`}>
+            <button type="button" onClick={() => onFilter(on, v.value, false)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter for ${field}: ${v.value}`}>
               <Plus className="size-3" strokeWidth={1.5} />
             </button>
-            <button type="button" onClick={() => onFilter(field, v.value, true)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter out ${field}: ${v.value}`}>
+            <button type="button" onClick={() => onFilter(on, v.value, true)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter out ${field}: ${v.value}`}>
               <Minus className="size-3" strokeWidth={1.5} />
             </button>
           </li>
@@ -463,22 +838,30 @@ function Documents({
   state,
   fields,
   hits,
+  zone,
   loading,
   open,
   onOpen,
+  mark,
   onSort,
   onRemoveColumn,
+  onSurround,
   onOpenConsole,
 }: {
   cluster: SearchCluster;
   state: DiscoverState;
   fields: ViewField[];
   hits: Hit[];
+  zone: string;
   loading: boolean;
   open: string | null;
   onOpen: (key: string | null) => void;
-  onSort: (column: string, field: string) => void;
-  onRemoveColumn: (column: string) => void;
+  /** The row shown as the one the others surround. */
+  mark?: string;
+  /** Without it, the columns don't sort (the surrounding documents are in time order). */
+  onSort?: (column: string, field: string) => void;
+  onRemoveColumn?: (column: string) => void;
+  onSurround?: (hit: Hit) => void;
   onOpenConsole: (text: string) => void;
 }) {
   const cells = useMemo(() => hits.map((h) => sourceCells(h.source)), [hits]);
@@ -491,25 +874,31 @@ function Documents({
       <table className="w-full border-collapse font-mono text-[11px]">
         <thead>
           <tr className="border-b border-line text-left text-subtle">
-            {tf && <th className="w-44 px-4 py-2 font-normal">{tf}</th>}
+            {tf && (
+              <th className="w-48 px-4 py-2 font-normal whitespace-nowrap">
+                {tf} <span className="text-subtle/70">{zone}</span>
+              </th>
+            )}
             {columns.length === 0 && <th className="px-3 py-2 font-normal">document</th>}
             {columns.map((c) => {
-              const field = sortField(c, fields);
+              const field = onSort ? sortField(c, fields) : null;
               const active = state.sort?.column === c ? state.sort.order : null;
               return (
                 <th key={c} className="max-w-56 px-3 py-2 font-normal" aria-sort={active === "asc" ? "ascending" : active === "desc" ? "descending" : undefined}>
                   <span className="flex items-center gap-1">
                     {field ? (
-                      <button type="button" onClick={() => onSort(c, field)} className={`truncate transition hover:text-fg ${active ? "text-accent" : ""}`} title={`Sort by ${field}`}>
+                      <button type="button" onClick={() => onSort?.(c, field)} className={`truncate transition hover:text-fg ${active ? "text-accent" : ""}`} title={`Sort by ${field}`}>
                         {c}
                         {active === "asc" ? " ↑" : active === "desc" ? " ↓" : ""}
                       </button>
                     ) : (
                       <span className="truncate">{c}</span>
                     )}
-                    <button type="button" onClick={() => onRemoveColumn(c)} className="rounded text-subtle transition hover:text-fg" aria-label={`Remove column ${c}`}>
-                      <X className="size-3" strokeWidth={1.5} />
-                    </button>
+                    {onRemoveColumn && (
+                      <button type="button" onClick={() => onRemoveColumn(c)} className="rounded text-subtle transition hover:text-fg" aria-label={`Remove column ${c}`}>
+                        <X className="size-3" strokeWidth={1.5} />
+                      </button>
+                    )}
                   </span>
                 </th>
               );
@@ -523,8 +912,13 @@ function Documents({
             const isOpen = open === key;
             return (
               <Fragment key={key}>
-                <tr onClick={() => onOpen(isOpen ? null : key)} aria-expanded={isOpen} className="cursor-pointer border-b border-line align-top transition hover:bg-panel-2/60">
-                  {tf && <td className="px-4 py-1.5 whitespace-nowrap text-fg">{cellText(row.get(tf))}</td>}
+                <tr
+                  onClick={() => onOpen(isOpen ? null : key)}
+                  aria-expanded={isOpen}
+                  aria-current={mark === key ? "true" : undefined}
+                  className={`cursor-pointer border-b border-line align-top transition hover:bg-panel-2/60 ${mark === key ? "bg-panel-2" : ""}`}
+                >
+                  {tf && <td className="px-4 py-1.5 whitespace-nowrap text-fg">{h.fields?.[tf]?.[0] != null ? localTime(h.fields[tf][0], zone) : cellText(row.get(tf))}</td>}
                   {columns.length === 0 && (
                     <td className="max-w-0 truncate px-3 py-1.5 text-muted" title={h.source}>
                       {[...row.entries()]
@@ -546,6 +940,13 @@ function Documents({
                 {isOpen && (
                   <tr className="border-b border-line">
                     <td colSpan={span} className="p-0">
+                      {onSurround && (
+                        <div className="flex justify-end px-4 pt-2">
+                          <button type="button" onClick={() => onSurround(h)} className={btn} title="The documents just before and after this one in time">
+                            <FoldVertical className="size-3.5" strokeWidth={1.5} /> Surrounding documents
+                          </button>
+                        </div>
+                      )}
                       <JsonDoc cluster={cluster} path={`/${encodeURIComponent(h._index)}/_doc/${encodeURIComponent(h._id)}`} onOpenConsole={onOpenConsole} />
                     </td>
                   </tr>

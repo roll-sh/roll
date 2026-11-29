@@ -117,6 +117,96 @@ export function SkeletonHeading({ className = "" }: { className?: string }) {
   );
 }
 
+/** `ui.tsx`'s `Stats`, empty: the same grid, cells and line heights (label, value, hint). */
+export function SkeletonStats({ count = 4 }: { count?: number }) {
+  return (
+    <div className={`grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-line bg-line ${count >= 4 ? "lg:grid-cols-4" : "lg:grid-cols-3"}`}>
+      {Array.from({ length: count }, (_, i) => (
+        <div key={i} className="min-w-0 bg-panel p-5">
+          <span className="flex h-[18px] items-center">
+            <Skeleton className="h-2.5 w-16" />
+          </span>
+          <span className="mt-2 flex h-7 items-center">
+            <Skeleton className="h-5" style={{ width: `${WIDTHS[i % WIDTHS.length]}%` }} />
+          </span>
+          <span className="mt-1 flex h-[18px] items-center">
+            <Skeleton className="h-2 w-28 max-w-full opacity-70" />
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** A titled panel of rows, as the product pages draw their lists (`px-5` rows of a name and a line
+ *  under it, a 15 px title over a rule). */
+export function SkeletonPanel({ rows = 3, className = "" }: { rows?: number; className?: string }) {
+  return (
+    <section className={`min-w-0 rounded-xl border border-line bg-panel ${className}`}>
+      <div className="flex items-center justify-between border-b border-line px-5 py-4">
+        <span className="flex h-[22.5px] items-center">
+          <Skeleton className="h-3 w-24" />
+        </span>
+        <Skeleton className="h-2 w-6 opacity-70" />
+      </div>
+      {Array.from({ length: rows }, (_, i) => (
+        <div key={i} className="flex items-center gap-4 border-b border-line px-5 py-3.5 last:border-0">
+          <span className="flex min-w-0 flex-1 flex-col">
+            <span className="flex h-[19.5px] items-center">
+              <Skeleton className="h-2.5" style={{ width: `${WIDTHS[i % WIDTHS.length]}%` }} />
+            </span>
+            <span className="flex h-[16.5px] items-center">
+              <Skeleton className="h-2 opacity-70" style={{ width: `${WIDTHS[(i + 3) % WIDTHS.length] / 2}%` }} />
+            </span>
+          </span>
+          <Skeleton className="h-2 w-12" />
+        </div>
+      ))}
+    </section>
+  );
+}
+
+/**
+ * What a product's page loads into, by its shape: `list` (Redis, NoSQL, search: the figures, then
+ * the list) or `detail` (one database: its name, its tabs, its figures, two panels).
+ */
+export function SkeletonPage({ shape }: { shape: "list" | "detail" }) {
+  if (shape === "list")
+    return (
+      <div>
+        {/* The product's line under the heading (version, region, storage), then the figures. */}
+        <span className="flex h-7 items-start">
+          <Skeleton className="mt-1 h-2 w-80 max-w-full opacity-70" />
+        </span>
+        <SkeletonStats />
+        <SkeletonPanel className="mt-4" />
+      </div>
+    );
+  return (
+    <div>
+      {/* The name, its state line, then the tabs over their rule. */}
+      <span className="flex h-[30px] items-center">
+        <Skeleton className="h-5 w-40" />
+      </span>
+      <span className="mt-1 flex h-5 items-center">
+        <Skeleton className="h-2.5 w-56 max-w-full opacity-70" />
+      </span>
+      <div className="mt-4 flex h-[38px] items-center gap-6 border-b border-line px-3">
+        {[56, 40, 64, 48, 52].map((w) => (
+          <Skeleton key={w} className="h-2.5" style={{ width: w }} />
+        ))}
+      </div>
+      <div className="mt-6">
+        <SkeletonStats />
+      </div>
+      <div className="mt-4 grid gap-4 md:grid-cols-2">
+        <SkeletonPanel rows={3} />
+        <SkeletonPanel rows={2} />
+      </div>
+    </div>
+  );
+}
+
 /** A project's icon and name in the header while the projects load. */
 export function SkeletonCrumb() {
   return (
