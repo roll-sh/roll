@@ -96,7 +96,8 @@
   const walk = (node, parent, before, hide, into) => {
     if (node === skip) return;
     if (node.nodeType === 3) {
-      if (node.nodeValue) into.push({ i: idOf(node), p: parent, ...(before ? { b: before } : {}), x: hide ? mask(node.nodeValue) : node.nodeValue });
+      // An empty one too: text put in it later is said by its id.
+      into.push({ i: idOf(node), p: parent, ...(before ? { b: before } : {}), x: hide ? mask(node.nodeValue) : node.nodeValue });
       return;
     }
     if (node.nodeType !== 1) return;
@@ -105,16 +106,16 @@
     const h = hide || region(node);
     const id = idOf(node);
     const svg = node.namespaceURI === SVG ? { s: 1 } : {};
-    const place = before ? { b: before } : {};
+    const at = before ? { b: before } : {};
     if (tag === "link" && /(^|\s)stylesheet(\s|$)/i.test(node.getAttribute("rel") || "")) {
       const text = css(node.sheet);
       if (text !== null) {
         const media = node.getAttribute("media");
-        into.push({ i: id, p: parent, ...place, n: "style", a: media ? { media } : {} }, { i: next++, p: id, x: text });
+        into.push({ i: id, p: parent, ...at, n: "style", a: media ? { media } : {} }, { i: next++, p: id, x: text });
         return;
       }
     }
-    into.push({ i: id, p: parent, ...place, n: tag, a: attrs(node, h), ...svg });
+    into.push({ i: id, p: parent, ...at, n: tag, a: attrs(node, h), ...svg });
     if (tag === "textarea") return;
     if (tag === "style") {
       if (!node.textContent.trim()) {
@@ -162,6 +163,16 @@
     }
   };
 
+  // `n` and everything under it as nodes to add: under its parent, before its next sibling that
+  // the recording knows already (not one of `fresh`, added with it).
+  const place = (n, fresh, into) => {
+    const parent = n.parentElement;
+    if (!parent || !ids.has(parent) || parent.localName === "textarea" || parent.localName === "style") return;
+    let after = n.nextSibling;
+    while (after && (fresh.has(after) || !ids.has(after) || after === skip)) after = after.nextSibling;
+    walk(n, ids.get(parent), after ? ids.get(after) : 0, hidden(parent), into);
+  };
+
   // Mutations, read at the end of each batch: what's gone, what's new (whole, once, in document
   // order, each before its next sibling that was there already), and what changed on the rest.
   const flush = (records) => {
@@ -180,13 +191,7 @@
     for (const n of gone) if (ids.has(n) && (!n.isConnected || fresh.has(n))) e.rm.push(ids.get(n));
     const under = (n) => { for (let p = n.parentNode; p; p = p.parentNode) if (fresh.has(p)) return true; return false; };
     const roots = [...fresh].filter((n) => n.isConnected && !out(n) && !under(n)).sort((a, b) => (a.compareDocumentPosition(b) & 4 ? -1 : 1));
-    for (const n of roots) {
-      const parent = n.parentElement;
-      if (!parent || !ids.has(parent) || parent.localName === "textarea" || parent.localName === "style") continue;
-      let after = n.nextSibling;
-      while (after && (fresh.has(after) || !ids.has(after) || after === skip)) after = after.nextSibling;
-      walk(n, ids.get(parent), after ? ids.get(after) : 0, hidden(parent), e.add);
-    }
+    for (const n of roots) place(n, fresh, e.add);
     for (const [el, names] of changed) {
       if (!el.isConnected || !ids.has(el) || fresh.has(el) || under(el) || out(el)) continue;
       const a = attrs(el, hidden(el));
@@ -245,8 +250,20 @@
     else if (tag === "select") { for (const o of el.options) if (ids.has(o)) attr.push([ids.get(o), "selected", o.selected ? "" : null]); }
     if (attr.length) push({ k: "mut", t: now(), attr });
   };
+  // A stylesheet added after the snapshot has no rules to keep until it loads: said again then,
+  // as its rules.
+  const onLoad = (e) => {
+    const el = e.target;
+    if (dead || !(el instanceof Element) || el.localName !== "link" || !ids.has(el) || !el.isConnected || out(el) || css(el.sheet) === null) return;
+    try { flush(observer.takeRecords()); } catch { return stop(); }
+    const add = [];
+    place(el, new Set(), add);
+    if (add.length) push({ k: "mut", t: now(), rm: [ids.get(el)], add });
+  };
   const listen = (on) => {
     const f = on ? addEventListener : removeEventListener;
+    // A load doesn't reach the window: heard on the document, on its way down.
+    (on ? document.addEventListener : document.removeEventListener).call(document, "load", onLoad, true);
     f("scroll", onScroll, { capture: true, passive: true });
     f("pointermove", onPointer, { capture: true, passive: true });
     f("click", onClick, true);
