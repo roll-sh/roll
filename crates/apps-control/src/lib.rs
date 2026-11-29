@@ -3045,10 +3045,20 @@ impl Apps {
                     Ok(before.into_iter().map(|c| c.name).filter(|n| !kept.contains(n)).collect::<Vec<_>>())
                 })
                 .await?;
-            // A removed check's state goes with it.
+            // A removed check's state goes with it: down or slow as it went, its alert resolves.
             let prefix = format!("{}/", crate::env_key(service, env));
-            self.check_states.lock().retain(|k, _| !k.strip_prefix(&prefix).is_some_and(|n| !names.iter().any(|x| x == n)));
-            let removed = gone.into_iter().flat_map(|n| [("check.down", "check", n.clone()), ("check.slow", "check", n)]).collect();
+            let removed = {
+                let mut runs = self.check_states.lock();
+                let removed = gone
+                    .into_iter()
+                    .flat_map(|n| {
+                        let (down, slow) = runs.get(&format!("{prefix}{n}")).map_or((false, false), |r| (r.down_since.is_some(), r.slow));
+                        [("check.down", "check", n.clone(), down), ("check.slow", "check", n, slow)]
+                    })
+                    .collect();
+                runs.retain(|k, _| !k.strip_prefix(&prefix).is_some_and(|n| !names.iter().any(|x| x == n)));
+                removed
+            };
             self.resolve_removed(service, env, removed).await;
             self.changed(service);
         }
@@ -3188,11 +3198,13 @@ impl Apps {
                     for name in &fresh {
                         crate::heartbeats::forget(s, &sid, &e, name)?;
                     }
-                    let gone: Vec<String> = before.into_iter().map(|b| b.name).filter(|n| !beats.iter().any(|b| &b.name == n)).collect();
+                    // A removed one's missed mark goes with it: missed as it went, its alert resolves.
+                    let gone = before.into_iter().map(|b| b.name).filter(|n| !beats.iter().any(|b| &b.name == n));
+                    let gone = gone.map(|n| crate::heartbeats::take_missed(s, &sid, &e, &n).map(|missed| (n, missed))).collect::<Result<Vec<(String, bool)>>>()?;
                     Ok((s.environment(&sid, &e)?.slug, gone))
                 })
                 .await?;
-            self.resolve_removed(service, env, gone.into_iter().map(|n| ("heartbeat.missed", "heartbeat", n)).collect()).await;
+            self.resolve_removed(service, env, gone.into_iter().map(|(n, missed)| ("heartbeat.missed", "heartbeat", n, missed)).collect()).await;
             // Where each new heartbeat pings: shown this once (only its token's hash is kept).
             new_urls = tokens.into_iter().map(|(name, token)| (name, format!("{}{}{token}", self.url(&slug), crate::heartbeats::PATH))).collect();
             self.changed(service);
