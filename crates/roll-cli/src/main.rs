@@ -30,6 +30,8 @@ mod import_tree;
 mod secrets;
 mod apps;
 mod heroku;
+mod platform_api;
+mod render;
 mod aws_login;
 mod login;
 mod sys;

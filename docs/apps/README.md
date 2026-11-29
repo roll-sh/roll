@@ -2459,7 +2459,8 @@ from the file stays until removed by hand. The file is checked before anything i
 or `redis`. `roll apps import [file] [--write]` turns another platform's file into these entries
 locally, knowing each by its name (a Compose file, render.yaml, fly.toml, railway.json or
 railway.toml, Heroku's app.json with the Procfile beside it, or a Procfile alone; `--from` when
-the name doesn't say; `--from heroku --app NAME` reads a running Heroku app, "From another
+the name doesn't say; `--from heroku --app NAME` reads a running Heroku app and `--from render
+--service NAME` running Render services, "From another
 platform"; `import-compose` is the same command), with the converters the API's import uses. A Compose file goes in like this
 (Railway's Compose import): image and build services become `[apps]` (the container's port,
 its environment as variables), Postgres and Redis containers become roll databases linked from
@@ -2546,7 +2547,71 @@ an error: a 401, 403 or 404 says what to check (the token, the token's scope or 
 access, the app's name). `ROLL_HEROKU_API` points the CLI at another API for roll's own tests,
 and only takes plain http on a loopback address, so it can't send a token off the machine.
 `roll-cli/tests/apps.rs::a_running_heroku_app_is_imported_through_its_api` runs the CLI against a
-fake API. Only Heroku is read this way: for Render, `render.yaml` is the way in.
+fake API.
+
+**Running Render services**: `roll apps import --from render --service NAME_OR_ID [--write] [--vars-out FILE [--force]]`,
+or `--project NAME --environment NAME` for every service of a Render environment, reads them
+through Render's API v1, from the CLI only (`roll-cli/src/render.rs`; the client, its bounds and
+its token checks are `roll-cli/src/platform_api.rs`, shared with Heroku's). The key is
+`RENDER_API_KEY` and nothing else; without it the command says where one is made (Account
+Settings → API Keys). Render has no single app, so the command picks services: one by its name
+(`GET /services?name=`, only an exact match counts; two with the name are refused with each
+one's id, type and URL) or by its id (`srv-…`, `crn-…`), or a project's environment by their
+names or ids (`/projects`, `/environments?projectId=`, `/services?environmentId=`, without
+previews). Every list follows Render's cursors, 100 items a page, up to 2,000 items. It then
+reads the workspace's Postgres and Key Value instances (`/postgres`, `/key-value`, and `/redis`
+where Render still answers it; names and ids only, never a connection), its env groups (the ones
+linked to a service read, each with its variables), and per service its variables, its secret
+files (names kept, contents dropped) and, for a web service or a static site, its custom domains.
+`apps_build::imports::render_services_to_toml` builds what the Blueprint importer builds, and is
+given the variables' names only, so no value can reach roll.toml or a note:
+
+- a web service, a private one (`run.public = false`), a background worker and a cron job (its
+  `schedule`) are services of those types; a static site is a web service with a note of its build
+  command and publish directory;
+- `root` is the root directory, or `image` an image-backed service's image; `start` the start or
+  Docker command; `build.dockerfile` a Dockerfile path that isn't the root's `Dockerfile`;
+  `run.pre_deploy` the pre-deploy command; `run.health_path` a web service's health check path;
+  `run.drain_s` a shutdown delay other than 30 s;
+- the instance type is `run.memory_mb` and `run.cpu` (Free 512 MB and 0.25 vCPU, a roll
+  instance's least; Starter 512 and 0.5, Starter Plus 1024 and 1, Standard 2048 and 1, Standard
+  Plus 3072 and 1.5, Pro 4096 and 2, Pro Plus 8192 and 4, Pro Max 16384 and 4, Pro Ultra 32768
+  and 8; a `_legacy` type as the one it's named after; a sized `2c-4g` by its name; over an
+  instance's most, the most and a note; `custom` or an unknown one, a note);
+- the instance count is `run.min_instances` (and `max_instances` past 3; a Free instance sleeps,
+  so none is kept); autoscaling is its range, with `run.cpu_target` and `run.memory_target` for a
+  web service (a worker's targets are a note: it follows its work with `run.scale`);
+- the disk is `run.volume` with its mount path and size (500 GB at most), and a note that the
+  volume is new and empty: the data doesn't move. One instance writes a volume, so no count is set;
+- a Postgres or Key Value instance is a roll database with its name (`-db` or `-kv` after it if
+  a service has the name), linked from each service with a variable whose value names the
+  instance's id (its connection string, internal or external, or its host). One of the
+  environment that nothing connects to is a note. Render's API answers a variable's value, not
+  where it comes from, so a database's password, user or name held in a variable of its own
+  isn't recognised;
+- each custom domain is a note with its `roll domains add <host> -s <service>`, a name and its
+  `www` pair (`redirectForName`) one command with `--www`;
+- secret files, a registry credential, a build filter, an IP allow list, the region, a suspended
+  service and services of more than one repository are notes;
+- the variables that are a database's connection and Render's own (`PORT`, `RENDER_*`;
+  `imports::RENDER_OWN` has each one's `ROLL_*`) are notes, and stay out of the variables.
+
+The variables are read either way (which database a service uses is only in their values), and
+written only by `--vars-out FILE`, as Heroku's are: a new 0600 file, refused if it exists unless
+`--force` (for `--service`, before Render is asked anything; otherwise before anything is
+written), written last, with a warning if git doesn't ignore it. A service's file holds its own
+variables, then those of each env group linked to it (the service's own value wins, then the
+first group's, and a note names the variable). Several services get a file each, the service's
+name before the extension (`old.env`: `old.api.env`), so an env group that several services
+share is in each one's file, and a note says that roll secrets keep one copy instead. An env
+group whose variables Render leaves out for the key is a note. Variables are never printed and
+never in roll.toml. Every answer is read up to 4 MiB with a 30 s timeout and no redirects, and
+its body is never quoted in an error: a 401, 403 or 404 says what to check (the key, the
+account's workspace, the id). `ROLL_RENDER_API` points the CLI at another API for roll's own
+tests, and only takes plain http on a loopback address (reached without a proxy), so it can't
+send a key off the machine.
+`roll-cli/tests/apps.rs::running_render_services_are_imported_through_its_api` runs the CLI
+against a fake API that pages as Render's does.
 
 ## A Procfile's other processes
 

@@ -1,13 +1,17 @@
 //! Another platform's file as roll.toml text (Render's Heroku migration, Railway's and Koyeb's
 //! imports): Render's `render.yaml` (Blueprint), Fly's `fly.toml`, Railway's `railway.json` or
 //! `railway.toml`, and Heroku's `app.json` with its `Procfile`, or a `Procfile` alone; and a running
-//! Heroku app as its Platform API answers it ([`heroku_app_to_toml`]). What maps onto roll.toml does
+//! Heroku app as its Platform API answers it ([`heroku_app_to_toml`]), or running Render services
+//! as Render's API does ([`render_services_to_toml`]). What maps onto roll.toml does
 //! (services, their kind, start and pre-deploy commands, ports, health paths, instances, memory,
 //! variables, Postgres and Redis as roll's own databases linked from what uses them); the rest is
 //! a note saying what wasn't carried over. Reads text only, as [`crate::project::compose_to_toml`].
 
 use crate::project::ProjectError;
 use toml::{Table, Value};
+
+mod render_live;
+pub use render_live::{RENDER_OWN, RenderDatabase, RenderImport, RenderImported, RenderLive, RenderService, RenderVar, render_services_to_toml};
 
 fn err(m: impl Into<String>) -> ProjectError {
     ProjectError(m.into())
@@ -492,6 +496,14 @@ fn plain(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(200).collect()
 }
 
+/// A custom domain's name as the argument of the `roll domains add` a note prints: a name as DNS
+/// writes one (`*` for a wildcard), quoted where a shell would read it as a pattern. `None` for
+/// one that isn't.
+fn domain_arg(host: &str) -> Option<String> {
+    let ok = !host.is_empty() && host.len() <= 253 && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.*".contains(&b)) && !host.starts_with('-');
+    ok.then(|| if host.contains('*') { format!("'{host}'") } else { host.to_string() })
+}
+
 /// A variable's name as a shell and a `.env` file take it.
 fn env_name(k: &str) -> bool {
     let mut b = k.bytes();
@@ -635,14 +647,12 @@ pub fn heroku_app_to_toml(h: &HerokuApp<'_>) -> Result<HerokuImport, ProjectErro
         services.push(name);
     }
     for d in h.domains.as_array().into_iter().flatten().filter(|d| d["kind"] == "custom") {
-        // A name as DNS writes one (`*` for a wildcard): it goes in a command to paste.
-        let Some(host) = d["hostname"].as_str().filter(|n| !n.is_empty() && n.len() <= 253 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.*".contains(&b)) && !n.starts_with('-')) else {
+        // It goes in a command to paste.
+        let Some((host, arg)) = d["hostname"].as_str().and_then(|h| Some((h, domain_arg(h)?))) else {
             out.notes.push("a custom domain with a name roll can't read isn't carried over".into());
             continue;
         };
         let to = if web { services[0].as_str() } else { "<service>" };
-        // Quoted where a shell would read it as a pattern.
-        let arg = if host.contains('*') { format!("'{host}'") } else { host.to_string() };
         out.notes.push(format!("{host}: not carried over: `roll domains add {arg} -s {to}`, then change its DNS records to what that prints"));
     }
     if let (Some(stack), region) = (h.app["stack"]["name"].as_str(), h.app["region"]["name"].as_str()) {
