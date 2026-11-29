@@ -2,6 +2,7 @@ import { HorizonMark } from "@roll/brand";
 import { useLocation, useRouter, type ErrorComponentProps } from "@tanstack/react-router";
 import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { useMarkState, useMarkStateValue } from "./mark-state";
+import { isStaleChunkError } from "@/lib/stale-build";
 
 /**
  * How the dashboard fails (docs/dashboard-polish.md, "Failing"): a page that broke shows what
@@ -11,8 +12,9 @@ import { useMarkState, useMarkStateValue } from "./mark-state";
  *
  * Two places catch: {@link ContentBoundary} inside {@link AppShell} (a page's own render), and
  * {@link RouteError}, the router's default error component (a loader, or a route's code that didn't
- * arrive). A tab on a build a deploy replaced reloads once first (lib/stale-build.ts, the deploy
- * thread's); this is what shows when that didn't help.
+ * arrive). A tab on a build a deploy replaced reloads once first (lib/stale-build.ts); this is
+ * what shows when that didn't help, and then it offers only Reload: the browser remembers a module
+ * that failed to load, so trying again in the same tab can't work.
  */
 
 /** The dashboard's frame, loaded only when a route's own page couldn't draw it. */
@@ -72,6 +74,7 @@ export function RouteError({ error }: ErrorComponentProps) {
 
 /** What broke, said calmly: the mark in `error`, a line of what happened, Try again and Reload, Details. */
 export function ErrorPanel({ error, onRetry }: { error: unknown; onRetry: () => void }) {
+  const stale = isStaleChunkError(error);
   const { setState } = useMarkState();
   const state = useMarkStateValue();
   useEffect(() => {
@@ -84,17 +87,22 @@ export function ErrorPanel({ error, onRetry }: { error: unknown; onRetry: () => 
       <HorizonMark state={state} size={44} />
       <h1 className="mt-6 text-[20px] font-semibold tracking-[-0.04em] text-fg">This page didn&apos;t load</h1>
       <p className="mt-2 text-[13.5px] leading-relaxed text-muted">
-        Something went wrong while opening it; the rest of roll still works. Try again, or reload if roll was just
-        updated.
+        {stale
+          ? "Part of it didn't arrive. roll was probably updated since this tab opened, or the connection dropped. Reload to get the latest version."
+          : "Something went wrong while opening it; the rest of roll still works. Try again, or reload if roll was just updated."}
       </p>
       <div className="mt-6 flex gap-2">
-        <button type="button" onClick={onRetry} className="inline-flex h-8 items-center rounded-lg bg-fg px-3 text-[13px] font-medium text-bg transition hover:opacity-85">
-          Try again
-        </button>
+        {!stale && (
+          <button type="button" onClick={onRetry} className="inline-flex h-8 items-center rounded-lg bg-fg px-3 text-[13px] font-medium text-bg transition hover:opacity-85">
+            Try again
+          </button>
+        )}
         <button
           type="button"
           onClick={() => window.location.reload()}
-          className="inline-flex h-8 items-center rounded-lg border border-line-2 px-3 text-[13px] font-medium text-fg transition-colors hover:bg-fg/[0.05]"
+          className={`inline-flex h-8 items-center rounded-lg px-3 text-[13px] font-medium transition ${
+            stale ? "bg-fg text-bg hover:opacity-85" : "border border-line-2 text-fg hover:bg-fg/[0.05]"
+          }`}
         >
           Reload
         </button>

@@ -15,7 +15,7 @@ it("a page that breaks shows what happened in its place, the frame stays, and Tr
   vi.spyOn(console, "error").mockImplementation(() => {});
   let broken = true;
   function Page() {
-    if (broken) throw new TypeError("Importing a module script failed.");
+    if (broken) throw new TypeError("Cannot read properties of undefined (reading 'name')");
     return <p>Repositories</p>;
   }
   render(
@@ -31,7 +31,7 @@ it("a page that breaks shows what happened in its place, the frame stays, and Tr
   expect(screen.getByText("Projects")).toBeInTheDocument();
   // The error's own words are there for a bug report, folded under Details.
   expect(screen.getByText("Details").closest("details")).not.toHaveAttribute("open");
-  expect(screen.getByText(/TypeError: Importing a module script failed\./)).toBeInTheDocument();
+  expect(screen.getByText(/TypeError: Cannot read properties of undefined/)).toBeInTheDocument();
 
   broken = false;
   fireEvent.click(screen.getByRole("button", { name: "Try again" }));

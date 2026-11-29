@@ -168,8 +168,10 @@ asks for them.
   - The deploy case: TanStack Router already reloads once when a route's code is missing, but its
     guard is per error message for the whole tab session, and Safari's message ("Importing a
     module script failed.") names no file, so after one deploy Safari never reloads again. The
-    deploy thread's `lib/stale-build.ts` reloads once a minute at most; this page is what shows
-    when that reload didn't help.
+    deploy thread's `lib/stale-build.ts` (#1385) reloads once a minute at most. This page is what
+    shows when that reload didn't help: it says roll was probably updated since the tab opened, or
+    the connection dropped, and offers only Reload (the browser remembers a module that failed, so
+    Try again in the same tab can't work).
 
 ### Keeping it that way
 
