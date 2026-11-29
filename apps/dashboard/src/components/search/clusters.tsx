@@ -73,7 +73,7 @@ export function SearchClusters() {
         />
       )}
 
-      {offline ? (
+      {offline && clusters === null ? (
         <Offline />
       ) : clusters === null || info === null ? (
         <Connecting shape="list" />

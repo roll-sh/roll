@@ -51,7 +51,7 @@ export function StorageAccounts() {
 
       {session ? (
         <OperatorOnlyNote what="Managing accounts" />
-      ) : offline ? (
+      ) : offline && accounts === null ? (
         <Offline />
       ) : accounts === null && !loadErr ? (
         <Connecting />

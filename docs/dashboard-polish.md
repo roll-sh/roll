@@ -100,7 +100,8 @@ Postgres, streams), roll code's, queues' (`prefetchQueues`), tasks' (`prefetchTa
 (`prefetchStorage`) and secrets' (`prefetchSecrets`). The
 routes that use it are Redis, NoSQL and search (list and database), Postgres (`/databases`), Code,
 streams, the queues overview, tasks, storage, a project's secrets, MCP and access, Approvals, and a
-project's members, logs, metrics and previews. Pages that read once (members, logs, metrics, a
+project's members, logs, metrics and previews, and roll code's repo pages (a repo, a change)
+and owner pages. Pages that read once (members, logs, metrics, a
 project's secrets) start with `prefetchOnce`: a hover's answer, never a remembered one. Storage's and secrets'
 held answers are keyed by who's asking as well as the path (a console session, an account, a
 token), so a sign-in or a switch between a hover and a click never hands one person's answer to
@@ -142,6 +143,75 @@ asks for them.
     failed read.
 - The sidebar keeps it short ("Projects didn't load. Try again"; the full reason is in its
   tooltip and on the page).
+- When rolld goes away while a page is open, the page keeps what it last loaded, and the shell says
+  so once under the header: "Can't reach rolld at …. Trying again."
+  That's Linear's offline line. `lib/reach.ts` is fed by every API client's requests (`reaching`):
+  `roll-api`, roll code, queues, tasks, storage and secrets. A failed connection marks rolld
+  unreachable and any answer clears it. The line waits 2 s, so a blip never flashes.
+  - Before, the product pages swapped everything for their "rolld isn't running" panel, and the
+    others kept old data with no word.
+  - The panel now shows only when nothing has loaded yet (`offline && <nothing>`, as the queues
+    pages already did).
+
+### Keeping it that way
+
+Decided 2026-11-29: a ratchet, not a rule for everyone at once. `src/lib/loading-lines.test.ts`
+fails on a page's own loading line in `src/components` and names the fix:
+`python3 apps/dashboard/scripts/loading-codemod.py apps/dashboard/src/components --write`
+rewrites it.
+- The test matches what that script rewrites: a `<p>` or `<div>` whose whole content is a
+  "Loading …" line. Buttons, `<option>`s and lines mixing in an error don't count.
+- It was green on main when it landed. Lines in other threads' open PRs that predate it are in
+  its `ALLOWED` set, so it never turns someone's CI red for work that predates it. At landing that
+  was #1211's `search/performance.tsx: Loading metrics…`.
+- Why a test and not a lint rule: there's no ESLint in the dashboard, and the dashboard's vitest
+  run is part of every gate already.
+
+### Who's asking
+
+Everything `lib/prefetch.ts` holds or remembers is dropped whenever the caller changes: sign-in,
+sign-out, another token, another account, or the storage console's session (`notifyTokenChanged`,
+`setToken`, `setSession`, `clearSession`). Signed-in people use a session cookie, so the keys alone
+can't tell two people apart. Before this, signing in as someone else within a minute could show the
+last person's list for a moment.
+
+### Weight
+
+Every dashboard page used to download the agents canvas, about 336 KiB compressed of its 800 KiB of
+scripts, before its own content showed: the header's `AgentsControl` imported it statically. Now
+it loads the canvas lazily:
+- 3 s after the page loads, once the browser is idle (idle alone came while the page still waited
+  for its data);
+- or when the pointer rests on the agents pill;
+- or when the agents open.
+
+Measured on Home with a production build (alternating runs):
+
+| | main | now |
+| --- | --- | --- |
+| scripts before the projects show | 800 KiB | 402 KiB |
+| to content on a 1.6 Mbit/s, 150 ms link | 6.2 s | 4.2 s |
+| to content on a 9 Mbit/s link | about 1.4 s | about 1.4 s (the API's round trips dominate) |
+
+Opening the agents after that warm-up is unchanged. Opening them within the first 3 s waits for the
+canvas's code, a trade made on purpose.
+
+The sealing crypto (`@noble/*` in `lib/agents-seal.ts`, for keys set on a machine, a gateway or a
+secret request) now loads on the first seal: 402 → 386 KiB before content. What's left of the
+agents in the shell (`layer`, `agents-store`, `identity`, about 61 KiB) is what the header's counts
+and the sidebar's running agents render.
+
+## Keys (`components/go-keys.tsx`)
+
+Linear's "G then H", in every page's frame:
+- `G` then `H`, `C` or `A` goes to Home, Code, or MCP and access.
+- In a project, `G` then `P`, `S`, `V`, `L` or `M` goes to its canvas, secrets, previews, logs or
+  metrics.
+- `?` lists them, with ⌘K and ⌘J.
+
+Never while typing in a field or a terminal, and never over the agents, which have their own keys.
+The letter after `G` is caught before the page's own handlers (in the capture phase), so it never
+also acts on the page: a change's `A` approves and secrets' `H` opens its history.
 
 ## The project page
 
@@ -182,9 +252,14 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Keep it that way:** a check that fails on a new page-level "Loading…" line or spinner in
-   `apps/dashboard/src/components` and names `Connecting`/`Loaded` as the fix. Other threads add
-   pages every day; agree it with them first, since it would fail their CI.
+1. **Re-review against the best products** with a contact sheet of every page at phone width
+   (390 px), dark and light. The polish so far was judged mostly at 1280 px. Rank what's wrong
+   there by what a person notices first.
+
+Looked at and passed: light mode for this round's pieces (the unreachable line, `LoadFailed`, the
+skeleton shapes, the keys list) reads well with the existing tokens. The pass found one wording
+problem: the unreachable line said "showing what was last loaded" on a page that never loaded.
+
 
 Looked at and left: the agents surface's first load. "Connecting…" under the thinking mark is
 its design system's full-window state (docs/code/agents-design.md). It honours the loading rules,

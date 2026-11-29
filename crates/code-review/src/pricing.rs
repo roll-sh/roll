@@ -2,7 +2,8 @@
 //! "Pricing and metering"). Every rate is server config (`ROLL_REVIEW_PRICE_*`).
 //!
 //! - roll-hosted `standard`: per reviewed file, with a minimum per review; `deep` and `max` are
-//!   multiples of it. A chat reply or command has a flat price.
+//!   multiples of it. A chat reply or command has a flat price. A late preview read costs what
+//!   its tokens did, a chat reply at most.
 //! - Bring your own key: a small platform fee per review (the provider bills the owner).
 //! - Public repos get a free allowance of hosted standard reviews per owner per month.
 //! - A human author never pays more than a monthly cap for hosted standard reviews (agents
@@ -171,6 +172,18 @@ pub fn price(rates: &Rates, i: &PriceInput, month: &Month) -> Price {
     Price { list_usd: list, charged_usd: list, free: false, capped: false }
 }
 
+/// What a late preview read is charged (a small job of its own, `preview_read`): on roll's key,
+/// what its tokens cost the provider, never more than a chat reply, which is also its price on a
+/// model without known rates (`provider_cost` is `None`) and what it reserves before the call; on
+/// the owner's key, a chat reply's fee. No allowance or human cap applies: it isn't a review.
+pub fn preview_read(rates: &Rates, key: KeySource, provider_cost: Option<f64>) -> Price {
+    let list = round(match key {
+        KeySource::Hosted => provider_cost.map_or(rates.hosted_chat, |c| c.min(rates.hosted_chat)),
+        KeySource::Byok => rates.byok_chat,
+    });
+    Price { list_usd: list, charged_usd: list, free: false, capped: false }
+}
+
 /// Per-million-token rates of the models roll knows: `(input, output, cache read)`. Cache
 /// writes are 1.25× input.
 pub fn model_rates(model: &str) -> Option<(f64, f64, f64)> {
@@ -255,6 +268,11 @@ mod tests {
         let chat = PriceInput { kind: Kind::Chat, ..input(Mode::Standard, KeySource::Hosted, 0) };
         assert_eq!(price(&r, &chat, &m).charged_usd, 0.05);
         assert_eq!(price(&r, &PriceInput { key: KeySource::Byok, ..chat }, &m).charged_usd, 0.0);
+        // A late preview read: its tokens' cost, a chat reply at most (and without known rates).
+        assert_eq!(preview_read(&r, KeySource::Hosted, Some(0.0004)).charged_usd, 0.0004);
+        assert_eq!(preview_read(&r, KeySource::Hosted, Some(3.0)).charged_usd, 0.05);
+        assert_eq!(preview_read(&r, KeySource::Hosted, None).charged_usd, 0.05);
+        assert_eq!(preview_read(&r, KeySource::Byok, Some(3.0)).charged_usd, 0.0);
     }
 
     #[test]

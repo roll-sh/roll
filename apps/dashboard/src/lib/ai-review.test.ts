@@ -145,6 +145,7 @@ describe("jobs and the mark", () => {
 
   it("shows real stages as step lines, by mode", () => {
     expect(jobSteps(job("a", "queued", { stage: "queued" }))).toEqual({ steps: ["Waiting for a reviewer slot"], current: 0, fraction: null });
+    expect(jobSteps(job("a", "running", { kind: "preview_read" })).steps).toEqual(["Reading the preview's results"]);
     const std = jobSteps(job("a", "running", { mode: "standard", stage: "chunking" }));
     expect(std.steps).toEqual(["Reading the diff", "Reviewing each file", "Writing comments"]);
     expect(std.current).toBe(0);

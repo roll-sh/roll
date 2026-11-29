@@ -2336,6 +2336,9 @@ impl Apps {
         if self.db(move |s| s.service(&sid)).await.is_err() {
             return;
         }
+        // A transfer accepted here whose after-steps a crash left: finished first, so what ran
+        // with its old project's secrets is stopped before anything of it is kept.
+        self.settle_transfers(service).await;
         // The database's now: what started before is a previous owner's (or nobody's).
         let Ok(took) = self.db(|s| s.now()).await else { return };
         let mut known: Vec<String> = self.lives().iter().filter(|l| l.service == service).flat_map(|l| l.instances().into_iter().map(|i| i.name.clone())).collect();

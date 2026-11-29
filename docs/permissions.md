@@ -793,7 +793,10 @@ token's: the row, the resource, the rules. Making a project is the person's own
   project trusts it (`Workspace::trusts`: its home, or one of the project's owners' own;
   `Access::resource_as`). A resource in none of their projects is a 404 worded as for a missing
   one, with no role hint (that's only for a project they're in). Products that aren't member
-  products yet keep the canvas as it is.
+  products yet keep the canvas as it is, except where the product keeps the project itself
+  (`Resolvers::project_fn`): a preview is in its project, and a roll apps service is in the
+  project apps has it in (`services.project`), whatever canvas its card is on, so a move or an
+  accepted transfer changes who reaches it in the write that moves it.
 - A person's token is held within their session on a create too, whatever its own rules say: it
   never makes anything in a project its person isn't in (404), nor where their role doesn't let
   them (403). A create naming no project is refused the same way (previews'), except where it's

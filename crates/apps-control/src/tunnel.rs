@@ -70,7 +70,8 @@ impl Apps {
 
     /// Copy between the WebSocket and the instance's port (or, with `port`, another port of the
     /// app: a debugger's, Fly's `fly proxy`) until either side closes.
-    pub async fn bridge_tunnel(self: Arc<Self>, socket: WebSocket, lease: Lease, slot: TunnelSlot, port: Option<u16>) {
+    /// `gone`: the service's [`Apps::open_stream`]: it closes when the service goes to another owner.
+    pub async fn bridge_tunnel(self: Arc<Self>, socket: WebSocket, lease: Lease, slot: TunnelSlot, port: Option<u16>, gone: tokio_util::sync::CancellationToken) {
         let _slot = slot;
         let (mut tx, mut rx) = socket.split();
         let conn: std::result::Result<Box<dyn crate::runtime::ShellStream>, String> = match port {
@@ -95,6 +96,7 @@ impl Apps {
         let (mut from_client, mut from_app) = (true, true);
         while from_client || from_app {
             tokio::select! {
+                _ = gone.cancelled() => break,
                 // Watched after its half-close too: a client that goes away ends the tunnel.
                 m = rx.next() => match m {
                     // The client is done sending: the app sees its end, and may still answer.

@@ -444,6 +444,18 @@ pub trait Visitors: Send + Sync {
     fn session_live(&self, user: &str, session: &str) -> bool;
 }
 
+/// The tokens that name a service by its id (rolld answers from roll-access, the one place
+/// tokens are decided). A rule on an id matches the service in whatever project it's in, so such
+/// a token would follow it to another owner: an offer and an accept are held while there are any,
+/// and what was made in between is revoked as the service lands. Unset: there are no scoped
+/// tokens here. Both read and write the access store: call them off the async threads.
+pub trait ServiceGrants: Send + Sync {
+    /// Each live one, as its owner reads it (`ci (tok_…)`).
+    fn naming(&self, service: &str) -> anyhow::Result<Vec<String>>;
+    /// Revoke each, with why: how many.
+    fn revoke_naming(&self, service: &str, why: &str) -> anyhow::Result<usize>;
+}
+
 /// Signing in visitors who needn't be roll's (rolld: roll-accounts' GitHub and Google, as a
 /// visit only; `access.sso`).
 pub trait VisitorSignIn: Send + Sync {
@@ -507,8 +519,8 @@ pub struct Intercept {
     pub interception: std::sync::Arc<dyn roll_intercept::Interception>,
 }
 
-/// One of a project's secrets as a variable.
-#[derive(Clone, Debug, PartialEq)]
+/// One of a project's secrets as a variable. Its `Debug` never shows the value.
+#[derive(Clone, PartialEq)]
 pub struct SecretVar {
     pub name: String,
     pub value: String,
@@ -527,6 +539,19 @@ pub struct SecretVar {
     /// A closed environment's placeholder: the hosts it's bound to (sorted, `,` between). What
     /// decides whether a deployment is stale, never the placeholder's text (a new one each time).
     pub binding: Option<String>,
+}
+
+impl std::fmt::Debug for SecretVar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretVar")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .field("link", &self.link)
+            .field("sensitive", &self.sensitive)
+            .field("plain", &self.plain)
+            .field("binding", &self.binding)
+            .finish()
+    }
 }
 
 /// A link's options, as roll secrets' links take them (`roll_secrets::links::Link::options`).

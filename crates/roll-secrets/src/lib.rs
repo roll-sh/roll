@@ -661,6 +661,8 @@ impl Secrets {
         db.add_column("saas_rotators", "credential_expires_at", "INTEGER")?;
         // A self-rotating vendor's rotation in progress (saas.rs, `Provider::self_rotate`).
         db.add_column("saas_rotators", "rotating_at", "INTEGER")?;
+        // Cognito's opt-in to delete the client's original secret (saas.rs, `Provider::retire_other`).
+        db.add_column("saas_rotators", "retire_original", "INTEGER NOT NULL DEFAULT 0")?;
         db.ensure_schema(transit::SCHEMA)?;
         db.ensure_schema(pki::SCHEMA)?;
         // An intermediate CA (pki.rs): its CSR while it's pending, then the certificates above it.

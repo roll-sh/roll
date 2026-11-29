@@ -1296,6 +1296,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/health", "postgres", R, Tgt::AnyGrant),
     row("GET", "/v1/projects", "postgres", R, list("id")).reveals(PG_SECRETS),
     row("POST", "/v1/projects", "postgres", W, create("postgres", "id")).reveals(PG_SECRETS),
+    // What a project would cost, before it's made: prices only, nothing made or read.
+    row("POST", "/v1/projects/quote", "postgres", R, Tgt::AnyGrant),
     row("GET", "/v1/projects/{id}", "postgres", R, one(PG, "postgres-project")).reveals(PG_SECRETS),
     row("PATCH", "/v1/projects/{id}", "postgres", W, one(PG, "postgres-project")).reveals(PG_SECRETS),
     row("DELETE", "/v1/projects/{id}", "postgres", D, one(PG, "postgres-project")),
@@ -1995,6 +1997,15 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/services/{id}/restore", "apps", DEPLOY, one(PG, "service")).env(EnvFrom::Fixed("production")),
     // Moving a service to another project: admin on it (and, asked inside, on it there too).
     row("POST", "/v1/apps/services/{id}/move", "apps", ADMIN, one(PG, "service")),
+    // Offering it to another owner's project is its admin's. Accepting is the target project's
+    // admin's, never the service's (its old owner's rule on it would match): rolld resolves a
+    // transfer to the project it's offered to (`apps-transfer`). Either side cancels: its id is
+    // the service's, in both projects (`apps-transfer-sides`).
+    row("POST", "/v1/apps/services/{id}/transfer", "apps", ADMIN, one(PG, "service")),
+    row("GET", "/v1/apps/services/{id}/transfers", "apps", R, one(PG, "service")),
+    row("GET", "/v1/apps/projects/{project}/transfers", "apps", R, one(&["project"], "project")),
+    row("POST", "/v1/apps/transfers/{tid}/accept", "apps", ADMIN, one(&["tid"], "apps-transfer")),
+    row("POST", "/v1/apps/transfers/{tid}/cancel", "apps", ADMIN, one(&["tid"], "apps-transfer-sides")),
     // `variables_from` copies another environment's values into this one: reveal there too.
     // A new heartbeat's ping URL (its token) is in the PUT's answer, once: a credential.
     // Setting or lifting a deploy freeze is admin (lifting one would get past it).
