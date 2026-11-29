@@ -2739,7 +2739,7 @@ impl Apps {
                 // A password visitors type (Vercel's password protection): its argon2id hash only.
                 let password = match a.get("password") {
                     None | Some(Value::Null) => None,
-                    Some(Value::String(p)) if (8..=200).contains(&p.chars().count()) => Some(crate::password::hash(p).await.map_err(Error::Internal)?),
+                    Some(Value::String(p)) if (8..=200).contains(&p.chars().count()) => Some(p.as_str()),
                     Some(_) => return Err(Error::BadRequest("access.password is 8–200 characters".into())),
                 };
                 // People a provider vouches for, roll's or not.
@@ -2788,10 +2788,19 @@ impl Apps {
                 if !webhooks.is_empty() && !env.starts_with("pv-") {
                     return Err(Error::BadRequest("access.webhooks is a preview's (a pv- environment roll previews makes)".into()));
                 }
-                // A new way in keeps the paths whose preflights pass (`preflight`, set on its own).
                 let (sid, e) = (service.to_string(), env.to_string());
-                let preflight = self.db(move |s| s.access(&sid, &e)).await.ok().flatten().map(|a| a.preflight).unwrap_or_default();
-                Some(Some(Access { token_hash: token.map(crate::public::token_hash), bypass_hash: bypass, signed_in, password_hash: password, sso, preflight, callers, webhooks }))
+                let stored = self.db(move |s| s.access(&sid, &e)).await.ok().flatten();
+                // The password it has already, sent again (a client that sends its whole `access`
+                // with every PUT: Terraform, the dashboard's form), keeps its hash: visitors'
+                // sessions are signed over it, and only a new password ends them.
+                let password_hash = match (password, stored.as_ref().and_then(|a| a.password_hash.as_deref())) {
+                    (None, _) => None,
+                    (Some(p), Some(h)) if crate::password::verify(p, h).await => Some(h.to_string()),
+                    (Some(p), _) => Some(crate::password::hash(p).await.map_err(Error::Internal)?),
+                };
+                // A new way in keeps the paths whose preflights pass (`preflight`, set on its own).
+                let preflight = stored.map(|a| a.preflight).unwrap_or_default();
+                Some(Some(Access { token_hash: token.map(crate::public::token_hash), bypass_hash: bypass, signed_in, password_hash, sso, preflight, callers, webhooks }))
             }
             Some(_) => return Err(Error::BadRequest("access is {token?, signed_in?, password?, sso?, callers?, bypass_sha256?} or null".into())),
         };
