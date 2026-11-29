@@ -1553,6 +1553,9 @@ previews are listed once those products are on.
 | `apps_explain_deploy` | Why a failed deploy failed, from the repo owner's model (kept; `again` asks anew). | `POST /v1/apps/services/{service}/environments/{env}/deploys/{deploy}/explain` |
 | `apps_deploy_sbom` | A deploy's image as a CycloneDX SBOM (every package and version). | `GET /v1/apps/services/{id}/environments/{env}/deploys/{dep}/sbom` |
 | `apps_move_service` | Move a service to another project of the same owner (refused while it's tied to the old one). | `POST /v1/apps/services/{id}/move` |
+| `apps_offer_transfer` | Offer a service to another owner's project, for its admin to accept in roll within 7 days (accepting has no tool: a person's call). | `POST /v1/apps/services/{id}/transfer` |
+| `apps_list_transfers` | A project's service transfers, offered to it and from it. | `GET /v1/apps/projects/{project}/transfers` |
+| `apps_cancel_transfer` | Cancel a pending transfer, or decline one offered to you. | `POST /v1/apps/transfers/{tid}/cancel` |
 | `apps_deploy_provenance` | A deploy's image's signed SLSA provenance (a DSSE envelope), as roll built it. | `GET /v1/apps/services/{id}/environments/{env}/deploys/{dep}/provenance` |
 | `apps_status_page` | A project's public status page: title, URL, what it shows. | `GET /v1/apps/projects/{project}/status-page` |
 | `apps_remove_status_page` | Take a project's public status page down (making or changing one is a person's: admin, no tool). | `DELETE /v1/apps/projects/{project}/status-page` |

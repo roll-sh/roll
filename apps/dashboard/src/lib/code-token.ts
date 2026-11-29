@@ -5,6 +5,7 @@
  * `GET /v1/code` and remembers which it is. Components follow changes with `subscribeToken`, and
  * anything that gets a 401 calls `requestSignIn` to open the prompt.
  */
+import { forgetEarly } from "./prefetch";
 
 const KEY = "roll.code.token";
 /** "1" while the saved token is the operator's. */
@@ -31,11 +32,15 @@ export function setToken(token: string | null, operator = false) {
   if (t) s.setItem(KEY, t);
   else s.removeItem(KEY);
   markOperator(Boolean(t) && operator);
+  // Who's asking changed: nothing read for the last caller may be shown to this one (lib/prefetch.ts).
+  forgetEarly();
   window.dispatchEvent(new Event(CHANGED));
 }
 
 /** The signed-in caller changed without the token changing (a session cookie came or went). */
 export function notifyTokenChanged() {
+  // Who's asking changed: nothing read for the last caller may be shown to this one (lib/prefetch.ts).
+  forgetEarly();
   if (typeof window !== "undefined") window.dispatchEvent(new Event(CHANGED));
 }
 

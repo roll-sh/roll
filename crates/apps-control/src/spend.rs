@@ -159,11 +159,15 @@ impl Apps {
                         log.line("paused by its schedule");
                     }
                 }
-                // Its window ended: resumed if the schedule paused it (not a person's "held").
-                (false, paused, Some(mark)) => {
-                    if paused && mark != "held" && self.set_env_paused(&e.service, &e.name, false).await.is_ok() {
+                // Its window ended: resumed if the schedule paused it (not a person's "held"),
+                // and only while its mark is still there, in the write that takes it: a transfer
+                // accepted since the mark was read took it, and stays paused.
+                (false, true, Some(mark)) if mark != "held" => {
+                    if self.pause_env(&e.service, &e.name, false, Some((&key, mark))).await.is_ok_and(|resumed| resumed) {
                         log.line("resumed by its schedule");
                     }
+                }
+                (false, _, Some(_)) => {
                     let _ = self.db(move |s| s.take_state(&k2)).await;
                 }
                 _ => {}
