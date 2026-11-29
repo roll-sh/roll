@@ -280,14 +280,14 @@ mod tests {
         // A quote nothing closes is its line's error, and the lines after it are still read.
         let bad = |line, why| Err(DotenvError { line, why });
         assert_eq!(
-            ok("A='open\nB=2\nC=\"open too\nD='a'b\n1E=5\nnope\n"),
+            ok("A=\"open\nB=2\nD='a'b\n1E=5\nnope\nF='open\n"),
             [
-                bad(1, "the single quote isn't closed"),
+                bad(1, "the double quote isn't closed"),
                 pair("B", "2"),
-                bad(3, "the double quote isn't closed"),
-                bad(4, "only a comment may follow a quoted value"),
-                bad(5, "a key is a letter or _ then letters, digits and _, at most 256 characters"),
-                bad(6, "expected KEY=value")
+                bad(3, "only a comment may follow a quoted value"),
+                bad(4, "a key is a letter or _ then letters, digits and _, at most 256 characters"),
+                bad(5, "expected KEY=value"),
+                bad(6, "the single quote isn't closed")
             ]
         );
     }
