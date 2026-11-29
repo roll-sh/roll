@@ -147,7 +147,7 @@ has no `ROLL_GIT_COMMIT`. See ["Secrets and environments"](README.md#secrets-and
 | --- | --- |
 | each `Procfile` process | a service: `web` is a web service, every other process a worker, each with its command as `start` |
 | the `Procfile`'s `release:` | the web service's `run.pre_deploy`, which runs before each deploy goes live |
-| `app.json`'s `name` | the services' names: `<name>-web`, `<name>-worker`. With one process, or with no `app.json`, a service has its process's name |
+| `app.json`'s `name` | the services' names: `<name>-web`, `<name>-worker`. With one process, the service is `<name>`. With no name, each service has its process's name |
 | `formation.<process>.quantity` | `run.min_instances` |
 | `env` | variables. `generator: secret` becomes a value that roll generates, and a required variable with no value is asked for when the service is made |
 | the `heroku-postgresql` add-on | a roll Postgres database, linked from every service |
@@ -322,7 +322,7 @@ No equivalent yet: a choice of region.
 
 | In `fly.toml` | In roll.toml |
 | --- | --- |
-| `app` | the service's name |
+| `app` | the service's name, when the file has one process |
 | each of `[processes]` | a service named `<app>-<process>`, with its command as `start`. The processes that `[http_service]` names are web services, and the others are workers |
 | `[build] image` | `image` |
 | `[env]` | variables |
@@ -373,8 +373,8 @@ A web service on roll sleeps when it is idle and wakes on the next request, as
 `auto_stop_machines` and `auto_start_machines` do. To keep one instance up, set
 `run.min_instances = 1`.
 
-No equivalent yet: regions. A service runs in one region, so there is nothing to replace
-`fly scale count --region` or `fly-replay`.
+No equivalent yet: regions. A service runs in one region, so nothing replaces
+`fly scale count --region`.
 
 ## Vercel
 
