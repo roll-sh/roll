@@ -755,17 +755,35 @@ impl Access {
         scope.outcome(&roll_auth::scope::Target::One(self.resource_as(true, product, kind, id)), action) == roll_auth::scope::Outcome::Allow
     }
 
+    /// Whether grant `g` is honoured now, as the gate decides it for every request: usable (not
+    /// revoked or expired, started, not waiting for an admin), not a decoy, not unused past the
+    /// policy's `max_idle_days`, and its OAuth client still one the policy lets connect. The one
+    /// test of a grant's standing: the gate's, and the one for what a grant set up that acts later.
+    pub fn standing(&self, g: &store::Grant, now: i64) -> Standing {
+        if !g.usable(now) {
+            return Standing::Unusable;
+        }
+        if g.decoy {
+            return Standing::Decoy;
+        }
+        let policy = self.policy_now();
+        if policy.idle(g, now) {
+            Standing::Idle
+        } else if !policy.allows_grant(g) {
+            Standing::ClientNotAllowed
+        } else {
+            Standing::Honoured
+        }
+    }
+
     /// Whether grant `grant` (an operator's scoped token: no person behind it), as it is now, may
-    /// `action` `product`'s resource `id`: it exists, isn't revoked or expired, has started, and its
-    /// rules allow it. What such a token set up that acts later (a search alert rule) acts only
-    /// while this holds, so a leaked token, once revoked, stops it at once. Blocking; never cached.
+    /// `action` `product`'s resource `id`: the gate would honour it ([`Access::standing`]) and its
+    /// rules allow it, an `ask` being a no. What such a token set up that acts later (a search
+    /// alert rule) acts only while this holds, so a token revoked, expired or idle stops it at
+    /// once. Blocking; never cached.
     pub fn grant_reaches(&self, grant: &str, product: &str, kind: &str, id: &str, action: Action) -> bool {
         let Ok(g) = self.store.get(grant) else { return false };
-        let now = code_sql::now_ms();
-        if g.user.is_some() || g.revoked_at.is_some() || g.expires_at.is_some_and(|e| e <= now) || g.not_before.is_some_and(|n| n > now) {
-            return false;
-        }
-        g.rules.outcome(&roll_auth::scope::Target::One(self.resource_as(false, product, kind, id)), action) == roll_auth::scope::Outcome::Allow
+        g.user.is_none() && self.standing(&g, code_sql::now_ms()) == Standing::Honoured && g.rules.outcome(&roll_auth::scope::Target::One(self.resource_as(false, product, kind, id)), action) == roll_auth::scope::Outcome::Allow
     }
 
     /// The rule a person's grant gets for what they own of `product` (`Resolvers::owned_fn`):
@@ -1460,6 +1478,20 @@ impl Access {
             Err(e) => Err(e.to_string()),
         }
     }
+}
+
+/// A grant's standing now ([`Access::standing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    Honoured,
+    /// Revoked, expired, not started yet, or waiting for an admin.
+    Unusable,
+    /// A decoy token: never honoured, and its use is reported.
+    Decoy,
+    /// Unused longer than the policy's `max_idle_days`.
+    Idle,
+    /// An OAuth connection whose client the policy no longer lets connect.
+    ClientNotAllowed,
 }
 
 /// The operator's rules for every grant (`PUT /v1/access/policy`): how long one may live, whether
