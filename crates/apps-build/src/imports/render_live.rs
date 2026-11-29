@@ -430,8 +430,10 @@ pub fn render_services_to_toml(r: &RenderLive<'_>) -> Result<RenderImport, Proje
                 Some(first) => format!("it's linked to {} already, and a second link of a kind needs a prefix, which roll.toml can't give", dbs[first].0),
                 None => format!("its own {} is something else, which would replace a link's", link_sets(kind)[0]),
             };
+            // A Postgres link names its database by id; a Redis one by name too.
+            let named = if *kind == "postgres" { format!("<{db}'s id> --prefix {prefix} -s {name}` (`roll db list` has the id)") } else { format!("{db} --prefix {prefix} -s {name}`") };
             notes.push(format!(
-                "{name}: {} name{} {db} on Render, which isn't linked to it ({why}), so {} left out of the variables and not set: once `roll up` has made {db}, `roll apps link {kind} {db} --prefix {prefix} -s {name}` sets {prefix}_{} (and the rest under that prefix), and each is set from those (`roll apps vars NAME='${{{{ {prefix}_{} }}}}' -s {name}`)",
+                "{name}: {} name{} {db} on Render, which isn't linked to it ({why}), so {} left out of the variables and not set: once `roll up` has made {db}, `roll apps link {kind} {named} sets {prefix}_{} (and the rest under that prefix), and each is set from those (`roll apps vars NAME='${{{{ {prefix}_{} }}}}' -s {name}`)",
                 vars.join(", "),
                 if vars.len() == 1 { "s" } else { "" },
                 if vars.len() == 1 { "it's" } else { "they're" },

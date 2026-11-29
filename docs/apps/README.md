@@ -2593,7 +2593,8 @@ given the variables' names only, so no value can reach roll.toml or a note:
   instance's id (its connection string, internal or external, or its host). A link in roll.toml
   has no prefix, so a service links one of a kind: the one its own `DATABASE_URL` (or
   `REDIS_URL`) connects to, else the first its variables name. A second one is declared and not
-  linked, with a note that has its `roll apps link <kind> <name> --prefix … -s <service>`; so is
+  linked, with a note that has its `roll apps link <kind> <ref> --prefix … -s <service>` (a
+  Postgres database's id, a Redis one's name); so is
   one whose service keeps that name for something else. One of the environment that nothing
   connects to is a note. Render's API answers a variable's value, not where it comes from, so a
   database's password, user or name held in a variable of its own isn't recognised (a note names

@@ -534,8 +534,8 @@ A link in `roll.toml` sets `DATABASE_URL` (with `PGHOST`, `PGPORT`, `PGUSER`, `P
 `DATABASE_URL` or `REDIS_URL` connects to, or else the first one its variables name. If a service
 uses two Postgres instances, the second is declared and not linked. A note has the command that
 links it with a prefix once `roll up` has made it, for example
-`roll apps link postgres analytics --prefix ANALYTICS -s api`, which sets
-`ANALYTICS_DATABASE_URL`. The same happens when the service's `DATABASE_URL` is not a Render
+`roll apps link postgres <id> --prefix ANALYTICS -s api`, which sets `ANALYTICS_DATABASE_URL`.
+A Postgres link takes the database's id, which `roll db list` shows. A Redis link takes its name. The same happens when the service's `DATABASE_URL` is not a Render
 database: a link would not replace it.
 
 Not carried over, and said in a note:

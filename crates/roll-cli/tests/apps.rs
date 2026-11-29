@@ -568,7 +568,7 @@ async fn running_render_services_are_imported_through_its_api() {
     // A database's variable under another name is said, never dropped quietly; the second
     // Postgres with how to link it; the disk's one instance; the list that may be cut off.
     assert!(note(&["api: DB_HOST is shop-db's host", "${{ PGHOST }}"]) && note(&["nightly: CELERY_BROKER_URL is queue's URL", "${{ REDIS_URL }}"]), "{err}");
-    assert!(note(&["api: ANALYTICS_URL names analytics", "linked to shop-db already", "roll apps link postgres analytics --prefix ANALYTICS -s api"]), "{err}");
+    assert!(note(&["api: ANALYTICS_URL names analytics", "linked to shop-db already", "roll apps link postgres <analytics's id> --prefix ANALYTICS -s api", "roll db list"]), "{err}");
     assert!(note(&["api: it has a disk", "run.min_instances = 1"]) && note(&["the env groups", "100 of them with no cursor", "may be more"]), "{err}");
     // The variables: a file per service that only this user can read, the service's own and the
     // env group's, without the database's connection and Render's own.
