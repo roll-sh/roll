@@ -37,6 +37,8 @@ pub struct FakeCode {
     pub closed: Mutex<HashMap<u64, String>>,
     /// The work items roll code's events named since the engine last asked.
     pub changed: Mutex<roll_previews::ports::WorkChanged>,
+    /// Notes whose tracker issue the tracker said is done, until the engine tells it back.
+    pub tracked: Mutex<Vec<roll_previews::ports::TrackedClosed>>,
     /// Comments roll itself said on changes: (change, body).
     pub said: Mutex<Vec<(String, String)>>,
     /// The `health` path every service says it has.
@@ -115,6 +117,13 @@ impl Source for FakeCode {
     }
     fn work_changed(&self) -> roll_previews::ports::WorkChanged {
         std::mem::take(&mut *self.changed.lock())
+    }
+    async fn tracked_closed(&self) -> anyhow::Result<Vec<roll_previews::ports::TrackedClosed>> {
+        Ok(self.tracked.lock().clone())
+    }
+    async fn tracked_told(&self, id: &str) -> anyhow::Result<()> {
+        self.tracked.lock().retain(|t| t.id != id);
+        Ok(())
     }
     async fn say(&self, change: &str, body: &str) -> anyhow::Result<()> {
         self.said.lock().push((change.into(), body.into()));
