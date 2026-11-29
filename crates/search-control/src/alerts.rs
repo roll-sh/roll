@@ -14,17 +14,19 @@
 //!   error rates no value, which isn't a breach; its request rate is 0.
 //! - **State changes.** `ok` to `firing` and back, each a compare-and-swap on the rule's `seq` in
 //!   one catalog write that also queues its deliveries (the outbox, `search_alert_deliveries`,
-//!   one row per target, unique per change and target): a change is delivered once, never
-//!   inline. A test send queues rows the same way.
+//!   one row per target, unique per change and target): a change is queued once, and never
+//!   sent inline. A test send queues rows the same way.
 //! - **Delivery.** A worker of its own (started after each metering pass and each test send,
 //!   never awaited by either) keeps [`BATCH`] sends going, claiming more as each ends, fairly
-//!   across clusters (each one's oldest [`PER_CLUSTER`] due rows first), under a token of its own,
+//!   across tenants (at most [`PER_TENANT`] of a tenant's in flight on every node together, the
+//!   fewest in flight first, each its oldest first), under a token of its own,
 //!   on the database's clock, for [`CLAIM_MS`] (well past a send's timeouts), and records each
 //!   outcome only while the row is still its claim. At least once: a node that dies between a
 //!   send and its record sends it again after the claim lapses, with the same
 //!   `x-roll-delivery`. A state change supersedes the rule's older pending ones (only the newest
-//!   state is owed), and every payload carries the rule's `seq`, so a receiver keeps the newest
-//!   whatever order things arrive in. A webhook is a signed POST through
+//!   state is owed: one may have been tried already, or be in flight), and every payload carries
+//!   the rule's `seq`, so a receiver keeps the newest whatever order things arrive in (a chat line
+//!   says its state and when it began). A webhook is a signed POST through
 //!   `roll_net::PublicOnly` with no redirects (a private address is refused, by name or literal),
 //!   as roll code's webhooks are signed: `x-roll-signature-256: sha256=<hex HMAC-SHA256(secret,
 //!   "{timestamp}.{body}")>` with `x-roll-event`, `x-roll-delivery` and `x-roll-timestamp`. A chat
@@ -61,9 +63,9 @@ pub const KEPT_DELIVERIES: i64 = 50;
 pub const CLAIM_MS: i64 = 120_000;
 /// Deliveries one worker sends at once.
 const BATCH: i64 = 8;
-/// A cluster's due deliveries one claim takes at most, so one tenant's backlog can't hold up
-/// another's.
-const PER_CLUSTER: i64 = 2;
+/// A tenant's deliveries in flight at most (on every node together), so one tenant's backlog, or
+/// its receivers that never answer, can't hold up another's.
+const PER_TENANT: i64 = 2;
 /// Why a send of a deleted rule's delivery didn't happen (its row went with the rule).
 const RULE_GONE: &str = "the rule was deleted";
 /// The least time between test sends of a rule.
@@ -538,7 +540,7 @@ impl Control {
         let now = self.store.db().now_ms()?;
         let payload = payload(&c, &r, "search.alert.test", r.value, now / 1000, r.seq);
         let ids: Vec<String> = (0..r.targets.len()).map(|_| format!("ald_{}", crate::control::new_id().trim_start_matches("srch_"))).collect();
-        let (rid, cid, rows) = (r.id.clone(), c.id.clone(), ids.clone());
+        let (rid, cid, rows, tenant) = (r.id.clone(), c.id.clone(), ids.clone(), tenant_of(&c));
         let queued = self.store.db().write(move |x| {
             // One test at a time, and not onto a backlog: a test send is a person's click, not a
             // way to post in a loop.
@@ -549,8 +551,8 @@ impl Control {
             }
             for (i, d) in rows.iter().enumerate() {
                 x.execute(
-                    "INSERT INTO search_alert_deliveries (id, rule_id, cluster_id, target, event, seq, payload, status, attempts, next_at, created_at) VALUES (?1, ?2, ?3, ?4, 'search.alert.test', NULL, ?5, 'pending', 0, ?6, ?7)",
-                    params![d, rid, cid, i as i64, payload, now, now / 1000],
+                    "INSERT INTO search_alert_deliveries (id, rule_id, cluster_id, target, event, seq, payload, status, attempts, next_at, created_at, tenant) VALUES (?1, ?2, ?3, ?4, 'search.alert.test', NULL, ?5, 'pending', 0, ?6, ?7, ?8)",
+                    params![d, rid, cid, i as i64, payload, now, now / 1000, tenant],
                 )?;
             }
             trim_deliveries(x, &rid)?;
@@ -654,7 +656,7 @@ impl Control {
         let event = if breach { "search.alert.firing" } else { "search.alert.resolved" };
         let body = payload(c, &Rule { firing: breach, since: now_s, value, ..r.clone() }, event, value, now_s, r.seq + 1);
         let ids: Vec<String> = (0..r.targets.len()).map(|_| format!("ald_{}", crate::control::new_id().trim_start_matches("srch_"))).collect();
-        let (rid, cid, seq, state) = (r.id.clone(), r.cluster_id.clone(), r.seq, if breach { "firing" } else { "ok" });
+        let (rid, cid, seq, state, tenant) = (r.id.clone(), r.cluster_id.clone(), r.seq, if breach { "firing" } else { "ok" }, tenant_of(c));
         let now = self.store.db().now_ms()?;
         self.store.db().write(move |x| {
             // Another evaluator's change won: nothing more is owed.
@@ -662,12 +664,13 @@ impl Control {
                 return Ok::<_, code_sql::Error>(());
             }
             // Only the newest state is owed: an older change still pending would arrive after
-            // this one (or with it) and say the opposite.
-            x.execute("UPDATE search_alert_deliveries SET status = 'superseded', claim = NULL WHERE rule_id = ?1 AND seq IS NOT NULL AND status = 'pending'", params![rid])?;
+            // this one (or with it) and say the opposite. One in flight keeps its claim (it still
+            // counts against its tenant) until its send ends.
+            x.execute("UPDATE search_alert_deliveries SET status = 'superseded' WHERE rule_id = ?1 AND seq IS NOT NULL AND status = 'pending'", params![rid])?;
             for (i, d) in ids.iter().enumerate() {
                 x.execute(
-                    "INSERT INTO search_alert_deliveries (id, rule_id, cluster_id, target, event, seq, payload, status, attempts, next_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 0, ?8, ?9) ON CONFLICT (rule_id, seq, target) DO NOTHING",
-                    params![d, rid, cid, i as i64, event, seq + 1, body, now, now / 1000],
+                    "INSERT INTO search_alert_deliveries (id, rule_id, cluster_id, target, event, seq, payload, status, attempts, next_at, created_at, tenant) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 0, ?8, ?9, ?10) ON CONFLICT (rule_id, seq, target) DO NOTHING",
+                    params![d, rid, cid, i as i64, event, seq + 1, body, now, now / 1000, tenant],
                 )?;
             }
             trim_deliveries(x, &rid)
@@ -921,18 +924,28 @@ pub(crate) struct Outcome {
     pub error: Option<String>,
 }
 
+/// Whose `c`'s deliveries count as: its owner's, or (an operator's cluster) its own.
+fn tenant_of(c: &SearchCluster) -> String {
+    c.owner.clone().unwrap_or_else(|| c.id.clone())
+}
+
 /// Claims up to `limit` due deliveries under token `claim` for `claim_ms`, on the database's
 /// clock (one clock for every node): a row is due while pending and its `next_at` passed, which
-/// a claim moves on, so no two workers hold one at once. Fair across clusters: each one's oldest
-/// [`PER_CLUSTER`] first.
+/// a claim moves on, so no two workers hold one at once. Fair across tenants: a tenant's rows in
+/// flight (claimed by any worker, not lapsed) and the ones taken here are at most
+/// [`PER_TENANT`], and the tenants with the fewest in flight go first (round robin), each its
+/// oldest first: a tenant with a backlog, or receivers that never answer, holds at most its
+/// share of the sends however busy the worker is.
 pub(crate) fn claim_deliveries(db: &code_sql::Db, claim: &str, claim_ms: i64, limit: i64) -> code_sql::Result<Vec<Due>> {
     let now = db.now_ms()?;
     let claim = claim.to_string();
     db.write(move |x| {
-        // Each cluster's oldest due rows first, at most PER_CLUSTER of each, then by age.
         let due: Vec<(Due, i64)> = x.query(
-            "SELECT id, rule_id, target, payload, attempts, next_at FROM (SELECT id, rule_id, target, payload, attempts, next_at, ROW_NUMBER() OVER (PARTITION BY cluster_id ORDER BY next_at, id) AS rn FROM search_alert_deliveries WHERE status = 'pending' AND next_at <= ?1) d WHERE rn <= ?3 ORDER BY rn, next_at LIMIT ?2",
-            params![now, limit, PER_CLUSTER],
+            "SELECT d.id, d.rule_id, d.target, d.payload, d.attempts, d.next_at FROM \
+             (SELECT id, rule_id, target, payload, attempts, next_at, COALESCE(tenant, cluster_id) AS t, ROW_NUMBER() OVER (PARTITION BY COALESCE(tenant, cluster_id) ORDER BY next_at, id) AS rn FROM search_alert_deliveries WHERE status = 'pending' AND next_at <= ?1) d \
+             LEFT JOIN (SELECT COALESCE(tenant, cluster_id) AS t, COUNT(*) AS n FROM search_alert_deliveries WHERE claim IS NOT NULL AND next_at > ?1 GROUP BY COALESCE(tenant, cluster_id)) f ON f.t = d.t \
+             WHERE d.rn + COALESCE(f.n, 0) <= ?3 ORDER BY d.rn + COALESCE(f.n, 0), d.next_at, d.id LIMIT ?2",
+            params![now, limit, PER_TENANT],
             |r| Ok((Due { id: r.get(0)?, rule: r.get(1)?, target: r.get(2)?, payload: r.get(3)?, attempts: r.get(4)? }, r.get(5)?)),
         )?;
         let mut mine = Vec::new();
@@ -946,18 +959,23 @@ pub(crate) fn claim_deliveries(db: &code_sql::Db, claim: &str, claim_ms: i64, li
 }
 
 /// Records a try of delivery `id`, only while it's still `claim`'s (a lapsed claim another worker
-/// took is that worker's to record): whether it was.
+/// took is that worker's to record): whether it was. A row superseded while its send ran is let
+/// go (it no longer counts as in flight) and records nothing.
 pub(crate) fn finish_delivery(db: &code_sql::Db, id: &str, claim: &str, tries: i64, o: &Outcome) -> code_sql::Result<bool> {
     let now = db.now_ms()?;
     let (id, claim, status, code, error) = (id.to_string(), claim.to_string(), o.status, o.code, o.error.clone());
     let next_at = now + o.wait_ms;
     let delivered = (status == "delivered").then_some(now / 1000);
     db.write(move |x| {
-        x.execute(
+        if x.execute(
             "UPDATE search_alert_deliveries SET status = ?1, attempts = ?2, next_at = ?3, last_status = ?4, last_error = ?5, delivered_at = ?6, claim = NULL WHERE id = ?7 AND claim = ?8 AND status = 'pending'",
             params![status, tries, next_at, code, error, delivered, id, claim],
-        )
-        .map(|n| n == 1)
+        )? == 1
+        {
+            return Ok(true);
+        }
+        x.execute("UPDATE search_alert_deliveries SET claim = NULL WHERE id = ?1 AND claim = ?2 AND status = 'superseded'", params![id, claim])?;
+        Ok(false)
     })
 }
 
@@ -987,20 +1005,29 @@ mod tests {
         assert!(!finish_delivery(db, "ald_1", "A", 1, &done).unwrap(), "A's claim lapsed");
         assert!(finish_delivery(db, "ald_1", "B", 1, &done).unwrap());
         assert!(!finish_delivery(db, "ald_1", "B", 2, &done).unwrap(), "recorded once");
-        // Fair: one cluster's backlog, older, doesn't keep another's row waiting.
-        db.write(|x| {
-            for (id, cluster, at) in [("ald_a1", "srch_a", 1), ("ald_a2", "srch_a", 2), ("ald_a3", "srch_a", 3), ("ald_b1", "srch_b", 9)] {
-                x.execute(
-                    "INSERT INTO search_alert_deliveries (id, rule_id, cluster_id, target, event, seq, payload, status, attempts, next_at, created_at) VALUES (?1, 'alr_x', ?2, 0, 'search.alert.test', NULL, '{}', 'pending', 0, ?3, 0)",
-                    params![id, cluster, at],
-                )?;
-            }
-            Ok::<_, code_sql::Error>(())
-        })
-        .unwrap();
-        let mut got: Vec<String> = claim_deliveries(db, "D", CLAIM_MS, 2).unwrap().into_iter().map(|d| d.id).collect();
-        got.sort();
-        assert_eq!(got, ["ald_a1", "ald_b1"]);
+        // Fair between tenants however busy the worker: one tenant's older backlog, over two
+        // clusters, holds at most PER_TENANT sends, and another's newer row goes as a slot frees.
+        let add = |rows: &[(&str, &str, &str, i64)]| {
+            let rows: Vec<(String, String, String, i64)> = rows.iter().map(|(a, b, c, d)| (a.to_string(), b.to_string(), c.to_string(), *d)).collect();
+            db.write(move |x| {
+                for (id, cluster, tenant, at) in &rows {
+                    x.execute(
+                        "INSERT INTO search_alert_deliveries (id, rule_id, cluster_id, target, event, seq, payload, status, attempts, next_at, created_at, tenant) VALUES (?1, 'alr_x', ?2, 0, 'search.alert.test', NULL, '{}', 'pending', 0, ?3, 0, ?4)",
+                        params![id, cluster, at, tenant],
+                    )?;
+                }
+                Ok::<_, code_sql::Error>(())
+            })
+            .unwrap();
+        };
+        add(&[("ald_a1", "srch_a1", "usr_a", 1), ("ald_a2", "srch_a2", "usr_a", 2), ("ald_a3", "srch_a1", "usr_a", 3), ("ald_a4", "srch_a2", "usr_a", 4), ("ald_b1", "srch_b", "usr_b", 9)]);
+        let claim = |token: &str, n: i64| claim_deliveries(db, token, CLAIM_MS, n).unwrap().into_iter().map(|d| d.id).collect::<Vec<_>>();
+        assert_eq!(claim("D", 2), ["ald_a1", "ald_b1"], "a tenant each, not a cluster each");
+        // A slot at a time, as a busy worker claims: usr_a's second, then nothing of usr_a's.
+        assert_eq!(claim("E", 1), ["ald_a2"]);
+        assert!(claim("F", 1).is_empty(), "usr_a has PER_TENANT in flight");
+        add(&[("ald_b2", "srch_b", "usr_b", 10)]);
+        assert_eq!(claim("G", 1), ["ald_b2"], "usr_b's newer row before usr_a's older ones");
     }
 
     #[test]
