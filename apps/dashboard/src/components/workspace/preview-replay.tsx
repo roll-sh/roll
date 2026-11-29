@@ -5,6 +5,9 @@ import { type NoteRecording, Stage, isShell, shell } from "@/lib/preview-recordi
 import { noteRecording } from "@/lib/previews-api";
 import { errorText } from "./previews-common";
 
+/** The scrubber's own scale: its end is the note's moment exactly, however long the replay. */
+const SCRUB = 1000;
+
 /** `0:07`. */
 function clock(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));
@@ -195,13 +198,13 @@ function Player({ data }: { data: NoteRecording }) {
           aria-label="Where in the replay"
           aria-valuetext={`${clock(time)} of ${clock(length)}`}
           min={0}
-          max={Math.max(length, 1)}
-          step={100}
-          value={time}
-          disabled={!view || empty}
+          max={SCRUB}
+          step={5}
+          value={length > 0 ? Math.round((time / length) * SCRUB) : SCRUB}
+          disabled={!view || empty || length === 0}
           onChange={(e) => {
             setPlaying(false);
-            go(Number(e.target.value));
+            go((Number(e.target.value) / SCRUB) * length);
           }}
           className="h-1 min-w-0 flex-1 accent-accent"
         />

@@ -184,7 +184,7 @@ textarea{min-height:72px;resize:vertical}
       .then((j) => (j && typeof j.recording === "string" ? j.recording : ""))
       .catch(() => "");
     // roll's window opens on this click, so a slow upload doesn't hold the note: it goes without.
-    return Promise.race([sent, new Promise((r) => setTimeout(() => r(""), GUEST ? 10000 : 3000))]);
+    return Promise.race([sent, new Promise((r) => setTimeout(() => r(""), GUEST ? 10000 : 2000))]);
   };
   const SIDE = 1600, MAX = 1 << 20;
   const frame = async (stream) => {

@@ -629,9 +629,15 @@ mod tests {
             req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
             send(req)
         };
-        let read = |preview: &str, note: &str| send(Request::get(format!("/v1/previews/{preview}/notes/{note}/recording")).body(axum::body::Body::empty()).unwrap());
+        // As a person signed in to roll: Ada, whose project it is, or Bob, who has no part in it.
+        let read_as = |preview: &str, note: &str, who: &str| {
+            let mut req = Request::get(format!("/v1/previews/{preview}/notes/{note}/recording")).body(axum::body::Body::empty()).unwrap();
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            send(req)
+        };
+        let read = |preview: &str, note: &str| read_as(preview, note, "ada");
         assert_eq!(read(&id, "rev_1").await.0, 404, "none until its note takes it");
-        assert_eq!(attach(&id, "bob", &token).await.0, 403, "someone else's note");
+        assert!(matches!(engine.attach_recording(&id, "rev_1", &token, Some(&["bob".to_string()])).await, Err(crate::Error::Forbidden(_))), "someone else's note");
         assert_eq!(attach(&other, "ada", &token).await.0, 404, "another preview's note takes none of this one's");
         assert_eq!(attach(&id, "ada", &token).await.0, 200);
         assert_eq!(attach(&id, "ada", &token).await.0, 404, "a token is taken once");
@@ -657,6 +663,11 @@ mod tests {
         assert_eq!(attrs(5)["value"], "•".repeat("ada@typed.example".len()), "a typed value is as many dots");
         assert!(attrs(6).get("value").is_none(), "a password's value isn't kept, not its length: {}", attrs(6));
         assert!(!got["recording"]["events"][1]["attr"].as_array().unwrap().iter().any(|a| a[0] == 6 && a[1] == "value"), "nor once the field shows it as text");
+        // Someone who can't read the note (the project's previews aren't theirs to open) reads
+        // nothing of it: not that the preview is there, and not its replay.
+        let (status, _, body) = read_as(&id, "rev_1", "bob").await;
+        assert!(status == 404 && !body.contains("Pay now") && !body.contains("recording"), "{status} {body}");
+        assert_eq!(attach(&id, "bob", &token).await.0, 404);
         // A fork's preview may record; what it sent is its code's words wherever it's read.
         store.update(&id, |r| r.trusted = false).unwrap();
         let (status, outside, body) = read(&id, "rev_1").await;

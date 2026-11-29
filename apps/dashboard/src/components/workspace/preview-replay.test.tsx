@@ -89,5 +89,5 @@ it("plays a recording with everything active stripped, in a frame where nothing 
   expect(doc.querySelector("input")?.getAttribute("value")).toBe("•••••••");
   expect(doc.querySelector("base")?.getAttribute("href")).toBe(`${ORIGIN}/checkout`);
   // It opens on the note's moment, and the scrubber goes back to before the mutation.
-  expect(screen.getByLabelText("Where in the replay")).toHaveValue("5000");
+  expect(screen.getByLabelText("Where in the replay")).toHaveValue("1000");
 });

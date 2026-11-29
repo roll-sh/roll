@@ -2212,7 +2212,8 @@ land on the change.
     per preview for the team, 5 per share link). A guest's note carries it (`recording`); for
     the team the page hands it to roll's window (`fb_recording`), which posts the note and then
     attaches it (`POST …/notes/{note}/recording`, the note's own author only, once a note). A
-    note goes without it when the upload takes over 3 s (roll's window opens on the click).
+    note goes without it when the upload takes over 2 s (roll's window opens on the click; a
+    guest's, sent from the page itself, waits 10 s).
   - **Read as untrusted on roll.** The body is read no further than 2 MiB (413 past it), by its
     shape (anything else a 400; 20,000 events and 100,000 nodes at most), and cleaned before
     it's kept (`recording::clean`): masked again by the recorder's own rules, and everything
