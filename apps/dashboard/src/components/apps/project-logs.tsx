@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { appsApi, atLeast, followLog, PRODUCTION, type LogLevel, type LogLine, type Service } from "@/lib/apps-api";
 import { matchesTerms, splitFilter } from "@/lib/log-where";
 import type { WorkspaceProject } from "@/lib/workspace-api";
-import { btn, input, panel } from "../ui";
+import { btn, Connecting, input, panel } from "../ui";
 import { clock, lineTone } from "./shared";
 import { usePageVisible } from "./live";
 
@@ -77,7 +77,7 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
     if (stuck && box.current) box.current.scrollTop = box.current.scrollHeight;
   }, [shown, stuck]);
 
-  if (services === null) return <p className="p-6 text-[13px] text-subtle"><span className="shimmer">Loading services…</span></p>;
+  if (services === null) return <div className="p-6 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading services…" /></div>;
   if (services.length === 0) return <p className="p-6 text-[13px] text-muted">This project has no services yet: their logs show here, together.</p>;
 
   return (

@@ -47,6 +47,10 @@ use std::time::Duration;
 pub const ENDPOINTS: &str = "inference";
 /// Endpoints' secrets by id: `{key: sealed value}`.
 pub const SECRETS: &str = "inference_secret";
+/// The families holding values sealed as [`SECRET_KIND`] (`{key: sealed}` records): endpoints'
+/// keys and ML Commons connectors' credentials ([`crate::opensearch::ml`]). A branch's copy holds
+/// [`crate::seal::INHERITED`] in their place.
+pub const SECRET_FAMILIES: [&str; 2] = [SECRETS, crate::opensearch::ml::SECRETS];
 /// Preconfigured endpoints deleted with `force=true`.
 pub const DELETED_DEFAULTS: &str = "inference.deleted_default";
 /// A deadline that never comes: what roll's own calls pass where Elasticsearch passes
@@ -651,6 +655,15 @@ impl Use {
             Use::Rerank => TaskType::Rerank,
         }
     }
+}
+
+/// A linked OpenSearch cluster's user runs no inference here: a link reads this cluster's data
+/// within its ceiling, it never spends this cluster's models or its providers' keys.
+pub(crate) fn refuse_over_link(ctx: &Ctx) -> EsResult<()> {
+    if ctx.cluster.dialect == crate::cluster::Dialect::OpenSearch && crate::remote::links::is_link_call(ctx) {
+        return Err(EsError::illegal_argument("inference isn't available to a remote cluster's request: a link reads this cluster's data, it doesn't use its models"));
+    }
+    Ok(())
 }
 
 /// Runs an endpoint from inside roll (the `semantic` query, queries on `semantic_text` fields,

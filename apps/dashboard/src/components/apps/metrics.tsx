@@ -14,8 +14,9 @@ import { Table2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { appsApi, formatMs, type Analytics, type CspReports, type Deployment, type Metrics as MetricsData, type RouteStat, type RouteStats, type Span, type TraceSummary, type Vital, type VitalName, type Vitals, type AppMetrics, type AppSeries, type ErrorGroup, type SplitStat, type InstanceSeries, type SloIndicator, type SloReport } from "@/lib/apps-api";
 import { formatBytes } from "@/lib/roll-api";
-import { btn, CopyButton, panel, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, panel, useCopy } from "../ui";
 import { usePageVisible } from "./live";
+import { ProfilesPanel } from "./profiles";
 import { clock, message, since } from "./shared";
 
 const W = 300;
@@ -936,7 +937,7 @@ export function MetricsTab({
   }, [m, range, per, memoryMb, maxInstances, latencyTarget]);
 
   if (error && !m) return <p className="text-[13px] text-danger">Metrics didn't load: {error}</p>;
-  if (!m) return <p className="text-[13px] text-subtle"><span className="shimmer">Loading metrics…</span></p>;
+  if (!m) return <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading metrics…" /></div>;
 
   return (
     <div className="space-y-3">
@@ -1029,6 +1030,7 @@ export function MetricsTab({
       {appMetrics && appMetrics.series.length > 0 && <AppMetricsPanel m={appMetrics} />}
       {visitors && visitors.page_views > 0 && <Visitors a={visitors} />}
       {traces && traces.length > 0 && <Traces service={service} env={env} traces={traces} />}
+      <ProfilesPanel service={service} env={env} minutes={range.minutes} />
       <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-subtle">
         <span>For a scraper:</span>
         <code className="min-w-0 truncate font-mono text-[11.5px] text-muted">{scrape}</code>

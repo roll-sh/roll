@@ -5649,6 +5649,29 @@ async fn cross_cluster_search_between_linked_clusters() {
         let r = e.http.post(format!("{}/_msearch", e.es)).basic_auth(&user, Some("pass-word-1")).header("content-type", "application/x-ndjson").body("{\"index\":\"*:secret\"}\n{}\n").send().await.unwrap();
         let m = r.text().await.unwrap();
         assert!(!m.contains("secret doc"), "{m}");
+        // A loopback's part is authorized as local names where the search plans it (the request's
+        // own check leaves remote expressions as written), never as the literal `me:secret` a
+        // role on `me*` would match; a wildcard there is narrowed to what the user may read.
+        let (s, v) = e.es(&user, "pass-word-1", Method::GET, "/me:*/_search", None).await;
+        let shown: Vec<&str> = v["hits"]["hits"].as_array().map(|h| h.iter().filter_map(|h| h["_index"].as_str()).collect()).unwrap_or_default();
+        assert_eq!((s, shown), (200, vec!["me:app"]), "{v}");
+        // A local group beside a loopback's, an exclusion in the loopback's applying after it's
+        // narrowed (Elasticsearch's `-alias:index`).
+        let (s, v) = e.es(&user, "pass-word-1", Method::GET, "/app*,me:*,-me:app/_search", None).await;
+        let shown: Vec<&str> = v["hits"]["hits"].as_array().map(|h| h.iter().filter_map(|h| h["_index"].as_str()).collect()).unwrap_or_default();
+        assert_eq!((s, shown), (200, vec!["app"]), "{v}");
+        // The APIs that don't plan remotes refuse a loopback, as written, before reading it.
+        for (method, path, body) in [
+            (Method::GET, "/me:secret/_count", None),
+            (Method::GET, "/me:*/_search?scroll=1m", None),
+            (Method::POST, "/me:secret/_delete_by_query", Some(json!({ "query": { "match_all": {} } }))),
+        ] {
+            let (s, v) = e.es(&user, "pass-word-1", method, path, body).await;
+            assert!(!(200..300).contains(&s) && !v.to_string().contains("secret doc"), "{path}: {s} {v}");
+        }
+        assert_eq!(e.es(&app, &app_pw, Method::PUT, "/_security/role/me_star", Some(json!({ "indices": [{ "names": ["me*"], "privileges": ["read"] }] }))).await.0, 200);
+        assert_eq!(e.es(&app, &app_pw, Method::PUT, "/_security/user/m", Some(json!({ "password": "pass-word-2", "roles": ["me_star"] }))).await.0, 200);
+        assert_eq!(e.es(&format!("m@{app}"), "pass-word-2", Method::GET, "/me:secret/_search", None).await.0, 403);
     }
 
     // A remote link holds by its maker's rights: once roll-access says they may no longer administer
@@ -7967,6 +7990,115 @@ async fn search_application_experiments() {
     assert!(r.headers().get("x-roll-variant").is_none());
 }
 
+/// OpenSearch's semantic search guide on an opensearch-flavor cluster (docs/search/
+/// opensearch-neural.md), against a fake OpenAI: a connector, a model registered and deployed on
+/// it, `_predict`, an ingest pipeline's `text_embedding` into a `knn_vector` field, and `neural`
+/// inside `hybrid` through a search pipeline whose `neural_query_enricher` names the model. The
+/// provider gets the body OpenSearch 3.9 sends, byte for byte; the connector's key is in no
+/// answer, and a branch doesn't call out with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opensearch_semantic_search_follows_the_guide() {
+    use reqwest::Method;
+    let sent: Arc<std::sync::Mutex<Vec<(String, String)>>> = Arc::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = sent.clone();
+    // A vector per text: which of "cat" and "dog" it names.
+    let router = axum::Router::new().fallback(move |headers: axum::http::HeaderMap, body: String| {
+        let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        log.lock().unwrap().push((auth, body.clone()));
+        let inputs: Vec<String> = serde_json::from_str::<Value>(&body).ok().and_then(|v| v["input"].as_array().cloned()).unwrap_or_default().iter().map(|t| t.as_str().unwrap_or_default().to_string()).collect();
+        let data: Vec<Value> = inputs.iter().enumerate().map(|(i, t)| json!({"index": i, "embedding": [if t.contains("cat") { 1.0 } else { 0.1 }, if t.contains("dog") { 1.0 } else { 0.1 }, 0.5]})).collect();
+        async move { axum::Json(json!({"object": "list", "data": data})) }
+    });
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let e = env_with(|c| {
+        c.sealer = search_control::Sealer::from_secret("0123456789abcdef0123456789abcdef-neural");
+        c.unsealed_secrets = false;
+        c.node_settings.push((search_control::INFERENCE_ALLOW_PRIVATE.into(), "true".into()));
+    })
+    .await;
+    let c = e.post("/v1/search/clusters", json!({"name": "neural-os", "flavor": "opensearch"})).await;
+    let (u, p) = creds(&c);
+    let ok = |(s, v): (u16, Value)| {
+        assert_eq!(s, 200, "{v}");
+        v
+    };
+    let connector = json!({
+        "name": "OpenAI embedding",
+        "description": "guide",
+        "version": 1,
+        "protocol": "http",
+        "parameters": {"model": "text-embedding-3-small"},
+        "credential": {"openAI_key": "sk-guide-1"},
+        "actions": [{
+            "action_type": "predict",
+            "method": "POST",
+            "url": format!("http://127.0.0.1:{port}/v1/embeddings"),
+            "headers": {"Authorization": "Bearer ${credential.openAI_key}"},
+            "request_body": "{ \"input\": ${parameters.input}, \"model\": \"${parameters.model}\" }",
+            "pre_process_function": "connector.pre_process.openai.embedding",
+            "post_process_function": "connector.post_process.openai.embedding"
+        }]
+    });
+    let cid = ok(e.es(&u, &p, Method::POST, "/_plugins/_ml/connectors/_create", Some(connector)).await)["connector_id"].as_str().unwrap().to_string();
+    let shown = ok(e.es(&u, &p, Method::GET, &format!("/_plugins/_ml/connectors/{cid}"), None).await);
+    assert_eq!((shown["version"].clone(), shown["actions"][0]["action_type"].clone(), shown.get("credential")), (json!("1"), json!("PREDICT"), None), "{shown}");
+    let listed = ok(e.es(&u, &p, Method::POST, "/_plugins/_ml/connectors/_search", Some(json!({"query": {"match_all": {}}}))).await);
+    assert_eq!(listed["hits"]["hits"][0]["_index"], ".plugins-ml-connector", "{listed}");
+    let gid = ok(e.es(&u, &p, Method::POST, "/_plugins/_ml/model_groups/_register", Some(json!({"name": "remote_group", "description": "g"}))).await)["model_group_id"].as_str().unwrap().to_string();
+    let reg = ok(e.es(&u, &p, Method::POST, "/_plugins/_ml/models/_register?deploy=true", Some(json!({"name": "openai embedding", "function_name": "remote", "model_group_id": gid, "connector_id": cid}))).await);
+    let mid = reg["model_id"].as_str().unwrap().to_string();
+    let task = ok(e.es(&u, &p, Method::GET, &format!("/_plugins/_ml/tasks/{}", reg["task_id"].as_str().unwrap()), None).await);
+    assert_eq!((task["state"].clone(), task["task_type"].clone(), task["function_name"].clone()), (json!("COMPLETED"), json!("REGISTER_MODEL"), json!("REMOTE")), "{task}");
+    let model = ok(e.es(&u, &p, Method::GET, &format!("/_plugins/_ml/models/{mid}"), None).await);
+    assert_eq!((model["model_state"].clone(), model["model_version"].clone(), model["algorithm"].clone()), (json!("DEPLOYED"), json!("1"), json!("REMOTE")), "{model}");
+    let (s, v) = e.es(&u, &p, Method::DELETE, &format!("/_plugins/_ml/connectors/{cid}"), None).await;
+    assert_eq!(s, 409, "a connector a model uses: {v}");
+
+    let out = ok(e.es(&u, &p, Method::POST, &format!("/_plugins/_ml/models/{mid}/_predict"), Some(json!({"parameters": {"input": ["hello world", "second"]}}))).await);
+    let tensors = &out["inference_results"][0]["output"];
+    assert_eq!((tensors[0]["name"].clone(), tensors[0]["shape"].clone(), tensors[1]["data"][0].clone()), (json!("sentence_embedding"), json!([3]), json!(0.1)), "{out}");
+    let first = sent.lock().unwrap()[0].clone();
+    assert_eq!(first, ("Bearer sk-guide-1".to_string(), "{ \"input\": [\"hello world\",\"second\"], \"model\": \"text-embedding-3-small\" }".to_string()), "OpenSearch's body");
+
+    ok(e.es(&u, &p, Method::PUT, "/_ingest/pipeline/nlp", Some(json!({"processors": [{"text_embedding": {"model_id": mid, "field_map": {"text": "text_vec"}}}]}))).await);
+    let index = json!({
+        "settings": {"index.knn": true, "default_pipeline": "nlp"},
+        "mappings": {"properties": {"text": {"type": "text"}, "text_vec": {"type": "knn_vector", "dimension": 3, "method": {"name": "hnsw", "space_type": "cosinesimil", "engine": "lucene"}}}}
+    });
+    ok(e.es(&u, &p, Method::PUT, "/docs", Some(index)).await);
+    for (id, text) in [("1", "a cat sleeps"), ("2", "a dog barks"), ("3", "the weather")] {
+        let (s, v) = e.es(&u, &p, Method::PUT, &format!("/docs/_doc/{id}?refresh=true"), Some(json!({"text": text}))).await;
+        assert_eq!(s, 201, "{v}");
+    }
+    let doc = ok(e.es(&u, &p, Method::GET, "/docs/_doc/2", None).await);
+    assert_eq!(doc["_source"]["text_vec"], json!([0.1, 1.0, 0.5]), "{doc}");
+    let pipeline = json!({
+        "request_processors": [{"neural_query_enricher": {"default_model_id": mid}}],
+        "phase_results_processors": [{"normalization-processor": {"normalization": {"technique": "min_max"}, "combination": {"technique": "arithmetic_mean", "parameters": {"weights": [0.3, 0.7]}}}}]
+    });
+    ok(e.es(&u, &p, Method::PUT, "/_search/pipeline/hybrid", Some(pipeline)).await);
+    let search = json!({"_source": {"excludes": ["text_vec"]}, "query": {"hybrid": {"queries": [{"match": {"text": "sleeps"}}, {"neural": {"text_vec": {"query_text": "cat", "k": 3}}}]}}});
+    let r = ok(e.es(&u, &p, Method::POST, "/docs/_search?search_pipeline=hybrid", Some(search.clone())).await);
+    assert_eq!(r["hits"]["hits"][0]["_id"], "1", "{r}");
+    let (s, v) = e.es(&u, &p, Method::POST, "/docs/_search", Some(json!({"query": {"neural": {"text_vec": {"query_text": "cat"}}}}))).await;
+    assert!(s == 400 && v.to_string().contains("Invalid neural query: model_id must be provided."), "{s} {v}");
+    let r = ok(e.es(&u, &p, Method::POST, "/docs/_search", Some(json!({"query": {"neural": {"text_vec": {"query_text": "a dog", "model_id": mid, "k": 1}}}}))).await);
+    assert_eq!(r["hits"]["hits"][0]["_id"], "2", "{r}");
+    for v in [&shown, &listed, &model, &reg] {
+        assert!(!v.to_string().contains("sk-guide-1"), "{v}");
+    }
+
+    // A branch has the connector without its key: its model refuses before calling out.
+    let calls = sent.lock().unwrap().len();
+    let b = e.post(&format!("/v1/search/clusters/{}/branches", c["id"].as_str().unwrap()), json!({"name": "neural-os-dev"})).await;
+    let (bu, bp) = creds(&b);
+    let (s, v) = e.es(&bu, &bp, Method::POST, &format!("/_plugins/_ml/models/{mid}/_predict"), Some(json!({"parameters": {"input": ["x"]}}))).await;
+    assert!(s == 400 && v.to_string().contains("doesn't have the parent's connector credentials"), "{s} {v}");
+    assert_eq!(sent.lock().unwrap().len(), calls, "the branch called out with the parent's key");
+}
+
 /// `…/indices/{index}/update_by_query` re-embeds an index's own documents: a `semantic_text`
 /// field (fed by `copy_to`) added after the documents is filled by indexing each again in place,
 /// in the background (202 and a task the tasks route follows), and a semantic query then finds
@@ -8216,11 +8348,122 @@ async fn judgments_are_built_from_clicks() {
     }
     let (s, v) = build(json!({"index": "products", "min_searches": 6})).await;
     assert!(s == 400 && v.to_string().contains("searched 6 times"), "{s} {v}");
-    // Turning analytics off deletes the lists built from them in the next pass.
+    // Turning analytics off deletes the lists built from them in the next pass, even when
+    // they're on again by then.
     es(Method::PUT, "/products/_settings", Some(json!({"index.roll.analytics.enabled": false}))).await;
+    es(Method::PUT, "/products/_settings", Some(json!({"index.roll.analytics.enabled": true}))).await;
     e.control.sample().await.unwrap();
     let (s, _) = e.call(Method::GET, &format!("/v1/search/clusters/{id}/judgments/clicked"), None).await;
     assert_eq!(s, 404);
+}
+
+/// Who may run an OpenSearch-flavor cluster's models (docs/search/opensearch-neural.md): a reader
+/// without `cluster:admin/opensearch/ml/predict` embeds nothing through `neural` or `_predict`;
+/// with model access control on, a private group's model refuses another user, `_reindex` into
+/// its pipeline included; only a group's owner changes its mode; a connector update that moves
+/// where its key goes must give the key again. Refused means no provider call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opensearch_models_follow_their_permissions() {
+    use reqwest::Method;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let counter = calls.clone();
+    let router = axum::Router::new().fallback(move |body: String| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        let n = serde_json::from_str::<Value>(&body).ok().and_then(|v| v["input"].as_array().map(Vec::len)).unwrap_or(1);
+        let data: Vec<Value> = (0..n).map(|i| json!({"index": i, "embedding": [1.0, 0.5, 0.25]})).collect();
+        async move { axum::Json(json!({"object": "list", "data": data})) }
+    });
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let e = env_with(|c| {
+        c.sealer = search_control::Sealer::from_secret("0123456789abcdef0123456789abcdef-mlperms");
+        c.unsealed_secrets = false;
+        c.node_settings.push((search_control::INFERENCE_ALLOW_PRIVATE.into(), "true".into()));
+    })
+    .await;
+    let c = e.post("/v1/search/clusters", json!({"name": "ml-os", "flavor": "opensearch"})).await;
+    let (u, p) = creds(&c);
+    let pw = "Zq9#vLx2!pRt7mWk";
+    let action = |url: String| json!({"action_type": "predict", "method": "POST", "url": url, "headers": {"Authorization": "Bearer ${credential.key}"}, "request_body": "{ \"input\": ${parameters.input} }", "pre_process_function": "connector.pre_process.openai.embedding", "post_process_function": "connector.post_process.openai.embedding"});
+    let connector = json!({"name": "c", "version": 1, "protocol": "http", "parameters": {}, "credential": {"key": "sk-perm-1"}, "actions": [action(format!("http://127.0.0.1:{port}/v1/embeddings"))]});
+    let mut cid = String::new();
+    for (m, path, body) in [
+        (Method::PUT, "/_cluster/settings".to_string(), json!({"persistent": {"plugins.ml_commons.model_access_control_enabled": true}})),
+        (Method::PUT, "/_plugins/_security/api/roles/worker".into(), json!({"cluster_permissions": ["cluster_all"], "index_permissions": [{"index_patterns": ["*"], "allowed_actions": ["indices_all"]}]})),
+        (Method::PUT, "/_plugins/_security/api/roles/reader".into(), json!({"index_permissions": [{"index_patterns": ["docs"], "allowed_actions": ["read"]}]})),
+        (Method::PUT, "/_plugins/_security/api/internalusers/alice".into(), json!({"password": pw, "backend_roles": ["team-a"], "opendistro_security_roles": ["worker"]})),
+        (Method::PUT, "/_plugins/_security/api/internalusers/bob".into(), json!({"password": pw, "backend_roles": ["team-b"], "opendistro_security_roles": ["worker"]})),
+        (Method::PUT, "/_plugins/_security/api/internalusers/carol".into(), json!({"password": pw, "backend_roles": ["team-a"], "opendistro_security_roles": ["worker"]})),
+        (Method::PUT, "/_plugins/_security/api/internalusers/rita".into(), json!({"password": pw, "opendistro_security_roles": ["reader"]})),
+        (Method::PUT, "/docs".into(), json!({"settings": {"index.knn": true}, "mappings": {"properties": {"v": {"type": "knn_vector", "dimension": 3}}}})),
+        (Method::PUT, "/docs/_doc/1?refresh=true".into(), json!({"v": [1.0, 0.5, 0.25]})),
+        (Method::PUT, "/src/_doc/1?refresh=true".into(), json!({"text": "hello"})),
+        (Method::POST, "/_plugins/_ml/connectors/_create".into(), connector),
+    ] {
+        let (s, v) = e.es(&u, &p, m.clone(), &path, Some(body)).await;
+        assert!(s == 200 || s == 201, "{m} {path}: {s} {v}");
+        if let Some(id) = v["connector_id"].as_str() {
+            cid = id.to_string();
+        }
+    }
+    let as_user = |name: &'static str, m: Method, path: String, body: Option<Value>| {
+        let e = &e;
+        async move { e.es(&format!("{name}@ml-os"), pw, m, &path, body).await }
+    };
+    let id_of = |v: &Value, k: &str| v[k].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    // Alice's private group and model, and a restricted group of her backend role.
+    let (_, v) = as_user("alice", Method::POST, "/_plugins/_ml/model_groups/_register".into(), Some(json!({"name": "alice-own", "access_mode": "private"}))).await;
+    let private = id_of(&v, "model_group_id");
+    let (_, v) = as_user("alice", Method::POST, "/_plugins/_ml/model_groups/_register".into(), Some(json!({"name": "team", "access_mode": "restricted", "backend_roles": ["team-a"]}))).await;
+    let team = id_of(&v, "model_group_id");
+    let (_, v) = as_user("alice", Method::POST, "/_plugins/_ml/models/_register?deploy=true".into(), Some(json!({"name": "m", "function_name": "remote", "model_group_id": private, "connector_id": cid}))).await;
+    let mine = id_of(&v, "model_id");
+    // The owner's public model.
+    let (_, v) = e.es(&u, &p, Method::POST, "/_plugins/_ml/model_groups/_register", Some(json!({"name": "open", "access_mode": "public"}))).await;
+    let open = id_of(&v, "model_group_id");
+    let (_, v) = e.es(&u, &p, Method::POST, "/_plugins/_ml/models/_register?deploy=true", Some(json!({"name": "o", "function_name": "remote", "model_group_id": open, "connector_id": cid}))).await;
+    let public = id_of(&v, "model_id");
+    let predict = json!({"parameters": {"input": ["x"]}});
+    let (s, v) = as_user("alice", Method::POST, format!("/_plugins/_ml/models/{mine}/_predict"), Some(predict.clone())).await;
+    assert_eq!(s, 200, "her own model: {v}");
+    let before = calls.load(Ordering::SeqCst);
+
+    // A reader of `docs` may search it, but not run a model.
+    let neural = |model: &str| json!({"query": {"neural": {"v": {"query_text": "hello", "model_id": model, "k": 1}}}});
+    for (path, body) in [("/docs/_search".to_string(), neural(&public)), (format!("/_plugins/_ml/models/{public}/_predict"), predict.clone())] {
+        let (s, v) = as_user("rita", Method::POST, path.clone(), Some(body)).await;
+        assert_eq!(s, 403, "{path}: {v}");
+    }
+    assert_eq!(as_user("rita", Method::POST, "/docs/_search".into(), Some(json!({"query": {"match_all": {}}}))).await.0, 200);
+    // Bob isn't in Alice's private group: not by `_predict`, `neural`, or `_reindex` into a
+    // pipeline that embeds with it.
+    let (s, v) = e.es(&u, &p, Method::PUT, "/_ingest/pipeline/alice-nlp", Some(json!({"processors": [{"text_embedding": {"model_id": mine, "field_map": {"text": "text_vec"}}}]}))).await;
+    assert_eq!(s, 200, "{v}");
+    for (path, body) in [(format!("/_plugins/_ml/models/{mine}/_predict"), predict.clone()), ("/docs/_search".into(), neural(&mine)), ("/_reindex?refresh=true".into(), json!({"source": {"index": "src"}, "dest": {"index": "dst", "pipeline": "alice-nlp"}}))] {
+        let (s, v) = as_user("bob", Method::POST, path.clone(), Some(body)).await;
+        assert!(s == 403 || v["failures"].as_array().is_some_and(|f| !f.is_empty()), "{path}: {s} {v}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), before, "a refused caller's provider call");
+    // Carol shares the restricted group's role but doesn't own it: she can't open it up.
+    let (s, v) = as_user("carol", Method::PUT, format!("/_plugins/_ml/model_groups/{team}"), Some(json!({"access_mode": "public"}))).await;
+    assert!(s == 403 && v.to_string().contains("Only owner or admin can update access control data."), "{s} {v}");
+    assert_eq!(as_user("alice", Method::PUT, format!("/_plugins/_ml/model_groups/{team}"), Some(json!({"access_mode": "public"}))).await.0, 200);
+    // `neural`'s k-NN bounds.
+    let (s, v) = e.es(&u, &p, Method::POST, "/docs/_search", Some(json!({"query": {"neural": {"v": {"query_text": "x", "model_id": public, "k": -1}}}}))).await;
+    assert_eq!(s, 400, "{v}");
+
+    // An unused connector: its URL moves only with its key given again.
+    let (_, v) = e.es(&u, &p, Method::POST, "/_plugins/_ml/connectors/_create", Some(json!({"name": "c2", "version": 1, "protocol": "http", "parameters": {}, "credential": {"key": "sk-perm-2"}, "actions": [action(format!("http://127.0.0.1:{port}/v1/embeddings"))]}))).await;
+    let c2 = id_of(&v, "connector_id");
+    let moved = json!({"actions": [action("https://elsewhere.example/v1/embeddings".into())]});
+    let (s, v) = e.es(&u, &p, Method::PUT, &format!("/_plugins/_ml/connectors/{c2}"), Some(moved.clone())).await;
+    assert!(s == 400 && v.to_string().contains("give its [credential] again"), "{s} {v}");
+    let mut with_key = moved;
+    with_key["credential"] = json!({"key": "sk-perm-3"});
+    assert_eq!(e.es(&u, &p, Method::PUT, &format!("/_plugins/_ml/connectors/{c2}"), Some(with_key)).await.0, 200);
+    assert_eq!(e.es(&u, &p, Method::PUT, &format!("/_plugins/_ml/connectors/{c2}"), Some(json!({"description": "renamed"}))).await.0, 200, "nothing moved");
 }
 
 /// The OTLP intake and an `otel` key, held to the cluster's shard limit like any create.
@@ -8366,4 +8609,223 @@ async fn otlp_logs_land_in_otel_data_streams_with_an_otel_key() {
         let (_, v) = e.es(&u, &p, Method::GET, "/_data_stream/logs-*", None).await;
         assert_eq!(v["data_streams"], json!([]), "no data stream was made: {v}");
     }
+}
+
+/// Discover's saved searches are the cluster's, in roll's catalogue: kept under a unique name with
+/// who saved them (and who last changed them), listed by name, renamed or given a new view, and
+/// removed; a view that isn't the dashboard's (an unknown key, another flavor's language, a filter
+/// of another shape) is a 400, a name taken or a full cluster a 409.
+/// Another person's cluster has none to read or write (404 on every route), as for the cluster's
+/// other routes; read and write are the catalogue's rows (`rolld --test auth`).
+#[tokio::test]
+async fn saved_searches_are_kept_per_cluster() {
+    use reqwest::Method;
+    let e = env().await;
+    let (_, c) = e.call_as("alice", Method::POST, "/v1/search/clusters", Some(json!({"name": "views"}))).await;
+    let base = format!("/v1/search/clusters/{}/saved-searches", c["id"].as_str().unwrap());
+    let view = json!({"view": "logs-*", "time_field": "@timestamp", "mode": "kql", "query": "status >= 500", "filters": [{"field": "host", "value": "web-1", "negate": true}], "range": {"last": "24h"}, "columns": ["host"], "sort": null});
+    let (s, saved) = e.call_as("alice", Method::POST, &base, Some(json!({"name": "Errors", "search": view}))).await;
+    assert_eq!((s, &saved["search"], saved["made_by"].as_str()), (201, &view, Some("usr_alice")), "{saved}");
+    let id = saved["id"].as_str().unwrap().to_string();
+    let one = format!("{base}/{id}");
+    let (s, v) = e.call_as("alice", Method::POST, &base, Some(json!({"name": " Errors ", "search": view}))).await;
+    assert_eq!(s, 409, "a name is the cluster's once: {v}");
+    for (bad, why) in [(json!({"view": "logs", "mode": "ppl"}), "kql, esql"), (json!({"view": "logs", "mode": "kql", "size": 5}), "no field [size]"), (json!({"view": "logs", "mode": "kql", "filters": [{"field": "a"}]}), "{field, value, negate}")] {
+        let (s, v) = e.call_as("alice", Method::POST, &base, Some(json!({"name": "B", "search": bad}))).await;
+        assert!(s == 400 && v.to_string().contains(why), "{s} {v}");
+    }
+    // Bob reaches none of it.
+    for (m, path, body) in [(Method::GET, &base, None), (Method::POST, &base, Some(json!({"name": "x", "search": view}))), (Method::GET, &one, None), (Method::PUT, &one, Some(json!({"name": "x"}))), (Method::DELETE, &one, None)] {
+        assert_eq!(e.call_as("bob", m.clone(), path, body).await.0, 404, "{m} {path}");
+    }
+    let (s, other) = e.call_as("alice", Method::POST, &base, Some(json!({"name": "Other", "search": view}))).await;
+    assert_eq!(s, 201, "{other}");
+    let (s, v) = e.call_as("alice", Method::PUT, &one, Some(json!({"name": "Other"}))).await;
+    assert_eq!(s, 409, "a rename onto another's name: {v}");
+    let (s, v) = e.call_as("bob", Method::PUT, &one, Some(json!({"name": "5xx"}))).await;
+    assert_eq!(s, 404, "{v}");
+    let (s, v) = e.call_as("alice", Method::PUT, &one, Some(json!({"name": "5xx", "search": {"view": "logs-*", "mode": "esql", "query": "STATS n = COUNT(*)"}}))).await;
+    assert_eq!((s, v["name"].as_str(), v["search"]["mode"].as_str(), v["updated_by"].as_str()), (200, Some("5xx"), Some("esql"), Some("usr_alice")), "{v}");
+    // The list is names and views; the whole spec is one search's own.
+    let (_, list) = e.call_as("alice", Method::GET, &base, None).await;
+    assert_eq!(list["saved_searches"].as_array().map(|a| a.iter().map(|x| (x["name"].clone(), x["view"].clone(), x.get("search").is_some())).collect::<Vec<_>>()), Some(vec![(json!("5xx"), json!("logs-*"), false), (json!("Other"), json!("logs-*"), false)]), "{list}");
+    // A full cluster refuses one more: with two kept, a cap of two refuses a third (the API's is 200).
+    let row = search_control::store::SavedRow { id: "ss_x".into(), name: "x".into(), spec: "{}".into(), made_by: None, updated_by: None, created_at: 0, updated_at: 0 };
+    assert_eq!(e.control.store.add_saved_search(c["id"].as_str().unwrap(), &row, 2).unwrap(), Err(search_control::store::SavedRefused::Full));
+    assert_eq!(e.call_as("alice", Method::DELETE, &one, None).await.0, 204);
+    assert_eq!(e.call_as("alice", Method::GET, &one, None).await.0, 404);
+}
+
+/// A request to the Elasticsearch port with a cluster's own credentials.
+async fn es_as(e: &Env, c: &(String, String), method: reqwest::Method, p: &str, body: Option<Value>) -> (u16, Value) {
+    e.es(&c.0, &c.1, method, p, body).await
+}
+
+/// OpenSearch-flavor clusters link as OpenSearch's do (docs/search/architecture.md,
+/// "Cross-cluster search"): the remote maps the user sent with its own mappings, within the
+/// link's ceiling. A user mapped only on the local cluster is refused there (the whole request:
+/// `skip_unavailable` is off by default), a mapped one reads what the remote maps it to, DLS
+/// variables take the local user's attributes, the link's user never signs in by itself, a
+/// point in time doesn't span clusters, and unlinking removes the user on the remote.
+#[tokio::test]
+async fn opensearch_flavor_clusters_link_with_the_remotes_own_mappings() {
+    use reqwest::Method;
+    let e = env().await;
+    let near = creds(&e.post("/v1/search/clusters", json!({"name": "os-near", "flavor": "opensearch"})).await);
+    let far = creds(&e.post("/v1/search/clusters", json!({"name": "os-far", "flavor": "opensearch"})).await);
+    for (p, doc) in [("/docs/_doc/1", json!({"tenant": "a", "body": "one"})), ("/docs/_doc/2", json!({"tenant": "b", "body": "two"})), ("/secret/_doc/1", json!({"tenant": "a"}))] {
+        assert_eq!(es_as(&e, &far, Method::PUT, &format!("{p}?refresh=true"), Some(doc)).await.0, 201);
+    }
+    let api = "/_plugins/_security/api";
+    let dls = json!({"index_permissions": [{"index_patterns": ["docs"], "dls": "{\"term\":{\"tenant\":\"${attr.internal.tenant}\"}}", "allowed_actions": ["read"]}]});
+    for (c, p, body) in [
+        (&near, "internalusers/alice", json!({"password": "Zq7-Mountain-River-91"})),
+        (&near, "internalusers/bob", json!({"password": "Zq7-Mountain-River-92"})),
+        (&near, "internalusers/carol", json!({"password": "Zq7-Mountain-River-93", "attributes": {"tenant": "a"}})),
+        (&near, "rolesmapping/readall", json!({"users": ["alice"]})),
+        (&far, "rolesmapping/readall", json!({"users": ["bob"]})),
+        (&far, "roles/tenant_docs", dls),
+        (&far, "rolesmapping/tenant_docs", json!({"users": ["carol"]})),
+    ] {
+        let (s, v) = es_as(&e, c, Method::PUT, &format!("{api}/{p}"), Some(body)).await;
+        assert!(s < 300, "{p}: {s} {v}");
+    }
+    // Elasticsearch and OpenSearch clusters don't link to each other.
+    e.post("/v1/search/clusters", json!({"name": "es-x"})).await;
+    let (s, _) = e.call(Method::PUT, "/v1/search/clusters/os-near/remotes/x", Some(json!({"cluster": "es-x"}))).await;
+    assert_eq!(s, 404);
+    let (s, link) = e.call(Method::PUT, "/v1/search/clusters/os-near/remotes/r", Some(json!({"cluster": "os-far", "access": {"search": [{"names": ["docs*"]}]}}))).await;
+    assert_eq!((s, link["minted"].as_bool()), (200, Some(true)), "{link}");
+    let user = link["key_id"].as_str().unwrap().to_string();
+    assert!(user.starts_with("roll-remote-"), "{link}");
+
+    // The owner: the ceiling, in OpenSearch's `_clusters` shape.
+    let (s, v) = es_as(&e, &near, Method::GET, "/r:docs/_search", None).await;
+    assert_eq!((s, v["hits"]["total"]["value"].as_i64()), (200, Some(2)), "{v}");
+    assert_eq!(v["_clusters"], json!({"total": 1, "successful": 1, "skipped": 0}), "{v}");
+    let (s, v) = es_as(&e, &near, Method::GET, "/r:secret/_search", None).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (403, Some("security_exception")), "outside the ceiling: {v}");
+    let (_, info) = es_as(&e, &near, Method::GET, "/_remote/info", None).await;
+    assert_eq!(info["r"]["connected"], true, "{info}");
+    // Users: the remote's mappings decide, with the local user's attributes.
+    let (s, v) = e.es("alice@os-near", "Zq7-Mountain-River-91", Method::GET, "/r:docs/_search", None).await;
+    assert_eq!(s, 403, "{v}");
+    assert_eq!(v["error"]["reason"], "no permissions for [indices:data/read/search] and User [name=alice, backend_roles=[], requestedTenant=null]", "{v}");
+    let (s, v) = e.es("bob@os-near", "Zq7-Mountain-River-92", Method::GET, "/r:docs/_search", None).await;
+    assert_eq!((s, v["hits"]["total"]["value"].as_i64()), (200, Some(2)), "{v}");
+    let (s, v) = e.es("carol@os-near", "Zq7-Mountain-River-93", Method::GET, "/r:docs/_search", None).await;
+    assert_eq!((s, v["hits"]["hits"][0]["_source"]["tenant"].as_str(), v["hits"]["total"]["value"].as_i64()), (200, Some("a"), Some(1)), "{v}");
+    // Skipped instead, once the remote may be.
+    assert_eq!(es_as(&e, &near, Method::PUT, "/_cluster/settings", Some(json!({"persistent": {"cluster.remote.r.skip_unavailable": true}}))).await.0, 200);
+    let (s, v) = e.es("alice@os-near", "Zq7-Mountain-River-91", Method::GET, "/r:docs/_search", None).await;
+    assert_eq!((s, &v["_clusters"]), (200, &json!({"total": 1, "successful": 0, "skipped": 1})), "{v}");
+    let (s, v) = es_as(&e, &near, Method::POST, "/r:docs/_search/point_in_time?keep_alive=1m", None).await;
+    assert_eq!((s, v["error"]["reason"].as_str()), (400, Some("invalid id: [null]")), "{v}");
+
+    // A loopback reads this cluster's own indices: authorized as them, in every API that plans
+    // remotes. A user with no index permission is refused; the owner reads.
+    let transport = |c: &'static str| {
+        let e = &e;
+        async move {
+            let (_, n) = e.call(Method::POST, &format!("/v1/search/clusters/{c}/request"), Some(json!({"method": "GET", "path": "/_nodes/_local"}))).await;
+            let n = body(&n);
+            n["nodes"].as_object().unwrap().values().next().unwrap()["transport_address"].as_str().unwrap().to_string()
+        }
+    };
+    let loopback = |alias: &str, address: String| json!({"persistent": {format!("cluster.remote.{alias}.mode"): "proxy", format!("cluster.remote.{alias}.proxy_address"): address}});
+    assert_eq!(es_as(&e, &near, Method::PUT, "/_cluster/settings", Some(loopback("loop", transport("os-near").await))).await.0, 200);
+    assert_eq!(es_as(&e, &near, Method::PUT, "/secret-near/_doc/1?refresh=true", Some(json!({"x": 1, "email": "a@example.com", "note": "hidden"}))).await.0, 201);
+    assert_eq!(es_as(&e, &near, Method::PUT, "/other-near/_doc/1?refresh=true", Some(json!({"x": 2}))).await.0, 201);
+    assert!(es_as(&e, &near, Method::PUT, &format!("{api}/internalusers/nobody"), Some(json!({"password": "Zq7-Mountain-River-88"}))).await.0 < 300);
+    // Remote expressions read as the search reads them: `-*:*` names the aliases starting with
+    // `-` (OpenSearch has no remote exclusions, and takes such an alias), and none holds `:`.
+    assert_eq!(es_as(&e, &near, Method::PUT, "/_cluster/settings", Some(loopback("-loop", transport("os-near").await))).await.0, 200);
+    assert_eq!(es_as(&e, &near, Method::PUT, "/_cluster/settings", Some(loopback("a:b", transport("os-near").await))).await.0, 400);
+    for p in ["/loop:*/_search", "/loop:*,-*:*/_search", "/-loop:secret-near/_search", "/loop:secret*/_count", "/loop:*/_field_caps?fields=x", "/_cat/indices/loop:*"] {
+        let (s, v) = e.es("nobody@os-near", "Zq7-Mountain-River-88", Method::GET, p, None).await;
+        assert_eq!(s, 403, "{p}: {v}");
+    }
+    // An `_msearch` item: a user who may run `_msearch` and read `secret-near` only.
+    let partial = json!({"cluster_permissions": ["cluster_composite_ops_ro"], "index_permissions": [{"index_patterns": ["secret-near"], "allowed_actions": ["read"]}]});
+    for (p, body) in [("roles/partial", partial), ("internalusers/partial", json!({"password": "Zq7-Mountain-River-87"})), ("rolesmapping/partial", json!({"users": ["partial"]}))] {
+        assert!(es_as(&e, &near, Method::PUT, &format!("{api}/{p}"), Some(body)).await.0 < 300, "{p}");
+    }
+    let r = e.http.post(format!("{}/_msearch", e.es)).basic_auth("partial@os-near", Some("Zq7-Mountain-River-87")).header("content-type", "application/x-ndjson").body("{\"index\":\"loop:*\"}\n{}\n{\"index\":\"loop:secret-near\"}\n{}\n").send().await.unwrap();
+    let m: Value = r.json().await.unwrap();
+    assert_eq!((m["responses"][0]["error"]["type"].as_str(), m["responses"][1]["hits"]["total"]["value"].as_i64()), (Some("security_exception"), Some(1)), "{m}");
+    let (s, v) = es_as(&e, &near, Method::GET, "/loop:secret-near/_search", None).await;
+    assert_eq!((s, v["hits"]["total"]["value"].as_i64()), (200, Some(1)), "{v}");
+    // Through a loopback, a user's field and document security on the indices still apply.
+    let fls = json!({"index_permissions": [{"index_patterns": ["secret-near", "other-near"], "fls": ["x", "email"], "masked_fields": ["email"], "allowed_actions": ["read"]}]});
+    // A role's `_index` is the real index's name, through a loopback too.
+    let dls = json!({"index_permissions": [{"index_patterns": ["secret-near", "other-near"], "dls": "{\"bool\":{\"must_not\":{\"term\":{\"_index\":\"secret-near\"}}}}", "allowed_actions": ["read"]}]});
+    for (p, body) in [
+        ("roles/near_fls", fls),
+        ("internalusers/masky", json!({"password": "Zq7-Mountain-River-86"})),
+        ("rolesmapping/near_fls", json!({"users": ["masky"]})),
+        ("roles/near_dls", dls),
+        ("internalusers/dlsy", json!({"password": "Zq7-Mountain-River-85"})),
+        ("rolesmapping/near_dls", json!({"users": ["dlsy"]})),
+    ] {
+        assert!(es_as(&e, &near, Method::PUT, &format!("{api}/{p}"), Some(body)).await.0 < 300, "{p}");
+    }
+    let source = |user: &'static str, pw: &'static str, p: &'static str| {
+        let e = &e;
+        async move {
+            let (s, v) = e.es(user, pw, Method::GET, p, None).await;
+            assert_eq!(s, 200, "{p}: {v}");
+            v["hits"]["hits"].as_array().unwrap().iter().map(|h| h["_source"].clone()).collect::<Vec<Value>>()
+        }
+    };
+    let local = source("masky@os-near", "Zq7-Mountain-River-86", "/secret-near/_search").await;
+    assert!(local.len() == 1 && local[0].get("note").is_none() && local[0]["email"] != "a@example.com", "{local:?}");
+    assert_eq!(source("masky@os-near", "Zq7-Mountain-River-86", "/loop:secret-near/_search").await, local);
+    let local = source("dlsy@os-near", "Zq7-Mountain-River-85", "/secret-near,other-near/_search").await;
+    assert_eq!(local, vec![json!({"x": 2})]);
+    assert_eq!(source("dlsy@os-near", "Zq7-Mountain-River-85", "/loop:secret-near,loop:other-near/_search").await, local);
+    // The remote's refusals below as the remote's 403 (skip_unavailable off again).
+    assert_eq!(es_as(&e, &near, Method::PUT, "/_cluster/settings", Some(json!({"persistent": {"cluster.remote.r.skip_unavailable": false}}))).await.0, 200);
+    // Across a real link, the remote's field security for the user sent.
+    let far_fls = json!({"index_permissions": [{"index_patterns": ["docs"], "fls": ["tenant"], "allowed_actions": ["read"]}]});
+    for (c, p, body) in [
+        (&far, "roles/far_fls", far_fls),
+        (&far, "rolesmapping/far_fls", json!({"users": ["fran"]})),
+        (&near, "internalusers/fran", json!({"password": "Zq7-Mountain-River-84"})),
+    ] {
+        assert!(es_as(&e, c, Method::PUT, &format!("{api}/{p}"), Some(body)).await.0 < 300, "{p}");
+    }
+    let (s, v) = e.es("fran@os-near", "Zq7-Mountain-River-84", Method::GET, "/r:docs/_search", None).await;
+    let sources: Vec<Value> = v["hits"]["hits"].as_array().map(|h| h.iter().map(|h| h["_source"].clone()).collect()).unwrap_or_default();
+    assert!(s == 200 && sources.len() == 2 && sources.iter().all(|x| x.get("body").is_none() && x.get("tenant").is_some()), "{s} {v}");
+    // A link's request names no further remote, the remote's loopback included.
+    assert_eq!(es_as(&e, &far, Method::PUT, "/_cluster/settings", Some(loopback("back", transport("os-far").await))).await.0, 200);
+    let (s, v) = es_as(&e, &near, Method::GET, "/r:back:docs/_search", None).await;
+    assert_eq!(s, 403, "{v}");
+    // Hidden and dot-prefixed indices of the remote are out of any ceiling; so is inference.
+    assert_eq!(es_as(&e, &far, Method::PUT, "/docs-hidden", Some(json!({"settings": {"index.hidden": true}}))).await.0, 200);
+    assert_eq!(es_as(&e, &far, Method::PUT, "/.docs-dot", Some(json!({"aliases": {"docs-alias-of-dot": {}}}))).await.0, 200);
+    for p in ["/r:docs-hidden/_search", "/r:docs*/_search?expand_wildcards=all", "/r:docs-alias-of-dot/_search"] {
+        let (s, v) = es_as(&e, &near, Method::GET, p, None).await;
+        assert_eq!(s, 403, "{p}: {v}");
+    }
+    let sem = json!({"mappings": {"properties": {"t": {"type": "semantic_text", "inference_id": ".multilingual-e5-small-elasticsearch"}}}});
+    assert_eq!(es_as(&e, &far, Method::PUT, "/docs-sem", Some(sem)).await.0, 200);
+    // A link's query runs no inference there (the flavor runs none for a query anyway).
+    let (s, v) = es_as(&e, &near, Method::POST, "/r:docs-sem/_search", Some(json!({"query": {"semantic": {"field": "t", "query": "a"}}}))).await;
+    assert_eq!(s, 400, "{v}");
+    // The ceiling takes names and `*` patterns only.
+    for names in [json!(["${user.name}"]), json!(["/docs.*/"])] {
+        let (s, v) = e.call(Method::PUT, "/v1/search/clusters/os-near/remotes/bad", Some(json!({"cluster": "os-far", "access": {"search": [{"names": names}]}}))).await;
+        assert_eq!(s, 400, "{v}");
+    }
+
+    // The link's user signs in only on roll's own link requests, whatever its password.
+    let bound = json!({"password": "Zq7-Mountain-River-90", "opendistro_security_roles": [user], "attributes": {"roll_remote_link": link["cluster_id"]}});
+    let (s, v) = es_as(&e, &far, Method::PUT, &format!("{api}/internalusers/{user}"), Some(bound)).await;
+    assert!(s < 300, "{v}");
+    assert_eq!(e.es(&format!("{user}@os-far"), "Zq7-Mountain-River-90", Method::GET, "/docs/_search", None).await.0, 401);
+
+    // Unlinked: the user is gone on the remote.
+    assert_eq!(e.call(Method::DELETE, "/v1/search/clusters/os-near/remotes/r", None).await.0, 204);
+    assert_eq!(es_as(&e, &far, Method::GET, &format!("{api}/internalusers/{user}"), None).await.0, 404);
 }

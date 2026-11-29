@@ -2,7 +2,7 @@ import { DotField, HorizonMark } from "@roll/brand";
 import { Check, Copy, Eye, EyeOff } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { ROLL_API } from "@/lib/roll-api";
-import { SkeletonList } from "./loading";
+import { SkeletonLines, SkeletonList, SkeletonPage } from "./loading";
 import { useMarkBusy } from "./mark-state";
 
 /** Shared building blocks of the dashboard pages (Postgres, Redis). */
@@ -116,16 +116,29 @@ export function ErrorNote({ error }: { error: string | null }) {
   );
 }
 
-/** A page's list while its first answer is on the way: the shared skeleton (components/loading.tsx),
- *  faded in only if the wait passes 150 ms, with the marks thinking. */
-export function Connecting({ rows = 3 }: { rows?: number }) {
+/**
+ * A page's content while its first answer is on the way: the shared skeleton (components/loading.tsx)
+ * in the content's shape, faded in only if the wait passes 150 ms, with the marks thinking.
+ * `shape`: `rows` a list panel (the default); `list` a product's figures and list (Redis, NoSQL,
+ * search); `detail` one database's page; `lines` rows inside a panel or form that's already drawn.
+ */
+export function Connecting({
+  rows = 3,
+  shape = "rows",
+  label = "Loading",
+}: {
+  rows?: number;
+  shape?: "rows" | "list" | "detail" | "lines";
+  /** What a screen reader hears ("Loading rules…"). */
+  label?: string;
+}) {
   useMarkBusy(true);
   return (
-    <div aria-busy="true" className="skeleton-in mt-6">
+    <div aria-busy="true" className={`skeleton-in ${shape === "lines" ? "" : shape === "detail" ? "mt-2" : "mt-6"}`}>
       <span className="sr-only" role="status">
-        Loading
+        {label}
       </span>
-      <SkeletonList rows={rows} />
+      {shape === "lines" ? <SkeletonLines rows={rows} /> : shape === "rows" ? <SkeletonList rows={rows} /> : <SkeletonPage shape={shape} />}
     </div>
   );
 }

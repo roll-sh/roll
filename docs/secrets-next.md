@@ -4,6 +4,25 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-11-29 00:20.** The forty-sixth review is done. It found no live security bug and one live correctness bug, which is fixed. Landed since 19:10, each with main's CI green and after a check of the merged tree wherever main had moved under it:
+- #1323 (4dc8d9944): items 1 and 2.
+  - A promote, Compare and roll search's `store_batch` keep the target key's `use-…` opt-ins and its `sensitive` tag (`names::carried_tags`). Before, a writer's promote onto an opted-in key failed, and an admin's silently dropped the opt-in.
+  - An approved opt-in request applies on an approving admin's authority, named in the audit row.
+- #1339 (e689171e4): item 3. A key-scoped token's digest reads only the keys its rules name (`Grants::key_names`), not the whole folder. 100 such watchers on a 2,200-key folder went from 1.25 s to 15 ms a wake. Nothing is cached, so the time doesn't depend on keys the token can't reach.
+- #1332 (0ef4a27d6): items 4 and 5.
+  - Every parent of the machine credential's directory is checked. A parent may be group-writable by the user's own group.
+  - Every `ROLL_*_URL`/`_URI` but roll's own addresses counts as a credential.
+  - The DM check runs in the right order.
+- #1329 (4121a3d00): the category item. An RFC 2136 (TSIG) DNS provider for ACME (`roll-dns-update`, on hickory-proto), checked against a real BIND 9.20 once.
+- #1316 (4b07109a5): roll MCP found that the Redis and MongoDB outside links didn't flush a TLS write before reading the reply. They do now.
+
+In flight:
+- managed rotation for Amazon Cognito app client secrets;
+- the forty-seventh review.
+
+Left:
+- items 7 and 8 of the 11:30 ranking (the user's call).
+
 **State, 2026-11-28 19:10.** The forty-fifth review is done, and so are items 1–6 of the 11:30 ranking below. The forty-sixth review (cold, read only) is running. Landed since 07:20, each with main's CI green and after a check of the merged tree wherever main had moved under it:
 - The forty-fifth review:
   - #1286 (421929374): items 1 and 6.

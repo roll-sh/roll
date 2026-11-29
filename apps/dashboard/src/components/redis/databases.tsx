@@ -100,7 +100,7 @@ export function RedisDatabases() {
       {offline ? (
         <Offline />
       ) : dbs === null || info === null ? (
-        <Connecting />
+        <Connecting shape="list" />
       ) : dbs.length === 0 ? (
         !creating && (
           <EmptyPanel>

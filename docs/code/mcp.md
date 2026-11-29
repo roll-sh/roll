@@ -11,6 +11,11 @@ The server uses the Streamable HTTP transport. Authenticate with an owner token 
 create <owner> <name>`) or an admin token (`ROLL_CODE_TOKEN` or rolld's `ROLL_ADMIN_TOKEN`), sent as
 a Bearer token. A local daemon with neither is open, like the rest of the local API.
 
+Only a bearer token counts. A dashboard session's cookie is ignored, so a request that carries one
+and no token is anonymous: public repos' reads, nothing else. A person signed in to roll reaches
+these tools through roll's own server instead, `/v1/mcp?toolsets=code` (docs/mcp.md), where their
+session decides through roll's gate, its CSRF check on writes included.
+
 Claude Code:
 
 ```sh
