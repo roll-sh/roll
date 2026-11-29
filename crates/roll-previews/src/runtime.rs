@@ -1013,6 +1013,14 @@ impl Runtime {
         if !access.required() {
             return None;
         }
+        // A fork's code registers no service worker here: one sees its host's navigations before
+        // roll does, with what a link or a hand-on carries in their URLs (the link's token, a
+        // share link's, a ticket). A browser asks for a worker's script with this header and
+        // registers nothing without an answer. The team's own code may (it holds the preview's
+        // key anyway).
+        if req.headers().get("service-worker").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"script")) && !self.store.row(preview).is_ok_and(|r| r.trusted) {
+            return Some((StatusCode::FORBIDDEN, [(header::CACHE_CONTROL, "no-store")], "a private preview of code from outside the repo registers no service worker").into_response());
+        }
         // Automation (end-to-end tests in CI): the project's bypass secret in a header, for every
         // request (no cookie, no redirect).
         let given = req.headers().get(BYPASS_HEADER).and_then(|v| v.to_str().ok());
@@ -1072,6 +1080,9 @@ impl Runtime {
             // domain, and the browser sends both): one live session lets them in.
             for t in take_cookies(req, &crate::visit::cookie(preview)) {
                 if self.visitor(preview, &t).await {
+                    if let Some(r) = self.by_cookie(req) {
+                        return Some(r);
+                    }
                     if let Some(r) = self.hand_on(preview, service, req, &Came::Session(t.clone())) {
                         return Some(r);
                     }
@@ -1083,6 +1094,9 @@ impl Runtime {
         let token = access.link_token().unwrap_or_default().to_string();
         let cookie = format!("roll_access_{preview}");
         if has_access_cookie(preview, &token, req) {
+            if let Some(r) = self.by_cookie(req) {
+                return Some(r);
+            }
             if let Some(r) = self.hand_on(preview, service, req, &Came::Link(token.clone())) {
                 return Some(r);
             }
@@ -1095,6 +1109,9 @@ impl Runtime {
         if let Some(t) = cookie_value(req, &share_cookie).map(str::to_string)
             && let Some(live) = self.share_live(preview, &t).await
         {
+            if let Some(r) = self.by_cookie(req) {
+                return Some(r);
+            }
             if let Some(r) = self.hand_on(preview, service, req, &Came::Share(t.clone())) {
                 return Some(r);
             }
@@ -1129,6 +1146,23 @@ impl Runtime {
             _ => None,
         };
         Some(private_page(through.as_deref()))
+    }
+
+    /// A request the gate lets in by a visitor's cookie, before it goes anywhere: what a link
+    /// carries in its URL ([`GRANTS`]) is roll's and comes off it, as a webhook's token does, so
+    /// the app never reads the token of a link followed again by someone already in. `None`: let
+    /// it on.
+    fn by_cookie(&self, req: &mut Request) -> Option<Response> {
+        let query = req.uri().query()?;
+        let carried = |kv: &&str| GRANTS.contains(&kv.split('=').next().unwrap_or(""));
+        if !query.split('&').any(|kv| carried(&kv)) {
+            return None;
+        }
+        let rest: Vec<&str> = query.split('&').filter(|kv| !kv.is_empty() && !carried(kv)).collect();
+        let path = req.uri().path();
+        let Ok(uri) = (if rest.is_empty() { path.to_string() } else { format!("{path}?{}", rest.join("&")) }).parse() else { return Some((StatusCode::BAD_REQUEST, "bad request").into_response()) };
+        *req.uri_mut() = uri;
+        None
     }
 
     /// The preview's hosts this gate serves, as `(service, origin)`: its services, then the
@@ -1727,6 +1761,10 @@ impl Came {
         crate::store::bypass_hash(&format!("pass\0{kind}\0{token}\0{}", services.join(" ")))[..16].to_string()
     }
 }
+
+/// The query parameters that let a visitor in (a link's token, a share link's): roll's own, taken
+/// off a URL before the app sees it.
+const GRANTS: [&str; 2] = ["roll_access", "roll_share"];
 
 /// How long a host remembers it handed a visitor's access on ([`pass_cookie`]), in seconds: a
 /// signed-in session's life, after which a page load goes round once more.
@@ -3956,7 +3994,7 @@ mod tests {
                     let n = s.read(&mut buf).await.unwrap_or(0);
                     let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
                     let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
-                    let roll = ["x-roll-preview-key", "roll_access_", "roll_pass_"].iter().any(|own| head.contains(own));
+                    let roll = ["x-roll-preview-key", "roll_access", "roll_share", "roll_pass_"].iter().any(|own| head.contains(own));
                     let body = format!("service saw {path}{}", if roll { " and what is roll's" } else { "" });
                     let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
                 });
@@ -4002,8 +4040,13 @@ mod tests {
         let forks = rt.store.service_key(&row.id).unwrap().unwrap();
         assert!(raw(with_key("api-pr1-shop", &forks)).await.ends_with("service saw /hello"), "one whose code reaches anything anyway has its own");
         assert!(raw(with_key("web-pr2-shop", &forks)).await.starts_with("HTTP/1.1 401"), "a fork's key never opens the project's own preview");
+        // Nor does a fork's code register a service worker, which would read the tokens in its
+        // host's navigations; the team's own code may.
+        let worker = |key: &str| ask("GET", "api-pr1-shop", "/sw.js", &format!("Service-Worker: script\r\nX-Roll-Preview-Key: {key}\r\n"));
+        assert!(raw(worker(&forks)).await.starts_with("HTTP/1.1 403"), "a fork's service worker");
         rt.store.put_settings("prj_1", &crate::Settings::default()).unwrap();
         rt.store.update(&row.id, |r| r.trusted = true).unwrap();
+        assert!(raw(worker(&rebuilt)).await.ends_with("service saw /sw.js"));
 
         // A page's preflight to a sibling service: roll's answer, for the preview's own origin
         // only, and the service never asked.
@@ -4027,6 +4070,9 @@ mod tests {
         let token = rt.store.access(&row.id).unwrap().unwrap().token;
         let cookie = format!("roll_access_{}={token}", row.id);
         let page = |cookies: &str| ask("GET", "web-pr1-shop", "/cart?x=1", &format!("Accept: text/html\r\nSec-Fetch-Dest: document\r\nCookie: {cookies}\r\n"));
+        // The link followed again by someone already in: its token is off the URL before the app.
+        let again = raw(ask("GET", "web-pr1-shop", &format!("/cart?roll_access={token}&x=1&roll_share=rsh_any"), &format!("Cookie: {cookie}\r\n"))).await;
+        assert!(again.ends_with("service saw /cart?x=1"), "{again}");
         // Only a browser's own navigation: a script sending the cookie (it may keep none of the
         // round's) gets its page, never a redirect in circles.
         assert!(raw(ask("GET", "web-pr1-shop", "/cart?x=1", &format!("Accept: text/html\r\nCookie: {cookie}\r\n"))).await.ends_with("service saw /cart?x=1"));
