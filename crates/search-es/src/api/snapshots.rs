@@ -1998,6 +1998,15 @@ pub async fn restore(ctx: &Ctx<'_>) -> EsResult<Reply> {
             };
             crate::meta::names::validate_index_name(&target)?;
             let mut idx = IndexMeta::from_json_in(&target, stored, st.dialect)?;
+            // A bucket's snapshot is whatever its keys' holders wrote: roll's own private settings
+            // (a Workbench store's marker, a suggestions index's source) come back only from the
+            // cluster's own repository or a node's file system, never from a bucket.
+            if !(r.roll_managed() || r.ty == "fs") {
+                let roll: Vec<String> = idx.settings.keys().filter(|k| k.starts_with("index.roll.") && crate::meta::index_settings::is_private(st.dialect, k)).cloned().collect();
+                for k in roll {
+                    idx.settings.remove(&k);
+                }
+            }
             if let Some(existing) = st.metadata.indices.get(&target) {
                 if !existing.is_closed() {
                     return Err(EsError::new(500, "snapshot_restore_exception", format!(

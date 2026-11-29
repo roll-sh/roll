@@ -689,9 +689,14 @@ pub fn validate_user_settings_in(d: Dialect, settings: &Settings, creating: bool
     Ok(())
 }
 
+/// Whether `key` is a private setting (managed by the server).
+pub fn is_private(d: Dialect, key: &str) -> bool {
+    lookup_in(d, key).is_some_and(|def| def.scope == Scope::Private)
+}
+
 /// Private settings (managed by the server) can't be given at creation.
 pub fn reject_private(d: Dialect, settings: &Settings) -> Result<(), EsError> {
-    let private: Vec<&String> = settings.keys().filter(|k| lookup_in(d, k).is_some_and(|def| def.scope == Scope::Private)).collect();
+    let private: Vec<&String> = settings.keys().filter(|k| is_private(d, k)).collect();
     if !private.is_empty() {
         let errs: Vec<String> = private.iter().map(|k| format!("private index setting [{k}] can not be set explicitly")).collect();
         let mut e = EsError::action_request_validation(&errs);

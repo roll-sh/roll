@@ -170,8 +170,9 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
     store can't be cloned, split or shrunk. Its marker is a private setting: no creation,
     `_settings`, template or restore (`index_settings`, `ignore_index_settings`, which refuse
     private settings from a client: only a mount's own restore sets Elasticsearch's) sets or
-    removes one. A store restores as one only under its own
-    name, with the settings it was snapshotted with and its pipelines `_none` whatever the
+    removes one. A store restores as one only under its own name, from the cluster's own
+    repository or a node's file system (a bucket's snapshot never brings back roll's private
+    settings), with the settings it was snapshotted with and its pipelines `_none` whatever the
     snapshot says; restored under another name it's a plain index. No ingest or search pipeline
     runs on a store, a template's included. A store's `…/_search` searches the store itself,
     never an alias or data stream of its name. Deleting a store is allowed (the Workbench
