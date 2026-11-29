@@ -23,6 +23,7 @@ import { Route as DashboardDeployRouteImport } from './routes/dashboard/deploy'
 import { Route as DashboardInvitesRouteImport } from './routes/dashboard/invites'
 import { Route as DashboardStreamsRouteImport } from './routes/dashboard/streams'
 import { Route as DashboardTasksRouteImport } from './routes/dashboard/tasks'
+import { Route as DashboardTestersRouteImport } from './routes/dashboard/testers'
 import { Route as OauthAuthorizeRouteImport } from './routes/oauth/authorize'
 import { Route as OauthDeviceRouteImport } from './routes/oauth/device'
 import { Route as ProductsIndexRouteImport } from './routes/products/index'
@@ -158,6 +159,11 @@ const DashboardStreamsRoute = DashboardStreamsRouteImport.update({
 const DashboardTasksRoute = DashboardTasksRouteImport.update({
   id: '/dashboard/tasks',
   path: '/dashboard/tasks',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DashboardTestersRoute = DashboardTestersRouteImport.update({
+  id: '/dashboard/testers',
+  path: '/dashboard/testers',
   getParentRoute: () => rootRouteImport,
 } as any)
 const OauthAuthorizeRoute = OauthAuthorizeRouteImport.update({
@@ -520,6 +526,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/invites': typeof DashboardInvitesRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
   '/dashboard/tasks': typeof DashboardTasksRoute
+  '/dashboard/testers': typeof DashboardTestersRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
   '/products/$product': typeof ProductsProductRoute
@@ -601,6 +608,7 @@ export interface FileRoutesByTo {
   '/dashboard/invites': typeof DashboardInvitesRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
   '/dashboard/tasks': typeof DashboardTasksRoute
+  '/dashboard/testers': typeof DashboardTestersRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
   '/products/$product': typeof ProductsProductRoute
@@ -684,6 +692,7 @@ export interface FileRoutesById {
   '/dashboard/invites': typeof DashboardInvitesRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
   '/dashboard/tasks': typeof DashboardTasksRoute
+  '/dashboard/testers': typeof DashboardTestersRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
   '/products/$product': typeof ProductsProductRoute
@@ -768,6 +777,7 @@ export interface FileRouteTypes {
     | '/dashboard/invites'
     | '/dashboard/streams'
     | '/dashboard/tasks'
+    | '/dashboard/testers'
     | '/oauth/authorize'
     | '/oauth/device'
     | '/products/$product'
@@ -849,6 +859,7 @@ export interface FileRouteTypes {
     | '/dashboard/invites'
     | '/dashboard/streams'
     | '/dashboard/tasks'
+    | '/dashboard/testers'
     | '/oauth/authorize'
     | '/oauth/device'
     | '/products/$product'
@@ -931,6 +942,7 @@ export interface FileRouteTypes {
     | '/dashboard/invites'
     | '/dashboard/streams'
     | '/dashboard/tasks'
+    | '/dashboard/testers'
     | '/oauth/authorize'
     | '/oauth/device'
     | '/products/$product'
@@ -1014,6 +1026,7 @@ export interface RootRouteChildren {
   DashboardInvitesRoute: typeof DashboardInvitesRoute
   DashboardStreamsRoute: typeof DashboardStreamsRoute
   DashboardTasksRoute: typeof DashboardTasksRoute
+  DashboardTestersRoute: typeof DashboardTestersRoute
   OauthAuthorizeRoute: typeof OauthAuthorizeRoute
   OauthDeviceRoute: typeof OauthDeviceRoute
   ProductsProductRoute: typeof ProductsProductRoute
@@ -1166,6 +1179,13 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/tasks'
       fullPath: '/dashboard/tasks'
       preLoaderRoute: typeof DashboardTasksRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard/testers': {
+      id: '/dashboard/testers'
+      path: '/dashboard/testers'
+      fullPath: '/dashboard/testers'
+      preLoaderRoute: typeof DashboardTestersRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/oauth/authorize': {
@@ -1697,6 +1717,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardInvitesRoute: DashboardInvitesRoute,
   DashboardStreamsRoute: DashboardStreamsRoute,
   DashboardTasksRoute: DashboardTasksRoute,
+  DashboardTestersRoute: DashboardTestersRoute,
   OauthAuthorizeRoute: OauthAuthorizeRoute,
   OauthDeviceRoute: OauthDeviceRoute,
   ProductsProductRoute: ProductsProductRoute,

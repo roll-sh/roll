@@ -7661,6 +7661,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-intercept",
+ "roll-secrets-ref",
  "roll-workspace",
  "serde",
  "serde_json",

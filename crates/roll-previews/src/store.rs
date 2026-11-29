@@ -1189,6 +1189,9 @@ impl Store {
     /// The rules' variables (`env`, `env_for`) with each pasted value sealed (`v1:…`, bound to
     /// the project, its scope and its name) or, `open`, opened. A reference isn't a secret and
     /// stays as it is. Sealing with no key refuses: a pasted value is never written in the clear.
+    /// A replay's sign-in's body (`replay_login.body`) is sealed whole, bound to the project: a
+    /// value in it may be a password. With no key, only a body of nothing but `$NAME`s and
+    /// references is kept (as it is: it holds no value of its own).
     fn rules_values(&self, project: &str, mut s: Settings, open: bool) -> Result<Settings> {
         let aad = |scope: &str, name: &str| format!("preview-rules:{project}:{scope}:{name}");
         let each = |scope: &str, vars: &mut std::collections::BTreeMap<String, String>| -> Result<()> {
@@ -1211,6 +1214,21 @@ impl Store {
         each("env", &mut s.env)?;
         for (pattern, vars) in s.env_for.iter_mut() {
             each(&format!("env_for {pattern}"), vars)?;
+        }
+        if let Some(login) = &mut s.replay_login {
+            let aad = aad(crate::settings::REPLAY_LOGIN_SCOPE, "body");
+            match (open, login.body.sealed(), self.sealer.get()) {
+                (true, Some(sealed), Some(sealer)) => {
+                    let opened = sealer.open(&aad, sealed).and_then(|json| crate::settings::LoginBody::from_json(&json));
+                    login.body = opened.ok_or_else(|| Error::Internal(format!("{project}'s replay_login doesn't open with this ROLL_SECRET_KEY")))?;
+                }
+                (true, Some(_), None) => return Err(Error::Internal(format!("{project}'s replay_login is sealed with ROLL_SECRET_KEY, which this node doesn't have"))),
+                (false, None, Some(sealer)) => login.body = crate::settings::LoginBody::at_rest(sealer.seal(&aad, &login.body.json())),
+                (false, None, None) if login.body.has_literal() => {
+                    return Err(Error::BadRequest("replay_login: body: a value in it is kept sealed with ROLL_SECRET_KEY, which this node doesn't have: set it, or name the value as a variable of the preview's ($NAME) or in roll secrets (roll://ENV/KEY)".into()));
+                }
+                _ => {}
+            }
         }
         Ok(s)
     }
@@ -4800,13 +4818,16 @@ mod tests {
         assert!(matches!(store.put_settings("prj_1", &rules), Err(Error::BadRequest(_))));
         rules.env.insert("TOKEN".into(), "roll://staging/TOKEN".into());
         store.put_settings("prj_1", &rules).unwrap();
-        // An upgraded database: what an older version wrote in the clear.
+        // An upgraded database: what an older version wrote in the clear, a replay's sign-in's
+        // body with a pasted password among it.
         let mut old = Settings::default();
         old.env.insert("TOKEN".into(), "tok_rules_77".into());
+        let mut old = serde_json::to_value(&old).unwrap();
+        old["replay_login"] = serde_json::json!({ "path": "/login", "body": { "user": "$QA_USER", "password": "pw_login_88" } });
         store
             .db
             .write(|c| {
-                c.execute("UPDATE settings SET json = ? WHERE project_id = 'prj_1'", [serde_json::to_string(&old).unwrap()])?;
+                c.execute("UPDATE settings SET json = ? WHERE project_id = 'prj_1'", [old.to_string()])?;
                 c.execute("UPDATE previews SET vars = ? WHERE id = ?", params![r#"{"STRIPE_KEY":"sk_test_51Hx9"}"#, a.id])?;
                 // A stream branch's SASL secret, as its product handed it out once.
                 c.execute(
@@ -4823,6 +4844,10 @@ mod tests {
         // Read back as written, through the key.
         assert_eq!(store.vars(&a.id).unwrap()["STRIPE_KEY"], "sk_test_51Hx9");
         assert_eq!(store.settings("prj_1").unwrap().env["TOKEN"], "tok_rules_77");
+        // The sign-in's body opens for a replay.
+        let login = store.settings("prj_1").unwrap().replay_login.unwrap();
+        let sent: serde_json::Value = serde_json::from_slice(&login.body_with(|_| Some("qa".into()), |_| None).unwrap().0).unwrap();
+        assert_eq!(sent, serde_json::json!({ "user": "qa", "password": "pw_login_88" }));
         assert_eq!(store.resources(&a.id).unwrap()[0].kept.as_deref(), Some("sasl_secret_42"));
         // And what a product hands out from now on.
         store.set_resource(&a.id, Kind::Stream, "st_1", |r| r.kept = Some("sasl_secret_43".into())).unwrap();
@@ -4830,7 +4855,7 @@ mod tests {
         // Nothing of it in the file, its free pages or its WAL.
         for f in ["p.db", "p.db-wal"] {
             let bytes = std::fs::read(dir.path().join(f)).unwrap_or_default();
-            for v in ["sk_test_51Hx9", "tok_rules_77", "5c4e7f00aa11bb22", "sasl_secret_42", "sasl_secret_43"] {
+            for v in ["sk_test_51Hx9", "tok_rules_77", "pw_login_88", "5c4e7f00aa11bb22", "sasl_secret_42", "sasl_secret_43"] {
                 assert!(!bytes.windows(v.len()).any(|w| w == v.as_bytes()), "{v} in {f}");
             }
         }

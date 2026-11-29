@@ -1567,7 +1567,8 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
     }
     for (scope, name, reference) in crate::settings::references(&new).into_iter().filter(|r| !before.contains(r)) {
         let (env, folder) = place(&reference).map_err(|err| Error::BadRequest(format!("{scope}: {name}: {err}")))?;
-        if env == *base {
+        // A sign-in's body's reference is read as its writer at every replay, the base's too.
+        if env == *base && scope != crate::settings::REPLAY_LOGIN_SCOPE {
             continue;
         }
         if !may_reveal(&env, &folder) {

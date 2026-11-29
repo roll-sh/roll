@@ -1115,12 +1115,15 @@ fails the start with the reason rather than falling back.
 What previews keeps that's a credential is sealed with the deployment key (`ROLL_SECRET_KEY`,
 AES-256-GCM, as roll's reviewer keys are), each bound to its row: a preview's own variables (to
 the preview), the rules' pasted `env`/`env_for` values (to the project, scope and name; a
-`roll://` reference isn't a secret and stays as it is), the screenshot links' signing key, and
+`roll://` reference isn't a secret and stays as it is), a replay's sign-in's body
+(`replay_login.body`, whole, to the project: a value in it may be a pasted password; roll secrets'
+forty-ninth review found it in the clear), the screenshot links' signing key, and
 what a branch's product handed out once (`kept`: a stream's SASL secret, a queue user's password,
 a bucket key's secret, a search branch's keys; to the preview, the resource and the earlier push
 or restore point it's a copy for; roll search's review of #1054 found it in the clear). They
 open inside the store as they're read. With no key, a pasted value is refused (400, naming
-`ROLL_SECRET_KEY`), never written in the clear; the signing key is then this process's own, kept
+`ROLL_SECRET_KEY`), never written in the clear (a sign-in's body of nothing but `$NAME`s and
+references holds no value and is kept); the signing key is then this process's own, kept
 in memory only (its links stop at a restart: local development); a branch's `kept` is written as
 it is, since its services need it (local development too). A database from before is sealed
 the moment the key comes (`Store::set_sealer`), in one write with SQLite's `secure_delete` on and
@@ -2352,8 +2355,8 @@ previews in it), the operator and admins see every project.
 | `GET /v1/previews/{id}/errors/count?minutes=` | | `{minutes, count}`: how many errors those groups hold. Nothing in them leaves, so nothing is masked and no values are read. Kept as long. A row of the Previews tab shows the last hour's once it's on screen, three rows at a time |
 | `GET /v1/previews/{id}/activity` | | `Activity[]`, newest first |
 | `GET /v1/previews/{id}/visitors` | | `[{who, last_at}]`: the last 8 people signed in to roll who opened it (`access: "team"`), by their handle, latest first; `last_at` is as of their session's last 5-minute recheck. Share links and the CI bypass aren't people and aren't listed |
-| `GET /v1/previews/projects/{project}/settings` | | `Settings` |
-| `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial) | `Settings` |
+| `GET /v1/previews/projects/{project}/settings` | | `Settings`; `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, for every caller |
+| `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial) | `Settings`, `replay_login.body` masked as the GET's. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, and for a pasted value with no `ROLL_SECRET_KEY`; 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too) |
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
 | `GET /v1/previews/projects/{project}/usage` | | `{previews, sleeping_usd_month, active_usd_hour, month_to_date_usd, bytes, spent_usd_month, max_usd_month}` |
 | `GET /v1/previews/projects/{project}/bypass` | | `{enabled, created_at, header}` (never the secret) |
@@ -2477,7 +2480,7 @@ type Settings = {
   seed: Job | null;                   // once on fresh data
   release: Job | null;                // at each new head, before services deploy (migrations)
   replay_writes?: boolean;            // trusted changes' previews' writes (POST, PUT, PATCH, DELETE) kept with their bodies on roll's runtime, sealed (64 KiB each, 20 and 256 KiB a preview), so …/replay replays them on fresh copies of both previews' data (false)
-  replay_login?: { service?: string; method?: "POST" | "PUT" | "PATCH"; path: string; body: object; bearer?: string } | null; // the request a replay signs in with first, once on each side's run on its copy: a JSON body (4 KiB at most) whose strings may be $NAME, a variable of the preview's own environment; service's requests (unset: the first's) then carry the answer's cookies and its Authorization header, or with bearer that top-level field of its JSON answer as a bearer token (null: replays are signed out; github.login's browser steps aren't taken); a patch replaces it whole
+  replay_login?: { service?: string; method?: "POST" | "PUT" | "PATCH"; path: string; body: object; bearer?: string } | null; // the request a replay signs in with first, once on each side's run on its copy: a JSON body (4 KiB at most) whose strings may be $NAME, a variable of the preview's own environment, or roll://ENV[/folder]/KEY, a key in roll secrets read as whoever wrote it; every other value in it is sealed at rest and answered as "***", never as written (a "***" sent back is a 400); service's requests (unset: the first's) then carry the answer's cookies and its Authorization header, or with bearer that top-level field of its JSON answer as a bearer token (null: replays are signed out; github.login's browser steps aren't taken); a patch replaces it whole, and one that leaves it out keeps it
   rehearse_when_queued?: boolean;      // when a change is queued to land, its release rehearsed on today's data by roll (false)
   release_checks?: "off" | "check" | "required"; // check: its release rehearsed on today's data at every head; required: also keeps it from landing until, at its head, that passed and main's code didn't break on its migrated data (needs release; "off")
   teardown: Job | null;               // once when the preview goes, before its services and branches
@@ -2583,7 +2586,24 @@ type Settings = {
     `<service>@replay-…` on its copy. A string in the body may be `$NAME`, read from that
     preview's own environment as `github.login`'s are (its secrets without dynamic credentials,
     then the project's and its own variables; the change's run gets the change's preview's, main's
-    run main's preview's, never the other's) and masked as they are. The session is what the
+    run main's preview's, never the other's) and masked as they are. A string may also be a
+    reference into roll secrets (`roll://ENV/KEY`, `roll://ENV/folder/KEY`, as the rules'
+    variables take), so a test user's password is in neither the rules nor a service's
+    environment: saving one needs its writer's reveal on that folder (403 otherwise; the base's
+    too, since it's read as them, and a base key is a `$NAME` already), who wrote it is kept
+    (`env_refs`, scope `replay_login`, named by its JSON pointer), and each side's sign-in reads it
+    through roll secrets as that writer may then (`Secrets::resolve_as`: the check and the read in
+    one, audited there, untrusted unless the project allows production), so a writer who can no
+    longer sign in, lost the project or its reveal, or a key made sensitive since leaves the
+    replay signed out, `sign_in.why` saying so. What decides "is this a reference" is roll
+    secrets' own parser (`roll_secrets::Reference::parse`) everywhere in previews: a look-alike
+    (` roll://…`, `ROLL://…`) is a 400, never text. Any other value in the body is a literal,
+    which may be a password someone pasted: the body is sealed whole at rest ("Credentials at
+    rest"; one written before is sealed when the key comes or at the rules' next write, and reads
+    until then), opened only for a sign-in, and `GET`/`PUT …/settings` answer each literal as
+    `"***"` to every caller (a `$NAME` and a reference say nothing by themselves and stay), so a
+    patch that sends `"***"` back is refused rather than kept as the password, and one that
+    leaves `replay_login` out keeps it. The session is what the
     answer (a 2xx or 3xx) holds: its cookies (`Set-Cookie`, at most 20, 4 KiB each; never one it
     clears, never roll's own `roll_…` and `__roll…`), and its `Authorization` header when it
     answers one (devise-jwt's way) or, with `bearer`, that top-level field of its JSON answer as
