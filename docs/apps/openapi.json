@@ -7,26 +7,32 @@
             "schema": {
               "properties": {
                 "code": {
-                  "description": "Why, for a client that acts on it (docs/apps/http-api.md, \"Error codes\"); absent when the status says it all",
-                  "enum": [
-                    "frozen",
-                    "held",
-                    "needs_approval",
-                    "paused",
-                    "spend_limit",
-                    "not_deployed",
-                    "image_gone",
-                    "stale",
-                    "name_taken",
-                    "domain_held",
-                    "dns_conflict",
-                    "move_blocked",
-                    "secrets_switch",
-                    "already_offered",
-                    "limit_reached",
-                    "idempotency_key_reused"
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "frozen",
+                        "held",
+                        "needs_approval",
+                        "paused",
+                        "spend_limit",
+                        "not_deployed",
+                        "image_gone",
+                        "stale",
+                        "name_taken",
+                        "domain_held",
+                        "dns_conflict",
+                        "move_blocked",
+                        "secrets_switch",
+                        "already_offered",
+                        "limit_reached",
+                        "idempotency_key_reused"
+                      ]
+                    },
+                    {
+                      "type": "string"
+                    }
                   ],
-                  "type": "string"
+                  "description": "Why, for a client that acts on it (docs/apps/http-api.md, \"Error codes\"); absent when the status says it all. More may come: one a client doesn't know is its status"
                 },
                 "error": {
                   "description": "What's wrong, for a person",

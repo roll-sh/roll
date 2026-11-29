@@ -9318,7 +9318,7 @@ async fn the_openapi_spec_is_the_contract_and_the_router() {
         "security": [{ "bearer": [] }],
         "components": {
             "securitySchemes": { "bearer": { "type": "http", "scheme": "bearer", "description": "A roll token (`rlt_…`, `rlo_…`, `usr_…`) or the operator's" } },
-            "responses": { "Error": { "description": "What's wrong: 400 a bad request, 401/403 not allowed, 404 not found, 409 a conflict, 413 too large, 429 too many", "content": { "application/json": { "schema": { "type": "object", "required": ["error"], "properties": { "error": { "type": "string", "description": "What's wrong, for a person" }, "code": { "type": "string", "enum": codes, "description": "Why, for a client that acts on it (docs/apps/http-api.md, \"Error codes\"); absent when the status says it all" } } } } } } },
+            "responses": { "Error": { "description": "What's wrong: 400 a bad request, 401/403 not allowed, 404 not found, 409 a conflict, 413 too large, 429 too many", "content": { "application/json": { "schema": { "type": "object", "required": ["error"], "properties": { "error": { "type": "string", "description": "What's wrong, for a person" }, "code": { "anyOf": [{ "enum": codes }, { "type": "string" }], "description": "Why, for a client that acts on it (docs/apps/http-api.md, \"Error codes\"); absent when the status says it all. More may come: one a client doesn't know is its status" } } } } } } },
         },
         "paths": paths,
     });
