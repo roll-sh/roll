@@ -73,6 +73,13 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
     return () => clearInterval(t);
   }, [waitingForMail]);
 
+  // What went wrong, in the page's words where it has them (the API's own otherwise).
+  const explain = (e: unknown) => {
+    if (!(e instanceof AccountsError)) return e instanceof Error ? e.message : String(e);
+    if (e.code === "bad_code") return "That code isn't right, or it ran out.";
+    if (e.code === "domain_not_allowed" && info?.domains?.length) return `Use your ${atDomains(info.domains)} address: no other can sign in for now.`;
+    return (e.code && ERRORS[e.code]) || e.message;
+  };
   const run = async (f: () => Promise<void>) => {
     setBusy(true);
     setProblem(null);
@@ -81,7 +88,7 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
       await f();
     } catch (e) {
       play([["error", 700]], "idle");
-      setProblem(e instanceof AccountsError && e.code === "bad_code" ? "That code isn't right, or it ran out." : e instanceof Error ? e.message : String(e));
+      setProblem(explain(e));
     } finally {
       setBusy(false);
     }
@@ -94,12 +101,13 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
   // A sign-in mail's link. The browser that asked for the mail is signed in at once; any other is
   // told whose sign-in it is and asked first (a link someone else sent never signs you in unseen).
   const openLink = (confirm: boolean) => {
-    if (!link) return;
+    const token = mailLink.current;
+    if (!token) return;
     setBusy(true);
     setProblem(null);
     play([["thinking", 900]]);
     accountsApi
-      .emailLink(link, confirm)
+      .emailLink(token, confirm)
       .then(
         (a) => {
           if (a.status === "confirm") return setCurrent({ kind: "link", confirm: a.email });
@@ -109,20 +117,23 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
         },
         (e) => {
           play([["error", 700]], "idle");
-          setProblem(e instanceof AccountsError && e.code ? (ERRORS[e.code] ?? e.message) : e instanceof Error ? e.message : String(e));
+          setProblem(explain(e));
           setCurrent({ kind: "start" });
         },
       )
       .finally(() => setBusy(false));
   };
+  // Kept here: the token is off the address bar by the time its person says "that's me".
+  const mailLink = useRef(link);
   const opened = useRef(false);
   useEffect(() => {
     // Once: the link works once, and the token leaves the address bar (and the history) at once.
-    if (!link || opened.current) return;
+    // After the session is known: a browser already signed in sends its CSRF token with the link.
+    if (!mailLink.current || opened.current || session.status === "loading") return;
     opened.current = true;
     void navigate({ href: "/signin", replace: true });
     openLink(false);
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [session.status]); // eslint-disable-line react-hooks/exhaustive-deps
   const sendMail = (email: string) =>
     run(async () => {
       const { challenge } = await accountsApi.emailStart(email, invite, to);
