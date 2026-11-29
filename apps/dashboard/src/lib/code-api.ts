@@ -876,6 +876,22 @@ export interface ReviewAi {
   };
   /** Which of the change's preview's changed pages the diff explains, when it read preview results (advice; a person still reviews them). */
   preview?: PreviewRead | null;
+  /** Set when `preview` was read after the review, by a small job of its own from the diff's file list and hunk headers. */
+  preview_read?: LatePreviewRead | null;
+}
+
+/** How a preview's results were read once they came after the review, and what of the diff that read wasn't shown. */
+export interface LatePreviewRead {
+  provider: AiProvider;
+  model: string;
+  key: KeySource;
+  tokens: AiTokens;
+  /** Charged: what its tokens cost, a chat reply at most. */
+  price_usd: number;
+  list_price_usd: number;
+  /** Why the model gave no answer (every page is unjudged then). */
+  unanswered: string | null;
+  left_out: SkippedFile[];
 }
 
 /** roll's reviewer's read of a preview at `head` (a changeset's hex, as the preview's `head`). The first page is `/`. */
@@ -914,7 +930,8 @@ export interface AiJob {
   id: string;
   repo_id: string;
   change_id: string;
-  kind: "review" | "command";
+  /** `preview_read`: a preview's results that came after the review, read onto it. */
+  kind: "review" | "command" | "preview_read";
   mode: string | null;
   full: boolean;
   state: AiJobState;
@@ -1172,7 +1189,8 @@ export interface UsageRow {
   repo_id: string;
   change_id: string;
   review_id: string | null;
-  kind: "review" | "chat";
+  /** `explain`: another product's question; `preview_read`: a late read of a preview's results. Both count as chats. */
+  kind: "review" | "chat" | "explain" | "preview_read";
   mode: AiMode | null;
   chosen_by: ChosenBy | null;
   reasons: string[];

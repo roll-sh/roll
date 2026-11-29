@@ -100,7 +100,8 @@ Postgres, streams), roll code's, queues' (`prefetchQueues`), tasks' (`prefetchTa
 (`prefetchStorage`) and secrets' (`prefetchSecrets`). The
 routes that use it are Redis, NoSQL and search (list and database), Postgres (`/databases`), Code,
 streams, the queues overview, tasks, storage, a project's secrets, MCP and access, Approvals, and a
-project's members, logs, metrics and previews. Pages that read once (members, logs, metrics, a
+project's members, logs, metrics and previews, and roll code's repo pages (a repo, a change)
+and owner pages. Pages that read once (members, logs, metrics, a
 project's secrets) start with `prefetchOnce`: a hover's answer, never a remembered one. Storage's and secrets'
 held answers are keyed by who's asking as well as the path (a console session, an account, a
 token), so a sign-in or a switch between a hover and a click never hands one person's answer to

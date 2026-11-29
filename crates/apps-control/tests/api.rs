@@ -6527,6 +6527,222 @@ async fn a_service_moves_to_another_project() {
     assert_eq!(st, StatusCode::CONFLICT);
 }
 
+/// The tokens that name a service by its id, as rolld answers from roll-access: `seen` is what an
+/// offer or an accept finds, `late` what was made after they looked.
+#[derive(Default)]
+struct IdTokens {
+    seen: Mutex<Vec<String>>,
+    late: Mutex<Vec<String>>,
+    /// The next revoke fails (the access store away).
+    away: std::sync::atomic::AtomicBool,
+}
+
+impl apps_control::integrations::ServiceGrants for IdTokens {
+    fn naming(&self, _service: &str) -> anyhow::Result<Vec<String>> {
+        Ok(self.seen.lock().clone())
+    }
+
+    fn revoke_naming(&self, _service: &str, _why: &str) -> anyhow::Result<usize> {
+        anyhow::ensure!(!self.away.swap(false, Ordering::SeqCst), "the access store is away");
+        Ok(self.seen.lock().drain(..).count() + self.late.lock().drain(..).count())
+    }
+}
+
+/// Moving a service to another owner's project (Heroku's `apps:transfer`): offered, then accepted
+/// once by the target. It lands stopped: nothing that ran before still runs, and nothing starts
+/// until its new owner resumes it. It arrives without its old owner's links, `roll://` references,
+/// followed tag and tokens that name it by id, with nothing of theirs named to its new owner, and
+/// with its custom domains to prove again by TXT. A log follow its old owner opened ends at the
+/// accept, a rollback brings back no variable they removed, and a Git URL's branch isn't followed.
+/// A grant without admin on the target can't accept it; an accept whose after-steps failed is
+/// finished by accepting again, and nothing is resumed before; a cancelled or expired transfer
+/// can't be accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_is_transferred_to_another_owner_who_accepts_it() {
+    let w = world().await;
+    let tokens = Arc::new(IdTokens::default());
+    w.apps.set_service_grants(tokens.clone());
+    let theirs = w.ws.create("usr_bob", "bobs", "", None).unwrap().id;
+    let beta = w.ws.create("", "beta", "", None).unwrap().id;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let (web, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let web = web["id"].as_str().unwrap().to_string();
+    // What only means something to its old owner: a database link, another service's link to it,
+    // a roll:// reference, a tag it follows; and a custom domain, verified.
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/main"), Some(json!({}))).await.0, StatusCode::OK);
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{web}/links/service/{id}"), Some(json!({}))).await.0, StatusCode::OK);
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    // A deployment went live with a variable its old owner then removed.
+    call(&w.api, "PATCH", &format!("{env}/variables"), Some(json!({"set": {"PLAIN": "kept", "GONE": "its old owner's"}}))).await;
+    let (_, with_gone) = call(&w.api, "POST", &format!("{env}/redeploy"), Some(json!({}))).await;
+    let with_gone = settled(&w, &id, "production", with_gone["id"].as_str().unwrap()).await;
+    assert_eq!(with_gone["status"], "active", "{with_gone}");
+    let with_gone = with_gone["id"].as_str().unwrap().to_string();
+    call(&w.api, "PATCH", &format!("{env}/variables"), Some(json!({"unset": ["GONE"]}))).await;
+    call(&w.api, "PATCH", &format!("{env}/variables"), Some(json!({"set": {"API_KEY": "roll://production/stripe"}}))).await;
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"follow_tag": true}))).await.1["follow_tag"], true);
+    let (_, d) = call(&w.api, "POST", &format!("{env}/domains"), Some(json!({"hostname": "api.example.com"}))).await;
+    w.dns.add("api.example.com", "CNAME", d["target"].as_str().unwrap());
+    assert_eq!(call(&w.api, "POST", &format!("{env}/domains/api.example.com/verify"), None).await.1["status"], "active");
+    let running = |w: &World| w.fake.instances(&id).into_iter().filter(|(_, _, st)| *st == FakeState::Running).count();
+    for _ in 0..200 {
+        if running(&w) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(running(&w), 1, "it runs, with its old project's secrets");
+
+    let offer = format!("/v1/apps/services/{id}/transfer");
+    assert_eq!(call(&w.api, "POST", &offer, Some(json!({"project": beta}))).await.0, StatusCode::CONFLICT, "the same owner's project is a move");
+    // A token that names it by its id would reach it wherever it goes: it holds the offer, named.
+    tokens.seen.lock().push("ci (tok_1)".into());
+    let (st, e) = call(&w.api, "POST", &offer, Some(json!({"project": theirs}))).await;
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains("ci (tok_1)"), "{st} {e}");
+    tokens.seen.lock().clear();
+    let (st, t) = call(&w.api, "POST", &offer, Some(json!({"project": theirs}))).await;
+    assert_eq!((st, t["state"].as_str()), (StatusCode::CREATED, Some("pending")), "{t}");
+    assert_eq!(t["expires_at"].as_i64().unwrap() - t["created_at"].as_i64().unwrap(), 7 * 86_400_000);
+    let tid = t["id"].as_str().unwrap().to_string();
+    assert_eq!(call(&w.api, "POST", &offer, Some(json!({"project": theirs}))).await.0, StatusCode::CONFLICT, "one offer at a time");
+    // Whoever decides on it reads who offers it, where its code comes from and what would run.
+    let (_, incoming) = call(&w.api, "GET", &format!("/v1/apps/projects/{theirs}/transfers"), None).await;
+    assert_eq!((incoming[0]["id"].as_str(), incoming[0]["offered"]["source"]["image"].as_str()), (Some(tid.as_str()), Some("nginx:1.27")), "{incoming}");
+    assert_eq!(incoming[0]["offered"]["environments"], json!(["production"]), "{incoming}");
+
+    // Its old owner's admin on apps in its own project isn't the target's.
+    let accept = format!("/v1/apps/transfers/{tid}/accept");
+    let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": [{"project": w.project}], "actions": {"admin": "allow"}}])).unwrap();
+    let grant = roll_auth::Grant { id: "tok_t".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false };
+    let mut req = Request::builder().method("POST").uri(&accept).body(Body::empty()).unwrap();
+    req.extensions_mut().insert(grant);
+    req.extensions_mut().insert(roll_auth::Operator);
+    assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    // A token made to name it since the offer holds the accept too, counted (it's not the
+    // acceptor's to read).
+    tokens.seen.lock().push("ci (tok_2)".into());
+    let (st, e) = call(&w.api, "POST", &accept, None).await;
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains("1 token") && !e.to_string().contains("tok_2"), "{st} {e}");
+    tokens.seen.lock().clear();
+
+    // Its old owner follows its log, from before the accept.
+    let follow = w.api.clone().oneshot(Request::builder().uri(format!("{env}/logs?follow=1")).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(follow.status(), StatusCode::OK);
+    // One made after the accept looked is revoked as it lands. The access store is away the
+    // first time: the service has moved and stopped all the same, and accepting again finishes.
+    tokens.late.lock().push("ci (tok_3)".into());
+    tokens.away.store(true, Ordering::SeqCst);
+    assert_eq!(call(&w.api, "POST", &accept, None).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(call(&w.api, "GET", &format!("/v1/apps/services/{id}"), None).await.1["project"], theirs.as_str());
+    assert_eq!(running(&w), 0, "nothing that ran with its old project's secrets still runs");
+    // The follow ended there: nothing its new owner's instances print reaches its old owner.
+    assert!(tokio::time::timeout(Duration::from_secs(5), follow.into_body().collect()).await.is_ok(), "a log follow opened before the accept ends with it");
+    // Until what follows the accept is done (that token is still live), nothing is resumed.
+    tokens.away.store(true, Ordering::SeqCst);
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"paused": false}))).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(running(&w), 0);
+    let (st, moved) = call(&w.api, "POST", &accept, None).await;
+    assert_eq!((st, moved["project"].as_str()), (StatusCode::OK, Some(theirs.as_str())), "{moved}");
+    assert!(tokens.late.lock().is_empty(), "the token that named it by id is revoked");
+    // What went is said without naming anything of its old owner's.
+    let said = moved.to_string();
+    assert!(said.contains("1 link to its old owner's resources") && said.contains("following its image's tag"), "{moved}");
+    assert!(!said.contains("postgres main") && !said.contains(&web) && !said.contains(&w.project), "{moved}");
+    assert!(moved["left_out"][0].as_str().unwrap().contains("API_KEY"), "{moved}");
+    assert_eq!((&moved["domains"], &moved["paused"], &moved["source"]["kind"]), (&json!(["api.example.com"]), &json!(["production"]), &json!("image")), "{moved}");
+    assert_eq!(call(&w.api, "POST", &accept, None).await.0, StatusCode::CONFLICT, "accepted once");
+    assert_eq!(call(&w.api, "GET", &format!("/v1/apps/services/{id}/links"), None).await.1, json!([]));
+    assert_eq!(call(&w.api, "GET", &format!("/v1/apps/services/{web}/links"), None).await.1, json!([]));
+    let vars = call(&w.api, "GET", &format!("{env}/variables"), None).await.1.to_string();
+    assert!(vars.contains("PLAIN") && !vars.contains("API_KEY"), "{vars}");
+    // Its domain's CNAME still points here from before: only the new token's TXT proves it.
+    let verify = format!("{env}/domains/api.example.com/verify");
+    let custom = call(&w.api, "POST", &verify, None).await.1;
+    assert_eq!((custom["status"].as_str(), custom["record"].as_str()), (Some("pending"), Some("both")), "{custom}");
+    w.dns.add("_roll-challenge.api.example.com", "TXT", custom["token"].as_str().unwrap());
+    assert_eq!(call(&w.api, "POST", &verify, None).await.1["status"], "active");
+    let on = |p: &str| w.ws.get(roll_workspace::Scope::All, p).unwrap().resources.into_iter().any(|r| r.kind == roll_workspace::Kind::Service && r.r#ref == id);
+    assert!(on(&theirs) && !on(&w.project), "its card went over");
+    let (_, ours) = call(&w.api, "GET", &format!("/v1/apps/projects/{}/transfers", w.project), None).await;
+    assert_eq!(ours[0]["state"], "accepted", "the old side sees it went: {ours}");
+
+    // It stays stopped, following nothing, until its new owner resumes it.
+    let e = call(&w.api, "GET", &env, None).await.1;
+    assert_eq!((&e["paused"], &e["follow_tag"]), (&json!(true), &json!(false)), "{e}");
+    assert_eq!(call(&w.api, "POST", &format!("{env}/deploys"), Some(json!({}))).await.0, StatusCode::CONFLICT, "paused: nothing deploys");
+    w.apps.live(&id, "production").tick().await;
+    assert_eq!(running(&w), 0);
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"paused": false}))).await.0, StatusCode::OK);
+    for _ in 0..200 {
+        w.apps.live(&id, "production").tick().await;
+        if running(&w) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(running(&w), 1, "resumed by its new owner: it runs again");
+    // A rollback to what was live at its old owner's runs that image with the variables as they
+    // are: what they removed before offering it (and the roll:// reference) doesn't come back.
+    let (st, back) = call(&w.api, "POST", &format!("{env}/deploys/{with_gone}/rollback"), Some(json!({}))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{back}");
+    assert_eq!(settled(&w, &id, "production", back["id"].as_str().unwrap()).await["status"], "active");
+    let vars = call(&w.api, "GET", &format!("{env}/variables"), None).await.1.to_string();
+    assert!(vars.contains("PLAIN") && !vars.contains("GONE") && !vars.contains("API_KEY"), "{vars}");
+
+    // Offered back, then cancelled: neither side can accept or cancel it again.
+    let (_, back) = call(&w.api, "POST", &offer, Some(json!({"project": w.project}))).await;
+    let bid = back["id"].as_str().unwrap().to_string();
+    let (st, c) = call(&w.api, "POST", &format!("/v1/apps/transfers/{bid}/cancel"), None).await;
+    assert_eq!((st, c["state"].as_str()), (StatusCode::OK, Some("cancelled")), "{c}");
+    assert_eq!(call(&w.api, "POST", &format!("/v1/apps/transfers/{bid}/cancel"), None).await.0, StatusCode::CONFLICT);
+    assert_eq!(call(&w.api, "POST", &format!("/v1/apps/transfers/{bid}/accept"), None).await.0, StatusCode::CONFLICT);
+    // One past its week reads as expired and can't be accepted.
+    let now = code_sql::now_ms();
+    let old = apps_control::store::Transfer {
+        id: "trf_old".into(),
+        service: id.clone(),
+        service_name: "api".into(),
+        from_project: theirs.clone(),
+        to_project: w.project.clone(),
+        by: None,
+        created_at: now - 8 * 86_400_000,
+        expires_at: now - 86_400_000,
+        state: "pending".into(),
+        decided_by: None,
+        decided_at: None,
+        settling: false,
+        stopped: false,
+        revoked: false,
+        offered: None,
+    };
+    w.apps.store.offer_transfer(&old).unwrap();
+    let all = call(&w.api, "GET", &format!("/v1/apps/services/{id}/transfers"), None).await.1;
+    assert_eq!(all.as_array().unwrap().iter().find(|t| t["id"] == "trf_old").unwrap()["state"], "expired", "{all}");
+    assert_eq!(call(&w.api, "POST", "/v1/apps/transfers/trf_old/accept", None).await.0, StatusCode::CONFLICT);
+    assert_eq!(call(&w.api, "GET", &format!("/v1/apps/services/{id}"), None).await.1["project"], theirs.as_str());
+
+    // A Git URL's branch is still its old owner's to push to: accepted, its environment follows
+    // none, so what they push after isn't built and put live with its new project's secrets.
+    let git = Arc::new(GitHost::default());
+    git.commit(&[("package.json", r#"{"name":"site","scripts":{"start":"node server.js"}}"#), ("server.js", "require('http')")]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/git/acme/site", listener.local_addr().unwrap());
+    let app = code_git::router(git.clone(), code_git::ServerConfig::default());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_, site) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "git", "url": url} }))).await;
+    let site_id = site["id"].as_str().unwrap().to_string();
+    settled(&w, &site_id, "production", site["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let (_, t) = call(&w.api, "POST", &format!("/v1/apps/services/{site_id}/transfer"), Some(json!({"project": theirs}))).await;
+    let (st, moved) = call(&w.api, "POST", &format!("/v1/apps/transfers/{}/accept", t["id"].as_str().unwrap()), None).await;
+    assert!(st == StatusCode::OK && moved["source"]["kind"] == "git" && moved["dropped"].to_string().contains("following its repository's branch main"), "{st} {moved}");
+    git.commit(&[("package.json", r#"{"name":"site","scripts":{"start":"node server.js"}}"#), ("server.js", "require('http') // theirs")]);
+    let site_env = format!("/v1/apps/services/{site_id}/environments/production");
+    let (st, e) = call(&w.api, "PUT", &site_env, Some(json!({"paused": false}))).await;
+    assert_eq!((st, &e["branch"]), (StatusCode::OK, &Value::Null), "{e}");
+    assert!(w.apps.watch_git().await.is_empty(), "its old owner's push isn't deployed here");
+}
+
 /// Provenance on roll's builds (SLSA v1): a build's image has a DSSE envelope whose statement names
 /// the source, revision and image digest, signed with the project's `roll_key`; an image roll
 /// didn't build has none.

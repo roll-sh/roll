@@ -809,6 +809,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         access.on_leaked("rlk_", move |secret, _why| apps.revoke_leaked_hook(secret));
         let apps = a.apps.clone();
         access.on_leaked("rlr_", move |secret, _why| apps.revoke_leaked_address(secret));
+        // The tokens that name a service by its id hold its transfer to another owner.
+        a.apps.set_service_grants(std::sync::Arc::new(apps::AccessGrants(access.clone())));
     }
     // …and project invites' (`rlv_`).
     {
