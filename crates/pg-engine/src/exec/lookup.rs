@@ -82,6 +82,8 @@ pub struct LookupScratch {
     /// A lookup's index key and the end of its range (`rows`), reused.
     start: Vec<u8>,
     end: Vec<u8>,
+    /// The worker's reader of entry ranges the last level alone holds (`entry_spans_to`).
+    walk: Option<crate::storage::walk::EntryWalk>,
     /// `Lookup::ahead` of the stage after this one, made at the worker's first batch (the
     /// outer None: not yet).
     ahead: Option<Option<Ahead>>,
@@ -1622,14 +1624,38 @@ fn entry_spans(
     ekeys: &mut Vec<u8>,
     espans: &mut Vec<(u32, u32)>,
 ) -> Option<bool> {
+    // (The range's end in the worker's buffer: none made a key.)
+    let mut end = std::mem::take(&mut sc.end);
+    prefix_end_into(start, &mut end);
+    // (A key not unique, its entries where the last level alone holds them: read there,
+    // `EntryWalk`, with no merging scan; what a range not read so left is forgotten.)
+    if !unique {
+        let (nk, ns) = (ekeys.len(), espans.len());
+        let walked = sc.walk.get_or_insert_with(|| store.entry_walk(ts)).range(start, &end, &mut |k| {
+            let at = ekeys.len() as u32;
+            ekeys.extend_from_slice(k);
+            espans.push((at, ekeys.len() as u32));
+        });
+        match walked {
+            Ok(true) => {
+                sc.end = end;
+                return Some(false);
+            }
+            Ok(false) => {
+                ekeys.truncate(nk);
+                espans.truncate(ns);
+            }
+            Err(_) => {
+                sc.end = end;
+                return None;
+            }
+        }
+    }
     let mut push = |k: &[u8]| {
         let at = ekeys.len() as u32;
         ekeys.extend_from_slice(k);
         espans.push((at, ekeys.len() as u32));
     };
-    // (The range's end in the worker's buffer: none made a key.)
-    let mut end = std::mem::take(&mut sc.end);
-    prefix_end_into(start, &mut end);
     let r = entry_spans_to(store, ts, unique, start, &end, sc, &mut push);
     sc.end = end;
     r
