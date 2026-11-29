@@ -7,6 +7,10 @@
  * The endpoint is open, so it trusts nothing it's sent: same origin only, 4 KiB at most, a fixed
  * set of fields each cut to size, query strings dropped wherever they appear, and a rate per
  * address plus one for everyone, so a flood can't fill the logs.
+ *
+ * The fleet counts these lines (deploy/cloud's metric filters `RollCloud/DashboardErrors` and
+ * `DashboardStaleErrors`, alarmed outside deploy rollbacks): keep one JSON object a line, `event`
+ * exactly "dashboard_client_error" and `stale` a JSON boolean, or the filters stop counting.
  */
 
 export const REPORT_PATH = "/dashboard/client-errors";
