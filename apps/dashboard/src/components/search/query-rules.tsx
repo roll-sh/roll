@@ -22,7 +22,7 @@ import {
   type RulesetSummary,
 } from "@/lib/search-relevance";
 import { Segmented } from "../redis/shared";
-import { btn, Confirm, ErrorNote, input, Panel, primary } from "../ui";
+import { btn, Confirm, Connecting, ErrorNote, input, Panel, primary } from "../ui";
 import { BackTo, Empty, errText, LoadError, useLoad } from "./relevance-shared";
 
 const enc = encodeURIComponent;
@@ -46,9 +46,7 @@ export function QueryRules({ cluster, onOpen }: { cluster: SearchCluster; onOpen
       {error ? (
         <LoadError error={error} onRetry={reload} />
       ) : !sets ? (
-        <p className="px-5 py-4 text-[13px] text-subtle">
-          <span className="shimmer">Loading rulesets…</span>
-        </p>
+        <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading rulesets…" /></div>
       ) : sets.length === 0 ? (
         !creating && (
           <Empty title="No query rules yet" action={newButton}>
@@ -242,9 +240,7 @@ export function RulesetView({ cluster, id, onBack }: { cluster: SearchCluster; i
         {error ? (
           <LoadError error={error} onRetry={reload} />
         ) : !value ? (
-          <p className="px-5 py-4 text-[13px] text-subtle">
-            <span className="shimmer">Loading rules…</span>
-          </p>
+          <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading rules…" /></div>
         ) : (
           <>
             {deleting && (

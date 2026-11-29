@@ -16,7 +16,7 @@ pub fn review() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["walkthrough", "files", "diagram", "findings", "notes"],
+        "required": ["walkthrough", "files", "diagram", "findings", "notes", "preview"],
         "properties": {
             "walkthrough": { "type": "string" },
             "files": {
@@ -48,8 +48,28 @@ pub fn review() -> Value {
                     }
                 }
             },
-            "notes": { "type": "array", "items": { "type": "string" } }
+            "notes": { "type": "array", "items": { "type": "string" } },
+            "preview": { "anyOf": [preview(), { "type": "null" }] }
         }
+    })
+}
+
+/// Which of a preview's changed pages the diff explains (null without preview results).
+fn preview() -> Value {
+    let pages = json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["page", "why"],
+            "properties": { "page": { "type": "string" }, "why": { "type": "string" } }
+        }
+    });
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["explained", "unexplained"],
+        "properties": { "explained": pages, "unexplained": pages }
     })
 }
 

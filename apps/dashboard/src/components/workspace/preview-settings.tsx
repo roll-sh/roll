@@ -8,6 +8,7 @@ import type { PlacedResource } from "@/lib/workspace-api";
 import { KIND_LABEL, resourceKey } from "@/lib/workspace-resources";
 import { Dialog } from "../agents/ui/dialog";
 import { errorText } from "./previews-common";
+import { Connecting } from "../ui";
 
 const field = "rounded-lg border border-line-2 bg-canvas px-2.5 outline-none transition-colors focus:border-accent/60";
 const GIB = 1024 ** 3;
@@ -55,7 +56,7 @@ export function PreviewSettingsDialog({
       {settings ? (
         <Form key={key} projectId={projectId} resources={resources} names={names} saved={settings} onDone={onClose} onSaved={onSaved} />
       ) : (
-        <p className="text-[12.5px] text-subtle">Loading…</p>
+        <div className="text-[12.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       )}
     </Dialog>
   );

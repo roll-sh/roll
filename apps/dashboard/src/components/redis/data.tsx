@@ -14,7 +14,7 @@ import {
   type Resp,
 } from "@/lib/redis-api";
 import { useMarkState } from "../mark-state";
-import { btn, CopyButton, input, Panel, primary, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, input, Panel, primary, useCopy } from "../ui";
 
 type Api = ReturnType<typeof dataApi>;
 
@@ -476,9 +476,7 @@ function KeyValue({
       <div className="min-h-0 flex-1">
         {!page ? (
           loading && (
-            <p className="px-5 py-4 text-[13px] text-subtle">
-              <span className="shimmer">Loading value…</span>
-            </p>
+            <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading value…" /></div>
           )
         ) : page.kind === "text" ? (
           <div>

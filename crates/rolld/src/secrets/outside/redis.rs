@@ -157,6 +157,8 @@ impl Conn {
     /// A command's reply; an error reply is an error (the server's text, never the arguments).
     async fn call(&mut self, args: &[&[u8]]) -> Result<Reply, String> {
         self.io.write_all(&encode(args)).await.map_err(|e| e.to_string())?;
+        // Over TLS the record may still be buffered: flushed, or the reply waits for the timeout.
+        self.io.flush().await.map_err(|e| e.to_string())?;
         loop {
             if let Some((r, n)) = read_reply(&self.buf)? {
                 self.buf.drain(..n);

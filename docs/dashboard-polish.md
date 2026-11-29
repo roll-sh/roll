@@ -1,0 +1,191 @@
+# Dashboard polish
+
+The user's notes on the dashboard (2026-11-28): the loading "sometimes just appears", the project
+page "could be more clean", and the New agent popup "can look better". This file holds how each is
+done now, so other pages follow the same rules, and a ranked list of what's still to do (the last section).
+
+## Loading
+
+### What was wrong (current main, 2026-11-28)
+
+These were recorded as frame sequences on a local rolld with fixture projects, with the API
+answering normally and with every call held back by 1.5 s:
+
+- **No feedback on a click.** When a page's code or data took a while, the old page stayed on
+  screen with nothing showing that the click registered. Then the new page appeared all at once.
+  Under load this lasted up to 4 s in development.
+- **Blank frames.** On a first load the project page was an empty panel with no header until the
+  workspace loaded. The secrets page body was blank until its environments arrived. The sidebar
+  had no project rows.
+- **Text placeholders.** About 100 places said "Loading…" or "Connecting to rolld…" in a shimmer,
+  each in its own spot and size, and the content then replaced them in one frame.
+- **Layout shift.** Home's "Secrets to fix" and "Recently deleted" arrived after the page showed
+  and pushed the month's spend down.
+- **Misleading values.** Home showed `$0.00` and `0 projects` while loading, and the sidebar
+  showed `—`.
+
+### The system (`apps/dashboard/src/components/loading.tsx`)
+
+- **Navigations** keep the current page on screen. If a navigation is still pending after 150 ms:
+  - every Horizon mark thinks (`RouteBusy` in `__root.tsx`, through `MarkStateProvider`);
+  - the header's bottom border carries a short accent sweep (`NavProgress` in `AppShell`).
+
+  A fast navigation shows neither.
+- **A page's data**:
+  - `Loaded` holds the content's place with a skeleton shaped like it. The skeleton fades in only
+    after 150 ms (`.skeleton-in`), so a fast load shows nothing.
+  - The content then arrives with `.arrive` (a 200 ms fade and a 4 px rise, ease-out).
+  - Content that was already there when the page opened, such as the workspace store on a later
+    visit, shows at once with no animation.
+- **Skeletons** are built from `Skeleton` blocks in the page's own layout, so nothing moves when
+  the content arrives. The shared shapes are:
+  - `SkeletonList`: a list panel's rows;
+  - `SkeletonCards`: a grid of cards;
+  - `SkeletonLines`: rows inside a drawn panel;
+  - `SkeletonHeading`;
+  - `SkeletonCrumb`: a project's icon and name in the header.
+- **The marks think** while anything loads: `useMarkBusy(active)` (`mark-state.tsx`) holds the
+  thinking state, but only after 200 ms. A deploy or an answer that is playing wins over loading.
+- **Shared placeholders now draw skeletons**, which covers most product pages without touching
+  them:
+  - `Connecting` in `components/ui.tsx`;
+  - `Loading` in `tasks/ui.tsx` and `storage/iam/common.tsx`.
+- **Shapes.** `Connecting` takes the page's shape (`SkeletonPage`), built from the same classes as
+  the content:
+  - `rows` (the default): a list panel;
+  - `list`: a product's figures and list (Redis, NoSQL, search, streams, queues, tasks, Postgres);
+  - `detail`: one database's name, tabs, figures and two panels;
+  - `lines`: rows inside a panel or a form that's already drawn.
+
+  Measured loading → loaded on the Redis and NoSQL lists and their database pages: 0 px of shift
+  for the figures and the first panel. Before, the content moved 28 px (lists) and 12–24 px
+  (database pages).
+- **No page writes its own "Connecting to …" line any more.** Streams, queues, tasks and Postgres
+  use `Connecting`. Queues' own "mark thinks" hook is `useMarkBusy`. The account page shows rows
+  while the session loads, and says so (with Try again) when the account doesn't load.
+- **Late sections** that are "nothing when none" go below everything that is already there, and
+  arrive with `.arrive`.
+- **Reduced motion**: skeletons don't breathe, nothing fades or sweeps, and the marks draw their
+  static frame for the state.
+
+For a new page:
+1. Wrap what waits for data in `<Loaded ready={…} skeleton={…}>`.
+2. Build the skeleton from the same layout classes as the content.
+3. Never write a "Loading…" line or a spinner for a page's first load.
+
+Buttons that are working (`Saving…`, `Deploying…`) keep their text: that is an action's state, not
+loading.
+
+The tabs' own "Loading …" lines went the same way in one pass (`loading-codemod.py`, kept with the
+review pack): an element whose whole content was a loading line became
+`<Connecting shape="lines" rows={2} label="Loading rules…" />` inside a `div` with the old classes.
+That was 65 lines in 50 files, and the label keeps the words for screen readers. "Load more" and
+"Older entries" buttons, `<option>`s and lines that mix in an error keep their text.
+
+### Data before the click (`lib/prefetch.ts`)
+
+A route's `loader` starts the GETs its page makes first: `prefetch(paths)` from `lib/roll-api.ts`,
+or `codeApi.prefetch(paths)` for roll code. TanStack runs it when the pointer rests on a link to
+the route (`defaultPreload: "intent"`) and again when the navigation starts. The page's own first
+GET of the same path takes that answer instead of asking again.
+
+- Each answer is taken at most once, only within 10 s of being started.
+- Any write (a non-GET call) drops every answer held, so a page never shows data from before its
+  own change.
+- An early answer never asks for sign-in. If it failed, the page's own call goes to the network as
+  usual.
+
+Every client goes through one wrapper, `viaEarly`: `roll-api.ts`'s `call` (Redis, NoSQL, search,
+Postgres, streams), roll code's, queues' (`prefetchQueues`), tasks' (`prefetchTasks`), storage's
+(`prefetchStorage`) and secrets' (`prefetchSecrets`). The
+routes that use it are Redis, NoSQL and search (list and database), Postgres (`/databases`), Code,
+streams, the queues overview, tasks, storage and a project's secrets. Storage's and secrets'
+held answers are keyed by who's asking as well as the path (a console session, an account, a
+token), so a sign-in or a switch between a hover and a click never hands one person's answer to
+another. A storage prefetch never ends an expired console session or asks for sign-in.
+
+Measured on a production build with every API call delayed 400 ms (Redis database page, two runs
+each):
+- Resting on the link for 300 ms before clicking: about 505 ms from click to content on main,
+  about 175 ms with this.
+- A direct click: about 500 ms either way. The loader starts at the same moment the page would.
+
+**Going back to a page** (Linear's instant revisits): when a route's path was answered within the
+last 60 s, the page's first GET takes that last answer at once, and the request started on the
+way in is held for its next round. A page that polls shows the fresh data a moment later.
+- Only paths a route prefetches with `instant` on are remembered. That's a fixed set of list
+  reads, never a reveal.
+- The secrets page doesn't poll, so it starts with `instant` off.
+- A write forgets every remembered answer.
+
+Measured: a Redis database page opened a second time with a direct click, every API call
+delayed 400 ms. Content appears in about 478 ms on main, and 66–101 ms with no skeleton with this.
+
+For a new page whose first GETs are known, add
+`loader: () => prefetch("/v1/…", "/v1/…")` to its route, with the paths exactly as its client
+asks for them.
+
+### Failing
+
+- When rolld can't be reached, `roll-api.ts` says so in words: "Can't reach rolld at ….
+  Is it running?" That's `Unreachable`, a `TypeError` as fetch's own is, so existing checks still
+  hold. Pages no longer show the browser's "Failed to fetch".
+- A page's first read that fails shows `LoadFailed` (`components/loading.tsx`) in the place the
+  skeleton held: what didn't load, why, and Try again. Home, a missing project and the account
+  page use it. The product pages keep their "rolld isn't running" panel, which says how to start
+  it.
+- Nothing pretends to have loaded:
+  - Home shows "—" for the month's figures, not `$0.00`, when the projects didn't load;
+  - MCP and access and Approvals no longer draw "No tokens…" or "Nothing waits for you" under a
+    failed read.
+- The sidebar keeps it short ("Projects didn't load. Try again"; the full reason is in its
+  tooltip and on the page).
+
+## The project page
+
+- **An empty project** shows one list of what it can run (`workspace/add-list.tsx`, Railway's
+  "What can we help with?"):
+  - search;
+  - "Deploy your code": a service, or a template;
+  - "Databases and storage";
+  - "Secrets and variables", with its three environments.
+
+  A folder dropped below the list deploys it. "Add" in the header opens the same list as a menu,
+  which also offers resources that are in no project yet.
+- **The project's views** are one set of tabs (`workspace/project-tabs.tsx`): Canvas, Secrets,
+  Previews, Logs, Metrics and Members. They show the same on the canvas and on the secrets page,
+  so secrets are always one click away. Below `md` they're one native select, so the header's
+  buttons stay in reach on a phone.
+- **The header** holds those tabs, an icon to show previews on the canvas, Agents, Add and the
+  settings gear. It no longer has a separate Secrets button or a second "Previews" button.
+- **No footer strip.** Its counts and spend repeated the sidebar.
+- **The sidebar's usage card** is two lines: the month, its spend and the projection, then the
+  month's meter.
+
+
+## The New agent popup (#1322)
+
+- One surface, the composer's own: `Composer` takes `bare` and draws no frame of its own.
+- The title, the text and the controls start on one left edge (16 px).
+- Every footer control shares one style (`CONTROL` in `composer.tsx`, T3's `ComposerControl`).
+- Worktree is a pressed chip (still `role="switch"`).
+- The key hints are a footer bar flush with the bottom edge, on one line.
+
+## The Horizon mark before hydration (#1326)
+
+`HorizonMark` shows the static mark (its text colour masked by `horizonSvg()`) until its canvas
+draws the first frame, so the logo is there in the server's HTML.
+
+## Next
+
+Ranked by what a person notices first. The top item is in progress.
+
+1. **Prefetch for the remaining pages:** MCP and access, members, logs and metrics, previews, a
+   repo's pages. Each is a `loader` with the paths its page reads first, `instant` where it polls.
+2. **Keep it that way:** a check that fails on a new page-level "Loading…" line or spinner in
+   `apps/dashboard/src/components` and names `Connecting`/`Loaded` as the fix. Other threads add
+   pages every day; agree it with them first, since it would fail their CI.
+
+Looked at and left: the agents surface's first load. "Connecting…" under the thinking mark is
+its design system's full-window state (docs/code/agents-design.md). It honours the loading rules,
+and the canvas's layout isn't known until its data arrives, so a skeleton would only guess.

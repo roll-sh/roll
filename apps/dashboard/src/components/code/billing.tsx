@@ -16,7 +16,7 @@ import {
   type Bar,
 } from "@/lib/ai-review";
 import { formatDateTime } from "@/lib/time";
-import { btn, input, Meter, Panel, primary, Stats } from "../ui";
+import { btn, Connecting, input, Meter, Panel, primary, Stats } from "../ui";
 import { Field, Segmented, type Run } from "./shared";
 
 const ON_CAP: { value: OnCap; label: string; hint: string }[] = [
@@ -242,9 +242,7 @@ export function ProviderCard({ owner, busy, run }: { owner: string; busy: string
     <Panel title="AI provider" aside={<span className="text-[11px] text-subtle">{current ? "your key" : "hosted by roll"}</span>}>
       <div className="space-y-4 px-5 py-4 text-[13px]">
         {current === undefined ? (
-          <p className="text-[12px] text-subtle">
-            <span className="shimmer">Loading…</span>
-          </p>
+          <div className="text-[12px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
         ) : current && !editing ? (
           <div className="flex flex-wrap items-center gap-3">
             <KeyRound className="size-4 text-muted" />

@@ -16,7 +16,7 @@ import {
   type Usage,
 } from "@/lib/roll-api";
 import { AppShell } from "./app-shell";
-import { ago, btn, input, Offline, primary, useCopy } from "./ui";
+import { ago, btn, Connecting, input, Offline, primary, useCopy } from "./ui";
 import { useMarkState } from "./mark-state";
 
 const POLL_MS = 2500;
@@ -161,9 +161,7 @@ export function Databases() {
       {offline ? (
         <Offline />
       ) : projects === null ? (
-        <p className="mt-10 text-[13px] text-subtle">
-          <span className="shimmer">Connecting to rolld…</span>
-        </p>
+        <Connecting shape="list" />
       ) : projects.length === 0 ? (
         <Empty onCreate={() => setCreating(true)} />
       ) : (
