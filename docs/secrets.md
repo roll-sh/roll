@@ -325,6 +325,13 @@ id-token: write`. A job using it: [GitHub Actions](secrets/platforms.md#github-a
   step's outputs) inside a random heredoc delimiter no value contains, so a multi-line value
   (a PEM key) arrives whole and can't add variables of its own. A key that doesn't resolve fails
   the step, naming it.
+- A value whose name steers the runner's own programs (`roll run`'s list: `PATH`, `NODE_OPTIONS`,
+  `LD_PRELOAD`, `BASH_ENV`, `GIT_*`, `*_OPTS`…) isn't written to `GITHUB_ENV`, where it would reach
+  every later step: it's named (`not set for later steps …: NODE_OPTIONS`), still masked, and left
+  out of `keys`. `allow: NODE_OPTIONS` (comma- or space-separated, any case) exports one anyway.
+  GitHub's runner refuses `NODE_OPTIONS` from `GITHUB_ENV` itself since 2.309.0
+  ([changelog](https://github.blog/changelog/2023-10-05-github-actions-node_options-is-now-restricted-from-github_env/)).
+  The step's outputs (`export: false`) steer nothing and get every value.
 - No dependencies: Node's own `fetch`, nothing to bundle or audit.
 - **`client-id: mcl_…`** signs the job in to roll for any product as a trusted machine client
   (docs/permissions.md, "Machine clients": `roll token client create --github owner/repo`), with
@@ -3639,7 +3646,7 @@ roll secrets transit sign NAME | verify NAME SIGNATURE | hmac NAME | public NAME
 roll secrets transit import NAME [--vault-version N]                                # the key on stdin
 roll secrets kubernetes [--name N] [--namespace NS] [--refresh 1h] [--url URL]   # ESO manifests
 roll secrets reach [KEY]                     # who and what can read it
-roll run [-p project] [-e production] [--path /] [--env-file .env]… [--allow-unresolved] [--totp-codes] [--watch] [--mask | --no-mask] [--fallback FILE [--fallback-max-age 7d]] -- <command…>
+roll run [-p project] [-e production] [--path /] [--env-file .env]… [--allow-unresolved] [--totp-codes] [--watch] [--mask | --no-mask] [--allow NAME]… [--fallback FILE [--fallback-max-age 7d]] -- <command…>
 roll ssh [-p project] [-e production] [--cert SSH_CERT] [--identity SSH_KEY] -- <ssh arguments…>
 roll completions bash|zsh|fish|powershell
 ```
@@ -3697,6 +3704,21 @@ roll completions bash|zsh|fish|powershell
   that read its values. `--keep-roll-credentials` passes them on (a script that calls `roll`).
   Every `_URI` or `_URL` name counts too (a webhook's path or a `?token=` carries a credential), except roll's own addresses (`ROLL_API_URL`, `ROLL_WEB_URL`…) unless they carry a password. `roll apps exec` and
   `roll secrets render --exec` drop the same names.
+- `roll run` never lets a value steer this machine's own programs. An environment's values are
+  whoever-can-write-them's, often narrower than the person or job running the command (an agent's
+  token, a CI job's workload grant, a review app, a contractor's folder rule); one
+  `NODE_OPTIONS=--require=…`, `BASH_ENV` or `LD_PRELOAD` would run their code with everything the
+  machine holds. So a value from roll (the environment's, or an env file's `roll://` reference)
+  whose name is a loader's, a shell's, a runtime's or a tool's (`PATH`, `HOME`, `LD_*`, `DYLD_*`,
+  `NODE_*`, `npm_config_*`, `GIT_*`, `PYTHON*`, `JAVA_*`, `SSH_*`, `*_OPTS`, `*_OPTIONS`,
+  `*_PROXY`, `CC`, `MAKEFLAGS`…, in any case; a few inert ones such as `NODE_ENV` and `RUST_LOG`
+  are set) is left out and named on stderr (`not set here (they'd steer this machine's programs;
+  --allow NAME sets one anyway): NODE_OPTIONS`), never its value. `--allow NAME` (repeatable, any
+  case) sets one for that run. The shell's own variables and an env file's plain values are this
+  machine's and stay. The list is `crates/roll-cli/src/steering.json`, shared with `roll apps dev`
+  and the GitHub Action; GitHub's runner refuses `NODE_OPTIONS` from `GITHUB_ENV` for the same
+  reason. `roll secrets render --exec` puts no value in its command's environment (they go to the
+  file), and `roll secrets agent` starts no command.
 - `roll run --watch [--interval 5]` keeps the command as a child and restarts it (SIGTERM, then
   SIGKILL after 10 s) when the environment changes. It polls `…/digest`, a hash of the folder's
   effective keys, versions, fingerprints and links, and of what their references reach (in this
