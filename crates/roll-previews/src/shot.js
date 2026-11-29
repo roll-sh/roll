@@ -106,9 +106,10 @@ const checkIn = check;
 // (a forged "passed" only hides its own failure): bounded to 2 s, and read as one of two words.
 const pageSays = (params, sessionId) => Promise.race([send("Runtime.evaluate", params, sessionId).catch(() => null), sleep(2000).then(() => null)]);
 // Where an element is, so the toolbar's Review can outline it on the page a visitor is on: an id,
-// or tags, two classes and places up to <body>, as short as finds it alone (feedback.js's
-// `selector`, checked to be the only match); null past 200 characters. It only ever writes
-// letters, digits, `_`, `-` and its own punctuation, whatever the page named things.
+// or tags, two classes and places from four levels up (feedback.js's `selector`), further up
+// while something else matches first; null when nothing short of 200 characters finds it. It
+// only ever writes letters, digits, `_`, `-` and its own punctuation, whatever the page named
+// things.
 const WHERE = `(el) => {
   const parts = [];
   for (let n = el; n && n.nodeType === 1 && parts.length < 12; n = n.parentElement) {
@@ -124,8 +125,9 @@ const WHERE = `(el) => {
     parts.unshift(s);
     const all = parts.join(" > ");
     if (all.length > 200) return null;
-    if (document.querySelector(all) === el) return all;
-    if (id || n.localName === "body") return null;
+    const top = id || n.localName === "body";
+    if ((top || parts.length >= 4) && document.querySelector(all) === el) return all;
+    if (top) return null;
   }
   return null;
 }`;
