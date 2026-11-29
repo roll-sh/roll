@@ -690,6 +690,8 @@ impl Store {
         // Whose the cluster is (its owner, or the cluster itself without one): claims are fair
         // between them.
         db.add_column("search_alert_deliveries", "tenant", "TEXT")?;
+        // When each tenant's delivery was last claimed: the one served longest ago goes next.
+        db.ensure_schema("CREATE TABLE IF NOT EXISTS search_alert_tenants (tenant TEXT PRIMARY KEY, served_at INTEGER NOT NULL)")?;
         db.ensure_schema("CREATE INDEX IF NOT EXISTS search_alert_deliveries_rule ON search_alert_deliveries (rule_id, created_at)")?;
         // Browser keys' usage, in the metrics' rings (`record_browser_usage`).
         db.ensure_schema(

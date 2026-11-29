@@ -977,24 +977,28 @@ fn tenant_of(c: &SearchCluster) -> String {
 /// clock (one clock for every node): a row is due while pending and its `next_at` passed, which
 /// a claim moves on, so no two workers hold one at once. Fair across tenants: a tenant's rows in
 /// flight (claimed by any worker, not lapsed) and the ones taken here are at most
-/// [`PER_TENANT`], and the tenants with the fewest in flight go first (round robin), each its
-/// oldest first: a tenant with a backlog, or receivers that never answer, holds at most its
-/// share of the sends however busy the worker is.
+/// [`PER_TENANT`]; the tenants with the fewest in flight go first, and among them the one served
+/// longest ago (round robin, `search_alert_tenants`), each its oldest row first. So a tenant
+/// with a backlog, or receivers that never answer, holds at most its share of the sends however
+/// busy the worker is, and however many tenants it spreads over, another's row waits one turn.
 pub(crate) fn claim_deliveries(db: &code_sql::Db, claim: &str, claim_ms: i64, limit: i64) -> code_sql::Result<Vec<Due>> {
     let now = db.now_ms()?;
     let claim = claim.to_string();
     db.write(move |x| {
-        let due: Vec<(Due, i64)> = x.query(
-            "SELECT d.id, d.rule_id, d.target, d.payload, d.attempts, d.next_at FROM \
+        // In flight: claimed and not lapsed, pending or superseded while its send runs.
+        let due: Vec<(Due, i64, String)> = x.query(
+            "SELECT d.id, d.rule_id, d.target, d.payload, d.attempts, d.next_at, d.t FROM \
              (SELECT id, rule_id, target, payload, attempts, next_at, COALESCE(tenant, cluster_id) AS t, ROW_NUMBER() OVER (PARTITION BY COALESCE(tenant, cluster_id) ORDER BY next_at, id) AS rn FROM search_alert_deliveries WHERE status = 'pending' AND next_at <= ?1) d \
-             LEFT JOIN (SELECT COALESCE(tenant, cluster_id) AS t, COUNT(*) AS n FROM search_alert_deliveries WHERE claim IS NOT NULL AND next_at > ?1 GROUP BY COALESCE(tenant, cluster_id)) f ON f.t = d.t \
-             WHERE d.rn + COALESCE(f.n, 0) <= ?3 ORDER BY d.rn + COALESCE(f.n, 0), d.next_at, d.id LIMIT ?2",
+             LEFT JOIN (SELECT COALESCE(tenant, cluster_id) AS t, COUNT(*) AS n FROM search_alert_deliveries WHERE status IN ('pending', 'superseded') AND next_at > ?1 AND claim IS NOT NULL GROUP BY COALESCE(tenant, cluster_id)) f ON f.t = d.t \
+             LEFT JOIN search_alert_tenants s ON s.tenant = d.t \
+             WHERE d.rn + COALESCE(f.n, 0) <= ?3 ORDER BY d.rn + COALESCE(f.n, 0), COALESCE(s.served_at, 0), d.next_at, d.id LIMIT ?2",
             params![now, limit, PER_TENANT],
-            |r| Ok((Due { id: r.get(0)?, rule: r.get(1)?, target: r.get(2)?, payload: r.get(3)?, attempts: r.get(4)? }, r.get(5)?)),
+            |r| Ok((Due { id: r.get(0)?, rule: r.get(1)?, target: r.get(2)?, payload: r.get(3)?, attempts: r.get(4)? }, r.get(5)?, r.get(6)?)),
         )?;
         let mut mine = Vec::new();
-        for (d, at) in due {
+        for (d, at, tenant) in due {
             if x.execute("UPDATE search_alert_deliveries SET next_at = ?1, claim = ?2 WHERE id = ?3 AND next_at = ?4 AND status = 'pending'", params![now + claim_ms, claim, d.id, at])? == 1 {
+                x.execute("INSERT INTO search_alert_tenants (tenant, served_at) VALUES (?1, ?2) ON CONFLICT (tenant) DO UPDATE SET served_at = excluded.served_at", params![tenant, now])?;
                 mine.push(d);
             }
         }
