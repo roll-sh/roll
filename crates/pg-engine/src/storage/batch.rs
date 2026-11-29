@@ -46,6 +46,11 @@ pub trait KeyWords: Send + Sync {
     /// Each key's bytes after its first 8 as a big-endian number in a word's high bytes,
     /// ascending and distinct.
     fn words(&self) -> &[u128];
+    /// `n` rows of other keys a scan passed over for its reader (`LazyRows::report_passed`):
+    /// kept by a set whose scan counts the rows it reads.
+    fn passed(&self, n: u64) {
+        let _ = n;
+    }
 }
 
 /// A reader's wanted keys (`LazyRows::want`) and the first of their words not below the last
@@ -178,6 +183,18 @@ impl LazyRows {
     /// as read.
     pub fn take_passed(&mut self) -> u64 {
         std::mem::take(&mut self.passed)
+    }
+
+    /// `take_passed`, told to the wanted keys' set (`KeyWords::passed`): a reader whose scan's
+    /// rows read are counted where the set is read at the scan's end.
+    pub fn report_passed(&mut self) -> u64 {
+        let n = std::mem::take(&mut self.passed);
+        if n > 0
+            && let Some(w) = &self.want
+        {
+            w.keys.passed(n);
+        }
+        n
     }
 
     /// The runs of rows left unmade, in order.
