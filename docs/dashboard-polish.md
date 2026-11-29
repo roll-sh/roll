@@ -262,9 +262,16 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Tablet width (820 px):** a contact sheet of every page between the phone's list layouts and
-   the desktop's, dark and light. That's the width where the sidebar collapses to the drawer and
-   tabs switch to selects; check nothing is cramped or doubled there.
+1. **roll's own error and not-found surfaces** (the user, 2026-11-29: a deploy showed TanStack's
+   bare "Something went wrong!" with a raw red box). A root `defaultErrorComponent`, boundaries
+   that keep the sidebar and header, calm copy with Retry and Reload, the Horizon mark in its
+   `error` state, details behind a disclosure. The fallback after the deploy thread's one
+   automatic reload on `vite:preloadError`.
+
+Looked at and fixed at tablet width (820 px and 1024 px, every page): the project's header cut off
+Add and the gear. The six project tabs and the header's buttons only fit side by side from 1280
+px, so the tabs are one select below `xl` (it was `md`). "Find a key" wrapped onto two lines; it's
+an icon below `xl` now, kept on one line.
 
 Looked at and fixed at phone width (390 px, every page, dark): MCP and access → New token opened
 scrolled to its Name field, its `autoFocus` hid the heading and "What it may do" (at 1280 px too).
