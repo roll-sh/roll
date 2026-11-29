@@ -1,0 +1,165 @@
+> CREATE TABLE a354_t (id int PRIMARY KEY, k int, d date, v numeric(10,2), s text)
+-- CREATE TABLE
+
+> INSERT INTO a354_t SELECT g, g % 23, date '2024-01-01' + (g % 400), (g % 97) / 4.0, CASE WHEN g % 9 = 0 THEN NULL ELSE repeat(chr(97 + g % 26), 1 + g % 40) END FROM generate_series(1, 3000) g
+-- INSERT 0 3000
+
+> CREATE INDEX a354_t_k ON a354_t (k)
+-- CREATE INDEX
+
+> CREATE INDEX a354_t_d ON a354_t (d)
+-- CREATE INDEX
+
+> CREATE INDEX a354_t_h ON a354_t USING hash (v)
+-- CREATE INDEX
+
+> CREATE TABLE a354_n (k int, name text)
+-- CREATE TABLE
+
+> INSERT INTO a354_n VALUES (3, 'three'), (7, 'seven'), (11, 'eleven'), (40, 'none'), (NULL, 'null')
+-- INSERT 0 5
+
+> ANALYZE a354_t
+-- ANALYZE
+
+> ANALYZE a354_n
+-- ANALYZE
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_indexscan = off
+-- SET
+
+> SET enable_indexonlyscan = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*), sum(v), min(s), max(id) FROM a354_t WHERE k = 7
+QUERY PLAN:text
+Aggregate
+  ->  Bitmap Heap Scan on a354_t
+        Recheck Cond: (k = 7)
+        ->  Bitmap Index Scan on a354_t_k
+              Index Cond: (k = 7)
+-- EXPLAIN
+
+> SELECT count(*), sum(v), min(s), max(id) FROM a354_t WHERE k = 7
+count:int8 | sum:numeric | min:text | max:int4
+131 | 1563.50 | aaaaaaaaaaaaa | 2997
+-- SELECT 1
+
+> SELECT id, k, d, v, left(s, 5) FROM a354_t WHERE k = 11 AND v > 20 AND s LIKE 'c%' ORDER BY id
+id:int4 | k:int4 | d:date | v:numeric | left:text
+678 | 11 | 2024-10-05 | 24.00 | ccccc
+-- SELECT 1
+
+> SELECT id, s FROM a354_t WHERE k IN (3, 5) AND id % 50 = 0 ORDER BY id LIMIT 7
+id:int4 | s:text
+350 | mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
+900 | NULL
+1500 | sssssssssssssssssssss
+2050 | wwwwwwwwwww
+2650 | yyyyyyyyyyy
+-- SELECT 5
+
+> SELECT count(*), min(d), max(d) FROM a354_t WHERE d >= timestamp '2024-03-01 00:00:01' AND d < timestamp '2024-03-10 12:00'
+count:int8 | min:date | max:date
+72 | 2024-03-02 | 2024-03-10
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a354_t WHERE v = 12.25
+count:int8 | sum:int8
+31 | 46624
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a354_t WHERE k = 7 AND d BETWEEN '2024-02-01' AND '2024-06-30'
+count:int8 | sum:int8
+52 | 79852
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a354_t WHERE k = 7 OR d = '2024-05-05' OR v = 12.25
+count:int8 | sum:int8
+169 | 254567
+-- SELECT 1
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SELECT n.name, count(t.id), sum(t.v) FROM a354_n n LEFT JOIN a354_t t ON t.k = n.k GROUP BY n.name ORDER BY n.name
+name:text | count:int8 | sum:numeric
+eleven | 130 | 1550.50
+none | 0 | NULL
+null | 0 | NULL
+seven | 131 | 1563.50
+three | 131 | 1578.00
+-- SELECT 5
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> BEGIN
+-- BEGIN
+
+> UPDATE a354_t SET k = 7, v = v + 1000 WHERE id IN (1, 2, 3)
+-- UPDATE 3
+
+> DELETE FROM a354_t WHERE k = 7 AND id % 230 = 7
+-- DELETE 14
+
+> INSERT INTO a354_t VALUES (3001, 7, '2024-07-07', 0.5, 'new')
+-- INSERT 0 1
+
+> SELECT count(*), sum(v), max(id) FROM a354_t WHERE k = 7
+count:int8 | sum:numeric | max:int4
+121 | 4401.00 | 3001
+-- SELECT 1
+
+> SELECT id, v FROM a354_t WHERE k = 7 AND id < 60 ORDER BY id FOR UPDATE
+id:int4 | v:numeric
+1 | 1000.25
+2 | 1000.50
+3 | 1000.75
+30 | 7.50
+53 | 13.25
+-- SELECT 5
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT count(*), sum(v), max(id) FROM a354_t WHERE k = 7
+count:int8 | sum:numeric | max:int4
+131 | 1563.50 | 2997
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> CREATE TEMP TABLE a354_before AS SELECT i.idx_scan AS scans, i.idx_tup_read AS reads, t.idx_tup_fetch AS fetched, t.seq_scan AS seqs FROM pg_stat_user_indexes i, pg_stat_user_tables t WHERE i.indexrelname = 'a354_t_k' AND t.relname = 'a354_t'
+-- SELECT 1
+
+> SELECT count(*) FROM a354_t WHERE k = 3 AND v > 10
+count:int8
+76
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT i.idx_scan - b.scans AS scans, i.idx_tup_read - b.reads AS reads, t.idx_tup_fetch - b.fetched AS fetched, t.seq_scan - b.seqs AS seqs FROM pg_stat_user_indexes i, pg_stat_user_tables t, a354_before b WHERE i.indexrelname = 'a354_t_k' AND t.relname = 'a354_t'
+scans:int8 | reads:int8 | fetched:int8 | seqs:int8
+1 | 131 | 131 | 0
+-- SELECT 1
+
+> DROP TABLE a354_t, a354_n
+-- DROP TABLE
+
