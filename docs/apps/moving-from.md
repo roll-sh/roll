@@ -15,9 +15,10 @@ file"](README.md#a-project-in-one-file) for `roll.toml` and
    you start".
 2. Open a checkout of the app's repository. Every command below runs there.
 3. Sign in to the old platform's own CLI the way you already do. rolld never reads the old
-   platform: you export from it on your machine. For Heroku, the `roll` CLI can also read the
-   running app with your Heroku token, which stays on your machine. See ["From the running
-   app"](#from-the-running-app).
+   platform: you export from it on your machine. For Heroku and Render, the `roll` CLI can also
+   read what runs there with your token for that platform, which stays on your machine. See
+   ["From the running app"](#from-the-running-app) for Heroku and ["From the running
+   service"](#from-the-running-service) for Render.
 
 Every move has the same four parts:
 
@@ -30,7 +31,7 @@ Every move has the same four parts:
 4. **The platform's own variables.** Code that reads `HEROKU_APP_NAME` or `VERCEL_URL` reads a
    `ROLL_*` variable instead. Each platform's section has the table.
 
-Only Heroku's import reads a running app; the others read files. `roll apps import` moves no data. A database that the import declares is a new, empty roll
+Only Heroku's and Render's imports can read what runs; the others read files. `roll apps import` moves no data. A database that the import declares is a new, empty roll
 database. Move its rows with the database's own tools (for Postgres, `pg_dump` and `pg_restore`)
 before you change the DNS records.
 
@@ -430,7 +431,145 @@ Not carried over, and said in a note:
 - `disk`, `domains`, `scaling`, `autoDeploy` and `buildFilter`. Set each in the service's
   settings.
 
-To export the variables, copy each service's values from its **Environment** page in Render's
+### From the running service
+
+`roll apps import --from render` reads the services that run on Render instead of `render.yaml`.
+It reads what a Blueprint leaves to the dashboard: the instance type, the disk, the custom
+domains, and the variables with their env groups.
+
+The `roll` CLI calls Render's API from your machine. Your Render API key is sent to
+`api.render.com` only. It never reaches rolld, and it is never printed.
+
+1. Make an API key in Render's dashboard, under **Account Settings**, then **API Keys**. Give it
+   to the CLI in `RENDER_API_KEY`. The CLI reads the key from there only:
+
+   ```sh
+   export RENDER_API_KEY=<key>
+   ```
+
+   A Render API key reads and changes everything that your account can. The import only reads.
+   Revoke the key on the same page when the move is done.
+
+2. Choose what to read. Render has no single app: a workspace has projects, a project has
+   environments, and the services are in them.
+
+   - One service, by its name or its id (`srv-…`, the last part of its dashboard URL):
+
+     ```sh
+     roll apps import --from render --service <name>
+     ```
+
+   - Every service of one environment of a project:
+
+     ```sh
+     roll apps import --from render --project <project> --environment production
+     ```
+
+   The command prints what the import makes of them. Nothing is written. If two services have
+   the name, the command lists both with their ids and stops: name the id instead. `--project`
+   and `--environment` take an id too (`prj-…`, `evm-…`).
+
+3. Write the entries to `./roll.toml` and the variables to a file:
+
+   ```sh
+   roll apps import --from render --service <name> --write --vars-out old.env
+   ```
+
+   `old.env` is a new file that only you can read (mode 0600). If the file exists, the command
+   stops. `--force` replaces the file. For several services, each one gets a file of its own,
+   with the service's name before the extension: `old.api.env` and `old.jobs.env`.
+
+4. Set the variables on each service, as the command's last lines show, then delete the files:
+
+   ```sh
+   roll apps vars --from-file old.env -s <name>
+   rm old.env
+   ```
+
+| On Render | In roll.toml |
+| --- | --- |
+| a web service | a web service |
+| a private service | a web service with `run.public = false` |
+| a background worker | a worker |
+| a cron job | a service of type `cron` with its `schedule` |
+| a static site | a web service. A note has its build command and its publish directory |
+| the root directory | `root` |
+| an image-backed service's image | `image` |
+| the start command, or the Docker command | `start` |
+| a Dockerfile path other than `./Dockerfile` | `build.dockerfile` |
+| the pre-deploy command | `run.pre_deploy` |
+| the health check path | `run.health_path` |
+| the instance type | `run.memory_mb` and `run.cpu`, from the table below |
+| the instance count | `run.min_instances`, and `run.max_instances` when it is over 3. A Free instance sleeps when idle, so its service keeps no instance |
+| autoscaling | `run.min_instances` and `run.max_instances`, and for a web service `run.cpu_target` and `run.memory_target` |
+| the disk | `run.volume`, with the same mount path and size |
+| the shutdown delay, when it is not 30 seconds | `run.drain_s` |
+| a Postgres or Key Value instance that a variable of the service connects to | a roll Postgres or Redis database with the instance's name, linked from that service |
+
+| Instance type | `run.memory_mb` | `run.cpu` |
+| --- | --- | --- |
+| Free | 512 | 0.25 |
+| Starter | 512 | 0.5 |
+| Starter Plus | 1024 | 1 |
+| Standard | 2048 | 1 |
+| Standard Plus | 3072 | 1.5 |
+| Pro | 4096 | 2 |
+| Pro Plus | 8192 | 4 |
+| Pro Max | 16384 | 4 |
+| Pro Ultra | 16384 | 8 |
+| a sized type, `<n>c-<m>g` | `<m>` GB | `<n>` |
+
+A roll instance has at most 16384 MB and 8 vCPU. A larger instance type gets the most, and a
+note says so. A type that roll does not know, such as a custom one, gets a new service's size,
+and a note names it.
+
+A volume is new and empty. The files on Render's disk do not move: copy them over before you
+change the DNS records. One instance writes a volume, so a service with a disk gets no instance
+count. A disk over 500 GB becomes a volume of 500 GB, and the note says so.
+
+Not carried over, and said in a note:
+
+- **The build command.** roll detects the build, and `build` in `roll.toml` `[app]` sets one.
+- **Each custom domain.** The note has the `roll domains add` command for it. A name and its
+  `www` pair are one command, with `--www`. See ["Move a domain"](#move-a-domain).
+- **A secret file.** Keep it as a file: `roll apps vars --as-file NAME=/etc/secrets/<file>`. The
+  import reads its name and never its content.
+- **A Postgres or Key Value instance of the environment that no variable connects to.** Declare a
+  `[databases.<name>]` for it if a service needs it.
+- **A registry credential, a build filter, an IP allow list and the region.**
+- **A suspended service.** It is declared. Take it out of `roll.toml` to leave it stopped.
+- **Services from more than one repository.** `root` is a folder of this checkout. Run `roll up`
+  for each service in its own repository's checkout.
+
+The variables never go in `roll.toml` and are never printed. The import reads them to find the
+databases that each service uses. Only `--vars-out` writes them. A service's file has its own
+variables and the variables of each env group that is linked to it. Where a name is set twice,
+the service's own value wins, and a note names the variable.
+
+An env group that several services share goes into the file of each one. To keep one copy
+instead, put those values in the project's roll secrets: every service of the project gets them.
+See [Getting started with roll secrets](../secrets/getting-started.md).
+
+`--vars-out` leaves these out of the file, and a note names each one:
+
+- **A connection to a Render database.** A variable whose value names a Render Postgres or Key
+  Value instance of the workspace, as a connection string or as a host, is left out: the roll
+  database's link sets the URL. The password, user and database name are not recognised if they
+  are variables of their own. Take them out by hand.
+- **Render's own variables**: `PORT` and every `RENDER_*`. The note has the `ROLL_*` variable to
+  read instead, from the table below.
+
+If Render refuses the key, the command says what to check:
+
+| Render answers | Check |
+| --- | --- |
+| 401 | the key: **Account Settings**, then **API Keys** lists the keys and makes a new one |
+| 403 | that the key's account is a member of the workspace that owns the service |
+| 404 | the id, and the workspace that the key's account is in |
+
+### The variables by hand
+
+Without `--vars-out`, copy each service's values from its **Environment** page in Render's
 dashboard into a `.env` file. For a secret file, keep the variable as a file:
 `roll apps vars --as-file NAME=/etc/secrets/key.json`.
 
