@@ -344,6 +344,7 @@ dependencies = [
  "roll-workspace",
  "rustls-native-certs",
  "s3-image",
+ "s3-proto",
  "serde",
  "serde_json",
  "sha2 0.10.9",

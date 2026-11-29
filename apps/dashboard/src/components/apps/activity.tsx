@@ -25,6 +25,11 @@ export function describe(e: AppEvent): string {
       return `added ${String(d.hostname)}${where}`;
     case "audit.domain.removed":
       return `removed ${String(d.hostname)}${where}`;
+    case "audit.domain.configured": {
+      const at = { cloudflare: "Cloudflare", route53: "Route 53", clouddns: "Cloud DNS", digitalocean: "DigitalOcean" }[String(d.provider)] ?? String(d.provider);
+      if (d.result === "written") return `wrote ${String(d.hostname)}'s records at ${at}${d.replace ? ", in place of its addresses" : ""}`;
+      return d.result === "blocked" ? `asked ${at} for ${String(d.hostname)}'s records: its addresses are in the CNAME's way` : `asked ${at} for ${String(d.hostname)}'s records, which failed`;
+    }
     case "audit.domain.redirect":
       return d.redirect_to ? `redirected ${String(d.hostname)} to ${String(d.redirect_to)}` : `stopped redirecting ${String(d.hostname)}`;
     case "audit.domain.port":

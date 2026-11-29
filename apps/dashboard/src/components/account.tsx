@@ -6,6 +6,7 @@ import { Link } from "./link";
 import { GitHubMark, GoogleMark } from "./agents/brand-icons";
 import { SsoSection } from "./account-sso";
 import { AppShell } from "./app-shell";
+import { Connecting } from "./ui";
 
 const card = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
 const btn = "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
@@ -28,15 +29,40 @@ function Section({ title, lead, children, id }: { title: string; lead?: string; 
 export function AccountPage() {
   const session = useSession();
   const [user, setUser] = useState<User | null>(null);
-  const reload = useCallback(() => accountsApi.me().then(setUser, () => setUser(null)), []);
+  const [failed, setFailed] = useState<string | null>(null);
+  const reload = useCallback(
+    () =>
+      accountsApi.me().then(
+        (u) => {
+          setFailed(null);
+          setUser(u);
+        },
+        (e: unknown) => {
+          setUser(null);
+          setFailed(e instanceof Error ? e.message : String(e));
+        },
+      ),
+    [],
+  );
   useEffect(() => {
     if (session.status === "signed_in") void reload();
   }, [session.status, reload]);
 
   return (
     <AppShell crumb="Account">
-      {session.status !== "signed_in" ? (
-        <p className="text-[13px] text-muted">{session.status === "loading" ? "" : "Sign in with your account (not an admin token) to manage it."}</p>
+      {session.status === "signed_in" && !user && failed ? (
+        <div className="mx-auto max-w-3xl text-[13px] text-muted">
+          <p>Your account didn&apos;t load: {failed}</p>
+          <button type="button" onClick={() => void reload()} className="mt-3 rounded-lg border border-line-2 px-2.5 py-1.5 text-[12px] text-fg transition-colors hover:bg-fg/[0.04]">
+            Try again
+          </button>
+        </div>
+      ) : session.status === "loading" || (session.status === "signed_in" && !user) ? (
+        <div className="mx-auto max-w-3xl">
+          <Connecting shape="rows" rows={4} />
+        </div>
+      ) : session.status !== "signed_in" ? (
+        <p className="text-[13px] text-muted">Sign in with your account (not an admin token) to manage it.</p>
       ) : !user ? null : (
         <div className="mx-auto max-w-3xl space-y-10">
           <Profile user={user} onChange={setUser} />

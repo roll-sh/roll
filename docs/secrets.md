@@ -3490,8 +3490,11 @@ it, and leaves out dynamic keys and what doesn't resolve instead of failing the 
   - A product's one-off use for a person's request (`Secrets::use_once`: roll apps writing a
     domain's records) reads it only when an admin of its folder opted it in for that one use,
     with the tag `use-<product>-<use>` (`roll secrets allow-use apps.dns CF_TOKEN` tags it
-    `use-apps-dns`), and only for the product's fixed host ("Other roll products"). A writer
-    can't add or remove a `use-…` tag, and a promote leaves the target's as they are.
+    `use-apps-dns`), and only for the product's fixed host ("Other roll products"). A use is
+    one host: roll apps' DigitalOcean token has its own, `apps.dnsdigitalocean`
+    (`use-apps-dnsdigitalocean`), so a key opted in for Cloudflare's API is never sent to
+    DigitalOcean's. A writer can't add or remove a `use-…` tag, and a promote leaves the
+    target's as they are.
 - Nothing tests a guess against it either: no fingerprint, weakness or typed-key misfit shows for
   it, comparing environments says `hidden`, a local file's diff skips it, and the leak scan
   (`POST …/leaks`) doesn't match it. roll code's own scans of pushed code still do: a sensitive
@@ -3559,7 +3562,7 @@ roll secrets get     KEY [--raw]
 roll secrets totp    KEY [--wait]                               # a TOTP key's current code and the seconds left
 roll secrets set     KEY=VALUE… | KEY (value from stdin) [--comment] [--tag]
 roll secrets rm      KEY…
-roll secrets allow-use apps.dns KEY… [--off]                   # a sensitive key for one of roll's uses (the folder's admin only)
+roll secrets allow-use apps.dns KEY… [--off]                   # a sensitive key for one of roll's uses (the folder's admin only): apps.dns (Cloudflare), apps.dnsdigitalocean
 roll secrets import  .env [--overwrite]                         # one change (.env or JSON)
 roll secrets edit                                               # the folder in $EDITOR, one change
 roll secrets set     KEY --generate 48                          # a random value made locally
@@ -5196,7 +5199,7 @@ Agent's templates do).
     The checks `bind_ref` makes, as the caller now: the one project that holds and stands for the
     resource, reveal on the folder, no protected environment for an untrusted copy, and no
     untrusted caller. `to` is the one host the product sends the value to, fixed in its code
-    (roll apps' `roll_edge::acme::Cloudflare::API`).
+    (roll apps' `roll_edge::acme::Cloudflare::API`, and `apps_control::dns::DigitalOcean::API`).
     - A sensitive key only by its owner's opt-in, as AWS resource policies and Vault's per-path
       policies let a secret's owner name its one consumer. Otherwise someone who may reveal the
       folder but not read the key would have roll act with it wherever it reaches (a DNS token
@@ -5204,7 +5207,11 @@ Agent's templates do).
     - The opt-in is for one named use: `use_id`, a fixed id the product passes, a constant next
       to its fixed host (`apps.dns`, `apps_control::integrations::DNS_USE`). A key is opted in by
       the tag `use-<product>-<use>` (`use-apps-dns`; `roll secrets allow-use apps.dns CF_TOKEN`,
-      `--off` to take it away). A tag rather than a field because tags already live in the
+      `--off` to take it away). A use id names one fixed host, never two: a product that sends
+      a value to another host passes another id, so an opt-in never reaches a host its admin
+      didn't name. roll apps' are `apps.dns` (a Cloudflare token, to Cloudflare's API) and
+      `apps.dnsdigitalocean` (`DNS_USE_DIGITALOCEAN`, `use-apps-dnsdigitalocean`: a DigitalOcean
+      token, to `https://api.digitalocean.com`). A tag rather than a field because tags already live in the
       key's versions: history, rollback, change requests and the dashboard carry it with no new
       field in the contract.
     - The opt-in is the key's, not its value's, as an AWS resource policy is the secret's

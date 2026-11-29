@@ -782,6 +782,16 @@ export interface Instance {
   in_flight: number;
 }
 
+/** Where a custom domain's records are written for the customer (`…/domains/{host}/configure`):
+ *  Cloudflare and DigitalOcean with their API token, a `roll://` reference; Route 53 and Cloud
+ *  DNS with no key (the role or the workload identity pool trusts roll's issuer). */
+export type DnsAt =
+  | { provider: "cloudflare"; cloudflare_token: string }
+  | { provider: "digitalocean"; digitalocean_token: string }
+  | { provider: "route53"; role_arn: string; hosted_zone_id: string }
+  | { provider: "clouddns"; workload_identity_provider: string; project: string; managed_zone: string; service_account?: string };
+export type DnsProvider = DnsAt["provider"];
+
 export interface Domain {
   hostname: string;
   kind: "roll" | "custom";
@@ -2092,7 +2102,7 @@ export const appsApi = {
   addDomain: (id: string, e: string, hostname: string) => call<Domain>("POST", `${env(id, e)}/domains`, { hostname }),
   verifyDomain: (id: string, e: string, host: string) => call<Domain>("POST", `${env(id, e)}/domains/${enc(host)}/verify`),
   claimDomain: (id: string, e: string, host: string) => call<{ claimed: false; txt: { name: string; value: string } } | { claimed: true; domain: Domain }>("POST", `${env(id, e)}/domains/${enc(host)}/claim`),
-  configureDomain: (id: string, e: string, host: string, cloudflareToken: string, replace = false) => call<Domain>("POST", `${env(id, e)}/domains/${enc(host)}/configure`, { cloudflare_token: cloudflareToken, ...(replace ? { replace: true } : {}) }),
+  configureDomain: (id: string, e: string, host: string, at: DnsAt, replace = false) => call<Domain>("POST", `${env(id, e)}/domains/${enc(host)}/configure`, { ...at, ...(replace ? { replace: true } : {}) }),
   removeDomain: (id: string, e: string, host: string) => call<null>("DELETE", `${env(id, e)}/domains/${enc(host)}`),
   redirectDomain: (id: string, e: string, host: string, to: string | null) => call<Domain>("PATCH", `${env(id, e)}/domains/${enc(host)}`, { redirect_to: to }),
   /** Send a custom domain to another of the app's ports (null: the service's own). */

@@ -76,7 +76,7 @@ export function SearchClusters() {
       {offline ? (
         <Offline />
       ) : clusters === null || info === null ? (
-        <Connecting />
+        <Connecting shape="list" />
       ) : clusters.length === 0 ? (
         !creating && (
           <EmptyPanel>
