@@ -408,6 +408,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let mut auth = auth::Auth::new(&args)?;
     let on = args.products()?;
     info!(products = %on, "starting");
+    cluster::cap_system_db(&args.code.cluster, on)?;
     let home = std::path::absolute(&args.home)?;
     // A sealed start: nothing runs until the deployment key's shares unseal this node (sealed.rs).
     let mut api_listener = None;
@@ -808,15 +809,19 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         access.on_leaked("rlk_", move |secret, _why| apps.revoke_leaked_hook(secret));
         let apps = a.apps.clone();
         access.on_leaked("rlr_", move |secret, _why| apps.revoke_leaked_address(secret));
+        // The tokens that name a service by its id hold its transfer to another owner.
+        a.apps.set_service_grants(std::sync::Arc::new(apps::AccessGrants(access.clone())));
     }
     // …and project invites' (`rlv_`).
     {
         let ws = workspace.clone();
         access.on_leaked("rlv_", move |secret, _why| ws.revoke_leaked_invite(secret));
     }
-    // …and previews' (`rlb_`).
+    // …and previews' deploy hooks (`rlb_`) and bypass secrets (`rpb_`).
     if let Some(e) = previews_engine.clone() {
-        access.on_leaked("rlb_", move |secret, _why| e.revoke_leaked_hook(secret));
+        let hooks = e.clone();
+        access.on_leaked("rlb_", move |secret, _why| hooks.revoke_leaked_hook(secret));
+        access.on_leaked("rpb_", move |secret, _why| e.revoke_leaked_bypass(secret));
     }
     // The audit log streamed to SIEMs (it needs ROLL_SECRET_KEY to keep each sink's secret).
     access::sinks(&access, args.secret_key().as_deref().map(String::as_str));

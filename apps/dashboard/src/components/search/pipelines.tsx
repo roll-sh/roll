@@ -22,7 +22,7 @@ import {
   type SimStep,
 } from "@/lib/search-pipelines";
 import { Field, Segmented } from "../redis/shared";
-import { btn, ErrorNote, input, Panel, primary } from "../ui";
+import { btn, Connecting, ErrorNote, input, Panel, primary } from "../ui";
 import { DeleteButton } from "./actions";
 import { JsonText } from "./json-view";
 import { consoleText, RequestPreview } from "./request-preview";
@@ -72,7 +72,7 @@ export function PipelinesTab({ cluster, onOpenConsole }: { cluster: SearchCluste
     );
   }, [cluster.id, load]);
 
-  if (!pipelines) return <p className="text-[13px] text-subtle"><span className="shimmer">Loading pipelines…</span></p>;
+  if (!pipelines) return <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading pipelines…" /></div>;
   const ids = Object.keys(pipelines).sort();
   const managed = (id: string) => (pipelines[id]._meta as { managed?: boolean } | undefined)?.managed === true;
   const own = ids.filter((id) => !managed(id));

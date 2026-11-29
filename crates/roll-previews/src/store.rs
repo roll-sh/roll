@@ -292,6 +292,15 @@ CREATE TABLE IF NOT EXISTS mail (
     raw TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS mail_by_preview ON mail (preview_id, at);
+CREATE TABLE IF NOT EXISTS replay_writes (
+    id TEXT PRIMARY KEY,
+    preview_id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    service TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sealed TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS replay_writes_by_preview ON replay_writes (preview_id, at);
 CREATE TABLE IF NOT EXISTS budget_alerts (
     project_id TEXT NOT NULL,
     month INTEGER NOT NULL,
@@ -699,6 +708,27 @@ struct ShotFacts {
 /// The most caught mail a preview keeps, in bytes (its messages as sent).
 pub const MAIL_BYTES: i64 = 10 << 20;
 
+/// The largest body a kept write has ([`Store::keep_write`]); a larger one isn't kept.
+pub const WRITE_BODY_MAX: usize = 64 << 10;
+/// How many writes a preview keeps, and their bodies' bytes in all (the oldest go first).
+const WRITES_KEPT: i64 = 20;
+const WRITES_BYTES: i64 = 256 << 10;
+
+/// A write a trusted preview's service took (`replay_writes`), as it's replayed: never its other
+/// headers (a visitor's cookies are their credentials), never the query.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct KeptWrite {
+    #[serde(default)]
+    pub at: i64,
+    #[serde(default)]
+    pub service: String,
+    pub method: String,
+    pub path: String,
+    pub content_type: Option<String>,
+    /// Base64 of the body.
+    pub body: String,
+}
+
 /// How many of a baseline's heads keep their screenshots (to compare changes at their merge base).
 pub const BASE_HISTORY: usize = 10;
 
@@ -872,6 +902,10 @@ const COLUMNS: &str = "id, project_id, slug, repo, change_id, branch, number, ti
 /// What a preview's sealed variables are bound to.
 /// What the screenshot links' key is sealed to.
 const SIGNING_AAD: &str = "preview-screenshot-links";
+
+fn write_aad(preview: &str, id: &str) -> String {
+    format!("preview-write:{preview}:{id}")
+}
 
 fn vars_aad(id: &str) -> String {
     format!("preview-vars:{id}")
@@ -1633,7 +1667,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -2893,13 +2927,28 @@ impl Store {
     }
 
     /// `by` resolved a note left on the preview's page (its review's id): the page stops listing
-    /// it. Resolving one already resolved changes nothing.
-    pub fn resolve_note(&self, preview: &str, review: &str, by: &str) -> Result<()> {
+    /// it. Resolving one already resolved changes nothing (`false`).
+    pub fn resolve_note(&self, preview: &str, review: &str, by: &str) -> Result<bool> {
         let now = self.now_ms()?;
         self.db.write(|c| {
-            c.execute("INSERT INTO resolved_notes (preview_id, review_id, by, at) VALUES (?, ?, ?, ?) ON CONFLICT (preview_id, review_id) DO NOTHING", params![preview, review, by, now])?;
-            Ok::<_, Error>(())
+            let n = c.execute("INSERT INTO resolved_notes (preview_id, review_id, by, at) VALUES (?, ?, ?, ?) ON CONFLICT (preview_id, review_id) DO NOTHING", params![preview, review, by, now])?;
+            Ok::<_, Error>(n > 0)
         })
+    }
+
+    /// The notes made work items that nobody has resolved, on a change's preview: (preview,
+    /// note, change, the item's number).
+    pub fn open_note_work(&self) -> Result<Vec<(String, String, String, u64)>> {
+        let rows: Vec<(String, String, String, i64)> = self.db.read(|c| {
+            c.query(
+                "SELECT w.preview_id, w.review_id, p.change_id, w.number FROM note_work w JOIN previews p ON p.id = w.preview_id \
+                 WHERE w.number > 0 AND p.change_id IS NOT NULL \
+                 AND NOT EXISTS (SELECT 1 FROM resolved_notes r WHERE r.preview_id = w.preview_id AND r.review_id = w.review_id) ORDER BY w.at",
+                params![],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+        })?;
+        Ok(rows.into_iter().map(|(p, n, c, num)| (p, n, c, num as u64)).collect())
     }
 
     /// The notes resolved on a preview's page (their reviews' ids).
@@ -2976,6 +3025,53 @@ impl Store {
             }
             Ok::<_, Error>(())
         })
+    }
+
+    /// A write `preview`'s service took, kept sealed with the deployment key, bound to its preview
+    /// and row: its last [`WRITES_KEPT`], [`WRITES_BYTES`] of bodies in all (the oldest go first).
+    /// Nothing is kept without the key, or for a body over [`WRITE_BODY_MAX`].
+    pub fn keep_write(&self, preview: &str, w: &KeptWrite) -> Result<()> {
+        use base64::Engine as _;
+        let Some(sealer) = self.sealer.get() else { return Ok(()) };
+        let size = base64::engine::general_purpose::STANDARD.decode(&w.body).map(|b| b.len()).unwrap_or(usize::MAX);
+        if size > WRITE_BODY_MAX {
+            return Ok(());
+        }
+        let now = self.now_ms()?;
+        let id = format!("wr_{}", &new_token()[..16]);
+        let plain = serde_json::to_string(&KeptWrite { at: 0, service: String::new(), ..w.clone() }).map_err(|e| Error::Internal(e.to_string()))?;
+        let sealed = sealer.seal(&write_aad(preview, &id), &plain);
+        self.db.write(|c| {
+            c.execute("INSERT INTO replay_writes (id, preview_id, at, service, size, sealed) VALUES (?, ?, ?, ?, ?, ?)", params![id, preview, now, w.service, size as i64, sealed])?;
+            let kept: Vec<(String, i64)> = c.query("SELECT id, size FROM replay_writes WHERE preview_id = ? ORDER BY at DESC, id DESC", [preview], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let (mut n, mut total) = (0i64, 0i64);
+            for (wid, size) in kept {
+                n += 1;
+                total += size;
+                if n > WRITES_KEPT || total > WRITES_BYTES {
+                    c.execute("DELETE FROM replay_writes WHERE id = ?", [wid.as_str()])?;
+                }
+            }
+            Ok::<_, Error>(())
+        })
+    }
+
+    /// The writes `preview` kept, oldest first (one that doesn't open with this key is left out).
+    pub fn kept_writes(&self, preview: &str) -> Result<Vec<KeptWrite>> {
+        let rows: Vec<(String, i64, String, String)> = self.db.read(|c| c.query("SELECT id, at, service, sealed FROM replay_writes WHERE preview_id = ? ORDER BY at, id", [preview], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))?;
+        let Some(sealer) = self.sealer.get() else { return Ok(Vec::new()) };
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, at, service, sealed)| {
+                let w: KeptWrite = serde_json::from_str(&sealer.open(&write_aad(preview, &id), &sealed)?).ok()?;
+                Some(KeptWrite { at, service, ..w })
+            })
+            .collect())
+    }
+
+    /// Every write `preview` kept, gone (`replay_writes` turned off).
+    pub fn drop_writes(&self, preview: &str) -> Result<()> {
+        self.db.write(|c| c.execute("DELETE FROM replay_writes WHERE preview_id = ?", [preview]).map(drop).map_err(Error::from))
     }
 
     /// The preview's caught mail, newest first (without the messages).
@@ -3152,9 +3248,10 @@ impl Store {
     }
 
     /// A new bypass secret for `project`'s private previews (replacing any): returned once,
-    /// kept only as its SHA-256.
+    /// kept only as its SHA-256 (`rpb_…`, a roll secret leak scanning finds; one made before
+    /// checksums still works until rotated).
     pub fn rotate_bypass(&self, project: &str) -> Result<(String, i64)> {
-        let secret = format!("rpb_{}", new_token());
+        let secret = roll_auth::credentials::new_secret("rpb_");
         let (hash, now) = (bypass_hash(&secret), self.now_ms()?);
         self.db.write(|c| {
             c.execute(
@@ -3164,6 +3261,16 @@ impl Store {
             Ok::<_, Error>(())
         })?;
         Ok((secret, now))
+    }
+
+    /// Deletes the bypass secret this is, if it's a live one: the project whose it was.
+    pub fn delete_bypass_by_secret(&self, secret: &str) -> Result<Option<String>> {
+        let hash = bypass_hash(secret);
+        self.db.write(|c| {
+            let Some(project) = c.query_row("SELECT project_id FROM bypass WHERE hash = ?", [hash.as_str()], |r| r.get::<_, String>(0)).optional()? else { return Ok(None) };
+            c.execute("DELETE FROM bypass WHERE project_id = ? AND hash = ?", [project.as_str(), hash.as_str()])?;
+            Ok::<_, Error>(Some(project))
+        })
     }
 
     pub fn delete_bypass(&self, project: &str) -> Result<()> {
@@ -3337,6 +3444,12 @@ impl Store {
         })?)
     }
 
+    /// A preview's earlier pushes it no longer keeps (the latest [`GONE_KEPT`]), newest first:
+    /// each one's host (`apps:…` for a roll apps build), service, revision and when it went.
+    pub fn gone_pushes(&self, id: &str) -> Result<Vec<(String, String, String, i64)>> {
+        Ok(self.db.read(|c| c.query("SELECT host, service, revision, at FROM gone_pushes WHERE preview_id = ? ORDER BY at DESC, host", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))?)
+    }
+
     /// [`Store::gone_push`] under a project's own preview domain (`base`): only that project's.
     pub fn gone_domain_push(&self, label: &str, base: &str) -> Result<Option<GonePush>> {
         let Some(project) = self.db.read(|c| c.query_row("SELECT project_id FROM project_domains WHERE base = ?", [base], |r| r.get::<_, String>(0)).optional())? else { return Ok(None) };
@@ -3348,8 +3461,10 @@ impl Store {
     /// The host a service (or an earlier push's, `<service>@<revision>`) answers on.
     pub fn service_host(&self, id: &str, name: &str) -> Result<Option<String>> {
         Ok(self.db.read(|c| match name.split_once('@') {
-            // Main's code on the preview's data (`web@main`): a host of its own no visitor reaches.
-            Some((svc, "main")) => c.query_row("SELECT host FROM services WHERE preview_id = ? AND name = ?", [id, svc], |r| r.get::<_, String>(0)).optional().map(|h| h.map(|h| format!("{}-main", crate::label_part(&h, 58)))),
+            // Main's code on the preview's data (`web@main`), and the service on a copy of it for
+            // a change's replayed writes (`web@replay-<change's preview>`): a host of its own no
+            // visitor reaches.
+            Some((svc, tag)) if crate::on_a_copy(tag) => c.query_row("SELECT host FROM services WHERE preview_id = ? AND name = ?", [id, svc], |r| r.get::<_, String>(0)).optional().map(|h| h.map(|h| format!("{}-{tag}", crate::label_part(&h, 62 - tag.len())))),
             Some((svc, rev)) => c.query_row("SELECT host FROM pinned WHERE preview_id = ? AND service = ? AND revision = ?", [id, svc, rev], |r| r.get(0)).optional(),
             None => c.query_row("SELECT host FROM services WHERE preview_id = ? AND name = ?", [id, name], |r| r.get(0)).optional(),
         })?)
@@ -4297,6 +4412,16 @@ impl Store {
             p
         });
         let earlier = earlier.collect();
+        // A roll apps build's (`apps:` host) is roll apps' to keep; one of a service the preview
+        // no longer runs has nothing to start in.
+        let gone = self
+            .gone_pushes(&r.id)?
+            .into_iter()
+            .map(|(host, service, revision, at)| {
+                let startable = r.trusted && r.desired != Desired::Deleted && !host.starts_with("apps:") && services.iter().any(|(s, _)| s.name == service);
+                crate::Gone { service, revision, at, startable }
+            })
+            .collect();
         Ok(Preview {
             id: r.id,
             project: r.project_id,
@@ -4345,6 +4470,7 @@ impl Store {
             goes_at,
             reported_by,
             earlier,
+            gone,
             browser_checks,
             browser_checks_rule: match settings.browser_checks {
                 crate::settings::BrowserChecksRule::Report => None,

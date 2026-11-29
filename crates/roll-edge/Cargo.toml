@@ -26,6 +26,8 @@ instant-acme.workspace = true
 ipnet.workspace = true
 pg-proxy.workspace = true
 pg-storage.workspace = true
+# RFC 2136 for DNS-01 (acme.rs: roll secrets' public certificates on self-hosted DNS).
+roll-dns-update.workspace = true
 rcgen.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
 ring.workspace = true

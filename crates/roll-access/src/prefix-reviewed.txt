@@ -44,6 +44,7 @@ GET /v1/apps/services/{id}/environments/{env}/app-metrics
 GET /v1/apps/services/{id}/environments/{env}/errors
 GET /v1/apps/services/{id}/environments/{env}/traces
 GET /v1/apps/services/{id}/environments/{env}/traces/{trace}
+GET /v1/apps/services/{id}/environments/{env}/profiles
 GET /v1/apps/services/{id}/environments/{env}/runs
 POST /v1/apps/services/{id}/environments/{env}/runs
 POST /v1/apps/services/{id}/environments/{env}/shell/sessions/{sh}/resize
@@ -188,7 +189,6 @@ DELETE /v1/previews/{id}/restore-points/{point}
 GET /v1/previews/{id}/notes
 POST /v1/previews/{id}/notes/{note}/resolve
 POST /v1/previews/{id}/notes/{note}/work
-POST /v1/previews/{id}/replay
 GET /v1/previews/{id}/notes/{note}/crop
 POST /v1/previews/{id}/notes/{note}/screen
 GET /v1/previews/{id}/logs
@@ -243,7 +243,6 @@ PUT /v1/secrets/projects/{project}/environments/{env}
 GET /v1/secrets/projects/{project}/environments/{env}/changes
 GET /v1/secrets/projects/{project}/environments/{env}/changes/{seq}
 GET /v1/secrets/projects/{project}/environments/{env}/deletion
-GET /v1/secrets/projects/{project}/environments/{env}/digest
 GET /v1/secrets/projects/{project}/environments/{env}/exports
 DELETE /v1/secrets/projects/{project}/environments/{env}/folders
 GET /v1/secrets/projects/{project}/environments/{env}/folders

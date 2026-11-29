@@ -6,7 +6,7 @@ Serverless infrastructure for everything.
 
 ```
 apps/
-  dashboard/        TanStack Start app — brand playground (/), dashboard (/dashboard, /dashboard/code, /dashboard/databases, /dashboard/streams, /dashboard/tasks, /dashboard/storage, /dashboard/nosql), public repo pages (/<owner>/<repo>)
+  dashboard/        TanStack Start app — marketing site (/, /products, /products/<product>, /brand), dashboard (/dashboard, /dashboard/code, /dashboard/databases, /dashboard/streams, /dashboard/tasks, /dashboard/storage, /dashboard/nosql), public repo pages (/<owner>/<repo>)
 packages/
   brand/            @roll/brand — logo geometry, animation engine, React components, SVG assets
   tasks/            @roll/tasks — TypeScript SDK: client, pull consumer, signature verification, workflows
@@ -500,6 +500,16 @@ What it does:
   - Flow and lifecycle: concurrency (keyed), throttle, rate limit, debounce, batching, idempotency,
     priority, `cancel_on`, start/finish timeouts, singleton, pause, cancel, rerun, wait for the result.
   - Lifecycle events: `roll/function.finished|failed|canceled`.
+- **The event log.** `GET /v1/tasks/events?after=<seq>&limit=<n>` reads every event in the order
+  it was stored, oldest first: `{ "events": [{ "seq", "at", …the event }], "next" }`.
+  - Read on from `next` each time and you see every event exactly once, lifecycle events included
+    ("a background job failed" is `roll/function.failed`). No event at or below a cursor you were
+    given turns up later, whichever node stored it, and nothing you were given is lost in a crash.
+  - `?latest=1` answers only the newest cursor, for a reader that starts from now. `wait=<s>` (up
+    to 15) holds a read until there is an event.
+  - An event keeps its number when it's stored again. Events from before the log existed aren't
+    in it; `GET /v1/tasks/events` without `after` still lists everything, newest first
+    (`name`, `cursor`, `limit`).
 - **Ops.**
   - Auth: an admin token plus API keys.
   - SSRF protection: private and link-local destinations are blocked, and the check runs again on

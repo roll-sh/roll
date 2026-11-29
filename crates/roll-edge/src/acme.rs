@@ -1,8 +1,8 @@
 //! Certificates from an ACME CA (Let's Encrypt), proven by a [`Solver`]:
 //!
 //! - DNS-01 (the edge's own wildcards): every name in an order gets an `_acme-challenge` TXT
-//!   record through a [`DnsProvider`] (Cloudflare's API in the cloud; [`Route53`] for roll secrets'
-//!   public certificates too).
+//!   record through a [`DnsProvider`] (Cloudflare's API in the cloud; [`Route53`] and [`Rfc2136`] for
+//!   roll secrets' public certificates too).
 //! - HTTP-01 (custom domains on a node alone): the key authorization goes into [`Http01`], which
 //!   the plain-HTTP listener answers `/.well-known/acme-challenge/<token>` from.
 //!
@@ -26,6 +26,7 @@ use tracing::{info, warn};
 
 mod route53;
 pub use route53::{AwsKeys, Route53};
+pub use roll_dns_update::Rfc2136;
 
 /// Publishes and removes DNS TXT records.
 pub trait DnsProvider: Send + Sync + 'static {
@@ -214,6 +215,21 @@ impl DnsProvider for Cloudflare {
             let _: CfId = self.call(self.http.delete(url), &format!("delete TXT {name}")).await?;
             Ok(())
         })
+    }
+}
+
+/// RFC 2136 with a TSIG key (BIND, Knot, PowerDNS): a record's id is its value, removed by value.
+impl DnsProvider for Rfc2136 {
+    fn create_txt<'a>(&'a self, name: &'a str, value: &'a str) -> BoxFuture<'a, anyhow::Result<String>> {
+        Box::pin(async move { self.add_txt(name, value).await.map(|()| value.to_string()) })
+    }
+
+    fn delete_txt<'a>(&'a self, name: &'a str, id: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(self.remove_txt(name, id))
+    }
+
+    fn settle(&self) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(Rfc2136::settle(self))
     }
 }
 

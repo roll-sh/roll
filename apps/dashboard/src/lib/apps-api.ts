@@ -237,6 +237,8 @@ export interface Run {
   rebuild_on_base?: boolean;
   /** A web service's page loaded before a deploy keeps talking to the deployment that served it, for a day (`x-deployment-id`, `?dpl=`, or the `__roll_dpl` cookie). */
   skew_protection?: boolean;
+  /** Continuous profiling: the language's profiler (Node, Python) built in and started with the instances, which push CPU and heap profiles to roll. */
+  profiling?: boolean;
   /** At max_instances with every instance at its concurrency, a request waits this long (1–60 s) for a slot, then gets a 429; unset, the least busy takes it past its concurrency. */
   queue_s?: number;
   /** A deploy whose image has a known vulnerability this severe or worse fails before it goes live (a rollback never does). */
@@ -303,6 +305,39 @@ export interface EnvironmentSummary {
 }
 
 /** A deleted service, kept stopped for a restore until `purge_at` (ms), then deleted for good. */
+/** A service offered to another owner's project (`…/transfer`), accepted there within a week. */
+export interface Transfer {
+  id: string;
+  service: string;
+  service_name: string;
+  from_project: string;
+  to_project: string;
+  by: string | null;
+  created_at: number;
+  expires_at: number;
+  state: "pending" | "accepted" | "cancelled" | "expired";
+  decided_by: string | null;
+  decided_at: number | null;
+  /** A pending one: where the service's code comes from, and the environments that would get the
+   *  receiving project's secrets once resumed there. */
+  offered?: { source: Source; environments: string[] };
+}
+
+/** What accepting a transfer did. Nothing of the old owner's is named: `dropped` and `left_out`
+ *  count their links and secrets; `domains` wait for their new TXT records; every environment
+ *  in `paused` stays stopped until it's resumed (a 503 until the accept has finished); `source`
+ *  is what it deploys from now (a Git URL's branch is no longer followed: `dropped` says so). */
+export interface TransferAccepted {
+  id: string;
+  project: string;
+  transfer: string;
+  dropped: string[];
+  left_out: string[];
+  domains: string[];
+  paused: string[];
+  source: Source;
+}
+
 export interface DeletedService {
   id: string;
   project: string;
@@ -780,6 +815,16 @@ export interface Instance {
   in_flight: number;
 }
 
+/** Where a custom domain's records are written for the customer (`…/domains/{host}/configure`):
+ *  Cloudflare and DigitalOcean with their API token, a `roll://` reference; Route 53 and Cloud
+ *  DNS with no key (the role or the workload identity pool trusts roll's issuer). */
+export type DnsAt =
+  | { provider: "cloudflare"; cloudflare_token: string }
+  | { provider: "digitalocean"; digitalocean_token: string }
+  | { provider: "route53"; role_arn: string; hosted_zone_id: string }
+  | { provider: "clouddns"; workload_identity_provider: string; project: string; managed_zone: string; service_account?: string };
+export type DnsProvider = DnsAt["provider"];
+
 export interface Domain {
   hostname: string;
   kind: "roll" | "custom";
@@ -991,6 +1036,8 @@ export interface Plan {
   next_cache?: boolean;
   /** Its Node build writes source maps: it starts with `--enable-source-maps`. */
   source_maps?: boolean;
+  /** The profiler the build added (`run.profiling`). */
+  profiler?: "node" | "python";
 }
 
 export interface RootCandidate {
@@ -1167,6 +1214,19 @@ export interface Link {
   indices?: string[];
   /** A search link's key: read, or append (create documents on exact names); none: read and write. */
   access?: "read" | "append";
+  /** A credential of its own, which {@link appsApi.rotateLink} replaces. */
+  rotates?: true;
+  /** Its earlier credentials (a rotation's) still waiting to be revoked: how many. */
+  revoking?: number;
+}
+
+/** A link's rotation: the redeploys it made, and the environments that keep the old credential until their next deploy. */
+export interface Rotation {
+  kind: LinkKind;
+  ref: string;
+  deployments: { environment: string; id: string; status: DeployStatus }[];
+  waiting: string[];
+  live: boolean;
 }
 
 /** `reference`: one of its own with `${{ … }}` in it, filled in at the deploy. */
@@ -1295,6 +1355,29 @@ export interface AppMetrics {
   step_minutes: number;
   series: AppSeries[];
   cut: boolean;
+}
+
+/** A merged profile's frame: its own value and its subtree's, callees largest first. */
+export interface ProfileFrame {
+  name: string;
+  self: number;
+  total: number;
+  children: ProfileFrame[];
+}
+export type ProfileType = "cpu" | "heap";
+/** The profiles an environment's instances pushed (`run.profiling`), merged: a flamegraph from `root` (at most 1,000 frames named, the rest of each frame's callees one `other`). CPU time is added up over them; heap is their average snapshot (one instance's memory in use). */
+export interface Profiles {
+  type: ProfileType;
+  /** CPU nanoseconds over the profiles merged, or bytes in use in their average snapshot. */
+  unit: "nanoseconds" | "bytes";
+  minutes: number;
+  deployment: string | null;
+  /** How many profiles it merged. */
+  profiles: number;
+  /** The deployments the window has profiles of (whichever one was asked for), each one's count. */
+  deployments: { deployment: string; profiles: number }[];
+  cut: boolean;
+  flamegraph: ProfileFrame;
 }
 
 /** A file `POST /v1/apps/import` reads: roll's own, Compose, or another platform's (Heroku's
@@ -1512,12 +1595,38 @@ export interface NotifyTarget {
   services: string[];
   /** Preview (ephemeral) environments' events too. */
   previews: boolean;
+  /** An alert it was sent, still open and unacknowledged `after_min` on, goes to target `to` once. */
+  escalate?: NotifyEscalation;
   created_at: number;
   /** Only in the answer to its creation, for a webhook: what its requests are signed with. */
   secret?: string;
 }
 
+export interface NotifyEscalation {
+  /** 5–1440 minutes. */
+  after_min: number;
+  /** Another of the project's targets. */
+  to: string;
+}
+
+/** An open alert: from its opening event until one closing it (its resolve, a deploy that works). */
+export interface OpenAlert {
+  /** `alr_…`, the same for the whole incident. */
+  id: string;
+  kind: string;
+  service: string;
+  environment: string;
+  /** The opening message's title. */
+  about: string;
+  opened_at: number;
+  /** Closed (only on one read by id: the list is of open ones). */
+  closed_at?: number;
+  acked: { by: string; at: number } | null;
+  escalated_at: number | null;
+}
+
 export type NotifyEvent =
+  | "alert.acked"
   | "alert.anomaly"
   | "attack.mode"
   | "deploy.started"
@@ -1559,6 +1668,8 @@ export type NotifyEvent =
   | "deploy.vulnerable"
   | "alert.slo"
   | "alert.csp"
+  /** A rotated link's old credential still not revoked after an hour of tries. */
+  | "link.revoke_failed"
   /** Every `audit.*` entry: who changed what (never paged). */
   | "audit";
 
@@ -1785,6 +1896,14 @@ export const appsApi = {
   remove: (id: string) => call<null>("DELETE", svc(id)),
   /** Move it to another project of the same owner (refused, naming them, while it's tied to its own). */
   move: (id: string, project: string) => call<{ id: string; project: string; redeployed: { environment: string; deployment: string }[] }>("POST", `${svc(id)}/move`, { project }),
+  /** Offer it to a project of another owner, whose admin accepts it within 7 days. */
+  offerTransfer: (id: string, project: string) => call<Transfer>("POST", `${svc(id)}/transfer`, { project }),
+  serviceTransfers: (id: string) => call<Transfer[]>("GET", `${svc(id)}/transfers`),
+  /** Offered to the project and from it. */
+  projectTransfers: (project: string) => call<Transfer[]>("GET", `/v1/apps/projects/${enc(project)}/transfers`),
+  acceptTransfer: (id: string) => call<TransferAccepted>("POST", `/v1/apps/transfers/${enc(id)}/accept`),
+  /** Either side: the offerer cancels, the target declines. */
+  cancelTransfer: (id: string) => call<Transfer>("POST", `/v1/apps/transfers/${enc(id)}/cancel`),
   deletedServices: (project?: string) => call<DeletedService[]>("GET", `/v1/apps/services${qs({ project, deleted: "true" })}`),
   restoreService: (id: string) => call<Service>("POST", `${svc(id)}/restore`),
 
@@ -1794,6 +1913,9 @@ export const appsApi = {
   link: (id: string, kind: LinkKind, ref: string, prefix?: string) =>
     call<Link>("PUT", `${svc(id)}/links/${kind}/${enc(ref)}`, prefix ? { prefix } : {}),
   unlink: (id: string, kind: LinkKind, ref: string) => call<null>("DELETE", `${svc(id)}/links/${kind}/${enc(ref)}`),
+  /** A new credential for the link, its environments redeployed with it; the old one is revoked once nothing runs with it. */
+  rotateLink: (id: string, kind: LinkKind, ref: string, environment?: string) =>
+    call<Rotation>("POST", `${svc(id)}/links/${kind}/${enc(ref)}/rotate`, environment ? { environment } : {}),
 
   environments: (id: string) => call<Environment[]>("GET", `${svc(id)}/environments`),
   environment: (id: string, e: string) => call<Environment>("GET", env(id, e)),
@@ -1820,10 +1942,13 @@ export const appsApi = {
   projectUsage: (project: string, month?: string) => call<ProjectUsage>("GET", `/v1/apps/projects/${enc(project)}/usage${qs({ month })}`),
   setLimits: (project: string, body: { alert_usd: number | null; hard_usd: number | null }) => call<SpendLimits>("PUT", `/v1/apps/projects/${enc(project)}/limits`, body),
   /** PagerDuty takes its integration's `routing_key`, Opsgenie its `api_key` (sealed, never returned), each with a `region`. */
-  addNotifyTarget: (project: string, body: { kind: NotifyTarget["kind"]; url?: string; routing_key?: string; api_key?: string; region?: "us" | "eu"; events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean }) => call<NotifyTarget>("POST", `/v1/apps/projects/${enc(project)}/notifications`, body),
+  addNotifyTarget: (project: string, body: { kind: NotifyTarget["kind"]; url?: string; routing_key?: string; api_key?: string; region?: "us" | "eu"; events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation }) => call<NotifyTarget>("POST", `/v1/apps/projects/${enc(project)}/notifications`, body),
   /** Its events and filters (given ones replace); its URL and secret stay. */
-  updateNotifyTarget: (project: string, id: string, body: { events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean }) =>
+  updateNotifyTarget: (project: string, id: string, body: { events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation | null }) =>
     call<NotifyTarget>("PATCH", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`, body),
+  alerts: (project: string) => call<OpenAlert[]>("GET", `/v1/apps/projects/${enc(project)}/alerts`),
+  alert: (project: string, id: string) => call<OpenAlert>("GET", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}`),
+  ackAlert: (project: string, id: string) => call<OpenAlert>("POST", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}/ack`),
   removeNotifyTarget: (project: string, id: string) => call<null>("DELETE", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`),
   testNotifyTarget: (project: string, id: string) => call<{ ok: boolean; code: number | null; error: string | null }>("POST", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}/test`),
   notifyDeliveries: (project: string, id: string) => call<NotifyDelivery[]>("GET", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}/deliveries`),
@@ -1984,6 +2109,8 @@ export const appsApi = {
   errors: (id: string, e: string, minutes = 1440) => call<{ minutes: number; groups: ErrorGroup[]; scanned: number; cut: boolean }>("GET", `${env(id, e)}/errors${qs({ minutes })}`),
   appMetrics: (id: string, e: string, minutes = 60) => call<AppMetrics>("GET", `${env(id, e)}/app-metrics${qs({ minutes })}`),
   traces: (id: string, e: string, minutes = 60) => call<{ minutes: number; traces: TraceSummary[]; cut: boolean }>("GET", `${env(id, e)}/traces${qs({ minutes })}`),
+  /** The environment's merged profile (`run.profiling`): one deployment's, or all. */
+  profiles: (id: string, e: string, type: ProfileType = "cpu", minutes = 60, deployment?: string) => call<Profiles>("GET", `${env(id, e)}/profiles${qs({ type, minutes, deployment })}`),
   trace: (id: string, e: string, trace: string) => call<{ trace: string; spans: Span[] }>("GET", `${env(id, e)}/traces/${enc(trace)}`),
   usage: (id: string, e: string, days = 30) => call<Usage>("GET", `${env(id, e)}/usage${qs({ days })}`),
 
@@ -2016,7 +2143,7 @@ export const appsApi = {
   addDomain: (id: string, e: string, hostname: string) => call<Domain>("POST", `${env(id, e)}/domains`, { hostname }),
   verifyDomain: (id: string, e: string, host: string) => call<Domain>("POST", `${env(id, e)}/domains/${enc(host)}/verify`),
   claimDomain: (id: string, e: string, host: string) => call<{ claimed: false; txt: { name: string; value: string } } | { claimed: true; domain: Domain }>("POST", `${env(id, e)}/domains/${enc(host)}/claim`),
-  configureDomain: (id: string, e: string, host: string, cloudflareToken: string, replace = false) => call<Domain>("POST", `${env(id, e)}/domains/${enc(host)}/configure`, { cloudflare_token: cloudflareToken, ...(replace ? { replace: true } : {}) }),
+  configureDomain: (id: string, e: string, host: string, at: DnsAt, replace = false) => call<Domain>("POST", `${env(id, e)}/domains/${enc(host)}/configure`, { ...at, ...(replace ? { replace: true } : {}) }),
   removeDomain: (id: string, e: string, host: string) => call<null>("DELETE", `${env(id, e)}/domains/${enc(host)}`),
   redirectDomain: (id: string, e: string, host: string, to: string | null) => call<Domain>("PATCH", `${env(id, e)}/domains/${enc(host)}`, { redirect_to: to }),
   /** Send a custom domain to another of the app's ports (null: the service's own). */

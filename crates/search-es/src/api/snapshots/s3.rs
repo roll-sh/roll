@@ -150,12 +150,12 @@ fn s3_client(cluster: &crate::Cluster, name: &str, r: &Repository, creds: &super
 }
 
 /// `<base_path>/roll/`: where a repository keeps everything.
-fn prefix(r: &Repository) -> String {
+pub(super) fn prefix(r: &Repository) -> String {
     let base = r.settings.get("base_path").unwrap_or_default().trim_matches('/');
     if base.is_empty() { "roll/".to_string() } else { format!("{base}/roll/") }
 }
 
-fn unreachable(name: &str, prefix: &str, cause: EsError) -> EsError {
+pub(super) fn unreachable(name: &str, prefix: &str, cause: EsError) -> EsError {
     let path = prefix.trim_end_matches('/');
     EsError::new(500, "repository_verification_exception", format!("[{name}] path [{path}] is not accessible on master node")).caused_by(cause)
 }

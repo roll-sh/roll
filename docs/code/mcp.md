@@ -11,6 +11,11 @@ The server uses the Streamable HTTP transport. Authenticate with an owner token 
 create <owner> <name>`) or an admin token (`ROLL_CODE_TOKEN` or rolld's `ROLL_ADMIN_TOKEN`), sent as
 a Bearer token. A local daemon with neither is open, like the rest of the local API.
 
+Only a bearer token counts. A dashboard session's cookie is ignored, so a request that carries one
+and no token is anonymous: public repos' reads, nothing else. A person signed in to roll reaches
+these tools through roll's own server instead, `/v1/mcp?toolsets=code` (docs/mcp.md), where their
+session decides through roll's gate, its CSRF check on writes included.
+
 Claude Code:
 
 ```sh
@@ -95,6 +100,7 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `list_ai_reviews` | roll's review jobs for a change, oldest first (state, stage, progress, the review made) | `GET /changes/{id}/ai-jobs` |
 | `get_ai_review_pricing`, `get_review_usage` | what an AI review costs by mode; an owner's spend in a month (by repo, mode, key; the cap left) | `GET /pricing`, `GET /owners/{owner}/usage` |
 | `get_reviewer`, `get_review_rules` | how roll reviews a repo (effective settings, model, jobs, index); what a change needs to land | `GET /repos/{r}/reviewer`, `/review-settings` |
+| `list_review_learnings` | what roll's reviewer was taught for the repo; one that may hold an outsider's words is `outside` (the reviewer leaves it out; lockdown withholds it) | `GET /repos/{r}/learnings` |
 | `get_repo_audit` | what changed in the queue and settings (bypasses, pauses, lanes, approved runs, webhooks, review settings, dismissals, stored credentials), newest first (writers) | `GET /repos/{r}/audit` |
 | `start_preview`, `stop_preview` | make a change's preview (it starts on its first visit), or remove it with its database (`destructiveHint`) | `POST`/`DELETE /changes/{id}/preview` |
 | `list_agent_machines` | the owner's machines running `roll agent up` (online, providers) | `GET /agents/{owner}/machines` |
@@ -115,6 +121,7 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `cancel_agent_automation_run` | cancel a run going on (the owner's) | `POST …/automations/runs/{run}/cancel` |
 | `retry_agent_automation_run` | a failed or cancelled run goes on from where it stopped (the owner's; `openWorldHint`, as `run_agent_automation`) | `POST …/automations/runs/{run}/retry` |
 | `enable_agent_automation`, `disable_agent_automation` | turn an automation on or off (by id or name; runs going on go on) | `POST …/automations/{id}/enable`, `/disable` |
+| `delete_agent_automation` | delete one for good (by id or name; its secrets and webhook dropped, its runs going on cancelled; destructive) | `DELETE …/automations/{id}` |
 | `get_agent_automation_catalog` | every trigger and step kind, with each config's JSON Schema | `GET …/automations/catalog` |
 | `test_agent_automation` | what a spec would do with an event, saving and running nothing | `POST …/automations/test` |
 | `list_agent_sandboxes`, `stop_agent_sandbox`, `get_agent_sandbox_usage` | the owner's sandboxes; stop one (its billing stops); a month's running hours and price | `GET /agents/{owner}/sandboxes`, `POST …/{id}/stop`, `GET …/usage` |

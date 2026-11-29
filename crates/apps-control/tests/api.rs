@@ -182,6 +182,8 @@ static MINTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The options each link was made with (a search key's indices and access).
 static LINK_OPTIONS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static RACING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A key whose revocation fails this many more times (its product down).
+static UNLINK_FAILS: Mutex<Option<(String, usize)>> = Mutex::new(None);
 static RACE: std::sync::LazyLock<tokio::sync::Barrier> = std::sync::LazyLock::new(|| tokio::sync::Barrier::new(2));
 
 #[async_trait]
@@ -210,7 +212,15 @@ impl apps_control::integrations::Resources for FakeResources {
     }
 
     async fn unlink(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
-        MINTED.lock().push(format!("unlink {}", kept.trim_start_matches("key:")));
+        let key = kept.trim_start_matches("key:");
+        if let Some((k, n)) = UNLINK_FAILS.lock().as_mut()
+            && k == key
+            && *n > 0
+        {
+            *n -= 1;
+            anyhow::bail!("the product is down");
+        }
+        MINTED.lock().push(format!("unlink {key}"));
         Ok(())
     }
 
@@ -535,6 +545,121 @@ async fn traces_sent_by_instances_read_back() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(got, want);
+}
+
+/// A service with `run.profiling`, live: its id, its production environment on the API, where
+/// its instances push (their `ROLL_PROFILE_URL`, as a path on the apps listener) and the live
+/// deployment.
+async fn profiled(w: &World) -> (String, String, String, String) {
+    let (svc, _) = image_service(w, "api", json!({"port": 80, "profiling": true})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"FAKE_ECHO": "ROLL_PROFILE_URL,ROLL_DEPLOYMENT"}}))).await;
+    let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+    let d = settled(w, &id, "production", d["id"].as_str().unwrap()).await;
+    let (_, body) = visit_deployment(w, &host(&svc["environments"][0]["url"]), d["id"].as_str().unwrap()).await;
+    let url = body["vars"]["ROLL_PROFILE_URL"].as_str().unwrap_or_else(|| panic!("{body}")).trim_start_matches("http://127.0.0.1:7070").to_string();
+    let dep = body["vars"]["ROLL_DEPLOYMENT"].as_str().unwrap().to_string();
+    (id, base, url, dep)
+}
+
+/// Continuous profiling (`run.profiling`, Cloud Profiler's): instances get a sealed
+/// `ROLL_PROFILE_URL` (the apps listener, the environment's instance token); the pprof they push
+/// there reads back merged, as a flamegraph, by deployment and as a pprof again. Another token is
+/// a 404, and it isn't on the API.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn profiles_pushed_by_instances_read_back_merged() {
+    use apps_control::pprof::{self, Kind, Stacks};
+    let w = world().await;
+    let (_, base, url, dep) = profiled(&w).await;
+    let (_, values) = call(&w.api, "GET", &format!("{base}/variables/values"), None).await;
+    assert!(values.get("ROLL_PROFILE_URL").is_none(), "sealed: {values}");
+    let profile = |stacks: &[(&[&str], i64)]| {
+        let mut s = Stacks::default();
+        for (frames, v) in stacks {
+            s.add(frames.iter().copied(), *v);
+        }
+        pprof::encode(Kind::Cpu, &s, 1)
+    };
+    let post = |path: String, body: Vec<u8>| {
+        let public = w.public.clone();
+        async move { public.oneshot(Request::builder().method("POST").uri(path).header("host", "anything.example").body(Body::from(body)).unwrap()).await.unwrap().status() }
+    };
+    assert_eq!(post(format!("{url}?deployment={dep}&instance=a"), profile(&[(&["main", "handle"], 5), (&["main", "handle", "parse"], 7)])).await, StatusCode::OK);
+    assert_eq!(post(format!("{url}?deployment=dep_older&instance=b"), profile(&[(&["main", "handle", "parse"], 3)])).await, StatusCode::OK);
+    let wrong = format!("{}/rlr_nope", url.rsplit_once('/').unwrap().0);
+    assert_eq!(post(wrong, profile(&[(&["main"], 1)])).await, StatusCode::NOT_FOUND);
+    assert_eq!(post(url.clone(), b"not a pprof".to_vec()).await, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&w.api, "POST", &url, Some(json!({}))).await.0, StatusCode::NOT_FOUND, "not on the API");
+    // Merged across both: main 15, handle 5 of its own, parse 10.
+    let (st, fg) = call(&w.api, "GET", &format!("{base}/profiles?type=cpu&minutes=60"), None).await;
+    assert_eq!((st, fg["profiles"].as_u64(), fg["unit"].as_str(), fg["flamegraph"]["total"].as_i64()), (StatusCode::OK, Some(2), Some("nanoseconds"), Some(15)), "{fg}");
+    let handle = &fg["flamegraph"]["children"][0]["children"][0];
+    assert_eq!((handle["name"].as_str(), handle["self"].as_i64(), handle["children"][0]["name"].as_str(), handle["children"][0]["self"].as_i64()), (Some("handle"), Some(5), Some("parse"), Some(10)), "{fg}");
+    let mut seen: Vec<String> = fg["deployments"].as_array().unwrap().iter().filter_map(|d| d["deployment"].as_str().map(str::to_string)).collect();
+    seen.sort();
+    let mut want = vec![dep.clone(), "dep_older".to_string()];
+    want.sort();
+    assert_eq!(seen, want, "{fg}");
+    let (_, one) = call(&w.api, "GET", &format!("{base}/profiles?deployment={dep}"), None).await;
+    assert_eq!((one["profiles"].as_u64(), one["flamegraph"]["total"].as_i64()), (Some(1), Some(12)), "{one}");
+    assert_eq!(call(&w.api, "GET", &format!("{base}/profiles?type=heap"), None).await.1["profiles"], json!(0));
+    // The same merge as a pprof, for `go tool pprof`.
+    let (st, raw) = call_raw(&w.api, "GET", &format!("{base}/profiles?format=pprof")).await;
+    assert_eq!(st, StatusCode::OK);
+    let (kind, merged) = pprof::decode(&raw).unwrap();
+    assert_eq!((kind, merged.total()), (Kind::Cpu, 15));
+}
+
+/// What the agents roll builds in really send, replayed with their own headers (recorded once
+/// from `@datadog/pprof` 5.20.1 under roll's push loop and from `pyroscope-io` 1.4.0, each
+/// profiling a few lines of app: `tests/fixtures/profiles/`): Node's CPU and heap pprofs and
+/// Python's gzip'd Pyroscope push are kept and read back with the app's own frames, CPU time
+/// added up and heap in use averaged over its snapshots. With `run.profiling` off, or the
+/// service deleted, the same push is a 404.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_agents_own_pushes_read_back() {
+    let w = world().await;
+    let (id, base, url, _) = profiled(&w).await;
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/profiles");
+    let recorded: Value = serde_json::from_slice(&std::fs::read(fixtures.join("requests.json")).unwrap()).unwrap();
+    let replay = |r: &Value| {
+        // As recorded, but for where it's sent: this environment's address, not the recorder's.
+        let path = r["url"].as_str().unwrap().replace("/_roll/profiles/svc_rec/production/rlr_rec", &url);
+        let mut req = Request::builder().method(r["method"].as_str().unwrap()).uri(path).header("host", "anything.example");
+        for h in r["headers"].as_array().unwrap() {
+            let (name, value) = (h[0].as_str().unwrap(), h[1].as_str().unwrap());
+            if !name.eq_ignore_ascii_case("host") {
+                req = req.header(name, value);
+            }
+        }
+        let body = std::fs::read(fixtures.join(r["body"].as_str().unwrap())).unwrap();
+        let public = w.public.clone();
+        async move { public.oneshot(req.body(Body::from(body)).unwrap()).await.unwrap().status() }
+    };
+    let of = |body: &str| recorded.as_array().unwrap().iter().find(|r| r["body"] == body).unwrap_or_else(|| panic!("no {body}")).clone();
+    let (cpu, heap, python) = (of("node-cpu.pb.gz"), of("node-heap.pb.gz"), of("python-push.bin"));
+    assert_eq!(python["headers"].as_array().unwrap().iter().find(|h| h[0] == "content-encoding").map(|h| h[1].clone()), Some(json!("gzip")), "Pyroscope's client gzips its request");
+    for r in [&cpu, &python, &heap, &heap] {
+        assert_eq!(replay(r).await, StatusCode::OK, "{}", r["body"]);
+    }
+    // Node's and Python's CPU profiles, merged: each app's hot function is there by name.
+    let (_, fg) = call(&w.api, "GET", &format!("{base}/profiles?type=cpu"), None).await;
+    assert_eq!((fg["profiles"].as_u64(), &fg["deployments"]), (Some(2), &json!([{"deployment": "dep_rec", "profiles": 2}])), "{fg}");
+    let frames = fg["flamegraph"].to_string();
+    assert!(frames.contains("parseOrders") && frames.contains("parse_orders") && fg["flamegraph"]["total"].as_i64() > Some(1_000_000_000), "{fg}");
+    // The heap snapshot sent twice is still one heap's worth in use.
+    let one = apps_control::pprof::decode(&std::fs::read(fixtures.join("node-heap.pb.gz")).unwrap()).unwrap().1.total();
+    let (_, fg) = call(&w.api, "GET", &format!("{base}/profiles?type=heap"), None).await;
+    assert!(one > 0);
+    assert_eq!((fg["profiles"].as_u64(), fg["unit"].as_str(), fg["flamegraph"]["total"].as_i64()), (Some(2), Some("bytes"), Some(one)), "{fg}");
+    // Profiling turned off: its instances' pushes are refused, as a deleted service's are.
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"profiling": false}}))).await;
+    assert_eq!(replay(&cpu).await, StatusCode::NOT_FOUND);
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"profiling": true}}))).await;
+    assert_eq!(replay(&cpu).await, StatusCode::OK);
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(replay(&python).await, StatusCode::NOT_FOUND);
 }
 
 /// Runtime config (Vercel's Edge Config): an environment's values, read by its instances at
@@ -1469,10 +1594,11 @@ async fn an_environments_headers_are_on_its_answers() {
     assert_eq!(go("/elsewhere").await, (StatusCode::OK, None), "on to the app");
 }
 
-/// CSP reports (`csp_reports`): on, every answer names roll's endpoint and a policy that reports
-/// nowhere reports there (one with its own report-to is kept); both shapes of report are kept
-/// grouped, cut to origins and paths, at most 50 a body and 16 KiB; a directive's first report is
-/// `alert.csp`, once.
+/// CSP reports (`csp_reports`): on, a policy that reports nowhere reports to roll, and only that
+/// answer names roll's endpoint (one with its own report-to is kept, and names nothing of roll's);
+/// both shapes of report are kept grouped, cut to origins and paths (an email in one folded), at
+/// most 50 a body and 16 KiB, and only about the environment's own host; a directive's first
+/// report is `alert.csp`, once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn csp_reports_are_collected_and_grouped() {
     let w = world().await;
@@ -1488,20 +1614,23 @@ async fn csp_reports_are_collected_and_grouped() {
     assert_eq!(call(&w.api, "PUT", &base, Some(json!({"headers": rules}))).await.0, StatusCode::OK);
     let r = send("GET", "/", "text/plain", String::new()).await.unwrap();
     assert_eq!((h(&r, "reporting-endpoints"), h(&r, "content-security-policy")), (vec![], vec!["default-src 'self'".to_string()]), "off: untouched");
-    let legacy = json!({"csp-report": {"document-uri": "https://site.example/checkout?token=s3cret#x", "violated-directive": "script-src-elem", "blocked-uri": "https://evil.example/x.js?k=s3cret", "disposition": "enforce"}}).to_string();
+    let legacy = json!({"csp-report": {"document-uri": format!("https://{hn}/checkout?token=s3cret#x"), "violated-directive": "script-src-elem", "blocked-uri": "https://evil.example/x.js?k=s3cret", "disposition": "enforce"}}).to_string();
     assert_eq!(send("POST", "/__roll/csp", "application/csp-report", legacy.clone()).await.unwrap().status(), StatusCode::OK, "off: the app's own path");
     let (st, env) = call(&w.api, "PUT", &base, Some(json!({"csp_reports": true}))).await;
     assert_eq!((st, &env["csp_reports"]), (StatusCode::OK, &json!(true)), "{env}");
     let r = send("GET", "/", "text/plain", String::new()).await.unwrap();
-    assert_eq!(h(&r, "reporting-endpoints"), [r#"roll="/__roll/csp""#]);
-    assert_eq!(h(&r, "content-security-policy"), ["default-src 'self'; report-uri /__roll/csp; report-to roll"]);
-    assert_eq!(h(&send("GET", "/own", "text/plain", String::new()).await.unwrap(), "content-security-policy"), ["img-src 'self'; report-to theirs"], "its own report-to kept");
+    assert_eq!(h(&r, "reporting-endpoints"), [r#"roll-csp-reports="/__roll/csp""#]);
+    assert_eq!(h(&r, "content-security-policy"), ["default-src 'self'; report-uri /__roll/csp; report-to roll-csp-reports"]);
+    let own = send("GET", "/own", "text/plain", String::new()).await.unwrap();
+    assert_eq!((h(&own, "content-security-policy"), h(&own, "reporting-endpoints")), (vec!["img-src 'self'; report-to theirs".to_string()], vec![]), "its own report-to kept, nothing of roll's named");
     // Both shapes: 60 in one Reporting API body (50 read), the legacy one, a report-only one.
-    let one = json!({"type": "csp-violation", "url": "https://site.example/checkout?token=s3cret", "body": {"documentURL": "https://site.example/checkout?token=s3cret", "blockedURL": "https://evil.example/y.js", "effectiveDirective": "script-src-elem", "disposition": "enforce"}});
+    let one = json!({"type": "csp-violation", "url": format!("https://{hn}/checkout?token=s3cret"), "body": {"documentURL": format!("https://{hn}/checkout?token=s3cret"), "blockedURL": "https://evil.example/y.js", "effectiveDirective": "script-src-elem", "disposition": "enforce"}});
     let many = serde_json::to_string(&vec![one; 60]).unwrap();
     assert!(many.len() < 16 * 1024);
-    let only = json!([{"type": "csp-violation", "body": {"documentURL": "https://site.example/users/42", "blockedURL": "data", "effectiveDirective": "img-src", "disposition": "report"}}]).to_string();
-    for (ctype, body) in [("application/reports+json", many), ("application/csp-report", legacy.clone()), ("application/reports+json", only)] {
+    let only = json!([{"type": "csp-violation", "body": {"documentURL": format!("https://{hn}/users/alice@example.com"), "blockedURL": "data", "effectiveDirective": "img-src", "disposition": "report"}}]).to_string();
+    // About another site's page: dropped (anyone can post a report naming any URL).
+    let theirs = json!({"csp-report": {"document-uri": "https://elsewhere.example/x", "violated-directive": "font-src", "blocked-uri": "https://evil.example/f.woff"}}).to_string();
+    for (ctype, body) in [("application/reports+json", many), ("application/csp-report", legacy.clone()), ("application/reports+json", only), ("application/csp-report", theirs)] {
         assert_eq!(send("POST", "/__roll/csp", ctype, body).await.unwrap().status(), StatusCode::NO_CONTENT);
     }
     assert_eq!(send("POST", "/__roll/csp", "application/reports+json", "x".repeat(17 * 1024)).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
@@ -1510,7 +1639,7 @@ async fn csp_reports_are_collected_and_grouped() {
     assert_eq!(st, StatusCode::OK, "{v}");
     let groups: Vec<Value> = v["groups"].as_array().unwrap().iter().map(|g| json!([g["directive"], g["blocked"], g["path"], g["disposition"], g["count"]])).collect();
     assert_eq!(groups, [json!(["script-src-elem", "https://evil.example", "/checkout", "enforce", 52]), json!(["img-src", "data:", "/users/:id", "report", 1])], "{v}");
-    assert!(!v.to_string().contains("s3cret"), "no query is kept: {v}");
+    assert!(!v.to_string().contains("s3cret") && !v.to_string().contains("alice"), "no query or email is kept: {v}");
     let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
     let csp: Vec<Value> = ev["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "alert.csp").map(|e| e["data"]["directive"].clone()).collect();
     assert_eq!(csp, [json!("script-src-elem"), json!("img-src")], "once a directive: {ev}");
@@ -2064,6 +2193,93 @@ async fn a_link_puts_its_variables_in_the_instances() {
     assert_eq!(MINTED.lock().len(), before + 2, "the same options make nothing");
     let listed = call(&w.api, "GET", &format!("/v1/apps/services/{rid}/links"), None).await.1;
     assert!(listed.as_array().unwrap().iter().any(|l| l["kind"] == "search" && l["access"] == "read" && l["indices"] == json!(["tenant-*"])), "{listed}");
+    // Rotated (Heroku's pg:credentials:rotate): a new key, the environments redeployed with it,
+    // the old one revoked only once nothing runs with it. A redeploy that fails keeps the old one.
+    let key_of = |line: &str| line.rsplit(' ').next().unwrap().to_string();
+    let old = key_of(MINTED.lock().iter().rev().find(|l| l.starts_with(&format!("link {rid} "))).unwrap());
+    let revoked = |k: &str| MINTED.lock().contains(&format!("unlink {k}"));
+    let rbase = format!("/v1/apps/services/{rid}/environments");
+    call(&w.api, "PUT", &format!("{rbase}/staging"), Some(json!({}))).await;
+    let (_, sd) = call(&w.api, "POST", &format!("{rbase}/staging/deploys"), Some(json!({}))).await;
+    let staged = settled(&w, &rid, "staging", sd["id"].as_str().unwrap()).await;
+    assert_eq!(staged["status"], "active", "{staged}");
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{rid}"), Some(json!({"run": {"health_path": "/healthz", "health_timeout_s": 1}}))).await;
+    call(&w.api, "PATCH", &format!("{rbase}/production/variables"), Some(json!({"set": {"FAKE_ECHO": "ELASTICSEARCH_API_KEY", "FAKE_UNHEALTHY": "1"}}))).await;
+    let before = MINTED.lock().len();
+    let (st, e) = call(&w.api, "POST", &format!("{path}/rotate"), Some(json!({"environment": "production"}))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{e}");
+    assert!(e.to_string().contains("keeps its old credential"), "{e}");
+    let tried = key_of(&MINTED.lock()[before]);
+    let (_, v) = call(&w.api, "GET", &format!("{rbase}/production/variables/values"), None).await;
+    assert_eq!(v["ELASTICSEARCH_API_KEY"], format!("{old}-secret"), "the old one is back: {v}");
+    // The one that never went live is revoked; the old one, still in use, isn't.
+    for _ in 0..400 {
+        if revoked(&tried) {
+            break;
+        }
+        w.apps.revoke_pass(code_sql::now_ms()).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(revoked(&tried) && !revoked(&old), "{:?}", MINTED.lock());
+    call(&w.api, "PATCH", &format!("{rbase}/production/variables"), Some(json!({"unset": ["FAKE_UNHEALTHY"]}))).await;
+    let was = call(&w.api, "GET", &format!("{rbase}/production"), None).await.1["active"]["id"].as_str().unwrap().to_string();
+    let (st, r) = call(&w.api, "POST", &format!("{path}/rotate"), Some(json!({"environment": "production"}))).await;
+    assert_eq!((st, &r["live"], &r["waiting"]), (StatusCode::OK, &json!(true), &json!(["staging"])), "{r}");
+    let new = key_of(MINTED.lock().iter().rev().find(|l| l.starts_with(&format!("link {rid} "))).unwrap());
+    let dep = r["deployments"][0]["id"].as_str().unwrap();
+    let (_, body) = visit_deployment(&w, &host(&racer["environments"][0]["url"]), dep).await;
+    assert_eq!(body["vars"]["ELASTICSEARCH_API_KEY"], format!("{new}-secret"), "{body}");
+    // Production's old instances drained, staging still runs with the old key: kept.
+    for _ in 0..400 {
+        if !w.fake.instances(&rid).iter().any(|(_, d, _)| *d == was) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    w.apps.revoke_pass(code_sql::now_ms()).await;
+    assert!(!revoked(&old), "staging still runs with it");
+    // Staging deployed again: nothing runs with it, and it goes, after the new one was made. Its
+    // product fails 25 tries first: never given up, tried later and later (each pass here two
+    // hours on), `revoking` meanwhile, and after an hour of it `link.revoke_failed`, once.
+    *UNLINK_FAILS.lock() = Some((old.clone(), 25));
+    let (_, sd) = call(&w.api, "POST", &format!("{rbase}/staging/redeploy"), Some(json!({}))).await;
+    settled(&w, &rid, "staging", sd["id"].as_str().unwrap()).await;
+    let fails_left = || UNLINK_FAILS.lock().as_ref().map_or(0, |(_, n)| *n);
+    let mut at = code_sql::now_ms();
+    for _ in 0..800 {
+        if fails_left() == 0 {
+            break;
+        }
+        w.apps.revoke_pass(at).await;
+        if fails_left() < 25 {
+            at += 2 * 3_600_000;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(fails_left() == 0 && !revoked(&old), "kept through 25 failures");
+    // (The last pass was two hours back; half an hour after it isn't due: its wait is an hour.)
+    w.apps.revoke_pass(at - 3 * 1_800_000).await;
+    assert!(!revoked(&old), "not due yet: its wait doubled up to an hour");
+    let rlinks = call(&w.api, "GET", &format!("/v1/apps/services/{rid}/links"), None).await.1;
+    let search = |v: &Value| v.as_array().unwrap().iter().find(|l| l["kind"] == "search").cloned().unwrap();
+    assert_eq!(search(&rlinks)["revoking"], 1, "{rlinks}");
+    let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
+    let failing: Vec<&Value> = ev["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "link.revoke_failed" && e["service"] == rid.as_str()).collect();
+    assert_eq!(failing.len(), 1, "once: {ev}");
+    assert!(!failing[0].to_string().contains(&old) && !failing[0].to_string().contains("-secret"), "never the key: {}", failing[0]);
+    w.apps.revoke_pass(at).await;
+    assert!(revoked(&old), "{:?}", MINTED.lock());
+    assert!(search(&call(&w.api, "GET", &format!("/v1/apps/services/{rid}/links"), None).await.1).get("revoking").is_none());
+    let log = MINTED.lock().clone();
+    let at = |l: String| log.iter().position(|x| *x == l);
+    assert!(at(format!("unlink {old}")) > at(format!("link {rid} {new}")), "{log:?}");
+    assert!(!revoked(&new));
+    let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{rid}/activity"), None).await;
+    assert!(act.to_string().contains("link.rotated") && !act.to_string().contains("-secret"), "audited, never a value: {act}");
+    // A link with no credential of its own has nothing to rotate.
+    call(&w.api, "PUT", &format!("/v1/apps/services/{rid}/links/postgres/main"), Some(json!({}))).await;
+    assert_eq!(call(&w.api, "POST", &format!("/v1/apps/services/{rid}/links/postgres/main/rotate"), None).await.0, StatusCode::BAD_REQUEST);
+    call(&w.api, "DELETE", &format!("/v1/apps/services/{rid}/links/postgres/main"), None).await;
     // A service link gives another web service's URLs, named for it: private on the project
     // network, public when it's public. Only another web service of the project links, and its
     // links go with it.
@@ -2074,6 +2290,7 @@ async fn a_link_puts_its_variables_in_the_instances() {
     let (st, l) = call(&w.api, "PUT", &format!("{links}/service/{pid}"), Some(json!({}))).await;
     assert_eq!((st, &l["vars"]), (StatusCode::OK, &json!(["PAY_URL", "PAY_PUBLIC_URL"])), "{l}");
     assert_eq!(call(&w.api, "PUT", &format!("{links}/service/{rid}"), Some(json!({}))).await.0, StatusCode::BAD_REQUEST, "not itself");
+    assert_eq!(call(&w.api, "POST", &format!("{links}/service/{pid}/rotate"), None).await.0, StatusCode::BAD_REQUEST, "nothing of its own to rotate");
     assert_eq!(call(&w.api, "PUT", &format!("{links}/service/{}", worker["id"].as_str().unwrap()), Some(json!({}))).await.0, StatusCode::BAD_REQUEST, "a worker has no URL");
     let base = format!("/v1/apps/services/{rid}/environments/production");
     call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"FAKE_ECHO": "PAY_URL,PAY_PUBLIC_URL"}}))).await;
@@ -3324,9 +3541,12 @@ async fn a_previews_snapshot_goes_to_roll_previews_with_the_bypass() {
     struct Snaps(Mutex<Vec<(String, String, usize)>>);
     #[async_trait]
     impl apps_control::integrations::PreviewSnapshots for Snaps {
-        async fn snapshot(&self, _service: &str, env: &str, name: &str, png: bytes::Bytes) -> apps_control::Result<Value> {
+        async fn snapshot(&self, _service: &str, env: &str, name: &str, head: Option<&str>, png: bytes::Bytes) -> apps_control::Result<Value> {
             if name.is_empty() {
                 return Err(apps_control::Error::BadRequest("a snapshot has a name".into()));
+            }
+            if head.is_some_and(|h| h != "abc") {
+                return Err(apps_control::Error::Conflict("the preview serves abc".into()));
             }
             self.0.lock().push((env.to_string(), name.to_string(), png.len()));
             Ok(json!({ "page": "snap:".to_string() + name, "head": "abc" }))
@@ -3375,6 +3595,7 @@ async fn a_previews_snapshot_goes_to_roll_previews_with_the_bypass() {
     assert_eq!((st, v["page"].as_str()), (StatusCode::CREATED, Some("snap:home")), "{v}");
     assert_eq!(*snaps.0.lock(), [("pv-1".to_string(), "home".to_string(), 108)]);
     assert_eq!(send("", Some(bypass), png()).await.0, StatusCode::BAD_REQUEST, "roll previews' own refusal");
+    assert_eq!(send("home&head=0dd", Some(bypass), png()).await.0, StatusCode::CONFLICT, "a picture of an older head: roll previews' head check");
 }
 
 /// A hostname another environment holds is taken by whoever proves its DNS (Vercel's "linked to
@@ -3449,7 +3670,8 @@ async fn a_domains_records_are_written_with_the_customers_token() {
             Ok(vec![])
         }
         // Read once as the caller: nothing bound, no maker kept.
-        async fn use_once(&self, _: apps_control::integrations::Asker<'_>, _: &str, env: &str, _: &str, reference: &str, _: &str, to: Option<&'static str>) -> anyhow::Result<String> {
+        async fn use_once(&self, _: apps_control::integrations::Asker<'_>, _: &str, env: &str, _: &str, reference: &str, use_id: &'static str, _: &str, to: Option<&'static str>) -> anyhow::Result<String> {
+            assert_eq!(use_id, apps_control::integrations::DNS_USE);
             anyhow::ensure!((env, reference) == ("production", "roll://production/CF_TOKEN"), "you may not reveal {reference}");
             assert_eq!(to, Some("https://dns.example/v4"), "the writer's own API");
             Ok("cf-secret".into())
@@ -3490,6 +3712,265 @@ async fn a_domains_records_are_written_with_the_customers_token() {
     assert_eq!(writer.1.lock().last().cloned(), Some(("CNAME".to_string(), "acme.dev".to_string())));
     assert!(writer.1.lock().iter().any(|r| *r == ("TXT".to_string(), "_roll-challenge.acme.dev".to_string())));
     assert!(!v.to_string().contains("cf-secret"));
+}
+
+/// A custom domain's records written at Route 53, Cloud DNS and DigitalOcean (`provider` on
+/// `…/configure`). The two clouds take no key: roll's issuer token for the environment is swapped
+/// for a session (AWS STS, then SigV4; Google's token exchange, then the service account's), and
+/// DigitalOcean takes the customer's token from a `roll://` reference, read once, under a use id
+/// of its own. Each writes only at the name asked for, keeps what else is there, and deletes the
+/// old host's addresses only with `replace`, naming them exactly. DigitalOcean, where a replace
+/// isn't one change, deletes nothing while another record is in the CNAME's way, and says what it
+/// deleted when the CNAME then fails. Every call that reached a provider is in the audit trail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_domains_records_are_written_at_route_53_cloud_dns_and_digitalocean() {
+    use sha2::{Digest, Sha256};
+    struct Keys;
+    #[async_trait]
+    impl apps_control::integrations::SecretSource for Keys {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn resolve(&self, _: &str, _: &str, _: &str) -> anyhow::Result<Vec<apps_control::integrations::SecretVar>> {
+            Ok(vec![])
+        }
+        async fn issue(&self, project: &str, service: &str, env: &str, aud: &str, ttl: Duration) -> anyhow::Result<Option<String>> {
+            assert!(ttl <= Duration::from_secs(300), "swapped at once, so short");
+            Ok(Some(format!("jwt.roll-apps:{project}:{service}:{env}.{aud}")))
+        }
+        async fn use_once(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, reference: &str, use_id: &'static str, _: &str, to: Option<&'static str>) -> anyhow::Result<String> {
+            assert_eq!((use_id, to), (apps_control::integrations::DNS_USE_DIGITALOCEAN, Some("https://api.digitalocean.com")), "DigitalOcean's own use and its own API: an opt-in for Cloudflare's sends nothing here");
+            anyhow::ensure!(reference == "roll://production/DO_TOKEN", "you may not reveal {reference}");
+            Ok("do-secret".into())
+        }
+    }
+    /// The providers, faked: what they were sent, the DNS their writes land in, and whether the
+    /// name's old host still has its address at each.
+    #[derive(Default)]
+    struct Providers {
+        seen: Mutex<Vec<String>>,
+        dns: std::sync::OnceLock<Arc<StaticDns>>,
+        old: Mutex<BTreeMap<&'static str, bool>>,
+        /// The challenges written at Route 53 and DigitalOcean, as each lists them again.
+        txt: Mutex<BTreeMap<String, String>>,
+    }
+    const POOL: &str = "projects/1234/locations/global/workloadIdentityPools/roll/providers/roll-apps";
+    let providers = Arc::new(Providers::default());
+    let p = providers.clone();
+    let app = axum::Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri, h: axum::http::HeaderMap, b: bytes::Bytes| {
+        let p = p.clone();
+        async move {
+            let (path, query) = (uri.path().to_string(), uri.query().unwrap_or_default().to_string());
+            let header = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+            let dns = p.dns.get().expect("the world's DNS").clone();
+            let old = |at: &'static str| *p.old.lock().entry(at).or_insert(true);
+            let json_body: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+            let answer = |v: Value| (StatusCode::OK, v.to_string());
+            match (method.as_str(), path.as_str()) {
+                ("POST", "/sts/") => {
+                    let form: BTreeMap<String, String> = url::form_urlencoded::parse(&b).into_owned().collect();
+                    p.seen.lock().push(format!("sts {} {} {}", form["Action"], form["RoleArn"], form["WebIdentityToken"]));
+                    (StatusCode::OK, "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>ASIAROLL</AccessKeyId><SecretAccessKey>aws-secret</SecretAccessKey><SessionToken>aws-session</SessionToken></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>".to_string())
+                }
+                (_, r53) if r53.starts_with("/r53/2013-04-01/hostedzone/Z0123ABC/rrset") => {
+                    // The session's signature, checked as AWS does: its key, the body's hash, and the
+                    // session token among the signed headers.
+                    let headers: Vec<(&str, &str)> = h.iter().map(|(k, v)| (k.as_str(), v.to_str().unwrap_or_default())).collect();
+                    let req = s3_proto::sigv4::Request { method: method.as_str(), path: &path, query: &query, headers: &headers };
+                    let signed = s3_proto::sigv4::authenticate_service(&req, code_sql::now_ms() / 1000, "route53", &hex::encode(Sha256::digest(&b)), |key| (key == "ASIAROLL").then(|| "aws-secret".to_string()));
+                    if !matches!(signed, Ok(Some(_))) || header("x-amz-security-token") != "aws-session" || !header("authorization").contains("SignedHeaders=host;x-amz-date;x-amz-security-token") {
+                        return (StatusCode::FORBIDDEN, "<ErrorResponse><Error><Code>SignatureDoesNotMatch</Code><Message>not this session's signature</Message></Error></ErrorResponse>".to_string());
+                    }
+                    if method == "GET" {
+                        // A listing starts at the name and goes on to the zone's later names.
+                        let name = query.strip_prefix("name=").and_then(|q| q.split_once(".&")).unwrap().0;
+                        let own = match p.txt.lock().get(name) {
+                            Some(v) => format!("<ResourceRecordSet><Name>{name}.</Name><Type>TXT</Type><TTL>300</TTL><ResourceRecords><ResourceRecord><Value>{v}</Value></ResourceRecord></ResourceRecords></ResourceRecordSet>"),
+                            None if name == "www.aws.acme.dev" && old("r53") => "<ResourceRecordSet><Name>www.aws.acme.dev.</Name><Type>A</Type><TTL>60</TTL><ResourceRecords><ResourceRecord><Value>192.0.2.7</Value></ResourceRecord></ResourceRecords></ResourceRecordSet>".to_string(),
+                            None => String::new(),
+                        };
+                        return (StatusCode::OK, format!("<ListResourceRecordSetsResponse><ResourceRecordSets>{own}<ResourceRecordSet><Name>www2.aws.acme.dev.</Name><Type>A</Type><TTL>60</TTL><ResourceRecords><ResourceRecord><Value>192.0.2.8</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></ResourceRecordSets></ListResourceRecordSetsResponse>"));
+                    }
+                    let batch = s3_proto::xml::parse(&b).unwrap();
+                    for change in batch.child("ChangeBatch").unwrap().child("Changes").unwrap().all("Change") {
+                        let set = change.child("ResourceRecordSet").unwrap();
+                        let (action, name, kind) = (change.text_of("Action").unwrap(), set.text_of("Name").unwrap().trim_end_matches('.'), set.text_of("Type").unwrap());
+                        let values: Vec<&str> = set.child("ResourceRecords").unwrap().all("ResourceRecord").map(|r| r.text_of("Value").unwrap()).collect();
+                        p.seen.lock().push(format!("r53 {action} {kind} {name} {}", values.join(",")));
+                        match (action, kind) {
+                            ("DELETE", "A") => drop(p.old.lock().insert("r53", false)),
+                            ("UPSERT", "TXT") => {
+                                p.txt.lock().insert(name.to_string(), values[0].to_string());
+                                dns.add(name, "TXT", values[0].trim_matches('"'));
+                            }
+                            ("UPSERT", "CNAME") => dns.add(name, "CNAME", values[0]),
+                            other => panic!("{other:?}"),
+                        }
+                    }
+                    (StatusCode::OK, "<ChangeResourceRecordSetsResponse><ChangeInfo><Status>PENDING</Status></ChangeInfo></ChangeResourceRecordSetsResponse>".to_string())
+                }
+                ("POST", "/gsts/v1/token") => {
+                    p.seen.lock().push(format!("gsts {} {}", json_body["audience"].as_str().unwrap(), json_body["subjectToken"].as_str().unwrap()));
+                    answer(json!({"access_token": "federated", "token_type": "Bearer", "expires_in": 3600}))
+                }
+                ("POST", "/giam/v1/projects/-/serviceAccounts/dns@acme-prod.iam.gserviceaccount.com:generateAccessToken") if header("authorization") == "Bearer federated" => answer(json!({"accessToken": "sa-token"})),
+                (_, gdns) if gdns.starts_with("/gdns/dns/v1/projects/acme-prod/managedZones/acme-dev/") && header("authorization") == "Bearer sa-token" => {
+                    if method == "GET" {
+                        // The challenge's name already says something else, and the name has a CNAME to its old host.
+                        return answer(match query.as_str() {
+                            "name=_roll-challenge.www.gcp.acme.dev.&maxResults=100" => json!({"rrsets": [{"name": "_roll-challenge.www.gcp.acme.dev.", "type": "TXT", "ttl": 60, "rrdatas": ["\"keep-me\""]}]}),
+                            "name=www.gcp.acme.dev.&maxResults=100" => json!({"rrsets": [{"name": "www.gcp.acme.dev.", "type": "CNAME", "ttl": 60, "rrdatas": ["old.example."]}, {"name": "www2.gcp.acme.dev.", "type": "A", "ttl": 60, "rrdatas": ["192.0.2.8"]}]}),
+                            other => panic!("{other}"),
+                        });
+                    }
+                    p.seen.lock().push(format!("gdns {json_body}"));
+                    for set in json_body["additions"].as_array().unwrap() {
+                        let (name, txt) = (set["name"].as_str().unwrap().trim_end_matches('.'), set["type"] == "TXT");
+                        for v in set["rrdatas"].as_array().unwrap() {
+                            dns.add(name, if txt { "TXT" } else { "CNAME" }, v.as_str().unwrap().trim_matches('"').trim_end_matches('.'));
+                        }
+                    }
+                    answer(json!({"status": "pending"}))
+                }
+                (_, digitalocean) if digitalocean.starts_with("/do/v2/domains/") && header("authorization") == "Bearer do-secret" => match (method.as_str(), &digitalocean["/do/v2/domains/".len()..]) {
+                    ("GET", "acme.dev") => answer(json!({"domain": {"name": "acme.dev"}})),
+                    ("GET", "acme.dev/records") => {
+                        // The name's records, and (were its filter ever lost) another name's.
+                        let name = query.strip_prefix("name=").and_then(|q| q.split_once(".acme.dev&")).unwrap().0;
+                        let mut records = vec![json!({"id": 8, "type": "A", "name": "other", "data": "192.0.2.8"})];
+                        if name == "www.do" && old("do") {
+                            records.push(json!({"id": 7, "type": "A", "name": "www.do", "data": "192.0.2.7"}));
+                        }
+                        // A name that also takes mail, and one whose CNAME DigitalOcean refuses.
+                        if name == "mail.do" {
+                            records.extend([json!({"id": 5, "type": "A", "name": "mail.do", "data": "192.0.2.5"}), json!({"id": 4, "type": "MX", "name": "mail.do", "data": "mx.example.", "priority": 10})]);
+                        }
+                        if name == "gone.do" {
+                            records.push(json!({"id": 6, "type": "A", "name": "gone.do", "data": "192.0.2.6"}));
+                        }
+                        records.extend(p.txt.lock().get(name).map(|v| json!({"id": 9, "type": "TXT", "name": name, "data": v})));
+                        answer(json!({"domain_records": records}))
+                    }
+                    ("DELETE", "acme.dev/records/7") => {
+                        p.old.lock().insert("do", false);
+                        p.seen.lock().push("do DELETE 7".into());
+                        (StatusCode::NO_CONTENT, String::new())
+                    }
+                    ("DELETE", "acme.dev/records/6") => {
+                        p.seen.lock().push("do DELETE 6".into());
+                        (StatusCode::NO_CONTENT, String::new())
+                    }
+                    ("POST", "acme.dev/records") if json_body["type"] == "CNAME" && json_body["name"] == "gone.do" => (StatusCode::UNPROCESSABLE_ENTITY, json!({"id": "unprocessable_entity", "message": "the zone is locked"}).to_string()),
+                    ("POST", "acme.dev/records") => {
+                        p.seen.lock().push(format!("do {json_body}"));
+                        let (txt, name, data) = (json_body["type"] == "TXT", json_body["name"].as_str().unwrap(), json_body["data"].as_str().unwrap());
+                        if txt {
+                            p.txt.lock().insert(name.to_string(), data.to_string());
+                        }
+                        dns.add(&format!("{name}.acme.dev"), if txt { "TXT" } else { "CNAME" }, data.trim_end_matches('.'));
+                        (StatusCode::CREATED, json!({"domain_record": {"id": 9}}).to_string())
+                    }
+                    _ => (StatusCode::NOT_FOUND, json!({"id": "not_found", "message": "The resource you were accessing could not be found."}).to_string()),
+                },
+                other => panic!("{other:?} {query}"),
+            }
+        }
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    tokio::spawn(axum::serve(l, app).into_future());
+    let w = world_full(
+        |c| {
+            // Every tenant's CNAME target is one name, so each domain's TXT challenge is written too.
+            c.cname_target = Some("up.roll.test".into());
+            let api = |p: &str| format!("http://{at}/{p}");
+            c.dns_apis = apps_control::dns::DnsApis { aws_sts: api("sts"), route53: api("r53"), google_sts: api("gsts"), google_iam: api("giam"), cloud_dns: api("gdns"), digitalocean: api("do") };
+        },
+        false,
+        |d| d.secrets = Arc::new(Keys),
+    )
+    .await;
+    assert!(providers.dns.set(w.dns.clone()).is_ok());
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/production/domains");
+    let seen = |prefix: &str| providers.seen.lock().iter().filter(|s| s.starts_with(prefix)).cloned().collect::<Vec<_>>();
+    let mut tokens = BTreeMap::new();
+    for host in ["www.aws.acme.dev", "www.gcp.acme.dev", "www.do.acme.dev", "mail.do.acme.dev", "gone.do.acme.dev"] {
+        let (st, d) = call(&w.api, "POST", &base, Some(json!({"hostname": host}))).await;
+        assert_eq!((st, d["record"].as_str()), (StatusCode::CREATED, Some("both")), "{d}");
+        tokens.insert(host, d["token"].as_str().unwrap().to_string());
+    }
+
+    // Route 53: the role and the zone, no key. The old host's address is named, not deleted.
+    let configure = format!("{base}/www.aws.acme.dev/configure");
+    let route53 = |replace: bool| json!({"provider": "route53", "role_arn": "arn:aws:iam::123456789012:role/roll-dns", "hosted_zone_id": "Z0123ABC", "replace": replace});
+    assert_eq!(call(&w.api, "POST", &configure, Some(json!({"provider": "route53", "role_arn": "arn:aws:iam::123456789012:role/roll-dns", "hosted_zone_id": "Z1/../Z2"}))).await.0, StatusCode::BAD_REQUEST, "a zone id, nothing else in the path");
+    assert!(providers.seen.lock().is_empty(), "nothing is asked of AWS for a body that's refused");
+    let (st, v) = call(&w.api, "POST", &configure, Some(route53(false))).await;
+    assert!(st == StatusCode::CONFLICT && v.to_string().contains("A 192.0.2.7") && !v.to_string().contains("192.0.2.8"), "{v}");
+    let (st, v) = call(&w.api, "POST", &configure, Some(route53(true))).await;
+    assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("active")), "{v}");
+    // roll's token for this environment and the audience no instance gets, swapped once a call.
+    let sts = format!("sts AssumeRoleWithWebIdentity arn:aws:iam::123456789012:role/roll-dns jwt.roll-apps:{}:{id}:production.roll-apps-dns", w.project);
+    assert_eq!(seen("sts"), [sts.clone(), sts]);
+    // The challenge once (the second call found it there), then the address and the CNAME in one change.
+    assert_eq!(seen("r53"), [format!("r53 UPSERT TXT _roll-challenge.www.aws.acme.dev \"{}\"", tokens["www.aws.acme.dev"]), "r53 DELETE A www.aws.acme.dev 192.0.2.7".to_string(), "r53 UPSERT CNAME www.aws.acme.dev up.roll.test".to_string()]);
+
+    // Cloud DNS: the pool's provider, the project and the zone. The exchange names the provider;
+    // the token's audience is roll's own there too, never the provider's name, which an
+    // environment's writer could list for its instances.
+    let cloud = json!({"provider": "clouddns", "workload_identity_provider": POOL, "project": "acme-prod", "managed_zone": "acme-dev", "service_account": "dns@acme-prod.iam.gserviceaccount.com"});
+    let (st, v) = call(&w.api, "POST", &format!("{base}/www.gcp.acme.dev/configure"), Some(cloud)).await;
+    assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("active")), "{v}");
+    assert_eq!(seen("gsts"), [format!("gsts //iam.googleapis.com/{POOL} jwt.roll-apps:{}:{id}:production.roll-apps-dns", w.project)]);
+    let changes: Vec<Value> = seen("gdns").iter().map(|c| serde_json::from_str(&c[5..]).unwrap()).collect();
+    // The value already at the challenge's name stays beside roll's; the old CNAME is deleted as it was listed.
+    assert_eq!(changes[0], json!({"deletions": [{"name": "_roll-challenge.www.gcp.acme.dev.", "type": "TXT", "ttl": 60, "rrdatas": ["\"keep-me\""]}], "additions": [{"name": "_roll-challenge.www.gcp.acme.dev.", "type": "TXT", "ttl": 60, "rrdatas": ["\"keep-me\"", format!("\"{}\"", tokens["www.gcp.acme.dev"])]}]}));
+    assert_eq!(changes[1], json!({"deletions": [{"name": "www.gcp.acme.dev.", "type": "CNAME", "ttl": 60, "rrdatas": ["old.example."]}], "additions": [{"name": "www.gcp.acme.dev.", "type": "CNAME", "ttl": 300, "rrdatas": ["up.roll.test."]}]}));
+
+    // DigitalOcean: the customer's token, a reference the caller may reveal, never the token.
+    let configure = format!("{base}/www.do.acme.dev/configure");
+    assert_eq!(call(&w.api, "POST", &configure, Some(json!({"provider": "digitalocean", "digitalocean_token": "do-secret"}))).await.0, StatusCode::BAD_REQUEST, "a reference, never the token");
+    assert_eq!(call(&w.api, "POST", &configure, Some(json!({"provider": "digitalocean", "digitalocean_token": "roll://production/OTHER"}))).await.0, StatusCode::FORBIDDEN);
+    let ocean = |replace: bool| json!({"provider": "digitalocean", "digitalocean_token": "roll://production/DO_TOKEN", "replace": replace});
+    let (st, v) = call(&w.api, "POST", &configure, Some(ocean(false))).await;
+    assert!(st == StatusCode::CONFLICT && v.to_string().contains("A 192.0.2.7") && !v.to_string().contains("192.0.2.8"), "{v}");
+    let (st, v) = call(&w.api, "POST", &configure, Some(ocean(true))).await;
+    assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("active")), "{v}");
+    // Its records are named under the account's domain, and a CNAME's target ends in a dot there.
+    assert_eq!(seen("do"), [format!("do {}", json!({"type": "TXT", "name": "_roll-challenge.www.do", "data": tokens["www.do.acme.dev"], "ttl": 300})), "do DELETE 7".to_string(), format!("do {}", json!({"type": "CNAME", "name": "www.do", "data": "up.roll.test.", "ttl": 300}))]);
+    // A replace there is a delete, then a write, not one change. Where the name also takes mail,
+    // a CNAME can't be written at all: refused before its address is deleted.
+    let (st, mx) = call(&w.api, "POST", &format!("{base}/mail.do.acme.dev/configure"), Some(ocean(true))).await;
+    assert!(st == StatusCode::BAD_REQUEST && mx.to_string().contains("MX mx.example.") && mx.to_string().contains("nothing was changed"), "{mx}");
+    // And where DigitalOcean refuses the CNAME after the address went, the answer says what went.
+    let (st, gone) = call(&w.api, "POST", &format!("{base}/gone.do.acme.dev/configure"), Some(ocean(true))).await;
+    assert!(st == StatusCode::BAD_REQUEST && gone.to_string().contains("the zone is locked") && gone.to_string().contains("roll deleted gone.do.acme.dev's A 192.0.2.6"), "{gone}");
+    assert_eq!(seen("do DELETE"), ["do DELETE 7", "do DELETE 6"], "the name with mail kept its address");
+    // Every call that reached a provider is in the audit trail, newest first: where, as what,
+    // and what came of it, the refused ones too (they may have written or deleted something).
+    let (_, trail) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
+    let configured: Vec<&Value> = trail.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.domain.configured").collect();
+    let of = |e: &Value| (e["data"]["hostname"].as_str().unwrap().to_string(), e["data"]["provider"].as_str().unwrap().to_string(), e["data"]["replace"].as_bool().unwrap(), e["data"]["result"].as_str().unwrap().to_string());
+    let row = |host: &str, provider: &str, replace: bool, result: &str| (host.to_string(), provider.to_string(), replace, result.to_string());
+    assert_eq!(
+        configured.iter().map(|e| of(e)).collect::<Vec<_>>(),
+        [
+            row("gone.do.acme.dev", "digitalocean", true, "failed"),
+            row("mail.do.acme.dev", "digitalocean", true, "failed"),
+            row("www.do.acme.dev", "digitalocean", true, "written"),
+            row("www.do.acme.dev", "digitalocean", false, "blocked"),
+            row("www.gcp.acme.dev", "clouddns", false, "written"),
+            row("www.aws.acme.dev", "route53", true, "written"),
+            row("www.aws.acme.dev", "route53", false, "blocked"),
+        ],
+        "{trail}"
+    );
+    assert_eq!(configured[5]["data"], json!({"actor": null, "provider": "route53", "role_arn": "arn:aws:iam::123456789012:role/roll-dns", "hosted_zone_id": "Z0123ABC", "hostname": "www.aws.acme.dev", "replace": true, "result": "written"}), "what roll acted as, and no key");
+    assert_eq!(configured[4]["data"]["service_account"], "dns@acme-prod.iam.gserviceaccount.com");
+    let (_, all) = call(&w.api, "GET", &base, None).await;
+    assert!(["aws-secret", "aws-session", "do-secret", "federated", "sa-token", "jwt.", "DO_TOKEN"].iter().all(|s| !all.to_string().contains(s) && !v.to_string().contains(s) && !trail.to_string().contains(s) && !gone.to_string().contains(s)), "{all} {trail}");
 }
 
 /// A running instance whose health check keeps failing (its port still open) is replaced, and
@@ -4641,6 +5122,25 @@ async fn heartbeats_ping_and_go_missed() {
     let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
     let kinds: Vec<&str> = ev["events"].as_array().unwrap().iter().filter(|e| e["data"]["heartbeat"] == "backup").map(|e| e["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["heartbeat.missed", "alert.resolved"], "missed once, then resolved: {ev}");
+    // Missed again and removed while it is: its alert resolves (nothing would ping it now).
+    w.apps.cron_pass(code_sql::now_ms() + 7_400_000).await;
+    let alerts = format!("/v1/apps/projects/{}/alerts", w.project);
+    let open = || async { call(&w.api, "GET", &alerts, None).await.1.as_array().unwrap().len() };
+    for _ in 0..400 {
+        if open().await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(open().await, 1, "the miss opened an alert");
+    assert_eq!(call(&w.api, "PUT", &base, Some(json!({"heartbeats": []}))).await.0, StatusCode::OK);
+    for _ in 0..400 {
+        if open().await == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(open().await, 0, "the removed heartbeat's alert closed");
 }
 
 /// Images scanned for known vulnerabilities (Cloud Run's Artifact Analysis): beside the rollout,
@@ -4740,6 +5240,7 @@ async fn on_call_targets_open_and_close_incidents() {
     let w = world_full(
         |c| {
             c.oncall_apis = apps_control::OncallApis { pagerduty_us: format!("http://{at}/pd"), pagerduty_eu: format!("http://{at}/pd-eu"), opsgenie_us: format!("http://{at}/og"), opsgenie_eu: format!("http://{at}/og-eu") };
+            c.web_url = Some("https://roll.example".into());
         },
         false,
         |_| {},
@@ -4832,6 +5333,117 @@ async fn on_call_targets_open_and_close_incidents() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(paged, "the held alert went out when the silence ended");
+    // Open alerts (Better Stack's): the failed deploy and the memory alert, newest first, until
+    // something closes their keys.
+    let alerts = format!("/v1/apps/projects/{}/alerts", w.project);
+    let kinds = |v: &Value| v.as_array().unwrap().iter().map(|a| a["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let (st, list) = call(&w.api, "GET", &alerts, None).await;
+    assert_eq!((st, kinds(&list)), (StatusCode::OK, vec!["deploy.failed".to_string(), "alert.memory".into()]), "{list}");
+    assert_eq!(list[1]["acked"], Value::Null, "{list}");
+    // Acknowledged once: again changes nothing, an unknown one is a 404.
+    let failed = list[0]["id"].as_str().unwrap().to_string();
+    let (st, a) = call(&w.api, "POST", &format!("{alerts}/{failed}/ack"), None).await;
+    assert_eq!((st, a["acked"]["by"].is_string()), (StatusCode::OK, true), "{a}");
+    assert_eq!(call(&w.api, "POST", &format!("{alerts}/{failed}/ack"), None).await.1["acked"], a["acked"], "who acknowledged first stays");
+    assert_eq!(call(&w.api, "POST", &format!("{alerts}/alr_nope/ack"), None).await.0, StatusCode::NOT_FOUND);
+    // Another project's alert, by its id: a 404, and it stays unacknowledged. Read by id, as
+    // the ack page does (past the newest 100 too).
+    let memory = list[1]["id"].as_str().unwrap().to_string();
+    assert_eq!(call(&w.api, "POST", &format!("/v1/apps/projects/prj_other/alerts/{memory}/ack"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&w.api, "GET", &format!("/v1/apps/projects/prj_other/alerts/{memory}"), None).await.0, StatusCode::NOT_FOUND);
+    let (st, one) = call(&w.api, "GET", &format!("{alerts}/{memory}"), None).await;
+    assert_eq!((st, &one["kind"], &one["acked"]), (StatusCode::OK, &json!("alert.memory"), &Value::Null), "{one}");
+    let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
+    let n = |k: &str| ev["events"].as_array().unwrap().iter().filter(|e| e["kind"] == k).count();
+    assert_eq!((n("alert.acked"), n("audit.alert.acked")), (1, 1), "an event targets can ask for, and the audit trail's");
+    // Escalation (Better Stack's policies): to another target, never itself nor round.
+    let (st, esc) = call(&w.api, "POST", &base, Some(json!({"kind": "webhook", "url": format!("http://{at}/esc"), "events": ["check.down"]}))).await;
+    assert_eq!(st, StatusCode::CREATED, "{esc}");
+    let esc_id = esc["id"].as_str().unwrap().to_string();
+    let target = format!("{base}/{pd_id}");
+    assert_eq!(call(&w.api, "PATCH", &target, Some(json!({"escalate": {"after_min": 15, "to": pd_id}}))).await.0, StatusCode::BAD_REQUEST, "not itself");
+    assert_eq!(call(&w.api, "PATCH", &target, Some(json!({"escalate": {"after_min": 2, "to": esc_id}}))).await.0, StatusCode::BAD_REQUEST, "5–1440 minutes");
+    let (st, t) = call(&w.api, "PATCH", &target, Some(json!({"escalate": {"after_min": 15, "to": esc_id}}))).await;
+    assert_eq!((st, t["escalate"]["to"].as_str()), (StatusCode::OK, Some(esc_id.as_str())), "{t}");
+    assert_eq!(call(&w.api, "PATCH", &format!("{base}/{esc_id}"), Some(json!({"escalate": {"after_min": 15, "to": pd_id}}))).await.0, StatusCode::BAD_REQUEST, "a loop");
+    let event = |kind: &'static str, data: Value| {
+        let (apps, sid) = (w.apps.clone(), id.clone());
+        async move { apps.db(move |s| s.add_event(kind, &sid, "production", None, &data)).await.unwrap() }
+    };
+    let escalated = || async { call(&w.api, "GET", &format!("{base}/{esc_id}/deliveries"), None).await.1.as_array().unwrap().iter().map(|d| d["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>() };
+    let mut list = Value::Null;
+    // Acknowledged before its 15 minutes are up: nothing escalates, however late a pass runs.
+    event("deploy.active", json!({})).await;
+    event("deploy.failed", json!({"error": "once more"})).await;
+    for _ in 0..400 {
+        list = call(&w.api, "GET", &alerts, None).await.1;
+        if list.as_array().unwrap().iter().any(|a| a["kind"] == "deploy.failed" && a["id"] != failed.as_str()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let early = list.as_array().unwrap().iter().find(|a| a["kind"] == "deploy.failed" && a["id"] != failed.as_str()).expect("a new failed-deploy alert")["id"].as_str().unwrap().to_string();
+    assert_eq!(call(&w.api, "POST", &format!("{alerts}/{early}/ack"), None).await.0, StatusCode::OK);
+    w.apps.escalate_due(code_sql::now_ms() + 16 * 60_000).await;
+    assert!(escalated().await.is_empty(), "acknowledged in time");
+    // A resolve closes the memory alert (acknowledging it now is a conflict); it opens again.
+    event("alert.resolved", json!({"alert": "alert.memory"})).await;
+    for _ in 0..400 {
+        list = call(&w.api, "GET", &alerts, None).await.1;
+        if kinds(&list) == ["deploy.failed"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(kinds(&list), ["deploy.failed"], "{list}");
+    assert_eq!(call(&w.api, "POST", &format!("{alerts}/{memory}/ack"), None).await.0, StatusCode::CONFLICT, "closed");
+    // Where it escalates gets the alert first-hand too: the escalation is still sent.
+    assert_eq!(call(&w.api, "PATCH", &format!("{base}/{esc_id}"), Some(json!({"events": ["check.down", "alert.memory"]}))).await.0, StatusCode::OK);
+    event("alert.memory", json!({"value": 99, "limit_mb": 512, "threshold": 90})).await;
+    for _ in 0..400 {
+        list = call(&w.api, "GET", &alerts, None).await.1;
+        if kinds(&list).len() == 2 && escalated().await.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let again = list[0]["id"].as_str().unwrap().to_string();
+    assert_eq!((list[0]["kind"].as_str(), again != memory), (Some("alert.memory"), true), "a new incident: {list}");
+    assert_eq!(escalated().await, ["alert.memory"], "first-hand");
+    // Unacknowledged past its 15 minutes, but silenced: nothing escalates until it's over, then
+    // once, whatever passes run.
+    let (_, quiet) = call(&w.api, "POST", &silences, Some(json!({"until": until, "reason": "load test", "alerts": ["alert.memory"]}))).await;
+    let later = code_sql::now_ms() + 16 * 60_000;
+    w.apps.escalate_due(later).await;
+    assert_eq!(escalated().await, ["alert.memory"], "silenced");
+    assert_eq!(call(&w.api, "DELETE", &format!("{silences}/{}", quiet["id"].as_str().unwrap()), None).await.0, StatusCode::NO_CONTENT);
+    w.apps.escalate_due(later + 2 * 60_000).await;
+    w.apps.escalate_due(later + 5 * 60_000).await;
+    assert_eq!(escalated().await, ["alert.memory", "alert.memory"], "escalated to its target once, beside the first-hand one");
+    let mut sent = None;
+    for _ in 0..400 {
+        sent = got.lock().iter().find(|(u, .., b)| u == "/esc" && b["escalated"] == true).map(|(.., b)| b.clone());
+        if sent.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let sent = sent.expect("the escalation was delivered");
+    assert_eq!((sent["escalated"].as_bool(), sent["alert"].as_str()), (Some(true), Some(again.as_str())), "{sent}");
+    assert!(sent["title"].as_str().unwrap().starts_with("Escalated: "), "{sent}");
+    assert!(sent["ack_url"].as_str().unwrap().starts_with(&format!("https://roll.example/dashboard/apps/alerts?project={}&alert={again}", w.project)), "{sent}");
+    assert!(call(&w.api, "GET", &alerts, None).await.1[0]["escalated_at"].is_i64());
+    // Whoever it was escalated to hears it close.
+    event("alert.resolved", json!({"alert": "alert.memory"})).await;
+    let mut heard = Vec::new();
+    for _ in 0..400 {
+        heard = escalated().await;
+        if heard.contains(&"alert.resolved".to_string()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(heard.contains(&"alert.resolved".to_string()), "{heard:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5913,6 +6525,222 @@ async fn a_service_moves_to_another_project() {
     let (svc2, _) = image_service(&w, "api", json!({"port": 80})).await;
     let (st, _) = call(&w.api, "POST", &format!("/v1/apps/services/{}/move", svc2["id"].as_str().unwrap()), Some(json!({"project": other}))).await;
     assert_eq!(st, StatusCode::CONFLICT);
+}
+
+/// The tokens that name a service by its id, as rolld answers from roll-access: `seen` is what an
+/// offer or an accept finds, `late` what was made after they looked.
+#[derive(Default)]
+struct IdTokens {
+    seen: Mutex<Vec<String>>,
+    late: Mutex<Vec<String>>,
+    /// The next revoke fails (the access store away).
+    away: std::sync::atomic::AtomicBool,
+}
+
+impl apps_control::integrations::ServiceGrants for IdTokens {
+    fn naming(&self, _service: &str) -> anyhow::Result<Vec<String>> {
+        Ok(self.seen.lock().clone())
+    }
+
+    fn revoke_naming(&self, _service: &str, _why: &str) -> anyhow::Result<usize> {
+        anyhow::ensure!(!self.away.swap(false, Ordering::SeqCst), "the access store is away");
+        Ok(self.seen.lock().drain(..).count() + self.late.lock().drain(..).count())
+    }
+}
+
+/// Moving a service to another owner's project (Heroku's `apps:transfer`): offered, then accepted
+/// once by the target. It lands stopped: nothing that ran before still runs, and nothing starts
+/// until its new owner resumes it. It arrives without its old owner's links, `roll://` references,
+/// followed tag and tokens that name it by id, with nothing of theirs named to its new owner, and
+/// with its custom domains to prove again by TXT. A log follow its old owner opened ends at the
+/// accept, a rollback brings back no variable they removed, and a Git URL's branch isn't followed.
+/// A grant without admin on the target can't accept it; an accept whose after-steps failed is
+/// finished by accepting again, and nothing is resumed before; a cancelled or expired transfer
+/// can't be accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_is_transferred_to_another_owner_who_accepts_it() {
+    let w = world().await;
+    let tokens = Arc::new(IdTokens::default());
+    w.apps.set_service_grants(tokens.clone());
+    let theirs = w.ws.create("usr_bob", "bobs", "", None).unwrap().id;
+    let beta = w.ws.create("", "beta", "", None).unwrap().id;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let (web, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let web = web["id"].as_str().unwrap().to_string();
+    // What only means something to its old owner: a database link, another service's link to it,
+    // a roll:// reference, a tag it follows; and a custom domain, verified.
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/main"), Some(json!({}))).await.0, StatusCode::OK);
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{web}/links/service/{id}"), Some(json!({}))).await.0, StatusCode::OK);
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    // A deployment went live with a variable its old owner then removed.
+    call(&w.api, "PATCH", &format!("{env}/variables"), Some(json!({"set": {"PLAIN": "kept", "GONE": "its old owner's"}}))).await;
+    let (_, with_gone) = call(&w.api, "POST", &format!("{env}/redeploy"), Some(json!({}))).await;
+    let with_gone = settled(&w, &id, "production", with_gone["id"].as_str().unwrap()).await;
+    assert_eq!(with_gone["status"], "active", "{with_gone}");
+    let with_gone = with_gone["id"].as_str().unwrap().to_string();
+    call(&w.api, "PATCH", &format!("{env}/variables"), Some(json!({"unset": ["GONE"]}))).await;
+    call(&w.api, "PATCH", &format!("{env}/variables"), Some(json!({"set": {"API_KEY": "roll://production/stripe"}}))).await;
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"follow_tag": true}))).await.1["follow_tag"], true);
+    let (_, d) = call(&w.api, "POST", &format!("{env}/domains"), Some(json!({"hostname": "api.example.com"}))).await;
+    w.dns.add("api.example.com", "CNAME", d["target"].as_str().unwrap());
+    assert_eq!(call(&w.api, "POST", &format!("{env}/domains/api.example.com/verify"), None).await.1["status"], "active");
+    let running = |w: &World| w.fake.instances(&id).into_iter().filter(|(_, _, st)| *st == FakeState::Running).count();
+    for _ in 0..200 {
+        if running(&w) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(running(&w), 1, "it runs, with its old project's secrets");
+
+    let offer = format!("/v1/apps/services/{id}/transfer");
+    assert_eq!(call(&w.api, "POST", &offer, Some(json!({"project": beta}))).await.0, StatusCode::CONFLICT, "the same owner's project is a move");
+    // A token that names it by its id would reach it wherever it goes: it holds the offer, named.
+    tokens.seen.lock().push("ci (tok_1)".into());
+    let (st, e) = call(&w.api, "POST", &offer, Some(json!({"project": theirs}))).await;
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains("ci (tok_1)"), "{st} {e}");
+    tokens.seen.lock().clear();
+    let (st, t) = call(&w.api, "POST", &offer, Some(json!({"project": theirs}))).await;
+    assert_eq!((st, t["state"].as_str()), (StatusCode::CREATED, Some("pending")), "{t}");
+    assert_eq!(t["expires_at"].as_i64().unwrap() - t["created_at"].as_i64().unwrap(), 7 * 86_400_000);
+    let tid = t["id"].as_str().unwrap().to_string();
+    assert_eq!(call(&w.api, "POST", &offer, Some(json!({"project": theirs}))).await.0, StatusCode::CONFLICT, "one offer at a time");
+    // Whoever decides on it reads who offers it, where its code comes from and what would run.
+    let (_, incoming) = call(&w.api, "GET", &format!("/v1/apps/projects/{theirs}/transfers"), None).await;
+    assert_eq!((incoming[0]["id"].as_str(), incoming[0]["offered"]["source"]["image"].as_str()), (Some(tid.as_str()), Some("nginx:1.27")), "{incoming}");
+    assert_eq!(incoming[0]["offered"]["environments"], json!(["production"]), "{incoming}");
+
+    // Its old owner's admin on apps in its own project isn't the target's.
+    let accept = format!("/v1/apps/transfers/{tid}/accept");
+    let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": [{"project": w.project}], "actions": {"admin": "allow"}}])).unwrap();
+    let grant = roll_auth::Grant { id: "tok_t".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false };
+    let mut req = Request::builder().method("POST").uri(&accept).body(Body::empty()).unwrap();
+    req.extensions_mut().insert(grant);
+    req.extensions_mut().insert(roll_auth::Operator);
+    assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    // A token made to name it since the offer holds the accept too, counted (it's not the
+    // acceptor's to read).
+    tokens.seen.lock().push("ci (tok_2)".into());
+    let (st, e) = call(&w.api, "POST", &accept, None).await;
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains("1 token") && !e.to_string().contains("tok_2"), "{st} {e}");
+    tokens.seen.lock().clear();
+
+    // Its old owner follows its log, from before the accept.
+    let follow = w.api.clone().oneshot(Request::builder().uri(format!("{env}/logs?follow=1")).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(follow.status(), StatusCode::OK);
+    // One made after the accept looked is revoked as it lands. The access store is away the
+    // first time: the service has moved and stopped all the same, and accepting again finishes.
+    tokens.late.lock().push("ci (tok_3)".into());
+    tokens.away.store(true, Ordering::SeqCst);
+    assert_eq!(call(&w.api, "POST", &accept, None).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(call(&w.api, "GET", &format!("/v1/apps/services/{id}"), None).await.1["project"], theirs.as_str());
+    assert_eq!(running(&w), 0, "nothing that ran with its old project's secrets still runs");
+    // The follow ended there: nothing its new owner's instances print reaches its old owner.
+    assert!(tokio::time::timeout(Duration::from_secs(5), follow.into_body().collect()).await.is_ok(), "a log follow opened before the accept ends with it");
+    // Until what follows the accept is done (that token is still live), nothing is resumed.
+    tokens.away.store(true, Ordering::SeqCst);
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"paused": false}))).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(running(&w), 0);
+    let (st, moved) = call(&w.api, "POST", &accept, None).await;
+    assert_eq!((st, moved["project"].as_str()), (StatusCode::OK, Some(theirs.as_str())), "{moved}");
+    assert!(tokens.late.lock().is_empty(), "the token that named it by id is revoked");
+    // What went is said without naming anything of its old owner's.
+    let said = moved.to_string();
+    assert!(said.contains("1 link to its old owner's resources") && said.contains("following its image's tag"), "{moved}");
+    assert!(!said.contains("postgres main") && !said.contains(&web) && !said.contains(&w.project), "{moved}");
+    assert!(moved["left_out"][0].as_str().unwrap().contains("API_KEY"), "{moved}");
+    assert_eq!((&moved["domains"], &moved["paused"], &moved["source"]["kind"]), (&json!(["api.example.com"]), &json!(["production"]), &json!("image")), "{moved}");
+    assert_eq!(call(&w.api, "POST", &accept, None).await.0, StatusCode::CONFLICT, "accepted once");
+    assert_eq!(call(&w.api, "GET", &format!("/v1/apps/services/{id}/links"), None).await.1, json!([]));
+    assert_eq!(call(&w.api, "GET", &format!("/v1/apps/services/{web}/links"), None).await.1, json!([]));
+    let vars = call(&w.api, "GET", &format!("{env}/variables"), None).await.1.to_string();
+    assert!(vars.contains("PLAIN") && !vars.contains("API_KEY"), "{vars}");
+    // Its domain's CNAME still points here from before: only the new token's TXT proves it.
+    let verify = format!("{env}/domains/api.example.com/verify");
+    let custom = call(&w.api, "POST", &verify, None).await.1;
+    assert_eq!((custom["status"].as_str(), custom["record"].as_str()), (Some("pending"), Some("both")), "{custom}");
+    w.dns.add("_roll-challenge.api.example.com", "TXT", custom["token"].as_str().unwrap());
+    assert_eq!(call(&w.api, "POST", &verify, None).await.1["status"], "active");
+    let on = |p: &str| w.ws.get(roll_workspace::Scope::All, p).unwrap().resources.into_iter().any(|r| r.kind == roll_workspace::Kind::Service && r.r#ref == id);
+    assert!(on(&theirs) && !on(&w.project), "its card went over");
+    let (_, ours) = call(&w.api, "GET", &format!("/v1/apps/projects/{}/transfers", w.project), None).await;
+    assert_eq!(ours[0]["state"], "accepted", "the old side sees it went: {ours}");
+
+    // It stays stopped, following nothing, until its new owner resumes it.
+    let e = call(&w.api, "GET", &env, None).await.1;
+    assert_eq!((&e["paused"], &e["follow_tag"]), (&json!(true), &json!(false)), "{e}");
+    assert_eq!(call(&w.api, "POST", &format!("{env}/deploys"), Some(json!({}))).await.0, StatusCode::CONFLICT, "paused: nothing deploys");
+    w.apps.live(&id, "production").tick().await;
+    assert_eq!(running(&w), 0);
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"paused": false}))).await.0, StatusCode::OK);
+    for _ in 0..200 {
+        w.apps.live(&id, "production").tick().await;
+        if running(&w) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(running(&w), 1, "resumed by its new owner: it runs again");
+    // A rollback to what was live at its old owner's runs that image with the variables as they
+    // are: what they removed before offering it (and the roll:// reference) doesn't come back.
+    let (st, back) = call(&w.api, "POST", &format!("{env}/deploys/{with_gone}/rollback"), Some(json!({}))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{back}");
+    assert_eq!(settled(&w, &id, "production", back["id"].as_str().unwrap()).await["status"], "active");
+    let vars = call(&w.api, "GET", &format!("{env}/variables"), None).await.1.to_string();
+    assert!(vars.contains("PLAIN") && !vars.contains("GONE") && !vars.contains("API_KEY"), "{vars}");
+
+    // Offered back, then cancelled: neither side can accept or cancel it again.
+    let (_, back) = call(&w.api, "POST", &offer, Some(json!({"project": w.project}))).await;
+    let bid = back["id"].as_str().unwrap().to_string();
+    let (st, c) = call(&w.api, "POST", &format!("/v1/apps/transfers/{bid}/cancel"), None).await;
+    assert_eq!((st, c["state"].as_str()), (StatusCode::OK, Some("cancelled")), "{c}");
+    assert_eq!(call(&w.api, "POST", &format!("/v1/apps/transfers/{bid}/cancel"), None).await.0, StatusCode::CONFLICT);
+    assert_eq!(call(&w.api, "POST", &format!("/v1/apps/transfers/{bid}/accept"), None).await.0, StatusCode::CONFLICT);
+    // One past its week reads as expired and can't be accepted.
+    let now = code_sql::now_ms();
+    let old = apps_control::store::Transfer {
+        id: "trf_old".into(),
+        service: id.clone(),
+        service_name: "api".into(),
+        from_project: theirs.clone(),
+        to_project: w.project.clone(),
+        by: None,
+        created_at: now - 8 * 86_400_000,
+        expires_at: now - 86_400_000,
+        state: "pending".into(),
+        decided_by: None,
+        decided_at: None,
+        settling: false,
+        stopped: false,
+        revoked: false,
+        offered: None,
+    };
+    w.apps.store.offer_transfer(&old).unwrap();
+    let all = call(&w.api, "GET", &format!("/v1/apps/services/{id}/transfers"), None).await.1;
+    assert_eq!(all.as_array().unwrap().iter().find(|t| t["id"] == "trf_old").unwrap()["state"], "expired", "{all}");
+    assert_eq!(call(&w.api, "POST", "/v1/apps/transfers/trf_old/accept", None).await.0, StatusCode::CONFLICT);
+    assert_eq!(call(&w.api, "GET", &format!("/v1/apps/services/{id}"), None).await.1["project"], theirs.as_str());
+
+    // A Git URL's branch is still its old owner's to push to: accepted, its environment follows
+    // none, so what they push after isn't built and put live with its new project's secrets.
+    let git = Arc::new(GitHost::default());
+    git.commit(&[("package.json", r#"{"name":"site","scripts":{"start":"node server.js"}}"#), ("server.js", "require('http')")]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/git/acme/site", listener.local_addr().unwrap());
+    let app = code_git::router(git.clone(), code_git::ServerConfig::default());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_, site) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "git", "url": url} }))).await;
+    let site_id = site["id"].as_str().unwrap().to_string();
+    settled(&w, &site_id, "production", site["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let (_, t) = call(&w.api, "POST", &format!("/v1/apps/services/{site_id}/transfer"), Some(json!({"project": theirs}))).await;
+    let (st, moved) = call(&w.api, "POST", &format!("/v1/apps/transfers/{}/accept", t["id"].as_str().unwrap()), None).await;
+    assert!(st == StatusCode::OK && moved["source"]["kind"] == "git" && moved["dropped"].to_string().contains("following its repository's branch main"), "{st} {moved}");
+    git.commit(&[("package.json", r#"{"name":"site","scripts":{"start":"node server.js"}}"#), ("server.js", "require('http') // theirs")]);
+    let site_env = format!("/v1/apps/services/{site_id}/environments/production");
+    let (st, e) = call(&w.api, "PUT", &site_env, Some(json!({"paused": false}))).await;
+    assert_eq!((st, &e["branch"]), (StatusCode::OK, &Value::Null), "{e}");
+    assert!(w.apps.watch_git().await.is_empty(), "its old owner's push isn't deployed here");
 }
 
 /// Provenance on roll's builds (SLSA v1): a build's image has a DSSE envelope whose statement names
@@ -8905,7 +9733,7 @@ async fn an_instance_reads_its_oidc_token_for_an_allowed_audience() {
     let issuer = Arc::new(FakeIssuer::default());
     let i2 = issuer.clone();
     let w = world_full(|_| {}, false, move |d| d.secrets = i2).await;
-    let run = json!({"port": 80, "oidc_audiences": ["sts.amazonaws.com", "roll"]});
+    let run = json!({"port": 80, "oidc_audiences": ["sts.amazonaws.com", "roll", "roll-apps-dns", "Roll-Apps-DNS"]});
     let (svc, d) = image_service(&w, "api", run).await;
     let id = svc["id"].as_str().unwrap().to_string();
     let base = format!("/v1/apps/services/{id}/environments/production");
@@ -8933,6 +9761,8 @@ async fn an_instance_reads_its_oidc_token_for_an_allowed_audience() {
     assert_eq!(get(path.clone()).await.1["token"], t["token"], "kept");
     assert_eq!(issuer.0.load(Ordering::SeqCst), 2, "one signature an audience");
     assert_eq!(get(format!("{path}?aud=evil.example")).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(get(format!("{path}?aud=roll-apps-dns")).await.0, StatusCode::FORBIDDEN, "roll's own audience for a domain's records (Route 53's and Cloud DNS's), even listed");
+    assert_eq!(get(format!("{path}?aud=Roll-Apps-DNS")).await.0, StatusCode::FORBIDDEN, "in any case");
     assert_eq!(get(format!("{path}x")).await.0, StatusCode::NOT_FOUND);
     // Its token is apps' own kind, checksummed for scanners; found leaked, the address reads
     // nothing at once and a redeploy hands the instances a new one.

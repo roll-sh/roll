@@ -201,11 +201,13 @@ pub async fn mark_inherited(cluster: &Cluster) -> EsResult<()> {
             // The parent's secrets: the stores' entries go, endpoints keep their settings.
             store::clear(st, crate::xpack::entsearch::connectors::SECRETS);
             store::clear(st, crate::xpack::fleet::SECRETS);
-            let keys: Vec<(String, Value)> = st.metadata.xpack.iter(crate::xpack::inference::SECRETS).map(|(k, v)| (k.clone(), v.clone())).collect();
-            for (id, rec) in keys {
-                let Value::Obj(m) = rec else { continue };
-                let none = m.into_iter().map(|(k, v)| (k, if v.is_null() { v } else { Value::from(crate::seal::INHERITED) })).collect();
-                store::put(st, crate::xpack::inference::SECRETS, &id, Value::Obj(none), now)?;
+            for family in crate::xpack::inference::SECRET_FAMILIES {
+                let keys: Vec<(String, Value)> = st.metadata.xpack.iter(family).map(|(k, v)| (k.clone(), v.clone())).collect();
+                for (id, rec) in keys {
+                    let Value::Obj(m) = rec else { continue };
+                    let none = m.into_iter().map(|(k, v)| (k, if v.is_null() { v } else { Value::from(crate::seal::INHERITED) })).collect();
+                    store::put(st, family, &id, Value::Obj(none), now)?;
+                }
             }
             let m = obj! {
                 "cluster" => me,
@@ -224,4 +226,28 @@ pub async fn mark_inherited(cluster: &Cluster) -> EsResult<()> {
 /// Whether an SLM policy record came with the branch and is paused there.
 pub fn paused_policy(rec: &Value) -> bool {
     rec.pointer(&["_roll", "inherited"]).and_then(Value::as_bool) == Some(true)
+}
+
+/// The state a branch takes when it is reset in place to `from`, a copy of it made without `at`
+/// (`None`: one that never stored anything): `from`'s indices, data streams and data stream
+/// aliases, and everything else the branch's own as it is now (users, keys, roles, browser keys'
+/// settings, templates, pipelines, repositories, settings, what it marked as inherited). A reset
+/// so never brings back a key revoked or a password changed since the copy was made, nor a
+/// parent's secret. Its version moves on from the branch's.
+pub fn reset_state(branch: &[u8], from: Option<&[u8]>, dialect: crate::cluster::Dialect) -> anyhow::Result<Vec<u8>> {
+    let read = |b: &[u8]| -> anyhow::Result<ClusterState> {
+        let v = crate::json::parse(b).map_err(|e| anyhow::anyhow!("corrupt cluster state: {e}"))?.unwrap_or(Value::Null);
+        ClusterState::from_json_in(&v, dialect).map_err(|e| anyhow::anyhow!("corrupt cluster state: {}", e.reason()))
+    };
+    let mut st = read(branch)?;
+    let md = match from {
+        Some(f) => read(f)?.metadata,
+        None => ClusterState::new(&st.metadata.cluster_uuid).metadata,
+    };
+    st.metadata.indices = md.indices;
+    st.metadata.data_streams = md.data_streams;
+    st.metadata.data_stream_aliases = md.data_stream_aliases;
+    st.version += 1;
+    st.metadata.version += 1;
+    Ok(st.to_json().to_json().into_bytes())
 }

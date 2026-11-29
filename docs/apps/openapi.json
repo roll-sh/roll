@@ -186,6 +186,109 @@
         "x-roll-action": "read"
       }
     },
+    "/v1/apps/projects/{project}/alerts": {
+      "get": {
+        "description": "Answers `Alert[]`: its open alerts (from the opening event until one closing its key: an `alert.resolved`, or a live deploy for a failed one), newest first, at most 100.",
+        "operationId": "getProjectsProjectAlerts",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`Alert[]`: its open alerts (from the opening event until one closing its key: an `alert.resolved`, or a live deploy for a failed one), newest first, at most 100"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List alerts",
+        "tags": [
+          "projects"
+        ],
+        "x-roll-action": "read"
+      }
+    },
+    "/v1/apps/projects/{project}/alerts/{aid}": {
+      "get": {
+        "description": "Answers `Alert`, open or closed (closed ones are kept a week); 404 for another project's or a gone one. Open alerts are kept for as long as they're open, until their environment is deleted.",
+        "operationId": "getProjectsProjectAlertsAid",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "aid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`Alert`, open or closed (closed ones are kept a week); 404 for another project's or a gone one. Open alerts are kept for as long as they're open, until their environment is deleted"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get alert",
+        "tags": [
+          "projects"
+        ],
+        "x-roll-action": "read"
+      }
+    },
+    "/v1/apps/projects/{project}/alerts/{aid}/ack": {
+      "post": {
+        "description": "Answers `Alert` acknowledged: its escalations stop (it stays open until it clears); again: as it is (who acknowledged first stays); 409 once it's closed, 404 for another project's; `alert.acked` and `audit.alert.acked`.",
+        "operationId": "postProjectsProjectAlertsAidAck",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "aid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`Alert` acknowledged: its escalations stop (it stays open until it clears); again: as it is (who acknowledged first stays); 409 once it's closed, 404 for another project's; `alert.acked` and `audit.alert.acked`"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Ack alert",
+        "tags": [
+          "projects"
+        ],
+        "x-roll-action": "write"
+      }
+    },
     "/v1/apps/projects/{project}/board": {
       "get": {
         "description": "Answers `{ panels: { title?, service, environment, metric }[] }`: the project's board, in order (none when nobody made one).",
@@ -591,7 +694,7 @@
               }
             }
           },
-          "description": "`{ kind?: \"webhook\" | \"slack\" | \"discord\" | \"email\" | \"pagerduty\" | \"opsgenie\", url, routing_key?, api_key?, region?, events?, environments?, services?, previews? }` (environments: names; services: names or ids, kept as ids; previews: default false; `email` takes no `url`: it's the project's owner, 400 with one, for a project without an owner, or where mail isn't set up; `pagerduty` takes its integration's `routing_key`, `opsgenie` its `api_key`, each sealed and never returned, and `region` `us` or `eu`, no `url`: the service's own API)"
+          "description": "`{ kind?: \"webhook\" | \"slack\" | \"discord\" | \"email\" | \"pagerduty\" | \"opsgenie\", url, routing_key?, api_key?, region?, events?, environments?, services?, previews?, escalate?: { after_min: number /* 5–1440 */; to: string /* another of the project's targets */ } }` (environments: names; services: names or ids, kept as ids; previews: default false; `email` takes no `url`: it's the project's owner, 400 with one, for a project without an owner, or where mail isn't set up; `pagerduty` takes its integration's `routing_key`, `opsgenie` its `api_key`, each sealed and never returned, and `region` `us` or `eu`, no `url`: the service's own API)"
         },
         "responses": {
           "201": {
@@ -673,7 +776,7 @@
               }
             }
           },
-          "description": "`{ events?, environments?, services?, previews? }` (given ones replace, the rest stay; null is a new target's default: the default events, every environment and service, no previews; any other field 400: a new URL is a new target)"
+          "description": "`{ events?, environments?, services?, previews?, escalate? }` (given ones replace, the rest stay; null is a new target's default: the default events, every environment and service, no previews, no escalation; any other field 400: a new URL is a new target; `escalate.to` must be another of the project's targets with no loop back through theirs, 400 otherwise)"
         },
         "responses": {
           "200": {
@@ -1418,6 +1521,35 @@
         "x-roll-action": "write"
       }
     },
+    "/v1/apps/projects/{project}/transfers": {
+      "get": {
+        "description": "Answers `Transfer[]` offered to the project and from it, newest first.",
+        "operationId": "getProjectsProjectTransfers",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`Transfer[]` offered to the project and from it, newest first"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List transfers",
+        "tags": [
+          "projects"
+        ],
+        "x-roll-action": "read"
+      }
+    },
     "/v1/apps/projects/{project}/usage": {
       "get": {
         "description": "Answers `ProjectUsage`: a month's use (`YYYY-MM`, this one by default; 400 for a month to come) by service and environment at roll's prices, each service's previews as one row (`previews: true`), deleted services as one (`deleted: true`), most costly first; this month's projected to its end at the pace so far.",
@@ -2135,7 +2267,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/csp-reports": {
       "get": {
-        "description": "Answers `{ minutes, on, groups: { directive, blocked /* an origin, a scheme (`data:`), a keyword (`inline`, `eval`) or `other` */, path /* the document's, ids folded as `:id` */, disposition: \"enforce\" | \"report\", count, first_seen, last_seen }[] }`: what browsers reported to `/__roll/csp` with `csp_reports: true`, grouped, for the groups seen in the last 60–10,080 minutes (default 1,440), the most frequent first (each count since its first report); at most 500 groups an environment, kept as long as its logs.",
+        "description": "Answers `{ minutes, on, groups: { directive, blocked /* an origin, a scheme (`data:`), a keyword (`inline`, `eval`) or `other` */, path /* the document's, ids folded as `:id`, and so is a segment with `@` or `.` or one that looks random */, disposition: \"enforce\" | \"report\", count, first_seen, last_seen }[] }`: what browsers reported to `/__roll/csp` with `csp_reports: true` about the environment's own pages (a report naming a document on another host is dropped), grouped, for the groups seen in the last 60–10,080 minutes (default 1,440), the most frequent first (each count since its first report); at most 500 groups an environment, kept as long as its logs.",
         "operationId": "getServicesIdEnvironmentsEnvCspReports",
         "parameters": [
           {
@@ -2157,7 +2289,7 @@
         ],
         "responses": {
           "200": {
-            "description": "`{ minutes, on, groups: { directive, blocked /* an origin, a scheme (`data:`), a keyword (`inline`, `eval`) or `other` */, path /* the document's, ids folded as `:id` */, disposition: \"enforce\" | \"report\", count, first_seen, last_seen }[] }`: what browsers reported to `/__roll/csp` with `csp_reports: true`, grouped, for the groups seen in the last 60–10,080 minutes (default 1,440), the most frequent first (each count since its first report); at most 500 groups an environment, kept as long as its logs"
+            "description": "`{ minutes, on, groups: { directive, blocked /* an origin, a scheme (`data:`), a keyword (`inline`, `eval`) or `other` */, path /* the document's, ids folded as `:id`, and so is a segment with `@` or `.` or one that looks random */, disposition: \"enforce\" | \"report\", count, first_seen, last_seen }[] }`: what browsers reported to `/__roll/csp` with `csp_reports: true` about the environment's own pages (a report naming a document on another host is dropped), grouped, for the groups seen in the last 60–10,080 minutes (default 1,440), the most frequent first (each count since its first report); at most 500 groups an environment, kept as long as its logs"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -3254,7 +3386,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/domains/{host}/configure": {
       "post": {
-        "description": "Answers `Domain`, checked: where `record` asks, its `_roll-challenge` TXT, then its CNAME (flattened at an apex), written there first; 409 naming the name's A and AAAA records when it has some and `replace` isn't set (the TXT is written all the same) (400 with Cloudflare's answer when it refuses; 400 for a wildcard, whose records are added by hand).",
+        "description": "Answers `Domain`, checked: where `record` asks, its `_roll-challenge` TXT (beside the name's other values), then its CNAME (flattened at an apex at Cloudflare; a 400 at the others, which hold none there), written there first; 409 naming the name's A and AAAA records when it has some and `replace` isn't set (the TXT is written all the same) (400 with the provider's answer when it refuses; 400 at DigitalOcean, where a replace isn't one change, when the name holds anything but A, AAAA and CNAME records, before any is deleted, and one naming the values deleted when the CNAME then fails; 400 for a wildcard, whose records are added by hand; 400 for another provider's field; 403 when roll's issuer signs nothing for the environment, an untrusted preview's). Each call that reaches a provider is audited (`domain.configured`: the hostname, provider, `replace` and `result`, with the role or the pool's provider, never a token).",
         "operationId": "postServicesIdEnvironmentsEnvDomainsHostConfigure",
         "parameters": [
           {
@@ -3290,11 +3422,11 @@
               }
             }
           },
-          "description": "`{ cloudflare_token: string /* a roll:// reference to a Cloudflare API token, Zone:DNS:Edit on the domain's zone; read as the caller (refused unless they may reveal it; a sensitive key too, since it goes only to Cloudflare's API), for this call only, never kept */; replace?: boolean /* delete the name's A and AAAA records (its old host) for the CNAME */ }`"
+          "description": "`{ provider?: \"cloudflare\" | \"route53\" | \"clouddns\" | \"digitalocean\" /* where the domain's DNS is; cloudflare when left out. Only the provider's own fields are taken */; cloudflare_token?: string /* cloudflare: a roll:// reference to a Cloudflare API token, Zone:DNS:Edit on the domain's zone; read as the caller (refused unless they may reveal it; a sensitive key too, since it goes only to Cloudflare's API), for this call only, never kept */; digitalocean_token?: string /* digitalocean: a roll:// reference to a DigitalOcean API token with the domain scope, read as Cloudflare's is, under its own use (apps.dnsdigitalocean), and sent only to DigitalOcean's API */; role_arn?: string /* route53: the role roll assumes (arn:aws:iam::<account>:role/<name>) with its issuer's token for this environment (sub roll-apps:<project>:<service>:<env>, aud roll-apps-dns, an audience no instance is given): no key, and the session isn't kept */; hosted_zone_id?: string /* route53: the domain's hosted zone (Z…) */; workload_identity_provider?: string /* clouddns: the workload identity pool's provider that trusts roll's issuer (projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>), allows the audience roll-apps-dns and takes this environment's subject alone; the token is Route 53's (the same sub and aud), never one for the provider's own name */; project?: string /* clouddns: the Google Cloud project the zone is in */; managed_zone?: string /* clouddns: the zone's name */; service_account?: string /* clouddns: a service account to act as; left out, the environment's own principal in the pool (its subject's, never the pool) writes */; replace?: boolean /* delete the name's A and AAAA records (its old host) for the CNAME */ }`"
         },
         "responses": {
           "200": {
-            "description": "`Domain`, checked: where `record` asks, its `_roll-challenge` TXT, then its CNAME (flattened at an apex), written there first; 409 naming the name's A and AAAA records when it has some and `replace` isn't set (the TXT is written all the same) (400 with Cloudflare's answer when it refuses; 400 for a wildcard, whose records are added by hand)"
+            "description": "`Domain`, checked: where `record` asks, its `_roll-challenge` TXT (beside the name's other values), then its CNAME (flattened at an apex at Cloudflare; a 400 at the others, which hold none there), written there first; 409 naming the name's A and AAAA records when it has some and `replace` isn't set (the TXT is written all the same) (400 with the provider's answer when it refuses; 400 at DigitalOcean, where a replace isn't one change, when the name holds anything but A, AAAA and CNAME records, before any is deleted, and one naming the values deleted when the CNAME then fails; 400 for a wildcard, whose records are added by hand; 400 for another provider's field; 403 when roll's issuer signs nothing for the environment, an untrusted preview's). Each call that reaches a provider is audited (`domain.configured`: the hostname, provider, `replace` and `result`, with the role or the pool's provider, never a token)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -4258,6 +4390,43 @@
           "services"
         ],
         "x-roll-action": "admin (it reaches into the customer's network, read as the setter)"
+      }
+    },
+    "/v1/apps/services/{id}/environments/{env}/profiles": {
+      "get": {
+        "description": "Answers `Profiles`: the profiles its instances pushed (`run.profiling`) over the last minutes (5–10,080, default 60), merged: `type` `cpu` (default; nanoseconds, added up) or `heap` (bytes in use, averaged over the snapshots merged: a gauge), one deployment's or all, the newest 600 of them at most (`cut`). `format=pprof`: the merge as a gzip'd pprof (`application/octet-stream`) for `go tool pprof`, marked `x-roll-outside: true` for a preview environment as the JSON is `outside`; 400 for another type or format.",
+        "operationId": "getServicesIdEnvironmentsEnvProfiles",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`Profiles`: the profiles its instances pushed (`run.profiling`) over the last minutes (5–10,080, default 60), merged: `type` `cpu` (default; nanoseconds, added up) or `heap` (bytes in use, averaged over the snapshots merged: a gauge), one deployment's or all, the newest 600 of them at most (`cut`). `format=pprof`: the merge as a gzip'd pprof (`application/octet-stream`) for `go tool pprof`, marked `x-roll-outside: true` for a preview environment as the JSON is `outside`; 400 for another type or format"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List profiles",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "read"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/promote": {
@@ -6401,6 +6570,61 @@
         "x-roll-action": "write"
       }
     },
+    "/v1/apps/services/{id}/links/{kind}/{ref}/rotate": {
+      "post": {
+        "description": "Answers `{ kind, ref, deployments: { environment, id, status }[], waiting: string[], live }`: a new credential made as linking makes one, stored in place of the old (sealed), the environments redeployed with it and followed until they're live. The old one is revoked once no deployment made before the rotation runs, is live or is still to go live in an environment that uses the link (its instances drained; `waiting`: the ones not redeployed, which keep it until their next deploy), and no template or instance there read the variables while it was current, by a pass every 10 s that survives a restart. A revocation that fails is tried again after a wait that doubles from 10 s to an hour, and never dropped until it works; the link's `revoking` counts those waiting, and one failing for an hour is `link.revoke_failed` (once) and a line in the log of each environment that uses the link. The rotation runs to its end even if the client goes away. 202 when a redeploy is still going or waits for an approval. 409 when a redeploy failed or couldn't start: the old credential is put back and still works, the new one is revoked once nothing runs with it; 409 when the link changed meanwhile. 400 for a link with no credential of its own (`postgres`, `redis`, `nosql`, `service`) or an environment that doesn't use it; 404 for no such link. Audited as `audit.link.rotated` as soon as the new one is stored (the environments, never a value), and again with `rolled_back` when a failed redeploy puts the old one back.",
+        "operationId": "postServicesIdLinksKindRefRotate",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "ref",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "`{ environment? }` (only that one redeployed; default: every environment that uses the link, not previews or one with data of its own)"
+        },
+        "responses": {
+          "200": {
+            "description": "`{ kind, ref, deployments: { environment, id, status }[], waiting: string[], live }`: a new credential made as linking makes one, stored in place of the old (sealed), the environments redeployed with it and followed until they're live. The old one is revoked once no deployment made before the rotation runs, is live or is still to go live in an environment that uses the link (its instances drained; `waiting`: the ones not redeployed, which keep it until their next deploy), and no template or instance there read the variables while it was current, by a pass every 10 s that survives a restart. A revocation that fails is tried again after a wait that doubles from 10 s to an hour, and never dropped until it works; the link's `revoking` counts those waiting, and one failing for an hour is `link.revoke_failed` (once) and a line in the log of each environment that uses the link. The rotation runs to its end even if the client goes away. 202 when a redeploy is still going or waits for an approval. 409 when a redeploy failed or couldn't start: the old credential is put back and still works, the new one is revoked once nothing runs with it; 409 when the link changed meanwhile. 400 for a link with no credential of its own (`postgres`, `redis`, `nosql`, `service`) or an environment that doesn't use it; 404 for no such link. Audited as `audit.link.rotated` as soon as the new one is stored (the environments, never a value), and again with `rolled_back` when a failed redeploy puts the old one back"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Rotate link",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "admin (its credentials; reveal on the resource, as linking it), and deploy unless `environment` names one other than production (none: every environment that uses it, production among them)"
+      }
+    },
     "/v1/apps/services/{id}/move": {
       "post": {
         "description": "Answers `{ id, project, redeployed: { environment, deployment }[], failed: { environment, error }[] }`; 409 naming what ties it to its project (links either way, routes either way, routes there to its name, `roll://` references, a private network, running sandboxes, project secrets without `switch`), a service of its name or a preview label taken there; 403 for another owner's project, or a scoped token or session without admin on apps there (README, \"Moving a service\").",
@@ -6533,6 +6757,132 @@
           "services"
         ],
         "x-roll-action": "deploy"
+      }
+    },
+    "/v1/apps/services/{id}/transfer": {
+      "post": {
+        "description": "Answers 201 `Transfer { id, service, service_name, from_project, to_project, by, created_at, expires_at, state: \"pending\", decided_by, decided_at, offered? }`, pending for 7 days; 409 for a project of the same owner (move it), one already pending, or naming what holds it on its own side (routes to or from its project's services, a private network, running sandboxes, open preview environments, tokens that name it by its id). Nothing of the target project is checked or said here (README, \"Moving to another owner\").",
+        "operationId": "postServicesIdTransfer",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "`{ project }` (a project of another owner)"
+        },
+        "responses": {
+          "201": {
+            "description": "201 `Transfer { id, service, service_name, from_project, to_project, by, created_at, expires_at, state: \"pending\", decided_by, decided_at, offered? }`, pending for 7 days; 409 for a project of the same owner (move it), one already pending, or naming what holds it on its own side (routes to or from its project's services, a private network, running sandboxes, open preview environments, tokens that name it by its id). Nothing of the target project is checked or said here (README, \"Moving to another owner\")"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Transfer service",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "admin"
+      }
+    },
+    "/v1/apps/services/{id}/transfers": {
+      "get": {
+        "description": "Answers `Transfer[]`, newest first; `state` `pending`, `accepted`, `cancelled` or `expired` (pending past `expires_at`); a pending one's `offered: { source, environments: string[] }` is the service's source and environments.",
+        "operationId": "getServicesIdTransfers",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`Transfer[]`, newest first; `state` `pending`, `accepted`, `cancelled` or `expired` (pending past `expires_at`); a pending one's `offered: { source, environments: string[] }` is the service's source and environments"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List transfers",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "read"
+      }
+    },
+    "/v1/apps/transfers/{tid}/accept": {
+      "post": {
+        "description": "Answers `{ id, project, transfer, dropped: string[], left_out: string[], domains: string[], paused: string[], source }`: the service is the target project's (on the service's owner node), stopped. `paused` is its environments, each paused until its new owner resumes it; `dropped` counts its links either way and names what was its own (logins, deploy hooks, followed tags, a Git URL's followed branch, bypass tokens, visitors' ways in, heartbeats, its instances' address tokens, a roll code repo source), `left_out` its `roll://` variables and a count of the old project's secrets, `domains` its custom domains, pending again until their new tokens' TXT records are in DNS, `source` what it deploys from now (a Git URL's environments follow no branch until given one). Nothing of the old owner's is named. Its open streams (log follows, `…/changes`, shells, tunnels) end, and a rollback restores no variables from before it. 409 when it isn't pending (accepted, cancelled, expired), the service moved or was deleted since, or something holds it (what holds it in the target project named; what holds it on its old owner's side, and tokens that name it by id, counted); 403 for a scoped token or session without admin on apps in the target project; an accept that failed after its write answers 5xx and is finished by accepting again, which answers this (409 once it's finished); until then resuming one of its environments is a 503.",
+        "operationId": "postTransfersTidAccept",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{ id, project, transfer, dropped: string[], left_out: string[], domains: string[], paused: string[], source }`: the service is the target project's (on the service's owner node), stopped. `paused` is its environments, each paused until its new owner resumes it; `dropped` counts its links either way and names what was its own (logins, deploy hooks, followed tags, a Git URL's followed branch, bypass tokens, visitors' ways in, heartbeats, its instances' address tokens, a roll code repo source), `left_out` its `roll://` variables and a count of the old project's secrets, `domains` its custom domains, pending again until their new tokens' TXT records are in DNS, `source` what it deploys from now (a Git URL's environments follow no branch until given one). Nothing of the old owner's is named. Its open streams (log follows, `…/changes`, shells, tunnels) end, and a rollback restores no variables from before it. 409 when it isn't pending (accepted, cancelled, expired), the service moved or was deleted since, or something holds it (what holds it in the target project named; what holds it on its old owner's side, and tokens that name it by id, counted); 403 for a scoped token or session without admin on apps in the target project; an accept that failed after its write answers 5xx and is finished by accepting again, which answers this (409 once it's finished); until then resuming one of its environments is a 503"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Accept transfer",
+        "tags": [
+          "transfers"
+        ],
+        "x-roll-action": "admin on the target project"
+      }
+    },
+    "/v1/apps/transfers/{tid}/cancel": {
+      "post": {
+        "description": "Answers `Transfer` cancelled; 409 when it isn't pending.",
+        "operationId": "postTransfersTidCancel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`Transfer` cancelled; 409 when it isn't pending"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cancel transfer",
+        "tags": [
+          "transfers"
+        ],
+        "x-roll-action": "admin on the service or on either project"
       }
     }
   },

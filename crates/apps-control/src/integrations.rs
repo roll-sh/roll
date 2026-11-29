@@ -253,10 +253,12 @@ pub trait SecretSource: Send + Sync {
     }
     /// `reference`'s value for one request of `who`'s on `service` in `env` (a domain's
     /// Cloudflare token), read as them that once and kept by nothing: refused unless they may
-    /// reveal it now (an approval of an `ask` there is enough), never a sensitive key (roll
-    /// secrets' #1238). Audited as their use, for `purpose`, sent only to `to`.
+    /// reveal it now (an approval of an `ask` there is enough), and a sensitive key only when its
+    /// folder's admin opted it in for `use_id` (a fixed id, one for each host a token goes to:
+    /// [`DNS_USE`], [`DNS_USE_DIGITALOCEAN`]) and `to` is set. Audited
+    /// as their use, for `purpose`, sent only to `to`.
     #[allow(clippy::too_many_arguments)]
-    async fn use_once(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _reference: &str, _purpose: &str, _to: Option<&'static str>) -> anyhow::Result<String> {
+    async fn use_once(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _reference: &str, _use_id: &'static str, _purpose: &str, _to: Option<&'static str>) -> anyhow::Result<String> {
         anyhow::bail!("roll secrets isn't on this node")
     }
 }
@@ -273,23 +275,37 @@ pub struct Note {
 }
 
 /// roll previews' snapshots from a team's own tests (a Playwright test's PNG for the visual
-/// review): `POST /__roll/snapshot?name=` on a preview's host, with the project's bypass secret.
-/// rolld fills it with roll previews' engine, which checks the preview (`env`, `pv-<id>`) runs on
-/// `service` before taking anything. Its answer is the snapshot's (`{page, head}`); a bad name is
-/// a `BadRequest`, a preview that can't take one (full, going, another service's) a `Conflict`.
+/// review): `POST /__roll/snapshot?name=&head=` on a preview's host, with the project's bypass
+/// secret. rolld fills it with roll previews' engine, which checks the preview (`env`, `pv-<id>`)
+/// runs on `service` before taking anything. `head` is the head the test ran against: a picture of
+/// a head the preview doesn't serve is a `Conflict`. Its answer is the snapshot's (`{page, head}`);
+/// a bad name is a `BadRequest`, a preview that can't take one (full, going, another service's, at
+/// another head) a `Conflict`.
 #[async_trait]
 pub trait PreviewSnapshots: Send + Sync {
-    async fn snapshot(&self, service: &str, env: &str, name: &str, png: bytes::Bytes) -> crate::Result<serde_json::Value>;
+    async fn snapshot(&self, service: &str, env: &str, name: &str, head: Option<&str>, png: bytes::Bytes) -> crate::Result<serde_json::Value>;
 }
 
-/// Writes a custom domain's records at the customer's DNS provider with a token of theirs (rolld:
-/// Cloudflare, through roll-edge's client). The token is used for one call and never kept.
+/// roll apps' use of a customer's Cloudflare DNS token (`SecretSource::use_once`): a sensitive
+/// token is read for it only when its folder's admin opted it in (roll secrets' tag
+/// `use-apps-dns`), and it goes to Cloudflare's API alone.
+pub const DNS_USE: &str = "apps.dns";
+/// The same for a DigitalOcean API token (the tag `use-apps-dnsdigitalocean`), sent to
+/// DigitalOcean's API alone. A use of its own, since a use is one fixed host: a key opted in for
+/// Cloudflare's is never sent to DigitalOcean, nor the other way.
+pub const DNS_USE_DIGITALOCEAN: &str = "apps.dnsdigitalocean";
+
+/// Writes a custom domain's records at the customer's DNS provider (rolld: Cloudflare, through
+/// roll-edge's client; Route 53, Cloud DNS and DigitalOcean: [`crate::dns`]) with a token used for
+/// one call and never kept: the customer's own (Cloudflare, DigitalOcean), or roll's issuer token
+/// for the service, which a keyless provider swaps for a session of the customer's.
 #[async_trait]
 pub trait DnsWriter: Send + Sync {
     /// Make `name`'s `kind` record (`CNAME` or `TXT`) say `content`. A CNAME beside the name's A or
     /// AAAA records: with `replace` they're deleted, else nothing is written and they're answered.
     async fn put_record(&self, token: &str, kind: &str, name: &str, content: &str, replace: bool) -> anyhow::Result<Vec<String>>;
-    /// The one API it sends the token to (rolld: `roll_edge::acme::Cloudflare::API`), fixed in code.
+    /// The one API it sends a customer's token to (rolld: `roll_edge::acme::Cloudflare::API`),
+    /// fixed in code.
     fn api(&self) -> &'static str;
 }
 
@@ -426,6 +442,18 @@ pub trait Visitors: Send + Sync {
     /// Whether the roll login `session` (`ses_…`, the one that asked for the ticket) is still
     /// live: signing out of roll, or a person revoking their sessions, ends what it opened.
     fn session_live(&self, user: &str, session: &str) -> bool;
+}
+
+/// The tokens that name a service by its id (rolld answers from roll-access, the one place
+/// tokens are decided). A rule on an id matches the service in whatever project it's in, so such
+/// a token would follow it to another owner: an offer and an accept are held while there are any,
+/// and what was made in between is revoked as the service lands. Unset: there are no scoped
+/// tokens here. Both read and write the access store: call them off the async threads.
+pub trait ServiceGrants: Send + Sync {
+    /// Each live one, as its owner reads it (`ci (tok_…)`).
+    fn naming(&self, service: &str) -> anyhow::Result<Vec<String>>;
+    /// Revoke each, with why: how many.
+    fn revoke_naming(&self, service: &str, why: &str) -> anyhow::Result<usize>;
 }
 
 /// Signing in visitors who needn't be roll's (rolld: roll-accounts' GitHub and Google, as a

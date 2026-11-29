@@ -151,6 +151,68 @@ pub struct Logs {
     pub by: Option<String>,
 }
 
+/// Where `roll domains verify` writes a domain's records first (`…/domains/{host}/configure`).
+#[derive(clap::Args)]
+pub struct DnsAt {
+    /// The domain's DNS provider. Left out, it's the one the other flags are for.
+    #[arg(long, value_parser = ["cloudflare", "route53", "clouddns", "digitalocean"])]
+    provider: Option<String>,
+    /// Cloudflare: a roll secret holding an API token (Zone:DNS:Edit on the domain's zone).
+    #[arg(long, value_name = "ROLL_REF")]
+    cloudflare_token: Option<String>,
+    /// DigitalOcean: a roll secret holding an API token (the domain scope).
+    #[arg(long, value_name = "ROLL_REF")]
+    digitalocean_token: Option<String>,
+    /// Route 53: the role roll assumes with its issuer's token (arn:aws:iam::…:role/…).
+    #[arg(long, value_name = "ARN")]
+    role_arn: Option<String>,
+    /// Route 53: the domain's hosted zone (Z…).
+    #[arg(long, value_name = "ID")]
+    hosted_zone_id: Option<String>,
+    /// Cloud DNS: the workload identity pool's provider that trusts roll's issuer
+    /// (projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>).
+    #[arg(long, value_name = "NAME")]
+    workload_identity_provider: Option<String>,
+    /// Cloud DNS: the Google Cloud project the zone is in.
+    #[arg(long, value_name = "PROJECT")]
+    gcp_project: Option<String>,
+    /// Cloud DNS: the zone's name.
+    #[arg(long, value_name = "ZONE")]
+    managed_zone: Option<String>,
+    /// Cloud DNS: a service account to act as (left out, the environment's own principal in the
+    /// pool writes).
+    #[arg(long, value_name = "EMAIL")]
+    service_account: Option<String>,
+    /// Delete the name's A and AAAA records (its old host) for roll's CNAME.
+    #[arg(long)]
+    replace: bool,
+}
+
+impl DnsAt {
+    /// `…/configure`'s body; none when no provider is named, so the domain is only checked.
+    fn body(self) -> anyhow::Result<Option<Value>> {
+        let fields = [("cloudflare_token", self.cloudflare_token), ("digitalocean_token", self.digitalocean_token), ("role_arn", self.role_arn), ("hosted_zone_id", self.hosted_zone_id), ("workload_identity_provider", self.workload_identity_provider), ("project", self.gcp_project), ("managed_zone", self.managed_zone), ("service_account", self.service_account)];
+        let provider = self.provider.or_else(|| {
+            let of = |f: &str| fields.iter().any(|(k, v)| *k == f && v.is_some());
+            [("cloudflare", "cloudflare_token"), ("digitalocean", "digitalocean_token"), ("route53", "role_arn"), ("clouddns", "workload_identity_provider")].into_iter().find(|(_, f)| of(f)).map(|(p, _)| p.to_string())
+        });
+        let Some(provider) = provider else {
+            anyhow::ensure!(!self.replace && fields.iter().all(|(_, v)| v.is_none()), "name where the domain's DNS is: --provider cloudflare, route53, clouddns or digitalocean");
+            return Ok(None);
+        };
+        let mut body = json!({ "provider": provider });
+        for (k, v) in fields {
+            if let Some(v) = v {
+                body[k] = json!(v);
+            }
+        }
+        if self.replace {
+            body["replace"] = json!(true);
+        }
+        Ok(Some(body))
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Domains {
     /// The service's hostnames: its own and its custom domains.
@@ -176,14 +238,18 @@ pub enum Domains {
         #[command(flatten)]
         target: Target,
     },
-    /// Check a custom domain's DNS now; with `--cloudflare-token roll://…` (a roll secret holding a
-    /// Cloudflare API token, Zone:DNS:Edit on its zone) its records are written there first.
+    /// Check a custom domain's DNS now. Where its DNS is at Cloudflare, Route 53, Cloud DNS or
+    /// DigitalOcean, its records are written there first: `--cloudflare-token roll://…` (a roll
+    /// secret holding an API token, Zone:DNS:Edit on its zone), `--provider route53 --role-arn …
+    /// --hosted-zone-id …` and `--provider clouddns --workload-identity-provider … --gcp-project …
+    /// --managed-zone …` (no key: the role or the pool trusts roll's issuer), or
+    /// `--digitalocean-token roll://…`.
     Verify {
         hostname: String,
         #[command(flatten)]
         target: Target,
-        #[arg(long, value_name = "ROLL_REF")]
-        cloudflare_token: Option<String>,
+        #[command(flatten)]
+        at: DnsAt,
     },
     /// Remove a custom domain.
     #[command(alias = "rm")]
@@ -601,6 +667,12 @@ pub enum AppsCmd {
         #[arg(long, value_name = "PROJECT")]
         to: String,
     },
+    /// Move a service to another owner's project, with their consent (Heroku's `apps:transfer`):
+    /// `offer` it, the other side's admin `accept`s within 7 days, either side `cancel`s.
+    Transfer {
+        #[command(subcommand)]
+        cmd: TransferCmd,
+    },
     /// Restore a deleted service as it was (within 48 hours of its delete); `--list`: the
     /// deleted services, and when each goes for good.
     Restore {
@@ -878,19 +950,36 @@ pub enum AppsCmd {
         #[arg(long)]
         dockerfile: bool,
     },
-    /// Run a command here, on this machine, with an environment's variables (Railway's
-    /// `railway run`): `roll apps exec -- npm run dev`. `PORT` and `ROLL_*` are left out (they're
-    /// the platform's), sealed variables can't be (they're never shown again), and a linked
-    /// service's `*.internal` URL points at a local tunnel to it while the command runs.
-    /// Exits with the command's exit code.
-    Exec {
+    /// Run a command here, on this machine, with an environment's variables (`railway run`,
+    /// `vercel dev`, `heroku local`): `roll apps dev web -e staging -- npm run dev`. The values
+    /// (a reveal, audited) go only into the command's environment, with `ROLL_DEV=1` and `PORT`
+    /// (the service's, unless this shell sets one); stderr names what's set, never a value. The
+    /// platform's `ROLL_*`, sealed variables (never shown again) and names that steer this
+    /// machine's programs (`PATH`, `NODE_OPTIONS`, `npm_config_*`, `GIT_*`, `*_OPTS`, …, in any
+    /// case; `--allow NAME` lets one through) are left out and named, and so is roll's own token
+    /// (`ROLL_API_KEY` and the like). A linked service's `*.internal` URL points at a local
+    /// tunnel to it while the command runs (`--no-tunnels`: left as it is). Ctrl-C goes to the
+    /// command; roll exits with its exit code.
+    #[command(alias = "exec")]
+    Dev {
+        /// The service (or `--service`; default: the one this directory is linked to).
+        #[arg(value_name = "SERVICE", conflicts_with = "service")]
+        name: Option<String>,
         #[command(flatten)]
         target: Target,
+        /// Leave linked services' private URLs as they are: no tunnels.
+        #[arg(long)]
+        no_tunnels: bool,
         /// Pass roll's own credentials (ROLL_ADMIN_TOKEN, ROLL_TOKEN and the like) on to the
         /// command; by default it gets none unless the service sets that name itself.
         #[arg(long)]
         keep_roll_credentials: bool,
-        #[arg(trailing_var_arg = true, required = true, allow_hyphen_values = true)]
+        /// Set this variable even though its name steers this machine's programs (repeatable; any
+        /// case): you trust whoever may write the environment's variables with it.
+        #[arg(long = "allow", value_name = "NAME")]
+        allow: Vec<String>,
+        /// The command, after `--`.
+        #[arg(last = true, required = true)]
         command: Vec<String>,
     },
     /// Run the live image again with the current variables and settings (no build, same
@@ -1013,6 +1102,22 @@ pub enum AppsCmd {
         r#ref: String,
         #[command(flatten)]
         target: Target,
+    },
+    /// Give a link a new credential of its own (`search <cluster>`, a bucket's key; Heroku's
+    /// `pg:credentials:rotate`): every environment that uses it is redeployed with it, and the
+    /// old one is revoked once nothing runs with it. A redeploy that fails keeps the old one.
+    RotateLink {
+        kind: String,
+        r#ref: String,
+        /// The service: an id (`svc_…`) or a name (default: the one this directory is linked to).
+        #[arg(long, short = 's')]
+        service: Option<String>,
+        /// The workspace project, to tell services of the same name apart.
+        #[arg(long, short = 'p')]
+        project: Option<String>,
+        /// Only this environment (the others keep the old credential until their next deploy).
+        #[arg(long, short = 'e')]
+        env: Option<String>,
     },
     /// Stop a queued or running deploy (the live one keeps serving).
     Cancel {
@@ -1142,6 +1247,25 @@ pub enum AppsCmd {
         min_ms: Option<u64>,
         #[arg(long)]
         trace: Option<String>,
+    },
+    /// Where its CPU or memory goes (`run.profiling` on): the merged profile's hottest frames,
+    /// each one's own share and its callees' (CPU time added up, heap in use averaged over its
+    /// snapshots); `--pprof FILE` writes the merged pprof for `go tool pprof`.
+    Profiles {
+        #[command(flatten)]
+        target: Target,
+        /// cpu (CPU time) or heap (memory in use).
+        #[arg(long = "type", default_value = "cpu", value_parser = ["cpu", "heap"])]
+        kind: String,
+        /// How far back, in minutes (5–10080).
+        #[arg(long, default_value_t = 60)]
+        minutes: i64,
+        /// Only this deployment's profiles.
+        #[arg(long)]
+        deployment: Option<String>,
+        /// Write the merged pprof (gzip'd) here instead.
+        #[arg(long)]
+        pprof: Option<std::path::PathBuf>,
     },
     /// Replace the instances with fresh ones (the same deployment).
     Restart {
@@ -1355,6 +1479,24 @@ pub enum AppsCmd {
         /// adds this once, so it's for one removed before).
         #[arg(long, conflicts_with_all = ["add", "remove", "edit", "test", "deliveries"])]
         email: bool,
+        /// With `--add`, `--email` or `--edit`: an alert it was sent that's still open and not
+        /// acknowledged this many minutes on (5–1440) goes to `--escalate-to`, once.
+        #[arg(long, value_name = "MIN", requires = "escalate_to")]
+        escalate_after: Option<u32>,
+        /// With `--escalate-after`: the project's target it escalates to (its id).
+        #[arg(long, value_name = "ID", requires = "escalate_after")]
+        escalate_to: Option<String>,
+        /// With `--edit`: escalate nowhere any more.
+        #[arg(long, requires = "edit", conflicts_with = "escalate_after")]
+        no_escalate: bool,
+    },
+    /// The project's open alerts, newest first (who acknowledged each); `--ack ID` acknowledges
+    /// one, so it isn't escalated (it stays open until it clears).
+    Alerts {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, value_name = "ID")]
+        ack: Option<String>,
     },
     /// The project's status page: shown (its address and incidents); made or changed (`--title`,
     /// `--item SERVICE/ENV/check:NAME` or `…/heartbeat:NAME`: every check and heartbeat without
@@ -2475,6 +2617,28 @@ fn print_line(l: &Value) {
 
 /// A read log's lines with each stack trace's lines together, at its first line (another
 /// instance's lines that fell between come after it).
+/// A flamegraph's frames by their own value, summed over where they appear (with the most a
+/// subtree of theirs holds), the hottest `n`.
+fn hottest_frames(tree: &Value, n: usize) -> Vec<(String, i64, i64)> {
+    let mut by: Vec<(String, i64, i64)> = Vec::new();
+    let mut stack: Vec<&Value> = tree["children"].as_array().into_iter().flatten().collect();
+    while let Some(f) = stack.pop() {
+        let name = f["name"].as_str().unwrap_or("").to_string();
+        let (own, total) = (f["self"].as_i64().unwrap_or(0), f["total"].as_i64().unwrap_or(0));
+        match by.iter_mut().find(|(n, ..)| *n == name) {
+            Some(e) => {
+                e.1 += own;
+                e.2 = e.2.max(total);
+            }
+            None => by.push((name, own, total)),
+        }
+        stack.extend(f["children"].as_array().into_iter().flatten());
+    }
+    by.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    by.truncate(n);
+    by
+}
+
 fn traces_together(lines: &[Value]) -> Vec<&Value> {
     let mut out: Vec<Vec<&Value>> = Vec::new();
     let mut open: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
@@ -3294,10 +3458,10 @@ pub async fn domains(api: &Api, json_out: bool, d: Domains) -> anyhow::Result<()
             }
             v
         }
-        Domains::Verify { hostname, target, cloudflare_token } => {
+        Domains::Verify { hostname, target, at } => {
             let svc = service(api, &target).await?;
-            match cloudflare_token {
-                Some(r) => api.post(&format!("{}/domains/{}/configure", env_path(&svc, &target.env), enc(&hostname)), json!({ "cloudflare_token": r })).await?,
+            match at.body()? {
+                Some(body) => api.post(&format!("{}/domains/{}/configure", env_path(&svc, &target.env), enc(&hostname)), body).await?,
                 None => api.post(&format!("{}/domains/{}/verify", env_path(&svc, &target.env), enc(&hostname)), json!({})).await?,
             }
         }
@@ -3391,6 +3555,96 @@ fn print_service(v: &Value) {
         let state = if s(&e["state"]) == "none" && !e["active"].is_null() { "serving files".to_string() } else { state_word(&s(&e["state"]), &kind) };
         println!("  {:<12} {:<13} {url}{latest}", s(&e["name"]), state);
     }
+}
+
+#[derive(Subcommand)]
+pub enum TransferCmd {
+    /// Offer the service to another owner's project (`--to`, its id): prints the transfer's id.
+    Offer {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, value_name = "PROJECT")]
+        to: String,
+    },
+    /// Accept a transfer offered to one of your projects: the service moves there stopped (every
+    /// environment paused until you resume it, when it gets this project's secrets); what it had
+    /// of its old owner's (links, roll:// references, logins, hooks, tokens) is dropped, a Git
+    /// repository's branch is no longer followed, and its custom domains wait for their new TXT
+    /// records.
+    Accept { id: String },
+    /// Cancel a transfer you offered, or decline one offered to you.
+    Cancel { id: String },
+    /// A project's transfers, both ways (`-p`), or a service's (`-s`).
+    #[command(alias = "ls")]
+    List {
+        #[command(flatten)]
+        target: Target,
+    },
+}
+
+async fn transfer(api: &Api, json_out: bool, cmd: TransferCmd) -> anyhow::Result<()> {
+    let v = match cmd {
+        TransferCmd::Offer { target, to } => {
+            let svc = service(api, &target).await?;
+            let to = project_id(api, &to).await?;
+            let t = api.post(&format!("/v1/apps/services/{}/transfer", enc(&s(&svc["id"]))), json!({ "project": to })).await?;
+            if !json_out {
+                println!("{}: {} offered to {}; its admin accepts it within 7 days (roll apps transfer accept {})", s(&t["id"]), s(&svc["name"]), s(&t["to_project"]), s(&t["id"]));
+                return Ok(());
+            }
+            t
+        }
+        TransferCmd::Accept { id } => {
+            let v = api.post(&format!("/v1/apps/transfers/{}/accept", enc(&id)), json!({})).await?;
+            if !json_out {
+                println!("{} is in {} now, stopped", s(&v["id"]), s(&v["project"]));
+                for (what, key) in [("dropped", "dropped"), ("left out", "left_out"), ("to prove again (its new TXT record)", "domains")] {
+                    for x in v[key].as_array().into_iter().flatten() {
+                        println!("  {what}: {}", s(x));
+                    }
+                }
+                let src = &v["source"];
+                match src["kind"].as_str() {
+                    Some("image") => println!("  it deploys the image {}", s(&src["image"])),
+                    Some("git") => println!("  it deploys the Git repository {}, following no branch: nothing pushed there deploys until you give an environment one (roll apps env -e <env> --branch <name>)", s(&src["url"])),
+                    _ => println!("  it deploys what you upload (roll up)"),
+                }
+                let paused: Vec<String> = v["paused"].as_array().into_iter().flatten().map(s).collect();
+                if !paused.is_empty() {
+                    println!("  paused: {}. Nothing runs until you resume one (roll apps env -e <env> --resume): it starts with this project's secrets", paused.join(", "));
+                }
+                return Ok(());
+            }
+            v
+        }
+        TransferCmd::Cancel { id } => {
+            let t = api.post(&format!("/v1/apps/transfers/{}/cancel", enc(&id)), json!({})).await?;
+            if !json_out {
+                println!("{id} cancelled");
+                return Ok(());
+            }
+            t
+        }
+        TransferCmd::List { target } => {
+            let v = match (&target.service, &target.project) {
+                (None, Some(p)) => api.get(&format!("/v1/apps/projects/{}/transfers", enc(&project_id(api, p).await?))).await?,
+                _ => {
+                    let svc = service(api, &target).await?;
+                    api.get(&format!("/v1/apps/services/{}/transfers", enc(&s(&svc["id"])))).await?
+                }
+            };
+            if !json_out {
+                for t in v.as_array().into_iter().flatten() {
+                    let by = t["by"].as_str().map(|b| format!("  by {b}")).unwrap_or_default();
+                    println!("{}  {:<9} {}  {} -> {}{by}", s(&t["id"]), s(&t["state"]), s(&t["service_name"]), s(&t["from_project"]), s(&t["to_project"]));
+                }
+                return Ok(());
+            }
+            v
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&v)?);
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -3559,6 +3813,7 @@ async fn sandbox(api: &Api, json_out: bool, cmd: SandboxCmd) -> anyhow::Result<(
 pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> {
     let out = match cmd {
         AppsCmd::Sandbox { cmd } => return sandbox(api, json_out, cmd).await,
+        AppsCmd::Transfer { cmd } => return transfer(api, json_out, cmd).await,
         AppsCmd::PrivateNetwork { target, secret, tailscale, login_server, route, remove } => {
             let svc = service(api, &target).await?;
             let path = format!("{}/private-network", env_path(&svc, &target.env));
@@ -3975,97 +4230,10 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             svc
         }
-        AppsCmd::Exec { target, keep_roll_credentials, command } => {
+        AppsCmd::Dev { name, mut target, no_tunnels, keep_roll_credentials, allow, command } => {
+            target.service = name.or(target.service);
             let svc = service(api, &target).await?;
-            let base = env_path(&svc, &target.env);
-            let (values, listed) = (api.get(&format!("{base}/variables/values")).await?, api.get(&format!("{base}/variables")).await?);
-            // Names that steer this machine's own programs (a loader, a shell, a runtime's flags):
-            // an environment's variables are anyone-who-can-write-them's, so they're never set here.
-            let steering = |k: &str| {
-                ["PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "BASH_ENV", "ENV", "IFS", "SHELLOPTS", "BASHOPTS", "PS4", "PROMPT_COMMAND", "NODE_OPTIONS", "NODE_PATH", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "HOME", "SHELL", "EDITOR"].contains(&k) || k.starts_with("DYLD_")
-            };
-            let mut left_out = Vec::new();
-            let vars: Vec<(String, String)> = values
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter(|(k, _)| k.as_str() != "PORT" && !k.starts_with("ROLL_"))
-                .filter(|(k, _)| {
-                    let keep = !steering(k);
-                    if !keep {
-                        left_out.push(k.to_string());
-                    }
-                    keep
-                })
-                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
-                .collect();
-            if !left_out.is_empty() {
-                eprintln!("not set here (they'd steer this machine's programs): {}", left_out.join(", "));
-            }
-            let sealed: Vec<String> = listed["vars"].as_array().into_iter().flatten().filter(|v| v["sealed"] == true).map(|v| s(&v["name"])).collect();
-            if !sealed.is_empty() {
-                eprintln!("not set here (sealed, never shown again): {}", sealed.join(", "));
-            }
-            // A linked service's private URL (`http://<name>.<env>.internal:<port>`) pointed at a
-            // local tunnel to it, as `roll apps proxy` makes one, for as long as the command runs.
-            let mut vars = vars;
-            let mut tunneled = Vec::new();
-            // Only when something names one: the links (and each linked service) are read then, and
-            // one that can't be read is said, not fatal.
-            let links = if vars.iter().any(|(_, v)| v.contains(".internal")) {
-                api.get(&format!("/v1/apps/services/{}/links", enc(&s(&svc["id"])))).await.unwrap_or_else(|e| {
-                    eprintln!("its links couldn't be read ({e:#}): no tunnels");
-                    Value::Null
-                })
-            } else {
-                Value::Null
-            };
-            for l in links.as_array().into_iter().flatten().filter(|l| l["kind"] == "service") {
-                let other = match api.get(&format!("/v1/apps/services/{}", enc(&s(&l["ref"])))).await {
-                    Ok(o) => o,
-                    Err(e) => {
-                        eprintln!("the linked service {} couldn't be read ({e:#}): no tunnel to it", s(&l["ref"]));
-                        continue;
-                    }
-                };
-                let host = format!("{}.{}.internal", s(&other["name"]), target.env);
-                if !vars.iter().any(|(_, v)| internal_rewritten(v, &host, "").is_some()) {
-                    continue;
-                }
-                let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
-                let local = listener.local_addr()?.to_string();
-                for (_, v) in vars.iter_mut() {
-                    if let Some(new) = internal_rewritten(v, &host, &local) {
-                        *v = new;
-                    }
-                }
-                eprintln!("{local} → {} ({}), for {}'s link", s(&other["name"]), target.env, s(&svc["name"]));
-                let (url, headers) = tunnel_to(api, &env_path(&other, &target.env));
-                tunneled.push(tokio::spawn(async move {
-                    if let Err(e) = tunnels(url, headers, listener).await {
-                        eprintln!("a tunnel ended: {e:#}");
-                    }
-                }));
-            }
-            let internal: Vec<&str> = vars.iter().filter(|(_, v)| v.contains(".internal")).map(|(k, _)| k.as_str()).collect();
-            if !internal.is_empty() {
-                eprintln!("{} name a private address (*.internal) that only resolves inside roll: `roll apps proxy` reaches one from here", internal.join(", "));
-            }
-            let mut cmd = tokio::process::Command::new(&command[0]);
-            if !keep_roll_credentials {
-                for k in crate::sys::roll_credentials(&|n| vars.iter().any(|(k, _)| k == n)) {
-                    cmd.env_remove(k);
-                }
-            }
-            let status = cmd.args(&command[1..]).envs(vars).status().await.with_context(|| format!("couldn't run {}", command[0]))?;
-            for t in tunneled {
-                t.abort();
-            }
-            match status.code() {
-                Some(0) => return Ok(()),
-                Some(code) => std::process::exit(code),
-                None => bail!("{} was killed by a signal", command[0]),
-            }
+            return dev(api, &svc, &target.env, no_tunnels, keep_roll_credentials, &allow, &command).await;
         }
         AppsCmd::Export { project, output, force } => {
             let project = match project {
@@ -4851,6 +5019,12 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             api.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{}/links/{}/{}", enc(&s(&svc["id"])), enc(&kind), enc(&r#ref)), None).await?;
             json!({ "unlinked": format!("{kind}/{ref}") })
         }
+        AppsCmd::RotateLink { kind, r#ref, service: name, project, env } => {
+            let target = Target { service: name, project, env: env.clone().unwrap_or_else(|| "production".into()) };
+            let svc = service(api, &target).await?;
+            let path = format!("/v1/apps/services/{}/links/{}/{}/rotate", enc(&s(&svc["id"])), enc(&kind), enc(&r#ref));
+            api.post(&path, json!({ "environment": env })).await?
+        }
         AppsCmd::Cancel { deployment, target } => {
             let svc = service(api, &target).await?;
             api.post(&format!("{}/deploys/{}/cancel", env_path(&svc, &target.env), enc(&deployment)), json!({})).await?
@@ -5042,6 +5216,41 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 return Ok(());
             }
             v
+        }
+        AppsCmd::Profiles { target, kind, minutes, deployment, pprof } => {
+            let svc = service(api, &target).await?;
+            let mut path = format!("{}/profiles?type={kind}&minutes={minutes}", env_path(&svc, &target.env));
+            if let Some(d) = &deployment {
+                path.push_str(&format!("&deployment={}", enc(d)));
+            }
+            if let Some(file) = &pprof {
+                let bytes = api.get_bytes(&format!("{path}&format=pprof")).await?;
+                std::fs::write(file, &bytes).with_context(|| format!("writing {}", file.display()))?;
+                let v = json!({ "to": file.display().to_string(), "bytes": bytes.len() });
+                if !json_out {
+                    println!("wrote {} ({} bytes): go tool pprof -http=: {}", file.display(), bytes.len(), file.display());
+                    return Ok(());
+                }
+                v
+            } else {
+                let v = api.get(&path).await?;
+                if !json_out {
+                    let total = v["flamegraph"]["total"].as_i64().unwrap_or(0);
+                    if v["profiles"] == 0 {
+                        println!("no {kind} profiles in the last {minutes} minutes (run.profiling on, and a profiler pushing to ROLL_PROFILE_URL)");
+                        return Ok(());
+                    }
+                    let shown = |n: i64| if kind == "cpu" { format!("{:.2} s", n as f64 / 1e9) } else { format!("{:.1} MiB", n as f64 / 1048576.0) };
+                    // CPU time is added up over the profiles; heap is their average snapshot.
+                    println!("{} profiles, {} {}{}", v["profiles"], shown(total), if kind == "cpu" { "in all" } else { "in use on average" }, if v["cut"] == true { " (the newest 600)" } else { "" });
+                    for (name, own, sub) in hottest_frames(&v["flamegraph"], 20) {
+                        let pct = |n: i64| if total > 0 { n as f64 * 100.0 / total as f64 } else { 0.0 };
+                        println!("{:>6.1}% self {:>6.1}% with callees  {}", pct(own), pct(sub), name);
+                    }
+                    return Ok(());
+                }
+                v
+            }
         }
         AppsCmd::Purge { target, paths, tags } => {
             let svc = service(api, &target).await?;
@@ -5401,10 +5610,11 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 v
             }
         }
-        AppsCmd::Notifications { target, add, kind, region, events, only_env, only_service, previews, every_env, every_service, remove, test, edit, deliveries, redeliver, email } => {
-            if add.is_none() && edit.is_none() && !email && (events.is_some() || !only_env.is_empty() || !only_service.is_empty() || previews.is_some()) {
-                bail!("--events, --only-env, --only-service and --previews go with --add, --email or --edit");
+        AppsCmd::Notifications { target, add, kind, region, events, only_env, only_service, previews, every_env, every_service, remove, test, edit, deliveries, redeliver, email, escalate_after, escalate_to, no_escalate } => {
+            if add.is_none() && edit.is_none() && !email && (events.is_some() || !only_env.is_empty() || !only_service.is_empty() || previews.is_some() || escalate_after.is_some()) {
+                bail!("--events, --only-env, --only-service, --previews and --escalate-after go with --add, --email or --edit");
             }
+            let escalate = escalate_after.zip(escalate_to).map(|(after_min, to)| json!({ "after_min": after_min, "to": to }));
             let (add, kind) = if email { (Some(String::new()), "email".to_string()) } else { (add, kind) };
             let svc = service(api, &target).await?;
             let path = format!("/v1/apps/projects/{}/notifications", enc(&s(&svc["project"])));
@@ -5429,8 +5639,14 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 if every_service {
                     body.insert("services".into(), json!([]));
                 }
+                if let Some(e) = &escalate {
+                    body.insert("escalate".into(), e.clone());
+                }
+                if no_escalate {
+                    body.insert("escalate".into(), Value::Null);
+                }
                 if body.is_empty() {
-                    bail!("nothing to change: --events, --only-env, --only-service or --previews");
+                    bail!("nothing to change: --events, --only-env, --only-service, --previews or --escalate-after");
                 }
                 let t = api.call(reqwest::Method::PATCH, &format!("{path}/{}", enc(&id)), Some(Value::Object(body))).await?;
                 if !json_out {
@@ -5459,6 +5675,9 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 }
                 if let Some(e) = events {
                     body["events"] = json!(e);
+                }
+                if let Some(e) = escalate {
+                    body["escalate"] = e;
                 }
                 let t = api.post(&path, body).await?;
                 if !json_out {
@@ -5652,6 +5871,33 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             out.flush()?;
             eprintln!("{} MiB of {deployment}'s image", n >> 20);
             return Ok(());
+        }
+        AppsCmd::Alerts { target, ack } => {
+            let svc = service(api, &target).await?;
+            let path = format!("/v1/apps/projects/{}/alerts", enc(&s(&svc["project"])));
+            let when = |v: &Value| v.as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or_default();
+            if let Some(id) = ack {
+                let a = api.post(&format!("{path}/{}/ack", enc(&id)), json!({})).await?;
+                if !json_out {
+                    println!("{}  acknowledged by {} at {}", s(&a["id"]), s(&a["acked"]["by"]), when(&a["acked"]["at"]));
+                    return Ok(());
+                }
+                a
+            } else {
+                let v = api.get(&path).await?;
+                if !json_out {
+                    for a in v.as_array().into_iter().flatten() {
+                        let state = match a["acked"]["by"].as_str() {
+                            Some(by) => format!("acked by {by}"),
+                            None if a["escalated_at"].is_i64() => "escalated".into(),
+                            None => "open".into(),
+                        };
+                        println!("{}  {}  {:<16} {}  {}", s(&a["id"]), when(&a["opened_at"]), state, s(&a["kind"]), s(&a["about"]));
+                    }
+                    return Ok(());
+                }
+                v
+            }
         }
         AppsCmd::Silence { target, duration, reason, alerts, every, timezone, end } => {
             let svc = service(api, &target).await?;
@@ -6151,6 +6397,109 @@ fn secret_from_stdin(what: &str) -> anyhow::Result<String> {
     let v = v.trim_end_matches(['\r', '\n']).to_string();
     anyhow::ensure!(!v.is_empty(), "{what} goes on stdin (never argv)");
     Ok(v)
+}
+
+/// `roll apps dev`: `command` run here with environment `env`'s values (the reveal route's) in
+/// its environment only, never a file, argv or a log; a tunnel to each linked service a value
+/// names, unless `no_tunnels`; Ctrl-C passed on, and its exit roll's. A name that steers this
+/// machine's programs is left out unless `allow` names it.
+async fn dev(api: &Api, svc: &Value, env: &str, no_tunnels: bool, keep_roll_credentials: bool, allow: &[String], command: &[String]) -> anyhow::Result<()> {
+    let base = env_path(svc, env);
+    let (values, listed) = (api.get(&format!("{base}/variables/values")).await?, api.get(&format!("{base}/variables")).await?);
+    // `PORT`, `ROLL_*` and roll's own (`WEB_CONCURRENCY`, `OTEL_*`, an agent's
+    // `JAVA_TOOL_OPTIONS`) are the instance's, wrong on this machine.
+    let roll_made: Vec<String> = listed["vars"].as_array().into_iter().flatten().filter(|v| v["source"] == "roll").map(|v| s(&v["name"])).collect();
+    let mut vars = Vec::new();
+    for (k, v) in values.as_object().into_iter().flatten() {
+        let Some(v) = v.as_str() else { continue };
+        // In any case: on Windows `port` is `PORT`.
+        if k.eq_ignore_ascii_case("PORT") || k.to_ascii_uppercase().starts_with("ROLL_") || roll_made.contains(k) {
+            continue;
+        }
+        vars.push((k.clone(), v.to_string()));
+    }
+    crate::sys::without_steering(&mut vars, |(k, _)| Some(k.as_str()), allow);
+    let sealed: Vec<String> = listed["vars"].as_array().into_iter().flatten().filter(|v| v["sealed"] == true).map(|v| s(&v["name"])).collect();
+    if !sealed.is_empty() {
+        eprintln!("not set here (sealed, never shown again): {}", sealed.join(", "));
+    }
+    // A linked service's private URL (`http://<name>.<env>.internal:<port>`) pointed at a local
+    // tunnel to it, as `roll apps proxy` makes one, for as long as the command runs. Only when
+    // something names one: the links (and each linked service) are read then, and one that can't
+    // be read is said, not fatal. roll's resources (Postgres, Redis, search) link public
+    // addresses, so their values stay as they are.
+    let mut tunneled = Vec::new();
+    let links = if !no_tunnels && vars.iter().any(|(_, v)| v.contains(".internal")) {
+        api.get(&format!("/v1/apps/services/{}/links", enc(&s(&svc["id"])))).await.unwrap_or_else(|e| {
+            eprintln!("its links couldn't be read ({e:#}): no tunnels");
+            Value::Null
+        })
+    } else {
+        Value::Null
+    };
+    for l in links.as_array().into_iter().flatten().filter(|l| l["kind"] == "service") {
+        let other = match api.get(&format!("/v1/apps/services/{}", enc(&s(&l["ref"])))).await {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("the linked service {} couldn't be read ({e:#}): no tunnel to it", s(&l["ref"]));
+                continue;
+            }
+        };
+        let host = format!("{}.{env}.internal", s(&other["name"]));
+        if !vars.iter().any(|(_, v)| internal_rewritten(v, &host, "").is_some()) {
+            continue;
+        }
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let local = listener.local_addr()?.to_string();
+        for (_, v) in vars.iter_mut() {
+            if let Some(new) = internal_rewritten(v, &host, &local) {
+                *v = new;
+            }
+        }
+        eprintln!("tunnel: {local} → {} ({env}), for {}'s link", s(&other["name"]), s(&svc["name"]));
+        let (url, headers) = tunnel_to(api, &env_path(&other, env));
+        tunneled.push(tokio::spawn(async move {
+            if let Err(e) = tunnels(url, headers, listener).await {
+                eprintln!("a tunnel ended: {e:#}");
+            }
+        }));
+    }
+    let internal: Vec<&str> = vars.iter().filter(|(_, v)| v.contains(".internal")).map(|(k, _)| k.as_str()).collect();
+    if !internal.is_empty() {
+        eprintln!("{} name a private address (*.internal) that only resolves inside roll: `roll apps proxy` reaches one from here", internal.join(", "));
+    }
+    // The service's port, unless this shell already sets one (`PORT=3000 roll apps dev …`).
+    if std::env::var_os("PORT").is_none() {
+        let port = values["PORT"].as_str().map(str::to_string).or_else(|| svc["run"]["port"].as_u64().map(|p| p.to_string()));
+        vars.extend(port.map(|p| ("PORT".to_string(), p)));
+    }
+    vars.push(("ROLL_DEV".into(), "1".into()));
+    let mut names: Vec<&str> = vars.iter().map(|(k, _)| k.as_str()).collect();
+    names.sort_unstable();
+    eprintln!("set from {} ({env}): {}", s(&svc["name"]), names.join(", "));
+    // roll's own credentials (the token that read these values among them) aren't the app's,
+    // as `roll run` keeps them from its command.
+    let mut cmd = tokio::process::Command::new(crate::sys::program(&command[0]));
+    if !keep_roll_credentials {
+        for k in crate::sys::roll_credentials(&|n| vars.iter().any(|(k, _)| k == n)) {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.args(&command[1..]).envs(vars);
+    // Ctrl-C from the terminal reaches the command itself; one sent to roll alone (and SIGTERM,
+    // SIGHUP; on Windows, the console closing) is passed on. roll stays up until it exits.
+    let mut signals = crate::mask::Signals::new()?;
+    let mut child = cmd.spawn().with_context(|| format!("couldn't run {}", command[0]))?;
+    let status = loop {
+        tokio::select! {
+            status = child.wait() => break status?,
+            sig = signals.next() => crate::mask::Signals::pass(&mut child, sig),
+        }
+    };
+    for t in tunneled {
+        t.abort();
+    }
+    crate::mask::exit_as(status)
 }
 
 /// `v` with every URL whose host is exactly `host` (after `//` or `@`, before a port, a path,

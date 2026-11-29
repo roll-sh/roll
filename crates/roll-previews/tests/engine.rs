@@ -291,6 +291,62 @@ async fn recent_requests_are_replayed_against_mains_preview() {
 }
 
 #[tokio::test]
+async fn writes_are_replayed_on_copies_of_both_previews_data() {
+    use base64::Engine as _;
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "replay_writes": true }));
+    e.code.open(change("chg_rw", 1));
+    e.engine.pass().await.unwrap();
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_rw").unwrap().unwrap();
+    let main = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
+    // Both services on roll's runtime, started with what the engine gives them.
+    e.apps.runtime.store(true, Ordering::SeqCst);
+    let source: Arc<dyn roll_previews::ports::EnvSource> = e.engine.clone();
+    *e.apps.env_source.lock() = Some(Arc::downgrade(&source));
+    let kept = |method: &str, path: &str, body: &str| roll_previews::store::KeptWrite { at: 0, service: "web".into(), method: method.into(), path: path.into(), content_type: Some("application/json".into()), body: base64::engine::general_purpose::STANDARD.encode(body) };
+    e.engine.store.keep_write(&p.id, &kept("POST", "/api/orders", r#"{"qty":1}"#)).unwrap();
+    e.engine.store.keep_write(&main.id, &kept("DELETE", "/api/orders/1", "")).unwrap();
+    e.apps.sent_status.lock().insert(format!("{} POST /api/orders", p.id), 500);
+    e.apps.request_log.lock().insert(p.id.clone(), vec![roll_previews::RequestLine { at: 1, service: "web".into(), method: "GET".into(), path: "/api/orders".into(), status: 200, ms: 3 }]);
+    let serving = |id: &str| e.engine.store.resources(id).unwrap().into_iter().filter_map(|r| r.r#ref).collect::<Vec<_>>();
+    let before: Vec<String> = serving(&p.id).into_iter().chain(serving(&main.id)).collect();
+    e.engine.replay(&p.id, "ada").await.unwrap();
+    let mut done = None;
+    for _ in 0..500 {
+        done = e.engine.store.preview(&p.id).unwrap().replay.filter(|x| x.ok.is_some());
+        if done.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let done = done.expect("replayed");
+    assert_eq!(done.copies_error, None, "{:?}", done.error);
+    let got: Vec<(&str, &str, u16, u16)> = done.requests.iter().map(|q| (q.method.as_str(), q.path.as_str(), q.status, q.main_status)).collect();
+    assert_eq!(got, vec![("GET", "/api/orders", 200, 200), ("POST", "/api/orders", 500, 200), ("DELETE", "/api/orders/1", 200, 200)], "its GETs, then both previews' writes, oldest first, compared");
+    assert!(!e.apps.started.lock().iter().any(|(_, s, _, _)| s == "web"), "nothing asked of the services as they serve");
+    // Each preview's own code took them, on a copy of its own data: never a branch it serves from.
+    let run = format!("web@replay-{}", p.id.trim_start_matches("pv_"));
+    let sent = e.apps.sent.lock().clone();
+    assert!(sent.contains(&(p.id.clone(), run.clone(), "POST".into())) && sent.contains(&(main.id.clone(), run.clone(), "POST".into())), "{sent:?}");
+    for (pv, svc, _, vars) in e.apps.started.lock().iter().filter(|(_, s, _, _)| *s == run) {
+        let db = vars.iter().find(|(k, _)| k == "DATABASE_URL").map(|(_, v)| v.clone()).unwrap_or_default();
+        let copy = if *pv == p.id { "-w" } else { "-wm" };
+        assert!(db.ends_with(&format!("{}{copy}", roll_previews::branch_name(&p.id))), "{pv} {svc} ran on {db}");
+        assert!(!before.iter().any(|b| db.ends_with(b.as_str())), "never on a serving branch: {db}");
+    }
+    // Afterwards the runs stopped and the copies are gone; the serving branches are as they were.
+    let removed = e.apps.removed.lock().clone();
+    assert!(removed.contains(&(p.id.clone(), run.clone())) && removed.contains(&(main.id.clone(), run.clone())), "{removed:?}");
+    let live: Vec<String> = e.pg.branches.lock().iter().chain(e.redis.branches.lock().iter()).cloned().collect();
+    assert!(before.iter().all(|b| live.contains(b)), "{live:?}");
+    // A copy ends `-w` (or `-wm` for main's); a preview's own id may hold `-w` anywhere else.
+    assert!(!live.iter().any(|b| b.ends_with("-w") || b.ends_with("-wm")), "the copies are gone: {live:?}");
+    // A fork's preview is refused: its code never takes a write.
+    e.engine.store.update(&p.id, |r| r.trusted = false).unwrap();
+    assert!(matches!(e.engine.replay(&p.id, "ada").await, Err(roll_previews::Error::Conflict(_))));
+}
+
+#[tokio::test]
 async fn a_visual_change_waits_for_someone_to_accept_it_at_each_head() {
     let e = env(json!({ "enabled": true, "visual_review": "check", "github": { "screenshot": true } }));
     let png = |v: u8| {
@@ -1149,17 +1205,31 @@ async fn earlier_pushes_stay_reachable_at_their_own_urls() {
     let (t, _) = e.engine.env(&p.id, "web@cs_8c").await.unwrap();
     assert_eq!(t.revision, "cs_8c");
     assert!(view.earlier.iter().any(|x| x.url.contains(&t.host)));
-    // Started again on demand from its link's page: kept in place of the oldest, at its link.
-    let url = e.engine.restart_push(&gone, "ada").await.unwrap();
-    let kept: Vec<String> = e.engine.store.preview(&p.id).unwrap().earlier.iter().map(|x| x.revision.clone()).collect();
-    assert_eq!(kept, ["cs_8a", "cs_8d", "cs_8c"], "the oldest kept went in its place");
-    assert!(url.contains(&a) && e.engine.store.gone_push(&a).unwrap().is_none(), "its own link again, no longer gone: {url}");
+    // Started again on demand (from its link's page, and from roll: the sheet, the CLI, MCP),
+    // only by its own preview: kept in place of the oldest, at its link.
+    assert_eq!(view.gone.iter().map(|g| (g.revision.as_str(), g.startable)).collect::<Vec<_>>(), [("cs_8a", true)]);
+    let start = |id: &str, rev: &str| {
+        use tower::ServiceExt;
+        let req = axum::http::Request::post(format!("/v1/previews/{id}/pushes/{rev}/start")).body(axum::body::Body::empty()).unwrap();
+        let router = roll_previews::api::router(e.engine.clone());
+        async move { router.oneshot(req).await.unwrap().status().as_u16() }
+    };
+    e.code.open(change("chg_q", 9));
+    e.engine.pass().await.unwrap();
+    let q = e.engine.store.row_by_change("chg_q").unwrap().unwrap();
+    assert_eq!(start(&q.id, "cs_8a").await, 404, "another preview's gone push");
+    assert_eq!(start(&p.id, "cs_8a").await, 200);
+    let after = e.engine.store.preview(&p.id).unwrap();
+    assert_eq!(after.earlier.iter().map(|x| x.revision.as_str()).collect::<Vec<_>>(), ["cs_8a", "cs_8d", "cs_8c"], "the oldest kept went in its place");
+    assert!(after.earlier[0].url.contains(&a) && e.engine.store.gone_push(&a).unwrap().is_none(), "its own link again, no longer gone");
     assert!(e.apps.removed.lock().contains(&(p.id.clone(), "web@cs_8b".into())));
-    assert!(matches!(e.engine.restart_push(&gone, "ada").await, Err(roll_previews::Error::Conflict(_))), "once a minute a preview");
+    assert_eq!(start(&p.id, "cs_8b").await, 409, "once a minute a preview");
     // A fork's earlier heads lost their approval with the push: they don't run.
+    e.engine.store.set_runtime_fact::<i64>(&p.id, "push_restarted_at", None).unwrap();
     e.engine.store.update(&p.id, |r| r.trusted = false).unwrap();
     assert!(e.engine.env(&p.id, "web@cs_8c").await.is_err());
-    assert!(e.engine.restart_push(&gone, "ada").await.is_err(), "nor start again");
+    assert!(!e.engine.store.preview(&p.id).unwrap().gone.iter().any(|g| g.startable));
+    assert_eq!(start(&p.id, "cs_8b").await, 409, "nor start again");
     // Deleted, they all go.
     e.code.edit("chg_p", |c| c.open = false);
     e.engine.pass().await.unwrap();
@@ -1808,6 +1878,15 @@ async fn a_note_becomes_a_work_item_once() {
     assert!(body.contains("on a phone") && body.contains("/cart") && body.contains("button.pay"), "{body}");
     assert!(e.code.comments.lock().iter().any(|(c, b, _, _)| c == "chg_nw" && b.contains(&format!("work item #{}", w.number))), "said on the change");
     assert_eq!(e.engine.open_notes(&p.id).await.unwrap()[0].work.as_ref(), Some(&w), "shown with the note");
+    // Its item closed by the team (code-control's `github.rs::a_notes_issue_closed_by_the_team_resolves_it`
+    // decides who counts): resolved by roll, said once, never again.
+    e.engine.pass().await.unwrap();
+    assert_eq!(e.engine.open_notes(&p.id).await.unwrap().len(), 1, "open until its item closes");
+    e.code.closed.lock().insert(w.number, format!("work item #{}", w.number));
+    e.engine.pass().await.unwrap();
+    e.engine.pass().await.unwrap();
+    assert!(e.engine.open_notes(&p.id).await.unwrap().is_empty(), "resolved by its fix");
+    assert_eq!(*e.code.said.lock(), [("chg_nw".to_string(), format!("**Reply on the preview** · `rv_n1`\n\nResolved by roll: work item #{} closed.", w.number))], "said once, by roll");
     // A token that may write previews but not the repo's code makes none: it's roll code's.
     use tower::ServiceExt;
     let mut req = axum::http::Request::post(format!("/v1/previews/{}/notes/rv_n1/work", p.id)).body(axum::body::Body::empty()).unwrap();
@@ -2016,6 +2095,24 @@ async fn a_deploy_hook_builds_its_branches_previews_again() {
     assert!(matches!(e.engine.run_hook("rlb_nope", None), Err(roll_previews::Error::NotFound(_))));
     assert!(e.engine.revoke_leaked_hook(secret).is_some());
     assert!(matches!(e.engine.run_hook(secret, None), Err(roll_previews::Error::NotFound(_))));
+}
+
+/// A project's bypass secret (`x-roll-preview-bypass`, CI's way into its private previews) is a
+/// roll secret leak scanning finds, so one committed to a repo is revoked: it stops opening the
+/// project's previews at once.
+#[tokio::test]
+async fn a_leaked_bypass_secret_stops_opening_previews() {
+    let e = env(json!({ "enabled": true, "access": "link" }));
+    e.code.open(change("chg_b", 1));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_b").unwrap().unwrap();
+    let (secret, _) = e.engine.store.rotate_bypass(&e.project).unwrap();
+    assert!(secret.starts_with("rpb_") && roll_auth::credentials::checksum_ok(&secret), "a roll secret leak scanning finds: {secret}");
+    let opens = || e.engine.store.access(&p.id).unwrap().unwrap().bypass == Some(roll_previews::store::bypass_hash(&secret));
+    assert!(opens());
+    assert!(e.engine.revoke_leaked_bypass("rpb_nope").is_none() && opens(), "only the live secret");
+    assert!(e.engine.revoke_leaked_bypass(&secret).is_some());
+    assert!(!opens() && e.engine.store.access(&p.id).unwrap().unwrap().bypass.is_none(), "revoked: no bypass opens the preview");
 }
 
 /// A project with its own preview domain (roll apps' verified wildcard, `*.preview.acme.dev`)
