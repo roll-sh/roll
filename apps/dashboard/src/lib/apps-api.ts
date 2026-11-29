@@ -1610,17 +1610,20 @@ export interface NotifyEscalation {
   to: string;
 }
 
-/** An open alert: from its opening event until one closing it (its resolve, a deploy that works). */
+/** An alert: open from its opening event until one closing it (its resolve, a deploy that
+ *  works), then the project's history for 30 days. */
 export interface OpenAlert {
   /** `alr_…`, the same for the whole incident. */
   id: string;
+  /** Its opening event's: what a list's next page is `before`. */
+  seq: number;
   kind: string;
   service: string;
   environment: string;
   /** The opening message's title. */
   about: string;
   opened_at: number;
-  /** Closed (only on one read by id: the list is of open ones). */
+  /** A closed one's: read by id, or listed with `state: "closed" | "all"`. */
   closed_at?: number;
   acked: { by: string; at: number } | null;
   escalated_at: number | null;
@@ -1846,6 +1849,9 @@ const svc = (id: string) => `/v1/apps/services/${enc(id)}`;
 const env = (id: string, e: string) => `${svc(id)}/environments/${enc(e)}`;
 const dep = (id: string, e: string, d: string) => `${env(id, e)}/deploys/${enc(d)}`;
 
+/** Services read in one answer (`GET /v1/apps/services?limit=`). */
+const SERVICES_PAGE = 200;
+
 function qs(q: Record<string, string | number | boolean | undefined>) {
   const p = Object.entries(q).filter(([, v]) => v !== undefined && v !== false);
   return p.length ? `?${p.map(([k, v]) => `${k}=${enc(v === true ? "1" : String(v))}`).join("&")}` : "";
@@ -1888,7 +1894,17 @@ export const appsApi = {
   /** A roll.toml or Compose file read as a project (nothing made). */
   importProject: (file: ImportFile | { repo: string; revision?: string } | { git: string; branch?: string }) => call<ProjectImport>("POST", "/v1/apps/import", file),
 
-  services: (project?: string) => call<Service[]>("GET", `/v1/apps/services${qs({ project })}`),
+  /** Every service (a project's, or all of them), read a page at a time: no one answer holds
+   *  them all. */
+  services: async (project?: string) => {
+    const all: Service[] = [];
+    for (let after: string | undefined; ; ) {
+      const page = await call<Service[]>("GET", `/v1/apps/services${qs({ project, limit: SERVICES_PAGE, after })}`);
+      all.push(...page);
+      if (page.length < SERVICES_PAGE) return all;
+      after = page[page.length - 1].id;
+    }
+  },
   /** Makes the service and places its card; a repo or an image source deploys to production at once. */
   create: (body: NewService) => call<Service>("POST", "/v1/apps/services", body),
   service: (id: string) => call<Service>("GET", svc(id)),
@@ -1952,7 +1968,9 @@ export const appsApi = {
   /** Its events and filters (given ones replace); its URL and secret stay. */
   updateNotifyTarget: (project: string, id: string, body: { events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation | null }) =>
     call<NotifyTarget>("PATCH", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`, body),
-  alerts: (project: string) => call<OpenAlert[]>("GET", `/v1/apps/projects/${enc(project)}/alerts`),
+  /** A project's alerts, newest first: the open ones, or with `state` its history, a page of at
+   *  most `limit` (100) opened before the alert whose `seq` is `before`. */
+  alerts: (project: string, q: { state?: "open" | "closed" | "all"; before?: number; limit?: number } = {}) => call<OpenAlert[]>("GET", `/v1/apps/projects/${enc(project)}/alerts${qs(q)}`),
   alert: (project: string, id: string) => call<OpenAlert>("GET", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}`),
   ackAlert: (project: string, id: string) => call<OpenAlert>("POST", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}/ack`),
   removeNotifyTarget: (project: string, id: string) => call<null>("DELETE", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`),

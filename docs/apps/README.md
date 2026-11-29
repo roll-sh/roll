@@ -1539,7 +1539,8 @@ The product name is `apps`; the actions are `read`, `write`, `deploy`, `delete`,
 - **Metrics** per service and environment, per minute: requests, 2xx/4xx/5xx, latency p50/p95/p99
   (a fixed-bucket histogram at the proxy), CPU (cores used), memory (bytes resident), instances,
   cold starts and their duration (from wake to the first byte the instance answers). Kept 7 days
-  at minute resolution in the store. The dashboard's charts mark each deployment that went live
+  at minute resolution in the store, then 90 days as hourly rollups ("Metrics past a week"). The
+  dashboard's charts mark each deployment that went live
   in the window with a dashed rule, listed under them with its commit, message and who (Vercel's
   and Render's deploy markers: did that deploy move the errors or the latency).
   Each instance's own CPU and memory over the last hour (Railway's per replica, Render's, Fly's)
@@ -1846,6 +1847,18 @@ stays), a 409 once it's closed, a 404 for another project's, audited (`audit.ale
 until it clears. `GET …/alerts/{id}` (`apps_get_alert`) reads one by id, open or closed, however
 far past the newest 100 it is: the ack page reads it so.
 
+**History** (Better Stack's incident history, Railway's and Render's past alerts): the same
+route with `state=closed` lists the ones that closed, and `state=all` both, newest first by the
+event that opened them, a page of at most 100 at a time (`before=<seq>`: older than that alert,
+the last one of the page before). Notifications' "History" shows them under the open ones, each
+with when it opened and closed, how long it lasted and who acknowledged it, with "Earlier" for
+the next page; `roll apps alerts --closed` (or `--all`, `--before SEQ`, `--limit N`) prints them,
+and `apps_list_alerts` takes `state`. A closed alert is kept 30 days (Railway, Render and Better
+Stack keep 30 to 90), and a project keeps its newest 10,000 closed ones at most, so one that
+flaps every few minutes can't grow the table without end. Its row holds what it was about, so it
+outlives its opening event (events are kept a week). The hourly prune that drops old events
+(`Store::prune_events`) is the one place both are decided.
+
 A target's `escalate: {after_min, to}` (5–1440 minutes, another of the project's targets; never
 itself, nor a loop back through theirs: `roll apps notifications --edit ntf_… --escalate-after 15
 --escalate-to ntf_…`, the target's "Escalate" in Notifications) sends an alert it was sent that's
@@ -1864,7 +1877,7 @@ link to the dashboard (`https://<dashboard>/dashboard/apps/alerts?project=…&al
 webhook's body its `alert` and `ack_url`: the page asks the person to sign in and acknowledges as
 them, so a link holds no token and a forwarded one acknowledges nothing by itself. An open alert
 is kept however long it's open (its ack link keeps working), unless its environment or service is
-deleted; a closed one is dropped after a week
+deleted; a closed one is dropped after 30 days
 (`api.rs::on_call_targets_open_and_close_incidents`).
 
 ## Commit statuses and waiting for CI
