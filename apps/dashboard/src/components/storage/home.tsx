@@ -71,7 +71,7 @@ export function StorageHome() {
 
   return (
     <AppShell
-      crumb="storage"
+      crumb="Storage"
       actions={
         <button
           onClick={() => {

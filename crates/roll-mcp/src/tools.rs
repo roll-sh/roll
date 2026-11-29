@@ -819,7 +819,7 @@ static TOOLS: &[Tool] = &[
     t("access_tighten_token", "Propose narrower rules for a token", "A token's rules narrowed to what its requests used in the last days (never wider): the proposal, what it went by and the rules it's from. Proposing changes nothing; applying it is the operator's (the token's page, or roll token tighten --apply).", "access", "GET", "/v1/access/tokens/{id}/tighten", &[req("id", "Token id (tok_…)"), q("days", Ty::Int, "Days of activity to go by (1-90; default 30)")]),
     t("access_token_networks", "Where a token was used from", "The networks (an IPv4 /24 or IPv6 /48) a token was used from, with the first and last time: a leaked token shows up somewhere new.", "access", "GET", "/v1/access/tokens/{id}/networks", &[req("id", "Token id (tok_…)")]),
     // ── the gateway (gateway.rs): its upstreams' own tools are listed from their pins ──
-    t("mcp_list_upstreams", "List the MCP servers roll fronts", "The other MCP servers behind this one (roll's gateway) that this connection reaches: each one's id, name, origin (scheme, host and port: never a path, which can hold a key), the header its credential goes in (never the value), the protocol it spoke and when the operator last reviewed its tools. Their tools are listed beside roll's, named after the server; one that changed since its review isn't listed until the operator reviews it again.", "mcp", "GET", "/v1/mcp/upstreams", &[]),
+    t("mcp_list_upstreams", "List the MCP servers roll fronts", "The other MCP servers behind this one (roll's gateway) that this connection reaches: each one's id, name, origin (scheme, host and port: never a path, which can hold a key), whose credential a call carries (auth: shared is one of the operator's, in the header named, never its value; oauth is each person's own sign-in there), the protocol it spoke and when the operator last reviewed its tools. For an oauth server, connection is yours: connected, reconnect (it stopped working), or null (not signed in); signing in is the person's, in roll's dashboard (MCP & access), never a tool's. Their tools are listed beside roll's, named after the server: an oauth server's only once you're connected, and one that changed since its review not until the operator reviews it again.", "mcp", "GET", "/v1/mcp/upstreams", &[]),
     // ── workspace ──
     t("workspace_list_projects", "List projects", "Workspace projects, each with the resources on its canvas (kind, ref, position).", "workspace", "GET", "/v1/workspace/projects", &[]),
     t("workspace_get_project", "Get a project", "A workspace project and its resources.", "workspace", "GET", "/v1/workspace/projects/{id}", &[WS]),
@@ -1465,11 +1465,11 @@ static TOOLS: &[Tool] = &[
         breq("candidates", Ty::Arr, "Strings from the diff to check (at most 20,000)"),
     ]),
     // ── apps (roll apps) ──
-    t("apps_list_services", "List services", "App services, oldest first: all of them, or a page with limit and after. With deleted, the ones deleted in the last 48 hours, which apps_restore_service brings back until purge_at.", "apps", "GET", "/v1/apps/services", &[
+    t("apps_list_services", "List services", "App services, oldest first: all of them, or a page with limit and after. A page that has more after it says so (next_after): pass that as after, whether the page is full, short or empty (a token that reaches only some services gets the rest dropped from each page). With deleted, the ones deleted in the last 48 hours, which apps_restore_service brings back until purge_at.", "apps", "GET", "/v1/apps/services", &[
         q("project", Ty::Str, "Only this workspace project's"),
         q("deleted", Ty::Bool, "The deleted services kept for a restore"),
-        q("limit", Ty::Int, "A page of at most this many (1-500); a shorter page is the last"),
-        q("after", Ty::Str, "The page after this service id (the last one of the page before)"),
+        q("limit", Ty::Int, "A page of at most this many (1-500); the last page has no next_after"),
+        q("after", Ty::Str, "The page after this service id (the next_after of the page before)"),
     ]),
     t("apps_restore_service", "Restore a deleted service", "Bring back a service deleted in the last 48 hours, as it was: environments, volumes, domains, links, name, and its live deployments running again (a \"deploy\" action).", "apps", "POST", "/v1/apps/services/{service}/restore", &[SERVICE]),
     t(

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { searchApi, type SearchCluster } from "@/lib/search-api";
 import { AUDIT_EVENTS, auditRow, eventLabel, type AuditEntry } from "@/lib/search-audit";
 import { Segmented } from "../redis/shared";
-import { btn, input, Panel } from "../ui";
+import { btn, Connecting, input, Panel } from "../ui";
 
 const RANGES = [
   { label: "1h", value: 3_600_000 },
@@ -78,9 +78,7 @@ export function AuditLog({ cluster }: { cluster: SearchCluster }) {
     >
       {error && <p className="px-5 py-4 text-[13px] text-danger">{error}</p>}
       {rows === null && !error ? (
-        <p className="px-5 py-6 text-[13px] text-subtle">
-          <span className="shimmer">Reading the audit log…</span>
-        </p>
+        <div className="px-5 py-6 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Reading the audit log…" /></div>
       ) : rows && rows.length === 0 ? (
         <p className="px-5 py-6 text-[13px] text-muted">
           Nothing {event ? `of ${eventLabel(event)} ` : ""}in this period. Failed logins, denied requests and changes to users, roles and keys show up here.

@@ -390,8 +390,8 @@ export interface AuditEvent {
   /** A request's grant (`null`: the operator's); for a change (`source: "access"`), the token it's about. */
   grant_id: string | null;
   grant_name: string | null;
-  /** A request (`api`, `mcp`), a change to tokens and access (`access`: who in `args.by`), or roll's own act (`leak`, `workload`). */
-  source: "api" | "mcp" | "access" | "leak" | "workload" | "accounts";
+  /** A request (`api`, `mcp`), a change to tokens and access (`access`: who in `args.by`), roll's own act (`leak`, `workload`), or a person's sign-in to an upstream MCP server (`gateway`: whose in `args.user`, who did it in `args.by`). */
+  source: "api" | "mcp" | "access" | "leak" | "workload" | "accounts" | "gateway";
   tool: string | null;
   method: string;
   /** The route pattern, never the path. */
@@ -950,7 +950,7 @@ export function auditWho(e: AuditEvent): string {
   const args = e.args && typeof e.args === "object" ? (e.args as { by?: unknown; actor?: unknown }) : {};
   // People's accounts (docs/accounts.md, "Audit"): who acted (a person's id, operator, scim:<connection>).
   if (e.source === "accounts" && typeof args.actor === "string") return args.actor;
-  const by = e.source === "access" ? args.by : undefined;
+  const by = e.source === "access" || e.source === "gateway" ? args.by : undefined;
   if (typeof by === "string") return by;
   return e.source === "access" ? "operator" : (e.grant_name ?? "operator");
 }
@@ -959,7 +959,7 @@ export function auditWho(e: AuditEvent): string {
 export function auditWhat(e: AuditEvent): string {
   if (e.tool) return e.tool;
   // An account event: its action (`sign_in`, `scim.update`) or its request.
-  if (e.source === "accounts") return e.method === "-" ? e.route : `${e.method} ${e.route.replace(/^[A-Z]+ /, "")}`;
+  if (e.source === "accounts" || e.source === "gateway") return e.method === "-" ? e.route : `${e.method} ${e.route.replace(/^[A-Z]+ /, "")}`;
   return e.source === "access" && e.grant_name ? `${e.method} ${e.route} · ${e.grant_name}` : `${e.method} ${e.route}`;
 }
 

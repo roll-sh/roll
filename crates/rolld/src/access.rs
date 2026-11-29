@@ -378,7 +378,7 @@ impl roll_access::sinks::SinkTransport for SinkPost {
 /// `ROLL_MCP_GATEWAY_ALLOW_PRIVATE` lets an upstream be plain http on a private address (local
 /// development only). An upstream's credential is sealed with the deployment key
 /// (`Args::secret_key`), bound to the upstream's id; without the key upstreams take none.
-pub fn mcp_gateway(access: &Arc<Access>, secret_key: Option<&str>, locked: bool) -> Option<Arc<roll_mcp::gateway::Gateway>> {
+pub fn mcp_gateway(access: &Arc<Access>, secret_key: Option<&str>, locked: bool, api_url: String, web_url: String) -> Option<Arc<roll_mcp::gateway::Gateway>> {
     let seal = match secret_key.map(code_review::secret::Sealer::new) {
         Some(Ok(s)) => Some(Arc::new(UpstreamSeal(s)) as Arc<dyn roll_mcp::gateway::Seal>),
         Some(Err(e)) => {
@@ -388,7 +388,7 @@ pub fn mcp_gateway(access: &Arc<Access>, secret_key: Option<&str>, locked: bool)
         None => None,
     };
     let allow_private = std::env::var("ROLL_MCP_GATEWAY_ALLOW_PRIVATE").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
-    match roll_mcp::gateway::Gateway::new(access.clone(), roll_mcp::gateway::Settings { allow_private, seal, locked, live_for: roll_mcp::gateway::LIVE_FOR }) {
+    match roll_mcp::gateway::Gateway::new(access.clone(), roll_mcp::gateway::Settings { allow_private, seal, locked, live_for: roll_mcp::gateway::LIVE_FOR, api_url, web_url }) {
         Ok(g) => Some(g),
         Err(e) => {
             tracing::warn!(error = %e, "the MCP gateway is off");
@@ -400,12 +400,14 @@ pub fn mcp_gateway(access: &Arc<Access>, secret_key: Option<&str>, locked: bool)
 struct UpstreamSeal(code_review::secret::Sealer);
 
 impl roll_mcp::gateway::Seal for UpstreamSeal {
-    fn seal(&self, upstream: &str, value: &str) -> Result<String, String> {
-        Ok(self.0.seal(&sink_aad("roll-mcp:upstream", upstream), value))
+    // `bound` is the upstream's id for its shared credential, and for a person's tokens the
+    // person, the upstream and their issuer (roll_mcp::gateway's `connect`): the associated data.
+    fn seal(&self, bound: &str, value: &str) -> Result<String, String> {
+        Ok(self.0.seal(&sink_aad("roll-mcp:upstream", bound), value))
     }
 
-    fn open(&self, upstream: &str, sealed: &str) -> Result<String, String> {
-        self.0.open(&sink_aad("roll-mcp:upstream", upstream), sealed).map_err(|e| e.to_string())
+    fn open(&self, bound: &str, sealed: &str) -> Result<String, String> {
+        self.0.open(&sink_aad("roll-mcp:upstream", bound), sealed).map_err(|e| e.to_string())
     }
 }
 

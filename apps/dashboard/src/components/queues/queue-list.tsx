@@ -73,7 +73,7 @@ export function QueueList() {
   return (
     <QueuesShell
       title="Queues"
-      crumb="queues"
+      crumb="Queues"
       description="Classic, quorum and stream queues across your vhosts."
       loading={vhostsPoll.loading && !vhostsPoll.error}
       offline={vhostsPoll.offline && !names}

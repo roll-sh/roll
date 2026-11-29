@@ -210,6 +210,13 @@ rewrites it.
   was #1211's `search/performance.tsx: Loading metrics…`.
 - Why a test and not a lint rule: there's no ESLint in the dashboard, and the dashboard's vitest
   run is part of every gate already.
+- Widened 2026-11-29 to "Reading …" and "Looking …" lines, which pages used as much as "Loading …"
+  (Metrics' "Reading its services…", a run's "Loading the run…", a panel's "Reading rows…"). 28
+  panels and dialogs whose whole content was such a line hold the content's place with
+  `Connecting shape="lines"` now, the words kept as what a screen reader hears: 13 by hand
+  (lines inside a ternary or an early return), 15 by the codemod, which learned the same words.
+  #1211's slow log line joined `ALLOWED`. Inline status words (a select's option, "Load more"
+  turning into "Loading…", "Reading history…" beside a blame) stay words.
 
 ### Who's asking
 
@@ -370,9 +377,17 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A last review of the frame against Linear and Vercel at 1440 px:** the header's buttons, the
-   sidebar's order and density, what each page's first screen says. Contact sheets of every page,
-   then only what a person would notice.
+1. **Loading states inside lines of text.** What's left of the hand-written ones is inline: a
+   status word beside other words (a blame's "Reading history…", a select's "Loading groups…"
+   option, "Load more" turning into "Loading…"). Those are right as words. Look once more at the
+   ones that stand alone in a panel cell and would read better as a skeleton row.
+
+Looked at and fixed in a review of every page at 1440 px against Linear and Vercel (2026-11-29,
+contact sheets held and loaded): the header's crumb was lowercase on every product page ("redis",
+"storage", "queues / vhosts") and capitalised everywhere else, and each contradicted its own page
+heading; crumbs now say what the heading says. A project's Logs and Metrics with no services were a
+grey line (and, on Metrics, environment pickers and "Add charts" over nothing); both now say what
+will show there and offer Add a service, which opens the canvas's Add menu (`?add=service`).
 
 Looked at and left: where a deploy's reload lands. After G C on a tab whose build was replaced,
 the URL is already the destination when the chunk fails (the router commits it first), so the

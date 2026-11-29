@@ -41,7 +41,7 @@ const href = (name: string) => `/dashboard/storage/${encodeURIComponent(name)}`;
 /** Placeholder while the route's params resolve. */
 export function StorageBucketLoading() {
   return (
-    <AppShell crumb="storage">
+    <AppShell crumb="Storage">
       <Connecting />
     </AppShell>
   );
@@ -60,7 +60,7 @@ export function StorageBucket({ name }: { name: string }) {
   const crumb = (
     <>
       <Link href="/dashboard/storage" className="text-muted hover:text-fg">
-        storage
+        Storage
       </Link>{" "}
       <span className="text-subtle">/</span> <span className="font-mono">{name}</span>
     </>

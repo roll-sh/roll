@@ -39,7 +39,7 @@ import {
 import { esJson, esRaw, formatCount, type SavedSearch, type SearchCluster, searchApi } from "@/lib/search-api";
 import { cellText, hitSortTexts, hitSources, nextSort, sortField, sourceCells, TIME_PRESETS, timeBuckets, timeFieldOf, type TimeBucket } from "@/lib/search-docs";
 import { Segmented } from "../redis/shared";
-import { btn, input } from "../ui";
+import { btn, Connecting, input } from "../ui";
 import { FieldChart } from "./discover-chart";
 import { RequestList, RequestsButton } from "./discover-requests";
 import { SavedSearches } from "./discover-saved";
@@ -715,9 +715,7 @@ function FieldList({
       </div>
       {error && <p className="px-3 py-2 text-[12px] text-danger">{error}</p>}
       {!fields ? (
-        <p className="px-3 py-3 text-[12px] text-subtle">
-          <span className="shimmer">Reading fields…</span>
-        </p>
+        <div className="px-3 py-3 text-[12px] text-subtle"><Connecting shape="lines" rows={2} label="Reading fields…" /></div>
       ) : (
         <ul className="max-h-[36rem] overflow-y-auto py-1">
           {list.map((x) => (
