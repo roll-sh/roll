@@ -353,6 +353,8 @@ pub struct Alerts {
     /// Something was queued since the worker last looked (a test send): it looks again before
     /// it stops.
     kick: std::sync::atomic::AtomicBool,
+    /// Wakes a running worker waiting on its sends: rows were queued, so free slots claim them now.
+    wake: tokio::sync::Notify,
 }
 
 impl Alerts {
@@ -361,7 +363,7 @@ impl Alerts {
         if !allow_private {
             b = b.dns_resolver(roll_net::PublicOnly);
         }
-        Alerts { chat: OnceLock::new(), makers: OnceLock::new(), http: b.build().expect("the alerts' HTTP client"), delivering: tokio::sync::Mutex::new(()), kick: std::sync::atomic::AtomicBool::new(false) }
+        Alerts { chat: OnceLock::new(), makers: OnceLock::new(), http: b.build().expect("the alerts' HTTP client"), delivering: tokio::sync::Mutex::new(()), kick: std::sync::atomic::AtomicBool::new(false), wake: tokio::sync::Notify::new() }
     }
 }
 
@@ -436,6 +438,12 @@ impl Control {
     /// rule when that changed (its `maker_lost`, shown as its state).
     async fn maker_noted(&self, r: &Rule) -> bool {
         let may = self.maker_may(r).await;
+        self.note_maker(r, may)
+    }
+
+    /// Records on `r` whether its maker may read its cluster (`may`, asked already), when that
+    /// changed.
+    fn note_maker(&self, r: &Rule, may: bool) -> bool {
         if may == r.maker_lost.is_none() {
             return may;
         }
@@ -647,6 +655,8 @@ impl Control {
         // minute and the last may still be missing the owner's: only whole minutes up to the one
         // before the last count there. One node hands its own over before this pass.
         let fleet = self.cluster_leases().is_some();
+        // Asked once a pass per maker and cluster, however many rules they made there.
+        let mut makers: std::collections::HashMap<(String, String), bool> = std::collections::HashMap::new();
         let mut i = 0;
         while i < rules.len() {
             let cid = rules[i].cluster_id.clone();
@@ -660,7 +670,17 @@ impl Control {
             let minutes = if longest > 0 { self.store.metrics_since(&c.id, 60, start).await? } else { Vec::new() };
             for r in group.iter().filter(|r| r.known) {
                 // A rule whose maker lost the cluster stops (and says so) until they have it back.
-                if !self.maker_noted(r).await {
+                let key = (r.made_by.clone(), r.cluster_id.clone());
+                let may = match makers.get(&key) {
+                    Some(may) => *may,
+                    None => {
+                        let may = self.maker_may(r).await;
+                        makers.insert(key, may);
+                        may
+                    }
+                };
+                let resumed = may && r.maker_lost.is_some();
+                if !self.note_maker(r, may) {
                     continue;
                 }
                 let value = match r.metric {
@@ -677,17 +697,22 @@ impl Control {
                         m.of_requests(&mine, seconds)
                     }
                 };
-                self.judge(&c, r, value, now_s).await?;
+                self.judge(&c, r, value, now_s, resumed).await?;
             }
         }
+        // Tenants not served for a day go (one comes back first in line, as a new one does).
+        let day_ago = self.store.db().now_ms()? - 86_400_000;
+        self.store.db().write(move |x| x.execute("DELETE FROM search_alert_tenants WHERE served_at < ?1", params![day_ago]).map(drop))?;
         Ok(())
     }
 
     /// Records `r`'s new `value`: its state change with what that owes, or the value alone when it
-    /// moved.
-    async fn judge(&self, c: &SearchCluster, r: &Rule, value: Option<f64>, now_s: i64) -> anyhow::Result<()> {
+    /// moved. A rule `resumed` (its maker may read the cluster again) that still fires says so
+    /// again: what it owed while it was stopped was never sent.
+    async fn judge(&self, c: &SearchCluster, r: &Rule, value: Option<f64>, now_s: i64, resumed: bool) -> anyhow::Result<()> {
         let breach = value.is_some_and(|v| r.op.holds(v, r.threshold));
-        if breach == r.firing {
+        let again = resumed && breach && r.firing;
+        if breach == r.firing && !again {
             let moved = value.map(|v| (v * 1000.0).round()) != r.value.map(|v| (v * 1000.0).round());
             if moved || r.evaluated_at.is_none_or(|t| now_s - t >= VALUE_EVERY_S) {
                 let (rid, seq) = (r.id.clone(), r.seq);
@@ -696,13 +721,14 @@ impl Control {
             return Ok(());
         }
         let event = if breach { "search.alert.firing" } else { "search.alert.resolved" };
-        let body = payload(c, &Rule { firing: breach, since: now_s, value, ..r.clone() }, event, value, now_s, r.seq + 1);
+        let since = if again { r.since } else { now_s };
+        let body = payload(c, &Rule { firing: breach, since, value, ..r.clone() }, event, value, now_s, r.seq + 1);
         let ids: Vec<String> = (0..r.targets.len()).map(|_| format!("ald_{}", crate::control::new_id().trim_start_matches("srch_"))).collect();
         let (rid, cid, seq, state, tenant) = (r.id.clone(), r.cluster_id.clone(), r.seq, if breach { "firing" } else { "ok" }, tenant_of(c));
         let now = self.store.db().now_ms()?;
         self.store.db().write(move |x| {
             // Another evaluator's change won: nothing more is owed.
-            if x.execute("UPDATE search_alert_rules SET state = ?1, since = ?2, value = ?3, evaluated_at = ?2, seq = seq + 1 WHERE id = ?4 AND seq = ?5", params![state, now_s, value, rid, seq])? == 0 {
+            if x.execute("UPDATE search_alert_rules SET state = ?1, since = ?2, value = ?3, evaluated_at = ?6, seq = seq + 1 WHERE id = ?4 AND seq = ?5", params![state, since, value, rid, seq, now_s])? == 0 {
                 return Ok::<_, code_sql::Error>(());
             }
             // Only the newest state is owed: an older change still pending would arrive after
@@ -734,6 +760,7 @@ impl Control {
     pub(crate) fn spawn_delivery(&self) {
         let Some(me) = self.me.get().and_then(std::sync::Weak::upgrade) else { return };
         me.alerts.kick.store(true, std::sync::atomic::Ordering::SeqCst);
+        me.alerts.wake.notify_one();
         tokio::spawn(async move {
             loop {
                 // Another run holds it: it sees the kick before it stops.
@@ -754,8 +781,8 @@ impl Control {
         self.run_deliveries().await;
     }
 
-    /// Keeps [`BATCH`] sends going, claiming more as each ends (fairly across clusters), so one
-    /// slow send holds up only its own slot.
+    /// Keeps [`BATCH`] sends going, claiming more as each ends or rows are queued (fairly across
+    /// tenants), so one slow send holds up only its own slot.
     async fn run_deliveries(&self) {
         use futures::StreamExt;
         let claim = format!("alc_{}", crate::control::new_id().trim_start_matches("srch_"));
@@ -781,7 +808,12 @@ impl Control {
                 }
                 return;
             }
-            let Some((d, outcome)) = running.next().await else { continue };
+            // A send ending frees a slot; rows queued meanwhile claim the free ones at once.
+            let next = tokio::select! {
+                done = running.next() => done,
+                () = self.alerts.wake.notified() => None,
+            };
+            let Some((d, outcome)) = next else { continue };
             let tries = d.attempts + 1;
             let gone = matches!(&outcome, Err((_, e)) if e == RULE_GONE);
             let outcome = match outcome {
@@ -968,9 +1000,10 @@ pub(crate) struct Outcome {
     pub error: Option<String>,
 }
 
-/// Whose `c`'s deliveries count as: its owner's, or (an operator's cluster) its own.
+/// Whose `c`'s deliveries count as: the person its caps count (its owner, or who made it in a
+/// project: a person's project clusters share their share), else (an operator's cluster) its own.
 fn tenant_of(c: &SearchCluster) -> String {
-    c.owner.clone().unwrap_or_else(|| c.id.clone())
+    c.counted_toward().map_or_else(|| c.id.clone(), str::to_owned)
 }
 
 /// Claims up to `limit` due deliveries under token `claim` for `claim_ms`, on the database's
@@ -1053,6 +1086,14 @@ mod tests {
         assert!(!finish_delivery(db, "ald_1", "A", 1, &done).unwrap(), "A's claim lapsed");
         assert!(finish_delivery(db, "ald_1", "B", 1, &done).unwrap());
         assert!(!finish_delivery(db, "ald_1", "B", 2, &done).unwrap(), "recorded once");
+        // A person's clusters are one tenant, owned or made in a project (no owner); an operator's
+        // cluster is its own.
+        let made = |id: &str, owner: Option<&str>, made_by: Option<&str>| {
+            let mut c = crate::store::tests::cluster(id, id);
+            (c.owner, c.made_by) = (owner.map(Into::into), made_by.map(Into::into));
+            tenant_of(&c)
+        };
+        assert_eq!([made("srch_a1", None, Some("usr_a")), made("srch_a2", None, Some("usr_a")), made("srch_a3", Some("usr_a"), None), made("srch_op", None, None)], ["usr_a", "usr_a", "usr_a", "srch_op"]);
         // Fair between tenants however busy the worker: one tenant's older backlog, over two
         // clusters, holds at most PER_TENANT sends, and another's newer row goes as a slot frees.
         let add = |rows: &[(&str, &str, &str, i64)]| {

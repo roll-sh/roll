@@ -6552,14 +6552,27 @@ async fn health_alerts_fire_and_recover_once_each() {
     assert!(sent(rule_by("usr_pat").await).await, "a person who may read the cluster");
     readers.lock().unwrap().retain(|m| m != "Person(\"usr_pat\")");
     assert!(!sent(rule_by("usr_pat").await).await, "a person who may no longer");
+    // Theirs too, and it would fire at once: stopped, it doesn't.
+    let fires = json!({"metric": "month_cost_usd", "op": ">=", "threshold": 0, "targets": [{"type": "webhook", "url": format!("http://127.0.0.1:{port}/hooks/roll"), "secret": secret}]});
+    let fires = e.control.create_alert(&id, "usr_pat", serde_json::from_value(fires).unwrap()).await.unwrap()["id"].as_str().unwrap().to_string();
     assert!(sent(rule_by("operator-token:tok_ci").await).await, "a token, asked as a token, that may");
     readers.lock().unwrap().clear();
     assert!(!sent(rule_by("operator-token:tok_ci").await).await, "a token that may no longer");
     e.control.sample().await.unwrap();
     let rules = e.get(&format!("/v1/search/clusters/{id}/alerts")).await;
     let all = rules["rules"].as_array().unwrap();
-    assert_eq!(all.iter().filter(|r| r["state"] == "maker_lost" && r["reason"].as_str().is_some_and(|why| why.contains("may no longer read"))).count(), 4, "{rules}");
+    assert_eq!(all.iter().filter(|r| r["state"] == "maker_lost" && r["reason"].as_str().is_some_and(|why| why.contains("may no longer read"))).count(), 5, "{rules}");
     assert_eq!(all.iter().find(|r| r["id"] == rule_id.as_str()).map(|r| r["state"].clone()), Some(json!("ok")), "the operator's rule runs on: {rules}");
+    // The person may read the cluster again: their rules start again, and the one that fires says so.
+    readers.lock().unwrap().push("Person(\"usr_pat\")".to_string());
+    let before = seen.lock().unwrap().len();
+    e.control.sample().await.unwrap();
+    e.control.deliver_alerts().await;
+    let rules = e.get(&format!("/v1/search/clusters/{id}/alerts")).await;
+    let state = |rule: &str| rules["rules"].as_array().unwrap().iter().find(|r| r["id"] == rule).map(|r| r["state"].clone());
+    assert_eq!((state(&fires), rules["rules"].as_array().unwrap().iter().filter(|r| r["state"] == "maker_lost").count()), (Some(json!("firing")), 2), "only the token's stay stopped: {rules}");
+    let got = seen.lock().unwrap()[before..].iter().map(|(_, b)| serde_json::from_str::<Value>(b).unwrap()).collect::<Vec<_>>();
+    assert!(got.len() == 1 && got[0]["event"] == "search.alert.firing" && got[0]["rule"]["id"] == fires.as_str(), "{got:?}");
 
     // Private addresses refused when made, written as an address or a name that is one.
     let e = env().await;

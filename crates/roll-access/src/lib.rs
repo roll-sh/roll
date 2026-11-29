@@ -1936,20 +1936,16 @@ impl roll_auth::Grants for Access {
     /// evaluator answers their requests. Blocking; looked up on every call.
     fn grant(&self, id: &str) -> Option<roll_auth::Grant> {
         let g = self.store.get(id).ok()?;
-        // A decoy never allows anything, so it reaches nothing (reach doesn't list it).
-        if g.decoy {
-            return None;
-        }
-        // Stopped for being idle (the token policy), or an OAuth client the policy no longer lists,
-        // as the evaluator answers its requests.
-        if self.policy_now().idle(&g, code_sql::now_ms()) || !self.policy_now().allows_grant(&g) {
+        // Honoured as the evaluator answers its requests ([`Access::standing`]): a decoy reaches
+        // nothing, and an idle token or an OAuth client the policy no longer lists stops.
+        if self.standing(&g, code_sql::now_ms()) != Standing::Honoured {
             return None;
         }
         if let Some(user) = g.user.as_deref() {
             let people = self.people.get()?;
             people.person_now(user).ok()??;
         }
-        g.usable(code_sql::now_ms()).then(|| roll_auth::Grant { id: g.id.as_str().into(), name: g.name.as_str().into(), kind: g.kind(), scope: Arc::new(g.effective_rules(code_sql::now_ms(), |r| self.policy_now().asks_again(r))), user: g.user.as_deref().map(Into::into), ask_otherwise: g.ask_otherwise })
+        Some(roll_auth::Grant { id: g.id.as_str().into(), name: g.name.as_str().into(), kind: g.kind(), scope: Arc::new(g.effective_rules(code_sql::now_ms(), |r| self.policy_now().asks_again(r))), user: g.user.as_deref().map(Into::into), ask_otherwise: g.ask_otherwise })
     }
 
     /// A person's session grant now (their memberships), for what they made that acts later:

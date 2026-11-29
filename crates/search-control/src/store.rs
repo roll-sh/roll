@@ -1930,7 +1930,7 @@ pub fn integrate(points: &[(i64, i64)], end: i64) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn cluster(id: &str, name: &str) -> SearchCluster {

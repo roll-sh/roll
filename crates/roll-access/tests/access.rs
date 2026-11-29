@@ -1224,11 +1224,13 @@ async fn a_tokens_later_work_stops_when_the_gate_would_refuse_it() {
     let (_, later) = d.token(read("cl_x", "allow"), json!({ "not_before": now + 3_600_000, "expires_at": now + 86_400_000 })).await;
     let (_, revoked) = d.token(read("cl_x", "allow"), json!({})).await;
     assert_eq!(d.call(OPERATOR, Method::DELETE, &format!("/v1/access/tokens/{revoked}"), None).await.0, StatusCode::OK);
-    let (_, expires) = d.token(read("cl_x", "allow"), json!({ "expires_at": now + 300 })).await;
+    let (_, expires) = d.token(read("cl_x", "allow"), json!({ "expires_at": now + 3_600_000 })).await;
     let (_, hers) = d.as_user("usr_alice", Method::POST, "/v1/access/tokens", Some(json!({ "name": "hers", "rules": read("cl_x", "allow") }))).await;
     assert!(reaches(&live) && reaches(&expires));
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    for (why, id) in [("another cluster", other.as_str()), ("ask", &asks), ("not started", &later), ("revoked", &revoked), ("expired", &expires), ("a person's", hers["grant"]["id"].as_str().unwrap()), ("unknown", "grt_none")] {
+    // Expired: on a clock the test holds (`standing` is what `grant_reaches` asks).
+    let e = d.access.store.get(&expires).unwrap();
+    assert_eq!((d.access.standing(&e, now + 3_599_000), d.access.standing(&e, now + 3_600_000)), (Standing::Honoured, Standing::Unusable));
+    for (why, id) in [("another cluster", other.as_str()), ("ask", &asks), ("not started", &later), ("revoked", &revoked), ("a person's", hers["grant"]["id"].as_str().unwrap()), ("unknown", "grt_none")] {
         assert!(!reaches(id), "{why}");
     }
     // Idle past the policy: the gate's answer and the later work's are one test.
