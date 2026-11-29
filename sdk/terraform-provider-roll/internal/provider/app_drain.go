@@ -275,4 +275,3 @@ func (r *appLogDrainResource) Delete(ctx context.Context, req resource.DeleteReq
 func (r *appLogDrainResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	importParts(ctx, req, resp, "prj_…/<id>", "project", "id")
 }
-

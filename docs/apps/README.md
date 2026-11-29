@@ -2899,9 +2899,43 @@ repository's `git_username` and sensitive `git_token`, never read back; importab
 `svc_…/<name>`), `roll_app_link` (a resource's connection variables; the prefix changes in place
 and keeps the credential; `svc_…/<kind>/<ref>`), `roll_app_notification` (a webhook, Slack,
 Discord or email target and its filters; the URL is never read back, a webhook's secret is kept from
-when it's made; `prj_…/<id>`), and the data source `roll_app_service` (by id, or by name in a
-project: its URLs). `TestAppsAsCode` drives Terraform against a fake API: create, change in
-place, import, destroy.
+when it's made; `prj_…/<id>`), `roll_app_log_drain` (below), and the data source
+`roll_app_service` (by id, or by name in a project: its URLs). `TestAppsAsCode` drives Terraform
+against a fake API: create, change in place, import, destroy.
+
+A whole service fits in one file. `roll_app_service` takes every other run and build setting as
+JSON, under the API's own names (`Run` and `Build` in http-api.md), the way `roll apps set --set
+FIELD=JSON` does:
+
+```hcl
+resource "roll_app_service" "web" {
+  name = "web"
+  repo = "acme/web"
+  run = jsonencode({
+    cpu         = 1
+    health_path = "/healthz"
+    pre_deploy  = "bin/migrate"
+    volume      = { mount = "/data", size_gb = 10 }
+  })
+  build = jsonencode({ watch = ["web/**"] })
+}
+```
+
+A cron service's `schedule` is an attribute too (`type = "cron"`, `schedule = "0 3 * * *"`), or
+a key of `run` beside its `timezone` and `retries`. The JSON is compared by meaning, so key order
+and spacing plan nothing, and only the keys the file names are read back: one of those changed
+elsewhere is put back at the next apply, and roll's defaults for the rest never show as a change.
+A key taken out of the file goes back to its default (the PATCH's `null`).
+
+`roll_app_environment` takes the rest of an environment's PUT the same way, as `settings`
+(`rate_limit`, `firewall`, `allow_ips`, `checks`, its own `run` sizes…), and may name
+`production` for the one the service came with. Settings are sent when the file changes and not
+read back: the API answers some of them in another shape than it takes them, so reading them
+would show changes nobody made. `roll_app_log_drain` is a project's log drain (a URL with its
+format and headers, or a roll storage bucket, or a roll search cluster; its sources and filters
+change in place; `prj_…/<id>`): its URL and headers are sealed by roll and never answered, so
+they're write-only in Terraform, and a change made to them elsewhere isn't detected. The
+provider's README has each resource's rules.
 
 ## An image built on your machine
 

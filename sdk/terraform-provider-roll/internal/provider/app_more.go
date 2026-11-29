@@ -103,7 +103,7 @@ func (r *appEnvironmentResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"settings": schema.StringAttribute{Optional: true, PlanModifiers: []planmodifier.String{sameJSONText{}}, Description: "Any other setting the environment takes, as JSON (`jsonencode({...})`; docs/apps/http-api.md's `EnvironmentPut`): `rate_limit`, `firewall`, `allow_ips`, `headers`, `checks`, `freeze`, `run` (its own size)… " +
 				"Compared by meaning, so key order and spacing make no change. Sent when it changes and never read back (the API answers some settings in another shape than it takes them), so a change made elsewhere isn't seen. " +
 				"A key taken out is left as it is: set it to null (or false) first to turn it off. Not `branch`, `wait_for_ci` or `variables_from`: those are attributes. An access token or password in it is kept in the state as written."},
-			"url":            schema.StringAttribute{Computed: true, Description: "Its URL on the roll domain."},
+			"url": schema.StringAttribute{Computed: true, Description: "Its URL on the roll domain."},
 		},
 	}
 }
