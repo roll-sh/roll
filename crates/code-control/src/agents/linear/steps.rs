@@ -124,7 +124,7 @@ pub async fn teams(code: &Code, owner: &str) -> Result<Vec<Value>, LinearError> 
     Ok(d["teams"]["nodes"].as_array().cloned().unwrap_or_default())
 }
 
-async fn team_id(code: &Code, owner: &str, team: &str) -> Result<String, LinearError> {
+pub(super) async fn team_id(code: &Code, owner: &str, team: &str) -> Result<String, LinearError> {
     if is_uuid(team) {
         return Ok(team.into());
     }
