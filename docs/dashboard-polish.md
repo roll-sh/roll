@@ -207,6 +207,9 @@ and the sidebar's running agents render.
   column), full width. Cards are tapped to open, never dragged, so the finger scrolls the list. At
   their desktop positions they sat half off a 390 px screen, and dragging fought scrolling. The link
   lines and the previews overlay are canvas-only.
+- **The secrets page's views are one select** below `md`: Overview, each environment (with its
+  count), then the project's views (Health with what's to fix). The bar ran off the right edge
+  with no sign of the rest.
 
 ## Keys (`components/go-keys.tsx`)
 
@@ -259,8 +262,9 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The secrets page's tabs on a phone:** the environment and view tabs run off the right edge
-   with no sign there are more. Show the overflow, as the project tabs do with one select.
+1. **Tablet width (820 px):** a contact sheet of every page between the phone's list layouts and
+   the desktop's, dark and light. That's the width where the sidebar collapses to the drawer and
+   tabs switch to selects; check nothing is cramped or doubled there.
 
 Looked at and fixed at phone width (390 px, every page, dark): MCP and access → New token opened
 scrolled to its Name field, its `autoFocus` hid the heading and "What it may do" (at 1280 px too).
