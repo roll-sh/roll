@@ -2116,10 +2116,6 @@ fn probe_keys(s: &ScanPlan, stages: &[Arc<super::pipe::Stage>], ctx: &ExecCtx) -
     Ok(Some(Arc::new(set.ready())))
 }
 
-/// `dense_bitmap_scan`'s share of a table's rows (one in this many) in a store writing column
-/// blocks, where the scan has the rows' keys.
-const BITMAP_DENSE_COLS: f64 = 256.0;
-
 /// A bitmap heap scan selecting many rows of a table too big to model, run as a
 /// sequential scan of the table checking the bitmap's conditions and the filter: the same
 /// rows in the same (heap) order, read in the table's order (and in parallel) rather than
@@ -2276,16 +2272,7 @@ fn dense_bitmap_scan(
     let Some((n, cond)) = entries(&s.table, q, ctx, &mut counted, &mut keys)? else {
         return Ok(None);
     };
-    // (From a 32nd of the table's rows on. In a store writing column blocks, storage format 5,
-    // from a 256th, with the rows' keys: its scan passes a block's other rows over by the key
-    // column (`Scan::pass_keys`: about 300 instructions a block and 200 a row wanted, where
-    // a row fetched by its key costs 2,200), so a month of TPC-H's lineitem, 1.2% of it, is
-    // cheaper read in the table's order too.)
-    let dense = match ctx.sess.db.store.colblocks() && matches!(keys, Some(Some(_))) {
-        true => BITMAP_DENSE_COLS,
-        false => 32.0,
-    };
-    if n * dense < tuples {
+    if n * 32.0 < tuples {
         return Ok(None);
     }
     // (Rows the bitmap doesn't select are passed over by their keys before they're decoded,
@@ -3600,9 +3587,9 @@ impl ScanNode {
                 _ => it,
             };
             // (A table's rows read in their order from column blocks, storage format 5: made of
-            // the columns read alone, as a heap fetch's are, `fetch_mask`.)
+            // the columns read alone, as a heap fetch's are, `read_mask`.)
             if plain && !self.secondary && self.keys.is_none() && it.has_cols() {
-                it.read_cols(self.fetch_mask(ctx));
+                it.read_cols(read_mask(&self.plan, self.need.as_deref(), self.proj.as_deref(), self.am.is_some() || self.ios_cols.is_some()));
             }
             StoreIter::Fwd(Box::new(it))
         });

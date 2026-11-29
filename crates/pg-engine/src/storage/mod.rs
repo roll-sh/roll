@@ -4746,7 +4746,7 @@ impl Scan {
                 let mut l = batch::LazyRows::default();
                 let r = self.fill_batch_in::<true>(batch, max, put_back, Some(&mut l));
                 if !l.is_empty() {
-                    l.make_cols(batch, 0, &|_| true, self.read_mask.as_deref());
+                    l.make_cols_with(batch, 0, |_| true, self.read_mask.as_deref());
                 }
                 r
             }
