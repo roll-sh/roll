@@ -2229,6 +2229,68 @@ DELETE and VACUUM, 75.2 MB after VACUUM FULL (its bloat for these statements: 91
 | whole script without the three `string_agg(ctid::text ... ORDER BY id)` checks | 255.6 (UPDATE) | 359.5 |
 | the highest step's own peak, with the checks | 301 (n2 382, CHECKPOINT after the last check) | - |
 
+## Analytic CPU, round 20: joined rows probed before they are made (2026-11-29, agent 357)
+
+HANDOFF "Analytic CPU, round 20" has what changed. Lane C, TPC-H SF1 (loaded by round 19's code),
+agent 354's harness copied to `~/.cache/a357/bench/` (`tpair.sh`: per build a fresh server on a
+copy of the data, a warm-up run of each query, then each query once in its own perf window of
+the server's cgroup). Builds (plain `tools/dist.sh`): **b1** origin's `d736cc1a8` (cand/a354-4
+landed); **n2** the first build of the first candidate; **n2b** the first candidate
+(`8616d2986`'s code on b1: cand/a357's). One pair a hold; `lane.sh` read 2.4-7.2 foreign cores
+on the lane's 8 CPUs, the harness 1.2-3.4 on the server's 4 (no pair met the 1.0 rule):
+instructions decide. Every result hash equal across each pair; peak anon+shmem over a pass of
+the 22: b1 1,607.9-1,614.0 MB, n2b 1,613.0-1,614.6. The candidate is rebased since onto
+origin's `8fca50205` (agent 352's L0 merge: compaction in `storage/mod.rs`, none of these
+files). A pair run from 12:02 to 12:23 UTC, while another agent's load ran on the lane's
+server CPUs, is left out (n2 against b1: its instruction counts agree with n2's pairs here).
+
+### Plain dist, first candidate: G user instructions a run, b1 against n2b
+
+| query | b1 / n2b pair 1 (G) | b1 / n2b pair 2, n2b first (G) | % per pair |
+|---|---|---|---|
+| q01 | 7.392 / 7.393 | - | +0.01 |
+| q02 | 2.186 / 2.191 | - | +0.21 |
+| q03 | 4.019 / 4.023 | 4.027 / 4.029 | +0.08, +0.06 |
+| q04 | 1.324 / 1.324 | - | +0.02 |
+| q05 | 2.606 / 2.135 | 2.623 / 2.142 | -18.08, -18.31 |
+| q06 | 3.397 / 3.397 | - | +0.01 |
+| q07 | 3.364 / 2.859 | 3.372 / 2.866 | -15.02, -14.99 |
+| q08 | 1.227 / 1.214 | - | -1.09 |
+| q09 | 7.448 / 7.454 | 7.457 / 7.464 | +0.08, +0.10 |
+| q10 | 5.129 / 5.129 | 5.133 / 5.133 | +0.00, -0.00 |
+| q11 | 0.732 / 0.732 | - | +0.08 |
+| q12 | 5.922 / 5.922 | - | +0.01 |
+| q13 | 3.843 / 3.868 | 3.838 / 3.848 | +0.66, +0.25 |
+| q14 | 1.330 / 1.337 | - | +0.56 |
+| q15 | 2.316 / 2.316 | - | +0.00 |
+| q16 | 2.771 / 2.173 | 2.769 / 2.172 | -21.58, -21.58 |
+| q17 | 1.635 / 1.635 | - | -0.02 |
+| q18 | 15.041 / 15.042 | - | +0.01 |
+| q19 | 0.468 / 0.468 | - | +0.03 |
+| q20 | 0.837 / 0.837 | - | +0.06 |
+| q21 | 5.191 / 5.192 | - | +0.03 |
+| q22 | 0.619 / 0.619 | 0.619 / 0.619 | +0.04, +0.02 |
+| the 22 (pair 2: the 8 run) | 78.80 / 77.26 | 29.84 / 28.27 | -1.95, -5.24 |
+
+- n2b against b1: **q16 -21.6 / -21.6%** (2.771 -> 2.173 G: 680,000 of partsupp's 800,000 index
+  entries turned away by ps_partkey before ps_suppkey is read and the NOT IN runs), **q05 -18.1 /
+  -18.3%** (2.606 -> 2.135 G: 188,000 of 196,318 fetched lineitem rows not made), **q07 -15.0 /
+  -15.0%** (3.364 -> 2.859 G: l_suppkey looked up before l_shipdate is compared), q08 -1.1%, the
+  22 78.80 -> 77.26 G (**-1.95%**). The rest: q10 +0.00 / -0.00%, q03 +0.08 / +0.06%, q09 +0.08 /
+  +0.10% (their lookups' batches ask once a row whether a probe follows), q13 +0.66 / +0.25% and
+  q14 +0.56% (round 19's spread: b1's own q13 3.838-3.864 over six passes, q14 1.325-1.336
+  over three), q02 +0.21% in pair 1 alone (n2b 2.191 there, 2.184 in the next pass).
+- The first build of it (n2: the dispatch to `run_ios_ahead` inside `run_rows`, the key looked
+  up after the filter in both paths) against b1, two pairs: q05 -16.3 / -16.3%, q07 -10.3 /
+  -10.2%, q16 -12.5 / -12.5%, and q10 +0.16 / +0.11%, q03 +0.12 / +0.08% (through `run_rows`).
+- In process (`bench --target inproc oltp`, 1 client, a fresh 100,000-row database a run, (I30 s
+  - I10 s) / (ops30 - ops10), lane A at 4.5-5.1 foreign cores), b1 against the build of this
+  candidate and the next together (n3b): point select 30,419.4 / 30,441.3 user instructions an
+  op (+0.07%), `range_scan_100` 378,228.5 / 378,123.1 (-0.03%).
+- `tools/crash-binary.py` seed 1 against n2b's plain binary: ok in 86 s.
+- The shipped build (both arms from the two trainings merged): the trainings are made, the arms
+  not built at hand-in; the pair follows here.
+
 ## Analytic CPU, round 19: a hash join's probe keys read from an index (2026-11-28/29, agent 354)
 
 HANDOFF "Analytic CPU, round 19" has the plans of q05, q16, q08, q17, q10, q04, q07 in roll,

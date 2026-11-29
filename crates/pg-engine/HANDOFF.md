@@ -24198,6 +24198,118 @@ Not done, found:
 - Subquery Scan widths (remove_unused_subquery_outputs' NULLs at their types' widths), memoize:8,
   subselect:19 rows, the catalog plans (bloat), as agent 288 left them.
 
+## Analytic CPU, round 20: joined rows probed before they are made (agent 357)
+
+Round 19 (354) left roll PGO behind the better of PostgreSQL 18.6 and pgrust on q05 1.35x, q16
+1.29x, q04 1.20x, q08 1.15x, q07 1.15x, q10 1.11x, with where each one's cost is. Base **b1** is
+origin's `d736cc1a8` (cand/a354-4 and cand/a352-2 landed). The candidates change format 4's
+paths only and are off in a store writing column blocks ("For storage format 5" below).
+
+### First candidate (cand/a357): a joined row the next hash join would drop is not made
+
+Round 19's items 2 and 3. A nested loop's fetched rows and an index-only scan's entries were made
+rows (decoded, allocated, joined to the outer row) before the hash join above dropped most of
+them: q05's lineitem rows 96% (the supplier join's two keys), q07's 92% (l_suppkey), q16's
+partsupp entries 85% (ps_partkey).
+
+**What changed** (`exec/lookup.rs`, `exec/parscan.rs`, `exec/pipe.rs`; `StoredCmps::exact` in
+`exec/kernel.rs`; `Decode::ahead` set in `exec/scan.rs`):
+- `Lookup::batch` is told the stage after it (`pipe::lookup_batch`). When that is a hash join's
+  probe a fetched row can be turned away by (`Lookup::ahead`: an inner join's lookups with no
+  join condition, their filter the stored comparisons alone; a probe of an inner, semi or right
+  join, each of its keys a column of the outer row or of the fetched row that the join keeps),
+  `Lookup::take_ahead` takes the batch's rows in place of `take`: `Lookup::unmatched` reads the
+  key's columns from the row's stored bytes (`cols::skip` to each, `row::decode_value`), the
+  outer row's from the row, normalises them as `Probe::matches` does and asks `Built::lookup`.
+  A row without a candidate is counted as fetched and not made; one with is made by
+  `decode_into` as before, and the probe stage then finds its candidates again.
+- The key is looked up before the scan's stored comparisons run where those can raise no error
+  (`StoredCmps::exact`: no integer operator in one): q07's l_suppkey is the third column,
+  l_shipdate the eleventh, and the comparisons' walk cost 620 instructions a fetched row. With
+  an integer operator among them they run first, as the scan's filter runs before the join: an
+  error of a row the probe would turn away stays (the test's overflow).
+- A worker gives it up for the statement when under a quarter of 1,024 rows were turned away
+  (`AHEAD_WINDOW`: a row not turned away has read its key twice).
+- `parscan::run_ios_ahead` (entered from `run_job` when `Decode::ahead` is set: `run_rows` is
+  the code it was): an index-only scan whose first stage is such a probe, its keys columns of
+  the entry (`IosAhead::of`: no row key, no computed values, no bounded sort, a filter that is a
+  kernel or none), reads each entry's columns into a buffer (`IosRow`), runs the filter over it
+  and looks the key up before the row is made. Where the filter cannot fail
+  (`parscan::never_fails`: NULL tests and integer lists of columns, q16's `ps_suppkey NOT IN`)
+  the key's columns are read and looked up first, and an entry turned away is read no further.
+  A chunk gives it up under a quarter of 512 entries (`IOS_AHEAD_WINDOW`). An inline scan's
+  slices go through `run_rows` as before.
+- Where nothing can tell: the rows that go on are the ones the probe would have passed, in the
+  same order; every fetched row and every entry is counted as before (`idx_tup_read`,
+  `idx_tup_fetch`, the scan's rows read: the test compares the index statistics of the serial
+  and the parallel run); a probe that returns unmatched outer rows (left, anti, full) is never
+  read ahead; a key column added after the rows were stored, a row with out-of-line values and
+  a comparison the stored bytes don't decide go the old way (`add`).
+- Test: `parallel_scan::parallel_lookups_match_serial` (`lookups_below_a_hash_join`): lookups
+  below hash joins on an integer key, on it and an outer column (numeric, NULL in some), on a
+  text key, under stored comparisons, a semi join's probe, a key every row has (given up), a
+  column added after the rows, comparisons with an integer operator, and ones that overflow at
+  rows the probe has no candidate for (the error in both runs); index-only scans without a
+  filter, under a filter that cannot fail, under one that can, a key most entries have, and a
+  filter failing at an entry the probe would turn away; `lookup::turned_away` and
+  `parscan::IOS_TURNED_AWAY` say which path ran.
+
+**Measured** (BENCH "Analytic CPU, round 20"; user instructions a run, two pairs in both orders,
+every result hash equal, peak anon+shmem 1,608-1,615 MB on every arm; b1 is origin's `d736cc1a8`,
+n2b the candidate on it; rebased since onto `8fca50205`: agent 352's L0 merge, compaction in
+`storage/mod.rs`, none of these files):
+- plain dist, b1 against n2b: **q16 2.771 -> 2.173 G (-21.6 / -21.6%), q05 2.606 -> 2.135 G
+  (-18.1 / -18.3%), q07 3.364 -> 2.859 G (-15.0 / -15.0%)**, q08 -1.1%, the 22 78.80 -> 77.26 G
+  (**-1.95%**). The rest: q10 +0.00 / -0.00%, q03 +0.08 / +0.06% and q09 +0.08 / +0.10% (their
+  lookup batches ask once a row whether a probe follows), q13 +0.66 / +0.25% and q14 +0.56% in
+  the spread round 19 recorded for them (b1's own q13 3.838-3.864 over six passes).
+- The shipped build by the rule of "Reproducible PGO training": the base's and the candidate's
+  trainings are made (`tools/dist-pgo.sh --profile-only`, every class); the arms were not built
+  when this was handed in (the coordinator's instruction of 2026-11-29: the hand-in on the
+  plain pairs, the merged-profile pair after it). The new functions are out of line
+  (`take_ahead` and `run_ios_ahead` are `#[inline(never)]`); of the old ones `nm` shows the same
+  sizes in b1 and n2b for `Lookup::add`, `decode_into`, `multi_get`, `Built::lookup`,
+  `Built::int_span`, `pipe::norm`, `truncate_row` and `partial_row`; `run_stages` is 67 bytes
+  and `partial_chunk` 64 bytes bigger (the worker's bigger lookup scratch made and its counts
+  taken, once a chunk), and `run_rows`, its source as it was, 532 bytes smaller (the closures
+  it shares with `run_ios_ahead` are one copy now; q10, which runs through it, +0.00%).
+- In process (lane A, 1 client, a fresh 100,000-row database a run; b1 against the build of this
+  candidate and the next together): point select 30,419.4 / 30,441.3 user instructions an op,
+  `range_scan_100` 378,228.5 / 378,123.1: level (neither reaches a lookup batch or a parallel
+  index-only scan).
+- `tools/crash-binary.py` seed 1 against n2b's plain binary: 7 rounds and the clean shutdown ok
+  (86 s).
+- Every lane hold read 2.4-7.2 foreign cores (no pair met the 1.0 rule): instructions decide.
+
+**For storage format 5** (agent 356): `Lookup::ahead` is None and `Decode::ahead` is not set when
+the store writes column blocks, so `batch_cols`, `take_found`, `add_found` and the column-block
+fills are untouched and share no helper with these paths (`take_ahead`, `unmatched` and
+`run_ios_ahead` have format 4's callers alone). Format 5 wants its own version: the probe's key
+read from the block's columns (`ColDir::cmp_into` of the key columns) before
+`decode_col_into`.
+
+**Dropped, and why**:
+- The dispatch to `run_ios_ahead` inside `run_rows` (the first build, n2): q10 +0.16 / +0.11%
+  and q03 +0.12 / +0.08% over two pairs, queries that go through `run_rows` and none of the
+  new code. Moved to `run_job`: q10 +0.00 / -0.00%.
+- The key looked up after the filter in every case (n2 too): q07 -10.3% where it is now -15.0%
+  (the comparisons' walk to l_shipdate ran for the 92% the probe then dropped), q16 -12.5%
+  where it is now -21.6% (ps_suppkey read and the NOT IN run for the 85%).
+
+**Verification** (`tools/quick-check.sh` with `QC_CHECKED=1` and `parallel_scan`, on `1356e25be`:
+this candidate on origin's `8fca50205`): clippy 16 warnings, none new in a changed file; 409
+tests in 10 binaries (big_tables, golden, heap_order_scan, the lib's, parallel_scan, pk_clustered,
+query_spill, stored_filters, wire, wire_waits), and again `--profile verify-checked`; regress
+51,148 / 51,150, 0 newly differing; isolation 1,647 / 1,648; pg_dump_tap 14,609 passed (no
+storage path changed: no crash step).
+
+**Left** (plain dist; the shipped build's standing follows with its pair): q05 2.135 G and q07
+2.859 G still read each lookup's index entries through a merging scan sought from key to key
+(the next candidate); q16 2.173 G reads its 800,000 index entries at 480 instructions each before
+any of this code sees them (`Block::read`, `RowBatch::push_copy`: an index entry's value is made
+from its key, so the run loop copies each: agent 352's loop); q08 1.214 G and q04 1.324 G are
+not this candidate's (the customer hash build, the dense bitmap's walk).
+
 ## Analytic CPU, round 19: the second tier's plans side by side; a probe's keys read from an index (agent 354)
 
 The standing (BENCH "Standing, 2026-11-27") leaves roll PGO behind the better of PostgreSQL 18.6
