@@ -1347,7 +1347,15 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
                 }
                 let all = v["requests"].as_array().cloned().unwrap_or_default();
                 let differ: Vec<&Value> = all.iter().filter(|q| q["status"] != q["main_status"] || q["removed"].as_array().is_some_and(|r| !r.is_empty())).collect();
-                println!("{} of {} answered differently from main's preview", differ.len(), all.len());
+                // One both sides refused (401 or 403) wasn't exercised: never counted as the same.
+                let refused = all.iter().filter(|q| q["exercised"] == false).count();
+                let refused = if refused > 0 { format!(", {refused} not exercised (401 or 403 on both)") } else { String::new() };
+                println!("{} of {} answered differently from main's preview{refused}", differ.len(), all.len());
+                match (v["sign_in"]["signed_in"].as_bool(), v["sign_in"]["why"].as_str()) {
+                    (Some(true), _) => println!("signed in on both runs first: {} request(s) carried the session", all.iter().filter(|q| q["signed_in"] == true).count()),
+                    (Some(false), why) => println!("signed out: {}", why.unwrap_or("its sign-in said nothing")),
+                    _ => {}
+                }
                 for q in differ {
                     let lost: Vec<String> = q["removed"].as_array().into_iter().flatten().map(s).collect();
                     let method = s(&q["method"]);

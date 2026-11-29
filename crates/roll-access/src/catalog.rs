@@ -2154,7 +2154,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/previews/{id}/pushes/{revision}/start", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     // Its recent GETs, and with `replay_writes` its kept writes, asked of it and main's preview
     // again: the writes only on fresh copies of both previews' data, deleted after, so nothing
-    // the previews serve from changes: write, as a visit's own write is.
+    // the previews serve from changes: write, as a visit's own write is. With `replay_login` it
+    // signs in on those copies' runs with the previews' own variables; the session is never in
+    // an answer.
     row("POST", "/v1/previews/{id}/replay", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     // A share link lets someone outside the team in, its token only in the answer: reveal, as the
     // bypass secret is. Listing (no tokens) is read and revoking one is delete, by the prefix.
