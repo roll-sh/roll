@@ -300,6 +300,13 @@ Fixed (2026-11-29):
 - Streams' partitions select had no name; the queues overview's figures were links inside a `<dl>`
   (not allowed there); two status dots in the agents canvas had a label on a plain span.
 
+- Dialogs (axe and a Tab walk with each one open): the ⌘K palette and the keys list (`?`) weren't
+  dialogs to a screen reader and Tab walked out of them onto the page behind. Both are the shared
+  `DialogSheet` now (agents/ui/dialog.tsx): named, focus kept inside and given back, Escape and a
+  press outside close them. The agents popup isn't modal on purpose (the sidebar stays in reach),
+  so it dropped `aria-modal`; opening it from a link left focus on the page, and now it takes the
+  keyboard (unless a field inside already did) and gives it back on close.
+
 Left, in the agents canvas's own design: a view's options button inside the views tab list, and
 draggable cards (`role="button"`) holding buttons of their own. Both work by keyboard; fixing them
 means a different structure, not a label.
