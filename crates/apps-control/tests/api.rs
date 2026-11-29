@@ -5130,27 +5130,21 @@ async fn heartbeats_ping_and_go_missed() {
     assert_eq!(missed.len(), 2, "missed again: {ev}");
     let alerts = format!("/v1/apps/projects/{}/alerts", w.project);
     let open = || async { call(&w.api, "GET", &alerts, None).await.1.as_array().unwrap().len() };
-    // This miss's own alert, by the event that opened it: the first miss's reads as open too,
-    // until the notifier has read its resolve.
+    // Removed at once, before the notifier has written the miss's alert: the removal still
+    // resolves it (decided from the heartbeat's missed state, not from alert rows).
+    assert_eq!(call(&w.api, "PUT", &base, Some(json!({"heartbeats": []}))).await.0, StatusCode::OK);
+    let all = format!("{alerts}?state=all");
     let mut alert = Value::Null;
     for _ in 0..400 {
-        alert = call(&w.api, "GET", &alerts, None).await.1.as_array().unwrap().iter().find(|a| a["seq"] == missed[1]).cloned().unwrap_or(Value::Null);
-        if !alert.is_null() {
+        alert = call(&w.api, "GET", &all, None).await.1.as_array().unwrap().iter().find(|a| a["seq"] == missed[1]).cloned().unwrap_or(Value::Null);
+        if alert["closed_at"].is_i64() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(!alert.is_null(), "the second miss opened an alert of its own");
-    assert_eq!(open().await, 1, "the miss opened an alert");
-    assert_eq!(call(&w.api, "PUT", &base, Some(json!({"heartbeats": []}))).await.0, StatusCode::OK);
-    let one = format!("{alerts}/{}", alert["id"].as_str().unwrap());
-    for _ in 0..400 {
-        if call(&w.api, "GET", &one, None).await.1["closed_at"].is_i64() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(call(&w.api, "GET", &one, None).await.1["closed_at"].is_i64(), "the removal closed that alert");
+    assert!(alert["closed_at"].is_i64(), "the second miss's alert opened and the removal closed it: {alert}");
+    let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
+    assert!(ev["events"].as_array().unwrap().iter().any(|e| e["kind"] == "alert.resolved" && e["data"]["removed"] == true && e["data"]["heartbeat"] == "backup"), "{ev}");
     assert_eq!(open().await, 0, "the removed heartbeat's alert closed");
 }
 
