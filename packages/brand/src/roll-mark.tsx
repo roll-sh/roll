@@ -94,8 +94,7 @@ export function RollMark({
   return (
     <canvas
       ref={canvasRef}
-      role="img"
-      aria-label={label}
+      {...(label ? { role: "img", "aria-label": label } : { "aria-hidden": true })}
       data-state={state}
       className={className}
       style={{ width: size, height: size, display: "block", ...style }}
