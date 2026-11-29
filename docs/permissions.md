@@ -226,7 +226,7 @@ endpoint for an hour's access token, rather than holding a long-lived token in a
   mint another kind of credential.
 - **Tests:** `roll-access/tests/access.rs::a_machine_client_trades_its_credential_for_a_token_its_rules_bound`
   (secret and key, rules bounding the token, a replayed assertion, a leaked secret, a revoked
-  client); `a_persons_machine_client_acts_as_them`; `a_ci_job_signs_in_with_its_own_oidc_token`
+  client); `a_persons_token_acts_as_them`; `a_ci_job_signs_in_with_its_own_oidc_token`
   (the right repository and branch sign in, within the rules; another repository, branch, audience,
   key or an expired token is `invalid_grant`; a shared issuer's wildcard tenant is refused); `roll-cli/tests/token.rs::a_machine_client_from_the_cli_trades_its_secret_for_a_token_held_to_its_rules`.
 
@@ -370,7 +370,7 @@ type Selector =
 
 type Product = "workspace" | "postgres" | "redis" | "storage" | "streams" | "nosql" | "queues"
   | "tasks" | "code" | "agents" | "secrets" | "apps" | "previews" | "search" | "observability"
-  | "access";
+  | "access" | "mcp";
 type Action = "read" | "write" | "delete" | "reveal" | "deploy" | "admin" | "scan";
 ```
 
@@ -389,6 +389,12 @@ the usual combinations, so this stays explicit without being tedious.
 | `deploy` | change production | land a change on a default branch, deploy, roll back or promote to production, bypass a merge queue |
 | `admin` | manage access and settings | IAM users and policies, API keys, stream ACLs, owner settings, webhooks, tokens (product `access`) |
 | `scan` | ask whether text holds a stored value, never see one | roll secrets' `POST …/scan` (a git server's pre-receive hook, docs/secrets.md): whole candidates of 16 characters or more only |
+
+A call of an upstream MCP server's tool through roll's gateway
+(`POST /v1/mcp/upstreams/{id}/tools/{tool}/call`) is classified from the tool's pin, never from
+what the request or the upstream says: `read` when its annotations said `readOnlyHint: true` at
+its last review, `delete` when they said `destructiveHint: true`, else `write`
+([mcp.md](mcp.md#what-a-call-is)). A tool that isn't pinned can't be called.
 
 A route whose effect depends on its body is classified from the body. Comments are stripped
 first, so they can't hide what runs, and anything that makes or changes credentials or privileges
@@ -472,7 +478,7 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   when several linked resources aren't allowed outright, the approval names them all and is
   approved once. Each linked resource's reveal is its own audit row.
 - A roll secret another product writes or reads once as the caller is lent the same way:
-  - **The routes:** search's admin password rotated into one (`POST …/password` with `secret: {environment, path?, project?}`, `write`; the project left out is the one the cluster is on), and roll apps' Cloudflare token for writing a domain's records (`POST …/domains/{host}/configure` with `cloudflare_token: "roll://[PROJECT@]ENV[/folder]/KEY"`, `reveal` on its folder, read once with `Secrets::use_once`; the project left out is the service's).
+  - **The routes:** search's admin password rotated into one (`POST …/password` with `secret: {environment, path?, project?}`, `write`; the project left out is the one the cluster is on), and roll apps' Cloudflare or DigitalOcean token for writing a domain's records (`POST …/domains/{host}/configure` with `cloudflare_token: "roll://[PROJECT@]ENV[/folder]/KEY"`, or `digitalocean_token` with `provider: "digitalocean"`: `reveal` on its folder, read once with `Secrets::use_once`; the project left out is the service's; `route53` and `clouddns` read no secret).
   - **What's checked:** `write` (or `reveal`) on that folder as roll secrets decides it, protected environments included. The environment and path are checked as roll secrets names them, so a pattern like `prod*` is refused rather than remembered as a wildcard.
   - **An approval** names that folder, even when the route's own action asks too. Remembering it allows that folder and its subfolders in that environment (a folder's rule reaches every folder under it). `/`, the default, is the whole environment, so a secrets approval at the root (or naming no folder) is remembered for 8 hours at most, and the approval screen offers only that. A secret lent to another product's route names its key (apps' DNS token as `roll://production/CF_TOKEN`, search's rotated password's `key`): the rule handed to the product and the one remembering its approval reach that key name only (`keys`), in that folder and the folders under it (a folder's rule reaches them), so a lend at the root is remembered for that key name across the environment, 8 hours at most there, and another key asks again. One naming no key at the root is approved once only (remembered, every later call would reach every key there). Reading the folder to find the secret stays the folder's. The card names the lent key. A folder has one spelling, roll secrets' (`/api/` is `/api`, `roll_secrets_ref::folder` for both): one secrets would refuse (`//`, `/a//b`, `.` or `..`) is refused at the gate before anyone is asked, a rule's `paths` read `/api/` as `/api` and refuse the rest, and anything deciding the whole environment counts `/` spelled with more slashes as the root. A rule stored with `//` before that reaches no folder. The folder is the one the request reads: `?path=` for most routes (a batch's items may each name their own, which roll secrets checks again one by one), the body's `path` for resolving, comparing and importing a `.env` (absent is `/`), and an import source's own `path`. An import with `replace` (deleting the folder's keys the file lacks) needs `delete` and `write`. A body the gate decides from must be the JSON object (or, for imports, the array) the route reads: a product parsing into a typed struct would take an array field by field, where the gate reading by name sees nothing.
   - **The grant the product gets** carries one exact rule (that folder: `write` or `reveal`) for this request, plus `read` on that folder whenever the action passes, allowed outright or approved, since the product reads the version back. roll secrets checks the caller again inside, and nothing else in the project opens.
@@ -559,7 +565,9 @@ and **environment** where the product says (a secrets environment, an app enviro
   its id, a Postgres endpoint under its project, a Redis replica under its database, and a code
   change, thread or work item under its repo (`owner/name`). tasks' queues, topics, schedules and
   functions are `queue:<name>`, `topic:<name>`, `schedule:<id>` and `function:<id>`, so a rule for
-  a queue never matches a topic of the same name.
+  a queue never matches a topic of the same name. An upstream MCP server (product `mcp`) named by
+  its name is checked under its id (`mcpu_…`): removed and registered again under the same name,
+  it's a new resource that no old rule reaches.
 
 Moving a resource into or out of a workspace project changes which tokens reach it, so the
 workspace's membership routes (`PUT`/`DELETE …/projects/{id}/resources/{kind}/{ref}`) need
@@ -623,10 +631,18 @@ A rule can grant some indices of a search cluster: `{id: "cl_1", index: "logs-*,
   patterns (`logs-*`).
 - The cluster's own routes stay the cluster's: the index list, the console (`request`, any method
   and path as the cluster's owner), keys, branches and settings need a rule for the whole cluster.
+- ES|QL (`POST /v1/search/clusters/{id}/esql`, read) takes a rule limited to some indices too: the
+  row filters by index (`filters_index`), and the gate hands the product the indices its decision
+  reaches (`roll_auth::IndexScope`: `Scope::indices_reaching`; a person's token held within their
+  session keeps the patterns of each the other reaches too, so a narrower one stays; a request a
+  person approved reaches its `ask` rules too, for that request alone; none means the whole
+  cluster). The query runs as a principal scoped to them, and every
+  index it reads (`FROM` and `METADATA`, `LOOKUP JOIN`, an `ENRICH` policy's sources) is checked
+  there; remote clusters are refused. `…/indices/{index}/esql` runs it as `{index}`'s reader.
 - Search checks the rest at query time as the caller: a query's reads of other indices (terms
   lookups, `more_like_this`, lookup runtime fields, `indexed_shape`, templates after rendering, and
   the bodies of reindex, ES|QL, SQL and the other query-bearing APIs) and a body's `_index` values
-  stay within `{index}` (search's `control.rs`, `per_index_routes`; feature/roll-search 5db7c2602
+  stay within `{index}` (search's `control.rs`, `documents`; feature/roll-search 5db7c2602
   and fae055c31), and a document an ingest pipeline moves (`_index`, `reroute`) is checked again
   as a write at the index it lands in (ea6be2f0f). ES|QL and SQL read as the caller too (0158b6d9c):
   `FROM`, wildcards, `LOOKUP JOIN` and SQL reach only the indices it may read.
@@ -663,11 +679,14 @@ Doppler grant one item or secret the same way; before, the smallest grant was a 
   it: its value, versions, TOTP code, rotation, hosts, purge; the row's `.key("key")`) matches when
   the key is one of `keys`, and environments and folders still narrow it. A request about no key
   matches only where the row answers or writes key by key (`filters_keys`: the folder's list, its
-  values, a resolve, a batch of changes), and roll secrets asks the grant again per key, so it
-  answers those keys alone and refuses a batch naming another (it names them). Anything else
-  about the folder (a digest, a watch's delta, a `.env` import or diff, a promote, health and
-  leaks, which filter only by environment and folder) is a 403. A list, a create or the product as
-  a whole never matches a rule with keys.
+  values, its digest and a watch's delta, a resolve, a batch of changes), and roll secrets asks
+  the grant again per key, so it answers those keys alone and refuses a batch naming another (it
+  names them). A keyed token's digest is over its keys alone, so it watches (`roll run --watch`,
+  `roll secrets agent`, the SDKs) and no other key's write moves it. Anything else about the
+  folder (a `.env` import or diff, a promote, health and leaks, which filter only by environment
+  and folder) is a 403. Its message says the token reaches only some keys of that folder and what
+  it asked needs a rule without keys (the folder, never a key). A list, a create or the product
+  as a whole never matches a rule with keys.
 - **Covering**: a rule with keys covers another only if the other's keys are a subset of its own;
   one without keys covers a keyed one, never the reverse. Remembering, tighten and step-ups go by
   this, so a keyed approval can't be remembered as a rule over the folder.
@@ -782,7 +801,10 @@ token's: the row, the resource, the rules. Making a project is the person's own
   project trusts it (`Workspace::trusts`: its home, or one of the project's owners' own;
   `Access::resource_as`). A resource in none of their projects is a 404 worded as for a missing
   one, with no role hint (that's only for a project they're in). Products that aren't member
-  products yet keep the canvas as it is.
+  products yet keep the canvas as it is, except where the product keeps the project itself
+  (`Resolvers::project_fn`): a preview is in its project, and a roll apps service is in the
+  project apps has it in (`services.project`), whatever canvas its card is on, so a move or an
+  accepted transfer changes who reaches it in the write that moves it.
 - A person's token is held within their session on a create too, whatever its own rules say: it
   never makes anything in a project its person isn't in (404), nor where their role doesn't let
   them (403). A create naming no project is refused the same way (previews'), except where it's
@@ -1013,7 +1035,7 @@ access made from a session or with the operator's token writes one audit row:
 type AuditEvent = {
   id: string; at: number;
   grant_id: string | null; grant_name: string | null; // null: the operator; a change's: the token it's about
-  source: "api" | "mcp" | "access" | "leak" | "workload";
+  source: "api" | "mcp" | "access" | "leak" | "workload" | "accounts" | "gateway";
   tool: string | null;
   method: string; route: string;      // the route pattern, never the path
   product: Product | null; action: Action | null; resource: string | null;
@@ -1042,6 +1064,10 @@ type AuditEvent = {
   refresh token: `roll logout`, an MCP client signing out) has a `revoke` row by `its client`. A
   person reading their tokens' rows sees who else changed one (an admin), not from where. roll's own acts have rows too: a leaked token revoked (`leak`), a
   workload's token revoked (`workload`).
+- **A person's sign-in to an upstream MCP server** (`source: "gateway"`, docs/mcp.md "A person's
+  own sign-in"): `decision` is `connect`, `disconnect` (their own), `drop` (the operator's, or the
+  upstream removed) or `reconnect` (its tokens stopped working), `route` `mcp.connection.<that>`,
+  `resource` the upstream, `args.user` whose connection and `args.by` who did it. Never a token.
 - The resource id is recorded (the user needs to know which database was dropped); paths, query
   strings and headers are not.
 - Arguments are redacted before they're stored: any field named like a password, secret, token,
@@ -1368,7 +1394,7 @@ look (an old repo, a wiki page, a backup's config):
 ## Leaked tokens
 
 Other products' secrets made the same way are found and revoked the same way: apps' deploy hooks
-(`rlk_`, the secret in a hook's URL), previews' deploy hooks (`rlb_`), SSO connections' SCIM tokens (`rlp_`, docs/accounts.md)
+(`rlk_`, the secret in a hook's URL), previews' deploy hooks (`rlb_`) and bypass secrets (`rpb_`), SSO connections' SCIM tokens (`rlp_`, docs/accounts.md)
 and roll secrets' request links' answer tokens (`rlq_`, cancelling the request; docs/secrets.md)
 are in `SECRET_PREFIXES`, and a product registers how to revoke its own with `Access::on_leaked`
 (rolld wires apps' when apps is in, previews' when they are, and accounts' and secrets' always). The audit log has each revocation.
@@ -1484,6 +1510,26 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `DELETE /v1/access/oauth/devices/{code}` | operator or person | refuse it: its next poll answers `access_denied` |
 
 OAuth's public endpoints (discovery, registration, token, revocation) are in [mcp.md](mcp.md#authorization).
+
+The MCP gateway's routes are product `mcp` (its resources are upstream MCP servers, `mcpu_…`;
+[mcp.md](mcp.md#gateway) has their bodies and answers):
+
+| route | who | what |
+| --- | --- | --- |
+| `GET /v1/mcp/upstreams` | mcp read; a signed-in person | the upstreams the caller's rules reach (never a credential); a person who isn't an admin sees the ones that take their own sign-in |
+| `POST /v1/mcp/upstreams` | mcp admin | register one; its credential is the operator's alone to set, and so is one that takes people's own sign-in |
+| `GET /v1/mcp/upstreams/{id}` | mcp read | one, with its pinned tools and which are held |
+| `POST /v1/mcp/upstreams/{id}/review` | mcp admin | pin what it lists now |
+| `DELETE /v1/mcp/upstreams/{id}` | mcp admin | remove it |
+| `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete; a signed-in person on an upstream that takes their sign-in | one call of a pinned tool, as the action it was pinned with |
+| `GET /v1/mcp/upstreams/{id}/connections` | mcp admin | who signed in to an upstream with their own account (never a token) |
+| `DELETE /v1/mcp/upstreams/{id}/connections/{user}` | mcp admin | drop one person's connection |
+| `POST /v1/mcp/upstreams/{id}/connect`, its `/callback`, `DELETE /v1/mcp/upstreams/{id}/connection` | a person, in their session | sign in to an upstream with their own account, and end it: never a token (no row; the gate refuses one) |
+
+`mcp` is a product a person's own token can name (`USER_REACH`), for the upstreams that take
+their own sign-in: a call there goes out as the person, with their authorization at the
+upstream. An upstream on the operator's shared credential is never a person's: the route refuses
+their token whatever its rules say.
 
 ## Classification
 

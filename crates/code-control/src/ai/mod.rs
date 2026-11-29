@@ -6,7 +6,9 @@
 //!   when the daemon stopped start over.
 //! - **What:** the change's diff since its merge base, or since roll's last review of it
 //!   (incremental), minus ignored files; the mode (`auto` scores the change's risk); the
-//!   repository context from the codebase index for `deep` and `max`.
+//!   repository context from the codebase index for `deep` and `max`; the change's preview
+//!   results at its head, when it has some (`preview.rs`; results that come after roll reviewed
+//!   that head are read by a small job of their own, `preview_read`, not by a second review).
 //! - **With whose key:** the owner's own provider when they set one (bring your own key), else
 //!   the operator's hosted provider. Spending caps apply before a hosted review starts.
 //! - **Result:** a roll review (verdict, body, inline threads with suggestions) with an `ai`
@@ -15,6 +17,7 @@
 pub mod api;
 mod ask;
 mod index;
+mod preview;
 mod run;
 pub mod store;
 
@@ -886,6 +889,31 @@ impl Code {
         if let Err(e) = self.db.insert_learning(&new_id("lrn"), &r.id, None, &text, "resolved", &by.display(), Some(&th.id)) {
             tracing::warn!(error = %e, "recording a learning");
         }
+    }
+
+    /// A repo's learnings, each with whether it may hold an outsider's words: until #639 a resolved
+    /// thread's learning took the latest reply, whoever wrote it. Its thread still says whose that
+    /// was (the stored reason is the start of that reply's text); a learning whose thread is gone
+    /// can't be told, so it counts as outside. roll's reviewer leaves those out (a learning steers
+    /// every later review), and the route marks them, which MCP's lockdown withholds.
+    pub fn learnings_marked(&self, repo_id: &str) -> Result<Vec<(store::Learning, bool)>> {
+        let mut out = Vec::new();
+        for l in self.db.learnings(repo_id)? {
+            let outside = l.source == "resolved"
+                && match (l.thread.as_deref(), l.text.split_once(" was dismissed: ")) {
+                    (Some(t), Some((_, reason))) => self.db.thread(t)?.is_none_or(|th| {
+                        th.comments.iter().any(|c| c.outside && c.author.kind != ReviewerKind::Roll && !reason.is_empty() && c.body.trim().starts_with(reason))
+                    }),
+                    _ => true,
+                };
+            out.push((l, outside));
+        }
+        Ok(out)
+    }
+
+    /// The learnings roll's reviewer reads: none that may hold an outsider's words.
+    pub(crate) fn trusted_learnings(&self, repo_id: &str) -> Result<Vec<store::Learning>> {
+        Ok(self.learnings_marked(repo_id)?.into_iter().filter(|(_, outside)| !outside).map(|(l, _)| l).collect())
     }
 
     /// A roll review was dismissed with a reason: remember it.

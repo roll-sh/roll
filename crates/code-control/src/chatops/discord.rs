@@ -114,10 +114,17 @@ pub(crate) fn immediate(code: &Code, install: Option<&Install>, i: &Interaction)
             }
             (wire::respond::message("Sent to roll.", true), true)
         }
-        Interaction::Component { custom_id, user_id, .. } => {
+        Interaction::Component { custom_id, user_id, user_name, .. } => {
             let install = install.expect("checked");
             if !install.allows(user_id) {
                 return say("Only people the roll owner allows can do this.");
+            }
+            // Another product's card: only from someone whose roll account is linked.
+            if super::product::parse(custom_id).is_some() {
+                return match super::product::discord_immediate(code, install, user_id, user_name) {
+                    Some(tell) => say(&tell),
+                    None => (wire::respond::deferred_update(), true),
+                };
             }
             // Free text and replies open a modal named like the button; its submission is recorded.
             if custom_id.starts_with(wire::ANSWER_PREFIX) {
@@ -162,6 +169,10 @@ pub(super) async fn handle(code: &Arc<Code>, install: &Install, action: &str, _k
                 Ok(_) => Handled::Done,
                 Err(e) => Handled::Retry(e.to_string()),
             }
+        }
+        Interaction::Component { custom_id, user_id, token, .. } if super::product::parse(&custom_id).is_some() => {
+            let hit = super::product::parse(&custom_id).unwrap_or_default();
+            super::product::pressed_in_discord(code, install, hit, &user_id, &token).await
         }
         Interaction::Component { custom_id, user_id, .. } if super::access::parse(&custom_id).is_some() => {
             let (approval, approve) = super::access::parse(&custom_id).unwrap_or_default();
@@ -445,8 +456,15 @@ impl StepKind for DiscordStep {
         };
         let fail = |e: wire::Error| if e.transient() { StepOutcome::Retry(e.to_string()) } else { StepOutcome::Fail(e.to_string()) };
         let channel = match (c.user.clone().filter(|u| !u.is_empty()), c.channel.clone().filter(|c| !c.is_empty()).or_else(|| evs("channel"))) {
-            (Some(u), _) => match client.dm_channel(&u).await {
-                Ok(ch) => ch,
+            // A DM only to a member of the install's own server: one bot serves every install, and
+            // it can open a DM with anyone who shares any server with it.
+            (Some(_), _) if install.team_id.is_empty() => return StepOutcome::Fail(format!("{kind}: this Discord install has no server, so it DMs no one")),
+            (Some(u), _) => match client.guild_member(&install.team_id, &u).await {
+                Ok(Some(_)) => match client.dm_channel(&u).await {
+                    Ok(ch) => ch,
+                    Err(e) => return fail(e),
+                },
+                Ok(_) => return StepOutcome::Fail(format!("{kind}: Discord user {u} isn't a member of this install's server")),
                 Err(e) => return fail(e),
             },
             // One bot serves every install: a channel is only the install's own server's.

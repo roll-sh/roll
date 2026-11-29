@@ -13,6 +13,8 @@
  */
 
 import { operatorHeaders, requestSignIn, withSession } from "./code-token";
+import { forgetEarly, startEarly, viaEarly } from "./prefetch";
+import { reaching } from "./reach";
 import { ROLL_API } from "./roll-api";
 
 // --- Errors ------------------------------------------------------------------------------------
@@ -143,6 +145,7 @@ export function getSession(now = Date.now()): ConsoleSession | null {
 export function setSession(s: ConsoleSession) {
   write(SESSION_KEY, JSON.stringify(s));
   ended = false;
+  forgetEarly();
   emit();
 }
 
@@ -153,6 +156,7 @@ export function clearSession(expired = false) {
   const had = read(SESSION_KEY) !== null;
   write(SESSION_KEY, null);
   if (expired && had) ended = true;
+  forgetEarly();
   emit();
 }
 
@@ -197,6 +201,12 @@ export function getScope(): string {
  * A stored session past its expiry is ended (as if the server said 401) rather than quietly
  * dropped: requests must not fall back to operator mode behind the user's back. Throws then.
  */
+/** No console session, or one that hasn't expired: checked without ending it (a hover's prefetch). */
+function sessionLive(now = Date.now()) {
+  const stored = parseSession(read(SESSION_KEY));
+  return !stored || stored.expires_at > now;
+}
+
 export function assertSessionLive(now = Date.now()) {
   const stored = parseSession(read(SESSION_KEY));
   if (stored && stored.expires_at <= now) {
@@ -228,13 +238,29 @@ function onStatus(status: number, sentSession: boolean) {
  * `call` for `/v1/storage/...`: the same JSON handling, plus the account / session headers.
  * Errors are `StorageError`s (with the API's `code`); a network failure rejects as fetch does.
  */
-export async function storageCall<T>(method: string, path: string, body?: unknown, opts: { anonymous?: boolean } = {}): Promise<T> {
+export function storageCall<T>(method: string, path: string, body?: unknown, opts: { anonymous?: boolean } = {}): Promise<T> {
+  // Through `viaEarly` (lib/prefetch.ts), keyed by who's asking too: a console session or another
+  // account never takes an answer started for someone else.
+  if (opts.anonymous) return send<T>(method, path, body, opts);
+  return viaEarly(method, earlyKey(path), () => send<T>(method, path, body, opts));
+}
+
+const earlyKey = (path: string) => `${ROLL_API}${path}|${JSON.stringify(storageHeaders())}`;
+
+/** Start the GETs a storage page will make (a route's `loader`: on hover, and as its navigation starts). */
+export function prefetchStorage(...paths: string[]) {
+  if (typeof window === "undefined" || !sessionLive()) return;
+  for (const path of paths) startEarly(earlyKey(path), () => send("GET", path, undefined, {}, true));
+}
+
+// `quiet`: started early, so a 401 neither ends the session nor asks for sign-in from a hover.
+async function send<T>(method: string, path: string, body?: unknown, opts: { anonymous?: boolean } = {}, quiet = false): Promise<T> {
   if (!opts.anonymous) assertSessionLive();
   const auth = opts.anonymous ? {} : storageHeaders();
   const sentSession = Boolean(getSession()) && "authorization" in auth;
   const headers: Record<string, string> = { ...auth };
   if (body !== undefined) headers["content-type"] = "application/json";
-  const res = await fetch(
+  const res = await reaching(fetch(
     `${ROLL_API}${path}`,
     withSession({
       method,
@@ -242,7 +268,7 @@ export async function storageCall<T>(method: string, path: string, body?: unknow
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: "no-store",
     }),
-  );
+  ));
   const text = await res.text();
   let data: { error?: string; code?: string } | null = null;
   try {
@@ -252,7 +278,7 @@ export async function storageCall<T>(method: string, path: string, body?: unknow
     if (res.ok) throw new Error(`${method} ${path}: the response isn't JSON`);
   }
   if (!res.ok) {
-    if (!opts.anonymous) onStatus(res.status, sentSession);
+    if (!opts.anonymous && !quiet) onStatus(res.status, sentSession);
     const message = (data && typeof data === "object" && data.error) || `${res.status} ${res.statusText}`.trim();
     throw new StorageError(message, res.status, (data && typeof data === "object" && data.code) || null);
   }

@@ -15,7 +15,7 @@ Metadata:
       - Label: { default: Edge }
         Parameters: [Domain, SiteDomain, AcmeEmail, UseElasticIps]
       - Label: { default: Alarms and scaling }
-        Parameters: [ResetsPerMinute, ErrorsPerMinute, LatencyP99Ms, ConnectionsPerNode]
+        Parameters: [ResetsPerMinute, ErrorsPerMinute, LatencyP99Ms, ConnectionsPerNode, DashboardErrorsPer5Min, DashboardStaleErrorsPer5Min]
       - Label: { default: GitHub }
         Parameters: [GitHubRepo, GitHubOidcProviderArn]
       - Label: { default: Isolated work }
@@ -105,19 +105,37 @@ Parameters:
     Description: >-
       Give the NLB one Elastic IP per zone, so origin.<region>.<Domain> can be A records that
       never change. An NLB has a public address per zone either way; EIPs add no cost.
+  DashboardErrorsPer5Min:
+    Type: Number
+    Default: 20
+    Description: Broken dashboard pages browsers report in five minutes, fleet-wide, that count as an incident (two periods in a row).
+  DashboardStaleErrorsPer5Min:
+    Type: Number
+    Default: 5
+    Description: Reports in five minutes of a replaced build's chunk that failed after the tab's reload (stale) that count as an incident.
   ResetsPerMinute:
     Type: Number
     Default: 300
-    Description: TCP resets per minute from targets and the NLB that count as an incident.
+    Description: TCP resets per minute from targets and the NLB that count as an incident, beyond the load balancer's own health checks of instances without a node (HealthCheckResetsPerHost).
+  HealthCheckResetsPerHost:
+    Type: Number
+    # Measured 2026-11-28: 970-975 a minute for each unhealthy instance (nine target groups,
+    # health checkers in three zones), and 0-6 with none.
+    Default: 1000
+    Description: >-
+      TCP resets a minute that the NLB's health checks of one instance without a node cause (its
+      port 7070 is closed, so every check is reset). An instance waiting for its node or for
+      scale-in has none; the tcp-resets alarm leaves them out.
   ErrorsPerMinute:
     Type: Number
     Default: 50
     Description: HTTP 5xx answers per minute across the fleet that count as an incident.
   SystemDbConnections:
     Type: Number
-    # 8 a node holds 7 (DbBudget); with MaxNodes 4, a deploy's 6 nodes hold 42, under a 50
-    # max_connections less the provider's own and the superuser reserve.
-    Default: 8
+    # A cap per node (rolld's cluster::cap_system_db, every pool and LISTEN connection together).
+    # With MaxNodes 4, a deploy's 6 nodes hold 42: a 50 max_connections less the superuser
+    # reserve (3) and the provider's own (PlanetScale's 5).
+    Default: 7
     MinValue: 6
     Description: >-
       ROLL_SYSTEM_DB_CONNECTIONS, the system database connections each node may open across its
@@ -642,8 +660,13 @@ Resources:
           # Not isolated work: a failing check is customer code failing.
           group: [{ prefix: "service:" }]
           lastStatus: [STOPPED]
+          # Not a placement that lost its resources ("TaskFailedToStart: RESOURCE:CPU" when ECS
+          # rebalances zones while instances come and go): no node ran, none crashed. A pull or
+          # start error still counts.
           $or:
-            - stopCode: [EssentialContainerExited, TaskFailedToStart]
+            - stopCode: [EssentialContainerExited]
+            - stopCode: [TaskFailedToStart]
+              stoppedReason: [{ anything-but: { prefix: "TaskFailedToStart: RESOURCE:" } }]
             - stoppedReason: [{ prefix: Task failed container health checks }]
       Targets:
         - { Id: logs, Arn: !GetAtt TaskEventLogs.Arn }
@@ -1634,7 +1657,10 @@ Resources:
       Threshold: !Ref Nodes
       ComparisonOperator: LessThanThreshold
       TreatMissingData: breaching
-  # Connections reset by the nodes or by the NLB (a node that dies or closes abruptly).
+  # Connections reset by the nodes or by the NLB (a node that dies or closes abruptly). Not the
+  # health checks of an instance without a node (the canary's and a deploy's spare before their
+  # node starts, an empty one before scale-in): each check of its closed port 7070 is a reset,
+  # about 970 a minute for each, which put this alarm in ALARM after every deploy until scale-in.
   ResetsAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -1659,9 +1685,20 @@ Resources:
               Dimensions: [{ Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }]
             Period: 60
             Stat: Sum
+        - Id: unhealthy
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/NetworkELB
+              MetricName: UnHealthyHostCount
+              Dimensions:
+                - { Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }
+                - { Name: TargetGroup, Value: !GetAtt Tg8443.TargetGroupFullName }
+            Period: 60
+            Stat: Maximum
         - Id: resets
-          Expression: FILL(target, 0) + FILL(elb, 0)
-          Label: resets per minute
+          Expression: !Sub "FILL(target, 0) + FILL(elb, 0) - ${HealthCheckResetsPerHost} * FILL(unhealthy, 0)"
+          Label: resets per minute beyond health checks of instances without a node
           ReturnData: true
       EvaluationPeriods: 5
       DatapointsToAlarm: 3
@@ -1809,6 +1846,54 @@ Resources:
       Threshold: 0.5
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
+  # Broken dashboard pages, as browsers report them: the dashboard's Node server writes one JSON
+  # line per report on stderr (`event: dashboard_client_error`, at most 10 a minute per address).
+  # `stale` is a chunk of a build a deploy replaced that still failed after the tab's one reload:
+  # the assets path (apps/dashboard/assets.mjs) is what to look at. Neither rolls a deploy back.
+  DashboardErrorsMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref NodeLogs
+      FilterPattern: '{ $.event = "dashboard_client_error" }'
+      MetricTransformations:
+        - { MetricNamespace: RollCloud, MetricName: DashboardErrors, MetricValue: "1", DefaultValue: 0 }
+  DashboardStaleErrorsMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref NodeLogs
+      FilterPattern: '{ ($.event = "dashboard_client_error") && ($.stale IS TRUE) }'
+      MetricTransformations:
+        - { MetricNamespace: RollCloud, MetricName: DashboardStaleErrors, MetricValue: "1", DefaultValue: 0 }
+  DashboardErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-dashboard-errors
+      AlarmDescription: Browsers reported more than DashboardErrorsPer5Min broken dashboard pages in each of two 5-minute periods.
+      Namespace: RollCloud
+      MetricName: DashboardErrors
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: !Ref DashboardErrorsPer5Min
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+  # A replaced build's chunk that failed after its reload: the last builds' assets didn't reach a
+  # tab that should have had them.
+  DashboardStaleErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-dashboard-stale-chunks
+      AlarmDescription: Tabs failed to load a replaced build's chunk even after reloading (the dashboard's assets across deploys).
+      Namespace: RollCloud
+      MetricName: DashboardStaleErrors
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: !Ref DashboardStaleErrorsPer5Min
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
 
   # ── GitHub Actions: OIDC, only main in the production environment ──
   GitHubOidc:
@@ -1884,6 +1969,13 @@ Resources:
                 Effect: Allow
                 Action: [cloudwatch:DescribeAlarms, cloudwatch:GetMetricData]
                 Resource: "*"
+              # Why a deploy failed (deploy.sh diagnose): the nodes' last lines and the task
+              # failures the alarm counts. Read only.
+              - Sid: ReadWhy
+                Effect: Allow
+                Action: [logs:FilterLogEvents, logs:GetLogEvents]
+                # A log group's Arn ends in :*, which covers its streams.
+                Resource: [!GetAtt NodeLogs.Arn, !GetAtt TaskEventLogs.Arn]
               - Sid: Stack
                 Effect: Allow
                 Action: cloudformation:DescribeStacks
@@ -1892,7 +1984,7 @@ Resources:
               - Sid: SecretsFilled
                 Effect: Allow
                 Action: secretsmanager:ListSecretVersionIds
-                Resource: [!Ref CloudflareToken, !Ref SystemDatabase]
+                Resource: [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret]
 
 Outputs:
   LoadBalancerDnsName:

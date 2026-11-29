@@ -182,6 +182,24 @@ export function hitSources(responseText: string): (string | undefined)[] {
 }
 
 /**
+ * The `sort` array of each hit of a search response as the response's own text (`undefined` for
+ * a hit without one), so a `date_nanos` value or a long past 2^53 goes back in `search_after`
+ * exactly as the cluster sent it.
+ */
+export function hitSortTexts(responseText: string): (string | undefined)[] {
+  let root: JsonSpan;
+  try {
+    root = jsonSpans(responseText);
+  } catch {
+    return [];
+  }
+  return (member(member(root, "hits"), "hits")?.items ?? []).map((h) => {
+    const s = member(h, "sort");
+    return s && responseText.slice(s.start, s.end);
+  });
+}
+
+/**
  * JSON text re-indented by `indent` spaces (0: one compact line), token by token, so numbers,
  * keys and their order stay exactly as written. Text that isn't JSON comes back unchanged.
  */

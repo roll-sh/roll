@@ -12,6 +12,7 @@ import { SchedulesTab } from "./schedules";
 import { SettingsTab } from "./settings";
 import { TopicsTab } from "./topics";
 import { ActionsProvider, DetailProvider, useActions, type Detail } from "./ui";
+import { Connecting } from "../ui";
 
 const TABS = [
   { id: "overview", label: "Overview" },
@@ -94,7 +95,7 @@ function TasksConsole() {
 
   return (
     <DetailProvider value={setDetail}>
-      <AppShell crumb="tasks">
+      <AppShell crumb="Tasks">
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
             <h1 className="text-2xl font-semibold tracking-[-0.04em]">Tasks</h1>
@@ -133,14 +134,13 @@ function TasksConsole() {
           </p>
         )}
 
-        {conn === "offline" ? (
+        {/* Once it has loaded, the page keeps its data while rolld is away (the shell says so). */}
+        {conn === "offline" && !health ? (
           <Offline />
         ) : conn === "unauthorized" ? (
           <Unauthorized />
         ) : conn === "connecting" ? (
-          <p className="mt-10 text-[13px] text-subtle">
-            <span className="shimmer">Connecting to roll tasks…</span>
-          </p>
+          <Connecting shape="list" />
         ) : (
           <div className="mt-6" key={tab}>
             {tab === "overview" && <OverviewTab go={setTab} />}

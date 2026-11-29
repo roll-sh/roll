@@ -446,18 +446,32 @@ impl Secrets {
                 out.push(Finding { issue: Issue::RevokeFailing, environment: String::new(), path: String::new(), key: name, detail: format!("certificate {serial} isn't revoked at the CA yet (roll keeps trying): {why}"), owner: None, decoy: None });
             }
         }
-        // Syncs and identities made as the operator account: an admin's session before it recorded
-        // the person, or the deployment's own token. Nothing tells which, so both are flagged.
+        // What acts later made as the operator account (syncs, identities, folder shares, open secret
+        // requests and share links, gateways): an admin's session before it recorded the person,
+        // or the deployment's own token. Nothing tells which, so both are flagged.
         type Made = Vec<(String, String, String, String)>;
-        let (syncs, identities): (Made, Made) = self.db.read(|c| {
+        fn made(c: &code_sql::Conn<'_>, sql: &str, p: impl code_sql::Params) -> code_sql::Result<Made> {
+            c.query(sql, p, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        }
+        let (syncs, identities, exports, asks, shares, gateways) = self.db.read(|c| {
             Ok::<_, crate::Error>((
-                c.query("SELECT e.slug, s.path, s.id, s.kind FROM syncs s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? AND s.created_by = 'operator' ORDER BY s.id", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?,
-                c.query("SELECT '', '/', id, name FROM identities WHERE project_id = ? AND created_by = 'operator' ORDER BY id", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?,
+                made(c, "SELECT e.slug, s.path, s.id, s.kind FROM syncs s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? AND s.created_by = 'operator' ORDER BY s.id", [project])?,
+                made(c, "SELECT '', '/', id, name FROM identities WHERE project_id = ? AND created_by = 'operator' ORDER BY id", [project])?,
+                made(c, "SELECT e.slug, x.path, x.to_project, '' FROM exports x JOIN environments e ON e.id = x.env_id AND e.forgotten_at IS NULL WHERE e.project_id = ? AND x.created_by = 'operator' ORDER BY e.slug, x.path, x.to_project", [project])?,
+                made(c, "SELECT e.slug, v.path, v.id, v.keys FROM value_requests v JOIN environments e ON e.id = v.env_id AND e.forgotten_at IS NULL WHERE v.project_id = ? AND v.created_by = 'operator' AND v.seal_key IS NOT NULL AND v.answers_left > 0 AND v.expires_at > ? ORDER BY v.id", params![project, now])?,
+                made(c, "SELECT '', '/', id, note FROM shares WHERE project_id = ? AND created_by = 'operator' AND ciphertext IS NOT NULL AND expires_at > ? ORDER BY id", params![project, now])?,
+                made(c, "SELECT '', '/', id, name FROM gateways WHERE project_id = ? AND created_by = 'operator' ORDER BY id", [project])?,
             ))
         })?;
-        for (env, path, id, kind) in syncs {
+        let in_folder = [(syncs, "sync"), (exports, "export"), (asks, "ask")].into_iter().flat_map(|(rows, kind)| rows.into_iter().map(move |r| (r, kind)));
+        for ((env, path, id, what), kind) in in_folder {
             if caller.allows(Action::Read, &Scope::at(project, &env, &path)) {
-                out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("{kind} sync made by the operator account: re-save it (make it again) from a person's session to bind it to them"), owner: None, decoy: None });
+                let detail = match kind {
+                    "sync" => format!("{what} sync made by the operator account: re-save it (make it again) from a person's session to bind it to them"),
+                    "export" => format!("{env}:{path} shared with project {id} by the operator account: share the folder again from a person's session to bind it to them"),
+                    _ => format!("secret request {id} ({}) made by the operator account: cancel it and ask again from a person's session, so an answer lands only while they may write", from_json::<Vec<String>>(&what).join(", ")),
+                };
+                out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail, owner: None, decoy: None });
             }
         }
         // Syncs that keep a cloud key where they could sign in without one.
@@ -481,6 +495,12 @@ impl Secrets {
         if caller.allows(Action::Read, &Scope::whole(project)) {
             for (env, path, id, name) in identities {
                 out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("identity {name} made by the operator account: make it again (or set its pinned keys again) from a person's session to bind it to them"), owner: None, decoy: None });
+            }
+            for (env, path, id, note) in shares {
+                out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("share link \"{note}\" made by the operator account: revoke it and share again from a person's session, so it ends unopened when they may no longer reveal it"), owner: None, decoy: None });
+            }
+            for (env, path, id, name) in gateways {
+                out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("gateway {name} added by the operator account: add it again from a person's session to bind it to them"), owner: None, decoy: None });
             }
         }
         // Who to ask: the required key's owner, its folder's rule first, else the key's anywhere.

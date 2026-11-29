@@ -4,7 +4,7 @@ import { Link } from "@/components/link";
 import { codeApi, type AiEffort, type Learning, type Repo, type ReviewerView } from "@/lib/code-api";
 import { fileKeys, formErrors, formPatch, MODE_HINT, toForm, type ReviewerForm } from "@/lib/ai-review";
 import { formatDate } from "@/lib/time";
-import { btn, input, Panel, primary } from "../ui";
+import { btn, Connecting, input, Panel, primary } from "../ui";
 import { Toggle } from "./review-settings";
 import { Field, Segmented, type Run } from "./shared";
 
@@ -46,7 +46,7 @@ export function ReviewerPanel({ repo, writer, tick, busy, run }: { repo: Repo; w
   if (!view || !form) {
     return (
       <Panel title="roll reviewer">
-        <p className={`px-5 py-4 text-[12px] ${error ? "text-danger" : "text-subtle"}`}>{error ?? <span className="shimmer">Loading reviewer…</span>}</p>
+        {error ? <p className="px-5 py-4 text-[12px] text-danger">{error}</p> : <div className="px-5 py-4"><Connecting shape="lines" rows={2} label="Loading reviewer…" /></div>}
       </Panel>
     );
   }
@@ -304,9 +304,7 @@ export function LearningsPanel({ repo, writer, tick, busy, run }: { repo: Repo; 
     <Panel title="Learnings" aside={<span className="text-[11px] text-subtle">fed into every review</span>}>
       <div className="space-y-3 px-5 py-4">
         {items === null ? (
-          <p className="text-[12px] text-subtle">
-            <span className="shimmer">Loading…</span>
-          </p>
+          <div className="text-[12px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
         ) : items.length === 0 ? (
           <p className="text-[12px] text-subtle">
             Nothing yet. Reply <span className="font-mono">@roll don&apos;t flag …</span> in a thread, or resolve one of roll&apos;s comments with a reason.

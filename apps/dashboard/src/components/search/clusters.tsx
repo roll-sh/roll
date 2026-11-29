@@ -26,7 +26,7 @@ export function SearchClusters() {
 
   return (
     <AppShell
-      crumb="search"
+      crumb="Search"
       actions={
         <button onClick={() => setCreating((c) => !c)} disabled={offline || !info} className={primary}>
           <Plus className="size-3.5" /> New cluster
@@ -73,10 +73,10 @@ export function SearchClusters() {
         />
       )}
 
-      {offline ? (
+      {offline && clusters === null ? (
         <Offline />
       ) : clusters === null || info === null ? (
-        <Connecting />
+        <Connecting shape="list" />
       ) : clusters.length === 0 ? (
         !creating && (
           <EmptyPanel>
@@ -92,10 +92,10 @@ export function SearchClusters() {
           </EmptyPanel>
         )
       ) : (
-        <>
+        <div className="arrive">
           <Overview info={info} clusters={clusters} />
           <ClusterList clusters={clusters} info={info} busy={busy} onUnload={(c) => run(`unload-${c.id}`, () => searchApi.unload(c.id))} />
-        </>
+        </div>
       )}
 
       {!offline && deleted.length > 0 && <RecentlyDeleted deleted={deleted} onRestored={refresh} />}

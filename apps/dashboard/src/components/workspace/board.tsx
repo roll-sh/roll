@@ -1,5 +1,5 @@
 import { HardDrive, LoaderCircle } from "lucide-react";
-import { useRef, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import type { ResourceKind } from "@/lib/workspace-api";
 import { CARD_H, CARD_W, KIND_BLURB, KIND_LABEL, type ResourceView } from "@/lib/workspace-resources";
 import type { Staged } from "@/lib/workspace-store";
@@ -18,9 +18,26 @@ const DOT: Record<string, string> = {
   failed: "bg-danger",
 };
 
+/** A phone's width: the canvas is a list there. */
+const NARROW = "(max-width: 639px)";
+
+function useNarrow() {
+  const [narrow, setNarrow] = useState(false);
+  useEffect(() => {
+    const m = window.matchMedia(NARROW);
+    setNarrow(m.matches);
+    const on = () => setNarrow(m.matches);
+    m.addEventListener("change", on);
+    return () => m.removeEventListener("change", on);
+  }, []);
+  return narrow;
+}
+
 /**
  * The project's canvas: cards where the workspace put them, on the dot grid. Drag a card to move
- * it (the position is saved on release), click one to open it.
+ * it (the position is saved on release), click one to open it. On a phone the same cards are one
+ * column in reading order (by row, then column), full width and scrolled by touch: at their
+ * desktop positions they sat half off a 390 px screen, and dragging there fought scrolling.
  */
 export function Board({
   cards,
@@ -41,8 +58,22 @@ export function Board({
   onMove: (card: Card, x: number, y: number) => void;
   children?: React.ReactNode;
 }) {
+  const narrow = useNarrow();
   const width = Math.max(0, ...cards.map((c) => c.x + CARD_W)) + 160;
   const height = Math.max(0, ...cards.map((c) => c.y + CARD_H)) + 160;
+  if (narrow) {
+    const order = [...cards].sort((a, b) => a.y - b.y || a.x - b.x);
+    return (
+      <div className="absolute inset-0 overflow-y-auto bg-[radial-gradient(var(--line-3)_1px,transparent_1.3px)] [background-size:20px_20px]" onPointerDown={(e) => e.target === e.currentTarget && onSelect(null)}>
+        <div className="flex flex-col gap-3 p-4">
+          {order.map((c) => (
+            <Node key={c.key} card={c} selected={selected === c.key} onSelect={() => onSelect(c.key)} onMove={() => {}} flow />
+          ))}
+          {/* The previews overlay is drawn at canvas positions, which a list doesn't have. */}
+        </div>
+      </div>
+    );
+  }
   return (
     <div
       className="absolute inset-0 overflow-auto bg-[radial-gradient(var(--line-3)_1px,transparent_1.3px)] [background-size:20px_20px] [scrollbar-width:thin]"
@@ -95,10 +126,12 @@ function Edges({ cards, edges }: { cards: Card[]; edges: [string, string][] }) {
   );
 }
 
-function Node({ card, selected, onSelect, onMove }: { card: Card; selected: boolean; onSelect: () => void; onMove: (x: number, y: number) => void }) {
+function Node({ card, selected, onSelect, onMove, flow = false }: { card: Card; selected: boolean; onSelect: () => void; onMove: (x: number, y: number) => void; flow?: boolean }) {
   const el = useRef<HTMLDivElement>(null);
 
   const down = (e: ReactPointerEvent<HTMLDivElement>) => {
+    // In the phone's list a card is tapped, never dragged (the finger scrolls the list).
+    if (flow) return;
     if (e.button !== 0 || !el.current) return;
     const node = el.current;
     const start = { x: e.clientX, y: e.clientY };
@@ -140,8 +173,9 @@ function Node({ card, selected, onSelect, onMove }: { card: Card; selected: bool
       tabIndex={0}
       role="button"
       aria-pressed={selected}
-      className="group rise absolute cursor-grab touch-none outline-none select-none data-[dragging]:z-10 data-[dragging]:cursor-grabbing"
-      style={{ left: card.x, top: card.y, width: CARD_W }}
+      onClick={flow ? onSelect : undefined}
+      className={`group rise outline-none select-none ${flow ? "relative w-full cursor-pointer" : "absolute cursor-grab touch-none data-[dragging]:z-10 data-[dragging]:cursor-grabbing"}`}
+      style={flow ? undefined : { left: card.x, top: card.y, width: CARD_W }}
     >
       <div
         className={`rounded-[10px] border bg-sheet shadow-card inset-shadow-highlight transition-[border-color,box-shadow] duration-150 group-hover:shadow-card-hover group-focus-visible:border-accent/70 group-data-[dragging]:shadow-card-hover ${

@@ -204,9 +204,13 @@ pub struct Runtime {
     /// Each preview's interception socket being served here: what it covers, and its listener.
     intercepting: Mutex<HashMap<String, (String, tokio::task::AbortHandle)>>,
     /// The latest requests to each preview's services through this node (newest last), at most
-    /// [`REQUESTS_KEPT`] a preview, gone with its last service.
-    requests: Mutex<HashMap<String, std::collections::VecDeque<crate::RequestLine>>>,
+    /// [`REQUESTS_KEPT`] a preview, gone with its last service. Each with whose it was, where
+    /// its visitor has the feedback button ([`OwnVisit`]): never kept anywhere else.
+    requests: Mutex<HashMap<String, RequestLog>>,
 }
+
+/// A preview's latest requests, newest last, each with the visit it was of (if any).
+type RequestLog = std::collections::VecDeque<(crate::RequestLine, Option<OwnVisit>)>;
 
 /// How many of a preview's latest requests are kept.
 pub const REQUESTS_KEPT: usize = 200;
@@ -821,6 +825,30 @@ impl Runtime {
         }
     }
 
+    /// The toolbar's Review of `path` ([`Engine::page_review`]).
+    async fn page_review(&self, preview: &str, service: &str, path: &str) -> Response {
+        let headers = [(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "private, no-store")];
+        match self.engine() {
+            Ok(e) => match e.page_review(preview, service, path).await {
+                Ok(v) => (headers, axum::Json(v)).into_response(),
+                Err(err) => err.into_response(),
+            },
+            Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response(),
+        }
+    }
+
+    /// One of its pictures ([`Engine::page_review_picture`]), 404 when there's none.
+    async fn page_review_picture(&self, preview: &str, page: &str, pic: &str) -> Response {
+        let png = match self.engine() {
+            Ok(e) => e.page_review_picture(preview, page, pic).await.ok().flatten(),
+            Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response(),
+        };
+        match png {
+            Some(png) => ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "private, no-store"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], png).into_response(),
+            None => (StatusCode::NOT_FOUND, "no such picture").into_response(),
+        }
+    }
+
     async fn feedback_notes(&self, preview: &str, path: &str) -> Response {
         let here = match self.engine() {
             Ok(e) => e.notes_of(preview, path).await.unwrap_or_default(),
@@ -909,6 +937,24 @@ impl Runtime {
                 };
                 (status, e.to_string()).into_response()
             }
+        }
+    }
+
+    /// A reviewer's picture of their own tab (`POST /__roll/screen`): from this page (its own
+    /// origin), at most [`crate::notes::SCREEN_MAX`], checked, kept for their note. 403 on a
+    /// fork's preview ([`crate::Engine::keep_screen`]).
+    async fn own_screen(&self, preview: &str, guest: Option<&crate::store::LiveShare>, req: Request) -> Response {
+        let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
+        let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
+        if origin.split_once("://").map(|(_, h)| h) != Some(host.as_str()) {
+            return (StatusCode::FORBIDDEN, "pictures come from the preview's own pages").into_response();
+        }
+        let Ok(image) = axum::body::to_bytes(req.into_body(), crate::notes::SCREEN_MAX).await else { return (StatusCode::PAYLOAD_TOO_LARGE, "a picture is 1 MiB at most").into_response() };
+        let Ok(engine) = self.engine() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+        match engine.keep_screen(preview, guest, image.to_vec()).await {
+            Ok(token) => (StatusCode::CREATED, [(header::CACHE_CONTROL, "no-store")], axum::Json(serde_json::json!({ "screen": token }))).into_response(),
+            Err(crate::Error::Conflict(m)) => (StatusCode::TOO_MANY_REQUESTS, m).into_response(),
+            Err(e) => e.into_response(),
         }
     }
 
@@ -1137,23 +1183,158 @@ impl Runtime {
         true
     }
 
-    /// [`Runtime::proxy_to`], kept in the preview's request log.
-    async fn proxy(self: &Arc<Self>, preview: &str, service: &str, req: Request, feedback: bool) -> Response {
+    /// [`Runtime::proxy_to`], kept in the preview's request log (a write with its body too, where
+    /// the project replays writes).
+    async fn proxy(self: &Arc<Self>, preview: &str, service: &str, mut req: Request, feedback: bool) -> Response {
         let started = std::time::Instant::now();
         let (method, path) = (req.method().to_string(), req.uri().path().chars().take(300).collect::<String>());
+        let visitor = req.extensions().get::<OwnVisit>().cloned();
+        let trace = self.trace_of(preview, &mut req);
+        let write = match self.write_to_keep(preview, service, &mut req).await {
+            Ok(w) => w,
+            Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+        };
         let resp = self.proxy_to(preview, service, req, feedback).await;
         // Not after its services went (removed, or moved to another node meanwhile).
         if !self.live.lock().keys().any(|(p, _)| p == preview) {
             return resp;
         }
-        let line = crate::RequestLine { at: self.store.now_ms().unwrap_or(0), service: service.into(), method, path, status: resp.status().as_u16(), ms: started.elapsed().as_millis() as u64 };
+        if let Some(w) = write
+            && let Err(e) = self.store.keep_write(preview, &w)
+        {
+            warn!(preview, error = %e, "previews: keeping a write to replay");
+        }
+        let line = crate::RequestLine { at: self.store.now_ms().unwrap_or(0), service: service.into(), method, path, status: resp.status().as_u16(), ms: started.elapsed().as_millis() as u64, trace };
         let mut all = self.requests.lock();
         let kept = all.entry(preview.to_string()).or_default();
-        kept.push_back(line);
+        kept.push_back((line, visitor));
         if kept.len() > REQUESTS_KEPT {
             kept.pop_front();
         }
         resp
+    }
+
+    /// The request's trace, where the project keeps traces (`traces`): the one its own
+    /// `traceparent` names, or one started here, said to the service in a `traceparent` whose
+    /// parent is roll's proxy ([`crate::engine::traces::PROXY_SPAN`]: the intake takes it off, so
+    /// the service's span stays the trace's root). Its request line names it.
+    fn trace_of(&self, preview: &str, req: &mut Request) -> Option<String> {
+        let traceparent = HeaderName::from_static("traceparent");
+        if !self.store.row(preview).ok().and_then(|r| self.store.settings(&r.project_id).ok()).is_some_and(|s| s.traces) {
+            return None;
+        }
+        if let Some(named) = req.headers().get(&traceparent).and_then(|v| v.to_str().ok()).and_then(crate::engine::traces::traceparent_trace) {
+            return Some(named);
+        }
+        let mut id = [0u8; 16];
+        getrandom::fill(&mut id).ok()?;
+        let trace = hex::encode(id);
+        let header = HeaderValue::from_str(&format!("00-{trace}-{}-01", crate::engine::traces::PROXY_SPAN)).ok()?;
+        req.headers_mut().insert(traceparent, header);
+        Some(trace)
+    }
+
+    /// `POST /__roll/requests` from the page's button, as its note's form opens: this visitor's
+    /// own requests through roll in the last [`crate::notes::NOTE_REQUESTS_MS`] (the lines this
+    /// node kept under their visit's id, newest first, at most [`crate::notes::NOTE_REQUESTS`]),
+    /// kept for their note under a token ([`crate::Engine::keep_requests`]). From this page only
+    /// (`own_origin`: its `Origin` is this host); the lines themselves never go back to the page.
+    async fn own_requests(&self, preview: &str, guest: Option<&crate::store::LiveShare>, visitor: Option<&OwnVisit>, own_origin: bool) -> Response {
+        if !own_origin {
+            return (StatusCode::FORBIDDEN, "asked from the preview's own pages").into_response();
+        }
+        let Ok(now) = self.store.now_ms() else { return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response() };
+        let since = now - crate::notes::NOTE_REQUESTS_MS;
+        let lines: Vec<crate::RequestLine> = match visitor {
+            Some(me) => self.requests.lock().get(preview).map(|k| k.iter().rev().filter(|(l, who)| who.as_ref() == Some(me) && l.at >= since).take(crate::notes::NOTE_REQUESTS).map(|(l, _)| l.clone()).collect()).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let count = lines.len();
+        let Ok(engine) = self.engine() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+        let headers = [(header::CACHE_CONTROL, "no-store")];
+        match engine.keep_requests(preview, guest, lines).await {
+            Ok(Some(token)) => (StatusCode::CREATED, headers, axum::Json(serde_json::json!({ "through": token, "count": count }))).into_response(),
+            Ok(None) => (headers, axum::Json(serde_json::json!({ "count": 0 }))).into_response(),
+            Err(crate::Error::Conflict(m)) => (StatusCode::TOO_MANY_REQUESTS, m).into_response(),
+            Err(e) => e.into_response(),
+        }
+    }
+
+    /// A write to keep for replays on copies of the data (`replay_writes`): to a trusted change's
+    /// preview's own service (not an earlier push's or a replay's `web@…`; never main's or a
+    /// branch's preview's, which no replay sends: only a change's own writes are replayed, so
+    /// what their visitors typed is never kept), with a `Content-Length` of at
+    /// most [`crate::store::WRITE_BODY_MAX`]. Its body is read and put back; its method, path
+    /// (never the query) and content type are kept, never its other headers (a visitor's cookies
+    /// are their credentials).
+    async fn write_to_keep(&self, preview: &str, service: &str, req: &mut Request) -> Result<Option<crate::store::KeptWrite>, &'static str> {
+        use base64::Engine as _;
+        let m = req.method();
+        if !matches!(*m, axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::PATCH | axum::http::Method::DELETE) || service.contains('@') || is_upgrade(req.headers()) {
+            return Ok(None);
+        }
+        let len = match req.headers().get(header::CONTENT_LENGTH).map(|v| v.to_str().ok().and_then(|v| v.parse::<usize>().ok())) {
+            Some(Some(n)) => n,
+            None if !req.headers().contains_key(header::TRANSFER_ENCODING) => 0,
+            _ => return Ok(None),
+        };
+        if len > crate::store::WRITE_BODY_MAX || self.store.sealer.get().is_none() {
+            return Ok(None);
+        }
+        let Ok(r) = self.store.row(preview) else { return Ok(None) };
+        if !r.trusted || r.change_id.is_none() || !self.store.settings(&r.project_id).is_ok_and(|s| s.replay_writes) {
+            return Ok(None);
+        }
+        let body = std::mem::take(req.body_mut());
+        let Ok(bytes) = axum::body::to_bytes(body, crate::store::WRITE_BODY_MAX).await else {
+            return Err("the request's body didn't arrive whole");
+        };
+        let w = crate::store::KeptWrite {
+            at: 0,
+            service: service.to_string(),
+            method: req.method().to_string(),
+            path: req.uri().path().chars().take(300).collect(),
+            content_type: req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(|v| v.chars().take(200).collect()),
+            body: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        };
+        *req.body_mut() = Body::from(bytes);
+        Ok(Some(w))
+    }
+
+    /// `method` `path` (with `body`) to the service through its proxy, as roll reads a page: its
+    /// status, the headers worth seeing, and its body up to [`crate::ports::FETCH_MAX`].
+    async fn ask(self: &Arc<Self>, preview: &str, service: &str, method: axum::http::Method, path: &str, content_type: Option<&str>, body: Vec<u8>) -> anyhow::Result<crate::ports::Fetched> {
+        Ok(read_answer(self.asked(preview, service, crate::ports::Ask { method: method.as_str(), path, content_type, body, session: None }).await?).await)
+    }
+
+    /// [`Self::ask`]'s request sent, with its session (a replay's sign-in's, only ever to a
+    /// replay's run on a copy): the service's answer.
+    async fn asked(self: &Arc<Self>, preview: &str, service: &str, ask: crate::ports::Ask<'_>) -> anyhow::Result<Response> {
+        let crate::ports::Ask { method, path, content_type, body, session } = ask;
+        let method = axum::http::Method::from_bytes(method.as_bytes())?;
+        let host = self.store.service_host(preview, service)?.ok_or_else(|| anyhow::anyhow!("no service {service}"))?;
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, format!("{host}.{}", self.cfg.domain))
+            .header(header::ACCEPT, "text/html,application/json,text/plain;q=0.9,*/*;q=0.5")
+            .header(header::ACCEPT_ENCODING, "identity");
+        if let Some(t) = content_type {
+            req = req.header(header::CONTENT_TYPE, t);
+        }
+        if let Some(s) = session {
+            anyhow::ensure!(replay_run(service), "a replay's session only goes to its own run on a copy");
+            // A header its app's answer can't be sent back as fails the request: never sent on.
+            if let Some(c) = &s.cookie {
+                req = req.header(header::COOKIE, HeaderValue::from_str(c).map_err(|_| anyhow::anyhow!("the sign-in's cookie isn't a header's value"))?);
+            }
+            if let Some(a) = &s.authorization {
+                let mut a = HeaderValue::from_str(a).map_err(|_| anyhow::anyhow!("the sign-in's Authorization isn't a header's value"))?;
+                a.set_sensitive(true);
+                req = req.header(header::AUTHORIZATION, a);
+            }
+        }
+        Ok(self.proxy(preview, service, req.body(Body::from(body))?, false).await)
     }
 
     async fn proxy_to(self: &Arc<Self>, preview: &str, service: &str, mut req: Request, feedback: bool) -> Response {
@@ -1299,6 +1480,35 @@ impl Runtime {
 #[derive(Clone, Copy)]
 struct ThroughRoll;
 
+/// Whose a request is, for a note they may leave: the hash of a random id of this visit, which
+/// roll's proxy gives a visitor with the feedback button in a cookie of the preview's own host
+/// ([`own_cookie`]: HttpOnly, for the browser's session, never sent on to the app). Nothing of
+/// the person: not their address, their browser or their sign-in. Kept only in memory, with
+/// their lines of the request log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OwnVisit(String);
+
+/// The cookie a visit's id is in, on a preview's hosts.
+fn own_cookie(preview: &str) -> String {
+    format!("roll_own_{preview}")
+}
+
+impl OwnVisit {
+    /// The visit a request's cookie names (taken off the request), if it's one roll's proxy
+    /// could have given: a sibling preview's host can set junk under the name on the parent
+    /// domain, and the browser sends both.
+    fn of(preview: &str, req: &mut Request) -> Option<OwnVisit> {
+        take_cookies(req, &own_cookie(preview)).into_iter().find(|v| v.len() == 24 && v.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())).map(|v| OwnVisit(crate::store::bypass_hash(&v)))
+    }
+
+    /// A new visit: its id for the cookie, and what's kept of it.
+    fn new() -> (String, OwnVisit) {
+        let id = crate::store::new_token();
+        let kept = OwnVisit(crate::store::bypass_hash(&id));
+        (id, kept)
+    }
+}
+
 /// A share link's visitor (its link live at this request).
 #[derive(Clone)]
 struct ShareVisit(crate::store::LiveShare);
@@ -1318,8 +1528,17 @@ pub const FEEDBACK_PATH: &str = "/__roll/feedback.js";
 pub const FEEDBACK_NOTES_PATH: &str = "/__roll/feedback.json";
 /// Where a share link's guest posts a note from the button.
 pub const GUEST_NOTE_PATH: &str = "/__roll/notes";
+/// The visitor's own requests through roll, kept for the note they're writing (the page's button).
+pub const OWN_REQUESTS_PATH: &str = "/__roll/requests";
+/// Where the button sends the picture a reviewer took of their own tab (`POST`, the image): kept
+/// for their note, its token answered.
+pub const SCREEN_PATH: &str = "/__roll/screen";
 /// The toolbar's Main: the page on main's preview (`?path=`), as `{url}` (a team visitor's only).
 pub const MAIN_PAGE_PATH: &str = "/__roll/main";
+/// The toolbar's Review: the page's own review against main's (`?path=`), as JSON, and each
+/// entry's picture (`REVIEW_PICTURE_PATH?page=&pic=after|before|diff`); a team visitor's only.
+pub const REVIEW_PATH: &str = "/__roll/review.json";
+pub const REVIEW_PICTURE_PATH: &str = "/__roll/review.png";
 /// On an earlier push's link its preview no longer keeps: start it again ([`Engine::restart_push`]).
 pub const START_PUSH_PATH: &str = "/__roll/start-push";
 /// Where the team's tests send a snapshot (`POST ?name=`, a PNG, the project's bypass secret).
@@ -1402,10 +1621,12 @@ const FLAGS_COOKIE: &str = "roll_flags";
 /// The header the services get them in (`name=value,…`).
 const FLAGS_HEADER: HeaderName = HeaderName::from_static("x-roll-flags");
 
-fn feedback_script(target: &str, guest: bool, flags: &[crate::settings::FlagRule]) -> Response {
+fn feedback_script(target: &str, guest: bool, own_screen: bool, flags: &[crate::settings::FlagRule]) -> Response {
     let js = include_str!("feedback.js")
         .replace("__ROLL_TARGET__", &serde_json::to_string(target).unwrap_or_else(|_| "\"\"".into()))
         .replace("__ROLL_GUEST__", if guest { "true" } else { "false" })
+        .replace("__ROLL_SCREEN__", if own_screen { "true" } else { "false" })
+        .replace("__ROLL_OWN__", "true")
         .replace("__ROLL_MAIN__", if guest { "false" } else { "true" })
         .replace("__ROLL_FLAGS__", &serde_json::to_string(flags).unwrap_or_else(|_| "[]".into()));
     ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8"), (header::CACHE_CONTROL, "private, max-age=300")], js).into_response()
@@ -1917,7 +2138,7 @@ impl Apps for Runtime {
     }
 
     fn requests(&self, preview: &str) -> Vec<crate::RequestLine> {
-        self.requests.lock().get(preview).map(|k| k.iter().rev().cloned().collect()).unwrap_or_default()
+        self.requests.lock().get(preview).map(|k| k.iter().rev().map(|(l, _)| l.clone()).collect()).unwrap_or_default()
     }
 
     async fn remove(&self, preview: &str, service: &str) -> anyhow::Result<()> {
@@ -1988,34 +2209,26 @@ impl Apps for Runtime {
     }
 
     async fn fetch(&self, preview: &str, service: &str, _url: &str, _access: Option<&str>, path: &str, head: bool) -> anyhow::Result<Option<crate::ports::Fetched>> {
-        use futures::StreamExt;
         let me = self.me.upgrade().ok_or_else(|| anyhow::anyhow!("the preview runtime is stopping"))?;
-        let host = self.store.service_host(preview, service)?.ok_or_else(|| anyhow::anyhow!("no service {service}"))?;
-        let req = Request::builder()
-            .method(if head { axum::http::Method::HEAD } else { axum::http::Method::GET })
-            .uri(path)
-            .header(header::HOST, format!("{host}.{}", self.cfg.domain))
-            .header(header::ACCEPT, "text/html,application/json,text/plain;q=0.9,*/*;q=0.5")
-            .header(header::ACCEPT_ENCODING, "identity")
-            .body(Body::empty())?;
-        let resp = me.proxy(preview, service, req, false).await;
-        let status = resp.status().as_u16();
-        const SHOWN: [&str; 4] = ["content-type", "location", "cache-control", "content-length"];
-        let headers = SHOWN.iter().filter_map(|h| resp.headers().get(*h).and_then(|v| v.to_str().ok()).map(|v| (h.to_string(), v.chars().take(500).collect()))).collect();
-        let mut body = Vec::new();
-        let mut truncated = false;
-        let mut stream = resp.into_body().into_data_stream();
-        while let Some(chunk) = stream.next().await {
-            let Ok(chunk) = chunk else { break };
-            let room = crate::ports::FETCH_MAX - body.len();
-            if chunk.len() > room {
-                body.extend_from_slice(&chunk[..room]);
-                truncated = true;
-                break;
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(Some(crate::ports::Fetched { status, headers, body, truncated }))
+        Ok(Some(me.ask(preview, service, if head { axum::http::Method::HEAD } else { axum::http::Method::GET }, path, None, Vec::new()).await?))
+    }
+
+    async fn send(&self, preview: &str, service: &str, ask: crate::ports::Ask<'_>) -> anyhow::Result<Option<crate::ports::Fetched>> {
+        let me = self.me.upgrade().ok_or_else(|| anyhow::anyhow!("the preview runtime is stopping"))?;
+        Ok(Some(read_answer(me.asked(preview, service, ask).await?).await))
+    }
+
+    async fn sign_in(&self, preview: &str, service: &str, method: &str, path: &str, body: Vec<u8>) -> anyhow::Result<Option<crate::ports::SignInAnswer>> {
+        use crate::ports::{SIGN_IN_COOKIES, SIGN_IN_HEADER_MAX};
+        let me = self.me.upgrade().ok_or_else(|| anyhow::anyhow!("the preview runtime is stopping"))?;
+        // A sign-in writes a session into the data it's sent to: a copy's only.
+        anyhow::ensure!(replay_run(service), "a replay signs in only on its own run on a copy");
+        let resp = me.asked(preview, service, crate::ports::Ask { method, path, content_type: Some("application/json"), body, session: None }).await?;
+        let text = |v: &HeaderValue| v.to_str().ok().filter(|s| s.len() <= SIGN_IN_HEADER_MAX).map(str::to_string);
+        let set_cookies = resp.headers().get_all(header::SET_COOKIE).iter().filter_map(text).take(SIGN_IN_COOKIES).collect();
+        let authorization = resp.headers().get(header::AUTHORIZATION).and_then(text);
+        let read = read_answer(resp).await;
+        Ok(Some(crate::ports::SignInAnswer { status: read.status, set_cookies, authorization, body: if read.truncated { Vec::new() } else { read.body } }))
     }
 
     fn swap(&self, preview: &str, service: &str, to: Option<crate::ports::Laptop>) {
@@ -2941,7 +3154,7 @@ async fn gone(rt: &Arc<Runtime>, g: crate::store::GonePush, mut req: Request) ->
             return (StatusCode::FORBIDDEN, "started from this page's own form only").into_response();
         }
         let Ok(engine) = rt.engine() else { return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response() };
-        return match engine.restart_push(&g, "a visitor").await {
+        return match engine.restart_push(&g, "a visitor", "from its link").await {
             Ok(_) => {
                 let mut r = StatusCode::SEE_OTHER.into_response();
                 r.headers_mut().insert(header::LOCATION, HeaderValue::from_static("/"));
@@ -3035,6 +3248,14 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
     take_cookies(&mut req, &format!("roll_access_{preview}"));
     // Nor a share link's: the preview's code (a fork's too) never holds a working outside link.
     take_cookies(&mut req, &format!("roll_share_{preview}"));
+    // Whose requests these are, for a note they may leave (a visitor with the button only): the
+    // id of their visit, which the app never sees either. A page load without one starts one.
+    let known = OwnVisit::of(&preview, &mut req).filter(|_| target.is_some());
+    let started = (known.is_none() && target.is_some() && req.method() == axum::http::Method::GET && is_page_load(&req)).then(OwnVisit::new);
+    let own = known.or_else(|| started.as_ref().map(|(_, kept)| kept.clone()));
+    if let Some(own) = &own {
+        req.extensions_mut().insert(own.clone());
+    }
     // A reviewer's own flags (the toolbar's cookie): what the project's rule names, as a header,
     // and only that (a header a visitor sent is dropped).
     let chosen = take_cookies(&mut req, FLAGS_COOKIE).pop();
@@ -3045,9 +3266,12 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
     if req.uri().path() == FEEDBACK_PATH
         && let Some(t) = &target
     {
+        // "Attach my screen" on a trusted preview's pages only: the capture runs in the page, so
+        // a fork's code would be the one taking it (the upload refuses it too).
+        let own_screen = rt.store.row(&preview).is_ok_and(|r| r.trusted);
         return match t {
-            Feedback::Team(url) => feedback_script(url, false, &rt.flags_of(&preview)),
-            Feedback::Guest(_) => feedback_script("", true, &rt.flags_of(&preview)),
+            Feedback::Team(url) => feedback_script(url, false, own_screen, &rt.flags_of(&preview)),
+            Feedback::Guest(_) => feedback_script("", true, own_screen, &rt.flags_of(&preview)),
         };
     }
     if req.uri().path() == FEEDBACK_NOTES_PATH
@@ -3065,6 +3289,39 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
         let path = req.uri().query().unwrap_or("").split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == "path").map(|(_, v)| percent_decode(v)).unwrap_or_default();
         return rt.main_page(&preview, &service, &path).await;
     }
+    // The toolbar's Review: a team visitor's only (a guest, a public preview's visitor: nothing,
+    // and never the service's to answer).
+    if req.uri().path() == REVIEW_PATH || req.uri().path() == REVIEW_PICTURE_PATH {
+        if !matches!(&target, Some(Feedback::Team(_))) {
+            return (StatusCode::NOT_FOUND, "the page's review is for its team, in roll").into_response();
+        }
+        let query = req.uri().query().unwrap_or("").to_string();
+        let param = |k: &str| query.split('&').filter_map(|kv| kv.split_once('=')).find(|(n, _)| *n == k).map(|(_, v)| percent_decode(v)).unwrap_or_default();
+        return if req.uri().path() == REVIEW_PATH { rt.page_review(&preview, &service, &param("path")).await } else { rt.page_review_picture(&preview, &param("page"), &param("pic")).await };
+    }
+    if req.uri().path() == SCREEN_PATH
+        && req.method() == axum::http::Method::POST
+        && let Some(t) = &target
+    {
+        let guest = match t {
+            Feedback::Guest(share) => Some(share.clone()),
+            Feedback::Team(_) => None,
+        };
+        return rt.own_screen(&preview, guest.as_ref(), req).await;
+    }
+    if req.uri().path() == OWN_REQUESTS_PATH
+        && req.method() == axum::http::Method::POST
+        && let Some(t) = &target
+    {
+        let guest = match t {
+            Feedback::Guest(share) => Some(share.clone()),
+            Feedback::Team(_) => None,
+        };
+        let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+        let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
+        let own_origin = origin.split_once("://").map(|(_, h)| h) == Some(host);
+        return rt.own_requests(&preview, guest.as_ref(), own.as_ref(), own_origin).await;
+    }
     if req.uri().path() == GUEST_NOTE_PATH
         && req.method() == axum::http::Method::POST
         && let Some(Feedback::Guest(share)) = &target
@@ -3074,6 +3331,7 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
     }
     let feedback = target.is_some() && req.method() == axum::http::Method::GET && is_page_load(&req);
     let (service, skew_cookie) = rt.skew(&preview, service, &mut req);
+    let own_name = own_cookie(&preview);
     let resp = match rt.cluster.get().cloned() {
         Some(cluster) => {
             let rt2 = rt.clone();
@@ -3087,7 +3345,41 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
         }
         None => rt.proxy(&preview, &service, req, feedback).await,
     };
-    with_skew_cookie(resp, skew_cookie, rt.cfg.scheme == "https")
+    let mut resp = with_skew_cookie(resp, skew_cookie, rt.cfg.scheme == "https");
+    // A visit that started with this page: its id, for the browser's session, on this host only.
+    if let Some((id, _)) = started
+        && let Ok(v) = HeaderValue::from_str(&format!("{}={id}; Path=/; HttpOnly; SameSite=Lax{}", own_name, if rt.cfg.scheme == "https" { "; Secure" } else { "" }))
+    {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    resp
+}
+
+/// Whether `service` is a replay's run on a copy of its preview's data (`<name>@replay-…`).
+fn replay_run(service: &str) -> bool {
+    service.split_once('@').is_some_and(|(_, tag)| tag.starts_with("replay-"))
+}
+
+/// A service's answer as roll reads a page: its status, the headers worth seeing, and its body
+/// up to [`crate::ports::FETCH_MAX`].
+async fn read_answer(resp: Response) -> crate::ports::Fetched {
+    let status = resp.status().as_u16();
+    const SHOWN: [&str; 4] = ["content-type", "location", "cache-control", "content-length"];
+    let headers = SHOWN.iter().filter_map(|h| resp.headers().get(*h).and_then(|v| v.to_str().ok()).map(|v| (h.to_string(), v.chars().take(500).collect()))).collect();
+    let mut body = Vec::new();
+    let mut truncated = false;
+    let mut stream = resp.into_body().into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else { break };
+        let room = crate::ports::FETCH_MAX - body.len();
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            truncated = true;
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    crate::ports::Fetched { status, headers, body, truncated }
 }
 
 /// The app's sign-in a screenshot run's browsers take first (`github.login`, a trusted preview's,

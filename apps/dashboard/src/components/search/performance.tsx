@@ -35,7 +35,7 @@ import {
 import { chartOf, formatAlertValue, ruleText, type AlertChart, type AlertRule } from "@/lib/search-alerts";
 import { usePageVisible } from "../apps/live";
 import { Segmented } from "../redis/shared";
-import { btn, CopyButton, panel, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, panel, useCopy } from "../ui";
 
 const W = 300;
 const H = 84;
@@ -196,9 +196,7 @@ export function PerformanceTab({ cluster, onOpenConsole }: { cluster: SearchClus
 
       {err && !m && <p className="text-[13px] text-danger">Metrics didn&apos;t load: {err}</p>}
       {!err && !m && (
-        <p className="text-[13px] text-subtle">
-          <span className="shimmer">Loading metrics…</span>
-        </p>
+        <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading metrics…" /></div>
       )}
       {m && s && t && (
         <>

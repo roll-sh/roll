@@ -7,6 +7,7 @@ import { AppShell } from "../app-shell";
 import { useMarkState } from "../mark-state";
 import { useLoadingMark } from "./hooks";
 import { ErrorNote } from "./ui";
+import { Connecting } from "../ui";
 
 const tabs = [
   { label: "Overview", href: "/dashboard/queues" },
@@ -69,7 +70,7 @@ export function QueuesShell({
 }) {
   useLoadingMark(loading && !offline);
   return (
-    <AppShell crumb={crumb ? `queues / ${crumb}` : "queues"} actions={offline ? undefined : actions}>
+    <AppShell crumb={crumb ? `Queues / ${crumb}` : "Queues"} actions={offline ? undefined : actions}>
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
           <h1 className="truncate text-2xl font-semibold tracking-[-0.04em]">{title}</h1>
@@ -86,9 +87,7 @@ export function QueuesShell({
       {offline ? (
         <QueuesOffline />
       ) : loading ? (
-        <p className="mt-10 text-[13px] text-subtle">
-          <span className="shimmer">Connecting to roll queues…</span>
-        </p>
+        <Connecting shape="list" />
       ) : (
         <div className="mt-6 space-y-4">{children}</div>
       )}

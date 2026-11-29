@@ -2,7 +2,7 @@ import { HorizonMark } from "@roll/brand";
 import { Boxes, Check, Copy, Database, ExternalLink, Eye, Inbox, ListChecks, Moon, Package, Pin, RefreshCw, RotateCcw, Search, Smartphone, SquareTerminal, Sun, Trash2, Waves, X, Zap, type LucideIcon } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { appsApi, followShell as followAppsShell } from "@/lib/apps-api";
-import { codeApi } from "@/lib/code-api";
+import { codeApi, type PreviewRead } from "@/lib/code-api";
 import { Confirm } from "@/components/ui";
 import { TerminalScreen } from "@/components/terminal-screen";
 import { type RestorePoint, endpointSlower, type EndpointTime, a11yWords, checkSummary, seoWords, duration, followLogs, followShell, downloadFiles, openUrl, pageGroup, pageLabel, previewsApi, noteCropUrl, qrUrl, screenshotUrl, resourceId, thanMain, type CaughtMail, type PageCheck, type Preview, type TextDiff, type PreviewActivity, type PreviewVisitor, type PreviewKind, type PreviewShare, type PreviewWebhook, type RequestLine, type ServiceMetrics, type ErrorGroup, type TraceSummary, type TraceSpan, type RouteTime, type Repeated, UNTAKEN_STORIES } from "@/lib/previews-api";
@@ -13,6 +13,7 @@ import { formatBytes } from "@/lib/roll-api";
 import { Head, Label, Rows, Stat, Tabs } from "./inspector";
 import { FeedbackForm, replyBody, replyOf, type PreviewFeedback } from "./preview-feedback";
 import { errorText, host, money, previewOf, since, STATE_LABEL, StateDot } from "./previews-common";
+import { Connecting } from "../ui";
 
 /** Refuse a visual change (Chromatic's Deny): asks why in one line first, then refuses every page. */
 function RefuseButton({ disabled, busy, onRefuse }: { disabled: boolean; busy: boolean; onRefuse: (why: string) => void }) {
@@ -96,6 +97,7 @@ export function PreviewSheet({
   onClose,
   feedback,
   resolve,
+  reviewPage,
   onFeedbackPosted,
 }: {
   preview: Preview;
@@ -110,6 +112,8 @@ export function PreviewSheet({
   feedback?: PreviewFeedback;
   /** A note the preview page's Resolve names (its review id), to resolve on the change. */
   resolve?: string;
+  /** The page the preview page's Review opened roll for (its key, `""` the first): its review first. */
+  reviewPage?: string;
   /** It was posted (the link that brought it is spent). */
   onFeedbackPosted?: () => void;
 }) {
@@ -183,6 +187,7 @@ export function PreviewSheet({
                 <NoteThread previewId={p.id} change={p.change} review={resolve} where={p} onDone={onFeedbackPosted} />
               </div>
             )}
+            {reviewPage !== undefined && <PageFromReview p={p} page={reviewPage} busy={busy} gone={gone} run={run} />}
             {p.state === "awaiting_approval" &&
               (p.pull?.fork ? (
                 <div className="mb-3 flex items-center gap-2 rounded-lg border border-accent/40 bg-accent/[0.06] px-2.5 py-2 text-[11.5px] text-muted">
@@ -326,11 +331,11 @@ export function PreviewSheet({
                 </ul>
               </>
             )}
-            {!!p.earlier?.length && (
+            {(!!p.earlier?.length || !!p.gone?.some((x) => x.startable)) && (
               <>
                 <Label>Earlier pushes</Label>
                 <ul className="space-y-1">
-                  {p.earlier.map((x) => (
+                  {p.earlier?.map((x) => (
                     <li key={`${x.service}@${x.revision}`} className="flex items-center gap-2 text-[12px]">
                       <span className="shrink-0 text-soft">{x.service}</span>
                       <span className="shrink-0 font-mono text-[10.5px] text-subtle">{x.revision.replace(/^cs_/, "").slice(0, 10)}</span>
@@ -345,6 +350,24 @@ export function PreviewSheet({
                       </a>
                     </li>
                   ))}
+                  {p.gone
+                    ?.filter((x) => x.startable)
+                    .slice(0, 5)
+                    .map((x) => (
+                      <li key={`gone:${x.service}@${x.revision}`} className="flex items-center gap-2 text-[12px]">
+                        <span className="shrink-0 text-soft">{x.service}</span>
+                        <span className="shrink-0 font-mono text-[10.5px] text-subtle">{x.revision.replace(/^cs_/, "").slice(0, 10)}</span>
+                        <span className="shrink-0 text-[10.5px] text-subtle">not kept</span>
+                        <button
+                          disabled={busy !== null || gone}
+                          onClick={() => run(`start:${x.service}@${x.revision}`, () => previewsApi.startPush(p.id, x.revision, x.service))}
+                          className="ml-auto shrink-0 text-[11px] text-muted hover:text-fg disabled:opacity-40"
+                          title={`Kept again in place of the oldest kept push of ${x.service}, on the preview's data; its link starts it on the next visit`}
+                        >
+                          {busy === `start:${x.service}@${x.revision}` ? <span className="shimmer">Starting…</span> : "Start again"}
+                        </button>
+                      </li>
+                    ))}
                 </ul>
               </>
             )}
@@ -1055,7 +1078,7 @@ function ActivityList({ id, updated }: { id: string; updated: number }) {
     };
   }, [id, updated]);
   if (error) return <p className="text-[11.5px] text-danger">{error}</p>;
-  if (!items) return <p className="text-[11.5px] text-subtle">Loading…</p>;
+  if (!items) return <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>;
   return (
     <>
       {visitors.length > 0 && (
@@ -1420,11 +1443,31 @@ function RegressionsAccept({ p }: { p: Preview }) {
   );
 }
 
+/** roll's reviewer's read of the preview's changed pages: its latest review of the change, when
+ * that read preview results (fetched again when the head or the visual review moves). */
+function useReviewerRead(p: Preview): PreviewRead | null {
+  const [read, setRead] = useState<PreviewRead | null>(null);
+  const change = p.visual_review?.state === "changed" ? p.change : null;
+  useEffect(() => {
+    if (!change) return setRead(null);
+    let live = true;
+    codeApi.reviews(change).then(
+      (all) => live && setRead(all.filter((r) => r.reviewer.kind === "roll" && !r.dismissed && r.ai?.preview).at(-1)?.ai?.preview ?? null),
+      () => live && setRead(null),
+    );
+    return () => {
+      live = false;
+    };
+  }, [change, p.head, p.visual_review?.pages.length]);
+  return read;
+}
+
 /** What the sheet leads with: what changed against main and what waits on someone, most serious
  * first, each jumping to its section below (Vercel's deployment summary). Says nothing new when
  * there's nothing, once the preview has been compared. */
 function VerdictStrip({ p, onTab }: { p: Preview; onTab: (tab: "Requests" | "Errors") => void }) {
-  const items = verdict(p);
+  const read = useReviewerRead(p);
+  const items = verdict(p, read);
   const jump = (target: VerdictTarget) => {
     const reduce = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     const go = () => document.querySelector(`[data-section="${target}"]`)?.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
@@ -1542,6 +1585,54 @@ export function ApiBreaking({ items }: { items: string[] }) {
   );
 }
 
+/** A note's reviewer's own requests through roll in the two minutes before it (Jam's backend
+ * logs): newest first, each with its status and time, and one whose trace the preview keeps
+ * opens its spans under it. A guest's, and a fork's preview's, say whose words their paths are. */
+function NoteRequests({ previewId, requests }: { previewId: string; requests: RequestLine[] }) {
+  const [open, setOpen] = useState<number | null>(null);
+  const several = new Set(requests.map((r) => r.service)).size > 1;
+  const failed = requests.filter((r) => r.status >= 400).length;
+  return (
+    <details className="mt-1.5" open={failed > 0}>
+      <summary className="cursor-pointer text-subtle hover:text-soft">
+        Their {requests.length === 1 ? "request" : `${requests.length} requests`} through roll before it
+        {failed > 0 && <span className="text-danger"> · {failed} failed</span>}
+        {requests.some((r) => r.outside) && " · paths from outside the team"}
+      </summary>
+      <div className="mt-1 max-h-56 overflow-auto rounded-md border border-line-2 bg-canvas [scrollbar-width:thin]">
+        {requests.map((r, i) => {
+          const row = (
+            <>
+              <span className="text-subtle">{new Date(r.at).toLocaleTimeString()}</span>
+              <span className={r.status >= 500 ? "text-danger" : r.status >= 400 ? "text-fg" : "text-muted"}>{r.status}</span>
+              <span className="text-muted">{r.method}</span>
+              <span className="min-w-0 flex-1 truncate text-left text-soft" title={r.path}>
+                {r.path}
+              </span>
+              {several && <span className="text-subtle">{r.service}</span>}
+              <span className="text-subtle">{r.ms} ms</span>
+            </>
+          );
+          const line = "flex w-full items-baseline gap-2 px-2.5 py-1 font-mono text-[10.5px]";
+          return (
+            <div key={`${r.at}-${i}`} className="border-b border-line last:border-b-0">
+              {r.trace ? (
+                <button type="button" aria-expanded={open === i} aria-label={`${r.method} ${r.path}: its trace`} onClick={() => setOpen(open === i ? null : i)} className={`${line} hover:bg-white/[0.04]`}>
+                  {row}
+                  <span className="text-accent">trace</span>
+                </button>
+              ) : (
+                <div className={line}>{row}</div>
+              )}
+              {open === i && r.trace && <ErrorTrace preview={{ id: previewId }} trace={r.trace} />}
+            </div>
+          );
+        })}
+      </div>
+    </details>
+  );
+}
+
 /** A note from the preview's page with its replies (Vercel Comments' threads): anyone on the
  * project replies (a comment review naming the note, which the page lists under it) or resolves
  * it (`POST …/notes/{review}/resolve`, kept by previews), and the page stops listing it. */
@@ -1549,12 +1640,15 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
   const [note, setNote] = useState<string | null>(null);
   // The work item roll made of it (`POST …/notes/{review}/work`), if any.
   const [made, setMade] = useState<number | null>(null);
+  // Its reviewer's own requests through roll before it, when they kept them.
+  const [requests, setRequests] = useState<RequestLine[]>([]);
   const [replies, setReplies] = useState<{ id: string; by: string; text: string }[]>([]);
   const [reply, setReply] = useState("");
   const [state, setState] = useState<"idle" | "busy" | "done">("idle");
   const [error, setError] = useState<string | null>(null);
-  // What the note is about, as the next screenshot run cropped it from the page.
-  const [crop, setCrop] = useState<{ url: string; as: string | null } | null>(null);
+  // What the note is about: the picture its reviewer took of their own tab, or as the next
+  // screenshot run cropped it from the page.
+  const [crop, setCrop] = useState<{ url: string; as: string | null; own: boolean } | null>(null);
   useEffect(() => {
     let url: string | null = null;
     let live = true;
@@ -1578,7 +1672,11 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
         if (!r) return setError("That note isn't on this change.");
         setNote(r.body.split("\n\n")[1] ?? r.body);
         previewsApi.notes(previewId).then(
-          (n) => setMade(n.notes.find((x) => x.id === review)?.work?.number ?? null),
+          (n) => {
+            const mine = n.notes.find((x) => x.id === review);
+            setMade(mine?.work?.number ?? null);
+            setRequests(mine?.requests ?? []);
+          },
           () => {},
         );
         setReplies(
@@ -1603,10 +1701,15 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
       {note && <p className="mt-1 break-words text-fg">{note}</p>}
       {crop && (
         <figure className="mt-1.5">
-          <img src={crop.url} alt="The part of the page the note is about" className="max-h-48 max-w-full rounded-md border border-line-2" />
-          {crop.as && <figcaption className="mt-0.5 font-mono text-[10.5px] text-subtle">As they saw it: {crop.as}</figcaption>}
+          <img src={crop.url} alt={crop.own ? "Their screen when they left the note" : "The part of the page the note is about"} className="max-h-48 max-w-full rounded-md border border-line-2" />
+          {crop.own ? (
+            <figcaption className="mt-0.5 text-[10.5px] text-subtle">Their own screen, from their browser</figcaption>
+          ) : (
+            crop.as && <figcaption className="mt-0.5 font-mono text-[10.5px] text-subtle">As they saw it: {crop.as}</figcaption>
+          )}
         </figure>
       )}
+      {requests.length > 0 && <NoteRequests previewId={previewId} requests={requests} />}
       {replies.map((r) => (
         <div key={r.id} className="mt-1.5 border-l border-line-2 pl-2">
           <p className="text-subtle">{r.by}</p>
@@ -1829,18 +1932,21 @@ function metricsText(m: ServiceMetrics): string {
 }
 
 /** Its latest requests through roll (Vercel's request log): newest first, errors at a glance. */
-/** Its recent GETs replayed against main's preview (Signadot's SmartTests): what answered differently. */
+/** Its recent GETs (and kept writes, on copies of both previews' data) replayed against main's preview (Signadot's SmartTests): what answered differently. */
 function Replay({ preview: p }: { preview: Preview }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const r = p.replay;
   const differs = (r?.requests ?? []).filter((q) => q.status !== q.main_status || q.removed.length > 0);
+  // Both sides refused it (401 or 403): not exercised, never "as main's did".
+  const refused = (r?.requests ?? []).filter((q) => q.exercised === false).length;
+  const ran = (r?.requests.length ?? 0) - refused;
   const said = (s: number) => (s === 0 ? "no answer" : String(s));
   return (
     <div className="mb-3 flex flex-col gap-1.5 rounded-lg border border-line-2 bg-canvas px-2.5 py-2 text-[11.5px]">
       <div className="flex items-center gap-2">
         <span className="min-w-0 flex-1 text-muted">
-          {!r ? "Replay its recent requests against main's preview." : r.ok === null ? "Replaying against main's preview…" : r.error ? `Couldn't replay: ${r.error}` : differs.length ? `${differs.length} of ${r.requests.length} answered differently from main's` : `All ${r.requests.length} answered as main's did`}
+          {!r ? "Replay its recent requests against main's preview." : r.ok === null ? "Replaying against main's preview…" : r.error ? `Couldn't replay: ${r.error}` : differs.length ? `${differs.length} of ${r.requests.length} answered differently from main's` : ran === 0 ? "Nothing was exercised: both sides refused every request" : `All ${ran} exercised answered as main's did`}
         </span>
         <button
           type="button"
@@ -1862,10 +1968,13 @@ function Replay({ preview: p }: { preview: Preview }) {
         </button>
       </div>
       {differs.slice(0, 8).map((q) => (
-        <p key={`${q.service}${q.path}`} className="min-w-0 break-words font-mono text-[10.5px] text-danger">
-          {q.path} {said(q.status)} (main {said(q.main_status)}){q.removed.length ? ` · lost ${q.removed.slice(0, 4).join(", ")}` : ""}
+        <p key={`${q.service}${q.method}${q.path}`} className="min-w-0 break-words font-mono text-[10.5px] text-danger">
+          {q.method && q.method !== "GET" ? `${q.method} ` : ""}{q.path} {said(q.status)} (main {said(q.main_status)}){q.removed.length ? ` · lost ${q.removed.slice(0, 4).join(", ")}` : ""}
         </p>
       ))}
+      {r && r.ok !== null && refused > 0 && <p className="text-muted">{refused} not exercised: 401 or 403 on both sides.</p>}
+      {r?.sign_in && <p className="text-muted">{r.sign_in.signed_in ? "Both runs signed in first." : `Replayed signed out: ${r.sign_in.why ?? "its sign-in said nothing"}`}</p>}
+      {r?.copies_error && <p className="text-muted">Not on copies of the data (GETs asked as they serve, writes not replayed): {r.copies_error}</p>}
       {error && <p className="text-danger">{error}</p>}
     </div>
   );
@@ -1904,7 +2013,7 @@ function Requests({ preview: p }: { preview: Preview }) {
       {error ? (
         <p className="text-[11.5px] text-danger">{error}</p>
       ) : !list ? (
-        <p className="text-[11.5px] text-subtle">Loading…</p>
+        <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       ) : !shown.length ? (
         <p className="text-[11.5px] text-subtle">{list.length ? "No errors among its latest requests." : "No requests through roll yet (services on roll apps keep their own)."}</p>
       ) : (
@@ -2045,7 +2154,7 @@ function Waterfall({ spans }: { spans: TraceSpan[] }) {
 }
 
 /** The trace an error's sample names: its request's spans, under the sample. */
-function ErrorTrace({ preview: p, trace }: { preview: Preview; trace: string }) {
+function ErrorTrace({ preview: p, trace }: { preview: Pick<Preview, "id">; trace: string }) {
   const [spans, setSpans] = useState<TraceSpan[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -2118,7 +2227,7 @@ function Errors({ preview: p }: { preview: Preview }) {
       {error ? (
         <p className="text-[11.5px] text-danger">{error}</p>
       ) : !list ? (
-        <p className="text-[11.5px] text-subtle">Loading…</p>
+        <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       ) : !list.length ? (
         <p className="text-[11.5px] text-subtle">No errors in its output.</p>
       ) : (
@@ -2156,7 +2265,7 @@ function Errors({ preview: p }: { preview: Preview }) {
 
 /** A look at a data branch (Neon's Tables): its tables as the branch's own role sees them, and a
  * table's first rows, read-only, cells as text (the branch's data, masked as the preview's is). */
-/** Restore points (Neon's snapshots): the preview's Postgres, NoSQL, Redis and stream data saved now and put back later,
+/** Restore points (Neon's snapshots): the preview's Postgres, NoSQL, Redis, stream and search data saved now and put back later,
  * after a test run or a demo changed it. Putting one back is the preview's next converge. */
 function RestorePoints({ previewId, busy, run }: { previewId: string; busy: string | null; run: (key: string, fn: () => Promise<Preview>) => Promise<boolean> }) {
   const [points, setPoints] = useState<{ points: RestorePoint[]; max: number } | null>(null);
@@ -2276,7 +2385,7 @@ function DataBrowser({ previewId, resource }: { previewId: string; resource: str
     };
   }, [previewId, resource, table]);
   if (error) return <p className="mt-1.5 text-[11.5px] text-danger">{error}</p>;
-  if (!tables) return <p className="mt-1.5 text-[11.5px] text-subtle">Reading its tables…</p>;
+  if (!tables) return <div className="mt-1.5"><Connecting shape="lines" rows={2} label="Reading its tables…" /></div>;
   return (
     <div className="mt-1.5 rounded-lg border border-line-2 bg-canvas p-2 text-[11.5px]">
       {!tables.length ? (
@@ -2619,7 +2728,7 @@ function Logs({ preview: p }: { preview: Preview }) {
       {error ? (
         <p className="text-[11.5px] text-danger">{error}</p>
       ) : !lines ? (
-        <p className="text-[11.5px] text-subtle">Loading…</p>
+        <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       ) : (
         <>
           {(q.trim() || problems || stderrOnly) && lines.length > 0 && (
@@ -2726,5 +2835,36 @@ function MainOnChangeLine({ m }: { m: NonNullable<Preview["main_on_change"]> }) 
     <span className="min-w-0 break-words font-mono text-[11px] text-danger tabular-nums" title={title}>
       main's code breaks on this data: {broke.slice(0, 3).map((x) => `${x.path} ${said(x.status)} (main ${said(x.main_status)})`).join(" · ")}
     </span>
+  );
+}
+
+/** The page a preview page's Review opened roll for: how much it differs from main's and who
+ * accepted it at this push, with its own Accept (the page only links here: accepting is a signed-in
+ * person's, in roll). */
+function PageFromReview({ p, page, busy, gone, run }: { p: Preview; page: string; busy: string | null; gone: boolean; run: (key: string, fn: () => Promise<Preview>) => Promise<boolean> }) {
+  const review = p.visual_review;
+  const pg = review?.pages.find((x) => x.path === page);
+  const label = page === "" ? "Its first page" : pageLabel(page);
+  return (
+    <div className="mb-3 flex items-center gap-2 rounded-lg border border-line-2 px-2.5 py-2 text-[11.5px]" aria-label="The page you came from">
+      <span className="min-w-0 flex-1 text-muted">
+        <span className="font-mono text-[11px] text-fg">{label}</span>{" "}
+        {!review || !pg
+          ? `has nothing to review against ${review?.branch ?? "main"} at this push.`
+          : pg.by
+            ? `was accepted by ${pg.by} at this push.`
+            : `differs from ${review.branch} by ${Math.max(pg.percent, 0.1).toFixed(1)}%${pg.refused ? `; refused by ${pg.refused.by}` : ""}.`}
+      </span>
+      {review && pg && !pg.by && (
+        <button
+          type="button"
+          disabled={busy !== null || gone}
+          onClick={() => run(`accept:${pg.path}`, () => previewsApi.acceptVisual(p.id, review.head, pg.path))}
+          className="h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-white/[0.05] disabled:opacity-40"
+        >
+          {busy === `accept:${pg.path}` ? "Accepting…" : "Accept this page"}
+        </button>
+      )}
+    </div>
   );
 }

@@ -9,22 +9,26 @@
 //! registration holds the key itself, each rotation is made with it and replaces it there
 //! ([`Provider::self_rotate`]), and the old key ends on the vendor's schedule, never roll's.
 //!
+//! Cognito's registration holds no credential: roll acts as one of the project's AWS roles, its
+//! session narrowed to the one user pool (cognito.rs).
+//!
 //! Requests go out through rolld ([`Deliver::request`]): HTTPS to a public address, no redirects,
 //! the answer bounded, a timeout. Hosts are the vendors' own, except Okta's and Auth0's tenant
 //! domains, a self-managed GitLab's host, a Databricks workspace's, a SonarQube Server's, a
 //! Jenkins controller's and a Salesforce org's My Domain host, which are checked as hostnames and
 //! then go through the same guard; Datadog's site and Prisma Cloud's API host are one of their
-//! documented ones, and Paddle's follows from the key (live or sandbox). The credential is
-//! sealed with the project's data key, bound to the registration's vendor and target, so a row
-//! pointed somewhere else no longer opens. Errors name the vendor and the status, never what a
+//! documented ones, Paddle's follows from the key (live or sandbox), and Cognito's from the pool's
+//! region. The credential is sealed with the project's data key, bound to the registration's
+//! vendor and target, so a row pointed somewhere else no longer opens. Errors name the vendor and the status, never what a
 //! vendor answered.
 
 use crate::access::{Action, Caller, Scope};
+use crate::aws::Aws;
 use crate::caller::{Registration, replace_registration_credential};
 use crate::crypto::Keyring;
 use crate::links::{Field, Issued, Link, LinkProvider, Mode};
 use crate::sinks::Deliver;
-use crate::{Error, Result, Secrets, Value, audit, names};
+use crate::{Error, Result, Secrets, Value, audit, cognito, names};
 use code_sql::{Db, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -187,6 +191,13 @@ pub enum Vendor {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_days: Option<u16>,
     },
+    /// Amazon Cognito: the secrets of app client `client_id` in user pool `user_pool_id`
+    /// (cognito.rs). No credential: roll acts as the project's AWS role `aws_role` (`awr_…`), whose
+    /// policy allows `cognito-idp:ListUserPoolClientSecrets`, `AddUserPoolClientSecret` and
+    /// `DeleteUserPoolClientSecret` on the pool. Each key is a new secret Cognito generates; the
+    /// old one is deleted after the grace period. A client has two secrets at most, so one
+    /// environment per registration.
+    Cognito { region: String, user_pool_id: String, client_id: String, aws_role: String },
 }
 
 /// Prisma Cloud's API hosts (pan.dev's "API URLs").
@@ -295,6 +306,16 @@ impl Vendor {
             Vendor::Salesforce { .. } => "salesforce",
             Vendor::Prismacloud { .. } => "prismacloud",
             Vendor::Paddle { .. } => "paddle",
+            Vendor::Cognito { .. } => "cognito",
+        }
+    }
+
+    /// The app client a vendor that signs in as one of the project's AWS roles rotates: it has no
+    /// credential of its own.
+    fn cognito(&self) -> Option<cognito::Client<'_>> {
+        match self {
+            Vendor::Cognito { region, user_pool_id, client_id, aws_role } => Some(cognito::Client { region, pool: user_pool_id, client: client_id, role: aws_role }),
+            _ => None,
         }
     }
 
@@ -426,6 +447,12 @@ impl Vendor {
                     return bad("a paddle target is {api_key_id: apikey_… (the rotatable key's id), expires_days?: 1-730 (none: each secret keeps the key's expiry)}");
                 }
             }
+            Vendor::Cognito { region, user_pool_id, client_id, aws_role } => {
+                *region = region.trim().to_ascii_lowercase();
+                if !cognito::region_ok(region) || !cognito::pool_ok(user_pool_id, region) || !cognito::client_ok(client_id) || !(aws_role.starts_with("awr_") && id_ok(aws_role)) {
+                    return bad("a cognito target is {region: the pool's AWS region (eu-west-1), user_pool_id: <region>_…, client_id: the confidential app client whose secrets rotate, aws_role: the project's AWS role roll acts as (awr_…)}");
+                }
+            }
         }
         Ok(self)
     }
@@ -455,15 +482,16 @@ impl Vendor {
             Vendor::Salesforce { domain, app_id, .. } => format!("{app_id} on {domain}"),
             Vendor::Prismacloud { api, service_account, .. } => format!("{service_account}'s access keys on {api}"),
             Vendor::Paddle { api_key_id, .. } => api_key_id.clone(),
+            Vendor::Cognito { user_pool_id, client_id, .. } => format!("{client_id} in {user_pool_id}"),
         }
     }
 
     /// The vendor keeps one secret per app at a time (Auth0), two at most (Okta, a Prisma Cloud
-    /// service account) or one staged beside the current one (Salesforce), or the registration is
-    /// the key itself (a self-rotating vendor's): one environment per registration, or one would
-    /// end or block another's.
+    /// service account, a Cognito app client) or one staged beside the current one (Salesforce),
+    /// or the registration is the key itself (a self-rotating vendor's): one environment per
+    /// registration, or one would end or block another's.
     fn exclusive(&self) -> bool {
-        matches!(self, Vendor::Okta { .. } | Vendor::Auth0 { .. } | Vendor::Salesforce { .. } | Vendor::Prismacloud { .. }) || self.self_rotating()
+        matches!(self, Vendor::Okta { .. } | Vendor::Auth0 { .. } | Vendor::Salesforce { .. } | Vendor::Prismacloud { .. } | Vendor::Cognito { .. }) || self.self_rotating()
     }
 
     /// Days each key lives at the vendor, when the vendor ends it by itself: GitLab's
@@ -508,6 +536,7 @@ impl Vendor {
             Vendor::Salesforce { .. } => ("SALESFORCE_CLIENT_SECRET", "SALESFORCE_CLIENT_ID"),
             Vendor::Prismacloud { .. } => ("PRISMA_CLOUD_SECRET_KEY", "PRISMA_CLOUD_ACCESS_KEY"),
             Vendor::Paddle { .. } => ("PADDLE_API_KEY", "PADDLE_API_KEY_ID"),
+            Vendor::Cognito { .. } => ("COGNITO_CLIENT_SECRET", "COGNITO_CLIENT_ID"),
         };
         FIELDS.iter().cloned().zip([secret, id]).map(|(f, suggest)| Field { suggest, ..f }).collect()
     }
@@ -591,6 +620,11 @@ pub struct SaasRotator {
     pub credential_expires_at: Option<i64>,
     pub created_at: i64,
     pub created_by: String,
+    /// Cognito only, set by the registration's maker: a rotation that finds the app client's two
+    /// slots full deletes the secret that isn't roll's current one, once that one's grace period
+    /// has passed ([`Provider::cognito_issue`]). Off: roll never deletes a secret it didn't make.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retire_original: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -600,12 +634,17 @@ pub struct NewSaasRotator {
     pub vendor: String,
     #[serde(default)]
     pub target: Json,
-    /// Sealed at once; never answered, logged or audited.
-    pub credential: Value,
+    /// Sealed at once; never answered, logged or audited. None for a vendor that acts as one of
+    /// the project's AWS roles (Cognito).
+    #[serde(default)]
+    pub credential: Option<Value>,
     /// When `credential` ends at the vendor (unix ms; a GitLab or Databricks token's expiry, an
     /// Entra client secret's end date), for health's `expiring` and `expired`.
     #[serde(default)]
     pub credential_expires_at: Option<i64>,
+    /// See [`SaasRotator::retire_original`].
+    #[serde(default)]
+    pub retire_original: bool,
 }
 
 /// `PATCH …/saas/{id}`: a new name, a replacement credential, or when it ends. The vendor and
@@ -623,6 +662,10 @@ pub struct SaasRotatorChange {
     /// credential's end); `null`: no date.
     #[serde(default, deserialize_with = "some")]
     pub credential_expires_at: Option<Option<i64>>,
+    /// See [`SaasRotator::retire_original`]: only the registration's maker turns it on; anyone who
+    /// may change the registration turns it off.
+    #[serde(default)]
+    pub retire_original: Option<bool>,
 }
 
 fn some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> std::result::Result<Option<T>, D::Error> {
@@ -675,6 +718,8 @@ pub(crate) struct Provider {
     pub keys: Keyring,
     pub unwrap: crate::kms::Unwrapper,
     pub deliver: Arc<dyn Deliver>,
+    /// STS, for a vendor that acts as one of the project's AWS roles (Cognito).
+    pub aws: Option<Aws>,
 }
 
 impl Provider {
@@ -752,6 +797,93 @@ impl Provider {
         out
     }
 
+    /// A session of a Cognito rotator's AWS role, narrowed to its pool.
+    fn cognito_session(&self, id: &str, client: &cognito::Client) -> Result<crate::aws::Session> {
+        let aws = self.aws.as_ref().ok_or_else(|| Error::Link("AWS roles aren't on this server".into()))?;
+        let project: String = self.db.read(|c| c.query_row("SELECT project_id FROM saas_rotators WHERE id = ?", [id], |r| r.get(0)).optional())?.ok_or_else(|| Error::Link(format!("SaaS rotator {id} doesn't exist any more")))?;
+        client.session(aws, &self.db, &project, id)
+    }
+
+    /// A new secret in the app client's free slot. `id` is the client's id, which an app needs
+    /// beside the secret. Two slots full is a 409, unless a leak's rotation ([`Link::leak`]) or the
+    /// registration's `retire_original` makes room ([`Provider::retire_other`]).
+    fn cognito_issue(&self, id: &str, client: &cognito::Client, link: &Link) -> Result<Issued> {
+        let s = self.cognito_session(id, client)?;
+        let d = self.deliver.as_ref();
+        let secrets = client.list(d, &s)?;
+        if secrets.len() >= 2 {
+            self.retire_other(id, client, &s, &secrets, link)?;
+        }
+        let (secret_id, secret) = client.add(d, &s)?;
+        Ok(Issued { parts: BTreeMap::from([("secret".to_string(), secret), ("id".to_string(), Value::new(client.client))]), handle: json!({ "secret_id": secret_id }), expires_at: None })
+    }
+
+    /// Both of the app client's slots are full (`secrets`): make room, or refuse with the 409 that
+    /// names the flag. roll's stored current secret must be one of the two (its `secret_id`), so
+    /// roll knows which is its own.
+    /// - A leak's rotation ([`Link::leak`]): delete roll's current secret, which is compromised and
+    ///   ends at once anyway. The other one (the client's original) stays. Only a leak's: a link
+    ///   configured with `grace_minutes: 0` goes the way below, so the secret apps use is deleted
+    ///   only once its replacement is stored (retired with no grace), never before it exists.
+    /// - With the registration's `retire_original`, once the current secret's grace period has
+    ///   passed since roll issued it: delete the other one. Audited. This is the only way roll
+    ///   deletes a secret it didn't make.
+    fn retire_other(&self, id: &str, client: &cognito::Client, s: &crate::aws::Session, secrets: &[String], link: &Link) -> Result<()> {
+        let name = self.name(id).unwrap_or_else(|| id.to_string());
+        let full = |why: &str| {
+            Error::Conflict(
+                "in_use",
+                format!("{name}: app client {} has two client secrets ({}), so there's no slot for a new one. {why}", client.client, secrets.join(", ")),
+            )
+        };
+        let row: Option<(String, bool, String)> = self.db.read(|c| c.query_row("SELECT project_id, retire_original, created_by FROM saas_rotators WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?))).optional())?;
+        let (project, retire, maker) = row.ok_or_else(|| Error::Link(format!("SaaS rotator {id} doesn't exist any more")))?;
+        // Roll's current secret: what the keys linked to this registration's `secret` hold (one
+        // environment).
+        let (kind_like, ref_like) = (format!("%\"kind\":\"{KIND}\"%"), format!("%\"ref\":\"{id}\"%"));
+        let states: Vec<String> = self.db.read(|c| {
+            Ok::<_, Error>(c.query(
+                "SELECT link_state FROM secrets WHERE project_id = ? AND owner = '' AND link LIKE ? AND link LIKE ? AND link LIKE '%\"field\":\"secret\"%' AND link_state IS NOT NULL",
+                params![project, kind_like, ref_like],
+                |r| r.get(0),
+            )?)
+        })?;
+        let mut current: Vec<(String, i64)> = states
+            .iter()
+            .filter_map(|st| serde_json::from_str::<Json>(st).ok())
+            .filter_map(|st| Some((st["handle"]["secret_id"].as_str()?.to_string(), st["issued_at"].as_i64()?)))
+            .collect();
+        current.sort();
+        current.dedup();
+        let ours = match current.as_slice() {
+            [(ours, issued_at)] if secrets.contains(ours) => Some((ours, *issued_at)),
+            _ => None,
+        };
+        // A leak: the secret being replaced is compromised and ends now, so it makes the room.
+        if let Some((ours, _)) = ours
+            && link.leak()
+        {
+            return client.delete(self.deliver.as_ref(), s, ours);
+        }
+        if !retire {
+            return Err(full("The previous secret's grace period may not have ended yet; otherwise delete the one that isn't in use (the client's first secret, once roll's is), or have the registration's maker turn on retire_original (roll secrets saas update --retire-original) so roll deletes it"));
+        }
+        let Some((ours, issued_at)) = ours else {
+            return Err(full("Neither is a current secret roll keeps for this client, so it can't tell which is the original: delete the one that isn't in use"));
+        };
+        let ready = issued_at.saturating_add(i64::try_from(link.grace_minutes()).unwrap_or(i64::MAX).saturating_mul(60_000));
+        let now = now_ms();
+        if now < ready {
+            return Err(full(&format!("The other one can be retired once roll's current secret's grace period ends, {} minutes from now", (ready - now + 59_999) / 60_000)));
+        }
+        let Some(other) = secrets.iter().find(|x| *x != ours) else { return Err(full("Cognito listed roll's secret twice: delete the one that isn't in use")) };
+        client.delete(self.deliver.as_ref(), s, other)?;
+        self.db.write(|c| {
+            let summary = format!("deleted client secret {other} of app client {} in {} for SaaS rotator {name}: it wasn't roll's current one (retire_original, set by {maker})", client.client, client.pool);
+            audit::record(c, &self.keys, &project, &Caller::consumer("roll:rotation"), "saas.retire_original", None, None, &[], &summary, now)
+        })
+    }
+
     /// A self-rotation's claim made at `at`, given up (a later claim is left alone).
     fn release(&self, id: &str, at: i64) {
         if let Err(e) = self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE saas_rotators SET rotating_at = NULL WHERE id = ? AND rotating_at = ?", params![id, at])?)) {
@@ -786,6 +918,11 @@ impl LinkProvider for Provider {
     }
 
     fn issue(&self, r#ref: &str, _credential: &str, link: &Link, label: &str, _ttl: Option<u64>) -> Result<Issued> {
+        if let Some(v) = self.vendor(r#ref)
+            && let Some(client) = v.cognito()
+        {
+            return self.cognito_issue(r#ref, &client, link);
+        }
         let (vendor, credential) = self.open(r#ref)?;
         if vendor.self_rotating() {
             return self.self_rotate(r#ref, &vendor, &credential, link);
@@ -794,8 +931,20 @@ impl LinkProvider for Provider {
     }
 
     fn revoke(&self, r#ref: &str, handle: &Json) -> Result<()> {
+        if let Some(v) = self.vendor(r#ref)
+            && let Some(client) = v.cognito()
+        {
+            let Some(secret) = handle["secret_id"].as_str() else { return Ok(()) };
+            let s = self.cognito_session(r#ref, &client)?;
+            return client.delete(self.deliver.as_ref(), &s, secret);
+        }
         let (vendor, credential) = self.open(r#ref)?;
         revoke(self.deliver.as_ref(), &vendor, &credential, handle)
+    }
+
+    /// A Cognito rotator acts as the project's AWS role: that role's maker counts too.
+    fn through(&self, r#ref: &str) -> Option<(String, String)> {
+        self.vendor(r#ref)?.cognito().map(|c| (crate::aws::KIND.to_string(), c.role.to_string()))
     }
 
     fn exclusive_for(&self, r#ref: &str) -> bool {
@@ -1203,6 +1352,7 @@ pub(crate) fn issue(d: &dyn Deliver, vendor: &Vendor, credential: &Value, label:
             (a.secret_key, id)
         }
         Vendor::Paddle { .. } => unreachable!("Paddle rotates itself: Provider::self_rotate"),
+        Vendor::Cognito { .. } => return Err(Error::Link("cognito issues as the project's AWS role (Provider::cognito_issue)".into())),
     };
     if secret.expose().is_empty() {
         return Err(Error::Link(format!("{} answered an empty secret", vendor.name())));
@@ -1304,6 +1454,7 @@ pub(crate) fn revoke(d: &dyn Deliver, vendor: &Vendor, credential: &Value, handl
             send(d, vendor, step, "DELETE", &format!("{}/access_keys/{id}", prisma_api(vendor)), &[("x-redlock-auth", &auth)], None, true)?;
         }
         Vendor::Auth0 { .. } | Vendor::Paddle { .. } => unreachable!("returned above"),
+        Vendor::Cognito { .. } => return Err(Error::Link("cognito revokes as the project's AWS role (Provider::revoke)".into())),
     }
     Ok(())
 }
@@ -1391,6 +1542,7 @@ pub(crate) fn probe(d: &dyn Deliver, vendor: &Vendor, credential: &Value) -> Res
             // (Paddle refuses another key's), which activates nothing.
             send(d, vendor, step, "GET", &format!("{}/rotations", paddle_url(credential, api_key_id)?), &[("authorization", &bearer(credential))], None, false)?;
         }
+        Vendor::Cognito { .. } => return Err(Error::Link("cognito is checked as the project's AWS role (Secrets::add_saas_rotator)".into())),
     }
     Ok(())
 }
@@ -1714,17 +1866,17 @@ impl Secrets {
     pub fn saas_rotators(&self, project: &str, caller: &Caller) -> Result<Vec<SaasRotator>> {
         caller.need(Action::Read, &Scope::project(project))?;
         self.project(project)?;
-        // (id, name, vendor, target, credential_expires_at, created_at, created_by)
-        type Row = (String, String, String, String, Option<i64>, i64, String);
+        // (id, name, vendor, target, credential_expires_at, created_at, created_by, retire_original)
+        type Row = (String, String, String, String, Option<i64>, i64, String, i64);
         let rows: Vec<Row> = self.db.read(|c| {
-            Ok::<_, Error>(c.query("SELECT id, name, vendor, target, credential_expires_at, created_at, created_by FROM saas_rotators WHERE project_id = ? ORDER BY name", [project], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+            Ok::<_, Error>(c.query("SELECT id, name, vendor, target, credential_expires_at, created_at, created_by, retire_original FROM saas_rotators WHERE project_id = ? ORDER BY name", [project], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
             })?)
         })?;
         rows.into_iter()
-            .map(|(id, name, vendor, target, credential_expires_at, created_at, created_by)| {
+            .map(|(id, name, vendor, target, credential_expires_at, created_at, created_by, retire)| {
                 let vendor = Vendor::parse(&vendor, serde_json::from_str(&target).unwrap_or(Json::Null))?;
-                Ok(SaasRotator { id, name, vendor, credential_expires_at, created_at, created_by })
+                Ok(SaasRotator { id, name, vendor, credential_expires_at, created_at, created_by, retire_original: retire != 0 })
             })
             .collect()
     }
@@ -1737,43 +1889,61 @@ impl Secrets {
         }
         check_name(&n.name)?;
         let vendor = Vendor::parse(&n.vendor, n.target)?.checked()?;
-        let credential = check_credential(&vendor, &n.credential)?;
+        let credential = match (vendor.cognito(), &n.credential) {
+            (Some(_), None) if n.credential_expires_at.is_none() => "",
+            (Some(_), _) => return Err(Error::BadRequest(format!("{} acts as the project's AWS role aws_role: no credential (nor its end)", vendor.name()))),
+            (None, Some(c)) => check_credential(&vendor, c)?,
+            (None, None) => return Err(Error::BadRequest(format!("credential is the {} credential roll issues keys with", vendor.name()))),
+        };
+        if n.retire_original && vendor.cognito().is_none() {
+            return Err(Error::BadRequest(format!("retire_original is cognito's: {} keeps no secret roll didn't make", vendor.name())));
+        }
         let now = self.db.now_ms()?;
         check_expiry(n.credential_expires_at, now)?;
         let dek = self.project(project)?;
         // Asked of the vendor before anything is kept (outside any transaction).
         let deliver = self.deliver.clone().ok_or_else(|| Error::BadRequest("SaaS rotators aren't on this server".into()))?;
-        probe(deliver.as_ref(), &vendor, &Value::new(credential)).map_err(|e| Error::BadRequest(format!("roll couldn't use this credential: {e}")))?;
         let id = names::new_id("sas", 16);
+        match vendor.cognito() {
+            // The role, as its maker may use it now, lists the client's secrets with the session
+            // every rotation will take.
+            Some(client) => {
+                self.provider_for(crate::aws::KIND, client.role)?;
+                let aws = self.aws().ok_or_else(|| Error::BadRequest("AWS roles aren't on this server".into()))?;
+                client.session(&aws, &self.db, project, &id).and_then(|s| client.list(deliver.as_ref(), &s)).map_err(|e| Error::BadRequest(format!("roll couldn't list the app client's secrets: {e}")))?;
+            }
+            None => probe(deliver.as_ref(), &vendor, &Value::new(credential)).map_err(|e| Error::BadRequest(format!("roll couldn't use this credential: {e}")))?,
+        }
         let target = vendor.target().to_string();
         let sealed = dek.seal(&aad(project, &id, vendor.name(), &target), &Value::new(credential));
-        let r = SaasRotator { id: id.clone(), name: n.name, vendor, credential_expires_at: n.credential_expires_at, created_at: now, created_by: caller.made_by().to_string() };
+        let r = SaasRotator { id: id.clone(), name: n.name, vendor, credential_expires_at: n.credential_expires_at, created_at: now, created_by: caller.made_by().to_string(), retire_original: n.retire_original };
         self.db.write(|c| {
             if c.query_row("SELECT 1 FROM saas_rotators WHERE project_id = ? AND name = ?", [project, &r.name], |_| Ok(())).optional()?.is_some() {
                 return Err(Error::Conflict("exists", format!("a SaaS rotator named {} exists", r.name)));
             }
             c.execute(
-                "INSERT INTO saas_rotators (id, project_id, name, vendor, target, credential, credential_expires_at, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, project, r.name, r.vendor.name(), target, sealed, r.credential_expires_at, now, r.created_by],
+                "INSERT INTO saas_rotators (id, project_id, name, vendor, target, credential, credential_expires_at, created_at, created_by, retire_original) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, project, r.name, r.vendor.name(), target, sealed, r.credential_expires_at, now, r.created_by, i64::from(r.retire_original)],
             )?;
-            audit::record(c, self.keys()?, project, caller, "saas.add", None, None, &[], &format!("added SaaS rotator {} ({}, {})", r.name, r.vendor.name(), r.vendor.label()), now)
+            let retire = if r.retire_original { "; retire_original: a rotation that finds the client's slots full deletes the secret that isn't roll's" } else { "" };
+            audit::record(c, self.keys()?, project, caller, "saas.add", None, None, &[], &format!("added SaaS rotator {} ({}, {}){retire}", r.name, r.vendor.name(), r.vendor.label()), now)
         })?;
         Ok(r)
     }
 
     fn saas_rotator(&self, project: &str, id: &str) -> Result<SaasRotator> {
-        type Row = (String, String, String, Option<i64>, i64, String);
+        type Row = (String, String, String, Option<i64>, i64, String, i64);
         let row: Option<Row> = self.db.read(|c| {
             Ok::<_, Error>(
-                c.query_row("SELECT name, vendor, target, credential_expires_at, created_at, created_by FROM saas_rotators WHERE id = ? AND project_id = ?", [id, project], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                c.query_row("SELECT name, vendor, target, credential_expires_at, created_at, created_by, retire_original FROM saas_rotators WHERE id = ? AND project_id = ?", [id, project], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
                 })
                 .optional()?,
             )
         })?;
-        let (name, vendor, target, credential_expires_at, created_at, created_by) = row.ok_or_else(|| Error::NotFound(format!("no SaaS rotator {id}")))?;
+        let (name, vendor, target, credential_expires_at, created_at, created_by, retire) = row.ok_or_else(|| Error::NotFound(format!("no SaaS rotator {id}")))?;
         let vendor = Vendor::parse(&vendor, serde_json::from_str(&target).unwrap_or(Json::Null))?;
-        Ok(SaasRotator { id: id.to_string(), name, vendor, credential_expires_at, created_at, created_by })
+        Ok(SaasRotator { id: id.to_string(), name, vendor, credential_expires_at, created_at, created_by, retire_original: retire != 0 })
     }
 
     /// Change a registration in place: its name, when its credential ends, or the credential
@@ -1795,6 +1965,19 @@ impl Secrets {
             check_expiry(at, now)?;
         }
         let target = r.vendor.target().to_string();
+        if (ch.credential.is_some() || ch.credential_expires_at.is_some()) && r.vendor.cognito().is_some() {
+            return Err(Error::BadRequest(format!("{} acts as the project's AWS role: it has no credential to replace (another role is another registration)", r.vendor.name())));
+        }
+        // The opt-in deletes a secret roll didn't make: only the one whose links act (the maker,
+        // while they may manage the project, as every rotation checks) turns it on.
+        if let Some(on) = ch.retire_original {
+            if r.vendor.cognito().is_none() {
+                return Err(Error::BadRequest(format!("retire_original is cognito's: {} keeps no secret roll didn't make", r.vendor.name())));
+            }
+            if on && caller.made_by() != r.created_by {
+                return Err(Error::Forbidden(format!("only {}, who registered {}, turns on retire_original (another admin registers the client again)", r.created_by, r.name)));
+            }
+        }
         let replacer = ch.credential.as_ref().map(|_| self.replacer(caller)).transpose()?;
         let sealed = match &ch.credential {
             Some(credential) => {
@@ -1810,9 +1993,9 @@ impl Secrets {
         self.db.write(|c| {
             changed.clear();
             // Sealed for this vendor and target: the row must still be the one checked.
-            let row: Option<(String, String, String)> = c.query_row("SELECT name, vendor, target FROM saas_rotators WHERE id = ? AND project_id = ?", [id, project], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?))).optional()?;
-            let (name, vendor, now_target) = row.ok_or_else(|| Error::NotFound(format!("no SaaS rotator {id}")))?;
-            if vendor != r.vendor.name() || now_target != target {
+            let row: Option<(String, String, String, String)> = c.query_row("SELECT name, vendor, target, created_by FROM saas_rotators WHERE id = ? AND project_id = ?", [id, project], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?))).optional()?;
+            let (name, vendor, now_target, maker) = row.ok_or_else(|| Error::NotFound(format!("no SaaS rotator {id}")))?;
+            if vendor != r.vendor.name() || now_target != target || (ch.retire_original == Some(true) && maker != r.created_by) {
                 return Err(Error::Conflict("changed", format!("SaaS rotator {name} changed meanwhile: try again")));
             }
             if let Some(n) = ch.name.as_ref().filter(|n| **n != name) {
@@ -1832,6 +2015,10 @@ impl Secrets {
             {
                 c.execute("UPDATE saas_rotators SET credential_expires_at = ? WHERE id = ?", params![at, id])?;
                 changed.push("credential expiry");
+            }
+            if let Some(on) = ch.retire_original.filter(|on| *on != r.retire_original) {
+                c.execute("UPDATE saas_rotators SET retire_original = ? WHERE id = ?", params![i64::from(on), id])?;
+                changed.push(if on { "retire_original (on: a rotation that finds the client's slots full deletes the secret that isn't roll's)" } else { "retire_original (off)" });
             }
             if !changed.is_empty() {
                 audit::record(c, self.keys()?, project, caller, "saas.update", None, None, &[], &format!("changed SaaS rotator {name}'s {} ({}, {}){moved}", changed.join(", "), r.vendor.name(), r.vendor.label()), now)?;
@@ -1876,6 +2063,22 @@ impl Secrets {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// docs/secrets.md's SaaS rotator table names every vendor, and only those: the Terraform
+    /// provider's vendor list is checked against it (`TestSaasVendorsAreRolls`).
+    #[test]
+    fn the_vendor_table_is_every_vendor() {
+        // serde names every variant when it meets an unknown one.
+        let e = serde_json::from_value::<Vendor>(json!({ "vendor": "-", "target": {} })).unwrap_err().to_string();
+        let mut ours: Vec<&str> = e.split_once("expected one of").expect("serde lists the variants").1.split('`').skip(1).step_by(2).collect();
+        let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/secrets.md")).unwrap();
+        let rows = doc.lines().skip_while(|l| !l.starts_with("| `vendor` | `target` |")).skip(2).take_while(|l| l.starts_with("| `"));
+        let mut documented: Vec<&str> = rows.filter_map(|l| l.split('`').nth(1)).collect();
+        ours.sort_unstable();
+        documented.sort_unstable();
+        assert!(!ours.is_empty());
+        assert_eq!(ours, documented);
+    }
 
     /// A vendor that answers each request from a script, and keeps what it was sent.
     struct Script(Mutex<Vec<(u16, &'static str)>>, Mutex<Vec<String>>);

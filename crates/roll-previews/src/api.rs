@@ -42,6 +42,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/{id}/notes/{note}/resolve", post(resolve_note))
         .route("/v1/previews/{id}/notes/{note}/work", post(note_work))
         .route("/v1/previews/{id}/notes/{note}/crop", get(note_crop))
+        .route("/v1/previews/{id}/notes/{note}/screen", post(attach_screen))
+        .route("/v1/previews/{id}/notes/{note}/requests", post(attach_requests))
         .route("/v1/previews/{id}/mail", get(mails))
         .route("/v1/previews/{id}/mail/{mail}", get(mail_raw))
         .route("/v1/previews/{id}/screenshot.png", get(screenshot_link))
@@ -59,6 +61,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
             Router::new()
                 .route("/v1/previews/{id}/sleep", post(sleep))
                 .route("/v1/previews/{id}/wake", post(wake))
+                // Starting an earlier push again stops the oldest kept one's container.
+                .route("/v1/previews/{id}/pushes/{revision}/start", post(start_push))
                 .route("/v1/previews/{id}/logs", get(logs))
                 .route("/v1/previews/{id}/requests", get(requests))
                 // Its request log is kept on its holder too, and the replay asks through it.
@@ -274,22 +278,36 @@ struct EventsQuery {
     after: Option<i64>,
     limit: Option<usize>,
     latest: Option<String>,
+    /// Seconds to wait for an event when there's none after `after` yet (a long poll).
+    wait: Option<u64>,
 }
 
 /// What happened to previews after `after`, oldest first (`{events, next}`; `next` is where to
 /// ask from again, past the events the caller doesn't see too). `latest=1`: none, and the newest
-/// seq, to follow from now on.
+/// seq, to follow from now on. `wait`: with none the caller sees yet, the answer waits up to that
+/// many seconds for one (at most [`crate::store::EVENTS_WAIT_MAX_S`]); another project's event
+/// doesn't end the wait.
 async fn events(AxState(e): S, axum::Extension(visible): axum::Extension<Visible>, Query(q): Query<EventsQuery>) -> crate::Result<Json<Value>> {
     let latest = matches!(q.latest.as_deref(), Some("1" | "true"));
     if latest && q.after.is_some() {
         return Err(Error::BadRequest("latest or after, not both".into()));
     }
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let wait = match q.wait {
+        Some(w) if latest || w == 0 || w > crate::store::EVENTS_WAIT_MAX_S => {
+            return Err(Error::BadRequest(format!("wait is 1 to {} seconds, and not with latest", crate::store::EVENTS_WAIT_MAX_S)));
+        }
+        w => w.map(std::time::Duration::from_secs),
+    };
+    let after = q.after.unwrap_or(0);
+    if let Some(w) = wait {
+        let (seen, next) = e.store.wait_events(after, limit, w, move |project| visible.sees(project)).await?;
+        return Ok(Json(json!({ "events": seen, "next": next })));
+    }
     blocking(e, move |e| {
         if latest {
             return Ok(json!({ "events": [], "next": e.store.latest_event()? }));
         }
-        let after = q.after.unwrap_or(0);
         let got = e.store.events(after, limit)?;
         let next = got.last().map_or(after, |x| x.seq);
         let seen: Vec<crate::Event> = got.into_iter().filter(|x| visible.sees(&x.project)).collect();
@@ -605,23 +623,93 @@ async fn vars(AxState(e): S, Path(id): Path<String>) -> crate::Result<Json<serde
 async fn notes(AxState(e): S, Path(id): Path<String>) -> crate::Result<Json<serde_json::Value>> {
     check_id(&id)?;
     e.store.row(&id)?;
+    let untrusted = !e.store.row(&id)?.trusted;
     let notes = e.open_notes(&id).await.map_err(|err| Error::Internal(format!("{err:#}")))?;
+    let mut requests = e.note_requests(&id).await?;
     let mut v = serde_json::json!({ "notes": notes });
     mark_guests(&mut v);
+    // Each note's reviewer's own requests through roll. A guest's are outside like the rest of
+    // their note, and a fork's preview's whoever left the note: their paths are its code's words.
+    for n in v["notes"].as_array_mut().into_iter().flatten() {
+        let Some(lines) = n["id"].as_str().and_then(|id| requests.remove(id)) else { continue };
+        let outside = untrusted || n["outside"] == true;
+        n["requests"] = lines
+            .into_iter()
+            .map(|l| {
+                let mut line = serde_json::json!(l);
+                if outside {
+                    line["outside"] = serde_json::json!(true);
+                }
+                line
+            })
+            .collect();
+    }
     Ok(Json(v))
 }
 
-/// A picture of a note's element, as a screenshot run cropped it from the page (404 until one has).
+/// A note's picture: its element as a screenshot run cropped it from the page, or the one its
+/// reviewer took of their own tab (`x-roll-crop-own`; a guest's marked outside). 404 until one.
 async fn note_crop(AxState(e): S, Path((id, note)): Path<(String, String)>) -> crate::Result<Response> {
     check_id(&id)?;
     e.store.row(&id)?;
-    let (png, seen) = e.store.note_crop(&id, &note)?.ok_or_else(|| Error::NotFound("no picture of that note's element yet".into()))?;
-    let mut resp = picture(&e, &id, png, "private, max-age=3600");
+    let crop = e.store.note_crop(&id, &note)?.ok_or_else(|| Error::NotFound("no picture of that note's element yet".into()))?;
+    let mut resp = outside_if_untrusted(&e, &id, ([(axum::http::header::CONTENT_TYPE, crop.mime.as_str()), (axum::http::header::CACHE_CONTROL, "private, max-age=3600"), (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")], crop.image).into_response());
     // Taken as its reviewer saw it: how (`390x844, after 2 steps`).
-    if let Some(v) = seen.and_then(|s| axum::http::HeaderValue::from_str(&s).ok()) {
+    if let Some(v) = crop.seen.and_then(|s| axum::http::HeaderValue::from_str(&s).ok()) {
         resp.headers_mut().insert(axum::http::HeaderName::from_static("x-roll-crop-as"), v);
     }
+    if let Some(own) = crop.own {
+        resp.headers_mut().insert(axum::http::HeaderName::from_static("x-roll-crop-own"), axum::http::HeaderValue::from_static("true"));
+        if own == "guest" {
+            resp.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, axum::http::HeaderValue::from_static("true"));
+        }
+    }
     Ok(resp)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachScreen {
+    screen: String,
+}
+
+/// The picture a note's reviewer took of their own tab on the page (its `screen` token, which
+/// the page's button gave roll's window), kept as the note's: its author's only, once.
+async fn attach_screen(AxState(e): S, Path((id, note)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, Json(body): Json<AttachScreen>) -> crate::Result<Json<serde_json::Value>> {
+    check_id(&id)?;
+    if !crate::store::note_id_ok(&note) || !body.screen.starts_with("rsc_") || body.screen.len() > 64 {
+        return Err(Error::BadRequest("expected a note id and {screen: \"rsc_…\"}".into()));
+    }
+    // Whoever may say they wrote it: a person by any name they go by, a token by its own.
+    let by = match (who, grant) {
+        (Some(axum::Extension(u)), None) => Some(aliases_of(&e, Some(&u)).await?),
+        (_, Some(axum::Extension(g))) => Some(vec![format!("token:{}", g.name)]),
+        (None, None) => None,
+    };
+    e.attach_screen(&id, &note, &body.screen, by.as_deref()).await?;
+    Ok(Json(serde_json::json!({ "note": note, "crop_own": true })))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachRequests {
+    through: String,
+}
+
+/// A note's reviewer's own requests through roll before it (their `through` token, which the
+/// page's button gave roll's window), kept as the note's: its author's only, once.
+async fn attach_requests(AxState(e): S, Path((id, note)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, Json(body): Json<AttachRequests>) -> crate::Result<Json<serde_json::Value>> {
+    check_id(&id)?;
+    if !crate::store::note_id_ok(&note) || !body.through.starts_with("rrq_") || body.through.len() > 64 {
+        return Err(Error::BadRequest("expected a note id and {through: \"rrq_…\"}".into()));
+    }
+    let by = match (who, grant) {
+        (Some(axum::Extension(u)), None) => Some(aliases_of(&e, Some(&u)).await?),
+        (_, Some(axum::Extension(g))) => Some(vec![format!("token:{}", g.name)]),
+        (None, None) => None,
+    };
+    let requests = e.attach_requests(&id, &note, &body.through, by.as_deref()).await?;
+    Ok(Json(serde_json::json!({ "note": note, "requests": requests })))
 }
 
 /// Resolve a note left on the preview's page (its review's id): the page stops listing it.
@@ -818,17 +906,18 @@ async fn screenshot_link(AxState(e): S, Path(id): Path<String>, Query(q): Query<
             return Ok(None);
         }
         if let Some(n) = &note {
-            return Ok(e.store.note_crop(&id, n)?.map(|(png, _)| png));
+            return Ok(e.store.note_crop(&id, n)?.map(|c| (c.image, c.mime)));
         }
+        let png = |b: Option<Vec<u8>>| b.map(|b| (b, "image/png".to_string()));
         if variant.is_none() {
-            return Ok(e.store.screenshot(&id)?.map(|(_, png)| png));
+            return Ok(png(e.store.screenshot(&id)?.map(|(_, png)| png)));
         }
         let (Some(before), Some((_, after))) = (e.store.base_screenshot(&id, false, None)?, e.store.screenshot(&id)?) else { return Ok(None) };
-        Ok(crate::visual::diff(&before, &after))
+        Ok(png(crate::visual::diff(&before, &after)))
     })
     .await?;
-    match shot.filter(|png| !png.is_empty()) {
-        Some(png) => Ok(([(axum::http::header::CONTENT_TYPE, "image/png"), (axum::http::header::CACHE_CONTROL, "public, max-age=86400, immutable")], png).into_response()),
+    match shot.filter(|(b, _)| !b.is_empty()) {
+        Some((b, mime)) => Ok(([(axum::http::header::CONTENT_TYPE, mime), (axum::http::header::CACHE_CONTROL, "public, max-age=86400, immutable".to_string()), (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string())], b).into_response()),
         None => Ok((StatusCode::FORBIDDEN, "not a valid link").into_response()),
     }
 }
@@ -841,6 +930,21 @@ async fn sleep(AxState(e): S, Path(id): Path<String>) -> crate::Result<Json<Prev
 async fn wake(AxState(e): S, Path(id): Path<String>) -> crate::Result<Json<Preview>> {
     check_id(&id)?;
     e.wake(&id).await.map(Json)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct StartPushBody {
+    /// Which service's push at the revision, when several went at it.
+    service: Option<String>,
+}
+
+/// `POST …/pushes/{revision}/start`: an earlier push it no longer keeps, kept again (its link
+/// starts it on the next request), as its own 410 page's "Start this push again" does.
+async fn start_push(AxState(e): S, Path((id, revision)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, b: Bytes) -> crate::Result<Json<Preview>> {
+    check_id(&id)?;
+    let b: StartPushBody = body(&b)?;
+    e.start_push(&id, &revision, b.service.as_deref(), &asker(who, grant)).await.map(Json)
 }
 
 #[derive(Deserialize, Default)]
@@ -1463,7 +1567,8 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
     }
     for (scope, name, reference) in crate::settings::references(&new).into_iter().filter(|r| !before.contains(r)) {
         let (env, folder) = place(&reference).map_err(|err| Error::BadRequest(format!("{scope}: {name}: {err}")))?;
-        if env == *base {
+        // A sign-in's body's reference is read as its writer at every replay, the base's too.
+        if env == *base && scope != crate::settings::REPLAY_LOGIN_SCOPE {
             continue;
         }
         if !may_reveal(&env, &folder) {
@@ -1484,7 +1589,7 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
         e.store.set_rules_maker(&project, Some(by.as_str()).filter(|b| *b != "operator"))?;
         // Every preview of the project converges on the new rules (modes, masks, variables,
         // access): nothing waits for its next push.
-        reconverge(e, &project)?;
+        e.reconverge(&project)?;
         Ok(s)
     })
     .await?;
@@ -1509,7 +1614,7 @@ async fn rotate_bypass(AxState(e): S, Path(project): Path<String>) -> crate::Res
         e.workspace_project(&project)?;
         let (secret, at) = e.store.rotate_bypass(&project)?;
         // Services that check access themselves (roll apps) get the new secret's hash.
-        reconverge(e, &project)?;
+        e.reconverge(&project)?;
         Ok(json!({ "enabled": true, "created_at": at, "header": crate::runtime::BYPASS_HEADER, "secret": secret }))
     })
     .await?;
@@ -1523,7 +1628,7 @@ async fn delete_bypass(AxState(e): S, Path(project): Path<String>) -> crate::Res
     blocking(e.clone(), move |e| {
         e.workspace_project(&project)?;
         e.store.delete_bypass(&project)?;
-        reconverge(e, &project)
+        e.reconverge(&project)
     })
     .await?;
     e.kick();
@@ -1576,16 +1681,6 @@ async fn run_hook(AxState(e): S, Path(secret): Path<String>, req: axum::extract:
     let from = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string());
     let (rebuilt, coalesced) = blocking(e, move |e| e.run_hook(&secret, from.as_deref())).await?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "rebuilt": rebuilt, "coalesced": coalesced }))).into_response())
-}
-
-/// Ask every live preview of `project` to converge again.
-fn reconverge(e: &Engine, project: &str) -> crate::Result<()> {
-    for r in e.store.rows(Some(project))? {
-        if r.desired == crate::Desired::Active {
-            e.store.update(&r.id, |row| row.next_at = 0)?;
-        }
-    }
-    Ok(())
 }
 
 async fn usage(AxState(e): S, Path(project): Path<String>) -> crate::Result<Json<Value>> {

@@ -28,13 +28,18 @@ impl EnvSource for Engine {
             None => (service, None),
         };
         let svc = services.iter().find(|x| x.name == name).ok_or_else(|| anyhow::anyhow!("no service {name}"))?;
+        // Main's code on a copy of the preview's data (`web@main`), or the preview's own on a copy
+        // for a change's replayed writes (`web@replay-<change's preview>`): what it runs and the
+        // copy's variables, only while they run.
+        let replay = earlier.is_some_and(|t| t.starts_with("replay-"));
         let main_run = match earlier {
-            Some("main") => Some(self.main_runs.lock().get(&(preview.to_string(), name.to_string())).cloned().ok_or_else(|| anyhow::anyhow!("main's code isn't running on this preview's data now"))?),
+            Some(tag) if crate::on_a_copy(tag) => Some(self.main_runs.lock().get(&(preview.to_string(), service.to_string())).cloned().ok_or_else(|| anyhow::anyhow!("nothing runs on a copy of this preview's data now"))?),
             _ => None,
         };
         let (rev, host, url) = match earlier {
-            // Main's revision on a copy of the preview's data (main_on_change.rs), trusted only.
-            Some("main") if r.trusted => {
+            // Main's revision, or the preview's own, on a copy of its data (main_on_change.rs,
+            // replay.rs), trusted only.
+            Some(tag) if crate::on_a_copy(tag) && r.trusted => {
                 let host = self.store.service_host(preview, service)?.ok_or_else(|| anyhow::anyhow!("no service {name}"))?;
                 (main_run.as_ref().map(|(rev, _)| rev.clone()).unwrap_or_default(), host, svc.url.clone())
             }
@@ -94,10 +99,11 @@ impl EnvSource for Engine {
         for (k, v) in secrets.into_iter().chain(own).chain(branches) {
             set(&mut env, &k, v);
         }
-        if s.mail == crate::settings::MailRule::Catch {
+        if s.mail == crate::settings::MailRule::Catch || replay {
             self.catch_mail(&r.id, &mut env)?;
         }
         if s.traces
+            && !replay
             && let Some(vars) = self.otlp_vars(&r.id, service)?
         {
             // Its token is a credential (its traces' only lock): out of what the preview shows.
@@ -115,7 +121,8 @@ impl EnvSource for Engine {
         }
         set(&mut env, "ROLL_PREVIEW", r.id.clone());
         set(&mut env, "ROLL_PREVIEW_URL", url);
-        for other in &services {
+        // A replayed write never reaches a service on the real branches through roll's URLs.
+        for other in services.iter().filter(|_| !replay) {
             set(&mut env, &format!("ROLL_PREVIEW_URL_{}", env_suffix(&other.name)), other.url.clone());
         }
         set(&mut env, "PORT", spec.port.to_string());
@@ -148,9 +155,11 @@ impl EnvSource for Engine {
             webhooks: Vec::new(),
             // The runtime's proxy adds the button per request (`runtime::Tagger`).
             feedback: false,
-            egress: s.egress_for(r.trusted),
-            egress_hosts: s.egress_hosts.clone(),
-            crons: s.crons,
+            // A replayed write sends nothing outside roll twice (a payment, a webhook), and runs no
+            // schedule.
+            egress: if replay { crate::settings::EgressRule::Roll } else { s.egress_for(r.trusted) },
+            egress_hosts: if replay { Vec::new() } else { s.egress_hosts.clone() },
+            crons: s.crons && !replay,
             maker: None,
             rebuild: None,
             traces: s.traces,
@@ -184,11 +193,7 @@ impl Engine {
     pub(super) async fn login_for(&self, r: &Row, rule: &crate::settings::LoginRule) -> anyhow::Result<crate::ports::Login> {
         let mut steps = rule.steps.clone();
         if !rule.names().is_empty() {
-            let s = self.store.settings(&r.project_id)?;
-            let untrusted = !(s.secrets.allow_production && r.trusted);
-            let (secrets, _, _) = self.resolve_secrets(r, untrusted, false, "login").await?;
-            let own = project_env(&s, r.branch.as_deref()).into_iter().chain(self.store.vars(&r.id)?).filter(|(_, v)| !crate::settings::is_reference(v));
-            let vars: std::collections::HashMap<String, String> = secrets.into_iter().chain(own).collect();
+            let vars = self.login_vars(r).await?;
             let mut used = Vec::new();
             for st in &mut steps {
                 if let crate::settings::Step::Type(_, text) = st
@@ -202,6 +207,54 @@ impl Engine {
             self.add_masks(&r.id, used);
         }
         Ok(crate::ports::Login { page: rule.page.clone(), steps })
+    }
+
+    /// What a sign-in's `$NAME`s are read from: the preview's own environment, as a start of
+    /// its would get it.
+    async fn login_vars(&self, r: &Row) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        let s = self.store.settings(&r.project_id)?;
+        let untrusted = !(s.secrets.allow_production && r.trusted);
+        let (secrets, _, _) = self.resolve_secrets(r, untrusted, false, "login").await?;
+        let own = project_env(&s, r.branch.as_deref()).into_iter().chain(self.store.vars(&r.id)?).filter(|(_, v)| !crate::settings::is_reference(v));
+        Ok(secrets.into_iter().chain(own).collect())
+    }
+
+    /// `replay_login`'s body for `r`'s run, its `$NAME`s from `r`'s own environment (never the
+    /// other side's) and its references read by roll secrets as whoever wrote each, each masked
+    /// wherever the preview's words are kept. A fork's preview signs in with nothing.
+    pub(super) async fn replay_login_body(&self, r: &Row, rule: &crate::settings::ReplayLogin) -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(r.trusted, "a fork's preview signs in with nothing (its code would get what's sent)");
+        let vars = self.login_vars(r).await?;
+        let read = self.replay_login_refs(r, rule.body.references()).await?;
+        let (body, used) = rule.body_with(|name| vars.get(name).cloned(), |at| read.get(at).cloned()).map_err(|why| anyhow::anyhow!("replay_login's {why}"))?;
+        self.add_masks(&r.id, used);
+        Ok(body)
+    }
+
+    /// A sign-in's body's references (`(JSON pointer, reference)`), each read now as whoever
+    /// wrote it into the rules may (roll secrets' check and read in one: a writer who can no
+    /// longer sign in, lost the project or its reveal, or a key made sensitive since, fails the
+    /// sign-in with the reason). Held for this request only.
+    async fn replay_login_refs(&self, r: &Row, refs: Vec<(String, String)>) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        if refs.is_empty() {
+            return Ok(Default::default());
+        }
+        let Some(reveal) = self.reveal.get().cloned() else { anyhow::bail!("roll:// references need roll secrets on this node") };
+        let s = self.store.settings(&r.project_id)?;
+        let untrusted = !(s.secrets.allow_production && r.trusted);
+        let writers = self.store.env_ref_writers(&r.project_id)?;
+        let (project, repo) = (r.project_id.clone(), r.repo.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut read = std::collections::HashMap::new();
+            for (at, reference) in refs {
+                let by = writers.iter().find(|(scope, name, kept, _)| scope == crate::settings::REPLAY_LOGIN_SCOPE && *name == at && *kept == reference).map(|(_, _, _, by)| by);
+                let by = by.ok_or_else(|| anyhow::anyhow!("replay_login's reference at {at} has no writer kept: save the rules again"))?;
+                let value = reveal.read(&project, crate::canvas_resource(&repo), untrusted, &reference, by).map_err(|why| anyhow::anyhow!("replay_login's reference at {at}: {why}"))?;
+                read.insert(at, value);
+            }
+            Ok(read)
+        })
+        .await?
     }
 
     /// The runtime saw a service start, stop or fail: keep the preview's state truthful.

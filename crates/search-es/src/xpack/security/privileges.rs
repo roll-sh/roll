@@ -289,12 +289,16 @@ pub fn action_of(api: &str) -> (Scope, String) {
         "eql.search" => Some((Index, "indices:data/read/eql")),
         "graph.explore" => Some((Index, "indices:data/read/xpack/graph/explore")),
         "esql.query" | "esql.async_query" => Some((Any, "indices:data/read/esql")),
+        // roll's chat (`crate::xpack::chat`): an answer reads through its search, run as the
+        // caller; managing profiles checks its cluster privileges in the handler.
+        "roll.chat.answer" | "roll.chat.completions" | "roll.chat.models" => Some((Any, "indices:data/read/roll/chat")),
+        "roll.chat.put_profile" | "roll.chat.get_profile" | "roll.chat.delete_profile" => Some((Any, "cluster:admin/roll/chat/profile")),
         // roll's A/B tests (`crate::xpack::entsearch::experiments`): promoting a variant writes
         // the search application, as its `PUT` does.
         "roll.search_application.promote_experiment" => Some((Cluster, "cluster:admin/xpack/application/search_application/put")),
         // OTLP's intake (`crate::otlp`) writes through one `_bulk` as its client: each target
         // data stream is authorized there, as any write's.
-        "roll.otlp.logs" | "roll.otlp.traces" => Some((Any, "indices:data/write/bulk")),
+        "roll.otlp.logs" | "roll.otlp.traces" | "roll.otlp.metrics" => Some((Any, "indices:data/write/bulk")),
         "sql.query" | "sql.translate" => Some((Any, "indices:data/read/sql")),
         "index" | "create" => Some((Index, "indices:data/write/index")),
         "update" => Some((Index, "indices:data/write/update")),
@@ -372,6 +376,25 @@ pub fn action_of(api: &str) -> (Scope, String) {
         "knn.warmup" => Some((Cluster, "cluster:admin/knn_warmup_action")),
         "knn.clear_cache" => Some((Cluster, "cluster:admin/knn_clear_cache_action")),
         "ppl" | "ppl.explain" => Some((Cluster, "cluster:admin/opensearch/ppl")),
+        // ML Commons' transport actions (`MLCreateConnectorAction.NAME`, ...).
+        "ml.create_connector" => Some((Cluster, "cluster:admin/opensearch/ml/create_connector")),
+        "ml.get_connector" => Some((Cluster, "cluster:admin/opensearch/ml/connectors/get")),
+        "ml.update_connector" => Some((Cluster, "cluster:admin/opensearch/ml/connectors/update")),
+        "ml.delete_connector" => Some((Cluster, "cluster:admin/opensearch/ml/connectors/delete")),
+        "ml.search_connectors" => Some((Cluster, "cluster:admin/opensearch/ml/connectors/search")),
+        "ml.register_model_group" => Some((Cluster, "cluster:admin/opensearch/ml/register_model_group")),
+        "ml.get_model_group" => Some((Cluster, "cluster:admin/opensearch/ml/model_groups/get")),
+        "ml.update_model_group" => Some((Cluster, "cluster:admin/opensearch/ml/update_model_group")),
+        "ml.delete_model_group" => Some((Cluster, "cluster:admin/opensearch/ml/model_groups/delete")),
+        "ml.search_model_groups" => Some((Cluster, "cluster:admin/opensearch/ml/model_groups/search")),
+        "ml.register_model" => Some((Cluster, "cluster:admin/opensearch/ml/register_model")),
+        "ml.get_model" => Some((Cluster, "cluster:admin/opensearch/ml/models/get")),
+        "ml.delete_model" => Some((Cluster, "cluster:admin/opensearch/ml/models/delete")),
+        "ml.search_models" => Some((Cluster, "cluster:admin/opensearch/ml/models/search")),
+        "ml.deploy_model" => Some((Cluster, "cluster:admin/opensearch/ml/deploy_model")),
+        "ml.undeploy_model" => Some((Cluster, "cluster:admin/opensearch/ml/undeploy_models")),
+        "ml.predict" => Some((Cluster, "cluster:admin/opensearch/ml/predict")),
+        "ml.get_task" => Some((Cluster, "cluster:admin/opensearch/ml/tasks/get")),
         "security.get_token" | "security.invalidate_token" => Some((Cluster, "cluster:admin/xpack/security/token/manage")),
         _ => None,
     };

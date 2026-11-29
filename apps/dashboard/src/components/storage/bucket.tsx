@@ -41,7 +41,7 @@ const href = (name: string) => `/dashboard/storage/${encodeURIComponent(name)}`;
 /** Placeholder while the route's params resolve. */
 export function StorageBucketLoading() {
   return (
-    <AppShell crumb="storage">
+    <AppShell crumb="Storage">
       <Connecting />
     </AppShell>
   );
@@ -60,13 +60,14 @@ export function StorageBucket({ name }: { name: string }) {
   const crumb = (
     <>
       <Link href="/dashboard/storage" className="text-muted hover:text-fg">
-        storage
+        Storage
       </Link>{" "}
       <span className="text-subtle">/</span> <span className="font-mono">{name}</span>
     </>
   );
 
-  if (offline) {
+  // Once it has loaded, the page keeps its data while rolld is away (the shell says so).
+  if (offline && !buckets) {
     return (
       <AppShell crumb={crumb}>
         <Offline />
@@ -258,9 +259,7 @@ function TrashTab({ bucket, onRestored }: { bucket: Bucket; onRestored: () => vo
           </button>
         </div>
         {entries === null ? (
-          <p className="px-5 py-6 text-[13px] text-subtle">
-            <span className="shimmer">Loading…</span>
-          </p>
+          <div className="px-5 py-6 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
         ) : entries.length === 0 ? (
           <p className="px-5 py-10 text-center text-[13px] text-muted">
             {prefix ? "Nothing deleted under that prefix." : "Nothing deleted recently."}

@@ -344,6 +344,7 @@ dependencies = [
  "roll-workspace",
  "rustls-native-certs",
  "s3-image",
+ "s3-proto",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3780,6 +3781,7 @@ version = "0.26.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "12b92608f679a6fa515dd1d15c1ff89443026e391200a2c840c7afcba482893d"
 dependencies = [
+ "bitflags",
  "data-encoding",
  "idna",
  "ipnet",
@@ -3788,7 +3790,9 @@ dependencies = [
  "prefix-trie",
  "rand 0.10.3",
  "ring",
+ "rustls-pki-types",
  "thiserror 2.0.21",
+ "time",
  "tinyvec",
  "tracing",
  "url",
@@ -7475,6 +7479,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "roll-debug-scan"
+version = "0.1.0"
+
+[[package]]
+name = "roll-dns-update"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hickory-proto",
+ "tokio",
+]
+
+[[package]]
 name = "roll-edge"
 version = "0.1.0"
 dependencies = [
@@ -7500,6 +7517,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "ring",
+ "roll-dns-update",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7583,8 +7601,11 @@ dependencies = [
  "futures",
  "http-body-util",
  "percent-encoding",
+ "reqwest",
  "roll-access",
  "roll-auth",
+ "roll-net",
+ "roll-secrets-ref",
  "roll-workspace",
  "serde_json",
  "sha2 0.10.9",
@@ -7640,6 +7661,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-intercept",
+ "roll-secrets-ref",
  "roll-workspace",
  "serde",
  "serde_json",
@@ -7657,14 +7679,17 @@ name = "roll-secrets"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "anyhow",
  "axum",
  "base64 0.22.1",
  "bytes",
+ "chrono",
  "code-sql",
  "curve25519-dalek",
  "der",
  "ed25519-dalek",
  "getrandom 0.4.3",
+ "hickory-proto",
  "hkdf",
  "hmac 0.12.1",
  "http-body-util",
@@ -7676,14 +7701,18 @@ dependencies = [
  "regex",
  "ring",
  "roll-auth",
+ "roll-debug-scan",
+ "roll-dns-update",
  "roll-keyshares",
  "roll-oidc",
  "roll-secrets-chain",
  "roll-secrets-ref",
  "roll-workspace",
  "rsa",
+ "rusqlite",
  "rustls-pki-types",
  "rustls-webpki 0.103.15",
+ "s3-proto",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7817,6 +7846,7 @@ dependencies = [
  "roll-accounts",
  "roll-auth",
  "roll-cluster",
+ "roll-dns-update",
  "roll-edge",
  "roll-gateway",
  "roll-intercept",
@@ -8610,6 +8640,7 @@ dependencies = [
  "bytes",
  "chrono",
  "chrono-tz",
+ "comrak",
  "crc32fast",
  "encoding_rs",
  "flate2",

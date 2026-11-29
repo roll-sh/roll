@@ -29,6 +29,7 @@ pub mod review;
 mod service;
 pub mod settings;
 pub mod streams;
+pub mod trackers;
 pub mod webhooks;
 
 pub use ext::{Asker, CredentialValue, FoundLeak, GrantReach, PreviewBackend, PushScan, Refused, Reread, Revealed, Runner, SecretEnv, SecretsAsker, StoreCredential, StoreTarget, StoredCredential};
@@ -540,6 +541,8 @@ pub struct Code {
     pub(crate) chat: std::sync::OnceLock<Arc<chatops::Chat>>,
     /// Linear: roll's app config and the integration's state here.
     pub linear: agents::linear::Linear,
+    /// What the trackers said of preview notes' issues on this node ([`trackers`]).
+    pub(crate) trackers: trackers::Trackers,
     /// The router the agents relay calls on a caller's behalf, when the host gives one: rolld's
     /// whole API behind its gate, so a scoped token's relayed requests are decided like its own.
     pub(crate) relay_api: Arc<std::sync::OnceLock<axum::Router>>,
@@ -547,6 +550,10 @@ pub struct Code {
     pub(crate) access_decider: std::sync::OnceLock<chatops::access::AccessDecider>,
     /// Where leaked roll tokens go (rolld: roll's access service), once set.
     pub(crate) leak_handler: std::sync::OnceLock<leaks::LeakHandler>,
+    /// Where presses on other products' cards go, by product (rolld: roll apps).
+    pub(crate) product_pressers: parking_lot::RwLock<std::collections::HashMap<String, chatops::product::ProductPresser>>,
+    /// roll's accounts, for linking chat identities (rolld), once set.
+    pub(crate) chat_accounts: std::sync::OnceLock<chatops::product::ChatAccounts>,
 }
 
 /// The databases a [`Code`] runs on: code-store's, code-control's, and the cluster's tables
@@ -628,6 +635,8 @@ impl Code {
             relay_api: Default::default(),
             access_decider: Default::default(),
             leak_handler: Default::default(),
+            product_pressers: Default::default(),
+            chat_accounts: Default::default(),
             languages: Cache::new(1024),
             contributors: Cache::new(1024),
             last_changes: Cache::new(4096),
@@ -662,6 +671,7 @@ impl Code {
             automations: agents::automations::Automations::default(),
             chat: std::sync::OnceLock::new(),
             linear: agents::linear::Linear::default(),
+            trackers: trackers::Trackers::default(),
         });
         chatops::ensure_schema(&code);
         code.clean_worktrees();

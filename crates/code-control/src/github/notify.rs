@@ -8,6 +8,8 @@ use super::{Hub, Link, link_of, mark, set_mark};
 use crate::model::{Change, ChangeState, Check, CheckStatus, Preview, PreviewState, RepoRow, WorkItem, WorkState};
 use crate::{Code, Result};
 use code_github::model::{CheckAction, CheckConclusion, CheckOutput, CheckRunRequest, CheckStatus as GhStatus};
+use code_sql::Value as SqlValue;
+use std::collections::{BTreeSet, HashMap};
 
 fn connected(code: &Code, repo_id: &str) -> Option<(RepoRow, Link)> {
     let r = code.db.repo_by_id(repo_id).ok()??;
@@ -60,10 +62,82 @@ impl Code {
         let gh = |e: code_github::Error| crate::Error::Internal(e.into());
         let issue = hub.client.create_issue(l.installation_id, &l.owner, &l.repo, title, body, labels).await.map_err(gh)?;
         let draft = super::sync::issue_draft(&hub, &issue);
-        super::sync::upsert_issue(self, r, &draft)?;
+        super::sync::upsert_issue(self, r, &draft, false)?;
         let number = self.db.work_by_source(&r.id, &draft.external_id)?.map_or(issue.number, |w| w.number);
         let url = issue.html_url.unwrap_or_else(|| format!("{}/{}/issues/{}", hub.config.web_base, l.full_name(), issue.number));
         Ok(Some((number, url)))
+    }
+
+    /// What closed work item `number` of the repo, when someone who speaks for the team did:
+    /// done or closed in roll (a fix that landed, a writer), its GitHub issue (one roll's App
+    /// opened) closed by someone GitHub says can push, or its Linear issue (one roll made in the
+    /// owner's workspace) completed or cancelled there, as Linear's signed webhook said. `None` while it's open, and for a close
+    /// GitHub can't vouch for. roll previews resolves a note made this item by it (docs/previews.md).
+    pub fn work_closed_by_team(&self, repo_id: &str, number: u64) -> Result<Option<String>> {
+        Ok(self.works_closed(&[(repo_id.to_string(), number)])?.pop().flatten())
+    }
+
+    /// [`Code::work_closed_by_team`] for the work items of many changes' repos at once
+    /// (`(change, number)`, answered in that order; a change that's gone is `None`): three reads
+    /// for each 200 of them, whatever repos they're in. roll previews' pass asks for every note's
+    /// item this way.
+    pub fn works_closed_by_team(&self, items: &[(String, u64)]) -> Result<Vec<Option<String>>> {
+        let mut repos: HashMap<String, String> = HashMap::new();
+        for chunk in items.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let ids: Vec<&str> = chunk.iter().map(|(change, _)| change.as_str()).collect();
+            repos.extend(self.db.sql().query(&format!("SELECT id, repo_id FROM changes WHERE id IN ({marks})"), ids, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?);
+        }
+        let known: Vec<(String, u64)> = items.iter().filter_map(|(change, number)| Some((repos.get(change)?.clone(), *number))).collect();
+        let mut closed = self.works_closed(&known)?.into_iter();
+        Ok(items.iter().map(|(change, _)| repos.get(change).and_then(|_| closed.next().flatten())).collect())
+    }
+
+    /// What closed each `(repo, number)`, in that order ([`Code::work_closed_by_team`]'s rule).
+    /// Only items done or closed are read, so no lease is expired on the way: a claim that ran
+    /// out is open either way.
+    fn works_closed(&self, items: &[(String, u64)]) -> Result<Vec<Option<String>>> {
+        // (repo, number) → the finished item's id and where it came from.
+        let mut finished: HashMap<(String, u64), (String, String)> = HashMap::new();
+        for chunk in items.chunks(200) {
+            let repos: BTreeSet<&str> = chunk.iter().map(|(repo, _)| repo.as_str()).collect();
+            let numbers: BTreeSet<u64> = chunk.iter().map(|(_, number)| *number).collect();
+            let marks = |n: usize| vec!["?"; n].join(", ");
+            let sql = format!("SELECT repo_id, number, id, source FROM work_items WHERE state IN ('done', 'closed') AND repo_id IN ({}) AND number IN ({})", marks(repos.len()), marks(numbers.len()));
+            let args: Vec<SqlValue> = repos.iter().map(|r| SqlValue::Text(r.to_string())).chain(numbers.iter().map(|n| SqlValue::Int(*n as i64))).collect();
+            let rows = self.db.sql().query(&sql, args, |r| Ok(((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64), (r.get::<_, String>(2)?, r.get::<_, String>(3)?))))?;
+            finished.extend(rows);
+        }
+        // Who closed the ones that are GitHub issues.
+        let keys: Vec<String> = finished.values().filter(|(_, source)| source.starts_with("github#")).map(|(id, _)| format!("issue-closed:{id}")).collect();
+        let mut closers: HashMap<String, String> = HashMap::new();
+        for chunk in keys.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            closers.extend(self.db.sql().query(&format!("SELECT key, value FROM github_marks WHERE key IN ({marks})"), chunk, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?);
+        }
+        // Which Linear said were done (a note's issue roll made there, kept by Linear's id).
+        let linear: Vec<&str> = finished.values().filter(|(_, source)| source.starts_with("linear#")).map(|(id, _)| id.as_str()).collect();
+        let mut in_linear: HashMap<String, String> = HashMap::new();
+        for chunk in linear.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            in_linear.extend(self.db.sql().query(&format!("SELECT work_id, key FROM note_issues WHERE tracker = 'linear' AND closed_at IS NOT NULL AND work_id IN ({marks})"), chunk, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?);
+        }
+        Ok(items
+            .iter()
+            .map(|(repo, number)| {
+                let (id, source) = finished.get(&(repo.clone(), *number))?;
+                if let Some(key) = in_linear.get(id) {
+                    return Some(format!("Linear issue {key}"));
+                }
+                let Some(issue) = source.strip_prefix("github#") else { return Some(format!("work item #{number}")) };
+                match closers.get(&format!("issue-closed:{id}")).map(String::as_str) {
+                    Some("github") => None,
+                    Some(super::CLOSED_BY_WRITER) => Some(format!("GitHub issue #{issue}")),
+                    // Finished in roll (GitHub hears it from roll).
+                    _ => Some(format!("work item #{number}")),
+                }
+            })
+            .collect())
     }
 }
 

@@ -452,6 +452,7 @@ impl RollResources {
             LinkKind::Bucket => Box::new(data::Bucket(api)),
             LinkKind::Stream => Box::new(data::Stream(api)),
             LinkKind::Queue => Box::new(data::Queue(api)),
+            LinkKind::Search => Box::new(data::Search(api)),
             _ => return None,
         })
     }
@@ -1060,6 +1061,68 @@ impl apps_control::integrations::Mailbox for AccountsMail {
     }
 }
 
+/// roll apps' cards in chat (docs/apps/README.md, "Answering from Slack or Discord"): roll code's
+/// chat installs post them, and whoever binds one to a project administers it (the operator, or
+/// the person whose roll code owner connected it).
+pub struct CodeChat {
+    pub code: Arc<code_control::Code>,
+    pub accounts: Arc<roll_accounts::Accounts>,
+}
+
+fn product_card(c: &apps_control::integrations::ChatCard) -> code_control::chatops::product::ProductCard {
+    code_control::chatops::product::ProductCard {
+        product: "apps".into(),
+        title: c.title.clone(),
+        detail: c.detail.clone(),
+        buttons: c.buttons.iter().map(|b| code_control::chatops::product::ProductButton { label: b.label.clone(), value: b.value.clone(), danger: b.danger, primary: b.primary }).collect(),
+        decided: c.decided.clone(),
+    }
+}
+
+fn chat_error(f: code_control::chatops::product::PressFailure) -> apps_control::integrations::ChatError {
+    apps_control::integrations::ChatError { transient: f.transient, message: f.message }
+}
+
+#[async_trait::async_trait]
+impl apps_control::integrations::ChatOps for CodeChat {
+    async fn install(&self, install: &str, by: &apps_control::integrations::ChatBinder) -> anyhow::Result<Option<apps_control::integrations::ChatInstall>> {
+        let Some(i) = self.code.chat_install(install).map_err(anyhow::Error::msg)? else { return Ok(None) };
+        let theirs = match by {
+            apps_control::integrations::ChatBinder::Operator => true,
+            apps_control::integrations::ChatBinder::Person(user) => {
+                let (accounts, user) = (self.accounts.clone(), user.clone());
+                tokio::task::spawn_blocking(move || accounts.code_owner_id(&user)).await??.as_deref() == Some(i.owner.as_str())
+            }
+        };
+        Ok(theirs.then(|| apps_control::integrations::ChatInstall { platform: i.platform.to_string(), team: i.team }))
+    }
+
+    async fn post(&self, install: &str, channel: &str, card: &apps_control::integrations::ChatCard) -> Result<String, apps_control::integrations::ChatError> {
+        self.code.post_product_card(install, channel, &product_card(card)).await.map_err(chat_error)
+    }
+
+    async fn update(&self, install: &str, channel: &str, message: &str, card: &apps_control::integrations::ChatCard) -> Result<(), apps_control::integrations::ChatError> {
+        self.code.update_product_card(install, channel, message, &product_card(card)).await.map_err(chat_error)
+    }
+}
+
+/// roll apps and roll code's chat ops joined: apps posts its cards through roll code's installs,
+/// and presses on them come back to apps as the person who pressed.
+pub fn chat(apps: &Arc<apps_control::Apps>, code: &Arc<code_control::Code>, accounts: &Arc<roll_accounts::Accounts>) {
+    apps.set_chat(Arc::new(CodeChat { code: code.clone(), accounts: accounts.clone() }));
+    let apps = apps.clone();
+    code.on_product_press(
+        "apps",
+        Arc::new(move |p: code_control::chatops::product::ProductPress| {
+            let apps = apps.clone();
+            Box::pin(async move {
+                let press = apps_control::integrations::ChatPress { value: p.value, person: p.person, install: p.install, platform: p.platform.to_string(), user: p.user, mention: p.mention };
+                apps.chat_press(press).await.map_err(|e| code_control::chatops::product::PressFailure { transient: e.transient, message: e.message })
+            })
+        }),
+    );
+}
+
 /// Who may still open a sign-in-gated environment: an account that still signs in and may use
 /// roll apps, which rolld's gate gives admins today (a disabled or deleted one is a no at once).
 pub struct AccountsVisitors(pub Arc<roll_accounts::Accounts>);
@@ -1072,6 +1135,20 @@ impl apps_control::integrations::Visitors for AccountsVisitors {
     /// The login is one of the person's live (unexpired, not signed out, not revoked) sessions.
     fn session_live(&self, user: &str, session: &str) -> bool {
         self.0.sessions_of(user, "").is_ok_and(|all| all.iter().any(|s| s.id == session))
+    }
+}
+
+/// The tokens that name a service by its id, from roll-access (the one place tokens are decided):
+/// what holds a service's transfer to another owner, and what's revoked as one lands.
+pub struct AccessGrants(pub Arc<roll_access::Access>);
+
+impl apps_control::integrations::ServiceGrants for AccessGrants {
+    fn naming(&self, service: &str) -> anyhow::Result<Vec<String>> {
+        Ok(self.0.naming("apps", service)?.into_iter().map(|g| format!("{} ({})", roll_access::plain(&g.name), g.id)).collect())
+    }
+
+    fn revoke_naming(&self, service: &str, why: &str) -> anyhow::Result<usize> {
+        Ok(self.0.revoke_naming("apps", service, why)?.len())
     }
 }
 

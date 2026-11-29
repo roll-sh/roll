@@ -35,6 +35,7 @@
 
 pub mod credentials;
 pub mod lockdown;
+pub mod mcp;
 pub mod roles;
 pub mod scope;
 pub mod totp;
@@ -120,6 +121,34 @@ pub struct Operator;
 #[derive(Clone, Debug)]
 pub struct ActAs(pub Arc<str>);
 
+/// Something a person did where roll knows it was them without a session (a button they pressed
+/// in chat, their chat identity linked to their account by them): set only by roll's own code on a
+/// request it makes in process, never with an `Authorization` header or a cookie. The gate looks
+/// the person (`usr_…`) up as they are now and goes on exactly as their session would: what they
+/// may do signed in is what the request may do, and a person who can't sign in any more is
+/// refused. Their company's sign-in policy holds too ([`Sessions::acting_lacks`], and its
+/// allowed networks: such a request has no address, so a company that limits them takes none).
+#[derive(Clone, Debug)]
+pub struct ActAsPerson(pub Arc<str>);
+
+impl ActAsPerson {
+    /// How the person is named where a grant's id goes otherwise (a signed hop's acting slot,
+    /// `roll_cluster::Acting`, on the way to a resource's owner node): `person:usr_…`. No grant's
+    /// id starts so.
+    pub const HOP: &'static str = "person:";
+
+    /// The person as a signed hop's acting slot carries them.
+    pub fn hop(&self) -> String {
+        format!("{}{}", Self::HOP, self.0)
+    }
+
+    /// The person a signed hop's acting slot names; `None`: a grant's id (the gate acts for the
+    /// grant, [`ActAs`]), or nobody's.
+    pub fn from_hop(acting: &str) -> Option<ActAsPerson> {
+        acting.strip_prefix(Self::HOP).filter(|p| !p.is_empty()).map(|p| ActAsPerson(p.into()))
+    }
+}
+
 impl Operator {
     pub fn on(extensions: &axum::http::Extensions) -> bool {
         extensions.get::<Operator>().is_some()
@@ -164,6 +193,20 @@ impl Grant {
     }
 }
 
+/// In a request to a route that names none of its resource's indices but answers only what the
+/// grant reaches of it (the catalogue's `filters_index`; search's ES|QL): the indices the gate's
+/// decision reaches, as [`scope::Scope::indices_reaching`] says for the grant (and, for a person's
+/// own token, within their session). `None` in it: the whole resource. Absent: no grant (the
+/// operator's request).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexScope(pub Option<Vec<String>>);
+
+impl IndexScope {
+    pub fn on(extensions: &axum::http::Extensions) -> Option<&IndexScope> {
+        extensions.get::<IndexScope>()
+    }
+}
+
 /// In a request a person's own token made, beside its [`Grant`]: the person's session grant as it
 /// is now (docs/members.md, "Evaluation"). The token reaches only what both allow, so a product's
 /// second check asks both.
@@ -193,6 +236,39 @@ pub struct Reach(pub ReachFn);
 
 /// [`Reach`]'s decision: whether `action` is allowed on the resource `id`.
 pub type ReachFn = Arc<dyn Fn(&str, scope::Action) -> bool + Send + Sync>;
+
+/// In a grant's request about one resource: whether the same decision allows an action on that
+/// resource in another of its indices (search's clusters), for a second index one request reads.
+/// It is resolved as the route's own resource is, projects included. A grant's request without it
+/// reaches no other index. Its decision is a [`ReachFn`] of the index.
+#[derive(Clone)]
+pub struct OtherIndex(pub ReachFn);
+
+impl OtherIndex {
+    pub fn on(extensions: &axum::http::Extensions) -> Option<&OtherIndex> {
+        extensions.get::<OtherIndex>()
+    }
+
+    pub fn allows(&self, index: &str, action: scope::Action) -> bool {
+        (self.0)(index, action)
+    }
+
+    /// Whether a request may `action` index `index` of the route's resource as well: always
+    /// without a grant (the operator, an open daemon, a person on what they own), else only as
+    /// the gate's decision says.
+    pub fn reaches(extensions: &axum::http::Extensions, index: &str, action: scope::Action) -> bool {
+        match OtherIndex::on(extensions) {
+            Some(o) => o.allows(index, action),
+            None => Grant::on(extensions).is_none() && SessionGrant::on(extensions).is_none(),
+        }
+    }
+}
+
+impl fmt::Debug for OtherIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OtherIndex")
+    }
+}
 
 impl Reach {
     pub fn on(extensions: &axum::http::Extensions) -> Option<&Reach> {
@@ -387,6 +463,15 @@ pub trait Sessions: Send + Sync + 'static {
     /// account's own routes, to set it up. Nothing by default. Never cached.
     fn missing<'a>(&'a self, user: &'a str, session: &'a str) -> BoxFuture<'a, Result<Option<Missing>, String>> {
         let _ = (user, session);
+        Box::pin(async { Ok(None) })
+    }
+    /// What the company's sign-in policy holds against acting for `user` with no session of theirs
+    /// ([`ActAsPerson`]: a button they pressed in chat), where [`Sessions::missing`] has no session
+    /// to ask about: a required second factor they don't have, or a sign-in required to be
+    /// phishing-resistant (a passkey used in the session), which no such action is. Nothing by
+    /// default. Never cached.
+    fn acting_lacks<'a>(&'a self, user: &'a str) -> BoxFuture<'a, Result<Option<Missing>, String>> {
+        let _ = user;
         Box::pin(async { Ok(None) })
     }
     /// Whether `user`'s session may be used from `ip` (`None`: not known): a company's allowed
@@ -630,29 +715,50 @@ pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) 
     // A request with an `Authorization` header is judged by it alone: the cookie is ignored.
     let authorization = req.headers().contains_key(header::AUTHORIZATION);
     let mut signed_in = None;
+    // A person roll acts for (in process only: [`ActAsPerson`]) is who the request is, whatever
+    // cookie it carries; without accounts there's nobody to look up, and it's refused.
+    let acting = req.extensions().get::<ActAsPerson>().map(|a| a.0.clone()).filter(|_| !authorization);
+    if acting.is_some() && gate.sessions.is_none() {
+        return error(StatusCode::FORBIDDEN, "roll has no accounts here to act for a person with", "no_accounts");
+    }
     if !authorization
         && let Some(sessions) = &gate.sessions
-        && let Some(token) = cookie(req.headers(), sessions.cookie())
     {
-        let session = match sessions.resolve(token).await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "sessions: lookup failed");
-                return error(StatusCode::SERVICE_UNAVAILABLE, "sessions are unavailable; try again", "unavailable");
-            }
+        let session = match &acting {
+            Some(user) => match sessions.person(user).await {
+                Ok(Some(p)) => Some(Session::Full(p)),
+                Ok(None) => return error(StatusCode::FORBIDDEN, "this person can't sign in to roll any more", "person_gone"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "sessions: lookup failed");
+                    return error(StatusCode::SERVICE_UNAVAILABLE, "sessions are unavailable; try again", "unavailable");
+                }
+            },
+            None => match cookie(req.headers(), sessions.cookie()) {
+                Some(token) => {
+                    let session = match sessions.resolve(token).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "sessions: lookup failed");
+                            return error(StatusCode::SERVICE_UNAVAILABLE, "sessions are unavailable; try again", "unavailable");
+                        }
+                    };
+                    // A WebSocket upgrade is a GET, so the CSRF check below lets it by, and a session
+                    // cookie rides along from any page on the API's own site (`SameSite=Lax`): a preview
+                    // or an app served under the same domain could open a shell or a tunnel as the person.
+                    // A browser always sends its Origin on one, and a session's opens only from the
+                    // dashboard's (or the API's own); a token's (the CLIs') is judged by its token alone.
+                    if session.is_some() && is_upgrade(req.headers()) && !gate.origin_ok(req.headers(), true) {
+                        return error(StatusCode::FORBIDDEN, "a WebSocket with a roll session opens only from roll's dashboard", "origin");
+                    }
+                    if session.is_some() && !safe(req.method()) && !gate.csrf_ok(req.headers(), token) {
+                        return error(StatusCode::FORBIDDEN, "this request needs the X-Roll-CSRF header from GET /v1/accounts/session", "csrf");
+                    }
+                    session
+                }
+                None => None,
+            },
         };
         if let Some(session) = session {
-            // A WebSocket upgrade is a GET, so the CSRF check below lets it by, and a session
-            // cookie rides along from any page on the API's own site (`SameSite=Lax`): a preview
-            // or an app served under the same domain could open a shell or a tunnel as the person.
-            // A browser always sends its Origin on one, and a session's opens only from the
-            // dashboard's (or the API's own); a token's (the CLIs') is judged by its token alone.
-            if is_upgrade(req.headers()) && !gate.origin_ok(req.headers(), true) {
-                return error(StatusCode::FORBIDDEN, "a WebSocket with a roll session opens only from roll's dashboard", "origin");
-            }
-            if !safe(req.method()) && !gate.csrf_ok(req.headers(), token) {
-                return error(StatusCode::FORBIDDEN, "this request needs the X-Roll-CSRF header from GET /v1/accounts/session", "csrf");
-            }
             // A company's allowed networks (docs/accounts.md, "Allowed networks"): a session is
             // used only from them, whatever it reaches.
             let user = match &session {
@@ -672,7 +778,20 @@ pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) 
                 Session::Full(s) => {
                     // A company that requires a second factor, or a passkey sign-in: until this
                     // person has one, their session reaches only their account (where they get it).
-                    if !req.uri().path().starts_with("/v1/accounts") {
+                    // Acted for without a session ([`ActAsPerson`]), there's no sign-in to hold
+                    // the policy against: what it requires of the person themselves must be met,
+                    // and a sign-in it requires to be phishing-resistant isn't what this is.
+                    if let Some(user) = &acting {
+                        match sessions.acting_lacks(user).await {
+                            Ok(None) => {}
+                            Ok(Some(Missing::SecondFactor)) => return error(StatusCode::FORBIDDEN, "your company requires a second factor: set up an authenticator app or a passkey on your account page first", "second_factor_required"),
+                            Ok(Some(Missing::Passkey)) => return error(StatusCode::FORBIDDEN, "your company requires signing in with a passkey, which this isn't: do it signed in to roll", "passkey_required"),
+                            Err(e) => {
+                                tracing::warn!(error = %e, "sessions: second factor check failed");
+                                return error(StatusCode::SERVICE_UNAVAILABLE, "sessions are unavailable; try again", "unavailable");
+                            }
+                        }
+                    } else if !req.uri().path().starts_with("/v1/accounts") {
                         match sessions.missing(&s.user, &s.session).await {
                             Ok(None) => {}
                             Ok(Some(Missing::SecondFactor)) => return error(StatusCode::FORBIDDEN, "your company requires a second factor: set up an authenticator app or a passkey on your account page first", "second_factor_required"),
@@ -864,7 +983,7 @@ fn is_local(origin: &HeaderValue) -> bool {
 
 /// Response headers the dashboard may read besides the CORS-safelisted ones (with credentials
 /// allowed, `*` isn't an option).
-const EXPOSED: [&str; 9] = ["location", "retry-after", "www-authenticate", "content-disposition", "etag", "last-modified", "x-roll-changeset", "mcp-session-id", "x-request-id"];
+const EXPOSED: [&str; 10] = ["location", "retry-after", "www-authenticate", "content-disposition", "etag", "last-modified", "x-roll-changeset", "x-roll-next-after", "mcp-session-id", "x-request-id"];
 
 /// One CORS policy for every control-plane API: these origins, any method and request header,
 /// with credentials (the session cookie, docs/accounts.md).
@@ -886,96 +1005,109 @@ pub fn cors(origins: &Origins) -> CorsLayer {
 mod tests {
     use super::*;
 
-    /// An open gate answers only loopback names (a rebound name is refused), and takes writes
-    /// only from local pages.
+    /// A signed hop's acting slot names a grant or a person roll acts for (`person:usr_…`: a
+    /// press in chat sent on to a service's owner): the owner's gate takes each as what it is.
     #[test]
-    fn an_open_gate_answers_loopback_hosts_only() {
-        struct NoSessions;
-        impl Sessions for NoSessions {
-            fn cookie(&self) -> &str {
-                "roll_session"
-            }
-            fn resolve<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<Session>, String>> {
-                Box::pin(async { Ok(None) })
-            }
-        }
-        let gate = Gate::new(None, Vec::new());
-        gate.set_hosted(vec!["preview.localhost.".into()]);
-        let host = |h: &'static str| {
-            let mut m = HeaderMap::new();
-            m.insert(header::HOST, HeaderValue::from_static(h));
-            m
-        };
-        for (h, ok) in [
-            ("127.0.0.1:7070", true),
-            ("localhost", true),
-            ("[::1]:7070", true),
-            ("LOCALHOST:7070", true),
-            ("attacker.example:7070", false),
-            ("localhost.attacker.example", false),
-            ("127.0.0.1.nip.io:7070", false),
-            // Browsers resolve `*.localhost` to loopback themselves: no page can rebind one.
-            ("api.localhost:7070", true),
-            ("a.b.localhost", true),
-            ("localhost.attacker.example.localhost.evil", false),
-            ("evil.localhost:7070.attacker.example", false),
-            ("evil.localhost@attacker.example", false),
-            (".localhost", false),
-            // Others' pages (previews) are under the preview domain: never a loopback name.
-            ("chg-abc.preview.localhost:7070", false),
-            ("preview.localhost", false),
-            ("evil-preview.localhost", true),
-        ] {
-            assert_eq!(open_host_ok(&gate, &host(h), None), ok, "{h}");
-        }
-        // A name the operator opens it at (a proxy, tailscale serve), listed as a URL may be.
-        let named = Gate::with_sessions(None, Vec::new(), Arc::new(NoSessions), Origins::parse("https://roll.example.test/, http://box.example.test:80").unwrap(), "http://127.0.0.1:7070");
-        assert!(open_host_ok(&named, &host("roll.example.test"), None) && open_host_ok(&named, &host("box.example.test"), None));
-        assert!(!open_host_ok(&named, &host("roll.example.test:8443"), None));
-        assert!(open_host_ok(&gate, &HeaderMap::new(), None), "no Host: not a page's");
-        assert!(!open_host_ok(&gate, &HeaderMap::new(), Some("attacker.example")), "HTTP/2's authority counts");
-        // A page elsewhere is refused whatever it sends, a WebSocket upgrade (a GET) included.
-        let mut from = host("127.0.0.1:7070");
-        from.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
-        from.insert(header::ORIGIN, HeaderValue::from_static("http://attacker.example"));
-        assert!(!open_origin_ok(&gate, &from));
-        from.insert(header::ORIGIN, HeaderValue::from_static("http://localhost:3000"));
-        assert!(open_origin_ok(&gate, &from));
-        // A `*.localhost` page is any local server's (a preview's too): never a local origin.
-        for o in ["http://chg-abc.preview.localhost:7070", "http://api.localhost:7070"] {
-            from.insert(header::ORIGIN, HeaderValue::from_str(o).unwrap());
-            assert!(!open_origin_ok(&gate, &from), "{o}");
-        }
-        assert!(open_origin_ok(&gate, &host("127.0.0.1:7070")), "no Origin: a navigation, or not a browser");
+    fn a_hop_names_a_person_apart_from_a_grant() {
+        let ada = ActAsPerson("usr_ada".into());
+        assert_eq!(ada.hop(), "person:usr_ada");
+        assert_eq!(ActAsPerson::from_hop(&ada.hop()).map(|p| p.0.to_string()).as_deref(), Some("usr_ada"));
+        // A grant's id is the grant's; nobody is nobody (looked up as a grant, it isn't one).
+        assert!(ActAsPerson::from_hop("tok_0123456789abcdef").is_none());
+        assert!(ActAsPerson::from_hop("person:").is_none());
     }
 
-    /// The loopback default can't be met by a look-alike host, and the token never prints.
+    /// An open gate answers only loopback names (a rebound name is refused) and takes writes only from
+    /// local pages; the loopback default can't be met by a look-alike origin, and the token never prints.
     #[test]
-    fn local_origins_and_the_token() {
-        for (origin, ok) in [
-            ("http://localhost:3000", true),
-            ("http://127.0.0.1", true),
-            ("http://[::1]:5173", true),
-            ("http://localhost.evil.example", false),
-            ("http://localhost:3000.evil.example", false),
-            ("http://127.0.0.1@evil.example", false),
-        ] {
-            assert_eq!(is_local(&HeaderValue::from_static(origin)), ok, "{origin}");
+    fn an_open_gate_answers_local_pages_only_and_its_token_never_prints() {
+        {
+            // An open gate answers only loopback names (a rebound name is refused), and takes writes
+            // only from local pages.
+            struct NoSessions;
+            impl Sessions for NoSessions {
+                fn cookie(&self) -> &str {
+                    "roll_session"
+                }
+                fn resolve<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<Session>, String>> {
+                    Box::pin(async { Ok(None) })
+                }
+            }
+            let gate = Gate::new(None, Vec::new());
+            gate.set_hosted(vec!["preview.localhost.".into()]);
+            let host = |h: &'static str| {
+                let mut m = HeaderMap::new();
+                m.insert(header::HOST, HeaderValue::from_static(h));
+                m
+            };
+            for (h, ok) in [
+                ("127.0.0.1:7070", true),
+                ("localhost", true),
+                ("[::1]:7070", true),
+                ("LOCALHOST:7070", true),
+                ("attacker.example:7070", false),
+                ("localhost.attacker.example", false),
+                ("127.0.0.1.nip.io:7070", false),
+                // Browsers resolve `*.localhost` to loopback themselves: no page can rebind one.
+                ("api.localhost:7070", true),
+                ("a.b.localhost", true),
+                ("localhost.attacker.example.localhost.evil", false),
+                ("evil.localhost:7070.attacker.example", false),
+                ("evil.localhost@attacker.example", false),
+                (".localhost", false),
+                // Others' pages (previews) are under the preview domain: never a loopback name.
+                ("chg-abc.preview.localhost:7070", false),
+                ("preview.localhost", false),
+                ("evil-preview.localhost", true),
+            ] {
+                assert_eq!(open_host_ok(&gate, &host(h), None), ok, "{h}");
+            }
+            // A name the operator opens it at (a proxy, tailscale serve), listed as a URL may be.
+            let named = Gate::with_sessions(None, Vec::new(), Arc::new(NoSessions), Origins::parse("https://roll.example.test/, http://box.example.test:80").unwrap(), "http://127.0.0.1:7070");
+            assert!(open_host_ok(&named, &host("roll.example.test"), None) && open_host_ok(&named, &host("box.example.test"), None));
+            assert!(!open_host_ok(&named, &host("roll.example.test:8443"), None));
+            assert!(open_host_ok(&gate, &HeaderMap::new(), None), "no Host: not a page's");
+            assert!(!open_host_ok(&gate, &HeaderMap::new(), Some("attacker.example")), "HTTP/2's authority counts");
+            // A page elsewhere is refused whatever it sends, a WebSocket upgrade (a GET) included.
+            let mut from = host("127.0.0.1:7070");
+            from.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+            from.insert(header::ORIGIN, HeaderValue::from_static("http://attacker.example"));
+            assert!(!open_origin_ok(&gate, &from));
+            from.insert(header::ORIGIN, HeaderValue::from_static("http://localhost:3000"));
+            assert!(open_origin_ok(&gate, &from));
+            // A `*.localhost` page is any local server's (a preview's too): never a local origin.
+            for o in ["http://chg-abc.preview.localhost:7070", "http://api.localhost:7070"] {
+                from.insert(header::ORIGIN, HeaderValue::from_str(o).unwrap());
+                assert!(!open_origin_ok(&gate, &from), "{o}");
+            }
+            assert!(open_origin_ok(&gate, &host("127.0.0.1:7070")), "no Origin: a navigation, or not a browser");
         }
-        assert!(Origins::parse("https://roll.sh/path").is_err() && Origins::parse("*").is_err());
-        assert!(AdminToken::new("short").is_err());
-        let t = AdminToken::new("0123456789abcdef0123456789abcdef").unwrap();
-        assert!(t.matches("0123456789abcdef0123456789abcdef") && !t.matches("0123456789abcdef0123456789abcdeX"));
-        assert!(!format!("{t:?}").contains("0123"));
+        {
+            // The loopback default can't be met by a look-alike host, and the token never prints.
+            for (origin, ok) in [
+                ("http://localhost:3000", true),
+                ("http://127.0.0.1", true),
+                ("http://[::1]:5173", true),
+                ("http://localhost.evil.example", false),
+                ("http://localhost:3000.evil.example", false),
+                ("http://127.0.0.1@evil.example", false),
+            ] {
+                assert_eq!(is_local(&HeaderValue::from_static(origin)), ok, "{origin}");
+            }
+            assert!(Origins::parse("https://roll.sh/path").is_err() && Origins::parse("*").is_err());
+            assert!(AdminToken::new("short").is_err());
+            let t = AdminToken::new("0123456789abcdef0123456789abcdef").unwrap();
+            assert!(t.matches("0123456789abcdef0123456789abcdef") && !t.matches("0123456789abcdef0123456789abcdeX"));
+            assert!(!format!("{t:?}").contains("0123"));
+        }
+        {
+            let mut h = HeaderMap::new();
+            h.append(header::COOKIE, HeaderValue::from_static("a=1; roll_session=tok; b=2"));
+            assert_eq!(cookie(&h, "roll_session"), Some("tok"));
+            assert_eq!(cookie(&h, "roll"), None);
+            assert_eq!(origin_of("https://API.roll.sh/v1"), Some("https://api.roll.sh".into()));
+            assert_ne!(csrf_token("a"), csrf_token("b"));
+        }
     }
 
-    #[test]
-    fn cookies_and_origins() {
-        let mut h = HeaderMap::new();
-        h.append(header::COOKIE, HeaderValue::from_static("a=1; roll_session=tok; b=2"));
-        assert_eq!(cookie(&h, "roll_session"), Some("tok"));
-        assert_eq!(cookie(&h, "roll"), None);
-        assert_eq!(origin_of("https://API.roll.sh/v1"), Some("https://api.roll.sh".into()));
-        assert_ne!(csrf_token("a"), csrf_token("b"));
-    }
 }

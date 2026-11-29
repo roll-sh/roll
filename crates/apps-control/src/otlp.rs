@@ -96,13 +96,13 @@ fn clip(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-// ── protobuf ──
+// ── protobuf (pprof's reader too, `crate::pprof`) ──
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     b: &'a [u8],
 }
 
-enum Field<'a> {
+pub(crate) enum Field<'a> {
     Varint(u64),
     Fixed64(u64),
     Bytes(&'a [u8]),
@@ -110,7 +110,7 @@ enum Field<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn varint(&mut self) -> anyhow::Result<u64> {
+    pub(crate) fn varint(&mut self) -> anyhow::Result<u64> {
         let mut v = 0u64;
         for i in 0..10 {
             let (&byte, rest) = self.b.split_first().ok_or_else(|| anyhow::anyhow!("a varint runs off the end"))?;
@@ -123,6 +123,11 @@ impl<'a> Reader<'a> {
         anyhow::bail!("a varint over 10 bytes")
     }
 
+    /// Nothing left.
+    pub(crate) fn done(&self) -> bool {
+        self.b.is_empty()
+    }
+
     fn take(&mut self, n: usize) -> anyhow::Result<&'a [u8]> {
         anyhow::ensure!(n <= self.b.len(), "a field longer than what's left");
         let (a, rest) = self.b.split_at(n);
@@ -131,7 +136,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The next field (its number and value), none at the end.
-    fn next(&mut self) -> anyhow::Result<Option<(u64, Field<'a>)>> {
+    pub(crate) fn next(&mut self) -> anyhow::Result<Option<(u64, Field<'a>)>> {
         if self.b.is_empty() {
             return Ok(None);
         }
@@ -153,7 +158,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn fields(b: &[u8]) -> Reader<'_> {
+pub(crate) fn fields(b: &[u8]) -> Reader<'_> {
     Reader { b }
 }
 
@@ -573,10 +578,7 @@ mod tests {
         assert_eq!(s.attrs, vec![("http.route".to_string(), "/items".to_string())]);
         // A length past the end, or a 2 GiB claim in a few bytes, is refused, not allocated.
         assert!(from_protobuf(&[0x0a, 0xff, 0xff, 0xff, 0xff, 0x07]).is_err());
-    }
-
-    #[test]
-    fn protobuf_logs_and_metrics_read_as_roll_keeps_them() {
+        // Logs and metrics, read as roll keeps them.
         let body = field(1, 2, b"payment failed");
         let lr = [field(1, 1, &7u64.to_le_bytes()), field(2, 0, &[17]), field(5, 2, &body), field(6, 2, &kv("order", "42")), field(9, 2, &[0xab; 16]), field(10, 2, &[0xcd; 8])].concat();
         let rl = [field(1, 2, &field(1, 2, &kv("service.name", "api"))), field(2, 2, &field(2, 2, &lr))].concat();
@@ -591,10 +593,7 @@ mod tests {
         let points = metrics_from_protobuf(&field(1, 2, &rm)).unwrap();
         assert_eq!((points[0].name.as_str(), points[0].value, points[0].counter, points[0].attrs.clone()), ("requests", 12.0, true, vec![("route".to_string(), "/".to_string())]));
         assert_eq!((points[1].kind.as_str(), points[1].unit.as_str(), points[1].value, points[1].count), ("histogram", "s", 1.5, Some(3)));
-    }
-
-    #[test]
-    fn a_json_request_reads_as_its_spans() {
+        // JSON, too.
         let v = serde_json::json!({ "resourceSpans": [{ "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "web" } }] },
             "scopeSpans": [{ "spans": [{ "traceId": "AB".repeat(16), "spanId": "cd".repeat(8), "parentSpanId": "", "name": "render", "startTimeUnixNano": "10", "endTimeUnixNano": 30, "attributes": [{ "key": "n", "value": { "intValue": "3" } }] }] }] }] });
         let spans = from_json(&v).unwrap();

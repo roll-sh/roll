@@ -90,8 +90,8 @@ export type SchemaState = ReturnType<typeof useSchema>;
 /** Placeholder while the route's params resolve. */
 export function NosqlDatabaseLoading() {
   return (
-    <AppShell crumb="nosql">
-      <Connecting />
+    <AppShell crumb="NoSQL">
+      <Connecting shape="detail" />
     </AppShell>
   );
 }
@@ -118,13 +118,14 @@ export function NosqlDatabase({ id }: { id: string }) {
   const crumb = (
     <>
       <Link href="/dashboard/nosql" className="text-muted hover:text-fg">
-        nosql
+        NoSQL
       </Link>{" "}
       <span className="text-subtle">/</span> {db?.name ?? id}
     </>
   );
 
-  if (offline) {
+  // Once it has loaded, the page keeps its data while rolld is away (the shell says so).
+  if (offline && !db) {
     return (
       <AppShell crumb={crumb}>
         <Offline />
@@ -134,7 +135,7 @@ export function NosqlDatabase({ id }: { id: string }) {
   if (!all || !info) {
     return (
       <AppShell crumb={crumb}>
-        <Connecting />
+        <Connecting shape="detail" />
       </AppShell>
     );
   }

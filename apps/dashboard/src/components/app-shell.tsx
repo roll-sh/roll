@@ -1,14 +1,22 @@
 import { RollLogo } from "@roll/brand";
 import { LucideProvider, Menu, X } from "lucide-react";
-import { useLocation } from "@tanstack/react-router";
-import { useEffect, useState, type ReactNode } from "react";
+import { useLocation, useNavigate } from "@tanstack/react-router";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { WaitingApprovals } from "./access/waiting";
 import { AgentsControl } from "./agents/agents-control";
 import { AskPanel } from "./ask";
+import { DialogSheet } from "./agents/ui/dialog";
+import { ContentBoundary } from "./error-page";
+import { GoKeys } from "./go-keys";
+import { NavProgress } from "./loading";
 import { useMarkState } from "./mark-state";
 import { ReauthDialog } from "./reauth-dialog";
 import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-api";
+import { findJumps, jumpTargets } from "@/lib/jump";
+import { useUnreachableSince } from "@/lib/reach";
+import { useWorkspace } from "@/lib/workspace-store";
+import { ROLL_API } from "@/lib/roll-api";
 import { NewProjectDialog } from "./workspace/new-project";
 import { Sidebar } from "./workspace/sidebar";
 
@@ -34,7 +42,6 @@ export function AppShell({ crumb, actions, bleed = false, children }: { crumb: R
         e.preventDefault();
         setPaletteOpen((o) => !o);
       }
-      if (e.key === "Escape") setPaletteOpen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -71,13 +78,19 @@ export function AppShell({ crumb, actions, bleed = false, children }: { crumb: R
               </span>
               <WaitingApprovals />
               <AgentsControl pill={false} />
+              <NavProgress />
             </header>
             <SecondFactorNotice />
+            <UnreachableNotice />
 
             {bleed ? (
-              <main className="relative min-h-0 flex-1">{children}</main>
+              <main className="relative min-h-0 flex-1">
+                <ContentBoundary>{children}</ContentBoundary>
+              </main>
             ) : (
-              <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 md:px-6">{children}</main>
+              <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 md:px-6">
+                <ContentBoundary>{children}</ContentBoundary>
+              </main>
             )}
           </div>
         </div>
@@ -91,22 +104,47 @@ export function AppShell({ crumb, actions, bleed = false, children }: { crumb: R
 
         <NewProjectDialog />
         <ReauthDialog />
+        <GoKeys />
 
-        {paletteOpen && (
-          <div
-            className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-[18vh] backdrop-blur-sm"
-            onMouseDown={(e) => e.target === e.currentTarget && setPaletteOpen(false)}
-          >
-            <div className="rise relative w-full max-w-xl">
-              <button onClick={() => setPaletteOpen(false)} aria-label="Close" className="absolute -top-9 right-0 text-subtle hover:text-fg">
-                <X className="size-5" />
-              </button>
-              <AskPanel autoFocus />
-            </div>
-          </div>
-        )}
+        {/* A dialog like the others (agents/ui/dialog.tsx): focus stays inside and goes back after,
+            Escape and a press outside close it. */}
+        <DialogSheet
+          open={paletteOpen}
+          onClose={() => setPaletteOpen(false)}
+          label="Ask roll"
+          viewportClassName="fixed inset-0 z-[125] flex items-start justify-center overflow-y-auto px-4 pt-[18vh]"
+          className="relative w-full max-w-xl"
+        >
+          <button onClick={() => setPaletteOpen(false)} aria-label="Close" className="absolute -top-9 right-0 text-subtle hover:text-fg">
+            <X className="size-5" />
+          </button>
+          <PaletteAsk onClose={() => setPaletteOpen(false)} />
+        </DialogSheet>
       </div>
     </LucideProvider>
+  );
+}
+
+/**
+ * rolld stopped answering while a page is open: the page keeps what it last loaded, and this says
+ * so once, quietly, under the header (Linear's "offline" line). Only after 2 s, so a blip never
+ * flashes; gone with the next answer.
+ */
+function UnreachableNotice() {
+  const since = useUnreachableSince();
+  const [shown, setShown] = useState(false);
+  useEffect(() => {
+    if (since === null) return setShown(false);
+    const t = setTimeout(() => setShown(true), Math.max(0, since + 2000 - Date.now()));
+    return () => clearTimeout(t);
+  }, [since]);
+  if (!shown) return null;
+  return (
+    <div role="status" className="fade-in flex items-center gap-2 border-b border-line bg-panel-2/60 px-4 py-1.5 text-[12px] text-muted">
+      <i className="size-1.5 shrink-0 rounded-full bg-danger" aria-hidden />
+      {/* Only what's true on every page: one that never loaded says so itself (LoadFailed). */}
+      Can&apos;t reach rolld at {ROLL_API}. Trying again.
+    </div>
   );
 }
 
@@ -123,5 +161,22 @@ function SecondFactorNotice() {
       </Link>{" "}
       to use the rest of roll.
     </div>
+  );
+}
+
+/** ⌘K: go to a page, a project, its secrets or a resource by name (lib/jump.ts), or ask roll. */
+function PaletteAsk({ onClose }: { onClose: () => void }) {
+  const ws = useWorkspace();
+  const navigate = useNavigate();
+  const targets = useMemo(() => jumpTargets(ws.projects, ws.inventory, ws.kinds), [ws.projects, ws.inventory, ws.kinds]);
+  return (
+    <AskPanel
+      autoFocus
+      jumps={(q) => findJumps(targets, q)}
+      onJump={(href) => {
+        onClose();
+        void navigate({ href });
+      }}
+    />
   );
 }

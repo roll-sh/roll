@@ -1,11 +1,32 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { accountsApi, activityText, peopleCsv, onReauthRequired, phishingResistant, sessionMethod, findPeople, dormant, type Activity } from "./accounts-api";
+import { accountsApi, activityText, peopleCsv, onReauthRequired, phishingResistant, sessionMethod, findPeople, dormant, testers, type Activity, type Invite, type User } from "./accounts-api";
+
+describe("testers", () => {
+  it("lists people still to sign in first, and marks accounts the allowed domains stop", () => {
+    const user = (email: string, more: Partial<User> = {}): User => ({ id: `usr_${email}`, email, handle: email.split("@")[0], name: "", admin: false, disabled: false, created_at: 1, totp: false, identities: [], ...more });
+    const invite = (email: string, more: Partial<Invite> = {}): Invite => ({ id: `inv_${email}`, email, admin: false, handle: null, created_by: "operator", created_at: 1, expires_at: 2_000, used_at: null, used_by: null, ...more });
+    const list = testers(
+      [user("ada@roll.sh", { admin: true }), user("old@example.com"), user("gone@roll.sh", { disabled: true })],
+      // One still open, one run out, one used, and one whose person signed in another way since.
+      [invite("new@roll.sh"), invite("late@roll.sh", { expires_at: 500 }), invite("ada@roll.sh", { used_at: 3 }), invite("gone@roll.sh")],
+      { domains: ["roll.sh"], open: false },
+      1_000,
+    );
+    expect(list.map((t) => [t.email, t.state])).toEqual([
+      ["new@roll.sh", "waiting"],
+      ["late@roll.sh", "expired"],
+      ["ada@roll.sh", "active"],
+      ["old@example.com", "outside"],
+      ["gone@roll.sh", "off"],
+    ]);
+  });
+});
 
 describe("activityText", () => {
   const e = (a: Partial<Activity>): Activity => ({ at: 0, action: "sign_in", actor: "usr_me", ok: true, status: 200, ...a });
   it("says what happened to your account, and by whom", () => {
     expect(activityText(e({ detail: { method: "github" } }), "usr_me")).toBe("Signed in with GitHub");
-    expect(activityText(e({ detail: { method: "email", second_factor: "owed" } }), "usr_me")).toBe("Signed in with an email code, then asked for your second factor");
+    expect(activityText(e({ detail: { method: "email", second_factor: "owed" } }), "usr_me")).toBe("Signed in with a link or code by email, then asked for your second factor");
     expect(activityText(e({ ok: false, detail: { method: "sso:sso_1", refused: "sso_required" } }), "usr_me")).toBe("A sign-in with your company's sign-in was refused (sso required)");
     expect(activityText(e({ action: "PATCH /v1/accounts/users/{id}", actor: "operator", detail: { set: { disabled: true } } }), "usr_me")).toBe("Your account was disabled by the operator");
     expect(activityText(e({ action: "PATCH /v1/accounts/users/{id}", actor: "usr_admin", detail: { set: { admin: true } } }), "usr_me")).toBe("An admin made you an admin");

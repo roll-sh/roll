@@ -6,13 +6,17 @@
 //! data, so a value copied to another row doesn't open.
 
 use crate::model::*;
-use crate::{Error, Result};
+use crate::{Code, Error, Result};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
 use code_sql::{Db, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// A delivery due ([`Store::due_deliveries`]): its id, target, event seq, tries so far, and
+/// whether it's an escalation (no one acknowledged the alert in time).
+pub type DueDelivery = (String, String, i64, u32, bool);
 
 /// A dropped build cache: its project and cache, and the objects to delete.
 pub type DroppedCache = ((String, String), Vec<String>);
@@ -246,8 +250,6 @@ CREATE TABLE IF NOT EXISTS notify_deliveries (
     at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS notify_due ON notify_deliveries (status, next_at);
-DELETE FROM notify_deliveries WHERE id NOT IN (SELECT MIN(id) FROM notify_deliveries GROUP BY target, event);
-CREATE UNIQUE INDEX IF NOT EXISTS notify_once ON notify_deliveries (target, event);
 CREATE TABLE IF NOT EXISTS ci_waits (
     service TEXT NOT NULL,
     env TEXT NOT NULL,
@@ -381,6 +383,28 @@ CREATE TABLE IF NOT EXISTS variables (
     PRIMARY KEY (service, env, name)
 ) WITHOUT ROWID;
 -- An environment's variables kept as files in its instances (their absolute paths).
+-- An environment's CSP reports (`csp`), grouped: how many, first and last seen; at most 500 an
+-- environment, kept as long as its logs.
+CREATE TABLE IF NOT EXISTS csp_reports (
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    directive TEXT NOT NULL,
+    blocked TEXT NOT NULL,
+    path TEXT NOT NULL,
+    disposition TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL,
+    PRIMARY KEY (service, env, directive, blocked, path, disposition)
+) WITHOUT ROWID;
+-- The directives an environment's CSP reports have named: the first is its `alert.csp`.
+CREATE TABLE IF NOT EXISTS csp_directives (
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    directive TEXT NOT NULL,
+    first_seen INTEGER NOT NULL,
+    PRIMARY KEY (service, env, directive)
+) WITHOUT ROWID;
 -- Every error an environment has had (`errors::note_new_errors`), by fingerprint: the first time
 -- one is seen is its `error.new` event.
 CREATE TABLE IF NOT EXISTS error_groups (
@@ -514,6 +538,23 @@ CREATE TABLE IF NOT EXISTS links (
     prefix TEXT NOT NULL,
     PRIMARY KEY (service, kind, ref)
 ) WITHOUT ROWID;
+-- A link's credential to revoke once nothing runs with it (a rotation's old one, or the new one
+-- of a rotation rolled back): every deployment of the service made after `since` and up to
+-- `until` (unix ms, the database's clock) may hold it. `sealed` is what revoking it needs
+-- (`Minted::kept`, which can hold a key), found by its SHA-256; a pass claims a row before it
+-- revokes (`claimed_at`).
+CREATE TABLE IF NOT EXISTS link_revocations (
+    service TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    sealed TEXT NOT NULL,
+    since INTEGER NOT NULL,
+    until INTEGER NOT NULL,
+    claimed_at INTEGER,
+    tries INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (service, kind, ref, hash)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS domains (
     hostname TEXT PRIMARY KEY,
     service TEXT NOT NULL,
@@ -533,6 +574,63 @@ CREATE TABLE IF NOT EXISTS held_alerts (
     env TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_env ON events (service, env, seq);
+-- Alerts, open from their opening event until one closing their key, written in the notifier
+-- cursor's own transaction (so none is missed or opened twice). Closed ones stay 30 days, the
+-- project's history (`CLOSED_ALERTS_KEPT_MS`): an ack after the close is a 409, not a 404.
+CREATE TABLE IF NOT EXISTS apps_alerts (
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    alert_key TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    about TEXT NOT NULL,
+    opened_at INTEGER NOT NULL,
+    closed_at INTEGER,
+    acked_by TEXT,
+    acked_at INTEGER,
+    escalated_at INTEGER
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS apps_alerts_key ON apps_alerts (alert_key, closed_at);
+-- An event posted as a card to a `chat` target (docs/apps/README.md, Answering from Slack or
+-- Discord): one per target and event, so a delivery tried again posts nothing twice, and a press
+-- finds what it answers.
+CREATE TABLE IF NOT EXISTS chat_cards (
+    id TEXT PRIMARY KEY,
+    target TEXT NOT NULL,
+    event INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    deployment TEXT,
+    title TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    -- The posted message's id ('' until it's posted).
+    message TEXT NOT NULL,
+    -- The share a `rollout.waiting` card's rollout was held at: its buttons answer that step only.
+    share INTEGER,
+    -- open | answering (the press `claim` holds it, since `claimed_at`) | done
+    state TEXT NOT NULL,
+    claim TEXT,
+    claimed_at INTEGER,
+    created_at INTEGER NOT NULL,
+    UNIQUE (target, event)
+);
+CREATE INDEX IF NOT EXISTS apps_alerts_project ON apps_alerts (project, closed_at, seq);
+-- A project's history, newest first whatever its state.
+CREATE INDEX IF NOT EXISTS apps_alerts_history ON apps_alerts (project, seq);
+-- An alert sent to a target that escalates: due at `due_at`, then `sent` (claimed once) or
+-- `dropped` (acknowledged or closed first).
+CREATE TABLE IF NOT EXISTS alert_escalations (
+    alert TEXT NOT NULL,
+    target TEXT NOT NULL,
+    to_target TEXT NOT NULL,
+    due_at INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY (alert, target)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS alert_escalations_due ON alert_escalations (state, due_at);
 CREATE TABLE IF NOT EXISTS alert_silences (
     id TEXT PRIMARY KEY,
     service TEXT NOT NULL,
@@ -685,6 +783,32 @@ CREATE TABLE IF NOT EXISTS state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 ) WITHOUT ROWID;
+-- A service offered to another owner's project (moving.rs): `pending` until it's `accepted` or
+-- `cancelled`; a pending one past `expires_at` reads as `expired`. An accepted one keeps its
+-- answer (`result`), `stopped_at` is when what ran before it was stopped, `revoked_at` when the
+-- tokens that named it by id were revoked (each once: what its new owner starts or makes later is
+-- left alone), and `settled_at` when everything that follows its write was done (NULL: still to
+-- finish, by a repeated accept or its owner's next resume; nothing of it is resumed until then).
+CREATE TABLE IF NOT EXISTS service_transfers (
+    id TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    service_name TEXT NOT NULL,
+    from_project TEXT NOT NULL,
+    to_project TEXT NOT NULL,
+    by_actor TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    decided_by TEXT,
+    decided_at INTEGER,
+    result TEXT,
+    stopped_at INTEGER,
+    revoked_at INTEGER,
+    settled_at INTEGER
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS service_transfers_service ON service_transfers (service, created_at);
+CREATE INDEX IF NOT EXISTS service_transfers_to ON service_transfers (to_project, created_at);
+CREATE INDEX IF NOT EXISTS service_transfers_from ON service_transfers (from_project, created_at);
 ";
 
 /// Variable values at rest: AES-256-GCM under a key derived from `ROLL_SECRET_KEY` (or the node's
@@ -808,6 +932,8 @@ pub struct EnvRow {
     pub vitals: bool,
     /// Its Strict-Transport-Security: the default unless it set one; None: off (`hsts: false`).
     pub hsts: Option<crate::model::Hsts>,
+    /// Its answers name roll's CSP report endpoint ([`crate::csp`]).
+    pub csp_reports: bool,
     /// Days its logs are kept (7, 30 or 90); None: [`crate::logs::KEEP_DAYS`].
     pub log_retention_days: Option<u32>,
     /// Approvals a deployment needs from people other than its author before it goes live.
@@ -836,6 +962,18 @@ pub struct Snapshot {
 }
 
 pub type LinkRow = (LinkKind, String, String, Option<crate::integrations::Minted>);
+
+/// A link credential waiting to be revoked ([`Store::link_revocations`]): `kept` is what
+/// [`crate::integrations::Resources::unlink`] takes.
+pub struct Revocation {
+    pub service: String,
+    pub kind: LinkKind,
+    pub r#ref: String,
+    pub hash: String,
+    pub kept: String,
+    pub since: i64,
+    pub until: i64,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServiceRow {
@@ -978,7 +1116,7 @@ fn name_taken(name: &str, deleted: Option<i64>) -> String {
         Some(_) => format!("a deleted service named {name} holds the name: restore it, or delete it again to delete it for good"),
     }
 }
-const ENV_COLS: &str = "service, name, branch, ephemeral, active, slug, port, created_at, wait_for_ci, run, hook_hash, follow_tag, tag_seen, feedback, maintenance, allow_ips, rate_limit, tcp_port, firewall, pages, redeploy_on_secrets, secrets_seen, headers, paused, held_by, egress, vitals, routes, report, checks, heartbeats, split, freeze, mirror, pause_schedule, snippets, log_retention_days, approvals, badge, egress_by, redirects, keep_days, hsts";
+const ENV_COLS: &str = "service, name, branch, ephemeral, active, slug, port, created_at, wait_for_ci, run, hook_hash, follow_tag, tag_seen, feedback, maintenance, allow_ips, rate_limit, tcp_port, firewall, pages, redeploy_on_secrets, secrets_seen, headers, paused, held_by, egress, vitals, routes, report, checks, heartbeats, split, freeze, mirror, pause_schedule, snippets, log_retention_days, approvals, badge, egress_by, redirects, keep_days, hsts, csp_reports";
 /// A deployment [`Store::prune_deployments`] pruned, with its image when nothing else names it.
 pub struct Pruned {
     pub id: String,
@@ -991,6 +1129,154 @@ const DEPLOY_COLS: &str = "id, service, env, status, cause, revision, message, i
 
 fn json<T: serde::de::DeserializeOwned>(s: &str) -> code_sql::Result<T> {
     serde_json::from_str(s).map_err(|e| code_sql::Error::Conversion(e.to_string()))
+}
+
+/// The move itself, inside a write ([`Store::move_service`], [`Store::accept_transfer`]): a
+/// service of `to` already named `name` is a conflict; what it used so far stays `from`'s; its
+/// previews' hostnames go to `to`'s preview domain.
+fn move_in(c: &code_sql::Conn<'_>, id: &str, from: &str, to: &str, name: &str) -> Result<()> {
+    let taken = c.query_row("SELECT 1 FROM services WHERE project = ? AND name = ? AND id <> ?", params![to, name, id], |_| Ok(())).optional()?.is_some();
+    if taken {
+        return Err(Error::Refused(Code::NameTaken, format!("that project already has a service named {name}")));
+    }
+    // Its previews' hostnames are the project's preview domain's: theirs in the target too.
+    let clash = c
+        .query_row("SELECT h.label FROM preview_hosts h WHERE h.service = ? AND EXISTS (SELECT 1 FROM preview_hosts o WHERE o.project = ? AND o.label = h.label)", params![id, to], |r| r.get::<_, String>(0))
+        .optional()?;
+    if let Some(label) = clash {
+        return Err(Error::Refused(Code::NameTaken, format!("its preview hostname {label} is taken in that project")));
+    }
+    c.execute("UPDATE preview_hosts SET project = ? WHERE service = ?", params![to, id])?;
+    c.execute(
+        "INSERT INTO project_usage (project, hour, cpu_seconds, gb_seconds, requests, egress_bytes, build_seconds, stored_gb_hours) \
+         SELECT ?, u.hour, SUM(u.cpu_seconds), SUM(u.gb_seconds), SUM(u.requests), SUM(u.egress_bytes), SUM(u.build_seconds), SUM(u.stored_gb_hours) \
+         FROM usage u WHERE u.service = ? GROUP BY u.hour \
+         ON CONFLICT (project, hour) DO UPDATE SET cpu_seconds = project_usage.cpu_seconds + excluded.cpu_seconds, \
+         gb_seconds = project_usage.gb_seconds + excluded.gb_seconds, requests = project_usage.requests + excluded.requests, \
+         egress_bytes = project_usage.egress_bytes + excluded.egress_bytes, build_seconds = project_usage.build_seconds + excluded.build_seconds, \
+         stored_gb_hours = project_usage.stored_gb_hours + excluded.stored_gb_hours",
+        params![from, id],
+    )?;
+    c.execute("DELETE FROM usage WHERE service = ?", [id])?;
+    match c.execute("UPDATE services SET project = ? WHERE id = ? AND project = ?", params![to, id, from])? {
+        0 => Err(Error::Refused(Code::Stale, "the service moved meanwhile".into())),
+        _ => Ok(()),
+    }
+}
+
+/// The incidents `service`'s checks and heartbeats opened on `project`'s status page end, inside
+/// the write that takes it out of the project (never before it: a move that's refused ends none).
+fn end_incidents_in(c: &code_sql::Conn<'_>, project: &str, service: &str, at: i64) -> code_sql::Result<()> {
+    let open: Vec<(String, String, String)> =
+        c.query("SELECT id, auto_key, updates FROM status_incidents WHERE project = ? AND resolved_at IS NULL AND auto_key IS NOT NULL", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let (check, beat) = (format!("check:{service}/"), format!("hb:{service}/"));
+    for (id, _, updates) in open.into_iter().filter(|(_, k, _)| k.starts_with(&check) || k.starts_with(&beat)) {
+        let mut list: Vec<serde_json::Value> = serde_json::from_str(&updates).unwrap_or_default();
+        list.push(serde_json::json!({ "at": at, "state": "resolved", "text": "It moved to another project." }));
+        c.execute("UPDATE status_incidents SET state = 'resolved', updates = ?, resolved_at = ? WHERE id = ?", params![serde_json::to_string(&list).expect("JSON"), at, id])?;
+    }
+    Ok(())
+}
+
+/// `service`'s open alerts close and their waiting escalations are dropped, inside the write that
+/// takes it out of its project: an alert is its project's (who acknowledges it, where it
+/// escalates), so one left open would stay the old project's to acknowledge, keep a repeat in the
+/// new one from opening its own, and send its close to the old project's escalation target.
+/// Nobody is told: what's wrong still is opens again, in the project it's in now.
+fn close_alerts_of(c: &code_sql::Conn<'_>, service: &str, at: i64) -> code_sql::Result<()> {
+    c.execute("UPDATE alert_escalations SET state = 'dropped' WHERE state = 'waiting' AND alert IN (SELECT id FROM apps_alerts WHERE service = ? AND closed_at IS NULL)", [service])?;
+    c.execute("UPDATE apps_alerts SET closed_at = ? WHERE service = ? AND closed_at IS NULL", params![at, service])?;
+    Ok(())
+}
+
+const TRANSFER_COLS: &str = "id, service, service_name, from_project, to_project, by_actor, created_at, expires_at, state, decided_by, decided_at, settled_at, stopped_at, revoked_at";
+
+/// A transfer as kept, a pending one past its expiry read as `expired` (`now`: the database's clock).
+fn transfer_row(r: &code_sql::Row<'_>, now: i64) -> code_sql::Result<Transfer> {
+    let expires_at: i64 = r.get(7)?;
+    let state: String = r.get(8)?;
+    let state_is_accepted = state == "accepted";
+    Ok(Transfer {
+        id: r.get(0)?,
+        service: r.get(1)?,
+        service_name: r.get(2)?,
+        from_project: r.get(3)?,
+        to_project: r.get(4)?,
+        by: r.get(5)?,
+        created_at: r.get(6)?,
+        expires_at,
+        state: if state == "pending" && expires_at <= now { "expired".into() } else { state },
+        decided_by: r.get(9)?,
+        decided_at: r.get(10)?,
+        settling: state_is_accepted && r.get::<_, Option<i64>>(11)?.is_none(),
+        stopped: r.get::<_, Option<i64>>(12)?.is_some(),
+        revoked: r.get::<_, Option<i64>>(13)?.is_some(),
+        offered: None,
+    })
+}
+
+/// A service offered to another owner's project (`GET …/transfers`).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Transfer {
+    pub id: String,
+    pub service: String,
+    pub service_name: String,
+    pub from_project: String,
+    pub to_project: String,
+    /// Who offered it.
+    pub by: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    /// `pending`, `accepted`, `cancelled` or `expired`.
+    pub state: String,
+    pub decided_by: Option<String>,
+    pub decided_at: Option<i64>,
+    /// Accepted, with what follows the accept's write still to finish ([`Store::settle_transfer`]).
+    #[serde(skip)]
+    pub settling: bool,
+    /// What ran before its accept was stopped (once: what its new owner starts later stays up).
+    #[serde(skip)]
+    pub stopped: bool,
+    /// The tokens that named it by id were revoked (once: one its new owner makes later stays).
+    #[serde(skip)]
+    pub revoked: bool,
+    /// What a pending one offers, for whoever decides on it ([`crate::Apps::transfers`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offered: Option<Offered>,
+}
+
+/// What a pending transfer would bring: where the service's code comes from, and the
+/// environments that would get the receiving project's secrets once resumed there.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Offered {
+    pub source: Source,
+    pub environments: Vec<String>,
+}
+
+/// An accept ([`Store::accept_transfer`]): the transfer, who accepts, and the service as it was read.
+pub struct Accept<'a> {
+    pub id: &'a str,
+    pub by: Option<&'a str>,
+    pub service: &'a str,
+    pub from: &'a str,
+    pub to: &'a str,
+    pub name: &'a str,
+    /// The old project's secrets its environments got, by name: said by name to the old side
+    /// only, counted for the new one.
+    pub secrets: &'a [String],
+}
+
+/// What an accepted transfer answers ([`Store::accept_transfer`]).
+pub struct Accepted {
+    /// The accept's answer, kept with the transfer: nothing of the old owner's is named in it.
+    pub answer: serde_json::Value,
+    /// The old owner's other services whose link to it went.
+    pub holders: Vec<String>,
+}
+
+/// `2 links`, `1 link`.
+fn counted(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 fn to_json<T: serde::Serialize>(v: &T) -> String {
@@ -1078,6 +1364,7 @@ fn env_row(r: &code_sql::Row<'_>) -> code_sql::Result<EnvRow> {
             None => Some(crate::model::HSTS_DEFAULT),
             Some(s) => serde_json::from_str::<Option<crate::model::Hsts>>(&s).ok().flatten(),
         },
+        csp_reports: r.get::<_, i64>(43)? != 0,
     })
 }
 
@@ -1228,6 +1515,27 @@ impl Store {
         db.add_column("notify_targets", "environments", "TEXT NOT NULL DEFAULT '[]'")?;
         db.add_column("notify_targets", "services", "TEXT NOT NULL DEFAULT '[]'")?;
         db.add_column("notify_targets", "previews", "INTEGER NOT NULL DEFAULT 1")?;
+        db.add_column("notify_targets", "escalate", "TEXT")?;
+        db.add_column("notify_deliveries", "escalated", "INTEGER NOT NULL DEFAULT 0")?;
+        // A card's step and the press that holds it (a database made before cards were claimed).
+        db.add_column("chat_cards", "share", "INTEGER")?;
+        db.add_column("chat_cards", "claim", "TEXT")?;
+        db.add_column("chat_cards", "claimed_at", "INTEGER")?;
+        // An event is delivered to a target once, and once more escalated (its "Escalated:" copy
+        // to a target that also got it first-hand).
+        db.migrate("apps:notify_once_escalated", |c| {
+            c.execute("DELETE FROM notify_deliveries WHERE id NOT IN (SELECT MIN(id) FROM notify_deliveries GROUP BY target, event, escalated)", ())?;
+            Ok(())
+        })?;
+        // At every start, not once: an older binary run in between (a rollback) makes
+        // `notify_once (target, event)` again, and it would refuse every escalated copy.
+        db.execute("DROP INDEX IF EXISTS notify_once", ())?;
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS notify_once_escalated ON notify_deliveries (target, event, escalated)", ())?;
+        // A link revocation that failed waits until `next_at` (doubling, an hour at most); one
+        // failing an hour is said once (`reported`).
+        db.add_column("link_revocations", "next_at", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("link_revocations", "failing_since", "INTEGER")?;
+        db.add_column("link_revocations", "reported", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("environments", "wait_for_ci", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("environments", "run", "TEXT NOT NULL DEFAULT '{}'")?;
         db.add_column("environments", "hook_hash", "TEXT")?;
@@ -1265,6 +1573,7 @@ impl Store {
         db.add_column("environments", "keep_days", "INTEGER")?;
         // Its Strict-Transport-Security, as JSON (`false`, or its own); NULL: the default.
         db.add_column("environments", "hsts", "TEXT")?;
+        db.add_column("environments", "csp_reports", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("environments", "approvals", "INTEGER")?;
         db.add_column("environments", "badge", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("environments", "egress_by", "TEXT")?;
@@ -1302,6 +1611,9 @@ impl Store {
         // NULL: NDJSON, as every drain was before formats.
         db.add_column("log_drains", "format", "TEXT")?;
         db.add_column("domains", "redirect_to", "TEXT")?;
+        // A domain that went pending as its service went to another owner: only the TXT record
+        // of its new token proves it (its CNAME still points here from before).
+        db.add_column("domains", "prove_txt", "INTEGER NOT NULL DEFAULT 0")?;
         // A preview's webhook URLs (`access.webhooks`), as JSON.
         db.add_column("env_access", "webhooks", "TEXT")?;
         // A repeating silence's weekly windows (`every`), as JSON.
@@ -1381,6 +1693,81 @@ impl Store {
         })
     }
 
+    /// A page of [`Store::services`], in its order: at most `limit`, after the service `after`
+    /// (the last one of the page before).
+    pub fn services_page(&self, project: Option<&str>, after: Option<&str>, limit: usize) -> Result<Vec<ServiceRow>> {
+        let mut sql = format!("SELECT {SERVICE_COLS} FROM services WHERE deleted_at IS NULL");
+        let mut args: Vec<code_sql::Value> = Vec::new();
+        if let Some(p) = project {
+            sql.push_str(" AND project = ?");
+            args.push(code_sql::Value::Text(p.into()));
+        }
+        if let Some(a) = after {
+            // One deleted since still places the page: its row stays until it's purged.
+            let at: i64 = self
+                .db
+                .query_row("SELECT created_at FROM services WHERE id = ?", [a], |r| r.get(0))
+                .optional()?
+                .ok_or_else(|| Error::BadRequest(format!("after names no service ({a}): start from the first page")))?;
+            sql.push_str(" AND (created_at > ? OR (created_at = ? AND id > ?))");
+            args.extend([code_sql::Value::Int(at), code_sql::Value::Int(at), code_sql::Value::Text(a.into())]);
+        }
+        sql.push_str(" ORDER BY created_at, id LIMIT ?");
+        args.push(code_sql::Value::Int(limit as i64));
+        Ok(self.db.query(&sql, args, service_row)?)
+    }
+
+    /// What the services `ids` are answered with, a query per table for all of them (500 ids a
+    /// query), never one per service: a list of a thousand services reads as a list of one does.
+    pub fn service_parts(&self, ids: &[String]) -> Result<ServiceParts> {
+        let mut out = ServiceParts::default();
+        for chunk in ids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let args = || chunk.iter().map(|i| code_sql::Value::Text(i.clone())).collect::<Vec<_>>();
+            for e in self.db.query(&format!("SELECT {ENV_COLS} FROM environments WHERE service IN ({marks}) ORDER BY created_at, name"), args(), env_row)? {
+                out.environments.entry(e.service.clone()).or_default().push(e);
+            }
+            // Each environment's newest deployment, as `deployments(…, 1, None)` orders them.
+            let latest: Vec<(String, String, String, String)> = self.db.query(
+                &format!(
+                    "SELECT e.service, e.name, d.id, d.status FROM environments e
+                     JOIN deployments d ON d.id = (SELECT x.id FROM deployments x WHERE x.service = e.service AND x.env = e.name ORDER BY x.created_at DESC, x.id DESC LIMIT 1)
+                     WHERE e.service IN ({marks})"
+                ),
+                args(),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            for (service, env, id, status) in latest {
+                let status = DeployStatus::parse(&status).ok_or_else(|| code_sql::Error::Conversion(format!("deploy status {status}")))?;
+                out.latest.insert((service, env), LatestRef { id, status });
+            }
+            for d in self.db.query(
+                &format!("SELECT d.id, d.revision, d.created_at FROM environments e JOIN deployments d ON d.id = e.active WHERE e.service IN ({marks})"),
+                args(),
+                |r| Ok(DeployRef { id: r.get(0)?, revision: r.get(1)?, created_at: r.get(2)? }),
+            )? {
+                out.active.insert(d.id.clone(), d);
+            }
+            let registry: Vec<(String, Registry)> = self.db.query(&format!("SELECT service, server, username, kind, region FROM registry_auth WHERE service IN ({marks})"), args(), |r| {
+                Ok((r.get(0)?, Registry { server: r.get(1)?, username: r.get(2)?, kind: r.get(3)?, region: r.get(4)? }))
+            })?;
+            out.registry.extend(registry);
+            let git: Vec<(String, GitLogin)> =
+                self.db.query(&format!("SELECT service, host, username, secret FROM git_auth WHERE service IN ({marks})"), args(), |r| Ok((r.get(0)?, GitLogin { host: r.get(1)?, username: r.get(2)?, secret: r.get(3)? })))?;
+            out.git_login.extend(git);
+            let github: Vec<(String, GitHubLink)> = self.db.query(&format!("SELECT service, installation, repo FROM git_github WHERE service IN ({marks})"), args(), |r| {
+                Ok((r.get(0)?, GitHubLink { installation: r.get::<_, i64>(1)? as u64, repo: r.get(2)? }))
+            })?;
+            out.github.extend(github);
+            // Which resources it's linked to, never the credentials a link made (those stay sealed).
+            let links: Vec<(String, String, String)> = self.db.query(&format!("SELECT service, kind, ref FROM links WHERE service IN ({marks}) ORDER BY kind, ref"), args(), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            for (service, kind, r#ref) in links {
+                out.links.entry(service).or_default().push(LinkRef { kind: LinkKind::parse(&kind)?, r#ref });
+            }
+        }
+        Ok(out)
+    }
+
     /// A service that isn't deleted (a deleted one is no service until it's restored).
     pub fn service(&self, id: &str) -> Result<ServiceRow> {
         self.db
@@ -1420,7 +1807,7 @@ impl Store {
         self.db.write(|c| {
             let taken: Option<Option<i64>> = c.query_row("SELECT deleted_at FROM services WHERE project = ? AND name = ?", [&s.project, &s.name], |r| r.get(0)).optional()?;
             if let Some(deleted) = taken {
-                return Err(Error::Conflict(name_taken(&s.name, deleted)));
+                return Err(Error::Refused(Code::NameTaken, name_taken(&s.name, deleted)));
             }
             c.execute(
                 &format!("INSERT INTO services ({SERVICE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?)"),
@@ -1436,7 +1823,7 @@ impl Store {
                 .query_row("SELECT id, deleted_at FROM services WHERE project = ? AND name = ?", [&s.project, &s.name], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)))
                 .optional()?;
             if let Some((_, deleted)) = taken.filter(|(other, _)| *other != s.id) {
-                return Err(Error::Conflict(name_taken(&s.name, deleted)));
+                return Err(Error::Refused(Code::NameTaken, name_taken(&s.name, deleted)));
             }
             let n = c.execute(
                 "UPDATE services SET name = ?, source = ?, build = ?, run = ? WHERE id = ?",
@@ -1454,40 +1841,342 @@ impl Store {
     /// (as when it's deleted: the month's spend never moves with it), and a service of `to`
     /// already named `name` is a conflict.
     pub fn move_service(&self, id: &str, from: &str, to: &str, name: &str) -> Result<()> {
+        let now = self.now()?;
         self.db.write(|c| {
-            let taken = c.query_row("SELECT 1 FROM services WHERE project = ? AND name = ? AND id <> ?", params![to, name, id], |_| Ok(())).optional()?.is_some();
-            if taken {
-                return Err(Error::Conflict(format!("that project already has a service named {name}")));
-            }
             // Links either way, again here: one made since they were read holds it too.
             let linked = c.query_row("SELECT 1 FROM links WHERE service = ? OR (kind = 'service' AND ref = ?) LIMIT 1", params![id, id], |_| Ok(())).optional()?.is_some();
             if linked {
-                return Err(Error::Conflict("a link was made to or from it meanwhile: remove it first".into()));
+                return Err(Error::Refused(Code::MoveBlocked, "a link was made to or from it meanwhile: remove it first".into()));
             }
-            // Its previews' hostnames are the project's preview domain's: theirs in the target too.
-            let clash = c
-                .query_row("SELECT h.label FROM preview_hosts h WHERE h.service = ? AND EXISTS (SELECT 1 FROM preview_hosts o WHERE o.project = ? AND o.label = h.label)", params![id, to], |r| r.get::<_, String>(0))
-                .optional()?;
-            if let Some(label) = clash {
-                return Err(Error::Conflict(format!("its preview hostname {label} is taken in that project")));
-            }
-            c.execute("UPDATE preview_hosts SET project = ? WHERE service = ?", params![to, id])?;
-            c.execute(
-                "INSERT INTO project_usage (project, hour, cpu_seconds, gb_seconds, requests, egress_bytes, build_seconds, stored_gb_hours) \
-                 SELECT ?, u.hour, SUM(u.cpu_seconds), SUM(u.gb_seconds), SUM(u.requests), SUM(u.egress_bytes), SUM(u.build_seconds), SUM(u.stored_gb_hours) \
-                 FROM usage u WHERE u.service = ? GROUP BY u.hour \
-                 ON CONFLICT (project, hour) DO UPDATE SET cpu_seconds = project_usage.cpu_seconds + excluded.cpu_seconds, \
-                 gb_seconds = project_usage.gb_seconds + excluded.gb_seconds, requests = project_usage.requests + excluded.requests, \
-                 egress_bytes = project_usage.egress_bytes + excluded.egress_bytes, build_seconds = project_usage.build_seconds + excluded.build_seconds, \
-                 stored_gb_hours = project_usage.stored_gb_hours + excluded.stored_gb_hours",
-                params![from, id],
-            )?;
-            c.execute("DELETE FROM usage WHERE service = ?", [id])?;
-            match c.execute("UPDATE services SET project = ? WHERE id = ? AND project = ?", params![to, id, from])? {
-                0 => Err(Error::Conflict("the service moved meanwhile".into())),
-                _ => Ok(()),
-            }
+            move_in(c, id, from, to, name)?;
+            // An incident its checks opened ends on the old project's status page, with the move,
+            // and its open alerts close there.
+            close_alerts_of(c, id, now)?;
+            Ok(end_incidents_in(c, from, id, now)?)
         })
+    }
+
+    // ── transfers to another owner ──
+
+    /// A new pending transfer, unless the service has one already (one offer at a time).
+    pub fn offer_transfer(&self, t: &Transfer) -> Result<()> {
+        let now = self.now()?;
+        self.db.write(|c| {
+            let open = c.query_row("SELECT id FROM service_transfers WHERE service = ? AND state = 'pending' AND expires_at > ?", params![t.service, now], |r| r.get::<_, String>(0)).optional()?;
+            if let Some(other) = open {
+                return Err(Error::Refused(Code::AlreadyOffered, format!("it's already offered ({other}): cancel that first")));
+            }
+            c.execute(
+                "INSERT INTO service_transfers (id, service, service_name, from_project, to_project, by_actor, created_at, expires_at, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
+                params![t.id, t.service, t.service_name, t.from_project, t.to_project, t.by, t.created_at, t.expires_at],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn transfer(&self, id: &str) -> Result<Transfer> {
+        let now = self.now()?;
+        self.db.query_row(&format!("SELECT {TRANSFER_COLS} FROM service_transfers WHERE id = ?"), [id], |r| transfer_row(r, now)).optional()?.ok_or_else(|| Error::NotFound(format!("no transfer {id}")))
+    }
+
+    /// A service's transfers, or a project's either way (offered from it or to it), newest first.
+    pub fn transfers(&self, service: Option<&str>, project: Option<&str>) -> Result<Vec<Transfer>> {
+        let now = self.now()?;
+        let (sql, key) = match (service, project) {
+            (Some(s), _) => (format!("SELECT {TRANSFER_COLS} FROM service_transfers WHERE service = ? ORDER BY created_at DESC LIMIT 100"), s),
+            (None, Some(p)) => (format!("SELECT {TRANSFER_COLS} FROM service_transfers WHERE to_project = ?1 OR from_project = ?1 ORDER BY created_at DESC LIMIT 100"), p),
+            (None, None) => return Ok(Vec::new()),
+        };
+        Ok(self.db.query(&sql, [key], |r| transfer_row(r, now))?)
+    }
+
+    /// A pending transfer cancelled (by either side); one that isn't pending is a conflict.
+    pub fn cancel_transfer(&self, id: &str, by: Option<&str>) -> Result<Transfer> {
+        let now = self.now()?;
+        self.db.write(|c| {
+            let n = c.execute("UPDATE service_transfers SET state = 'cancelled', decided_by = ?, decided_at = ? WHERE id = ? AND state = 'pending' AND expires_at > ?", params![by, now, id, now])?;
+            let t = c.query_row(&format!("SELECT {TRANSFER_COLS} FROM service_transfers WHERE id = ?"), [id], |r| transfer_row(r, now)).optional()?.ok_or_else(|| Error::NotFound(format!("no transfer {id}")))?;
+            if n == 0 {
+                return Err(Error::Refused(Code::Stale, format!("that transfer is {}", t.state)));
+            }
+            Ok(t)
+        })
+    }
+
+    /// Accept a transfer, in one write. It's claimed (pending and unexpired to accepted, so it
+    /// happens once). What tied the service to its old owner goes: links either way (their own
+    /// credentials queued for revoking, their branches for deleting), `roll://` references,
+    /// logins, deploy hooks, the tags it followed, a roll code repo as its source. Every
+    /// credential its old owner knows goes or is made anew: visitors' ways in and their sessions,
+    /// heartbeats' ping tokens, the tokens of its instances' addresses. Its custom domains go back
+    /// to pending under new tokens, to be proved by TXT. Every environment is paused, so none of
+    /// its code runs with the new project's secrets until its new owner resumes it. It moves as
+    /// [`Store::move_service`] moves it, and both sides' audit entries are written with it: the
+    /// old side's with names, the service's (its new owner's from here) with none of the old
+    /// owner's. Its answer is kept for a repeated accept ([`Store::transfer_result`]), and the
+    /// transfer stays unsettled until [`Store::settle_transfer`].
+    pub fn accept_transfer(&self, a: &Accept<'_>) -> Result<Accepted> {
+        let Accept { id, by, service, from, to, name, secrets } = *a;
+        let now = self.now()?;
+        self.db.write(|c| {
+            let n = c.execute(
+                "UPDATE service_transfers SET state = 'accepted', decided_by = ?, decided_at = ?, settled_at = NULL WHERE id = ? AND service = ? AND from_project = ? AND to_project = ? AND state = 'pending' AND expires_at > ?",
+                params![by, now, id, service, from, to, now],
+            )?;
+            if n == 0 {
+                let state = c.query_row(&format!("SELECT {TRANSFER_COLS} FROM service_transfers WHERE id = ?"), [id], |r| transfer_row(r, now)).optional()?.map_or_else(|| "gone".to_string(), |t| t.state);
+                return Err(Error::Refused(Code::Stale, format!("that transfer is {state}")));
+            }
+            // What held the offer, again here: one made since it was read holds it too. Its old
+            // owner's side isn't the acceptor's to read, so it's said without what.
+            let own_routes = c.query_row("SELECT 1 FROM environments WHERE service = ? AND routes IS NOT NULL AND routes <> '' AND routes <> '[]' LIMIT 1", [service], |_| Ok(())).optional()?.is_some();
+            let previews = c.query_row("SELECT 1 FROM environments WHERE service = ? AND ephemeral <> 0 LIMIT 1", [service], |_| Ok(())).optional()?.is_some();
+            let peered = c.query_row("SELECT 1 FROM env_peering WHERE service = ? LIMIT 1", [service], |_| Ok(())).optional()?.is_some();
+            let sandboxes = c.query_row("SELECT 1 FROM sandboxes WHERE service = ? LIMIT 1", [service], |_| Ok(())).optional()?.is_some();
+            // Routes name a service by its name in their project: the old project's to it, and
+            // the new one's to a service of its name.
+            let routed: Vec<(String, String)> = c.query(
+                "SELECT s.project, e.routes FROM environments e JOIN services s ON s.id = e.service WHERE s.project IN (?, ?) AND s.id <> ? AND s.deleted_at IS NULL AND e.routes IS NOT NULL AND e.routes <> ''",
+                params![from, to, service],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let names_it = |p: &str| routed.iter().any(|(project, j)| project == p && serde_json::from_str::<Vec<crate::model::Route>>(j).is_ok_and(|rs| rs.iter().any(|r| r.service == name)));
+            if names_it(to) {
+                return Err(Error::Refused(Code::MoveBlocked, format!("a route in that project to a service named {name} was made meanwhile: remove it first")));
+            }
+            if own_routes || previews || peered || sandboxes || names_it(from) {
+                return Err(Error::Refused(Code::Stale, "it changed on its owner's side as it was accepted (a route, a private network, a sandbox or a preview environment): they see what when they offer it again".into()));
+            }
+            // `named`: the old side's. `dropped`: the new owner's, with nothing of the old
+            // owner's other resources named.
+            let (mut named, mut dropped, mut holders): (Vec<String>, Vec<String>, Vec<String>) = Default::default();
+            let own_envs: Vec<String> = c.query("SELECT name FROM environments WHERE service = ? ORDER BY name", [service], |r| r.get(0))?;
+
+            // Links either way. Each one's own credential is revoked by the pass that revokes
+            // rotated ones (`Apps::revoke_pass`), in an empty window: nothing runs with it now.
+            let links: Vec<(String, String, String, Option<String>)> =
+                c.query("SELECT service, kind, ref, minted FROM links WHERE service = ?1 OR (kind = 'service' AND ref = ?1) ORDER BY service, kind, ref", [service], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            let (mut out, mut inward) = (0, 0);
+            for (s, k, r, m) in &links {
+                let kind = LinkKind::parse(k)?;
+                let minted: Option<crate::integrations::Minted> = m.as_ref().map(|m| self.sealer.open(&format!("link:{s}:{k}:{r}"), m)).transpose()?.and_then(|j| serde_json::from_str(&j).ok());
+                if let Some(m) = minted {
+                    let (hash, sealed) = self.revocation_row(s, kind, r, &m.kept);
+                    c.execute(
+                        "INSERT INTO link_revocations (service, kind, ref, hash, sealed, since, until) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (service, kind, ref, hash) DO UPDATE SET since = excluded.since, until = excluded.until, next_at = 0",
+                        params![s, k, r, hash, sealed, now, now],
+                    )?;
+                }
+                if s == service {
+                    out += 1;
+                    named.push(format!("its link to {k} {r}"));
+                } else {
+                    inward += 1;
+                    named.push(format!("{s}'s link to it"));
+                    holders.push(s.clone());
+                }
+            }
+            c.execute("DELETE FROM links WHERE service = ?1 OR (kind = 'service' AND ref = ?1)", [service])?;
+            if out > 0 {
+                dropped.push(format!("{} to its old owner's resources", counted(out, "link")));
+            }
+            if inward > 0 {
+                dropped.push(format!("{} to it from its old owner's services", counted(inward, "link")));
+            }
+            // A rotation's old credential waited for its deployments to stop: they have.
+            c.execute("UPDATE link_revocations SET since = until, next_at = 0 WHERE service = ?", [service])?;
+            // Its environments' branches of the databases it linked: deleted by the minute's
+            // retry, unless another service's environment still uses one.
+            let branches: Vec<(String, String, String)> = c.query("SELECT kind, ref, kept FROM env_branches WHERE service = ?", [service], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            c.execute("DELETE FROM env_branches WHERE service = ?", [service])?;
+            for (k, r, kept) in &branches {
+                if c.query_row("SELECT 1 FROM env_branches WHERE kind = ? AND ref = ? AND kept = ?", params![k, r, kept], |_| Ok(())).optional()?.is_none() {
+                    c.execute("INSERT INTO orphan_branches (kind, ref, kept, at) VALUES (?, ?, ?, ?) ON CONFLICT (kind, ref, kept) DO NOTHING", params![k, r, kept, now])?;
+                }
+            }
+
+            // `roll://` references name the old project's secrets. The variables are the
+            // service's own, so both sides read their names.
+            let references: Vec<(String, String)> = c.query("SELECT env, name FROM variables WHERE service = ? AND reference IS NOT NULL AND reference <> '' ORDER BY env, name", [service], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for (env, n) in &references {
+                c.execute("DELETE FROM variables WHERE service = ? AND env = ? AND name = ?", [service, env, n])?;
+            }
+            c.execute("DELETE FROM variable_makers WHERE service = ?", [service])?;
+            let mut left_out: Vec<String> = references.iter().map(|(e, n)| format!("{e} variable {n} (a roll:// reference)")).collect();
+            let mut named_left = left_out.clone();
+            if !secrets.is_empty() {
+                named_left.push(format!("its old project's secrets {}", secrets.join(", ")));
+                left_out.push(format!("{} of its old project (never copied: its environments get this project's secrets once resumed)", counted(secrets.len(), "secret")));
+            }
+
+            // What deploys it from its old owner's side.
+            let mut both = |what: String| {
+                named.push(what.clone());
+                dropped.push(what);
+            };
+            for (table, what) in [("git_auth", "its Git login"), ("registry_auth", "its registry login"), ("git_github", "its GitHub App connection")] {
+                if c.execute(&format!("DELETE FROM {table} WHERE service = ?"), [service])? > 0 {
+                    both(what.to_string());
+                }
+            }
+            c.execute("DELETE FROM github_events WHERE service = ?", [service])?;
+            c.execute("DELETE FROM ci_waits WHERE service = ?", [service])?;
+            let hooks: Vec<String> = c.query("SELECT name FROM environments WHERE service = ? AND hook_hash IS NOT NULL ORDER BY name", [service], |r| r.get(0))?;
+            c.execute("UPDATE environments SET hook_hash = NULL WHERE service = ?", [service])?;
+            for e in hooks {
+                both(format!("its {e} deploy hook"));
+            }
+            let follows: Vec<String> = c.query("SELECT name FROM environments WHERE service = ? AND follow_tag <> 0 ORDER BY name", [service], |r| r.get(0))?;
+            c.execute("UPDATE environments SET follow_tag = 0 WHERE service = ?", [service])?;
+            for e in follows {
+                both(format!("{e} following its image's tag (follow_tag)"));
+            }
+            let tags: Vec<String> = c.query("SELECT env FROM env_deploy_tags WHERE service = ? ORDER BY env", [service], |r| r.get(0))?;
+            c.execute("DELETE FROM env_deploy_tags WHERE service = ?", [service])?;
+            for e in tags {
+                both(format!("{e} deploying its repository's tags"));
+            }
+            // A Git URL's branch is still its old owner's to push to: what they push next would
+            // be built and put live here, with this project's secrets, once it's resumed
+            // (`Apps::watch_git`). No environment follows one until its new owner names it.
+            let mut source: Source = json(&c.query_row("SELECT source FROM services WHERE id = ?", [service], |r| r.get::<_, String>(0))?)?;
+            if matches!(source, Source::Git { .. }) {
+                let followed: Vec<(String, String)> = c.query("SELECT name, branch FROM environments WHERE service = ? AND branch IS NOT NULL ORDER BY name", [service], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                c.execute("UPDATE environments SET branch = NULL, tag_seen = NULL WHERE service = ?", [service])?;
+                for (e, b) in followed {
+                    both(format!("{e} following its repository's branch {b}: it deploys no new commit until it's given a branch to follow"));
+                }
+            }
+
+            // Credentials its old owner knows. A private environment stays private: its row
+            // stays, with no token or password that lets anyone in.
+            let bypass: Vec<String> = c.query("SELECT env FROM env_access WHERE service = ? AND bypass_hash IS NOT NULL ORDER BY env", [service], |r| r.get(0))?;
+            for e in bypass {
+                both(format!("its {e} protection bypass token"));
+            }
+            let ways: Vec<String> = c.query(
+                "SELECT env FROM env_access WHERE service = ? AND (token_hash <> '' OR password_hash IS NOT NULL OR callers IS NOT NULL OR sso IS NOT NULL OR webhooks IS NOT NULL) ORDER BY env",
+                [service],
+                |r| r.get(0),
+            )?;
+            c.execute("UPDATE env_access SET token_hash = '', bypass_hash = NULL, password_hash = NULL, callers = NULL, sso = NULL, webhooks = NULL WHERE service = ?", [service])?;
+            for e in ways {
+                both(format!("{e} visitors' ways in (its access token, password, callers, sign-in provider and webhook URLs): it stays private until it's given new ones"));
+            }
+            let sessions = c.execute("DELETE FROM visit_sessions WHERE service = ?", [service])?;
+            c.execute("DELETE FROM visit_tickets WHERE service = ?", [service])?;
+            if sessions > 0 {
+                both(format!("{} of signed-in visitors", counted(sessions, "session")));
+            }
+            let beats: Vec<(String, String)> = c.query("SELECT name, heartbeats FROM environments WHERE service = ? AND heartbeats IS NOT NULL ORDER BY name", [service], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            c.execute("UPDATE environments SET heartbeats = NULL WHERE service = ?", [service])?;
+            for (e, j) in beats {
+                let n = serde_json::from_str::<Vec<serde_json::Value>>(&j).map_or(0, |v| v.len());
+                if n > 0 {
+                    both(format!("its {e} heartbeats ({n}: add them again for ping URLs of its own)"));
+                }
+            }
+            // The tokens in its instances' addresses: new ones, given to what starts next.
+            let configs: Vec<String> = c.query("SELECT env FROM runtime_config WHERE service = ?", [service], |r| r.get(0))?;
+            for e in &configs {
+                let token = roll_auth::credentials::new_secret("rlr_");
+                c.execute(
+                    "UPDATE runtime_config SET sealed = ?, hash = ?, previous = NULL, rotated_at = ? WHERE service = ? AND env = ?",
+                    params![self.sealer.seal(&format!("config:{service}:{e}"), &token), crate::public::token_hash(&token), now, service, e],
+                )?;
+            }
+            let traces: Vec<String> = c.query("SELECT env FROM trace_ingest WHERE service = ?", [service], |r| r.get(0))?;
+            for e in &traces {
+                let token = roll_auth::credentials::new_secret("rlr_");
+                c.execute("UPDATE trace_ingest SET sealed = ?, hash = ? WHERE service = ? AND env = ?", params![self.sealer.seal(&format!("trace:{service}:{e}"), &token), crate::public::token_hash(&token), service, e])?;
+            }
+            let made_anew = configs.len() + traces.len() + c.execute("DELETE FROM next_cache_tokens WHERE service = ?", [service])? + c.execute("DELETE FROM oidc_access WHERE service = ?", [service])?;
+            if made_anew > 0 {
+                both("the tokens in its instances' addresses (runtime config, traces, the Next.js cache, OIDC): new ones with what starts next".to_string());
+            }
+            // Hostnames it was asking for with tokens its old owner knows.
+            c.execute("DELETE FROM domain_claims WHERE service = ?", [service])?;
+
+            // Its custom domains: pending again, and proved only by the new token's TXT record
+            // (their CNAMEs still point here from before).
+            let domains: Vec<String> = c.query("SELECT hostname FROM domains WHERE service = ? AND kind = 'custom' ORDER BY hostname", [service], |r| r.get(0))?;
+            for host in &domains {
+                c.execute("UPDATE domains SET status = 'pending', token = ?, error = NULL, verified_at = NULL, created_at = ?, prove_txt = 1 WHERE hostname = ?", params![random(24), now, host])?;
+            }
+
+            if let Source::Repo { repo, .. } = &source {
+                named.push(format!("its source, the roll code repo {repo} (it deploys with roll up until it's given one)"));
+                dropped.push("its source, a roll code repo of its old owner's (it deploys with roll up until it's given one)".to_string());
+                source = Source::Upload;
+                c.execute("UPDATE services SET source = ? WHERE id = ?", params![to_json(&source), service])?;
+            }
+
+            // Stopped where it lands: every environment paused, and no pause schedule's mark
+            // left that would resume one. Its new owner resumes each.
+            c.execute("UPDATE environments SET paused = 1 WHERE service = ?", [service])?;
+            for e in &own_envs {
+                c.execute("DELETE FROM state WHERE key = ?", [format!("sched-paused:{service}/{e}")])?;
+            }
+
+            // Its variables as each deployment went live with them, and a view's own values: a
+            // rollback would bring back what its old owner removed before offering it. Without
+            // them a rollback runs the old image with the variables as they are.
+            for table in ["deploy_vars", "deploy_overrides"] {
+                c.execute(&format!("DELETE FROM {table} WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)"), [service])?;
+            }
+
+            // Its open alerts were its old project's, and the ones a silence of theirs held back.
+            close_alerts_of(c, service, now)?;
+            c.execute("DELETE FROM held_alerts WHERE service = ?", [service])?;
+            end_incidents_in(c, from, service, now)?;
+            move_in(c, service, from, to, name)?;
+
+            let answer = serde_json::json!({ "id": service, "project": to, "transfer": id, "dropped": dropped, "left_out": left_out, "domains": domains, "paused": own_envs, "source": source });
+            c.execute("UPDATE service_transfers SET result = ? WHERE id = ?", params![answer.to_string(), id])?;
+            // Both sides' trails, with the move: the old project's, and the service's.
+            insert_event(c, now, "audit.service.transferred_out", "", "", None, &serde_json::json!({ "transfer": id, "service": service, "from": from, "to": to, "project": from, "dropped": named, "left_out": named_left, "actor": by }))?;
+            insert_event(c, now, "audit.service.transferred", service, "", None, &serde_json::json!({ "transfer": id, "service": service, "from": from, "to": to, "dropped": dropped, "left_out": left_out, "paused": own_envs, "actor": by }))?;
+            Ok(Accepted { answer, holders })
+        })
+    }
+
+    /// An accepted transfer's answer, as its write kept it.
+    pub fn transfer_result(&self, id: &str) -> Result<Option<serde_json::Value>> {
+        let kept: Option<Option<String>> = self.db.query_row("SELECT result FROM service_transfers WHERE id = ?", [id], |r| r.get(0)).optional()?;
+        Ok(kept.flatten().and_then(|j| serde_json::from_str(&j).ok()))
+    }
+
+    /// A service's accepted transfers whose after-steps are still to finish.
+    pub fn unsettled_transfers(&self, service: &str) -> Result<Vec<Transfer>> {
+        let now = self.now()?;
+        Ok(self.db.query(&format!("SELECT {TRANSFER_COLS} FROM service_transfers WHERE service = ? AND state = 'accepted' AND settled_at IS NULL"), [service], |r| transfer_row(r, now))?)
+    }
+
+    /// What ran before an accepted transfer was stopped and removed.
+    pub fn transfer_stopped(&self, id: &str) -> Result<()> {
+        let now = self.now()?;
+        self.db.execute("UPDATE service_transfers SET stopped_at = COALESCE(stopped_at, ?) WHERE id = ? AND state = 'accepted'", params![now, id])?;
+        Ok(())
+    }
+
+    /// Whether `service` went to another owner in the last `within_ms`, or is still being
+    /// finished there ([`crate::Apps::open_stream`]).
+    pub fn just_transferred(&self, service: &str, within_ms: i64) -> Result<bool> {
+        let now = self.now()?;
+        Ok(self.db.query_row("SELECT 1 FROM service_transfers WHERE service = ? AND state = 'accepted' AND (settled_at IS NULL OR decided_at > ?) LIMIT 1", params![service, now - within_ms], |_| Ok(())).optional()?.is_some())
+    }
+
+    /// The tokens that named an accepted transfer's service by id were revoked.
+    pub fn transfer_revoked(&self, id: &str) -> Result<()> {
+        let now = self.now()?;
+        self.db.execute("UPDATE service_transfers SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ? AND state = 'accepted'", params![now, id])?;
+        Ok(())
+    }
+
+    /// An accepted transfer's after-steps are done: whether this call marked it.
+    pub fn settle_transfer(&self, id: &str) -> Result<bool> {
+        let now = self.now()?;
+        Ok(self.db.execute("UPDATE service_transfers SET settled_at = ? WHERE id = ? AND state = 'accepted' AND settled_at IS NULL", params![now, id])? == 1)
     }
 
     /// An environment's hold lifted only while it's `deployment`'s (one roll set, nobody's since).
@@ -1516,7 +2205,7 @@ impl Store {
             c.execute("DELETE FROM deploy_git_tags WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM state WHERE key LIKE ?", [format!("%:{id}/%")])?;
             c.execute("DELETE FROM status_days WHERE key LIKE ?", [format!("%:{id}/%")])?;
-            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts"] {
+            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ?"), [id])?;
             }
             match c.execute("DELETE FROM services WHERE id = ?", [id])? {
@@ -1639,7 +2328,7 @@ impl Store {
                     None => None,
                 };
                 c.execute(
-                    &format!("INSERT INTO environments ({ENV_COLS}) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 0, '{{}}', NULL, 0, NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL, 0, NULL, 1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL)"),
+                    &format!("INSERT INTO environments ({ENV_COLS}) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 0, '{{}}', NULL, 0, NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL, 0, NULL, 1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL, 0)"),
                     params![service, env, branch.flatten(), ephemeral.unwrap_or(false) as i64, slug, port, now],
                 )?;
             }
@@ -1656,7 +2345,7 @@ impl Store {
             if n == 0 {
                 return Err(Error::NotFound(format!("service {service} has no environment {env}")));
             }
-            for t in ["variables", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts"] {
+            for t in ["variables", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ? AND env = ?"), [service, env])?;
             }
             // Its schedules', challenge's and base images' state goes with it.
@@ -1746,8 +2435,8 @@ impl Store {
         let url_sealed = self.sealer.seal(&format!("notify:{id}:url"), url);
         let secret_sealed = secret.map(|s| self.sealer.seal(&format!("notify:{id}:secret"), s));
         self.db.execute(
-            "INSERT INTO notify_targets (id, project, kind, host, url_sealed, secret_sealed, events, created_at, environments, services, previews) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![id, project, kind, host, url_sealed, secret_sealed, serde_json::to_string(events).expect("JSON"), now, to_json(&filters.environments), to_json(&filters.services), filters.previews],
+            "INSERT INTO notify_targets (id, project, kind, host, url_sealed, secret_sealed, events, created_at, environments, services, previews, escalate) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![id, project, kind, host, url_sealed, secret_sealed, serde_json::to_string(events).expect("JSON"), now, to_json(&filters.environments), to_json(&filters.services), filters.previews, filters.escalate.as_ref().map(to_json)],
         )?;
         Ok(NotifyTarget {
             id,
@@ -1758,19 +2447,63 @@ impl Store {
             environments: filters.environments.clone(),
             services: filters.services.clone(),
             previews: filters.previews,
+            escalate: filters.escalate.clone(),
             created_at: now,
         })
     }
 
     pub fn update_target(&self, project: &str, id: &str, events: &[String], filters: &TargetFilters) -> Result<NotifyTarget> {
         let n = self.db.execute(
-            "UPDATE notify_targets SET events = ?, environments = ?, services = ?, previews = ? WHERE id = ? AND project = ?",
-            params![serde_json::to_string(events).expect("JSON"), to_json(&filters.environments), to_json(&filters.services), filters.previews, id, project],
+            "UPDATE notify_targets SET events = ?, environments = ?, services = ?, previews = ?, escalate = ? WHERE id = ? AND project = ?",
+            params![serde_json::to_string(events).expect("JSON"), to_json(&filters.environments), to_json(&filters.services), filters.previews, filters.escalate.as_ref().map(to_json), id, project],
         )?;
         if n == 0 {
             return Err(Error::NotFound(format!("no notification target {id}")));
         }
         self.targets(project)?.into_iter().find(|t| t.id == id).ok_or_else(|| Error::NotFound(format!("no notification target {id}")))
+    }
+
+    /// The card of `event` at `target`: made (unposted) the first time, the same one after.
+    #[allow(clippy::too_many_arguments)]
+    pub fn chat_card_for(&self, target: &str, event: i64, kind: &str, service: &str, env: &str, deployment: Option<&str>, share: Option<i64>, title: &str, detail: &str) -> Result<ChatCardRow> {
+        let (id, now) = (new_id("crd"), self.now()?);
+        self.db.execute(
+            "INSERT INTO chat_cards (id, target, event, kind, service, env, deployment, share, title, detail, message, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'open', ?) ON CONFLICT (target, event) DO NOTHING",
+            params![id, target, event, kind, service, env, deployment, share, title, detail, now],
+        )?;
+        // Cards are kept two weeks: what one could still answer has long gone live or been replaced.
+        self.db.execute("DELETE FROM chat_cards WHERE created_at < ?", [now - CHAT_CARD_KEPT_MS])?;
+        self.db.query(&format!("SELECT {CHAT_CARD_COLS} FROM chat_cards WHERE target = ? AND event = ?"), params![target, event], chat_card_row)?.pop().ok_or_else(|| Error::Internal("the card wasn't kept".into()))
+    }
+
+    pub fn chat_card(&self, id: &str) -> Result<Option<ChatCardRow>> {
+        Ok(self.db.query(&format!("SELECT {CHAT_CARD_COLS} FROM chat_cards WHERE id = ?"), [id], chat_card_row)?.pop())
+    }
+
+    /// A card's posted message.
+    pub fn set_chat_card_message(&self, id: &str, message: &str) -> Result<()> {
+        self.db.execute("UPDATE chat_cards SET message = ? WHERE id = ?", params![message, id])?;
+        Ok(())
+    }
+
+    /// One press takes a card (one statement: of two presses at once, one gets it): an open one,
+    /// or one whose press never said how it ended in `hold_ms`. The claim, for
+    /// [`Store::release_chat_card`]; `None`: answered already, or another press holds it.
+    pub fn claim_chat_card(&self, id: &str, hold_ms: i64) -> Result<Option<String>> {
+        let (claim, now) = (new_id("clm"), self.now()?);
+        // (Its own claim matches too: the statement run again takes nothing from itself.)
+        let taken = self.db.execute(
+            "UPDATE chat_cards SET state = 'answering', claim = ?, claimed_at = ? WHERE id = ? AND (state = 'open' OR (state = 'answering' AND (claimed_at < ? OR claim = ?)))",
+            params![claim, now, id, now - hold_ms, claim],
+        )?;
+        Ok((taken > 0).then_some(claim))
+    }
+
+    /// The press that holds `claim` ended: the card is answered (`done`), or takes presses again.
+    /// Only its own claim: a press that outlived it changes nothing of the next one's.
+    pub fn release_chat_card(&self, id: &str, claim: &str, done: bool) -> Result<()> {
+        self.db.execute("UPDATE chat_cards SET state = ?, claim = NULL, claimed_at = NULL WHERE id = ? AND state = 'answering' AND claim = ?", params![if done { "done" } else { "open" }, id, claim])?;
+        Ok(())
     }
 
     pub fn targets(&self, project: &str) -> Result<Vec<NotifyTarget>> {
@@ -1781,7 +2514,7 @@ impl Store {
     pub fn target_secrets(&self, id: &str) -> Result<Option<(NotifyTarget, String, Option<String>)>> {
         let row: Option<(NotifyTarget, String, Option<String>)> = self
             .db
-            .query_row(&format!("SELECT {TARGET_COLS}, url_sealed, secret_sealed FROM notify_targets WHERE id = ?"), [id], |r| Ok((target_row(r)?, r.get(9)?, r.get(10)?)))
+            .query_row(&format!("SELECT {TARGET_COLS}, url_sealed, secret_sealed FROM notify_targets WHERE id = ?"), [id], |r| Ok((target_row(r)?, r.get(10)?, r.get(11)?)))
             .optional()?;
         row.map(|(t, u, s)| {
             let url = self.sealer.open(&format!("notify:{}:url", t.id), &u)?;
@@ -1797,6 +2530,15 @@ impl Store {
                 return Err(Error::NotFound(format!("no notification target {id}")));
             }
             c.execute("DELETE FROM notify_deliveries WHERE target = ?", [id])?;
+            c.execute("DELETE FROM chat_cards WHERE target = ?", [id])?;
+            c.execute("DELETE FROM alert_escalations WHERE target = ? AND state = 'waiting'", [id])?;
+            // Who escalated to it escalates nowhere now (an edit can't name a gone target).
+            let escalating: Vec<(String, String)> = c.query("SELECT id, escalate FROM notify_targets WHERE project = ? AND escalate IS NOT NULL", [project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for (other, e) in escalating {
+                if serde_json::from_str::<Escalation>(&e).is_ok_and(|e| e.to == id) {
+                    c.execute("UPDATE notify_targets SET escalate = NULL WHERE id = ?", [other])?;
+                }
+            }
             Ok(())
         })
     }
@@ -1808,7 +2550,8 @@ impl Store {
     /// may have moved it): false when it wasn't. A (target, event) is queued once whatever runs.
     /// `held`: the alerts a silence held back in the same page (event seq, service, env), kept
     /// for [`crate::Apps`]'s release when it ends.
-    pub fn queue_deliveries(&self, deliveries: &[(String, i64, String)], held: &[(i64, String, String)], from: i64, to: i64) -> Result<bool> {
+    /// `alerts`: the page's alerts opened and closed, in order, kept with the cursor too.
+    pub fn queue_deliveries(&self, deliveries: &[(String, i64, String)], held: &[(i64, String, String)], alerts: &[AlertChange], from: i64, to: i64) -> Result<bool> {
         let now = self.now()?;
         self.db.write(|c| {
             let at: Option<String> = c.query_row("SELECT value FROM state WHERE key = 'notify'", (), |r| r.get(0)).optional()?;
@@ -1818,12 +2561,36 @@ impl Store {
             for (seq, svc, env) in held {
                 c.execute("INSERT INTO held_alerts (seq, service, env) VALUES (?, ?, ?) ON CONFLICT (seq) DO NOTHING", params![seq, svc, env])?;
             }
+            for a in alerts {
+                match a {
+                    AlertChange::Open { project, key, seq, kind, service, env, about, at } => {
+                        // A repeat while it's open is the same incident.
+                        let open: Option<String> = c.query_row("SELECT id FROM apps_alerts WHERE alert_key = ? AND closed_at IS NULL", [key], |r| r.get(0)).optional()?;
+                        if open.is_none() {
+                            c.execute(
+                                "INSERT INTO apps_alerts (id, project, alert_key, seq, kind, service, env, about, opened_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+                                params![alert_id(key, *seq), project, key, seq, kind, service, env, about, at],
+                            )?;
+                        }
+                    }
+                    AlertChange::Close { key, seq, kind, at } => {
+                        let open: Option<String> = c.query_row("SELECT id FROM apps_alerts WHERE alert_key = ? AND closed_at IS NULL", [key], |r| r.get(0)).optional()?;
+                        let Some(id) = open else { continue };
+                        c.execute("UPDATE apps_alerts SET closed_at = ? WHERE id = ?", params![at, id])?;
+                        c.execute("UPDATE alert_escalations SET state = 'dropped' WHERE alert = ? AND state = 'waiting'", [&id])?;
+                        // Whoever it was escalated to hears it close (an on-call incident closes).
+                        let to: Vec<String> = c.query("SELECT to_target FROM alert_escalations WHERE alert = ? AND state = 'sent'", [&id], |r| r.get(0))?;
+                        for t in to {
+                            c.execute(
+                                "INSERT INTO notify_deliveries (id, target, event, kind, status, attempts, next_at, code, error, at) VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?) ON CONFLICT (target, event, escalated) DO NOTHING",
+                                params![new_id("dlv"), t, seq, kind, now, now],
+                            )?;
+                        }
+                    }
+                }
+            }
             for (target, event, kind) in deliveries {
-                c.execute(
-                    "INSERT INTO notify_deliveries (id, target, event, kind, status, attempts, next_at, code, error, at) VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?) \
-                     ON CONFLICT (target, event) DO NOTHING",
-                    params![new_id("dlv"), target, event, kind, now, now],
-                )?;
+                queue_delivery(c, now, target, *event, kind)?;
             }
             c.execute("UPDATE state SET value = ? WHERE key = 'notify'", [to.to_string()])?;
             Ok(true)
@@ -1859,29 +2626,129 @@ impl Store {
         let now = self.now()?;
         self.db.write(|c| {
             for (target, event, kind) in deliveries {
-                c.execute(
-                    "INSERT INTO notify_deliveries (id, target, event, kind, status, attempts, next_at, code, error, at) VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?) ON CONFLICT (target, event) DO NOTHING",
-                    params![new_id("dlv"), target, event, kind, now, now],
-                )?;
+                queue_delivery(c, now, target, *event, kind)?;
             }
             c.execute("DELETE FROM held_alerts WHERE seq = ?", [seq])?;
             Ok(())
         })
     }
 
+    // ── alerts ──
+
+    /// A project's alerts in `state`, newest first by the event that opened them, at most
+    /// `limit`: those opened before the event `before` (the last one's `seq`: the next page).
+    pub fn alerts(&self, project: &str, state: AlertState, before: Option<i64>, limit: usize) -> Result<Vec<Alert>> {
+        let which = match state {
+            AlertState::Open => " AND closed_at IS NULL",
+            AlertState::Closed => " AND closed_at IS NOT NULL",
+            AlertState::All => "",
+        };
+        Ok(self.db.query(
+            &format!("SELECT {ALERT_COLS} FROM apps_alerts WHERE project = ? AND seq < ?{which} ORDER BY seq DESC LIMIT ?"),
+            params![project, before.unwrap_or(i64::MAX), limit as i64],
+            alert_row,
+        )?)
+    }
+
+    /// A project's alert by id, open or closed (closed ones are kept [`CLOSED_ALERTS_KEPT_MS`]).
+    pub fn alert(&self, project: &str, id: &str) -> Result<Alert> {
+        self.db.query(&format!("SELECT {ALERT_COLS} FROM apps_alerts WHERE id = ? AND project = ?"), [id, project], alert_row)?.pop().ok_or_else(|| Error::NotFound(format!("no alert {id}")))
+    }
+
+    /// The open alert an event of `key` belongs to.
+    pub fn open_alert(&self, key: &str) -> Result<Option<Alert>> {
+        Ok(self.db.query(&format!("SELECT {ALERT_COLS} FROM apps_alerts WHERE alert_key = ? AND closed_at IS NULL"), [key], alert_row)?.pop())
+    }
+
+    /// Acknowledge a project's alert as `by`: the alert, and whether this call acknowledged it
+    /// (false: it already was; who did first stays). Its `alert.acked` event goes with it.
+    /// Closed: a conflict.
+    pub fn ack_alert(&self, project: &str, id: &str, by: &str) -> Result<(Alert, bool)> {
+        let now = self.now()?;
+        self.db.write(|c| {
+            let Some(mut a) = c.query(&format!("SELECT {ALERT_COLS} FROM apps_alerts WHERE id = ? AND project = ?"), [id, project], alert_row)?.pop() else {
+                return Err(Error::NotFound(format!("no alert {id}")));
+            };
+            if a.closed_at.is_some() {
+                return Err(Error::Refused(Code::Stale, format!("alert {id} is closed already")));
+            }
+            if a.acked.is_some() {
+                return Ok((a, false));
+            }
+            c.execute("UPDATE apps_alerts SET acked_by = ?, acked_at = ? WHERE id = ?", params![by, now, id])?;
+            c.execute("UPDATE alert_escalations SET state = 'dropped' WHERE alert = ? AND state = 'waiting'", [id])?;
+            insert_event(c, now, "alert.acked", &a.service, &a.environment, None, &serde_json::json!({ "alert": id, "kind": a.kind, "about": a.about, "by": by }))?;
+            a.acked = Some(AlertAck { by: by.to_string(), at: now });
+            Ok((a, true))
+        })
+    }
+
+    /// Escalations due at `now`, oldest first, at most `limit`: (the alert, the target that
+    /// escalates).
+    pub fn due_escalations(&self, now: i64, limit: usize) -> Result<Vec<(Alert, String)>> {
+        let cols = ALERT_COLS.split(", ").map(|c| format!("a.{c}")).collect::<Vec<_>>().join(", ");
+        Ok(self.db.query(
+            &format!("SELECT {cols}, e.target FROM alert_escalations e JOIN apps_alerts a ON a.id = e.alert WHERE e.state = 'waiting' AND e.due_at <= ? ORDER BY e.due_at LIMIT ?"),
+            params![now, limit as i64],
+            |r| Ok((alert_row(r)?, r.get(ALERT_COLS.split(", ").count())?)),
+        )?)
+    }
+
+    /// An escalation still quiet (a silence), looked at again from `due_at`.
+    pub fn defer_escalation(&self, alert: &str, target: &str, due_at: i64) -> Result<()> {
+        self.db.execute("UPDATE alert_escalations SET due_at = ? WHERE alert = ? AND target = ? AND state = 'waiting'", params![due_at, alert, target])?;
+        Ok(())
+    }
+
+    /// Claim an escalation once and queue its delivery to its target, marked as escalated, in one
+    /// write: nothing when it's no longer waiting, its alert was acknowledged or closed, the
+    /// target it goes to is gone, or that target already has it escalated. True when it was sent.
+    pub fn claim_escalation(&self, alert: &str, target: &str) -> Result<bool> {
+        let now = self.now()?;
+        self.db.write(|c| {
+            // Where it goes, the alert's opening event and kind, when it closed and was acknowledged.
+            type Row = (String, i64, String, Option<i64>, Option<i64>);
+            let row: Option<Row> = c
+                .query_row(
+                    "SELECT e.to_target, a.seq, a.kind, a.closed_at, a.acked_at FROM alert_escalations e JOIN apps_alerts a ON a.id = e.alert WHERE e.alert = ? AND e.target = ? AND e.state = 'waiting'",
+                    [alert, target],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some((to, seq, kind, closed, acked)) = row else { return Ok(false) };
+            let open = closed.is_none() && acked.is_none();
+            let exists: Option<String> = c.query_row("SELECT id FROM notify_targets WHERE id = ?", [&to], |r| r.get(0)).optional()?;
+            if !open || exists.is_none() {
+                c.execute("UPDATE alert_escalations SET state = 'dropped' WHERE alert = ? AND target = ?", [alert, target])?;
+                return Ok(false);
+            }
+            c.execute("UPDATE alert_escalations SET state = 'sent' WHERE alert = ? AND target = ?", [alert, target])?;
+            // Its own delivery beside any first-hand one of the same event (the target may have
+            // got the alert too): only once escalated, though, by whichever target escalates.
+            let queued = c.execute(
+                "INSERT INTO notify_deliveries (id, target, event, kind, status, attempts, next_at, code, error, at, escalated) VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?, 1) ON CONFLICT (target, event, escalated) DO NOTHING",
+                params![new_id("dlv"), to, seq, kind, now, now],
+            )? == 1;
+            if queued {
+                c.execute("UPDATE apps_alerts SET escalated_at = COALESCE(escalated_at, ?) WHERE id = ?", params![now, alert])?;
+            }
+            Ok(queued)
+        })
+    }
+
     /// Claim the deliveries due now for `claim_ms` (another node doesn't send them meanwhile;
-    /// a crash mid-send tries again when the claim lapses): (id, target, event seq, attempts so far).
-    pub fn due_deliveries(&self, limit: usize, claim_ms: i64) -> Result<Vec<(String, String, i64, u32)>> {
+    /// a crash mid-send tries again when the claim lapses) ([`DueDelivery`]).
+    pub fn due_deliveries(&self, limit: usize, claim_ms: i64) -> Result<Vec<DueDelivery>> {
         let now = self.now()?;
         self.db.write(|c| {
             // An on-call target's in event order, one at a time: a resolve never overtakes its
             // trigger (a page left open for good), a retry included. Others go side by side.
-            let due: Vec<(String, String, i64, u32)> = c.query(
-                "SELECT d.id, d.target, d.event, d.attempts FROM notify_deliveries d LEFT JOIN notify_targets t ON t.id = d.target \
+            let due: Vec<DueDelivery> = c.query(
+                "SELECT d.id, d.target, d.event, d.attempts, d.escalated FROM notify_deliveries d LEFT JOIN notify_targets t ON t.id = d.target \
                  WHERE d.status = 'pending' AND d.next_at <= ? AND (t.kind IS NULL OR t.kind NOT IN ('pagerduty', 'opsgenie') OR NOT EXISTS \
                  (SELECT 1 FROM notify_deliveries e WHERE e.target = d.target AND e.status = 'pending' AND e.event < d.event)) ORDER BY d.next_at LIMIT ?",
                 params![now, limit as i64],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? as u32)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? as u32, r.get::<_, i64>(4)? != 0)),
             )?;
             for (id, ..) in &due {
                 c.execute("UPDATE notify_deliveries SET next_at = ? WHERE id = ?", params![now + claim_ms, id])?;
@@ -1987,12 +2854,30 @@ impl Store {
         )?)
     }
 
-    /// Events older than `before_ms`, but the audit trail's (`audit.*`) only after 90 days.
+    /// Events older than `before_ms`, but the audit trail's (`audit.*`) only after 90 days, and
+    /// closed alerts after [`CLOSED_ALERTS_KEPT_MS`] (a project's newest
+    /// [`CLOSED_ALERTS_KEPT`] at most).
     pub fn prune_events(&self, before_ms: i64) -> Result<()> {
         // An alert still held by a silence keeps its event until it's let go.
         self.db.execute("DELETE FROM events WHERE at < ? AND kind NOT LIKE 'audit.%' AND seq NOT IN (SELECT seq FROM held_alerts)", [before_ms])?;
         self.db.execute("DELETE FROM events WHERE at < ? AND kind LIKE 'audit.%'", [code_sql::now_ms() - 90 * 86_400_000])?;
         self.db.execute("DELETE FROM notify_deliveries WHERE at < ? AND status <> 'pending'", [before_ms])?;
+        // Alerts closed past what the history keeps, and open ones whose environment (or service)
+        // is gone: an open alert stays open however long it lasts, so its ack link keeps working.
+        // An alert outlives its opening event (a week): its row says what it was about.
+        let closed_before = code_sql::now_ms() - CLOSED_ALERTS_KEPT_MS;
+        const GONE: &str = "SELECT id FROM apps_alerts a WHERE closed_at < ? OR (closed_at IS NULL AND NOT EXISTS (SELECT 1 FROM environments e WHERE e.service = a.service AND e.name = a.env))";
+        self.db.execute(&format!("DELETE FROM alert_escalations WHERE alert IN ({GONE})"), [closed_before])?;
+        self.db.execute(&format!("DELETE FROM apps_alerts WHERE id IN ({GONE})"), [closed_before])?;
+        // A flapping alert can't grow a project's history without end: past its newest
+        // `CLOSED_ALERTS_KEPT` closed ones, the older go early.
+        let over: Vec<String> = self.db.query("SELECT project FROM apps_alerts WHERE closed_at IS NOT NULL GROUP BY project HAVING COUNT(*) > ?", [CLOSED_ALERTS_KEPT], |r| r.get(0))?;
+        for project in over {
+            let Some(oldest_kept) = self.db.query_row("SELECT seq FROM apps_alerts WHERE project = ? AND closed_at IS NOT NULL ORDER BY seq DESC LIMIT 1 OFFSET ?", params![project, CLOSED_ALERTS_KEPT - 1], |r| r.get::<_, i64>(0)).optional()? else { continue };
+            const PAST: &str = "SELECT id FROM apps_alerts WHERE project = ? AND closed_at IS NOT NULL AND seq < ?";
+            self.db.execute(&format!("DELETE FROM alert_escalations WHERE alert IN ({PAST})"), params![project, oldest_kept])?;
+            self.db.execute("DELETE FROM apps_alerts WHERE project = ? AND closed_at IS NOT NULL AND seq < ?", params![project, oldest_kept])?;
+        }
         Ok(())
     }
 
@@ -2017,7 +2902,7 @@ impl Store {
             if let Some(of) = &d.rollback_of
                 && c.query_row("SELECT 1 FROM deployments WHERE id = ? AND pruned_at IS NOT NULL", [of], |_| Ok(())).optional()?.is_some()
             {
-                return Err(Error::Conflict(format!("{of} is older than what's kept to roll back to and its image was cleaned up; deploy its revision again")));
+                return Err(Error::Refused(Code::ImageGone, format!("{of} is older than what's kept to roll back to and its image was cleaned up; deploy its revision again")));
             }
             if let Some(k) = key {
                 let had: Option<String> = c.query_row("SELECT deployment FROM deploy_keys WHERE service = ? AND env = ? AND key = ?", params![service, env, k], |r| r.get(0)).optional()?;
@@ -2258,7 +3143,7 @@ impl Store {
         let now = self.now()?;
         let n = self.db.execute("UPDATE deployments SET pinned_at = ? WHERE id = ? AND pruned_at IS NULL", params![on.then_some(now), id])?;
         if n == 0 {
-            return Err(Error::Conflict(format!("{id} was pruned (its image is gone): there's nothing to pin")));
+            return Err(Error::Refused(Code::ImageGone, format!("{id} was pruned (its image is gone): there's nothing to pin")));
         }
         Ok(())
     }
@@ -2400,7 +3285,7 @@ impl Store {
             let mut list: Vec<serde_json::Value> = serde_json::from_str(&updates).unwrap_or_default();
             // An open incident can always be resolved, however many updates it has.
             if list.len() >= 100 && !(open && state == "resolved") {
-                return Err(Error::Conflict("an incident takes at most 100 updates".into()));
+                return Err(Error::Refused(Code::LimitReached, "an incident takes at most 100 updates".into()));
             }
             list.push(serde_json::json!({ "at": at, "state": state, "text": text }));
             let resolved = (state == "resolved").then_some(at);
@@ -2480,12 +3365,13 @@ impl Store {
     }
 
     /// One more check run or ping (`ok`), or failure or miss, on `day` (days since 1970), and
-    /// what it is now (`up`: a check is down only after its failures in a row, not one try):
+    /// what it is now (`up`, `degraded` or `down`: a check is down only after its failures in a
+    /// row, not one try, and degraded while it's slow):
     /// what it was before, when that changed. Once a day, days and resolved incidents past
     /// [`crate::status_page::DAYS`] go.
-    pub fn status_day_add(&self, key: &str, day: i64, ok: bool, up: bool) -> Result<Option<Option<String>>> {
+    pub fn status_day_add(&self, key: &str, day: i64, ok: bool, now: &str) -> Result<Option<Option<String>>> {
         let (g, b) = if ok { (1, 0) } else { (0, 1) };
-        let (last_key, now) = (format!("status-last:{key}"), if up { "up" } else { "down" });
+        let last_key = format!("status-last:{key}");
         let changed = self.db.write(|c| {
             c.execute(
                 "INSERT INTO status_days (key, day, ok, bad) VALUES (?, ?, ?, ?) ON CONFLICT (key, day) DO UPDATE SET ok = status_days.ok + excluded.ok, bad = status_days.bad + excluded.bad",
@@ -2811,6 +3697,131 @@ impl Store {
         }
     }
 
+    /// The link's credential now, opened, inside a write: its `kept`, if it has one.
+    fn link_kept(&self, c: &code_sql::Conn<'_>, service: &str, kind: LinkKind, r#ref: &str) -> Result<Option<String>> {
+        let aad = format!("link:{service}:{}:{ref}", kind.as_str());
+        let now: Option<Option<String>> = c.query_row("SELECT minted FROM links WHERE service = ? AND kind = ? AND ref = ?", [service, kind.as_str(), r#ref], |r| r.get(0)).optional()?;
+        Ok(now.flatten().map(|s| self.sealer.open(&aad, &s)).transpose()?.and_then(|j| serde_json::from_str::<crate::integrations::Minted>(&j).ok()).map(|m| m.kept))
+    }
+
+    fn revocation_row(&self, service: &str, kind: LinkKind, r#ref: &str, kept: &str) -> (String, String) {
+        let hash = Sha256::digest(kept.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        (hash, self.sealer.seal(&format!("link-revoke:{service}:{}:{ref}", kind.as_str()), kept))
+    }
+
+    /// A rotation: the link's credential `old` replaced by `new` if it still has `old` (a
+    /// compare-and-swap), and `old` waiting to be revoked once no deployment made up to `until`
+    /// runs, in the same transaction. False when the link has another credential now (or none).
+    pub fn rotate_link_minted(&self, service: &str, kind: LinkKind, r#ref: &str, old: &str, new: &crate::integrations::Minted, until: i64) -> Result<bool> {
+        let sealed = self.sealer.seal(&format!("link:{service}:{}:{ref}", kind.as_str()), &serde_json::to_string(new).expect("JSON"));
+        let (hash, kept) = self.revocation_row(service, kind, r#ref, old);
+        self.db.write(|c| {
+            if self.link_kept(c, service, kind, r#ref)?.as_deref() != Some(old) {
+                return Ok(false);
+            }
+            c.execute("UPDATE links SET minted = ? WHERE service = ? AND kind = ? AND ref = ?", params![sealed, service, kind.as_str(), r#ref])?;
+            c.execute(
+                "INSERT INTO link_revocations (service, kind, ref, hash, sealed, since, until) VALUES (?, ?, ?, ?, ?, 0, ?) ON CONFLICT (service, kind, ref, hash) DO UPDATE SET until = excluded.until",
+                params![service, kind.as_str(), r#ref, hash, kept, until],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// A rotation whose redeploy failed: the link's `old` credential back in place of `new` (if it
+    /// still has `new`), `old` no longer waiting to be revoked, and `new` waiting instead for the
+    /// deployments made in `window`, after its start and up to its end (those that went live with it). False
+    /// when the link moved on meanwhile (rotated again, unlinked): then nothing changes.
+    pub fn roll_back_link_minted(&self, service: &str, kind: LinkKind, r#ref: &str, old: &crate::integrations::Minted, new: &str, window: (i64, i64)) -> Result<bool> {
+        let (since, until) = window;
+        let sealed = self.sealer.seal(&format!("link:{service}:{}:{ref}", kind.as_str()), &serde_json::to_string(old).expect("JSON"));
+        let (old_hash, _) = self.revocation_row(service, kind, r#ref, &old.kept);
+        let (hash, kept) = self.revocation_row(service, kind, r#ref, new);
+        self.db.write(|c| {
+            if self.link_kept(c, service, kind, r#ref)?.as_deref() != Some(new) {
+                return Ok(false);
+            }
+            c.execute("UPDATE links SET minted = ? WHERE service = ? AND kind = ? AND ref = ?", params![sealed, service, kind.as_str(), r#ref])?;
+            c.execute("DELETE FROM link_revocations WHERE service = ? AND kind = ? AND ref = ? AND hash = ?", params![service, kind.as_str(), r#ref, old_hash])?;
+            c.execute(
+                "INSERT INTO link_revocations (service, kind, ref, hash, sealed, since, until) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (service, kind, ref, hash) DO NOTHING",
+                params![service, kind.as_str(), r#ref, hash, kept, since, until],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Every link credential waiting to be revoked whose next try is due at `now`, opened.
+    pub fn link_revocations(&self, now: i64) -> Result<Vec<Revocation>> {
+        let rows: Vec<(String, String, String, String, String, i64, i64)> = self.db.query(
+            "SELECT service, kind, ref, hash, sealed, since, until FROM link_revocations WHERE next_at <= ? ORDER BY until",
+            params![now],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )?;
+        rows.into_iter()
+            .map(|(service, k, r, hash, sealed, since, until)| {
+                let kept = self.sealer.open(&format!("link-revoke:{service}:{k}:{r}"), &sealed)?;
+                Ok(Revocation { kind: LinkKind::parse(&k)?, service, r#ref: r, hash, kept, since, until })
+            })
+            .collect()
+    }
+
+    /// One pass's claim on a revocation (another's lapses after five minutes): whether it's this
+    /// one's to revoke.
+    pub fn claim_revocation(&self, r: &Revocation, now: i64) -> Result<bool> {
+        Ok(self.db.execute(
+            "UPDATE link_revocations SET claimed_at = ? WHERE service = ? AND kind = ? AND ref = ? AND hash = ? AND (claimed_at IS NULL OR claimed_at < ?)",
+            params![now, r.service, r.kind.as_str(), r.r#ref, r.hash, now - 300_000],
+        )? == 1)
+    }
+
+    /// A claimed revocation done (`ok`: the row goes), or failed at `now`: let go, tried again
+    /// after a wait that doubles from ten seconds to an hour at most, and never given up. The
+    /// first time it has been failing an hour, `link.revoke_failed` (in the same write): then
+    /// `Some(tries)`, for the caller to say so.
+    pub fn finish_revocation(&self, r: &Revocation, ok: bool, now: i64) -> Result<Option<i64>> {
+        let key = params![r.service, r.kind.as_str(), r.r#ref, r.hash];
+        if ok {
+            self.db.execute("DELETE FROM link_revocations WHERE service = ? AND kind = ? AND ref = ? AND hash = ?", key)?;
+            return Ok(None);
+        }
+        let at = self.now()?;
+        self.db.write(|c| {
+            let row: Option<(i64, Option<i64>, bool)> =
+                c.query_row("SELECT tries, failing_since, reported FROM link_revocations WHERE service = ? AND kind = ? AND ref = ? AND hash = ?", key, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            let Some((tries, since, reported)) = row else { return Ok(None) };
+            let (tries, since) = (tries + 1, since.unwrap_or(now));
+            let wait = (10_000i64 << (tries - 1).clamp(0, 20)).min(3_600_000);
+            let report = !reported && now - since >= 3_600_000;
+            c.execute(
+                "UPDATE link_revocations SET claimed_at = NULL, tries = ?, next_at = ?, failing_since = ?, reported = ? WHERE service = ? AND kind = ? AND ref = ? AND hash = ?",
+                params![tries, now + wait, since, reported || report, r.service, r.kind.as_str(), r.r#ref, r.hash],
+            )?;
+            if !report {
+                return Ok(None);
+            }
+            // Which link and how long, never the credential (nor the product's error, which
+            // might echo it).
+            insert_event(c, at, "link.revoke_failed", &r.service, "", None, &serde_json::json!({ "kind": r.kind.as_str(), "ref": r.r#ref, "tries": tries, "failing_since": since }))?;
+            Ok(Some(tries))
+        })
+    }
+
+    /// A service's link credentials still waiting to be revoked, by link (kind, ref): how many.
+    pub fn revocations_pending(&self, service: &str) -> Result<HashMap<(String, String), i64>> {
+        let rows: Vec<(String, String, i64)> = self.db.query("SELECT kind, ref, COUNT(*) FROM link_revocations WHERE service = ? GROUP BY kind, ref", [service], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.into_iter().map(|(k, r, n)| ((k, r), n)).collect())
+    }
+
+    /// A service's deployments made after `since` and up to `until` (unix ms): id, environment,
+    /// status.
+    pub fn deployments_made(&self, service: &str, since: i64, until: i64) -> Result<Vec<(String, String, DeployStatus)>> {
+        let rows: Vec<(String, String, String)> =
+            self.db.query("SELECT id, env, status FROM deployments WHERE service = ? AND created_at > ? AND created_at <= ?", params![service, since, until], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        // (One it can't read counts as still to go live.)
+        Ok(rows.into_iter().map(|(id, env, st)| (id, env, DeployStatus::parse(&st).unwrap_or(DeployStatus::Queued))).collect())
+    }
+
     // ── domains ──
 
     pub fn domains(&self, service: &str, env: &str) -> Result<Vec<Domain>> {
@@ -2936,6 +3947,12 @@ impl Store {
         Ok(())
     }
 
+    /// The service's custom domains that only their token's TXT record proves (they went pending
+    /// with a transfer, [`Store::accept_transfer`]), until each is verified.
+    pub fn domains_proving_txt(&self, service: &str) -> Result<Vec<String>> {
+        Ok(self.db.query("SELECT hostname FROM domains WHERE service = ? AND prove_txt <> 0", [service], |r| r.get(0))?)
+    }
+
     pub fn domain_owner(&self, host: &str) -> Result<Option<(String, String, Domain)>> {
         Ok(self.db.query_row(&format!("SELECT {DOMAIN_COLS} FROM domains WHERE hostname = ?"), [host], domain_row).optional()?)
     }
@@ -3040,7 +4057,7 @@ impl Store {
                 || c.query_row("SELECT 1 FROM environments WHERE slug = ?", [host], |_| Ok(())).optional()?.is_some()
                 || c.query_row("SELECT 1 FROM status_domains WHERE hostname = ?", [host], |_| Ok(())).optional()?.is_some();
             if taken {
-                return Err(Error::Conflict(format!("{host} is already a domain of a service: if it's yours, POST …/domains/{host}/claim (`roll domains claim {host}`) says how to prove it and take it")));
+                return Err(Error::Refused(Code::DomainHeld, format!("{host} is already a domain of a service: if it's yours, POST …/domains/{host}/claim (`roll domains claim {host}`) says how to prove it and take it")));
             }
             // A tenant's domains are bounded: certificates and their orders are shared by all.
             let per_service: i64 = c.query_row("SELECT COUNT(*) FROM domains WHERE service = ? AND kind = 'custom'", [service], |r| r.get(0))?;
@@ -3050,7 +4067,7 @@ impl Store {
                 |r| r.get(0),
             )?;
             if per_service >= MAX_DOMAINS_PER_SERVICE || per_project >= MAX_DOMAINS_PER_PROJECT {
-                return Err(Error::Conflict(format!("at most {MAX_DOMAINS_PER_SERVICE} custom domains a service and {MAX_DOMAINS_PER_PROJECT} a project")));
+                return Err(Error::Refused(Code::LimitReached, format!("at most {MAX_DOMAINS_PER_SERVICE} custom domains a service and {MAX_DOMAINS_PER_PROJECT} a project")));
             }
             c.execute(
                 "INSERT INTO domains (hostname, service, env, kind, status, token, error, created_at, tls) VALUES (?, ?, ?, 'custom', 'pending', ?, NULL, ?, ?)",
@@ -3093,7 +4110,7 @@ impl Store {
             c.execute("DELETE FROM alert_silences WHERE service = ? AND env = ? AND until_ms <= ?", params![service, env, now])?;
             let open: i64 = c.query_row("SELECT COUNT(*) FROM alert_silences WHERE service = ? AND env = ?", [service, env], |r| r.get(0))?;
             if open >= crate::silences::MAX_OPEN {
-                return Err(Error::Conflict(format!("at most {} silences are open in an environment: end one first", crate::silences::MAX_OPEN)));
+                return Err(Error::Refused(Code::LimitReached, format!("at most {} silences are open in an environment: end one first", crate::silences::MAX_OPEN)));
             }
             c.execute("INSERT INTO alert_silences (id, service, env, until_ms, alerts, reason, created_at, every) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", params![id, service, env, until, j, reason, now, w])?;
             Ok(())
@@ -3205,7 +4222,7 @@ impl Store {
                 |r| r.get(0),
             )?;
             if per_service >= MAX_DOMAINS_PER_SERVICE || per_project >= MAX_DOMAINS_PER_PROJECT {
-                return Err(Error::Conflict(format!("at most {MAX_DOMAINS_PER_SERVICE} custom domains a service and {MAX_DOMAINS_PER_PROJECT} a project")));
+                return Err(Error::Refused(Code::LimitReached, format!("at most {MAX_DOMAINS_PER_SERVICE} custom domains a service and {MAX_DOMAINS_PER_PROJECT} a project")));
             }
             c.execute("DELETE FROM domains WHERE hostname = ?", [host])?;
             insert_event(c, now, "domain.expired", &hs, &he, None, &serde_json::json!({ "hostname": host, "reason": "claimed" }))?;
@@ -3233,6 +4250,9 @@ impl Store {
         Ok(self.db.write(|c| {
             let was: Option<(String, String, String)> = c.query_row("SELECT service, env, status FROM domains WHERE hostname = ?", [host], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
             c.execute("UPDATE domains SET status = ?, error = ?, verified_at = COALESCE(verified_at, ?) WHERE hostname = ?", params![status.as_str(), error, verified, host])?;
+            if status == DomainStatus::Active {
+                c.execute("UPDATE domains SET prove_txt = 0 WHERE hostname = ?", [host])?;
+            }
             if let Some((svc, env, before)) = was
                 && status == DomainStatus::Active
                 && before != DomainStatus::Active.as_str()
@@ -4532,12 +5552,26 @@ impl Store {
         Ok(())
     }
 
+    /// An environment its pause schedule paused is resumed, only while the schedule's mark
+    /// (`key`, as it was read: `mark`) is still there, in one write that takes the mark: whether
+    /// it was. Anything that pauses it for good in between (a transfer's accept) takes the mark
+    /// in its own write, so a schedule that read the mark just before resumes nothing.
+    pub fn resume_scheduled(&self, service: &str, env: &str, key: &str, mark: &str) -> Result<bool> {
+        self.db.write(|c| {
+            if c.execute("DELETE FROM state WHERE key = ? AND value = ?", [key, mark])? == 0 {
+                return Ok(false);
+            }
+            c.execute("UPDATE environments SET paused = 0 WHERE service = ? AND name = ?", [service, env])?;
+            Ok(true)
+        })
+    }
+
     /// A new generated name for an environment: refused when another environment has it.
     pub fn set_slug(&self, service: &str, env: &str, slug: &str) -> Result<()> {
         self.db.write(|c| {
             let taken = c.query_row("SELECT 1 FROM environments WHERE slug = ? AND NOT (service = ? AND name = ?)", params![slug, service, env], |_| Ok(())).optional()?.is_some();
             if taken {
-                return Err(Error::Conflict(format!("{slug} is taken")));
+                return Err(Error::Refused(Code::NameTaken, format!("{slug} is taken")));
             }
             c.execute("UPDATE environments SET slug = ? WHERE service = ? AND name = ?", params![slug, service, env])?;
             Ok(())
@@ -4881,6 +5915,66 @@ impl Store {
 
     pub fn set_report(&self, service: &str, env: &str, on: bool) -> Result<()> {
         self.db.execute("UPDATE environments SET report = ? WHERE service = ? AND name = ?", params![on as i64, service, env])?;
+        Ok(())
+    }
+
+    pub fn set_csp_reports(&self, service: &str, env: &str, on: bool) -> Result<()> {
+        self.db.execute("UPDATE environments SET csp_reports = ? WHERE service = ? AND name = ?", params![on as i64, service, env])?;
+        Ok(())
+    }
+
+    /// CSP reports counted into their groups (the oldest groups going past
+    /// [`crate::csp::MAX_GROUPS`]); a directive the environment never had is its `alert.csp`, in
+    /// the same transaction. The new directives' first reports come back.
+    pub fn add_csp_reports(&self, service: &str, env: &str, counts: &[(crate::csp::Key, i64)]) -> Result<Vec<crate::csp::Key>> {
+        let now = self.now()?;
+        Ok(self.db.write(|c| {
+            let mut new = Vec::new();
+            for (k, n) in counts {
+                let pk = params![service, env, k.directive, k.blocked, k.path, k.disposition];
+                let have: Option<i64> = c.query_row("SELECT count FROM csp_reports WHERE service = ? AND env = ? AND directive = ? AND blocked = ? AND path = ? AND disposition = ?", pk, |r| r.get(0)).optional()?;
+                match have {
+                    Some(_) => {
+                        c.execute("UPDATE csp_reports SET count = count + ?, last_seen = ? WHERE service = ? AND env = ? AND directive = ? AND blocked = ? AND path = ? AND disposition = ?", params![n, now, service, env, k.directive, k.blocked, k.path, k.disposition])?;
+                    }
+                    None => {
+                        let groups: i64 = c.query_row("SELECT COUNT(*) FROM csp_reports WHERE service = ? AND env = ?", params![service, env], |r| r.get(0))?;
+                        if groups >= crate::csp::MAX_GROUPS {
+                            let old: Option<(String, String, String, String)> = c
+                                .query_row("SELECT directive, blocked, path, disposition FROM csp_reports WHERE service = ? AND env = ? ORDER BY last_seen, count LIMIT 1", params![service, env], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                                .optional()?;
+                            if let Some((d, b, p, s)) = old {
+                                c.execute("DELETE FROM csp_reports WHERE service = ? AND env = ? AND directive = ? AND blocked = ? AND path = ? AND disposition = ?", params![service, env, d, b, p, s])?;
+                            }
+                        }
+                        c.execute("INSERT INTO csp_reports (service, env, directive, blocked, path, disposition, count, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", params![service, env, k.directive, k.blocked, k.path, k.disposition, n, now, now])?;
+                    }
+                }
+                if c.execute("INSERT INTO csp_directives (service, env, directive, first_seen) VALUES (?, ?, ?, ?) ON CONFLICT (service, env, directive) DO NOTHING", params![service, env, k.directive, now])? == 1 {
+                    insert_event(c, now, "alert.csp", service, env, None, &serde_json::json!({ "directive": k.directive, "blocked": k.blocked, "path": k.path }))?;
+                    new.push(k.clone());
+                }
+            }
+            Ok::<_, code_sql::Error>(new)
+        })?)
+    }
+
+    /// An environment's CSP report groups last seen since `since` (unix ms), the most frequent
+    /// first: each with its count, first and last seen.
+    pub fn csp_reports(&self, service: &str, env: &str, since: i64) -> Result<Vec<(crate::csp::Key, i64, i64, i64)>> {
+        Ok(self.db.query(
+            "SELECT directive, blocked, path, disposition, count, first_seen, last_seen FROM csp_reports WHERE service = ? AND env = ? AND last_seen >= ? ORDER BY count DESC, last_seen DESC LIMIT 500",
+            params![service, env, since],
+            |r| {
+                let disposition = if r.get::<_, String>(3)? == "report" { "report" } else { "enforce" };
+                Ok((crate::csp::Key { directive: r.get(0)?, blocked: r.get(1)?, path: r.get(2)?, disposition }, r.get(4)?, r.get(5)?, r.get(6)?))
+            },
+        )?)
+    }
+
+    /// An environment's CSP report groups last seen before `before` (its log retention) deleted.
+    pub fn expire_csp_reports(&self, service: &str, env: &str, before: i64) -> Result<()> {
+        self.db.execute("DELETE FROM csp_reports WHERE service = ? AND env = ? AND last_seen < ?", params![service, env, before])?;
         Ok(())
     }
 
@@ -5294,7 +6388,7 @@ impl Store {
     }
 }
 
-const TARGET_COLS: &str = "id, project, kind, host, events, created_at, environments, services, previews";
+const TARGET_COLS: &str = "id, project, kind, host, events, created_at, environments, services, previews, escalate";
 
 /// A drain's sources, filters and headers, checked. No `Debug`: its headers' values are a
 /// vendor's keys.
@@ -5337,11 +6431,112 @@ pub struct OpenedDrain {
     pub headers: Vec<(String, String)>,
 }
 
-/// What a target follows ([`NotifyTarget::follows`]).
+/// An event's card at a `chat` target.
+#[derive(Clone, Debug)]
+pub struct ChatCardRow {
+    pub id: String,
+    pub target: String,
+    pub kind: String,
+    pub service: String,
+    pub env: String,
+    pub deployment: Option<String>,
+    /// The share its rollout was held at (`rollout.waiting`).
+    pub share: Option<i64>,
+    pub title: String,
+    pub detail: String,
+    pub message: String,
+    pub done: bool,
+}
+
+/// How long a card is kept (and answers presses).
+const CHAT_CARD_KEPT_MS: i64 = 14 * 86_400_000;
+
+const CHAT_CARD_COLS: &str = "id, target, kind, service, env, deployment, share, title, detail, message, state";
+
+fn chat_card_row(r: &code_sql::Row<'_>) -> code_sql::Result<ChatCardRow> {
+    Ok(ChatCardRow { id: r.get(0)?, target: r.get(1)?, kind: r.get(2)?, service: r.get(3)?, env: r.get(4)?, deployment: r.get(5)?, share: r.get(6)?, title: r.get(7)?, detail: r.get(8)?, message: r.get(9)?, done: r.get::<_, String>(10)? == "done" })
+}
+
+/// What a target follows ([`NotifyTarget::follows`]), and where it escalates.
 pub struct TargetFilters {
     pub environments: Vec<String>,
     pub services: Vec<String>,
     pub previews: bool,
+    pub escalate: Option<Escalation>,
+}
+
+/// What services are answered with beside their own rows ([`Store::service_parts`]), by service.
+#[derive(Default)]
+pub struct ServiceParts {
+    pub environments: HashMap<String, Vec<EnvRow>>,
+    /// An environment's newest deployment, by (service, environment).
+    pub latest: HashMap<(String, String), LatestRef>,
+    /// The live deployments, by id.
+    pub active: HashMap<String, DeployRef>,
+    pub registry: HashMap<String, Registry>,
+    pub git_login: HashMap<String, GitLogin>,
+    pub github: HashMap<String, GitHubLink>,
+    pub links: HashMap<String, Vec<LinkRef>>,
+}
+
+/// How long a closed alert is kept, a project's history (30 days: Railway, Render and Better
+/// Stack keep 30 to 90). An open one is kept however long it's open.
+pub const CLOSED_ALERTS_KEPT_MS: i64 = 30 * 86_400_000;
+/// A project's closed alerts kept at most, the newest: what bounds a flapping alert's history.
+pub const CLOSED_ALERTS_KEPT: i64 = 10_000;
+
+/// Which of a project's alerts a list reads ([`Store::alerts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertState {
+    Open,
+    Closed,
+    All,
+}
+
+impl AlertState {
+    /// `open`, `closed` or `all`; none given: `open`.
+    pub fn parse(s: Option<&str>) -> Result<Self> {
+        match s {
+            None | Some("open") => Ok(Self::Open),
+            Some("closed") => Ok(Self::Closed),
+            Some("all") => Ok(Self::All),
+            Some(_) => Err(Error::BadRequest("state is open, closed or all".into())),
+        }
+    }
+}
+
+/// What a page of events does to alerts ([`Store::queue_deliveries`]).
+#[derive(Clone, Debug)]
+pub enum AlertChange {
+    Open { project: String, key: String, seq: i64, kind: String, service: String, env: String, about: String, at: i64 },
+    Close { key: String, seq: i64, kind: String, at: i64 },
+}
+
+/// An alert's id: its key and opening event, so one incident keeps one id on every node.
+pub fn alert_id(key: &str, seq: i64) -> String {
+    let h = Sha256::digest(format!("{key}\n{seq}").as_bytes());
+    format!("alr_{}", h[..10].iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+/// A delivery, once per (target, event). The one of an alert's opening event to a target that
+/// escalates starts the escalation's clock (one hop: an escalated delivery never does).
+fn queue_delivery(c: &code_sql::Conn<'_>, now: i64, target: &str, event: i64, kind: &str) -> code_sql::Result<()> {
+    c.execute(
+        "INSERT INTO notify_deliveries (id, target, event, kind, status, attempts, next_at, code, error, at) VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?) ON CONFLICT (target, event, escalated) DO NOTHING",
+        params![new_id("dlv"), target, event, kind, now, now],
+    )?;
+    let esc: Option<(String, Option<String>)> = c
+        .query_row("SELECT a.id, t.escalate FROM apps_alerts a JOIN notify_targets t ON t.id = ? WHERE a.seq = ? AND a.closed_at IS NULL", params![target, event], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    if let Some((alert, Some(e))) = esc
+        && let Ok(e) = serde_json::from_str::<Escalation>(&e)
+    {
+        c.execute(
+            "INSERT INTO alert_escalations (alert, target, to_target, due_at, state) VALUES (?, ?, ?, ?, 'waiting') ON CONFLICT (alert, target) DO NOTHING",
+            params![alert, target, e.to, now + i64::from(e.after_min) * 60_000],
+        )?;
+    }
+    Ok(())
 }
 
 fn target_row(r: &code_sql::Row<'_>) -> code_sql::Result<NotifyTarget> {
@@ -5356,6 +6551,7 @@ fn target_row(r: &code_sql::Row<'_>) -> code_sql::Result<NotifyTarget> {
         environments: list(6)?,
         services: list(7)?,
         previews: r.get(8)?,
+        escalate: r.get::<_, Option<String>>(9)?.and_then(|e| serde_json::from_str(&e).ok()),
     })
 }
 
@@ -5392,6 +6588,26 @@ fn insert_event(c: &code_sql::Conn<'_>, now: i64, kind: &str, service: &str, env
     Ok(())
 }
 
+const ALERT_COLS: &str = "id, project, seq, kind, service, env, about, opened_at, closed_at, acked_by, acked_at, escalated_at";
+
+fn alert_row(r: &code_sql::Row<'_>) -> code_sql::Result<Alert> {
+    let by: Option<String> = r.get(9)?;
+    let at: Option<i64> = r.get(10)?;
+    Ok(Alert {
+        id: r.get(0)?,
+        project: r.get(1)?,
+        seq: r.get(2)?,
+        kind: r.get(3)?,
+        service: r.get(4)?,
+        environment: r.get(5)?,
+        about: r.get(6)?,
+        opened_at: r.get(7)?,
+        closed_at: r.get(8)?,
+        acked: by.zip(at).map(|(by, at)| AlertAck { by, at }),
+        escalated_at: r.get(11)?,
+    })
+}
+
 fn delivery_row(r: &code_sql::Row<'_>) -> code_sql::Result<Delivery> {
     Ok(Delivery {
         id: r.get(0)?,
@@ -5409,29 +6625,6 @@ fn delivery_row(r: &code_sql::Row<'_>) -> code_sql::Result<Delivery> {
 mod tests {
     use super::*;
 
-    /// Patterns saved as substrings keep their meaning under the Logs search: quoted once, on
-    /// the next open, one word left alone.
-    #[test]
-    fn saved_log_patterns_are_quoted_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("apps.db");
-        let s = Store::new(Db::open_sqlite(&path, Default::default()).unwrap(), Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
-        let run = r#"{"alerts":{"log_match":"connection refused"},"log_metrics":[{"name":"a","pattern":"-ERR"},{"name":"b","pattern":"panic"}]}"#;
-        s.db.execute("INSERT INTO environments (service, name, ephemeral, slug, created_at, run) VALUES ('svc_x', 'production', 0, 'x', 0, ?)", [run]).unwrap();
-        s.db.execute("DELETE FROM state WHERE key = 'log-patterns-quoted'", ()).unwrap();
-        drop(s);
-        let s = Store::new(Db::open_sqlite(&path, Default::default()).unwrap(), Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
-        let got: String = s.db.query_row("SELECT run FROM environments WHERE service = 'svc_x'", (), |r| r.get(0)).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&got).unwrap();
-        assert_eq!((v["alerts"]["log_match"].as_str(), v["log_metrics"][0]["pattern"].as_str(), v["log_metrics"][1]["pattern"].as_str()), (Some("\"connection refused\""), Some("\"-ERR\""), Some("panic")), "{got}");
-        // Once: a search saved since stays as it was written.
-        s.db.execute("UPDATE environments SET run = ? WHERE service = 'svc_x'", [r#"{"alerts":{"log_match":"timeout OR refused"}}"#]).unwrap();
-        drop(s);
-        let s = Store::new(Db::open_sqlite(&path, Default::default()).unwrap(), Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
-        let got: String = s.db.query_row("SELECT run FROM environments WHERE service = 'svc_x'", (), |r| r.get(0)).unwrap();
-        assert!(got.contains("\"timeout OR refused\"") && !got.contains("\\\""), "{got}");
-    }
-
     /// Two notifiers (a handover) never queue an event twice for a target, the one whose
     /// cursor moved under it queues nothing, and a claimed delivery isn't handed out again.
     #[test]
@@ -5441,15 +6634,15 @@ mod tests {
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         s.set_state("notify", "0").unwrap();
         let page = [("ntf_a".to_string(), 1, "deploy.failed".to_string()), ("ntf_a".to_string(), 2, "crash_loop".to_string())];
-        assert!(s.queue_deliveries(&page, &[], 0, 2).unwrap());
-        assert!(!s.queue_deliveries(&page, &[], 0, 2).unwrap(), "the cursor moved: the second notifier queues nothing");
-        assert!(s.queue_deliveries(&page, &[], 2, 2).unwrap());
+        assert!(s.queue_deliveries(&page, &[], &[], 0, 2).unwrap());
+        assert!(!s.queue_deliveries(&page, &[], &[], 0, 2).unwrap(), "the cursor moved: the second notifier queues nothing");
+        assert!(s.queue_deliveries(&page, &[], &[], 2, 2).unwrap());
         let due = s.due_deliveries(50, 60_000).unwrap();
         assert_eq!(due.len(), 2, "one per (target, event), whatever ran: {due:?}");
         assert!(s.due_deliveries(50, 60_000).unwrap().is_empty(), "claimed: no other node sends them meanwhile");
         // A held alert still quiet waits behind no one: another environment's is read meanwhile.
         let held = [(3, "svc_a".to_string(), "production".to_string()), (4, "svc_b".to_string(), "production".to_string())];
-        assert!(s.queue_deliveries(&[], &held, 2, 4).unwrap());
+        assert!(s.queue_deliveries(&[], &held, &[], 2, 4).unwrap());
         s.defer_held(3, i64::MAX).unwrap();
         assert_eq!(s.held_alerts(code_sql::now_ms(), 1).unwrap(), [(4, "svc_b".to_string(), "production".to_string())]);
     }

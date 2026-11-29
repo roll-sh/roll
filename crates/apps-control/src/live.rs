@@ -55,6 +55,10 @@ pub struct Template {
     pub edge_service: String,
     /// A closed environment's: the hosts its placeholders are bound to (its CA names them all).
     pub intercept_hosts: Vec<String>,
+    /// When its variables were read (the database's clock, unix ms: just before and just after):
+    /// a template made again for an old deployment holds the credentials current then
+    /// (`rotate.rs`).
+    pub built: (i64, i64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +76,8 @@ enum Phase {
 pub struct Inst {
     pub name: String,
     pub deployment: String,
+    /// Its template's [`Template::built`]: what it was started with.
+    pub built: (i64, i64),
     phase: Mutex<Phase>,
     in_flight: AtomicU32,
     last_used: Mutex<Instant>,
@@ -150,6 +156,7 @@ impl Inst {
         Arc::new(Inst {
             name,
             deployment,
+            built: (0, 0),
             phase: Mutex::new(Phase::Created),
             in_flight: AtomicU32::new(0),
             last_used: Mutex::new(Instant::now()),
@@ -188,6 +195,7 @@ impl Inst {
         let mut i = Inst::new(name, tpl.deployment.clone());
         if let Some(i) = Arc::get_mut(&mut i) {
             i.wanted = tpl.spec.ports.clone();
+            i.built = tpl.built;
         }
         i
     }
@@ -379,8 +387,8 @@ impl Served {
 }
 
 /// What an environment's public names let through, kept with its live state on the owner so a
-/// request reads no row for it.
-#[derive(Debug, Default)]
+/// request reads no row for it. No `Debug`: it holds the challenge cookies' key.
+#[derive(Default)]
 pub struct Gate {
     /// In maintenance, with this message (empty: roll's words).
     pub maintenance: Option<String>,
@@ -409,6 +417,8 @@ pub struct Gate {
     pub traces: bool,
     /// Its pages carry roll's Web Vitals tag.
     pub vitals: bool,
+    /// Its answers name `/__roll/csp` for their CSP reports, which it takes ([`crate::csp`]).
+    pub csp_reports: bool,
     /// Its Strict-Transport-Security value, over HTTPS when the answer has none.
     pub hsts: Option<axum::http::HeaderValue>,
     /// Its challenge rules' key ([`crate::challenge`]), when it has such a rule or attack mode.
@@ -792,6 +802,15 @@ impl EnvLive {
 
     pub fn instances(&self) -> Vec<Arc<Inst>> {
         self.insts.lock().clone()
+    }
+
+    /// Whether its template, its canary's or one of its instances read its variables after
+    /// `since` and up to `until` (the database's clock): what may hold a credential current then.
+    pub fn built_within(&self, since: i64, until: i64) -> bool {
+        let within = |(before, after): (i64, i64)| after > since && before <= until;
+        self.template().is_some_and(|t| within(t.built))
+            || self.canary.lock().as_ref().is_some_and(|(t, _)| within(t.built))
+            || self.insts.lock().iter().any(|i| within(i.built))
     }
 
     /// Keep instance `name` awake for `for_` from now (an hour's quarter at most; a longer hold it
@@ -2208,16 +2227,22 @@ impl EnvLive {
     /// The reaper, about once a second: meter what runs, suspend and stop what's idle, keep
     /// `min_instances` up, scale down what's no longer needed, restart crashed workers.
     pub async fn tick(self: &Arc<Self>) {
+        self.tick_at(Instant::now()).await;
+    }
+
+    /// A tick at `now`: the time of what it measures (what ran since the last tick, the CPU,
+    /// memory and latency windows), of its health checks' interval and of a scale-in's wait. Tests
+    /// move it by hand; how long an instance has been idle stays the clock's.
+    pub async fn tick_at(self: &Arc<Self>, now: Instant) {
         if self.template().is_none() {
             // Nothing live, but a deployment's own URL may have woken one: metered and reaped.
             if !self.viewed.lock().is_empty() {
-                self.meter_tick(Instant::now()).await;
+                self.meter_tick(now).await;
                 let _g = self.wake.lock().await;
                 self.reap_viewed().await;
             }
             return;
         }
-        let now = Instant::now();
         let insts = self.meter_tick(now).await;
         // Each deployment's instances by its own health path and interval (a canary's may differ).
         let serving: Vec<Arc<Template>> = self.template().into_iter().chain(self.canary.lock().as_ref().map(|(t, _)| t.clone())).collect();
@@ -2263,21 +2288,27 @@ impl EnvLive {
             RunType::Cron => {}
             // A static site's files answer: no floor, nothing to reap but what was left over.
             RunType::Web if tpl.site.is_some() => {}
-            RunType::Worker => self.keep_workers(&tpl).await,
-            RunType::Web => self.reap_web(&tpl).await,
+            RunType::Worker => self.keep_workers(&tpl, now).await,
+            RunType::Web => self.reap_web(&tpl, now).await,
         }
         self.reap_viewed().await;
     }
 
     /// Metering, once a tick: only running instances use anything. Its instances.
     async fn meter_tick(&self, now: Instant) -> Vec<Arc<Inst>> {
+        let insts = self.instances();
         let elapsed = {
             let mut last = self.last_tick.lock();
+            // Stamped before the last one that measured (two ticks at once, a restart's beside
+            // the reaper's): it measures nothing, and the next counts the time between them once.
+            // Moving the last tick back would count that time twice.
+            if last.is_some_and(|l| now < l) {
+                return insts;
+            }
             let e = last.map(|l| now.duration_since(l).as_secs_f64()).unwrap_or(0.0).min(10.0);
             *last = Some(now);
             e
         };
-        let insts = self.instances();
         let (mut cpu, mut mem, mut up) = (0.0, 0u64, 0usize);
         // What was measured, and what those instances could have used (`run.cpu` each), and
         // their memory against its limits.
@@ -2360,12 +2391,12 @@ impl EnvLive {
 
     /// Its answers' p95 over the last whole window (at least 20 answers timed), ms: a window
     /// closes each `cpu_window`, and a scale-out starts a fresh one.
-    fn latency_p95(&self) -> Option<f64> {
+    fn latency_p95(&self, now: Instant) -> Option<f64> {
         let mut w = self.lat_window.lock();
-        if w.0.elapsed() >= self.cfg.cpu_window {
+        if now.duration_since(w.0) >= self.cfg.cpu_window {
             let timed: u64 = w.1.lat.iter().map(|&c| c as u64).sum();
             w.2 = (timed >= 20).then(|| w.1.p95_ms()).flatten();
-            *w = (Instant::now(), Served::default(), w.2);
+            *w = (now, Served::default(), w.2);
         }
         w.2
     }
@@ -2447,7 +2478,7 @@ impl EnvLive {
         }
     }
 
-    async fn reap_web(self: &Arc<Self>, tpl: &Arc<Template>) {
+    async fn reap_web(self: &Arc<Self>, tpl: &Arc<Template>, now: Instant) {
         // Its floor as its schedule has it now.
         let scheduled = tpl.run.at(code_sql::now_ms());
         let run = &scheduled;
@@ -2465,11 +2496,13 @@ impl EnvLive {
             let (target, load) = (target?, load.filter(|_| awake > 0)?);
             Some((((awake as f64 * load / target as f64).ceil() as u32).min(run.max_instances.max(1)), load, target, what))
         };
-        let wanted = [by(run.cpu_target, self.cpu_load(), "CPU"), by(run.memory_target, self.mem_load(), "memory"), by(run.latency_target_ms, run.latency_target_ms.and_then(|_| self.latency_p95()), "p95")].into_iter().flatten().max_by_key(|(n, ..)| *n);
+        let wanted = [by(run.cpu_target, self.cpu_load(), "CPU"), by(run.memory_target, self.mem_load(), "memory"), by(run.latency_target_ms, run.latency_target_ms.and_then(|_| self.latency_p95(now)), "p95")].into_iter().flatten().max_by_key(|(n, ..)| *n);
         if let Some((by_cpu, load, target, what)) = wanted {
             self.cpu_need.store(by_cpu, Ordering::SeqCst);
             if by_cpu > awake && awake < run.max_instances {
-                // One more at a time, then a fresh window to judge it by.
+                // One more at a time, then a fresh window to judge it by: from when it's up (the
+                // tick's time, and what its start took).
+                let began = Instant::now();
                 if let Ok(inst) = self.make(tpl).await {
                     self.insts.lock().push(inst.clone());
                     let deadline = Instant::now() + self.cfg.wake_timeout;
@@ -2477,7 +2510,7 @@ impl EnvLive {
                         awake += 1;
                         self.cpu_samples.lock().clear();
                         self.mem_samples.lock().clear();
-                        *self.lat_window.lock() = (Instant::now(), Served::default(), None);
+                        *self.lat_window.lock() = (now + began.elapsed(), Served::default(), None);
                         self.cpu_need.store(awake, Ordering::SeqCst);
                         let at = if what == "p95" { format!("p95 at {load:.0} ms, over its {target} ms target") } else { format!("{what} at {load:.0}% of the {target}% target") };
                         self.log.stream(Stream::System).line(format!("scaled out: {at}, {awake} instances"));
@@ -2498,10 +2531,10 @@ impl EnvLive {
                     false
                 }
                 (true, None) => {
-                    *s = Some(Instant::now());
+                    *s = Some(now);
                     false
                 }
-                (true, Some(t)) => t.elapsed() >= self.cfg.scale_down_after,
+                (true, Some(t)) => now.duration_since(t) >= self.cfg.scale_down_after,
             }
         };
         if scale_down
@@ -2583,7 +2616,7 @@ impl EnvLive {
         }
     }
 
-    async fn keep_workers(self: &Arc<Self>, tpl: &Arc<Template>) {
+    async fn keep_workers(self: &Arc<Self>, tpl: &Arc<Template>, now: Instant) {
         let scheduled = tpl.run.at(code_sql::now_ms());
         let run = &scheduled;
         // A worker that follows its work runs what its backlog wants; else its floor. One that
@@ -2697,10 +2730,10 @@ impl EnvLive {
                     false
                 }
                 (true, None) => {
-                    *s = Some(Instant::now());
+                    *s = Some(now);
                     false
                 }
-                (true, Some(t)) => t.elapsed() >= self.cfg.scale_down_after,
+                (true, Some(t)) => now.duration_since(t) >= self.cfg.scale_down_after,
             }
         };
         if scale_in
@@ -2944,6 +2977,7 @@ mod tests {
             edge: Vec::new(),
             edge_service: String::new(),
             intercept_hosts: Vec::new(),
+            built: (0, 0),
         })
     }
 
@@ -2985,12 +3019,17 @@ mod tests {
     async fn an_instance_that_dies_is_replaced_and_a_wake_left_by_its_client_still_finishes() {
         let fake = Fake::new();
         let live = live(&fake);
-        let tpl = template_of("dep_aaaaaaaaaaaa", Run::default(), &[("FAKE_BOOT_MS", "150")]);
+        let tpl = template_of("dep_aaaaaaaaaaaa", Run::default(), &[("FAKE_BOOT_MS", "30")]);
         let prepared = live.prepare(&tpl, None).await.unwrap();
         live.commit(tpl, prepared).await;
         // The client gives up mid-wake: the wake finishes anyway, nothing is left Starting.
-        assert!(tokio::time::timeout(Duration::from_millis(20), live.acquire()).await.is_err());
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(tokio::time::timeout(Duration::from_millis(5), live.acquire()).await.is_err());
+        for _ in 0..400 {
+            if live.state() == InstanceState::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(live.state(), InstanceState::Running);
         // Killed under it (well before it would go to sleep): the reaper notices, and the next
         // request starts a fresh one.
@@ -3022,7 +3061,7 @@ mod tests {
         let prepared = live.prepare(&old, None).await.unwrap();
         live.commit(old, prepared).await;
         // The new deployment boots slowly; a request comes in while the old instance is gone.
-        let new = template_of("dep_bbbbbbbbbbbb", run, &[("FAKE_BOOT_MS", "200")]);
+        let new = template_of("dep_bbbbbbbbbbbb", run, &[("FAKE_BOOT_MS", "50")]);
         let rollout = {
             let (live, new) = (live.clone(), new.clone());
             tokio::spawn(async move {
@@ -3030,7 +3069,9 @@ mod tests {
                 live.commit(new, p).await;
             })
         };
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        while fake.instances("svc_x").iter().any(|(_, dep, st)| dep == "dep_aaaaaaaaaaaa" && *st == FakeState::Running) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         let l = live.acquire().await.unwrap();
         assert_eq!(l.inst.deployment, "dep_bbbbbbbbbbbb", "the request waited for the new one");
         rollout.await.unwrap();

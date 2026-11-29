@@ -16,7 +16,7 @@ pub fn review() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["walkthrough", "files", "diagram", "findings", "notes"],
+        "required": ["walkthrough", "files", "diagram", "findings", "notes", "preview"],
         "properties": {
             "walkthrough": { "type": "string" },
             "files": {
@@ -48,9 +48,34 @@ pub fn review() -> Value {
                     }
                 }
             },
-            "notes": { "type": "array", "items": { "type": "string" } }
+            "notes": { "type": "array", "items": { "type": "string" } },
+            "preview": { "anyOf": [preview(), { "type": "null" }] }
         }
     })
+}
+
+/// Which of a preview's changed pages the diff explains (null without preview results).
+fn preview() -> Value {
+    let pages = json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["page", "why"],
+            "properties": { "page": { "type": "string" }, "why": { "type": "string" } }
+        }
+    });
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["explained", "unexplained"],
+        "properties": { "explained": pages, "unexplained": pages }
+    })
+}
+
+/// A read of a preview's results on its own, after the review (no findings, no walkthrough).
+pub fn preview_read() -> Value {
+    json!({ "type": "object", "additionalProperties": false, "required": ["preview"], "properties": { "preview": preview() } })
 }
 
 /// The `auto` classifier's answer.
@@ -154,7 +179,7 @@ mod tests {
 
     #[test]
     fn every_schema_is_accepted_by_structured_outputs() {
-        for (name, s) in [("review", review()), ("classify", classify()), ("verify", verify()), ("reply", reply())] {
+        for (name, s) in [("review", review()), ("preview_read", preview_read()), ("classify", classify()), ("verify", verify()), ("reply", reply())] {
             assert!(check(&s).is_empty(), "{name}: {:?}", check(&s));
         }
         let bad = json!({"type": "object", "properties": {"a": {"type": "string", "minLength": 1}}, "required": []});

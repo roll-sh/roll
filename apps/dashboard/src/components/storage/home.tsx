@@ -71,7 +71,7 @@ export function StorageHome() {
 
   return (
     <AppShell
-      crumb="storage"
+      crumb="Storage"
       actions={
         <button
           onClick={() => {
@@ -102,14 +102,14 @@ export function StorageHome() {
         </div>
       </div>
 
-      {offline ? (
+      {offline && !buckets ? (
         <Offline />
       ) : !info && denied ? (
         <ErrorNote error={denied} />
       ) : !info || !buckets ? (
         <Connecting />
       ) : (
-        <>
+        <div className="arrive">
           <TabNav
             tabs={tabs}
             tab={tab}
@@ -170,7 +170,7 @@ export function StorageHome() {
             {tab === "roles" && <RolesTab buckets={buckets} />}
             {tab === "usage" && <UsageTab info={info} />}
           </div>
-        </>
+        </div>
       )}
     </AppShell>
   );

@@ -6,6 +6,8 @@ import { Link } from "./link";
 import { GitHubMark, GoogleMark } from "./agents/brand-icons";
 import { SsoSection } from "./account-sso";
 import { AppShell } from "./app-shell";
+import { LoadFailed } from "./loading";
+import { Connecting, EmptyPanel } from "./ui";
 
 const card = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
 const btn = "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
@@ -24,19 +26,52 @@ function Section({ title, lead, children, id }: { title: string; lead?: string; 
   );
 }
 
-/** `/dashboard/account`: who you are, how you sign in, your second factor and sessions; for admins, invites and users. */
+/** `/dashboard/account`: who you are, how you sign in, your second factor and sessions; for admins, people and how the company signs in (adding people is `/dashboard/testers`). */
 export function AccountPage() {
   const session = useSession();
   const [user, setUser] = useState<User | null>(null);
-  const reload = useCallback(() => accountsApi.me().then(setUser, () => setUser(null)), []);
+  const [failed, setFailed] = useState<string | null>(null);
+  const reload = useCallback(
+    () =>
+      accountsApi.me().then(
+        (u) => {
+          setFailed(null);
+          setUser(u);
+        },
+        (e: unknown) => {
+          setUser(null);
+          setFailed(e instanceof Error ? e.message : String(e));
+        },
+      ),
+    [],
+  );
   useEffect(() => {
     if (session.status === "signed_in") void reload();
   }, [session.status, reload]);
 
   return (
     <AppShell crumb="Account">
-      {session.status !== "signed_in" ? (
-        <p className="text-[13px] text-muted">{session.status === "loading" ? "" : "Sign in with your account (not an admin token) to manage it."}</p>
+      {session.status === "signed_in" && !user && failed ? (
+        <div className="mx-auto max-w-3xl">
+          <LoadFailed what="Your account" error={failed} onRetry={() => void reload()} />
+        </div>
+      ) : session.status === "loading" || (session.status === "signed_in" && !user) ? (
+        <div className="mx-auto max-w-3xl">
+          <Connecting shape="rows" rows={4} />
+        </div>
+      ) : session.status !== "signed_in" ? (
+        <div className="mx-auto max-w-3xl">
+          <EmptyPanel>
+            <h2 className="text-[15px] font-medium">Your account</h2>
+            <p className="max-w-md text-[13px] leading-relaxed text-muted">
+              Sign in to change your name and email, how you sign in, two-factor and passkeys. An admin token
+              acts as the operator, which has no account of its own.
+            </p>
+            <Link href="/signin?return_to=%2Fdashboard%2Faccount" className={`inline-flex items-center ${primary}`}>
+              Sign in
+            </Link>
+          </EmptyPanel>
+        </div>
       ) : !user ? null : (
         <div className="mx-auto max-w-3xl space-y-10">
           <Profile user={user} onChange={setUser} />
@@ -47,7 +82,6 @@ export function AccountPage() {
           <RecentActivity me={user.id} />
           <YourData handle={user.handle} />
           <DeleteAccount user={user} />
-          {user.admin && <Invites />}
           {user.admin && <Resets me={user.id} />}
           {user.admin && <Users me={user.id} />}
           {user.admin && <SsoSection />}
@@ -832,94 +866,6 @@ function RecentActivity({ me }: { me: string }) {
   );
 }
 
-function Invites() {
-  const [list, setList] = useState<Invite[] | null>(null);
-  const [email, setEmail] = useState("");
-  const [admin, setAdmin] = useState(false);
-  const [made, setMade] = useState<{ email: string; url: string } | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const load = useCallback(() => accountsApi.invites().then(setList, (e) => setError(errorText(e))), []);
-  useEffect(() => void load(), [load]);
-  return (
-    <Section id="invites" title="Invites" lead="roll is invite-only. An invite is for one email address and works once, for 7 days.">
-      <form
-        className={`${card} flex flex-wrap items-center gap-2 p-3`}
-        onSubmit={async (e) => {
-          e.preventDefault();
-          setError(null);
-          try {
-            const i = await accountsApi.invite(email.trim(), { admin });
-            setMade({ email: i.email, url: i.url });
-            setEmail("");
-            setAdmin(false);
-            void load();
-          } catch (err) {
-            setError(errorText(err));
-          }
-        }}
-      >
-        <UserPlus className="size-4 text-muted" />
-        <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="their@email.com" className={`${field} min-w-48 flex-1`} />
-        <label className="flex items-center gap-1.5 text-[12px] text-muted">
-          <input type="checkbox" checked={admin} onChange={(e) => setAdmin(e.target.checked)} /> Admin
-        </label>
-        <button type="submit" disabled={!email.includes("@")} className={primary}>
-          Invite
-        </button>
-      </form>
-      {made && (
-        <div className="mt-2 rounded-lg border border-accent/40 bg-accent/[0.05] p-3 text-[12px] text-muted">
-          Invited {made.email}. If mail is set up they have the link already; otherwise send it to them:
-          <div className="mt-1.5 flex items-center gap-2">
-            <span className="min-w-0 flex-1 truncate font-mono text-fg">{made.url}</span>
-            <button onClick={() => navigator.clipboard.writeText(made.url)} className={btn}>
-              <Copy className="size-3.5" /> Copy
-            </button>
-          </div>
-        </div>
-      )}
-      {error && <p className="mt-2 text-[12px] text-danger">{error}</p>}
-      {list && list.length > 0 && (
-        <div className={`${card} mt-3`}>
-          {list.map((i) => {
-            const state = i.used_at ? "Used" : i.expires_at < Date.now() ? "Expired" : "Waiting";
-            return (
-              <div key={i.id} className="flex items-center gap-3 border-t border-line px-4 py-2.5 first:border-t-0 text-[12.5px]">
-                <span className="min-w-0 flex-1 truncate">
-                  {i.email}
-                  {i.admin && <span className="ml-2 text-[11px] text-accent">admin</span>}
-                </span>
-                <span className="text-[11px] text-subtle">{state}</span>
-                {state !== "Used" && (
-                  <button
-                    onClick={() =>
-                      accountsApi.resendInvite(i.id).then(
-                        (r) => {
-                          setMade({ email: r.email, url: r.url });
-                          void load();
-                        },
-                        (e) => setError(errorText(e)),
-                      )
-                    }
-                    className={btn}
-                  >
-                    Resend
-                  </button>
-                )}
-                {state === "Waiting" && (
-                  <button onClick={() => accountsApi.revokeInvite(i.id).then(load, (e) => setError(errorText(e)))} className={btn}>
-                    Revoke
-                  </button>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </Section>
-  );
-}
-
 /** Admins: second-factor resets people asked for (docs/accounts.md, "Recovery"). Shown when any were. */
 function Resets({ me }: { me: string }) {
   const [list, setList] = useState<ResetRequest[]>([]);
@@ -985,8 +931,13 @@ function Users({ me }: { me: string }) {
   const [filter, setFilter] = useState<PeopleFilter>("everyone");
   const shown = findPeople(list ?? [], query, filter);
   return (
-    <Section title="People" lead="Everyone with an account. Turning someone off signs them out everywhere at once.">
+    <Section id="people" title="People" lead="Everyone with an account. Turning someone off signs them out everywhere at once.">
       <p className="-mt-1 mb-2 text-[12px] text-muted">
+        Add people, and choose whose addresses can sign in, on{" "}
+        <Link href="/dashboard/testers" className="text-accent hover:underline">
+          Testers
+        </Link>
+        .{" "}
         Everyone&apos;s sign-ins and account changes are in the{" "}
         <Link href="/dashboard/access/audit?product=accounts" className="text-accent hover:underline">
           sign-in report

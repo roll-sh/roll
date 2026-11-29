@@ -235,9 +235,12 @@ do. It speaks the same HTTP API as the CLI and the clients, with a roll token or
     except a user's IAM user name.
   - **`roll_secrets_cloud_account`**: `cloud = "gcp"` or `"azure"`, with that cloud's fields.
   - **`roll_secrets_saas_rotator`**: `vendor`, `target` (JSON, `jsonencode({…})`; roll's defaults
-    and lowercased hosts aren't a change), `credential_wo` and `credential_expires_at` (RFC 3339).
-    Bumping `credential_wo_version` replaces the credential in place (`PATCH …/saas/{id}`), as do a
-    new name and a new date; another vendor or target replaces the registration.
+    and lowercased hosts aren't a change), `credential_wo` and `credential_expires_at` (RFC 3339),
+    and for Cognito `retire_original` (below). Bumping `credential_wo_version` replaces the
+    credential in place (`PATCH …/saas/{id}`), as do a new name, a new date and `retire_original`;
+    another vendor or target replaces the registration. `vendor` takes the names in "SaaS
+    rotators"' table: the provider's `TestSaasVendorsAreRolls` reads that table, and roll-secrets'
+    `the_vendor_table_is_every_vendor` checks it against its own vendors.
 
   Sinks, Apps and accounts have no `PATCH`, so every attribute replaces them.
 - **Project settings**, imported by `prj_…`:
@@ -325,6 +328,15 @@ id-token: write`. A job using it: [GitHub Actions](secrets/platforms.md#github-a
   step's outputs) inside a random heredoc delimiter no value contains, so a multi-line value
   (a PEM key) arrives whole and can't add variables of its own. A key that doesn't resolve fails
   the step, naming it.
+- A value whose name steers the runner's own programs (`roll run`'s list: `PATH`, `NODE_OPTIONS`,
+  `LD_PRELOAD`, `BASH_ENV`, `GIT_*`, `*_OPTS`…) isn't written to `GITHUB_ENV`, where it would reach
+  every later step: it's named (`not set for later steps …: NODE_OPTIONS`), still masked, and left
+  out of `keys`. So is one that's the runner's own (`ACTIONS_*`: the job's OIDC request; `INPUT_*`:
+  later actions' inputs; `RUNNER_*`), in the Action only (`action_prefixes`: a folder's
+  `RUNNER_`-named value is normal under `roll run`). `allow: NODE_OPTIONS` (comma- or
+  space-separated, any case) exports one anyway. GitHub's runner refuses `NODE_OPTIONS` from `GITHUB_ENV` itself since 2.309.0
+  ([changelog](https://github.blog/changelog/2023-10-05-github-actions-node_options-is-now-restricted-from-github_env/)).
+  The step's outputs (`export: false`) steer nothing and get every value.
 - No dependencies: Node's own `fetch`, nothing to bundle or audit.
 - **`client-id: mcl_…`** signs the job in to roll for any product as a trusted machine client
   (docs/permissions.md, "Machine clients": `roll token client create --github owner/repo`), with
@@ -649,8 +661,7 @@ The Go and Python clients log in with OIDC tokens and AWS only, not yet with `gc
 machine credential.
 
 Tests: `crates/roll-cli/tests/secrets.rs` (`the_local_agent_answers_only_requests_that_carry_its_token`,
-`a_change_reaches_the_local_agents_cache_through_the_digest`,
-`a_revoked_logins_local_agent_answers_a_refusal_within_one_poll`,
+with a change through the digest, `a_revoked_logins_local_agent_answers_a_refusal_within_one_poll`,
 `the_local_agent_on_a_gce_vm_logs_in_with_the_metadata_servers_identity_token`,
 `a_bootstrap_token_becomes_a_machine_credential_kept_on_disk_and_replaced_at_half_life`); the
 identity login's renewal is `relogin_tests` in `crates/roll-cli/src/secrets.rs`, which the agent
@@ -1330,12 +1341,15 @@ whoever reads the whole project; under a policy that keeps `leaks.rotate` manage
 `credential_expires_at`, listed by its name with `environment` empty, never with the credential),
 `certificate_expiring` (a certificate a project CA signed for a CSR that ends
 within two weeks: links' certificates are replaced by roll, a CSR's only by whoever asked; `key` is
-its names, `path` its CA), `operator_made` (a sync or a workload identity made as the
+its names, `path` its CA), `operator_made` (a sync, a workload identity, a folder shared with
+another project (`key` the project), an open secret request or share link, or a gateway, made as the
 operator account: "made by the operator account: re-save to bind it to a person". Before makers
 were people, an admin's session made them as `operator`, which would act forever after the admin
 was demoted or disabled; nothing is migrated, since nothing tells those from what the deployment's
-own token made. Making the sync again, or the identity (or setting its pinned keys again), from a
-person's session binds it to them. `key` is its id, an identity's environment and folder empty),
+own token made. Making the sync again, or the identity (or setting its pinned keys again), sharing
+the folder again, asking or sharing again, or adding the gateway again, from a person's session
+binds it to them. `key` is its id, an identity's, share's or gateway's environment and folder
+empty),
 `stored_cloud_key` (a recommendation: a sync that signs in to AWS, Google or Azure with a key
 stored in roll where it could sign in without one; `key` is the sync's id, the detail says what to
 use instead; see "Syncing without a cloud key"),
@@ -1394,7 +1408,11 @@ project.
   `hidden`: equality would test guesses against a value it can't read.
 - `POST …/environments/{to}/promote?from={from}` copies the selected keys (values, comments, tags and
   links) from one environment to another as one change in the target. On a protected target, it
-  opens a change request instead.
+  opens a change request instead. The target keeps its own `use-…` opt-ins and `sensitive`: a
+  promote moves values, not who may use them, so it never opts a key in or out (it leaves the
+  source's `use-…` tags behind) and never takes `sensitive` off (`names::carried_tags`). A key
+  whose only difference is the source's opt-ins is `same`. Past 16 tags, the source's last tags
+  are the ones left behind, never the target's own.
 
 ## Links
 
@@ -1437,6 +1455,12 @@ A link is `{kind, ref, field, mode, options}`:
   midnight on the next day), a due rotation waits for the window to open and runs inside it, so a
   credential changes only when you expect it to; `next_due` says when that is. A window goes with
   `rotate_days`, on a managed link.
+  Keys of one environment that share a credential (a login's username and password, in any
+  folder) rotate together: rotating one rewrites them all, so a
+  person or token needs write on each of them, as for any other write of them. Without it the
+  rotation is refused before anything is issued (403 saying how many other keys share it, never
+  which), and the answer lists only the keys the caller may read. roll's own rotations (scheduled,
+  for a leak, a recovered project's) rewrite every key that shares the credential.
 - **`dynamic`** (short-lived credentials): each resolve that asks for it (`roll run`, an app's
   start) issues a fresh credential with a TTL (`ttl_minutes`, default 60, at least 15 minutes, at most 7 days), recorded
   as a **lease**. Leases are revoked when they expire, or at once with `DELETE …/leases/{id}`, and
@@ -1627,7 +1651,7 @@ use stays) and is retried, as any failed rotation or revocation is.
 For the vendors below, roll speaks the vendor's own API, so there's no endpoint to write. A project
 registers a vendor credential roll may issue and revoke keys with (`POST …/saas {name, vendor,
 target, credential, credential_expires_at?}`, `admin`; `roll secrets saas add NAME --vendor sendgrid`, the credential on
-stdin), and a key linked to it in `managed` mode (`{kind: "saas", ref: "sas_…", field: "secret" |
+stdin; Cognito takes none and acts as one of the project's AWS roles, below), and a key linked to it in `managed` mode (`{kind: "saas", ref: "sas_…", field: "secret" |
 "id", mode: "managed"}`, from the dashboard's Link a resource too) gets a fresh vendor secret on
 every rotation. It works as a rotator does: it rotates every `rotate_days` or on demand, and the
 old key is revoked after `grace_minutes`. `secret` is the vendor's secret (masked) and `id` is
@@ -1659,7 +1683,7 @@ two weeks before (`its gitlab credential expires 2026-12-03: after that roll can
 its keys`) and `expired` after, by name: never the credential. The list answers the date.
 
 **Replacing the credential in place.** Before it ends, give the registration a new one: `PATCH
-…/saas/{id} {credential?, credential_expires_at?, name?}` (`admin`; `roll secrets saas update
+…/saas/{id} {credential?, credential_expires_at?, name?, retire_original?}` (`admin`; `roll secrets saas update
 sas_… --credential-stdin --credential-expires 2027-12-31`, the credential on stdin; the key button,
 "Replace credential", in the dashboard). A new credential is checked with the vendor exactly as
 registering checks one (below), outside any transaction, then sealed bound to the registration's
@@ -1669,7 +1693,7 @@ revocation from then on (a retired key's, after its grace period, included) uses
 vendor and target never change in place: another account is another registration. A new credential
 without `credential_expires_at` has no end date (the old date was the old credential's); `null`
 clears the date. Each change is one `saas.update` row in the audit log naming what changed (name,
-credential, credential expiry), never the value. It's not an event on the feed: `access.changed` is
+credential, credential expiry, retire_original), never the value. It's not an event on the feed: `access.changed` is
 about who may change what (an environment's protection, a folder's policy), and nothing else fits.
 
 Registering checks the credential with the vendor first, read only, so a credential the vendor
@@ -1693,6 +1717,8 @@ instead of at the first rotation:
   credential's own app is refused, as rotating it would end roll's credential) and the consumer's
   staged sets;
 - Prisma Cloud: signing in (`POST /login`), then the access keys (`GET /access_keys`);
+- Cognito: no credential; the app client's secrets (`ListUserPoolClientSecrets`), as the
+  project's AWS role with the session every rotation takes (below);
 - Paddle: the key's own rotations (`GET /api-keys/{api_key_id}/rotations`, made with the key,
   which needs no permission and activates nothing); the key must be the one `api_key_id` names.
 
@@ -1713,6 +1739,7 @@ instead of at the first rotation:
 | `jenkins` | `{host: "ci.example.com", user}` | an API token of `user` (Jenkins lets only a user make their own) | `GET https://{host}/crumbIssuer/api/json` (none on a 404), then `POST https://{host}/user/{user}/descriptorByName/jenkins.security.ApiTokenProperty/generateNewToken`, form `newTokenName`, with the crumb (basic auth `user:token`) → `data.tokenUuid`, `data.tokenValue`; then `GET /whoami/api/json` with the new token, which must name `user` | the crumb, then `POST …/ApiTokenProperty/revoke`, form `tokenUuid` |
 | `prismacloud` | `{api: "api.prismacloud.io" \| another of Prisma Cloud's API hosts, service_account, prisma_id?, expires_days?: 1-730}` | a System Admin's access key as `ACCESS_KEY_ID:SECRET` | `POST https://{api}/login {username, password, prismaId?}` → `token`, then `POST https://{api}/access_keys {name, serviceAccountName, expiresOn?}` (`x-redlock-auth`) → `id`, `secretKey`; then `POST /login` with the new key | `DELETE …/access_keys/{id}` |
 | `paddle` | `{api_key_id: "apikey_…", expires_days?: 1-730}` | the rotatable API key itself (`pdl_live_apikey_…`, or `pdl_sdbx_apikey_…` for the sandbox) | self-rotating: `POST https://{api.paddle.com \| sandbox-api.paddle.com}/api-keys/{api_key_id}/rotations {grace_period_seconds, new_key_expires_at?}` with the key (Bearer) → `data.new_key` (kept as the registration's credential), then `GET …/rotations/{id}` with the new key (`id` is `api_key_id`) | nothing: Paddle ends the old secret `grace_period_seconds` after the new one is first used |
+| `cognito` | `{region: "eu-west-1", user_pool_id: "eu-west-1_…", client_id, aws_role: "awr_…"}` (a confidential app client, and the project's AWS role roll acts as) | none: a session of `aws_role` | `ListUserPoolClientSecrets {UserPoolId, ClientId}`, then `AddUserPoolClientSecret {UserPoolId, ClientId}` at `https://cognito-idp.{region}.amazonaws.com/` (AWS JSON 1.1, SigV4 with the session) → `ClientSecretDescriptor.ClientSecretId`, `.ClientSecretValue`, which Cognito generates (`id` is `client_id`) | `DeleteUserPoolClientSecret {UserPoolId, ClientId, ClientSecretId}` |
 | `salesforce` | `{domain: "acme.my.salesforce.com", app_id: "0xI…", consumer_id}` (a local external client app and its OAuth consumer) | another external client app's consumer key and secret as `KEY:SECRET`, with the client credentials flow and a run-as user that may manage the app's OAuth credentials | `POST https://{domain}/services/oauth2/token` (client credentials), then any set still staged promoted (below), then `POST https://{domain}/services/data/v65.0/apps/oauth/credentials/{app_id}/{consumer_id}/staged` (Bearer) → `key` (`id`), `secret`, `expirationDate` | a set never promoted: `DELETE …/staged/{staged id}`; the consumer's credential: `PATCH …/staged/{the next set} {command: "rotate"}`, which promotes the next set and ends it |
 
 - **Auth0 has no grace period.** `rotate-secret` replaces the app's secret at once: the old one
@@ -1819,7 +1846,8 @@ instead of at the first rotation:
   the secret that one stored), finds the key moved on when it comes to store its own; for most
   vendors that's a lost race and its credential is revoked, but Paddle ends the secret it rotated
   from, so its new secret, the newest and the only one that keeps working, is stored over the
-  other's. The key's id never changes (`id` is `api_key_id`). With `expires_days`, each new
+  other's. It replaces only that: if the key's link or value changed since for another reason (a
+  person re-linked it, or set a value by hand), the rotation is stale (409) and leaves it alone. The key's id never changes (`id` is `api_key_id`). With `expires_days`, each new
   secret gets `new_key_expires_at` that many days ahead, and a link's `rotate_days` is at most
   `expires_days` less 14; without it, each keeps the key's own expiry, which the registration's
   `credential_expires_at` can give health. One environment per registration: the registration is one
@@ -1840,6 +1868,49 @@ instead of at the first rotation:
     new one.
   - A backup holds the key as it was then: a restore of an older backup brings back a secret Paddle
     has ended. Replace it (`PATCH …/saas/{id} {credential}`) after such a restore.
+- **Cognito: app client secrets, through the project's AWS role.** A confidential user pool app
+  client keeps up to two client secrets
+  ([`AddUserPoolClientSecret`](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_AddUserPoolClientSecret.html),
+  [`ListUserPoolClientSecrets`](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_ListUserPoolClientSecrets.html),
+  [`DeleteUserPoolClientSecret`](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_DeleteUserPoolClientSecret.html)),
+  and they take turns as an IAM user's access keys do ("AWS"): each rotation lists the client's
+  secrets, adds one Cognito generates, and deletes the one it replaces after `grace_minutes` (at
+  once after a leak, with `leaks.rotate`; with both slots full, a leak's rotation deletes roll's
+  current, compromised secret first to make room, so the client's original stays and the rotation
+  isn't blocked). Only a leak's: a link configured with `grace_minutes` 0 adds first and deletes
+  the secret it replaces once the new one is stored, so with both slots full it's the 409 below (or
+  `retire_original`) as for any grace, never a deleted secret with no replacement. The registration stores no credential (one sent is a
+  400): roll acts as `aws_role`, one of the project's AWS roles (`…/aws-roles`, either trust), and
+  only while whoever registered the role may still manage the project, as for the rotator itself.
+  Each call takes a session of its own named `roll-cognito-<rotator id>` (a trust policy's
+  `sts:RoleSessionName` condition can take `roll-cognito-*`), with an inline session policy that
+  allows only `cognito-idp:ListUserPoolClientSecrets`, `AddUserPoolClientSecret` and
+  `DeleteUserPoolClientSecret` on `arn:aws:cognito-idp:{region}:{the role's account}:userpool/{user_pool_id}`,
+  so the role's own policy needs those three on the pool and nothing it allows besides reaches
+  roll's sessions. Requests go to Cognito's regional host, `cognito-idp.{region}.amazonaws.com`,
+  never a URL the registration names; `region` is a commercial AWS region and `user_pool_id` must be
+  in it. Otherwise a client with two secrets already is refused (409 `in_use`, naming
+  `--retire-original`), never pruned, unless the registration has `retire_original`: a client starts with the secret
+  Cognito made with it, so linking adds roll's beside it, and the next rotation fails until that
+  first one is deleted once your apps use roll's (`aws cognito-idp
+  delete-user-pool-client-secret`), as it does inside the last grace period. One environment per
+  registration.
+  - **`retire_original`, the opt-in to delete the original.** Off by default: roll never deletes a
+    secret it didn't make. With it (`POST …/saas {…, retire_original: true}`, `roll secrets saas
+    add … --retire-original`, `PATCH …/saas/{id} {retire_original}`, `roll secrets saas update
+    sas_… --retire-original` / `--no-retire-original`, the Terraform attribute, the dashboard's
+    checkbox), a rotation that finds both slots full deletes the one secret that isn't roll's
+    current one, and only when the stored current value is roll's own (its `secret_id` is one of
+    the two Cognito lists) and its grace period has passed since roll issued it; earlier, it's the
+    409, saying how long to wait. A leak's rotation never deletes the original (above). This is
+    the only way roll deletes a secret it didn't make. Then it adds the new secret, and
+    roll's previous one is deleted after the grace period as usual. Only the registration's maker
+    (`created_by`) turns it on, while they may still manage the project, as every rotation checks
+    (403 for anyone else; any admin turns it off). Turning it on or off is in the registration's
+    `saas.add` or `saas.update` audit row, and each deletion is a `saas.retire_original` row naming
+    the secret's id, the client and the maker. A restored backup's registration has it off. Link `COGNITO_CLIENT_SECRET` to `secret` and `COGNITO_CLIENT_ID` to `id` (the
+  client's id, which doesn't change). The role can't be deleted while a Cognito rotator uses it,
+  and the registration's credential can't be replaced (another role is another registration).
 
 Vendors that AWS Secrets Manager's managed external secrets cover and roll doesn't, and why (only
 public APIs that make, check and end a credential are built):
@@ -1857,10 +1928,11 @@ public APIs that make, check and end a credential are built):
 Requests go out from rolld's guarded client, as a rotator's calls do: HTTPS to a public address, no
 redirects, a 15-second timeout, at most 64 KiB of answer. The hosts are the vendors' own, except
 Okta's and Auth0's tenant domains, a self-managed GitLab's host, a Databricks workspace's host, a
-SonarQube Server's host, a Jenkins controller's host and a Salesforce org's My Domain host, which must be hostnames (no IP literal, no port) and then pass the same guard; Datadog's site and Prisma Cloud's API host must be one of their documented ones, and Paddle's host follows from the key (`api.paddle.com`, or `sandbox-api.paddle.com` for a sandbox key). The credential is sealed with the project's data key, bound to the registration's
+SonarQube Server's host, a Jenkins controller's host and a Salesforce org's My Domain host, which must be hostnames (no IP literal, no port) and then pass the same guard; Datadog's site and Prisma Cloud's API host must be one of their documented ones, and Paddle's host follows from the key (`api.paddle.com`, or `sandbox-api.paddle.com` for a sandbox key), and Cognito's from the pool's region (`cognito-idp.{region}.amazonaws.com`). The credential is sealed with the project's data key, bound to the registration's
 id, vendor and target, so a row pointed at another host no longer opens; it's never answered,
 logged or audited, and the list shows the vendor and target only. A vendor's answer is never part
-of an error: errors name the vendor, the step and the status (`okta answered 401 issuing a key`).
+of an error: errors name the vendor, the step and the status (`okta answered 401 issuing a key`;
+Cognito's add AWS's error code, `cognito answered 400 (LimitExceededException) adding a client secret`).
 A key the vendor no longer has (404) counts as revoked. Deleting a registration is refused while a
 key links to it or a retired key waits out its grace period, as with rotators.
 
@@ -3181,11 +3253,12 @@ the names with dns-01, renews them, and keys link to the result.
   code (`roll_edge::acme::order`). The only difference is the HTTP client: rolld's guarded one
   (public addresses only, no redirects, no proxy, at most 1 MiB per answer).
   roll has no DNS product of its own, so names are proven through the project's DNS provider:
-  Cloudflare or Amazon Route 53.
-- `POST …/public-certs {name, directory_url, domains, dns_provider: "cloudflare" | "route53",
-  dns_credential? | aws_role?, eab_kid?, eab_hmac_key?, rotate_days?}` (admin; `roll secrets
-  public-certs add NAME --domain … --dns cloudflare|route53`, the credential on stdin, or the
-  dashboard's Keys & certificates). `directory_url` is one of
+  Cloudflare, Amazon Route 53, or any server that takes RFC 2136 updates signed with TSIG (BIND,
+  Knot, PowerDNS, Windows DNS).
+- `POST …/public-certs {name, directory_url, domains, dns_provider: "cloudflare" | "route53" |
+  "rfc2136", dns_credential? | aws_role?, rfc2136?, eab_kid?, eab_hmac_key?, rotate_days?}` (admin;
+  `roll secrets public-certs add NAME --domain … --dns cloudflare|route53|rfc2136`, the credential
+  on stdin, or the dashboard's Keys & certificates). `directory_url` is one of
   Let's Encrypt's (`https://acme-v02.api.letsencrypt.org/directory`, staging
   `https://acme-staging-v02.api.letsencrypt.org/directory`), ZeroSSL's
   (`https://acme.zerossl.com/v2/DV90`) or Google Trust Services' (`https://dv.acme-v02.api.pki.goog/directory`,
@@ -3235,6 +3308,51 @@ the names with dns-01, renews them, and keys link to the result.
     from an older read, so once the changes are `INSYNC` roll reads each set back: a missing value
     is added again and waited on once more, and still missing fails the order (saying so) before
     the CA is asked to look. A role in use can't be deleted (409), and renaming it carries over.
+  - For RFC 2136, `rfc2136` is `{server, zone, key_name, algorithm?}` (`--server HOST[:PORT] --zone
+    ZONE --tsig-key NAME [--tsig-algorithm …]`): the server that takes the updates (the zone's
+    primary, port 53 unless given), the zone every name is in (a name outside it is a 400), and the
+    TSIG key's name and algorithm, `hmac-sha256` (the default) or `hmac-sha512`. `dns_credential`
+    is the key's secret in base64, as `tsig-keygen` prints it, sealed as Cloudflare's token is. The
+    list shows `rfc2136`, never the secret. The server is the tenant's choice, so rolld resolves it
+    through its guarded resolver once per check or order and dials that address, public addresses
+    only (`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE` for local development); each exchange takes at most
+    10 seconds, one after another on one TCP connection to a server (opened again if the server
+    closed it while idle), so a check or an order over many names costs one handshake, not one a
+    name, and an answer over 16 KiB is refused. A name and its wildcard share one `_acme-challenge`
+    record, probed and read once. Since the server sets how
+    long each exchange takes, all of a check's exchanges share one budget of 60 seconds, and all of
+    an order's DNS work (its adds, the waits, its removes) one of 3 minutes, a third of each kept
+    for removing values. Past it every step fails at once: a check is a 400, and an order fails as
+    the registration's problem (`failing`, `last_error` naming the server as too slow, an hour
+    before it's tried again), so one tenant's slow server never holds a request for long, nor the
+    node's certificate job, which goes on to the next registration. Every message is signed
+    and every answer's TSIG is verified (its MAC and its time) before roll believes it; a server
+    that refuses the key answers unsigned, which roll only ever takes as the error it says (`BADKEY`,
+    `BADSIG`, `BADTIME`). The check reads the zone's SOA (the server must answer it as the
+    zone's authority), then adds the probe TXT value `roll-check` at each name's `_acme-challenge`
+    record and removes it again: only an update shows the key may update, since BIND's and Knot's
+    policies are per name. A key the server refuses is a 400 and nothing is kept. A probe whose
+    remove failed (or whose add's answer was lost) may stay, and the 400 says so; the value is
+    always the same, so the next check of that name removes it. An order adds its value to
+    each `_acme-challenge` name (other values there stay, another ACME client's included), waits
+    until the server answers with them, then until each of the zone's nameservers does (its NS set
+    as the server answers it, each resolved through the guarded resolver and asked unsigned, read
+    only for the value), as lego's and cert-manager's propagation checks ask the zone's
+    authoritative servers: in a hidden-primary setup the CA asks the secondaries, and a transfer
+    behind would fail the validation and spend the CA's limit for failed validations. A
+    nameserver that doesn't serve them within the budget fails the order before the CA is asked.
+    It removes only its own values after, by value. The key needs to update each name's `_acme-challenge` TXT record, for BIND (a
+    wildcard's is its base name's):
+
+    ```
+    key "roll-acme" { algorithm hmac-sha256; secret "<base64>"; };
+    zone "example.com" { type primary; file "example.com.zone";
+      update-policy { grant roll-acme name _acme-challenge.example.com. TXT; grant roll-acme name _acme-challenge.www.example.com. TXT; }; };
+    ```
+
+    Updates can't drop each other's values, but orders hold their names in
+    `public_cert_dns_claims` as Route 53's do, by server and zone, so one name carries one of roll's
+    challenges at a time.
   - **A role's session for a certificate is its own.** Each one is named `roll-public-cert-<id>`
     (`roll-public-cert-check` when a credential is checked), where syncs' are `roll-sync-<id>` and
     links' leases `roll-roll-secrets-…` (roll names every session: nothing a person types can make one
@@ -3343,9 +3461,10 @@ the names with dns-01, renews them, and keys link to the result.
     Not an MCP tool: taking a certificate back for good is a person's call.
   - The list shows each revocation of a certificate that hasn't ended (`revocations`: serial,
     reason, `revoked` or `pending` with `last_error`).
-- `PATCH …/public-certs/{id} {name?, domains?, dns_credential?, aws_role?, rotate_days?}` (admin;
-  `roll secrets public-certs set NAME`, `--credential` reading stdin). New domains or a new
-  credential (for Route 53, a key or a role in place of the other) are checked as adding them is,
+- `PATCH …/public-certs/{id} {name?, domains?, dns_credential?, aws_role?, rfc2136?, rotate_days?}`
+  (admin; `roll secrets public-certs set NAME`, `--credential` reading stdin). New domains or a new
+  credential (for Route 53, a key or a role in place of the other; for RFC 2136, a new secret, or
+  a new `rfc2136` with the secret it has) are checked as adding them is,
   then order a new certificate at once. A new `dns_credential` or `aws_role` makes the caller the
   registration's maker, so orders act at the replacer's
   rights from then on (the audit row names both); a name, domains or `rotate_days` change keeps the
@@ -3355,7 +3474,7 @@ the names with dns-01, renews them, and keys link to the result.
   key links to it. Its certificates stay valid until they end.
 - **Never answered or logged:** the DNS credential, the EAB key, the account's key and the
   certificate's private key. The list shows the CA, names, the DNS provider (and Route 53's
-  `aws_role`), status, serial and dates, and the renewal caps: `renewals_asked` in the last 7 days
+  `aws_role` or RFC 2136's `rfc2136`), status, serial and dates, and the renewal caps: `renewals_asked` in the last 7 days
   (of 3) and, while the caps hold one asked for now, `renew_after`. The dashboard's panel and
   `roll secrets public-certs ls` and `show` show them. The private key
   reaches people only through a linked key's own reveal routes, and the audit log names the
@@ -3447,6 +3566,14 @@ it, and leaves out dynamic keys and what doesn't resolve instead of failing the 
     the product's settings chooses where the value goes (their own S3 endpoint), so the key is
     refused when it's chosen, and at every read if it's tagged later. It reaches only
     operator-written storage targets (`resolve_for`, "Other roll products").
+  - A product's one-off use for a person's request (`Secrets::use_once`: roll apps writing a
+    domain's records) reads it only when an admin of its folder opted it in for that one use,
+    with the tag `use-<product>-<use>` (`roll secrets allow-use apps.dns CF_TOKEN` tags it
+    `use-apps-dns`), and only for the product's fixed host ("Other roll products"). A use is
+    one host: roll apps' DigitalOcean token has its own, `apps.dnsdigitalocean`
+    (`use-apps-dnsdigitalocean`), so a key opted in for Cloudflare's API is never sent to
+    DigitalOcean's. A writer can't add or remove a `use-…` tag, and a promote leaves the
+    target's as they are.
 - Nothing tests a guess against it either: no fingerprint, weakness or typed-key misfit shows for
   it, comparing environments says `hidden`, a local file's diff skips it, and the leak scan
   (`POST …/leaks`) doesn't match it. roll code's own scans of pushed code still do: a sensitive
@@ -3514,6 +3641,7 @@ roll secrets get     KEY [--raw]
 roll secrets totp    KEY [--wait]                               # a TOTP key's current code and the seconds left
 roll secrets set     KEY=VALUE… | KEY (value from stdin) [--comment] [--tag]
 roll secrets rm      KEY…
+roll secrets allow-use apps.dns KEY… [--off]                   # a sensitive key for one of roll's uses (the folder's admin only): apps.dns (Cloudflare), apps.dnsdigitalocean
 roll secrets import  .env [--overwrite]                         # one change (.env or JSON)
 roll secrets edit                                               # the folder in $EDITOR, one change
 roll secrets set     KEY --generate 48                          # a random value made locally
@@ -3527,8 +3655,8 @@ roll secrets scan    --store [KEY=]FILE:LINE                   # move one such c
 roll secrets scan    --pre-receive [--budget 4s] [--fail-open] [--breakglass-unrecorded]  # a git server's hook: refuse a push that adds a value (a scan-only token is enough)
 roll secrets breakglass [off | LOGIN[@token:ID]… | token:ID… | *]  # who may push past the hook with `git push -o breakglass` (default: no one; a login is bound to the hook's token)
 roll secrets render  config.tpl [--out config.yml [--watch --exec CMD]]   # ${KEY} filled in
-roll secrets export  [--format dotenv|json|shell|yaml|docker|kubernetes] [--name N --namespace NS]
-roll secrets mount   .env [--format dotenv|json]               # a named pipe each read of which gets the current values ("A local .env")
+roll secrets export  [--format dotenv|json|shell|yaml|docker|kubernetes] [--name N --namespace NS] [--allow NAME]…
+roll secrets mount   .env [--format dotenv|json] [--allow NAME] # a named pipe each read of which gets the current values ("A local .env")
 roll secrets envs    ls | add NAME [--base ENV --ephemeral] | rename OLD NEW | rm NAME [--yes] | recover NAME | order A B C
 roll secrets history [KEY]   roll secrets rollback --to SEQ | --at TIME
 roll secrets diff    --from development --to staging | --file .env   # two environments, or a local copy
@@ -3562,7 +3690,7 @@ roll secrets transit sign NAME | verify NAME SIGNATURE | hmac NAME | public NAME
 roll secrets transit import NAME [--vault-version N]                                # the key on stdin
 roll secrets kubernetes [--name N] [--namespace NS] [--refresh 1h] [--url URL]   # ESO manifests
 roll secrets reach [KEY]                     # who and what can read it
-roll run [-p project] [-e production] [--path /] [--env-file .env]… [--allow-unresolved] [--totp-codes] [--watch] [--mask | --no-mask] [--fallback FILE [--fallback-max-age 7d]] -- <command…>
+roll run [-p project] [-e production] [--path /] [--env-file .env]… [--allow-unresolved] [--totp-codes] [--watch] [--mask | --no-mask] [--allow NAME]… [--fallback FILE [--fallback-max-age 7d]] -- <command…>
 roll ssh [-p project] [-e production] [--cert SSH_CERT] [--identity SSH_KEY] -- <ssh arguments…>
 roll completions bash|zsh|fish|powershell
 ```
@@ -3618,6 +3746,53 @@ roll completions bash|zsh|fish|powershell
   `ROLL_TOKEN`, `ROLL_FALLBACK_KEY`…) is dropped from its environment unless the project sets
   that name itself, so an app and its dependencies never act as roll's operator or with the token
   that read its values. `--keep-roll-credentials` passes them on (a script that calls `roll`).
+  Every `_URI` or `_URL` name counts too (a webhook's path or a `?token=` carries a credential), except roll's own addresses (`ROLL_API_URL`, `ROLL_WEB_URL`…) unless they carry a password. `roll apps exec` and
+  `roll secrets render --exec` drop the same names.
+- `roll run` never lets a value steer this machine's own programs. An environment's values are
+  whoever-can-write-them's, often narrower than the person or job running the command (an agent's
+  token, a CI job's workload grant, a review app, a contractor's folder rule); one
+  `NODE_OPTIONS=--require=…`, `BASH_ENV` or `LD_PRELOAD` would run their code with everything the
+  machine holds. So a value from roll (the environment's, or an env file's `roll://` reference)
+  whose name is a loader's, a shell's, a runtime's or a tool's (`PATH`, `HOME`, `LD_*`, `DYLD_*`,
+  `NODE_*`, `npm_config_*`, `GIT_*`, `PYTHON*`, `JAVA_*`, `SSH_*`, `*_OPTS`, `*_OPTIONS`,
+  `*_PROXY`, `CC`, `MAKEFLAGS`, and names whose value is itself a command: `CMAKE_*`, `CCACHE_*`,
+  `GOCACHEPROG`, `VIMINIT`, `MANOPT`, `RSYNC_RSH`, `DBUS_*_BUS_ADDRESS`…, in any case; a few inert ones such as `NODE_ENV` and `RUST_LOG`
+  are set) is left out and named on stderr (`not set here (they'd steer this machine's programs;
+  --allow NAME sets one anyway): NODE_OPTIONS`), never its value. `--allow NAME` (repeatable, any
+  case) sets one for that run. The shell's own variables and an env file's plain values are this
+  machine's and stay. The list is `crates/roll-cli/src/steering.json`, shared with `roll apps dev`
+  and the GitHub Action; GitHub's runner refuses `NODE_OPTIONS` from `GITHUB_ENV` for the same
+  reason. `roll secrets render --exec` puts no value in its command's environment (they go to the
+  file), and `roll secrets agent` starts no command.
+- `roll secrets export --format shell` and `--format dotenv` (the default) leave out the same
+  names, named on stderr, with the same `--allow NAME`: both are loaded as this machine's
+  environment (`eval` in a direnv `.envrc`, direnv's `dotenv`, `set -a; . ./.env`, Node's
+  `--env-file`, which applies `NODE_OPTIONS` from the file), where one `PROMPT_COMMAND` or `PATH`
+  reaches every program the person runs in that shell. The CLI reads the values as JSON and writes
+  those two formats itself, quoted as rolld quotes them. The other formats keep every value:
+  `docker` is a container's environment (the image's programs, not this machine's), and `json`,
+  `yaml` and `kubernetes` are files a program parses, which start nothing. The values route's own
+  `format=shell` and `format=dotenv` still answer every value (a caller other than `roll` picks
+  what to set).
+- Quoting. Every `.env` roll writes (`format=dotenv`, the dashboard's `.env` download, `export`,
+  `edit` and `mount`) quotes a value with one function, `roll_secrets_ref::dotenv_value`, so a
+  shell sourcing the file (`set -a; . ./.env`) gets the value back and runs nothing in it:
+  - a plain value (letters, digits and `-_./:@+,=%`) as it is;
+  - otherwise in single quotes, line breaks included, unless it holds a `'`, a carriage return or
+    `\\`, or ends with `\`;
+  - otherwise in double quotes, with `\`, `"`, `$` and `` ` `` escaped by a backslash (a POSIX
+    shell's rules inside double quotes), line breaks as they are and a carriage return as `\r`.
+
+  `format=shell` is `export KEY='…'` with `'` written `'\''`. Single quotes are literal in sh,
+  Node's `--env-file`, dotenv (npm), python-dotenv, direnv's `dotenv` and Compose's `env_file`, so
+  those readers load the same values, with one exception: python-dotenv expands `${NAME}` in every
+  quoting (`interpolate=False` turns that off). The double-quoted form is read exactly by sh,
+  direnv, python-dotenv and roll's own import; Node and dotenv (npm) keep the backslashes, and
+  Compose keeps the one before `` ` ``. A carriage return is read as `\r` by sh and Node. direnv
+  refuses a value ending with `\`. `docker` (`--env-file`) has no quoting at all: lines are taken
+  as written, and a value with a line break is refused. `roll secrets import` and the dashboard's
+  paste read both quotes, over several lines. The cases are
+  `crates/roll-secrets/src/dotenv-cases.json`, read by the server's and the dashboard's tests.
 - `roll run --watch [--interval 5]` keeps the command as a child and restarts it (SIGTERM, then
   SIGKILL after 10 s) when the environment changes. It polls `…/digest`, a hash of the folder's
   effective keys, versions, fingerprints and links, and of what their references reach (in this
@@ -3688,6 +3863,10 @@ npx prisma migrate dev                            # in another: reads .env as us
   so each reader has a pipe of its own: one that reads slowly still gets exactly one copy, never the
   next read's appended to it. Nothing is written anywhere else: no temporary file, no value in a log, an error or
   a command line.
+- **Names that steer this machine's programs** (`NODE_OPTIONS`, `LD_PRELOAD`, `PATH`… the list
+  `roll run` uses) are left out of the dotenv format and named once on stderr: direnv's `dotenv`
+  and Node's `--env-file` load this file into an environment. `--allow NAME` serves one anyway.
+  `--format json` is served whole, since a program parses it.
 - **Several readers.** The mount always has a writer waiting on the pipe at the path, so a reader's
   open never waits, and each reader is served on its own. Readers that open while others are being
   served (two apps `turbo dev` or `concurrently` starts in one directory, Next.js's workers) each
@@ -3801,7 +3980,10 @@ exist) never falls back, and neither does a file older than `--fallback-max-age`
 
   `direnv allow` once. Every process the shell starts then sees the values, and they change only
   on `direnv reload`: for a server, `roll run [--watch]` keeps them to the one command and follows
-  changes. Each load is one audited read.
+  changes. Each load is one audited read. A value whose name steers the shell or its programs
+  (`PATH`, `PROMPT_COMMAND`, `LD_PRELOAD`, `NODE_OPTIONS`…, `roll run`'s list) isn't exported:
+  direnv shows the `not set here (…)` line naming it, never its value, and
+  `roll secrets export --format shell --allow PATH` exports one anyway.
 
 ### Runtime resolve for services (roll apps)
 
@@ -5147,17 +5329,45 @@ Agent's templates do).
     writing a domain's records): `Secrets::use_once(resource, reference, caller, purpose, to)`.
     The checks `bind_ref` makes, as the caller now: the one project that holds and stands for the
     resource, reveal on the folder, no protected environment for an untrusted copy, and no
-    untrusted caller. Never a sensitive key, even with `to` (the one host the product sends the
-    value to, fixed in its code: roll apps' `roll_edge::acme::Cloudflare::API`): someone who may
-    reveal the folder but not read the key would have roll act with it wherever it reaches (a DNS
-    token writes records in every zone it can edit). An opt-in the key's owner sets on the key is
-    a later design.
+    untrusted caller. `to` is the one host the product sends the value to, fixed in its code
+    (roll apps' `roll_edge::acme::Cloudflare::API`, and `apps_control::dns::DigitalOcean::API`).
+    - A sensitive key only by its owner's opt-in, as AWS resource policies and Vault's per-path
+      policies let a secret's owner name its one consumer. Otherwise someone who may reveal the
+      folder but not read the key would have roll act with it wherever it reaches (a DNS token
+      writes records in every zone it can edit).
+    - The opt-in is for one named use: `use_id`, a fixed id the product passes, a constant next
+      to its fixed host (`apps.dns`, `apps_control::integrations::DNS_USE`). A key is opted in by
+      the tag `use-<product>-<use>` (`use-apps-dns`; `roll secrets allow-use apps.dns CF_TOKEN`,
+      `--off` to take it away). A use id names one fixed host, never two: a product that sends
+      a value to another host passes another id, so an opt-in never reaches a host its admin
+      didn't name. roll apps' are `apps.dns` (a Cloudflare token, to Cloudflare's API) and
+      `apps.dnsdigitalocean` (`DNS_USE_DIGITALOCEAN`, `use-apps-dnsdigitalocean`: a DigitalOcean
+      token, to `https://api.digitalocean.com`). A tag rather than a field because tags already live in the
+      key's versions: history, rollback, change requests and the dashboard carry it with no new
+      field in the contract.
+    - The opt-in is the key's, not its value's, as an AWS resource policy is the secret's
+      (`PutSecretValue` and replication never change it). What carries a whole tag list from
+      elsewhere keeps the key's own `use-…` tags and `sensitive`, and never brings a `use-…` tag
+      along (`names::carried_tags`): a promote (and so the dashboard's Compare), and roll search
+      keeping a cluster's password with tags its caller chose. A rollback restores the tags as
+      they were: going back to before an opt-in is what it means. A `.env` or JSON import only
+      adds `sensitive` to what a key has; Terraform's `roll_secret` sends no tags.
+    - Only an admin of the key's folder adds or removes a `use-…` tag, by any write (a set, a
+      rollback, an applied change request): a writer's is a 403. A change request carries its
+      approvers' authority: reviewing one takes admin of every folder it changes, so once
+      approved it opts keys in or out whoever applies it, as long as an approver is still an
+      admin of the key's folder (as they are now, as approvals count: a revoked token's approval
+      is no authority). The change's audit
+      row names it (`#12 1 changed; CF_TOKEN opted in for use-apps-dns`), and the approver when
+      their authority did (`… (approved by token:tok_…)`).
+    - Read only with `to`, for that exact use, and never for an untrusted copy. A person's or a
+      token's `bind_ref`/`resolve_as` never reads it, opted in or not.
     No `Maker` is recorded, since nothing reads it later, so an approval of an `ask` there stands
     in for reveal: the permissions catalogue lends the reference's folder (`Lend::Each`), and the
     gate asks a person about that folder. Audited as `secrets.use` by the caller, naming the
-    resource, the purpose and the host (`used KEY once for apps:service:web (writing a domain's
-    records at Cloudflare), as usr_…, a sensitive key sent only to
-    https://api.cloudflare.com/client/v4`).
+    resource, the purpose, the use for a sensitive key, and the host (`used KEY once for
+    apps:service:web (writing a domain's records at Cloudflare), as usr_…, a sensitive key, opted
+    in for apps.dns, sent only to https://api.cloudflare.com/client/v4`).
   - **A deployer, for the resource's own runtime** (roll apps' git login: a person pastes a deploy
     token, tagged sensitive, and the service's login refers to it):
     `Secrets::bind_ref_runtime(resource, reference, caller, runtime_env)`. The contract is the
@@ -5292,8 +5502,10 @@ open it.
 - **It opens at its maker's rights now.** Opening checks that whoever made it may still `reveal`
   in the project, and where it came from (`registration_reaches`: a person's token stands for its
   person). One whose maker was removed, demoted or disabled ends unopened (404, a `share.revoke`
-  audit row). A member removed or an account disabled ends their shares at once too
-  (docs/accounts.md, "Offboarding").
+  audit row). An admin account's session is recorded as the person (their `usr_…`, not
+  `operator`); open shares an admin's session made before this are `operator`, which always
+  passes, and health flags them (`operator_made`). A member removed or an account disabled ends
+  their shares at once too (docs/accounts.md, "Offboarding").
 - **Where it came from.** A share of a stored key (the CLI's `share KEY`, a key's "Share once" in
   the dashboard) says so: `from: {environment, path, key}`, checked against the caller's `reveal`
   there. The server can't see that the ciphertext holds that value; it records the claim so an
@@ -5311,7 +5523,11 @@ request` alone lists them, `roll secrets request --cancel ID` cancels one.
 
 - **Asking is a `write`** on the folder (`POST …/environments/{env}/value-requests?path=`): the
   answer is written as whoever asked, as they can write when it arrives (a person who can't sign
-  in any more, or a revoked token, and the link is a 410). 1–20 key names, a note (shown on the
+  in any more, or a revoked token, and the link is a 410). An admin account's session is recorded
+  as the person (`created_by` their `usr_…`, not `operator`), so a demoted admin's link writes
+  only where their roles now let them, and a disabled one's is a 410. Requests an admin's
+  session made before this are recorded as `operator` and answer with the operator's rights until
+  they end: health flags the open ones (`operator_made`). 1–20 key names, a note (shown on the
   page), an expiry from 5 minutes to 30 days (7 days by default), and how many times it may be
   answered (1 to 10, once by default). A project has at most 200 open at once.
 - **The link's token is the capability, not the id.** Asking makes an answer token (`rlq_` and 40
@@ -5968,8 +6184,21 @@ that follow from it:
   only those keys of its folders: one key's routes (its value, versions, TOTP code, set, delete,
   rotate, hosts, purge) at that key, and a folder's list, values (`roll run`, an export, `?seq=`),
   resolve and batch of changes key by key: those keys alone, and a batch naming another is
-  refused with its name. A digest, a watch's delta, a `.env` import or diff, a promote, health
-  and leaks stay the folder's (403). `Scope::key` and `Scope::by_key` carry it to `Grants::allows`;
+  refused with its name. Its digest and a watch's delta are worked out over those keys too, so a
+  keyed token watches: the digest hashes only the keys it reaches (here, in what imports and the
+  base show through, and in what their references read), the required keys among them and the
+  rules about them, so a write to any other key never moves it, and it's computed for that
+  caller each time (never kept beside or taken from another reader's). Where every rule about
+  secrets names its keys (`Grants::key_names`), only those keys' rows are read, each by its key:
+  about 0.15 ms a digest however large the folder (a whole-folder read was 0.9 ms for 220 keys and
+  11 ms for 2,200, on every watcher's wake), and its time tells nothing of the other keys.
+  `roll run --watch`,
+  `roll secrets render --watch`, `roll secrets agent` and the SDKs' watches use it as they are.
+  A `.env` import or diff, a promote, health and leaks stay the folder's (403), and that 403 says
+  why when a keyed rule would reach the folder key by key: "this token reaches only some keys of
+  production:/api; a diff reads the whole folder, so it needs a rule without keys" (the folder,
+  never a key; `roll_auth::scope::keys_only`, from the gate and from `Caller::need`).
+  `Scope::key` and `Scope::by_key` carry it to `Grants::allows`;
   `access::reaches` asks it per key, and `Grants::limits_keys` skips that for every other caller.
   `roll secrets tokens create … --key STRIPE_KEY` makes one. (Encryption keys are another
   thing: `{id, index}`, below.)
@@ -6041,7 +6270,34 @@ deployment key's state (`GET /v1/secrets/health`) is the operator's.
 
 Approvers may name roles beside principals (`role:admin`, `role:owner`): a member with that role
 in the project then counts. Approvals count as their approvers are **when the request is
-applied**: one who left the project, or no longer has `admin` where the gate is, doesn't.
+applied**, looked up again then: one who left the project, or no longer has `admin` where the gate
+is, doesn't. A token's approval counts while roll-access still has its grant and the grant allows
+`admin` there (a person's own token within their session now): a revoked token's, or a demoted
+person's token's, doesn't. A workload identity's login's counts while its own rule and its
+maker both reach `admin` there. An admin account's review is recorded as the person (`usr_…`),
+so it counts while they're still an admin (or their session has `admin` there); only the
+operator's own (`ROLL_ADMIN_TOKEN`, no session) is recorded as `operator` and counts as
+recorded. An approver list names an admin by their `usr_…` (or a role), not as `operator`.
+
+Approvals are counted **per person**, and kept from the request's author by person: a request
+and each review record the person behind their principal (`person`: a session's user, an admin
+account's, a person's own token's owner, a workload identity's maker, the person a value
+request's answer acts as), else the principal (a consumer, a sync); never a token standing in for
+a person. A person's session and their own tokens are one approver, so one admin can't meet
+`approvals: 2` alone, approve their own request with their own token, or approve twice (a second
+review replaces the first); two admin accounts are two approvers, and one can review the other's
+request. A token made without a person (the deployment's own token made it, or a token that one
+made) is its own approver: on a server without sign-in those tokens are how people are told
+apart, so counting them as one would make every approval a bypass there. Whoever holds
+`ROLL_ADMIN_TOKEN` could mint several to meet `approvals: N`, but they can apply with bypass
+anyway. The same goes for agents: a request a person's MCP connection or
+token proposes is theirs, so **another person approves it**; the one who connected the agent can't
+(an admin can apply it with bypass, audited). There's no self-approval setting. Requests and
+reviews from before this keep no `person`: a review is read as who its `by` is now (a person's
+token as its person), and stored so when the request is next reviewed, so one person's old token
+review and new session review count once; reviews an admin's session recorded as `operator` stay
+as they are and still count, and a request recorded as `operator` is kept from every admin
+account's review.
 
 A person's own token reaches only what its rules and their session's grant now both allow
 (`Within`): removing them from the project stops it there at once, and roll-access revokes their
@@ -6062,13 +6318,15 @@ and the operator always pass):
 - a key's host binding swaps placeholders while whoever bound it may still `admin` its folder, and
   a placeholder made for a person's consumer (`maker`) while they may still `reveal` there;
 - what an admin's session makes is the person's (`Caller::maker`, recorded through
-  `Secrets::maker_of`), though the audit log names it `operator`: it acts only while they're still
-  an admin or a member who may;
+  `Secrets::maker_of`, or `Caller::did` for a folder shared with another project, a one-time share,
+  a secret request and a gateway), though the audit log names it `operator`: it acts only while
+  they're still an admin or a member who may. Rows from before that are `operator`, which always
+  passes; health flags them (`operator_made`);
 - what a person **registers** through a token of theirs (a sink, a notify URL, a provider) is
   theirs (`Caller::made_by` stores `usr_…`): it outlives the token, at their rights now. A row from
   before that names the token stands for its person through roll-access (`Grants::owner`). What a
-  token **does** stays the token's: a folder it shared with another project, a one-time share and a
-  lease end with the token or its person, whichever comes first (`dead_exports` on every read,
+  token **does** stays the token's: a folder it shared with another project, a one-time share, a
+  secret request and a lease end with the token or its person, whichever comes first (`dead_exports` on every read,
   `member_changed`). Identities, gateways, backups and ACME bindings stay bound to the token that
   made them, as before members, so revoking a leaked token stops them;
 - a workload identity logs in only while its maker's session allows every action of its rule in
@@ -6915,7 +7173,7 @@ roll-workspace's records, not secrets' audit rows: they're the workspace's own f
 | `secret.leaked` | a stored value turned up in a roll code repository (a change's added lines, a scan, or a push to its GitHub repository: "On GitHub.com: roll code's GitHub App") or in text reported published (`POST …/leaks` with `leaked: true`), or in a push a pre-receive hook let through with break glass, in the project holding the value, once a day for the same keys and place and whenever a rotation of them starts ("When a value leaks"); or GitHub's secret scanning found a placeholder (`secrets.placeholders.end`) | `repo` (and `project`, the repo's, when the value came from another's shared folder), `reported: true`, or `via: "breakglass"` with `pusher` and `refs` as the hook said them, `hook` (its token) (and `project`, the hook's, when it's another's), with `rotatable` (roll can rotate one of the keys), `rotating` (the keys `leaks.rotate = managed` rotates now; `false` with `reason: "rotated within the hour"` when the keys rotated for a leak within the hour, or `reason: "already rotated"` when a public certificate's renewal cap holds the leak's renewal) and `requests` (the change requests opened for their rotation where approvals are needed), `revoking` (the serials of public certificates whose leaked key roll revokes at the CA first, `keyCompromise`); or `placeholder`, `consumer`, `reason` |
 | `scan.finding` | `roll secrets scan` or roll MCP's credential guard (`POST …/leaks`), or a pre-receive hook (`POST …/scan`), matched values: a row per folder | `candidates`, `matched`, `guard`, and `breakglass` from a hook |
 | `rotation.failed` | a managed key's scheduled rotation failed: once as a failing run starts (health's `rotation_failing` until one works); a leaked key's rotation failed | `reason`, `via: "leak"` (a leak's) |
-| `rotation.succeeded` | a rotation worked, scheduled, `--now` or for a leak: a managed key's new credential (the row right after its `secret.changed` via `rotation`, in the same transaction), or a live link's resource credential reset | `mode` (`managed` or `live`), `scheduled`, `version` and `change` (managed), `sharing` (the keys holding the same credential, when more than one), `via: "leak"` and `grace_minutes: 0` (a leak's: the leaked credential revoked at once), `revoked: <serial>` (a public certificate's key moving off a certificate roll revoked at the CA) |
+| `rotation.succeeded` | a rotation worked, scheduled, `--now` or for a leak: a managed key's new credential (the row right after its `secret.changed` via `rotation`, in the same transaction), or a live link's resource credential reset | `mode` (`managed` or `live`), `scheduled`, `version` and `change` (managed), `sharing` (the keys holding the same credential by folder, when more than one; a reader sees only the folders it may read), `via: "leak"` and `grace_minutes: 0` (a leak's: the leaked credential revoked at once), `revoked: <serial>` (a public certificate's key moving off a certificate roll revoked at the CA) |
 | `request.pending` | a change request or a secret request opened | `request`, `type` (`change` or `value`), `expires_at` (a secret request's) |
 | `request.decided` | a change request approved or rejected (once its state moves) or closed; a secret request answered or cancelled | `request`, `type`, `state` |
 | `sync.failed` | a sync's push failed | `sync`, `target`, `reason` |
@@ -7157,7 +7415,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/reach?path=&key=` | | `Reach` (a project admin's): tokens and identities that reach it, syncs, live leases and attributed shares, projects it's shared with, folders that import it, readers in 30 days, `frozen` |
 | `POST /environments/{env}/reach/cut-off?path=&key=` | `{why, tokens?, identities?, leases?, placeholders?, shares?, syncs?, backups?, freeze?}` | `CutOff`: what was cut, what was left to the operator (`skipped`: tokens reaching beyond the project) and what failed, with why (a project admin's; idempotent) |
 | `DELETE /environments/{env}/reach/cut-off?path=` | | 204: the folder's freeze lifted (a project admin's; 404 when it isn't frozen) |
-| `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per principal and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and the TS, Go and Python watches use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
+| `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a rule limited to some keys gets the digest of those keys alone, which no other key's write moves; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per principal and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and the TS, Go and Python watches use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
 | `POST /environments/{env}/resolve` | `{path?, consumer, seal_to?, untrusted?, dynamic?, codes?, placeholders?, placeholder_minutes?, maker?}` | `Values` or `{sealed, context, problems, leases, dynamic, linked, followed, placeholders}` (`placeholders: true`: each key bound to hosts is an `rlph_…` placeholder in `values`, named in `placeholders`, for 1 to 43,200 minutes (default 1,440); refused for a workload identity's login; `maker`: who made the consumer, who must reveal here; not a sensitive key's for a reader that couldn't read it unless its binding has `untrusted`; not a key holding a reference, which is left out as a problem; `dynamic: false`: a consumer that can't renew leases, such as a preview's service, gets no dynamic credential; those keys are left out, named in `dynamic`; a key linked to a resource the ephemeral environment branched is left out and named in `followed`, in the clear beside a sealed box: names only) |
 | `GET /environments/{env}/changes?before=&limit=` | | `Change[]` newest first |
 | `POST /environments/{env}/changes` | `Batch` | 201 `Applied` |
@@ -7244,12 +7502,12 @@ isn't in the workspace is 404.
 | `PATCH /rotators/{id}` | `{name?, url?}` | `Rotator` (`admin`; a new URL is checked first, and makes the caller the rotator's `created_by` (the audit row names both; a workload identity's login is a 400); a name change keeps the maker) |
 | `POST /rotators/{id}/rotate-secret` | | `Rotator & {secret}` (`admin`; the new signing secret, shown once) |
 | `GET /saas` | | `SaasRotator[]` (`read` on the project; never the credential) |
-| `POST /saas` | `{name, vendor, target, credential, credential_expires_at?}` (`credential_expires_at`: when the credential ends at the vendor, ms, in the future) | 201 `SaasRotator` (`admin`; never the credential; `credential_expires_at` when given) |
+| `POST /saas` | `{name, vendor, target, credential?, credential_expires_at?, retire_original?}` (`credential` for every vendor but `cognito`, which takes none) (`credential_expires_at`: when the credential ends at the vendor, ms, in the future; `retire_original`: `cognito` only, "SaaS rotators") | 201 `SaasRotator` (`admin`; never the credential; `credential_expires_at` when given) |
 | `DELETE /saas/{id}` | | 204; 409 while a key links to it or a retired key waits (`admin`) |
-| `PATCH /saas/{id}` | `SaasRotatorChange` | `SaasRotator` (`admin`; a new `credential` is checked with the vendor first, read only, and a refused one is a 400 that changes nothing; a new `credential` makes the caller the registration's `created_by`, so its links act at the replacer's rights from then on, and the audit row names both (a workload identity's login is a 400); a name or date change keeps the maker; never the credential) |
-| `GET /public-certs` | | `PublicCert[]` (`read` on the project; never a credential, the EAB key or the private key; `aws_role`, `renewals_asked` and `renew_after`, the caps' state) |
-| `POST /public-certs` | `NewPublicCert` | 201 `PublicCert`, `status: "pending"` (`admin`; `dns_provider` `cloudflare` or `route53`, with `dns_credential`, or for Route 53 `aws_role` instead; the DNS credential is checked first, read only: each name's zone; the order is the background job's) |
-| `PATCH /public-certs/{id}` | `PublicCertChange` | `PublicCert` (`admin`; new `domains`, `dns_credential` or `aws_role`, checked as adding one checks it, order a new certificate at once; `rotate_days` over the current certificate's lifetime less 14 days is a 400; a new `dns_credential` makes the caller the registration's `created_by`, as for `PATCH /saas/{id}`) |
+| `PATCH /saas/{id}` | `SaasRotatorChange` | `SaasRotator` (`admin`; a new `credential` is checked with the vendor first, read only, and a refused one is a 400 that changes nothing; a new `credential` makes the caller the registration's `created_by`, so its links act at the replacer's rights from then on, and the audit row names both (a workload identity's login is a 400); a name or date change keeps the maker; `retire_original: true` only from the maker (403), `cognito` only; never the credential) |
+| `GET /public-certs` | | `PublicCert[]` (`read` on the project; never a credential, the EAB key or the private key; `aws_role`, `rfc2136`, `renewals_asked` and `renew_after`, the caps' state) |
+| `POST /public-certs` | `NewPublicCert` | 201 `PublicCert`, `status: "pending"` (`admin`; `dns_provider` `cloudflare`, `route53` or `rfc2136`, with `dns_credential`, or for Route 53 `aws_role` instead; RFC 2136 also takes `rfc2136`; the DNS credential is checked first: each name's zone, read only, or for RFC 2136 a probe value written and removed at each name; the order is the background job's) |
+| `PATCH /public-certs/{id}` | `PublicCertChange` | `PublicCert` (`admin`; new `domains`, `dns_credential`, `aws_role` or `rfc2136`, checked as adding one checks it, order a new certificate at once; `rotate_days` over the current certificate's lifetime less 14 days is a 400; a new `dns_credential` makes the caller the registration's `created_by`, as for `PATCH /saas/{id}`) |
 | `POST /public-certs/{id}/renew` | | 202 `PublicCert` (`write`; ordered in the background, linked keys rotate once it's issued); 429 `rate_limited` past one an hour or three a week, saying when |
 | `POST /public-certs/{id}/revoke` | `{serial?, reason?}` | `PublicCert` (`admin`; `serial` `current`, the default, also orders a replacement, or `previous`; `reason` RFC 5280's, default `unspecified`); 502 when the CA refused (pending: roll asks again) |
 | `DELETE /public-certs/{id}` | | 204; 409 while a key links to it (`admin`) |
@@ -7413,14 +7671,15 @@ type ProjectFindings = { project: string; project_name: string; findings: Findin
 type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "operator_made" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy }; // decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
 type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
 type Rotator = { id: string; name: string; host: string; created_at: number; created_by: string };
-type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
+type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
 // PATCH …/saas/{id}: the vendor and target stay. `credential_expires_at`: absent keeps it (a new
 // credential drops the old one's), null clears it, ms in the future sets it.
 type SaasRotatorChange = { name?: string; credential?: string; credential_expires_at?: number | null };
-type PublicCert = { id: string; name: string; directory_url: string; domains: string[]; dns_provider: "cloudflare" | "route53"; aws_role?: string; eab_kid?: string; rotate_days?: number; status: "pending" | "issued" | "failing"; serial?: string; not_after?: number; issued_at?: number; renews_at?: number; renewals_asked: number /* in the last 7 days, of 3 */; renew_after?: number /* while the caps hold one asked for now */; last_error?: string; failed_at?: number; previous_serial?: string; revocations?: { serial: string; reason: RevokeReason; state: "revoked" | "pending"; asked_at: number; asked_by: string; revoked_at?: number; last_error?: string }[]; created_at: number; created_by: string };
+type PublicCert = { id: string; name: string; directory_url: string; domains: string[]; dns_provider: "cloudflare" | "route53" | "rfc2136"; aws_role?: string; rfc2136?: Rfc2136Target; eab_kid?: string; rotate_days?: number; status: "pending" | "issued" | "failing"; serial?: string; not_after?: number; issued_at?: number; renews_at?: number; renewals_asked: number /* in the last 7 days, of 3 */; renew_after?: number /* while the caps hold one asked for now */; last_error?: string; failed_at?: number; previous_serial?: string; revocations?: { serial: string; reason: RevokeReason; state: "revoked" | "pending"; asked_at: number; asked_by: string; revoked_at?: number; last_error?: string }[]; created_at: number; created_by: string };
 type RevokeReason = "unspecified" | "keyCompromise" | "affiliationChanged" | "superseded" | "cessationOfOperation";
-type NewPublicCert = { name: string; directory_url: string; domains: string[]; dns_provider: "cloudflare" | "route53"; dns_credential?: string /* Route 53: ACCESS_KEY_ID:SECRET_ACCESS_KEY */; aws_role?: string /* Route 53 instead of a key */; eab_kid?: string; eab_hmac_key?: string /* base64url */; rotate_days?: number };
-type PublicCertChange = { name?: string; domains?: string[]; dns_credential?: string; aws_role?: string; rotate_days?: number | null /* null: the default */ };
+type NewPublicCert = { name: string; directory_url: string; domains: string[]; dns_provider: "cloudflare" | "route53" | "rfc2136"; dns_credential?: string /* Route 53: ACCESS_KEY_ID:SECRET_ACCESS_KEY; RFC 2136: the TSIG secret, base64 */; aws_role?: string /* Route 53 instead of a key */; rfc2136?: Rfc2136Target /* RFC 2136 only */; eab_kid?: string; eab_hmac_key?: string /* base64url */; rotate_days?: number };
+type PublicCertChange = { name?: string; domains?: string[]; dns_credential?: string; aws_role?: string; rfc2136?: Rfc2136Target; rotate_days?: number | null /* null: the default */ };
+type Rfc2136Target = { server: string /* host:port, port 53 unless given */; zone: string; key_name: string; algorithm?: "hmac-sha256" | "hmac-sha512" /* default hmac-sha256 */ };
 type KubernetesCluster = { id: string; name: string; api_url: string; has_ca: boolean; created_at: number; created_by: string };
 type Share = { id: string; note: string; views_left: number; created_by: string; created_at: number; expires_at: number; opened_at: number | null; open: boolean };
 type NewValueRequest = { keys: string[]; note?: string; ttl_minutes?: number /* 5–43200, default 10080 */; answers?: number /* 1–10, default 1 */ };
@@ -7430,7 +7689,7 @@ type Cell = { fp: string; version: number; updated_at: number; link: Link | null
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to" | "hidden"; from: number | null; to: number | null }[] };
 type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number }[]; approvals: number; approvals_needed: number; applied_seq: number | null };
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to"; from: number | null; to: number | null }[] };
-type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[] }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
+type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; person?: string /* the person behind by: a session and their own tokens are one approver */ }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
 type FolderPolicy = { path: string; approvals: number; approvers: string[]; created_at: number; created_by: string };
 type LinkTarget = { kind: string; ref: string; name: string; fields: { field: string; label: string; modes: Link["mode"][]; secret: boolean; suggest: string; credential?: string }[] };
 type Lease = { id: string; environment: string; path: string; key: string; kind: "dynamic" | "retired"; link: Link | null; consumer: string; issued_at: number; expires_at: number; revoked_at: number | null };
@@ -7697,11 +7956,12 @@ That's 205–219 ms of CPU per identity down to 7–18 ms, across all runs. The 
 change, which now also works out the stamps, cost the same as before: 0.3 s on SQLite and 0.6–0.8
 + 0.9–1.0 s on Postgres, for all 1,000.
 
-`a_watchers_delta_returns_what_changed_and_is_audited` and
-`a_permission_change_since_the_answer_held_gets_the_full_set` (`tests/api.rs`) and
-`roll_run_watch_reads_a_change_through_a_delta` (`roll-cli/tests/secrets.rs`) cover it, and each
-runtime client has a watch test against its own fake rolld that reads a one-key change through the
-route and falls back to a full read on a 404 (an older rolld).
+`a_watchers_delta_returns_what_changed_and_is_audited` (`tests/api.rs`, a permission change since
+the answer held too) and
+`roll_run_watch_restarts_on_a_write_waits_out_failures_and_passes_sigterm_on`
+(`roll-cli/tests/secrets.rs`) cover it, and each runtime client has a watch test against its own
+fake rolld that reads a one-key change through the route and falls back to a full read on a 404
+(an older rolld).
 
 ### Large changes
 

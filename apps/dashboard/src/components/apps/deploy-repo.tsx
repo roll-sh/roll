@@ -3,7 +3,7 @@ import { useState } from "react";
 import { template as templateOf, TEMPLATES, type Template } from "@/lib/templates";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { useWorkspace, workspace } from "@/lib/workspace-store";
-import { input, Panel, primary } from "../ui";
+import { Connecting, input, Panel, primary } from "../ui";
 import { ImportPane } from "./import";
 
 /**
@@ -41,9 +41,7 @@ export function DeployRepo({ repo, git, template: templateId, project: into }: {
       </div>
       {!project ? (
         into && ws.status !== "ready" ? (
-          <p className="text-[13px] text-subtle">
-            <span className="shimmer">Loading the project…</span>
-          </p>
+          <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading the project…" /></div>
         ) : (
           <Panel title="A new project">
             <form

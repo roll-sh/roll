@@ -23,7 +23,7 @@
 use crate::model::{DRAIN_FORMATS, DRAIN_SOURCES, LogDrain};
 use crate::store::{DrainSettings, OpenedDrain};
 use crate::traces::Signal;
-use crate::{Apps, Error, Result};
+use crate::{Apps, Code, Error, Result};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -35,7 +35,6 @@ const MAX_DRAINS: usize = 5;
 const BUFFER: usize = 10_000;
 /// The most lines a batch carries, and the longest a line waits for its batch.
 const BATCH: usize = 500;
-const LINGER: Duration = Duration::from_secs(1);
 /// An `s3` drain's: an object a batch, so fewer and bigger.
 const S3_BATCH: usize = 5_000;
 const S3_LINGER: Duration = Duration::from_secs(60);
@@ -76,9 +75,7 @@ impl Apps {
     /// this once.
     pub async fn add_drain(self: &Arc<Self>, project: &str, body: Value) -> Result<Value> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["url", "sources", "environments", "services", "previews", "headers", "format", "bucket", "prefix", "search", "namespace", "retention_days"].contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["url", "sources", "environments", "services", "previews", "headers", "format", "bucket", "prefix", "search", "namespace", "retention_days"])?;
         // A roll search cluster of the project's: its own data stream, appended to with a key
         // minted for the drain.
         if let Some(cluster) = o.get("search").filter(|v| !v.is_null()) {
@@ -102,7 +99,7 @@ impl Apps {
         if let Some(b) = &bucket {
             let p = project.to_string();
             if self.db(move |s| s.drains(&p)).await?.len() >= MAX_DRAINS {
-                return Err(Error::Conflict(format!("a project has at most {MAX_DRAINS} log drains")));
+                return Err(Error::Refused(Code::LimitReached, format!("a project has at most {MAX_DRAINS} log drains")));
             }
             let prefix = match o.get("prefix") {
                 None | Some(Value::Null) => String::new(),
@@ -145,7 +142,7 @@ impl Apps {
         }
         let p = project.to_string();
         if self.db(move |s| s.drains(&p)).await?.len() >= MAX_DRAINS {
-            return Err(Error::Conflict(format!("a project has at most {MAX_DRAINS} log drains")));
+            return Err(Error::Refused(Code::LimitReached, format!("a project has at most {MAX_DRAINS} log drains")));
         }
         let secret = format!("whsec_{}", crate::model::random(32));
         let (p, s2) = (project.to_string(), secret.clone());
@@ -205,7 +202,7 @@ impl Apps {
                 Some(_) => Err(Error::BadRequest(format!("{field} is a list of at most {max} names"))),
             }
         };
-        let sources = match list("sources", 3)? {
+        let sources = match list("sources", DRAIN_SOURCES.len())? {
             Some(v) if v.is_empty() || v.iter().any(|s| !DRAIN_SOURCES.contains(&s.as_str())) => return Err(Error::BadRequest(format!("sources are some of {}", DRAIN_SOURCES.join(", ")))),
             Some(v) => v,
             None => current.map_or_else(|| vec!["runtime".to_string()], |c| c.drain.sources.clone()),
@@ -338,7 +335,7 @@ impl Apps {
         }
         let pr = project.to_string();
         if self.db(move |s| s.drains(&pr)).await?.len() >= MAX_DRAINS {
-            return Err(Error::Conflict(format!("a project has at most {MAX_DRAINS} log drains")));
+            return Err(Error::Refused(Code::LimitReached, format!("a project has at most {MAX_DRAINS} log drains")));
         }
         let kind = crate::model::LinkKind::Search;
         let vars: HashMap<String, String> = self.deps.resources.link_vars(kind, cluster).await.map_err(|e| Error::BadRequest(format!("search cluster {cluster}: {e:#}")))?.into_iter().collect();
@@ -415,6 +412,10 @@ impl Apps {
         let mut queues: HashMap<String, Queue> = HashMap::new();
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let mut preview_rx = self.preview_lines_rx.lock().take();
+        // A service that changed project (a move, a transfer's accept) is read again at once:
+        // its lines never go to its old project's drains for what's left of REFRESH.
+        let moved = || self.services_moved.load(std::sync::atomic::Ordering::SeqCst);
+        let mut moved_seen = moved();
         loop {
             tokio::select! {
                 got = async { match preview_rx.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
@@ -432,6 +433,11 @@ impl Apps {
                 }
                 got = tap.recv() => {
                     let Some((key, line)) = got else { return };
+                    let now_moved = moved();
+                    if now_moved != moved_seen {
+                        moved_seen = now_moved;
+                        services.clear();
+                    }
                     // Which of a drain's sources the line is, and whose.
                     let (source, service, env) = if let Some((s, e)) = key.strip_prefix("env:").and_then(|k| k.split_once('/')) {
                         ("runtime", s.to_string(), e.to_string())
@@ -508,7 +514,7 @@ impl Apps {
                         for o in list {
                             let d = &o.drain;
                             let Some(q) = queues.get_mut(&d.id) else { continue };
-                            let (most, linger) = if d.format == "s3" { (S3_BATCH, S3_LINGER) } else { (BATCH, LINGER) };
+                            let (most, linger) = if d.format == "s3" { (S3_BATCH, S3_LINGER) } else { (BATCH, self.cfg.drain_linger) };
                             if q.out || q.lines.is_empty() || (q.lines.len() < most && q.first.elapsed() < linger) {
                                 continue;
                             }
@@ -980,7 +986,7 @@ struct Queue {
     /// Its drain's project.
     project: String,
     lines: VecDeque<Value>,
-    /// When the oldest waiting line came (a batch goes after LINGER even if it's short).
+    /// When the oldest waiting line came (a batch goes after `drain_linger` even if it's short).
     first: Instant,
     /// A batch is on its way: the next waits for it, so batches arrive in order.
     out: bool,

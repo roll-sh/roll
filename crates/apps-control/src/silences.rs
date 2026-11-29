@@ -18,8 +18,8 @@ pub const MAX_MS: i64 = 30 * 86_400_000;
 pub const MAX_EVERY_MS: i64 = 365 * 86_400_000;
 
 /// What a silence can quiet: the alerts, by their event kind.
-pub const KINDS: [&str; 15] = [
-    "check.down", "heartbeat.missed", "crash_loop", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "alert.slo", "alert.anomaly", "cron.failed", "deploy.failed",
+pub const KINDS: [&str; 17] = [
+    "check.down", "check.slow", "heartbeat.missed", "crash_loop", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "alert.slo", "alert.anomaly", "alert.csp", "cron.failed", "deploy.failed",
 ];
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -58,9 +58,7 @@ impl Apps {
     /// days, or a repeating one's (`every: {windows, timezone?}`) within a year, a year by default.
     pub async fn add_silence(self: &Arc<Self>, service: &str, env: &str, body: Value) -> Result<Silence> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "until" | "alerts" | "reason" | "every")) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["until", "alerts", "reason", "every"])?;
         let now = code_sql::now_ms();
         let every = match o.get("every") {
             None | Some(Value::Null) => None,

@@ -9,7 +9,7 @@
 import { apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
 import { withSession } from "./code-token";
 import { analyticsQuery, type AnalyticsRange, type SearchAnalytics } from "./search-analytics";
-import type { EvalConfiguration, Evaluation, Judgment } from "./search-evaluate";
+import type { EvalConfiguration, Evaluation, Judgment, JudgmentList } from "./search-evaluate";
 import type { SuggestionsStatus } from "./search-suggestions";
 import type { MetricsRange, SearchMetrics, SearchSlowLog } from "./search-performance";
 import type { AuditPage } from "./search-audit";
@@ -367,6 +367,37 @@ export interface CrawlTest {
   record_count?: number;
 }
 
+/** A Discover view as a saved search keeps it (the control plane checks its shape and sizes). */
+export interface SavedSpec {
+  view: string;
+  time_field: string | null;
+  mode: "kql" | "esql" | "dql" | "ppl";
+  query: string;
+  /** Filter pills (`DiscoverFilter`); at most 50. */
+  filters: { field: string; value: string | number | boolean; negate: boolean }[];
+  range: { last: string | null } | { gte: number; lt: number };
+  columns: string[];
+  sort: { column: string; field: string; order: "asc" | "desc" } | null;
+}
+
+/** One of a cluster's saved searches as the list has it: its name and what it's a view of, not
+ * the whole spec (`savedSearch` reads that). */
+export interface SavedSearchSummary {
+  id: string;
+  name: string;
+  view: string;
+  mode: SavedSpec["mode"];
+  made_by: string | null;
+  updated_by: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+/** One of a cluster's saved searches. */
+export interface SavedSearch extends SavedSearchSummary {
+  search: SavedSpec;
+}
+
 /**
  * A domain or origin the cluster's owner verified (or started verifying) for the crawler's higher
  * limits: a domain by a DNS TXT record (every origin on it), an origin by the file it serves
@@ -416,8 +447,17 @@ export const searchApi = {
   alertDeliveries: (id: string, rule: string) => call<{ deliveries: AlertDelivery[] }>("GET", `${cl(id)}/alerts/${encodeURIComponent(rule)}/deliveries`),
   analytics: (id: string, index: string | null, range: AnalyticsRange) => call<SearchAnalytics>("GET", `${cl(id)}/analytics?${analyticsQuery(index, range)}`),
   /** One or two search configurations scored against judged queries (`_rank_eval`) on an index. */
-  evaluate: (id: string, index: string, body: { judgments: Judgment[]; configurations: EvalConfiguration[]; metric?: unknown }) =>
+  evaluate: (id: string, index: string, body: ({ judgments: Judgment[] } | { judgments_list: string }) & { configurations: EvalConfiguration[]; metric?: unknown }) =>
     call<Evaluation>("POST", `${cl(id)}/indices/${encodeURIComponent(index)}/evaluate`, body),
+  /** The cluster's stored judgment lists (indices `roll-judgments-<name>`). */
+  judgmentLists: (id: string) => call<{ lists: JudgmentList[] }>("GET", `${cl(id)}/judgments`),
+  /** Makes or replaces a stored judgment list with these judged queries. */
+  putJudgmentList: (id: string, name: string, judgments: Judgment[], source: "manual" | "import" = "manual") =>
+    call<JudgmentList>("PUT", `${cl(id)}/judgments/${encodeURIComponent(name)}`, { judgments, source }),
+  /** Makes or replaces a stored judgment list from an index's click analytics (COEC). */
+  judgmentsFromClicks: (id: string, name: string, body: { index: string; min_searches?: number; max_rank?: number; days?: number }) =>
+    call<JudgmentList>("POST", `${cl(id)}/judgments/${encodeURIComponent(name)}/_from_clicks`, body),
+  deleteJudgmentList: (id: string, name: string) => call<{ deleted: string }>("DELETE", `${cl(id)}/judgments/${encodeURIComponent(name)}`),
   /** An index's query suggestions: settings, last build, heaviest suggestions (never wakes the cluster). */
   suggestions: (id: string, index: string) => call<SuggestionsStatus>("GET", `${cl(id)}/indices/${encodeURIComponent(index)}/suggestions`),
   rebuildSuggestions: (id: string, index: string) => call<SuggestionsStatus>("POST", `${cl(id)}/indices/${encodeURIComponent(index)}/suggestions/rebuild`, {}),
@@ -433,6 +473,13 @@ export const searchApi = {
   /** One URL through the web crawler's path, writing nothing (with a connector's configuration, or none). */
   crawlTest: (id: string, url: string, connector?: string) => call<CrawlTest>("POST", `${cl(id)}/crawl-test`, { url, connector }),
   siteVerifications: (id: string) => call<{ verifications: SiteVerification[] }>("GET", `${cl(id)}/site-verifications`),
+  /** Discover's saved searches (docs/search/README.md, the roll API's `saved-searches` rows): the cluster's, by name. */
+  savedSearches: (id: string) => call<{ saved_searches: SavedSearchSummary[] }>("GET", `${cl(id)}/saved-searches`),
+  savedSearch: (id: string, saved: string) => call<SavedSearch>("GET", `${cl(id)}/saved-searches/${encodeURIComponent(saved)}`),
+  saveSearch: (id: string, name: string, search: SavedSpec) => call<SavedSearch>("POST", `${cl(id)}/saved-searches`, { name, search }),
+  updateSavedSearch: (id: string, saved: string, change: { name?: string; search?: SavedSpec }) =>
+    call<SavedSearch>("PUT", `${cl(id)}/saved-searches/${encodeURIComponent(saved)}`, change),
+  deleteSavedSearch: (id: string, saved: string) => call<null>("DELETE", `${cl(id)}/saved-searches/${encodeURIComponent(saved)}`),
   /** Starts verifying a domain (by DNS) or one origin (by its file). */
   verifySite: (id: string, what: { domain: string } | { origin: string }) => call<SiteVerification>("POST", `${cl(id)}/site-verifications`, what),
   checkSite: (id: string, site: string) => call<SiteVerification>("POST", `${cl(id)}/site-verifications/${encodeURIComponent(site)}/check`, {}),

@@ -190,7 +190,8 @@ A crate with no HTTP routes of its own. code-control drives it (`src/ai/`), and 
    listed in "Not reviewed". When nothing is left, the job is `skipped` and nothing is posted.
 4. It chooses the mode, the key and the price.
 5. It builds the prompt: roll's system prompt, then the repo block. For `deep` and `max` it adds
-   repository context from the index.
+   repository context from the index. When the change's preview has results at the head being
+   reviewed, they go beside the diff ("Preview results" below).
 6. It runs the engine and posts a roll review with its inline threads. With `fast`, threads are
    posted as each file group finishes.
 7. It attaches the `ai` record and writes a metered usage row.
@@ -317,7 +318,9 @@ A crate with no HTTP routes of its own. code-control drives it (`src/ai/`), and 
   - someone replies to a roll thread with a reason and resolves it (one learning per thread). The
     reason is the latest reply from someone who may decide on the repo: a reply from outside (a
     fork's author, a GitHub commenter who can't push, a signed-in reader of a public repo) never
-    becomes a learning, since learnings steer every later review
+    becomes a learning, since learnings steer every later review. One made before that rule (#639)
+    from an outsider's reply (its thread says whose; a thread gone counts as outside) is marked
+    `outside` in the list, left out of every review, and withheld by MCP's lockdown
   - a roll review is dismissed with a reason
 
   Learnings from these are repo-wide. `POST …/learnings {text, path}` adds one scoped to a glob.
@@ -345,6 +348,60 @@ A crate with no HTTP routes of its own. code-control drives it (`src/ai/`), and 
     - related tests (by symbol or by file name)
     - similar code to the largest added block
   - Fan-out for `auto` is the number of files that use a changed symbol.
+- **Preview results** (`code-review/src/preview.rs`, `code-control/src/ai/preview.rs`; Percy's
+  Visual Review Agent): when roll previews reported the change's preview at the head being
+  reviewed (`Change.preview`), the user message gets its facts: each changed page (how much
+  changed, `waiting` or `accepted`, whether it moves by itself), the first page's words against
+  main, the API's breaking changes and the migration risks. Text facts only, never pictures. They
+  came from the preview's own code, so they're bounded (40 pages, 20 lines of each kind, 200 bytes
+  a string), written as JSON with `<`, `>` and backticks escaped inside one
+  `<preview_results>` block, and never put in the cached system prompt (whose rules cover them as
+  untrusted data). The answer's `preview` field (null without results) says which pages the diff
+  explains and which it doesn't, one `why` each. Each file group answers for itself: a page is
+  explained when any group explains it. Pages the answer names that weren't shown are dropped,
+  and pages past the 40 or never judged are listed as `unjudged`. The read is the review's
+  `ai.preview` (`{head, explained, unexplained, unjudged}`) and the first line of its body under
+  the header, and the preview's verdict strip leads with it (docs/previews.md, "The verdict").
+  It's advice: it never accepts, refuses or resolves a visual review, and it doesn't change the
+  review's verdict.
+
+  **Results that come after the review** are the usual case: pictures take longer than a diff.
+  Reviewing the head again to read them would about double what a head with visual changes
+  costs, so a small job of its own reads them (`ai_jobs.kind: "preview_read"`, requested by
+  `roll previews`):
+  - It sends the same bounded, escaped facts, and instead of the diff its summary: every changed
+    file since the merge base with its status, its added and removed line counts and its hunk
+    headers (20 a file), one escaped JSON line a file inside one `<diff_summary>` block of at most
+    32 KiB. Never the code. A file whose diff a review wouldn't read (ignored, binary, past
+    `max_files`) keeps its path in the summary, because a changed picture explains a page too.
+  - Nothing is left out silently: every file whose diff wasn't read, whose hunk headers were cut
+    or that didn't fit is in the read's record (`ai.preview_read.left_out`, each with why), the
+    request says how many files aren't listed, and the body's lines say how many weren't shown in
+    full.
+  - Its system prompt is a constant with nothing of the repo's or the change's in it; the change's
+    title, its description (2 KiB), the facts and the summary are the user message.
+  - It runs on the secondary model, chosen as `fast` and the classifier choose it (the repo's
+    `secondary_model`, else the provider's, else the provider's own model), with `effort: low`.
+  - It writes its read onto that head's review: `ai.preview` as above, `ai.preview_read` (the
+    model, the tokens, the price, what was left out), and the same lines under the body's header,
+    ending with how they were read. It posts no review, adds no findings and leaves the verdict
+    alone. A model that declines or is cut off leaves every page `unjudged` and says why
+    (`unanswered`).
+  - It's metered as its own kind (`preview_read`, see "Pricing and metering"), on its own tokens.
+  - The rules are the review's: only an open, trusted (or run-approved) change with automatic
+    review on, not paused, whose head roll reviewed and whose preview at that head has changed
+    pages; once per head (a review that already has a read isn't read again, and a queued review
+    reads them itself). At the owner's monthly cap it isn't run (`byok_fallback`: on the owner's
+    key).
+
+  The trade-off: a late read judges from file names and hunk headers on a cheaper model, so it's
+  coarser than a review that has the results beside the diff, and its lines say so. The other
+  choice was to hold the first review a few minutes for the pictures, which keeps one model and
+  the whole diff but delays every review of a change with a preview, including the ones whose
+  pictures never change, and still needs a late path when the wait runs out. Asking for a full
+  review (`@roll full review`) once the results are there reads them beside the diff. On GitHub,
+  a review roll already posted to the pull request keeps the body it was posted with: the late
+  read shows in roll (the review and the preview's verdict strip).
 - **Large changes are never silently truncated.** Files are chunked by token count. Anything
   skipped (ignored, binary, too large) is listed in the walkthrough.
 
@@ -359,6 +416,7 @@ mode, and is metered to its owner each month.
 | deep | 3× standard | $0.05 per review |
 | max | 10× standard | $0.15 per review |
 | chat reply / command | $0.05 | free |
+| late preview read | what its tokens cost, $0.05 at most | free |
 | public repos | 100 standard reviews / month free | free |
 
 - **People:** a human author never pays more than $24 per month for standard reviews, matching
@@ -374,7 +432,10 @@ mode, and is metered to its owner each month.
   - `standard_only`: a `deep` or `max` review runs as `standard`, and standard reviews continue
 
   Chat replies and commands count against the cap too; at the cap they're answered without a
-  model call (with `byok_fallback`, on the owner's key when there is one). Jobs running at the same
+  model call (with `byok_fallback`, on the owner's key when there is one). A late preview read
+  ("Preview results") counts the same way: it reserves a chat reply's price, is metered at what
+  its tokens cost on the model's rates (a chat reply's price for a model without known rates),
+  and at the cap it isn't run. Jobs running at the same
   time can't overrun the cap together: each reserves its estimated price before calling the model
   and releases it once metered, and the check counts metered spend plus what running jobs hold. A
   review is estimated on every file it sends and metered on the files it read, so it never costs

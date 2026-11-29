@@ -56,6 +56,16 @@ pub struct McpCall {
     pub unattended: bool,
 }
 
+/// On a request the gate let through to a route decided by `catalog::Act::Pinned` (a call of an
+/// upstream MCP server's tool): the action it was decided as, and the pin's hash then. The
+/// handler runs the call only while the pin it reads is still that one, so a review between the
+/// decision and the call never runs a tool at an action nobody decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecidedPin {
+    pub action: Action,
+    pub hash: String,
+}
+
 /// What a client calls itself, fit for a log line: one line, no control characters, at most 120
 /// characters. A hint, never a proof.
 pub fn client_name(s: &str) -> Option<String> {
@@ -445,7 +455,10 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     // server makes for it (or a hop another node decided), never on the API directly: what the
     // server adds (lockdown, the credential guard, a read-only connection URL) can't be stepped
     // around with its token.
-    if grant.mcp_only && route != "/v1/mcp" && !route.starts_with("/v1/mcp/") && req.extensions().get::<McpCall>().is_none() && !decided_before {
+    // The gateway's registry and its calls (`/v1/mcp/upstreams…`) are the API's, though they sit
+    // under the server's path: a call made there directly would skip all of that for an upstream.
+    let mcp_served = route == "/v1/mcp" || (route.starts_with("/v1/mcp/") && route != "/v1/mcp/upstreams" && !route.starts_with("/v1/mcp/upstreams/"));
+    if grant.mcp_only && !mcp_served && req.extensions().get::<McpCall>().is_none() && !decided_before {
         let mut r = deny(StatusCode::UNAUTHORIZED, "invalid_token", "this token is for roll's MCP server (/v1/mcp) only: call the API with a token made for it".into(), json!({}));
         if let Ok(v) = HeaderValue::from_str("Bearer error=\"invalid_token\", error_description=\"the token's audience is roll's MCP server\"") {
             r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
@@ -572,7 +585,9 @@ async fn decide_session(access: Arc<Access>, req: Request, next: Next) -> Respon
         return next.run(req).await;
     }
     let (a, u, ses) = (access.clone(), person.user.clone(), person.session.clone());
-    let grant = match blocking(move || a.session_grant(&u, Some(&ses))).await {
+    // A person roll acts for (`roll_auth::ActAsPerson`) has no session: named for them, as a
+    // token's is.
+    let grant = match blocking(move || a.session_grant(&u, Some(ses.as_str()).filter(|s| !s.is_empty()))).await {
         Ok(g) => g,
         Err(e) => return e.into_response(),
     };
@@ -734,9 +749,30 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
         return deny(StatusCode::BAD_REQUEST, "bad_request", why, json!({}));
     }
+    // A call of an upstream's tool is the action the tool was pinned with. One that isn't pinned
+    // has none: it's decided as a read, so only a grant that reaches the upstream learns it isn't
+    // there (404), and nobody is asked about a tool that can't run.
+    let mut pin: Option<DecidedPin> = None;
+    let mut unpinned = false;
+    if let catalog::Act::Pinned(tool_param) = row.act {
+        let tool = params.iter().find(|(k, _)| k == tool_param).map(|(_, v)| v.clone()).unwrap_or_default();
+        let upstream = match &target {
+            Target::One(r) => r.id.clone().unwrap_or_default(),
+            _ => String::new(),
+        };
+        let (a, t) = (access.clone(), tool.clone());
+        pin = match blocking(move || a.pinned_tool(&upstream, &t)).await {
+            Ok(p) => p.map(|p| DecidedPin { action: p.action, hash: p.hash }),
+            Err(e) => return e.into_response(),
+        };
+        unpinned = pin.is_none();
+        // The audit row names the tool (the route's pattern doesn't); an MCP call's has its own.
+        ctx.args = Some(json!({ "tool": tool }));
+    }
     // What the request needs: one action, or every action a push's ref updates take.
     let mut needs = vec![match row.act {
         catalog::Act::Raw(f) => f(buffered.as_deref().unwrap_or_default()),
+        catalog::Act::Pinned(_) => pin.as_ref().map_or(Action::Read, |p| p.action),
         _ => row.action_with(&ctx.method, &params, json_body.as_ref(), &parts.headers),
     }];
     if let (Some(more), Some(b)) = (row.needs_too, json_body.as_ref()) {
@@ -766,6 +802,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         }
     }
     let (mut outcome, mut action) = if matches!(row.target, Tgt::AnyGrant) { (Outcome::Allow, needs[0]) } else { weakest(&needs, |a| scope.outcome(&target, a)) };
+    if unpinned && outcome != Outcome::Deny {
+        ctx.audit(Some(row), Some(action), describe(&target), "deny", None, StatusCode::NOT_FOUND);
+        return deny(StatusCode::NOT_FOUND, "not_pinned", "no such tool is pinned for this upstream: an operator reviews its tools first (POST /v1/mcp/upstreams/{id}/review)".into(), json!({}));
+    }
     // Putting a resource in a workspace project (or taking it out) changes which tokens reach it:
     // it also needs `admin` on that resource, where it is now, allowed outright.
     if let Some((product, r#ref)) = catalog::placement(row, &params) {
@@ -914,7 +954,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // roll's unattended work for the grant (a webhook delivery, a completion, `roll_find`'s lookups)
     // is held too, and refused rather than asked; a quiet probe whose answer reaches nobody (the
     // credential guard's scan) isn't.
-    if outcome == Outcome::Allow && !session && ctx.mcp.as_ref().is_some_and(|m| !m.quiet || m.unattended) {
+    let agent = !session && ctx.mcp.as_ref().is_some_and(|m| !m.quiet || m.unattended);
+    if outcome == Outcome::Allow && agent {
         let env = match &target {
             Target::One(r) => r.environment.clone(),
             _ => None,
@@ -994,10 +1035,14 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             } else {
                 None
             };
+            let message = match keys_only(&scope, &target, &needs, own_outcome, lent.is_some() || asked_env.is_some(), &ctx.route) {
+                Some(m) => m,
+                None => format!("this token can't {action} {what}"),
+            };
             return deny(
                 StatusCode::FORBIDDEN,
                 "forbidden",
-                format!("this token can't {action} {what}"),
+                message,
                 json!({ "needs": { "product": about, "action": action, "resource": resource }, "widen": widen, "request": request, "step_up": step_up }),
             );
         }
@@ -1092,12 +1137,26 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     if let Some(a) = approved.clone() {
         parts.extensions.insert(a);
     }
+    if let Some(p) = pin {
+        parts.extensions.insert(p);
+    }
     // A stronger action the product may use here (the row's `capable`): decided at it already
     // (allowed or approved), or allowed outright. An `ask` for it asks nobody: the product just
     // does less.
     let capable: Vec<Action> = row.capable.iter().copied().filter(|a| action == *a || scope.outcome(&target, *a) == Outcome::Allow).collect();
     if !capable.is_empty() {
         parts.extensions.insert(roll_auth::Capable(capable));
+    }
+    // A route that answers only the indices the grant reaches of its resource: which they are, as
+    // the gate decided it (the resource's project and all), the token's held within the person's
+    // session: the patterns of each the other reaches too. A request that went through on an
+    // approval of its `ask` (here, or on the node that forwarded it) reaches its `ask` rules too.
+    if row.filters_index
+        && let Target::One(r) = &target
+    {
+        let approved_ask = outcome == Outcome::Ask && (!decided_before || approved_before);
+        let reach = scope.indices_reaching_within(within_scope.as_deref(), r, action, approved_ask);
+        parts.extensions.insert(roll_auth::IndexScope(reach));
     }
     parts.extensions.insert(roll_auth::Grant {
         id: ctx.grant.id.as_str().into(),
@@ -1107,6 +1166,22 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         user: ctx.grant.user.as_deref().map(Into::into),
         ask_otherwise: ctx.grant.ask_otherwise,
     });
+    // The route's own resource in another of its indices: the same decision, the index changed
+    // (search's evaluate reads a judgment list's index beside the one it evaluates). Only an
+    // allow reaches it: an `ask` asks nobody here, and an agent's request is refused an action
+    // the policy makes agents ask about, as the route's own would have been asked.
+    if let Target::One(r) = &target
+        && r.id.is_some()
+    {
+        let (r, s, w, p, product) = (r.clone(), scope.clone(), within_scope.clone(), policy.clone(), row.product);
+        parts.extensions.insert(roll_auth::OtherIndex(Arc::new(move |index: &str, act: Action| {
+            if agent && p.agent_asks(product, act, r.environment.as_deref()) {
+                return false;
+            }
+            let t = Target::One(roll_auth::scope::Resource { index: Some(index.to_string()), ..r.clone() });
+            s.outcome(&t, act) == Outcome::Allow && w.as_ref().is_none_or(|w| w.outcome(&t, act) == Outcome::Allow)
+        })));
+    }
     // A person's request: the product may ask this same decision about its other resources (a
     // list narrowed before it's built, a second cluster), resolved as a person's are.
     if as_user {
@@ -1400,6 +1475,36 @@ pub(crate) fn rank(o: Outcome) -> u8 {
         Outcome::Ask => 1,
         Outcome::Allow => 2,
     }
+}
+
+/// The refusal of a request about a whole secrets folder that a rule limited to some keys would
+/// reach key by key (`roll_auth::scope::keys_only`), when that's what refused it: not a copy's or
+/// a lend's second check (`other`). It names the folder and the route, never a key.
+fn keys_only(scope: &Scope, target: &Target, needs: &[Action], own: Outcome, other: bool, route: &str) -> Option<String> {
+    let Target::One(r) = target else { return None };
+    if other || own != Outcome::Deny || r.product != "secrets" || r.key.is_some() || r.filters_keys || !scope.0.iter().any(|x| x.keys.is_some()) {
+        return None;
+    }
+    let by_key = Target::One(roll_auth::scope::Resource { filters_keys: true, ..r.clone() });
+    if weakest(needs, |a| scope.outcome(&by_key, a)).0 == Outcome::Deny {
+        return None;
+    }
+    let place = match (r.environment.as_deref(), r.path.as_deref()) {
+        (Some(e), Some(p)) if !roll_auth::scope::is_root(p) => format!("{e}:{p}"),
+        (Some(e), _) => e.to_string(),
+        _ => r.project.clone().or_else(|| r.id.clone()).unwrap_or_default(),
+    };
+    let what = match route.rsplit('/').next().unwrap_or_default() {
+        "diff" => "a diff",
+        "import" | "imports" => "an import",
+        "promote" => "a promote",
+        "health" => "health",
+        "leaks" => "a leak check",
+        "value-requests" => "a value request",
+        "folder-policies" => "folder policies",
+        _ => "this request",
+    };
+    Some(roll_auth::scope::keys_only(&place, what))
 }
 
 fn weakest(needs: &[Action], outcome: impl Fn(Action) -> Outcome) -> (Outcome, Action) {

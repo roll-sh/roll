@@ -1,5 +1,5 @@
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { ArrowLeftRight, ChevronRight, FileKey, HeartPulse, KeyRound, LayoutGrid, Lock, Plug, Radio, RefreshCw, ScrollText, Settings2, ShieldCheck, type LucideIcon } from "lucide-react";
+import { ArrowLeftRight, ChevronDown, ChevronRight, FileKey, HeartPulse, KeyRound, Lock, Plug, Radio, RefreshCw, ScrollText, Settings2, ShieldCheck, type LucideIcon } from "lucide-react";
 import { createContext, useContext, useEffect, useMemo, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { secretsApi, type Environment, type Link as SecretLink, type Required, type SecretsApi } from "@/lib/secrets-api";
@@ -11,6 +11,9 @@ import { useWorkspace } from "@/lib/workspace-store";
 import { AppShell } from "../app-shell";
 import { ProjectIcon } from "../workspace/project-icon";
 import { MissingProject } from "../workspace/missing-project";
+import { ProjectTabs } from "../workspace/project-tabs";
+import { Skeleton, SkeletonList } from "../loading";
+import { useMarkBusy } from "../mark-state";
 import { AccessView } from "./access";
 import { AuditView } from "./audit";
 import { CompareView } from "./compare";
@@ -119,7 +122,7 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
         </button>
       </div>
     );
-  else if (!overview.data) body = null;
+  else if (!overview.data) body = <BodySkeleton />;
   else if (search.env && !env) body = <ErrorNote error={`There's no environment "${search.env}" in ${project.name}.`} className="m-4" />;
   else if (env) body = <EnvView key={env.slug} env={env} />;
   else if (view === "health") body = <HealthView />;
@@ -154,19 +157,29 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
         actions={
           <>
             <FindKey />
-            <Link href={`/dashboard/projects/${project.id}`} className="flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] text-muted transition-colors hover:bg-white/[0.05] hover:text-fg">
-              <LayoutGrid className="size-3.5" />
-              Canvas
-            </Link>
+            <ProjectTabs project={project.id} current="secrets" />
           </>
         }
       >
         <div className="absolute inset-0 flex flex-col">
-          <ViewsBar env={env?.slug ?? null} view={env ? null : view} />
-          <div className="relative min-h-0 flex-1 overflow-y-auto">{body}</div>
+          <ViewsBar env={env?.slug ?? null} view={env ? null : view} loading={!overview.data && !overview.error} />
+          <div className={`relative min-h-0 flex-1 overflow-y-auto ${overview.data ? "arrive" : ""}`}>{body}</div>
         </div>
       </AppShell>
     </SecretsCtx.Provider>
+  );
+}
+
+/** The body's place while the environments load: rows like the overview's. */
+function BodySkeleton() {
+  useMarkBusy(true);
+  return (
+    <div aria-busy="true" className="skeleton-in mx-auto max-w-5xl p-4">
+      <span className="sr-only" role="status">
+        Loading
+      </span>
+      <SkeletonList rows={5} tile={false} />
+    </div>
   );
 }
 
@@ -176,8 +189,8 @@ const tab = (on: boolean) =>
   }`;
 
 /** Overview, one tab per standard environment, then the project-wide views. */
-function ViewsBar({ env, view }: { env: string | null; view: View | null }) {
-  const { standard, previews, search, project, serious } = useSecrets();
+function ViewsBar({ env, view, loading }: { env: string | null; view: View | null; loading: boolean }) {
+  const { standard, previews, search, project, serious, go } = useSecrets();
   const path = search.path && search.path !== "/" ? search.path : undefined;
   const side: { view: View; label: string; Icon: LucideIcon }[] = [
     { view: "health", label: "Health", Icon: HeartPulse },
@@ -191,11 +204,54 @@ function ViewsBar({ env, view }: { env: string | null; view: View | null }) {
     { view: "audit", label: "Audit", Icon: ScrollText },
   ];
   return (
-    <nav className="flex h-11 shrink-0 items-center gap-1 overflow-x-auto border-b border-line px-2 [scrollbar-width:none]" aria-label="Secrets views">
+    <>
+    {/* A phone: one select (Overview, each environment, then the views), as the project's views
+        are; the bar ran off the edge with no sign of the rest. */}
+    <div className="flex h-11 shrink-0 items-center border-b border-line px-2 md:hidden">
+      <label className="relative flex h-8 w-full items-center">
+        <span className="sr-only">Secrets view</span>
+        <select
+          value={env ? `env:${env}` : `view:${view ?? "overview"}`}
+          onChange={(e) => {
+            const [kind, value] = e.target.value.split(/:(.*)/s);
+            go(kind === "env" ? { env: value, path } : value === "overview" ? { path } : { view: value });
+          }}
+          className="h-full w-full appearance-none rounded-md border border-line-2 bg-canvas pr-7 pl-2.5 text-[12.5px] font-medium text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+        >
+          <option value="view:overview">Overview</option>
+          {standard.length > 0 && (
+            <optgroup label="Environments">
+              {standard.map((e) => (
+                <option key={e.slug} value={`env:${e.slug}`}>
+                  {e.name} ({e.secrets})
+                </option>
+              ))}
+            </optgroup>
+          )}
+          <optgroup label="Project">
+            {side.map((s) => (
+              <option key={s.view} value={`view:${s.view}`}>
+                {s.label}
+                {s.view === "health" && serious > 0 ? ` (${serious} to fix)` : ""}
+              </option>
+            ))}
+          </optgroup>
+        </select>
+        <ChevronDown aria-hidden className="pointer-events-none absolute right-2 size-3.5 text-muted" />
+      </label>
+    </div>
+    <nav className="flex h-11 shrink-0 items-center gap-1 overflow-x-auto border-b border-line px-2 [scrollbar-width:none] max-md:hidden" aria-label="Secrets views">
       <Link href={secretsHref(project.id, { path })} className={tab(view === "overview")}>
         Overview
       </Link>
       <span className="mx-1 h-4 w-px shrink-0 bg-line-2" />
+      {loading && (
+        <span aria-hidden className="skeleton-in flex gap-1">
+          {[88, 72, 96].map((w) => (
+            <Skeleton key={w} className="h-7 rounded-md" style={{ width: w }} />
+          ))}
+        </span>
+      )}
       {standard.map((e) => (
         <Link key={e.slug} href={secretsHref(project.id, { env: e.slug, path })} className={tab(env === e.slug)} title={`${e.name} (${e.slug})`}>
           {e.protected && <Lock className="size-3 text-muted" aria-label="protected" />}
@@ -222,5 +278,6 @@ function ViewsBar({ env, view }: { env: string | null; view: View | null }) {
         </Link>
       ))}
     </nav>
+    </>
   );
 }

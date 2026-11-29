@@ -45,6 +45,7 @@ use std::time::Duration;
 pub(crate) fn register_integrations(code: &std::sync::Arc<Code>) {
     crate::chatops::register(code);
     crate::agents::linear::register(code);
+    crate::trackers::jira::register(code);
 }
 
 /// Call tokens (one API call of a step, as its automation) start with this.

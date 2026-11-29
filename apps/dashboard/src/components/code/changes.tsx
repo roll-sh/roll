@@ -24,7 +24,7 @@ import { AcceptVisual, PreviewEnvironmentView } from "./preview-environment";
 import { ChangeAgent } from "./change-agent";
 import { StoreInRoll } from "./store-in-roll";
 import { RotateLeaked } from "./rotate-leaked";
-import { ago, btn, Confirm, EmptyPanel, ErrorNote, Panel, panel, primary } from "../ui";
+import { ago, btn, Confirm, Connecting, EmptyPanel, ErrorNote, panel, Panel, primary } from "../ui";
 import { DiffViewer, type DiffReview } from "./diff";
 import { AiProgress, RunAiReview, useAiJobs } from "./ai";
 import { CodeSearch } from "./search";
@@ -91,9 +91,7 @@ export function ChangesTab({ repo, tick }: { repo: Repo; tick: number }) {
       </div>
       {error && <p className="text-[13px] text-danger">{error}</p>}
       {changes === null ? (
-        <p className="text-[13px] text-subtle">
-          <span className="shimmer">Loading changes…</span>
-        </p>
+        <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading changes…" /></div>
       ) : shown.length === 0 ? (
         <p className={`${panel} px-5 py-6 text-[13px] text-subtle`}>
           {filter === "active" ? "Nothing in flight — every change has landed or closed." : `No ${filter === "all" ? "" : `${filter} `}changes.`}
@@ -484,9 +482,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     ) : diff ? (
                       <DiffViewer files={diff.files} review={diffReview} />
                     ) : (
-                      <p className="text-[13px] text-subtle">
-                        <span className="shimmer">Loading diff…</span>
-                      </p>
+                      <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading diff…" /></div>
                     )}
                     {diff && diffReview.compose && (review.threads?.length ?? 0) === 0 && pending.comments.length === 0 && (
                       <p className="mt-3 text-[11px] text-subtle">Click a line number to comment; shift-click for a range.</p>
@@ -499,9 +495,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                 >
                   <div className="space-y-6 px-5 py-4">
                     {review.reviews === null ? (
-                      <p className="text-[12px] text-subtle">
-                        <span className="shimmer">Loading reviews…</span>
-                      </p>
+                      <div className="text-[12px] text-subtle"><Connecting shape="lines" rows={2} label="Loading reviews…" /></div>
                     ) : (
                       <ReviewTimeline
                         reviews={review.reviews}

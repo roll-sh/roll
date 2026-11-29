@@ -108,7 +108,7 @@ impl Secrets {
             let env = envs::by_slug(c, project, slug)?;
             c.execute("DELETE FROM exports WHERE env_id = ? AND path = ?", [&env.id, &path])?;
             for p in &to {
-                c.execute("INSERT INTO exports (env_id, path, to_project, created_at, created_by) VALUES (?, ?, ?, ?, ?)", params![env.id, path, p, now, caller.principal])?;
+                c.execute("INSERT INTO exports (env_id, path, to_project, created_at, created_by) VALUES (?, ?, ?, ?, ?)", params![env.id, path, p, now, caller.did()])?;
             }
             let summary = if to.is_empty() { "shared with no project".to_string() } else { format!("shared with {}", to.join(", ")) };
             audit::record(c, self.keys()?, project, caller, "exports.set", Some(slug), Some(&path), &[], &summary, now)?;

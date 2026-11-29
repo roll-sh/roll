@@ -23,8 +23,9 @@ the machine nor a web page you open can use it.
 Download rolld with the CLI (Linux on x86_64 and ARM64, macOS on Apple silicon). The install script
 checks both against the release's `SHA256SUMS` and puts them in `~/.local/bin`. With
 [gh](https://cli.github.com) installed and logged in, it also checks each download's build
-provenance: a signature that roll's release workflow made and GitHub keeps outside the release.
-Replacing the files and `SHA256SUMS` in a release can't forge that. Set `ROLL_VERIFY=attestation`
+provenance: a signature that roll's release workflow made, from that release's own tag, and that
+GitHub keeps outside the release. Replacing the files and `SHA256SUMS` in a release can't forge
+that, and can't pass off an older genuine build under a newer tag either. Set `ROLL_VERIFY=attestation`
 to refuse to install without the provenance check:
 
 ```sh
@@ -56,7 +57,8 @@ To check a download by hand, as the script does:
 ```sh
 gh release download cli-vX.Y.Z --repo roll-sh/roll -p 'rolld-x86_64-unknown-linux-gnu.tar.gz' -p SHA256SUMS
 gh attestation verify rolld-x86_64-unknown-linux-gnu.tar.gz --repo roll-sh/roll \
-  --signer-workflow roll-sh/roll/.github/workflows/release-cli.yml
+  --signer-workflow roll-sh/roll/.github/workflows/release-cli.yml \
+  --source-ref refs/tags/cli-vX.Y.Z --deny-self-hosted-runners
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 
@@ -112,9 +114,10 @@ runs"](../secrets.md#where-it-runs).
 curl -fsSL https://roll.sh/install.sh | sh
 ```
 
-The script picks the build for your system, checks it against the release's `SHA256SUMS`, and puts
-`roll` in `~/.local/bin`. Set `ROLL_INSTALL_DIR` to put it somewhere else, or `ROLL_VERSION` to
-install one release. If `~/.local/bin` isn't on your `PATH`, the script tells you what to add.
+The script picks the build for your system from the newest release that isn't a prerelease, checks
+it against the release's `SHA256SUMS`, and puts `roll` in `~/.local/bin`. Set `ROLL_INSTALL_DIR` to
+put it somewhere else, or `ROLL_VERSION` to install one release (a prerelease too: the script says
+it is one). If `~/.local/bin` isn't on your `PATH`, the script tells you what to add.
 
 **Windows** (x86_64 and ARM64), in PowerShell:
 
@@ -208,6 +211,8 @@ roll run -- npm run dev
 ```
 
 `roll run` adds the environment's values to the command's environment. Nothing is written to disk.
+A value whose name would steer your machine's own programs (`PATH`, `NODE_OPTIONS`, `LD_PRELOAD`,
+`GIT_*`, `*_OPTS` and the like) is left out and named; `--allow NAME` sets one for that run.
 To restart the command when a value changes, add `--watch`:
 
 ```sh

@@ -1995,9 +1995,9 @@ impl apps_control::integrations::SecretSource for ForApps {
     }
 
     /// A reference read once for the asker's request on the service (`Secrets::use_once`: as
-    /// them, no maker kept, a sensitive key only for `to`, the fixed host it goes to; untrusted
-    /// in an untrusted preview, as `resolve_as`).
-    async fn use_once(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, reference: &str, purpose: &str, to: Option<&'static str>) -> anyhow::Result<String> {
+    /// them, no maker kept, a sensitive key only when opted in for `use_id` and only for `to`, the
+    /// fixed host it goes to; untrusted in an untrusted preview, as `resolve_as`).
+    async fn use_once(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, reference: &str, use_id: &'static str, purpose: &str, to: Option<&'static str>) -> anyhow::Result<String> {
         let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
         let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(|e| anyhow::anyhow!("{e}"))?;
         let (project, env, service, reference, purpose) = (project.to_string(), env.to_string(), service.to_string(), reference.to_string(), purpose.to_string());
@@ -2007,7 +2007,7 @@ impl apps_control::integrations::SecretSource for ForApps {
             if untrusted {
                 r = r.untrusted();
             }
-            secrets.use_once(&r, &reference, &caller, &purpose, to).map(|v| v.value.expose().to_string()).map_err(|e| anyhow::anyhow!("{e}"))
+            secrets.use_once(&r, &reference, &caller, use_id, &purpose, to).map(|v| v.value.expose().to_string()).map_err(|e| anyhow::anyhow!("{e}"))
         })
         .await?
     }
@@ -2149,7 +2149,7 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
             let caller = secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| Refused::Forbidden(e.to_string()))?;
             let project = secrets.project_for(&resource, to.project.as_deref()).map_err(|e| Refused::Invalid(e.to_string()))?;
             // Checked with the password about to be set: a password or pattern rule judges it now.
-            let batch = store_batch(&to, value.expose().to_string(), None);
+            let batch = store_batch(&to, store_tags(&secrets, &project, &to, &caller), value.expose().to_string(), None);
             drop(value);
             let slot = secrets.check_batch(&project, &to.environment, &batch, &caller).map_err(store_refusal)?.first().copied().unwrap_or(roll_secrets::SlotNow { version: 0, linked: false });
             // A link's value comes from the link (a live or dynamic one stores nothing written, a
@@ -2178,7 +2178,7 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
         let (secrets, who, to, target) = (self.0.clone(), who.clone(), to.clone(), target.clone());
         tokio::task::spawn_blocking(move || {
             let caller = secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| Refused::Forbidden(e.to_string()))?;
-            let batch = store_batch(&to, value.expose().to_string(), Some(target.version));
+            let batch = store_batch(&to, store_tags(&secrets, &target.project, &to, &caller), value.expose().to_string(), Some(target.version));
             drop(value);
             secrets.batch(&target.project, &to.environment, batch, &caller).map_err(store_refusal)?;
             // Written at `target.version`: one past it, or what a read shows (a caller who may
@@ -2190,13 +2190,22 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
     }
 }
 
+/// The tags a store sets: none (the key keeps its own) unless the caller chose some, and then
+/// theirs with the key's opt-ins and `sensitive` kept (`names::carried_tags`): choosing tags for a
+/// cluster's password never opts its key in or out. A key the caller can't read keeps no tags.
+fn store_tags(secrets: &roll_secrets::Secrets, project: &str, to: &search_control::secret_refs::StoreTo, caller: &roll_secrets::Caller) -> Option<Vec<String>> {
+    let chosen = to.tags.as_ref()?;
+    let now = secrets.secret(project, &to.environment, &to.path, &to.key, Some(roll_secrets::SecretType::Shared), caller).map(|s| s.tags).unwrap_or_default();
+    Some(roll_secrets::names::carried_tags(chosen, &now))
+}
+
 /// The one-key change that keeps a cluster's password (`if_version`: the slot's version read).
-fn store_batch(to: &search_control::secret_refs::StoreTo, value: String, if_version: Option<i64>) -> roll_secrets::Batch {
+fn store_batch(to: &search_control::secret_refs::StoreTo, tags: Option<Vec<String>>, value: String, if_version: Option<i64>) -> roll_secrets::Batch {
     let op = roll_secrets::Op::Set {
         key: to.key.clone(),
         value: Some(value),
         comment: Some("the search cluster's admin password, kept here by roll search".into()),
-        tags: to.tags.clone(),
+        tags,
         kind: Some(roll_secrets::SecretType::Shared),
         link: None,
         path: None,
@@ -2849,22 +2858,6 @@ mod tests {
         (dir, project, router, apps)
     }
 
-    /// roll apps' instance tokens through the real issuer, called as apps calls it
-    /// (`SecretSource::issue(project, service, env, aud, ttl)`): the token's `sub` and
-    /// `environment` name the instance's environment; an untrusted preview gets none. (An
-    /// operator's project stands for every service: `Workspace::trusts`.)
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_apps_instance_token_names_its_environment_and_an_untrusted_preview_gets_none() {
-        use apps_control::integrations::SecretSource;
-        use base64::Engine;
-        let (_dir, project, _router, apps) = apps_secrets().await;
-        let hour = std::time::Duration::from_secs(3600);
-        let token = apps.issue(&project, "svc_web", "production", "sts.amazonaws.com", hour).await.unwrap().expect("an issuer here");
-        let claims: Json = serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token.split('.').nth(1).unwrap()).unwrap()).unwrap();
-        assert_eq!((claims["sub"].as_str(), claims["environment"].as_str(), claims["aud"].as_str()), (Some(format!("roll-apps:{project}:svc_web:production").as_str()), Some("production"), Some("sts.amazonaws.com")), "{claims}");
-        assert!(apps.issue(&project, "svc_web", "pv-7", "sts.amazonaws.com", hour).await.is_err(), "an untrusted preview gets no token");
-    }
-
     /// A closed environment's keys through the real roll secrets: a key bound to hosts resolves
     /// to a placeholder (the project environment's consumer, made by the operator), the
     /// interception CA covers its host, and ending it leaves no CA.
@@ -2888,22 +2881,18 @@ mod tests {
         assert!(apps.intercept(&project, "production", &[]).await.unwrap().is_none(), "no placeholders left, no CA");
     }
 
-    /// A search link takes whichever credential the cluster's flavor issues.
-    #[test]
-    fn a_search_key_is_an_api_key_or_an_opensearch_user() {
+    /// A search link takes whichever credential the cluster's flavor issues (an API key, or an
+    /// OpenSearch user). Narrowed by `names` and `permission`, it refuses a key roll search made
+    /// wider than asked (another access, other indices, or one that doesn't say) and deletes it;
+    /// the key asked for is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_link_refuses_and_deletes_a_wider_key() {
+        use super::LinkProvider as _;
         let es = super::search_parts(&json!({ "id": "k1", "api_key": "abc" })).unwrap();
         assert_eq!(es.keys().collect::<Vec<_>>(), ["api_key"]);
         let os = super::search_parts(&json!({ "id": "roll-key-x", "username": "roll-key-x@logs", "password": "pw" })).unwrap();
         assert_eq!((os["user"].expose(), os["password"].expose()), ("roll-key-x@logs", "pw"));
         assert!(super::search_parts(&json!({ "id": "x" })).is_err());
-    }
-
-    /// A search link narrowed by `names` and `permission` refuses a key roll search made wider
-    /// than asked (another access, other indices, or one that doesn't say) and deletes it; the
-    /// key asked for is kept.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_search_link_refuses_and_deletes_a_wider_key() {
-        use super::LinkProvider as _;
         use axum::routing::{delete, post};
         let answer: Arc<Mutex<Json>> = Arc::new(Mutex::new(Json::Null));
         let asked: Arc<Mutex<Vec<Json>>> = Default::default();
@@ -3059,7 +3048,8 @@ mod tests {
     }
 
     /// A queue links live (where it is), managed (a user of its own, rotated by replacing it) and
-    /// dynamic (a user per lease, deleted when the lease ends).
+    /// dynamic (a user per lease, deleted when the lease ends); a linked user connects with the URL
+    /// alone, with only the access its link asked for.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_queue_links_live_managed_and_dynamic() {
         let q = Queues::start(None).await;
@@ -3091,13 +3081,9 @@ mod tests {
         assert_eq!(q.users().len(), 2);
         q.ok("DELETE", &format!("/leases/{}", r["leases"][0].as_str().unwrap()), None).await;
         assert_eq!(q.users().len(), 1, "the lease's user is deleted");
-    }
 
-    /// A linked user connects with the URL alone, with only the access its link asked for.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_linked_queue_user_connects_with_only_the_access_it_asked_for() {
-        let q = Queues::start(None).await;
-        q.ok("PUT", "/environments/production/secrets/AMQP_URL", Some(queue_link("url", "managed", json!({})))).await;
+        // A linked user connects with the URL alone, with only the access its link asked for
+        // (production's is the managed one above).
         q.ok("PUT", "/environments/staging/secrets/AMQP_URL", Some(queue_link("url", "managed", json!({ "permission": "read" })))).await;
         let (writer, reader) = (q.amqp_url("production").await, q.amqp_url("staging").await);
         let conn = lapin::Connection::connect(&writer, lapin::ConnectionProperties::default()).await.unwrap();
@@ -3126,7 +3112,7 @@ mod tests {
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("accounts.db")), "accounts").unwrap();
         let accounts = Arc::new(roll_accounts::Accounts::new(db, config, None).await.unwrap());
         let (_, invite, _) = accounts.invite("operator", "dev@example.com", false, None).unwrap();
-        let mail = accounts.email_start("chal-test", "dev@example.com", Some(&invite)).unwrap().unwrap();
+        let mail = accounts.email_start("chal-test", "dev@example.com", Some(&invite), None, None).unwrap().unwrap();
         let (user, _) = accounts.email_verify("chal-test", mail.subject.split(' ').next().unwrap()).unwrap();
         let q = Queues::start(Some(super::People { accounts: accounts.clone(), code: None, search: None })).await;
         let mine = q.ws.create(&user, "side-project", "", None).unwrap().id;
@@ -3491,7 +3477,7 @@ mod tests {
         let token = apps.issue(&operators, "svc_web", "production", "sts.amazonaws.com", ttl).await.unwrap().expect("a token");
         use base64::Engine as _;
         let claims: Json = serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token.split('.').nth(1).unwrap()).unwrap()).unwrap();
-        assert_eq!(claims["sub"], json!(format!("roll-apps:{operators}:svc_web:production")));
+        assert_eq!((&claims["sub"], &claims["environment"], &claims["aud"]), (&json!(format!("roll-apps:{operators}:svc_web:production")), &json!("production"), &json!("sts.amazonaws.com")), "{claims}");
         // A person's project stands only for their own services.
         assert!(apps.issue(&adas, "svc_theirs", "production", "sts.amazonaws.com", ttl).await.is_err());
         // Previews: a fork's (untrusted) gets no token, a vetted one does, under its own slug; an

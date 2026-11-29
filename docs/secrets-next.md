@@ -4,6 +4,110 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-11-29 15:50.** The forty-ninth review is done. It found two live bugs, both older than the round and both fixed. Landed since 11:50, each with main's CI green and after a check of the merged tree:
+- #1421 (f2d719259): items 1, 3 and 4.
+  - An admin account's exports, value requests, shares and gateways are recorded as the person (`Caller::did`), so they stop acting when the admin is demoted, disabled or offboarded. A person's token's still end with the token.
+  - Health flags old `operator` rows.
+  - Approvers resolve to their person through `Secrets::maker`. The operator's tokens stay separate approvers: on a server without sign-in they're the only way to tell people apart.
+  - MCP's `secrets_propose` and `secrets_promote` say another person approves.
+- #1415 (b62317055): item 2. One dotenv quoting (`roll_secrets_ref::dotenv_value`): single quotes first, and backticks and `$` escaped when it must double-quote, checked against dash, bash, Node, dotenv, python-dotenv, direnv and Compose. A backtick in a value no longer runs a command when the file is sourced. roll apps' own writers are fixing the same.
+- From the review, in the other threads: roll previews sealed its replay sign-in bodies and uses `Reference::parse` (#1422).
+
+In flight:
+- the fiftieth review.
+
+Left:
+- items 7 and 8 of the 11:30 ranking (the user's call).
+
+
+**State, 2026-11-29 11:50.** The forty-eighth review is done. It found two live bugs, both fixed. Landed since 06:40, each with main's CI green and after a check of the merged tree wherever main had moved under it:
+- #1394 (2d1fdcba2): item 1, live and pre-existing. Approvals count per person, not per credential.
+  - A person's session and their own tokens are one approver, and their own token can't approve their own request.
+  - An admin account's review is recorded as the person, so it stops counting on demotion.
+  - An identity's approval needs its own current rule too.
+  - roll-cli is under the `Debug` scan, and the reviewed lists name their file.
+- #1384 (487f24077): items 2 and 3. `export --format shell|dotenv` leaves out the names that steer this machine's programs (live: `eval "$(roll secrets export …)"` in an `.envrc`). The list grows by the command-valued names (`GNUMAKEFLAGS`, `CMAKE_*`, `GOCACHEPROG`, `RSYNC_RSH`, D-Bus addresses…), and the Action by `ACTIONS_*`, `RUNNER_*` and `INPUT_*`.
+- #1395 (003e13c9b): the mount's dotenv pipe leaves them out too (`--allow`).
+- #1389 (a024dcec7): items 4 and 5.
+  - RFC 2136 reuses one connection per step and deduplicates the apex and wildcard, so 100 names at 150 ms fit the budgets.
+  - A Cognito link's grace 0 adds before it deletes (only a leak deletes first).
+  - The certificate sweep is ordered.
+  - SigV4's signing keys are zeroed.
+
+In flight:
+- the forty-ninth review.
+
+Left:
+- items 7 and 8 of the 11:30 ranking (the user's call).
+
+
+**State, 2026-11-29 06:40.** The forty-seventh review is done. It found three live bugs, all fixed. Landed since 00:20, each with main's CI green and after a check of the merged tree wherever main had moved under it:
+- #1353 (123089c3d): item 1, live. `roll run` and the GitHub Action never put a name that steers the machine's own programs (`NODE_OPTIONS`, `LD_PRELOAD`, `BASH_ENV`, `PATH`…) into a command's environment from a folder. There's one list (`crates/roll-cli/src/steering.json`) with roll apps' `exec`, a byte-equal copy in the Action guarded by its test, and `--allow NAME`.
+- #1363 (5bcf8c796): items 2 and 4.
+  - A token's or identity's approval counts, and opts keys in, only while its grant still reaches admin there now.
+  - The `Debug` scanner sees `&str`/`Box<str>`/`Bytes`/`Value` fields, tuple and one-line shapes, and `value`/`*_key` names, over code-github and code-review too. apps-control's `SecretVar` and `Gate` and code-github's installation tokens print without their secrets.
+- #1360 (1fba0296b): items 3 and 5, live. One time budget per RFC 2136 check (60 s) and order (3 min), so a slow tenant server fails its own order and not the node's sweep. Orders wait for every nameserver before the CA looks. The probe and the 16-tag cap from item 6 are also done.
+- #1347 (e4edaf482) and #1367 (ebdb6bbfd): managed rotation for Amazon Cognito app client secrets, through a project's AWS role.
+  - `retire_original` (the maker's opt-in) gets a new client past its two full slots.
+  - A leak deletes the leaked secret, never the original.
+  - The Terraform provider knows every SaaS vendor, checked against the rotator table.
+- #1348 (319910e7b): `roll secrets allow-use` gets its help heading. #1297 had broken roll-cli's binary tests for every thread; roll search reported it.
+
+In flight:
+- an admin's session approval recorded as the person, so it stops counting on demotion; roll-cli under the `Debug` scan;
+- the forty-eighth review.
+
+Left:
+- items 7 and 8 of the 11:30 ranking (the user's call).
+
+
+**State, 2026-11-29 00:20.** The forty-sixth review is done. It found no live security bug and one live correctness bug, which is fixed. Landed since 19:10, each with main's CI green and after a check of the merged tree wherever main had moved under it:
+- #1323 (4dc8d9944): items 1 and 2.
+  - A promote, Compare and roll search's `store_batch` keep the target key's `use-…` opt-ins and its `sensitive` tag (`names::carried_tags`). Before, a writer's promote onto an opted-in key failed, and an admin's silently dropped the opt-in.
+  - An approved opt-in request applies on an approving admin's authority, named in the audit row.
+- #1339 (e689171e4): item 3. A key-scoped token's digest reads only the keys its rules name (`Grants::key_names`), not the whole folder. 100 such watchers on a 2,200-key folder went from 1.25 s to 15 ms a wake. Nothing is cached, so the time doesn't depend on keys the token can't reach.
+- #1332 (0ef4a27d6): items 4 and 5.
+  - Every parent of the machine credential's directory is checked. A parent may be group-writable by the user's own group.
+  - Every `ROLL_*_URL`/`_URI` but roll's own addresses counts as a credential.
+  - The DM check runs in the right order.
+- #1329 (4121a3d00): the category item. An RFC 2136 (TSIG) DNS provider for ACME (`roll-dns-update`, on hickory-proto), checked against a real BIND 9.20 once.
+- #1316 (4b07109a5): roll MCP found that the Redis and MongoDB outside links didn't flush a TLS write before reading the reply. They do now.
+
+In flight:
+- managed rotation for Amazon Cognito app client secrets;
+- the forty-seventh review.
+
+Left:
+- items 7 and 8 of the 11:30 ranking (the user's call).
+
+**State, 2026-11-28 19:10.** The forty-fifth review is done, and so are items 1–6 of the 11:30 ranking below. The forty-sixth review (cold, read only) is running. Landed since 07:20, each with main's CI green and after a check of the merged tree wherever main had moved under it:
+- The forty-fifth review:
+  - #1286 (421929374): items 1 and 6.
+    - Rotating a key needs write on every key that shares its credential. The refusal says only how many share it, and the answer names only keys the caller may read.
+    - A losing Paddle rotation replaces only the credential it raced with, never a person's change.
+  - #1298 (a5e76bc56): item 1's follow-up. The `rotation.succeeded` event's `sharing` is by folder, and the feed shows each reader only the folders they may read.
+  - #1284 (b2dc374b6): items 2 and 3.
+    - `roll apps exec` and `roll secrets render --exec` drop roll's own inherited credentials, as `roll run` does (`crate::sys::roll_credentials`, now URLs carrying a password too).
+    - The install scripts' provenance check is pinned to the release's own tag (`--source-ref refs/tags/<tag>`, `--deny-self-hosted-runners`).
+  - #1290 (a3a9afc58): items 4 and 7.
+    - The machine credential's directory must be this user's or root's, and not writable by others unless it's sticky.
+    - The scan oracle's candidate budgets are settable per `Secrets` and tested again.
+    - A watch's kept key is asserted.
+  - #1282 (974e0f0ea): item 5. A `discord.post` DM goes only to a member of the install's server.
+- The 11:30 ranking:
+  - #1297 (535998862): item 2. `use-<id>` tags, set only by an admin of the key's folder, let `use_once` read a sensitive key for that one product use (roll apps' `apps.dns`); `roll secrets allow-use`.
+  - #1289 (41b835f55): item 3. A key-scoped token's digest and delta cover only its keys, so it can watch.
+  - #1313 (acd277bd5): items 4–6.
+    - One `Debug` scanner (`roll-debug-scan`) over roll-secrets, rolld, roll-edge and apps-control.
+    - The install scripts skip prereleases.
+    - rolld's `auth` test: 44.7 s → about 12 s.
+
+In flight:
+- the forty-sixth review.
+
+Left:
+- items 7 and 8 of the ranking below (the user's call).
+
 **State, 2026-11-28 07:20.** The forty-fourth review is done. It found two live bugs, both fixed. The user then asked for lighter tests and a merge gate under a minute, which comes first. Landed since 15:45, each with main's CI green and after a check of the merged tree wherever main had moved under it:
 - The forty-fourth review's live bugs, fixed in #1238 (19e9b7fd1):
   - `Secrets::use_once` read a `sensitive` key for a product's fixed host (#1225), so someone who could reveal the folder but not read the key could have roll write DNS records with it in every zone it can edit. A one-off read now never returns a sensitive key. `to` is still audited;
@@ -30,6 +134,26 @@ In flight:
 Left:
 - the forty-fifth review, after the test cut;
 - the `discord.post` step's DM path can still DM anyone who shares a server with roll's bot (roll code's).
+
+**Ranked, 2026-11-28 11:30** (after the forty-fourth review and the test cut; from a review of main cd16808b1 against Vault/OpenBao, Infisical, Doppler, AWS Secrets Manager, Akeyless and 1Password; the forty-fifth review runs alongside and adds its own):
+
+1. **The `discord.post` step DMs anyone who shares a server with roll's bot** (security, S; fixing in `fix/discord-dm-in-guild`).
+   - #1256 tied channels to the install's server, but a step's `user` still opens a DM with any Discord user id.
+   - Fix: the user must be a member of the install's server (`guild_member`) before the DM is opened.
+2. **A sensitive key a product may use once, by its owner's opt-in** (completeness and integration, M).
+   - #1238 refuses every sensitive key in `use_once`, so roll apps' Cloudflare DNS needs a plain key.
+   - AWS's resource policies and Vault's per-path policies let a key's owner name the one consumer.
+   - Fix: a tag the key's admin sets (`use:apps.dns`), checked with the caller's `reveal`, audited, never for an untrusted caller.
+3. **Per-key watching for key-scoped tokens** (completeness, M).
+   - #1257 says why a key-scoped token can't watch. A digest over just the token's keys (server, CLI, the SDKs' `watch`) would let it watch.
+4. **The `Debug` canary beyond roll-secrets** (hardening, S).
+   - rolld's clap `Args`, roll-edge and apps-control derive `Debug` over credential fields that nothing prints today. Run the same source scan over them, with a reviewed list.
+5. **`install.sh` and `install.ps1` pick the newest `cli-v*` release, prereleases included** (S).
+   - Filter `"prerelease": true`, and say so when `ROLL_VERSION` names one.
+6. **rolld's `auth` test is now the slowest part of `pnpm test:secrets`** (37–49 s; tests, S–M).
+   - It starts rolld for each case. One started rolld per binary, with the cases as requests, keeps the invariant at a fraction of the time.
+7. **People: time-boxed elevation and access requests for people** (completeness, L; the user's call, D13/D14/D16). Infisical's and Akeyless's access requests, Vault's control groups.
+8. **The root of trust beyond AWS KMS, and FIPS** (L; the user's call).
 
 **State, 2026-11-27 15:45.** The forty-third review is done. It found two live bugs, both fixed. Landed since 05:00, each with main's CI green and after a check of the merged tree wherever main had moved under it:
 - The forty-third product review's live bugs:

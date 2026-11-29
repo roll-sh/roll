@@ -6,17 +6,17 @@ import {
   competitorRow,
   formatTokens,
   formatUsd,
-  MODE_LABEL,
   modeBars,
   monthKey,
   monthLabel,
   pricingRows,
   recentMonths,
   repoBars,
+  usageKindLabel,
   type Bar,
 } from "@/lib/ai-review";
 import { formatDateTime } from "@/lib/time";
-import { btn, input, Meter, Panel, primary, Stats } from "../ui";
+import { btn, Connecting, input, Meter, Panel, primary, Stats } from "../ui";
 import { Field, Segmented, type Run } from "./shared";
 
 const ON_CAP: { value: OnCap; label: string; hint: string }[] = [
@@ -96,7 +96,7 @@ export function BillingUsage({ owner, busy, run }: { owner: string; busy: string
         }
       >
         {!usage || !billing ? (
-          <p className={`px-5 py-4 text-[12px] ${error ? "text-danger" : "text-subtle"}`}>{error ?? <span className="shimmer">Loading usage…</span>}</p>
+          error ? <p className="px-5 py-4 text-[12px] text-danger">{error}</p> : <div className="px-5 py-4"><Connecting shape="lines" rows={2} label="Loading usage…" /></div>
         ) : (
           <div className="space-y-6 px-5 py-4">
             <Stats
@@ -160,7 +160,7 @@ export function BillingUsage({ owner, busy, run }: { owner: string; busy: string
                       <tr key={r.id} className="border-b border-line last:border-0">
                         <td className="py-1.5 pr-3 whitespace-nowrap text-subtle">{formatDateTime(r.created_at)}</td>
                         <td className="py-1.5 pr-3 whitespace-nowrap">
-                          {r.kind === "chat" ? "chat" : r.mode ? MODE_LABEL[r.mode] : "review"}
+                          {usageKindLabel(r)}
                           {r.chosen_by?.startsWith("auto") && <span className="ml-1 text-subtle">auto</span>}
                           {r.speed && r.speed !== "balanced" && <span className="ml-1 text-subtle">{r.speed}</span>}
                         </td>
@@ -242,9 +242,7 @@ export function ProviderCard({ owner, busy, run }: { owner: string; busy: string
     <Panel title="AI provider" aside={<span className="text-[11px] text-subtle">{current ? "your key" : "hosted by roll"}</span>}>
       <div className="space-y-4 px-5 py-4 text-[13px]">
         {current === undefined ? (
-          <p className="text-[12px] text-subtle">
-            <span className="shimmer">Loading…</span>
-          </p>
+          <div className="text-[12px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
         ) : current && !editing ? (
           <div className="flex flex-wrap items-center gap-3">
             <KeyRound className="size-4 text-muted" />

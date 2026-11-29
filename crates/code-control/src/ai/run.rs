@@ -1,4 +1,4 @@
-//! Running reviewer jobs: reviews and `@roll` replies.
+//! Running reviewer jobs: reviews, `@roll` replies and late reads of a preview's results.
 
 use super::store::{Job, UsageRow};
 use super::{Chosen, human_author, month_of};
@@ -115,6 +115,7 @@ impl Code {
     async fn run_job(&self, j: Job, by: &str) {
         let res = match j.kind.as_str() {
             "review" => self.run_review_job(&j).await,
+            super::preview::PREVIEW_READ => self.run_preview_read_job(&j).await,
             _ => self.run_command_job(&j).await.map(|_| ("done", None)),
         };
         match res {
@@ -136,11 +137,11 @@ impl Code {
                 if !self.db.finish_ai_job_as(&j.id, by, "failed", Some(&msg), None).unwrap_or(false) {
                     return;
                 }
-                if j.kind != "review" {
-                    self.command_gave_up(&j, &msg);
-                }
-                if j.kind == "review" {
-                    self.review_gave_up(&j, &msg).await;
+                match j.kind.as_str() {
+                    "review" => self.review_gave_up(&j, &msg).await,
+                    // Advice nobody waits for: the job's error says why, and the next report asks again.
+                    super::preview::PREVIEW_READ => {}
+                    _ => self.command_gave_up(&j, &msg),
                 }
             }
         }
@@ -231,11 +232,7 @@ impl Code {
                 skipped.push(Skipped { path, reason: "binary".into() });
                 continue;
             }
-            let status = match d.status {
-                FileStatus::Added => "added",
-                FileStatus::Modified => "modified",
-                FileStatus::Deleted => "deleted",
-            };
+            let status = status_str(d.status);
             let content = if d.status == FileStatus::Deleted {
                 None
             } else {
@@ -322,8 +319,7 @@ impl Code {
         }
         let changed: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
         let learnings: Vec<Learning> = self
-            .db
-            .learnings(&r.id)?
+            .trusted_learnings(&r.id)?
             .into_iter()
             .filter(|l| l.path.as_deref().is_none_or(|p| changed.iter().any(|c| glob::matches(p, c))))
             .map(|l| Learning { id: l.id, path: l.path, text: l.text })
@@ -361,6 +357,7 @@ impl Code {
             context,
             existing,
             settings: settings.clone(),
+            preview: super::preview::preview_facts(&c, &head.to_string()),
         };
         let engine = Engine::new(chosen.provider.clone(), chosen.secondary_model.clone());
 
@@ -408,15 +405,7 @@ impl Code {
                 tracing::debug!(change = %c.id, why, "nothing to review");
                 return self.skip(&c);
             }
-            Err(engine::EngineError::Provider(e)) => {
-                return Err(match e {
-                    // The provider refused the request itself (a bad key, a bad request): asking
-                    // again won't help. Rate limits and overload were already retried.
-                    code_review::ProviderError::Rejected { status, .. } if (400..500).contains(&status) && status != 408 && status != 429 => Error::Unprocessable(e.to_string()),
-                    code_review::ProviderError::Config(_) => Error::Unprocessable(e.to_string()),
-                    _ => Error::Internal(anyhow::anyhow!(e.to_string())),
-                });
-            }
+            Err(engine::EngineError::Provider(e)) => return Err(provider_error(e)),
         };
 
         // The review: findings already streamed are threads already.
@@ -431,7 +420,8 @@ impl Code {
         self.stage(j, "posting", None);
         let header = header(&choice, settings.speed, &result, incremental);
         let mut body = engine::render_body(&result, &header);
-        let (verdict, lowered) = engine::guard_approval(&result.verdict, &result.skipped, incremental, open_roll);
+        // A finding dropped as one of roll's open threads is still open, as after an incremental review.
+        let (verdict, lowered) = engine::guard_approval(&result.verdict, &result.skipped, incremental || result.dropped_duplicates > 0, open_roll);
         if let Some(why) = lowered {
             body.push_str(&format!("\n\n_{why}_"));
         }
@@ -485,6 +475,7 @@ impl Code {
             "list_price_usd": price.list_usd,
             "skipped_files": result.skipped,
             "details": engine::ai_summary(&result),
+            "preview": result.preview,
         });
         self.db.set_review_ai(&review.id, &ai)?;
         let usage = UsageRow {
@@ -520,6 +511,12 @@ impl Code {
         self.meter(&usage, reservation.as_mut())?;
         if let Ok(Some(v)) = self.db.review(&review.id) {
             self.emit(&r.id, "review", serde_json::to_value(&v).unwrap_or_default());
+        }
+        // The preview's results may have come while it ran.
+        if result.preview.is_none()
+            && let Err(e) = self.preview_read_owed(&c.id).await
+        {
+            tracing::warn!(change = %c.id, error = %e, "scheduling roll's read of the preview's results");
         }
         Ok(("done", Some(review.id)))
     }
@@ -744,7 +741,7 @@ impl Code {
                 c.title, th.start_line, th.line, th.path
             ),
         };
-        let learnings: Vec<Learning> = self.db.learnings(&r.id)?.into_iter().map(|l| Learning { id: l.id, path: l.path, text: l.text }).collect();
+        let learnings: Vec<Learning> = self.trusted_learnings(&r.id)?.into_iter().map(|l| Learning { id: l.id, path: l.path, text: l.text }).collect();
         let system = prompt::system(&RepoPrompt { settings: &settings, prompt_file: None, guidelines: &[], learnings: &learnings });
         let engine = Engine::new(chosen.provider.clone(), chosen.secondary_model.clone());
         let (reply, suggestion, model, usage) = engine.reply(&system, &task, &settings).await.map_err(|e| match e {
@@ -802,6 +799,24 @@ impl Code {
         };
         self.meter(&metered, reservation.as_mut())?;
         Ok(())
+    }
+}
+
+/// A provider's failure as a job's: one the provider refused outright (a bad key, a bad request)
+/// isn't asked again; rate limits and overload were already retried, and the job retries too.
+pub(super) fn provider_error(e: code_review::ProviderError) -> Error {
+    match e {
+        code_review::ProviderError::Rejected { status, .. } if (400..500).contains(&status) && status != 408 && status != 429 => Error::Unprocessable(e.to_string()),
+        code_review::ProviderError::Config(_) => Error::Unprocessable(e.to_string()),
+        _ => Error::Internal(anyhow::anyhow!(e.to_string())),
+    }
+}
+
+pub(super) fn status_str(s: FileStatus) -> &'static str {
+    match s {
+        FileStatus::Added => "added",
+        FileStatus::Modified => "modified",
+        FileStatus::Deleted => "deleted",
     }
 }
 

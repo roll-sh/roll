@@ -1,5 +1,47 @@
 # roll cloud on AWS and Cloudflare
 
+## Deploy status
+
+- **Live:** whatever `deploy/cloud/deploy.sh status` (or `curl https://api.roll.sh/v1/info`, its
+  `commit` and `started_at`) says. Merges deploy on their own again since 68c117c (2026-11-28
+  18:05 UTC), after 15 days of rollbacks: nine green deploys by 2026-11-29 00:50.
+- **The cause of those rollbacks** (#1307): the system database (PlanetScale Postgres,
+  `max_connections` 50) ran out of connections. A node of the new build opened about 13 under
+  `ROLL_SYSTEM_DB_CONNECTIONS=8`. The canary fit; the roll's extra node exited 1 at startup
+  (`53300: remaining connection slots are reserved`) until `task-failures` or the circuit breaker
+  rolled the deploy back. The budget is now a hard cap per node (`code_sql::limit_connections`).
+- **Still failing some deploys:** `roll-cloud-tcp-resets` counts the NLB's health checks of
+  instances without a node (about 970 resets a minute each). It goes to ALARM after every
+  deploy, and whenever ECS rebalances zones between deploys, which strands an instance. A
+  deploy waits for it to clear before it starts (#1342), but a roll that starts as it climbs is
+  rolled back (f2da3472e, 2026-11-29 02:17, issue #1362). `task-failures` also counts a
+  placement that lost its CPU during such a rebalance (`TaskFailedToStart: RESOURCE:CPU`), which
+  isn't a crash. The template fixes both (#1337, #1366). They take effect with the stack update.
+  Until then a deploy waits for those instances to go (#1369), up to 50 minutes. After most
+  rolls ECS also rebalances zones, and on 2026-11-29 an instance it launched stayed without a
+  node from 10:24 to past 11:10. That outlasted the wait and failed 1ecb3cfcb (#1409); the next
+  merge deploys.
+  The canary's own new instance also has no node for about 3 minutes before the canary starts,
+  enough to trip the old alarm in the bake (668f96b07 and b62317055, #1430). So before the bake
+  the canary now settles (#1433): no instance without a node and tcp-resets quiet, any other alarm
+  still failing it. A deploy that starts within moments of the last one finishing saw none of that
+  one's leftover instances yet (the load balancer's metrics lag), then waited them out in the
+  settle and failed (a30b64c89, 16:37): the preflight now also waits 5 minutes after the fleet last
+  changed (#1444), and up to 60 minutes in all. The roll's spare instances can still trip ECS's own
+  alarm check until the stack update.
+- **Open tabs survive deploys** (#1385): each image carries the last 10 builds' dashboard assets,
+  a miss under `/assets/` is a 404 nothing caches (`no-store`, Cloudflare `BYPASS`), and a tab
+  whose chunk still fails to load reloads once. During a roll a node of the older build doesn't
+  have the newer build's chunks yet: such a miss reloads the tab.
+- **The one thing the user owes: the stack update.** Run it with AWS credentials for the stack
+  (deploy/cloud/README.md, "Stack updates"), passing `SystemDbConnections=7`. It also turns on
+  search (`ROLL_PRODUCTS`) and lets the deploy role read the nodes' logs (`diagnose` prints a
+  crashed node's last lines).
+- **Later:** roll apps on the fleet needs stack resources of its own (docs/apps/README.md, "On the
+  fleet").
+- **When a deploy fails,** the workflow opens the issue "Production deploys are failing" (label
+  `deploy-failure`) with why, and the next green deploy closes it.
+
 How to stand up, deploy, scale and tear down roll cloud: every product on one fleet of `rolld`
 nodes in us-east-1, behind Cloudflare. The design is [docs/cloud/README.md](../../docs/cloud/README.md).
 
@@ -210,7 +252,14 @@ deploy/cloud/deploy.sh deploy <sha>     # canary, bake, roll
 deploy/cloud/deploy.sh rollback         # put back the revision the last deploy replaced
 deploy/cloud/deploy.sh current          # the tag the fleet runs
 deploy/cloud/deploy.sh status
+deploy/cloud/deploy.sh diagnose 72     # read only: why deploys of the last 72 hours failed
 ```
+
+`diagnose` prints each deploy alarm's state and reason, the minutes in which its metric breached
+its threshold, 5xx answers by product, the services' last events and the stopped nodes' reasons.
+It needs only the deploy role's rights, so it also runs from GitHub: Actions → deploy → Run
+workflow on `main` with `diagnose` checked. A failed deploy prints the same, from its own start,
+before it rolls back.
 
 `BAKE_SECONDS` changes the bake. To go back to an older build through the same canary, run the
 workflow by hand with that commit's tag.
@@ -261,7 +310,7 @@ running tag's `fetch-<tag>`; deploys don't touch them.
 | alarm | fires when | rolls a deploy back |
 | --- | --- | --- |
 | `roll-cloud-healthy-nodes` | fewer healthy nodes behind the NLB than `Nodes`, for 3 minutes | fails the bake |
-| `roll-cloud-tcp-resets` | more than `ResetsPerMinute` resets from nodes and the NLB, in 3 of 5 minutes | yes |
+| `roll-cloud-tcp-resets` | more than `ResetsPerMinute` resets from nodes and the NLB, in 3 of 5 minutes, beyond the health checks of instances without a node (`HealthCheckResetsPerHost` for each unhealthy one) | yes |
 | `roll-cloud-task-failures` | a node crashed, failed to start or failed its health checks, in the last 5 minutes | yes |
 | `roll-cloud-errors` | more than `ErrorsPerMinute` HTTP 5xx answers, in 3 of 5 minutes | yes |
 | `roll-cloud-latency` | the slowest p99 time to the response head of code, postgres, redis, storage, nosql or tasks above `LatencyP99Ms`, in 3 of 5 minutes | yes |
@@ -269,6 +318,8 @@ running tag's `fetch-<tag>`; deploys don't touch them.
 | `roll-cloud-lease-takeovers` | a node took over leases their holder never released (it died or lost DynamoDB), in the last 5 minutes | yes |
 | `roll-cloud-preview-converge-failures` | over half of roll previews' converges failed, with at least 10 in each of three 5-minute periods (one project's broken `roll.toml` fails only its own) | no |
 | `roll-cloud-preview-screenshot-failures` | over half of roll previews' screenshots failed, with at least 4 in each of three 5-minute periods | no |
+| `roll-cloud-dashboard-errors` | browsers reported more than `DashboardErrorsPer5Min` broken dashboard pages in each of two 5-minute periods (the dashboard server's `dashboard_client_error` lines) | no |
+| `roll-cloud-dashboard-stale-chunks` | more than `DashboardStaleErrorsPer5Min` reports in 5 minutes of a replaced build's chunk failing after the tab's reload (`stale`): look at the assets path (apps/dashboard/assets.mjs) | no |
 
 The bake watches every alarm in the `DeployAlarms` output; ECS rolls a deploy back on all but
 `healthy-nodes`. The request and lease metrics come from rolld's JSON logs as Embedded Metric

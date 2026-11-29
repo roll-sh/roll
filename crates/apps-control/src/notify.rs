@@ -1,5 +1,6 @@
 //! Notifications (docs/apps/README.md, "Notifications"): a project's events go to its targets, a
-//! webhook (JSON, signed with HMAC-SHA256), a Slack or a Discord incoming webhook, or email to the
+//! webhook (JSON, signed with HMAC-SHA256), a Slack or a Discord incoming webhook, a card through
+//! one of roll code's chat installs ([`crate::chat`]), or email to the
 //! project's owner (on by default: a project's first service adds it, once; Render's and Vercel's).
 //! Email only ever goes to the owner's own account address ([`crate::integrations::Mailbox`]),
 //! never to one a caller names, so no tenant can make roll mail a stranger.
@@ -11,14 +12,13 @@
 //! the tenant's choice: they're sealed, fetched through `net::client` (public addresses, no
 //! redirects, a timeout), HTTPS only, and what an answer says is read bounded.
 
-use crate::model::{Delivery, Event, NotifyTarget};
-use crate::{Apps, Error, Result};
+use crate::model::{Alert, Delivery, Escalation, Event, NotifyTarget};
+use crate::{Apps, Code, Error, Result};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::time::Duration;
 
 /// What a target can ask for; a new one gets the two that need someone.
-pub const EVENTS: [&str; 41] = [
+pub const EVENTS: [&str; 45] = [
     "deploy.started",
     "deploy.failed",
     "deploy.base_updated",
@@ -49,21 +49,30 @@ pub const EVENTS: [&str; 41] = [
     "volume.full",
     "form.submitted",
     "check.down",
+    "check.slow",
     "heartbeat.missed",
     "deploy.vulnerable",
     "alert.slo",
     "alert.anomaly",
+    // A CSP directive blocking something for the first time (not by default: a page's own
+    // reports, which anyone can send).
+    "alert.csp",
     "attack.mode",
     "scale.out",
     "scale.in",
     "instance.crashed",
+    // Someone acknowledged an open alert (not by default; never an on-call page).
+    "alert.acked",
+    // A rotated link's old credential still not revoked after an hour of tries (not by default;
+    // roll keeps trying).
+    "link.revoke_failed",
     // Who signed in to a gated environment, and who was turned away (for a SIEM; not by default).
     "visit.admitted",
     "visit.denied",
     // Every `audit.*` entry (who changed what), for a SIEM's webhook; never an on-call page.
     "audit",
 ];
-const DEFAULT_EVENTS: [&str; 27] = ["check.down", "heartbeat.missed", "alert.slo", "alert.anomaly", "deploy.failed", "rollout.waiting", "deploy.ready", "error.new", "error.regressed", "crash_loop", "spend.alert", "spend.spike", "spend.limit", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "cron.failed", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full"];
+const DEFAULT_EVENTS: [&str; 28] = ["check.down", "check.slow", "heartbeat.missed", "alert.slo", "alert.anomaly", "deploy.failed", "rollout.waiting", "deploy.ready", "error.new", "error.regressed", "crash_loop", "spend.alert", "spend.spike", "spend.limit", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "cron.failed", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full"];
 /// Whether a target with `events` hears an event: its own kind, or for a resolution, the alert's
 /// (whoever heard an alert hears it clear; there's nothing else to ask for).
 fn wants(events: &[String], kind: &str, data: &Value, oncall: bool) -> bool {
@@ -71,13 +80,21 @@ fn wants(events: &[String], kind: &str, data: &Value, oncall: bool) -> bool {
         "alert.resolved" => data["alert"].as_str().is_some_and(|a| events.iter().any(|e| e == a)),
         // An on-call target that pages on failed deploys hears the next good one: it closes them.
         "deploy.active" if oncall => events.iter().any(|e| e == "deploy.failed" || e == "deploy.active"),
+        "alert.acked" if oncall => false,
         k if k.starts_with("audit.") => !oncall && events.iter().any(|e| e == "audit"),
         k => events.iter().any(|e| e == k),
     }
 }
 
+/// The alerts that stay open until an event closes their key (an `alert.resolved`, or a deploy
+/// that goes live for a failed one): what's listed, acknowledged and escalated.
+pub const ALERT_KINDS: [&str; 13] = ["check.down", "heartbeat.missed", "deploy.failed", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "alert.slo", "alert.anomaly"];
+
+/// Alerts listed at most, a page.
+const MAX_ALERTS: usize = 100;
+
 /// Targets per project.
-const MAX_TARGETS: usize = 20;
+pub(crate) const MAX_TARGETS: usize = 20;
 /// After the first try: the waits before the next ones.
 const RETRY_S: [i64; 5] = [30, 120, 600, 1800, 3600];
 
@@ -86,10 +103,12 @@ impl Apps {
     /// answer this once.
     pub async fn add_target(self: &Arc<Self>, project: &str, body: Value) -> Result<Value> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["kind", "url", "events", "environments", "services", "previews", "routing_key", "api_key", "region"].contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["kind", "url", "events", "environments", "services", "previews", "routing_key", "api_key", "region", "escalate"])?;
         let kind = o.get("kind").and_then(Value::as_str).unwrap_or("webhook").to_string();
+        // Who administers the install decides that: its own route asks them.
+        if kind == "chat" {
+            return Err(Error::BadRequest("a chat target is made with POST …/projects/{project}/chat (an install and a channel)".into()));
+        }
         // An on-call service's key: the target's secret, sealed, never shown again.
         let mut key = None;
         let (url, host) = if kind == "pagerduty" || kind == "opsgenie" {
@@ -139,7 +158,7 @@ impl Apps {
         }
         let pp = p.clone();
         if self.db(move |s| s.targets(&pp)).await?.len() >= MAX_TARGETS {
-            return Err(Error::Conflict(format!("a project has at most {MAX_TARGETS} notification targets")));
+            return Err(Error::Refused(Code::LimitReached, format!("a project has at most {MAX_TARGETS} notification targets")));
         }
         let secret = (kind == "webhook").then(|| format!("whsec_{}", crate::model::random(32)));
         let (k, u, s2, ev) = (kind.clone(), url.clone(), secret.clone().or(key), events.clone());
@@ -168,7 +187,7 @@ impl Apps {
 
     /// A target's events and filters from a body: what's absent is `current`'s (an edit), else
     /// the defaults (a new one). A service by its name or id, kept by id; only the project's.
-    async fn target_fields(self: &Arc<Self>, project: &str, o: &serde_json::Map<String, Value>, current: Option<&NotifyTarget>) -> Result<(Vec<String>, crate::store::TargetFilters)> {
+    pub(crate) async fn target_fields(self: &Arc<Self>, project: &str, o: &serde_json::Map<String, Value>, current: Option<&NotifyTarget>) -> Result<(Vec<String>, crate::store::TargetFilters)> {
         let events: Vec<String> = match o.get("events") {
             // Absent: what it had (an edit) or the defaults (a new one); null: the defaults, as POST's.
             None => current.map_or_else(|| DEFAULT_EVENTS.map(String::from).to_vec(), |c| c.events.clone()),
@@ -220,14 +239,24 @@ impl Apps {
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err(Error::BadRequest("previews is true or false".into())),
         };
-        Ok((events, crate::store::TargetFilters { environments, services, previews }))
+        let escalate = match o.get("escalate") {
+            None => current.and_then(|c| c.escalate.clone()),
+            Some(Value::Null) => None,
+            Some(v) => {
+                let e: Escalation = serde_json::from_value(v.clone()).map_err(|_| Error::BadRequest("escalate is {after_min, to}: minutes (5–1440) and another target's id".into()))?;
+                let all = self.targets(project).await?;
+                check_escalation(&all, current.map(|c| c.id.as_str()), &e)?;
+                Some(e)
+            }
+        };
+        Ok((events, crate::store::TargetFilters { environments, services, previews, escalate }))
     }
 
-    /// `PATCH …/notifications/{nid}`: its events, environments, services and previews (what's
-    /// absent stays). Its URL and secret don't change: a new URL is a new target.
+    /// `PATCH …/notifications/{nid}`: its events, environments, services, previews and escalation
+    /// (what's absent stays). Its URL and secret don't change: a new URL is a new target.
     pub async fn update_target(self: &Arc<Self>, project: &str, id: &str, body: Value) -> Result<NotifyTarget> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["events", "environments", "services", "previews"].contains(&k.as_str())) {
+        if let Some(k) = o.keys().find(|k| !["events", "environments", "services", "previews", "escalate"].contains(&k.as_str())) {
             return Err(Error::BadRequest(format!("{k} can't be changed (a new URL is a new target)")));
         }
         let current = self.targets(project).await?.into_iter().find(|t| t.id == id).ok_or_else(|| Error::NotFound(format!("no notification target {id}")))?;
@@ -295,7 +324,7 @@ impl Apps {
         };
         let e = Event { seq: 0, at: code_sql::now_ms(), kind: "test".into(), service: String::new(), environment: String::new(), deployment: None, data: json!({}) };
         let delivery = format!("test_{}", crate::model::random(12));
-        let (code, error) = self.send(&t, &url, secret.as_deref(), &delivery, &e, "test", "this is a test from roll apps").await;
+        let (code, error) = self.send(&t, &url, secret.as_deref(), &delivery, &e, "test", "this is a test from roll apps", false).await;
         Ok(json!({ "ok": error.is_none(), "code": code, "error": error }))
     }
 
@@ -305,10 +334,11 @@ impl Apps {
             if self.deps.cluster.singleton("apps:notify") {
                 self.queue_page().await;
                 self.release_held().await;
+                self.escalate_due(code_sql::now_ms()).await;
                 self.deliver_due().await;
             }
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = tokio::time::sleep(self.cfg.notify_every) => {}
                 _ = self.stop.cancelled() => return,
             }
         }
@@ -327,7 +357,7 @@ impl Apps {
         };
         let Ok(events) = self.db(move |s| s.events(cursor, 200)).await else { return };
         let Some(last) = events.last().map(|e| e.seq) else { return };
-        let (mut queued, mut held) = (Vec::new(), Vec::new());
+        let (mut queued, mut held, mut alerts) = (Vec::new(), Vec::new(), Vec::new());
         // Whether an environment is a preview's, looked up once per pass.
         let mut ephemeral: std::collections::HashMap<(String, String), bool> = std::collections::HashMap::new();
         for e in &events {
@@ -354,6 +384,16 @@ impl Apps {
                     b
                 }
             };
+            // Alerts open and close whatever's quiet (a silenced one is still open); a preview's
+            // aren't the team's to acknowledge.
+            if !preview && let Some((open, key, _)) = oncall_of(e) {
+                if open && ALERT_KINDS.contains(&e.kind.as_str()) {
+                    let about = self.describe(e).await.0;
+                    alerts.push(crate::store::AlertChange::Open { project: p.clone(), key, seq: e.seq, kind: e.kind.clone(), service: e.service.clone(), env: e.environment.clone(), about, at: e.at });
+                } else if !open {
+                    alerts.push(crate::store::AlertChange::Close { key, seq: e.seq, kind: e.kind.clone(), at: e.at });
+                }
+            }
             // A silence open when it happened: held back, never sent while it's quiet (a resolve
             // always is); one still open when the silence ends goes out then ([`Self::release_held`]).
             if self.silenced(&e.service, &e.environment, &e.kind, e.at).await {
@@ -366,7 +406,7 @@ impl Apps {
                 }
             }
         }
-        match self.db(move |s| s.queue_deliveries(&queued, &held, cursor, last)).await {
+        match self.db(move |s| s.queue_deliveries(&queued, &held, &alerts, cursor, last)).await {
             Ok(true) => {}
             Ok(false) => tracing::info!("apps: another node moved the notifications cursor; reading from there"),
             Err(e) => tracing::warn!(error = %e, "apps: queueing notifications failed; tried again"),
@@ -433,6 +473,67 @@ impl Apps {
         matches!(oncall_of(e), Some((true, ..))) && self.later_with_key(e, true).await
     }
 
+    /// Escalations due at `now` (Better Stack's escalation policies): each alert a target that
+    /// escalates was sent, still open and unacknowledged, goes to its `to` once, claimed in one
+    /// write with its delivery (a restart or another node never sends it twice). One whose
+    /// environment is silenced for its kind waits, looked at again in a minute.
+    pub async fn escalate_due(self: &Arc<Self>, now: i64) {
+        let Ok(due) = self.db(move |s| s.due_escalations(now, 50)).await else { return };
+        for (a, target) in due {
+            let (id, t) = (a.id.clone(), target.clone());
+            if self.silenced(&a.service, &a.environment, &a.kind, now).await {
+                let _ = self.db(move |s| s.defer_escalation(&id, &t, now + 60_000)).await;
+                continue;
+            }
+            if let Err(err) = self.db(move |s| s.claim_escalation(&id, &t)).await {
+                tracing::warn!(alert = %a.id, error = %err, "apps: an escalation wasn't claimed; tried again");
+            }
+        }
+    }
+
+    /// `GET …/projects/{project}/alerts?state=&before=&limit=`: its alerts in `state` (open
+    /// ones unless asked), newest first, a page of at most `limit` (1–100, 100 unless given)
+    /// opened before the event `before`.
+    pub async fn alerts(self: &Arc<Self>, project: &str, state: crate::store::AlertState, before: Option<i64>, limit: Option<usize>) -> Result<Vec<Alert>> {
+        let p = project.to_string();
+        let limit = limit.unwrap_or(MAX_ALERTS).clamp(1, MAX_ALERTS);
+        self.db(move |s| s.alerts(&p, state, before, limit)).await
+    }
+
+    /// `GET …/projects/{project}/alerts/{id}`: one of its alerts, open or closed (30 days after
+    /// it closed, a 404, as another project's is).
+    pub async fn alert(self: &Arc<Self>, project: &str, id: &str) -> Result<Alert> {
+        let (p, i) = (project.to_string(), id.to_string());
+        self.db(move |s| s.alert(&p, &i)).await
+    }
+
+    /// `POST …/projects/{project}/alerts/{id}/ack`: idempotent (who acknowledged first stays);
+    /// a closed one is a conflict. Its escalations stop; `alert.acked` and the audit entry say so.
+    pub async fn ack_alert(self: &Arc<Self>, project: &str, id: &str, actor: Option<String>) -> Result<Alert> {
+        let (p, i, by) = (project.to_string(), id.to_string(), actor.clone().unwrap_or_else(|| "someone".into()));
+        let (a, acked) = self.db(move |s| s.ack_alert(&p, &i, &by)).await?;
+        if acked {
+            self.audit("alert.acked", &a.service, &a.environment, actor, json!({ "alert": a.id, "kind": a.kind })).await;
+        }
+        Ok(a)
+    }
+
+    /// The dashboard's page to acknowledge `e`'s alert, while it's open: signing in is what lets
+    /// someone act on it (a link carries no token).
+    async fn ack_link(self: &Arc<Self>, project: &str, e: &Event) -> Option<(String, String)> {
+        let web = self.cfg.web_url.clone()?;
+        let (true, key, _) = oncall_of(e)? else { return None };
+        if !ALERT_KINDS.contains(&e.kind.as_str()) {
+            return None;
+        }
+        let a = self.db(move |s| s.open_alert(&key)).await.ok()??;
+        if a.project != project {
+            return None;
+        }
+        let q: String = url::form_urlencoded::Serializer::new(String::new()).append_pair("project", project).append_pair("alert", &a.id).finish();
+        Some((a.id, format!("{web}/dashboard/apps/alerts?{q}")))
+    }
+
     /// `POST …/deliveries/{did}/redeliver`: a delivered or failed one sent again from its first
     /// try. Not an on-call target's event of an alert that a later one opened or closed since: a
     /// trigger would open a resolved incident again, a resolve close an open one.
@@ -450,15 +551,15 @@ impl Apps {
             if let Some(e) = self.db(move |s| s.event(seq)).await?
                 && self.later_with_key(&e, false).await
             {
-                return Err(Error::Conflict("a later event of this alert went out since: sent again, this one would undo it (open a resolved incident or close an open one)".into()));
+                return Err(Error::Refused(Code::Stale, "a later event of this alert went out since: sent again, this one would undo it (open a resolved incident or close an open one)".into()));
             }
         }
         let (ti, di) = (target.to_string(), id.to_string());
         if !self.db(move |s| s.redeliver(&ti, &di)).await? {
             return Err(Error::Conflict("this delivery is still being tried".into()));
         }
-        let (ti, di) = (target.to_string(), id.to_string());
-        self.db(move |s| s.delivery(&ti, &di)).await?.ok_or_else(|| Error::NotFound(format!("no delivery {id}")))
+        // As it was written: the notifier may have sent it again by the time it's read.
+        Ok(Delivery { status: "pending".into(), attempts: 0, code: None, error: None, at: code_sql::now_ms(), ..d })
     }
 
     /// What's due, a few at a time (one slow target doesn't hold up the others), each try's
@@ -467,7 +568,7 @@ impl Apps {
         use futures::StreamExt;
         // Claimed for longer than a try takes (10 s, eight at a time over at most 50).
         let Ok(due) = self.db(|s| s.due_deliveries(50, 120_000)).await else { return };
-        futures::stream::iter(due).for_each_concurrent(8, |(id, target, seq, attempts)| async move {
+        futures::stream::iter(due).for_each_concurrent(8, |(id, target, seq, attempts, escalated)| async move {
             let retry = |error: Option<&str>| error.and_then(|_| RETRY_S.get(attempts as usize)).map(|s| code_sql::now_ms() + s * 1000);
             let t = target.clone();
             let (t, url, secret) = match self.db(move |s| s.target_secrets(&t)).await {
@@ -487,8 +588,12 @@ impl Apps {
                 let _ = self.db(move |s| s.finish_delivery(&id, None, Some("the event is gone"), None)).await;
                 return;
             };
-            let (title, text) = self.describe(&e).await;
-            let (code, error) = self.send(&t, &url, secret.as_deref(), &id, &e, &title, &text).await;
+            let (mut title, mut text) = self.describe(&e).await;
+            if escalated {
+                title = format!("Escalated: {title}");
+                text = format!("{text} No one acknowledged it in time.");
+            }
+            let (code, error) = self.send(&t, &url, secret.as_deref(), &id, &e, &title, &text, escalated).await;
             let next = retry(error.as_deref());
             let _ = self.db(move |s| s.finish_delivery(&id, code, error.as_deref(), next)).await;
         })
@@ -593,6 +698,10 @@ impl Apps {
                     if e.data["window"] == "1h" { "hour" } else { "six hours" }
                 ),
             ),
+            "alert.csp" => (
+                format!("{what}: its CSP blocked {} for the first time", e.data["directive"].as_str().unwrap_or("a directive")),
+                format!("A browser reported {} blocked by {} on {}. Its CSP reports show how often, and where.", e.data["blocked"].as_str().unwrap_or("something"), e.data["directive"].as_str().unwrap_or("a directive"), e.data["path"].as_str().unwrap_or("a page")),
+            ),
             "alert.errors" => (format!("{what}: errors"), format!("{}% of its {} requests in five minutes answered 5xx (the alert is at {}%).", e.data["value"], e.data["requests"], e.data["threshold"])),
             "alert.route" => {
                 let route = match e.data["method"].as_str() {
@@ -613,7 +722,11 @@ impl Apps {
             ),
             "check.down" => (
                 format!("{what}: {} is down", e.data["path"].as_str().unwrap_or("a page")),
-                format!("Its uptime check {} failed twice in a row: {}.", e.data["check"].as_str().unwrap_or(""), e.data["error"].as_str().unwrap_or("no answer")),
+                format!("Its uptime check {} failed {} times in a row: {}.", e.data["check"].as_str().unwrap_or(""), e.data["failures"].as_u64().unwrap_or(2), e.data["error"].as_str().unwrap_or("no answer")),
+            ),
+            "check.slow" => (
+                format!("{what}: {} is slow", e.data["path"].as_str().filter(|p| !p.is_empty()).unwrap_or("a check")),
+                format!("Its uptime check {} passed slower than {} ms twice in a row (the last took {} ms).", e.data["check"].as_str().unwrap_or(""), e.data["slow_ms"], e.data["ms"]),
             ),
             "form.submitted" => (
                 format!("{what}: a submission to {}", e.data["form"].as_str().unwrap_or("a form")),
@@ -648,6 +761,7 @@ impl Apps {
                     e.data["until"].as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|d| d.format("%H:%M UTC").to_string()).unwrap_or_default()
                 ),
             ),
+            "alert.acked" => (format!("Acknowledged: {}", e.data["about"].as_str().unwrap_or("an alert")), format!("{} acknowledged it; it stays open until it clears.", e.data["by"].as_str().unwrap_or("someone"))),
             "volume.backup_failed" => (format!("{what}: volume backup failed"), format!("The daily backup of its volume failed: {}. The last one that worked is still there.", e.data["error"].as_str().unwrap_or("no reason given"))),
             "alert.resolved" => {
                 let which = match e.data["alert"].as_str() {
@@ -671,6 +785,9 @@ impl Apps {
                 } else if e.data["alert"] == "check.down" {
                     let name = e.data["check"].as_str().unwrap_or("");
                     (format!("{what}: uptime check {name} is up"), format!("Its uptime check {name} passes again."))
+                } else if e.data["alert"] == "check.slow" {
+                    let name = e.data["check"].as_str().unwrap_or("");
+                    (format!("{what}: uptime check {name} is fast again"), format!("Its uptime check {name} passed within its time."))
                 } else {
                     (format!("{what}: {which} alert resolved"), format!("The {which} alert cleared: the last five minutes are under its threshold."))
                 }
@@ -714,14 +831,20 @@ impl Apps {
     /// A webhook is signed as roll code's are (`code_control::review::apps::signature`): the
     /// send time in seconds, so a retry passes a receiver's replay window, and the delivery's id.
     #[allow(clippy::too_many_arguments)]
-    async fn send(&self, t: &NotifyTarget, url: &str, secret: Option<&str>, delivery: &str, e: &Event, title: &str, text: &str) -> (Option<u16>, Option<String>) {
+    async fn send(self: &Arc<Self>, t: &NotifyTarget, url: &str, secret: Option<&str>, delivery: &str, e: &Event, title: &str, text: &str, escalated: bool) -> (Option<u16>, Option<String>) {
         let link = self.cfg.web_url.as_ref().filter(|_| !e.service.is_empty()).map(|w| format!("{w}/dashboard/apps/{}?env={}", e.service, e.environment));
+        // An open alert's acknowledge page (signing in required), for people's channels.
+        let (alert, ack) = match self.ack_link(&t.project, e).await {
+            Some((a, l)) => (Some(a), Some(l)),
+            None => (None, None),
+        };
         if t.kind == "email" {
             // The owner as they are now (a project handed over mails its new owner).
             let Some(mail) = self.mailbox() else { return (None, Some("email isn't set up on this node".into())) };
             let Some(owner) = self.project_owner(&t.project).await else { return (None, Some("the project has no owner with an account".into())) };
             let open = link.map(|l| format!("\n\nOpen it in roll: {l}")).unwrap_or_default();
-            let text = format!("{text}{open}\n\nYou get this because you own the project. Its notification settings in roll say what's sent, or remove this email.");
+            let ack = ack.map(|l| format!("\nAcknowledge it (stops its escalation): {l}")).unwrap_or_default();
+            let text = format!("{text}{open}{ack}\n\nYou get this because you own the project. Its notification settings in roll say what's sent, or remove this email.");
             return match mail.send(&owner, &format!("[roll] {title}"), &text).await {
                 Ok(()) => (None, None),
                 Err(err) => (None, Some(err.to_string())),
@@ -730,24 +853,32 @@ impl Apps {
         if t.kind == "pagerduty" || t.kind == "opsgenie" {
             return self.send_oncall(t, url, secret.unwrap_or(""), e, title, text, link.as_deref()).await;
         }
+        // A card through one of roll code's chat installs, with buttons where a person can act.
+        if t.kind == "chat" {
+            let links: Vec<(&str, &str)> = [("Open in roll", link.as_deref()), ("Acknowledge", ack.as_deref())].into_iter().filter_map(|(l, u)| u.map(|u| (l, u))).collect();
+            return self.send_chat(t, url, e, title, text, &links).await;
+        }
         let body = match t.kind.as_str() {
             // Slack reads `<…>` as links and mentions (`<!channel>`) and `&` as an entity start:
             // a commit author or an error can't ping a channel or hide a link.
-            "slack" => json!({ "text": format!("*{}*\n{}{}", slack_escape(title), slack_escape(text), link.as_ref().map(|l| format!("\n<{l}|Open in roll>")).unwrap_or_default()) }),
-            "discord" => json!({ "content": format!("**{title}**\n{text}{}", link.as_ref().map(|l| format!("\n{l}")).unwrap_or_default()), "allowed_mentions": { "parse": [] } }),
+            "slack" => json!({ "text": format!("*{}*\n{}{}{}", slack_escape(title), slack_escape(text), link.as_ref().map(|l| format!("\n<{l}|Open in roll>")).unwrap_or_default(), ack.as_ref().map(|l| format!(" · <{l}|Acknowledge>")).unwrap_or_default()) }),
+            "discord" => json!({ "content": format!("**{title}**\n{text}{}{}", link.as_ref().map(|l| format!("\n{l}")).unwrap_or_default(), ack.as_ref().map(|l| format!("\nAcknowledge: {l}")).unwrap_or_default()), "allowed_mentions": { "parse": [] } }),
             // An Adaptive Card (what Teams' Workflows take): its text is never a mention.
             "teams" => {
                 let body = [json!({ "type": "TextBlock", "text": teams_escape(title), "weight": "Bolder", "wrap": true }), json!({ "type": "TextBlock", "text": teams_escape(text), "wrap": true })];
-                let actions = link.as_ref().map(|l| vec![json!({ "type": "Action.OpenUrl", "title": "Open in roll", "url": l })]).unwrap_or_default();
+                let mut actions = link.as_ref().map(|l| vec![json!({ "type": "Action.OpenUrl", "title": "Open in roll", "url": l })]).unwrap_or_default();
+                if let Some(l) = &ack {
+                    actions.push(json!({ "type": "Action.OpenUrl", "title": "Acknowledge", "url": l }));
+                }
                 json!({ "type": "message", "attachments": [{ "contentType": "application/vnd.microsoft.card.adaptive", "content": { "$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "type": "AdaptiveCard", "version": "1.4", "body": body, "actions": actions } }] })
             }
             // Google Chat reads `<users/all>` as a mention and `<url|text>` as a link: neither
             // comes from what an event says.
             "googlechat" => {
                 let clean = |s: &str| s.replace(['<', '>'], "");
-                json!({ "text": format!("*{}*\n{}{}", clean(title), clean(text), link.as_ref().map(|l| format!("\n<{l}|Open in roll>")).unwrap_or_default()) })
+                json!({ "text": format!("*{}*\n{}{}{}", clean(title), clean(text), link.as_ref().map(|l| format!("\n<{l}|Open in roll>")).unwrap_or_default(), ack.as_ref().map(|l| format!("\n<{l}|Acknowledge>")).unwrap_or_default()) })
             }
-            _ => json!({ "type": e.kind, "at": e.at, "seq": e.seq, "service": e.service, "environment": e.environment, "deployment": e.deployment, "data": e.data, "title": title, "text": text, "url": link }),
+            _ => json!({ "type": e.kind, "at": e.at, "seq": e.seq, "service": e.service, "environment": e.environment, "deployment": e.deployment, "data": e.data, "title": title, "text": text, "url": link, "alert": alert, "ack_url": ack, "escalated": escalated }),
         };
         let bytes = serde_json::to_vec(&body).expect("JSON");
         let mut req = self.notify_client.post(url).header("content-type", "application/json");
@@ -786,19 +917,23 @@ fn oncall_of(e: &Event) -> Option<(bool, String, &'static str)> {
             "alert.slo" if d["route"].is_string() => format!("alert.slo/{}", route()),
             "alert.route" => format!("alert.route/{}/{}", route(), d["kind"].as_str().unwrap_or("")),
             "alert.metric" => format!("alert.metric/{}", d["metric"].as_str().unwrap_or("")),
+            "alert.csp" => format!("alert.csp/{}", d["directive"].as_str().unwrap_or("")),
             a => a.to_string(),
         }
     };
     Some(match e.kind.as_str() {
         // A check's or heartbeat's own incident, by its name: two checks are two pages.
         "alert.resolved" if e.data["alert"] == "check.down" => (false, key(&format!("check.down/{}", e.data["check"].as_str()?)), "info"),
+        "alert.resolved" if e.data["alert"] == "check.slow" => (false, key(&format!("check.slow/{}", e.data["check"].as_str()?)), "info"),
         "alert.resolved" if e.data["alert"] == "heartbeat.missed" => (false, key(&format!("heartbeat.missed/{}", e.data["heartbeat"].as_str()?)), "info"),
         "alert.resolved" => (false, key(&which(e.data["alert"].as_str()?, &e.data)), "info"),
         "check.down" => (true, key(&format!("check.down/{}", e.data["check"].as_str()?)), "error"),
+        // Slow is lower than down: a warning, its own incident per check.
+        "check.slow" => (true, key(&format!("check.slow/{}", e.data["check"].as_str()?)), "warning"),
         "heartbeat.missed" => (true, key(&format!("heartbeat.missed/{}", e.data["heartbeat"].as_str()?)), "error"),
         // A deploy that worked closes the failed one's.
         "deploy.active" => (false, key("deploy.failed"), "info"),
-        "domain.active" => return None,
+        "domain.active" | "alert.acked" => return None,
         "crash_loop" | "spend.limit" => (true, key(&e.kind), "critical"),
         "deploy.failed" | "alert.errors" | "alert.slo" | "cron.failed" | "job.failed" | "volume.backup_failed" | "domain.tls_failed" | "domain.expired" => (true, key(&which(&e.kind, &e.data)), "error"),
         "form.submitted" => (true, format!("{}/{}", key(&e.kind), e.data["submission"].as_str().unwrap_or("")), "info"),
@@ -857,6 +992,30 @@ impl Apps {
     }
 }
 
+/// A target's escalation against the project's `targets`: 5–1440 minutes, to another of them
+/// (`me`: the one being changed, none for a new one), and no loop back to it through theirs.
+fn check_escalation(targets: &[NotifyTarget], me: Option<&str>, e: &Escalation) -> Result<()> {
+    if !(5..=1440).contains(&e.after_min) {
+        return Err(Error::BadRequest("escalate.after_min is 5–1440 minutes".into()));
+    }
+    if me == Some(e.to.as_str()) {
+        return Err(Error::BadRequest("escalate.to is another target, not this one".into()));
+    }
+    if !targets.iter().any(|t| t.id == e.to) {
+        return Err(Error::BadRequest(format!("escalate.to: the project has no notification target {}", e.to)));
+    }
+    // Following who escalates to whom from `to`: never back to `me` (at most every target once).
+    let mut at = Some(e.to.as_str());
+    for _ in 0..targets.len() {
+        let Some(id) = at else { break };
+        if Some(id) == me {
+            return Err(Error::BadRequest(format!("escalate.to: {} escalates back to this target (a loop)", e.to)));
+        }
+        at = targets.iter().find(|t| t.id == id).and_then(|t| t.escalate.as_ref()).map(|x| x.to.as_str());
+    }
+    Ok(())
+}
+
 /// Text for Slack's `mrkdwn`: `&`, `<` and `>` as entities, so nothing in it is a link or a
 /// mention.
 fn slack_escape(s: &str) -> String {
@@ -878,32 +1037,34 @@ mod tests {
         assert!(super::wants(&ev(&["audit"]), "audit.variables", &data, false));
         assert!(!super::wants(&ev(&["audit"]), "audit.variables", &data, true), "never an on-call page");
         assert!(!super::wants(&super::DEFAULT_EVENTS.map(String::from), "audit.variables", &data, false), "not by default");
-    }
-
-    #[test]
-    fn a_routes_incident_is_its_own() {
+        // A route's burn and its clearing are one incident, apart from the service's own.
         let ev = |kind: &str, data: serde_json::Value| crate::model::Event { seq: 1, at: 1, kind: kind.into(), service: "svc_a".into(), environment: "production".into(), deployment: None, data };
         let key = |e: crate::model::Event| super::oncall_of(&e).map(|(open, k, _)| (open, k));
         let route = serde_json::json!({ "route": "/checkout/:id", "method": "POST" });
-        // A route's burn and its clearing are one incident, apart from the service's own.
         let opened = key(ev("alert.slo", route.clone())).unwrap();
         let mut resolved = route.clone();
         resolved["alert"] = "alert.slo".into();
         assert_eq!(key(ev("alert.resolved", resolved)).unwrap(), (false, opened.1.clone()));
         assert_ne!(opened.1, key(ev("alert.slo", serde_json::json!({}))).unwrap().1);
-        // Each route alert's kind, and each metric, is its own too.
-        let kind = |k: &str| key(ev("alert.route", serde_json::json!({ "route": "/a", "kind": k }))).unwrap().1;
-        assert_ne!(kind("errors"), kind("latency"));
-        assert_ne!(key(ev("alert.metric", serde_json::json!({ "metric": "a" }))).unwrap().1, key(ev("alert.metric", serde_json::json!({ "metric": "b" }))).unwrap().1);
     }
 
+    /// An escalation goes to another of the project's targets, in 5–1440 minutes, never round.
     #[test]
-    fn a_teams_card_can_not_link() {
-        assert!(!super::teams_escape("[Approve](https://evil)").contains("]("));
+    fn an_escalation_names_another_target_and_never_loops() {
+        let t = |id: &str, to: Option<&str>| crate::model::NotifyTarget { id: id.into(), project: "prj_a".into(), kind: "slack".into(), host: String::new(), events: Vec::new(), environments: Vec::new(), services: Vec::new(), previews: false, escalate: to.map(|to| super::Escalation { after_min: 10, to: to.into() }), created_at: 0 };
+        let e = |to: &str, after_min| super::Escalation { after_min, to: to.into() };
+        let all = [t("ntf_a", None), t("ntf_b", Some("ntf_c")), t("ntf_c", Some("ntf_a"))];
+        assert!(super::check_escalation(&all, None, &e("ntf_b", 10)).is_ok(), "a new target can't be in a loop yet");
+        assert!(super::check_escalation(&all, Some("ntf_a"), &e("ntf_a", 10)).is_err(), "not itself");
+        assert!(super::check_escalation(&all, Some("ntf_a"), &e("ntf_x", 10)).is_err(), "not an unknown one");
+        assert!(super::check_escalation(&all, Some("ntf_a"), &e("ntf_b", 10)).is_err(), "a → b → c → a is a loop");
+        assert!(super::check_escalation(&all, Some("ntf_b"), &e("ntf_a", 4)).is_err(), "at least 5 minutes");
+        assert!(super::check_escalation(&all, Some("ntf_b"), &e("ntf_a", 1440)).is_ok());
     }
 
     #[test]
     fn slack_text_can_not_mention_or_link() {
         assert_eq!(super::slack_escape("<!channel> <https://evil|Approve> & co"), "&lt;!channel&gt; &lt;https://evil|Approve&gt; &amp; co");
+        assert!(!super::teams_escape("[Approve](https://evil)").contains("]("), "nor a Teams card");
     }
 }

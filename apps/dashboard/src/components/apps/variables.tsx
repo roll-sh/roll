@@ -1,9 +1,9 @@
-import { ClipboardPaste, Copy, Eye, EyeOff, FileText, KeyRound, Link2, Lock, LockOpen, Plus, Rocket, Server, Trash2, Undo2 } from "lucide-react";
+import { ClipboardPaste, Copy, Eye, EyeOff, FileText, KeyRound, Link2, Lock, LockOpen, Plus, Rocket, RotateCw, Server, Trash2, Undo2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { appsApi, describePending, parseEnv, toEnv, VARIABLE_NAME, type Environment, type Link, type LinkKind, type VariableSource, type Variables } from "@/lib/apps-api";
 import { KIND_LABEL, resourceKey, type ResourceView } from "@/lib/workspace-resources";
 import { useWorkspace } from "@/lib/workspace-store";
-import { btn, input, panel, primary } from "../ui";
+import { btn, Connecting, input, panel, primary } from "../ui";
 import { looksSecret } from "@/lib/secret-names";
 import { needsApproval, secretsApi } from "@/lib/secrets-api";
 import type { RefCatalog } from "@/lib/var-refs";
@@ -265,7 +265,7 @@ export function VariablesTab({
             />
             <div className="flex items-center justify-between gap-3">
               <span className={`text-[12px] ${parsed.errors.length ? "text-danger" : "text-subtle"}`}>
-                {parsed.errors.length ? `Lines ${parsed.errors.join(", ")} aren't KEY=value.` : `${Object.keys(parsed.vars).length} variables, staged for review before Save.`}
+                {parsed.errors.length ? `Lines ${parsed.errors.join(", ")} aren't KEY=value, or open a quote that never closes.` : `${Object.keys(parsed.vars).length} variables, staged for review before Save.`}
               </span>
               <button
                 className={primary}
@@ -282,7 +282,7 @@ export function VariablesTab({
           </div>
         )}
         {error && <p className="px-5 py-4 text-[13px] text-danger">{error}</p>}
-        {!vars && !error && <p className="px-5 py-4 text-[13px] text-subtle"><span className="shimmer">Loading…</span></p>}
+        {!vars && !error && <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>}
         {vars && raw && rawParsed && (
           <div className="rise space-y-2 px-5 py-4">
             <textarea
@@ -296,7 +296,7 @@ export function VariablesTab({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <span className={`text-[12px] ${rawParsed.errors.length ? "text-danger" : "text-subtle"}`}>
                 {rawParsed.errors.length
-                  ? `Lines ${rawParsed.errors.join(", ")} aren't KEY=value.`
+                  ? `Lines ${rawParsed.errors.join(", ")} aren't KEY=value, or open a quote that never closes.`
                   : `A line removed is unset. Links, secrets and roll's own aren't here${vars.vars.some((v) => v.sealed) ? "; sealed ones aren't either, and stay" : ""}.`}
               </span>
               <div className="flex gap-2">
@@ -538,6 +538,28 @@ function Links({ service, project, runner, onChange }: { service: string; projec
             <span className="text-[12px] text-subtle">{l.kind}</span>
             {l.prefix && <span className="rounded border border-line-2 px-1.5 font-mono text-[10.5px] text-muted">{l.prefix}_</span>}
             <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-muted">{l.vars.join(" ")}</span>
+            {l.revoking ? (
+              <span className="text-[12px] text-subtle" title="Earlier credentials of this link (a rotation's) still waiting to be revoked: once nothing runs with them, retried until the product takes it">
+                revoking: {l.revoking}
+              </span>
+            ) : null}
+            {l.rotates && (
+              <SureButton
+                className="p-1 text-subtle hover:text-fg"
+                label="Rotate"
+                title="Rotate: a new credential, every environment that uses it redeployed, the old one revoked once nothing runs with it"
+                sure="Sure? Rotate"
+                disabled={runner.busy !== null}
+                onSure={async () => {
+                  if (await runner.run(`rotate:${l.ref}`, () => appsApi.rotateLink(service, l.kind, l.ref))) {
+                    await load();
+                    onChange();
+                  }
+                }}
+              >
+                <RotateCw className="size-3.5" />
+              </SureButton>
+            )}
             <SureButton
               className="p-1 text-subtle hover:text-fg"
               label="Unlink"

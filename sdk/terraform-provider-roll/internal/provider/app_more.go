@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	dschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -15,9 +18,11 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -58,6 +63,28 @@ func importParts(ctx context.Context, req resource.ImportStateRequest, resp *res
 	}
 }
 
+// serviceIDs is a filter's `services`: ids only. The API takes a name too and answers its id,
+// which Terraform would report as another value than it planned.
+func serviceIDs() []validator.List {
+	return []validator.List{listvalidator.ValueStringsAre(stringvalidator.RegexMatches(serviceID, "is a service's id (svc_…, as roll_app_service's id), not its name"))}
+}
+
+var serviceID = regexp.MustCompile(`^svc_[A-Za-z0-9]+$`)
+
+// writeOnly is a credential's attribute that's sent to roll and never in the plan or the state
+// (Terraform 1.11+); `<name>_version` is what tells Terraform it changed.
+func writeOnly(name, desc string) schema.StringAttribute {
+	return schema.StringAttribute{Optional: true, Sensitive: true, WriteOnly: true, Description: desc,
+		Validators: []validator.String{stringvalidator.AlsoRequires(path.MatchRoot(name + "_version"))}}
+}
+
+// versionGoesWith: a version with no write-only value beside it would send nothing.
+func versionGoesWith(d *diag.Diagnostics, name string, value attr.Value, version types.Int64) {
+	if !version.IsNull() && value.IsNull() {
+		d.AddAttributeError(path.Root(name+"_version"), name+"_version goes with "+name, "set "+name+", or drop "+name+"_version.")
+	}
+}
+
 // ── roll_app_environment ──
 
 type appEnvironmentResource struct{ c *client }
@@ -69,8 +96,21 @@ type appEnvironmentModel struct {
 	Branch        types.String `tfsdk:"branch"`
 	WaitForCI     types.Bool   `tfsdk:"wait_for_ci"`
 	VariablesFrom types.String `tfsdk:"variables_from"`
+	Settings      types.String `tfsdk:"settings"`
 	URL           types.String `tfsdk:"url"`
+	// Its password and its access token: write-only, so only the configuration has them.
+	AccessPasswordWO        types.String `tfsdk:"access_password_wo"`
+	AccessPasswordWOVersion types.Int64  `tfsdk:"access_password_wo_version"`
+	AccessTokenWO           types.String `tfsdk:"access_token_wo"`
+	AccessTokenWOVersion    types.Int64  `tfsdk:"access_token_wo_version"`
 }
+
+// The environment settings with an attribute of their own: `settings` refuses them.
+var appEnvironmentAttributes = map[string]string{"branch": "branch", "wait_for_ci": "wait_for_ci", "variables_from": "variables_from"}
+
+// The credentials `settings.access` takes, which the plan would show: each has a write-only
+// attribute, and `settings` refuses it.
+var appAccessAttributes = map[string]string{"password": "access_password_wo", "token": "access_token_wo"}
 
 type appEnvironmentAnswer struct {
 	Name      string  `json:"name"`
@@ -88,15 +128,25 @@ func (r *appEnvironmentResource) Metadata(_ context.Context, req resource.Metada
 func (r *appEnvironmentResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	replace := []planmodifier.String{stringplanmodifier.RequiresReplace()}
 	resp.Schema = schema.Schema{
-		Description: "Another environment of a service (staging, say), with its own variables, domains and URL. Production comes with the service.",
+		Description: "An environment of a service: another one (staging, say), with its own variables, domains and URL, or `production`'s settings. Production comes with the service: naming it here takes it over (its branch stays the service's) and destroying it leaves it, with its settings, as they are.",
 		Attributes: map[string]schema.Attribute{
 			"id":             schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"service":        schema.StringAttribute{Required: true, PlanModifiers: replace},
-			"name":           schema.StringAttribute{Required: true, PlanModifiers: replace, Description: "1–32 of a-z, 0-9 and -; not production."},
+			"name":           schema.StringAttribute{Required: true, PlanModifiers: replace, Description: "1–32 of a-z, 0-9 and -; `production` for the one the service came with."},
 			"branch":         schema.StringAttribute{Optional: true, Description: "The branch whose pushes it deploys (a repo or Git URL service). None: it deploys only when asked."},
-			"wait_for_ci":    schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(false), Description: "A roll code repo's push deploys once its checks pass."},
+			"wait_for_ci":    schema.BoolAttribute{Optional: true, Computed: true, PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()}, Description: "A roll code repo's push deploys once its checks pass. Left out, it's read and never sent: a new environment's is off, production's stays as it is, and taking it out of the file leaves it (set false to turn it off)."},
 			"variables_from": schema.StringAttribute{Optional: true, PlanModifiers: replace, Description: "Start with another environment's variables (not its sealed ones). Read when it's made."},
-			"url":            schema.StringAttribute{Computed: true, Description: "Its URL on the roll domain."},
+			"settings": schema.StringAttribute{Optional: true, PlanModifiers: []planmodifier.String{sameJSONText{}}, Description: "Any other setting the environment takes, as JSON (`jsonencode({...})`; docs/apps/http-api.md's `EnvironmentPut`): `rate_limit`, `firewall`, `allow_ips`, `headers`, `checks`, `freeze`, `run` (its own size)… " +
+				"Compared by meaning, so key order and spacing make no change. Sent when it changes and never read back (the API answers some settings in another shape than it takes them), so a change made elsewhere isn't seen. " +
+				"A key taken out is left as it is: set it to null (or false) first to turn it off. Not `branch`, `wait_for_ci` or `variables_from`: those are attributes. " +
+				"Not `access.password` or `access.token` either (the plan and the state would show them): those are access_password_wo and access_token_wo."},
+			"url": schema.StringAttribute{Computed: true, Description: "Its URL on the roll domain."},
+			"access_password_wo": writeOnly("access_password_wo", "The password its visitors type (8–200 characters; `access.password`). Write-only (Terraform 1.11+): sent to roll, which keeps its hash, and never in the plan or the state. "+
+				"roll takes an environment's `access` whole, so with this or access_token_wo set the environment's access is this resource's: the rest of it (`signed_in`, `sso`, `callers`…) goes in `settings`' `access`, and every apply that changes the environment sends them together. "+
+				"Change access_password_wo_version to send a new one. Taken out with its version, the password goes, and with no `access` in `settings` the environment is open again."),
+			"access_password_wo_version": schema.Int64Attribute{Optional: true, Description: "Bump it to send access_password_wo again (Terraform can't see a write-only value change)."},
+			"access_token_wo":            writeOnly("access_token_wo", "The token its visitors' links carry (20–200 of A-Z, a-z, 0-9, - and _; `access.token`). Write-only, as access_password_wo is; change access_token_wo_version to send a new one."),
+			"access_token_wo_version":    schema.Int64Attribute{Optional: true, Description: "Bump it to send access_token_wo again."},
 		},
 	}
 }
@@ -105,26 +155,86 @@ func (r *appEnvironmentResource) Configure(_ context.Context, req resource.Confi
 	r.c = configure(req)
 }
 
+// ValidateConfig: `settings` is a JSON object with no credential in it, and production's branch
+// is the service's.
+func (r *appEnvironmentResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var m appEnvironmentModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	settings := checkJSONObject(&resp.Diagnostics, "settings", m.Settings, appEnvironmentAttributes)
+	access, named := settings["access"]
+	fields, _ := access.(map[string]any)
+	for _, k := range []string{"password", "token"} {
+		if fields[k] != nil {
+			resp.Diagnostics.AddAttributeError(path.Root("settings"), "settings", fmt.Sprintf("access.%s has an attribute of its own, which keeps it out of the plan and the state: set %s (and %s_version)", k, appAccessAttributes[k], appAccessAttributes[k]))
+		}
+	}
+	// `access = null` turns access off; a password beside it would turn it on again.
+	if named && fields == nil && !(m.AccessPasswordWO.IsNull() && m.AccessTokenWO.IsNull()) {
+		resp.Diagnostics.AddAttributeError(path.Root("settings"), "settings", "access is off here (null) and on in access_password_wo or access_token_wo: write the rest of it as an object, or drop them")
+	}
+	versionGoesWith(&resp.Diagnostics, "access_password_wo", m.AccessPasswordWO, m.AccessPasswordWOVersion)
+	versionGoesWith(&resp.Diagnostics, "access_token_wo", m.AccessTokenWO, m.AccessTokenWOVersion)
+	if m.Name.ValueString() == "production" {
+		for k, v := range map[string]types.String{"branch": m.Branch, "variables_from": m.VariablesFrom} {
+			if !v.IsNull() {
+				resp.Diagnostics.AddAttributeError(path.Root(k), k, "production comes with the service: its branch is roll_app_service's, and it's never made from another environment")
+			}
+		}
+	}
+}
+
 func (m *appEnvironmentModel) fill(e *appEnvironmentAnswer) {
 	m.ID = types.StringValue(m.Service.ValueString() + "/" + e.Name)
 	m.Name = types.StringValue(e.Name)
 	m.Branch = types.StringPointerValue(e.Branch)
+	// Production's branch is the service's: not this resource's to say or to read.
+	if e.Name == "production" {
+		m.Branch = types.StringNull()
+	}
 	m.WaitForCI = types.BoolValue(e.WaitForCI)
+	m.AccessPasswordWO, m.AccessTokenWO = types.StringNull(), types.StringNull()
 	m.URL = types.StringValue("")
 	if e.URL != nil {
 		m.URL = types.StringValue(*e.URL)
 	}
 }
 
-func (r *appEnvironmentResource) put(ctx context.Context, m *appEnvironmentModel, creating bool) (*appEnvironmentAnswer, error) {
-	if m.Name.ValueString() == "production" {
-		return nil, fmt.Errorf("production comes with the service: change it there")
+// put sends the plan `m`. `cfg` is the configuration, which alone says whether `wait_for_ci` is
+// the file's and holds the write-only values; `prior` is the state on a change.
+func (r *appEnvironmentResource) put(ctx context.Context, m, cfg, prior *appEnvironmentModel) (*appEnvironmentAnswer, error) {
+	body := map[string]any{}
+	// Only when the file says: left out, it's roll's (production may be waiting for CI already).
+	if !cfg.WaitForCI.IsNull() && !cfg.WaitForCI.IsUnknown() {
+		body["wait_for_ci"] = cfg.WaitForCI.ValueBool()
 	}
-	body := map[string]any{"branch": nil, "wait_for_ci": m.WaitForCI.ValueBool()}
 	if given(m.Branch) {
 		body["branch"] = m.Branch.ValueString()
+	} else if m.Name.ValueString() != "production" {
+		body["branch"] = nil
 	}
-	if creating && given(m.VariablesFrom) {
+	// `settings` as they are: its keys are the PUT's own.
+	patchJSON(body, m.Settings, types.StringNull())
+	// The API takes `access` whole (a password it isn't given again is gone), so the write-only
+	// ones go with every PUT. With neither left and no `access` in `settings`, the ones the
+	// state had go with `access: null`.
+	if given(cfg.AccessPasswordWO) || given(cfg.AccessTokenWO) {
+		access, _ := body["access"].(map[string]any)
+		if access == nil {
+			access = map[string]any{}
+		}
+		for k, v := range map[string]types.String{"password": cfg.AccessPasswordWO, "token": cfg.AccessTokenWO} {
+			if given(v) {
+				access[k] = v.ValueString()
+			}
+		}
+		body["access"] = access
+	} else if _, named := body["access"]; !named && prior != nil && !(prior.AccessPasswordWOVersion.IsNull() && prior.AccessTokenWOVersion.IsNull()) {
+		body["access"] = nil
+	}
+	if prior == nil && given(m.VariablesFrom) {
 		body["variables_from"] = m.VariablesFrom.ValueString()
 	}
 	var e appEnvironmentAnswer
@@ -133,12 +243,13 @@ func (r *appEnvironmentResource) put(ctx context.Context, m *appEnvironmentModel
 }
 
 func (r *appEnvironmentResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	var m appEnvironmentModel
+	var m, cfg appEnvironmentModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &m)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	e, err := r.put(ctx, &m, true)
+	e, err := r.put(ctx, &m, &cfg, nil)
 	if err != nil {
 		resp.Diagnostics.AddError("making the environment", err.Error())
 		return
@@ -166,12 +277,14 @@ func (r *appEnvironmentResource) Read(ctx context.Context, req resource.ReadRequ
 }
 
 func (r *appEnvironmentResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var m appEnvironmentModel
+	var m, cfg, prior appEnvironmentModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &m)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	e, err := r.put(ctx, &m, false)
+	e, err := r.put(ctx, &m, &cfg, &prior)
 	if err != nil {
 		resp.Diagnostics.AddError("changing the environment", err.Error())
 		return
@@ -183,12 +296,16 @@ func (r *appEnvironmentResource) Update(ctx context.Context, req resource.Update
 func (r *appEnvironmentResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var m appEnvironmentModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &m)...)
+	// Production goes with its service, never on its own.
+	if m.Name.ValueString() == "production" {
+		return
+	}
 	if err := r.c.call(ctx, http.MethodDelete, appEnv(m.Service.ValueString(), m.Name.ValueString()), nil, nil); err != nil && !notFound(err) {
 		resp.Diagnostics.AddError("deleting the environment", err.Error())
 	}
 }
 
-// ImportState takes `svc_…/<name>`.
+// ImportState takes `svc_…/<name>`; `settings` and the write-only ones come in unset.
 func (r *appEnvironmentResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	importParts(ctx, req, resp, "svc_…/<name>", "service", "name")
 }
@@ -373,7 +490,7 @@ func (r *appNotificationResource) Schema(_ context.Context, _ resource.SchemaReq
 			"url":          schema.StringAttribute{Optional: true, Sensitive: true, PlanModifiers: replace, Description: "Where it posts (not for email). Never read back: a new URL is a new target."},
 			"events":       schema.ListAttribute{Optional: true, Computed: true, ElementType: types.StringType, Description: "Which events (the default set when left out)."},
 			"environments": schema.ListAttribute{Optional: true, Computed: true, ElementType: types.StringType, Description: "Only these environments' events (every one's when left out)."},
-			"services":     schema.ListAttribute{Optional: true, Computed: true, ElementType: types.StringType, Description: "Only these services' events (ids; every one's when left out)."},
+			"services":     schema.ListAttribute{Optional: true, Computed: true, ElementType: types.StringType, Validators: serviceIDs(), Description: "Only these services' events, by id (`roll_app_service.web.id`, not a name); every one's when left out."},
 			"previews":     schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(false), Description: "Preview environments' events too."},
 			"host":         schema.StringAttribute{Computed: true, PlanModifiers: keep, Description: "Where it posts, by host."},
 			"secret":       schema.StringAttribute{Computed: true, Sensitive: true, PlanModifiers: keep, Description: "A webhook's signing secret (given once, when it's made)."},

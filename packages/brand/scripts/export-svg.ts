@@ -1,4 +1,5 @@
-// Writes static SVG assets for the mark. Run: pnpm --filter @roll/brand export
+// Writes static SVG assets for the mark, and the PNGs mail needs. Run: pnpm --filter @roll/brand export
+import { Resvg } from "@resvg/resvg-js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { avatarSvg, horizonSvg, markSvg } from "../src/geometry.ts";
 
@@ -25,10 +26,20 @@ for (const [name, svg] of Object.entries(files)) {
   writeFileSync(new URL(name, publicDir), svg + "\n");
 }
 
+// Mail programs don't draw SVG: the Horizon logo as a PNG (for a white page, shown at 30px, so
+// drawn at four times that), from the same geometry. roll-accounts' mails link it from the
+// dashboard (`/brand/horizon-dark.png`).
+const pngs: Record<string, string> = { "horizon-dark.png": horizonSvg({ color: "#0a0a0a" }) };
+for (const [name, svg] of Object.entries(pngs)) {
+  const png = new Resvg(svg, { fitTo: { mode: "width", value: 120 } }).render().asPng();
+  writeFileSync(new URL(name, out), png);
+  writeFileSync(new URL(name, publicDir), png);
+}
+
 // Favicon: the Horizon logo (same as the profile picture) on a rounded dark tile.
 const inner = horizonSvg().replace(/^<svg[^>]*>|<\/svg>$/g, "");
 writeFileSync(
   icon,
   `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="24" fill="#0a0a0a"/><g fill="#fafafa" transform="translate(50 50) scale(.64) translate(-50 -49.5)">${inner}</g></svg>\n`,
 );
-console.log(`wrote ${Object.keys(files).length} assets + favicon`);
+console.log(`wrote ${Object.keys(files).length} SVG and ${Object.keys(pngs).length} PNG assets + favicon`);

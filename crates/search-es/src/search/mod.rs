@@ -10,6 +10,11 @@
 //! because term statistics are.
 
 pub mod agg_scripts;
+mod target;
+
+pub use target::Target;
+use target::loopback_targets;
+pub use target::check_loopbacks;
 pub mod aggregate_metric;
 pub mod aggs;
 pub mod computed_sort;
@@ -101,22 +106,6 @@ pub struct SearchRequest {
     /// A linked cluster's part of a cross-cluster search: the aggregations stop at a partial
     /// reduce ([`SearchOutcome::partial_aggs`]) for the coordinating cluster's final one.
     pub partial_aggs: bool,
-}
-
-/// One shard to search.
-#[derive(Clone)]
-pub struct Target {
-    pub idx: Arc<IndexMeta>,
-    pub engine: Arc<IndexEngine>,
-    pub shard: Arc<ShardEngine>,
-    /// Its alias filter and the reader's document level security.
-    pub filter: query::DocFilter,
-    pub boost: f32,
-    /// A point-in-time searcher (scrolls, PITs); `None` = the shard's current one.
-    pub searcher: Option<Searcher>,
-    /// The document and field level security of the reader (its documents are in
-    /// `filter` already).
-    pub security: Option<crate::xpack::security::dls::ReadSecurity>,
 }
 
 impl SearchRequest {
@@ -453,53 +442,10 @@ pub fn resolve_targets(cluster: &Cluster, st: &ClusterState, req: &SearchRequest
             }
             return Err(EsError::closed_index(&idx.name, &idx.uuid));
         }
-        // Alias filters apply when the index is reached only through filtered aliases.
-        let mut direct = all;
-        let mut filters: Vec<crate::query::Query> = Vec::new();
-        let mut routing: Option<String> = None;
-        let mut via_alias = false;
-        for e in &req.indices {
-            if e == &n || (resolve::is_wildcard(e) && crate::xcontent::filter::glob_match(e, &n)) || st.metadata.data_streams.get(e.as_str()).is_some_and(|d| d.indices.contains(&n)) {
-                direct = true;
-            }
-            // Data stream aliases filter per data stream.
-            for (a, dsa) in &st.metadata.data_stream_aliases {
-                if !(a == e || (resolve::is_wildcard(e) && crate::xcontent::filter::glob_match(e, a))) {
-                    continue;
-                }
-                for ds in &dsa.data_streams {
-                    if !st.metadata.data_streams.get(ds).is_some_and(|d| d.contains(&n)) {
-                        continue;
-                    }
-                    via_alias = true;
-                    match dsa.filters.get(ds) {
-                        Some(f) => filters.push(crate::query::parse_stored(f)?),
-                        None => direct = true,
-                    }
-                }
-            }
-            for (a, members) in aliases.iter() {
-                if !(a == e || (resolve::is_wildcard(e) && crate::xcontent::filter::glob_match(e, a))) {
-                    continue;
-                }
-                if let Some((_, am)) = members.iter().find(|(i, _)| i.name == n) {
-                    via_alias = true;
-                    match &am.filter {
-                        Some(f) => filters.push(crate::query::parse_stored(f)?),
-                        None => direct = true,
-                    }
-                    if let Some(r) = &am.search_routing {
-                        routing = Some(match routing {
-                            Some(prev) => format!("{prev},{r}"),
-                            None => r.clone(),
-                        });
-                    }
-                }
-            }
-        }
-        let alias = if direct || !via_alias || filters.is_empty() {
-            None
-        } else if filters.len() == 1 {
+        // The request's names are its caller's already (security narrowed its wildcards).
+        let (stored, routing) = alias_reach(st, &aliases, &req.indices, all, &n, req.now_ms, &|_| true);
+        let mut filters = stored.unwrap_or_default().iter().map(crate::query::parse_stored).collect::<EsResult<Vec<_>>>()?;
+        let alias = if filters.len() <= 1 {
             filters.pop()
         } else {
             let b = crate::query::compound::Bool { should: filters, ..Default::default() };
@@ -510,6 +456,92 @@ pub fn resolve_targets(cluster: &Cluster, st: &ClusterState, req: &SearchRequest
     }
     out.sort_by(|a, b| a.0.name.cmp(&b.0.name));
     Ok(out)
+}
+
+/// How expressions `exprs` reach index `n` through aliases (`buildAliasFilter`): the stored
+/// filters of the filtered aliases (and data stream aliases) that reach it, `None` when it's
+/// reached unfiltered too (by its name, a wildcard over it, its data stream, an alias without a
+/// filter, or `all`), with the aliases' search routing. Searches and ES|QL alike filter by them.
+///
+/// Each expression is compared by its base name, as resolution reads it (a selector such as
+/// `::data` split off, date math resolved: `"pub-a::data"` is alias `pub-a`). A reach of `n`
+/// itself (its name, a wildcard over it, its data stream, `all`) counts only where `direct_ok(n)`
+/// says the caller may read `n` by name: a wildcard of a caller whose own names don't include
+/// `n` (ES|QL's raw `FROM`) reaches it only through the aliases.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+pub fn alias_reach(
+    st: &ClusterState,
+    aliases: &std::collections::BTreeMap<&str, Vec<(&IndexMeta, &crate::meta::AliasMeta)>>,
+    exprs: &[String],
+    all: bool,
+    n: &str,
+    now_ms: i64,
+    direct_ok: &dyn Fn(&str) -> bool,
+) -> (Option<Vec<Value>>, Option<String>) {
+    let readable = direct_ok(n);
+    let mut direct = all && readable;
+    let mut filters: Vec<Value> = Vec::new();
+    let mut routing: Option<String> = None;
+    let mut via_alias = false;
+    for raw in exprs {
+        // An exclusion reaches nothing.
+        if raw.starts_with('-') {
+            continue;
+        }
+        // The selector stays: `logs::failures` reaches the failure indices of `logs` only, never
+        // its data indices (nor anything through an index alias).
+        let (base, failures) = match resolve::authorization_name(raw, now_ms) {
+            Ok((b, resolve::Selector::Failures)) => (b, true),
+            Ok((b, _)) => (b, false),
+            Err(_) => (raw.clone(), false),
+        };
+        let e = &base;
+        let names = |x: &str| x == e.as_str() || (resolve::is_wildcard(e) && crate::xcontent::filter::glob_match(e, x));
+        // What a data stream's part this expression reads holds `n`.
+        let part_holds = |d: &crate::meta::data_streams::DataStream| if failures { d.failure_indices.iter().any(|i| i == n) } else { d.indices.iter().any(|i| i == n) };
+        // A data stream the expression names, or a wildcard matches, reaches its own part.
+        let reached = (!failures && (e == n || (resolve::is_wildcard(e) && crate::xcontent::filter::glob_match(e, n)))) || st.metadata.data_streams.values().any(|d| names(&d.name) && part_holds(d));
+        if readable && reached {
+            direct = true;
+        }
+        // Data stream aliases filter per data stream.
+        for (a, dsa) in &st.metadata.data_stream_aliases {
+            if !names(a) {
+                continue;
+            }
+            for ds in &dsa.data_streams {
+                if !st.metadata.data_streams.get(ds).is_some_and(|d| part_holds(d)) {
+                    continue;
+                }
+                via_alias = true;
+                match dsa.filters.get(ds) {
+                    Some(f) => filters.push(f.clone()),
+                    None => direct = true,
+                }
+            }
+        }
+        // An index alias reaches no failure store.
+        for (a, members) in aliases.iter().filter(|_| !failures) {
+            if !names(a) {
+                continue;
+            }
+            if let Some((_, am)) = members.iter().find(|(i, _)| i.name == n) {
+                via_alias = true;
+                match &am.filter {
+                    Some(f) => filters.push(f.clone()),
+                    None => direct = true,
+                }
+                if let Some(r) = &am.search_routing {
+                    routing = Some(match routing {
+                        Some(prev) => format!("{prev},{r}"),
+                        None => r.clone(),
+                    });
+                }
+            }
+        }
+    }
+    let filters = (!direct && via_alias && !filters.is_empty()).then_some(filters);
+    (filters, routing)
 }
 
 /// The documents of `index` `req`'s reader may read ([`SearchRequest::security`], the caller's
@@ -585,7 +617,7 @@ pub fn shard_targets(cluster: &Cluster, st: &ClusterState, req: &SearchRequest) 
         }
         let boost = boosts.iter().find(|(names, _)| names.iter().any(|n| *n == idx.name)).map(|(_, b)| *b).unwrap_or(1.0);
         for i in ids {
-            out.push(Target { idx: idx.clone(), engine: engine.clone(), shard: engine.shard(i).clone(), filter: filter.clone(), boost, searcher: None, security: req.security.clone() });
+            out.push(Target::local(idx.clone(), engine.clone(), engine.shard(i).clone(), filter.clone(), boost, None, req.security.clone()));
         }
     }
     Ok(out)
@@ -1305,7 +1337,7 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
         None => t.searcher()?,
     };
     let table = t.table();
-    let mut qctx = QueryCtx::new(cluster, st, &t.idx, &table, &searcher, req.now_ms, t.reader());
+    let mut qctx = QueryCtx::new(cluster, st, &t.idx, &table, &searcher, req.now_ms, t.reader()).in_remote(t.remote());
     qctx.shard = t.shard.id;
     qctx.runtime_mappings = src.runtime_mappings.clone();
     qctx.filter = t.filter.clone();
@@ -1439,7 +1471,7 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
         Some(a) => {
             let mut lookup = aggs::Lookup::new(cluster, st, t, &table, &searcher, req.now_ms).with_parent_fields(&src.fields).with_runtime_mappings(src.runtime_mappings.clone());
             if !src.rescore.is_empty() {
-                lookup = lookup.with_rescore(prepare_rescore(&QueryCtx::new(cluster, st, &t.idx, &table, &searcher, req.now_ms, t.reader()), src));
+                lookup = lookup.with_rescore(prepare_rescore(&QueryCtx::new(cluster, st, &t.idx, &table, &searcher, req.now_ms, t.reader()).in_remote(t.remote()), src));
             }
             let max_buckets = st.metadata.cluster_setting("search.max_buckets").and_then(|v| v.parse::<usize>().ok());
             let max_buckets = match req.browser() {
@@ -1991,7 +2023,8 @@ fn request_cache_key(req: &SearchRequest, t: &Target) -> String {
     // The mapping and analysis settings decide how the request's queries are built
     // (`MappingLookup.cacheKey()`): an update to either busts the entries.
     let fls = t.security.as_ref().and_then(|s| s.fields(crate::xpack::security::dls::READ, &t.idx.name));
-    let mut k = format!("{:?}|{:?}|{:?}|{}|{}.{}", req.source, t.filter, fls, req.typed_keys, t.idx.mapping_version, t.idx.settings_version);
+    // A loopback's shard names its hits `alias:index` (`top_hits`): keyed apart from the local one.
+    let mut k = format!("{:?}|{:?}|{:?}|{}|{}.{}|{:?}", req.source, t.filter, fls, req.typed_keys, t.idx.mapping_version, t.idx.settings_version, t.alias());
     if reads_other_documents(req, t) {
         // What it read lives in other indices: key on every refresh anywhere.
         k.push_str(&format!("|{}", crate::engine::refresh_epoch()));
@@ -2360,12 +2393,8 @@ impl Collector for ByRef<'_> {
 /// name), which `_shard_doc` values encode.
 fn shard_request_indices(targets: &[Target]) -> Vec<usize> {
     // `ShardId.compareTo` (shard number, index name, index uuid), then the cluster alias with
-    // the local cluster first (`SearchShardIterator`); a remote shard's index is
-    // `alias:index` here (local index names can't hold `:`).
-    let key = |t: &Target| {
-        let (alias, name) = t.idx.name.split_once(':').unwrap_or(("", t.idx.name.as_str()));
-        (t.shard.id, name.to_string(), t.idx.uuid.clone(), alias.to_string())
-    };
+    // the local cluster first (`SearchShardIterator`).
+    let key = |t: &Target| (t.shard.id, t.idx.name.clone(), t.idx.uuid.clone(), t.alias().unwrap_or("").to_string());
     let mut order: Vec<usize> = (0..targets.len()).collect();
     order.sort_by_cached_key(|&i| key(&targets[i]));
     let mut out = vec![0; targets.len()];
@@ -2797,7 +2826,7 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
     } else {
         let t = &targets[results[0].target];
         let table = t.table();
-        let mut qctx = QueryCtx::new(cluster, &st, &t.idx, &table, &results[0].searcher, req.now_ms, t.reader());
+        let mut qctx = QueryCtx::new(cluster, &st, &t.idx, &table, &results[0].searcher, req.now_ms, t.reader()).in_remote(t.remote());
         // Sorts on the request's runtime fields resolve them here too.
         qctx.runtime_mappings = src.runtime_mappings.clone();
         let b = sort::build(&qctx, &src.sort)?;
@@ -2808,7 +2837,7 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
     } else {
         let t = &targets[results[0].target];
         let table = t.table();
-        let mut qctx = QueryCtx::new(cluster, &st, &t.idx, &table, &results[0].searcher, req.now_ms, t.reader());
+        let mut qctx = QueryCtx::new(cluster, &st, &t.idx, &table, &results[0].searcher, req.now_ms, t.reader()).in_remote(t.remote());
         // Sorts on the request's runtime fields resolve them here too.
         qctx.runtime_mappings = src.runtime_mappings.clone();
         sort::build(&qctx, &src.sort)?.formats
@@ -2829,7 +2858,7 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
                 return f.clone();
             }
             let table = t.table();
-            let mut qctx = QueryCtx::new(cluster, &st, &t.idx, &table, &r.searcher, req.now_ms, t.reader());
+            let mut qctx = QueryCtx::new(cluster, &st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.remote());
             // Sorts on the request's runtime fields resolve them here too.
             qctx.runtime_mappings = src.runtime_mappings.clone();
             let f = sort::build(&qctx, &src.sort).ok().map(|b| Arc::new(b.formats));
@@ -3063,7 +3092,7 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
                         top_hits: top_hits.clone(),
                         matched: r.total > 0,
                     };
-                    Some(profile::shard_os(&cluster.node.id, &t.idx.name, t.shard.id as usize, p, profile::fetch_os(&fetch_times[ri], &f)))
+                    Some(profile::shard_os(&cluster.node.id, &t.shown(), t.shard.id as usize, p, profile::fetch_os(&fetch_times[ri], &f)))
                 })
                 .collect();
             return obj! { "shards" => Value::Arr(shards) };
@@ -3079,7 +3108,7 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
                     ph.push("InnerHitsPhase");
                 }
                 let fetch = (fetch_times[ri].hits > 0).then(|| profile::fetch(&fetch_times[ri], stored_none, &ph));
-                Some(profile::shard(&cluster.node.id, &t.idx.name, t.shard.id as usize, p, fetch))
+                Some(profile::shard(&cluster.node.id, &t.shown(), t.shard.id as usize, p, fetch))
             })
             .collect();
         obj! { "shards" => Value::Arr(shards), "request" => profile::request(src, &req.indices) }
@@ -3329,10 +3358,10 @@ fn render_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t: &Tar
     let mut m = Map::new();
     let explain = src.explain == Some(true);
     if explain {
-        m.insert("_shard".into(), Value::Str(format!("[{}][{}]", t.idx.name, t.shard.id)));
+        m.insert("_shard".into(), Value::Str(format!("[{}][{}]", t.shown(), t.shard.id)));
         m.insert("_node".into(), Value::Str(cluster.node.id.clone()));
     }
-    m.insert("_index".into(), Value::Str(t.idx.name.clone()));
+    m.insert("_index".into(), Value::Str(t.shown()));
     let stored = r.searcher.stored(h.doc).map_err(crate::engine::convert::index_error)?;
     let id = hits::stored_id(&stored).unwrap_or_default();
     // `stored_fields: _none_` loads no stored fields at all, `_id` included; Elasticsearch's
@@ -3418,7 +3447,7 @@ fn render_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t: &Tar
         spec.semantic = crate::xpack::inference::highlight::probes(src.query.as_ref());
         // The stored fields read at the top serve the highlighter too.
         let source = crate::fetch::source_bytes(&stored).map(crate::fetch::parse_source).transpose()?;
-        let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader());
+        let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.remote());
         let id = m.get("_id").and_then(Value::as_str).unwrap_or_default().to_string();
         let mut out = highlight::highlight_hit(&qctx, &spec, &r.query, source.as_ref(), &id, &r.searcher, Some(h.doc), Some(&stored), Some(&r.match_weights))?;
         // Percolated documents are highlighted with the stored query that matched them.
@@ -3458,7 +3487,7 @@ fn render_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t: &Tar
     if explain {
         let mut e = r.searcher.explain(&r.query, h.doc).map_err(crate::engine::convert::index_error)?;
         if !r.rescored.is_empty() {
-            let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader());
+            let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.remote());
             e = explain_rescored(&qctx, &r.searcher, src, &r.rescored, h.doc, e)?;
         }
         m.insert("_explanation".into(), explanation_json(&e));
@@ -3466,7 +3495,7 @@ fn render_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t: &Tar
     if !r.inner_hits.is_empty() {
         let stored = r.searcher.stored(h.doc).map_err(crate::engine::convert::index_error)?;
         let source = crate::fetch::source_bytes(&stored).map(crate::fetch::parse_source).transpose()?;
-        let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader());
+        let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.remote());
         let mut ih = inner::render(&qctx, t, r, h.doc, &hits::stored_id(&stored).unwrap_or_default(), source.as_ref(), vectors_kept(req).as_deref(), req.total_as_int)?;
         // `stored_fields: _none_` reaches nested inner hits (their sub-context reads the
         // search's stored fields context): they print no `_id` either.
@@ -3596,7 +3625,7 @@ fn complete_top_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t
     let index = mk.get("index").and_then(Value::as_str).unwrap_or_default();
     let shard = mk.get("shard").and_then(Value::as_i64).unwrap_or(-1);
     let Some(doc) = mk.get("doc").and_then(Value::as_i64).map(|d| d as u32) else { return Ok(()) };
-    let Some(r) = results.iter().find(|r| targets[r.target].idx.name == index && targets[r.target].shard.id as i64 == shard) else { return Ok(()) };
+    let Some(r) = results.iter().find(|r| targets[r.target].shown() == index && targets[r.target].shard.id as i64 == shard) else { return Ok(()) };
     let t = &targets[r.target];
     let table = t.table();
     let src = &req.source;
@@ -3619,7 +3648,7 @@ fn complete_top_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t
         if let Some(root) = root {
             let stored = r.searcher.stored(root).map_err(crate::engine::convert::index_error)?;
             let source = crate::fetch::source_bytes(&stored).map(crate::fetch::parse_source).transpose()?;
-            let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader());
+            let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.remote());
             let id = m.get("_id").and_then(Value::as_str).unwrap_or_default().to_string();
             let out = highlight::highlight_hit(&qctx, &spec, &r.query, source.as_ref(), &id, &r.searcher, Some(root), Some(&stored), Some(&r.match_weights))?;
             if !out.is_empty() {
@@ -3652,7 +3681,7 @@ fn complete_top_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t
     }
     if mk.get("explain").is_some() {
         let e = r.searcher.explain(&r.query, doc).map_err(crate::engine::convert::index_error)?;
-        m.shift_insert(0, "_shard".into(), Value::Str(format!("[{}][{}]", t.idx.name, t.shard.id)));
+        m.shift_insert(0, "_shard".into(), Value::Str(format!("[{}][{}]", t.shown(), t.shard.id)));
         m.shift_insert(1, "_node".into(), Value::Str(cluster.node.id.clone()));
         insert_before(m, "_explanation", explanation_json(&e), &["inner_hits"]);
     }
@@ -3661,7 +3690,7 @@ fn complete_top_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t
     if !nested && !r.inner_hits.is_empty() {
         let stored = r.searcher.stored(doc).map_err(crate::engine::convert::index_error)?;
         let source = crate::fetch::source_bytes(&stored).map(crate::fetch::parse_source).transpose()?;
-        let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader());
+        let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.remote());
         m.insert("inner_hits".into(), inner::render(&qctx, t, r, doc, &hits::stored_id(&stored).unwrap_or_default(), source.as_ref(), vectors_kept(req).as_deref(), req.total_as_int)?);
     }
     Ok(())
@@ -3945,7 +3974,7 @@ pub fn explanation_json(e: &search_index::Explanation) -> Value {
 pub fn shard_failure(node: &str, t: &Target, e: &EsError) -> Value {
     obj! {
         "shard" => t.shard.id as i64,
-        "index" => t.idx.name.as_str(),
+        "index" => t.shown(),
         "node" => node,
         "reason" => e.to_value(false),
     }
@@ -3963,7 +3992,7 @@ fn with_query_failures(e: EsError, node: &str, targets: &[Target], failures: &[(
     let mut seen: Vec<(String, String)> = Vec::new();
     for (i, f) in failures {
         let t = &targets[*i];
-        let key = (t.idx.name.clone(), format!("{}:{}", f.kind, f.reason()));
+        let key = (t.shown(), format!("{}:{}", f.kind, f.reason()));
         if seen.contains(&key) {
             continue;
         }
@@ -3981,7 +4010,7 @@ pub fn all_shards_failed(node: &str, targets: &[Target], failures: &[(usize, EsE
     for (i, e) in failures {
         let t = &targets[*i];
         // Grouped: one failure per (index, cause) like `ExceptionsHelper.groupBy`.
-        let key = (t.idx.name.clone(), format!("{}:{}", e.kind, e.reason()));
+        let key = (t.shown(), format!("{}:{}", e.kind, e.reason()));
         if seen.contains(&key) {
             continue;
         }
@@ -4195,6 +4224,12 @@ pub(crate) fn analytics_record(ctx: &Ctx, watch: Option<Watch>, req: &SearchRequ
     let on = a.named(&req.indices).unwrap_or_else(|| a.filter(&resolve::resolve(&ctx.state(), &req.indices, &req.opts, req.now_ms).unwrap_or_default()));
     let hits = out.total.map_or(out.hits.len() as u64, |(n, _)| n);
     a.record_search(&on, &w.text, hits, w.from.elapsed());
+    // A `search_after` page's hits don't sit at positions counted from the first: no impressions.
+    if req.source.search_after.is_some() {
+        return;
+    }
+    let from = req.source.from.unwrap_or(0).max(0) as u32;
+    a.record_impressions(&on, &w.text, from, out.hits.iter().filter_map(|h| Some((h.get("_index")?.as_str()?, h.get("_id")?.as_str()?))));
 }
 
 pub async fn search(ctx: &Ctx<'_>) -> EsResult<Reply> {
@@ -4229,8 +4264,11 @@ pub async fn search(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let mut req = parse_request(ctx, body.as_ref(), ctx.raw_json())?;
     // A linked cluster's part of a cross-cluster search: aggregations partially reduced.
     req.partial_aggs = req.source.aggs.is_some() && crate::remote::links::wants_partial(ctx);
-    // Queries that need inference (`semantic`, and others on `semantic_text` fields).
-    crate::xpack::inference::query::rewrite_request(ctx, &mut req).await?;
+    // Queries that need inference (`semantic`, and others on `semantic_text` fields; OpenSearch's
+    // `neural`). With a search pipeline, after its request processors (`neural_query_enricher`).
+    if pipeline.is_none() {
+        crate::xpack::inference::query::rewrite_request(ctx, &mut req).await?;
+    }
     crate::xpack::entsearch::query_rules::check_rulesets(ctx, body.as_ref())?;
     let phase_took = crate::opensearch::phase_took_requested(ctx)?;
     // OpenSearch's `verbose_pipeline` (the URL parameter wins over the body's).
@@ -4266,6 +4304,7 @@ pub async fn search(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let mut rc = crate::opensearch::search_pipeline::RunContext::default();
     rc.verbose = verbose;
     pipeline.transform_request(&mut req, &mut rc)?;
+    crate::xpack::inference::query::rewrite_request(ctx, &mut req).await?;
     // The pipeline's phase-results processor fuses a top-level `hybrid` query's results.
     if let (Some(phase), Some(h)) = (pipeline.hybrid_phase(), req.source.query.as_mut().and_then(crate::opensearch::hybrid::top_level_mut)) {
         h.phase = Some(phase);
@@ -4419,21 +4458,21 @@ pub fn run(ctx: &Ctx, mut req: SearchRequest) -> EsResult<SearchOutcome> {
     if !errs.is_empty() {
         return Err(EsError::action_request_validation(&errs));
     }
-    let ccs = if ctx.cluster.dialect == crate::cluster::Dialect::Elasticsearch { crate::remote::plan(ctx.cluster, &st, &req.indices)? } else { None };
+    let ccs = crate::remote::plan(ctx.cluster, &st, &req.indices)?;
     let targets = match &ccs {
         None => {
             crate::meta::resolve::reject_remote(&req.indices)?;
             shard_targets(ctx.cluster, &st, &req)?
         }
-        Some(plan) => ccs_targets(ctx.cluster, &st, &req, plan)?,
+        Some(plan) => ccs_targets(ctx, &st, &req, plan)?,
     };
     drop(st);
     let total = targets.len();
     let per_cluster: Vec<(Option<String>, usize)> = match &ccs {
-        Some(plan) => {
+        Some(_) => {
             let mut v: Vec<(Option<String>, usize)> = Vec::new();
             for t in &targets {
-                let c = t.idx.name.split_once(':').map(|(a, _)| a.to_string()).filter(|a| plan.remote.iter().any(|(r, _)| r == a));
+                let c = t.alias().map(str::to_string);
                 match v.iter_mut().find(|(k, _)| *k == c) {
                     Some(e) => e.1 += 1,
                     None => v.push((c, 1)),
@@ -4456,14 +4495,18 @@ pub fn run(ctx: &Ctx, mut req: SearchRequest) -> EsResult<SearchOutcome> {
     if let Some(plan) = &ccs {
         let mrt = ctx.query("ccs_minimize_roundtrips").is_none_or(|v| v != "false");
         ctx.cluster.ccs.record(plan, out.took_ms, out.failures.is_empty(), mrt);
-        out.clusters = Some(clusters_section(plan, &per_cluster, &out));
+        out.clusters = Some(crate::remote::clusters_for(ctx.cluster.dialect, clusters_section(plan, &per_cluster, &out)));
     }
     Ok(out)
 }
 
 /// The shards a cross-cluster search runs on: the local expressions' and, for each loopback
-/// remote, its expressions' shards with indices named `alias:index`.
-fn ccs_targets(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, plan: &crate::remote::Plan) -> EsResult<Vec<Target>> {
+/// remote, its expressions' shards, shown as `alias:index` ([`Target::cluster`]). A loopback's
+/// expressions are authorized here, on the state they are planned and resolved with
+/// ([`crate::xpack::security::authorize_loopback`]), so a remote that became a loopback after
+/// the request's own check is checked too.
+fn ccs_targets(ctx: &Ctx, st: &ClusterState, req: &SearchRequest, plan: &crate::remote::Plan) -> EsResult<Vec<Target>> {
+    let cluster = ctx.cluster;
     let mut out = Vec::new();
     if let Some(local) = &plan.local {
         let mut r = req.clone();
@@ -4471,14 +4514,7 @@ fn ccs_targets(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, plan: 
         out.extend(shard_targets(cluster, st, &r)?);
     }
     for (alias, exprs) in &plan.remote {
-        let mut r = req.clone();
-        r.indices = exprs.clone();
-        for mut t in shard_targets(cluster, st, &r)? {
-            let mut idx = (*t.idx).clone();
-            idx.name = format!("{alias}:{}", idx.name);
-            t.idx = Arc::new(idx);
-            out.push(t);
-        }
+        out.extend(loopback_targets(ctx, st, req, alias, exprs)?);
     }
     Ok(out)
 }
@@ -4744,7 +4780,7 @@ pub fn explain(ctx: &Ctx) -> EsResult<Reply> {
         },
     };
     let fls = security.as_ref().and_then(|s| s.fields(crate::xpack::security::dls::READ, &idx.name));
-    let t = Target { idx: idx.clone(), engine: engine.clone(), shard: shard.clone(), filter, boost: 1.0, searcher: Some(searcher.clone()), security };
+    let t = Target::local(idx.clone(), engine.clone(), shard.clone(), filter, 1.0, Some(searcher.clone()), security);
     // The reader's fields only: those its field level security hides are unmapped.
     let table = t.table();
     let qctx = QueryCtx::new(ctx.cluster, &st, &idx, &table, &searcher, ctx.now_ms, t.reader());
@@ -4824,7 +4860,7 @@ fn complete_completion_options(cluster: &Cluster, st: &ClusterState, req: &Searc
                 let (Some(index), Some(id)) = (m.get("_index").and_then(Value::as_str), m.get("_id").and_then(Value::as_str)) else { continue };
                 let found = results.iter().find_map(|r| {
                     let t = &targets[r.target];
-                    if t.idx.name != index {
+                    if t.shown() != index {
                         return None;
                     }
                     find_doc(&r.searcher, id).map(|d| (r, t, d))
@@ -4833,7 +4869,7 @@ fn complete_completion_options(cluster: &Cluster, st: &ClusterState, req: &Searc
                 let table = t.table();
                 let stored = r.searcher.stored(doc).map_err(crate::engine::convert::index_error)?;
                 let source = crate::fetch::source_bytes(&stored).map(crate::fetch::parse_source).transpose()?;
-                let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader());
+                let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.remote());
                 if let Some(hl) = &src.highlight {
                     let spec = match &mut spec {
                         Some(s) => s,
@@ -4852,7 +4888,7 @@ fn complete_completion_options(cluster: &Cluster, st: &ClusterState, req: &Searc
                 if src.explain == Some(true) && !suggest_only {
                     let e = r.searcher.explain(&r.query, doc).map_err(crate::engine::convert::index_error)?;
                     let at = m.get_index_of("_index").unwrap_or(0);
-                    m.shift_insert(at, "_shard".into(), Value::Str(format!("[{}][{}]", t.idx.name, t.shard.id)));
+                    m.shift_insert(at, "_shard".into(), Value::Str(format!("[{}][{}]", t.shown(), t.shard.id)));
                     m.shift_insert(at + 1, "_node".into(), Value::Str(cluster.node.id.clone()));
                     m.insert("_explanation".into(), explanation_json(&e));
                 }
@@ -4997,7 +5033,7 @@ pub fn count(ctx: &Ctx) -> EsResult<Reply> {
         let r = (|| -> EsResult<u64> {
             let searcher = t.searcher()?;
             let table = t.table();
-            let qctx = QueryCtx::new(ctx.cluster, &st, &t.idx, &table, &searcher, ctx.now_ms, t.reader());
+            let qctx = QueryCtx::new(ctx.cluster, &st, &t.idx, &table, &searcher, ctx.now_ms, t.reader()).in_remote(t.remote());
             check_inner_hit_names(&req.source)?;
             let q = shard_query(&qctx, t, &req.source).map_err(|e| query::shard_exception(&t.idx, e))?;
             match (req.source.min_score, req.source.terminate_after) {
