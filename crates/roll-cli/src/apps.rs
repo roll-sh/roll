@@ -3459,9 +3459,10 @@ pub enum TransferCmd {
         #[arg(long, value_name = "PROJECT")]
         to: String,
     },
-    /// Accept a transfer offered to one of your projects: the service moves there; what it had of
-    /// its old owner's (links, roll:// references, logins, deploy hooks) is dropped and named, and
-    /// its custom domains wait to be verified again.
+    /// Accept a transfer offered to one of your projects: the service moves there stopped (every
+    /// environment paused until you resume it, when it gets this project's secrets); what it had
+    /// of its old owner's (links, roll:// references, logins, hooks, tokens) is dropped, and its
+    /// custom domains wait for their new TXT records.
     Accept { id: String },
     /// Cancel a transfer you offered, or decline one offered to you.
     Cancel { id: String },
@@ -3488,14 +3489,21 @@ async fn transfer(api: &Api, json_out: bool, cmd: TransferCmd) -> anyhow::Result
         TransferCmd::Accept { id } => {
             let v = api.post(&format!("/v1/apps/transfers/{}/accept", enc(&id)), json!({})).await?;
             if !json_out {
-                println!("{} is in {} now", s(&v["id"]), s(&v["project"]));
-                for (what, key) in [("dropped", "dropped"), ("left out", "left_out"), ("to verify again", "domains")] {
+                println!("{} is in {} now, stopped", s(&v["id"]), s(&v["project"]));
+                for (what, key) in [("dropped", "dropped"), ("left out", "left_out"), ("to prove again (its new TXT record)", "domains")] {
                     for x in v[key].as_array().into_iter().flatten() {
                         println!("  {what}: {}", s(x));
                     }
                 }
-                for f in v["failed"].as_array().into_iter().flatten() {
-                    println!("  {} didn't redeploy: {}", s(&f["environment"]), s(&f["error"]));
+                let src = &v["source"];
+                match src["kind"].as_str() {
+                    Some("image") => println!("  it deploys the image {}", s(&src["image"])),
+                    Some("git") => println!("  it deploys the Git repository {}", s(&src["url"])),
+                    _ => println!("  it deploys what you upload (roll up)"),
+                }
+                let paused: Vec<String> = v["paused"].as_array().into_iter().flatten().map(s).collect();
+                if !paused.is_empty() {
+                    println!("  paused: {}. Nothing runs until you resume one (roll apps env -e <env> --resume): it starts with this project's secrets", paused.join(", "));
                 }
                 return Ok(());
             }
@@ -3519,7 +3527,8 @@ async fn transfer(api: &Api, json_out: bool, cmd: TransferCmd) -> anyhow::Result
             };
             if !json_out {
                 for t in v.as_array().into_iter().flatten() {
-                    println!("{}  {:<9} {}  {} -> {}", s(&t["id"]), s(&t["state"]), s(&t["service_name"]), s(&t["from_project"]), s(&t["to_project"]));
+                    let by = t["by"].as_str().map(|b| format!("  by {b}")).unwrap_or_default();
+                    println!("{}  {:<9} {}  {} -> {}{by}", s(&t["id"]), s(&t["state"]), s(&t["service_name"]), s(&t["from_project"]), s(&t["to_project"]));
                 }
                 return Ok(());
             }

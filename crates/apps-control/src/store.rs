@@ -758,7 +758,10 @@ CREATE TABLE IF NOT EXISTS state (
     value TEXT NOT NULL
 ) WITHOUT ROWID;
 -- A service offered to another owner's project (moving.rs): `pending` until it's `accepted` or
--- `cancelled`; a pending one past `expires_at` reads as `expired`.
+-- `cancelled`; a pending one past `expires_at` reads as `expired`. An accepted one keeps its
+-- answer (`result`), `stopped_at` is when what ran before it was stopped, and `settled_at` when
+-- everything that follows its write was done (NULL: still to finish, by a repeated accept or its
+-- owner's next resume).
 CREATE TABLE IF NOT EXISTS service_transfers (
     id TEXT PRIMARY KEY,
     service TEXT NOT NULL,
@@ -770,7 +773,10 @@ CREATE TABLE IF NOT EXISTS service_transfers (
     expires_at INTEGER NOT NULL,
     state TEXT NOT NULL,
     decided_by TEXT,
-    decided_at INTEGER
+    decided_at INTEGER,
+    result TEXT,
+    stopped_at INTEGER,
+    settled_at INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS service_transfers_service ON service_transfers (service, created_at);
 CREATE INDEX IF NOT EXISTS service_transfers_to ON service_transfers (to_project, created_at);
@@ -1130,12 +1136,27 @@ fn move_in(c: &code_sql::Conn<'_>, id: &str, from: &str, to: &str, name: &str) -
     }
 }
 
-const TRANSFER_COLS: &str = "id, service, service_name, from_project, to_project, by_actor, created_at, expires_at, state, decided_by, decided_at";
+/// The incidents `service`'s checks and heartbeats opened on `project`'s status page end, inside
+/// the write that takes it out of the project (never before it: a move that's refused ends none).
+fn end_incidents_in(c: &code_sql::Conn<'_>, project: &str, service: &str, at: i64) -> code_sql::Result<()> {
+    let open: Vec<(String, String, String)> =
+        c.query("SELECT id, auto_key, updates FROM status_incidents WHERE project = ? AND resolved_at IS NULL AND auto_key IS NOT NULL", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let (check, beat) = (format!("check:{service}/"), format!("hb:{service}/"));
+    for (id, _, updates) in open.into_iter().filter(|(_, k, _)| k.starts_with(&check) || k.starts_with(&beat)) {
+        let mut list: Vec<serde_json::Value> = serde_json::from_str(&updates).unwrap_or_default();
+        list.push(serde_json::json!({ "at": at, "state": "resolved", "text": "It moved to another project." }));
+        c.execute("UPDATE status_incidents SET state = 'resolved', updates = ?, resolved_at = ? WHERE id = ?", params![serde_json::to_string(&list).expect("JSON"), at, id])?;
+    }
+    Ok(())
+}
+
+const TRANSFER_COLS: &str = "id, service, service_name, from_project, to_project, by_actor, created_at, expires_at, state, decided_by, decided_at, settled_at, stopped_at";
 
 /// A transfer as kept, a pending one past its expiry read as `expired` (`now`: the database's clock).
 fn transfer_row(r: &code_sql::Row<'_>, now: i64) -> code_sql::Result<Transfer> {
     let expires_at: i64 = r.get(7)?;
     let state: String = r.get(8)?;
+    let state_is_accepted = state == "accepted";
     Ok(Transfer {
         id: r.get(0)?,
         service: r.get(1)?,
@@ -1148,6 +1169,9 @@ fn transfer_row(r: &code_sql::Row<'_>, now: i64) -> code_sql::Result<Transfer> {
         state: if state == "pending" && expires_at <= now { "expired".into() } else { state },
         decided_by: r.get(9)?,
         decided_at: r.get(10)?,
+        settling: state_is_accepted && r.get::<_, Option<i64>>(11)?.is_none(),
+        stopped: r.get::<_, Option<i64>>(12)?.is_some(),
+        offered: None,
     })
 }
 
@@ -1167,24 +1191,49 @@ pub struct Transfer {
     pub state: String,
     pub decided_by: Option<String>,
     pub decided_at: Option<i64>,
+    /// Accepted, with what follows the accept's write still to finish ([`Store::settle_transfer`]).
+    #[serde(skip)]
+    pub settling: bool,
+    /// What ran before its accept was stopped (once: what its new owner starts later stays up).
+    #[serde(skip)]
+    pub stopped: bool,
+    /// What a pending one offers, for whoever decides on it ([`crate::Apps::transfers`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offered: Option<Offered>,
 }
 
-/// What an accepted transfer took off the service ([`Store::accept_transfer`]).
-#[derive(Default)]
-pub struct Dropped {
-    /// Links either way: (the service holding it, kind, ref, its own credential to revoke).
-    pub links: Vec<(String, LinkKind, String, Option<crate::integrations::Minted>)>,
-    /// `roll://` references (environment, variable).
-    pub references: Vec<(String, String)>,
-    pub logins: Vec<String>,
-    /// Environments whose deploy hook went.
-    pub hooks: Vec<String>,
-    /// Environments whose protection bypass token went.
-    pub bypass: Vec<String>,
-    /// Custom domains, pending again.
-    pub domains: Vec<String>,
-    /// The roll code repo it built from (it's an upload service now).
-    pub repo: Option<String>,
+/// What a pending transfer would bring: where the service's code comes from, and the
+/// environments that would get the receiving project's secrets once resumed there.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Offered {
+    pub source: Source,
+    pub environments: Vec<String>,
+}
+
+/// An accept ([`Store::accept_transfer`]): the transfer, who accepts, and the service as it was read.
+pub struct Accept<'a> {
+    pub id: &'a str,
+    pub by: Option<&'a str>,
+    pub service: &'a str,
+    pub from: &'a str,
+    pub to: &'a str,
+    pub name: &'a str,
+    /// The old project's secrets its environments got, by name: said by name to the old side
+    /// only, counted for the new one.
+    pub secrets: &'a [String],
+}
+
+/// What an accepted transfer answers ([`Store::accept_transfer`]).
+pub struct Accepted {
+    /// The accept's answer, kept with the transfer: nothing of the old owner's is named in it.
+    pub answer: serde_json::Value,
+    /// The old owner's other services whose link to it went.
+    pub holders: Vec<String>,
+}
+
+/// `2 links`, `1 link`.
+fn counted(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 fn to_json<T: serde::Serialize>(v: &T) -> String {
@@ -1513,6 +1562,9 @@ impl Store {
         // NULL: NDJSON, as every drain was before formats.
         db.add_column("log_drains", "format", "TEXT")?;
         db.add_column("domains", "redirect_to", "TEXT")?;
+        // A domain that went pending as its service went to another owner: only the TXT record
+        // of its new token proves it (its CNAME still points here from before).
+        db.add_column("domains", "prove_txt", "INTEGER NOT NULL DEFAULT 0")?;
         // A preview's webhook URLs (`access.webhooks`), as JSON.
         db.add_column("env_access", "webhooks", "TEXT")?;
         // A repeating silence's weekly windows (`every`), as JSON.
@@ -1665,13 +1717,16 @@ impl Store {
     /// (as when it's deleted: the month's spend never moves with it), and a service of `to`
     /// already named `name` is a conflict.
     pub fn move_service(&self, id: &str, from: &str, to: &str, name: &str) -> Result<()> {
+        let now = self.now()?;
         self.db.write(|c| {
             // Links either way, again here: one made since they were read holds it too.
             let linked = c.query_row("SELECT 1 FROM links WHERE service = ? OR (kind = 'service' AND ref = ?) LIMIT 1", params![id, id], |_| Ok(())).optional()?.is_some();
             if linked {
                 return Err(Error::Conflict("a link was made to or from it meanwhile: remove it first".into()));
             }
-            move_in(c, id, from, to, name)
+            move_in(c, id, from, to, name)?;
+            // An incident its checks opened ends on the old project's status page, with the move.
+            Ok(end_incidents_in(c, from, id, now)?)
         })
     }
 
@@ -1722,57 +1777,226 @@ impl Store {
         })
     }
 
-    /// Accept a transfer. In one write it's claimed (pending and unexpired to accepted, so it
-    /// happens once), what tied the service to its old owner goes (links either way, `roll://`
-    /// references, logins, deploy hooks, protection bypass tokens, a roll code repo as its source),
-    /// its custom domains go back to pending under new tokens, and it moves as
-    /// [`Store::move_service`] moves it. What went is answered, links with the credentials to
-    /// revoke once the write is in.
-    pub fn accept_transfer(&self, id: &str, by: Option<&str>, service: &str, from: &str, to: &str, name: &str) -> Result<Dropped> {
+    /// Accept a transfer, in one write. It's claimed (pending and unexpired to accepted, so it
+    /// happens once). What tied the service to its old owner goes: links either way (their own
+    /// credentials queued for revoking, their branches for deleting), `roll://` references,
+    /// logins, deploy hooks, the tags it followed, a roll code repo as its source. Every
+    /// credential its old owner knows goes or is made anew: visitors' ways in and their sessions,
+    /// heartbeats' ping tokens, the tokens of its instances' addresses. Its custom domains go back
+    /// to pending under new tokens, to be proved by TXT. Every environment is paused, so none of
+    /// its code runs with the new project's secrets until its new owner resumes it. It moves as
+    /// [`Store::move_service`] moves it, and both sides' audit entries are written with it: the
+    /// old side's with names, the service's (its new owner's from here) with none of the old
+    /// owner's. Its answer is kept for a repeated accept ([`Store::transfer_result`]), and the
+    /// transfer stays unsettled until [`Store::settle_transfer`].
+    pub fn accept_transfer(&self, a: &Accept<'_>) -> Result<Accepted> {
+        let Accept { id, by, service, from, to, name, secrets } = *a;
         let now = self.now()?;
         self.db.write(|c| {
             let n = c.execute(
-                "UPDATE service_transfers SET state = 'accepted', decided_by = ?, decided_at = ? WHERE id = ? AND service = ? AND from_project = ? AND to_project = ? AND state = 'pending' AND expires_at > ?",
+                "UPDATE service_transfers SET state = 'accepted', decided_by = ?, decided_at = ?, settled_at = NULL WHERE id = ? AND service = ? AND from_project = ? AND to_project = ? AND state = 'pending' AND expires_at > ?",
                 params![by, now, id, service, from, to, now],
             )?;
             if n == 0 {
                 let state = c.query_row(&format!("SELECT {TRANSFER_COLS} FROM service_transfers WHERE id = ?"), [id], |r| transfer_row(r, now)).optional()?.map_or_else(|| "gone".to_string(), |t| t.state);
                 return Err(Error::Conflict(format!("that transfer is {state}")));
             }
-            let mut out = Dropped::default();
+            // `named`: the old side's. `dropped`: the new owner's, with nothing of the old
+            // owner's other resources named.
+            let (mut named, mut dropped, mut holders): (Vec<String>, Vec<String>, Vec<String>) = Default::default();
+            let own_envs: Vec<String> = c.query("SELECT name FROM environments WHERE service = ? ORDER BY name", [service], |r| r.get(0))?;
+
+            // Links either way. Each one's own credential is revoked by the pass that revokes
+            // rotated ones (`Apps::revoke_pass`), in an empty window: nothing runs with it now.
             let links: Vec<(String, String, String, Option<String>)> =
                 c.query("SELECT service, kind, ref, minted FROM links WHERE service = ?1 OR (kind = 'service' AND ref = ?1) ORDER BY service, kind, ref", [service], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-            for (s, k, r, m) in links {
-                let minted = m.map(|m| self.sealer.open(&format!("link:{s}:{k}:{r}"), &m)).transpose()?.and_then(|j| serde_json::from_str(&j).ok());
-                out.links.push((s, LinkKind::parse(&k)?, r, minted));
+            let (mut out, mut inward) = (0, 0);
+            for (s, k, r, m) in &links {
+                let kind = LinkKind::parse(k)?;
+                let minted: Option<crate::integrations::Minted> = m.as_ref().map(|m| self.sealer.open(&format!("link:{s}:{k}:{r}"), m)).transpose()?.and_then(|j| serde_json::from_str(&j).ok());
+                if let Some(m) = minted {
+                    let (hash, sealed) = self.revocation_row(s, kind, r, &m.kept);
+                    c.execute(
+                        "INSERT INTO link_revocations (service, kind, ref, hash, sealed, since, until) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (service, kind, ref, hash) DO UPDATE SET since = excluded.since, until = excluded.until, next_at = 0",
+                        params![s, k, r, hash, sealed, now, now],
+                    )?;
+                }
+                if s == service {
+                    out += 1;
+                    named.push(format!("its link to {k} {r}"));
+                } else {
+                    inward += 1;
+                    named.push(format!("{s}'s link to it"));
+                    holders.push(s.clone());
+                }
             }
             c.execute("DELETE FROM links WHERE service = ?1 OR (kind = 'service' AND ref = ?1)", [service])?;
-            out.references = c.query("SELECT env, name FROM variables WHERE service = ? AND reference IS NOT NULL AND reference <> '' ORDER BY env, name", [service], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            for (env, n) in &out.references {
+            if out > 0 {
+                dropped.push(format!("{} to its old owner's resources", counted(out, "link")));
+            }
+            if inward > 0 {
+                dropped.push(format!("{} to it from its old owner's services", counted(inward, "link")));
+            }
+            // A rotation's old credential waited for its deployments to stop: they have.
+            c.execute("UPDATE link_revocations SET since = until, next_at = 0 WHERE service = ?", [service])?;
+            // Its environments' branches of the databases it linked: deleted by the minute's
+            // retry, unless another service's environment still uses one.
+            let branches: Vec<(String, String, String)> = c.query("SELECT kind, ref, kept FROM env_branches WHERE service = ?", [service], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            c.execute("DELETE FROM env_branches WHERE service = ?", [service])?;
+            for (k, r, kept) in &branches {
+                if c.query_row("SELECT 1 FROM env_branches WHERE kind = ? AND ref = ? AND kept = ?", params![k, r, kept], |_| Ok(())).optional()?.is_none() {
+                    c.execute("INSERT INTO orphan_branches (kind, ref, kept, at) VALUES (?, ?, ?, ?) ON CONFLICT (kind, ref, kept) DO NOTHING", params![k, r, kept, now])?;
+                }
+            }
+
+            // `roll://` references name the old project's secrets. The variables are the
+            // service's own, so both sides read their names.
+            let references: Vec<(String, String)> = c.query("SELECT env, name FROM variables WHERE service = ? AND reference IS NOT NULL AND reference <> '' ORDER BY env, name", [service], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for (env, n) in &references {
                 c.execute("DELETE FROM variables WHERE service = ? AND env = ? AND name = ?", [service, env, n])?;
             }
             c.execute("DELETE FROM variable_makers WHERE service = ?", [service])?;
+            let mut left_out: Vec<String> = references.iter().map(|(e, n)| format!("{e} variable {n} (a roll:// reference)")).collect();
+            let mut named_left = left_out.clone();
+            if !secrets.is_empty() {
+                named_left.push(format!("its old project's secrets {}", secrets.join(", ")));
+                left_out.push(format!("{} of its old project (never copied: its environments get this project's secrets once resumed)", counted(secrets.len(), "secret")));
+            }
+
+            // What deploys it from its old owner's side.
+            let mut both = |what: String| {
+                named.push(what.clone());
+                dropped.push(what);
+            };
             for (table, what) in [("git_auth", "its Git login"), ("registry_auth", "its registry login"), ("git_github", "its GitHub App connection")] {
                 if c.execute(&format!("DELETE FROM {table} WHERE service = ?"), [service])? > 0 {
-                    out.logins.push(what.to_string());
+                    both(what.to_string());
                 }
             }
-            out.hooks = c.query("SELECT name FROM environments WHERE service = ? AND hook_hash IS NOT NULL ORDER BY name", [service], |r| r.get(0))?;
+            c.execute("DELETE FROM github_events WHERE service = ?", [service])?;
+            c.execute("DELETE FROM ci_waits WHERE service = ?", [service])?;
+            let hooks: Vec<String> = c.query("SELECT name FROM environments WHERE service = ? AND hook_hash IS NOT NULL ORDER BY name", [service], |r| r.get(0))?;
             c.execute("UPDATE environments SET hook_hash = NULL WHERE service = ?", [service])?;
-            out.bypass = c.query("SELECT env FROM env_access WHERE service = ? AND bypass_hash IS NOT NULL ORDER BY env", [service], |r| r.get(0))?;
-            c.execute("UPDATE env_access SET bypass_hash = NULL WHERE service = ?", [service])?;
-            out.domains = c.query("SELECT hostname FROM domains WHERE service = ? AND kind = 'custom' ORDER BY hostname", [service], |r| r.get(0))?;
-            for host in &out.domains {
-                c.execute("UPDATE domains SET status = 'pending', token = ?, error = NULL, verified_at = NULL, created_at = ? WHERE hostname = ?", params![random(24), now, host])?;
+            for e in hooks {
+                both(format!("its {e} deploy hook"));
             }
-            let source: String = c.query_row("SELECT source FROM services WHERE id = ?", [service], |r| r.get(0))?;
-            if let Ok(Source::Repo { repo, .. }) = serde_json::from_str::<Source>(&source) {
-                c.execute("UPDATE services SET source = ? WHERE id = ?", params![to_json(&Source::Upload), service])?;
-                out.repo = Some(repo);
+            let follows: Vec<String> = c.query("SELECT name FROM environments WHERE service = ? AND follow_tag <> 0 ORDER BY name", [service], |r| r.get(0))?;
+            c.execute("UPDATE environments SET follow_tag = 0 WHERE service = ?", [service])?;
+            for e in follows {
+                both(format!("{e} following its image's tag (follow_tag)"));
             }
+            let tags: Vec<String> = c.query("SELECT env FROM env_deploy_tags WHERE service = ? ORDER BY env", [service], |r| r.get(0))?;
+            c.execute("DELETE FROM env_deploy_tags WHERE service = ?", [service])?;
+            for e in tags {
+                both(format!("{e} deploying its repository's tags"));
+            }
+
+            // Credentials its old owner knows. A private environment stays private: its row
+            // stays, with no token or password that lets anyone in.
+            let bypass: Vec<String> = c.query("SELECT env FROM env_access WHERE service = ? AND bypass_hash IS NOT NULL ORDER BY env", [service], |r| r.get(0))?;
+            for e in bypass {
+                both(format!("its {e} protection bypass token"));
+            }
+            let ways: Vec<String> = c.query(
+                "SELECT env FROM env_access WHERE service = ? AND (token_hash <> '' OR password_hash IS NOT NULL OR callers IS NOT NULL OR sso IS NOT NULL OR webhooks IS NOT NULL) ORDER BY env",
+                [service],
+                |r| r.get(0),
+            )?;
+            c.execute("UPDATE env_access SET token_hash = '', bypass_hash = NULL, password_hash = NULL, callers = NULL, sso = NULL, webhooks = NULL WHERE service = ?", [service])?;
+            for e in ways {
+                both(format!("{e} visitors' ways in (its access token, password, callers, sign-in provider and webhook URLs): it stays private until it's given new ones"));
+            }
+            let sessions = c.execute("DELETE FROM visit_sessions WHERE service = ?", [service])?;
+            c.execute("DELETE FROM visit_tickets WHERE service = ?", [service])?;
+            if sessions > 0 {
+                both(format!("{} of signed-in visitors", counted(sessions, "session")));
+            }
+            let beats: Vec<(String, String)> = c.query("SELECT name, heartbeats FROM environments WHERE service = ? AND heartbeats IS NOT NULL ORDER BY name", [service], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            c.execute("UPDATE environments SET heartbeats = NULL WHERE service = ?", [service])?;
+            for (e, j) in beats {
+                let n = serde_json::from_str::<Vec<serde_json::Value>>(&j).map_or(0, |v| v.len());
+                if n > 0 {
+                    both(format!("its {e} heartbeats ({n}: add them again for ping URLs of its own)"));
+                }
+            }
+            // The tokens in its instances' addresses: new ones, given to what starts next.
+            let configs: Vec<String> = c.query("SELECT env FROM runtime_config WHERE service = ?", [service], |r| r.get(0))?;
+            for e in &configs {
+                let token = roll_auth::credentials::new_secret("rlr_");
+                c.execute(
+                    "UPDATE runtime_config SET sealed = ?, hash = ?, previous = NULL, rotated_at = ? WHERE service = ? AND env = ?",
+                    params![self.sealer.seal(&format!("config:{service}:{e}"), &token), crate::public::token_hash(&token), now, service, e],
+                )?;
+            }
+            let traces: Vec<String> = c.query("SELECT env FROM trace_ingest WHERE service = ?", [service], |r| r.get(0))?;
+            for e in &traces {
+                let token = roll_auth::credentials::new_secret("rlr_");
+                c.execute("UPDATE trace_ingest SET sealed = ?, hash = ? WHERE service = ? AND env = ?", params![self.sealer.seal(&format!("trace:{service}:{e}"), &token), crate::public::token_hash(&token), service, e])?;
+            }
+            let made_anew = configs.len() + traces.len() + c.execute("DELETE FROM next_cache_tokens WHERE service = ?", [service])? + c.execute("DELETE FROM oidc_access WHERE service = ?", [service])?;
+            if made_anew > 0 {
+                both("the tokens in its instances' addresses (runtime config, traces, the Next.js cache, OIDC): new ones with what starts next".to_string());
+            }
+            // Hostnames it was asking for with tokens its old owner knows.
+            c.execute("DELETE FROM domain_claims WHERE service = ?", [service])?;
+
+            // Its custom domains: pending again, and proved only by the new token's TXT record
+            // (their CNAMEs still point here from before).
+            let domains: Vec<String> = c.query("SELECT hostname FROM domains WHERE service = ? AND kind = 'custom' ORDER BY hostname", [service], |r| r.get(0))?;
+            for host in &domains {
+                c.execute("UPDATE domains SET status = 'pending', token = ?, error = NULL, verified_at = NULL, created_at = ?, prove_txt = 1 WHERE hostname = ?", params![random(24), now, host])?;
+            }
+
+            let mut source: Source = json(&c.query_row("SELECT source FROM services WHERE id = ?", [service], |r| r.get::<_, String>(0))?)?;
+            if let Source::Repo { repo, .. } = &source {
+                named.push(format!("its source, the roll code repo {repo} (it deploys with roll up until it's given one)"));
+                dropped.push("its source, a roll code repo of its old owner's (it deploys with roll up until it's given one)".to_string());
+                source = Source::Upload;
+                c.execute("UPDATE services SET source = ? WHERE id = ?", params![to_json(&source), service])?;
+            }
+
+            // Stopped where it lands: every environment paused, and no pause schedule's mark
+            // left that would resume one. Its new owner resumes each.
+            c.execute("UPDATE environments SET paused = 1 WHERE service = ?", [service])?;
+            for e in &own_envs {
+                c.execute("DELETE FROM state WHERE key = ?", [format!("sched-paused:{service}/{e}")])?;
+            }
+
+            end_incidents_in(c, from, service, now)?;
             move_in(c, service, from, to, name)?;
-            Ok(out)
+
+            let answer = serde_json::json!({ "id": service, "project": to, "transfer": id, "dropped": dropped, "left_out": left_out, "domains": domains, "paused": own_envs, "source": source });
+            c.execute("UPDATE service_transfers SET result = ? WHERE id = ?", params![answer.to_string(), id])?;
+            // Both sides' trails, with the move: the old project's, and the service's.
+            insert_event(c, now, "audit.service.transferred_out", "", "", None, &serde_json::json!({ "transfer": id, "service": service, "from": from, "to": to, "project": from, "dropped": named, "left_out": named_left, "actor": by }))?;
+            insert_event(c, now, "audit.service.transferred", service, "", None, &serde_json::json!({ "transfer": id, "service": service, "from": from, "to": to, "dropped": dropped, "left_out": left_out, "paused": own_envs, "actor": by }))?;
+            Ok(Accepted { answer, holders })
         })
+    }
+
+    /// An accepted transfer's answer, as its write kept it.
+    pub fn transfer_result(&self, id: &str) -> Result<Option<serde_json::Value>> {
+        let kept: Option<Option<String>> = self.db.query_row("SELECT result FROM service_transfers WHERE id = ?", [id], |r| r.get(0)).optional()?;
+        Ok(kept.flatten().and_then(|j| serde_json::from_str(&j).ok()))
+    }
+
+    /// A service's accepted transfers whose after-steps are still to finish.
+    pub fn unsettled_transfers(&self, service: &str) -> Result<Vec<Transfer>> {
+        let now = self.now()?;
+        Ok(self.db.query(&format!("SELECT {TRANSFER_COLS} FROM service_transfers WHERE service = ? AND state = 'accepted' AND settled_at IS NULL"), [service], |r| transfer_row(r, now))?)
+    }
+
+    /// What ran before an accepted transfer was stopped and removed.
+    pub fn transfer_stopped(&self, id: &str) -> Result<()> {
+        let now = self.now()?;
+        self.db.execute("UPDATE service_transfers SET stopped_at = COALESCE(stopped_at, ?) WHERE id = ? AND state = 'accepted'", params![now, id])?;
+        Ok(())
+    }
+
+    /// An accepted transfer's after-steps are done: whether this call marked it.
+    pub fn settle_transfer(&self, id: &str) -> Result<bool> {
+        let now = self.now()?;
+        Ok(self.db.execute("UPDATE service_transfers SET settled_at = ? WHERE id = ? AND state = 'accepted' AND settled_at IS NULL", params![now, id])? == 1)
     }
 
     /// An environment's hold lifted only while it's `deployment`'s (one roll set, nobody's since).
@@ -3476,6 +3700,12 @@ impl Store {
         Ok(())
     }
 
+    /// The service's custom domains that only their token's TXT record proves (they went pending
+    /// with a transfer, [`Store::accept_transfer`]), until each is verified.
+    pub fn domains_proving_txt(&self, service: &str) -> Result<Vec<String>> {
+        Ok(self.db.query("SELECT hostname FROM domains WHERE service = ? AND prove_txt <> 0", [service], |r| r.get(0))?)
+    }
+
     pub fn domain_owner(&self, host: &str) -> Result<Option<(String, String, Domain)>> {
         Ok(self.db.query_row(&format!("SELECT {DOMAIN_COLS} FROM domains WHERE hostname = ?"), [host], domain_row).optional()?)
     }
@@ -3773,6 +4003,9 @@ impl Store {
         Ok(self.db.write(|c| {
             let was: Option<(String, String, String)> = c.query_row("SELECT service, env, status FROM domains WHERE hostname = ?", [host], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
             c.execute("UPDATE domains SET status = ?, error = ?, verified_at = COALESCE(verified_at, ?) WHERE hostname = ?", params![status.as_str(), error, verified, host])?;
+            if status == DomainStatus::Active {
+                c.execute("UPDATE domains SET prove_txt = 0 WHERE hostname = ?", [host])?;
+            }
             if let Some((svc, env, before)) = was
                 && status == DomainStatus::Active
                 && before != DomainStatus::Active.as_str()

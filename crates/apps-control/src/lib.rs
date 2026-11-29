@@ -316,6 +316,8 @@ pub struct Apps {
     pushers: push::Pushers,
     /// Who may still open a project's environments ([`Apps::set_visitors`]).
     pub(crate) visitors: std::sync::OnceLock<Arc<dyn integrations::Visitors>>,
+    /// The tokens that name a service by its id ([`Apps::set_service_grants`]).
+    pub(crate) service_grants: std::sync::OnceLock<Arc<dyn integrations::ServiceGrants>>,
     /// Where visitors a provider vouches for start signing in (`access.sso`); none: not here.
     pub(crate) visitor_sign_in: std::sync::OnceLock<Arc<dyn integrations::VisitorSignIn>>,
     /// Log drains whose batch came back (the drainer sends the next).
@@ -727,6 +729,7 @@ impl Apps {
             explain_failed: Mutex::new(HashMap::new()),
             pushers: push::Pushers::default(),
             visitors: std::sync::OnceLock::new(),
+            service_grants: std::sync::OnceLock::new(),
             visitor_sign_in: std::sync::OnceLock::new(),
             drain_done: Arc::new(Mutex::new(Vec::new())),
             drains_dirty: Mutex::new(Default::default()),
@@ -4173,12 +4176,16 @@ impl Apps {
         let (sid, e) = (service.to_string(), env.to_string());
         let row = self.db(move |s| s.environment(&sid, &e)).await?;
         let (sid, e) = (service.to_string(), env.to_string());
-        let mut custom = self.db(move |s| s.domains(&sid, &e)).await?;
+        let (mut custom, proving) = self.db(move |s| Ok((s.domains(&sid, &e)?, s.domains_proving_txt(&sid)?))).await?;
         let target = self.target(&row.slug);
         let issues = self.deps.tls.issues();
         for d in &mut custom {
             d.target = target.clone();
             d.record = self.record(&d.hostname);
+            // Pending since its service came from another owner: its TXT record too.
+            if proving.contains(&d.hostname) && d.record == "cname" {
+                d.record = "both";
+            }
             if !issues {
                 (d.tls, d.tls_error) = (TlsStatus::None, None);
             }
@@ -4269,13 +4276,18 @@ impl Apps {
         let Some((_, _, mut d)) = found.filter(|(s, e, _)| s == service && e == env) else {
             return Err(Error::NotFound(format!("{h} isn't a domain of {service} in {env}")));
         };
+        let svc_id = service.to_string();
         let target = self.target(&row.slug);
         let cnames = self.deps.resolver.cname(&h).await;
         let cname_ok = cnames.contains(&target);
         let challenge = crate::model::challenge_name(&h);
         let txts = self.deps.resolver.txt(&challenge).await;
         let txt_ok = txts.contains(&d.token);
-        let shared = self.cfg.cname_target.is_some();
+        // A domain that came with its service from another owner is proved by its new token's
+        // TXT record alone, as on a shared target: its CNAME still points here from before, and
+        // whoever holds its DNS hasn't said yes to the new owner.
+        let proving = self.db(move |s| s.domains_proving_txt(&svc_id)).await?.contains(&h);
+        let shared = self.cfg.cname_target.is_some() || proving;
         let (status, error) = if txt_ok || (cname_ok && !shared) {
             (DomainStatus::Active, None)
         } else {
@@ -4300,6 +4312,9 @@ impl Apps {
         d.error = error;
         d.target = target;
         d.record = self.record(&d.hostname);
+        if proving && status != DomainStatus::Active && d.record == "cname" {
+            d.record = "both";
+        }
         Ok(d)
     }
 
@@ -4808,6 +4823,12 @@ impl Apps {
         let _ = self.pushes.set(pushes);
     }
 
+    /// The tokens that name a service by its id (roll-access): what holds a transfer to another
+    /// owner, and what's revoked as one lands. Set once.
+    pub fn set_service_grants(&self, g: Arc<dyn integrations::ServiceGrants>) {
+        let _ = self.service_grants.set(g);
+    }
+
     /// Who may still open a project's environments (roll-accounts). Set once.
     pub fn set_visitors(&self, v: Arc<dyn integrations::Visitors>) {
         let _ = self.visitors.set(v);
@@ -4972,6 +4993,15 @@ impl Apps {
     /// Pause or resume an environment (`PUT … {paused}`, its pause schedule): at once on its
     /// owner, what runs stops; resumed, the next tick starts what it wants again.
     pub(crate) async fn set_env_paused(self: &Arc<Self>, service: &str, env: &str, on: bool) -> Result<()> {
+        // Resumed after it came from another owner: what its accept left to do is done first.
+        if !on {
+            self.settle_transfers(service).await;
+            // Still not stopped (the store away): nothing of it starts beside what ran before.
+            let sid = service.to_string();
+            if self.db(move |s| s.unsettled_transfers(&sid)).await?.iter().any(|t| !t.stopped) {
+                return Err(Error::Unavailable("its transfer from another owner is still being finished; try again in a moment".into()));
+            }
+        }
         let (sid, e) = (service.to_string(), env.to_string());
         self.db(move |s| s.set_paused(&sid, &e, on)).await?;
         // Resumed: its secrets are watched again (a watch ends itself while it's paused).
@@ -4979,8 +5009,19 @@ impl Apps {
             self.watch_secrets_of(service).await;
         }
         // At once on its owner: what runs stops, and the next tick keeps no floor; resumed,
-        // the next tick (or request) starts what it wants again.
-        let live = self.live(service, env);
+        // the next tick (or request) starts what it wants again. Resumed with nothing loaded
+        // (a service that came from another owner lands paused, torn down), its live deployment
+        // is loaded now, with its project's variables as they are.
+        let live = match on {
+            true => self.live(service, env),
+            false => match self.load_live(service, env).await {
+                Ok(l) => l,
+                Err(e) => {
+                    self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System).line(format!("resumed, but its live deployment didn't load ({e}): deploy it again"));
+                    self.live(service, env)
+                }
+            },
+        };
         live.set_paused(on);
         if on {
             live.sleep().await;

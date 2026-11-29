@@ -1,8 +1,16 @@
 import { useEffect, useState } from "react";
-import { appsApi, type Transfer, type TransferAccepted } from "@/lib/apps-api";
+import { appsApi, type Source, type Transfer, type TransferAccepted } from "@/lib/apps-api";
 import { loadWorkspace } from "@/lib/workspace-store";
 import { btn, input, Panel } from "../ui";
 import { until, type Runner } from "./shared";
+
+/** Where a service's code comes from, in a few words. */
+function sourceText(s: Source): string {
+  if (s.kind === "image") return `the image ${s.image}`;
+  if (s.kind === "git") return `the Git repository ${s.url}`;
+  if (s.kind === "repo") return "a roll code repo of its owner's (it stays behind: deploy it with roll up)";
+  return "uploads (roll up)";
+}
 
 /** Offering a service to another owner's project (Heroku's `apps:transfer`): the id of their
  *  project, then the offer waits a week for its admin; a pending one can be cancelled. */
@@ -30,7 +38,9 @@ export function TransferOffer({ service, runner }: { service: string; runner: Ru
     );
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line p-5">
-      <p className="text-[13px] text-muted">Transfer it to another owner: their project's admin accepts it; links, roll:// references and logins stay behind.</p>
+      <p className="text-[13px] text-muted">
+        Transfer it to another owner: their project's admin accepts it. Links, roll:// references, logins and every token of its own stay behind, and it arrives stopped.
+      </p>
       <span className="flex gap-2">
         <input value={to} onChange={(e) => setTo(e.target.value.trim())} placeholder="prj_…" aria-label="Their project's id" className={`${input} w-48 font-mono text-[12px]`} />
         <button type="button" className={btn} disabled={!to || runner.busy !== null} onClick={() => void runner.run("transfer", () => appsApi.offerTransfer(service, to).then(load))}>
@@ -41,8 +51,9 @@ export function TransferOffer({ service, runner }: { service: string; runner: Ru
   );
 }
 
-/** Services offered to a project by other owners, accepted or declined here. Shown only while
- *  there are some, or right after one was accepted (what it dropped). */
+/** Services offered to a project by other owners, accepted or declined here: each says who
+ *  offers it, what code it is and what it would get from this project. Shown only while there
+ *  are some, or right after one was accepted (what it dropped, and that it's stopped). */
 export function TransfersPanel({ project, projectName, runner }: { project: string; projectName: string; runner: Runner }) {
   const [incoming, setIncoming] = useState<Transfer[]>([]);
   const [done, setDone] = useState<TransferAccepted | null>(null);
@@ -69,8 +80,15 @@ export function TransfersPanel({ project, projectName, runner }: { project: stri
             <div className="min-w-0">
               <div className="truncate font-mono text-[13px] text-fg">{t.service_name}</div>
               <div className="text-[12px] text-subtle">
-                from <span className="font-mono">{t.from_project}</span>, expires {until(t.expires_at)}
+                offered by <span className="font-mono">{t.by ?? "its owner"}</span> from <span className="font-mono">{t.from_project}</span>, expires {until(t.expires_at)}
               </div>
+              {t.offered && (
+                <p className="mt-1 max-w-prose text-[12px] text-muted">
+                  It runs {sourceText(t.offered.source)}: code you didn't write. Accepting moves it here stopped. Once you resume{" "}
+                  {t.offered.environments.length ? <span className="font-mono">{t.offered.environments.join(", ")}</span> : "an environment"}, that code gets {projectName}'s secrets for
+                  the environment, runs on its network and is billed to it.
+                </p>
+              )}
             </div>
             <div className="flex gap-2">
               <button type="button" className={btn} disabled={runner.busy !== null} onClick={() => void accept(t)}>
@@ -85,14 +103,17 @@ export function TransfersPanel({ project, projectName, runner }: { project: stri
       </ul>
       {done && (
         <div className="space-y-1 border-t border-line px-5 py-4 text-[13px] text-muted">
-          <p className="text-fg">{done.id} is {projectName}'s now.</p>
+          <p className="text-fg">
+            {done.id} is {projectName}'s now, stopped{done.paused.length > 0 && <> ({done.paused.join(", ")} paused)</>}. It deploys from {sourceText(done.source)}. Resume an environment
+            once you trust what it runs: it starts with {projectName}'s secrets.
+          </p>
           {done.dropped.map((d) => (
             <p key={d}>Dropped {d}.</p>
           ))}
           {done.left_out.map((d) => (
             <p key={d}>Left out {d}.</p>
           ))}
-          {done.domains.length > 0 && <p>Verify again: {done.domains.join(", ")}.</p>}
+          {done.domains.length > 0 && <p>Prove again with their new TXT records: {done.domains.join(", ")}.</p>}
         </div>
       )}
     </Panel>

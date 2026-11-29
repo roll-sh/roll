@@ -2428,8 +2428,8 @@ in the old project), `roll://` references in its variables or Git login (the old
 secrets), a private network and running sandboxes (on the old project's network), and routes in
 the target project to a service of its name. Its environments' project secrets are named next: they
 become the target project's of those names (or none), so the move goes ahead only with `{"secrets":
-"switch"}`. An incident its checks opened ends on the old project's status page. Then, in one write
-(links checked again there), what it used so far stays the old project's month (as when a service
+"switch"}`. Then, in one write (links checked again there), an incident its checks opened ends on
+the old project's status page, what it used so far stays the old project's month (as when a service
 is deleted, so moving never brings a spend down), it joins the new one, and its previews' hostnames
 move to the target's preview domain (a label taken there is a 409); its canvas card and its home go
 with it. Every live environment then redeploys its live deployment onto the new project's network
@@ -2440,29 +2440,71 @@ apps in the target project for a scoped token or a person's session (a rule on t
 alone would match it anywhere); another owner's project is a 403.
 `api.rs::a_service_moves_to_another_project`.
 
-
 ### Moving to another owner
 
 `POST …/services/{id}/transfer {project}` (`roll apps transfer offer -s api --to prj_…`,
 `apps_offer_transfer`; Heroku's `apps:transfer`, Vercel's and Railway's transfers) offers a service
-to a project of another owner: a pending transfer for 7 days, refused while routes either way, a
-private network or running sandboxes hold it (each named). The target project's admin accepts it
-(`POST /v1/apps/transfers/{tid}/accept`, `roll apps transfer accept`, or the project's settings in the
-dashboard; rolld's gate reads the target project from the transfer, so a rule on the service, its old
-owner's, never reaches it; no MCP tool: taking a service in gives it this project's secrets of its
-names, its network and its bill, a person's call). Accepting checks everything again (still pending,
-the service still in the offered project), then one write claims the transfer, pending to accepted,
-so it happens once, and moves the service as a move does. What was its old owner's is dropped there
-and named in the answer's `dropped`: links either way (their own credentials revoked after),
-logins (Git, registry, roll's GitHub App), deploy hooks, protection bypass tokens, and a roll code
-repo as its source (it's an upload service until it's given one). `roll://` references and the old
-project's secrets are `left_out`, never copied across owners: it gets the new project's secrets of
-those names, or none. Its custom domains go with it pending again under new tokens, so the new owner
-verifies them. Live environments redeploy on the new project's network and rules. It's audited on
-both sides (`service.transferred_out` in the old project's trail, `service.transferred` on the
-service), and `GET /v1/apps/projects/{project}/transfers` lists a project's transfers both ways.
+to a project of another owner: a pending transfer for 7 days. The offer checks its own side only,
+and is refused, each named, while it has routes to or from its project's other services, a private
+network, running sandboxes, open preview environments (they're their pull requests', in its old
+owner's repo), or tokens that name it by its id. Such a token's rule matches the service in
+whatever project it's in, so it would still reach it at its new owner's: its owner revokes it, or
+narrows it to the project, first. What would hold it in the target project (a route there to a
+service of its name, a service of its name) isn't the offerer's to read: the accept checks it.
+
+The target project's admin accepts it (`POST /v1/apps/transfers/{tid}/accept`, `roll apps transfer
+accept`, or the project's settings in the dashboard, which say who offers it, what code it runs and
+what it would get from the project; no MCP tool: taking a service in is a person's call). rolld's
+gate reads the target project from the transfer, so a rule on the service, its old owner's, never
+reaches the accept. Accepting checks both sides again (what holds it on its old owner's side is
+only counted there, and tokens that name it by id too), then one write claims the transfer, pending
+to accepted, so it happens once, and in that same write:
+
+- **It moves**, as a move does: `services.project` is the new project, which is what rolld's gate
+  reads for every apps route (never a canvas card), so its old project's tokens and members lose it
+  as its new one's gain it. An incident its checks opened ends on the old project's status page.
+- **It lands stopped.** Every environment is paused, and nothing of a pause schedule resumes it.
+  Its code is someone else's: none of it runs with the new project's secrets, on its network or on
+  its bill until its new owner resumes an environment (`roll apps env -e production --resume`,
+  `PUT … {paused: false}`), which loads its live deployment with the project's variables as they
+  are then. A paused environment deploys nothing, from a push, a hook, a tag or a person.
+- **What was its old owner's is dropped**: links either way (their own credentials go to the
+  revocation queue, their branches to the branch cleanup, both retried until done), `roll://`
+  references, logins (Git, registry, roll's GitHub App), deploy hooks, the image tag it followed
+  (`follow_tag`) and the repository tags it deployed, and a roll code repo as its source (it's an
+  upload service until it's given one). A Git URL or an image stays its source, and the answer's
+  `source` says which.
+- **Every credential its old owner knows goes or is made anew**: protection bypass tokens, each
+  private environment's access token, password, callers, sign-in provider and webhook URLs (the
+  environment stays private, with no way in until it's given new ones), visitors' sessions,
+  heartbeats (their ping tokens were shown once, to its old owner: add them again), and the tokens
+  in its instances' addresses (runtime config, traces, the Next.js cache, OIDC).
+- **Its custom domains go pending** under new tokens. Their CNAMEs still point at it from before,
+  so a CNAME proves nothing here: each is active again only once its new token's TXT record
+  (`_roll-challenge.<host>`) is in DNS, put there by whoever holds the name.
+
+Then, before it answers, what follows the write: the instances that ran before the accept are
+stopped and removed, with the old project's secrets they held; a token made to name it by id after
+the accept looked is revoked; its card and home go to the new project's canvas. Each step can run
+again, and the transfer is settled only once all are done: an accept that failed part-way answers
+an error, and accepting again finishes and answers what the first would have. The service's owner
+node finishes it too when it resumes the service after a crash, and resuming an environment
+finishes it first (a 503 while what ran before still isn't stopped). What ran before is stopped
+once: what its new owner starts later isn't touched by a later finish.
+
+The answer names nothing of the old owner's: `dropped` counts its links and names what was the
+service's own, `left_out` names the `roll://` variables (the service's own names) and counts the
+old project's secrets (never copied across owners: its environments get the new project's),
+`domains` are the ones to prove again, `paused` its environments. Names stay on the old side:
+`service.transferred_out` in the old project's trail has them, `service.transferred` on the
+service (its new owner's from here) hasn't. Both are written in the accept's write.
+
+Its variables, environments, deployments and their images, volumes, backups, stored logs, form
+submissions and audit history move along with it: offer a service only with data its new owner
+may read. `GET /v1/apps/projects/{project}/transfers` lists a project's transfers both ways.
 Either side cancels a pending one (`…/cancel`: the offerer, or the target declining). The flow is
 `a_service_is_transferred_to_another_owner_who_accepts_it`.
+
 ## Duplicating a service
 
 Settings → Duplicate (Railway's; `roll apps duplicate <name>`) makes a new service in the project, beside the original on the

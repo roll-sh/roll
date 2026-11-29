@@ -12,14 +12,17 @@
 //! Moving one to another owner's project (Heroku's `apps:transfer`, Vercel's and Railway's
 //! transfers; README, "Moving to another owner") takes the receiving side's consent: `POST
 //! …/services/{id}/transfer {project}` offers it for a week, `POST /v1/apps/transfers/{tid}/accept`
-//! (admin on apps in the target project) moves it, either side cancels. Accepting checks again
-//! what an offer checked, then claims the transfer and moves the service in one write; links
-//! either way and `roll://` references are dropped there, not refused, and named, its project
-//! secrets are named and never copied, and its custom domains go back to pending for the new owner
-//! to verify again.
+//! (admin on apps in the target project) moves it, either side cancels. An offer checks the old
+//! owner's side only (the target's isn't the offerer's to read); accepting checks both, then
+//! claims the transfer and moves the service in one write ([`crate::store::Store::accept_transfer`]):
+//! what tied it to its old owner and every credential they know goes there, and it lands paused,
+//! so none of its code runs with the new project's secrets until its new owner resumes it. What
+//! follows the write (its instances stopped, tokens that name it revoked, its canvas card) can
+//! run again ([`Apps::settle_transfer`]): a repeated accept or its owner's next resume finishes
+//! what a crash left.
 
 use crate::model::LinkKind;
-use crate::store::{ServiceRow, Transfer};
+use crate::store::{Accept, Offered, ServiceRow, Transfer};
 use crate::{Apps, Error, Result};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -28,9 +31,10 @@ use std::sync::Arc;
 pub const TRANSFER_DAYS: i64 = 7;
 
 impl Apps {
-    /// What keeps `service` in its project: each named, or none. `transfer`: to another owner,
-    /// where links and `roll://` references are dropped rather than refused.
-    async fn move_blockers(self: &Arc<Self>, service: &ServiceRow, target: &str, transfer: bool) -> Result<Vec<String>> {
+    /// What keeps `service` in its project, each named: on its own side (`own`), and in the
+    /// `target` project when one is given (`there`). `transfer`: to another owner, where links
+    /// and `roll://` references are dropped rather than refused, and open previews hold it.
+    async fn move_blockers(self: &Arc<Self>, service: &ServiceRow, target: Option<&str>, transfer: bool) -> Result<Holds> {
         let (sid, project) = (service.id.clone(), service.project.clone());
         let (own_links, others, envs) = self.db(move |s| Ok((s.links(&sid)?, s.services(Some(&project))?, s.environments(&sid)?))).await?;
         let mut why = Vec::new();
@@ -46,6 +50,11 @@ impl Apps {
             if oenvs.iter().any(|e| e.routes.iter().any(|r| r.service == service.name)) {
                 why.push(format!("{}'s route to it", o.name));
             }
+        }
+        // A preview's environment is its pull request's, in its old owner's repo: it doesn't travel.
+        let previews = envs.iter().filter(|e| e.ephemeral).count();
+        if transfer && previews > 0 {
+            why.push(format!("{previews} open preview environment{} (close them first)", if previews == 1 { "" } else { "s" }));
         }
         for e in &envs {
             if !e.routes.is_empty() {
@@ -69,20 +78,30 @@ impl Apps {
             why.push("its Git login's roll:// secret".into());
         }
         // Routes in the target project that name a service of its name would start sending to it.
-        let (t, n) = (target.to_string(), service.name.clone());
-        let routed: Vec<String> = self
-            .db(move |s| {
-                let mut out = Vec::new();
-                for o in s.services(Some(&t))? {
-                    if s.environments(&o.id)?.iter().any(|e| e.routes.iter().any(|r| r.service == n)) {
-                        out.push(o.name);
+        let mut there = Vec::new();
+        if let Some(target) = target {
+            let (t, n) = (target.to_string(), service.name.clone());
+            let routed: Vec<String> = self
+                .db(move |s| {
+                    let mut out = Vec::new();
+                    for o in s.services(Some(&t))? {
+                        if s.environments(&o.id)?.iter().any(|e| e.routes.iter().any(|r| r.service == n)) {
+                            out.push(o.name);
+                        }
                     }
-                }
-                Ok(out)
-            })
-            .await?;
-        why.extend(routed.into_iter().map(|o| format!("{o}'s route there to a service named {}", service.name)));
-        Ok(why)
+                    Ok(out)
+                })
+                .await?;
+            there.extend(routed.into_iter().map(|o| format!("{o}'s route there to a service named {}", service.name)));
+        }
+        Ok(Holds { own: why, there })
+    }
+
+    /// The live tokens that name `service` by its id ([`crate::integrations::ServiceGrants`]).
+    async fn tokens_naming(self: &Arc<Self>, service: &str) -> Result<Vec<String>> {
+        let Some(g) = self.service_grants.get().cloned() else { return Ok(Vec::new()) };
+        let sid = service.to_string();
+        tokio::task::spawn_blocking(move || g.naming(&sid)).await.map_err(|e| Error::Internal(e.to_string()))?.map_err(|e| Error::Internal(format!("reading the tokens that name it: {e}")))
     }
 
     /// The service's project and `target`, as the workspace has them.
@@ -114,36 +133,34 @@ impl Apps {
         secrets
     }
 
-    /// An incident its checks opened ends on the old project's status page.
-    async fn end_incidents(self: &Arc<Self>, svc: &ServiceRow, envs: &[crate::store::EnvRow]) {
-        for e in envs {
-            for c in &e.checks {
-                if self.check_states_of(&svc.id, &e.name, std::slice::from_ref(c)).first().is_some_and(|st| st.up == Some(false)) {
-                    self.status_incident(&svc.id, crate::status_page::check_key(&svc.id, &e.name, &c.name), false).await;
-                }
-            }
-        }
-    }
-
-    /// After the move's write: its card and home go to `target` (`away`: off the old owner's
-    /// canvas too), and each live environment redeploys onto the new project's network and rules,
-    /// its live deployment again, never holding later pushes (the old project's networks go when
-    /// nothing runs on them, by the network sweep, never under instances still serving).
-    async fn settle_move(self: &Arc<Self>, ws: &roll_workspace::Workspace, svc: &ServiceRow, envs: &[crate::store::EnvRow], target: &str, away: bool) -> (Vec<Value>, Vec<Value>) {
+    /// Its card and its home go from project `from` to `target` (`away`: off the old owner's
+    /// canvas too). Safe to run again: a card already there stays where it is.
+    fn move_card(ws: &roll_workspace::Workspace, service: &str, from: &str, target: &str, away: bool) -> std::result::Result<(), roll_workspace::Error> {
+        let card = |p: &str| ws.get(roll_workspace::Scope::All, p).ok().and_then(|p| p.resources.into_iter().find(|r| r.kind == roll_workspace::Kind::Service && r.r#ref == service));
         // Where it was on the old canvas.
-        let at = ws.get(roll_workspace::Scope::All, &svc.project).ok().and_then(|p| p.resources.into_iter().find(|r| r.kind == roll_workspace::Kind::Service && r.r#ref == svc.id)).map_or((0.0, 0.0), |r| (r.x, r.y));
-        if let Err(e) = ws.place(roll_workspace::Scope::All, target, roll_workspace::Kind::Service, &svc.id, at.0, at.1) {
-            tracing::warn!(service = %svc.id, error = %e, "apps: a moved service's canvas card didn't move");
+        let at = card(from).map_or((0.0, 0.0), |r| (r.x, r.y));
+        if card(target).is_none() {
+            ws.place(roll_workspace::Scope::All, target, roll_workspace::Kind::Service, service, at.0, at.1)?;
         }
-        if away && let Err(e) = ws.remove(roll_workspace::Scope::All, &svc.project, roll_workspace::Kind::Service, &svc.id) {
-            tracing::debug!(service = %svc.id, error = %e, "apps: a transferred service had no card on its old canvas");
+        if away && card(from).is_some() {
+            ws.remove(roll_workspace::Scope::All, from, roll_workspace::Kind::Service, service)?;
         }
         // What it was made through is the project it's in now.
-        if roll_auth::roles::decisions::HOMES
-            && let Err(e) = ws.set_home(&roll_workspace::Actor::operator(), target, roll_workspace::Kind::Service, &svc.id, false)
-        {
-            tracing::warn!(service = %svc.id, error = %e, "apps: a moved service's home didn't move");
+        if roll_auth::roles::decisions::HOMES {
+            ws.set_home(&roll_workspace::Actor::operator(), target, roll_workspace::Kind::Service, service, false)?;
         }
+        Ok(())
+    }
+
+    /// After a move's write: its card and home go to `target`, and each live environment
+    /// redeploys onto the new project's network and rules, its live deployment again, never
+    /// holding later pushes (the old project's networks go when nothing runs on them, by the
+    /// network sweep, never under instances still serving).
+    async fn settle_move(self: &Arc<Self>, ws: &roll_workspace::Workspace, svc: &ServiceRow, envs: &[crate::store::EnvRow], target: &str) -> (Vec<Value>, Vec<Value>) {
+        if let Err(e) = Self::move_card(ws, &svc.id, &svc.project, target, false) {
+            tracing::warn!(service = %svc.id, error = %e, "apps: a moved service's canvas card or home didn't move");
+        }
+        self.status_cache.forget();
         self.changed(&svc.id);
         let mut redeployed = Vec::new();
         let mut failed = Vec::new();
@@ -178,7 +195,8 @@ impl Apps {
         if !Self::admin_there(grants, &target) {
             return Err(Error::Forbidden(format!("moving it needs admin on apps in {}", to.name)));
         }
-        let blockers = self.move_blockers(&svc, &target, false).await?;
+        let holds = self.move_blockers(&svc, Some(&target), false).await?;
+        let blockers: Vec<String> = holds.own.into_iter().chain(holds.there).collect();
         if !blockers.is_empty() {
             return Err(Error::Conflict(format!("{} can't move while it has {}: remove them, move it, then set them up in {}", svc.name, blockers.join("; "), to.name)));
         }
@@ -195,16 +213,17 @@ impl Apps {
                 to.name
             )));
         }
-        self.end_incidents(&svc, &envs).await;
         let (sid, old, new, name) = (svc.id.clone(), svc.project.clone(), target.clone(), svc.name.clone());
         self.db(move |s| s.move_service(&sid, &old, &new, &name)).await?;
-        let (redeployed, failed) = self.settle_move(&ws, &svc, &envs, &target, false).await;
+        let (redeployed, failed) = self.settle_move(&ws, &svc, &envs, &target).await;
         self.audit("service.moved", &svc.id, "", actor, json!({ "from": svc.project, "to": target })).await;
         Ok(json!({ "id": svc.id, "project": target, "redeployed": redeployed, "failed": failed }))
     }
 
     /// `POST /v1/apps/services/{id}/transfer {project}`: offer it to a project of another owner,
-    /// for [`TRANSFER_DAYS`]. What would hold it at the accept holds it here first, named.
+    /// for [`TRANSFER_DAYS`]. What holds it on its own side holds it here, named: the offerer
+    /// may read that. What would hold it in the target project is the accept's to check, for
+    /// someone who may read that project.
     pub async fn offer_transfer(self: &Arc<Self>, id: &str, body: Value, actor: Option<String>) -> Result<Transfer> {
         let target = body["project"].as_str().filter(|p| !p.is_empty()).ok_or_else(|| Error::BadRequest("project is the project to offer it to".into()))?.to_string();
         let sid = id.to_string();
@@ -213,7 +232,12 @@ impl Apps {
         if from.owner == to.owner {
             return Err(Error::Conflict(format!("{} has the same owner as {}: move it instead (POST …/move)", to.name, from.name)));
         }
-        let blockers = self.move_blockers(&svc, &target, true).await?;
+        let mut blockers = self.move_blockers(&svc, None, true).await?.own;
+        // A rule on its id matches it in any project: such a token would go with it.
+        let tokens = self.tokens_naming(&svc.id).await?;
+        if !tokens.is_empty() {
+            blockers.push(format!("tokens that name it by its id, which would still reach it there ({}): revoke them, or narrow them to this project", tokens.join(", ")));
+        }
         if !blockers.is_empty() {
             return Err(Error::Conflict(format!("{} can't be offered while it has {}: remove them first", svc.name, blockers.join("; "))));
         }
@@ -230,6 +254,9 @@ impl Apps {
             state: "pending".into(),
             decided_by: None,
             decided_at: None,
+            settling: false,
+            stopped: false,
+            offered: None,
         };
         let row = t.clone();
         self.db(move |s| s.offer_transfer(&row)).await?;
@@ -237,14 +264,22 @@ impl Apps {
         Ok(t)
     }
 
-    /// `GET …/services/{id}/transfers` (`service`), or a project's either way (`project`).
+    /// `GET …/services/{id}/transfers` (`service`), or a project's either way (`project`). A
+    /// pending one says what it offers ([`Offered`]): whoever decides on it reads where its code
+    /// comes from and which environments would get their project's secrets.
     pub async fn transfers(self: &Arc<Self>, service: Option<&str>, project: Option<&str>) -> Result<Vec<Transfer>> {
         let (s, p) = (service.map(str::to_string), project.map(str::to_string));
         self.db(move |st| {
             if let Some(s) = &s {
                 st.service(s)?;
             }
-            st.transfers(s.as_deref(), p.as_deref())
+            let mut all = st.transfers(s.as_deref(), p.as_deref())?;
+            for t in all.iter_mut().filter(|t| t.state == "pending") {
+                if let Ok(svc) = st.service(&t.service) {
+                    t.offered = Some(Offered { source: svc.source, environments: st.environments(&t.service)?.into_iter().map(|e| e.name).collect() });
+                }
+            }
+            Ok(all)
         })
         .await
     }
@@ -260,16 +295,23 @@ impl Apps {
     /// `POST /v1/apps/transfers/{tid}/accept`, on the service's owner. `grants`: a scoped token's
     /// and a person's session's, each of which must allow admin on apps in the project it's
     /// offered to (rolld's gate checks it by the transfer too; a rule on the service alone, its
-    /// old owner's, never reaches it). Everything the offer checked is checked again; then one
-    /// write claims it and moves the service ([`crate::store::Store::accept_transfer`]).
+    /// old owner's, never reaches it). Both sides are checked; then one write claims it, moves
+    /// the service and pauses it ([`crate::store::Store::accept_transfer`]), and what follows is
+    /// [`Apps::settle_transfer`], before the answer. One accepted whose after-steps didn't
+    /// finish is finished by accepting it again, and answers what it answered.
     pub async fn accept_transfer(self: &Arc<Self>, tid: &str, grants: [Option<&roll_auth::Grant>; 2], actor: Option<String>) -> Result<Value> {
         let t = tid.to_string();
         let t = self.db(move |s| s.transfer(&t)).await?;
-        if t.state != "pending" {
-            return Err(Error::Conflict(format!("that transfer is {}", t.state)));
-        }
         if !Self::admin_there(grants, &t.to_project) {
             return Err(Error::Forbidden("accepting it needs admin on apps in the project it's offered to".into()));
+        }
+        if t.settling {
+            self.settle_transfer(&t).await?;
+            let id = t.id.clone();
+            return Ok(self.db(move |s| s.transfer_result(&id)).await?.unwrap_or_else(|| json!({ "id": t.service, "project": t.to_project, "transfer": t.id })));
+        }
+        if t.state != "pending" {
+            return Err(Error::Conflict(format!("that transfer is {}", t.state)));
         }
         let sid = t.service.clone();
         let svc = match self.db(move |s| s.service(&sid)).await {
@@ -279,55 +321,132 @@ impl Apps {
         if svc.project != t.from_project {
             return Err(Error::Conflict(format!("{} moved since it was offered", svc.name)));
         }
-        let (ws, from, to) = self.both_projects(&svc, &t.to_project)?;
+        let (_, from, to) = self.both_projects(&svc, &t.to_project)?;
         if from.owner == to.owner {
             return Err(Error::Conflict(format!("{} has the same owner as {} now: move it instead", to.name, from.name)));
         }
-        let blockers = self.move_blockers(&svc, &t.to_project, true).await?;
+        // What holds it in this project is said; what holds it on its old owner's side is theirs
+        // to read, so it's counted here and named when they offer it again.
+        let holds = self.move_blockers(&svc, Some(&t.to_project), true).await?;
+        let mut blockers = holds.there;
+        if !holds.own.is_empty() {
+            blockers.push(format!("{} on its owner's side since it was offered (they see what when they offer it again)", plural(holds.own.len(), "thing")));
+        }
+        let tokens = self.tokens_naming(&svc.id).await?.len();
+        if tokens > 0 {
+            blockers.push(format!("{} that name it by its id, which would still reach it here (whoever made them revokes or narrows them)", plural(tokens, "token")));
+        }
         if !blockers.is_empty() {
-            return Err(Error::Conflict(format!("{} can't move while it has {}: its owner removes them first", svc.name, blockers.join("; "))));
+            return Err(Error::Conflict(format!("{} can't move while it has {}", svc.name, blockers.join("; "))));
         }
         let sid = svc.id.clone();
         let envs = self.db(move |s| s.environments(&sid)).await?;
-        let secrets = self.project_secrets(&svc, &envs).await;
-        self.end_incidents(&svc, &envs).await;
-        let (tid2, by, sid, old, new, name) = (t.id.clone(), actor.clone(), svc.id.clone(), svc.project.clone(), t.to_project.clone(), svc.name.clone());
-        let gone = self.db(move |s| s.accept_transfer(&tid2, by.as_deref(), &sid, &old, &new, &name)).await?;
-        // The links' own credentials, revoked now the write is in; each environment's branch of a
-        // database it linked goes too.
-        let mut dropped = Vec::new();
-        for (holder, kind, r, minted) in &gone.links {
-            if holder == &svc.id {
-                dropped.push(format!("its link to {} {r}", kind.as_str()));
-                for e in &envs {
-                    self.drop_branches(&svc.id, &e.name, Some((*kind, r.clone()))).await;
-                }
-            } else {
-                dropped.push(format!("{holder}'s link to it"));
-                self.changed(holder);
-            }
-            if let Some(m) = minted {
-                self.revoke_link(holder, *kind, r, &m.kept).await;
-            }
+        let secrets: Vec<String> = self.project_secrets(&svc, &envs).await.into_iter().collect();
+        let (t2, by, svc2) = (t.clone(), actor.clone(), svc.clone());
+        let done = self.db(move |s| s.accept_transfer(&Accept { id: &t2.id, by: by.as_deref(), service: &svc2.id, from: &svc2.project, to: &t2.to_project, name: &svc2.name, secrets: &secrets })).await?;
+        for holder in &done.holders {
+            self.changed(holder);
         }
-        dropped.extend(gone.logins.iter().cloned());
-        dropped.extend(gone.hooks.iter().map(|e| format!("its {e} deploy hook")));
-        dropped.extend(gone.bypass.iter().map(|e| format!("its {e} protection bypass token")));
-        if let Some(repo) = &gone.repo {
-            dropped.push(format!("its source, the roll code repo {repo} (it deploys with roll up until it's given one)"));
-        }
-        let mut left_out: Vec<String> = gone.references.iter().map(|(e, n)| format!("{e} variable {n} (a roll:// reference)")).collect();
-        if !secrets.is_empty() {
-            left_out.push(format!("{}'s secrets {} (it gets {}'s of those names, or none)", from.name, secrets.into_iter().collect::<Vec<_>>().join(", "), to.name));
-        }
-        self.settings_changed();
-        let (redeployed, failed) = self.settle_move(&ws, &svc, &envs, &t.to_project, true).await;
-        // Both sides: the old project's trail, and the service's (its new owner's).
-        let data = json!({ "transfer": t.id, "service": svc.id, "from": svc.project, "to": t.to_project, "dropped": dropped, "left_out": left_out });
-        let mut out_of = data.clone();
-        out_of["project"] = json!(svc.project);
-        self.audit("service.transferred_out", "", "", actor.clone(), out_of).await;
-        self.audit("service.transferred", &svc.id, "", actor, data).await;
-        Ok(json!({ "id": svc.id, "project": t.to_project, "transfer": t.id, "dropped": dropped, "left_out": left_out, "domains": gone.domains, "redeployed": redeployed, "failed": failed }))
+        // Its entries as drains read them (best effort, as drains are; the trail has them).
+        let line = |text: String| crate::logs::LogLine { t: code_sql::now_ms(), stream: crate::logs::Stream::System, instance: None, deployment: None, text, level: None, trace: None };
+        self.logs.to_drains(&format!("audit:{}/", svc.id), line(json!({ "event": "audit.service.transferred", "data": { "transfer": t.id, "service": svc.id, "from": svc.project, "to": t.to_project, "actor": actor } }).to_string()));
+        self.settle_transfer(&t).await?;
+        Ok(done.answer)
     }
+
+    /// What follows an accepted transfer's write, each step safe to run again, the transfer
+    /// settled only once every one is done (so an error here leaves it for the next try: a
+    /// repeated accept, a resume of one of its environments, or [`Apps::settle_transfers`] when
+    /// its owner node resumes it):
+    /// nothing of the service runs (it was paused in the write; what ran before it is stopped
+    /// and removed, with the old project's secrets it held; once, so what its new owner starts
+    /// later stays up); tokens that name it by its id, made since the accept looked, are revoked;
+    /// its card and home go to the new project.
+    pub(crate) async fn settle_transfer(self: &Arc<Self>, t: &Transfer) -> Result<()> {
+        let service = t.service.as_str();
+        if !t.stopped {
+            // Nothing queued builds or goes live behind it; nothing that ran keeps running.
+            let sid = t.service.clone();
+            for d in self.db(move |s| s.pending_deployments(&sid)).await? {
+                self.cancel(service, &d.environment, &d.id).await.ok();
+            }
+            let sid = t.service.clone();
+            for e in self.db(move |s| s.environments(&sid)).await? {
+                let runs: Vec<String> = self.running_runs.lock().iter().filter(|(_, (s, en))| s == service && *en == e.name).map(|(id, _)| id.clone()).collect();
+                for id in runs {
+                    if let Some(c) = self.cancels.lock().get(&id) {
+                        c.cancel();
+                    }
+                }
+                self.teardown_live(service, &e.name).await;
+                // What this node remembers of it is what the write left: paused, and its gate.
+                self.live(service, &e.name).set_paused(e.paused);
+                self.set_access_cache(service, &e.name, None);
+            }
+            self.close_sessions_of(service);
+            for name in self.deps.runtime.list(Some(service)).await {
+                self.deps.runtime.remove(&name).await;
+            }
+            let id = t.id.clone();
+            self.db(move |s| s.transfer_stopped(&id)).await?;
+        }
+        // A token made to name it after the accept looked: revoked, never left to follow it.
+        if let Some(g) = self.service_grants.get().cloned() {
+            let (sid, why) = (t.service.clone(), format!("named service {} by its id as it went to another owner ({})", t.service, t.id));
+            let n = tokio::task::spawn_blocking(move || g.revoke_naming(&sid, &why)).await.map_err(|e| Error::Internal(e.to_string()))?.map_err(|e| Error::Internal(format!("revoking the tokens that name it: {e}")))?;
+            if n > 0 {
+                tracing::warn!(service, transfer = %t.id, revoked = n, "apps: tokens naming a transferred service by its id were made as it was accepted: revoked");
+            }
+        }
+        // Its card, unless its new owner has moved it on since.
+        let sid = t.service.clone();
+        let still_there = self.db(move |s| s.service_any(&sid)).await.is_ok_and(|(s, _)| s.project == t.to_project);
+        if let Some(ws) = self.deps.workspace.clone().filter(|_| still_there) {
+            let (sid, from, to) = (t.service.clone(), t.from_project.clone(), t.to_project.clone());
+            tokio::task::spawn_blocking(move || Self::move_card(&ws, &sid, &from, &to, true))
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))?
+                .map_err(|e| Error::Internal(format!("moving its canvas card: {e}")))?;
+        }
+        // What this node remembered of it: hostnames, settings, the old project's status page.
+        self.hosts_changed();
+        self.settings_changed();
+        self.status_cache.forget();
+        self.changed(service);
+        // Its links' credentials and its environments' branches were queued in the write: now,
+        // not only at the next pass (which tries again whatever fails here).
+        if let Ok(now) = self.db(|s| s.now()).await {
+            self.revoke_pass(now).await;
+        }
+        self.retry_orphan_branches().await;
+        let id = t.id.clone();
+        self.db(move |s| s.settle_transfer(&id)).await?;
+        Ok(())
+    }
+
+    /// A service this node owns now, or an environment of it about to be resumed: its accepted
+    /// transfers whose after-steps a crash left (the write was in, the answer never went) are
+    /// finished first ([`Apps::resume_service`], [`Apps::set_env_paused`]), so nothing that ran
+    /// with its old project's secrets is kept or started again.
+    pub(crate) async fn settle_transfers(self: &Arc<Self>, service: &str) {
+        let sid = service.to_string();
+        for t in self.db(move |s| s.unsettled_transfers(&sid)).await.unwrap_or_default() {
+            if let Err(e) = self.settle_transfer(&t).await {
+                tracing::warn!(service, transfer = %t.id, error = %e, "apps: an accepted transfer's after-steps didn't finish: tried again when it's accepted again or resumed");
+            }
+        }
+    }
+}
+
+/// What holds a service where it is ([`Apps::move_blockers`]).
+struct Holds {
+    /// On its own side: its project's other services, its own environments.
+    own: Vec<String>,
+    /// In the project it would go to.
+    there: Vec<String>,
+}
+
+/// `2 tokens`, `1 token`.
+fn plural(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }

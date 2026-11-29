@@ -435,6 +435,18 @@ pub trait Visitors: Send + Sync {
     fn session_live(&self, user: &str, session: &str) -> bool;
 }
 
+/// The tokens that name a service by its id (rolld answers from roll-access, the one place
+/// tokens are decided). A rule on an id matches the service in whatever project it's in, so such
+/// a token would follow it to another owner: an offer and an accept are held while there are any,
+/// and what was made in between is revoked as the service lands. Unset: there are no scoped
+/// tokens here. Both read and write the access store: call them off the async threads.
+pub trait ServiceGrants: Send + Sync {
+    /// Each live one, as its owner reads it (`ci (tok_…)`).
+    fn naming(&self, service: &str) -> anyhow::Result<Vec<String>>;
+    /// Revoke each, with why: how many.
+    fn revoke_naming(&self, service: &str, why: &str) -> anyhow::Result<usize>;
+}
+
 /// Signing in visitors who needn't be roll's (rolld: roll-accounts' GitHub and Google, as a
 /// visit only; `access.sso`).
 pub trait VisitorSignIn: Send + Sync {

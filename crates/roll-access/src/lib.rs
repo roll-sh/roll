@@ -421,8 +421,10 @@ impl Resolvers {
     }
 
     /// Register a `kind` whose id names a resource and the projects it's in: `f(id)` answers the
-    /// id rules see and those projects (the first its project), or `None` when it's not known (no
-    /// project then: only a rule on the id itself, or the operator, reaches it).
+    /// id rules see and those projects (the first its project), or `None` when it's not known.
+    /// Then the id stays the path's and it's in no project, so no rule on a project reaches it;
+    /// a rule on every resource of the product, or on that very id, still does, and the product
+    /// answers its 404.
     pub fn in_projects_fn(&mut self, kind: &'static str, f: impl Fn(&str) -> Option<(String, Vec<String>)> + Send + Sync + 'static) {
         self.by_kind.insert(kind, Arc::new(InProjects(Box::new(f))));
     }
@@ -795,6 +797,51 @@ impl Access {
 }
 
 impl Access {
+    /// The live tokens and connections with a rule that names `product`'s resource `id` by its
+    /// id (rules an approval allowed for a while too). A rule on an id matches the resource in
+    /// whatever project it's in (`roll_auth::scope`), so such a grant follows it when it goes to
+    /// another owner: a product asks before one does (apps' transfers). Decoys allow nothing,
+    /// and workload grants last minutes on an identity's rule: neither counts. Blocking.
+    pub fn naming(&self, product: &str, id: &str) -> Result<Vec<store::Grant>> {
+        use roll_auth::scope::{Resources, Rule, Selector};
+        let now = code_sql::now_ms();
+        let names = |r: &Rule| (r.product == product || r.product == "*") && matches!(&r.resources, Resources::Some(some) if some.iter().any(|s| matches!(s, Selector::Id { id: named, .. } if named == id)));
+        Ok(self.store.list()?.into_iter().filter(|g| g.live(now) && !g.decoy && (g.rules.0.iter().any(names) || g.temporary.iter().any(|t| t.until > now && names(&t.rule)))).collect())
+    }
+
+    /// Revoke each of them ([`Access::naming`]), with why and an audit row each: the resource
+    /// went to another owner, and they'd still reach it there. What was revoked. Blocking.
+    pub fn revoke_naming(&self, product: &str, id: &str, why: &str) -> Result<Vec<store::Grant>> {
+        let ids: Vec<String> = self.naming(product, id)?.into_iter().map(|g| g.id).collect();
+        let mut out = Vec::new();
+        for ids in ids.chunks(store::MAX_REVOKE) {
+            for g in self.store.revoke_many(ids, why)? {
+                self.store.audit(&store::AuditEvent {
+                    id: new_id("aud"),
+                    at: code_sql::now_ms(),
+                    grant_id: Some(g.id.clone()),
+                    grant_name: Some(g.name.clone()),
+                    source: product.into(),
+                    tool: None,
+                    method: String::new(),
+                    route: String::new(),
+                    product: Some("access".into()),
+                    action: Some("admin".into()),
+                    resource: Some(plain(why).chars().take(200).collect()),
+                    decision: "revoke".into(),
+                    approval: None,
+                    status: 200,
+                    args: None,
+                    ip: None,
+                    duration_ms: 0,
+                    client: None,
+                });
+                out.push(g);
+            }
+        }
+        Ok(out)
+    }
+
     /// This node's share of a grant's `rate_per_minute`: the rate over the nodes serving requests,
     /// rounded up (at least one a minute). Counted in memory on each node, so the fleet as a whole
     /// allows about the rate, with no shared write per request; a client whose requests all reach

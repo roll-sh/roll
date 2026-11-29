@@ -316,9 +316,14 @@ export interface Transfer {
   state: "pending" | "accepted" | "cancelled" | "expired";
   decided_by: string | null;
   decided_at: number | null;
+  /** A pending one: where the service's code comes from, and the environments that would get the
+   *  receiving project's secrets once resumed there. */
+  offered?: { source: Source; environments: string[] };
 }
 
-/** What accepting a transfer did: what it dropped of the old owner's, what it left out, the domains to verify again. */
+/** What accepting a transfer did. Nothing of the old owner's is named: `dropped` and `left_out`
+ *  count their links and secrets; `domains` wait for their new TXT records; every environment
+ *  in `paused` stays stopped until it's resumed; `source` is what it deploys from now. */
 export interface TransferAccepted {
   id: string;
   project: string;
@@ -326,8 +331,8 @@ export interface TransferAccepted {
   dropped: string[];
   left_out: string[];
   domains: string[];
-  redeployed: { environment: string; deployment: string }[];
-  failed: { environment: string; error: string }[];
+  paused: string[];
+  source: Source;
 }
 
 export interface DeletedService {
