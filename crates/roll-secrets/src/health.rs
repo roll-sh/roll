@@ -509,7 +509,7 @@ impl Secrets {
                 out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("gateway {name} added by the operator account: add it again from a person's session to bind it to them"), owner: None, decoy: None });
             }
             for (env, path, id, ca) in bindings {
-                out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("ACME binding {id} on CA {ca} made by the operator account: its key gets certificates whoever made it; make a new one from a person's session and revoke this one"), owner: None, decoy: None });
+                out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("ACME binding on CA {ca} made by the operator account: its key gets certificates whoever made it; make a new one from a person's session and revoke this one"), owner: None, decoy: None });
             }
         }
         // Who to ask: the required key's owner, its folder's rule first, else the key's anywhere.
