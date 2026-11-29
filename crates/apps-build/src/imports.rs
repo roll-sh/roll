@@ -1,6 +1,7 @@
 //! Another platform's file as roll.toml text (Render's Heroku migration, Railway's and Koyeb's
 //! imports): Render's `render.yaml` (Blueprint), Fly's `fly.toml`, Railway's `railway.json` or
-//! `railway.toml`, and Heroku's `app.json` with its `Procfile`, or a `Procfile` alone. What maps onto roll.toml does
+//! `railway.toml`, and Heroku's `app.json` with its `Procfile`, or a `Procfile` alone; and a running
+//! Heroku app as its Platform API answers it ([`heroku_app_to_toml`]). What maps onto roll.toml does
 //! (services, their kind, start and pre-deploy commands, ports, health paths, instances, memory,
 //! variables, Postgres and Redis as roll's own databases linked from what uses them); the rest is
 //! a note saying what wasn't carried over. Reads text only, as [`crate::project::compose_to_toml`].
@@ -329,6 +330,37 @@ pub fn railway_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError
     out.finish()
 }
 
+/// A Heroku add-on by its plan (`heroku-postgresql:essential-0`): Postgres and Redis are roll's
+/// own databases (the one it became comes back), any other a note.
+fn heroku_addon(out: &mut Out, plan: &str) -> Option<String> {
+    if plan.starts_with("heroku-postgresql") {
+        out.notes.push("heroku-postgresql: a roll Postgres database, db; its link sets DATABASE_URL".into());
+        Some(out.database("db", "postgres"))
+    } else if plan.starts_with("heroku-redis") || plan.starts_with("rediscloud") {
+        out.notes.push(format!("{plan}: a roll Redis database, redis; its link sets REDIS_URL"));
+        Some(out.database("redis", "redis"))
+    } else {
+        if !plan.is_empty() {
+            out.notes.push(format!("{plan}: an add-on roll doesn't have; set its variables yourself"));
+        }
+        None
+    }
+}
+
+/// A Heroku process's service: the app's name alone for its only process, else `<app>-<process>`
+/// (the app's name cut so the process still shows in roll's 32), or the process's with no app name.
+fn heroku_service(base: Option<&str>, kind: &str, single: bool) -> String {
+    let kind = name_of(kind);
+    match base {
+        Some(b) if single => b.to_string(),
+        Some(b) => {
+            let room = 31usize.saturating_sub(kind.len());
+            format!("{}-{kind}", b.chars().take(room).collect::<String>().trim_end_matches('-'))
+        }
+        None => kind,
+    }
+}
+
 /// Heroku's `app.json` and `Procfile`: a service per process (`release` its pre-deploy), its
 /// variables (`generator: secret`, a required one with no value asked for), and Heroku Postgres
 /// and Redis as roll's databases, linked from every service.
@@ -338,15 +370,7 @@ pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String,
     let mut dbs = Vec::new();
     for a in v["addons"].as_array().into_iter().flatten() {
         let plan = a.as_str().or(a["plan"].as_str()).unwrap_or("");
-        if plan.starts_with("heroku-postgresql") {
-            dbs.push(out.database("db", "postgres"));
-            out.notes.push("heroku-postgresql: a roll Postgres database, db; its link sets DATABASE_URL".into());
-        } else if plan.starts_with("heroku-redis") || plan.starts_with("rediscloud") {
-            dbs.push(out.database("redis", "redis"));
-            out.notes.push(format!("{plan}: a roll Redis database, redis; its link sets REDIS_URL"));
-        } else if !plan.is_empty() {
-            out.notes.push(format!("{plan}: an add-on roll doesn't have; set its variables yourself"));
-        }
+        dbs.extend(heroku_addon(&mut out, plan));
     }
     let mut procs = crate::procfile_lines(procfile.unwrap_or(""));
     let release = procs.iter().position(|(k, _)| k == "release").map(|i| procs.remove(i).1);
@@ -360,11 +384,7 @@ pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String,
     let base = v["name"].as_str().map(name_of).filter(|n| !n.is_empty());
     let single = procs.len() == 1;
     for (kind, cmd) in &procs {
-        let name = match (&base, single) {
-            (Some(b), true) => b.clone(),
-            (Some(b), false) => format!("{b}-{}", name_of(kind)),
-            (None, _) => name_of(kind),
-        };
+        let name = heroku_service(base.as_deref(), kind, single);
         let t = out.app(&name)?;
         t.insert("root".into(), Value::String(".".into()));
         t.insert("type".into(), Value::String(if kind == "web" { "web" } else { "worker" }.into()));
@@ -416,6 +436,240 @@ pub fn procfile_to_toml(procfile: &str) -> Result<(String, Vec<String>), Project
         return Err(err("the Procfile names no process (its lines are `name: command`)"));
     }
     heroku_to_toml("{}", Some(procfile))
+}
+
+/// Heroku's own variables and what a roll instance reads instead (docs/apps/moving-from.md,
+/// "Heroku", lists the same): `""` for one with nothing in its place.
+pub const HEROKU_OWN: [(&str, &str); 11] = [
+    ("HEROKU_APP_NAME", "ROLL_SERVICE"),
+    ("HEROKU_APP_ID", "ROLL_SERVICE_ID"),
+    ("HEROKU_APP_DEFAULT_DOMAIN_NAME", "ROLL_PUBLIC_URL (a URL with its scheme, not a hostname)"),
+    ("DYNO", "ROLL_INSTANCE"),
+    ("HEROKU_SLUG_COMMIT", "ROLL_GIT_COMMIT"),
+    ("HEROKU_BUILD_COMMIT", "ROLL_GIT_COMMIT"),
+    ("HEROKU_RELEASE_VERSION", "ROLL_DEPLOYMENT (an id, not a counter like v42)"),
+    ("HEROKU_RELEASE_CREATED_AT", ""),
+    ("HEROKU_BRANCH", "ROLL_GIT_BRANCH"),
+    ("HEROKU_PR_NUMBER", ""),
+    ("PORT", "PORT (roll sets it)"),
+];
+
+/// Whether `name` is Heroku's own variable: one of [`HEROKU_OWN`], or any other `HEROKU_*`.
+fn heroku_own(name: &str) -> Option<&'static str> {
+    HEROKU_OWN.iter().find(|(k, _)| *k == name).map(|(_, to)| *to).or_else(|| name.starts_with("HEROKU_").then_some(""))
+}
+
+/// A dyno size as a roll instance's memory (MiB) and vCPU: the Cedar sizes by name, a Fir size
+/// by what its name says (`dyno-2c-4gb`). `None` for one roll doesn't know.
+fn dyno_size(size: &str) -> Option<(f64, f64)> {
+    let s = size.trim().to_ascii_lowercase();
+    if let Some(rest) = s.strip_prefix("dyno-") {
+        let (cpu, gb) = rest.split_once("c-")?;
+        let (cpu, gb) = (cpu.parse::<f64>().ok()?, gb.strip_suffix("gb")?.parse::<f64>().ok()?);
+        return (cpu.is_finite() && gb.is_finite() && cpu > 0.0 && gb > 0.0).then_some((gb * 1024.0, cpu));
+    }
+    Some(match s.as_str() {
+        "free" | "hobby" | "eco" | "basic" | "standard-1x" => (512.0, 0.5),
+        "standard-2x" | "private-s" | "shield-s" => (1024.0, 1.0),
+        "performance-m" | "private-m" | "shield-m" => (2560.0, 2.0),
+        "performance-l" | "private-l" | "shield-l" => (14336.0, 8.0),
+        "performance-l-ram" | "private-l-ram" | "shield-l-ram" => (30720.0, 4.0),
+        "performance-xl" | "private-xl" | "shield-xl" => (63488.0, 8.0),
+        "performance-2xl" | "private-2xl" | "shield-2xl" => (129024.0, 16.0),
+        _ => return None,
+    })
+}
+
+/// Text from Heroku's answers as a note prints it: no control characters, at most 200.
+fn plain(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
+/// A variable's name as a shell and a `.env` file take it.
+fn env_name(k: &str) -> bool {
+    let mut b = k.bytes();
+    matches!(b.next(), Some(c) if c == b'_' || c.is_ascii_alphabetic()) && b.all(|c| c == b'_' || c.is_ascii_alphanumeric())
+}
+
+/// A running Heroku app, as its Platform API (v3) answers each of these.
+pub struct HerokuApp<'a> {
+    /// `GET /apps/{app}`.
+    pub app: &'a serde_json::Value,
+    /// `GET /apps/{app}/formation`.
+    pub formation: &'a serde_json::Value,
+    /// `GET /apps/{app}/addons`.
+    pub addons: &'a serde_json::Value,
+    /// `GET /apps/{app}/domains`.
+    pub domains: &'a serde_json::Value,
+    /// Its config vars' names when they were read. Never a value: this module can't put one in
+    /// roll.toml or a note.
+    pub config_vars: Option<&'a [String]>,
+    /// The Procfile in the checkout, read only for a `release:` the formation doesn't list.
+    pub procfile: Option<&'a str>,
+    /// Its latest release's version and its slug's commit.
+    pub release: Option<(i64, Option<&'a str>)>,
+}
+
+/// What [`heroku_app_to_toml`] makes of a running app.
+pub struct HerokuImport {
+    pub toml: String,
+    pub notes: Vec<String>,
+    /// The services it declares, the web one first.
+    pub services: Vec<String>,
+    /// The config vars that stay out of the variables: an add-on's, Heroku's own, and names a
+    /// `.env` file can't hold. Each has a note saying why.
+    pub left_out: Vec<String>,
+}
+
+/// A running Heroku app as roll.toml, built as [`heroku_to_toml`] builds one from `app.json`:
+/// a service per formation type (its command the start command, its dyno size roll's memory and
+/// CPU, its quantity the instances), `release` the web one's pre-deploy, Heroku Postgres and Redis
+/// as roll's databases linked from every service, and a note for each thing that isn't carried
+/// over: other add-ons, custom domains (with the command that adds each), the stack and region,
+/// and the variables that are an add-on's or Heroku's own.
+pub fn heroku_app_to_toml(h: &HerokuApp<'_>) -> Result<HerokuImport, ProjectError> {
+    let mut out = Out::default();
+    let app = h.app["name"].as_str().map(name_of).filter(|n| !n.is_empty());
+    let shown = app.clone().unwrap_or_else(|| "the app".into());
+    // What each add-on set, by name: never among the variables.
+    let mut left_out = std::collections::BTreeSet::new();
+    let mut dbs = Vec::new();
+    for a in h.addons.as_array().into_iter().flatten() {
+        let plan = plain(a["plan"]["name"].as_str().or(a["addon_service"]["name"].as_str()).unwrap_or(""));
+        let vars: Vec<String> = a["config_vars"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).filter(|v| env_name(v)).map(str::to_string).collect();
+        let kind = if plan.starts_with("heroku-postgresql") { Some("db") } else if plan.starts_with("heroku-redis") || plan.starts_with("rediscloud") { Some("redis") } else { None };
+        if kind.is_some_and(|k| out.databases.contains_key(k)) {
+            out.notes.push(format!("{plan} ({}): a second add-on of its kind, not declared: add a [databases.<name>] for it and link it (its variables take the database's name as a prefix)", plain(a["name"].as_str().unwrap_or("another"))));
+        } else {
+            dbs.extend(heroku_addon(&mut out, &plan));
+        }
+        if !vars.is_empty() {
+            out.notes.push(match kind {
+                Some(db) => format!("{}: {plan}'s, left out of the variables (the link to {db} sets the database's)", vars.join(", ")),
+                None => format!("{}: {plan}'s, left out of the variables (the add-on's own, gone when it is: set your own from its provider)", vars.join(", ")),
+            });
+        }
+        left_out.extend(vars);
+    }
+    // The formation: its types, and the release phase (the formation's, else the Procfile's).
+    let mut procs = Vec::new();
+    let mut release = None;
+    for f in h.formation.as_array().into_iter().flatten() {
+        let Some(kind) = f["type"].as_str().filter(|k| !name_of(k).is_empty()) else { continue };
+        let cmd = f["command"].as_str().unwrap_or("").trim().to_string();
+        if kind == "release" {
+            release = Some(cmd).filter(|c| !c.is_empty());
+        } else {
+            procs.push((kind.to_string(), cmd, f["quantity"].as_i64().unwrap_or(1), f["size"].as_str().or(f["dyno_size"]["name"].as_str()).unwrap_or("").to_string()));
+        }
+    }
+    if release.is_none() {
+        release = crate::procfile_lines(h.procfile.unwrap_or("")).into_iter().find(|(k, _)| k == "release").map(|(_, c)| c);
+    }
+    if procs.is_empty() {
+        return Err(err(format!("{shown} has no process types on Heroku (its formation is empty): deploy it there first, or import its Procfile (`roll apps import Procfile`)")));
+    }
+    // The web one first: its service runs the release phase, and takes the domains.
+    procs.sort_by_key(|(k, ..)| k != "web");
+    let web = procs.iter().any(|(k, ..)| k == "web");
+    if let Some(r) = release.as_ref().filter(|_| !web) {
+        out.notes.push(format!("release ({}) isn't carried over: the app has no web process to run it before; set run.pre_deploy on the service that should", plain(r)));
+    }
+    let single = procs.len() == 1;
+    let mut services = Vec::new();
+    for (kind, cmd, quantity, size) in &procs {
+        let name = heroku_service(app.as_deref(), kind, single);
+        let mut notes = Vec::new();
+        let t = out.app(&name)?;
+        t.insert("root".into(), Value::String(".".into()));
+        t.insert("type".into(), Value::String(if kind == "web" { "web" } else { "worker" }.into()));
+        if !cmd.is_empty() {
+            t.insert("start".into(), Value::String(cmd.clone()));
+        }
+        if kind == "web" && let Some(r) = &release {
+            run_of(t).insert("pre_deploy".into(), Value::String(r.clone()));
+        }
+        // An Eco dyno sleeps when idle, as a roll service with no instances kept does.
+        let sleeps = matches!(size.to_ascii_lowercase().as_str(), "eco" | "free");
+        match *quantity {
+            q if q >= 1 && !sleeps => {
+                let q = q.min(100);
+                run_of(t).insert("min_instances".into(), Value::Integer(q));
+                // Over a new service's most (3), the most moves with it.
+                if q > 3 {
+                    run_of(t).insert("max_instances".into(), Value::Integer(q));
+                }
+                if *quantity > 100 {
+                    notes.push(format!("{name}: {quantity} dynos on Heroku: 100 instances is a roll service's most"));
+                }
+            }
+            q if q <= 0 => notes.push(format!("{name}: scaled to 0 on Heroku, so it isn't running there; `roll up --all` makes and deploys it (take it out of roll.toml to leave it stopped)")),
+            _ => {}
+        }
+        match dyno_size(size) {
+            Some((mb, cpu)) => {
+                let (m, c) = (mb.clamp(256.0, 16384.0), cpu.clamp(0.25, 8.0));
+                run_of(t).insert("memory_mb".into(), Value::Integer(m as i64));
+                run_of(t).insert("cpu".into(), Value::Float(c));
+                if m < mb || c < cpu {
+                    notes.push(format!("{name}: a {} dyno ({} MB, {cpu} vCPU) is more than a roll instance takes (16384 MB, 8 vCPU): set to the most", plain(size), mb as i64));
+                }
+            }
+            None if !size.is_empty() => notes.push(format!("{name}: a {} dyno is a size roll doesn't know: it has a new service's memory and CPU (run.memory_mb and run.cpu set them)", plain(size))),
+            None => {}
+        }
+        for db in &dbs {
+            link(t, db);
+        }
+        out.notes.extend(notes);
+        services.push(name);
+    }
+    for d in h.domains.as_array().into_iter().flatten().filter(|d| d["kind"] == "custom") {
+        // A name as DNS writes one (`*` for a wildcard): it goes in a command to paste.
+        let Some(host) = d["hostname"].as_str().filter(|n| !n.is_empty() && n.len() <= 253 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.*".contains(&b)) && !n.starts_with('-')) else {
+            out.notes.push("a custom domain with a name roll can't read isn't carried over".into());
+            continue;
+        };
+        let to = if web { services[0].as_str() } else { "<service>" };
+        out.notes.push(format!("{host}: not carried over: `roll domains add {host} -s {to}`, then change its DNS records to what that prints"));
+    }
+    if let (Some(stack), region) = (h.app["stack"]["name"].as_str(), h.app["region"]["name"].as_str()) {
+        out.notes.push(match stack {
+            "container" => format!("{shown}: built from heroku.yml's Dockerfile on Heroku: roll builds the Dockerfile it finds in the root (roll.toml [app] build.dockerfile names another); heroku.yml's release and run commands aren't read"),
+            _ => format!("{shown}: the {} stack and its buildpacks aren't carried over: roll detects the build", plain(stack)),
+        });
+        if let Some(r) = region {
+            out.notes.push(format!("{shown}: Heroku's region ({}) isn't carried over", plain(r)));
+        }
+    }
+    if let Some((version, commit)) = h.release {
+        // A commit id only: it's printed.
+        match commit.filter(|c| (7..=64).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_hexdigit())) {
+            Some(c) => out.notes.push(format!("{shown}: Heroku runs release v{version}, built from commit {c}: deploy that commit to move what runs")),
+            None => out.notes.push(format!("{shown}: Heroku runs release v{version}")),
+        }
+    }
+    if let Some(names) = h.config_vars {
+        let mut unreadable = 0;
+        for k in names {
+            if !env_name(k) {
+                unreadable += 1;
+                left_out.insert(k.clone());
+            } else if !left_out.contains(k) && let Some(to) = heroku_own(k) {
+                out.notes.push(match to {
+                    "" => format!("{k}: Heroku's own, left out of the variables: nothing replaces it"),
+                    to => format!("{k}: Heroku's own, left out of the variables: read {to} instead"),
+                });
+                left_out.insert(k.clone());
+            }
+        }
+        if unreadable > 0 {
+            out.notes.push(format!("{unreadable} config var(s) with names a .env file can't hold (not A-Z, a-z, 0-9 and _) are left out of the variables"));
+        }
+    }
+    out.notes.push("Heroku sets DYNO and, with dyno metadata on, HEROKU_APP_NAME, HEROKU_SLUG_COMMIT and HEROKU_RELEASE_VERSION when a dyno starts: code that reads them reads ROLL_INSTANCE, ROLL_SERVICE, ROLL_GIT_COMMIT and ROLL_DEPLOYMENT instead".into());
+    let (toml, notes) = out.finish()?;
+    Ok(HerokuImport { toml, notes, services, left_out: left_out.into_iter().collect() })
 }
 
 #[cfg(test)]
