@@ -144,7 +144,7 @@ asks for them.
 - The sidebar keeps it short ("Projects didn't load. Try again"; the full reason is in its
   tooltip and on the page).
 - When rolld goes away while a page is open, the page keeps what it last loaded, and the shell says
-  so once under the header: "Can't reach rolld at …. Showing what was last loaded; trying again."
+  so once under the header: "Can't reach rolld at …. Trying again."
   That's Linear's offline line. `lib/reach.ts` is fed by every API client's requests (`reaching`):
   `roll-api`, roll code, queues, tasks, storage and secrets. A failed connection marks rolld
   unreachable and any answer clears it. The line waits 2 s, so a blip never flashes.
@@ -208,6 +208,18 @@ and the sidebar's running agents render.
   their desktop positions they sat half off a 390 px screen, and dragging fought scrolling. The link
   lines and the previews overlay are canvas-only.
 
+## Keys (`components/go-keys.tsx`)
+
+Linear's "G then H", in every page's frame:
+- `G` then `H`, `C` or `A` goes to Home, Code, or MCP and access.
+- In a project, `G` then `P`, `S`, `V`, `L` or `M` goes to its canvas, secrets, previews, logs or
+  metrics.
+- `?` lists them, with ⌘K and ⌘J.
+
+Never while typing in a field or a terminal, and never over the agents, which have their own keys.
+The letter after `G` is caught before the page's own handlers (in the capture phase), so it never
+also acts on the page: a change's `A` approves and secrets' `H` opens its history.
+
 ## The project page
 
 - **An empty project** shows one list of what it can run (`workspace/add-list.tsx`, Railway's
@@ -249,6 +261,16 @@ Ranked by what a person notices first. The top item is in progress.
 
 1. **The secrets page's tabs on a phone:** the environment and view tabs run off the right edge
    with no sign there are more. Show the overflow, as the project tabs do with one select.
+
+Looked at and fixed at phone width (390 px, every page, dark): MCP and access → New token opened
+scrolled to its Name field, its `autoFocus` hid the heading and "What it may do" (at 1280 px too).
+It now focuses with `preventScroll`. The queues overview's hero broke one word a line beside the
+globe, which a `hidden` class couldn't hide (the mark's inline `display: block` won). It's now
+wrapped, with phone-sized type.
+
+Looked at and passed: light mode for this round's pieces (the unreachable line, `LoadFailed`, the
+skeleton shapes, the keys list) reads well with the existing tokens. The pass found one wording
+problem: the unreachable line said "showing what was last loaded" on a page that never loaded.
 
 
 Looked at and left: the agents surface's first load. "Connecting…" under the thinking mark is
