@@ -585,7 +585,7 @@ impl<'a> Lookup<'a> {
             table: table.clone(),
             index: t.idx.name.clone(),
             shown: t.shown(),
-            remote: t.cluster.clone(),
+            remote: t.remote(),
             uuid: t.idx.uuid.clone(),
             now,
             shard: (t.shard.id, t.idx.number_of_shards()),
