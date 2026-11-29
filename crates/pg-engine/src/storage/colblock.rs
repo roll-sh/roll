@@ -111,6 +111,15 @@ fn key_col<'a>(keys: &[&'a [u8]]) -> Option<(usize, &'a [u8], Vec<u64>, Vec<u64>
     Some((l, &first[..c], keys.iter().map(|k| be(&k[c..l - 8])).collect(), keys.iter().map(|k| be(&k[l - 8..])).collect()))
 }
 
+/// A key column's rows as a pass by keys needs them known (`ColDir::key_facts`).
+#[derive(Clone, Copy, Debug)]
+pub struct KeyFacts {
+    /// No two rows have one user key.
+    pub distinct: bool,
+    /// The newest version of the rows.
+    pub newest: u64,
+}
+
 /// A parsed column section.
 #[derive(Debug)]
 pub struct ColDir {
@@ -665,6 +674,97 @@ impl ColDir {
     #[inline]
     pub fn has_keys(&self) -> bool {
         self.keys.is_some()
+    }
+
+    /// What a pass by keys needs of the key column (`wanted_rows`), read once a block: whether
+    /// its rows' user keys are all different (their words ascend strictly: one version a key),
+    /// and the newest version among them. None: no key column.
+    pub fn key_facts(&self, d: &[u8]) -> Option<KeyFacts> {
+        let k = self.keys.as_ref()?;
+        let n = self.n as usize;
+        let (mut distinct, mut newest) = (true, 0u64);
+        let mut last = 0u64;
+        for r in 0..n {
+            let w = k.word.get(d, r);
+            distinct &= r == 0 || last < w;
+            last = w;
+            // (A key ends with its version's complement: `sst::key_ts`.)
+            newest = newest.max(!k.ver.get(d, r));
+        }
+        Some(KeyFacts { distinct, newest })
+    }
+
+    /// The rows from `from` on whose user keys are among `words` (keys of `ulen` bytes that
+    /// start with `prefix`'s 8, each one's other bytes a big-endian number in a word's high
+    /// bytes, ascending and distinct: `batch::KeyWords`), ascending onto `out`, by the key
+    /// column: a binary search a key, no row's entry read. `at`: the first of `words` not
+    /// below the last key asked for, moved past this block's. False, nothing done: no key
+    /// column, keys of another form, or more than `room` of them. (The rows' user keys must
+    /// be all different, `key_facts`.)
+    #[allow(clippy::too_many_arguments)]
+    pub fn wanted_rows(&self, d: &[u8], from: usize, prefix: u64, ulen: usize, words: &[u128], at: &mut usize, room: usize, out: &mut Vec<u32>) -> bool {
+        let Some(k) = self.keys.as_ref() else { return false };
+        let (l, c, n) = (k.len as usize, k.c as usize, self.n as usize);
+        if l != ulen + 8 || !(9..=24).contains(&ulen) || c < 8 || from >= n {
+            return false;
+        }
+        let pre = &d[k.pre as usize..k.pre as usize + c];
+        if u64::from_ne_bytes(pre[..8].try_into().unwrap()) != prefix {
+            return false;
+        }
+        // (A key's bytes after its first 8, `nb` of them: the prefix's own after the 8, then
+        // the row's word of `cw` bytes. As one number, not shifted to a word's top.)
+        let (nb, cw) = (ulen - 8, ulen - c);
+        let high = pre[8..].iter().fold(0u128, |a, &x| a << 8 | x as u128);
+        let whole = |r: usize| (high << (8 * cw)) | k.word.get(d, r) as u128;
+        let down = |w: u128| w >> (128 - 8 * nb);
+        let (lo, hi) = (whole(from), whole(n - 1));
+        let mut a = *at;
+        if a > words.len() || (a > 0 && down(words[a - 1]) >= lo) {
+            a = words.partition_point(|w| down(*w) < lo);
+        } else {
+            // (The next few words, then a search of the rest: `KeySet::has`.)
+            let mut steps = 0;
+            while a < words.len() && down(words[a]) < lo {
+                a += 1;
+                steps += 1;
+                if steps == 8 {
+                    a += words[a..].partition_point(|w| down(*w) < lo);
+                    break;
+                }
+            }
+        }
+        let start = out.len();
+        let mask = if cw >= 8 { u64::MAX } else { (1u64 << (8 * cw)) - 1 };
+        let mut r = from;
+        while a < words.len() {
+            let x = down(words[a]);
+            if x > hi {
+                break;
+            }
+            // (Between the block's first and last key: its high bytes are theirs.)
+            let w = x as u64 & mask;
+            let (mut lo_r, mut hi_r) = (r, n);
+            while lo_r < hi_r {
+                let m = lo_r + (hi_r - lo_r) / 2;
+                match k.word.get(d, m) < w {
+                    true => lo_r = m + 1,
+                    false => hi_r = m,
+                }
+            }
+            r = lo_r;
+            if r < n && k.word.get(d, r) == w {
+                if out.len() - start == room {
+                    out.truncate(start);
+                    return false;
+                }
+                out.push(r as u32);
+                r += 1;
+            }
+            a += 1;
+        }
+        *at = a;
+        true
     }
 
     /// Whether the key column holds `keys`, row by row, ascending (the encoder's check of the
