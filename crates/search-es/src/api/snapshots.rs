@@ -1858,7 +1858,6 @@ pub async fn clone(ctx: &Ctx<'_>) -> EsResult<Reply> {
     Reply::acknowledged()
 }
 
-/// `POST _snapshot/{repository}/{snapshot}/_restore`.
 tokio::task_local! {
     /// Set around a searchable snapshot mount's own restore ([`as_mount`]).
     static MOUNTING: ();
@@ -1870,6 +1869,7 @@ pub async fn as_mount<F: Future>(f: F) -> F::Output {
     MOUNTING.scope((), f).await
 }
 
+/// `POST _snapshot/{repository}/{snapshot}/_restore`.
 pub async fn restore(ctx: &Ctx<'_>) -> EsResult<Reply> {
     ctx.validate_timeouts()?;
     let repo = ctx.path_param("repository").unwrap_or_default().to_string();
