@@ -508,6 +508,7 @@ impl Engine {
         let started = std::time::Instant::now();
         let enabled = self.store.enabled_projects()?;
         *self.swept.lock() = Some(started);
+        self.discover_wanted.lock().remove(crate::store::DISCOVER_ALL);
         for (project, settings) in &enabled {
             if let Err(e) = self.discover(project, settings).await {
                 warn!(%project, error = %e, "previews: discovering");
@@ -567,7 +568,7 @@ impl Engine {
 
     /// The projects to discover on this pass, or `None` for all of them (the sweep). On a node
     /// that doesn't discover, what it heard is handed to the one that does through the database
-    /// ([`Store::want_discovery`]), and nothing is discovered here.
+    /// ([`Engine::hand_over`]), and nothing is discovered here.
     fn to_discover(&self, pass: Pass) -> Result<Option<Vec<String>>> {
         // The repos roll code's events named since the last pass: their projects are wanted.
         let changed = self.source.repos_changed();
@@ -581,37 +582,43 @@ impl Engine {
                 }
             }
         }
-        let mut wanted: Vec<String> = std::mem::take(&mut *self.discover_wanted.lock()).into_iter().collect();
+        // One that may have missed an event wants every project: kept with what's wanted, so a
+        // read that fails below, or a node that doesn't discover, loses none of it.
+        if unheard {
+            self.want(crate::store::DISCOVER_ALL);
+        }
         if !(self.leader)() {
-            // One that may have missed an event asks for every project.
-            if unheard {
-                wanted.push(crate::store::DISCOVER_ALL.into());
-            }
-            if !wanted.is_empty()
-                && let Err(e) = self.store.want_discovery(&wanted)
-            {
-                warn!(error = %e, "previews: asking for projects to be discovered (tried again next pass)");
-                self.discover_wanted.lock().extend(wanted);
-            }
+            self.hand_over();
             return Ok(Some(Vec::new()));
         }
         // What other nodes asked for, taken before anything is read: asked again meanwhile, it's
         // discovered again.
-        match self.store.take_discovery_wanted() {
-            Ok(asked) => wanted.extend(asked),
-            Err(e) => {
-                self.discover_wanted.lock().extend(wanted);
-                return Err(e);
-            }
-        }
+        let asked = self.store.take_discovery_wanted()?;
+        let mut wanted: Vec<String> = std::mem::take(&mut *self.discover_wanted.lock()).into_iter().chain(asked).collect();
         // Everything, when asked, when an event may have gone unheard, and every `discover_every`.
-        let everything = pass == Pass::Whole || unheard || wanted.iter().any(|p| p == crate::store::DISCOVER_ALL) || self.swept.lock().is_none_or(|t| t.elapsed() >= self.cfg.discover_every);
+        let everything = pass == Pass::Whole || wanted.iter().any(|p| p == crate::store::DISCOVER_ALL) || self.swept.lock().is_none_or(|t| t.elapsed() >= self.cfg.discover_every);
         if everything {
+            // Until the sweep has read the projects, it's still wanted ([`Engine::sweep`]).
+            self.want(crate::store::DISCOVER_ALL);
             return Ok(None);
         }
         wanted.sort();
         wanted.dedup();
         Ok(Some(wanted))
+    }
+
+    /// On a node that doesn't discover: the projects wanted here are written for the node that
+    /// does ([`Store::want_discovery`]), which takes them on its next pass. This node sweeps as
+    /// soon as discovering becomes its job: what the last one still held in memory is gone.
+    fn hand_over(&self) {
+        *self.swept.lock() = None;
+        let wanted: Vec<String> = std::mem::take(&mut *self.discover_wanted.lock()).into_iter().collect();
+        if !wanted.is_empty()
+            && let Err(e) = self.store.want_discovery(&wanted)
+        {
+            warn!(error = %e, "previews: asking for projects to be discovered (tried again next pass)");
+            self.discover_wanted.lock().extend(wanted);
+        }
     }
 
     async fn run(self: &Arc<Self>, pass: Pass) -> Result<()> {
@@ -674,6 +681,11 @@ impl Engine {
             });
         }
         while set.join_next().await.is_some() {}
+        // What those converges left for the discovering node, when that's another: told now,
+        // not at this node's next pass.
+        if !(self.leader)() {
+            self.hand_over();
+        }
         // What reads every preview this node may hold: on the timer, however many passes events
         // and requests wake in between.
         // Which previews a node holds isn't stored, so they're all read: once for both.
