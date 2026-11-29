@@ -23985,6 +23985,105 @@ What the table says to cut, largest first (the measured changes follow):
    row it checks (`bitmap_keys`, `decode_table_row_at`: c_comment's UTF-8 check among them) and the
    scan decodes it again: ~9-12k instructions a row for two integers. Not done.
 
+**What changed** (`exec/scan.rs`, `exec/parscan.rs`, `exec/pipe.rs`; `sql/paths.rs`'s
+`index_readable` made visible to the crate; `keyed: None` in `exec/lookup.rs`'s `Decode`):
+- `scan::probe_keys` (called by `ScanNode::start_parallel` as it makes the workers' `Decode`):
+  for a sequential scan of a table too big to model whose first stage is a hash join's probe of
+  one of its integer columns (`Probe::int_key_col`: an inner, semi or right join, one key), the
+  hash table's distinct keys (`Built::int_keys`) are looked up in a btree index led by that
+  column (the primary key's too: `Table::pkey_index`, which `Catalog::table_indexes` leaves
+  out), one range a key, at the statement's snapshot, through the store (`Txn::store_reader`,
+  `Scan::reseek` from key to key in ascending order); the entries' values, their rows' data
+  keys, make a `parscan::KeySet` (`Decode::keyed`).
+- `parscan::Pre`: with `Decode::keyed` its `split` is set and `decode` goes, as for a split scan,
+  to `decode_split`, whose first step is then `keyed_whole`: the rows of the run whose keys are in
+  the set (`KeySet::in_run`: the set's words between the run's first and last keys searched for
+  among its rows; a run of 256 rows without one costs two key reads) go on through the second
+  step (`cols::decode_cols_only`, the filter); the others are false (`DROP`) with no column of
+  theirs read. They are counted as read as a probe's misses are (`Reader::next_row_with`'s
+  `skipped`, the aggregating loop's `read`): in the scan's order, so a LIMIT's count is the
+  serial scan's.
+- Where nothing can tell (the test checks each): the scan still reads every row, in its order;
+  a row left out has a key column the hash table lacks (the index has an entry of every row the
+  snapshot sees: `index_readable`, valid, not partial; a NULL key has no range), so the probe
+  would drop it; the filter raises no error for any row (`keyed_fits`: `VB::total`, as
+  `split_need`), so not checking it is unobservable; `pg_stat` counts the sequential scan and
+  every row as before and no index scan (PostgreSQL's plan has none; the entries are read
+  below `pgstat`). Not: under EXPLAIN ANALYZE or predicate locks, a table with a row mark,
+  sample or LIMIT pushed in, a table keyed by its primary key (`roll_pk_clustered`, or
+  `!has_rowid`), a store writing column blocks (format 5 decodes from its blocks), a
+  transaction that has written (its entries aren't the store's), a modelled or reordered heap
+  (only `streamed` scans), a dense bitmap's scan (`keyset`).
+- When it pays (`PROBE_KEYS_ROWS_A_KEY`, `PROBE_KEYS_SHARE`, `PROBE_KEYS_SAMPLE`): at most one
+  key per 64 of the table's rows (`relstats.tuples`), and entries for at most 1/20 of the rows,
+  projected from the first 64 keys (as the hash map gives them: a sample) and counted after;
+  past either the keys read are dropped and the scan runs as before. An entry read costs
+  ~1,500 instructions (q10: 0.38 G for 61,368 orders' 245,000 entries, in `Cursor::head`,
+  `Block::seek`, the merge), a row dropped by its key saves 110 (a split scan's first step) to
+  200.
+- Test: `parallel_scan::probe_keys_read_from_an_index` (420,000 rows past the model, hash joins
+  over the sequential scan forced by `enable_*`): joins on a column a two-column index leads and
+  on one the primary key leads (added after the rows), aggregated, sent, under a filter, a semi
+  join, a LIMIT, keys past int4 and keys no row has, NULL keys; against the serial plan's rows,
+  then after rows moved to and from the keys, deleted and added; `seq_scan` and `seq_tup_read`
+  equal to the serial plan's and no `idx_scan`; not read by key: a filter dividing by zero at
+  a row of another key (the error stays), a left join, a column without an index, a
+  transaction that wrote (its own row returned), keys 15% of the rows have (given up at the
+  sample).
+
+**Measured** (BENCH "Analytic CPU, round 19"; user instructions a run, pairs in both orders,
+every result hash equal, peak anon+shmem 1,602-1,609 MB on every arm; b0 is origin's
+`d4f1f8793`, n3 the change on it; the candidate is rebased since onto `23080970a`, agent 348's
+index builds and TRUNCATE, none of these files):
+- plain dist, b0 against n3: **the 22 80.87 -> 79.05 / 80.86 -> 79.01 G (-2.25 / -2.29%)**: q17
+  2.867 -> 1.635 G (-43.0%), q10 5.490 -> 5.129 G (-6.6 / -6.7%), q18 -1.7 / -1.8%; q05 +0.18 /
+  +0.21% (5 M instructions; none of its scans takes the new path), q13 and q14 within their own
+  spread (+0.66 / +0.33%, +0.04 / +0.44%), the rest within +-0.1%.
+- PGO by the rule of "Reproducible PGO training": the base's training (agent 347's of
+  `724d778db`, the same code as b0: `~/.cache/a347/keep/a349-new-724d778dba.profdata`) and n3's
+  own (`tools/dist-pgo.sh --profile-only`, every class), both arms built from the two merged
+  (staleness 0 of 2,870 hot functions in each): pb0 against pn3 **the 22 74.29 -> 72.57 / 74.28
+  -> 72.60 G (-2.32 / -2.26%)**, q17 2.725 -> 1.641 G (-39.8 / -39.7%), q10 5.172 -> 4.802 G
+  (-7.2 / -7.1%), q18 -1.9 / -1.8%; no other query moves the same way in both pairs (q14 +0.84 /
+  +0.08%, q13 -0.46 / +0.35%, q05 -0.34 / +0.05%, q02 +0.24 / +0.02%, the rest within +-0.13%).
+  `tools/pgo-layout.py diff`: 1 of the 300 hottest functions differs, `Pre::decode_split`
+  itself (17,279 -> 17,184 bytes): no inlining moved around the change.
+- In process (lane A, 1 client, a fresh 100,000-row database a run), b0 / n3: point select
+  30,389.3 / 30,371.3 user instructions an op, `range_scan_100` 378,500.9 / 378,470.3: level.
+- Every lane hold read 3.1-7.0 foreign cores (no pair met the 1.0 rule): instructions decide.
+
+**Dropped, and why** (builds n1 and n2, BENCH):
+- Each row's key tested against the set in `Pre::decode` (n1): q17 -26% only (88 instructions
+  a row for 6 million rows), and the new branch in `decode` with a second caller of
+  `cols::decode_cols_only` (which LLVM then left out of line: its own symbol in n2) cost the
+  scans that split their decodes +0.3-0.4% (q10 before its keys were read, q21). The keyed rows
+  now go through `decode_split`'s one call.
+- Entries up to 1/16 of the rows (n2): q09's 324,000 lineitem rows of 10,800 parts (5.4%) were
+  read for -0.5%: the read costs about what it saves there. 1/20 keeps a margin.
+- Reading the probe side through the index instead of scanning it (PostgreSQL's nested loop;
+  q17 0.30 G with `enable_hashjoin = off` against 1.64 G now): the plan PostgreSQL shows and
+  counts is the Seq Scan (`seq_scan`, `seq_tup_read` of every row), and nothing counts a
+  table's visible rows for less than reading them (`count(*)` of lineitem costs 7.6 G here).
+  Not done; it is what is left of q17.
+
+**Verification** (`tools/quick-check.sh` with `QC_CHECKED=1` and `parallel_scan`, on
+`d6d9d6175`'s code rebased on origin's `23080970a`): clippy 16 warnings, none new in a changed
+file; 434 tests in 13 binaries, and again `--profile verify-checked`; regress 51,148 / 51,150,
+0 newly differing; isolation 1,647 / 1,648; pg_dump_tap 14,609 passed (no storage path changed:
+no crash step). `tools/crash-binary.py` seed 1 against n3's plain binary: 7 rounds and the
+clean shutdown ok (70 s).
+
+**Left** (pn3 PGO against the standing's pgrust / PostgreSQL 18.6 of 2026-11-24, not rerun; the
+22 72.6 G against pgrust's 86.56, 0.84x): q05 2.37 G (1.40x pgrust), q16 2.31 G (1.29x pgrust),
+q08 1.16 G (1.25x PostgreSQL), q04 1.21 G (1.20x PostgreSQL), q07 2.95 G (1.15x PostgreSQL), q10
+4.80 G (1.11x pgrust, from 1.20x); q17 1.64 G now leads (0.74x pgrust's 2.22). What each still
+pays is in the list above (items 2-5): the lookups' rows made before the next probe (q07, q05),
+the index-only scan's entries made before the probe (q16), `KeyedFill`'s walk over the rows a
+dense bitmap doesn't name (q04, q05, q10's orders), the customer hash builds (q05, q08). q10's
+lineitem scan still walks 6 million rows' blocks (`Block::run_rows`, 19% of it now) and pays
+0.38 G to read its keys' 245,000 entries: a range read of consecutive index keys that costs
+less an entry than `Scan::next_value`'s merge (1,500 instructions) would take most of that.
+
 ## Analytic CPU, round 18: numeric sums of computed numbers exact, LIKE's literal patterns on stored bytes (agent 345)
 
 Round 17 (332) left roll PGO behind the better of pgrust and PostgreSQL 18.6 the most on q02
