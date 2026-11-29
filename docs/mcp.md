@@ -1755,7 +1755,7 @@ previews are listed once those products are on.
 | `previews_connect` | Each data branch's connection as the preview's services get it (the branches' own credentials; reveal). | `GET /v1/previews/{id}/connect` |
 | `previews_list_mail` | The mail a preview's services sent, caught and never delivered (reveal). | `GET /v1/previews/{id}/mail` |
 | `previews_read_mail` | One caught message as text (reveal). | `GET /v1/previews/{id}/mail/{mail}` |
-| `previews_list_notes` | Notes left on a preview's pages that nobody has resolved yet (read). | `GET /v1/previews/{id}/notes` |
+| `previews_list_notes` | Notes left on a preview's pages that nobody has resolved yet, each with its reviewer's own requests through roll before it (read). | `GET /v1/previews/{id}/notes` |
 | `previews_note_crop` | The element a preview note is about, as roll's browser cropped it at the reviewer's viewport and steps (roll previews #879), as an image the agent looks at. | `GET /v1/previews/{id}/notes/{note}/crop` |
 | `previews_resolve_note` | A note from the preview page's feedback button marked dealt with (write). | `POST /v1/previews/{id}/notes/{note}/resolve` |
 | `previews_note_to_work` | A note from a preview page made a work item on its change's repo (a GitHub issue on a repo mirrored there, a guest's note excepted), once a note (write; the repo's code too). | `POST /v1/previews/{id}/notes/{note}/work` |

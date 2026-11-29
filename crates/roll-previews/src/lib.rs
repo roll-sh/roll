@@ -986,7 +986,8 @@ pub fn parse_docker_stats(line: &str) -> Option<(f64, u64)> {
 
 /// A request to a preview's service through roll (Vercel's request log): when, which service,
 /// the method and path (never the query: it can carry a token), the status, and how long until
-/// the answer's headers.
+/// the answer's headers. Where the project keeps traces and roll's own proxy served it, its trace
+/// (the one its `traceparent` named, or the one roll's proxy started for it).
 #[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
 pub struct RequestLine {
     pub at: i64,
@@ -995,6 +996,8 @@ pub struct RequestLine {
     pub path: String,
     pub status: u16,
     pub ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<String>,
 }
 
 /// The page's speed at the latest screenshot's head, and at the one before (to compare).

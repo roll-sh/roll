@@ -1585,6 +1585,54 @@ export function ApiBreaking({ items }: { items: string[] }) {
   );
 }
 
+/** A note's reviewer's own requests through roll in the two minutes before it (Jam's backend
+ * logs): newest first, each with its status and time, and one whose trace the preview keeps
+ * opens its spans under it. A guest's, and a fork's preview's, say whose words their paths are. */
+function NoteRequests({ previewId, requests }: { previewId: string; requests: RequestLine[] }) {
+  const [open, setOpen] = useState<number | null>(null);
+  const several = new Set(requests.map((r) => r.service)).size > 1;
+  const failed = requests.filter((r) => r.status >= 400).length;
+  return (
+    <details className="mt-1.5" open={failed > 0}>
+      <summary className="cursor-pointer text-subtle hover:text-soft">
+        Their {requests.length === 1 ? "request" : `${requests.length} requests`} through roll before it
+        {failed > 0 && <span className="text-danger"> · {failed} failed</span>}
+        {requests.some((r) => r.outside) && " · paths from outside the team"}
+      </summary>
+      <div className="mt-1 max-h-56 overflow-auto rounded-md border border-line-2 bg-canvas [scrollbar-width:thin]">
+        {requests.map((r, i) => {
+          const row = (
+            <>
+              <span className="text-subtle">{new Date(r.at).toLocaleTimeString()}</span>
+              <span className={r.status >= 500 ? "text-danger" : r.status >= 400 ? "text-fg" : "text-muted"}>{r.status}</span>
+              <span className="text-muted">{r.method}</span>
+              <span className="min-w-0 flex-1 truncate text-left text-soft" title={r.path}>
+                {r.path}
+              </span>
+              {several && <span className="text-subtle">{r.service}</span>}
+              <span className="text-subtle">{r.ms} ms</span>
+            </>
+          );
+          const line = "flex w-full items-baseline gap-2 px-2.5 py-1 font-mono text-[10.5px]";
+          return (
+            <div key={`${r.at}-${i}`} className="border-b border-line last:border-b-0">
+              {r.trace ? (
+                <button type="button" aria-expanded={open === i} aria-label={`${r.method} ${r.path}: its trace`} onClick={() => setOpen(open === i ? null : i)} className={`${line} hover:bg-white/[0.04]`}>
+                  {row}
+                  <span className="text-accent">trace</span>
+                </button>
+              ) : (
+                <div className={line}>{row}</div>
+              )}
+              {open === i && r.trace && <ErrorTrace preview={{ id: previewId }} trace={r.trace} />}
+            </div>
+          );
+        })}
+      </div>
+    </details>
+  );
+}
+
 /** A note from the preview's page with its replies (Vercel Comments' threads): anyone on the
  * project replies (a comment review naming the note, which the page lists under it) or resolves
  * it (`POST …/notes/{review}/resolve`, kept by previews), and the page stops listing it. */
@@ -1592,6 +1640,8 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
   const [note, setNote] = useState<string | null>(null);
   // The work item roll made of it (`POST …/notes/{review}/work`), if any.
   const [made, setMade] = useState<number | null>(null);
+  // Its reviewer's own requests through roll before it, when they kept them.
+  const [requests, setRequests] = useState<RequestLine[]>([]);
   const [replies, setReplies] = useState<{ id: string; by: string; text: string }[]>([]);
   const [reply, setReply] = useState("");
   const [state, setState] = useState<"idle" | "busy" | "done">("idle");
@@ -1622,7 +1672,11 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
         if (!r) return setError("That note isn't on this change.");
         setNote(r.body.split("\n\n")[1] ?? r.body);
         previewsApi.notes(previewId).then(
-          (n) => setMade(n.notes.find((x) => x.id === review)?.work?.number ?? null),
+          (n) => {
+            const mine = n.notes.find((x) => x.id === review);
+            setMade(mine?.work?.number ?? null);
+            setRequests(mine?.requests ?? []);
+          },
           () => {},
         );
         setReplies(
@@ -1655,6 +1709,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
           )}
         </figure>
       )}
+      {requests.length > 0 && <NoteRequests previewId={previewId} requests={requests} />}
       {replies.map((r) => (
         <div key={r.id} className="mt-1.5 border-l border-line-2 pl-2">
           <p className="text-subtle">{r.by}</p>
@@ -2099,7 +2154,7 @@ function Waterfall({ spans }: { spans: TraceSpan[] }) {
 }
 
 /** The trace an error's sample names: its request's spans, under the sample. */
-function ErrorTrace({ preview: p, trace }: { preview: Preview; trace: string }) {
+function ErrorTrace({ preview: p, trace }: { preview: Pick<Preview, "id">; trace: string }) {
   const [spans, setSpans] = useState<TraceSpan[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {

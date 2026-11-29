@@ -269,7 +269,7 @@ async fn recent_requests_are_replayed_against_mains_preview() {
     e.engine.pass().await.unwrap();
     let p = e.engine.store.row_by_change("chg_rp").unwrap().unwrap();
     let main = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
-    let line = |method: &str, path: &str| roll_previews::RequestLine { at: 1, service: "web".into(), method: method.into(), path: path.into(), status: 200, ms: 3 };
+    let line = |method: &str, path: &str| roll_previews::RequestLine { at: 1, service: "web".into(), method: method.into(), path: path.into(), status: 200, ms: 3, trace: None };
     e.apps.request_log.lock().insert(p.id.clone(), vec![line("GET", "/api/cart"), line("GET", "/__roll/feedback.js"), line("POST", "/api/pay"), line("GET", "/account/logout")]);
     e.apps.request_log.lock().insert(main.id.clone(), vec![line("GET", "/api/items"), line("GET", "/api/cart")]);
     let url = e.engine.store.services(&p.id).unwrap().into_iter().find(|s| s.name == "web").unwrap().url;
@@ -314,7 +314,7 @@ async fn writes_are_replayed_on_copies_of_both_previews_data() {
     e.engine.store.keep_write(&p.id, &kept("POST", "/api/orders", r#"{"qty":1}"#)).unwrap();
     e.engine.store.keep_write(&main.id, &kept("DELETE", "/api/orders/1", "")).unwrap();
     e.apps.sent_status.lock().insert(format!("{} POST /api/orders", p.id), 500);
-    let get = |path: &str| roll_previews::RequestLine { at: 1, service: "web".into(), method: "GET".into(), path: path.into(), status: 200, ms: 3 };
+    let get = |path: &str| roll_previews::RequestLine { at: 1, service: "web".into(), method: "GET".into(), path: path.into(), status: 200, ms: 3, trace: None };
     e.apps.request_log.lock().insert(p.id.clone(), vec![get("/api/orders"), get("/api/admin")]);
     // The orders are signed-in routes (401 without the run's own session); the admin refuses
     // the test user on both sides.
