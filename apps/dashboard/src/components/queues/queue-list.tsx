@@ -6,7 +6,7 @@ import { formatBytes, formatNum, formatRate, qapi, type Queue, queueHref, type Q
 import { ArgumentsEditor, argsFromRows, type ArgRow, QUEUE_ARGS } from "./args-editor";
 import { useAction, usePoll } from "./hooks";
 import { QueuesShell } from "./shell";
-import { Badge, btn, Empty, ErrorNote, Field, ICON, input, num, Panel, Pending, primary, Segmented, td, th, Toggle, VhostSelect } from "./ui";
+import { Badge, btn, Empty, EmptyLoading, ErrorNote, Field, ICON, input, num, Panel, Pending, primary, Segmented, td, th, Toggle, VhostSelect } from "./ui";
 
 type SortKey = "name" | "messages_ready" | "messages_unacked" | "consumers" | "publish" | "bytes";
 
@@ -110,7 +110,7 @@ export function QueueList() {
 
       <Panel>
         {poll.data === null ? (
-          <Empty>{poll.error ? "Couldn't load queues." : <Pending>Loading queues…</Pending>}</Empty>
+          poll.error ? <Empty>Couldn&apos;t load queues.</Empty> : <EmptyLoading label="Loading queues…" />
         ) : rows.length === 0 ? (
           <Empty>{total === 0 ? "No queues yet. Declare one, or connect a client and let it declare its own." : "No queues match these filters."}</Empty>
         ) : (
