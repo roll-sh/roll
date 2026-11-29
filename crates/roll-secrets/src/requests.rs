@@ -514,7 +514,11 @@ impl Secrets {
             if !["open", "approved"].contains(&r.state.as_str()) {
                 return Err(Error::Conflict("conflict", format!("{id} is {}", r.state)));
             }
-            if r.by == caller.principal {
+            // Who the review is recorded as: an admin's session as its person (`usr_…`), so their
+            // approval counts only while they're an admin (`admin_now`); the operator itself as
+            // `operator`, a token as itself. Its author may be recorded either way.
+            let who = if caller.principal == "operator" { caller.made_by() } else { caller.principal.as_str() };
+            if r.by == who || r.by == caller.principal {
                 return Err(Error::Forbidden("the author of a request can't review it (an admin can apply it with bypass)".into()));
             }
             let gates = request_gates(c, &env, &r)?;
@@ -526,16 +530,16 @@ impl Secrets {
                         Some(p) => Scope::at(project, slug, p),
                         None => Scope::env(project, slug),
                     };
-                    caller.allows(Action::Admin, &scope) && crate::folder_policy::may_review(std::slice::from_ref(g), &caller.principal, &st)
+                    caller.allows(Action::Admin, &scope) && crate::folder_policy::may_review(std::slice::from_ref(g), who, &st)
                 })
                 .map(|g| g.path.clone())
                 .collect();
             if may.is_empty() {
-                return Err(Error::Forbidden(format!("{} isn't an approver of what {id} changes", caller.principal)));
+                return Err(Error::Forbidden(format!("{who} isn't an approver of what {id} changes")));
             }
             let mut reviews: Vec<Review> = from_json(&r.reviews);
-            reviews.retain(|x| x.by != caller.principal);
-            reviews.push(Review { by: caller.principal.clone(), verdict: v.verdict.clone(), comment: v.comment.clone(), at: now, gates: Some(may) });
+            reviews.retain(|x| x.by != who);
+            reviews.push(Review { by: who.to_string(), verdict: v.verdict.clone(), comment: v.comment.clone(), at: now, gates: Some(may) });
             let state = if reviews.iter().any(|x| x.verdict == "reject") {
                 "rejected"
             } else if crate::folder_policy::satisfied(&gates, &reviews, &r.by, &st) {
@@ -822,11 +826,12 @@ impl Secrets {
     }
 
     /// Whether a reviewer's approval still stands as an admin's of `at`, as they are now (looked
-    /// up on every apply, never cached): the operator always; a person while they're an admin
-    /// account or their session has admin there; a token while roll-access still has its grant and
-    /// it allows admin there (a person's own within their session now); a workload identity's login
-    /// while its maker reaches admin there. A revoked token's approval, or a demoted person's
-    /// token's, counts for nothing.
+    /// up on every apply, never cached): the operator always (an admin's session reviews as its
+    /// person; an `operator` review recorded before that still counts); a person while they're an
+    /// admin account or their session has admin there; a token while roll-access still has its
+    /// grant and it allows admin there (a person's own within their session now); a workload
+    /// identity's login while its maker reaches admin there. A revoked token's approval, a demoted
+    /// admin's, or a demoted person's token's, counts for nothing.
     fn admin_now(&self, by: &str, at: &Scope<'_>) -> bool {
         if by == "operator" {
             return true;

@@ -6221,7 +6221,12 @@ applied**, looked up again then: one who left the project, or no longer has `adm
 is, doesn't. A token's approval counts while roll-access still has its grant and the grant allows
 `admin` there (a person's own token within their session now): a revoked token's, or a demoted
 person's token's, doesn't. A workload identity's login's counts while its maker reaches `admin`
-there. Only the operator's counts as recorded.
+there. An admin account's review is recorded as the person (`usr_…`), so it counts while
+they're still an admin (or their session has `admin` there); only the operator's own
+(`ROLL_ADMIN_TOKEN`, no session) is recorded as `operator` and counts as recorded. Reviews an
+admin's session recorded as `operator` before this stay as they are and still count. An admin
+can't review a request they opened, whether it was recorded as `operator` or as them; an
+approver list names an admin by their `usr_…` (or a role), not as `operator`.
 
 A person's own token reaches only what its rules and their session's grant now both allow
 (`Within`): removing them from the project stops it there at once, and roll-access revokes their
