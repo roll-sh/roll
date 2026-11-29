@@ -56,6 +56,16 @@ pub struct McpCall {
     pub unattended: bool,
 }
 
+/// On a request the gate let through to a route decided by `catalog::Act::Pinned` (a call of an
+/// upstream MCP server's tool): the action it was decided as, and the pin's hash then. The
+/// handler runs the call only while the pin it reads is still that one, so a review between the
+/// decision and the call never runs a tool at an action nobody decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecidedPin {
+    pub action: Action,
+    pub hash: String,
+}
+
 /// What a client calls itself, fit for a log line: one line, no control characters, at most 120
 /// characters. A hint, never a proof.
 pub fn client_name(s: &str) -> Option<String> {
@@ -440,7 +450,10 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     // server makes for it (or a hop another node decided), never on the API directly: what the
     // server adds (lockdown, the credential guard, a read-only connection URL) can't be stepped
     // around with its token.
-    if grant.mcp_only && route != "/v1/mcp" && !route.starts_with("/v1/mcp/") && req.extensions().get::<McpCall>().is_none() && !decided_before {
+    // The gateway's registry and its calls (`/v1/mcp/upstreams…`) are the API's, though they sit
+    // under the server's path: a call made there directly would skip all of that for an upstream.
+    let mcp_served = route == "/v1/mcp" || (route.starts_with("/v1/mcp/") && route != "/v1/mcp/upstreams" && !route.starts_with("/v1/mcp/upstreams/"));
+    if grant.mcp_only && !mcp_served && req.extensions().get::<McpCall>().is_none() && !decided_before {
         let mut r = deny(StatusCode::UNAUTHORIZED, "invalid_token", "this token is for roll's MCP server (/v1/mcp) only: call the API with a token made for it".into(), json!({}));
         if let Ok(v) = HeaderValue::from_str("Bearer error=\"invalid_token\", error_description=\"the token's audience is roll's MCP server\"") {
             r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
@@ -731,9 +744,30 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
         return deny(StatusCode::BAD_REQUEST, "bad_request", why, json!({}));
     }
+    // A call of an upstream's tool is the action the tool was pinned with. One that isn't pinned
+    // has none: it's decided as a read, so only a grant that reaches the upstream learns it isn't
+    // there (404), and nobody is asked about a tool that can't run.
+    let mut pin: Option<DecidedPin> = None;
+    let mut unpinned = false;
+    if let catalog::Act::Pinned(tool_param) = row.act {
+        let tool = params.iter().find(|(k, _)| k == tool_param).map(|(_, v)| v.clone()).unwrap_or_default();
+        let upstream = match &target {
+            Target::One(r) => r.id.clone().unwrap_or_default(),
+            _ => String::new(),
+        };
+        let (a, t) = (access.clone(), tool.clone());
+        pin = match blocking(move || a.pinned_tool(&upstream, &t)).await {
+            Ok(p) => p.map(|p| DecidedPin { action: p.action, hash: p.hash }),
+            Err(e) => return e.into_response(),
+        };
+        unpinned = pin.is_none();
+        // The audit row names the tool (the route's pattern doesn't); an MCP call's has its own.
+        ctx.args = Some(json!({ "tool": tool }));
+    }
     // What the request needs: one action, or every action a push's ref updates take.
     let mut needs = vec![match row.act {
         catalog::Act::Raw(f) => f(buffered.as_deref().unwrap_or_default()),
+        catalog::Act::Pinned(_) => pin.as_ref().map_or(Action::Read, |p| p.action),
         _ => row.action_with(&ctx.method, &params, json_body.as_ref(), &parts.headers),
     }];
     if let (Some(more), Some(b)) = (row.needs_too, json_body.as_ref()) {
@@ -763,6 +797,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         }
     }
     let (mut outcome, mut action) = if matches!(row.target, Tgt::AnyGrant) { (Outcome::Allow, needs[0]) } else { weakest(&needs, |a| scope.outcome(&target, a)) };
+    if unpinned && outcome != Outcome::Deny {
+        ctx.audit(Some(row), Some(action), describe(&target), "deny", None, StatusCode::NOT_FOUND);
+        return deny(StatusCode::NOT_FOUND, "not_pinned", "no such tool is pinned for this upstream: an operator reviews its tools first (POST /v1/mcp/upstreams/{id}/review)".into(), json!({}));
+    }
     // Putting a resource in a workspace project (or taking it out) changes which tokens reach it:
     // it also needs `admin` on that resource, where it is now, allowed outright.
     if let Some((product, r#ref)) = catalog::placement(row, &params) {
@@ -1093,6 +1131,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     }
     if let Some(a) = approved.clone() {
         parts.extensions.insert(a);
+    }
+    if let Some(p) = pin {
+        parts.extensions.insert(p);
     }
     // A stronger action the product may use here (the row's `capable`): decided at it already
     // (allowed or approved), or allowed outright. An `ask` for it asks nobody: the product just
