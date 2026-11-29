@@ -60,15 +60,18 @@ export function QueuesOverview() {
         <>
           <section className="relative isolate overflow-hidden rounded-2xl border border-line bg-panel">
             <DotField spacing={18} radius={110} mode={state === "thinking" || state === "deploying" ? "thinking" : "idle"} className="-z-10 text-fg" />
-            <div className="flex items-center gap-8 p-8">
+            <div className="flex items-center gap-8 p-5 sm:p-8">
               <div className="min-w-0 flex-1">
-                <h2 className="max-w-md text-3xl font-semibold tracking-[-0.045em] text-balance">Point any RabbitMQ client here.</h2>
+                <h2 className="max-w-md text-2xl font-semibold tracking-[-0.045em] text-balance sm:text-3xl">Point any RabbitMQ client here.</h2>
                 <p className="mt-2 max-w-md text-[13px] text-muted">
                   AMQP 0-9-1 and 1.0 on one port. Vhosts sleep when idle and wake on connect.
                 </p>
                 {amqp && <CopyField value={amqp} className="mt-6 max-w-md bg-bg py-2" />}
               </div>
-              <RollMark state={state} size={148} reach={0.9} className="hidden shrink-0 text-fg sm:block" label={`roll queues, ${state}`} />
+              {/* The wrapper hides it on a phone: the mark's own inline `display: block` beats a `hidden` class on it. */}
+              <span className="hidden shrink-0 text-fg sm:block">
+                <RollMark state={state} size={148} reach={0.9} label={`roll queues, ${state}`} />
+              </span>
             </div>
           </section>
 

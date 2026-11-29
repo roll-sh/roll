@@ -35,6 +35,7 @@ pub fn router(control: Arc<Control>) -> Router {
     let public = Router::new()
         .route("/v1/health", get(health))
         .route("/v1/projects", get(list_projects).post(create_project))
+        .route("/v1/projects/quote", post(quote))
         .route("/v1/projects/{id}", get(get_project).delete(delete_project).patch(update_project))
         .route("/v1/projects/{id}/branches", post(create_branch))
         .route("/v1/projects/{id}/branches/{branch}", axum::routing::delete(delete_branch))
@@ -561,4 +562,85 @@ async fn usage(State(c): State<AppState>, Path(id): Path<String>, Query(q): Quer
             "min_cu": e.min_cu, "max_cu": e.max_cu, "connections": c.connections(&e.id),
         })).collect::<Vec<_>>(),
     })))
+}
+
+/// What a project would cost, asked before it's made (`POST /v1/projects/quote`; Supabase's
+/// get_cost): `{min_cu?, max_cu?, suspend_timeout_s?, storage_gb?}`, each defaulting to what a new
+/// project's endpoint gets.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuoteBody {
+    min_cu: Option<f64>,
+    max_cu: Option<f64>,
+    suspend_timeout_s: Option<i64>,
+    storage_gb: Option<f64>,
+}
+
+/// Makes nothing: this control plane's own prices, applied to the endpoint a project would run.
+async fn quote(State(c): State<AppState>, body: axum::body::Bytes) -> ApiResult<Value> {
+    let b: QuoteBody = if body.iter().all(u8::is_ascii_whitespace) {
+        QuoteBody::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| ControlError::Invalid(format!("quote: {e}")))?
+    };
+    Ok(Json(quote_of(&c.config, &b)?))
+}
+
+/// Compute is billed per CU-hour only while the endpoint runs, and it suspends after
+/// `suspend_timeout_s` idle (0: never), so an idle project pays its storage alone. Storage is its
+/// data where it's active and its durable copy in object storage, as `usage` counts them.
+fn quote_of(config: &crate::config::Config, b: &QuoteBody) -> Result<Value, ControlError> {
+    let d = &config.defaults;
+    let min = b.min_cu.unwrap_or(d.min_cu);
+    let max = b.max_cu.unwrap_or_else(|| d.max_cu.max(min));
+    if !(0.25..=64.0).contains(&min) || max < min || max > 64.0 {
+        return Err(ControlError::Invalid("need 0.25 <= min_cu <= max_cu <= 64".into()));
+    }
+    let timeout = b.suspend_timeout_s.unwrap_or(d.suspend_timeout_s);
+    if timeout < 0 {
+        return Err(ControlError::Invalid("suspend_timeout_s must be >= 0 (0 = never)".into()));
+    }
+    let gb = b.storage_gb.unwrap_or(1.0);
+    if !(0.0..=100_000.0).contains(&gb) {
+        return Err(ControlError::Invalid("storage_gb is 0 to 100000".into()));
+    }
+    let p = &config.pricing;
+    let storage = gb * (p.usd_per_gb_month + p.usd_per_gb_month_s3);
+    let running = |cu: f64| cu * MONTH_HOURS * p.usd_per_cu_hour + storage;
+    Ok(json!({
+        "prices": { "usd_per_cu_hour": p.usd_per_cu_hour, "usd_per_gb_month": p.usd_per_gb_month, "usd_per_gb_month_s3": p.usd_per_gb_month_s3 },
+        "endpoint": { "min_cu": min, "max_cu": max, "suspend_timeout_s": timeout },
+        "storage_gb": gb,
+        "month_usd": {
+            "storage": storage,
+            // Suspended whenever nobody's connected; one that never suspends runs at least at min.
+            "idle": if timeout == 0 { running(min) } else { storage },
+            "always_on_min": running(min),
+            "always_on_max": running(max),
+        },
+        "per_hour_running_usd": { "min": min * p.usd_per_cu_hour, "max": max * p.usd_per_cu_hour },
+    }))
+}
+
+#[cfg(test)]
+mod quote_tests {
+    /// A quote prices compute only while the endpoint runs (an idle project pays its storage, one
+    /// that never suspends its minimum), at this control plane's prices, and refuses what an
+    /// endpoint can't be.
+    #[test]
+    fn a_quote_prices_compute_only_while_it_runs() {
+        let config = crate::config::Config::local(std::path::PathBuf::from("/tmp"));
+        let p = &config.pricing;
+        let q = super::quote_of(&config, &super::QuoteBody::default()).unwrap();
+        let storage = p.usd_per_gb_month + p.usd_per_gb_month_s3;
+        assert_eq!(q["endpoint"]["min_cu"], config.defaults.min_cu);
+        assert_eq!(q["month_usd"]["idle"], storage);
+        assert_eq!(q["month_usd"]["always_on_max"], config.defaults.max_cu * 730.0 * p.usd_per_cu_hour + storage);
+        let never = super::quote_of(&config, &super::QuoteBody { suspend_timeout_s: Some(0), min_cu: Some(1.0), ..Default::default() }).unwrap();
+        assert_eq!(never["month_usd"]["idle"], never["month_usd"]["always_on_min"]);
+        assert_eq!(never["endpoint"]["max_cu"], config.defaults.max_cu.max(1.0));
+        for bad in [super::QuoteBody { min_cu: Some(4.0), max_cu: Some(2.0), ..Default::default() }, super::QuoteBody { min_cu: Some(0.1), ..Default::default() }, super::QuoteBody { storage_gb: Some(-1.0), ..Default::default() }] {
+            assert!(super::quote_of(&config, &bad).is_err(), "{bad:?}");
+        }
+    }
 }

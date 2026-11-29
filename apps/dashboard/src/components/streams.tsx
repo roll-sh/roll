@@ -204,7 +204,7 @@ export function Streams() {
 
       {secret && <SecretOnce connect={secret} onDone={() => setSecret(null)} />}
 
-      {offline ? (
+      {offline && list === null ? (
         <Offline />
       ) : list === null ? (
         <Connecting shape="list" />
