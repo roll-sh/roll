@@ -502,6 +502,29 @@ The new build's profile over the 1,000-row read (`l0prof.sh`, instructions:u by 
 13.1k with 30 newer in an L0 file, `Scan::sides` 6.0k, `Block::seek` 0.6k -> 3.7k, `Block::read` 112.7k -> 121.4k,
 the stop instance 24.9k -> 27.3k, `Scan::position` 2.8k -> 1.3k; no `Sides::undo`.
 
+### The shipped build's pair (both arms built from the two trainings' profiles merged; lane B at 6.4-6.6 foreign cores)
+
+`tools/dist-pgo.sh --profile-only` of `23080970a` and of `3a82ecf54`, then `--profdata <base's> --profdata <new's>`
+for both (staleness 0.00% each; `pgo-layout.py diff`: 15 of 300 functions, 2.09% of the counts, all storage's).
+The same script with a point select cell before each phase's reads (`READS=sel,fx100,fx1k`); user instructions a
+read of the server's cgroup, base -> new. Sums equal; 3 flushes and 2 compactions before the first phase in every
+arm (one arm loaded twice for it), 4 and 2 after.
+
+| | point select | | 100 rows | | 1,000 rows | |
+|---|---|---|---|---|---|---|
+| none newer, pair 1 (base first) | (first cell after the load: not compared) | | 247,234 -> 246,112 | -0.45% | 1,612,638 -> 1,602,704 | -0.62% |
+| pair 3 (new first) | | | 247,104 -> 246,346 | -0.31% | 1,613,375 -> 1,602,712 | -0.66% |
+| 3 / 30 in an L0 file, pair 1 | 28,401 -> 28,465 | +0.23% | 255,297 -> 252,855 | -0.96% | 1,671,145 -> 1,644,020 | -1.62% |
+| pair 3 | 28,370 -> 28,388 | +0.06% | 255,323 -> 252,518 | -1.10% | 1,670,876 -> 1,644,037 | -1.61% |
+| and 3 / 30 in the memtable, pair 1 | 28,570 -> 28,638 | +0.24% | 263,967 -> 257,839 | -2.32% | 1,736,783 -> 1,686,116 | -2.92% |
+| pair 3 | 28,670 -> 28,396 | -0.96% | 263,712 -> 258,005 | -2.16% | 1,736,265 -> 1,685,557 | -2.92% |
+
+Pair 2 (new first) is not counted: its base arm's load ended with one compaction (its "none" reads over three L0
+files: 255,481 / 1,632,228; its update's flush then compacted the newer versions into L1).
+TPC-H SF 0.1's 22 on the same two builds (lane C at 3.4-3.7 foreign cores, two alternating passes):
+12,491,813,157 / 12,492,834,586 -> 12,481,425,970 / 12,482,894,706 user instructions (-0.08%), the load 51.949 /
+51.883 G -> 51.926 / 51.935 G, every query's hash equal.
+
 ### TPC-H SF 0.1 (plain dist, both built here; lane C at 3-4 foreign cores; the 22 once after the load, over the wire)
 
 | | b7 | n7 |
@@ -511,6 +534,55 @@ the stop instance 24.9k -> 27.3k, `Scan::position` 2.8k -> 1.3k; no `Sides::undo
 | peak anon+shmem | 218.5 / 223.6 MB | 223.0 / 224.3 MB |
 
 Every query's result hash is equal in the four passes.
+
+### The L0 merge on top (cand/a352-3): reads across the write cycle, the write side
+
+One binary: **m7** = `tools/dist.sh` of cand/a352 + the L0 merge + a measuring switch (`A352_NO_MERGE=1`: the merge
+off; not in the candidate). `~/.cache/a352/b313/cycle.sh` (313's): pgbench scale 32, 34 rounds of 7,040 TPC-B-like
+transactions at 32 clients; after each round select-only, the 100-row and the 1,000-row range read (random ranges)
+at 8 clients for 2 s each, the server cgroup's user instructions a read; each sample labelled by the bench store's
+L0 file count at its start (from the storage log). Lane A at 5.6-5.7 foreign cores (instructions only).
+
+| | merge off | merge on | |
+|---|---|---|---|
+| pair 1 (on first): events | 7 flushes, 3 compactions | 6 flushes, 1 L0 merge, 2 compactions | |
+| select-only | 39,170 | 36,071 | -7.9% |
+| by L0 files (samples) | 0: 35,734 (8), 1: 36,261 (7), 2: 37,651 (9), 3: 38,188 (9), 4: 112,659 (1) | 0: 36,127 (8), 1: 35,968 (17), 2: 36,248 (9) | |
+| 100-row read | 322,144 | 321,831 | -0.10% |
+| by L0 files | 0: 316,033 (9), 1: 319,146 (7), 2: 323,948 (9), 3: 329,142 (9) | 0: 315,077 (8), 1: 324,077 (17), 2: 324,391 (9) | |
+| 1,000-row read | 2,152,725 | 2,143,122 | -0.45% |
+| by L0 files | 0: 2,110,948 (9), 1: 2,131,760 (7), 2: 2,163,815 (9), 3: 2,198,520 (9) | 0: 2,108,574 (8), 1: 2,146,865 (17), 2: 2,174,368 (9) | |
+| pair 2 (off first): events | 7 flushes, 3 compactions | 7 flushes, 1 L0 merge, 2 compactions | |
+| select-only | 38,773 | 37,328 | -3.7% |
+| by L0 files | 0: 35,688 (8), 1: 35,626 (8), 2: 36,825 (9), 3: 36,766 (8), 4: 129,669 (1) | 0: 35,693 (8), 1: 37,488 (16), 2: 37,305 (9), 3: 47,582 (1) | |
+| 100-row read | 324,337 | 320,947 | -1.05% |
+| by L0 files | 0: 317,380 (9), 1: 319,289 (8), 2: 327,398 (9), 3: 334,425 (8) | 0: 315,371 (8), 1: 321,748 (17), 2: 324,674 (9) | |
+| 1,000-row read | 2,149,951 | 2,151,923 | +0.09% |
+| by L0 files | 0: 2,103,944 (9), 1: 2,133,899 (8), 2: 2,166,801 (9), 3: 2,200,773 (8) | 0: 2,113,213 (8), 1: 2,159,657 (17), 2: 2,173,783 (9) | |
+
+The write side (`~/.cache/a352/wrun.sh`: 333's `split.sh`, 160,000 TPC-B-like transactions warmed and uncounted,
+CHECKPOINT and quiet, then the window counted under `enable_seqscan=off` at 8 clients from every client connected
+through 8 s after the last transaction and a CHECKPOINT; user instructions a transaction; the connection threads
+and the threads born in the window counted apart). Lane A, foreign load on the server's CPUs as listed.
+
+| window | arm | total | connection threads | flush thread | autovacuum | compactions | bytes written | peak anon+shmem | foreign |
+|---|---|---|---|---|---|---|---|---|---|
+| 480,000, pair 1 | merge on | 336,762 | 286,660 | 36,441 | 13,657 | 1 | 8,084 | 606.7 MB | 2.43 |
+| | merge off | 343,069 | 286,569 | 44,663 | 11,833 | 2 | 8,122 | 627.0 MB | 2.99 |
+| 480,000, pair 2 | merge off | 351,920 | 289,750 | 48,386 | 13,779 | 2 | 8,362 | 715.4 MB | 2.89 |
+| | merge on | 334,986 | 287,847 | 35,944 | 11,191 | 1 | 8,070 | 714.8 MB | 2.83 |
+| 160,000 (333's), pair 1 | merge off | 350,366 | 281,521 | 63,397 | 5,443 | 1 | 8,174 | 582.6 MB | 2.40 |
+| | merge on | 298,548 | 269,166 | 14,197 | 15,119 | 0 | 7,687 | 552.3 MB | 2.22 |
+| 160,000, pair 2 | merge on | 319,466 | 284,730 | 20,055 | 14,641 | 0 | 7,913 | 561.6 MB | 3.33 |
+| | merge off | 352,714 | 278,630 | 62,371 | 11,706 | 1 | 8,230 | 557.6 MB | 3.21 |
+
+Merge off -> on: 480,000 -1.8% / -4.8% (the flush thread -18% / -26%, the connection threads +0.0% / -0.7%);
+160,000 -14.8% / -9.4% (its window holds the one compaction the merge puts off: the 480,000 window is the measure).
+Autovacuum is time-driven (the runs took 193-310 s at 1,555-2,480 tps for 480,000 transactions).
+
+TPC-H SF 0.1 (lane C, the 22 once after the load, two alternating passes): m7 13,749,565,562 / 13,749,940,607, n7
+13,749,560,637 / 13,750,232,456 user instructions; hashes equal; the storage log has no "merged L0" line in
+either (16 compactions each).
 
 ## Short write transactions, round 21: the 32 MB memtable's memory; compact estimate change records (2026-11-27, agent 337)
 
