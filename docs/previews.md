@@ -2021,6 +2021,34 @@ land on the change.
   preview's link, an element picked, a note posted): #861's Flags form came before the note's in
   the toolbar's markup and the note's lookup took it, so picking an element opened the wrong
   form until this fixed it (`form.card`).
+- A note carries its reviewer's own requests through roll (Jam's backend logs, Sentry's session
+  context): the server's side of what they saw. The preview's proxy already keeps each request
+  it serves (the request log: service, method, path, status, ms); for a visitor who has the
+  button it also keeps whose it was, as the hash of a random id of their visit. That id is a
+  cookie of the preview's own host (`roll_own_<preview>`, HttpOnly, for the browser's session,
+  set with their first page load and never sent on to the app), and says nothing of the person:
+  no address, no user agent, no sign-in. Only the hash is kept, in memory, beside the line.
+  When the note's form opens, the page's button asks its own host (`POST /__roll/requests`,
+  from the page's own origin only): roll keeps that visit's requests of the last 2 minutes (at
+  most 50, newest first; taken then, so time spent writing doesn't push them out) for half an
+  hour under a one-use token (`rrq_…`), and answers the token and how many, never the lines.
+  The form offers "Attach my last 12 requests through roll", ticked. A guest's note carries the
+  token (`through`); for the team the page hands it to roll's window (`fb_through`), which posts
+  the note and then attaches them (`POST …/notes/{note}/requests`, the note's own author only,
+  once a note). `GET …/notes` lists them with the note (`requests`), and the note's thread on the
+  sheet shows them under it, failed ones counted. Each line is a method (one that isn't HTTP's
+  own is `OTHER`), a path (never the query), a status and ms, with paths masked as the request
+  log's are, when kept and again when read.
+  With the project's `traces`, a line names its trace and opens its spans on the sheet: the
+  proxy reads the trace a request's `traceparent` names, or starts one and says it to the
+  service in a `traceparent` whose parent is roll's own (`726f6c6c70726f78`; the intake takes it
+  off, so the service's span stays the trace's root). A note's line names a trace only while the
+  preview keeps it, so a service that sent no spans links nothing.
+  A guest's note's lines are marked outside like the rest of their note. On a fork's preview
+  every note's are: its page's code chooses the paths its reviewer's browser asks for, so they're
+  its words (MCP's lockdown withholds them). Lines are those of the node that answered the
+  requests; services on roll apps keep their own log, so their pages' notes carry none.
+  `visit.rs::a_signed_in_person_gets_into_a_team_preview`.
 - A note or an error becomes a fix to make (Vercel Comments' "Create issue", Netlify's drawer):
   the note's sheet (opened from its Reply or Resolve) and each error group on the sheet's Errors
   tab have "Make a work item", where roll's agents claim work too. A note's is made by roll
@@ -2251,9 +2279,10 @@ previews in it), the operator and admins see every project.
 | `POST /v1/previews/{id}/approve` | `{head}` (the head looked at) | `Preview`: that head of a fork's pull request on a Git URL service runs (`pull.approved_head`); the next push waits again. 409 when the preview moved on to another head or isn't a fork's pull request. Admin in the permissions catalogue, and no MCP tool: letting outside code run with the project's data is a person's call |
 | `POST /v1/previews/{id}/visit` | `{to}` (a URL at one of the preview's service hosts, under roll's preview domain or its project's own) | `{url}`: a one-use way into a team-access preview (`access: "team"`) at `to`'s host, good for a minute, for a person signed in to roll (a session; a token is a 403). 400 when the project's previews aren't `team` or `to` isn't the preview's; 403 for a person who may not open the project. Operator-only in the permissions catalogue: no grant ever gives one |
 | `POST /v1/previews/{id}/keep` | `{hours}` (0–720; 0 releases) | `Preview`: kept past its TTL until then (`kept_until`); a landed or closed change still ends it |
-| `GET /v1/previews/{id}/notes` | | `{notes: [{id, path, selector, note, by, at, replies: [{id, note, by, at}], crop, crop_as?, crop_own?, work?: {number, url}}]}`: the notes left on its pages that nobody has resolved, every page's (the latest 500); `crop`: a picture of it is kept, `crop_own` when its reviewer took it of their own tab |
+| `GET /v1/previews/{id}/notes` | | `{notes: [{id, path, selector, note, by, at, replies: [{id, note, by, at}], crop, crop_as?, crop_own?, work?: {number, url}, requests?: [{at, service, method, path, status, ms, trace?, outside?}]}]}`: the notes left on its pages that nobody has resolved, every page's (the latest 500); `crop`: a picture of it is kept, `crop_own` when its reviewer took it of their own tab; `requests`: its reviewer's own requests through roll in the 2 minutes before its form opened (at most 50, newest first, paths masked; `trace` only one the preview still keeps; `outside` on a guest's note's and on a fork's preview's) |
 | `GET /v1/previews/{id}/notes/{note}/crop` | | `image/png`: the note's element as a screenshot run cropped it from its page (`X-Roll-Crop-As`: how, when as its reviewer saw it), or the picture its reviewer took of their own tab (`X-Roll-Crop-Own: true`; `image/png`, `image/jpeg` or `image/webp`; a guest's marked outside); 404 until there's one |
 | `POST /v1/previews/{id}/notes/{note}/screen` | `{screen}` (the `rsc_…` token `POST /__roll/screen` answered the page) | `{note, crop_own: true}`: the picture the note's reviewer took of their own tab kept as its picture. 403 for anyone but the note's author (the operator excepted), and for a fork's preview (it takes no picture of a reviewer's own screen); 404 for a note that isn't the change's or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
+| `POST /v1/previews/{id}/notes/{note}/requests` | `{through}` (the `rrq_…` token `POST /__roll/requests` answered the page) | `{note, requests}` (how many lines): the note's reviewer's own requests through roll kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the change's, one that has its requests already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `POST /v1/previews/{id}/notes/{note}/resolve` | | `{resolved}`: a note on the preview's page (its review's id) resolved, so the page stops listing it; 404 for a note that isn't the change's |
 | `POST /v1/previews/{id}/notes/{note}/work` | | `{number, url}`: the note made a work item on its change's repo by roll (a GitHub issue on a repo mirrored there, a guest's note excepted; labelled `preview-feedback`, a guest's words marked as outside the team's), said on the change; once a note (asked again, the same one; two callers at once make one, the second a 409 while it's made); 403 when the caller's grant (or a person's token's session) doesn't write the change's repo's code; 404 for a note that isn't the change's |
 | `GET /v1/previews/{id}/mail` | | `{mail: [{id, at, from, to, subject, size}]}`: what its services sent, caught (newest first, the last 50) |
@@ -3388,7 +3417,11 @@ screen (#1264's); and the event feed's wait ends only on an event the caller see
 
 1. **Replays that sign in**: a replayed request carries no cookie or `Authorization`, so it's
    signed out on both sides alike.
-2. **A note linked to its server-side requests.**
+2. **A note linked to its server-side requests** (Jam's backend logs, Sentry's session context),
+   in review in its own pull request: a note carries its reviewer's own requests through roll in
+   the 2 minutes before it (at most 50: method, path, status, ms, and its trace where the project
+   keeps traces), tied to their visit by a random id in the preview's own cookie, never to the
+   person ("Feedback on the preview page").
 3. **The toolbar's Review outlining issues on the page.**
 4. **Two-way note sync with Linear and Jira.**
 5. **Session replay on a note.**

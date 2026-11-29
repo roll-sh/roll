@@ -399,8 +399,66 @@ mod tests {
         assert_eq!(visit("/__roll/feedback.js", "*/*", None).await.0, 401);
         assert_eq!(visit("/__roll/feedback.json?path=%2Fhello", "*/*", None).await.0, 401);
         // A session holder's page load carries the button's tag.
-        let (status, _, _, page) = visit("/page.html", "text/html", Some(&session)).await;
+        let (status, _, own, page) = visit("/page.html", "text/html", Some(&session)).await;
         assert!(status == 200 && page.contains(std::str::from_utf8(crate::runtime::FEEDBACK_TAG).unwrap()), "{status} {page}");
+        // And starts their visit: a random id in a cookie of this host, for the browser's session,
+        // which ties their requests through roll to a note they leave. The app never sees it.
+        assert!(own.starts_with(&format!("roll_own_{id}=")) && own.contains("HttpOnly") && !own.contains("Max-Age"), "{own}");
+        let mine = format!("{session}; {}", own.split(';').next().unwrap());
+        let (_, _, again, body) = visit("/cart", "application/json", Some(&mine)).await;
+        assert_eq!((again.as_str(), body.as_str()), ("", "service saw /cart with cookies []"));
+        visit("/api/pay", "application/json", Some(&mine)).await;
+        // Someone else's visit (the same person in another browser, even), and a request with none.
+        let (_, _, other, _) = visit("/page.html", "text/html", Some(&session)).await;
+        visit("/account", "application/json", Some(&format!("{session}; {}", other.split(';').next().unwrap()))).await;
+        visit("/nobody", "application/json", Some(&session)).await;
+        // The page's button asks roll to keep theirs for the note being written: from the page's
+        // own origin only, and what comes back is a token and a count, never the lines.
+        let ask_own = |cookie: &str, origin: &str| send(Request::post(crate::runtime::OWN_REQUESTS_PATH).header(header::HOST, host).header(header::ORIGIN, origin).header(header::COOKIE, cookie).body(axum::body::Body::empty()).unwrap());
+        assert_eq!(ask_own(&mine, "https://evil.example").await.0, 403);
+        let (status, _, _, body) = ask_own(&mine, &format!("http://{host}")).await;
+        let kept: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((status, kept["count"].as_u64()), (201, Some(3)), "{body}");
+        assert!(!body.contains("/cart"), "{body}");
+        let through = kept["through"].as_str().unwrap().to_string();
+        // Ada's note (`rev_1`) takes them: its author only, a token once, newest first, nobody
+        // else's among them.
+        let attach = |who: &str, through: &str| {
+            let mut req = Request::post(format!("/v1/previews/{id}/notes/rev_1/requests")).header(header::CONTENT_TYPE, "application/json").body(axum::body::Body::from(serde_json::json!({ "through": through }).to_string())).unwrap();
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            send(req)
+        };
+        assert_eq!(attach("bob", &through).await.0, 403, "someone else's note");
+        let (status, _, _, body) = attach("ada", &through).await;
+        assert_eq!((status, serde_json::from_str::<serde_json::Value>(&body).unwrap()["requests"].as_u64()), (200, Some(3)), "{body}");
+        assert_eq!(attach("ada", &through).await.0, 404, "a token is taken once");
+        let notes = || async {
+            let (_, _, _, body) = send(Request::get(format!("/v1/previews/{id}/notes")).body(axum::body::Body::empty()).unwrap()).await;
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["notes"][0]["requests"].clone()
+        };
+        let lines = notes().await;
+        let paths: Vec<&str> = lines.as_array().unwrap().iter().map(|l| l["path"].as_str().unwrap()).collect();
+        assert_eq!(paths, ["/api/pay", "/cart", "/page.html"], "{lines}");
+        assert_eq!((lines[0]["method"].as_str(), lines[0]["status"].as_u64(), lines[0]["service"].as_str(), lines[0].get("outside")), (Some("GET"), Some(200), Some("web"), None), "{lines}");
+        // At most 50 of them, however many there were.
+        for n in 0..55 {
+            visit(&format!("/n/{n}"), "application/json", Some(&mine)).await;
+        }
+        let (_, _, _, body) = ask_own(&mine, &format!("http://{host}")).await;
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["count"].as_u64(), Some(crate::notes::NOTE_REQUESTS as u64), "{body}");
+        // Where the project keeps traces, a request without a trace of its own gets one from
+        // roll's proxy, and its line names it; a note's line only while the preview keeps it.
+        store.put_settings(&project, &Settings { traces: true, ..team.clone() }).unwrap();
+        visit("/traced", "application/json", Some(&mine)).await;
+        let (_, _, _, body) = send(Request::get(format!("/v1/previews/{id}/requests")).body(axum::body::Body::empty()).unwrap()).await;
+        let traced = serde_json::from_str::<serde_json::Value>(&body).unwrap()["requests"][0].clone();
+        assert!(traced["path"] == "/traced" && traced["trace"].as_str().is_some_and(|t| t.len() == 32 && crate::engine::traces::traceparent_trace(&format!("00-{t}-{}-01", crate::engine::traces::PROXY_SPAN)).as_deref() == Some(t)), "{traced}");
+        assert_eq!(crate::engine::traces::traceparent_trace("00-00000000000000000000000000000000-0000000000000001-01"), None);
+        store.put_settings(&project, &team).unwrap();
+        // A fork's preview's paths are its code's words: marked outside, as its request log is.
+        store.update(&id, |r| r.trusted = false).unwrap();
+        assert_eq!(notes().await[0]["outside"], true);
+        store.update(&id, |r| r.trusted = true).unwrap();
         // A URL with the link's token is the same URL without it.
         let (status, location, ..) = visit(&format!("/hello?roll_access={token}&y=2"), "text/html", Some(&session)).await;
         assert_eq!((status, location.as_str()), (302, "/hello?y=2"));
