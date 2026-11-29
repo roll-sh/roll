@@ -650,8 +650,9 @@ async fn ubi_ratings(ctx: &Ctx<'_>, index: &str, max_rank: u32, start: &str, end
     let mut order: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut queries: Vec<(String, EventCells)> = Vec::new();
     let mut read = 0usize;
-    // The text kept (each query twice, each document once, with their maps' share): charged as
-    // it's kept, and a list past the bound is refused before anything is stored.
+    // The text kept (each query twice and again per cell, as COEC copies it, each document twice,
+    // with their maps' share): charged as it's kept, and a list past the bound is refused before
+    // anything is stored.
     let mut kept = 0usize;
     let mut refused: Option<EsError> = None;
     let scroll_id = loop {
@@ -682,7 +683,8 @@ async fn ubi_ratings(ctx: &Ctx<'_>, index: &str, max_rank: u32, start: &str, end
             let c = match queries[at].1.entry((d, pos as u32)) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    kept += e.key().0.len() + 48;
+                    // The document, and the query as COEC copies it for each cell.
+                    kept += q.len() + 2 * e.key().0.len() + 48;
                     e.insert((0, 0))
                 }
             };
@@ -1582,6 +1584,17 @@ mod tests {
         assert_eq!(r.status, 200);
         let ubi = r#"{"name":"u","type":"UBI_JUDGMENT","clickModel":"coec","ubiEventsIndex":"ev"}"#;
         let (st, v) = call("PUT", "/_plugins/_search_relevance/judgments", ubi).await;
+        assert!(st == 400 && v.to_string().contains("startDate"), "{st} {v}");
+        let (_, v) = call("GET", "/_plugins/_search_relevance/judgments", "").await;
+        assert_eq!(v.pointer(&["hits", "total", "value"]).and_then(Value::as_i64), Some(0), "{v}");
+        // So are events of one long query over many documents: COEC copies the query per cell.
+        let long = "q".repeat(1000);
+        let events: String = (0..40).map(|d| format!("{{\"index\":{{}}}}\n{{\"query_id\":\"1\",\"action_name\":\"impression\",\"user_query\":\"{long}\",\"event_attributes\":{{\"object\":{{\"object_id\":\"{d}\"}},\"position\":{{\"ordinal\":1}}}}}}\n")).collect();
+        let mut bulk = crate::EsRequest::new("POST", "/ev2/_bulk?refresh=true");
+        bulk.headers.push(("Content-Type".into(), "application/x-ndjson".into()));
+        bulk.body = bytes::Bytes::from(events);
+        assert_eq!(crate::handle(&c, bulk).await.status, 200);
+        let (st, v) = call("PUT", "/_plugins/_search_relevance/judgments", &ubi.replace("\"ev\"", "\"ev2\"")).await;
         assert!(st == 400 && v.to_string().contains("startDate"), "{st} {v}");
         let (_, v) = call("GET", "/_plugins/_search_relevance/judgments", "").await;
         assert_eq!(v.pointer(&["hits", "total", "value"]).and_then(Value::as_i64), Some(0), "{v}");
