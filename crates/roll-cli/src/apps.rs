@@ -1343,7 +1343,10 @@ pub enum AppsCmd {
     /// with what isn't carried over, or appended to ./roll.toml with `--write`; `roll up --all`
     /// applies it. `--from heroku --app NAME` reads a running Heroku app instead of a file,
     /// through Heroku's API from this machine with your Heroku token (`HEROKU_API_KEY`, or the
-    /// Heroku CLI's login): its process types, dyno sizes, add-ons and domains.
+    /// Heroku CLI's login): its process types, dyno sizes, add-ons and domains. `--from render
+    /// --service NAME_OR_ID` (or `--project NAME --environment NAME`, for every service of a
+    /// Render environment) reads running Render services the same way, with `RENDER_API_KEY`:
+    /// their instance types, instances, disks, databases and domains.
     #[command(alias = "import-compose")]
     Import {
         /// The file (default: the one of those here).
@@ -1356,10 +1359,23 @@ pub enum AppsCmd {
         /// With `--from heroku`: the running Heroku app to read, by its name.
         #[arg(long, value_name = "NAME", conflicts_with = "file")]
         app: Option<String>,
-        /// With `--app`: write the app's config vars to this `.env` file, which only you can
-        /// read (0600), for `roll apps vars --from-file`. Without it they aren't read at all.
-        /// They're never printed and never in roll.toml; an add-on's and Heroku's own are left out.
-        #[arg(long, value_name = "FILE", requires = "app")]
+        /// With `--from render`: the running Render service to read, by its name or its id
+        /// (`srv-…`).
+        #[arg(long, value_name = "NAME_OR_ID", conflicts_with_all = ["file", "app", "project"])]
+        service: Option<String>,
+        /// With `--from render`: the Render project whose environment (`--environment`) is read,
+        /// every service of it.
+        #[arg(long, value_name = "NAME", requires = "environment", conflicts_with_all = ["file", "app"])]
+        project: Option<String>,
+        /// With `--project`: the Render environment to read (`production`).
+        #[arg(long, value_name = "NAME", requires = "project")]
+        environment: Option<String>,
+        /// With `--app` or `--from render`: write the variables (Heroku's config vars; a Render
+        /// service's own and its env groups') to this `.env` file, which only you can read
+        /// (0600), for `roll apps vars --from-file`. Several Render services get a file each,
+        /// the service's name before the extension (`old.env`: `old.api.env`). The values are
+        /// never printed and never in roll.toml; a database's and the platform's own are left out.
+        #[arg(long, value_name = "FILE")]
         vars_out: Option<PathBuf>,
         /// Replace `--vars-out`'s file if it exists.
         #[arg(long, requires = "vars_out")]
@@ -2588,6 +2604,38 @@ fn write_imported(toml_text: &str) -> anyhow::Result<()> {
 fn import_kind(path: &Path) -> Option<&'static str> {
     let name = path.file_name()?.to_str()?;
     IMPORTABLE.iter().find(|(n, _)| *n == name).map(|(_, k)| *k)
+}
+
+/// An imported app's variables as the `.env` file `--vars-out` names (`header` its first comment
+/// line), saying what was written, what was left out, and the command that sets them on each of
+/// `services`. The file is made new, for this user only: never written through a link someone
+/// left there, and one that's there is only replaced with `force` (the caller refused it already
+/// without).
+fn write_vars_out(file: &Path, force: bool, header: &str, vars: &[(String, String)], left_out: &[String], services: &[String]) -> anyhow::Result<()> {
+    if force && file.symlink_metadata().is_ok() {
+        std::fs::remove_file(file).with_context(|| format!("replacing {}", file.display()))?;
+    }
+    crate::secrets::write_private(file, &dotenv(header, vars, &[]))?;
+    eprintln!("wrote {} {} to {} (only you can read it){}", vars.len(), if vars.len() == 1 { "variable" } else { "variables" }, file.display(), if left_out.is_empty() { String::new() } else { format!("; left out: {}", left_out.join(", ")) });
+    for svc in services {
+        eprintln!("  roll apps vars --from-file {} -s {svc}", file.display());
+    }
+    if !git_ignores(file) {
+        eprintln!("warning: git doesn't ignore {}: add it to .gitignore before a commit takes it", file.display());
+    }
+    Ok(())
+}
+
+/// The `.env` file of one of several imported services: `file` with the service's name before
+/// its extension (`old.env`: `old.api.env`; `.env`: `.env.api`), which `*.env` and `.env*` in a
+/// .gitignore both still match.
+fn vars_file_of(file: &Path, service: &str) -> PathBuf {
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let named = match name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()) {
+        Some((stem, ext)) => format!("{stem}.{service}.{ext}"),
+        None => format!("{name}.{service}"),
+    };
+    file.with_file_name(named)
 }
 
 /// One `KEY=value` line of a `.env` file, its value quoted as every `.env` roll writes is
@@ -5600,18 +5648,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 if !live.left_out.is_empty() {
                     header.push_str(&format!("\n# left out (an add-on's, or Heroku's own): {}", live.left_out.join(", ")));
                 }
-                if force && file.symlink_metadata().is_ok() {
-                    std::fs::remove_file(file).with_context(|| format!("replacing {}", file.display()))?;
-                }
-                // Made new, for this user only: never written through a link someone left there.
-                crate::secrets::write_private(file, &dotenv(&header, vars, &[]))?;
-                eprintln!("wrote {} {} to {} (only you can read it){}", vars.len(), if vars.len() == 1 { "variable" } else { "variables" }, file.display(), if live.left_out.is_empty() { String::new() } else { format!("; left out: {}", live.left_out.join(", ")) });
-                for svc in &live.services {
-                    eprintln!("  roll apps vars --from-file {} -s {svc}", file.display());
-                }
-                if !git_ignores(file) {
-                    eprintln!("warning: git doesn't ignore {}: add it to .gitignore before a commit takes it", file.display());
-                }
+                write_vars_out(file, force, &header, vars, &live.left_out, &live.services)?;
             }
             if !json_out {
                 if !write {
@@ -5621,7 +5658,59 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             json!({ "toml": live.toml, "notes": live.notes, "services": live.services, "vars_file": vars_out, "written": written, "left_out": live.left_out })
         }
-        AppsCmd::Import { file, from, write, .. } => {
+        AppsCmd::Import { from, write, service, project, environment, vars_out, force, .. } if service.is_some() || project.is_some() => {
+            anyhow::ensure!(from.as_deref() == Some("render"), "--service and --project read running Render services: say `--from render`");
+            let select = match (service, project, environment) {
+                (Some(s), ..) => crate::render::Select::Service(s),
+                (None, Some(project), Some(environment)) => crate::render::Select::Environment { project, environment },
+                _ => bail!("--project goes with --environment: the Render environment whose services are read"),
+            };
+            let taken = |f: &Path| !force && f.symlink_metadata().is_ok();
+            // Before Render is asked anything: one service's file is the one named, and it's kept.
+            if let Some(f) = vars_out.as_deref().filter(|f| matches!(select, crate::render::Select::Service(_)) && taken(f)) {
+                bail!("{} is there already: name another file, or replace it with --force", f.display());
+            }
+            let live = crate::render::read(&select).await?;
+            // One service's variables go in the file named; several services get a file each.
+            let files: Vec<Option<PathBuf>> = live.services.iter().map(|s| vars_out.as_deref().filter(|_| !s.vars.is_empty()).map(|f| if live.services.len() == 1 { f.to_path_buf() } else { vars_file_of(f, &s.name) })).collect();
+            if let Some(f) = files.iter().flatten().find(|f| taken(f)) {
+                bail!("{} is there already: name another file, or replace it with --force", f.display());
+            }
+            let mut notes = live.notes;
+            if vars_out.is_none() {
+                notes.push("the variables weren't written: `--vars-out FILE` writes them to a file only you can read".into());
+            }
+            for n in &notes {
+                eprintln!("# {n}");
+            }
+            if write {
+                write_imported(&live.toml)?;
+            }
+            // Last, so a refusal above leaves no file of values behind.
+            for (s, file) in live.services.iter().zip(&files) {
+                let Some(file) = file else {
+                    if vars_out.is_some() {
+                        eprintln!("{} has no variables to write", s.name);
+                    }
+                    continue;
+                };
+                let mut header = format!("{} on Render (roll apps import --from render): set them with `roll apps vars --from-file {} -s {}`, then delete this file", s.name, file.display(), s.name);
+                if !s.left_out.is_empty() {
+                    header.push_str(&format!("\n# left out (a Render database's, or Render's own): {}", s.left_out.join(", ")));
+                }
+                write_vars_out(file, force, &header, &s.vars, &s.left_out, std::slice::from_ref(&s.name))?;
+            }
+            if !json_out {
+                if !write {
+                    print!("{}", live.toml);
+                }
+                return Ok(());
+            }
+            let services: Vec<Value> = live.services.iter().zip(&files).map(|(s, file)| json!({ "name": s.name, "vars_file": file, "written": if file.is_some() { s.vars.iter().map(|(k, _)| k.as_str()).collect::<Vec<&str>>() } else { Vec::new() }, "left_out": s.left_out })).collect();
+            json!({ "toml": live.toml, "notes": notes, "services": services })
+        }
+        AppsCmd::Import { file, from, write, vars_out, .. } => {
+            anyhow::ensure!(vars_out.is_none(), "--vars-out goes with a running app: `--from heroku --app NAME`, or `--from render --service NAME`");
             let path = match file {
                 Some(f) => f,
                 None => {
