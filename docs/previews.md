@@ -1502,8 +1502,14 @@ thirty-fourth review found them in the clear.
     Rotating it stops the old one at once. It's a roll secret (`rpb_`, checksummed), so secret
     scanning (GitHub's, roll code's landings) finds one committed to a repo, and roll revokes it
     (`Access::on_leaked`: the project's bypass is deleted, and CI gets 401s until it's rotated).
-    A secret made before checksums keeps working until it's rotated, but scanning can't find it:
-    rotate it once to get one it can. A fork's preview (`trusted: false`) never opens to
+    The revoke converges every preview of the project again, as a rotation and a delete do: a
+    roll apps service checks the header against its own copy of the hash (`bypass_sha256`), and a
+    settled preview is deployed again only when something asks, so until then the leaked secret
+    would still open it there.
+    **A secret made before 2026-11-28 (#1287) has no checksum, so no scanner can find it: rotate
+    it once** (`roll preview bypass <project> --rotate`, then put the new one in CI). The old one
+    keeps working until then; `roll preview bypass <project>` says when the current one was made
+    (`created_at`). A fork's preview (`trusted: false`) never opens to
     it: CI that visited one would hand the secret to the fork's code. Send the header only to the
     preview's own origin (`page.route` on the base URL, never `extraHTTPHeaders`, which a page can
     send anywhere). CI gets each preview's plain URL from the GitHub deployment
@@ -2105,6 +2111,14 @@ land on the change.
   pull request shows no image of theirs, as their words have none, and their picture is marked
   outside (`X-Roll-Outside`) like the rest of their note. The page's code can draw what it
   likes on its own tab, so this is the reviewer's view, not roll's proof of the page.
+  Only on a trusted preview. The capture runs in the page (roll's script shares its realm), so
+  on a fork's preview the fork's code could wrap `getDisplayMedia` to ask for the whole monitor
+  and keep the frames, or send a picture of its own to `/__roll/screen` and pass its token as
+  the reviewer's. So a fork's preview (`trusted: false`) has no "Attach my screen", and roll
+  refuses it whatever the page does: `POST /__roll/screen` answers 403, `POST
+  …/notes/{note}/screen` answers 403, and a guest's note is posted without the picture its
+  `screen` names. Nor on a roll apps service's pages, where `/__roll/screen` isn't roll's to
+  answer: the button is offered only where roll previews' own proxy serves the script.
   `a_reviewers_own_screen_is_kept_with_their_note`.
 - The open notes reach the pull request (Vercel's comments): the preview's own comment, updated
   in place, lists them (newest first, at most 10), each with its page, who and what as plain
@@ -2214,7 +2228,7 @@ previews in it), the operator and admins see every project.
 | --- | --- | --- |
 | `GET /v1/previews?project=&state=` | | `Preview[]`, newest first, light (`Preview::light`): every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
 | `POST /v1/previews` | `{project, repo, branch? , change?}` | 201 `Preview` (or 200 with the project's existing one). 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
-| `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none yet, the answer waits that long for one (a long poll: woken at once by an event this node records, another node's read within 2 s), then answers empty; `next` is where to ask from again (past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head. Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
+| `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head. Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
 | `GET /v1/previews/{id}` | | `Preview` |
 | `DELETE /v1/previews/{id}` | | 202 `Preview` (`desired: "deleted"`) |
 | `POST /v1/previews/{id}/refresh` | | `Preview`: redeploy now |
@@ -2239,7 +2253,7 @@ previews in it), the operator and admins see every project.
 | `POST /v1/previews/{id}/keep` | `{hours}` (0–720; 0 releases) | `Preview`: kept past its TTL until then (`kept_until`); a landed or closed change still ends it |
 | `GET /v1/previews/{id}/notes` | | `{notes: [{id, path, selector, note, by, at, replies: [{id, note, by, at}], crop, crop_as?, crop_own?, work?: {number, url}}]}`: the notes left on its pages that nobody has resolved, every page's (the latest 500); `crop`: a picture of it is kept, `crop_own` when its reviewer took it of their own tab |
 | `GET /v1/previews/{id}/notes/{note}/crop` | | `image/png`: the note's element as a screenshot run cropped it from its page (`X-Roll-Crop-As`: how, when as its reviewer saw it), or the picture its reviewer took of their own tab (`X-Roll-Crop-Own: true`; `image/png`, `image/jpeg` or `image/webp`; a guest's marked outside); 404 until there's one |
-| `POST /v1/previews/{id}/notes/{note}/screen` | `{screen}` (the `rsc_…` token `POST /__roll/screen` answered the page) | `{note, crop_own: true}`: the picture the note's reviewer took of their own tab kept as its picture. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the change's or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
+| `POST /v1/previews/{id}/notes/{note}/screen` | `{screen}` (the `rsc_…` token `POST /__roll/screen` answered the page) | `{note, crop_own: true}`: the picture the note's reviewer took of their own tab kept as its picture. 403 for anyone but the note's author (the operator excepted), and for a fork's preview (it takes no picture of a reviewer's own screen); 404 for a note that isn't the change's or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `POST /v1/previews/{id}/notes/{note}/resolve` | | `{resolved}`: a note on the preview's page (its review's id) resolved, so the page stops listing it; 404 for a note that isn't the change's |
 | `POST /v1/previews/{id}/notes/{note}/work` | | `{number, url}`: the note made a work item on its change's repo by roll (a GitHub issue on a repo mirrored there, a guest's note excepted; labelled `preview-feedback`, a guest's words marked as outside the team's), said on the change; once a note (asked again, the same one; two callers at once make one, the second a 409 while it's made); 403 when the caller's grant (or a person's token's session) doesn't write the change's repo's code; 404 for a note that isn't the change's |
 | `GET /v1/previews/{id}/mail` | | `{mail: [{id, at, from, to, subject, size}]}`: what its services sent, caught (newest first, the last 50) |
@@ -2268,7 +2282,7 @@ previews in it), the operator and admins see every project.
 | `GET /v1/previews/{id}/routes?minutes=` | | `{ minutes, main, routes: [{ name, count, p50_ms, p95_ms, main_p50_ms, main_count, slower, repeated?, grew?, budget_ms, over_budget }] }`: each route's time from its traces (a trace's root span's name, as an SDK names a request by its route), against the same route on main's preview (the repo's default branch's, else the project's baseline; `main` its id), the slower ones first: `slower` with at least 5 traces on both sides and a p50 half again main's and 100 ms more. Names masked |
 | `PUT /v1/previews/{id}/files?service=&path=` | a tar, at most 100 MiB | `{ service, path }`: its files written under the directory `path`, said in the activity. Admin |
 | `GET /v1/previews/{id}/requests` | | `{requests: [{at, service, method, path, status, ms}]}`: its latest 200 requests through roll's runtime, newest first (Vercel's request log): never the query, which can carry a token, and the path masked as its logs are (a path is its code's to choose); `ms` until the answer's headers. Kept in memory on the preview's holder (runs there) and gone with its last service; a roll apps instance's requests are roll apps' own. The sheet's Requests tab, errors at a glance; `roll preview requests <id> [--errors]` |
-| `POST /v1/previews/{id}/replay` | | 202 `{head, by, at, ok: null, requests: []}`: its recent GETs (its own and main's preview's request logs, newest first, each once, 40 at most, never roll's `/__roll/` paths) asked of it and of main's preview again, in the background, on fresh copies of both previews' data where both run on roll's runtime, and with the project's `replay_writes` the writes both kept (oldest first, 20 at most) there too (see "Replaying on copies"); `replay` on the preview has them at its head once done (`{…, ok, requests: [{service, method, path, status, main_status, removed, added}], error, copies_error}`: `removed`/`added` a JSON answer's top-level fields main's has and its hasn't, or the other way; 0 is no answer; `copies_error` why it couldn't run on copies of both previews' data, so its GETs were asked of them as they serve and kept writes weren't replayed, null when it ran on copies); 409 for a fork's preview, or one already replaying; 400 for a branch's (`roll preview replay <id>`, the Requests tab's Replay) |
+| `POST /v1/previews/{id}/replay` | | 202 `{head, by, at, ok: null, requests: []}`: its recent GETs (its own and main's preview's request logs, newest first, each once, 40 at most, never roll's `/__roll/` paths) asked of it and of main's preview again, in the background, on fresh copies of both previews' data where both run on roll's runtime, and with the project's `replay_writes` the writes the change's preview kept (oldest first, 20 at most; never main's preview's) there too (see "Replaying on copies"); `replay` on the preview has them at its head once done (`{…, ok, requests: [{service, method, path, status, main_status, removed, added}], error, copies_error}`: `removed`/`added` a JSON answer's top-level fields main's has and its hasn't, or the other way; 0 is no answer; `copies_error` why it couldn't run on copies of both previews' data, so its GETs were asked of them as they serve and kept writes weren't replayed, null when it ran on copies); 409 for a fork's preview, or one already replaying; 400 for a branch's (`roll preview replay <id>`, the Requests tab's Replay) |
 | `GET /v1/previews/{id}/metrics` | | `{services: [{service, cpu, memory_bytes, memory_mb}]}`: what its running services use right now (Render's and Railway's metrics): cores of CPU and resident memory, against the memory each runs with. It comes from `docker stats` for roll's runtime. For roll apps' instances it's their last finished minute (`…/environments/pv-…/metrics`), with memory per instance. A sleeping service isn't listed. 404 for no such preview. It runs on the preview's holder, and is read again at most every 10 s, however many sheets ask. The sheet shows it on each running service, read every 15 s while it's open |
 | `GET /v1/previews/{id}/errors?minutes=` | | `{minutes, groups: [{service, fingerprint, kind, title, count, first_seen, last_seen, sample, trace?}]}`: its services' errors in the last `minutes` (5–1,440, 60 by default, rounded up to a 15-minute step), grouped as roll apps groups an environment's (Sentry's issues and Vercel's runtime logs, from the output alone; docs/apps/http-api.md): a stack trace (Python, JVM, Node, Go) joined from its lines, or an error line, by what it is (its type and first frames with numbers and ids taken out). `fingerprint` names a group (keyed under a random key per process, so it says nothing of the error and changes on a restart); `kind` is `python`, `java`, `node`, `go` or `line`; `sample` is the newest one whole (8 KiB at most); newest first; `trace` the kept trace its sample names, if any. Title and sample are masked as its logs are, a value a cut split included (its start at a line's end is `***` too): its code can print its secrets. Its values are read (an audited read) only when there's an error. A roll apps service's are roll apps' own (`…/environments/pv-…/errors`, its 50 most frequent); a `roll.toml` service's are read from its container's last 2,000 lines in the span (`docker logs --timestamps --since`, at most 4 MiB a stream for at most 10 s), masked before they're grouped, its newest 50. A runtime that doesn't stamp lines gives none (its tail's old crash would read as new). 404 for no such preview. It runs on the preview's holder and is read again at most every 10 s for a span, however many ask. The sheet's Errors tab |
 | `GET /v1/previews/{id}/errors/count?minutes=` | | `{minutes, count}`: how many errors those groups hold. Nothing in them leaves, so nothing is masked and no values are read. Kept as long. A row of the Previews tab shows the last hour's once it's on screen, three rows at a time |
@@ -2398,7 +2412,7 @@ type Settings = {
   env_for: Record<string, Record<string, string>>; // branch glob → variables, over env, under a preview's own ({})
   seed: Job | null;                   // once on fresh data
   release: Job | null;                // at each new head, before services deploy (migrations)
-  replay_writes?: boolean;            // trusted previews' writes (POST, PUT, PATCH, DELETE) kept with their bodies on roll's runtime, sealed (64 KiB each, 20 and 256 KiB a preview), so …/replay replays them on fresh copies of both previews' data (false)
+  replay_writes?: boolean;            // trusted changes' previews' writes (POST, PUT, PATCH, DELETE) kept with their bodies on roll's runtime, sealed (64 KiB each, 20 and 256 KiB a preview), so …/replay replays them on fresh copies of both previews' data (false)
   rehearse_when_queued?: boolean;      // when a change is queued to land, its release rehearsed on today's data by roll (false)
   release_checks?: "off" | "check" | "required"; // check: its release rehearsed on today's data at every head; required: also keeps it from landing until, at its head, that passed and main's code didn't break on its migrated data (needs release; "off")
   teardown: Job | null;               // once when the preview goes, before its services and branches
@@ -2451,10 +2465,11 @@ type Settings = {
 - **Replaying on copies** (Signadot's SmartTests, Speedscale's replays, on branched data): where
   both previews run every replayed service on roll's runtime, `…/replay` asks its GETs on fresh
   copies of both previews' data, and with the project's `replay_writes` (off by default) it also
-  replays the writes (POST, PUT, PATCH, DELETE) both previews took lately there: never against
-  the branches they serve from.
-  - **Captured.** Only previews' own traffic, never production's. roll's runtime keeps a write
-    to a trusted preview's service (never a fork's, never an earlier push's or a replay's own
+  replays the writes (POST, PUT, PATCH, DELETE) the change's preview took lately there: never
+  against the branches they serve from.
+  - **Captured.** Only a change's preview's own traffic, never production's and never main's
+    preview's. roll's runtime keeps a write to a trusted change's preview's service (never a
+    fork's, never main's or a branch's preview's, never an earlier push's or a replay's own
     `web@…`) with its body, by its method, path (never the query), content type and body: never
     its other headers (a visitor's cookies and `Authorization` are their credentials, so a
     replayed write is signed out on both sides alike). Bounded: a body above 64 KiB (or without a
@@ -2463,8 +2478,20 @@ type Settings = {
     row; with no key nothing is kept), and gone with the preview. Turning `replay_writes` off
     stops it, and the next replay drops what was kept. A body is never shown: what is (the
     method and the path) is masked as the preview's logs are.
-  - **Replayed.** The GETs, then the writes both previews took, oldest first (state builds up),
-    each once, 20 at most, of a service both run. Each preview's services run again, taking no
+  - **Replayed.** The GETs, then the writes the change's preview took, oldest first (state
+    builds up), each once, 20 at most, of a service both run.
+    - **Only the change's own writes.** A body is what a visitor typed (a `POST /login` with a
+      password), and a pushed branch's code can log what it's sent. The change's code has taken
+      its own preview's writes already, and main's code is the team's own, so the change's
+      writes go to both runs. What main's preview's visitors typed has never been sent to the
+      change's code, so it never is: main's preview keeps no writes, and what it kept before
+      this rule is dropped at the next replay.
+    - Sending main's writes to main's run alone was the other choice, and it's worse: a write
+      only one side took has no answer to compare with, and it leaves the two copies in
+      different states, so every later difference could be the data's and not the code's. Both
+      runs take the same writes in the same order, so a difference is the change's.
+
+    Each preview's services run again, taking no
     traffic, as `<name>@replay-<change's preview>` (the way main's code on a change's data runs
     as `<name>@main`; tagged by the change, so two changes replaying against main never share a
     run):
@@ -3351,33 +3378,47 @@ member's preview of a project with a search cluster checked (#1254), a leaked CI
 revoked (#1287), a snapshot's head checked on roll apps (#1276), a note resolved when its fix
 lands (#1279), the page's own review in the toolbar (#1302), roll's reviewer reading the
 preview's results (#1330), restore points for search branches (#1327, on roll search's #1149),
-and an earlier push started again from the sheet, the CLI and MCP (#1312). A fifteenth product
-review is ranking what comes next.
+and an earlier push started again from the sheet, the CLI and MCP (#1312).
 
-1. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
+Ranked again on 2026-11-29, after a fifteenth product review. Its four security fixes landed
+with it: a leaked bypass secret's revoke converges the project's previews again, so roll apps'
+copy of its hash goes too (#1287's); a replay sends only the change's own kept writes, never what
+main's preview's visitors typed (#1273's); a fork's preview takes no picture of a reviewer's own
+screen (#1264's); and the event feed's wait ends only on an event the caller sees (#1269's).
+
+1. **Replays that sign in**: a replayed request carries no cookie or `Authorization`, so it's
+   signed out on both sides alike.
+2. **A note linked to its server-side requests.**
+3. **The toolbar's Review outlining issues on the page.**
+4. **Two-way note sync with Linear and Jira.**
+5. **Session replay on a note.**
+6. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
+   `GET /v1/previews/events`.
+7. **A cheaper fixed-notes pass.**
+8. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
    refuses to delete a bucket that has branches). Search's landed, on roll search's reset from a
    copy (#1149).
-2. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
-3. **Previews for the members thread's next products**: search is a member product (#808).
-   Checked on 2026-11-27: a member's previews of a project with a cluster keep their role (the
-   data sheet is `reveal`, and a search branch answers 409 there; mask suggestions read only
-   clusters the project trusts, which every member role reads; the columns are read as the
-   operator behind that filter). Teardown is previews' own: the operator changes the password,
-   then deletes. A branch that fails, a 503 included, fails the converge with the product's
-   error and is tried again on the backoff. By design, the preview's branch is in no project:
-   roll search homes only a person's branches (`Control::branched`), so through `/v1/search` it's
-   a 404 to every member, and members reach it through previews' own routes, by role (its
-   credentials are `reveal`). Homing it would take two changes outside previews:
-   - roll-access finding a cluster's project from its home, not only from canvases (previews'
-     copies can't go on the canvas, or the next preview would branch them);
-   - search's project-delete hooks skipping previews' branches (previews deletes them only after
-     the project is gone).
+9. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
+10. **Previews for the members thread's next products**: search is a member product (#808).
+    Checked on 2026-11-27: a member's previews of a project with a cluster keep their role (the
+    data sheet is `reveal`, and a search branch answers 409 there; mask suggestions read only
+    clusters the project trusts, which every member role reads; the columns are read as the
+    operator behind that filter). Teardown is previews' own: the operator changes the password,
+    then deletes. A branch that fails, a 503 included, fails the converge with the product's
+    error and is tried again on the backoff. By design, the preview's branch is in no project:
+    roll search homes only a person's branches (`Control::branched`), so through `/v1/search` it's
+    a 404 to every member, and members reach it through previews' own routes, by role (its
+    credentials are `reveal`). Homing it would take two changes outside previews:
+    - roll-access finding a cluster's project from its home, not only from canvases (previews'
+      copies can't go on the canvas, or the next preview would branch them);
+    - search's project-delete hooks skipping previews' branches (previews deletes them only after
+      the project is gone).
 
-   That isn't worth it while previews' own routes cover what members need.
+    That isn't worth it while previews' own routes cover what members need.
 
-   roll apps follows once its routes become member routes.
-4. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
-   through overlay volumes; recovery to a time seconds old (unowned).
+    roll apps follows once its routes become member routes.
+11. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
+    through overlay volumes; recovery to a time seconds old (unowned).
 
 Not to build: more lab checks on the first page (each adds noise to every pull request), or a
 Kubernetes cluster per preview (roll apps' Compose import covers multi-service apps, and a
