@@ -16,6 +16,7 @@ import { appsApi, formatMs, type Analytics, type CspReports, type Deployment, ty
 import { formatBytes } from "@/lib/roll-api";
 import { btn, CopyButton, panel, useCopy } from "../ui";
 import { usePageVisible } from "./live";
+import { ProfilesPanel } from "./profiles";
 import { clock, message, since } from "./shared";
 
 const W = 300;
@@ -1029,6 +1030,7 @@ export function MetricsTab({
       {appMetrics && appMetrics.series.length > 0 && <AppMetricsPanel m={appMetrics} />}
       {visitors && visitors.page_views > 0 && <Visitors a={visitors} />}
       {traces && traces.length > 0 && <Traces service={service} env={env} traces={traces} />}
+      <ProfilesPanel service={service} env={env} minutes={range.minutes} />
       <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-subtle">
         <span>For a scraper:</span>
         <code className="min-w-0 truncate font-mono text-[11.5px] text-muted">{scrape}</code>
