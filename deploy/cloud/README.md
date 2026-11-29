@@ -23,7 +23,7 @@
   merge deploys.
   The canary's own new instance also has no node for about 3 minutes before the canary starts,
   enough to trip the old alarm in the bake (668f96b07 and b62317055, #1430). So before the bake
-  the canary now settles (#1436): no instance without a node and tcp-resets quiet, any other alarm
+  the canary now settles (#1433): no instance without a node and tcp-resets quiet, any other alarm
   still failing it. The roll's spare instances can still trip ECS's own alarm check until the stack
   update.
 - **Open tabs survive deploys** (#1385): each image carries the last 10 builds' dashboard assets,
