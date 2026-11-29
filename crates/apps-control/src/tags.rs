@@ -290,7 +290,7 @@ impl Apps {
                     let run = svc.for_env(&env).map(|s| s.run).unwrap_or_else(|_| svc.run.clone());
                     // Held as a push is (a freeze, a person's hold): built to ready, or not at all.
                     let hold = crate::deploy::hold_of(&svc, &env);
-                    if run.rebuild_on_base && dep.revision.is_some() && !matches!(hold, crate::deploy::Held::Skip(_)) {
+                    if run.rebuild_on_base && dep.revision.is_some() && !matches!(hold, crate::deploy::Held::Skip(..)) {
                         let body = hold.body(json!({ "revision": dep.revision, "no_cache": true, "message": format!("its base image {image} was updated") }));
                         let key = format!("base:{active}:{now}");
                         match self.deploy(&svc.id, &env.name, body, By { trigger: Trigger::Settings, actor: Some("base image watch".into()) }, None, Some(&key)).await {
@@ -319,7 +319,7 @@ impl Apps {
             let Ok(envs) = self.db(move |s| s.environments(&sid)).await else { continue };
             // Held: a moved tag waits for a person, as a push does (after a rollback, not made;
             // held by a person, built to `ready`).
-            for env in envs.into_iter().filter(|e| e.follow_tag && !e.paused && !matches!(crate::deploy::hold_of(&svc, e), crate::deploy::Held::Skip(_))) {
+            for env in envs.into_iter().filter(|e| e.follow_tag && !e.paused && !matches!(crate::deploy::hold_of(&svc, e), crate::deploy::Held::Skip(..))) {
                 let ready = matches!(crate::deploy::hold_of(&svc, &env), crate::deploy::Held::Ready);
                 match self.check_tag(&svc.id, &env.name, image, env.active.as_deref(), env.tag_seen.as_deref(), ready).await {
                     Ok(Some(d)) => started.push(d),

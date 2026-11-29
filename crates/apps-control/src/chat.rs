@@ -25,7 +25,7 @@
 use crate::integrations::{ChatBinder, ChatButton, ChatCard, ChatError, ChatPress};
 use crate::model::{Event, NotifyTarget};
 use crate::store::ChatCardRow;
-use crate::{Apps, Error, Result};
+use crate::{Apps, Code, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -88,7 +88,7 @@ impl Apps {
         }
         let pp = p.clone();
         if self.db(move |s| s.targets(&pp)).await?.len() >= crate::notify::MAX_TARGETS {
-            return Err(Error::Conflict(format!("a project has at most {} notification targets", crate::notify::MAX_TARGETS)));
+            return Err(Error::Refused(Code::LimitReached, format!("a project has at most {} notification targets", crate::notify::MAX_TARGETS)));
         }
         let host = format!("{}: {}", found.platform, found.team);
         let place = serde_json::to_string(&Place { install, channel }).expect("JSON");

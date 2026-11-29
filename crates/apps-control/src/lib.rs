@@ -125,6 +125,9 @@ pub enum Error {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    /// A 409 a client acts on: why, as the answer's `code`, beside what it says.
+    #[error("{1}")]
+    Refused(Code, String),
     #[error("{0}")]
     TooLarge(String),
     /// Allowed into the route, but not to what it would show (another product's rule).
@@ -142,6 +145,103 @@ pub enum Error {
 impl From<anyhow::Error> for Error {
     fn from(e: anyhow::Error) -> Self {
         Error::Internal(e.to_string())
+    }
+}
+
+/// Why a refusal was refused, for a client to act on without reading its words: the `code`
+/// beside `error` (docs/apps/http-api.md, "Error codes", which lists these and what to do about
+/// each). Only where the status doesn't already say what to do: a 404, a 400 and a 503 carry
+/// none. Each is a 409.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code {
+    /// A deploy freeze is on: wait for it, or an admin's `X-Roll-Override: 1`.
+    Frozen,
+    /// Deploys are held (a person's hold, or the hold after a rollback) and automation's can't
+    /// wait beside the live one.
+    Held,
+    /// The deployment waits for its environment's approvals.
+    NeedsApproval,
+    /// The environment is paused.
+    Paused,
+    /// The project is at its spending limit for the month.
+    SpendLimit,
+    /// Nothing is deployed in the environment yet.
+    NotDeployed,
+    /// The deployment's image is gone (never built, or pruned).
+    ImageGone,
+    /// What the request acts on moved on since it was read.
+    Stale,
+    /// The name (a service's, a hostname) is taken.
+    NameTaken,
+    /// The domain is another service's: `…/claim` takes it.
+    DomainHeld,
+    /// The domain's records point elsewhere: `replace: true` swaps them.
+    DnsConflict,
+    /// What ties the service to its project keeps it there.
+    MoveBlocked,
+    /// The move changes which project's secrets its environments get: `secrets: "switch"`.
+    SecretsSwitch,
+    /// The service is offered to another project already.
+    AlreadyOffered,
+    /// A fixed cap is reached (drains, targets, domains, silences, shells, tunnels, sandboxes,
+    /// jobs at once).
+    LimitReached,
+    /// The `Idempotency-Key` was used for another deploy.
+    IdempotencyKeyReused,
+}
+
+impl Code {
+    pub const ALL: [Code; 16] = [
+        Code::Frozen,
+        Code::Held,
+        Code::NeedsApproval,
+        Code::Paused,
+        Code::SpendLimit,
+        Code::NotDeployed,
+        Code::ImageGone,
+        Code::Stale,
+        Code::NameTaken,
+        Code::DomainHeld,
+        Code::DnsConflict,
+        Code::MoveBlocked,
+        Code::SecretsSwitch,
+        Code::AlreadyOffered,
+        Code::LimitReached,
+        Code::IdempotencyKeyReused,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Code::Frozen => "frozen",
+            Code::Held => "held",
+            Code::NeedsApproval => "needs_approval",
+            Code::Paused => "paused",
+            Code::SpendLimit => "spend_limit",
+            Code::NotDeployed => "not_deployed",
+            Code::ImageGone => "image_gone",
+            Code::Stale => "stale",
+            Code::NameTaken => "name_taken",
+            Code::DomainHeld => "domain_held",
+            Code::DnsConflict => "dns_conflict",
+            Code::MoveBlocked => "move_blocked",
+            Code::SecretsSwitch => "secrets_switch",
+            Code::AlreadyOffered => "already_offered",
+            Code::LimitReached => "limit_reached",
+            Code::IdempotencyKeyReused => "idempotency_key_reused",
+        }
+    }
+}
+
+impl Error {
+    /// A service that didn't wake, as a 409 saying `text`, with the code of why when it's one a
+    /// client acts on (capped, paused, nothing deployed).
+    pub(crate) fn wake(e: &live::WakeError, text: String) -> Error {
+        match e {
+            live::WakeError::NoDeployment => Error::Refused(Code::NotDeployed, text),
+            live::WakeError::Capped => Error::Refused(Code::SpendLimit, text),
+            live::WakeError::Paused => Error::Refused(Code::Paused, text),
+            _ => Error::Conflict(text),
+        }
     }
 }
 
@@ -957,7 +1057,7 @@ impl Apps {
         // A paused project makes nothing new (its first deploy would be refused anyway).
         let (p, month) = (project.clone(), crate::spend::month_of(code_sql::now_ms()).0);
         if self.db(move |s| s.project_capped(&p, month)).await? {
-            return Err(Error::Conflict("this project reached its spending limit for the month: raise the limit to add services".into()));
+            return Err(Error::Refused(Code::SpendLimit, "this project reached its spending limit for the month: raise the limit to add services".into()));
         }
         let this = self.clone();
         let pname = {
@@ -1642,11 +1742,11 @@ impl Apps {
         let sid = id.to_string();
         let (row, deleted) = self.db(move |s| s.service_any(&sid)).await?;
         if deleted.is_none() {
-            return Err(Error::Conflict(format!("{} isn't deleted", row.name)));
+            return Err(Error::Refused(Code::Stale, format!("{} isn't deleted", row.name)));
         }
         let sid = id.to_string();
         if !self.db(move |s| s.set_deleted(&sid, None)).await? {
-            return Err(Error::Conflict(format!("{} isn't deleted", row.name)));
+            return Err(Error::Refused(Code::Stale, format!("{} isn't deleted", row.name)));
         }
         self.hosts_changed();
         self.settings_changed();
@@ -2734,7 +2834,7 @@ impl Apps {
         if let Some(h) = hostname.clone() {
             let (sid, e) = (service.to_string(), env.to_string());
             if self.db(move |s| s.environment_by_slug(&h)).await?.is_some_and(|r| r.service != sid || r.name != e) {
-                return Err(Error::Conflict(format!("{} is taken", hostname.as_deref().unwrap_or(""))));
+                return Err(Error::Refused(Code::NameTaken, format!("{} is taken", hostname.as_deref().unwrap_or(""))));
             }
         }
         self.ensure_environment(&svc, env, branch.as_ref().map(|b| b.as_deref()), ephemeral, &pname).await?;
@@ -3283,7 +3383,7 @@ impl Apps {
         self.environment(service, env).await?;
         self.load_live(service, env).await?;
         let live = self.live(service, env);
-        live.acquire().await.map_err(|e| Error::Conflict(e.to_string()))?;
+        live.acquire().await.map_err(|e| Error::wake(&e, e.to_string()))?;
         self.environment(service, env).await
     }
 
@@ -4133,7 +4233,7 @@ impl Apps {
             let (sid, r, was, n, o) = (service.to_string(), r#ref.to_string(), old.kept.clone(), new.clone(), opts_text.clone());
             if !self.db(move |s| s.swap_link_minted(&sid, kind, &r, &was, &n, &o)).await? {
                 let _ = self.deps.resources.unlink(kind, r#ref, &new.kept).await;
-                return Err(Error::Conflict("the link changed meanwhile: try again".into()));
+                return Err(Error::Refused(Code::Stale, "the link changed meanwhile: try again".into()));
             }
             self.revoke_link(service, kind, r#ref, &old.kept).await;
         }
@@ -4427,7 +4527,7 @@ impl Apps {
         let tls = if self.deps.tls.issues() { TlsStatus::Pending } else { TlsStatus::None };
         let (sid, e, hh, t) = (service.to_string(), env.to_string(), h.clone(), token.clone());
         let Some((from_svc, from_env)) = self.db(move |s| s.take_domain(&hh, &sid, &e, &t, tls)).await? else {
-            return Err(Error::Conflict(format!("{h} moved meanwhile: ask again")));
+            return Err(Error::Refused(Code::Stale, format!("{h} moved meanwhile: ask again")));
         };
         self.hosts_changed();
         tracing::info!(host = %h, from_service = %from_svc, from_env = %from_env, service, env, "apps: a domain was claimed by proving it");
@@ -4902,7 +5002,7 @@ impl Apps {
         self.audit("domain.configured", service, env, actor, entry).await;
         let blocking = wrote.map_err(|e| Error::BadRequest(format!("{e:#}")))?;
         if !blocking.is_empty() {
-            return Err(Error::Conflict(format!("{} still points elsewhere ({}): send replace: true to swap those records for roll's CNAME", d.hostname, blocking.join(", "))));
+            return Err(Error::Refused(Code::DnsConflict, format!("{} still points elsewhere ({}): send replace: true to swap those records for roll's CNAME", d.hostname, blocking.join(", "))));
         }
         self.verify_domain(service, env, &h).await
     }
@@ -5028,7 +5128,7 @@ impl Apps {
         }
         // Waiting for its approvals: nothing of it runs (with the environment's values) before.
         if row.approvals > 0 && d.status == DeployStatus::Ready {
-            return Err(Error::Conflict(format!("{dep} waits for {} approval(s): it runs once approved", row.approvals)));
+            return Err(Error::Refused(Code::NeedsApproval, format!("{dep} waits for {} approval(s): it runs once approved", row.approvals)));
         }
         // A view with values of its own is kept while its URL is visited (once an hour is enough).
         let touch = { let mut seen = self.viewed_touched.lock(); let stale = seen.get(dep).is_none_or(|at| at.elapsed() > Duration::from_secs(3600)); if stale { if seen.len() > 4096 { seen.retain(|_, at| at.elapsed() < Duration::from_secs(3600)); } seen.insert(dep.to_string(), std::time::Instant::now()); } stale };
