@@ -39,6 +39,15 @@ pub fn note_started() {
     STARTED.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Fetched rows not made because the hash join after their lookup had no candidate for them
+/// (`Lookup::take_ahead`; tests check it ran).
+static TURNED_AWAY: AtomicU64 = AtomicU64::new(0);
+
+/// How many fetched rows the probe after their lookup turned away before they were made.
+pub fn turned_away() -> u64 {
+    TURNED_AWAY.load(Ordering::Relaxed)
+}
+
 /// Keys a worker keeps the rows of (a small table's: `Lookup::cache`).
 const CACHE_KEYS: usize = 1 << 16;
 
@@ -95,6 +104,8 @@ struct Ahead {
     tried: u32,
     won: u32,
     off: bool,
+    /// Rows turned away since the worker's counts were last taken (`TURNED_AWAY`).
+    turned: u64,
 }
 
 /// Fetched rows a worker reads ahead before it counts: under a quarter of them turned away,
@@ -1141,7 +1152,7 @@ impl Lookup {
             return None;
         }
         let upto = inner.last()?.0 + 1;
-        Some(Ahead { outer: outer.into(), inner: inner.into(), upto, key: Vec::new(), tried: 0, won: 0, off: false })
+        Some(Ahead { outer: outer.into(), inner: inner.into(), upto, key: Vec::new(), tried: 0, won: 0, off: false, turned: 0 })
     }
 
     /// Whether the probe `p` after this stage has no candidate for stored row `bytes` joined
@@ -1182,6 +1193,7 @@ impl Lookup {
         let none = p.built.lookup(&a.key).1 == 0;
         a.tried += 1;
         a.won += none as u32;
+        a.turned += none as u64;
         if a.tried == AHEAD_WINDOW {
             a.off = a.won * 4 < a.tried;
             (a.tried, a.won) = (0, 0);
@@ -1490,6 +1502,11 @@ impl Lookup {
     pub fn take_counts(&self, sc: &mut LookupScratch) {
         self.loops.fetch_add(std::mem::take(&mut sc.loops), Ordering::Relaxed);
         self.fetched.fetch_add(std::mem::take(&mut sc.fetched), Ordering::Relaxed);
+        if let Some(Some(a)) = &mut sc.ahead
+            && a.turned > 0
+        {
+            TURNED_AWAY.fetch_add(std::mem::take(&mut a.turned), Ordering::Relaxed);
+        }
     }
 
     /// The join's rows for outer row `l` and its inner `rows` (`width` values a row), in

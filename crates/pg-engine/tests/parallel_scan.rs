@@ -659,6 +659,73 @@ fn parallel_lookups_match_serial_inner() {
     assert!(serial[0].len() > 1000, "{}", serial[0].len());
     assert!(serial[2].len() > 100, "{}", serial[2].len());
     assert!(serial[4].iter().any(|r| r.contains("Null")), "{:?}", &serial[4][..3]);
+    lookups_below_a_hash_join(&mut s);
+}
+
+/// Nested loops whose joined rows a hash join probes next (`Lookup::take_ahead`: a fetched row
+/// the hash table has no candidate for is not made): one integer key of the fetched row, a
+/// key of the outer row beside it (NULL in some), a text key, under the inner scan's stored
+/// comparisons, a semi join's probe, a key every row has (given up), a key column added
+/// after the rows were stored (its value isn't in them).
+const AHEAD_QUERIES: &[&str] = &[
+    "SELECT b.id, c.id, d.name FROM big b JOIN big2 c ON c.k = b.id JOIN dsel d ON d.k = c.id WHERE b.id < 6000",
+    "SELECT b.id, c.id, d.name FROM big b JOIN big2 c ON c.k = b.id JOIN dsel d ON d.k = c.id AND d.x = b.x WHERE b.id < 6000",
+    "SELECT b.id, c.id, d.k FROM big b JOIN big2 c ON c.k = b.id JOIN dsel d ON d.name = c.v WHERE b.id < 6000",
+    "SELECT b.id, c.id, d.name FROM big b JOIN big2 c ON c.k = b.id AND c.id >= 100 AND c.id < 300000 JOIN dsel d ON d.k = c.id WHERE b.id < 6000",
+    "SELECT count(*), sum(c.id) FROM big b JOIN big2 c ON c.k = b.id WHERE b.id < 6000 AND c.id IN (SELECT k FROM dsel)",
+    "SELECT count(*), sum(c.id), sum(d.k) FROM big b JOIN big2 c ON c.k = b.id JOIN dall d ON d.k = c.k WHERE b.id < 6000",
+    "SELECT count(*), sum(c.id), min(d.name) FROM big b JOIN big2 c ON c.k = b.id JOIN dsel d ON d.k = c.z WHERE b.id < 6000",
+];
+
+fn lookups_below_a_hash_join(s: &mut Session) {
+    // (`dsel`: 3,000 of big2's 420,000 ids, each with `big`'s x of that id and big2's text of
+    // it, and a NULL key; `dall`: every key of big2's `k` the outer rows look up.)
+    s.query(
+        "CREATE TABLE dsel (k int, x numeric(12,2), name text); \
+         INSERT INTO dsel SELECT i * 37, CASE WHEN (i * 37) % 11 = 0 THEN NULL ELSE ((i * 37) % 1000) / 10.0 END, md5((i * 111)::text) \
+         FROM generate_series(1, 3000) i; \
+         INSERT INTO dsel VALUES (NULL, 1, 'no key'); \
+         CREATE TABLE dall AS SELECT g AS k FROM generate_series(0, 7000) g; \
+         ALTER TABLE big2 ADD COLUMN z int DEFAULT 74; \
+         ANALYZE dsel; ANALYZE dall; RESET enable_hashjoin",
+    )
+    .unwrap();
+    let workers = |s: &mut Session, n: u32| s.query(&format!("SET max_parallel_workers_per_gather = {n}")).unwrap();
+    workers(s, 0);
+    for q in AHEAD_QUERIES {
+        let plan = out(s, &format!("EXPLAIN (COSTS OFF) {q}")).join(" ");
+        assert!(plan.contains("Hash") && plan.contains("Index Scan using big2_k"), "{q}: {plan}");
+    }
+    let run = |s: &mut Session| AHEAD_QUERIES.iter().map(|q| out(s, q)).collect::<Vec<_>>();
+    let stat0 = index_stats(s);
+    let serial = run(s);
+    let stat_serial = index_stats(s);
+    workers(s, 2);
+    let turned = pg_engine::exec::lookup::turned_away();
+    let mut each = Vec::new();
+    let parallel: Vec<Vec<String>> = AHEAD_QUERIES
+        .iter()
+        .map(|q| {
+            let t = pg_engine::exec::lookup::turned_away();
+            let r = out(s, q);
+            each.push(pg_engine::exec::lookup::turned_away() - t);
+            r
+        })
+        .collect();
+    let stat_parallel = index_stats(s);
+    for ((q, a), b) in AHEAD_QUERIES.iter().zip(&serial).zip(&parallel) {
+        assert_eq!(a, b, "{q}");
+    }
+    assert!(serial[0].len() > 100 && serial[1].len() > 10 && serial[2].len() > 100 && serial[3].len() > 100, "{:?}", serial.iter().map(Vec::len).collect::<Vec<_>>());
+    // (The first five turn most fetched rows away; the key every row has and the added
+    // column's turn none away.)
+    assert!(each[..5].iter().all(|&n| n > 5000) && each[5] < 2048 && each[6] == 0, "{each:?}");
+    assert!(pg_engine::exec::lookup::turned_away() > turned);
+    // The index scans and the rows they fetched counted as the serial plan counts them.
+    let n = |st: &str| -> Vec<i64> { st.split("Int8(").skip(1).map(|x| x.split(')').next().unwrap().parse().unwrap()).collect() };
+    let (z, a, b) = (n(&stat0), n(&stat_serial), n(&stat_parallel));
+    assert!(a.iter().zip(&z).any(|(a, z)| a - z > 10_000), "{stat0} {stat_serial}");
+    assert_eq!(b.iter().zip(&a).map(|(b, a)| b - a).collect::<Vec<_>>(), a.iter().zip(&z).map(|(a, z)| a - z).collect::<Vec<_>>(), "{stat0} {stat_serial} {stat_parallel}");
 }
 
 /// A unique index's lookups in the workers (`Lookup::unique`: its one visible entry probed)
