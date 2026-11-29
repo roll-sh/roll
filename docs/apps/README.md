@@ -2647,10 +2647,11 @@ value:
   web service's health check; `port` its domain's target port; `run.drain_s` a draining time
   other than 30 s; `run.restart` (and `restart_tries`) a worker's restart policy;
 - the replicas are `run.min_instances` (and `max_instances` past 3), unless the service sleeps
-  when idle or has a volume;
+  when idle (no count: it sleeps on roll too) or has a volume;
 - a volume is `run.volume` with its mount path and its size in GB rounded up (500 at most), and a
-  note that it's new and empty: the data doesn't move. One instance writes a volume, so no count
-  is set, as for a Render disk;
+  note that it's new and empty: the data doesn't move. One instance writes a volume, and on
+  Railway it's always on, so the service gets `run.min_instances = 1` (a new roll service would
+  sleep when idle) unless it sleeps when idle there;
 - a database is a service whose image is a database's own (`imports::railway_database`: an exact
   list, so `postgrest` or an exporter isn't one). A Postgres or Redis service that a variable
   reads is a roll database with its name, linked from each service that reads it; one nothing

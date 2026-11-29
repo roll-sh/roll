@@ -431,7 +431,7 @@ The `roll` CLI calls Railway's public API from your machine. Your Railway token 
 | the pre-deploy command | `run.pre_deploy` (several commands joined with `&&`) |
 | the health check path and its timeout | `run.health_path` and `run.health_timeout_s` |
 | a domain's target port | `port` |
-| the replicas | `run.min_instances`, and `run.max_instances` when there are more than 3. A service that sleeps when idle keeps no instance |
+| the replicas | `run.min_instances`, and `run.max_instances` when there are more than 3. A service with a volume keeps one instance. A service that sleeps when idle keeps no instance |
 | a worker's restart policy | `run.restart`, and `run.restart_tries` for `on_failure` |
 | the draining time, when it is not 30 seconds | `run.drain_s` |
 | the volume | `run.volume`, with the same mount path and its size in GB, rounded up |
@@ -443,8 +443,9 @@ import reads a service as a database when its image is `postgres`, `postgres-ssl
 asks for a database service's own variables.
 
 A volume is new and empty. The files on Railway's volume do not move: copy them over before you
-change the DNS records. One instance writes a volume, so a service with a volume gets no instance
-count. A volume over 500 GB becomes a volume of 500 GB, and the note says so. A roll database is
+change the DNS records. One instance writes a volume, so a service with a volume gets
+`run.min_instances = 1`: one instance that is always on, as on Railway. A service that sleeps
+when idle on Railway keeps no instance. A volume over 500 GB becomes a volume of 500 GB, and the note says so. A roll database is
 new and empty too: move a Postgres database's rows with `pg_dump` and `pg_restore`.
 
 Not carried over, and said in a note:

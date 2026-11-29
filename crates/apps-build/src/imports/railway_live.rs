@@ -413,10 +413,14 @@ pub fn railway_project_to_toml(r: &RailwayLive<'_>) -> Result<RailwayImport, Pro
             }
         }
         // How many run. A Railway service stays up unless it's set to sleep, which is how a roll
-        // service with no instances kept behaves.
-        if roll_type != "cron" && volume.is_none() && v["sleepApplication"] != true {
+        // service with no instances kept behaves. One with a volume runs as one on Railway too,
+        // always on: a new roll service would sleep when idle.
+        if roll_type != "cron" && v["sleepApplication"] != true {
             let replicas = v["numReplicas"].as_i64().unwrap_or(1);
-            if replicas >= 1 {
+            if volume.is_some() {
+                run_of(t).insert("min_instances".into(), Value::Integer(1));
+                notes.push(format!("{name}: it has a volume, so it runs as one instance that's always on, as on Railway (run.min_instances = 1)"));
+            } else if replicas >= 1 {
                 let n = replicas.min(100);
                 run_of(t).insert("min_instances".into(), Value::Integer(n));
                 // Over a new service's most (3), the most moves with it.

@@ -709,7 +709,7 @@ async fn a_running_railway_project_is_imported_through_its_api() {
     let (code, out, err) = run(&["--project", "shop", "--write", "--vars-out", "old.env"], account).await;
     assert_eq!(code, Some(0), "{err}\n{out}");
     // roll.toml: both pages' services, production's. The web one with its commands, root, health
-    // check, port and volume (so no instance count), linked to the Postgres service its variables
+    // check, port and volume (so one instance, kept up), linked to the Postgres service its variables
     // reference, which is roll's own database; the cron one with its schedule and Dockerfile.
     let text = std::fs::read_to_string(work.path().join("roll.toml")).unwrap();
     let toml: toml::Table = text.parse().unwrap();
@@ -717,7 +717,7 @@ async fn a_running_railway_project_is_imported_through_its_api() {
     assert_eq!(toml["apps"].as_table().unwrap().keys().collect::<Vec<_>>(), ["api", "nightly"], "{text}");
     assert_eq!((api["type"].as_str(), api["root"].as_str(), api["start"].as_str(), api["port"].as_integer()), (Some("web"), Some("services/api"), Some("node server.js"), Some(8080)), "{text}");
     assert_eq!((api["run"]["pre_deploy"].as_str(), api["run"]["health_path"].as_str(), api["run"]["health_timeout_s"].as_integer()), (Some("npm run migrate"), Some("/healthz"), Some(300)), "{text}");
-    assert_eq!((api["run"]["volume"]["mount"].as_str(), api["run"]["volume"]["size_gb"].as_integer(), api["run"].get("min_instances"), api["run"].get("restart")), (Some("/data"), Some(5), None, None), "{text}");
+    assert_eq!((api["run"]["volume"]["mount"].as_str(), api["run"]["volume"]["size_gb"].as_integer(), api["run"].get("min_instances"), api["run"].get("restart")), (Some("/data"), Some(5), Some(&toml::Value::Integer(1)), None), "{text}");
     assert_eq!((nightly["type"].as_str(), nightly["schedule"].as_str(), nightly["start"].as_str(), nightly["build"]["dockerfile"].as_str(), nightly["root"].as_str()), (Some("cron"), Some("0 3 * * *"), Some("bin/nightly"), Some("docker/cron.Dockerfile"), Some(".")), "{text}");
     assert_eq!(toml["databases"].as_table().unwrap().keys().collect::<Vec<_>>(), ["postgres"], "{text}");
     assert_eq!((toml["databases"]["postgres"]["kind"].as_str(), api["links"][0].as_str(), nightly["links"][0].as_str()), (Some("postgres"), Some("postgres"), Some("postgres")), "{text}");
@@ -729,6 +729,7 @@ async fn a_running_railway_project_is_imported_through_its_api() {
     assert!(note(&["Postgres: a roll Postgres database, postgres", "new and empty"]) && note(&["api: DATABASE_URL left out of the variables", "the link to postgres sets it"]), "{err}");
     assert!(note(&["api: PRISMA_URL is kept", "Postgres.DATABASE_URL is DATABASE_URL, which the link to postgres sets"]) && note(&["api: PUBLIC_DB left out of the variables", "DATABASE_PUBLIC_URL", "has nothing for"]), "{err}");
     assert!(note(&["api: APP_URL left out of the variables", "RAILWAY_PUBLIC_DOMAIN", "ROLL_PUBLIC_URL"]) && note(&["api: PORT", "roll sets it"]), "{err}");
+    assert!(note(&["api: it has a volume", "always on", "run.min_instances = 1"]), "{err}");
     assert!(note(&["api: its volume (5 GB at /data)", "don't move"]) && note(&["roll domains add api.shop.example -s api"]) && note(&["api-production-1a2b.up.railway.app", "Railway's own name", "roll domains add <hostname> -s api"]), "{err}");
     assert!(note(&["api: its build command (npm ci && npm run build)"]) && note(&["SENTRY_DSN: a shared variable", "api references"]) && note(&["Railway's region (europe-west4)"]), "{err}");
     assert!(note(&["nightly: API_ADDRESS is kept", "API.RAILWAY_PRIVATE_DOMAIN is api.ROLL_PRIVATE_HOST"]) && note(&["nightly: LEGACY_DB left out of the variables", "the link to postgres sets DATABASE_URL"]), "{err}");
