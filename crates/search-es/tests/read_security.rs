@@ -298,7 +298,7 @@ async fn request_runtime_fields_never_widen_read_security() {
     let shadow = r#"{"runtime":{"tenant":{"type":"keyword","script":{"source":"emit('a')"}}}}"#;
     for (uri, body) in [("/pub-a/_mapping", shadow), ("/pub-a/_settings", r#"{"index":{"refresh_interval":"2s"}}"#)] {
         for (who, (s, v)) in [("the role", call(&c, "PUT", uri, body, Some("pubw")).await), ("the per-index route", call_scoped(&c, "PUT", uri, body, "pub-a").await)] {
-            assert_eq!(s, 403, "{who}, PUT {uri}: {}", v.to_json());
+            assert!(s == 403 && v.to_json().contains("only through a filtered alias"), "{who}, PUT {uri}: {s} {}", v.to_json());
         }
     }
     // And a runtime field the index's owner maps over the filter's field changes what the
