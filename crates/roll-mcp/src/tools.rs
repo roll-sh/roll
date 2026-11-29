@@ -874,7 +874,8 @@ static TOOLS: &[Tool] = &[
     // ── Postgres ──
     t("postgres_list_projects", "List Postgres projects", "Postgres projects with their branches and endpoints.", "postgres", "GET", "/v1/projects", &[]),
     t("postgres_get_project", "Get a Postgres project", "A Postgres project with its branches and endpoints (connection strings need reveal).", "postgres", "GET", "/v1/projects/{project}", &[PROJECT]),
-    t("postgres_create_project", "Create a Postgres project", "A new serverless Postgres database (a project with a main branch and endpoint).", "postgres", "POST", "/v1/projects", &[breq("name", Ty::Str, "Project name"), b("pg_version", Ty::Int, "Postgres major version"), IN_PROJECT]),
+    t("postgres_quote", "Quote a Postgres project", "What a Postgres project would cost a month before making it, at this roll's prices: its endpoint's compute range (min_cu to max_cu, 0.25-64), how soon it suspends when idle (suspend_timeout_s; 0 never), and its storage. Compute is billed only while the endpoint runs, so an idle project pays its storage alone.", "postgres", "POST", "/v1/projects/quote", &[b("min_cu", Ty::Num, "Smallest compute size (default: a new endpoint's)"), b("max_cu", Ty::Num, "Largest compute size it scales to"), b("suspend_timeout_s", Ty::Int, "Seconds idle before it suspends (0: never)"), b("storage_gb", Ty::Num, "Data size to price (default 1)")]),
+    t("postgres_create_project", "Create a Postgres project", "A new serverless Postgres database (a project with a main branch and endpoint). postgres_quote says what it costs first.", "postgres", "POST", "/v1/projects", &[breq("name", Ty::Str, "Project name"), b("pg_version", Ty::Int, "Postgres major version"), IN_PROJECT]),
     t("postgres_delete_project", "Delete a Postgres project", "Delete a project with all its branches and data. Irreversible.", "postgres", "DELETE", "/v1/projects/{project}", &[PROJECT]),
     t(
         "postgres_create_branch",
