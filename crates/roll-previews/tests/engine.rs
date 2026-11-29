@@ -339,7 +339,8 @@ async fn writes_are_replayed_on_copies_of_both_previews_data() {
     assert!(removed.contains(&(p.id.clone(), run.clone())) && removed.contains(&(main.id.clone(), run.clone())), "{removed:?}");
     let live: Vec<String> = e.pg.branches.lock().iter().chain(e.redis.branches.lock().iter()).cloned().collect();
     assert!(before.iter().all(|b| live.contains(b)), "{live:?}");
-    assert!(!live.iter().any(|b| b.contains("-w")), "the copies are gone: {live:?}");
+    // A copy ends `-w` (or `-wm` for main's); a preview's own id may hold `-w` anywhere else.
+    assert!(!live.iter().any(|b| b.ends_with("-w") || b.ends_with("-wm")), "the copies are gone: {live:?}");
     // A fork's preview is refused: its code never takes a write.
     e.engine.store.update(&p.id, |r| r.trusted = false).unwrap();
     assert!(matches!(e.engine.replay(&p.id, "ada").await, Err(roll_previews::Error::Conflict(_))));
