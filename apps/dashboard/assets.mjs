@@ -13,7 +13,10 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { staticMiddleware } from "srvx/static";
 
-/** How many builds' assets an image carries by default: about five hours of merges, at most about 190 MB (a build is about 19 MB; unchanged chunks are shared). */
+/**
+ * How many builds' assets an image carries by default: about five hours of merges. A build is
+ * about 19 MB and unchanged chunks are shared, so at most about 190 MB.
+ */
 export const KEEP_BUILDS = 10;
 
 /** srvx middleware for `/assets/*` from `dir`: cached for good when found, never when not. */
