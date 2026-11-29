@@ -194,11 +194,8 @@ impl Brancher for Postgres {
     /// Rewrite the masked columns in the branch, in one transaction, then `VACUUM FULL` those
     /// tables so the rows as they were leave the branch's files (`roll_previews::mask`). Run again
     /// it's harmless: masked values stay masked.
-    async fn mask(&self, parent: &str, branch: &str, _kept: Option<&str>, columns: &std::collections::BTreeMap<String, String>) -> anyhow::Result<()> {
-        let mut salt = [0u8; 16];
-        getrandom::fill(&mut salt).map_err(|e| anyhow::anyhow!("randomness: {e}"))?;
-        let salt: String = salt.iter().map(|b| format!("{b:02x}")).collect();
-        let plan = roll_previews::mask::postgres(columns, &salt).map_err(|e| anyhow::anyhow!(e))?;
+    async fn mask(&self, parent: &str, branch: &str, _kept: Option<&str>, columns: &std::collections::BTreeMap<String, String>, salt: &roll_previews::mask::Salt) -> anyhow::Result<()> {
+        let plan = roll_previews::mask::postgres(columns, salt).map_err(|e| anyhow::anyhow!(e))?;
         let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
         let b = p["branches"].as_array().and_then(|bs| bs.iter().find(|b| b["id"] == branch).cloned()).ok_or_else(|| anyhow::anyhow!("no Postgres branch {branch}"))?;
         anyhow::ensure!(!b["parent_id"].is_null(), "refusing to mask {branch}: it isn't a branch of {parent}");
@@ -581,7 +578,7 @@ impl Brancher for Nosql {
     }
 
     /// Merge masks onto the branch's own policy (inherited from its parent at branching).
-    async fn mask(&self, _parent: &str, branch: &str, _kept: Option<&str>, columns: &std::collections::BTreeMap<String, String>) -> anyhow::Result<()> {
+    async fn mask(&self, _parent: &str, branch: &str, _kept: Option<&str>, columns: &std::collections::BTreeMap<String, String>, _salt: &roll_previews::mask::Salt) -> anyhow::Result<()> {
         let d = self.0.get(&format!("/v1/nosql/databases/{}", seg(branch))).await?;
         let mut policy = d["masking"].as_object().cloned().unwrap_or_default();
         for (col, f) in columns {
@@ -1565,7 +1562,7 @@ impl Brancher for Search {
     /// parent keeps its values. Run again it's harmless: masked values stay masked. Through the
     /// operator's console request, as `schema` reads: roll's own call, so no cluster password and
     /// no IP allowlist (a branch keeps its parent's, which needn't admit this node).
-    async fn mask(&self, _parent: &str, branch: &str, _kept: Option<&str>, fields: &std::collections::BTreeMap<String, String>) -> anyhow::Result<()> {
+    async fn mask(&self, _parent: &str, branch: &str, _kept: Option<&str>, fields: &std::collections::BTreeMap<String, String>, _salt: &roll_previews::mask::Salt) -> anyhow::Result<()> {
         let console = format!("/v1/search/clusters/{}/request", seg(branch));
         // `(status, body)` of one REST request on the branch.
         let run = |method: &'static str, path: String, body: Option<Value>| {
@@ -2027,7 +2024,7 @@ mod tests {
             assert_eq!(rule(&format!("public.{held}")), None, "{held}");
         }
 
-        let plan = roll_previews::mask::postgres(&suggested, "salt").unwrap();
+        let plan = roll_previews::mask::postgres(&suggested, &roll_previews::mask::Salt::new("salt")).unwrap();
         pg.batch_execute(&plan.update).await.unwrap_or_else(|e| panic!("masking with every suggestion fails: {e:?}\n{suggested:?}"));
         for after in &plan.after {
             pg.batch_execute(after).await.unwrap();

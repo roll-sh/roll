@@ -162,7 +162,7 @@ impl Engine {
             for c in &columns {
                 // Already masked, or a path the settings wouldn't take as a mask.
                 let unnameable = c.path.len() > 200 || (*kind == Kind::Search && c.path.contains(['*', ',', '/', ' ', '\\']));
-                if unnameable || masked.is_some_and(|m| m.contains_key(&c.path)) {
+                if unnameable || masked.is_some_and(|m| if *kind == Kind::Postgres { crate::mask::names_column(m, &c.path) } else { m.contains_key(&c.path) }) {
                     continue;
                 }
                 if let Some(x) = crate::mask::suggest(*kind, c) {
@@ -1602,7 +1602,7 @@ impl Engine {
                 if let Some(rules) = s.masking.get(&key).filter(|c| !c.is_empty()) {
                     let (cols, _) = self.effective_masks(&b, res.kind, &res.parent, (&fresh.r#ref, fresh.kept.as_deref()), rules).await?;
                     if !cols.is_empty() {
-                        b.mask(&res.parent, &fresh.r#ref, fresh.kept.as_deref(), &cols).await?;
+                        b.mask(&res.parent, &fresh.r#ref, fresh.kept.as_deref(), &cols, &self.store.mask_salt(&r.project_id)?).await?;
                     }
                 }
                 // Its variables in place of the preview's branch's: the same names, wherever their
@@ -1763,7 +1763,7 @@ impl Engine {
         if !b.branches_from_base() || res.mode != Mode::Branch || self.cfg.mask_base_for.is_zero() {
             return Ok(None);
         }
-        let digest = mask_digest_of(Some(rules));
+        let digest = super::mask_base_digest(&r.project_id, rules);
         let fresh_since = self.store.now_ms()? - self.cfg.mask_base_for.as_millis() as i64;
         // Another converge making it: waited for (as long as masking a copy would take), then
         // this branch masks its own.
@@ -1792,7 +1792,7 @@ impl Engine {
                 let made = async {
                     let made = b.make_base(&res.parent, &base).await?;
                     let (cols, by_default) = self.effective_masks(b, res.kind, &res.parent, (&made.r#ref, made.kept.as_deref()), rules).await?;
-                    b.mask(&res.parent, &made.r#ref, made.kept.as_deref(), &cols).await?;
+                    b.mask(&res.parent, &made.r#ref, made.kept.as_deref(), &cols, &self.store.mask_salt(&r.project_id)?).await?;
                     anyhow::Ok((made, cols.len(), by_default))
                 }
                 .await;
@@ -1843,7 +1843,8 @@ impl Engine {
             let kept = self.store.resources(id)?.into_iter().find(|x| x.kind == kind && x.parent == parent).and_then(|x| x.kept);
             let (cols, by_default) = self.effective_masks(b, kind, parent, (branch, kept.as_deref()), rules).await?;
             if !cols.is_empty() {
-                b.mask(parent, branch, kept.as_deref(), &cols).await.map_err(|e| anyhow::anyhow!("masking {key}: {e:#}"))?;
+                let salt = self.store.mask_salt(&self.store.row(id)?.project_id)?;
+                b.mask(parent, branch, kept.as_deref(), &cols, &salt).await.map_err(|e| anyhow::anyhow!("masking {key}: {e:#}"))?;
                 self.store.log(id, &format!("masked {} column(s) of {key}", cols.len()))?;
             }
             self.said_masked_by_default(id, key, by_default)?;
@@ -1873,7 +1874,9 @@ impl Engine {
             Ok(Err(e)) => anyhow::bail!("{}:{parent}: its columns couldn't be read, so what's masked by default isn't known and nothing is handed over: {e:#}", kind.as_str()),
             Err(_) => anyhow::bail!("{}:{parent}: its columns weren't read within {} s, so what's masked by default isn't known and nothing is handed over", kind.as_str(), SUGGEST_READ_FOR.as_secs()),
         };
-        for c in columns.iter().filter(|c| !rules.contains_key(&c.path)) {
+        // A Postgres column with a rule for a path inside its JSON has its rules.
+        let named = |path: &str| if kind == Kind::Postgres { crate::mask::names_column(rules, path) } else { rules.contains_key(path) };
+        for c in columns.iter().filter(|c| !named(&c.path)) {
             if let Some(sg) = crate::mask::suggest(kind, c) {
                 by_default.push((c.path.clone(), sg.why.to_string()));
                 cols.insert(c.path.clone(), sg.rule);

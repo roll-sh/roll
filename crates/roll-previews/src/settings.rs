@@ -1030,11 +1030,18 @@ impl Settings {
                 continue;
             }
             for (col, f) in cols {
-                if col.split('.').count() != 3 || col.split('.').any(str::is_empty) || col.len() > 200 || f.trim().is_empty() || f.len() > 200 {
-                    return bad(format!("masking: {key}: {col:?} → {f:?} isn't \"schema.table.column\" → a rule"));
+                // A Postgres mask may go on into the column's JSON (`schema.table.column.profile.email`,
+                // as a search mask names a nested field); arrays on the way are walked, so no `[]`.
+                let parts = col.split('.').count();
+                let inside = postgres && (4..=3 + MAX_JSON_PATH).contains(&parts);
+                if !(parts == 3 || inside) || col.split('.').any(str::is_empty) || col.len() > 200 || f.trim().is_empty() || f.len() > 200 {
+                    return bad(format!("masking: {key}: {col:?} → {f:?} isn't \"schema.table.column\" → a rule{}", if postgres { " (or \"schema.table.column.path.in.its.json\", 8 keys deep at most)" } else { "" }));
                 }
-                if postgres && f.trim() != crate::mask::KEEP && !crate::mask::is_rule(f) {
-                    return bad(format!("masking: {key}: {col}: {f:?} isn't a rule ({}, or keep)", crate::mask::RULES));
+                if inside && col.contains(['[', ']']) {
+                    return bad(format!("masking: {key}: {col:?}: a path inside a column's JSON names keys only, and every element of an array on the way is masked: write contacts.phone, not contacts[].phone"));
+                }
+                if postgres && !crate::mask::is_rule(f) && (inside || f.trim() != crate::mask::KEEP) {
+                    return bad(format!("masking: {key}: {col}: {f:?} isn't a rule ({}{})", crate::mask::RULES, if inside { "" } else { ", or keep" }));
                 }
             }
         }
