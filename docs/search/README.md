@@ -1351,8 +1351,8 @@ while it sleeps and nothing through its Elasticsearch API reads or changes them.
   robin), each its oldest first. So one tenant's backlog, or receivers that never answer, holds
   at most its 2 sends however busy the worker is, and another tenant's alert takes a free slot at
   once (modelled with 50 of one person's project clusters of 20 rules × 5 receivers that never
-  answer, every rule flipping each pass, or 10 such tenants: a victim's firing is claimed with no
-  wait, against up to an hour before). A change still owed when the rule changes again is `superseded`: no longer owed, so not tried again (it may have been tried
+  answer, every rule flipping each pass: a victim's firing is claimed with no wait, against up
+  to an hour before). A change still owed when the rule changes again is `superseded`: no longer owed, so not tried again (it may have been tried
   already, or be in flight), and a receiver that was down gets the rule's state, not its
   history. A send whose
   answer was lost (a timeout after the receiver took it, a claim that lapsed mid-send) is tried
