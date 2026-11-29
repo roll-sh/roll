@@ -757,11 +757,12 @@ impl Caller {
         self.maker.as_deref().unwrap_or(&self.principal)
     }
 
-    /// The person behind this caller: a signed-in person, the one behind an admin's session or
-    /// behind their own token. `None` for the operator itself, a token of the operator's, a
-    /// consumer or a sync (a workload identity's login: its maker, `Secrets::approver_of`).
-    pub fn behind(&self) -> Option<&str> {
-        if crate::access::is_person(&self.principal) { Some(&self.principal) } else { self.maker.as_deref() }
+    /// Who to record as having done something that acts later as them (a folder shared with
+    /// another project, a share, a secret request, a gateway): an admin's session as its person,
+    /// since the operator account would pass every later check forever; anyone else as
+    /// themselves, so what a person's token does ends with the token.
+    pub fn did(&self) -> &str {
+        if self.principal == "operator" { self.made_by() } else { &self.principal }
     }
 
     /// Whether the caller can own personal overrides (people, not tokens or services).

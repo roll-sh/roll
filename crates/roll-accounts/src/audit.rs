@@ -187,7 +187,8 @@ impl Accounts {
         });
     }
 
-    /// What a sign-in made: an account (from an invite, or SSO's provisioning) or a link.
+    /// What a sign-in made: an account (from an invite, by its domain, or SSO's provisioning) or
+    /// a link.
     pub(crate) fn record_new(&self, user: &str, new: &str, method: &str, who: &Who) {
         let (action, actor) = match new {
             "linked" => ("identity.link", user.to_string()),
@@ -212,7 +213,7 @@ fn recorded_elsewhere(route: &str) -> bool {
     route.starts_with("/v1/accounts/scim/")
         || matches!(
             route,
-            "/v1/accounts/email/start" | "/v1/accounts/email/verify" | "/v1/accounts/oauth/{provider}/start" | "/v1/accounts/sso/start" | "/v1/accounts/signin/totp" | "/v1/accounts/signin/recovery" | "/v1/accounts/invites/peek"
+            "/v1/accounts/email/start" | "/v1/accounts/email/verify" | "/v1/accounts/email/link" | "/v1/accounts/oauth/{provider}/start" | "/v1/accounts/sso/start" | "/v1/accounts/signin/totp" | "/v1/accounts/signin/recovery" | "/v1/accounts/invites/peek"
                 | "/v1/accounts/signin/passkey" | "/v1/accounts/signin/passkey/options" | "/v1/accounts/me/passkeys/options"
                 | "/v1/accounts/me/reauth" | "/v1/accounts/me/reauth/email" | "/v1/accounts/me/reauth/passkey/options"
                 | "/v1/accounts/sso/{id}/backchannel-logout"

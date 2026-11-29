@@ -3112,7 +3112,7 @@ mod tests {
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("accounts.db")), "accounts").unwrap();
         let accounts = Arc::new(roll_accounts::Accounts::new(db, config, None).await.unwrap());
         let (_, invite, _) = accounts.invite("operator", "dev@example.com", false, None).unwrap();
-        let mail = accounts.email_start("chal-test", "dev@example.com", Some(&invite)).unwrap().unwrap();
+        let mail = accounts.email_start("chal-test", "dev@example.com", Some(&invite), None, None).unwrap().unwrap();
         let (user, _) = accounts.email_verify("chal-test", mail.subject.split(' ').next().unwrap()).unwrap();
         let q = Queues::start(Some(super::People { accounts: accounts.clone(), code: None, search: None })).await;
         let mine = q.ws.create(&user, "side-project", "", None).unwrap().id;

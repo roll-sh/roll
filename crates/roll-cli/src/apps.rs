@@ -1066,7 +1066,7 @@ pub enum AppsCmd {
         #[arg(long, value_name = "NAME")]
         plain: Vec<String>,
         /// Set every `KEY=value` line of a `.env` file (`export`, comments and quotes as in a
-        /// shell's).
+        /// shell's; a quoted value may go on over several lines).
         #[arg(long, value_name = "PATH")]
         from_file: Option<PathBuf>,
         /// Keep a variable as a file in its instances instead of their environment,
@@ -2471,34 +2471,84 @@ fn confirm(yes: bool, name: &str, what: &str) -> anyhow::Result<()> {
 }
 
 /// `.env` text as variables, the way the dashboard reads it (`parseEnv`): `KEY=value` lines,
-/// `export` allowed, `#` comments and blank lines skipped, a value in single quotes as is, in
-/// double quotes with `\n` for a line break. The 1-based lines it can't read come back too.
+/// `export` allowed, `#` comments and blank lines skipped, a value in quotes read by [`quoted`]
+/// (it may go on over the next lines), any other as written. The 1-based lines it can't read come
+/// back too: one that isn't `KEY=value`, or the line a quote opens on when nothing closes it. The
+/// lines after such a quote are still read.
 fn parse_env(text: &str) -> (Vec<(String, String)>, Vec<usize>) {
+    let lines: Vec<&str> = text.lines().collect();
     let (mut vars, mut bad) = (Vec::new(), Vec::new());
-    for (i, raw) in text.lines().enumerate() {
-        let line = raw.trim();
+    let mut i = 0;
+    while i < lines.len() {
+        // Only the start: a quoted value may end its first line with spaces.
+        let line = lines[i].trim_start();
+        i += 1;
         let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
-        if line.is_empty() || line.starts_with('#') {
+        if line.trim_end().is_empty() || line.starts_with('#') {
             continue;
         }
         let Some((k, v)) = line.split_once('=') else {
-            bad.push(i + 1);
+            bad.push(i);
             continue;
         };
         let k = k.trim();
         if k.is_empty() || k.starts_with(|c: char| c.is_ascii_digit()) || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            bad.push(i + 1);
+            bad.push(i);
             continue;
         }
-        let v = v.trim();
-        let v = match (v.chars().next(), v.len() >= 2) {
-            (Some('\''), true) if v.ends_with('\'') => v[1..v.len() - 1].to_string(),
-            (Some('"'), true) if v.ends_with('"') => unescape(&v[1..v.len() - 1]),
-            _ => v.to_string(),
+        let v = v.trim_start();
+        let v = match v.chars().next() {
+            Some(q @ ('\'' | '"')) => match quoted(q, &v[1..], &lines[i..]) {
+                Some((v, more)) => {
+                    i += more;
+                    v
+                }
+                None => {
+                    bad.push(i);
+                    continue;
+                }
+            },
+            _ => v.trim_end().to_string(),
         };
         vars.push((k.to_string(), v));
     }
     (vars, bad)
+}
+
+/// A quoted `.env` value, from just after its opening quote `q` to its closing one, going on over
+/// as many of `next` (the lines after) as it takes: the value and how many of those lines it
+/// used. Single quotes are literal. Inside double quotes `\\`, `\"`, `\$` and `` \` `` are the
+/// character and `\r` a carriage return, as `roll_secrets_ref::dotenv_value` writes them; `\n` and
+/// `\t` are a line break and a tab, which files written before it have; a backslash before
+/// anything else stays, as in a shell. `None` when the quote never closes, or something other
+/// than a comment follows it.
+fn quoted(q: char, first: &str, next: &[&str]) -> Option<(String, usize)> {
+    let (mut out, mut line, mut used) = (String::new(), first, 0);
+    loop {
+        let mut it = line.char_indices();
+        while let Some((at, c)) = it.next() {
+            if c == q {
+                let after = &line[at + 1..];
+                let ends = after.trim().is_empty() || (after.starts_with(char::is_whitespace) && after.trim_start().starts_with('#'));
+                return ends.then_some((out, used));
+            }
+            if c != '\\' || q == '\'' {
+                out.push(c);
+                continue;
+            }
+            match it.next() {
+                Some((_, e @ ('\\' | '"' | '$' | '`'))) => out.push(e),
+                Some((_, 'n')) => out.push('\n'),
+                Some((_, 'r')) => out.push('\r'),
+                Some((_, 't')) => out.push('\t'),
+                Some((_, e)) => out.extend(['\\', e]),
+                None => out.push('\\'),
+            }
+        }
+        line = next.get(used)?;
+        used += 1;
+        out.push('\n');
+    }
 }
 
 /// The files `roll apps import` knows by name, and what each is.
@@ -2534,51 +2584,12 @@ fn import_kind(path: &Path) -> Option<&'static str> {
     IMPORTABLE.iter().find(|(n, _)| *n == name).map(|(_, k)| *k)
 }
 
-/// A double-quoted `.env` value's escapes (`\n`, `\r`, `\t`, `\"`, `\\`), as Compose's env files and
-/// the dashboard read them.
-fn unescape(v: &str) -> String {
-    let mut out = String::with_capacity(v.len());
-    let mut it = v.chars();
-    while let Some(c) = it.next() {
-        match (c, it.clone().next()) {
-            ('\\', Some(n @ ('n' | 'r' | 't' | '"' | '\\'))) => {
-                it.next();
-                out.push(match n {
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    other => other,
-                });
-            }
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// One `KEY=value` line that [`parse_env`] reads back as it is: plain when safe, else quoted.
+/// One `KEY=value` line of a `.env` file, its value quoted as every `.env` roll writes is
+/// (`roll_secrets_ref::dotenv_value`; docs/secrets.md, "Quoting"): a shell sourcing the file gets
+/// the value back and runs nothing in it, and [`parse_env`] reads it back as it is. A value with a
+/// line break takes more than one line.
 fn env_line(k: &str, v: &str) -> String {
-    let safe = v.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-./:@,+=%?&~".contains(&b));
-    if safe {
-        format!("{k}={v}")
-    } else if !v.contains(['\'', '\n', '\r']) {
-        format!("{k}='{v}'")
-    } else {
-        let mut q = String::with_capacity(v.len() + 2);
-        for c in v.chars() {
-            match c {
-                '\n' => q.push_str("\\n"),
-                '\r' => q.push_str("\\r"),
-                '\t' => q.push_str("\\t"),
-                '"' | '\\' => {
-                    q.push('\\');
-                    q.push(c);
-                }
-                c => q.push(c),
-            }
-        }
-        format!("{k}=\"{q}\"")
-    }
+    format!("{k}={}", roll_secrets_ref::dotenv_value(v))
 }
 
 /// `--push` rules as `run.push` takes them: none given, nothing changes; `none`, none at all.
@@ -5180,7 +5191,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
                 let (vars, bad) = parse_env(&text);
                 if !bad.is_empty() {
-                    bail!("{}: lines {} aren't KEY=value", path.display(), bad.iter().map(usize::to_string).collect::<Vec<_>>().join(", "));
+                    bail!("{}: lines {} aren't KEY=value, or open a quote that never closes", path.display(), bad.iter().map(usize::to_string).collect::<Vec<_>>().join(", "));
                 }
                 m.extend(vars.into_iter().map(|(k, v)| (k, Value::String(v))));
             }
@@ -6961,6 +6972,42 @@ mod tests {
         let (back, bad) = parse_env(&text);
         assert!(bad.is_empty(), "{text}");
         assert_eq!(back, tricky.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>(), "{text}");
+    }
+
+    /// Apps' `.env` files (`--reveal`, `--pull`, `--vars-out`) are quoted as roll secrets' are
+    /// (its table: the dashboard's `toEnv` is checked against it too), and read back unchanged.
+    #[test]
+    fn a_written_dot_env_is_quoted_as_roll_secrets_quotes_and_reads_back() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!("../../roll-secrets/src/dotenv-cases.json")).unwrap();
+        assert!(cases.len() >= 18);
+        for c in &cases {
+            let (value, quoted) = (c["value"].as_str().unwrap(), c["quoted"].as_str().unwrap());
+            assert_eq!(env_line("K", value), format!("K={quoted}"), "{}", c["case"]);
+            let (back, bad) = parse_env(&format!("A=1\nK={quoted}\nZ=2\n"));
+            assert_eq!((back, bad), (vec![("A".into(), "1".into()), ("K".into(), value.into()), ("Z".into(), "2".into())], vec![]), "{}", c["case"]);
+        }
+        // What the writer before it left in double quotes still reads: `\n`, `\t`, a bare `$`.
+        let (old, bad) = parse_env("PEM=\"it's\\nab\\\\nc\\t\\r\\n \\\"q\\\" $HOME `x`\"\nC='a' # why\nD=\"\\q\"\n");
+        assert_eq!((old, bad), (vec![("PEM".into(), "it's\nab\\nc\t\r\n \"q\" $HOME `x`".into()), ("C".into(), "a".into()), ("D".into(), "\\q".into())], vec![]));
+        // A quote nothing closes is that line's error; the lines after it are still read.
+        let (rest, bad) = parse_env("A='open\nB=2\nC=\"open too\nD='a'b\nE=5\n");
+        assert_eq!((rest, bad), (vec![("B".into(), "2".into()), ("E".into(), "5".into())], vec![1, 3, 4]));
+    }
+
+    /// A shell sourcing a written file (`set -a; . ./.env`, direnv) gets the value and runs nothing.
+    #[cfg(unix)]
+    #[test]
+    fn sourcing_a_written_dot_env_runs_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let ran = d.path().join("ran");
+        let payload = format!("it's `touch {0}` $(touch {0}) $HOME \\ \"q\"\nend\\", ran.display());
+        let vars = [("PAYLOAD".to_string(), payload.clone()), ("PLAIN".to_string(), format!("`touch {0}` $(touch {0})", ran.display()))];
+        let file = dotenv("fake web production", &vars, &[]);
+        std::fs::write(d.path().join("f"), &file).unwrap();
+        let out = std::process::Command::new("sh").args(["-c", "set -a; . ./f; printf '%s|%s' \"$PAYLOAD\" \"$PLAIN\""]).current_dir(d.path()).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{payload}|{}", vars[1].1), "{file}");
+        assert!(!ran.exists(), "sourcing ran a command: {file}");
+        assert_eq!(parse_env(&file), (vars.to_vec(), vec![]), "{file}");
     }
 
     #[test]

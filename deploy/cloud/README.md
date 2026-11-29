@@ -310,6 +310,8 @@ running tag's `fetch-<tag>`; deploys don't touch them.
 | `roll-cloud-lease-takeovers` | a node took over leases their holder never released (it died or lost DynamoDB), in the last 5 minutes | yes |
 | `roll-cloud-preview-converge-failures` | over half of roll previews' converges failed, with at least 10 in each of three 5-minute periods (one project's broken `roll.toml` fails only its own) | no |
 | `roll-cloud-preview-screenshot-failures` | over half of roll previews' screenshots failed, with at least 4 in each of three 5-minute periods | no |
+| `roll-cloud-dashboard-errors` | browsers reported more than `DashboardErrorsPer5Min` broken dashboard pages in each of two 5-minute periods (the dashboard server's `dashboard_client_error` lines) | no |
+| `roll-cloud-dashboard-stale-chunks` | more than `DashboardStaleErrorsPer5Min` reports in 5 minutes of a replaced build's chunk failing after the tab's reload (`stale`): look at the assets path (apps/dashboard/assets.mjs) | no |
 
 The bake watches every alarm in the `DeployAlarms` output; ECS rolls a deploy back on all but
 `healthy-nodes`. The request and lease metrics come from rolld's JSON logs as Embedded Metric

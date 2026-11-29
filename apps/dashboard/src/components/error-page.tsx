@@ -3,6 +3,7 @@ import { useLocation, useRouter, useRouterState, type ErrorComponentProps } from
 import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { useMarkState, useMarkStateValue } from "./mark-state";
 import { PublicShell } from "./repo/public-header";
+import { reportFor, sendReport, type ReportKind } from "@/lib/client-errors";
 import { isStaleChunkError } from "@/lib/stale-build";
 
 /**
@@ -40,7 +41,7 @@ export class Catch extends Component<{ resetKey?: unknown; fallback: (error: unk
 export function ContentBoundary({ children }: { children: ReactNode }) {
   const pathname = useLocation({ select: (l) => l.pathname });
   return (
-    <Catch resetKey={pathname} fallback={(error, reset) => <ErrorPanel error={error} onRetry={reset} />}>
+    <Catch resetKey={pathname} fallback={(error, reset) => <ErrorPanel kind="content" error={error} onRetry={reset} />}>
       {children}
     </Catch>
   );
@@ -77,13 +78,13 @@ export function RouteError({ error }: ErrorComponentProps) {
   const title = useRouterState({ select: (s) => pageTitle(s.matches.at(-1)?.meta) });
   return (
     <InFrame crumb={title ?? "Error"}>
-      <ErrorPanel error={error} onRetry={() => void router.invalidate()} />
+      <ErrorPanel kind="route" error={error} onRetry={() => void router.invalidate()} />
     </InFrame>
   );
 }
 
 /** What broke, said calmly: the mark in `error`, a line of what happened, Try again and Reload, Details. */
-export function ErrorPanel({ error, onRetry }: { error: unknown; onRetry: () => void }) {
+export function ErrorPanel({ kind, error, onRetry }: { kind: ReportKind; error: unknown; onRetry: () => void }) {
   const stale = isStaleChunkError(error);
   const { setState } = useMarkState();
   const state = useMarkStateValue();
@@ -91,6 +92,7 @@ export function ErrorPanel({ error, onRetry }: { error: unknown; onRetry: () => 
     setState("error");
     return () => setState("idle");
   }, [setState]);
+  useReported(kind, error, stale);
 
   return (
     <section role="alert" className="arrive mx-auto flex w-full max-w-md flex-col items-center py-16 text-center">
@@ -160,4 +162,16 @@ function pageTitle(meta: unknown[] | undefined): string | undefined {
   const tag = meta?.find((m): m is { title: string } => typeof (m as { title?: unknown })?.title === "string");
   const title = tag?.title.replace(/ · roll$/, "");
   return title && title !== "roll" ? title : undefined;
+}
+
+const reported = new WeakSet<object>();
+
+/** Tells the server once per error (lib/client-errors.ts): the page, its words, not who you are. */
+export function useReported(kind: ReportKind, error: unknown, stale: boolean) {
+  useEffect(() => {
+    const key = typeof error === "object" && error !== null ? error : null;
+    if (key && reported.has(key)) return;
+    if (key) reported.add(key);
+    sendReport(reportFor(kind, error, window.location.pathname, stale));
+  }, [kind, error, stale]);
 }

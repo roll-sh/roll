@@ -69,8 +69,9 @@ impl Code {
     }
 
     /// What closed work item `number` of the repo, when someone who speaks for the team did:
-    /// done or closed in roll (a fix that landed, a writer), or its GitHub issue (one roll's App
-    /// opened) closed by someone GitHub says can push. `None` while it's open, and for a close
+    /// done or closed in roll (a fix that landed, a writer), its GitHub issue (one roll's App
+    /// opened) closed by someone GitHub says can push, or its Linear issue (one roll made in the
+    /// owner's workspace) completed or cancelled there, as Linear's signed webhook said. `None` while it's open, and for a close
     /// GitHub can't vouch for. roll previews resolves a note made this item by it (docs/previews.md).
     pub fn work_closed_by_team(&self, repo_id: &str, number: u64) -> Result<Option<String>> {
         Ok(self.works_closed(&[(repo_id.to_string(), number)])?.pop().flatten())
@@ -114,10 +115,20 @@ impl Code {
             let marks = vec!["?"; chunk.len()].join(", ");
             closers.extend(self.db.sql().query(&format!("SELECT key, value FROM github_marks WHERE key IN ({marks})"), chunk, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?);
         }
+        // Which Linear said were done (a note's issue roll made there, kept by Linear's id).
+        let linear: Vec<&str> = finished.values().filter(|(_, source)| source.starts_with("linear#")).map(|(id, _)| id.as_str()).collect();
+        let mut in_linear: HashMap<String, String> = HashMap::new();
+        for chunk in linear.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            in_linear.extend(self.db.sql().query(&format!("SELECT work_id, key FROM note_issues WHERE tracker = 'linear' AND closed_at IS NOT NULL AND work_id IN ({marks})"), chunk, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?);
+        }
         Ok(items
             .iter()
             .map(|(repo, number)| {
                 let (id, source) = finished.get(&(repo.clone(), *number))?;
+                if let Some(key) = in_linear.get(id) {
+                    return Some(format!("Linear issue {key}"));
+                }
                 let Some(issue) = source.strip_prefix("github#") else { return Some(format!("work item #{number}")) };
                 match closers.get(&format!("issue-closed:{id}")).map(String::as_str) {
                     Some("github") => None,

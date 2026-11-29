@@ -1,8 +1,9 @@
 //! `.env` files in and out (bulk paste, `roll secrets import`, `…/values?format=`).
 //!
 //! Parsing follows the common dotenv rules: `KEY=value`, an optional `export `, `#` comments,
-//! single quotes literal, double quotes with `\n`, `\"` and `\\` escapes and several lines,
-//! unquoted values trimmed and ended by ` #`.
+//! single quotes literal, double quotes with `\n`, `\"` and `\\` escapes, either quote over several
+//! lines, unquoted values trimmed and ended by ` #`. Values are written with
+//! `roll_secrets_ref::dotenv_value` (docs/secrets.md, "Quoting"), which this reads back.
 
 use crate::Value;
 use std::collections::BTreeMap;
@@ -27,8 +28,9 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
         let line = lines[i].trim_start_matches('\u{feff}');
         let n = i + 1;
         i += 1;
-        let t = line.trim();
-        if t.is_empty() {
+        // Only the start: a quoted value may end its first line with spaces.
+        let t = line.trim_start();
+        if t.trim_end().is_empty() {
             comment.clear();
             continue;
         }
@@ -61,8 +63,19 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
             }
             unescape(&acc)
         } else if let Some(body) = rest.strip_prefix('\'') {
-            let end = body.find('\'').ok_or_else(|| format!("line {n}: the single quote isn't closed"))?;
-            body[..end].to_string()
+            let mut acc = body.to_string();
+            loop {
+                if let Some(end) = acc.find('\'') {
+                    acc.truncate(end);
+                    break acc;
+                }
+                if i >= lines.len() {
+                    return Err(format!("line {n}: the single quote isn't closed"));
+                }
+                acc.push('\n');
+                acc.push_str(lines[i]);
+                i += 1;
+            }
         } else {
             let v = match rest.find(" #") {
                 Some(at) => &rest[..at],
@@ -244,12 +257,12 @@ pub fn format(values: &BTreeMap<String, Value>, f: Format, manifest: &Manifest) 
         }
         Format::Dotenv => {
             for (k, v) in values {
-                out.push_str(&format!("{k}={}\n", dq(v.expose())));
+                out.push_str(&format!("{k}={}\n", roll_secrets_ref::dotenv_value(v.expose())));
             }
         }
         Format::Shell => {
             for (k, v) in values {
-                out.push_str(&format!("export {k}='{}'\n", v.expose().replace('\'', "'\\''")));
+                out.push_str(&format!("export {k}={}\n", roll_secrets_ref::shell_value(v.expose())));
             }
         }
         Format::Yaml => {
@@ -259,27 +272,6 @@ pub fn format(values: &BTreeMap<String, Value>, f: Format, manifest: &Manifest) 
         }
     }
     Ok(out)
-}
-
-/// A double-quoted dotenv value, when it needs quoting.
-fn dq(v: &str) -> String {
-    let plain = !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@+,=%".contains(c));
-    if plain {
-        return v.to_string();
-    }
-    let mut s = String::from("\"");
-    for c in v.chars() {
-        match c {
-            '"' => s.push_str("\\\""),
-            '\\' => s.push_str("\\\\"),
-            '\n' => s.push_str("\\n"),
-            '\r' => s.push_str("\\r"),
-            '$' => s.push_str("\\$"),
-            o => s.push(o),
-        }
-    }
-    s.push('"');
-    s
 }
 
 #[cfg(test)]
@@ -301,6 +293,19 @@ mod tests {
         let e = format(&v, Format::Docker, &m).unwrap_err();
         assert!(e.contains("PEM") && !e.contains("secretbody"), "{e}");
         assert!(k8s_name("web-prod.v2", 253) && !k8s_name("Web", 253) && !k8s_name("a.b", 63) && !k8s_name("-a", 63));
+    }
+
+    /// Every writer's quoting (`roll_secrets_ref::dotenv_value`, the dashboard's paste preview
+    /// reads the same table): each value is written as `quoted` and read back unchanged.
+    #[test]
+    fn dotenv_quoting_matches_the_shared_cases() {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("dotenv-cases.json")).unwrap();
+        for c in &cases {
+            let (value, quoted) = (c["value"].as_str().unwrap(), c["quoted"].as_str().unwrap());
+            assert_eq!(roll_secrets_ref::dotenv_value(value), quoted, "{}", c["case"]);
+            let read = parse(&format!("A=1\nK={quoted}\nZ=2\n")).unwrap();
+            assert_eq!(read.iter().map(|e| (e.key.as_str(), e.value.expose())).collect::<Vec<_>>(), [("A", "1"), ("K", value), ("Z", "2")], "{}", c["case"]);
+        }
     }
 
     #[test]
