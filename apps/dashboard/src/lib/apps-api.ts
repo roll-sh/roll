@@ -4,7 +4,7 @@
  */
 
 import { operatorHeaders, withSession } from "./code-token";
-import { ApiError, apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
+import { ApiError, apiHeaders, call, callPage, onApiStatus, ROLL_API } from "./roll-api";
 import { followScreen, streamSse, type ScreenHandlers } from "./sse";
 
 // ── shapes (docs/apps/http-api.md) ──
@@ -417,43 +417,83 @@ export interface NewService {
 }
 
 /**
- * `.env` text as variables: `KEY=value` lines (`export` allowed, `#` comments and blank lines
- * skipped, a value in single quotes as is, in double quotes with `\n`, `\r`, `\t`, `\"` and `\\`
- * as Compose's env files read them). Lines it can't read are named in `errors` (1-based).
+ * `.env` text as variables, the way `roll apps vars --from-file` reads it (roll-cli's
+ * `parse_env`): `KEY=value` lines, `export` allowed, `#` comments and blank lines skipped, a value
+ * in quotes read by {@link quoted} (it may go on over the next lines), any other as written.
+ * `errors` names the lines it can't read (1-based): one that isn't `KEY=value`, or the line a quote
+ * opens on when nothing closes it. The lines after such a quote are still read.
  */
 export function parseEnv(text: string): { vars: Record<string, string>; errors: number[] } {
   // No prototype: `__proto__` and `toString` are names like any other.
   const vars: Record<string, string> = Object.create(null);
   const errors: number[] = [];
-  text.split(/\r?\n/).forEach((raw, i) => {
-    const line = raw.trim().replace(/^export\s+/, "");
-    if (!line || line.startsWith("#")) return;
+  const lines = text.split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length) {
+    // Only the start: a quoted value may end its first line with spaces.
+    const line = lines[i++].trimStart().replace(/^export\s+/, "");
+    if (!line.trimEnd() || line.startsWith("#")) continue;
     const eq = line.indexOf("=");
     const key = eq > 0 ? line.slice(0, eq).trim() : "";
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
-      errors.push(i + 1);
-      return;
+      errors.push(i);
+      continue;
     }
-    let value = line.slice(eq + 1).trim();
-    const q = value[0];
-    if ((q === '"' || q === "'") && value.length >= 2 && value.endsWith(q)) {
-      value = value.slice(1, -1);
-      if (q === '"') value = value.replace(/\\([nrt"\\])/g, (_, c: string) => ({ n: "\n", r: "\r", t: "\t" })[c] ?? c);
+    const rest = line.slice(eq + 1).trimStart();
+    if (rest[0] !== '"' && rest[0] !== "'") {
+      vars[key] = rest.trimEnd();
+      continue;
     }
-    vars[key] = value;
-  });
+    const read = quoted(rest[0], rest.slice(1), lines, i);
+    if (!read) {
+      errors.push(i);
+      continue;
+    }
+    vars[key] = read.value;
+    i = read.next;
+  }
   return { vars, errors };
 }
 
-/** Variables as `.env` text that {@link parseEnv} reads back as they are: plain when safe, else quoted. */
+/**
+ * A quoted `.env` value, from just after its opening quote `q` to its closing one, going on from
+ * `lines[next]` for as many lines as it takes: the value and the line after it. Single quotes are
+ * literal. Inside double quotes `\\`, `\"`, `\$` and `` \` `` are the character and `\r` a
+ * carriage return, as {@link envValue} writes them; `\n` and `\t` are a line break and a tab,
+ * which files written before it have; a backslash before anything else stays, as in a shell.
+ * Nothing when the quote never closes, or something other than a comment follows it.
+ */
+function quoted(q: string, first: string, lines: string[], next: number): { value: string; next: number } | undefined {
+  const escapes: Record<string, string> = { "\\": "\\", '"': '"', $: "$", "`": "`", n: "\n", r: "\r", t: "\t" };
+  let value = "";
+  for (let line = first; ; line = lines[next++], value += "\n") {
+    for (let at = 0; at < line.length; at++) {
+      const c = line[at];
+      if (c === q) return /^\s*$|^\s+#/.test(line.slice(at + 1)) ? { value, next } : undefined;
+      if (c !== "\\" || q === "'" || at + 1 === line.length) value += c;
+      else value += escapes[line[++at]] ?? `\\${line[at]}`;
+    }
+    if (next >= lines.length) return undefined;
+  }
+}
+
+/**
+ * A value as a `.env` line's right-hand side, exactly as `roll_secrets_ref::dotenv_value` writes
+ * it (docs/secrets.md, "Quoting"; the same table checks both), so a shell sourcing the text gets
+ * the value back and runs nothing in it: plain as it is; else in single quotes, line breaks
+ * included, unless it holds a `'`, a carriage return or `\\`, or ends with `\`; else in double
+ * quotes with `\`, `"`, `$` and `` ` `` escaped and a carriage return written `\r`.
+ */
+function envValue(v: string): string {
+  if (/^[A-Za-z0-9\-_./:@+,=%]+$/.test(v)) return v;
+  if (!/['\r]/.test(v) && !v.includes("\\\\") && !v.endsWith("\\")) return `'${v}'`;
+  return `"${v.replace(/[\\"$`]/g, "\\$&").replace(/\r/g, "\\r")}"`;
+}
+
+/** Variables as `.env` text that {@link parseEnv} reads back as they are, each value quoted by {@link envValue}. */
 export function toEnv(vars: Record<string, string>): string {
-  const quote = (v: string) => {
-    if (/^[A-Za-z0-9_\-./:@,+=%?&~]*$/.test(v)) return v;
-    if (!/['\r\n]/.test(v)) return `'${v}'`;
-    return `"${v.replace(/[\\"\n\r\t]/g, (c) => ({ "\n": "\\n", "\r": "\\r", "\t": "\\t" })[c] ?? `\\${c}`)}"`;
-  };
   return Object.entries(vars)
-    .map(([k, v]) => `${k}=${quote(v)}\n`)
+    .map(([k, v]) => `${k}=${envValue(v)}\n`)
     .join("");
 }
 
@@ -1927,14 +1967,17 @@ export const appsApi = {
   importProject: (file: ImportFile | { repo: string; revision?: string } | { git: string; branch?: string }) => call<ProjectImport>("POST", "/v1/apps/import", file),
 
   /** Every service (a project's, or all of them), read a page at a time: no one answer holds
-   *  them all. */
+   *  them all. The next page starts where roll says (`X-Roll-Next-After`), never where this
+   *  one's rows end: a member sees only their projects' services, dropped after the page is cut. */
   services: async (project?: string) => {
     const all: Service[] = [];
     for (let after: string | undefined; ; ) {
-      const page = await call<Service[]>("GET", `/v1/apps/services${qs({ project, limit: SERVICES_PAGE, after })}`);
+      const { page, next } = await callPage<Service[]>(`/v1/apps/services${qs({ project, limit: SERVICES_PAGE, after })}`);
       all.push(...page);
-      if (page.length < SERVICES_PAGE) return all;
-      after = page[page.length - 1].id;
+      // A roll from before it said where the next page starts ends on a short page.
+      const follows = next ?? (page.length === SERVICES_PAGE ? page[page.length - 1].id : undefined);
+      if (!follows || follows === after) return all;
+      after = follows;
     }
   },
   /** Makes the service and places its card; a repo or an image source deploys to production at once. */

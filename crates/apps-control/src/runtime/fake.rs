@@ -120,6 +120,8 @@ pub struct Fake {
     oom: Mutex<std::collections::HashSet<String>>,
     /// Instances busy at this share of their CPU ([`Fake::set_busy`]), from when it was set.
     busy: Mutex<HashMap<String, (f64, std::time::Instant)>>,
+    /// CPU seconds instances have used beyond that ([`Fake::add_cpu`]).
+    cpu_used: Mutex<HashMap<String, f64>>,
     /// Instances whose health command fails from now on ([`Fake::fail_health`]).
     failing: Mutex<std::collections::HashSet<String>>,
     /// Memory an instance says it uses ([`Fake::set_memory`]; else 64 MiB).
@@ -146,6 +148,12 @@ impl Fake {
     /// `name` uses `share` of its CPU from now on (its usage's CPU time grows at that rate).
     pub fn set_busy(&self, name: &str, share: f64) {
         self.busy.lock().insert(name.to_string(), (share, std::time::Instant::now()));
+    }
+
+    /// `name` has used `seconds` more of CPU time: a test's own measure between two ticks it
+    /// times itself ([`crate::live::EnvLive::tick_at`]), where `set_busy` follows the clock.
+    pub fn add_cpu(&self, name: &str, seconds: f64) {
+        *self.cpu_used.lock().entry(name.to_string()).or_default() += seconds;
     }
 
     /// Instance `name`'s health command fails from now on (a consumer that hung), until it starts
@@ -831,7 +839,8 @@ impl Runtime for Fake {
             FakeState::Running => {
                 let cpu = self.instances.lock().get(name).map_or(0.0, |i| i.spec.cpu);
                 let grown = self.busy.lock().get(name).map_or(0.0, |(share, since)| share * cpu * since.elapsed().as_secs_f64() * 1e9);
-                Some(Usage { cpu_ns: 1_000_000 + grown as u64, memory_bytes: self.memory.lock().get(name).copied().unwrap_or(64 << 20) })
+                let used = self.cpu_used.lock().get(name).copied().unwrap_or(0.0) * 1e9;
+                Some(Usage { cpu_ns: 1_000_000 + grown as u64 + used as u64, memory_bytes: self.memory.lock().get(name).copied().unwrap_or(64 << 20) })
             }
             _ => None,
         }

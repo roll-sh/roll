@@ -102,7 +102,7 @@ impl Apps {
     async fn tokens_naming(self: &Arc<Self>, service: &str) -> Result<Vec<String>> {
         let Some(g) = self.service_grants.get().cloned() else { return Ok(Vec::new()) };
         let sid = service.to_string();
-        tokio::task::spawn_blocking(move || g.naming(&sid)).await.map_err(|e| Error::Internal(e.to_string()))?.map_err(|e| Error::Internal(format!("reading the tokens that name it: {e}")))
+        tokio::task::spawn_blocking(move || g.naming(&sid)).await.map_err(|e| Error::Internal(e.to_string()))?.map_err(|e| Error::Internal(format!("reading the tokens that name it: {}", crate::outward(&e))))
     }
 
     /// The service's project and `target`, as the workspace has them.
@@ -111,7 +111,7 @@ impl Apps {
         match (ws.get(roll_workspace::Scope::All, &svc.project), ws.get(roll_workspace::Scope::All, target)) {
             (Ok(f), Ok(t)) => Ok((ws, f, t)),
             (_, Err(roll_workspace::Error::NotFound(_))) => Err(Error::NotFound(format!("no project {target}"))),
-            (Err(e), _) | (_, Err(e)) => Err(Error::Internal(e.to_string())),
+            (Err(e), _) | (_, Err(e)) => Err(crate::workspace_failed(e)),
         }
     }
 
@@ -393,7 +393,7 @@ impl Apps {
         if !t.revoked {
             if let Some(g) = self.service_grants.get().cloned() {
                 let (sid, why) = (t.service.clone(), format!("named service {} by its id as it went to another owner ({})", t.service, t.id));
-                let n = tokio::task::spawn_blocking(move || g.revoke_naming(&sid, &why)).await.map_err(|e| Error::Internal(e.to_string()))?.map_err(|e| Error::Internal(format!("revoking the tokens that name it: {e}")))?;
+                let n = tokio::task::spawn_blocking(move || g.revoke_naming(&sid, &why)).await.map_err(|e| Error::Internal(e.to_string()))?.map_err(|e| Error::Internal(format!("revoking the tokens that name it: {}", crate::outward(&e))))?;
                 if n > 0 {
                     tracing::warn!(service, transfer = %t.id, revoked = n, "apps: tokens naming a transferred service by its id were made as it was accepted: revoked");
                 }
@@ -409,7 +409,7 @@ impl Apps {
             tokio::task::spawn_blocking(move || Self::move_card(&ws, &sid, &from, &to, true))
                 .await
                 .map_err(|e| Error::Internal(e.to_string()))?
-                .map_err(|e| Error::Internal(format!("moving its canvas card: {e}")))?;
+                .map_err(crate::workspace_failed)?;
         }
         // What this node remembered of it: hostnames, settings, the old project's status page.
         self.hosts_changed();

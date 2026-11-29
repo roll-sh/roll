@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { appsApi, formatMs, PRODUCTION, type Metrics, type Service } from "@/lib/apps-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
-import { input, panel } from "../ui";
+import { Connecting, input, panel } from "../ui";
 import { Link } from "@/components/link";
 import { ProjectBoard } from "./project-board";
+import { NoServices } from "./project-logs";
 
 const RANGES = [
   { label: "Last hour", minutes: 60 },
@@ -83,6 +84,8 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
     };
   }, [shown, envName, range]);
 
+  if (services?.length === 0) return <NoServices project={project}>When this project runs a web service, its requests, errors and latency show here, the worst first.</NoServices>;
+
   return (
     <div className="mx-auto max-w-5xl space-y-4 px-6 py-6">
       <div className="flex flex-wrap items-center gap-2">
@@ -103,7 +106,7 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
       {services !== null && <ProjectBoard project={project.id} services={services} minutes={range.minutes} />}
       <section className={`${panel} overflow-hidden`} aria-label="Services">
         {rows === null ? (
-          <p className="px-4 py-3 text-[13px] text-muted">{services === null ? "Reading its services…" : "Reading their metrics…"}</p>
+          <div className="px-4 py-3"><Connecting shape="lines" rows={3} label={services === null ? "Reading its services…" : "Reading their metrics…"} /></div>
         ) : rows.length === 0 ? (
           <p className="px-4 py-3 text-[13px] text-muted">No web service runs in {envName}.</p>
         ) : (

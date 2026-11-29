@@ -1990,6 +1990,27 @@ land on the change.
     `against`: masked and cut as the sheet shows them);
   - main's picture, this push's, and where they differ.
 
+  A problem that names an element is shown on the page itself (the Vercel toolbar's accessibility
+  audit):
+  - **Which ones.** An accessibility kind's first element, by the selector the screenshot run
+    kept for it (`problems.a11y[].selector`), and a broken link, by its path among the page's own
+    links. A console error names no element, and stays a line of text.
+  - **How.** Hovering or focusing its line outlines the element and brings it into view when it's
+    out of it. A click keeps the outline (and centres the element) until the next click, the
+    panel closing, or the page changing. The outline is in the accent, fades in 200 ms and follows
+    the element as the page scrolls. With reduced motion it's there at once and the page jumps
+    instead of gliding. An element that isn't on the page as it is now (another width's or
+    state's, or one since removed) says so on its line.
+  - **What's trusted.** The selector is roll's own: the screenshot run writes it in its isolated
+    world from ids, tag names, two classes and places (letters, digits, `_` and `-` only; four
+    levels up, or as far as it takes to find that element first; nothing past 200 characters),
+    it's masked with the rest of the report (one that masking changed is dropped), and
+    `review.json` answers only one that passes the note crop's check (no braces, `<`, `;`,
+    backslashes or comments). The page side gives it to `querySelector` and compares a path with
+    its links' own: nothing of the answer runs or becomes markup.
+  - **A fork's preview** works the same: the outline reads only the page's own DOM, and the
+    answer holds only that page's facts.
+
   The button reads `Review · 2.4% · 2 new` once the page differs or adds problems. `GET /__roll/review.json?path=` on the
   preview's own host answers it, and `GET /__roll/review.png?page=&pic=after|before|diff` serves
   the pictures behind the same gate. Main's screenshots open only for signed-in sessions, so these
@@ -3051,7 +3072,8 @@ type Settings = {
     change, nor when a sleeping preview wakes.
     The same session checks what a screen reader can't name (images without alt text, form
     fields without a label, buttons and links with no name) and whether the document has a
-    language and a title (`page_a11y`, counts and the first one's markup, bounded; "**Accessibility:**
+    language and a title (`page_a11y`, counts, the first one's markup and its `selector` for the
+    toolbar's Review to outline it, bounded; "**Accessibility:**
     3 images without alt text …" in the comment), the most common WCAG failures, as Vercel's
     toolbar and Netlify's checks show.
     With axe-core (4.14.0, vendored under `crates/roll-previews/vendor/axe-core`, MPL-2.0; what
@@ -3526,7 +3548,10 @@ about five queries for each unresolved note (#1393, #1279's).
    the 2 minutes before it (at most 50: method, path, status, ms, and its trace where the project
    keeps traces), tied to their visit by a random id in the preview's own cookie, never to the
    person ("Feedback on the preview page").
-3. **The toolbar's Review outlining issues on the page.**
+3. **The toolbar's Review outlining issues on the page**, in review in its own pull request: a
+   problem in the panel that names an element (an accessibility kind's first one by the selector
+   the screenshot run keeps, a broken link by its path) outlines it on the live page and brings
+   it into view ("Feedback on the preview page", the toolbar's Review).
 4. **Two-way note sync with Linear and Jira**: in review (#1408). A note's work item is a Linear
    issue where a Linear team's issues are set to the repo, and Linear's signed webhook completing
    or cancelling it resolves the note; Jira's template keeps the issue it made (`jira.track`) and

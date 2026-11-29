@@ -36,7 +36,7 @@ import {
 } from "@/lib/search-playground";
 import { useMarkState } from "../mark-state";
 import { Segmented } from "../redis/shared";
-import { btn, input, Panel, primary, useCopy } from "../ui";
+import { btn, Connecting, input, Panel, primary, useCopy } from "../ui";
 import { Chat } from "./playground-chat";
 import { RequestEditor } from "./request-editor";
 
@@ -343,9 +343,7 @@ export function Playground({ cluster, onOpenInference }: { cluster: SearchCluste
           <p className="px-5 py-4 text-[13px] text-danger">{mappingError}</p>
         </Panel>
       ) : !configs || !offer ? (
-        <p className="px-1 text-[13px] text-subtle">
-          <span className="shimmer">Reading the mapping…</span>
-        </p>
+        <div className="px-1 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Reading the mapping…" /></div>
       ) : chatting && chatConfig ? (
         <Chat
           cluster={cluster}

@@ -90,7 +90,7 @@ export type SchemaState = ReturnType<typeof useSchema>;
 /** Placeholder while the route's params resolve. */
 export function NosqlDatabaseLoading() {
   return (
-    <AppShell crumb="nosql">
+    <AppShell crumb="NoSQL">
       <Connecting shape="detail" />
     </AppShell>
   );
@@ -118,7 +118,7 @@ export function NosqlDatabase({ id }: { id: string }) {
   const crumb = (
     <>
       <Link href="/dashboard/nosql" className="text-muted hover:text-fg">
-        nosql
+        NoSQL
       </Link>{" "}
       <span className="text-subtle">/</span> {db?.name ?? id}
     </>

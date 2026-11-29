@@ -903,6 +903,66 @@ async fn a_service_transfer_is_decided_by_the_projects_on_each_side() {
     assert_eq!((read(old_token).await, read(new_token).await), (403, 200));
 }
 
+/// The services list a page at a time, for a token that reaches one project's (roll apps cuts the
+/// page, then rolld's gate drops the rows the token can't read): a page left empty still says
+/// where the next one starts (`X-Roll-Next-After`), so the token's own service on a later page is
+/// reached, and the last page says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_narrowed_token_pages_past_services_it_cant_read() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "apps".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let began = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(began.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let made = |status: u16, answer: serde_json::Value| {
+        assert!(status < 300, "{status} {answer}");
+        answer["id"].as_str().unwrap_or_else(|| panic!("{answer}")).to_string()
+    };
+    // Two projects, the older service in the one the token doesn't reach.
+    let cookie = sign_in(&http, &api, &home.path().join("outbox"), "ada@example.com").await;
+    let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let mut services = Vec::new();
+    for name in ["theirs", "mine"] {
+        let r = http.post(format!("{api}/v1/workspace/projects")).header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", session["csrf"].as_str().unwrap()).json(&serde_json::json!({ "name": name })).send().await.unwrap();
+        let project = made(r.status().as_u16(), r.json().await.unwrap_or_default());
+        let r = http.post(format!("{api}/v1/apps/services")).bearer_auth(TOKEN).json(&serde_json::json!({ "project": project, "name": "api", "source": { "kind": "upload" } })).send().await.unwrap();
+        services.push((project, made(r.status().as_u16(), r.json().await.unwrap_or_default())));
+        // Oldest first: the two never share a millisecond.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let [(_, theirs), (mine_project, mine)] = &services[..] else { unreachable!() };
+    let rules = serde_json::json!([{ "product": "apps", "resources": [{ "project": mine_project }], "actions": { "read": "allow" } }]);
+    let r = http.post(format!("{api}/v1/access/tokens")).bearer_auth(TOKEN).json(&serde_json::json!({ "name": "mine", "rules": rules })).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let token = r.json::<serde_json::Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let page = |after: Option<String>| {
+        let req = http.get(format!("{api}/v1/apps/services?limit=1{}", after.map(|a| format!("&after={a}")).unwrap_or_default())).bearer_auth(&token);
+        async move {
+            let r = req.send().await.unwrap();
+            assert_eq!(r.status(), 200);
+            let next = r.headers().get("x-roll-next-after").map(|v| v.to_str().unwrap().to_string());
+            let ids: Vec<String> = r.json::<Vec<serde_json::Value>>().await.unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect();
+            (ids, next)
+        }
+    };
+    let (first, next) = page(None).await;
+    assert_eq!((first, next.as_deref()), (vec![], Some(theirs.as_str())), "the page held only the other project's service");
+    assert_eq!(page(next).await, (vec![mine.clone()], None), "its own service, on the last page");
+}
+
 /// A search cluster homed in a project its owner doesn't manage, with no hand-over ever decided for
 /// it (as a person's token could make one before members: a create in someone else's project), is
 /// never handed to that project: at start its home is dropped and the cluster stays its owner's;

@@ -1995,6 +1995,9 @@ async fn outcome(tool: &str, narrowing: Option<&[&str]>, resp: Response) -> Valu
     let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     // A picture of an outside record (a fork's page): lockdown withholds it as it does text.
     let outside = resp.headers().contains_key(lockdown::OUTSIDE_HEADER);
+    // A page of a list says where the next one starts in a header: the gate drops the rows a
+    // token can't read after the page is cut, so the rows left don't say whether more follow.
+    let next_after = resp.headers().get("x-roll-next-after").and_then(|v| v.to_str().ok()).filter(|v| v.len() <= 256).map(str::to_string);
     let bytes = axum::body::to_bytes(resp.into_body(), MAX_ANSWER).await.unwrap_or_default();
     let json: Option<Value> = if ct.starts_with("application/json") || ct.is_empty() { serde_json::from_slice(&bytes).ok() } else { None };
     if !status.is_success() {
@@ -2067,6 +2070,14 @@ async fn outcome(tool: &str, narrowing: Option<&[&str]>, resp: Response) -> Valu
                 (format!("{} bytes of {ct} (base64 in structuredContent.content_b64)", bytes.len()), structured)
             }
         },
+    };
+    let (text, structured) = match next_after {
+        Some(next) if structured.is_object() => {
+            let mut structured = structured;
+            structured["next_after"] = json!(next);
+            (format!("{text}\n\nMore follow (even if this page is short or empty): call {tool} again with \"after\": \"{next}\"."), structured)
+        }
+        _ => (text, structured),
     };
     // An access request approved: say what changed, for a client that won't hear list_changed.
     let text = if structured["method"] == "GRANT" && structured["state"] == "approved" {

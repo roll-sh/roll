@@ -26,7 +26,7 @@ export function SearchClusters() {
 
   return (
     <AppShell
-      crumb="search"
+      crumb="Search"
       actions={
         <button onClick={() => setCreating((c) => !c)} disabled={offline || !info} className={primary}>
           <Plus className="size-3.5" /> New cluster

@@ -53,7 +53,7 @@ export function Vhosts() {
   return (
     <QueuesShell
       title="Vhosts"
-      crumb="vhosts"
+      crumb="Vhosts"
       description="Isolated namespaces with their own queues, exchanges and permissions. Idle vhosts scale to zero."
       loading={poll.loading && !poll.error}
       offline={poll.offline && !vhosts}
