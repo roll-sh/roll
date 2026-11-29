@@ -937,7 +937,8 @@ impl Runtime {
     }
 
     /// A reviewer's picture of their own tab (`POST /__roll/screen`): from this page (its own
-    /// origin), at most [`crate::notes::SCREEN_MAX`], checked, kept for their note.
+    /// origin), at most [`crate::notes::SCREEN_MAX`], checked, kept for their note. 403 on a
+    /// fork's preview ([`crate::Engine::keep_screen`]).
     async fn own_screen(&self, preview: &str, guest: Option<&crate::store::LiveShare>, req: Request) -> Response {
         let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
         let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
@@ -1207,8 +1208,10 @@ impl Runtime {
         resp
     }
 
-    /// A write to keep for replays on copies of the data (`replay_writes`): to a trusted preview's
-    /// own service (not an earlier push's or a replay's `web@…`), with a `Content-Length` of at
+    /// A write to keep for replays on copies of the data (`replay_writes`): to a trusted change's
+    /// preview's own service (not an earlier push's or a replay's `web@…`; never main's or a
+    /// branch's preview's, which no replay sends: only a change's own writes are replayed, so
+    /// what their visitors typed is never kept), with a `Content-Length` of at
     /// most [`crate::store::WRITE_BODY_MAX`]. Its body is read and put back; its method, path
     /// (never the query) and content type are kept, never its other headers (a visitor's cookies
     /// are their credentials).
@@ -1227,7 +1230,7 @@ impl Runtime {
             return Ok(None);
         }
         let Ok(r) = self.store.row(preview) else { return Ok(None) };
-        if !r.trusted || !self.store.settings(&r.project_id).is_ok_and(|s| s.replay_writes) {
+        if !r.trusted || r.change_id.is_none() || !self.store.settings(&r.project_id).is_ok_and(|s| s.replay_writes) {
             return Ok(None);
         }
         let body = std::mem::take(req.body_mut());
@@ -1532,10 +1535,11 @@ const FLAGS_COOKIE: &str = "roll_flags";
 /// The header the services get them in (`name=value,…`).
 const FLAGS_HEADER: HeaderName = HeaderName::from_static("x-roll-flags");
 
-fn feedback_script(target: &str, guest: bool, flags: &[crate::settings::FlagRule]) -> Response {
+fn feedback_script(target: &str, guest: bool, own_screen: bool, flags: &[crate::settings::FlagRule]) -> Response {
     let js = include_str!("feedback.js")
         .replace("__ROLL_TARGET__", &serde_json::to_string(target).unwrap_or_else(|_| "\"\"".into()))
         .replace("__ROLL_GUEST__", if guest { "true" } else { "false" })
+        .replace("__ROLL_SCREEN__", if own_screen { "true" } else { "false" })
         .replace("__ROLL_MAIN__", if guest { "false" } else { "true" })
         .replace("__ROLL_FLAGS__", &serde_json::to_string(flags).unwrap_or_else(|_| "[]".into()));
     ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8"), (header::CACHE_CONTROL, "private, max-age=300")], js).into_response()
@@ -3155,9 +3159,12 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
     if req.uri().path() == FEEDBACK_PATH
         && let Some(t) = &target
     {
+        // "Attach my screen" on a trusted preview's pages only: the capture runs in the page, so
+        // a fork's code would be the one taking it (the upload refuses it too).
+        let own_screen = rt.store.row(&preview).is_ok_and(|r| r.trusted);
         return match t {
-            Feedback::Team(url) => feedback_script(url, false, &rt.flags_of(&preview)),
-            Feedback::Guest(_) => feedback_script("", true, &rt.flags_of(&preview)),
+            Feedback::Team(url) => feedback_script(url, false, own_screen, &rt.flags_of(&preview)),
+            Feedback::Guest(_) => feedback_script("", true, own_screen, &rt.flags_of(&preview)),
         };
     }
     if req.uri().path() == FEEDBACK_NOTES_PATH
