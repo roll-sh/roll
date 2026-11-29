@@ -659,6 +659,114 @@ fn parallel_lookups_match_serial_inner() {
     assert!(serial[0].len() > 1000, "{}", serial[0].len());
     assert!(serial[2].len() > 100, "{}", serial[2].len());
     assert!(serial[4].iter().any(|r| r.contains("Null")), "{:?}", &serial[4][..3]);
+    lookups_below_a_hash_join(&mut s);
+}
+
+/// Nested loops whose joined rows a hash join probes next (`Lookup::take_ahead`: a fetched row
+/// the hash table has no candidate for is not made): one integer key of the fetched row, a
+/// key of the outer row beside it (NULL in some), a text key, under the inner scan's stored
+/// comparisons (the key looked up before them), a semi join's probe, a key every row has
+/// (given up), a key column added after the rows were stored (its value isn't in them), and
+/// stored comparisons that can raise an error (run before the key is looked up: the error
+/// of a row the probe would turn away stays).
+const AHEAD_QUERIES: &[&str] = &[
+    "SELECT b.id, c.id, d.name FROM big b JOIN big2 c ON c.k = b.id JOIN dsel d ON d.k = c.id WHERE b.id < 6000",
+    "SELECT b.id, c.id, d.name FROM big b JOIN big2 c ON c.k = b.id JOIN dsel d ON d.k = c.id AND d.x = b.x WHERE b.id < 6000",
+    "SELECT b.id, c.id, d.k FROM big b JOIN big2 c ON c.k = b.id JOIN dsel d ON d.name = c.v WHERE b.id < 6000",
+    "SELECT b.id, c.id, d.name FROM big b JOIN big2 c ON c.k = b.id AND c.id >= 100 AND c.id < 300000 JOIN dsel d ON d.k = c.id WHERE b.id < 6000",
+    "SELECT count(*), sum(c.id) FROM big b JOIN big2 c ON c.k = b.id WHERE b.id < 6000 AND c.id IN (SELECT k FROM dsel)",
+    "SELECT count(*), sum(c.id), sum(d.k) FROM big b JOIN big2 c ON c.k = b.id JOIN dall d ON d.k = c.k WHERE b.id < 6000",
+    "SELECT count(*), sum(c.id), min(d.name) FROM big b JOIN big2 c ON c.k = b.id JOIN dsel d ON d.k = c.z WHERE b.id < 6000",
+    "SELECT b.id, c.id, d.name FROM big b JOIN big2 c ON c.k = b.id AND c.id % 3 = 1 JOIN dsel d ON d.k = c.id WHERE b.id < 6000",
+];
+
+fn lookups_below_a_hash_join(s: &mut Session) {
+    // (`dsel`: 3,000 of big2's 420,000 ids, each with `big`'s x of that id and big2's text of
+    // it, and a NULL key; `dall`: every key of big2's `k` the outer rows look up.)
+    s.query(
+        "CREATE TABLE dsel (k int, x numeric(12,2), name text); \
+         INSERT INTO dsel SELECT i * 37, CASE WHEN (i * 37) % 11 = 0 THEN NULL ELSE ((i * 37) % 1000) / 10.0 END, md5((i * 111)::text) \
+         FROM generate_series(1, 3000) i; \
+         INSERT INTO dsel VALUES (NULL, 1, 'no key'); \
+         CREATE TABLE dall AS SELECT g AS k FROM generate_series(0, 7000) g; \
+         ALTER TABLE big2 ADD COLUMN z int DEFAULT 74; \
+         ANALYZE dsel; ANALYZE dall; RESET enable_hashjoin",
+    )
+    .unwrap();
+    // (The joins in the order written, big2 by its index: TPC-H q05's and q07's shape, where
+    // the hash join's other side is the bigger table's.)
+    s.query("SET join_collapse_limit = 1; SET random_page_cost = 0; SET cpu_index_tuple_cost = 0").unwrap();
+    let each = turned_away_as_serial(s, AHEAD_QUERIES, "Index Scan using big2_k", pg_engine::exec::lookup::turned_away);
+    // (The first five turn most fetched rows away; the key every row has and the added
+    // column's turn none away.)
+    assert!(each[..5].iter().all(|&n| n > 5000) && each[5] < 2048 && each[6] == 0 && each[7] > 1000, "{each:?}");
+    // (Stored comparisons that fail at rows the probe has no candidate for, ids past 153,647:
+    // they run first, the error stays.)
+    let failing = "SELECT count(*) FROM big b JOIN big2 c ON c.k = b.id AND c.id + 2147330000 > 0 JOIN dsel d ON d.k = c.id WHERE b.id < 6000";
+    let parallel = out(s, failing);
+    assert!(parallel[0].starts_with("ERROR: integer out of range"), "{parallel:?}");
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    assert_eq!(out(s, failing), parallel);
+    // Index-only scans below a hash join's probe (`parscan::run_ios_ahead`).
+    s.query("SET enable_nestloop = off; SET enable_seqscan = off; SET enable_bitmapscan = off").unwrap();
+    let ios = || pg_engine::exec::parscan::IOS_TURNED_AWAY.load(std::sync::atomic::Ordering::Relaxed);
+    let each = turned_away_as_serial(s, IOS_AHEAD_QUERIES, "Index Only Scan using big2_k", ios);
+    assert!(each[0] > 300_000 && each[1] > 300_000 && each[2] > 200_000 && each[3] < 100_000, "{each:?}");
+    // (A filter failing at an entry the probe has no candidate for: the error stays. Apart:
+    // what the workers read past a failing row isn't what the serial scan counts.)
+    let failing = "SELECT c.k, d.name FROM big2 c JOIN dsel d ON d.k = c.k WHERE c.k * 14400 < 2147400000";
+    let was = ios();
+    let parallel = out(s, failing);
+    assert!(ios() > was + 1000 && parallel[0].starts_with("ERROR: integer out of range"), "{} {parallel:?}", ios() - was);
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    assert_eq!(out(s, failing), parallel);
+}
+
+/// Index-only scans of big2's keys below a hash join (TPC-H q16's shape): few keys with a
+/// candidate; under a filter (a kernel's, and a hashed NOT IN); a key most entries have
+/// (given up a chunk); a filter that can't fail (the key looked up before it runs).
+const IOS_AHEAD_QUERIES: &[&str] = &[
+    "SELECT c.k, d.name FROM big2 c JOIN dsel d ON d.k = c.k",
+    "SELECT c.k, d.name FROM big2 c JOIN dsel d ON d.k = c.k WHERE c.k NOT IN (SELECT k FROM dall WHERE k % 5 = 0) AND c.k IS NOT NULL",
+    "SELECT c.k, d.name FROM big2 c JOIN dsel d ON d.k = c.k WHERE c.k % 7 <> 3 AND c.k NOT IN (SELECT k FROM dall WHERE k % 5 = 0)",
+    "SELECT c.k, d.k FROM big2 c JOIN dall d ON d.k = c.k WHERE c.k < 9000",
+];
+
+/// `queries` (each one's serial plan has a hash join and `scan`) with no worker and with two:
+/// the same rows, big2's and dim's index scans counted alike; how many rows each one's
+/// workers turned away before making them (`turned`).
+fn turned_away_as_serial(s: &mut Session, queries: &[&str], scan: &str, turned: fn() -> u64) -> Vec<u64> {
+    let workers = |s: &mut Session, n: u32| s.query(&format!("SET max_parallel_workers_per_gather = {n}")).unwrap();
+    workers(s, 0);
+    for q in queries {
+        let plan = out(s, &format!("EXPLAIN (COSTS OFF) {q}")).join(" ");
+        assert!(plan.contains("Hash") && plan.contains(scan), "{q}: {plan}");
+    }
+    let stat0 = index_stats(s);
+    let serial: Vec<Vec<String>> = queries.iter().map(|q| out(s, q)).collect();
+    let stat_serial = index_stats(s);
+    workers(s, 2);
+    let mut each = Vec::new();
+    let parallel: Vec<Vec<String>> = queries
+        .iter()
+        .map(|q| {
+            let t = turned();
+            let r = out(s, q);
+            each.push(turned() - t);
+            r
+        })
+        .collect();
+    let stat_parallel = index_stats(s);
+    for ((q, a), b) in queries.iter().zip(&serial).zip(&parallel) {
+        assert_eq!(a, b, "{q}");
+        assert!(a.len() > 20 || a[0].starts_with("[Int8("), "{q}: {} rows, {:?}", a.len(), a.first());
+    }
+    // The index scans and the rows they fetched counted as the serial plan counts them.
+    let n = |st: &str| -> Vec<i64> { st.split("Int8(").skip(1).map(|x| x.split(')').next().unwrap().parse().unwrap()).collect() };
+    let (z, a, b) = (n(&stat0), n(&stat_serial), n(&stat_parallel));
+    assert!(a.iter().zip(&z).any(|(a, z)| a - z > 10_000), "{stat0} {stat_serial}");
+    assert_eq!(b.iter().zip(&a).map(|(b, a)| b - a).collect::<Vec<_>>(), a.iter().zip(&z).map(|(a, z)| a - z).collect::<Vec<_>>(), "{stat0} {stat_serial} {stat_parallel}");
+    each
 }
 
 /// A unique index's lookups in the workers (`Lookup::unique`: its one visible entry probed)
