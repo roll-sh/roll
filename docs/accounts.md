@@ -803,6 +803,10 @@ checks again, ends at once rather than at its TTL, as Vault revokes a token's le
 - **Agents sandboxes** whose copied secrets they gave (`secrets_by` is them, or a token of theirs)
   are stopped (`Code::stop_sandboxes_copied_by`). The next start or wake asks roll secrets again,
   and takes the values out.
+- **The MCP gateway**: a disabled or deleted person's own sign-ins to upstream MCP servers end
+  (`Gateway::person_offboarded`, audited as a `drop` by `offboarding`), and each authorization
+  server is told their tokens are done with where it takes revocation (RFC 7009). A demoted admin
+  keeps theirs.
 
 The write records it in an outbox (`account_offboardings`, one row per person), and the hooks
 (`Accounts::on_offboarded`) run from it after the write, then every minute until each succeeds.

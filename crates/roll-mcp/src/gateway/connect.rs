@@ -489,6 +489,26 @@ impl Gateway {
         }
     }
 
+    /// Someone who can't sign in any more (disabled or deleted; docs/accounts.md, "Offboarding"):
+    /// every connection of theirs ends as a `drop` by `offboarding`, and each authorization server
+    /// is told its tokens are done with. roll accounts' outbox runs this until it succeeds.
+    pub async fn person_offboarded(self: &Arc<Self>, user: &str) -> Result<(), String> {
+        let (a, u) = (self.access.clone(), user.to_string());
+        let theirs = blocking(move || a.connections_of(&u)).await.map_err(|e| e.to_string())?;
+        for c in theirs {
+            match self.read(&c.upstream).await {
+                Ok((up, _)) => match self.end(&up, user, "drop", "offboarding").await {
+                    Ok(()) | Err(Error::NotFound(_)) => {}
+                    Err(e) => return Err(e.to_string()),
+                },
+                // Gone with its upstream (removing one drops its connections).
+                Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(())
+    }
+
     /// End a person's connection (`what`: their own `disconnect`, the operator's `drop`): the row
     /// goes, the audit log says who did it, and the authorization server is told the tokens are
     /// done with, where it takes that.
