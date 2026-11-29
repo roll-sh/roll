@@ -307,6 +307,12 @@ Fixed (2026-11-29):
   so it dropped `aria-modal`; opening it from a link left focus on the page, and now it takes the
   keyboard (unless a field inside already did) and gives it back on close.
 
+- Focus you can't see (a Tab walk over the main pages, checking each focused control shows a ring
+  or a border): every control does, but three closed panels faded to nothing while their controls
+  stayed in the Tab order. The project's Add menu, the header's "waiting for approval" popover and
+  an app's Save bar are `inert` while closed now, as the account menu and secrets' history already
+  were. The canvas's cards show focus with their accent border, inputs in a box with the box's.
+
 Left, in the agents canvas's own design: a view's options button inside the views tab list, and
 draggable cards (`role="button"`) holding buttons of their own. Both work by keyboard; fixing them
 means a different structure, not a label.
