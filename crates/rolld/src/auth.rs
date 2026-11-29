@@ -32,6 +32,9 @@ pub const RULES: &[Rule] = &[
     // roll's MCP server answers 401 itself, naming the OAuth metadata; grants are decided by the
     // evaluator before it, and each tool call goes through the gate again.
     Rule { route: "/v1/mcp", access: Access::Product("MCP: 401 with OAuth discovery without a token") },
+    // The MCP gateway's registry and its calls: the operator's, or a scoped token's as the
+    // catalogue decides (a call is the action its tool was pinned with).
+    Rule { route: "/v1/mcp/upstreams", access: Access::Operator },
     Rule { route: "/v1/mcp/server-card", access: Access::Public("MCP's server card: who roll's MCP server is and where to connect, before connecting") },
     // Scoped tokens: the operator's, and each signed-in user's own (the routes check which).
     Rule { route: "/v1/access", access: Access::User("access: a user's own tokens, approvals and audit") },

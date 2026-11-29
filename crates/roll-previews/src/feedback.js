@@ -100,6 +100,8 @@ textarea{min-height:72px;resize:vertical}
 .reply{margin:6px 0 0 8px;padding-left:8px;border-left:1px solid rgba(255,255,255,.14)}
 .acts{display:flex;gap:6px;margin-top:6px}
 .shot{display:flex;align-items:center;gap:8px}
+.thru{display:flex;align-items:center;gap:6px}
+.thru input{accent-color:#4c8dff;margin:0}
 .shot img{height:40px;max-width:96px;border-radius:4px;border:1px solid rgba(255,255,255,.14);object-fit:cover}
 .review .head{display:flex;align-items:center;gap:8px}
 .review .pct{margin-left:auto;font-variant-numeric:tabular-nums;color:#ededed}
@@ -121,6 +123,7 @@ textarea{min-height:72px;resize:vertical}
   <input class="name" placeholder="Your name" aria-label="Your name" maxlength="40" hidden>
   <textarea placeholder="What should change here?" aria-label="Your feedback" required maxlength="4000"></textarea>
   <div class="shot"><button type="button" class="resolve attach">Attach my screen</button><img alt="Your screen" hidden><span class="muted shotsaid"></span></div>
+  <label class="muted thru" hidden><input type="checkbox" checked><span></span></label>
   <div class="muted said" hidden></div>
   <div class="row"><button type="button" class="cancel">Cancel</button><button type="submit" class="go">Post in roll</button></div>
 </form>`;
@@ -134,6 +137,27 @@ textarea{min-height:72px;resize:vertical}
   const attach = $(".attach"), bar = $(".bar"), thumb = $(".shot img"), shotSaid = $(".shotsaid");
   let screen = null;
   $(".shot").hidden = !SCREEN;
+  // Their own requests through roll in the last two minutes (Jam's backend logs): asked of this
+  // preview's host as the note's form opens, so time spent writing doesn't push them out. It
+  // keeps them for the note and answers a token and how many, never the lines; the reviewer may
+  // leave them out. Only where roll previews' own proxy serves the page (it keeps the log);
+  // elsewhere (roll apps' hosts) the name is unset, and the app is never asked.
+  const OWN = typeof __ROLL_OWN__ !== "undefined" && __ROLL_OWN__;
+  const thru = $(".thru");
+  let through = null;
+  const ask = () => {
+    if (!OWN) return;
+    const asked = fetch("/__roll/requests", { method: "POST", credentials: "same-origin" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => (j && typeof j.through === "string" && j.count > 0 ? j : null))
+      .catch(() => null);
+    through = asked;
+    asked.then((j) => {
+      if (through !== asked || !j) return;
+      thru.querySelector("span").textContent = `Attach my last ${j.count === 1 ? "request" : `${j.count} requests`} through roll`;
+      thru.hidden = false;
+    });
+  };
   const SIDE = 1600, MAX = 1 << 20;
   const frame = async (stream) => {
     const video = document.createElement("video");
@@ -375,6 +399,9 @@ textarea{min-height:72px;resize:vertical}
     stop();
     picked = null;
     screen = null;
+    through = null;
+    thru.hidden = true;
+    thru.querySelector("input").checked = true;
     thumb.hidden = true;
     thumb.removeAttribute("src");
     attach.textContent = "Attach my screen";
@@ -398,6 +425,7 @@ textarea{min-height:72px;resize:vertical}
     where.textContent = `${location.pathname} · ${picked.selector}`;
     btn.hidden = true;
     form.hidden = false;
+    ask();
     note.focus();
   };
   btn.addEventListener("click", () => {
@@ -413,6 +441,7 @@ textarea{min-height:72px;resize:vertical}
     if (!picked || !note.value.trim()) return;
     // Its picture's token (sent when it was taken; waited for only if it's still on its way).
     const shot = screen ? await screen : "";
+    const own = through && thru.querySelector("input").checked ? await through : null;
     const ctx = {
       steps: steps.map(([t, what]) => `${Math.max(0, Math.round((Date.now() - t) / 1000))}s before · ${what}`),
       errors,
@@ -426,7 +455,7 @@ textarea{min-height:72px;resize:vertical}
         method: "POST",
         credentials: "same-origin",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: name.value.trim(), path: location.pathname, selector: picked.selector, viewport: `${innerWidth}x${innerHeight}`, note: note.value.trim(), screen: shot, ...ctx }),
+        body: JSON.stringify({ name: name.value.trim(), path: location.pathname, selector: picked.selector, viewport: `${innerWidth}x${innerHeight}`, note: note.value.trim(), screen: shot, through: own ? own.through : "", ...ctx }),
       })
         .then(async (r) => {
           if (!r.ok) throw new Error((await r.text()).slice(0, 200) || `${r.status}`);
@@ -451,6 +480,7 @@ textarea{min-height:72px;resize:vertical}
       fb_ua: navigator.userAgent.slice(0, 300),
     });
     if (shot) q.set("fb_screen", shot);
+    if (own) q.set("fb_through", own.through);
     // In a small window of roll's that posts it and closes (its form alone), the page's own list
     // read again when this one has the focus back; the whole dashboard where a popup can't open.
     // `noopener` either way: the page gets no handle on roll's window.

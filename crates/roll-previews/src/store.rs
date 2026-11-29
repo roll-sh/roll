@@ -401,6 +401,18 @@ CREATE TABLE IF NOT EXISTS own_screens (
     at INTEGER NOT NULL,
     PRIMARY KEY (preview_id, token)
 );
+-- A note's reviewer's own requests through roll (`POST /__roll/requests`): kept under a token
+-- until their note claims them (`note_id` empty; `owner`: `team`, or `share:<id>` for a share
+-- link's guest), then that note's. Their paths are kept masked.
+CREATE TABLE IF NOT EXISTS note_requests (
+    preview_id TEXT NOT NULL,
+    token TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    lines TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    note_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (preview_id, token)
+);
 CREATE TABLE IF NOT EXISTS leases (
     preview_id TEXT NOT NULL,
     service TEXT NOT NULL,
@@ -519,6 +531,9 @@ pub const SCREEN_WAITS_MS: i64 = 30 * 60_000;
 /// The most pictures waiting for their notes, per preview and owner (the team, or one share
 /// link's guests): the oldest go.
 pub const SCREENS_WAITING: usize = 20;
+
+/// The most notes whose own requests through roll are kept, per preview: the oldest go.
+pub const NOTE_REQUESTS_KEPT: usize = 500;
 
 /// How a note's picture was taken, as the notes list says it: roll's crop's viewport and steps
 /// when as its reviewer saw it, and whose it is when its reviewer took it (`team`, `guest`).
@@ -1685,7 +1700,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -3763,6 +3778,52 @@ impl Store {
             Ok::<_, Error>(row)
         })?;
         Ok(row.and_then(|(b64, mime)| base64::engine::general_purpose::STANDARD.decode(b64).ok().map(|image| (image, mime))))
+    }
+
+    // ── note_requests: a reviewer's own requests through roll, waiting for their note, then its ──
+
+    /// Keep a visitor's own request lines (masked already) until their note claims them, as
+    /// long as a picture waits ([`SCREEN_WAITS_MS`]), at most [`SCREENS_WAITING`] waiting per
+    /// owner. Their token.
+    pub fn keep_requests(&self, id: &str, owner: &str, lines: &[crate::RequestLine]) -> Result<String> {
+        let now = self.now_ms()?;
+        let token = format!("rrq_{}", new_token());
+        let json = serde_json::to_string(lines).map_err(|e| Error::Internal(e.to_string()))?;
+        self.db.write(|c| {
+            c.execute("DELETE FROM note_requests WHERE note_id = '' AND at <= ?", [now - SCREEN_WAITS_MS])?;
+            c.execute("INSERT INTO note_requests (preview_id, token, owner, lines, at) VALUES (?, ?, ?, ?, ?)", params![id, token, owner, json, now])?;
+            c.execute(
+                "DELETE FROM note_requests WHERE preview_id = ? AND owner = ? AND note_id = '' AND token NOT IN (SELECT token FROM note_requests WHERE preview_id = ? AND owner = ? AND note_id = '' ORDER BY at DESC, token LIMIT ?)",
+                params![id, owner, id, owner, SCREENS_WAITING as i64],
+            )?;
+            Ok::<_, Error>(())
+        })?;
+        Ok(token)
+    }
+
+    /// `owner`'s waiting lines become `note`'s: a token once, a note once (its first), the
+    /// latest [`NOTE_REQUESTS_KEPT`] notes' kept per preview. Whether they did.
+    pub fn claim_requests(&self, id: &str, token: &str, owner: &str, note: &str) -> Result<bool> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            let claimed = c.execute(
+                "UPDATE note_requests SET note_id = ?1 WHERE preview_id = ?2 AND token = ?3 AND owner = ?4 AND note_id = '' AND at > ?5 AND NOT EXISTS (SELECT 1 FROM note_requests n WHERE n.preview_id = ?2 AND n.note_id = ?1)",
+                params![note, id, token, owner, now - SCREEN_WAITS_MS],
+            )? > 0;
+            if claimed {
+                c.execute(
+                    "DELETE FROM note_requests WHERE preview_id = ?1 AND note_id <> '' AND token NOT IN (SELECT token FROM note_requests WHERE preview_id = ?1 AND note_id <> '' ORDER BY at DESC, token LIMIT ?2)",
+                    params![id, NOTE_REQUESTS_KEPT as i64],
+                )?;
+            }
+            Ok::<_, Error>(claimed)
+        })
+    }
+
+    /// Each note's own requests through roll (by the note's id), newest first.
+    pub fn note_requests(&self, id: &str) -> Result<std::collections::HashMap<String, Vec<crate::RequestLine>>> {
+        let rows: Vec<(String, String)> = self.db.read(|c| c.query("SELECT note_id, lines FROM note_requests WHERE preview_id = ? AND note_id <> ''", [id], |r| Ok((r.get(0)?, r.get(1)?))))?;
+        Ok(rows.into_iter().filter_map(|(note, lines)| serde_json::from_str(&lines).ok().map(|l| (note, l))).collect())
     }
 
     // ── git_pulls: the pull request a Git URL service's preview is of (roll apps' `GitPull`) ──

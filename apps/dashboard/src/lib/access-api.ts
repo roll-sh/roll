@@ -992,6 +992,7 @@ const PRODUCT_NAMES: Record<string, string> = {
   search: "Search",
   observability: "Logs & metrics",
   access: "Tokens & access",
+  mcp: "MCP servers",
   accounts: "Accounts",
 };
 

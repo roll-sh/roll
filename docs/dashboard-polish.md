@@ -313,6 +313,34 @@ Fixed (2026-11-29):
   an app's Save bar are `inert` while closed now, as the account menu and secrets' history already
   were. The canvas's cards show focus with their accent border, inputs in a box with the box's.
 
+- Reduced motion (every page with "reduce" on and the API slowed, sampling
+  `document.getAnimations()`): everything holds still except a busy card's border on the agents
+  canvas, which kept breathing (1.6 s, forever). It now holds at its peak, so the card still reads
+  as busy. What's left are 150 ms colour and opacity fades on hover, which don't move anything.
+  Canvas engines and motion's springs aren't CSS animations; they read `useReducedMotion`.
+
+- Text contrast, chosen 2026-11-29 (the watchdog: a reversible choice, so pick and write it
+  down). Nearly every axe failure left was `--subtle`, 2.6 to 3.5:1 against AA's 4.5:1, on the
+  agents ladder (Linear's values) and on the public pages' root tokens alike. The choice: pass AA
+  everywhere, and lift `--muted` with it so the two levels stay a step apart, rather than keep
+  Linear's values (they fail) or raise subtle only for small text (two greys for one meaning).
+
+  | tokens | `--muted` | `--subtle` |
+  | --- | --- | --- |
+  | agents, dark | `#8a8f98` → `#989da6` (5.3 → 6.3:1) | `#62666d` → `#81858c` (3.0 → 4.65:1) |
+  | agents, light | `#63666d` → `#55585f` (5.1 → 6.3:1) | `#8f9299` → `#696c73` (2.8 → 4.66:1) |
+  | root, dark | `#8f8f8f` → `#959595` (5.8 → 6.3:1) | `#5c5c5c` → `#7e7e7e` (2.8 → 4.65:1) |
+  | root, light | `#6b6b6b` → `#5a5a5a` (4.9 → 6.3:1) | `#9a9a9a` → `#6e6e6e` (2.6 → 4.64:1) |
+
+  In light mode the accent, ok and danger colours were too light to read as text on white
+  (`#4c8dff` 3.2:1, `#3ddc84` 1.6:1, `#ff3b30` 3.1:1). Light mode takes the same hues a step
+  darker: `#2065df` (4.66:1, and 5.27:1 under white text), `#167b43` (4.71:1), `#d61c11`
+  (4.61:1). Dark mode keeps `#4c8dff`, which passes there.
+
+  Ratios are the worst case over the surfaces each sits on. To go back, restore the left-hand
+  values in globals.css (four lines a mode) and docs/code/agents-design.md's "Text levels"; the
+  review page has before and after.
+
 Left, in the agents canvas's own design: a view's options button inside the views tab list, and
 draggable cards (`role="button"`) holding buttons of their own. Both work by keyboard; fixing them
 means a different structure, not a label.
@@ -321,14 +349,7 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Your call: `--subtle` text contrast.** Nearly every remaining axe failure is one token:
-   `--subtle` is #62666d in dark (3.0 to 3.45:1 on the ladder's surfaces) and #8f9299 in light
-   (2.8 to 3.1:1). WCAG AA asks 4.5:1 for text this size. The nearest passing values,
-   #7e8289 in dark and #6b6e75 in light, land next to `--muted` (#8a8f98 and #63666d), so the
-   ladder would lose a step. These are Linear's values, written in docs/code/agents-design.md, so
-   this is the user's decision. Options: keep them (Linear does); raise `--subtle` and accept a
-   three-step text ladder (`--fg`, `--muted`, `--faint`); or raise it only for text under 14 px.
-2. **Errors that reach someone.** The page's Copy is the only report today. A client error log
+1. **Errors that reach someone.** The page's Copy is the only report today. A client error log
    needs a rolld route and an access catalogue row, so it needs another thread.
 
 Looked at and left: where a deploy's reload lands. After G C on a tab whose build was replaced,

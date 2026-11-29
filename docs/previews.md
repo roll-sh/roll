@@ -2024,6 +2024,34 @@ land on the change.
   preview's link, an element picked, a note posted): #861's Flags form came before the note's in
   the toolbar's markup and the note's lookup took it, so picking an element opened the wrong
   form until this fixed it (`form.card`).
+- A note carries its reviewer's own requests through roll (Jam's backend logs, Sentry's session
+  context): the server's side of what they saw. The preview's proxy already keeps each request
+  it serves (the request log: service, method, path, status, ms); for a visitor who has the
+  button it also keeps whose it was, as the hash of a random id of their visit. That id is a
+  cookie of the preview's own host (`roll_own_<preview>`, HttpOnly, for the browser's session,
+  set with their first page load and never sent on to the app), and says nothing of the person:
+  no address, no user agent, no sign-in. Only the hash is kept, in memory, beside the line.
+  When the note's form opens, the page's button asks its own host (`POST /__roll/requests`,
+  from the page's own origin only): roll keeps that visit's requests of the last 2 minutes (at
+  most 50, newest first; taken then, so time spent writing doesn't push them out) for half an
+  hour under a one-use token (`rrq_…`), and answers the token and how many, never the lines.
+  The form offers "Attach my last 12 requests through roll", ticked. A guest's note carries the
+  token (`through`); for the team the page hands it to roll's window (`fb_through`), which posts
+  the note and then attaches them (`POST …/notes/{note}/requests`, the note's own author only,
+  once a note). `GET …/notes` lists them with the note (`requests`), and the note's thread on the
+  sheet shows them under it, failed ones counted. Each line is a method (one that isn't HTTP's
+  own is `OTHER`), a path (never the query), a status and ms, with paths masked as the request
+  log's are, when kept and again when read.
+  With the project's `traces`, a line names its trace and opens its spans on the sheet: the
+  proxy reads the trace a request's `traceparent` names, or starts one and says it to the
+  service in a `traceparent` whose parent is roll's own (`726f6c6c70726f78`; the intake takes it
+  off, so the service's span stays the trace's root). A note's line names a trace only while the
+  preview keeps it, so a service that sent no spans links nothing.
+  A guest's note's lines are marked outside like the rest of their note. On a fork's preview
+  every note's are: its page's code chooses the paths its reviewer's browser asks for, so they're
+  its words (MCP's lockdown withholds them). Lines are those of the node that answered the
+  requests; services on roll apps keep their own log, so their pages' notes carry none.
+  `visit.rs::a_signed_in_person_gets_into_a_team_preview`.
 - A note or an error becomes a fix to make (Vercel Comments' "Create issue", Netlify's drawer):
   the note's sheet (opened from its Reply or Resolve) and each error group on the sheet's Errors
   tab have "Make a work item", where roll's agents claim work too. A note's is made by roll
@@ -2032,6 +2060,12 @@ land on the change.
   to GitHub Issues), made the repo's work item at once (GitHub's `issues` webhook finds it), by
   roll's own number, as the team's words (an issue roll's App opened is never someone outside
   the team's, whatever GitHub says of its bot);
+  where the owner has Linear connected and a Linear team's issues are set to the repo (the Linear
+  card's team → repo setting), a team member's note opens an issue in that team instead, as the
+  owner's connection, and that issue is the note's work item (`source: "linear#<Linear's issue
+  id>"`; roll code keeps the issue by Linear's id, `note_issues`): a team that names its Linear
+  team for a repo tracks its work there, mirrored to GitHub or not. Asked again, the same issue
+  (its id is made from the note's words);
   elsewhere, and always for a guest's note (its words are never published to GitHub, and stay
   marked as outside the team's), a work item in the change's repo,
   titled by the note's first line, its body the note with its page, element and link, labelled
@@ -2048,12 +2082,17 @@ land on the change.
   trackers): once its work item is done or closed in roll (a change that fixes it landing, or a
   writer closing it), or its GitHub issue is closed by someone GitHub says can push (the `issues`
   webhook's `closed`, its sender's collaborator permission admin, maintain or write: an
-  `OWNER`, `MEMBER` or `COLLABORATOR`), roll resolves the note, says "Resolved by roll: work item
-  #N closed." (or "GitHub issue #N") as the note's reply on the change, by roll itself, never a
+  `OWNER`, `MEMBER` or `COLLABORATOR`), or its Linear issue is completed or cancelled in the
+  owner's workspace (Linear's `Issue` webhook, checked as every Linear delivery is: its
+  `Linear-Signature` and the one-minute window; the delivery's own write finishes the work
+  item), roll resolves the note, says "Resolved by roll: work item
+  #N closed." (or "GitHub issue #N", "Linear issue ENG-12") as the note's reply on the change, by roll itself, never a
   person, and the pull request's comment and the sheet stop listing it. Only the item made from
   the note counts, matched by the number previews keeps for it (never by text), and only an issue
-  roll's App opened; a close GitHub can't vouch for (a triager, someone without access) leaves
-  the note open, and no one's words resolve one. Roll code keeps who closed it with the issue's
+  roll's App opened, or one roll made in Linear for the note (matched by Linear's own id for it:
+  another issue with the note's title or identifier moves nothing); a close GitHub can't vouch for (a triager, someone without access) leaves
+  the note open, and no one's words resolve one: a close only counts when the platform says the
+  issue reached a done state. Roll code keeps who closed it with the issue's
   close (`issue-closed:` marks: a later edit keeps it); previews reads that state when roll code
   says the item finished (`Engine::tend_fixed_notes`: a `work` event of an item done or closed
   names it, and the next pass, on the node that heard it, reads only the notes of the items
@@ -2063,9 +2102,27 @@ land on the change.
   batched call for their items (`Source::works_closed`, roll code's `Code::works_closed_by_team`:
   three queries for each 200 items), and a pass with no such event and no sweep due reads
   nothing. A reopen leaves the
-  note resolved. `a_notes_issue_closed_by_the_team_resolves_it`, `a_note_becomes_a_work_item_once`.
-  Jira and Asana are one-way: their notes don't come back resolved yet (`## Next`: through an
-  automation trigger).
+  note resolved (in Linear too: the work item goes back to open, the note stays as it is).
+  `a_notes_issue_closed_by_the_team_resolves_it`, `a_notes_linear_issue_completed_resolves_it_once`,
+  `a_note_becomes_a_work_item_once`.
+- Jira, both ways, through automations (docs/code/automations.md, "Jira"; roll holds no Jira
+  connection). The gallery's "Preview notes as Jira issues" makes the issue and keeps which one
+  it is: its `jira.track` step takes what Jira answered the create with and keeps the issue's
+  own id and its site with the note, and the note gets the reply "Sent to Jira as PROJ-7". The
+  gallery's "Resolve preview notes when Jira says done" is an automation with a webhook: the
+  team's Jira admin adds a webhook for issue updates to its URL, with the automation's secret as
+  the webhook's. Jira Cloud signs each delivery with that secret (`X-Hub-Signature`, checked
+  before anything is read) and names it (`X-Atlassian-Webhook-Identifier`, recorded before the
+  202, so a retry runs nothing twice). The automation's `jira.note_done` step reads the delivery
+  as Jira sent it: when the issue is one kept for a note and its status is in Jira's done
+  category, roll resolves the note as roll, once, saying "Resolved by roll: Jira issue PROJ-7
+  done." (`Engine::tend_tracked_notes`: on the node the delivery reached at its next pass, else
+  the leader's sweep, three minutes at most). Only an issue kept for a note counts, by Jira's id
+  and site; a status named "Done" in another category, a delivery with a bad signature, and a
+  run of that automation made by hand (someone's words, not Jira's) resolve nothing. A reopen in
+  Jira leaves the note resolved. `a_notes_jira_issue_done_resolves_it`.
+  Asana is one-way: its webhooks need a handshake roll doesn't answer, and Jira Data Center's
+  aren't signed.
 - A note is resolved from the page too (Vercel Comments): its Resolve opens roll
   (`?fb_resolve=<review id>`), where the sheet shows the note and anyone on the project resolves
   it (`POST …/notes/{review}/resolve`, kept by previews: roll code's comment reviews aren't
@@ -2260,9 +2317,10 @@ previews in it), the operator and admins see every project.
 | `POST /v1/previews/{id}/approve` | `{head}` (the head looked at) | `Preview`: that head of a fork's pull request on a Git URL service runs (`pull.approved_head`); the next push waits again. 409 when the preview moved on to another head or isn't a fork's pull request. Admin in the permissions catalogue, and no MCP tool: letting outside code run with the project's data is a person's call |
 | `POST /v1/previews/{id}/visit` | `{to}` (a URL at one of the preview's service hosts, under roll's preview domain or its project's own) | `{url}`: a one-use way into a team-access preview (`access: "team"`) at `to`'s host, good for a minute, for a person signed in to roll (a session; a token is a 403). 400 when the project's previews aren't `team` or `to` isn't the preview's; 403 for a person who may not open the project. Operator-only in the permissions catalogue: no grant ever gives one |
 | `POST /v1/previews/{id}/keep` | `{hours}` (0–720; 0 releases) | `Preview`: kept past its TTL until then (`kept_until`); a landed or closed change still ends it |
-| `GET /v1/previews/{id}/notes` | | `{notes: [{id, path, selector, note, by, at, replies: [{id, note, by, at}], crop, crop_as?, crop_own?, work?: {number, url}}]}`: the notes left on its pages that nobody has resolved, every page's (the latest 500); `crop`: a picture of it is kept, `crop_own` when its reviewer took it of their own tab |
+| `GET /v1/previews/{id}/notes` | | `{notes: [{id, path, selector, note, by, at, replies: [{id, note, by, at}], crop, crop_as?, crop_own?, work?: {number, url}, requests?: [{at, service, method, path, status, ms, trace?, outside?}]}]}`: the notes left on its pages that nobody has resolved, every page's (the latest 500); `crop`: a picture of it is kept, `crop_own` when its reviewer took it of their own tab; `requests`: its reviewer's own requests through roll in the 2 minutes before its form opened (at most 50, newest first, paths masked; `trace` only one the preview still keeps; `outside` on a guest's note's and on a fork's preview's) |
 | `GET /v1/previews/{id}/notes/{note}/crop` | | `image/png`: the note's element as a screenshot run cropped it from its page (`X-Roll-Crop-As`: how, when as its reviewer saw it), or the picture its reviewer took of their own tab (`X-Roll-Crop-Own: true`; `image/png`, `image/jpeg` or `image/webp`; a guest's marked outside); 404 until there's one |
 | `POST /v1/previews/{id}/notes/{note}/screen` | `{screen}` (the `rsc_…` token `POST /__roll/screen` answered the page) | `{note, crop_own: true}`: the picture the note's reviewer took of their own tab kept as its picture. 403 for anyone but the note's author (the operator excepted), and for a fork's preview (it takes no picture of a reviewer's own screen); 404 for a note that isn't the change's or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
+| `POST /v1/previews/{id}/notes/{note}/requests` | `{through}` (the `rrq_…` token `POST /__roll/requests` answered the page) | `{note, requests}` (how many lines): the note's reviewer's own requests through roll kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the change's, one that has its requests already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `POST /v1/previews/{id}/notes/{note}/resolve` | | `{resolved}`: a note on the preview's page (its review's id) resolved, so the page stops listing it; 404 for a note that isn't the change's |
 | `POST /v1/previews/{id}/notes/{note}/work` | | `{number, url}`: the note made a work item on its change's repo by roll (a GitHub issue on a repo mirrored there, a guest's note excepted; labelled `preview-feedback`, a guest's words marked as outside the team's), said on the change; once a note (asked again, the same one; two callers at once make one, the second a 409 while it's made); 403 when the caller's grant (or a person's token's session) doesn't write the change's repo's code; 404 for a note that isn't the change's |
 | `GET /v1/previews/{id}/mail` | | `{mail: [{id, at, from, to, subject, size}]}`: what its services sent, caught (newest first, the last 50) |
@@ -2290,7 +2348,7 @@ previews in it), the operator and admins see every project.
 | `GET /v1/previews/{id}/traces/{trace}` | | `{ trace, spans }`: one trace's spans, oldest first, names and attributes masked |
 | `GET /v1/previews/{id}/routes?minutes=` | | `{ minutes, main, routes: [{ name, count, p50_ms, p95_ms, main_p50_ms, main_count, slower, repeated?, grew?, budget_ms, over_budget }] }`: each route's time from its traces (a trace's root span's name, as an SDK names a request by its route), against the same route on main's preview (the repo's default branch's, else the project's baseline; `main` its id), the slower ones first: `slower` with at least 5 traces on both sides and a p50 half again main's and 100 ms more. Names masked |
 | `PUT /v1/previews/{id}/files?service=&path=` | a tar, at most 100 MiB | `{ service, path }`: its files written under the directory `path`, said in the activity. Admin |
-| `GET /v1/previews/{id}/requests` | | `{requests: [{at, service, method, path, status, ms}]}`: its latest 200 requests through roll's runtime, newest first (Vercel's request log): never the query, which can carry a token, and the path masked as its logs are (a path is its code's to choose); `ms` until the answer's headers. Kept in memory on the preview's holder (runs there) and gone with its last service; a roll apps instance's requests are roll apps' own. The sheet's Requests tab, errors at a glance; `roll preview requests <id> [--errors]` |
+| `GET /v1/previews/{id}/requests` | | `{requests: [{at, service, method, path, status, ms, trace?}]}`: its latest 200 requests through roll's runtime, newest first (Vercel's request log): never the query, which can carry a token, and the path masked as its logs are (a path is its code's to choose); `ms` until the answer's headers; `trace` where the project keeps traces (the one its `traceparent` named, or the one roll's proxy started for it). Kept in memory on the preview's holder (runs there) and gone with its last service; a roll apps instance's requests are roll apps' own. The sheet's Requests tab, errors at a glance; `roll preview requests <id> [--errors]` |
 | `POST /v1/previews/{id}/replay` | | 202 `{head, by, at, ok: null, requests: []}`: its recent GETs (its own and main's preview's request logs, newest first, each once, 40 at most, never roll's `/__roll/` paths) asked of it and of main's preview again, in the background, on fresh copies of both previews' data where both run on roll's runtime, and with the project's `replay_writes` the writes the change's preview kept (oldest first, 20 at most; never main's preview's) there too (see "Replaying on copies"); with the project's `replay_login` each side's run on its copy signs in first, once, and that service's requests carry the session it made; `replay` on the preview has them at its head once done (`{…, ok, requests: [{service, method, path, status, main_status, removed, added, signed_in, exercised}], error, copies_error, sign_in}`: `removed`/`added` a JSON answer's top-level fields main's has and its hasn't, or the other way; 0 is no answer; `signed_in` it carried the session on both sides; `exercised` false when both sides refused it (401 or 403): not run, so never "the same", and `ok` is false when nothing was exercised; `copies_error` why it couldn't run on copies of both previews' data, so its GETs were asked of them as they serve and kept writes weren't replayed, null when it ran on copies; `sign_in` `{signed_in, why}`, null when the project has no sign-in, and never the session); 409 for a fork's preview, or one already replaying; 400 for a branch's (`roll preview replay <id>`, the Requests tab's Replay) |
 | `GET /v1/previews/{id}/metrics` | | `{services: [{service, cpu, memory_bytes, memory_mb}]}`: what its running services use right now (Render's and Railway's metrics): cores of CPU and resident memory, against the memory each runs with. It comes from `docker stats` for roll's runtime. For roll apps' instances it's their last finished minute (`…/environments/pv-…/metrics`), with memory per instance. A sleeping service isn't listed. 404 for no such preview. It runs on the preview's holder, and is read again at most every 10 s, however many sheets ask. The sheet shows it on each running service, read every 15 s while it's open |
 | `GET /v1/previews/{id}/errors?minutes=` | | `{minutes, groups: [{service, fingerprint, kind, title, count, first_seen, last_seen, sample, trace?}]}`: its services' errors in the last `minutes` (5–1,440, 60 by default, rounded up to a 15-minute step), grouped as roll apps groups an environment's (Sentry's issues and Vercel's runtime logs, from the output alone; docs/apps/http-api.md): a stack trace (Python, JVM, Node, Go) joined from its lines, or an error line, by what it is (its type and first frames with numbers and ids taken out). `fingerprint` names a group (keyed under a random key per process, so it says nothing of the error and changes on a restart); `kind` is `python`, `java`, `node`, `go` or `line`; `sample` is the newest one whole (8 KiB at most); newest first; `trace` the kept trace its sample names, if any. Title and sample are masked as its logs are, a value a cut split included (its start at a line's end is `***` too): its code can print its secrets. Its values are read (an audited read) only when there's an error. A roll apps service's are roll apps' own (`…/environments/pv-…/errors`, its 50 most frequent); a `roll.toml` service's are read from its container's last 2,000 lines in the span (`docker logs --timestamps --since`, at most 4 MiB a stream for at most 10 s), masked before they're grouped, its newest 50. A runtime that doesn't stamp lines gives none (its tail's old crash would read as new). 404 for no such preview. It runs on the preview's holder and is read again at most every 10 s for a span, however many ask. The sheet's Errors tab |
@@ -2450,7 +2508,9 @@ type Settings = {
   note left on a change's preview (the `review` trigger, a body that's a note's, not a reply's;
   never one someone outside the team wrote, a share link's guest or a stranger's review on a
   public mirror, nor a dismissal)
-  to the team's tracker with automations' `webhook` step: public addresses only, no redirects,
+  to the team's tracker with automations' `webhook` step (Jira's then keeps the issue with
+  `jira.track`, and "Resolve preview notes when Jira says done" brings its close back: "Feedback
+  on the preview page"; Linear takes notes natively, as a note's work item): public addresses only, no redirects,
   the answer read up to 1 MiB, and the credential an automation secret (`{{ secrets.jira }}`,
   base64 of email:API token; `{{ secrets.asana }}`, a personal access token), never in the
   spec. The owner sets their site or project; the issue's summary and description are the note
@@ -3461,9 +3521,16 @@ about five queries for each unresolved note (#1393, #1279's).
 1. **Replays that sign in**, in review in its own pull request: with the project's
    `replay_login` each side's run signs in first and its requests carry that session; a request
    both sides refuse is "not exercised" ("Replaying on copies", Signed in).
-2. **A note linked to its server-side requests.**
+2. **A note linked to its server-side requests** (Jam's backend logs, Sentry's session context),
+   in review in its own pull request: a note carries its reviewer's own requests through roll in
+   the 2 minutes before it (at most 50: method, path, status, ms, and its trace where the project
+   keeps traces), tied to their visit by a random id in the preview's own cookie, never to the
+   person ("Feedback on the preview page").
 3. **The toolbar's Review outlining issues on the page.**
-4. **Two-way note sync with Linear and Jira.**
+4. **Two-way note sync with Linear and Jira**: in review (#1408). A note's work item is a Linear
+   issue where a Linear team's issues are set to the repo, and Linear's signed webhook completing
+   or cancelling it resolves the note; Jira's template keeps the issue it made (`jira.track`) and
+   Jira Cloud's signed webhook resolves the note through `jira.note_done`. Asana stays one-way.
 5. **Session replay on a note.**
 6. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.

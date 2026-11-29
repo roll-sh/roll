@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AutomationSpec, Catalog } from "./automations-api";
 import { TEMPLATES } from "./automation-templates";
+import builtInCatalog from "./automation-catalog.json";
 import { STEP_KINDS } from "./automations-api";
 import { CHATOPS_CATALOG, withChatops } from "./chatops-catalog";
 import { LINEAR_CATALOG } from "./linear-templates";
@@ -124,12 +125,14 @@ describe("automations: the catalog and samples", () => {
     // Integrations' templates against the catalog with their entries (as a server that has them;
     // Linear's as its registry writes them).
     const withIntegrations = withChatops(withBuiltIns(LINEAR_CATALOG));
+    // Every server has Jira's two steps (they need no connection), as its registry writes them.
+    const server = withBuiltIns({ triggers: [], steps: (builtInCatalog as unknown as Catalog).steps.filter((s) => s.integration === "jira") });
     for (const t of TEMPLATES) {
       const spec = t.build(ctx);
       // Only what the owner alone knows is left to fill (the Slack DM template's member id, the
       // channel previews are posted to).
       const left = t.id === "slack-agent-needs-me" ? { "steps.0.config.to": expect.any(String) } : t.id === "slack-preview-ready" || t.id === "slack-preview-notes" ? { "steps.0.config.channel": expect.any(String) } : {};
-      expect(validate(spec, t.integration ? withIntegrations : catalog), t.id).toEqual(left);
+      expect(validate(spec, t.integration ? withIntegrations : server), t.id).toEqual(left);
       expect(spec.steps.map((s) => s.kind), t.id).toEqual(t.steps);
     }
   });

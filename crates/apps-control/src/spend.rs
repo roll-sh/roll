@@ -104,9 +104,7 @@ impl Apps {
     /// and cap: the next pass (within 30 s) decides them again against the new limits.
     pub async fn set_limits(self: &Arc<Self>, project: &str, body: Value) -> Result<Value> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["alert_usd", "hard_usd"].contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["alert_usd", "hard_usd"])?;
         let usd = |k: &str| -> Result<Option<f64>> {
             match o.get(k) {
                 None | Some(Value::Null) => Ok(None),

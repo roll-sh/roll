@@ -164,12 +164,18 @@ A product in `lib/marketing.ts` has, beside what the cards use: `headline`, `fac
   the tour on that page. A beat is a title, a sentence, and a `focus`, the rectangle it looks at
   in the render's own pixels (`[x, y, width, height]` of 1360×850). The first beat has no focus:
   the whole page. After re-rendering a page whose layout moved, measure its rectangles again.
-- `Tour` (`components/marketing/shot.tsx`) shows a page at a time and moves a camera in on each
-  beat's part, an accent ring around it and the rest dimmed, with the beat's words in a callout.
-  - `camera()` fits the part in the window, never past twice the dashboard's own size (which is
-    why the renders are 3×: still sharp on a 2× screen) and never past the picture's edge.
-  - The callout lies over the picture, and moves out of the way when the part in focus is under
-    it. Below 560px it sits under the picture.
+- `Tour` (`components/marketing/shot.tsx`) shows a page at a time and points at each beat's part:
+  an accent ring around it, the rest of the page dimmed but still there, and the beat's words in a
+  callout pinned beside the part. It never zooms in on a part: a part without its page around it
+  doesn't say what it is.
+  - `camera()` keeps the page whole, fitted to the width, and only moves it up or down to bring the
+    part in. A window too narrow to show the dashboard at half its own size (a phone) moves in that
+    far and no further, which is why the renders are 3×. Never past the picture's edge.
+  - `pin()` puts the callout beside the part (right, left, above, below: the first with room), and
+    where nothing has room, where it covers the least of the part. Below 560px it sits under the
+    picture.
+  - A beat's `focus` holds everything its sentence names (Postgres' "beside the connection string"
+    rings the editor and the connection string).
   - It goes on by itself while on screen and while the callout isn't hovered or focused. The tabs
     pick a page, the callout's bars a stop. Under reduced motion nothing moves by itself and the
     camera cuts.
@@ -206,7 +212,7 @@ rooms. `components/marketing/chapters.tsx` holds the chapters; `routes/index.tsx
 | 02 Messaging | a `bg-panel` band, the stream running edge to edge | centred, short |
 | 03 Hosting | one frame split in two: the same traffic on an always-on fleet and on roll | left, with the link on the right |
 | 04 roll code | a bento: the merge queue as the big tile, three small tiles with a drawing each | inside the big tile |
-| 05 Agents | a `bg-panel` band, the canvas in a frame with a tabbed panel, the words beside it | beside the frame |
+| 05 Agents | no frame at all: the picture loose across the whole window on the dot field, three lines under it | centred, at the hero's size |
 | Measured | rows: the number on the left, bars to scale across the rest | centred |
 | Recently shipped | one row of cards with drawings; it scrolls sideways below `xl` | small, with a link |
 
@@ -231,8 +237,11 @@ rooms. `components/marketing/chapters.tsx` holds the chapters; `routes/index.tsx
   the buttons send requests to both.
 - **04 roll code**: the tiles' drawings are `art/code-tiles.tsx` and `Agents` (numbers.tsx), built
   from the bento's kit; their words are roll code's `features` in `lib/marketing.ts`.
-- **05 Agents**: `AgentsCanvas`, whose side panel has three tabs: the thread that's picked (the one
-  waiting, at first), all the threads, and the machines.
+- **05 Agents**: the one chapter that isn't in a box, so it reads as a place of its own. The
+  headline is the hero's size, centred over `DotField` (mounted only while the section is on
+  screen, masked out at the top and bottom), then `AgentsCanvas` to 112rem (wider than `WRAP`), and
+  `AGENT_NOTES`: three lines saying what the picture showed. From `2xl` two loose chips sit in the
+  margins beside the headline. Don't put a frame, a panel or a dashboard page in it.
 - **Measured** (`numbers.tsx`): only measurements with something to stand beside. `Versus` draws a
   number against what it was measured against, `Span` a duration on an axis; each row prints its
   product's `factsNote`.
@@ -260,6 +269,10 @@ home page and on its product's page ("Try it") alike:
 - `merge-queue`: three columns (pushed, the queue, main) with the same cards moving across them
   (`motion`'s shared layout); the state is a pure reducer (`advance`), ticked only on screen. The
   batch area keeps three cards' height, so the page under it never jumps.
-- `agents-canvas`: threads as draggable cards with their delegations and handoffs, and the tabbed
-  panel. It's drawn in the marketing page's own tokens, not the agents surface's, so it can't be
+- `agents-canvas`: each machine with its threads hanging from it on a wire, a dashed wire where
+  one delegated to another, and the waiting thread's question under it (Allow or Deny plays out and
+  resets). The cards sit loose and a mouse drags them; the wires are measured from the cards, and a
+  delegation whose wire would run over another card isn't drawn (a phone, where they stack). It has
+  no frame of its own: the product page's `Scene` gives it one. It's drawn in the marketing page's
+  own tokens, not the agents surface's, so it can't be
   mistaken for a screenshot.

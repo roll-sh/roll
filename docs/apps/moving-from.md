@@ -14,8 +14,10 @@ file"](README.md#a-project-in-one-file) for `roll.toml` and
 1. Install the CLI and log in. See [Getting started with roll apps](getting-started.md), "Before
    you start".
 2. Open a checkout of the app's repository. Every command below runs there.
-3. Sign in to the old platform's own CLI the way you already do. roll never reads the old
-   platform: you export from it on your machine.
+3. Sign in to the old platform's own CLI the way you already do. rolld never reads the old
+   platform: you export from it on your machine. For Heroku, the `roll` CLI can also read the
+   running app with your Heroku token, which stays on your machine. See ["From the running
+   app"](#from-the-running-app).
 
 Every move has the same four parts:
 
@@ -28,7 +30,7 @@ Every move has the same four parts:
 4. **The platform's own variables.** Code that reads `HEROKU_APP_NAME` or `VERCEL_URL` reads a
    `ROLL_*` variable instead. Each platform's section has the table.
 
-`roll apps import` moves no data. A database that the import declares is a new, empty roll
+Only Heroku's import reads a running app; the others read files. `roll apps import` moves no data. A database that the import declares is a new, empty roll
 database. Move its rows with the database's own tools (for Postgres, `pg_dump` and `pg_restore`)
 before you change the DNS records.
 
@@ -141,7 +143,8 @@ has no `ROLL_GIT_COMMIT`. See ["Secrets and environments"](README.md#secrets-and
 ## Heroku
 
 `roll apps import` reads `app.json` and the `Procfile` beside it. With no `app.json`, it reads the
-`Procfile` alone.
+`Procfile` alone. To read the running app instead, with its dyno sizes, add-ons, domains and
+config vars, see ["From the running app"](#from-the-running-app).
 
 | In Heroku | In roll.toml |
 | --- | --- |
@@ -186,11 +189,119 @@ Without `roll.toml`, a first deploy of a folder with a `Procfile` runs one proce
 and the plan names the others. See ["A Procfile's other
 processes"](README.md#a-procfiles-other-processes).
 
-Export the variables:
+### From the running app
+
+`roll apps import --from heroku --app <app>` reads the app that runs on Heroku instead of its
+files. It reads what the files do not say: the dyno sizes, how many dynos run, the add-ons that
+are attached, and the domains.
+
+The `roll` CLI calls Heroku's Platform API from your machine. Your Heroku token is sent to
+`api.heroku.com` only. It never reaches rolld, and it is never printed.
+
+1. Give the CLI a Heroku token. It reads `HEROKU_API_KEY`. If that is not set, it reads the login
+   that `heroku login` writes to your netrc file, so after `heroku login` there is nothing to do.
+   To set one yourself:
+
+   ```sh
+   export HEROKU_API_KEY=$(heroku auth:token)
+   ```
+
+   For a token that can only read, make a scoped authorization and use its token instead:
+
+   ```sh
+   heroku authorizations:create --scope read-protected
+   ```
+
+   The `read-protected` scope reads an app with its config vars and changes nothing. The `read`
+   scope is enough if you do not use `--vars-out`.
+
+2. Print what the import makes of the app. Nothing is written, and the config vars are not read:
+
+   ```sh
+   roll apps import --from heroku --app <app>
+   ```
+
+3. Write the entries to `./roll.toml` and the config vars to a file:
+
+   ```sh
+   roll apps import --from heroku --app <app> --write --vars-out old.env
+   ```
+
+   `old.env` is a new file that only you can read (mode 0600). If the file exists, the command
+   stops before it asks Heroku anything. `--force` replaces the file.
+
+4. Set the variables on each service, as the command's last lines show, then delete the file:
+
+   ```sh
+   roll apps vars --from-file old.env -s <app>-web
+   rm old.env
+   ```
+
+| On Heroku | In roll.toml |
+| --- | --- |
+| each process type of the formation | a service, named as for `app.json`: `<app>-web`, `<app>-worker`, or `<app>` when there is one. Its command is `start` |
+| the `release` process type, or the `release:` line of the `Procfile` in this folder | the web service's `run.pre_deploy` |
+| a process type's quantity | `run.min_instances`, and `run.max_instances` when it is over 3. An Eco dyno sleeps when idle, so its service keeps no instance |
+| a process type's dyno size | `run.memory_mb` and `run.cpu`, from the table below |
+| the `heroku-postgresql` add-on | a roll Postgres database, `db`, linked from every service |
+| the `heroku-redis` and `rediscloud` add-ons | a roll Redis database, `redis`, linked from every service |
+
+| Dyno size | `run.memory_mb` | `run.cpu` |
+| --- | --- | --- |
+| Eco, Basic, Standard-1X | 512 | 0.5 |
+| Standard-2X, Private-S, Shield-S | 1024 | 1 |
+| Performance-M, Private-M, Shield-M | 2560 | 2 |
+| Performance-L, Private-L, Shield-L | 14336 | 8 |
+| Performance-L-RAM, Performance-XL, Performance-2XL, and their Private and Shield sizes | 16384 | 4, 8, 8 |
+| a Fir size, `dyno-<n>c-<m>gb` | `<m>` GB | `<n>` |
+
+A roll instance has at most 16384 MB and 8 vCPU. A larger dyno gets the most, and a note says
+so. A size that roll does not know gets a new service's size, and a note names it.
+
+Not carried over, and said in a note:
+
+- **Any other add-on.** Set its variables yourself, from an account of your own with its
+  provider.
+- **A second add-on of one kind.** Declare a second `[databases.<name>]` and link it.
+- **Each custom domain.** The note has the `roll domains add` command for it. See ["Move a
+  domain"](#move-a-domain).
+- **The stack, the buildpacks and the region.** roll detects the build.
+- **The release that runs.** The note names its version and its commit, so that you can deploy
+  the same commit. There is no note if the latest release is not the one that runs.
+- **A process type that is scaled to 0.** It is declared. Take it out of `roll.toml` to leave it
+  stopped.
+
+The config vars never go in `roll.toml` and are never printed. `--vars-out` leaves these out of
+the file, and a note names each one:
+
+- **An add-on's variables**, for example `DATABASE_URL`, `REDIS_URL` and `PAPERTRAIL_API_TOKEN`.
+  A roll database's link sets its own. Another add-on's credentials stop working when the add-on
+  is removed.
+- **Heroku's own variables**: `PORT` and every `HEROKU_*`. The note has the `ROLL_*` variable to
+  read instead, from the table below.
+
+A `DATABASE_URL` that you set yourself, for a database that is not an add-on, stays in the file.
+So does the variable of an add-on that another app owns and this app only attaches: the import
+reads this app's own add-ons. Take it out if the service links a roll database instead.
+
+If Heroku refuses the token, the command says what to check:
+
+| Heroku answers | Check |
+| --- | --- |
+| 401 | the token: `heroku auth:token` prints a current one |
+| 403 | that your account has access to the app, and that a scoped authorization has `read` (`read-protected` for `--vars-out`) |
+| 404 | the app's name (`heroku apps` lists them), and the account that the token is for |
+
+### The variables by hand
+
+Without `--vars-out`, export the variables yourself:
 
 ```sh
 heroku config --shell -a <app> > old.env
 ```
+
+Then take out the add-ons' variables and Heroku's own, as ["Move the
+variables"](#move-the-variables) says.
 
 Replace Heroku's own variables:
 

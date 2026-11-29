@@ -441,6 +441,11 @@ impl Source for CodeSource {
         let Some(c) = self.code.db.change(change)? else { return Ok(None) };
         let Some(r) = self.code.db.repo_by_id(&c.repo_id)? else { return Ok(None) };
         let labels_owned: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
+        // The team's tracker first: Linear where a team's issues are set to this repo, else
+        // GitHub Issues on a mirrored repo. Someone's words outside the team go to neither.
+        if !outside && let Some(made) = self.code.open_linear_issue(&r, title, body, &labels_owned).await? {
+            return Ok(Some(made));
+        }
         if !outside && let Some(made) = self.code.open_github_issue(&r, title, body, &labels_owned).await? {
             return Ok(Some(made));
         }
@@ -459,7 +464,15 @@ impl Source for CodeSource {
 
     fn work_changed(&self) -> crate::ports::WorkChanged {
         let (numbers, missed) = std::mem::take(&mut *self.work_changed.lock());
-        crate::ports::WorkChanged { numbers: numbers.into_iter().collect(), missed }
+        crate::ports::WorkChanged { numbers: numbers.into_iter().collect(), missed, tracked: self.code.take_notes_closed() }
+    }
+
+    async fn tracked_closed(&self) -> anyhow::Result<Vec<crate::ports::TrackedClosed>> {
+        Ok(self.code.notes_closed_by_tracker()?.into_iter().map(|n| crate::ports::TrackedClosed { id: n.id, change: n.change, note: n.note, what: n.what }).collect())
+    }
+
+    async fn tracked_told(&self, id: &str) -> anyhow::Result<()> {
+        Ok(self.code.note_closed_told(id)?)
     }
 
     async fn say(&self, change: &str, body: &str) -> anyhow::Result<()> {

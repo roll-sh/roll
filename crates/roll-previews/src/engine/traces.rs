@@ -147,6 +147,19 @@ pub fn trace_ids_in(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() == 32 && w.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_ascii_lowercase)
 }
 
+/// The parent span roll's proxy names in the `traceparent` it adds to a request that has none
+/// (`rollprox` in hex), so the request's log line knows its trace: [`Engine::keep_spans`] takes
+/// it off again, and the service's span stays the trace's root.
+pub const PROXY_SPAN: &str = "726f6c6c70726f78";
+
+/// The trace a `traceparent` names (`00-<32 hex>-<16 hex>-<flags>`, W3C Trace Context), lowercase.
+pub fn traceparent_trace(header: &str) -> Option<String> {
+    let mut parts = header.trim().split('-');
+    let (version, trace, span) = (parts.next()?, parts.next()?, parts.next()?);
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) && s.bytes().any(|b| b != b'0');
+    (version.len() == 2 && version != "ff" && hex(trace, 32) && hex(span, 16)).then(|| trace.to_string())
+}
+
 /// A route's times: how many traces, their p50 and p95 (ms).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RouteStat {
@@ -345,7 +358,11 @@ impl Engine {
         let cut = now_ns.saturating_sub(KEEP_MS as u64 * 1_000_000);
         let mut kept = self.traces.lock();
         let mine = kept.entry(id.to_string()).or_default();
-        for s in spans {
+        for mut s in spans {
+            // Roll's proxy's hop is no span: the service's own span under it is the trace's root.
+            if s.parent == PROXY_SPAN {
+                s.parent.clear();
+            }
             let b = size(&s);
             mine.bytes += b;
             mine.list.push_back((s, b));

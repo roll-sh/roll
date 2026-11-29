@@ -29,6 +29,7 @@ pub mod review;
 mod service;
 pub mod settings;
 pub mod streams;
+pub mod trackers;
 pub mod webhooks;
 
 pub use ext::{Asker, CredentialValue, FoundLeak, GrantReach, PreviewBackend, PushScan, Refused, Reread, Revealed, Runner, SecretEnv, SecretsAsker, StoreCredential, StoreTarget, StoredCredential};
@@ -540,6 +541,8 @@ pub struct Code {
     pub(crate) chat: std::sync::OnceLock<Arc<chatops::Chat>>,
     /// Linear: roll's app config and the integration's state here.
     pub linear: agents::linear::Linear,
+    /// What the trackers said of preview notes' issues on this node ([`trackers`]).
+    pub(crate) trackers: trackers::Trackers,
     /// The router the agents relay calls on a caller's behalf, when the host gives one: rolld's
     /// whole API behind its gate, so a scoped token's relayed requests are decided like its own.
     pub(crate) relay_api: Arc<std::sync::OnceLock<axum::Router>>,
@@ -668,6 +671,7 @@ impl Code {
             automations: agents::automations::Automations::default(),
             chat: std::sync::OnceLock::new(),
             linear: agents::linear::Linear::default(),
+            trackers: trackers::Trackers::default(),
         });
         chatops::ensure_schema(&code);
         code.clean_worktrees();

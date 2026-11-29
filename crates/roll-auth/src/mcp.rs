@@ -16,7 +16,7 @@ pub const UNSUPPORTED_VERSION: i64 = -32022;
 /// "Resource not found" before this revision; Invalid Params (-32602) in it.
 const RESOURCE_NOT_FOUND_LEGACY: i64 = -32002;
 const INVALID_PARAMS: i64 = -32602;
-const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+pub const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 pub const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 pub const CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
 const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
