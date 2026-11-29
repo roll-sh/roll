@@ -6,7 +6,7 @@
 //! data, so a value copied to another row doesn't open.
 
 use crate::model::*;
-use crate::{Error, Result};
+use crate::{Code, Error, Result};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
@@ -1111,14 +1111,14 @@ fn json<T: serde::de::DeserializeOwned>(s: &str) -> code_sql::Result<T> {
 fn move_in(c: &code_sql::Conn<'_>, id: &str, from: &str, to: &str, name: &str) -> Result<()> {
     let taken = c.query_row("SELECT 1 FROM services WHERE project = ? AND name = ? AND id <> ?", params![to, name, id], |_| Ok(())).optional()?.is_some();
     if taken {
-        return Err(Error::Conflict(format!("that project already has a service named {name}")));
+        return Err(Error::Refused(Code::NameTaken, format!("that project already has a service named {name}")));
     }
     // Its previews' hostnames are the project's preview domain's: theirs in the target too.
     let clash = c
         .query_row("SELECT h.label FROM preview_hosts h WHERE h.service = ? AND EXISTS (SELECT 1 FROM preview_hosts o WHERE o.project = ? AND o.label = h.label)", params![id, to], |r| r.get::<_, String>(0))
         .optional()?;
     if let Some(label) = clash {
-        return Err(Error::Conflict(format!("its preview hostname {label} is taken in that project")));
+        return Err(Error::Refused(Code::NameTaken, format!("its preview hostname {label} is taken in that project")));
     }
     c.execute("UPDATE preview_hosts SET project = ? WHERE service = ?", params![to, id])?;
     c.execute(
@@ -1133,7 +1133,7 @@ fn move_in(c: &code_sql::Conn<'_>, id: &str, from: &str, to: &str, name: &str) -
     )?;
     c.execute("DELETE FROM usage WHERE service = ?", [id])?;
     match c.execute("UPDATE services SET project = ? WHERE id = ? AND project = ?", params![to, id, from])? {
-        0 => Err(Error::Conflict("the service moved meanwhile".into())),
+        0 => Err(Error::Refused(Code::Stale, "the service moved meanwhile".into())),
         _ => Ok(()),
     }
 }
@@ -1702,7 +1702,7 @@ impl Store {
         self.db.write(|c| {
             let taken: Option<Option<i64>> = c.query_row("SELECT deleted_at FROM services WHERE project = ? AND name = ?", [&s.project, &s.name], |r| r.get(0)).optional()?;
             if let Some(deleted) = taken {
-                return Err(Error::Conflict(name_taken(&s.name, deleted)));
+                return Err(Error::Refused(Code::NameTaken, name_taken(&s.name, deleted)));
             }
             c.execute(
                 &format!("INSERT INTO services ({SERVICE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?)"),
@@ -1718,7 +1718,7 @@ impl Store {
                 .query_row("SELECT id, deleted_at FROM services WHERE project = ? AND name = ?", [&s.project, &s.name], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)))
                 .optional()?;
             if let Some((_, deleted)) = taken.filter(|(other, _)| *other != s.id) {
-                return Err(Error::Conflict(name_taken(&s.name, deleted)));
+                return Err(Error::Refused(Code::NameTaken, name_taken(&s.name, deleted)));
             }
             let n = c.execute(
                 "UPDATE services SET name = ?, source = ?, build = ?, run = ? WHERE id = ?",
@@ -1741,7 +1741,7 @@ impl Store {
             // Links either way, again here: one made since they were read holds it too.
             let linked = c.query_row("SELECT 1 FROM links WHERE service = ? OR (kind = 'service' AND ref = ?) LIMIT 1", params![id, id], |_| Ok(())).optional()?.is_some();
             if linked {
-                return Err(Error::Conflict("a link was made to or from it meanwhile: remove it first".into()));
+                return Err(Error::Refused(Code::MoveBlocked, "a link was made to or from it meanwhile: remove it first".into()));
             }
             move_in(c, id, from, to, name)?;
             // An incident its checks opened ends on the old project's status page, with the move,
@@ -1759,7 +1759,7 @@ impl Store {
         self.db.write(|c| {
             let open = c.query_row("SELECT id FROM service_transfers WHERE service = ? AND state = 'pending' AND expires_at > ?", params![t.service, now], |r| r.get::<_, String>(0)).optional()?;
             if let Some(other) = open {
-                return Err(Error::Conflict(format!("it's already offered ({other}): cancel that first")));
+                return Err(Error::Refused(Code::AlreadyOffered, format!("it's already offered ({other}): cancel that first")));
             }
             c.execute(
                 "INSERT INTO service_transfers (id, service, service_name, from_project, to_project, by_actor, created_at, expires_at, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
@@ -1792,7 +1792,7 @@ impl Store {
             let n = c.execute("UPDATE service_transfers SET state = 'cancelled', decided_by = ?, decided_at = ? WHERE id = ? AND state = 'pending' AND expires_at > ?", params![by, now, id, now])?;
             let t = c.query_row(&format!("SELECT {TRANSFER_COLS} FROM service_transfers WHERE id = ?"), [id], |r| transfer_row(r, now)).optional()?.ok_or_else(|| Error::NotFound(format!("no transfer {id}")))?;
             if n == 0 {
-                return Err(Error::Conflict(format!("that transfer is {}", t.state)));
+                return Err(Error::Refused(Code::Stale, format!("that transfer is {}", t.state)));
             }
             Ok(t)
         })
@@ -1820,7 +1820,7 @@ impl Store {
             )?;
             if n == 0 {
                 let state = c.query_row(&format!("SELECT {TRANSFER_COLS} FROM service_transfers WHERE id = ?"), [id], |r| transfer_row(r, now)).optional()?.map_or_else(|| "gone".to_string(), |t| t.state);
-                return Err(Error::Conflict(format!("that transfer is {state}")));
+                return Err(Error::Refused(Code::Stale, format!("that transfer is {state}")));
             }
             // What held the offer, again here: one made since it was read holds it too. Its old
             // owner's side isn't the acceptor's to read, so it's said without what.
@@ -1837,10 +1837,10 @@ impl Store {
             )?;
             let names_it = |p: &str| routed.iter().any(|(project, j)| project == p && serde_json::from_str::<Vec<crate::model::Route>>(j).is_ok_and(|rs| rs.iter().any(|r| r.service == name)));
             if names_it(to) {
-                return Err(Error::Conflict(format!("a route in that project to a service named {name} was made meanwhile: remove it first")));
+                return Err(Error::Refused(Code::MoveBlocked, format!("a route in that project to a service named {name} was made meanwhile: remove it first")));
             }
             if own_routes || previews || peered || sandboxes || names_it(from) {
-                return Err(Error::Conflict("it changed on its owner's side as it was accepted (a route, a private network, a sandbox or a preview environment): they see what when they offer it again".into()));
+                return Err(Error::Refused(Code::Stale, "it changed on its owner's side as it was accepted (a route, a private network, a sandbox or a preview environment): they see what when they offer it again".into()));
             }
             // `named`: the old side's. `dropped`: the new owner's, with nothing of the old
             // owner's other resources named.
@@ -2511,7 +2511,7 @@ impl Store {
                 return Err(Error::NotFound(format!("no alert {id}")));
             };
             if a.closed_at.is_some() {
-                return Err(Error::Conflict(format!("alert {id} is closed already")));
+                return Err(Error::Refused(Code::Stale, format!("alert {id} is closed already")));
             }
             if a.acked.is_some() {
                 return Ok((a, false));
@@ -2730,7 +2730,7 @@ impl Store {
             if let Some(of) = &d.rollback_of
                 && c.query_row("SELECT 1 FROM deployments WHERE id = ? AND pruned_at IS NOT NULL", [of], |_| Ok(())).optional()?.is_some()
             {
-                return Err(Error::Conflict(format!("{of} is older than what's kept to roll back to and its image was cleaned up; deploy its revision again")));
+                return Err(Error::Refused(Code::ImageGone, format!("{of} is older than what's kept to roll back to and its image was cleaned up; deploy its revision again")));
             }
             if let Some(k) = key {
                 let had: Option<String> = c.query_row("SELECT deployment FROM deploy_keys WHERE service = ? AND env = ? AND key = ?", params![service, env, k], |r| r.get(0)).optional()?;
@@ -2971,7 +2971,7 @@ impl Store {
         let now = self.now()?;
         let n = self.db.execute("UPDATE deployments SET pinned_at = ? WHERE id = ? AND pruned_at IS NULL", params![on.then_some(now), id])?;
         if n == 0 {
-            return Err(Error::Conflict(format!("{id} was pruned (its image is gone): there's nothing to pin")));
+            return Err(Error::Refused(Code::ImageGone, format!("{id} was pruned (its image is gone): there's nothing to pin")));
         }
         Ok(())
     }
@@ -3113,7 +3113,7 @@ impl Store {
             let mut list: Vec<serde_json::Value> = serde_json::from_str(&updates).unwrap_or_default();
             // An open incident can always be resolved, however many updates it has.
             if list.len() >= 100 && !(open && state == "resolved") {
-                return Err(Error::Conflict("an incident takes at most 100 updates".into()));
+                return Err(Error::Refused(Code::LimitReached, "an incident takes at most 100 updates".into()));
             }
             list.push(serde_json::json!({ "at": at, "state": state, "text": text }));
             let resolved = (state == "resolved").then_some(at);
@@ -3885,7 +3885,7 @@ impl Store {
                 || c.query_row("SELECT 1 FROM environments WHERE slug = ?", [host], |_| Ok(())).optional()?.is_some()
                 || c.query_row("SELECT 1 FROM status_domains WHERE hostname = ?", [host], |_| Ok(())).optional()?.is_some();
             if taken {
-                return Err(Error::Conflict(format!("{host} is already a domain of a service: if it's yours, POST …/domains/{host}/claim (`roll domains claim {host}`) says how to prove it and take it")));
+                return Err(Error::Refused(Code::DomainHeld, format!("{host} is already a domain of a service: if it's yours, POST …/domains/{host}/claim (`roll domains claim {host}`) says how to prove it and take it")));
             }
             // A tenant's domains are bounded: certificates and their orders are shared by all.
             let per_service: i64 = c.query_row("SELECT COUNT(*) FROM domains WHERE service = ? AND kind = 'custom'", [service], |r| r.get(0))?;
@@ -3895,7 +3895,7 @@ impl Store {
                 |r| r.get(0),
             )?;
             if per_service >= MAX_DOMAINS_PER_SERVICE || per_project >= MAX_DOMAINS_PER_PROJECT {
-                return Err(Error::Conflict(format!("at most {MAX_DOMAINS_PER_SERVICE} custom domains a service and {MAX_DOMAINS_PER_PROJECT} a project")));
+                return Err(Error::Refused(Code::LimitReached, format!("at most {MAX_DOMAINS_PER_SERVICE} custom domains a service and {MAX_DOMAINS_PER_PROJECT} a project")));
             }
             c.execute(
                 "INSERT INTO domains (hostname, service, env, kind, status, token, error, created_at, tls) VALUES (?, ?, ?, 'custom', 'pending', ?, NULL, ?, ?)",
@@ -3938,7 +3938,7 @@ impl Store {
             c.execute("DELETE FROM alert_silences WHERE service = ? AND env = ? AND until_ms <= ?", params![service, env, now])?;
             let open: i64 = c.query_row("SELECT COUNT(*) FROM alert_silences WHERE service = ? AND env = ?", [service, env], |r| r.get(0))?;
             if open >= crate::silences::MAX_OPEN {
-                return Err(Error::Conflict(format!("at most {} silences are open in an environment: end one first", crate::silences::MAX_OPEN)));
+                return Err(Error::Refused(Code::LimitReached, format!("at most {} silences are open in an environment: end one first", crate::silences::MAX_OPEN)));
             }
             c.execute("INSERT INTO alert_silences (id, service, env, until_ms, alerts, reason, created_at, every) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", params![id, service, env, until, j, reason, now, w])?;
             Ok(())
@@ -4050,7 +4050,7 @@ impl Store {
                 |r| r.get(0),
             )?;
             if per_service >= MAX_DOMAINS_PER_SERVICE || per_project >= MAX_DOMAINS_PER_PROJECT {
-                return Err(Error::Conflict(format!("at most {MAX_DOMAINS_PER_SERVICE} custom domains a service and {MAX_DOMAINS_PER_PROJECT} a project")));
+                return Err(Error::Refused(Code::LimitReached, format!("at most {MAX_DOMAINS_PER_SERVICE} custom domains a service and {MAX_DOMAINS_PER_PROJECT} a project")));
             }
             c.execute("DELETE FROM domains WHERE hostname = ?", [host])?;
             insert_event(c, now, "domain.expired", &hs, &he, None, &serde_json::json!({ "hostname": host, "reason": "claimed" }))?;
@@ -5399,7 +5399,7 @@ impl Store {
         self.db.write(|c| {
             let taken = c.query_row("SELECT 1 FROM environments WHERE slug = ? AND NOT (service = ? AND name = ?)", params![slug, service, env], |_| Ok(())).optional()?.is_some();
             if taken {
-                return Err(Error::Conflict(format!("{slug} is taken")));
+                return Err(Error::Refused(Code::NameTaken, format!("{slug} is taken")));
             }
             c.execute("UPDATE environments SET slug = ? WHERE service = ? AND name = ?", params![slug, service, env])?;
             Ok(())

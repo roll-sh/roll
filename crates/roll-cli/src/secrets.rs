@@ -5855,7 +5855,7 @@ async fn post_login(api: &Api, proof: Value) -> anyhow::Result<(String, i64)> {
     if !status.is_success() {
         // Kept as a status: a failing server (5xx) is no answer to `--fallback`, a refusal isn't.
         let message = format!("logging in with the workload identity: {}", v["error"].as_str().map(String::from).unwrap_or_else(|| status.to_string()));
-        return Err(anyhow::Error::new(crate::ApiStatus { status, message }));
+        return Err(anyhow::Error::new(crate::ApiStatus { status, message, code: None }));
     }
     let token = v["token"].as_str().map(str::to_string).context("the login answered no token")?;
     // Without it every request would log in again: an answer that isn't roll's.

@@ -24,7 +24,7 @@
 
 use crate::model::LinkKind;
 use crate::store::{Accept, Offered, ServiceRow, Transfer};
-use crate::{Apps, Error, Result};
+use crate::{Apps, Code, Error, Result};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -199,7 +199,7 @@ impl Apps {
         let holds = self.move_blockers(&svc, Some(&target), false).await?;
         let blockers: Vec<String> = holds.own.into_iter().chain(holds.there).collect();
         if !blockers.is_empty() {
-            return Err(Error::Conflict(format!("{} can't move while it has {}: remove them, move it, then set them up in {}", svc.name, blockers.join("; "), to.name)));
+            return Err(Error::Refused(Code::MoveBlocked, format!("{} can't move while it has {}: remove them, move it, then set them up in {}", svc.name, blockers.join("; "), to.name)));
         }
         // Its environments' secrets are its project's: after the move they're the target's.
         // Named first, and moved only when the caller says so.
@@ -207,7 +207,7 @@ impl Apps {
         let envs = self.db(move |s| s.environments(&sid)).await?;
         let secrets = self.project_secrets(&svc, &envs).await;
         if !secrets.is_empty() && body["secrets"] != "switch" {
-            return Err(Error::Conflict(format!(
+            return Err(Error::Refused(Code::SecretsSwitch, format!(
                 "its environments get {}'s secrets {}: after the move they get {}'s of those names, or none (move with {{\"secrets\": \"switch\"}} to go ahead)",
                 from.name,
                 secrets.into_iter().collect::<Vec<_>>().join(", "),
@@ -242,7 +242,7 @@ impl Apps {
             blockers.push(format!("tokens that name it by its id, which would still reach it there ({}): revoke them, or narrow them to this project", tokens.join(", ")));
         }
         if !blockers.is_empty() {
-            return Err(Error::Conflict(format!("{} can't be offered while it has {}: remove them first", svc.name, blockers.join("; "))));
+            return Err(Error::Refused(Code::MoveBlocked, format!("{} can't be offered while it has {}: remove them first", svc.name, blockers.join("; "))));
         }
         let now = self.db(|s| s.now()).await?;
         let t = Transfer {
@@ -322,15 +322,15 @@ impl Apps {
             return Ok(self.db(move |s| s.transfer_result(&id)).await?.unwrap_or_else(|| json!({ "id": t.service, "project": t.to_project, "transfer": t.id })));
         }
         if t.state != "pending" {
-            return Err(Error::Conflict(format!("that transfer is {}", t.state)));
+            return Err(Error::Refused(Code::Stale, format!("that transfer is {}", t.state)));
         }
         let sid = t.service.clone();
         let svc = match self.db(move |s| s.service(&sid)).await {
-            Err(Error::NotFound(_)) => return Err(Error::Conflict(format!("{} was deleted since it was offered", t.service_name))),
+            Err(Error::NotFound(_)) => return Err(Error::Refused(Code::Stale, format!("{} was deleted since it was offered", t.service_name))),
             r => r?,
         };
         if svc.project != t.from_project {
-            return Err(Error::Conflict(format!("{} moved since it was offered", svc.name)));
+            return Err(Error::Refused(Code::Stale, format!("{} moved since it was offered", svc.name)));
         }
         let (_, from, to) = self.both_projects(&svc, &t.to_project)?;
         if from.owner == to.owner {
@@ -348,7 +348,7 @@ impl Apps {
             blockers.push(format!("{} that name it by its id, which would still reach it here (whoever made them revokes or narrows them)", plural(tokens, "token")));
         }
         if !blockers.is_empty() {
-            return Err(Error::Conflict(format!("{} can't move while it has {}", svc.name, blockers.join("; "))));
+            return Err(Error::Refused(Code::MoveBlocked, format!("{} can't move while it has {}", svc.name, blockers.join("; "))));
         }
         let sid = svc.id.clone();
         let envs = self.db(move |s| s.environments(&sid)).await?;
