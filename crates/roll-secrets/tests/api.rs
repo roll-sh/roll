@@ -7709,7 +7709,7 @@ async fn a_sync_made_from_an_admins_session_acts_as_them_and_stops_when_theyre_d
     api.secrets.sweep().unwrap();
     assert_eq!(api.sync.pushes.lock().unwrap().len(), 1);
     // So is a folder they share with another project, a secret request they make, and a share.
-    let as_root = |method: Method, rest: &str, body: Value| api.signed_in("root", true, method, &format!("/v1/secrets/projects/{}{rest}", api.project), Some(body));
+    let as_root = async |method: Method, rest: &str, body: Value| api.signed_in("root", true, method, &format!("/v1/secrets/projects/{}{rest}", api.project), Some(body)).await;
     let (_, other) = api.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "platform" }))).await;
     let platform = other["id"].as_str().unwrap().to_string();
     let (s, x) = as_root(Method::PUT, "/environments/staging/exports?path=/", json!([{ "project": platform }])).await;
