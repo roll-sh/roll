@@ -168,6 +168,8 @@ asks for them.
     page under it stays. Before, the failure reached the route's error page. The sealing crypto
     (`agents-seal.ts`) loads on demand too, but it fails as a rejected promise that its callers
     already show as an error, so it needs nothing more.
+  - The crumb names the page that broke ("Code", "Project"), from the route's own head, which is in
+    the route tree rather than the code that didn't arrive.
   - Off `/dashboard` (a repo, a share, sign-in), the error page sits under the public header and
     above its footer, as those pages' 404 does.
   - A dashboard path that leads nowhere says "Nothing rolls here" in the frame too, with Home.
@@ -289,11 +291,11 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Errors that reach someone.** The page's Copy is the only report today. A client error log
+1. **First run, every page.** A new owner with nothing made yet: each page's empty state, its
+   words, and one first action, checked the way the project page's was (desktop and phone, dark
+   and light).
+2. **Errors that reach someone.** The page's Copy is the only report today. A client error log
    needs a rolld route and an access catalogue row, so it needs another thread.
-2. **The error page's crumb names the page.** It says "Error" where the page would have said
-   "Code" or the project's name; the route's own crumb (its `staticData` or title) would say where
-   you are.
 
 Looked at and fixed at tablet width (820 px and 1024 px, every page): the project's header cut off
 Add and the gear. The six project tabs and the header's buttons only fit side by side from 1280

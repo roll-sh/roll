@@ -1,5 +1,5 @@
 import { HorizonMark } from "@roll/brand";
-import { useLocation, useRouter, type ErrorComponentProps } from "@tanstack/react-router";
+import { useLocation, useRouter, useRouterState, type ErrorComponentProps } from "@tanstack/react-router";
 import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { useMarkState, useMarkStateValue } from "./mark-state";
 import { PublicShell } from "./repo/public-header";
@@ -72,8 +72,11 @@ export function InFrame({ crumb, children }: { crumb: string; children: ReactNod
 /** The router's error component for every route: a loader that threw, or a page that didn't load. */
 export function RouteError({ error }: ErrorComponentProps) {
   const router = useRouter();
+  // The page's own title ("Code", "Project") says where you are; its head is in the route tree,
+  // not in the code that didn't arrive.
+  const title = useRouterState({ select: (s) => pageTitle(s.matches.at(-1)?.meta) });
   return (
-    <InFrame crumb="Error">
+    <InFrame crumb={title ?? "Error"}>
       <ErrorPanel error={error} onRetry={() => void router.invalidate()} />
     </InFrame>
   );
@@ -150,4 +153,11 @@ export function describe(error: unknown, pathname: string): string {
   const head = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
   const stack = error instanceof Error && error.stack ? error.stack.split("\n").filter((l) => !l.startsWith(head)).slice(0, 12) : [];
   return [head, `on ${pathname}`, ...stack.map((l) => l.trimEnd())].join("\n");
+}
+
+/** A route's title from its head, without the site's suffix ("Code · roll" is "Code"). */
+function pageTitle(meta: unknown[] | undefined): string | undefined {
+  const tag = meta?.find((m): m is { title: string } => typeof (m as { title?: unknown })?.title === "string");
+  const title = tag?.title.replace(/ · roll$/, "");
+  return title && title !== "roll" ? title : undefined;
 }
