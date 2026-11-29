@@ -6,7 +6,7 @@
 //! `roll apps use` (a service made elsewhere: the dashboard, a repo). Commands other than
 //! `roll up` find it in a parent directory too, as git finds its repo.
 
-use crate::{Api, s};
+use crate::{Api, ApiStatus, s};
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -1902,6 +1902,27 @@ fn write_link(dir: &Path, v: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What `roll` adds to a refusal, by its code (docs/apps/http-api.md, "Error codes"): where the
+/// API's words name a header, a field or a route, the flag or the command that is it here.
+fn hint(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "frozen" => "an admin deploys through the freeze with `--override`; `roll apps rollback` is never frozen",
+        "needs_approval" => "`roll apps approve <deployment>` approves it (someone who didn't start it), or an admin's `--override`",
+        "paused" => "`roll apps env --resume` resumes it",
+        "spend_limit" => "`roll apps limits --hard <usd>` raises the limit",
+        "dns_conflict" => "`--replace` swaps those records for roll's CNAME",
+        _ => return None,
+    })
+}
+
+/// A command's result, a refusal with a code `roll` has a hint for said with it.
+pub(crate) fn hinted<T>(r: anyhow::Result<T>) -> anyhow::Result<T> {
+    r.map_err(|e| match ApiStatus::code_of(&e).and_then(hint) {
+        Some(h) => anyhow::anyhow!("{e:#}\n{h}"),
+        None => e,
+    })
+}
+
 /// The project id `p` names (an id, or a project's name).
 /// `api`, with `X-Roll-Override: 1` when `over`: a deploy past the environment's freeze, which
 /// needs admin (a deploy token can't).
@@ -2801,9 +2822,10 @@ pub async fn up(api: &Api, json_out: bool, u: Up) -> anyhow::Result<()> {
     let git = git_head(&dir);
     let svc = match (&u.target.service, &link) {
         (Some(_), _) => service(api, &u.target).await?,
-        (None, Some(l)) => api.get(&format!("/v1/apps/services/{}", enc(&s(&l["service"])))).await.map_err(|e| {
+        (None, Some(l)) => api.get(&format!("/v1/apps/services/{}", enc(&s(&l["service"])))).await.map_err(|e| match ApiStatus::status_of(&e) {
             // Linked to a service that's gone: say what brings it back or links another.
-            anyhow::anyhow!("{e:#}\nthis directory is linked (.roll/app.json) to {}, which isn't there: `roll apps restore -s {}` if it was deleted in the last 48 hours, or `roll apps use <name>` to link another", s(&l["service"]), s(&l["service"]))
+            Some(reqwest::StatusCode::NOT_FOUND) => anyhow::anyhow!("{e:#}\nthis directory is linked (.roll/app.json) to {}, which isn't there: `roll apps restore -s {}` if it was deleted in the last 48 hours, or `roll apps use <name>` to link another", s(&l["service"]), s(&l["service"])),
+            _ => e,
         })?,
         (None, None) => {
             // Read here first: a tree nothing builds makes no service (a roll.toml `[app]` can
@@ -2856,9 +2878,10 @@ pub async fn up(api: &Api, json_out: bool, u: Up) -> anyhow::Result<()> {
                     None => s(&api.post("/v1/workspace/projects", json!({ "name": name })).await?["id"]),
                 },
             };
-            let svc = api.post("/v1/apps/services", json!({ "project": project, "name": name, "source": { "kind": "upload" } })).await.map_err(|e| {
+            let svc = api.post("/v1/apps/services", json!({ "project": project, "name": name, "source": { "kind": "upload" } })).await.map_err(|e| match ApiStatus::code_of(&e) {
                 // Another machine already made it: link to it rather than make a second.
-                anyhow::anyhow!("{e:#}\nif that's this directory's service made from another machine, `roll apps use {name} -p {project}` links it here")
+                Some("name_taken") => anyhow::anyhow!("{e:#}\nif that's this directory's service made from another machine, `roll apps use {name} -p {project}` links it here"),
+                _ => e,
             })?;
             eprintln!("made service {} in project {}", s(&svc["name"]), project);
             // What the code talks to, said once: roll apps links the database's variables in.
@@ -2945,7 +2968,8 @@ pub async fn up(api: &Api, json_out: bool, u: Up) -> anyhow::Result<()> {
     let status = res.status();
     let dep: Value = res.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
-        bail!("{}", dep["error"].as_str().unwrap_or(status.as_str()));
+        // A refusal as `Api::call`'s is: its code too (a freeze's `--override`).
+        return Err(anyhow::Error::new(ApiStatus { status, message: dep["error"].as_str().unwrap_or(status.as_str()).to_string(), code: dep["code"].as_str().map(str::to_string) }));
     }
     if json_out || u.detach {
         println!("{}", serde_json::to_string_pretty(&dep)?);

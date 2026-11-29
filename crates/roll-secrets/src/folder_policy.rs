@@ -107,15 +107,16 @@ fn approver(gate: &Gate, who: &str, st: &Standing) -> bool {
         })
 }
 
-/// Approvals from `reviews` that count for `gate`: distinct approvers other than the author, among
+/// Approvals from `reviews` that count for `gate`: distinct approvers (one per person: a person's
+/// session and their tokens are one) other than the author, among
 /// the gate's approvers when it names them, whose review counts for this gate (they were admin of
 /// its scope, and still are when `st` says who counts now).
 pub(crate) fn counted(gate: &Gate, reviews: &[crate::requests::Review], author: &str, st: &Standing) -> i64 {
     let mut by: Vec<&str> = reviews
         .iter()
-        .filter(|r| r.verdict == "approve" && r.by != author && approver(gate, &r.by, st) && r.gates.as_ref().is_none_or(|g| g.contains(&gate.path)))
+        .filter(|r| r.verdict == "approve" && r.who() != author && approver(gate, &r.by, st) && r.gates.as_ref().is_none_or(|g| g.contains(&gate.path)))
         .filter(|r| st.counts.as_ref().is_none_or(|c| c.contains(&(r.by.clone(), gate.path.clone()))))
-        .map(|r| r.by.as_str())
+        .map(|r| r.who())
         .collect();
     by.sort();
     by.dedup();

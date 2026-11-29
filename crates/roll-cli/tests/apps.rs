@@ -181,7 +181,7 @@ async fn settings_through_the_cli() {
     let env = t.json(&["env", "-s", "site", "-p", "acme", "--freeze", "the launch", "--set", r#"heartbeats=[{"name":"backup","every_s":86400}]"#]).await;
     assert_eq!((env["frozen"].as_bool(), env["heartbeats"][0]["name"].as_str()), (Some(true), Some("backup")), "{env}");
     let (code, _, err) = t.run(&["redeploy", "-s", "site", "-p", "acme"]).await;
-    assert!(code != Some(0) && err.contains("frozen: the launch"), "{err}");
+    assert!(code != Some(0) && err.contains("frozen: the launch") && err.contains("with `--override`"), "the refusal, and by its code the flag: {err}");
     let dep = t.json(&["redeploy", "-s", "site", "-p", "acme", "--override"]).await;
     assert!(dep["id"].as_str().is_some_and(|d| d.starts_with("dep_")), "{dep}");
     let (code, _, err) = t.run(&["env", "-s", "site", "-p", "acme", "--set", "heartbeats"]).await;

@@ -7,7 +7,7 @@
 use crate::logs::Stream;
 use futures::StreamExt;
 use crate::model::{Job, RunStatus};
-use crate::{Apps, Error, Result};
+use crate::{Apps, Code, Error, Result};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,13 +63,13 @@ impl Apps {
             Some(v) => Some(v.as_u64().filter(|m| (256..=16384).contains(m)).ok_or_else(|| Error::BadRequest("memory_mb is 256–16384".into()))? as u32),
         };
         if self.capped(service) {
-            return Err(Error::Conflict("this project reached its spending limit for the month".into()));
+            return Err(Error::Refused(Code::SpendLimit, "this project reached its spending limit for the month".into()));
         }
         let live = self.load_live(service, env).await?;
         if live.paused() {
-            return Err(Error::Conflict("this environment is paused: resume it to run a job".into()));
+            return Err(Error::Refused(Code::Paused, "this environment is paused: resume it to run a job".into()));
         }
-        let Some(tpl) = live.template() else { return Err(Error::Conflict(format!("nothing is deployed in {env} yet"))) };
+        let Some(tpl) = live.template() else { return Err(Error::Refused(Code::NotDeployed, format!("nothing is deployed in {env} yet"))) };
         let size = (cpu.is_some() || memory.is_some()).then(|| (cpu.unwrap_or(tpl.run.cpu), memory.unwrap_or(tpl.run.memory_mb)));
         // The slot is taken under the lock that counts them (a placeholder until the job has an
         // id), so requests at once can't all pass the count.
@@ -78,7 +78,7 @@ impl Apps {
         {
             let mut running = self.running_jobs.lock();
             if running.values().filter(|k| **k == key).count() >= MAX_PER_ENV || running.len() >= MAX_PER_NODE {
-                return Err(Error::Conflict(format!("at most {MAX_PER_ENV} jobs run at once in an environment; wait for one to end or cancel it")));
+                return Err(Error::Refused(Code::LimitReached, format!("at most {MAX_PER_ENV} jobs run at once in an environment; wait for one to end or cancel it")));
             }
             running.insert(hold.clone(), key.clone());
         }
@@ -210,7 +210,7 @@ impl Apps {
     pub async fn cancel_job(self: &Arc<Self>, service: &str, env: &str, id: &str) -> Result<Job> {
         let job = self.job(service, env, id).await?;
         if job.status != RunStatus::Running {
-            return Err(Error::Conflict(format!("{id} is {}: only a running job can be canceled", job.status.as_str())));
+            return Err(Error::Refused(Code::Stale, format!("{id} is {}: only a running job can be canceled", job.status.as_str())));
         }
         if let Some(t) = self.cancels.lock().get(id) {
             t.cancel();

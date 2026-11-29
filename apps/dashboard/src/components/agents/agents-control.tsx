@@ -13,6 +13,9 @@ import type { AgentsServices } from "@/lib/agents-services";
 import { desktop, useDesktop } from "@/lib/desktop";
 import { useOwnerSettings } from "@/lib/owner-settings";
 import { CenterNote, Trouble } from "./center-note";
+import { Catch } from "../error-page";
+import { isStaleChunkError } from "@/lib/stale-build";
+import { btn } from "../ui";
 
 /** The canvas and everything under it (the biggest part of the dashboard's code), loaded when the
  *  agents first open, or before that once the page is idle, never on a page's first load. */
@@ -193,13 +196,17 @@ function Popup({ client, services, error, need, admin, retry, demo }: Pick<Retur
       {open && (
         <PopupFrame key="agents">
           {client && services ? (
-            <Suspense fallback={<CenterNote shimmer>Connecting…</CenterNote>}>
-              {/* Already loaded (warmed, or opened before): straight in, no Suspense round. */}
-              {(() => {
-                const Surface = loaded ?? LazySurface;
-                return <Surface client={client} services={services} demo={demo} admin={admin} chrome="popup" onClose={hideAgents} />;
-              })()}
-            </Suspense>
+            // The surface's code can fail to arrive (a deploy replaced the build): it says so here,
+            // and the page under the popup stays.
+            <Catch fallback={(e) => <SurfaceFailed error={e} />}>
+              <Suspense fallback={<CenterNote shimmer>Connecting…</CenterNote>}>
+                {/* Already loaded (warmed, or opened before): straight in, no Suspense round. */}
+                {(() => {
+                  const Surface = loaded ?? LazySurface;
+                  return <Surface client={client} services={services} demo={demo} admin={admin} chrome="popup" onClose={hideAgents} />;
+                })()}
+              </Suspense>
+            </Catch>
           ) : (
             <CenterNote shimmer={!error} action={need === "owner" ? <NoOwner /> : retry ? <Trouble onRetry={retry} /> : need === "sign-in" ? <SignIn /> : undefined}>
               {error ?? "Connecting…"}
@@ -235,22 +242,49 @@ export function PopupFrame({ children }: { children: ReactNode }) {
     ],
     String(reduced),
   );
+  // Not modal (the sidebar stays in reach), but opening it takes the keyboard there, unless
+  // something inside already took focus (the New agent message box), and closing gives it back.
+  const sheet = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = sheet.current;
+    const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (el && !el.contains(document.activeElement)) el.focus({ preventScroll: true });
+    return () => {
+      if (before?.isConnected && (!document.activeElement || document.activeElement === document.body || el?.contains(document.activeElement))) before.focus({ preventScroll: true });
+    };
+  }, []);
   return (
     <div className={`pointer-events-none fixed inset-0 z-50 *:pointer-events-auto ${present ? "" : "*:pointer-events-none"}`} data-state={present ? "open" : "closing"} inert={!present} aria-hidden={!present || undefined}>
       {/* From md up it sits beside the dashboard's sidebar (projects, running agents), which stays
           in reach: the agents are part of the page, not another one. */}
       <motion.div className="absolute inset-0 bg-(--scrim) backdrop-blur-[2px] md:left-56" style={{ opacity: scrim }} onMouseDown={hideAgents} aria-hidden />
       <motion.div
+        ref={sheet}
+        tabIndex={-1}
         role="dialog"
-        aria-modal="true"
         aria-label="Agents"
         data-surface
         data-agents
-        className="absolute inset-0 overflow-hidden bg-bg text-fg md:inset-y-2 md:right-2 md:left-56 md:rounded-xl md:border md:border-line-2 md:shadow-sheet"
+        className="absolute inset-0 overflow-hidden bg-bg text-fg md:inset-y-2 md:right-2 md:left-56 md:rounded-xl md:border md:border-line-2 md:shadow-sheet outline-none"
         style={{ opacity: fade, scale, y }}
       >
         {children}
       </motion.div>
     </div>
+  );
+}
+
+/** The surface's code didn't load: why, in words, and Reload (a module that failed stays failed in this tab). */
+function SurfaceFailed({ error }: { error: unknown }) {
+  return (
+    <CenterNote
+      action={
+        <button type="button" onClick={() => window.location.reload()} className={btn}>
+          Reload
+        </button>
+      }
+    >
+      {isStaleChunkError(error) ? "The agents didn't load. roll was probably updated since this tab opened, or the connection dropped." : "The agents ran into a problem and stopped."}
+    </CenterNote>
   );
 }

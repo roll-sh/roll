@@ -805,8 +805,8 @@ impl Provider {
     }
 
     /// A new secret in the app client's free slot. `id` is the client's id, which an app needs
-    /// beside the secret. Two slots full is a 409, unless a leak's rotation or the registration's
-    /// `retire_original` makes room ([`Provider::retire_other`]).
+    /// beside the secret. Two slots full is a 409, unless a leak's rotation ([`Link::leak`]) or the
+    /// registration's `retire_original` makes room ([`Provider::retire_other`]).
     fn cognito_issue(&self, id: &str, client: &cognito::Client, link: &Link) -> Result<Issued> {
         let s = self.cognito_session(id, client)?;
         let d = self.deliver.as_ref();
@@ -821,8 +821,10 @@ impl Provider {
     /// Both of the app client's slots are full (`secrets`): make room, or refuse with the 409 that
     /// names the flag. roll's stored current secret must be one of the two (its `secret_id`), so
     /// roll knows which is its own.
-    /// - A rotation with no grace (a leak's): delete roll's current secret, which ends at once
-    ///   anyway. The other one (the client's original) stays.
+    /// - A leak's rotation ([`Link::leak`]): delete roll's current secret, which is compromised and
+    ///   ends at once anyway. The other one (the client's original) stays. Only a leak's: a link
+    ///   configured with `grace_minutes: 0` goes the way below, so the secret apps use is deleted
+    ///   only once its replacement is stored (retired with no grace), never before it exists.
     /// - With the registration's `retire_original`, once the current secret's grace period has
     ///   passed since roll issued it: delete the other one. Audited. This is the only way roll
     ///   deletes a secret it didn't make.
@@ -857,9 +859,9 @@ impl Provider {
             [(ours, issued_at)] if secrets.contains(ours) => Some((ours, *issued_at)),
             _ => None,
         };
-        // No grace: the secret being replaced ends now, so it makes the room.
+        // A leak: the secret being replaced is compromised and ends now, so it makes the room.
         if let Some((ours, _)) = ours
-            && link.grace_minutes() == 0
+            && link.leak()
         {
             return client.delete(self.deliver.as_ref(), s, ours);
         }

@@ -1,7 +1,8 @@
 import { HorizonMark } from "@roll/brand";
-import { useLocation, useRouter, type ErrorComponentProps } from "@tanstack/react-router";
+import { useLocation, useRouter, useRouterState, type ErrorComponentProps } from "@tanstack/react-router";
 import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { useMarkState, useMarkStateValue } from "./mark-state";
+import { PublicShell } from "./repo/public-header";
 import { isStaleChunkError } from "@/lib/stale-build";
 
 /**
@@ -21,7 +22,7 @@ import { isStaleChunkError } from "@/lib/stale-build";
 const Shell = lazy(() => import("./app-shell").then((m) => ({ default: m.AppShell })));
 
 /** Catches what its children throw while rendering; `resetKey` changing clears it (a navigation). */
-class Catch extends Component<{ resetKey?: unknown; fallback: (error: unknown, reset: () => void) => ReactNode; children: ReactNode }, { error: unknown; caught: boolean }> {
+export class Catch extends Component<{ resetKey?: unknown; fallback: (error: unknown, reset: () => void) => ReactNode; children: ReactNode }, { error: unknown; caught: boolean }> {
   state = { error: null as unknown, caught: false };
   static getDerivedStateFromError(error: unknown) {
     return { error, caught: true };
@@ -46,13 +47,19 @@ export function ContentBoundary({ children }: { children: ReactNode }) {
 }
 
 /**
- * Inside the dashboard's frame on a dashboard path, else on its own: `children` is what goes in
- * the content area. If even the frame's code won't load (the deploy case), the page stands alone.
+ * Inside the dashboard's frame on a dashboard path, under the public header elsewhere (as a repo's
+ * 404 is): `children` is what goes in the content area. If even the dashboard frame's code won't
+ * load (the deploy case), the page stands alone.
  */
 export function InFrame({ crumb, children }: { crumb: string; children: ReactNode }) {
   const dashboard = useLocation({ select: (l) => l.pathname === "/dashboard" || l.pathname.startsWith("/dashboard/") });
   const alone = <div className="flex min-h-svh flex-1 items-center justify-center bg-bg px-4 py-16">{children}</div>;
-  if (!dashboard) return alone;
+  if (!dashboard)
+    return (
+      <PublicShell>
+        <main className="mx-auto flex w-full max-w-6xl flex-1 justify-center px-4 py-12">{children}</main>
+      </PublicShell>
+    );
   return (
     <Catch fallback={() => alone}>
       <Suspense fallback={null}>
@@ -65,8 +72,11 @@ export function InFrame({ crumb, children }: { crumb: string; children: ReactNod
 /** The router's error component for every route: a loader that threw, or a page that didn't load. */
 export function RouteError({ error }: ErrorComponentProps) {
   const router = useRouter();
+  // The page's own title ("Code", "Project") says where you are; its head is in the route tree,
+  // not in the code that didn't arrive.
+  const title = useRouterState({ select: (s) => pageTitle(s.matches.at(-1)?.meta) });
   return (
-    <InFrame crumb="Error">
+    <InFrame crumb={title ?? "Error"}>
       <ErrorPanel error={error} onRetry={() => void router.invalidate()} />
     </InFrame>
   );
@@ -143,4 +153,11 @@ export function describe(error: unknown, pathname: string): string {
   const head = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
   const stack = error instanceof Error && error.stack ? error.stack.split("\n").filter((l) => !l.startsWith(head)).slice(0, 12) : [];
   return [head, `on ${pathname}`, ...stack.map((l) => l.trimEnd())].join("\n");
+}
+
+/** A route's title from its head, without the site's suffix ("Code · roll" is "Code"). */
+function pageTitle(meta: unknown[] | undefined): string | undefined {
+  const tag = meta?.find((m): m is { title: string } => typeof (m as { title?: unknown })?.title === "string");
+  const title = tag?.title.replace(/ · roll$/, "");
+  return title && title !== "roll" ? title : undefined;
 }

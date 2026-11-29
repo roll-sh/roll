@@ -23,7 +23,7 @@
 use crate::model::{DRAIN_FORMATS, DRAIN_SOURCES, LogDrain};
 use crate::store::{DrainSettings, OpenedDrain};
 use crate::traces::Signal;
-use crate::{Apps, Error, Result};
+use crate::{Apps, Code, Error, Result};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -99,7 +99,7 @@ impl Apps {
         if let Some(b) = &bucket {
             let p = project.to_string();
             if self.db(move |s| s.drains(&p)).await?.len() >= MAX_DRAINS {
-                return Err(Error::Conflict(format!("a project has at most {MAX_DRAINS} log drains")));
+                return Err(Error::Refused(Code::LimitReached, format!("a project has at most {MAX_DRAINS} log drains")));
             }
             let prefix = match o.get("prefix") {
                 None | Some(Value::Null) => String::new(),
@@ -142,7 +142,7 @@ impl Apps {
         }
         let p = project.to_string();
         if self.db(move |s| s.drains(&p)).await?.len() >= MAX_DRAINS {
-            return Err(Error::Conflict(format!("a project has at most {MAX_DRAINS} log drains")));
+            return Err(Error::Refused(Code::LimitReached, format!("a project has at most {MAX_DRAINS} log drains")));
         }
         let secret = format!("whsec_{}", crate::model::random(32));
         let (p, s2) = (project.to_string(), secret.clone());
@@ -335,7 +335,7 @@ impl Apps {
         }
         let pr = project.to_string();
         if self.db(move |s| s.drains(&pr)).await?.len() >= MAX_DRAINS {
-            return Err(Error::Conflict(format!("a project has at most {MAX_DRAINS} log drains")));
+            return Err(Error::Refused(Code::LimitReached, format!("a project has at most {MAX_DRAINS} log drains")));
         }
         let kind = crate::model::LinkKind::Search;
         let vars: HashMap<String, String> = self.deps.resources.link_vars(kind, cluster).await.map_err(|e| Error::BadRequest(format!("search cluster {cluster}: {e:#}")))?.into_iter().collect();

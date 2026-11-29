@@ -13,7 +13,7 @@
 //! redirects, a timeout), HTTPS only, and what an answer says is read bounded.
 
 use crate::model::{Alert, Delivery, Escalation, Event, NotifyTarget};
-use crate::{Apps, Error, Result};
+use crate::{Apps, Code, Error, Result};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -158,7 +158,7 @@ impl Apps {
         }
         let pp = p.clone();
         if self.db(move |s| s.targets(&pp)).await?.len() >= MAX_TARGETS {
-            return Err(Error::Conflict(format!("a project has at most {MAX_TARGETS} notification targets")));
+            return Err(Error::Refused(Code::LimitReached, format!("a project has at most {MAX_TARGETS} notification targets")));
         }
         let secret = (kind == "webhook").then(|| format!("whsec_{}", crate::model::random(32)));
         let (k, u, s2, ev) = (kind.clone(), url.clone(), secret.clone().or(key), events.clone());
@@ -551,7 +551,7 @@ impl Apps {
             if let Some(e) = self.db(move |s| s.event(seq)).await?
                 && self.later_with_key(&e, false).await
             {
-                return Err(Error::Conflict("a later event of this alert went out since: sent again, this one would undo it (open a resolved incident or close an open one)".into()));
+                return Err(Error::Refused(Code::Stale, "a later event of this alert went out since: sent again, this one would undo it (open a resolved incident or close an open one)".into()));
             }
         }
         let (ti, di) = (target.to_string(), id.to_string());
