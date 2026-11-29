@@ -7743,6 +7743,9 @@ dependencies = [
 [[package]]
 name = "roll-secrets-ref"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "roll-workspace"

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { completesNames, dotenvLines, envReads, isDotenvFile, nearestSetup, problems, rollRef, type GridLike } from "./logic.ts";
 
@@ -71,14 +72,28 @@ describe("dotenv files", () => {
     expect(rollRef("staging", "/payments", "STRIPE_KEY")).toBe("roll://staging/payments/STRIPE_KEY");
   });
 
-  it("follow the CLI where it's strict: a trimmed first line, the last of a key, nothing for a file it refuses", () => {
-    expect(dotenvLines('PEM="abc  \ndef"')[0].value).toBe("abc\ndef");
+  it("follow roll where it's strict: the last of a key, nothing for a file it refuses", () => {
     expect(dotenvLines("A=1\nB=2\nA=3").map((l) => [l.key, l.value])).toEqual([["B", "2"], ["A", "3"]]);
     expect(dotenvLines("A=1\nnot a pair\nB=2")).toEqual([]);
     expect(dotenvLines("export\tA=1")).toEqual([]);
     expect(dotenvLines('A="never closed\nB=2')).toEqual([]);
     expect(dotenvLines(`${"K".repeat(257)}=1`)).toEqual([]);
     expect(dotenvLines(`A=${"x".repeat(64 * 1024 + 1)}`)).toEqual([]);
+  });
+
+  it("read back every value roll writes (crates/roll-secrets/src/dotenv-cases.json), a PEM in single quotes too", () => {
+    const cases: { case: string; value: string; quoted: string }[] = JSON.parse(readFileSync(new URL("../../../crates/roll-secrets/src/dotenv-cases.json", import.meta.url), "utf8"));
+    expect(cases.length).toBeGreaterThanOrEqual(18);
+    for (const c of cases) {
+      const text = `A=1\nK=${c.quoted}\nZ=2\n`;
+      const lines = dotenvLines(text);
+      expect(lines.map((l) => [l.key, l.value]), c.case).toEqual([["A", "1"], ["K", c.value], ["Z", "2"]]);
+      // Its range is the quoted text exactly, so a replace takes all of it.
+      const k = lines[1];
+      const rows = text.split("\n");
+      const range = k.line === k.endLine ? rows[k.line].slice(k.from, k.to) : [rows[k.line].slice(k.from), ...rows.slice(k.line + 1, k.endLine), rows[k.endLine].slice(0, k.to)].join("\n");
+      expect(range, c.case).toBe(c.quoted);
+    }
   });
 });
 

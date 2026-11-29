@@ -570,6 +570,11 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     let (s, reviewed, _) = d.person("usr_root", Method::POST, "/v1/mcp/upstreams/work/review", None).await;
     assert_eq!((s, reviewed["tools"].as_array().map(Vec::len)), (StatusCode::OK, Some(2)), "{reviewed}");
 
+    // Anyone who may sign in there sees what was pinned for it, by name and action alone: what
+    // connecting gives their agent. A definition is the reviewer's to read.
+    let (_, seen, _) = d.person("usr_bob", Method::GET, "/v1/mcp/upstreams", None).await;
+    assert_eq!(seen[0]["tools"], json!([{ "name": "create_issue", "listed_as": "work__create_issue", "action": "write" }, { "name": "search", "listed_as": "work__search", "action": "read" }]), "{seen}");
+
     // Listed to a person only while they're connected; never to a caller with no person.
     assert_eq!(d.names(&alice).await, ["work__create_issue", "work__search"]);
     assert!(d.names(&bob).await.is_empty());

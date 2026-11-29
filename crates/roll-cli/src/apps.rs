@@ -2492,85 +2492,19 @@ fn confirm(yes: bool, name: &str, what: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `.env` text as variables, the way the dashboard reads it (`parseEnv`): `KEY=value` lines,
-/// `export` allowed, `#` comments and blank lines skipped, a value in quotes read by [`quoted`]
-/// (it may go on over the next lines), any other as written. The 1-based lines it can't read come
-/// back too: one that isn't `KEY=value`, or the line a quote opens on when nothing closes it. The
-/// lines after such a quote are still read.
+/// `.env` text as variables, as every `.env` roll writes is read back
+/// (`roll_secrets_ref::parse_dotenv`; the dashboard's `parseEnv` follows it), and the 1-based lines
+/// it can't read: one that isn't `KEY=value`, or the line a quote opens on when nothing closes it.
+/// The lines after such a quote are still read.
 fn parse_env(text: &str) -> (Vec<(String, String)>, Vec<usize>) {
-    let lines: Vec<&str> = text.lines().collect();
     let (mut vars, mut bad) = (Vec::new(), Vec::new());
-    let mut i = 0;
-    while i < lines.len() {
-        // Only the start: a quoted value may end its first line with spaces.
-        let line = lines[i].trim_start();
-        i += 1;
-        let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
-        if line.trim_end().is_empty() || line.starts_with('#') {
-            continue;
+    for read in roll_secrets_ref::parse_dotenv(text) {
+        match read {
+            Ok(e) => vars.push((e.key, e.value)),
+            Err(e) => bad.push(e.line),
         }
-        let Some((k, v)) = line.split_once('=') else {
-            bad.push(i);
-            continue;
-        };
-        let k = k.trim();
-        if k.is_empty() || k.starts_with(|c: char| c.is_ascii_digit()) || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            bad.push(i);
-            continue;
-        }
-        let v = v.trim_start();
-        let v = match v.chars().next() {
-            Some(q @ ('\'' | '"')) => match quoted(q, &v[1..], &lines[i..]) {
-                Some((v, more)) => {
-                    i += more;
-                    v
-                }
-                None => {
-                    bad.push(i);
-                    continue;
-                }
-            },
-            _ => v.trim_end().to_string(),
-        };
-        vars.push((k.to_string(), v));
     }
     (vars, bad)
-}
-
-/// A quoted `.env` value, from just after its opening quote `q` to its closing one, going on over
-/// as many of `next` (the lines after) as it takes: the value and how many of those lines it
-/// used. Single quotes are literal. Inside double quotes `\\`, `\"`, `\$` and `` \` `` are the
-/// character and `\r` a carriage return, as `roll_secrets_ref::dotenv_value` writes them; `\n` and
-/// `\t` are a line break and a tab, which files written before it have; a backslash before
-/// anything else stays, as in a shell. `None` when the quote never closes, or something other
-/// than a comment follows it.
-fn quoted(q: char, first: &str, next: &[&str]) -> Option<(String, usize)> {
-    let (mut out, mut line, mut used) = (String::new(), first, 0);
-    loop {
-        let mut it = line.char_indices();
-        while let Some((at, c)) = it.next() {
-            if c == q {
-                let after = &line[at + 1..];
-                let ends = after.trim().is_empty() || (after.starts_with(char::is_whitespace) && after.trim_start().starts_with('#'));
-                return ends.then_some((out, used));
-            }
-            if c != '\\' || q == '\'' {
-                out.push(c);
-                continue;
-            }
-            match it.next() {
-                Some((_, e @ ('\\' | '"' | '$' | '`'))) => out.push(e),
-                Some((_, 'n')) => out.push('\n'),
-                Some((_, 'r')) => out.push('\r'),
-                Some((_, 't')) => out.push('\t'),
-                Some((_, e)) => out.extend(['\\', e]),
-                None => out.push('\\'),
-            }
-        }
-        line = next.get(used)?;
-        used += 1;
-        out.push('\n');
-    }
 }
 
 /// The files `roll apps import` knows by name, and what each is.
@@ -7067,26 +7001,6 @@ mod tests {
         let (back, bad) = parse_env(&text);
         assert!(bad.is_empty(), "{text}");
         assert_eq!(back, tricky.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>(), "{text}");
-    }
-
-    /// Apps' `.env` files (`--reveal`, `--pull`, `--vars-out`) are quoted as roll secrets' are
-    /// (its table: the dashboard's `toEnv` is checked against it too), and read back unchanged.
-    #[test]
-    fn a_written_dot_env_is_quoted_as_roll_secrets_quotes_and_reads_back() {
-        let cases: Vec<Value> = serde_json::from_str(include_str!("../../roll-secrets/src/dotenv-cases.json")).unwrap();
-        assert!(cases.len() >= 18);
-        for c in &cases {
-            let (value, quoted) = (c["value"].as_str().unwrap(), c["quoted"].as_str().unwrap());
-            assert_eq!(env_line("K", value), format!("K={quoted}"), "{}", c["case"]);
-            let (back, bad) = parse_env(&format!("A=1\nK={quoted}\nZ=2\n"));
-            assert_eq!((back, bad), (vec![("A".into(), "1".into()), ("K".into(), value.into()), ("Z".into(), "2".into())], vec![]), "{}", c["case"]);
-        }
-        // What the writer before it left in double quotes still reads: `\n`, `\t`, a bare `$`.
-        let (old, bad) = parse_env("PEM=\"it's\\nab\\\\nc\\t\\r\\n \\\"q\\\" $HOME `x`\"\nC='a' # why\nD=\"\\q\"\n");
-        assert_eq!((old, bad), (vec![("PEM".into(), "it's\nab\\nc\t\r\n \"q\" $HOME `x`".into()), ("C".into(), "a".into()), ("D".into(), "\\q".into())], vec![]));
-        // A quote nothing closes is that line's error; the lines after it are still read.
-        let (rest, bad) = parse_env("A='open\nB=2\nC=\"open too\nD='a'b\nE=5\n");
-        assert_eq!((rest, bad), (vec![("B".into(), "2".into()), ("E".into(), "5".into())], vec![1, 3, 4]));
     }
 
     /// A shell sourcing a written file (`set -a; . ./.env`, direnv) gets the value and runs nothing.
