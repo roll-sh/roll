@@ -4930,7 +4930,7 @@ impl Scan {
                     match r as usize - pos.index() {
                         0 => {}
                         1 => b.step(pos),
-                        _ => b.at(r as usize, pos),
+                        _ => b.at_col(r as usize, pos),
                     }
                     b.push_col(pos, user_key(pos.key()), buf, batch, lazy);
                 }
@@ -4942,7 +4942,7 @@ impl Scan {
             d.clear();
             d.extend_from_slice(user_key(last));
             self.decided_ts = key_ts(last);
-            b.at(b.len(), pos);
+            b.at_col(b.len(), pos);
         }
         lazy.found = rows;
         ok

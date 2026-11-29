@@ -1586,11 +1586,10 @@ fn fill_lazy(f: &mut Box<dyn FillRows>, batch: &mut RowBatch, lazy: &mut LazyRow
 /// make rows of those). (Out of line: `Reader::for_decode` stays inlined in the workers' loop.)
 #[cold]
 #[inline(never)]
-fn fill_reads(src: &mut Source, mask: &Option<Arc<[bool]>>, lazy: &mut LazyRows, d: &Decode) {
+fn fill_reads(src: &mut Source, mask: &Option<Arc<[bool]>>) {
     if let Source::Fill(f) = src {
         f.read_cols(mask.clone());
     }
-    fill_wants(src, lazy, d);
 }
 
 /// A lazy reader of an aggregating scan whose probe's keys were read from an index (`Decode::
@@ -1601,12 +1600,17 @@ fn fill_reads(src: &mut Source, mask: &Option<Arc<[bool]>>, lazy: &mut LazyRows,
 /// aggregate's input, `Decode::spec`): a scan whose rows go on one by one is read as far as
 /// its consumer takes them (a LIMIT), each row counted with those dropped before it, and the
 /// rows passed over in a block aren't told apart by where they lie.
-fn fill_wants(src: &Source, lazy: &mut LazyRows, d: &Decode) {
-    if let (Source::Fill(f), Some(set), Some(_)) = (src, &d.keyed, &d.spec)
+#[cold]
+#[inline(never)]
+fn fill_wants(scan: &mut Reader<'_>, d: &Decode) -> bool {
+    let Some(lazy) = &mut scan.lazy else { return false };
+    if !lazy.wants()
+        && let (Source::Fill(f), Some(set), Some(_)) = (&*scan.src, &d.keyed, &d.spec)
         && f.keyed()
     {
         lazy.want(set.clone());
     }
+    lazy.wants()
 }
 
 /// The rows a reader's fills passed over by their keys (`fill_wants`, `LazyRows::take_passed`):
@@ -1640,9 +1644,9 @@ impl<'c> Reader<'c> {
     /// The reader of `d`'s rows: rows of column blocks it leaves unmade are made of the columns
     /// `d` reads alone (`Decode::need`: its row path reads no other from the bytes).
     fn for_decode(mut self, d: &Decode) -> Self {
-        if let Some(l) = &mut self.lazy {
+        if self.lazy.is_some() {
             self.mask = d.need.clone();
-            fill_reads(self.src, &self.mask, l, d);
+            fill_reads(self.src, &self.mask);
         }
         self
     }
@@ -2720,6 +2724,11 @@ fn work_partial<'d>(
     lazy: &mut LazyBuf,
     held: Option<&mut Option<super::partial::Partials<'d>>>,
 ) -> bool {
+    // (Storage format 5: a lazy reader whose probe's keys were read from an index wants those
+    // keys' rows of its fill, and counts the rows the fill passes over: a chunk of its own.)
+    if scan.lazy.is_some() && d.keyed.is_some() && fill_wants(scan, d) {
+        return work_partial_keyed(scan, out, d, spec, stopped, scratch, lazy, held);
+    }
     match held {
         Some(h) => {
             let pa = h.take().unwrap_or_else(|| super::partial::Partials::new(spec));
@@ -2731,10 +2740,54 @@ fn work_partial<'d>(
     }
 }
 
+/// `work_partial` of a reader whose fill passes rows over by their keys (`fill_wants`): its
+/// chunk counts those rows as read (`partial_chunk_in::<true>`).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn work_partial_keyed<'d>(
+    scan: &mut Reader<'_>,
+    out: &Sender<Msg>,
+    d: &'d Decode,
+    spec: &'d super::partial::Spec,
+    stopped: &dyn Fn() -> bool,
+    scratch: &mut super::pipe::Scratch,
+    lazy: &mut LazyBuf,
+    held: Option<&mut Option<super::partial::Partials<'d>>>,
+) -> bool {
+    match held {
+        Some(h) => {
+            let pa = h.take().unwrap_or_else(|| super::partial::Partials::new(spec));
+            let (ok, pa) = partial_chunk_in::<true>(scan, out, d, spec, stopped, scratch, lazy, true, pa);
+            *h = Some(pa);
+            ok
+        }
+        None => partial_chunk_in::<true>(scan, out, d, spec, stopped, scratch, lazy, false, super::partial::Partials::new(spec)).0,
+    }
+}
+
 /// `work_partial`'s chunk, its part owned while the rows go into it (`keep`: an unordered
 /// aggregation's, kept after it): whether anything still receives, and the part.
 #[allow(clippy::too_many_arguments)]
 fn partial_chunk<'d>(
+    scan: &mut Reader<'_>,
+    out: &Sender<Msg>,
+    d: &'d Decode,
+    spec: &'d super::partial::Spec,
+    stopped: &dyn Fn() -> bool,
+    scratch: &mut super::pipe::Scratch,
+    lazy: &mut LazyBuf,
+    keep: bool,
+    pa: super::partial::Partials<'d>,
+) -> (bool, super::partial::Partials<'d>) {
+    partial_chunk_in::<false>(scan, out, d, spec, stopped, scratch, lazy, keep, pa)
+}
+
+/// `partial_chunk`'s body. `K`: the reader's fill passes rows over by their keys (storage
+/// format 5, `fill_wants`), counted as read at the chunk's end; without it the body is
+/// `partial_chunk`'s as it was, compiled without a line of this.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn partial_chunk_in<'d, const K: bool>(
     scan: &mut Reader<'_>,
     out: &Sender<Msg>,
     d: &'d Decode,
@@ -2891,7 +2944,9 @@ fn partial_chunk<'d>(
     }
     scratch.flush(&d.stages);
     // (Rows of other keys the chunk's fills passed over, storage format 5: read too.)
-    read += scan.passed();
+    if K {
+        read += scan.passed();
+    }
     (send_part(&mut pa, &mut read) && out.send(Msg::Done(0, 0)).is_ok(), pa)
 }
 

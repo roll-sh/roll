@@ -131,6 +131,8 @@ pub struct ColDir {
     to: Ints,
     /// The block's keys as a column (None: not of its form, or written before it).
     keys: Option<KeyCol>,
+    /// The key column's facts, once a scan passing rows over by their keys asked (`key_facts`).
+    facts: std::sync::OnceLock<Option<KeyFacts>>,
     pub cols: Vec<Col>,
     /// The rows' bytes, all of them (what the values took in format 2).
     pub vlen: u32,
@@ -667,7 +669,7 @@ impl ColDir {
             }
             cols.push(Col { kind, nulls, at, aux, aux2 });
         }
-        (p + 12 == end).then_some(ColDir { n: n as u32, ncols: ncols as u32, tid, xmin: ints[0], tb: ints[1], to: ints[2], keys, cols, vlen, vbase })
+        (p + 12 == end).then_some(ColDir { n: n as u32, ncols: ncols as u32, tid, xmin: ints[0], tb: ints[1], to: ints[2], keys, facts: std::sync::OnceLock::new(), cols, vlen, vbase })
     }
 
     /// Whether it has its block's keys as a column.
@@ -676,10 +678,14 @@ impl ColDir {
         self.keys.is_some()
     }
 
-    /// What a pass by keys needs of the key column (`wanted_rows`), read once a block: whether
-    /// its rows' user keys are all different (their words ascend strictly: one version a key),
-    /// and the newest version among them. None: no key column.
+    /// What a pass by keys needs of the key column (`wanted_rows`), read once a block and kept
+    /// (`facts`): whether its rows' user keys are all different (their words ascend strictly:
+    /// one version a key), and the newest version among them. None: no key column.
     pub fn key_facts(&self, d: &[u8]) -> Option<KeyFacts> {
+        *self.facts.get_or_init(|| self.read_key_facts(d))
+    }
+
+    fn read_key_facts(&self, d: &[u8]) -> Option<KeyFacts> {
         let k = self.keys.as_ref()?;
         let n = self.n as usize;
         let (mut distinct, mut newest) = (true, 0u64);
