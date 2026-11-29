@@ -17,7 +17,7 @@
 #                             services' recent events and the stopped nodes' reasons
 #
 # Settings: ROLL_CLOUD_STACK (roll-cloud), AWS_REGION (us-east-1), BAKE_SECONDS (600),
-# ALARM_WAIT (3000: how long a deploy waits for alarms in ALARM, or instances without a node,
+# ALARM_WAIT (3600: how long a deploy waits for alarms in ALARM, or instances without a node,
 # to clear), SETTLE_SECONDS (1200: how long the canary may take to settle before its bake on a
 # stack from before #1337), ROLL_DEPLOY_STATE (where the previous revision is kept for
 # `rollback`), CARGO_BUILD_JOBS.
@@ -32,7 +32,7 @@ STATE=${ROLL_DEPLOY_STATE:-${RUNNER_TEMP:-${XDG_STATE_HOME:-$HOME/.local/state}}
 POLL=${POLL:-15}
 CANARY_TIMEOUT=${CANARY_TIMEOUT:-1500}
 NODE_TIMEOUT=${NODE_TIMEOUT:-900}
-ALARM_WAIT=${ALARM_WAIT:-3000}
+ALARM_WAIT=${ALARM_WAIT:-3600}
 SETTLE_SECONDS=${SETTLE_SECONDS:-1200}
 
 log() { printf '%s deploy: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
@@ -169,6 +169,17 @@ resets_count_health_checks() {
     jq -e '.MetricAlarms[0] and ([.MetricAlarms[0].Metrics[]? | .MetricStat.Metric.MetricName // empty] | index("UnHealthyHostCount") == null)' >/dev/null
 }
 
+# When either service's newest deployment last changed (epoch): a roll's end, a rollback, the
+# canary scaled to 0.
+last_fleet_change() {
+  local name t latest=0
+  for name in "$SERVICE" "$CANARY"; do
+    t=$(service "$name" | jq -r '[.deployments[].updatedAt | sub("\\.[0-9]+"; "") | sub("[+-][0-9]{2}:[0-9]{2}$"; "Z") | fromdateiso8601] | max // 0')
+    (( t > latest )) && latest=$t
+  done
+  echo "$latest"
+}
+
 # The most unhealthy hosts behind the load balancer in any of the last 5 minutes (the healthy-nodes
 # alarm's target group): instances without a node, waiting for one or for scale-in.
 unhealthy_hosts() {
@@ -246,13 +257,20 @@ cmd_deploy() {
   # rather than fail, up to ALARM_WAIT. While the tcp-resets alarm still counts the health checks
   # of instances without a node (a stack from before #1337), also wait until there are none: the
   # last deploy's leftovers would trip it during this one's bake.
-  local current said="" waited=0 hosts=0 unhealthy
+  local current said="" waited=0 hosts=0 unhealthy since
   resets_count_health_checks && hosts=1
   while :; do
     current=$(alarming)
     if [ -z "$current" ] && (( hosts )); then
-      unhealthy=$(unhealthy_hosts)
-      [ "$unhealthy" = 0 ] || current="$unhealthy instance(s) without a node behind the load balancer in the last 5 minutes (their health checks count as resets)"
+      # A roll or rollback that just ended leaves instances without a node, which the load
+      # balancer's metrics show a minute or two later: give them 5 minutes to show first.
+      since=$(( $(date -u +%s) - $(last_fleet_change) ))
+      if (( since < 300 )); then
+        current="the last deploy changed the fleet ${since}s ago (its instances without a node show within 5 minutes)"
+      else
+        unhealthy=$(unhealthy_hosts)
+        [ "$unhealthy" = 0 ] || current="$unhealthy instance(s) without a node behind the load balancer in the last 5 minutes (their health checks count as resets)"
+      fi
     fi
     [ -n "$current" ] || break
     if (( waited >= ALARM_WAIT )); then
