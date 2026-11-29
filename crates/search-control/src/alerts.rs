@@ -515,7 +515,7 @@ impl Control {
         let now = now_ms() / 1000;
         let stored = serde_json::to_string(&targets.iter().map(Target::stored).collect::<Vec<_>>()).unwrap_or_default();
         let cid = c.id.clone();
-        let rule = Rule { id: rule_id, cluster_id: cid.clone(), name, metric, op, threshold: b.threshold, window_s, targets, made_by: made_by.to_string(), created_at: now, firing: false, since: now, value: None, evaluated_at: None, seq: 0, known: true };
+        let rule = Rule { id: rule_id, cluster_id: cid.clone(), name, metric, op, threshold: b.threshold, window_s, targets, made_by: made_by.to_string(), created_at: now, firing: false, since: now, value: None, evaluated_at: None, seq: 0, known: true, maker_lost: None };
         let r = rule.clone();
         let added = self.store.db().write(move |x| {
             let n: i64 = x.query_row("SELECT COUNT(*) FROM search_alert_rules WHERE cluster_id = ?1", params![cid], |row| row.get(0))?;
