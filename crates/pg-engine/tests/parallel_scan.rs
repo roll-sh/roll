@@ -704,10 +704,10 @@ fn lookups_below_a_hash_join(s: &mut Session) {
     assert!(each[0] > 300_000 && each[1] > 200_000 && each[2] < 100_000, "{each:?}");
     // (A filter failing at an entry the probe has no candidate for: the error stays. Apart:
     // what the workers read past a failing row isn't what the serial scan counts.)
-    let failing = "SELECT c.k, d.name FROM big2 c JOIN dsel d ON d.k = c.k WHERE 10 / (c.k - 149000) <> 20";
+    let failing = "SELECT c.k, d.name FROM big2 c JOIN dsel d ON d.k = c.k WHERE c.k * 14400 < 2147400000";
     let was = ios();
     let parallel = out(s, failing);
-    assert!(ios() > was + 1000 && parallel[0].starts_with("ERROR: division by zero"), "{parallel:?}");
+    assert!(ios() > was + 1000 && parallel[0].starts_with("ERROR: integer out of range"), "{} {parallel:?}", ios() - was);
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     assert_eq!(out(s, failing), parallel);
 }
