@@ -576,6 +576,13 @@ impl Engine {
         let access_token = access.as_ref().and_then(|a| a.link_token().map(str::to_string));
         let signed_in = access.as_ref().is_some_and(|a| a.mode == crate::settings::Access::Team);
         let bypass = access.and_then(|a| a.bypass).filter(|_| access_token.is_some() || signed_in);
+        // Its maker asked about again, as at every use: a backend that checks the header against
+        // its own copy of the hash (roll apps) isn't handed one whose maker may no longer.
+        let recheck = crate::runtime::RuntimeConfig::default().visitor_recheck;
+        let bypass = match bypass {
+            Some(hash) if crate::visit::bypass_visit(&self.store, Some(self), &r.project_id, &r.id, recheck).await => Some(hash),
+            _ => None,
+        };
         // Its webhook URLs, for a backend whose own gate serves the service (roll apps).
         let webhooks = if access_token.is_some() || signed_in { self.store.webhook_hashes(&r.id)? } else { Vec::new() };
         // Every converge (at least every few minutes, for usage) pushes its expiry out: only a
