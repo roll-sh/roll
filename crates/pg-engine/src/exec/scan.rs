@@ -4724,6 +4724,7 @@ impl ScanNode {
                     toast: None,
                     vplan: Default::default(),
                     keyed: None,
+                    ahead: None,
                 };
                 let buf = super::parscan::LazyBuf::new(&d);
                 let cmps = d.filter.as_ref().and_then(super::kernel::StoredCmps::of);
@@ -5668,6 +5669,7 @@ impl ScanNode {
             toast,
             vplan: Default::default(),
             keyed: None,
+            ahead: None,
         };
         // (A table too big to model, its chunks read as stored, under a probe of few keys:
         // the rows that have one of them are known from an index on the probed column.)
@@ -5794,7 +5796,12 @@ impl ScanNode {
             toast: None,
             vplan: Default::default(),
             keyed: None,
+            ahead: None,
         };
+        // (An index-only scan below a probe: its entries probed before they are made rows.
+        // Not in a store writing column blocks: storage format 5 has its reads to itself.)
+        let ahead = if ctx.sess.db.store.colblocks() { None } else { super::parscan::IosAhead::of(&d) };
+        let d = Decode { ahead, ..d };
         Ok(ParScan::start(scans, workers, pool, d))
     }
 }
@@ -5868,6 +5875,7 @@ impl ScanNode {
             toast: None,
             vplan: Default::default(),
             keyed: None,
+            ahead: None,
         };
         let par = ParScan::start(scans, workers, pool, d);
         // (No worker started: the keys are read here after all.)
