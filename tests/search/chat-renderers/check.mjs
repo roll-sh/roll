@@ -7,7 +7,7 @@
 //     decoded, U+0000 dropped), Autolinker over markdown-it's HTML;
 //   - plain text as `roll search chat` prints it (kept links as `label <url>`, the thirteen
 //     entities decoded, control characters but `\n` and `\t` dropped), through linkifyjs and
-//     Autolinker.
+//     Autolinker, and through linkifyjs with U+FEFF deleted as xterm.js deletes it.
 //   node check.mjs <inputs.json> <outputs.json>
 import fs from "node:fs";
 import MarkdownIt from "markdown-it";
@@ -54,6 +54,8 @@ const LINKIFIERS = {
   "autolinker(after markdown-it)": (s) => Autolinker.link(mdPlain.render(s), { phone: false }),
   "linkifyjs(plain)": (s) => anchors(linkify.find(plain(s)).map((l) => l.href)),
   "autolinker(plain)": (s) => anchors([...Autolinker.link(plain(s).replace(/</g, " "), { phone: false }).matchAll(/<a href="([^"]*)"/g)].map((m) => m[1])),
+  // A terminal that deletes U+FEFF (xterm.js, VS Code's) before its link detection sees the text.
+  "linkifyjs(xterm.js)": (s) => anchors(linkify.find(plain(s).replace(/\uFEFF/g, "")).map((l) => l.href)),
 };
 
 function bad(html, allowed, markdown, out) {

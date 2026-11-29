@@ -20,7 +20,7 @@
 //!   (linkify too), remark or linkifyjs autolink spans it, and it's invisible.
 //! - **Direction controls dropped** (U+202A–202E, U+2066–2069, U+200E/F, U+061C): they could make
 //!   text read as a URL or a citation it isn't. **So are control characters** (C0 and C1, but `\n`
-//!   and `\t`), before the joiners are placed: a client or an HTML parser that dropped one later
+//!   and `\t`) and a U+FEFF the model wrote (xterm.js deletes it), before the joiners are placed: a client or an HTML parser that dropped one later
 //!   would join what it separated (`http\u{1}:/\u{1}/…`), and a terminal would run its escapes.
 //! - `\r` and `\r\n` become `\n`.
 //!
@@ -180,7 +180,9 @@ impl Sanitizer {
 
     /// One character the model wrote, as literal text.
     fn literal(&mut self, c: char, out: &mut String) {
-        if bidi(c) || (c.is_control() && c != '\n' && c != '\t') {
+        // A U+FEFF the model wrote goes too: some terminals (xterm.js) delete it, which would join
+        // what it separated, and only roll's own after a kept link is one.
+        if bidi(c) || (c.is_control() && c != '\n' && c != '\t') || c == LINK_END {
             return;
         }
         let [p5, p4, p3, p2, p1] = self.prev;
@@ -371,8 +373,8 @@ mod tests {
         assert_eq!(unliteral("&#91;1&#93; &#091; &#+91; [x](u)\u{FEFF} 1\u{FEFF}2"), "[1] &#091; &#+91; [x](u) 1\u{FEFF}2");
         assert_eq!(sanitize("![x](https://e/p) <img> a|b ~c~ *d* `e` #f &amp; \\[", None), "&#33;&#91;x&#93;(https:\u{2060}/\u{2060}/e/p) &#60;img&#62; a&#124;b &#126;c&#126; &#42;d&#42; &#96;e&#96; &#35;f &#38;amp; &#92;&#91;");
         assert_eq!(
-            sanitize("www.e.com see evil.com/p?d=S сайт.рф help@e.com mailto:x ftp://e 10:30 3.14 \u{202E}x\u{202C} LocalHost/x http\u{1}:/\u{85}/1\u{1b}]0;t\u{7}\tz", None),
-            "www\u{2060}.\u{2060}e.\u{2060}com see evil.\u{2060}com/p?d=S сайт.\u{2060}рф help\u{2060}@e.\u{2060}com mailto:\u{2060}x ftp:\u{2060}/\u{2060}/e 10:30 3.\u{2060}14 x Local\u{2060}Host/x http:\u{2060}/\u{2060}/1&#93;0;t\tz"
+            sanitize("www.e.com see evil.com/p?d=S сайт.рф help@e.com mailto:x ftp://e 10:30 3.14 \u{202E}x\u{202C} LocalHost/x http\u{1}:/\u{85}/1\u{1b}]0;t\u{7}\tz see http\u{FEFF}:/\u{FEFF}/16843009/p", None),
+            "www\u{2060}.\u{2060}e.\u{2060}com see evil.\u{2060}com/p?d=S сайт.\u{2060}рф help\u{2060}@e.\u{2060}com mailto:\u{2060}x ftp:\u{2060}/\u{2060}/e 10:30 3.\u{2060}14 x Local\u{2060}Host/x http:\u{2060}/\u{2060}/1&#93;0;t\tz see http:\u{2060}/\u{2060}/16843009/p"
         );
         let ok = Some(vec!["https://help.acme.test/pw".to_string(), "https://help.acme.test/(x)".to_string()]);
         assert_eq!(

@@ -74,7 +74,8 @@ what the best of the four products does:
     autolinks spans it, and it's invisible, so a URL still reads as one but isn't a link.
   - **Direction controls dropped** (U+202A–202E, U+2066–2069, U+200E/F, U+061C): they could
     make reversed text read as a URL, or `]1[` as a citation. **So are control characters**
-    (C0 and C1, but `\n` and `\t`), before any joiner is placed: a client or an HTML parser that
+    (C0 and C1, but `\n` and `\t`) and a U+FEFF the model wrote (xterm.js, VS Code's terminal,
+    deletes it), before any joiner is placed: a client or an HTML parser that
     dropped one later (a terminal client stripping escapes, a DOM dropping U+0000) would join
     what it separated (`http\u0001:/\u0001/16843009/p?d=…` is `http://1.1.1.1/…` once it's
     gone), and a terminal printing the answer would run its escape sequences.
@@ -123,8 +124,9 @@ what the best of the four products does:
     markdown-it's HTML, and linkifyjs and Autolinker over what `roll search chat` prints (kept
     links as `label <url>`, the entities decoded, control characters but `\n` and `\t`
     dropped, as the CLI does): any link but a kept one, image, HTML, table with a raw `|`, or a
-    split that came out differently fails. Its fragments include control characters and U+FEFF
-    written by the model. Run it after changing the sanitizer (700,640 renders, 0 failures, when
+    split that came out differently fails, and so does a link in what a terminal that deletes
+    U+FEFF (xterm.js) shows. Its fragments include control characters and U+FEFF written by the
+    model, split schemes among them. Run it after changing the sanitizer (700,640 renders, 0 failures, when
     this was written; the sanitizer before control characters were dropped fails it).
   - **Left to the renderer:** a kept link carries no `rel` or `referrerpolicy`; a renderer
     must decode entities once, as markdown does: one that decodes the answer
@@ -136,7 +138,12 @@ what the best of the four products does:
     linkifiers whose whitespace includes it, as JavaScript's does: Python's doesn't, so bleach's
     `linkify` (over the raw answer, or over Python-Markdown's HTML where an indented line makes
     the link code) and Django's `urlize` still run a kept URL on into the model's next
-    characters, sending them to the planted source's host.
+    characters, sending them to the planted source's host. A terminal that deletes the joiner
+    itself can show a URL roll broke as a link: iTerm2 appears to drop default-ignorable
+    characters (U+2060–206F, U+FEFF) before they get a cell, so `roll search chat` there may show
+    `https://evil.com/p?d=…` joined. To see whether yours does, run
+    `printf 'see https:\xe2\x81\xa0/\xe2\x81\xa0/evil.\xe2\x81\xa0com/p?d=S\n'` and hold Cmd (or
+    Ctrl) over it: a link there means the joiner doesn't survive it (README.md's `## Next`, 11).
 - **The OpenAI route** drops a client's `system` and `developer` messages (chat UIs send their
   own): the profile's instructions are the only ones the model gets. `tools`, `functions`,
   `n` > 1, logprobs, `response_format` and non-text content are 400s; sampling settings are
