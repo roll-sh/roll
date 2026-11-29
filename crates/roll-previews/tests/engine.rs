@@ -298,7 +298,9 @@ async fn recent_requests_are_replayed_against_mains_preview() {
 #[tokio::test]
 async fn writes_are_replayed_on_copies_of_both_previews_data() {
     use base64::Engine as _;
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "replay_writes": true }));
+    // The project signs its replays in: one request, its password a variable of the preview's.
+    let login = json!({ "service": "web", "path": "/api/login", "body": { "email": "qa@example.com", "password": "$QA_PASSWORD" } });
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "replay_writes": true, "replay_login": login, "env": { "QA_PASSWORD": "hunter2" } }));
     e.code.open(change("chg_rw", 1));
     e.engine.pass().await.unwrap();
     e.engine.pass().await.unwrap();
@@ -312,7 +314,14 @@ async fn writes_are_replayed_on_copies_of_both_previews_data() {
     e.engine.store.keep_write(&p.id, &kept("POST", "/api/orders", r#"{"qty":1}"#)).unwrap();
     e.engine.store.keep_write(&main.id, &kept("DELETE", "/api/orders/1", "")).unwrap();
     e.apps.sent_status.lock().insert(format!("{} POST /api/orders", p.id), 500);
-    e.apps.request_log.lock().insert(p.id.clone(), vec![roll_previews::RequestLine { at: 1, service: "web".into(), method: "GET".into(), path: "/api/orders".into(), status: 200, ms: 3, trace: None }]);
+    let get = |path: &str| roll_previews::RequestLine { at: 1, service: "web".into(), method: "GET".into(), path: path.into(), status: 200, ms: 3, trace: None };
+    e.apps.request_log.lock().insert(p.id.clone(), vec![get("/api/orders"), get("/api/admin")]);
+    // The orders are signed-in routes (401 without the run's own session); the admin refuses
+    // the test user on both sides.
+    *e.apps.private.lock() = vec!["/api/orders".into()];
+    for id in [&p.id, &main.id] {
+        e.apps.sent_status.lock().insert(format!("{id} GET /api/admin"), 403);
+    }
     let serving = |id: &str| e.engine.store.resources(id).unwrap().into_iter().filter_map(|r| r.r#ref).collect::<Vec<_>>();
     let before: Vec<String> = serving(&p.id).into_iter().chain(serving(&main.id)).collect();
     e.engine.replay(&p.id, "ada").await.unwrap();
@@ -326,11 +335,28 @@ async fn writes_are_replayed_on_copies_of_both_previews_data() {
     }
     let done = done.expect("replayed");
     assert_eq!(done.copies_error, None, "{:?}", done.error);
-    let got: Vec<(&str, &str, u16, u16)> = done.requests.iter().map(|q| (q.method.as_str(), q.path.as_str(), q.status, q.main_status)).collect();
-    assert_eq!(got, vec![("GET", "/api/orders", 200, 200), ("POST", "/api/orders", 500, 200)], "its GETs, then its own writes, oldest first, compared");
+    let got: Vec<(&str, &str, u16, u16, bool)> = done.requests.iter().map(|q| (q.method.as_str(), q.path.as_str(), q.status, q.main_status, q.exercised)).collect();
+    assert_eq!(
+        got,
+        vec![("GET", "/api/orders", 200, 200, true), ("GET", "/api/admin", 403, 403, false), ("POST", "/api/orders", 500, 200, true)],
+        "its GETs, then its own writes, oldest first, compared signed in; one both sides refuse is not exercised, never the same ({:?})",
+        done.sign_in
+    );
+    // Each side's run signed in once, with its own preview's variable, and its requests carried
+    // that run's own session (the fake answers 401 to any other); the record only says so.
+    let run = format!("web@replay-{}", p.id.trim_start_matches("pv_"));
+    let body = r#"{"email":"qa@example.com","password":"hunter2"}"#.to_string();
+    let mut sign_ins = e.apps.sign_ins.lock().clone();
+    sign_ins.sort();
+    let mut both = vec![(p.id.clone(), run.clone(), body.clone()), (main.id.clone(), run.clone(), body)];
+    both.sort();
+    assert_eq!(sign_ins, both);
+    assert_eq!(done.sign_in, Some(roll_previews::ReplaySignIn { signed_in: true, why: None }));
+    assert!(done.requests.iter().all(|q| q.signed_in));
+    let said = format!("{} {:?}", serde_json::to_string(&done).unwrap(), e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).collect::<Vec<_>>());
+    assert!(!said.contains("session-of-") && !said.contains("hunter2"), "neither the session nor what made it is kept: {said}");
     assert!(!e.apps.started.lock().iter().any(|(_, s, _, _)| s == "web"), "nothing asked of the services as they serve");
     // Each preview's own code took them, on a copy of its own data: never a branch it serves from.
-    let run = format!("web@replay-{}", p.id.trim_start_matches("pv_"));
     let sent = e.apps.sent.lock().clone();
     assert!(sent.contains(&(p.id.clone(), run.clone(), "POST".into())) && sent.contains(&(main.id.clone(), run.clone(), "POST".into())), "{sent:?}");
     assert!(!sent.iter().any(|(_, _, method)| method == "DELETE"), "what main's preview's visitors sent never reaches the change's code: {sent:?}");

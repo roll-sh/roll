@@ -1938,12 +1938,15 @@ function Replay({ preview: p }: { preview: Preview }) {
   const [error, setError] = useState<string | null>(null);
   const r = p.replay;
   const differs = (r?.requests ?? []).filter((q) => q.status !== q.main_status || q.removed.length > 0);
+  // Both sides refused it (401 or 403): not exercised, never "as main's did".
+  const refused = (r?.requests ?? []).filter((q) => q.exercised === false).length;
+  const ran = (r?.requests.length ?? 0) - refused;
   const said = (s: number) => (s === 0 ? "no answer" : String(s));
   return (
     <div className="mb-3 flex flex-col gap-1.5 rounded-lg border border-line-2 bg-canvas px-2.5 py-2 text-[11.5px]">
       <div className="flex items-center gap-2">
         <span className="min-w-0 flex-1 text-muted">
-          {!r ? "Replay its recent requests against main's preview." : r.ok === null ? "Replaying against main's preview…" : r.error ? `Couldn't replay: ${r.error}` : differs.length ? `${differs.length} of ${r.requests.length} answered differently from main's` : `All ${r.requests.length} answered as main's did`}
+          {!r ? "Replay its recent requests against main's preview." : r.ok === null ? "Replaying against main's preview…" : r.error ? `Couldn't replay: ${r.error}` : differs.length ? `${differs.length} of ${r.requests.length} answered differently from main's` : ran === 0 ? "Nothing was exercised: both sides refused every request" : `All ${ran} exercised answered as main's did`}
         </span>
         <button
           type="button"
@@ -1969,6 +1972,8 @@ function Replay({ preview: p }: { preview: Preview }) {
           {q.method && q.method !== "GET" ? `${q.method} ` : ""}{q.path} {said(q.status)} (main {said(q.main_status)}){q.removed.length ? ` · lost ${q.removed.slice(0, 4).join(", ")}` : ""}
         </p>
       ))}
+      {r && r.ok !== null && refused > 0 && <p className="text-muted">{refused} not exercised: 401 or 403 on both sides.</p>}
+      {r?.sign_in && <p className="text-muted">{r.sign_in.signed_in ? "Both runs signed in first." : `Replayed signed out: ${r.sign_in.why ?? "its sign-in said nothing"}`}</p>}
       {r?.copies_error && <p className="text-muted">Not on copies of the data (GETs asked as they serve, writes not replayed): {r.copies_error}</p>}
       {error && <p className="text-danger">{error}</p>}
     </div>

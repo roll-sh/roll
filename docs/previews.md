@@ -2317,7 +2317,7 @@ previews in it), the operator and admins see every project.
 | `GET /v1/previews/{id}/routes?minutes=` | | `{ minutes, main, routes: [{ name, count, p50_ms, p95_ms, main_p50_ms, main_count, slower, repeated?, grew?, budget_ms, over_budget }] }`: each route's time from its traces (a trace's root span's name, as an SDK names a request by its route), against the same route on main's preview (the repo's default branch's, else the project's baseline; `main` its id), the slower ones first: `slower` with at least 5 traces on both sides and a p50 half again main's and 100 ms more. Names masked |
 | `PUT /v1/previews/{id}/files?service=&path=` | a tar, at most 100 MiB | `{ service, path }`: its files written under the directory `path`, said in the activity. Admin |
 | `GET /v1/previews/{id}/requests` | | `{requests: [{at, service, method, path, status, ms, trace?}]}`: its latest 200 requests through roll's runtime, newest first (Vercel's request log): never the query, which can carry a token, and the path masked as its logs are (a path is its code's to choose); `ms` until the answer's headers; `trace` where the project keeps traces (the one its `traceparent` named, or the one roll's proxy started for it). Kept in memory on the preview's holder (runs there) and gone with its last service; a roll apps instance's requests are roll apps' own. The sheet's Requests tab, errors at a glance; `roll preview requests <id> [--errors]` |
-| `POST /v1/previews/{id}/replay` | | 202 `{head, by, at, ok: null, requests: []}`: its recent GETs (its own and main's preview's request logs, newest first, each once, 40 at most, never roll's `/__roll/` paths) asked of it and of main's preview again, in the background, on fresh copies of both previews' data where both run on roll's runtime, and with the project's `replay_writes` the writes the change's preview kept (oldest first, 20 at most; never main's preview's) there too (see "Replaying on copies"); `replay` on the preview has them at its head once done (`{…, ok, requests: [{service, method, path, status, main_status, removed, added}], error, copies_error}`: `removed`/`added` a JSON answer's top-level fields main's has and its hasn't, or the other way; 0 is no answer; `copies_error` why it couldn't run on copies of both previews' data, so its GETs were asked of them as they serve and kept writes weren't replayed, null when it ran on copies); 409 for a fork's preview, or one already replaying; 400 for a branch's (`roll preview replay <id>`, the Requests tab's Replay) |
+| `POST /v1/previews/{id}/replay` | | 202 `{head, by, at, ok: null, requests: []}`: its recent GETs (its own and main's preview's request logs, newest first, each once, 40 at most, never roll's `/__roll/` paths) asked of it and of main's preview again, in the background, on fresh copies of both previews' data where both run on roll's runtime, and with the project's `replay_writes` the writes the change's preview kept (oldest first, 20 at most; never main's preview's) there too (see "Replaying on copies"); with the project's `replay_login` each side's run on its copy signs in first, once, and that service's requests carry the session it made; `replay` on the preview has them at its head once done (`{…, ok, requests: [{service, method, path, status, main_status, removed, added, signed_in, exercised}], error, copies_error, sign_in}`: `removed`/`added` a JSON answer's top-level fields main's has and its hasn't, or the other way; 0 is no answer; `signed_in` it carried the session on both sides; `exercised` false when both sides refused it (401 or 403): not run, so never "the same", and `ok` is false when nothing was exercised; `copies_error` why it couldn't run on copies of both previews' data, so its GETs were asked of them as they serve and kept writes weren't replayed, null when it ran on copies; `sign_in` `{signed_in, why}`, null when the project has no sign-in, and never the session); 409 for a fork's preview, or one already replaying; 400 for a branch's (`roll preview replay <id>`, the Requests tab's Replay) |
 | `GET /v1/previews/{id}/metrics` | | `{services: [{service, cpu, memory_bytes, memory_mb}]}`: what its running services use right now (Render's and Railway's metrics): cores of CPU and resident memory, against the memory each runs with. It comes from `docker stats` for roll's runtime. For roll apps' instances it's their last finished minute (`…/environments/pv-…/metrics`), with memory per instance. A sleeping service isn't listed. 404 for no such preview. It runs on the preview's holder, and is read again at most every 10 s, however many sheets ask. The sheet shows it on each running service, read every 15 s while it's open |
 | `GET /v1/previews/{id}/errors?minutes=` | | `{minutes, groups: [{service, fingerprint, kind, title, count, first_seen, last_seen, sample, trace?}]}`: its services' errors in the last `minutes` (5–1,440, 60 by default, rounded up to a 15-minute step), grouped as roll apps groups an environment's (Sentry's issues and Vercel's runtime logs, from the output alone; docs/apps/http-api.md): a stack trace (Python, JVM, Node, Go) joined from its lines, or an error line, by what it is (its type and first frames with numbers and ids taken out). `fingerprint` names a group (keyed under a random key per process, so it says nothing of the error and changes on a restart); `kind` is `python`, `java`, `node`, `go` or `line`; `sample` is the newest one whole (8 KiB at most); newest first; `trace` the kept trace its sample names, if any. Title and sample are masked as its logs are, a value a cut split included (its start at a line's end is `***` too): its code can print its secrets. Its values are read (an audited read) only when there's an error. A roll apps service's are roll apps' own (`…/environments/pv-…/errors`, its 50 most frequent); a `roll.toml` service's are read from its container's last 2,000 lines in the span (`docker logs --timestamps --since`, at most 4 MiB a stream for at most 10 s), masked before they're grouped, its newest 50. A runtime that doesn't stamp lines gives none (its tail's old crash would read as new). 404 for no such preview. It runs on the preview's holder and is read again at most every 10 s for a span, however many ask. The sheet's Errors tab |
 | `GET /v1/previews/{id}/errors/count?minutes=` | | `{minutes, count}`: how many errors those groups hold. Nothing in them leaves, so nothing is masked and no values are read. Kept as long. A row of the Previews tab shows the last hour's once it's on screen, three rows at a time |
@@ -2375,7 +2375,7 @@ type Preview = {
   release?: { head: string; ms: number; before_ms: number | null; locks?: { table: string; mode: string; ms: number }[] } | null;
   rehearsal?: { head: string; by: string; at: number; ok: boolean | null; ms: number | null; error: string | null } | null; // its release on today's data (POST …/rehearse)
   main_on_change?: { head: string; at: number; ms: number; pages: { service: string; path: string; status: number; main_status: number }[]; error: string | null } | null; // main's code on a copy of this head's migrated data (0: no answer)
-  replay?: { head: string; by: string; at: number; ok: boolean | null; requests: { service: string; method: string; path: string; status: number; main_status: number; removed: string[]; added: string[] }[]; error: string | null; copies_error?: string | null } | null; // its recent GETs (and, with replay_writes, its kept writes) replayed against main's preview, on copies of both previews' data where it can, at its head
+  replay?: { head: string; by: string; at: number; ok: boolean | null; requests: { service: string; method: string; path: string; status: number; main_status: number; removed: string[]; added: string[]; signed_in: boolean; exercised: boolean }[]; error: string | null; copies_error?: string | null; sign_in?: { signed_in: boolean; why: string | null } | null } | null; // its recent GETs (and, with replay_writes, its kept writes) replayed against main's preview, on copies of both previews' data where it can, at its head; signed in first with replay_login (sign_in: whether, and why not; never the session); exercised false: both sides refused it (401 or 403)
   masked_by_default?: { resource: string; column: string; why: string }[]; // columns masked as they look like people's data and no rule names them
   reaches?: "open" | "roll";
   visual_change?: { since: string; percent: number; phone_percent?: number | null } | null;
@@ -2448,6 +2448,7 @@ type Settings = {
   seed: Job | null;                   // once on fresh data
   release: Job | null;                // at each new head, before services deploy (migrations)
   replay_writes?: boolean;            // trusted changes' previews' writes (POST, PUT, PATCH, DELETE) kept with their bodies on roll's runtime, sealed (64 KiB each, 20 and 256 KiB a preview), so …/replay replays them on fresh copies of both previews' data (false)
+  replay_login?: { service?: string; method?: "POST" | "PUT" | "PATCH"; path: string; body: object; bearer?: string } | null; // the request a replay signs in with first, once on each side's run on its copy: a JSON body (4 KiB at most) whose strings may be $NAME, a variable of the preview's own environment; service's requests (unset: the first's) then carry the answer's cookies and its Authorization header, or with bearer that top-level field of its JSON answer as a bearer token (null: replays are signed out; github.login's browser steps aren't taken); a patch replaces it whole
   rehearse_when_queued?: boolean;      // when a change is queued to land, its release rehearsed on today's data by roll (false)
   release_checks?: "off" | "check" | "required"; // check: its release rehearsed on today's data at every head; required: also keeps it from landing until, at its head, that passed and main's code didn't break on its migrated data (needs release; "off")
   teardown: Job | null;               // once when the preview goes, before its services and branches
@@ -2507,7 +2508,8 @@ type Settings = {
     fork's, never main's or a branch's preview's, never an earlier push's or a replay's own
     `web@…`) with its body, by its method, path (never the query), content type and body: never
     its other headers (a visitor's cookies and `Authorization` are their credentials, so a
-    replayed write is signed out on both sides alike). Bounded: a body above 64 KiB (or without a
+    replayed write never carries a visitor's: it's signed out on both sides alike, or with
+    `replay_login` signed in as the project's own test user, below). Bounded: a body above 64 KiB (or without a
     `Content-Length`) isn't kept; a preview keeps its 20 latest, 256 KiB in all, the oldest going
     first. Sealed at rest with the store's sealer (`ROLL_SECRET_KEY`, bound to its preview and
     row; with no key nothing is kept), and gone with the preview. Turning `replay_writes` off
@@ -2543,8 +2545,49 @@ type Settings = {
     fields). Then the runs stop and the copies are deleted (`Brancher::delete_snapshot`, never
     `delete`), whatever happened, also when the 3 minutes run out; a copy a crash left behind is
     cleared by its name before the next replay makes it again.
-  - **Said.** On the same `replay` record (`method` on each request; `copies_error` when it
-    couldn't run on copies), in the activity, the Requests tab and `roll preview replay`. Nothing is posted on the pull request. Only a trusted change's preview: a fork's
+  - **Signed in** (Speedscale's token transforms, Signadot's SmartTests run as a test user).
+    Replayed requests carry none of a visitor's headers, so an app's signed-in routes answer 401
+    on both sides, which exercises nothing. With the project's `replay_login` each side's run
+    signs in first, once: `method` (`POST`) `path` with the JSON `body`, sent to that side's
+    `<service>@replay-…` on its copy. A string in the body may be `$NAME`, read from that
+    preview's own environment as `github.login`'s are (its secrets without dynamic credentials,
+    then the project's and its own variables; the change's run gets the change's preview's, main's
+    run main's preview's, never the other's) and masked as they are. The session is what the
+    answer (a 2xx or 3xx) holds: its cookies (`Set-Cookie`, at most 20, 4 KiB each; never one it
+    clears, never roll's own `roll_…` and `__roll…`), and its `Authorization` header when it
+    answers one (devise-jwt's way) or, with `bearer`, that top-level field of its JSON answer as
+    `Authorization: Bearer`. The GETs and writes of `service` (unset: the first, as
+    `github.login`'s page is) then carry it, each run its own; another service's go signed out (a
+    cookie is its host's).
+    - **A request, not `github.login`'s browser steps.** The session has to be made on each
+      side's run: an app that keeps sessions in its database keeps them in the copy, which is
+      made for the replay and deleted after it, so one made anywhere else isn't there (and one
+      kept from a screenshot run would be a stored credential). Browser steps would so need a
+      browser container on each run at every replay (two Chromium starts inside its 3 minutes,
+      each joined to a run that takes no traffic), would hand the browser's cookie jar back over
+      the container's output (which carries only what's shown today), and would still miss a
+      token an app keeps in `localStorage`. One request goes the way a replayed write goes (the
+      runtime's own proxy, in process), finds a bearer token as well as a cookie, and costs a
+      request. So a project whose `github.login` is browser steps sets `replay_login` too; with
+      only `github.login`, `sign_in` says that, and the replay runs signed out.
+    - **Both sides or neither.** A side that didn't sign in (its sign-in answered 401, a `$NAME`
+      its preview has no variable for, an answer with no cookie or token) leaves both signed out,
+      and `sign_in.why` says which and how (its method, path and status: never its body). One
+      side signed in against the other signed out would differ on every request.
+    - **Only on copies.** A sign-in writes a session into the data it's sent to, and what it
+      answers would open the preview itself: it's never sent to a preview as it serves (the
+      runtime refuses a sign-in, or a session, for anything but a `@replay-` run), so a replay
+      that couldn't run on copies is signed out, and says so. Never a fork's preview's: a replay
+      refuses one, and the body is made only for a trusted preview.
+    - **Never kept.** The session lives in the replay's task while it runs: not in the store,
+      the activity, a log or the record, which holds `sign_in: {signed_in, why}` and each
+      request's `signed_in` only. A sign-in isn't a kept write (a `web@replay-…` run's never
+      are), and its run and copy go when the replay ends.
+    - **Not exercised.** A request both sides refuse (401 or 403 on each) ran neither side's
+      code: `exercised` is false, it's counted as "not exercised" and never as the same, and a
+      replay that exercised nothing isn't `ok`.
+  - **Said.** On the same `replay` record (`method`, `signed_in` and `exercised` on each request;
+    `copies_error` when it couldn't run on copies; `sign_in`), in the activity, the Requests tab and `roll preview replay`. Nothing is posted on the pull request. Only a trusted change's preview: a fork's
     preview is refused, so a fork's code never takes a write.
   - **Not yet.** roll apps services: their requests are served by roll apps' proxy, which neither
     keeps bodies nor takes a write from roll previews, and their builds aren't run on copies for
@@ -3424,8 +3467,9 @@ Its cheaper fixed-notes pass followed: a note's work item is read when roll code
 finished, and all of them in one batched sweep every three minutes, where every 15 s pass made
 about five queries for each unresolved note (#1393, #1279's).
 
-1. **Replays that sign in**: a replayed request carries no cookie or `Authorization`, so it's
-   signed out on both sides alike.
+1. **Replays that sign in**, in review in its own pull request: with the project's
+   `replay_login` each side's run signs in first and its requests carry that session; a request
+   both sides refuse is "not exercised" ("Replaying on copies", Signed in).
 2. **A note linked to its server-side requests** (Jam's backend logs, Sentry's session context),
    in review in its own pull request: a note carries its reviewer's own requests through roll in
    the 2 minutes before it (at most 50: method, path, status, ms, and its trace where the project

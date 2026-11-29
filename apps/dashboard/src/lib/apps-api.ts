@@ -4,7 +4,7 @@
  */
 
 import { operatorHeaders, withSession } from "./code-token";
-import { apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
+import { ApiError, apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
 import { followScreen, streamSse, type ScreenHandlers } from "./sse";
 
 // ── shapes (docs/apps/http-api.md) ──
@@ -1846,6 +1846,38 @@ const svc = (id: string) => `/v1/apps/services/${enc(id)}`;
 const env = (id: string, e: string) => `${svc(id)}/environments/${enc(e)}`;
 const dep = (id: string, e: string, d: string) => `${env(id, e)}/deploys/${enc(d)}`;
 
+/** Why roll apps refused, where a page acts on it (docs/apps/http-api.md, "Error codes": the
+ *  same list, and apps-control's `Code`). A refusal with none says all it has in its status. */
+export const APPS_ERROR_CODES = [
+  "frozen",
+  "held",
+  "needs_approval",
+  "paused",
+  "spend_limit",
+  "not_deployed",
+  "image_gone",
+  "stale",
+  "name_taken",
+  "domain_held",
+  "dns_conflict",
+  "move_blocked",
+  "secrets_switch",
+  "already_offered",
+  "limit_reached",
+  "idempotency_key_reused",
+] as const;
+export type AppsErrorCode = (typeof APPS_ERROR_CODES)[number];
+
+/** Whether `e` is roll apps' refusal for that reason: its `code`, never its words. */
+export function refused(e: unknown, code: AppsErrorCode): boolean {
+  return e instanceof ApiError && e.code === code;
+}
+
+/** A call made with `fetch` here (a body that isn't JSON) refuses as `call` does. */
+function refusal(res: Response, data: { error?: string; code?: unknown } | null): ApiError {
+  return new ApiError(data?.error ?? `${res.status} ${res.statusText}`.trim(), res.status, typeof data?.code === "string" ? data.code : undefined);
+}
+
 function qs(q: Record<string, string | number | boolean | undefined>) {
   const p = Object.entries(q).filter(([, v]) => v !== undefined && v !== false);
   return p.length ? `?${p.map(([k, v]) => `${k}=${enc(v === true ? "1" : String(v))}`).join("&")}` : "";
@@ -2059,7 +2091,7 @@ export const appsApi = {
     const res = await fetch(`${ROLL_API}${env(id, e)}/logs${qs({ ...q, http: q.http || undefined, tail: q.tail ?? 500 })}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
     onApiStatus(res.status);
     const data = await res.json().catch(() => null);
-    if (!res.ok) throw new Error(data?.error ?? `${res.status} ${res.statusText}`.trim());
+    if (!res.ok) throw refusal(res, data);
     return { lines: data as LogLine[], truncated: res.headers.get("x-roll-search-truncated") === "1" };
   },
   /** What's at `path` (absolute) in a running instance, as a tar (`GET …/files`, admin); the instance answering is `X-Roll-Instance`. */
@@ -2068,7 +2100,7 @@ export const appsApi = {
     onApiStatus(res.status);
     if (!res.ok) {
       const data = await res.json().catch(() => null);
-      throw new Error(data?.error ?? `${res.status} ${res.statusText}`.trim());
+      throw refusal(res, data);
     }
     return { tar: await res.blob(), instance: res.headers.get("x-roll-instance") };
   },
@@ -2078,7 +2110,7 @@ export const appsApi = {
     onApiStatus(res.status);
     if (!res.ok) {
       const data = await res.json().catch(() => null);
-      throw new Error(data?.error ?? `${res.status} ${res.statusText}`.trim());
+      throw refusal(res, data);
     }
     return res.blob();
   },
@@ -2087,7 +2119,7 @@ export const appsApi = {
     const res = await fetch(`${ROLL_API}${env(id, e)}/files${qs({ path, instance })}`, withSession({ method: "PUT", headers: { ...apiHeaders(), "content-type": "application/x-tar" }, body: tar }));
     onApiStatus(res.status);
     const data = await res.json().catch(() => null);
-    if (!res.ok) throw new Error(data?.error ?? `${res.status} ${res.statusText}`.trim());
+    if (!res.ok) throw refusal(res, data);
     return data as { instance: string; path: string };
   },
   /** Drops kept answers (`POST …/cache/purge`): some paths (a trailing `*` a prefix), some tags, or (neither) all of them. */
@@ -2099,7 +2131,7 @@ export const appsApi = {
     const res = await fetch(`${ROLL_API}${env(id, e)}/deploys`, withSession({ method: "POST", headers, body }));
     onApiStatus(res.status);
     const data = await res.json().catch(() => null);
-    if (!res.ok) throw new Error(data?.error ?? `${res.status} ${res.statusText}`.trim());
+    if (!res.ok) throw refusal(res, data);
     return data as Deployment;
   },
   metrics: (id: string, e: string, minutes = 60) => call<Metrics>("GET", `${env(id, e)}/metrics${qs({ minutes })}`),

@@ -1304,6 +1304,14 @@ impl Runtime {
     /// `method` `path` (with `body`) to the service through its proxy, as roll reads a page: its
     /// status, the headers worth seeing, and its body up to [`crate::ports::FETCH_MAX`].
     async fn ask(self: &Arc<Self>, preview: &str, service: &str, method: axum::http::Method, path: &str, content_type: Option<&str>, body: Vec<u8>) -> anyhow::Result<crate::ports::Fetched> {
+        Ok(read_answer(self.asked(preview, service, crate::ports::Ask { method: method.as_str(), path, content_type, body, session: None }).await?).await)
+    }
+
+    /// [`Self::ask`]'s request sent, with its session (a replay's sign-in's, only ever to a
+    /// replay's run on a copy): the service's answer.
+    async fn asked(self: &Arc<Self>, preview: &str, service: &str, ask: crate::ports::Ask<'_>) -> anyhow::Result<Response> {
+        let crate::ports::Ask { method, path, content_type, body, session } = ask;
+        let method = axum::http::Method::from_bytes(method.as_bytes())?;
         let host = self.store.service_host(preview, service)?.ok_or_else(|| anyhow::anyhow!("no service {service}"))?;
         let mut req = Request::builder()
             .method(method)
@@ -1314,24 +1322,19 @@ impl Runtime {
         if let Some(t) = content_type {
             req = req.header(header::CONTENT_TYPE, t);
         }
-        let resp = self.proxy(preview, service, req.body(Body::from(body))?, false).await;
-        let status = resp.status().as_u16();
-        const SHOWN: [&str; 4] = ["content-type", "location", "cache-control", "content-length"];
-        let headers = SHOWN.iter().filter_map(|h| resp.headers().get(*h).and_then(|v| v.to_str().ok()).map(|v| (h.to_string(), v.chars().take(500).collect()))).collect();
-        let mut body = Vec::new();
-        let mut truncated = false;
-        let mut stream = resp.into_body().into_data_stream();
-        while let Some(chunk) = stream.next().await {
-            let Ok(chunk) = chunk else { break };
-            let room = crate::ports::FETCH_MAX - body.len();
-            if chunk.len() > room {
-                body.extend_from_slice(&chunk[..room]);
-                truncated = true;
-                break;
+        if let Some(s) = session {
+            anyhow::ensure!(replay_run(service), "a replay's session only goes to its own run on a copy");
+            // A header its app's answer can't be sent back as fails the request: never sent on.
+            if let Some(c) = &s.cookie {
+                req = req.header(header::COOKIE, HeaderValue::from_str(c).map_err(|_| anyhow::anyhow!("the sign-in's cookie isn't a header's value"))?);
             }
-            body.extend_from_slice(&chunk);
+            if let Some(a) = &s.authorization {
+                let mut a = HeaderValue::from_str(a).map_err(|_| anyhow::anyhow!("the sign-in's Authorization isn't a header's value"))?;
+                a.set_sensitive(true);
+                req = req.header(header::AUTHORIZATION, a);
+            }
         }
-        Ok(crate::ports::Fetched { status, headers, body, truncated })
+        Ok(self.proxy(preview, service, req.body(Body::from(body))?, false).await)
     }
 
     async fn proxy_to(self: &Arc<Self>, preview: &str, service: &str, mut req: Request, feedback: bool) -> Response {
@@ -2210,10 +2213,22 @@ impl Apps for Runtime {
         Ok(Some(me.ask(preview, service, if head { axum::http::Method::HEAD } else { axum::http::Method::GET }, path, None, Vec::new()).await?))
     }
 
-    async fn send(&self, preview: &str, service: &str, method: &str, path: &str, content_type: Option<&str>, body: Vec<u8>) -> anyhow::Result<Option<crate::ports::Fetched>> {
+    async fn send(&self, preview: &str, service: &str, ask: crate::ports::Ask<'_>) -> anyhow::Result<Option<crate::ports::Fetched>> {
         let me = self.me.upgrade().ok_or_else(|| anyhow::anyhow!("the preview runtime is stopping"))?;
-        let method = axum::http::Method::from_bytes(method.as_bytes())?;
-        Ok(Some(me.ask(preview, service, method, path, content_type, body).await?))
+        Ok(Some(read_answer(me.asked(preview, service, ask).await?).await))
+    }
+
+    async fn sign_in(&self, preview: &str, service: &str, method: &str, path: &str, body: Vec<u8>) -> anyhow::Result<Option<crate::ports::SignInAnswer>> {
+        use crate::ports::{SIGN_IN_COOKIES, SIGN_IN_HEADER_MAX};
+        let me = self.me.upgrade().ok_or_else(|| anyhow::anyhow!("the preview runtime is stopping"))?;
+        // A sign-in writes a session into the data it's sent to: a copy's only.
+        anyhow::ensure!(replay_run(service), "a replay signs in only on its own run on a copy");
+        let resp = me.asked(preview, service, crate::ports::Ask { method, path, content_type: Some("application/json"), body, session: None }).await?;
+        let text = |v: &HeaderValue| v.to_str().ok().filter(|s| s.len() <= SIGN_IN_HEADER_MAX).map(str::to_string);
+        let set_cookies = resp.headers().get_all(header::SET_COOKIE).iter().filter_map(text).take(SIGN_IN_COOKIES).collect();
+        let authorization = resp.headers().get(header::AUTHORIZATION).and_then(text);
+        let read = read_answer(resp).await;
+        Ok(Some(crate::ports::SignInAnswer { status: read.status, set_cookies, authorization, body: if read.truncated { Vec::new() } else { read.body } }))
     }
 
     fn swap(&self, preview: &str, service: &str, to: Option<crate::ports::Laptop>) {
@@ -3338,6 +3353,33 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
     resp
+}
+
+/// Whether `service` is a replay's run on a copy of its preview's data (`<name>@replay-…`).
+fn replay_run(service: &str) -> bool {
+    service.split_once('@').is_some_and(|(_, tag)| tag.starts_with("replay-"))
+}
+
+/// A service's answer as roll reads a page: its status, the headers worth seeing, and its body
+/// up to [`crate::ports::FETCH_MAX`].
+async fn read_answer(resp: Response) -> crate::ports::Fetched {
+    let status = resp.status().as_u16();
+    const SHOWN: [&str; 4] = ["content-type", "location", "cache-control", "content-length"];
+    let headers = SHOWN.iter().filter_map(|h| resp.headers().get(*h).and_then(|v| v.to_str().ok()).map(|v| (h.to_string(), v.chars().take(500).collect()))).collect();
+    let mut body = Vec::new();
+    let mut truncated = false;
+    let mut stream = resp.into_body().into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else { break };
+        let room = crate::ports::FETCH_MAX - body.len();
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            truncated = true;
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    crate::ports::Fetched { status, headers, body, truncated }
 }
 
 /// The app's sign-in a screenshot run's browsers take first (`github.login`, a trusted preview's,
