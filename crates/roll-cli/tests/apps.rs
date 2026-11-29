@@ -125,13 +125,14 @@ async fn variables_and_an_environment_through_the_cli() {
     t.ok(&["env", "-s", "web", "-p", "acme", "-e", "staging"]).await;
     t.ok(&["vars", "-s", "web", "-p", "acme", "-e", "staging", "--from-file", "back.env"]).await;
     let staging = t.ok(&["vars", "-s", "web", "-p", "acme", "-e", "staging", "--reveal"]).await;
-    let pem_line = staging.lines().find(|l| l.starts_with("PEM=")).unwrap_or_else(|| panic!("{staging}"));
-    assert_eq!(pem_line, revealed.lines().find(|l| l.starts_with("PEM=")).unwrap(), "read back exactly");
+    // In single quotes, its line breaks as they are (docs/secrets.md, "Quoting").
+    let pem_lines = &format!("PEM='{pem}'\n")[..];
+    assert!(revealed.contains(pem_lines) && staging.contains(pem_lines), "read back exactly: {revealed}\n{staging}");
     // Pulled into a file here (`vercel env pull`): only this user's, the sealed ones named.
     let (code, _, err) = t.run(&["vars", "-s", "web", "-p", "acme", "--pull", "pulled.env"]).await;
     assert_eq!(code, Some(0), "{err}");
     let pulled = std::fs::read_to_string(t.work.path().join("pulled.env")).unwrap();
-    assert!(pulled.contains(pem_line) && !pulled.contains("sk-live-123") && pulled.contains("sealed, not here: API_KEY") && err.contains("API_KEY"), "{pulled}");
+    assert!(pulled.contains(pem_lines) && !pulled.contains("sk-live-123") && pulled.contains("sealed, not here: API_KEY") && err.contains("API_KEY"), "{pulled}");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -410,7 +411,7 @@ async fn a_running_heroku_app_is_imported_through_its_api() {
     // and read back by `--from-file`'s rules (quotes, a line break).
     let env = std::fs::read_to_string(work.path().join("old.env")).unwrap();
     let lines: Vec<&str> = env.lines().filter(|l| !l.starts_with('#')).collect();
-    assert_eq!(lines, [r#"MOTD="it's \"here\"\nnow""#, "RAILS_ENV=production", "SECRET_KEY_BASE=skb-789"], "{env}");
+    assert_eq!(lines, [r#"MOTD="it's \"here\""#, r#"now""#, "RAILS_ENV=production", "SECRET_KEY_BASE=skb-789"], "{env}");
     assert!(!env.contains("dbpass-123") && !env.contains("pt-456"), "{env}");
     #[cfg(unix)]
     {
