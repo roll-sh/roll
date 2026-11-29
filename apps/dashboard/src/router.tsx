@@ -1,4 +1,5 @@
 import { createRouter } from "@tanstack/react-router";
+import { RouteError } from "./components/error-page";
 import { NotFound } from "./components/not-found";
 import { parseSearch, stringifySearch } from "./lib/search";
 import { installStaleBuildReload, isStaleChunkError, reloadForNewBuild } from "./lib/stale-build";
@@ -10,6 +11,7 @@ export function getRouter() {
     routeTree,
     parseSearch,
     stringifySearch,
+    defaultErrorComponent: RouteError,
     defaultNotFoundComponent: NotFound,
     defaultPreload: "intent",
     scrollRestoration: true,
