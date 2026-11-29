@@ -289,14 +289,14 @@ async fn list(AxState(e): S, axum::Extension(visible): axum::Extension<Visible>,
     blocking(e, move |e| {
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
-            let notes = open.get(&r.id).map(|n| crate::notes::NoteCount::of(n));
-            match (with_notes, notes) {
+            let count = open.get(&r.id).map(|n| crate::notes::NoteCount::of(n));
+            match (with_notes, count) {
                 (Some(_), None) => continue,
                 (Some(true), Some(n)) if n.unanswered == 0 => continue,
                 _ => {}
             }
             let mut p = e.store.view(r)?.light();
-            p.notes = notes;
+            p.note_count = count;
             out.push(p);
         }
         Ok(out)

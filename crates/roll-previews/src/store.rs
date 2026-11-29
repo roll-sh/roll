@@ -4618,7 +4618,7 @@ impl Store {
             regressions_accepted,
             regressions_compared,
             intercepted,
-            notes: None,
+            note_count: None,
             timeline,
             page_speed,
             page_health,
