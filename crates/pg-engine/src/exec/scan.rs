@@ -2028,7 +2028,6 @@ fn probe_keys(s: &ScanPlan, stages: &[Arc<super::pipe::Stage>], ctx: &ExecCtx) -
         || !t.has_rowid()
         || predicate_locked(t, ctx)
         || !super::sizing::is_estimated(t.oid, &ctx.sess.db)
-        || ctx.sess.db.store.colblocks()
     {
         return Ok(None);
     }

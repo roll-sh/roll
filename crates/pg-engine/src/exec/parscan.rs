@@ -170,7 +170,8 @@ pub struct Decode {
 /// Whether a scan's chunks would use the keys of its probe's candidates (`Decode::keyed`):
 /// its first stage probes an integer column, its filter has a batch kernel that raises no
 /// error for any row (a row of another key is dropped unchecked, as the probe's misses are:
-/// `split_need`), and its rows aren't left unmade (storage format 5 decodes from its blocks).
+/// `split_need`). (Rows of column blocks, storage format 5, are found by their keys as any
+/// others, then decoded from their blocks: `decode_lazy_split`.)
 pub fn keyed_fits(d: &Decode) -> bool {
     if !vectors() {
         return false;
@@ -1269,9 +1270,9 @@ impl<'a> Pre<'a> {
     /// copied from the blocks (`cols::decode_cols_lazy`). (Its own function: `decode`
     /// compiles as before format 5.)
     #[inline(never)]
-    fn decode_lazy(&mut self, lazy: &LazyRows, rows: std::ops::Range<usize>) {
+    fn decode_lazy(&mut self, b: &RowBatch, lazy: &LazyRows, rows: std::ops::Range<usize>) {
         use super::vector::Tri;
-        if self.split.is_some() && self.decode_lazy_split(lazy, rows.clone()) {
+        if self.split.is_some() && self.decode_lazy_split(b, lazy, rows.clone()) {
             return;
         }
         let n = rows.len();
@@ -1298,13 +1299,18 @@ impl<'a> Pre<'a> {
     /// `decode_split` of rows of column blocks (`decode_lazy`): the columns up to the probe's
     /// copied from the blocks, then the others for the rows whose key may have a candidate (or
     /// that the batch can't tell) alone (`decode_cols_lazy_only`), which go to the filter and
-    /// on; the others are false (`DROP`), never made. False: nothing done.
+    /// on; the others are false (`DROP`), never made. With the probe's keys' rows (`keyed`),
+    /// the rows that go on are those, found by the batch's keys (`keyed_whole`), and nothing
+    /// of the others is read. False: nothing done.
     #[inline(never)]
-    fn decode_lazy_split(&mut self, lazy: &LazyRows, rows: std::ops::Range<usize>) -> bool {
-        use super::vector::Tri;
+    fn decode_lazy_split(&mut self, b: &RowBatch, lazy: &LazyRows, rows: std::ops::Range<usize>) -> bool {
         use crate::storage::cols::ColData;
         let (Some(pre), Some(kc), Some(p)) = (self.split.as_deref(), self.plan.probe, self.probe) else { return false };
         let n = rows.len();
+        if self.keyed.is_some() {
+            self.keyed_whole(b, rows.clone());
+            return self.decode_lazy_whole(lazy, rows);
+        }
         if crate::storage::cols::decode_cols_lazy(lazy, rows.clone(), pre, self.types, &self.missing, &mut self.cols).is_err() {
             return false;
         }
@@ -1338,6 +1344,14 @@ impl<'a> Pre<'a> {
                 self.split = None;
             }
         }
+        self.decode_lazy_whole(lazy, rows)
+    }
+
+    /// `decode_lazy_split`'s second step: the columns of the rows that go on (`whole`) alone,
+    /// from their blocks, then the filter over them; the others false (`DROP`).
+    fn decode_lazy_whole(&mut self, lazy: &LazyRows, rows: std::ops::Range<usize>) -> bool {
+        use super::vector::Tri;
+        let n = rows.len();
         // (The other columns of the rows that go on alone.)
         self.odd.fill(false);
         match crate::storage::cols::decode_cols_lazy_only(lazy, rows, &self.whole, &self.plan.need, self.types, &self.missing, &mut self.cols) {
@@ -1445,7 +1459,7 @@ impl<'a> Pre<'a> {
     /// What each row of `rows` comes to (`fate`), into `skip` (`Reader::next_row_with`).
     fn mark(&mut self, b: &RowBatch, lazy: Option<&LazyRows>, rows: std::ops::Range<usize>, skip: &mut Vec<u8>) {
         match lazy {
-            Some(l) if !l.is_empty() => self.decode_lazy(l, rows.clone()),
+            Some(l) if !l.is_empty() => self.decode_lazy(b, l, rows.clone()),
             _ => self.decode(b, rows.clone()),
         }
         self.fates(skip);
@@ -2725,7 +2739,7 @@ fn partial_chunk<'d>(
             }
             match pre.plan.reads || pre.plan.filter.is_some() {
                 true => match scan.lazy.as_deref() {
-                    Some(l) if !l.is_empty() => pre.decode_lazy(l, run.clone()),
+                    Some(l) if !l.is_empty() => pre.decode_lazy(scan.batch, l, run.clone()),
                     _ => pre.decode(scan.batch, run.clone()),
                 },
                 false => pre.decode_none(run.len()),
