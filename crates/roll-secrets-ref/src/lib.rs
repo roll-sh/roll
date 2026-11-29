@@ -5,7 +5,8 @@
 //! secrets. The name rules it holds references to (`is_slug`, `is_key`, `is_segment`) are roll
 //! secrets' own (`roll_secrets::names` uses them).
 //!
-//! [`dotenv_value`] is here for the same reason: roll-cli writes `.env` files exactly as rolld does.
+//! [`dotenv_value`] and [`parse_dotenv`] are here for the same reason: roll-cli writes and reads
+//! `.env` files exactly as rolld does.
 
 /// An environment slug's longest.
 pub const SLUG_MAX: usize = 32;
@@ -135,6 +136,121 @@ pub fn dotenv_value(v: &str) -> String {
     s
 }
 
+/// One `KEY=value` of a `.env` file, as [`parse_dotenv`] reads it. Its `Debug` never shows the value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DotenvEntry {
+    /// The 1-based line its key is on.
+    pub line: usize,
+    pub key: String,
+    pub value: String,
+    /// The comment on the line before, if any.
+    pub comment: String,
+}
+
+impl std::fmt::Debug for DotenvEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DotenvEntry").field("line", &self.line).field("key", &self.key).finish_non_exhaustive()
+    }
+}
+
+/// A line of a `.env` file [`parse_dotenv`] can't read: its 1-based number and why. Never its
+/// text, which may hold a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DotenvError {
+    pub line: usize,
+    pub why: &'static str,
+}
+
+impl std::fmt::Display for DotenvError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "line {}: {}", self.line, self.why)
+    }
+}
+
+impl std::error::Error for DotenvError {}
+
+/// A `.env` file's entries and bad lines, in the file's order: the one reader of what
+/// [`dotenv_value`] writes (rolld's import and paste, `roll run --env-file`, `roll apps`; the
+/// dashboard's and the VS Code extension's `lib/dotenv.ts` follow it rule for rule).
+/// - `KEY=value`, an optional `export `, `#` comments and blank lines;
+/// - a value in single quotes is literal, line breaks included;
+/// - in double quotes `\\`, `\"`, `\$` and `` \` `` are the character, `\r` a carriage return,
+///   `\n` and `\t` a line break and a tab (which files written before [`dotenv_value`] have), and a
+///   backslash before anything else stays, as in a shell; line breaks are as written;
+/// - only a comment may follow a closing quote;
+/// - any other value is trimmed and ends at ` #`.
+///
+/// A key isn't one when [`is_key`] refuses it. A quote nothing closes is its opening line's error;
+/// the lines after it are still read. A key set twice is two entries.
+pub fn parse_dotenv(text: &str) -> Vec<Result<DotenvEntry, DotenvError>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let (mut out, mut comment, mut i) = (Vec::new(), String::new(), 0);
+    while i < lines.len() {
+        let line = i + 1;
+        // Only the start: a quoted value may end its first line with spaces.
+        let t = lines[i].trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        i += 1;
+        if t.trim_end().is_empty() {
+            comment.clear();
+            continue;
+        }
+        if let Some(c) = t.strip_prefix('#') {
+            comment = c.trim().to_string();
+            continue;
+        }
+        let t = t.strip_prefix("export ").map(str::trim_start).unwrap_or(t);
+        let read = match t.split_once('=') {
+            None => Err("expected KEY=value"),
+            Some((key, _)) if !is_key(key.trim()) => Err("a key is a letter or _ then letters, digits and _, at most 256 characters"),
+            Some((key, rest)) => {
+                let rest = rest.trim_start();
+                let value = match rest.chars().next() {
+                    Some(q @ ('"' | '\'')) => quoted(q, &rest[1..], &lines[i..]).map(|(v, used)| {
+                        i += used;
+                        v
+                    }),
+                    _ => Ok(rest.split(" #").next().unwrap_or_default().trim_end().to_string()),
+                };
+                value.map(|value| DotenvEntry { line, key: key.trim().to_string(), value, comment: std::mem::take(&mut comment) })
+            }
+        };
+        comment.clear();
+        out.push(read.map_err(|why| DotenvError { line, why }));
+    }
+    out
+}
+
+/// A quoted value, from just after its opening quote `q` to its closing one, going on over as many
+/// of `next` (the lines after) as it takes: the value and how many of those lines it used.
+fn quoted(q: char, first: &str, next: &[&str]) -> Result<(String, usize), &'static str> {
+    let (mut out, mut line, mut used) = (String::new(), first, 0);
+    loop {
+        let mut it = line.char_indices();
+        while let Some((at, c)) = it.next() {
+            if c == q {
+                let after = &line[at + 1..];
+                let ends = after.trim().is_empty() || (after.starts_with(char::is_whitespace) && after.trim_start().starts_with('#'));
+                return if ends { Ok((out, used)) } else { Err("only a comment may follow a quoted value") };
+            }
+            if c != '\\' || q == '\'' {
+                out.push(c);
+                continue;
+            }
+            match it.next() {
+                Some((_, e @ ('\\' | '"' | '$' | '`'))) => out.push(e),
+                Some((_, 'n')) => out.push('\n'),
+                Some((_, 'r')) => out.push('\r'),
+                Some((_, 't')) => out.push('\t'),
+                Some((_, e)) => out.extend(['\\', e]),
+                None => out.push('\\'),
+            }
+        }
+        line = next.get(used).ok_or(if q == '"' { "the double quote isn't closed" } else { "the single quote isn't closed" })?;
+        used += 1;
+        out.push('\n');
+    }
+}
+
 /// A value as a shell word (`--format shell`): single quotes, `'` written `'\''`.
 pub fn shell_value(v: &str) -> String {
     format!("'{}'", v.replace('\'', "'\\''"))
@@ -143,6 +259,38 @@ pub fn shell_value(v: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every value in the writers' table (`dotenv-cases.json`; the dashboard's, the VS Code
+    /// extension's and roll apps' readers check it too) is written as its `quoted` and read back.
+    #[test]
+    fn dotenv_files_read_back_what_dotenv_value_writes() {
+        let ok = |text: &str| parse_dotenv(text).into_iter().map(|r| r.map(|e| (e.key, e.value))).collect::<Vec<_>>();
+        let pair = |k: &str, v: &str| Ok((k.to_string(), v.to_string()));
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../roll-secrets/src/dotenv-cases.json")).unwrap();
+        assert!(cases.len() >= 18);
+        for c in &cases {
+            let (value, quoted) = (c["value"].as_str().unwrap(), c["quoted"].as_str().unwrap());
+            assert_eq!(dotenv_value(value), quoted, "{}", c["case"]);
+            assert_eq!(ok(&format!("A=1\r\nK={quoted}\nZ=2\n")), [pair("A", "1"), pair("K", value), pair("Z", "2")], "{}", c["case"]);
+        }
+        // What the writer before it left in double quotes still reads: `\n`, `\t`, a bare `$`.
+        let old = "\u{feff}# why\nexport PEM=\"it's\\nab\\\\nc\\t\\r\\n \\\"q\\\" $HOME `x`\"\nC='a' # why\nD=\"\\q\"\nE=b c # d\n";
+        assert_eq!(ok(old), [pair("PEM", "it's\nab\\nc\t\r\n \"q\" $HOME `x`"), pair("C", "a"), pair("D", "\\q"), pair("E", "b c")]);
+        assert_eq!(parse_dotenv(old)[0].as_ref().unwrap().comment, "why");
+        // A quote nothing closes is its line's error, and the lines after it are still read.
+        let bad = |line, why| Err(DotenvError { line, why });
+        assert_eq!(
+            ok("A=\"open\nB=2\nD='a'b\n1E=5\nnope\nF='open\n"),
+            [
+                bad(1, "the double quote isn't closed"),
+                pair("B", "2"),
+                bad(3, "only a comment may follow a quoted value"),
+                bad(4, "a key is a letter or _ then letters, digits and _, at most 256 characters"),
+                bad(5, "expected KEY=value"),
+                bad(6, "the single quote isn't closed")
+            ]
+        );
+    }
 
     #[test]
     fn references_read_as_roll_cli_reads_them() {

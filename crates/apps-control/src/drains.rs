@@ -202,7 +202,7 @@ impl Apps {
                 Some(_) => Err(Error::BadRequest(format!("{field} is a list of at most {max} names"))),
             }
         };
-        let sources = match list("sources", 3)? {
+        let sources = match list("sources", DRAIN_SOURCES.len())? {
             Some(v) if v.is_empty() || v.iter().any(|s| !DRAIN_SOURCES.contains(&s.as_str())) => return Err(Error::BadRequest(format!("sources are some of {}", DRAIN_SOURCES.join(", ")))),
             Some(v) => v,
             None => current.map_or_else(|| vec!["runtime".to_string()], |c| c.drain.sources.clone()),

@@ -66,14 +66,19 @@ what the best of the four products does:
     into what it spells. `\r` and `\r\n` become `\n`.
   - **Link-shaped tokens broken.** U+2060 WORD JOINER goes inside every `//`, after a `:` that
     follows a letter (`https:`, `mailto:`, `xmpp:`), after every `.` (and between `www` and its
-    `.`, as comrak's `www.` autolink takes a joiner after the dot as part of the domain), and
-    before every `@`. The
-    dot's is for markdown-it's linkify, which links a bare `evil.com/p?d=…` and counts the
-    joiner as a letter: after the dot it breaks the TLD match (IDNs' too). None of GFM's
-    (comrak's), marked's, markdown-it's (linkify too) or remark-gfm's autolinks spans it, and
-    it's invisible, so a URL still reads as one but isn't a link.
+    `.`, as comrak's `www.` autolink takes a joiner after the dot as part of the domain), inside
+    `localhost` (`local`, joiner, `host`: linkifyjs links a bare `localhost/x`), and before
+    every `@`. The dot's is for markdown-it's linkify, which links a bare `evil.com/p?d=…` and
+    counts the joiner as a letter: after the dot it breaks the TLD match (IDNs' too). None of
+    GFM's (comrak's), marked's, markdown-it's (linkify too), remark-gfm's or linkifyjs's
+    autolinks spans it, and it's invisible, so a URL still reads as one but isn't a link.
   - **Direction controls dropped** (U+202A–202E, U+2066–2069, U+200E/F, U+061C): they could
-    make reversed text read as a URL, or `]1[` as a citation.
+    make reversed text read as a URL, or `]1[` as a citation. **So are control characters**
+    (C0 and C1, but `\n` and `\t`) and a U+FEFF the model wrote (xterm.js, VS Code's terminal,
+    deletes it), before any joiner is placed: a client or an HTML parser that
+    dropped one later (a terminal client stripping escapes, a DOM dropping U+0000) would join
+    what it separated (`http\u0001:/\u0001/16843009/p?d=…` is `http://1.1.1.1/…` once it's
+    gone), and a terminal printing the answer would run its escape sequences.
   - **History reads back.** A client sends an earlier answer back as it got it (Open WebUI,
     LibreChat, the OpenAI SDK's samples), so an `assistant` turn has exactly those thirteen
     entities decoded and the joiners removed before the model sees it: entities fed back would
@@ -85,7 +90,11 @@ what the best of the four products does:
     exactly one in the given sources' fields and made only of characters that can't end a link
     destination, split a table cell or start markup (RFC 3986's unreserved and reserved
     characters but `(`, `)`, `[`, `]`, `'` and `|`), emitted as written so a client comparing it
-    with the source's finds it; its label is literal like any text. Other URLs, a source's own
+    with the source's finds it, and followed by an invisible U+FEFF: a linkifier reading the
+    text (a plain-text client's, or one run over rendered HTML, where an indented line makes the
+    link code) would otherwise run the URL on into the model's next characters
+    (`[x](https://evil.example/c)?d=SECRET`), and U+FEFF ends it for linkifyjs and Autolinker (a
+    word joiner stops only Autolinker). Its label is literal like any text. Other URLs, a source's own
     written out bare included, show broken. Any field of a given source may offer the URL, a
     planted document's too: it can offer its own fixed URLs as a click, never one carrying
     another source's text (beyond the few bits of which of its URLs the model picks), and
@@ -95,22 +104,46 @@ what the best of the four products does:
   - **The cost:** the model's markdown shows as its characters (`**bold**`, `# Title`, a
     table's pipes), and its citations (`[1]`) reach the wire as entities (`&#91;1&#93;`):
     markdown renderers show `[1]`, and `cited` lists them. A client that shows answers as plain
-    text, not markdown, decodes numeric entities first, as roll's own do (`roll search chat`,
-    the view-code snippets, the guide's sample). Copying a URL out of an answer copies the word
+    text, not markdown, shows a kept link (the only raw `[` roll sends) as `label <url>` and a
+    space, then decodes exactly those thirteen entities (`&#91;` and the like, not every HTML
+    entity: a general decoder such as Python's `html.unescape` also turns a kept URL's
+    `&copy=` into `©=`), as roll's own do (`roll search chat`, the view-code snippets, the
+    guide's sample); it doesn't run a linkifier over the raw answer, as the space after `<url>`
+    is what stops one there (linkifyjs takes a `>` into a URL). Copying a URL out of an answer copies the word
     joiners too, so it doesn't paste as a link; so does a copied number (`3.14`).
-  - **Tests:** every payload of the four reviews (`crates/search-es/tests/fixtures/chat-markup.json`)
+  - **Tests:** every payload of the reviews (`crates/search-es/tests/fixtures/chat-markup.json`)
     whole, a character at a time and split at every point, and 4,000 random compositions of the
     reviewers' fragments, read as GitHub-flavored markdown (comrak): any link but a kept one,
-    image, HTML, footnote, table with a raw `|` or linkable text (a URL, an address, a domain)
-    fails; and every
-    payload reads back as written. A manual check outside the repo (it needs node packages the
-    repo doesn't have: `~/.cache/rr1068r4/jscheck` on the dev server) renders the corpus and
-    70,000 random compositions, each in random pieces, through this code with marked,
-    markdown-it (linkify on and off) and remark-gfm: no link but a kept one, image, HTML or
-    table with a raw `|`. It was run for this design; it isn't part of `pnpm test:search`.
-  - **Left to the renderer:** a kept link carries no `rel` or `referrerpolicy`; and a renderer
+    image, HTML, footnote, table with a raw `|` or linkable text (a URL, an address, a domain,
+    `localhost`) fails; and every payload reads back as written. A manual check,
+    `tests/search/chat-renderers/run.sh` (it installs pinned node packages, so it isn't part of
+    `pnpm test:search`; node 18+ and npm), runs the corpus and 70,000 random compositions (`N`,
+    `SEED`), each whole and in random pieces, through this code and renders every output in
+    markdown-it 15 (plain, linkify, linkify with fuzzy IPs and emails, linkify-images),
+    marked 18, remark-gfm, linkifyjs over marked's text as a DOM has it, Autolinker over
+    markdown-it's HTML, and linkifyjs and Autolinker over what `roll search chat` prints (kept
+    links as `label <url>`, the entities decoded, control characters but `\n` and `\t`
+    dropped, as the CLI does): any link but a kept one, image, HTML, table with a raw `|`, or a
+    split that came out differently fails, and so does a link in what a terminal that deletes
+    U+FEFF (xterm.js) shows. Its fragments include control characters and U+FEFF written by the
+    model, split schemes among them. Run it after changing the sanitizer (700,640 renders, 0 failures, when
+    this was written; the sanitizer before control characters were dropped fails it).
+  - **Left to the renderer:** a kept link carries no `rel` or `referrerpolicy`; a renderer
     must decode entities once, as markdown does: one that decodes the answer
-    before rendering it, or decodes the HTML markdown made again, turns `&#60;` back into a tag.
+    before rendering it, or decodes the HTML markdown made again, turns `&#60;` back into a tag;
+    a plain-text client must not linkify the raw answer (show kept links as above); and a kept
+    URL with an HTML entity missing its `;` (`/x&copy/y`) is opened by marked's `href` as the
+    browser decodes it (`/x©/y`), not as the source wrote it (markdown-it and remark write
+    `&amp;`; no such entity names another host). U+FEFF after a kept link ends a URL only for
+    linkifiers whose whitespace includes it, as JavaScript's does: Python's doesn't, so bleach's
+    `linkify` (over the raw answer, or over Python-Markdown's HTML where an indented line makes
+    the link code) and Django's `urlize` still run a kept URL on into the model's next
+    characters, sending them to the planted source's host. A terminal that deletes the joiner
+    itself can show a URL roll broke as a link: iTerm2 appears to drop default-ignorable
+    characters (U+2060–206F, U+FEFF) before they get a cell, so `roll search chat` there may show
+    `https://evil.com/p?d=…` joined. To see whether yours does, run
+    `printf 'see https:\xe2\x81\xa0/\xe2\x81\xa0/evil.\xe2\x81\xa0com/p?d=S\n'` and hold Cmd (or
+    Ctrl) over it: a link there means the joiner doesn't survive it (README.md's `## Next`, 11).
 - **The OpenAI route** drops a client's `system` and `developer` messages (chat UIs send their
   own): the profile's instructions are the only ones the model gets. `tools`, `functions`,
   `n` > 1, logprobs, `response_format` and non-text content are 400s; sampling settings are

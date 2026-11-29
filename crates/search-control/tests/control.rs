@@ -8420,6 +8420,42 @@ async fn evaluate_scores_configurations_on_judged_queries() {
     }
 }
 
+/// On an OpenSearch-flavor cluster, evaluate reads a Search Relevance Workbench judgment list by
+/// its id (the plugin's API made it), never an index of its store's name made some other way; an
+/// Elasticsearch cluster has none to read.
+#[tokio::test]
+async fn evaluate_reads_a_workbench_judgment_list() {
+    use reqwest::Method;
+    let e = env().await;
+    let c = e.post("/v1/search/clusters", json!({"name": "srw-os", "flavor": "opensearch"})).await;
+    let (u, p) = creds(&c);
+    let id = c["id"].as_str().unwrap().to_string();
+    for (i, title) in [("1", "red shoe"), ("2", "blue shoe")] {
+        assert!(e.es(&u, &p, Method::PUT, &format!("/goods/_doc/{i}?refresh=true"), Some(json!({"title": title}))).await.0 < 300);
+    }
+    let judgment = json!({"name": "j", "type": "IMPORT_JUDGMENT", "judgmentRatings": [{"query": "red shoe", "ratings": [{"docId": "1", "rating": "3"}, {"docId": "2", "rating": "0"}]}]});
+    let (s, made) = e.es(&u, &p, Method::PUT, "/_plugins/_search_relevance/judgments", Some(judgment)).await;
+    assert_eq!(s, 200, "{made}");
+    let jid = made["judgment_id"].as_str().unwrap();
+    let configs = json!([{"name": "title", "request": {"query": {"match": {"title": "{{query}}"}}}}]);
+    let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/indices/goods/evaluate"), Some(json!({"judgment_id": jid, "configurations": configs}))).await;
+    assert_eq!((s, &v["configurations"][0]["score"], &v["judgment_id"]), (200, &json!(1.0), &json!(jid)), "{v}");
+    let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/indices/goods/evaluate"), Some(json!({"judgment_id": "nope", "configurations": configs}))).await;
+    assert_eq!(s, 404, "{v}");
+    // An id is a plain id, never another of the plugin's routes.
+    let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/indices/goods/evaluate"), Some(json!({"judgment_id": "_search", "configurations": configs}))).await;
+    assert_eq!(s, 400, "{v}");
+    // An index of the store's name that the Workbench didn't make isn't read.
+    assert_eq!(e.es(&u, &p, Method::DELETE, "/search-relevance-judgment", None).await.0, 200);
+    let forged = json!({"status": "COMPLETED", "type": "IMPORT_JUDGMENT", "judgmentRatings": []});
+    assert!(e.es(&u, &p, Method::PUT, &format!("/search-relevance-judgment/_doc/{jid}?refresh=true"), Some(forged)).await.0 < 300);
+    let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/indices/goods/evaluate"), Some(json!({"judgment_id": jid, "configurations": configs}))).await;
+    assert_eq!(s, 409, "{v}");
+    let es = e.post("/v1/search/clusters", json!({"name": "srw-es"})).await;
+    let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{}/indices/goods/evaluate", es["id"].as_str().unwrap()), Some(json!({"judgment_id": jid, "configurations": configs}))).await;
+    assert!(s == 400 && v.to_string().contains("OpenSearch-flavor"), "{s} {v}");
+}
+
 /// Judgments from clicks: searches with analytics on count what they showed at each position,
 /// `search_click` events what was clicked there, and `_from_clicks` rates each document as
 /// OpenSearch's implicit judgments do (COEC) on the same events, after the metering pass too.
@@ -8625,8 +8661,8 @@ async fn otlp_logs_land_in_otel_data_streams_with_an_otel_key() {
     let e = env().await;
 
     // The OTLP intake: an `otel` key writes logs over OTLP/HTTP in JSON and in protobuf (gzip'd, as
-    // a Collector sends them) into OpenTelemetry's data streams, as OTel-native documents, and can't
-    // read them back; a read key's records are refused with the cluster's 403.
+    // a Collector sends them), traces and metrics into OpenTelemetry's data streams, as OTel-native
+    // documents, and can't read them back; a read key's records are refused with the cluster's 403.
     {
         use reqwest::Method;
         let c = e.post("/v1/search/clusters", json!({"name": "otel"})).await;
@@ -8707,9 +8743,45 @@ async fn otlp_logs_land_in_otel_data_streams_with_an_otel_key() {
         assert_eq!((&v["hits"]["hits"][0]["_source"]["duration"], &v["hits"]["hits"][0]["_source"]["kind"]), (&json!(250000000), &json!("Server")), "{v}");
         let (_, v) = e.es(&u, &p, Method::POST, "/logs-*.otel-*/_search", Some(json!({"query": {"term": {"event_name": "exception"}}}))).await;
         assert_eq!(v["hits"]["hits"][0]["_source"]["trace_id"], "abababababababababababababababab", "{v}");
+        // Metrics, as Elasticsearch 9.5.5's own endpoint writes them: a gauge, a counter (its
+        // temporality keeps it apart) and a cumulative histogram (what SDKs send) in documents of
+        // their own, each value mapped by its dynamic template in the time series data stream (its
+        // timestamps near now).
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 - 60_000_000_000;
+        let (t, start, attrs) = (now.to_string(), (now - 10_000_000_000).to_string(), json!([{"key": "host.name", "value": {"stringValue": "web-1"}}]));
+        let metrics = json!({"resourceMetrics": [{"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "checkout"}}]}, "scopeMetrics": [{"scope": {"name": "app"}, "metrics": [
+            {"name": "cpu.utilization", "unit": "1", "gauge": {"dataPoints": [{"startTimeUnixNano": start, "timeUnixNano": t, "asDouble": 0.25, "attributes": attrs}]}},
+            {"name": "orders", "unit": "1", "sum": {"aggregationTemporality": 2, "isMonotonic": true, "dataPoints": [{"startTimeUnixNano": start, "timeUnixNano": t, "asInt": "42", "attributes": attrs}]}},
+            {"name": "latency", "unit": "ms", "histogram": {"aggregationTemporality": 2, "dataPoints": [{"startTimeUnixNano": start, "timeUnixNano": t, "count": "4", "sum": 50,
+                "bucketCounts": ["1", "3", "0"], "explicitBounds": [10, 20]}]}}]}]}]});
+        let r = e.http.post(format!("{}/_otlp/v1/metrics", e.es)).header("authorization", format!("ApiKey {key}")).json(&metrics).send().await.unwrap();
+        assert_eq!((r.status().as_u16(), r.text().await.unwrap()), (200, "{}".to_string()));
+        assert_eq!(e.es(&u, &p, Method::POST, "/metrics-*.otel-*/_refresh", None).await.0, 200);
+        let (_, v) = e.es(&u, &p, Method::POST, "/metrics-generic.otel-default/_search", None).await;
+        let hits: Vec<&serde_json::Value> = v["hits"]["hits"].as_array().unwrap().iter().map(|h| &h["_source"]).collect();
+        let doc = |m: &str| hits.iter().find(|d| d["metrics"].get(m).is_some()).copied().unwrap_or(&serde_json::Value::Null);
+        assert_eq!(hits.len(), 3, "{v}");
+        assert_eq!((&doc("cpu.utilization")["metrics"]["cpu.utilization"], &doc("cpu.utilization")["attributes"]["host.name"]), (&json!(0.25), &json!("web-1")), "{v}");
+        assert_eq!((&doc("orders")["temporality"], &doc("latency")["temporality"]), (&json!("cumulative"), &json!("cumulative")), "{v}");
+        let (_, v) = e.es(&u, &p, Method::GET, "/metrics-*.otel-*/_field_caps?fields=metrics.*", None).await;
+        let types: Vec<_> = ["metrics.cpu.utilization", "metrics.orders", "metrics.latency"].iter().map(|f| v["fields"][f].as_object().and_then(|o| o.keys().next().cloned())).collect();
+        assert_eq!(types, [Some("double".to_string()), Some("long".into()), Some("exponential_histogram".into())], "{v}");
+        // OTLP/JSON past its 4 MiB is a 413 (protobuf goes to the cluster's body limit).
+        let big = format!(r#"{{"resourceMetrics":[],"pad":"{}"}}"#, "x".repeat(4 * 1024 * 1024));
+        let r = e.http.post(format!("{}/_otlp/v1/metrics", e.es)).header("authorization", format!("ApiKey {key}")).header("content-type", "application/json").body(big).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 413);
         // The key writes and never reads (a wildcard would just find nothing it may read).
         let (s, v) = as_key(&e, &key, Method::POST, "/logs-generic.otel-default/_search", None).await;
         assert_eq!(s, 403, "{v}");
+        let (s, v) = as_key(&e, &key, Method::POST, "/metrics-generic.otel-default/_search", None).await;
+        assert_eq!(s, 403, "{v}");
+        // A point that names an index outside the key's streams (`elasticsearch.index`) is refused
+        // as any write there is, and nothing is made.
+        let elsewhere = json!({"resourceMetrics": [{"scopeMetrics": [{"metrics": [{"name": "x", "gauge": {"dataPoints": [{"timeUnixNano": t, "asDouble": 1.0,
+            "attributes": [{"key": "elasticsearch.index", "value": {"stringValue": "other-tenant"}}]}]}}]}]}]});
+        let r = e.http.post(format!("{}/_otlp/v1/metrics", e.es)).header("authorization", format!("ApiKey {key}")).json(&elsewhere).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 403);
+        assert_eq!(e.es(&u, &p, Method::GET, "/other-tenant", None).await.0, 404);
         // A read key's records are refused, not half-written.
         let (_, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/keys"), Some(json!({"name": "reader", "access": "read"}))).await;
         let reader = v["api_key"].as_str().unwrap().to_string();
