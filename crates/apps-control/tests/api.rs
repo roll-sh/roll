@@ -5405,7 +5405,8 @@ async fn on_call_targets_open_and_close_incidents() {
     assert!(closed[0]["closed_at"].as_i64().unwrap() >= closed[0]["opened_at"].as_i64().unwrap() && closed[0]["acked"]["by"].is_string(), "{closed}");
     let (_, older) = call(&w.api, "GET", &format!("{alerts}?state=closed&limit=1&before={}", closed[0]["seq"]), None).await;
     assert_eq!(ids(&older), std::slice::from_ref(&memory), "the page before it: {older}");
-    assert_eq!(call(&w.api, "GET", &format!("{alerts}?state=all"), None).await.1.as_array().unwrap().len(), 3, "open and closed together");
+    let (_, all) = call(&w.api, "GET", &format!("{alerts}?state=all&limit=3"), None).await;
+    assert_eq!(ids(&all), [early.clone(), failed.clone(), memory.clone()], "open and closed together: {all}");
     assert_eq!(call(&w.api, "GET", &format!("{alerts}?state=shut"), None).await.0, StatusCode::BAD_REQUEST);
     // Where it escalates gets the alert first-hand too: the escalation is still sent.
     assert_eq!(call(&w.api, "PATCH", &format!("{base}/{esc_id}"), Some(json!({"events": ["check.down", "alert.memory"]}))).await.0, StatusCode::OK);

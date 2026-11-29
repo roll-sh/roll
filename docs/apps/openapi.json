@@ -188,7 +188,7 @@
     },
     "/v1/apps/projects/{project}/alerts": {
       "get": {
-        "description": "Answers `Alert[]`: its open alerts (from the opening event until one closing its key: an `alert.resolved`, or a live deploy for a failed one), newest first, at most 100.",
+        "description": "Answers `Alert[]`, newest first by the event that opened them, at most `limit` (1–100, default 100). `state`: `open` (the default: from the opening event until one closing its key, an `alert.resolved` or a live deploy for a failed one), `closed` (the project's history: each with its `closed_at`, kept 30 days) or `all`; anything else is a 400. `before`: only alerts opened before that event (the last one's `seq`: the next page; a page shorter than `limit` is the last).",
         "operationId": "getProjectsProjectAlerts",
         "parameters": [
           {
@@ -202,7 +202,7 @@
         ],
         "responses": {
           "200": {
-            "description": "`Alert[]`: its open alerts (from the opening event until one closing its key: an `alert.resolved`, or a live deploy for a failed one), newest first, at most 100"
+            "description": "`Alert[]`, newest first by the event that opened them, at most `limit` (1–100, default 100). `state`: `open` (the default: from the opening event until one closing its key, an `alert.resolved` or a live deploy for a failed one), `closed` (the project's history: each with its `closed_at`, kept 30 days) or `all`; anything else is a 400. `before`: only alerts opened before that event (the last one's `seq`: the next page; a page shorter than `limit` is the last)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -217,7 +217,7 @@
     },
     "/v1/apps/projects/{project}/alerts/{aid}": {
       "get": {
-        "description": "Answers `Alert`, open or closed (closed ones are kept a week); 404 for another project's or a gone one. Open alerts are kept for as long as they're open, until their environment is deleted.",
+        "description": "Answers `Alert`, open or closed (closed ones are kept 30 days, a project's newest 10,000 at most); 404 for another project's or a gone one. Open alerts are kept for as long as they're open, until their environment is deleted.",
         "operationId": "getProjectsProjectAlertsAid",
         "parameters": [
           {
@@ -239,7 +239,7 @@
         ],
         "responses": {
           "200": {
-            "description": "`Alert`, open or closed (closed ones are kept a week); 404 for another project's or a gone one. Open alerts are kept for as long as they're open, until their environment is deleted"
+            "description": "`Alert`, open or closed (closed ones are kept 30 days, a project's newest 10,000 at most); 404 for another project's or a gone one. Open alerts are kept for as long as they're open, until their environment is deleted"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -1649,11 +1649,11 @@
     },
     "/v1/apps/services": {
       "get": {
-        "description": "Answers `Service[]`; `deleted=true`: `{id, project, name, deleted_at, purge_at}[]` (unix ms, newest first), the deleted services kept for a restore until `purge_at`, 48 hours after the delete.",
+        "description": "Answers `Service[]`, oldest first: every one, or with `limit` (1–500) or `after` (a service's id: the last one of the page before) a page of at most `limit` (100 when only `after` is given), where a page shorter than `limit` is the last; 400 when `after` names no service; `deleted=true`: `{id, project, name, deleted_at, purge_at}[]` (unix ms, newest first), the deleted services kept for a restore until `purge_at`, 48 hours after the delete, never paged.",
         "operationId": "getServices",
         "responses": {
           "200": {
-            "description": "`Service[]`; `deleted=true`: `{id, project, name, deleted_at, purge_at}[]` (unix ms, newest first), the deleted services kept for a restore until `purge_at`, 48 hours after the delete"
+            "description": "`Service[]`, oldest first: every one, or with `limit` (1–500) or `after` (a service's id: the last one of the page before) a page of at most `limit` (100 when only `after` is given), where a page shorter than `limit` is the last; 400 when `after` names no service; `deleted=true`: `{id, project, name, deleted_at, purge_at}[]` (unix ms, newest first), the deleted services kept for a restore until `purge_at`, 48 hours after the delete, never paged"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
