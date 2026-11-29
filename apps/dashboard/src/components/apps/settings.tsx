@@ -15,6 +15,7 @@ import { CPU, MEMORY, mb, since, type Runner } from "./shared";
 import { SidecarsPanel } from "./sidecars";
 import { ChecksPanel } from "./checks";
 import { HeartbeatsPanel } from "./heartbeats";
+import { PrivateNetworkPanel } from "./private-network";
 import { SplitPanel } from "./split";
 import { Silences } from "./silences";
 
@@ -1177,14 +1178,15 @@ export function SettingsTab({
             <EnvironmentPanel key={env.name} service={service} env={env} runner={runner} onDeleted={onEnvDeleted} />
             {service.run.type === "web" && <ChecksPanel service={service.id} tcp={!!service.run.tcp} env={env} runner={runner} />}
             <HeartbeatsPanel service={service.id} env={env} runner={runner} />
-            {service.run.type === "web" && <SplitPanel key={env.name} service={service.id} env={env} others={service.environments.map((e) => e.name).filter((n) => n !== env.name)} runner={runner} />}
+            <PrivateNetworkPanel key={`net:${env.name}`} service={service.id} env={env.name} changed={`${env.active?.id ?? ""}:${env.state}`} runner={runner} />
+            {service.run.type === "web" && <SplitPanel key={`split:${env.name}`} service={service.id} env={env} others={service.environments.map((e) => e.name).filter((n) => n !== env.name)} runner={runner} />}
           </Anchor>
         )}
 
         {/* The project's, not this service's: said once, where they live. */}
         <Anchor id="project">
           <section className={`${panel} flex flex-wrap items-center justify-between gap-3 px-5 py-4`}>
-            <p className="text-[13px] text-muted">Notifications, log drains and spend limits are {projectName}'s, shared by its services.</p>
+            <p className="text-[13px] text-muted">Notifications, log drains, spend limits and the image signing rule are {projectName}'s, shared by its services.</p>
             <Link href={`/dashboard/projects/${service.project}?settings=services`} className={btn}>
               {projectName}'s settings
             </Link>
