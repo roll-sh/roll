@@ -7732,7 +7732,7 @@ async fn a_sync_made_from_an_admins_session_acts_as_them_and_stops_when_theyre_d
     let (s, e) = api.call(Method::POST, &format!("/v1/secrets/value-requests/{token}/answer"), Some(answer(ask["id"].as_str().unwrap(), &public, &[("ASKED", "fake-asked")]))).await;
     assert_eq!(s, StatusCode::GONE, "their link writes nothing: {e}");
     assert_eq!(api.values("staging", "/asked").await["values"]["ASKED"], json!(null));
-    assert_eq!(api.call(Method::GET, &format!("/v1/secrets/shares/{}", share["id"].as_str().unwrap()), None).await.0, StatusCode::NOT_FOUND, "their share ends unopened");
+    assert_eq!(api.call(Method::POST, &format!("/v1/secrets/shares/{}/open", share["id"].as_str().unwrap()), None).await.0, StatusCode::NOT_FOUND, "their share ends unopened");
     // One made as the operator account (the deployment's token, or an admin's session before
     // makers were people) stays as it was, and health says so.
     let old = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "kind": "fake", "target": { "name": "y", "token_key": "PLATFORM_TOKEN" } }))).await;
