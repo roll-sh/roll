@@ -1,4 +1,5 @@
-//! `/v1/apps` (docs/apps/http-api.md). JSON in and out, errors as `{"error": …}`.
+//! `/v1/apps` (docs/apps/http-api.md). JSON in and out, errors as `{"error": …}`, with a `code`
+//! where a client acts on why ([`crate::Code`]).
 //!
 //! Every route under `/v1/apps/services/{id}` runs on the service's owner: a node that isn't
 //! forwards it there (`Cluster::dispatch`), so the deploy queue, the instances and the live
@@ -30,7 +31,7 @@ impl IntoResponse for Error {
         let status = match &self {
             Error::BadRequest(_) => StatusCode::BAD_REQUEST,
             Error::NotFound(_) => StatusCode::NOT_FOUND,
-            Error::Conflict(_) => StatusCode::CONFLICT,
+            Error::Conflict(_) | Error::Refused(..) => StatusCode::CONFLICT,
             Error::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Error::Forbidden(_) => StatusCode::FORBIDDEN,
             Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -39,7 +40,11 @@ impl IntoResponse for Error {
         if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::warn!(error = %self, "apps: internal error");
         }
-        (status, Json(json!({ "error": self.to_string() }))).into_response()
+        let mut body = json!({ "error": self.to_string() });
+        if let Error::Refused(code, _) = &self {
+            body["code"] = json!(code.as_str());
+        }
+        (status, Json(body)).into_response()
     }
 }
 

@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { deployChange, followLog, formatFirewall, formatHeaders, parseEnv, parseFirewall, parseHeaders, toEnv, type DeployStatus, type EnvironmentSummary, type InstanceState, type Service } from "./apps-api";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { APPS_ERROR_CODES, appsApi, deployChange, followLog, formatFirewall, formatHeaders, parseEnv, parseFirewall, parseHeaders, refused, toEnv, type DeployStatus, type EnvironmentSummary, type InstanceState, type Service } from "./apps-api";
 import { service } from "./workspace-resources";
 
 const svc = (env: Partial<EnvironmentSummary>, id = "svc_a"): Service => ({
@@ -119,3 +121,15 @@ describe("following a log", () => {
   });
 });
 
+describe("a refusal's code", () => {
+  it("is what a page acts on, and the contract's list is the one it knows", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: "shop.acme.dev is already a domain of a service", code: "domain_held" }, { status: 409 })));
+    const e = await appsApi.addDomain("svc_1", "production", "shop.acme.dev").catch((e: unknown) => e);
+    expect([refused(e, "domain_held"), refused(e, "stale"), refused(new Error("domain_held"), "domain_held")]).toEqual([true, false, false]);
+    vi.unstubAllGlobals();
+    // docs/apps/http-api.md, "Error codes": one row a code.
+    const contract = readFileSync(join(__dirname, "..", "..", "..", "..", "docs", "apps", "http-api.md"), "utf8");
+    const rows = contract.slice(contract.indexOf("## Error codes")).split("\n## ")[0]!;
+    expect([...rows.matchAll(/^\| `([a-z_]+)` \|/gm)].map((m) => m[1])).toEqual([...APPS_ERROR_CODES]);
+  });
+});
