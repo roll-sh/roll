@@ -5703,6 +5703,9 @@ async fn a_gradual_rollout_shares_requests_and_rolls_back_a_deployment_that_erro
         let (api, base) = (w.api.clone(), base.clone());
         async move { call(&api, "POST", &format!("{base}/deploys/{dep}/rollout"), Some(json!({ "action": action }))).await.0 }
     };
+    // An answer to another step than the one it's held at (a card in chat left from before)
+    // moves nothing.
+    assert_eq!(call(&w.api, "POST", &format!("{base}/deploys/{d4}/rollout"), Some(json!({ "action": "abort", "share": 10 }))).await.0, StatusCode::CONFLICT, "held at 50, not 10");
     assert_eq!(act(d4.clone(), "advance").await, StatusCode::ACCEPTED);
     assert_eq!(settled(&w, &id, "production", &d4).await["status"], "active");
     assert_eq!(act(d4.clone(), "advance").await, StatusCode::CONFLICT, "not waiting any more");
@@ -6150,9 +6153,15 @@ async fn a_rollback_restores_its_deployments_variables() {
         async move { call(&api, "GET", &format!("{base}/variables/values"), None).await.1 }
     };
     // "Roll back" with no deployment: the one before; then nothing before d1, never forward to d2.
-    let (st, r) = call(&w.api, "POST", &format!("{base}/rollback"), None).await;
+    // Asked from what was seen live (`from`: a crash loop's card in chat), it walks back once:
+    // not from a deployment that isn't live, and not again while the rollback is on its way or
+    // after it went live.
+    assert_eq!(call(&w.api, "POST", &format!("{base}/rollback"), Some(json!({"from": d1["id"]}))).await.0, StatusCode::CONFLICT, "d1 isn't what's live");
+    let (st, r) = call(&w.api, "POST", &format!("{base}/rollback"), Some(json!({"from": d2["id"]}))).await;
     assert_eq!((st, &r["rollback_of"]), (StatusCode::ACCEPTED, &d1["id"]), "{r}");
+    assert_eq!(call(&w.api, "POST", &format!("{base}/rollback"), Some(json!({"from": d2["id"]}))).await.0, StatusCode::CONFLICT, "asked twice, once");
     assert_eq!(settled(&w, &id, "production", r["id"].as_str().unwrap()).await["status"], "active");
+    assert_eq!(call(&w.api, "POST", &format!("{base}/rollback"), Some(json!({"from": d2["id"]}))).await.0, StatusCode::CONFLICT, "d2 isn't live any more");
     assert_eq!(call(&w.api, "POST", &format!("{base}/rollback"), None).await.0, StatusCode::CONFLICT);
     // The volume is the service's as it is now: rolled back past its addition, still mounted.
     let row = w.apps.store.deployment(r["id"].as_str().unwrap()).unwrap();
