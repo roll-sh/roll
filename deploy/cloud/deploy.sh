@@ -17,7 +17,9 @@
 #                             services' recent events and the stopped nodes' reasons
 #
 # Settings: ROLL_CLOUD_STACK (roll-cloud), AWS_REGION (us-east-1), BAKE_SECONDS (600),
-# ALARM_WAIT (3000: how long a deploy waits for alarms in ALARM, or instances without a node, to clear), ROLL_DEPLOY_STATE (where the previous revision is kept for `rollback`), CARGO_BUILD_JOBS.
+# ALARM_WAIT (3000: how long a deploy waits for alarms in ALARM, or instances without a node,
+# to clear), ROLL_DEPLOY_STATE (where the previous revision is kept for `rollback`),
+# CARGO_BUILD_JOBS.
 set -euo pipefail
 
 STACK=${ROLL_CLOUD_STACK:-roll-cloud}
@@ -487,7 +489,7 @@ case "${1:-}" in
     "cmd_$cmd" "$@"
     ;;
   *)
-    sed -n '2,19p' "$0" >&2
+    sed -n '2,22p' "$0" >&2
     exit 2
     ;;
 esac
