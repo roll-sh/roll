@@ -23984,8 +23984,8 @@ What the table says to cut, largest first (the measured changes follow):
 
 **Measured** (BENCH "Analytic CPU, round 19"; user instructions a run, pairs in both orders,
 every result hash equal, peak anon+shmem 1,602-1,609 MB on every arm; b0 is origin's
-`d4f1f8793`, n3 the change on it; the candidate is rebased since onto `23080970a`, agent 348's
-index builds and TRUNCATE, none of these files):
+`d4f1f8793`, n3 the change on it; the candidate is rebased since onto `26bb79173`: agent 348's
+index builds and TRUNCATE, agent 353's grouping sets node, none of these files):
 - plain dist, b0 against n3: **the 22 80.87 -> 79.05 / 80.86 -> 79.01 G (-2.25 / -2.29%)**: q17
   2.867 -> 1.635 G (-43.0%), q10 5.490 -> 5.129 G (-6.6 / -6.7%), q18 -1.7 / -1.8%; q05 +0.18 /
   +0.21% (5 M instructions; none of its scans takes the new path), q13 and q14 within their own
@@ -24022,7 +24022,10 @@ index builds and TRUNCATE, none of these files):
 file; 434 tests in 13 binaries, and again `--profile verify-checked`; regress 51,148 / 51,150,
 0 newly differing; isolation 1,647 / 1,648; pg_dump_tap 14,609 passed (no storage path changed:
 no crash step). `tools/crash-binary.py` seed 1 against n3's plain binary: 7 rounds and the
-clean shutdown ok (70 s).
+clean shutdown ok (70 s). Again after the rebase onto origin's `26bb79173`, on `c13fd8bca`
+(cand/a354-3: this candidate and the second, below): clippy 16 warnings, none new in a
+changed file; 435 tests in 13 binaries, and again `--profile verify-checked`; regress 51,148 /
+51,150, 0 newly differing; isolation 1,647 / 1,648; pg_dump_tap 14,609 passed.
 
 **Left** (pn3 PGO against the standing's pgrust / PostgreSQL 18.6 of 2026-11-24, not rerun; the
 22 72.6 G against pgrust's 86.56, 0.84x): q05 2.37 G (1.40x pgrust), q16 2.31 G (1.29x pgrust),
@@ -24035,7 +24038,7 @@ lineitem scan still walks 6 million rows' blocks (`Block::run_rows`, 19% of it n
 0.38 G to read its keys' 245,000 entries: a range read of consecutive index keys that costs
 less an entry than `Scan::next_value`'s merge (1,500 instructions) would take most of that.
 
-### Round 19, second candidate: a bitmap index scan's fetched rows decoded for their quals (cand/a354-2, on cand/a354)
+### Round 19, second candidate: a bitmap index scan's fetched rows decoded for their quals (cand/a354-2, on cand/a354; both rebased as cand/a354-3)
 
 The table's item 5: under q05's and q08's customer hash builds (the serial plan's `(nation NL
 region) NL Bitmap Heap Scan on customer by c_nationkey`, which the EXPLAIN doesn't show), the
@@ -24084,7 +24087,8 @@ and the check runs through `eval` on a made row. Keeping the fetched rows for th
 in a changed file; 434 tests in 13 binaries, and again `--profile verify-checked`; regress
 51,148 / 51,150, 0 newly differing; isolation 1,647 / 1,648; pg_dump_tap 14,609 passed. No new
 test: golden's and regress's bitmap heap scans of small tables run through this branch (their
-rows and plans unchanged), and every TPC-H result hash is equal.
+rows and plans unchanged), and every TPC-H result hash is equal. Again on `c13fd8bca` after
+the rebase onto origin's `26bb79173` (above): green.
 
 ## Analytic CPU, round 18: numeric sums of computed numbers exact, LIKE's literal patterns on stored bytes (agent 345)
 

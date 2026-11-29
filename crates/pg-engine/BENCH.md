@@ -2036,8 +2036,8 @@ branch, the primary key's index read too, entries up to 1/16 of the rows; **n3**
 (`cand/a354`'s code: one call of `decode_cols_only`, entries up to 1/20). One pair a hold; `lane.sh` read 3.8-7.0
 foreign cores on the lane's 8 CPUs, the harness 1.3-3.4 on the server's 4 (no pair met the 1.0
 rule): instructions decide. Every result hash equal across each pair; peak anon+shmem over the
-pass 1,602-1,608 MB on every arm. The candidate is rebased since onto origin's `23080970a`
-(agent 348's index builds and TRUNCATE: none of these files).
+pass 1,602-1,608 MB on every arm. The candidate is rebased since onto origin's `26bb79173`
+(agent 348's index builds and TRUNCATE, agent 353's grouping sets node: none of these files).
 
 ### Plain dist, G user instructions a run, b0 against n3
 
