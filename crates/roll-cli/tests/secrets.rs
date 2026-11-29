@@ -275,6 +275,14 @@ async fn roll_run_injects_an_environments_secrets_and_refuses_unresolved_referen
     assert!(left.stderr.contains("NODE_OPTIONS") && !left.stderr.contains("fake-evil"), "{}", left.stderr);
     let allowed = ok(&api, &[], &[&node[..], &["--allow", "NODE_OPTIONS", "--", "sh", "-c", "echo $NODE_OPTIONS"]].concat(), None).await;
     assert_eq!(allowed.trim(), "--require=/tmp/fake-evil.js");
+    // So does the export a direnv `.envrc` evals into the person's shell.
+    let export = ["secrets", "-p", "shop", "-e", "production", "export", "--format", "shell"];
+    let sourced = roll(&api, &[], &export, None).await;
+    assert_eq!(sourced.code, Some(0), "{}", sourced.stderr);
+    assert!(sourced.stdout.contains("export HOST='db.internal'\n") && !sourced.stdout.contains("fake-evil"), "{}", sourced.stdout);
+    assert!(sourced.stderr.contains("NODE_OPTIONS") && !sourced.stderr.contains("fake-evil"), "{}", sourced.stderr);
+    let kept = ok(&api, &[], &[&export[..], &["--allow", "NODE_OPTIONS"]].concat(), None).await;
+    assert!(kept.contains("export NODE_OPTIONS='--require=/tmp/fake-evil.js'\n"), "{kept}");
     ok(&api, &[], &[&at[..], &["rm", "NODE_OPTIONS"]].concat(), None).await;
     // In CI, output that isn't a terminal or a file (a build log) goes through roll, which
     // conceals the values it added; the command's exit code is still roll's.

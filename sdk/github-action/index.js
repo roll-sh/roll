@@ -19,9 +19,14 @@ const KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // (https://github.blog/changelog/2023-10-05-github-actions-node_options-is-now-restricted-from-github_env/).
 const STEERING = require("./steering.json");
 
-/** Whether `name` steers the runner's programs (any case), as roll's `steers_here`. */
+/**
+ * Whether `name` steers the runner's programs (any case), as roll's `steers_here`, or is the
+ * runner's own (`action_prefixes`: ACTIONS_* holds the job's OIDC request, INPUT_* later actions'
+ * inputs, RUNNER_* the runner's settings), which only the Action leaves out.
+ */
 function steersHere(name) {
   const n = name.toUpperCase();
+  if (STEERING.action_prefixes.some((p) => n.startsWith(p))) return true;
   if (STEERING.inert.includes(n)) return false;
   return STEERING.names.includes(n) || STEERING.prefixes.some((p) => n.startsWith(p)) || STEERING.suffixes.some((s) => n.endsWith(s));
 }
