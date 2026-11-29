@@ -1,7 +1,8 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { appsApi, atLeast, followLog, PRODUCTION, type LogLevel, type LogLine, type Service } from "@/lib/apps-api";
 import { matchesTerms, splitFilter } from "@/lib/log-where";
 import type { WorkspaceProject } from "@/lib/workspace-api";
+import { Link } from "../link";
 import { btn, Connecting, input, panel } from "../ui";
 import { clock, lineTone } from "./shared";
 import { usePageVisible } from "./live";
@@ -78,7 +79,7 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
   }, [shown, stuck]);
 
   if (services === null) return <div className="p-6 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading services…" /></div>;
-  if (services.length === 0) return <p className="p-6 text-[13px] text-muted">This project has no services yet: their logs show here, together.</p>;
+  if (services.length === 0) return <NoServices project={project}>When this project runs a service, its logs show here, together with the others&apos;.</NoServices>;
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3 p-4">
@@ -135,6 +136,21 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
             </div>
           ))
         )}
+      </div>
+    </div>
+  );
+}
+
+/** A project tab about services, before there are any: what will show here, and the first step. */
+export function NoServices({ project, children }: { project: WorkspaceProject; children: ReactNode }) {
+  return (
+    <div className="p-6">
+      <div className={`${panel} arrive flex max-w-xl flex-col items-start gap-2 p-5`}>
+        <p className="text-[13.5px] font-medium text-fg">No services yet</p>
+        <p className="text-[13px] text-muted">{children}</p>
+        <Link href={`/dashboard/projects/${encodeURIComponent(project.id)}?add=service`} className={`${btn} mt-1`}>
+          Add a service
+        </Link>
       </div>
     </div>
   );

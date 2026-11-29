@@ -353,6 +353,8 @@ export interface A11yIssue {
   first: string | null;
   impact?: "minor" | "moderate" | "serious" | "critical" | null;
   help?: string | null;
+  /** Where the first one is on the page (roll's own CSS selector for it), for the toolbar's Review to outline. */
+  selector?: string | null;
 }
 
 export function a11yWords(a: { issues: A11yIssue[]; lang: boolean; title: boolean }): string[] {
@@ -532,7 +534,7 @@ export interface PreviewSettings {
   release?: PreviewJob | null;
   /** Trusted changes' previews' writes kept with their bodies (sealed, bounded), so `…/replay` replays them on copies of both previews' data (never main's preview's). */
   replay_writes?: boolean;
-  /** The request a replay signs in with first, once on each side's run on its copy (a string in `body` may be `$NAME`, a variable of the preview's); only `service`'s requests carry the session. */
+  /** The request a replay signs in with first, once on each side's run on its copy (a string in `body` may be `$NAME`, a variable of the preview's, or `roll://ENV[/folder]/KEY`, a key in roll secrets read as whoever wrote it; every other value in it is answered as `"***"`, never as written, and sending `"***"` back is a 400: leave `replay_login` out of a patch to keep it); only `service`'s requests carry the session. */
   replay_login?: { service?: string; method?: "POST" | "PUT" | "PATCH"; path: string; body: Record<string, unknown>; bearer?: string } | null;
   /** When a change is queued to land, its release is rehearsed on today's data (`…/rehearse`, by roll). */
   rehearse_when_queued?: boolean;

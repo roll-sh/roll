@@ -488,6 +488,7 @@ impl Db {
             crate::agents::gateway::SCHEMA,
             crate::agents::automations::SCHEMA,
             crate::agents::linear::SCHEMA,
+            crate::trackers::SCHEMA,
         ] {
             sql.ensure_schema(schema)?;
         }
@@ -758,6 +759,7 @@ impl Db {
             c.execute("DELETE FROM review_comments WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM review_settings WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM work_items WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM note_issues WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM repo_redirects WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM queue_entries WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM repo_queue WHERE repo_id = ?", [id])?;

@@ -1,7 +1,7 @@
 import { RollLogo } from "@roll/brand";
 import { LucideProvider, Menu, X } from "lucide-react";
-import { useLocation } from "@tanstack/react-router";
-import { useEffect, useState, type ReactNode } from "react";
+import { useLocation, useNavigate } from "@tanstack/react-router";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { WaitingApprovals } from "./access/waiting";
 import { AgentsControl } from "./agents/agents-control";
 import { AskPanel } from "./ask";
@@ -13,7 +13,9 @@ import { useMarkState } from "./mark-state";
 import { ReauthDialog } from "./reauth-dialog";
 import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-api";
+import { findJumps, jumpTargets } from "@/lib/jump";
 import { useUnreachableSince } from "@/lib/reach";
+import { useWorkspace } from "@/lib/workspace-store";
 import { ROLL_API } from "@/lib/roll-api";
 import { NewProjectDialog } from "./workspace/new-project";
 import { Sidebar } from "./workspace/sidebar";
@@ -116,7 +118,7 @@ export function AppShell({ crumb, actions, bleed = false, children }: { crumb: R
           <button onClick={() => setPaletteOpen(false)} aria-label="Close" className="absolute -top-9 right-0 text-subtle hover:text-fg">
             <X className="size-5" />
           </button>
-          <AskPanel autoFocus />
+          <PaletteAsk onClose={() => setPaletteOpen(false)} />
         </DialogSheet>
       </div>
     </LucideProvider>
@@ -159,5 +161,22 @@ function SecondFactorNotice() {
       </Link>{" "}
       to use the rest of roll.
     </div>
+  );
+}
+
+/** ⌘K: go to a page, a project, its secrets or a resource by name (lib/jump.ts), or ask roll. */
+function PaletteAsk({ onClose }: { onClose: () => void }) {
+  const ws = useWorkspace();
+  const navigate = useNavigate();
+  const targets = useMemo(() => jumpTargets(ws.projects, ws.inventory, ws.kinds), [ws.projects, ws.inventory, ws.kinds]);
+  return (
+    <AskPanel
+      autoFocus
+      jumps={(q) => findJumps(targets, q)}
+      onJump={(href) => {
+        onClose();
+        void navigate({ href });
+      }}
+    />
   );
 }

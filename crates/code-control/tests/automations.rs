@@ -358,18 +358,20 @@ async fn automations_are_saved_checked_and_listed() {
 
 /// The dashboard's copy of the built-in triggers and steps (`apps/dashboard/src/lib/automation-catalog.json`:
 /// its template tests render every template against these triggers' samples) is what the registry
-/// says. `ROLL_FIXTURES=write` rewrites it.
+/// says, with Jira's two step kinds (no connection of their own: the demo lists them from here).
+/// `ROLL_FIXTURES=write` rewrites it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_dashboard_has_the_built_in_catalog() {
     let w = world().await;
+    w.a.code.start_automations();
     let cat = w.ok("GET", "/v1/code/agents/acme/automations/catalog", None).await;
     let built_in = ["manual", "schedule", "interval", "webhook", "code", "agent"];
     let mut triggers: Vec<Value> = cat["triggers"].as_array().unwrap().iter().filter(|t| built_in.contains(&t["source"].as_str().unwrap())).cloned().collect();
-    let mut steps: Vec<Value> = cat["steps"].as_array().unwrap().iter().filter(|s| s["integration"].is_null()).cloned().collect();
+    let mut steps: Vec<Value> = cat["steps"].as_array().unwrap().iter().filter(|s| s["integration"].is_null() || s["integration"] == "jira").cloned().collect();
     for v in triggers.iter_mut().chain(steps.iter_mut()) {
         v.as_object_mut().unwrap().remove("needs_setup");
     }
-    assert_eq!((triggers.len(), steps.len()), (built_in.len(), agent_proto::automation::step_kinds::ALL.len()));
+    assert_eq!((triggers.len(), steps.len()), (built_in.len(), agent_proto::automation::step_kinds::ALL.len() + 2));
     for t in &triggers {
         for e in t["events"].as_array().unwrap() {
             assert!(e["sample"].is_object(), "{} {} has no sample", t["source"], e["kind"]);
@@ -635,6 +637,84 @@ async fn has_the_samples_fields(w: &World, source: &str, kind: &str, real: &Valu
     paths(real, "", &mut have);
     let missing: Vec<&String> = want.difference(&have).collect();
     assert!(missing.is_empty(), "{source} {kind}: the sample has {missing:?}, the real event doesn't: {real}");
+}
+
+/// A preview note sent to Jira by its automation (the `webhook` step makes the issue, `jira.track`
+/// keeps what Jira answered) is resolved when Jira says that issue is done: its own signed
+/// webhook (`X-Hub-Signature`, keyed by `X-Atlassian-Webhook-Identifier`) into an automation whose
+/// step is `jira.note_done` puts the note in what roll previews reads
+/// (`Code::notes_closed_by_tracker`), once. Another issue, a status that isn't in Jira's done
+/// category, a bad signature and a run made by hand resolve nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_notes_jira_issue_done_resolves_it() {
+    let w = world().await;
+    repo(&w, "web").await;
+    w.ok("POST", "/v1/code/repos/acme/web/land", Some(json!({ "message": "base", "files": { "index.html": { "content": "<p>hi</p>\n" } } }))).await;
+    let c = w.ok("POST", "/v1/code/repos/acme/web/changes", Some(json!({ "title": "Checkout", "message": "Checkout", "author": "eve", "base": "main", "files": { "index.html": { "content": "<p>pay</p>\n" } } }))).await;
+    let change = c["id"].as_str().unwrap().to_string();
+    // Jira's create, as its REST API answers it.
+    let jira = axum::Router::new().fallback(|| async { (StatusCode::CREATED, axum::Json(json!({ "id": "10042", "key": "PROJ-7", "self": "https://acme.atlassian.net/rest/api/2/issue/10042" }))) });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, jira).await.unwrap() });
+    w.create(json!({
+        "name": "Preview notes to Jira",
+        "trigger": { "type": "code", "events": ["review"], "repos": ["acme/web"] },
+        "filters": [{ "field": "event.data.body", "op": "contains", "value": "**Feedback on the preview** · " }],
+        "steps": [
+            { "id": "issue", "kind": "webhook", "config": { "url": format!("{site}/rest/api/2/issue"), "method": "POST", "body": { "fields": { "summary": "{{ event.data.body | truncate:80 }}" } }, "ok_statuses": [201] } },
+            { "id": "keep", "kind": "jira.track", "config": { "issue": "{{ steps.issue.body }}" } },
+        ],
+    }))
+    .await;
+    let done = w.create(json!({ "name": "Jira says done", "trigger": { "type": "webhook" }, "steps": [{ "id": "done", "kind": "jira.note_done", "config": {} }] })).await;
+    let (done_id, secret) = (done["automation"]["id"].as_str().unwrap().to_string(), done["webhook_secret"].as_str().unwrap().to_string());
+
+    let note = w.ok("POST", &format!("/v1/code/changes/{change}/reviews"), Some(json!({ "verdict": "comment", "body": "**Feedback on the preview** · `/checkout` · `button.pay`\n\nThe button is cut off" }))).await;
+    let note = note["id"].as_str().unwrap().to_string();
+    let runs = w.runs_until(|r| r.iter().any(|x| x["status"] == "succeeded" || x["status"] == "failed")).await;
+    assert_eq!(runs[0]["status"], "succeeded", "{runs:?}");
+    let reviews = w.ok("GET", &format!("/v1/code/changes/{change}/reviews"), None).await;
+    assert!(reviews.as_array().unwrap().iter().any(|r| r["body"] == format!("**Reply on the preview** · `{note}`\n\nSent to Jira as [PROJ-7](https://acme.atlassian.net/browse/PROJ-7).")), "{reviews}");
+
+    let closed = || w.a.code.notes_closed_by_tracker().unwrap();
+    let delivery = |id: &str, category: &str| {
+        json!({ "webhookEvent": "jira:issue_updated", "timestamp": 1, "issue": { "id": id, "key": "PROJ-7", "self": format!("https://acme.atlassian.net/rest/api/2/issue/{id}"),
+            "fields": { "summary": "The button is cut off", "status": { "name": "Done", "statusCategory": { "key": category } } } } })
+    };
+    let hook = format!("{}/v1/code/agents/acme/automations/{done_id}/webhook", w.url);
+    let http = reqwest::Client::new();
+    let (hook, http, secret) = (&hook, &http, secret.as_str());
+    let send = |body: Value, key: &str, identifier: &'static str| {
+        use hmac::{Hmac, Mac};
+        let body = body.to_string();
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).unwrap();
+        mac.update(body.as_bytes());
+        let sig = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+        async move { http.post(hook).header("x-hub-signature", sig).header("x-atlassian-webhook-identifier", identifier).body(body).send().await.unwrap().status().as_u16() }
+    };
+    let succeeded = |n: usize| w.runs_until(move |r| r.iter().filter(|x| x["status"] == "succeeded").count() == n);
+    // None of these says the note's issue is done.
+    assert_eq!(send(delivery("10042", "done"), "not-the-secret", "j-0").await, 401);
+    let by_hand = w.run(&done_id, json!({ "data": { "body": delivery("10042", "done") } })).await["id"].as_str().unwrap().to_string();
+    assert_eq!(w.finished(&by_hand).await["run"]["status"], "failed", "a run by hand carries someone's words, not Jira's");
+    assert_eq!(send(delivery("10043", "done"), secret, "j-1").await, 202);
+    assert_eq!(send(delivery("10042", "indeterminate"), secret, "j-2").await, 202);
+    succeeded(3).await;
+    assert_eq!(closed(), vec![]);
+    assert!(!w.a.code.take_notes_closed());
+
+    // Jira's word, delivered twice: the note is resolved, once.
+    assert_eq!(send(delivery("10042", "done"), secret, "j-3").await, 202);
+    assert_eq!(send(delivery("10042", "done"), secret, "j-3").await, 202);
+    succeeded(4).await;
+    let told = closed();
+    assert_eq!(told.iter().map(|t| (t.change.as_str(), t.note.as_str(), t.what.as_str())).collect::<Vec<_>>(), [(change.as_str(), note.as_str(), "Jira issue PROJ-7")]);
+    assert!(w.a.code.take_notes_closed(), "roll previews is nudged");
+    w.a.code.note_closed_told(&told[0].id).unwrap();
+    assert_eq!(send(delivery("10042", "done"), secret, "j-4").await, 202);
+    succeeded(5).await;
+    assert_eq!(closed(), vec![], "told once");
 }
 
 /// roll code events reach automations from the deliveries' write: a work item opened in a repo
