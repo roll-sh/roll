@@ -454,6 +454,11 @@ async fn running_render_services_are_imported_through_its_api() {
     const CRON: &str = "crn-d0cccccccccccccccccc";
     const GROUP: &str = "evg-d0gggggggggggggggggg";
     const DB: &str = "dpg-d0dddddddddddddddddd";
+    const DB2: &str = "dpg-d0zzzzzzzzzzzzzzzzzz";
+    const QUEUE: &str = "red-d0qqqqqqqqqqqqqqqqqq";
+    // A service of another workspace, whose Redis list Render fails to answer.
+    const ELSEWHERE: &str = "tea-d0uuuuuuuuuuuuuuuuuu";
+    const SOLO: &str = "srv-d0xxxxxxxxxxxxxxxxxx";
     // Render's answers, only to this key.
     async fn answer(headers: HeaderMap, uri: axum::http::Uri) -> (StatusCode, axum::Json<Value>) {
         let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
@@ -489,10 +494,18 @@ async fn running_render_services_are_imported_through_its_api() {
             "/services" if q("environmentId") == Some(ENV) && q("includePreviews") == Some("false") => page("service", vec![api, nightly], 1),
             "/services" if q("name") == Some("api") => page("service", vec![api, other], 100),
             _ if path == format!("/services/{API}") => api,
-            "/postgres" if q("ownerId") == Some(OWNER) => page("postgres", vec![json!({ "id": DB, "name": "shop-db", "environmentId": ENV })], 100),
-            "/key-value" if q("ownerId") == Some(OWNER) => page("keyValue", vec![json!({ "id": "red-d0rrrrrrrrrrrrrrrrrr", "name": "cache", "environmentId": ENV })], 100),
+            _ if path == format!("/services/{SOLO}") => json!({ "id": SOLO, "name": "solo", "type": "background_worker", "ownerId": ELSEWHERE, "rootDir": "", "serviceDetails": { "runtime": "node", "plan": "starter" } }),
+            "/postgres" | "/key-value" if q("ownerId") == Some(ELSEWHERE) => json!([]),
+            "/redis" if q("ownerId") == Some(ELSEWHERE) => return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({ "message": "try again" }))),
+            "/postgres" if q("ownerId") == Some(OWNER) => page("postgres", vec![json!({ "id": DB, "name": "shop-db", "environmentId": ENV }), json!({ "id": DB2, "name": "analytics", "environmentId": ENV })], 100),
+            "/key-value" if q("ownerId") == Some(OWNER) => page("keyValue", vec![json!({ "id": "red-d0rrrrrrrrrrrrrrrrrr", "name": "cache", "environmentId": ENV }), json!({ "id": QUEUE, "name": "queue", "environmentId": ENV })], 100),
             // As Render's reference has this list: the groups bare, without cursors or variables.
-            "/env-groups" if q("ownerId") == Some(OWNER) => json!([{ "id": GROUP, "name": "shared", "ownerId": OWNER, "serviceLinks": links }]),
+            // A hundred of them, a full page: whether more follow, nothing says.
+            "/env-groups" if q("ownerId") == Some(OWNER) => Value::Array(
+                std::iter::once(json!({ "id": GROUP, "name": "shared", "ownerId": OWNER, "serviceLinks": links }))
+                    .chain((1..100).map(|i| json!({ "id": format!("evg-d0{i:018}"), "name": format!("other-{i}"), "ownerId": OWNER, "serviceLinks": [] })))
+                    .collect(),
+            ),
             _ if path == format!("/env-groups/{GROUP}") => json!({ "id": GROUP, "name": "shared", "serviceLinks": links, "secretFiles": [], "envVars": [
                 { "key": "SENTRY_DSN", "value": "sentry-dsn-456" },
                 { "key": "SECRET_KEY_BASE", "value": "group-skb-000" },
@@ -501,10 +514,13 @@ async fn running_render_services_are_imported_through_its_api() {
                 json!({ "key": "DATABASE_URL", "value": format!("postgresql://shop:dbpass-123@{DB}-a/shop") }),
                 json!({ "key": "SECRET_KEY_BASE", "value": "skb-789" }),
                 json!({ "key": "PORT", "value": "10000" }),
+                // The same database's host under a name of the app's own, and a second Postgres.
+                json!({ "key": "DB_HOST", "value": format!("{DB}-a") }),
+                json!({ "key": "ANALYTICS_URL", "value": format!("postgresql://ana:anapass-1@{DB2}-a/analytics") }),
             ], 100),
             _ if of(API, "custom-domains") => page("customDomain", vec![json!({ "name": "shop.example", "domainType": "apex", "redirectForName": "" }), json!({ "name": "www.shop.example", "domainType": "subdomain", "redirectForName": "shop.example" })], 100),
             _ if of(API, "secret-files") => page("secretFile", vec![json!({ "name": "service-account.json", "content": "sa-content-321" })], 100),
-            _ if of(CRON, "env-vars") => page("envVar", vec![json!({ "key": "REPORT_TO", "value": "ops-inbox-654" })], 100),
+            _ if of(CRON, "env-vars") => page("envVar", vec![json!({ "key": "REPORT_TO", "value": "ops-inbox-654" }), json!({ "key": "CELERY_BROKER_URL", "value": format!("redis://{QUEUE}:6379") })], 100),
             _ if of(CRON, "secret-files") => page("secretFile", vec![], 100),
             _ => return (StatusCode::NOT_FOUND, axum::Json(json!({ "message": "not found" }))),
         };
@@ -527,19 +543,21 @@ async fn running_render_services_are_imported_through_its_api() {
     };
     let (code, out, err) = run(&["--project", "shop", "--environment", "production", "--write", "--vars-out", "old.env"], Some(KEY)).await;
     assert_eq!(code, Some(0), "{err}\n{out}");
-    // roll.toml: both pages' services. The web one with its commands, instance type and disk,
-    // linked to the Postgres instance its variable connects to; the cron one with its schedule
-    // and Dockerfile. The Key Value instance nothing connects to isn't declared.
+    // roll.toml: both pages' services. The web one with its commands, instance type and disk (so
+    // one instance, kept running), linked to the Postgres instance its DATABASE_URL connects to;
+    // the cron one with its schedule and Dockerfile, linked to the Key Value instance its broker
+    // URL names. The Key Value instance nothing connects to isn't declared.
     let text = std::fs::read_to_string(work.path().join("roll.toml")).unwrap();
     let toml: toml::Table = text.parse().unwrap();
     let (api, nightly) = (&toml["apps"]["api"], &toml["apps"]["nightly"]);
     assert_eq!(toml["apps"].as_table().unwrap().keys().collect::<Vec<_>>(), ["api", "nightly"], "{text}");
     assert_eq!((api["type"].as_str(), api["root"].as_str(), api["start"].as_str(), api["run"]["pre_deploy"].as_str(), api["run"]["health_path"].as_str()), (Some("web"), Some("."), Some("node server.js"), Some("npm run migrate"), Some("/healthz")), "{text}");
-    assert_eq!((api["run"]["memory_mb"].as_integer(), api["run"]["cpu"].as_float(), api["run"]["volume"]["mount"].as_str(), api["run"]["volume"]["size_gb"].as_integer(), api["run"].get("min_instances")), (Some(2048), Some(1.0), Some("/var/data"), Some(10), None), "{text}");
+    assert_eq!((api["run"]["memory_mb"].as_integer(), api["run"]["cpu"].as_float(), api["run"]["volume"]["mount"].as_str(), api["run"]["volume"]["size_gb"].as_integer(), api["run"]["min_instances"].as_integer()), (Some(2048), Some(1.0), Some("/var/data"), Some(10), Some(1)), "{text}");
     assert_eq!((nightly["type"].as_str(), nightly["schedule"].as_str(), nightly["start"].as_str(), nightly["build"]["dockerfile"].as_str(), nightly["run"]["memory_mb"].as_integer()), (Some("cron"), Some("0 3 * * *"), Some("bin/nightly"), Some("docker/cron.Dockerfile"), Some(512)), "{text}");
-    assert_eq!(toml["databases"].as_table().unwrap().keys().collect::<Vec<_>>(), ["shop-db"], "{text}");
-    assert_eq!((toml["databases"]["shop-db"]["kind"].as_str(), api["links"][0].as_str(), nightly.get("links")), (Some("postgres"), Some("shop-db"), None), "{text}");
-    assert!(!text.contains("variables"), "no variable is in roll.toml: {text}");
+    assert_eq!(toml["databases"].as_table().unwrap().keys().collect::<Vec<_>>(), ["analytics", "queue", "shop-db"], "{text}");
+    assert_eq!((toml["databases"]["shop-db"]["kind"].as_str(), api["links"].as_array().unwrap().len(), api["links"][0].as_str(), nightly["links"][0].as_str()), (Some("postgres"), 1, Some("shop-db"), Some("queue")), "the second Postgres isn't linked: {text}");
+    // A linked database under another name than its link's refers to the link's: no value is in roll.toml.
+    assert_eq!((api["variables"].as_table().unwrap().len(), api["variables"]["DB_HOST"].as_str(), nightly["variables"]["CELERY_BROKER_URL"].as_str()), (1, Some("${{ PGHOST }}"), Some("${{ REDIS_URL }}")), "{text}");
     // The notes: the database and what's left to its link, the disk's data, the domain pair with
     // its command, the build command, the shared env group, the secret file, Render's own.
     let note = |has: &[&str]| err.lines().any(|l| l.starts_with("# ") && has.iter().all(|h| l.contains(h)));
@@ -547,6 +565,11 @@ async fn running_render_services_are_imported_through_its_api() {
     assert!(note(&["api: its disk (10 GB at /var/data)", "don't move"]) && note(&["roll domains add shop.example --www -s api"]) && !err.contains("add www.shop.example") && !err.contains("onrender.com"), "{err}");
     assert!(note(&["api: its build command (npm ci && npm run build)"]) && note(&["shared", "api, nightly share"]) && note(&["service-account.json", "--as-file"]), "{err}");
     assert!(note(&["api: PORT", "roll sets it"]) && note(&["RENDER_EXTERNAL_URL", "ROLL_PUBLIC_URL"]) && note(&["api: SECRET_KEY_BASE is set more than once"]), "{err}");
+    // A database's variable under another name is said, never dropped quietly; the second
+    // Postgres with how to link it; the disk's one instance; the list that may be cut off.
+    assert!(note(&["api: DB_HOST is shop-db's host", "${{ PGHOST }}"]) && note(&["nightly: CELERY_BROKER_URL is queue's URL", "${{ REDIS_URL }}"]), "{err}");
+    assert!(note(&["api: ANALYTICS_URL names analytics", "linked to shop-db already", "roll apps link postgres analytics --prefix ANALYTICS -s api"]), "{err}");
+    assert!(note(&["api: it has a disk", "run.min_instances = 1"]) && note(&["the env groups", "100 of them with no cursor", "may be more"]), "{err}");
     // The variables: a file per service that only this user can read, the service's own and the
     // env group's, without the database's connection and Render's own.
     let vars = |file: &str| {
@@ -567,11 +590,15 @@ async fn running_render_services_are_imported_through_its_api() {
     // Nothing printed, and nothing in roll.toml, holds the key or a value; no file holds the key,
     // the database's password or a secret file's content.
     for (what, shown) in [("stdout", &out), ("stderr", &err), ("roll.toml", &text)] {
-        assert!(["rnd_fake", "dbpass-123", "skb-789", "group-skb-000", "sentry-dsn-456", "ops-inbox-654", "sa-content-321"].iter().all(|v| !shown.contains(v)), "{what}: {shown}");
+        assert!(["rnd_fake", "dbpass-123", "anapass-1", "skb-789", "group-skb-000", "sentry-dsn-456", "ops-inbox-654", "sa-content-321"].iter().all(|v| !shown.contains(v)), "{what}: {shown}");
     }
     for env in [&api_env, &cron_env] {
-        assert!(["rnd_fake", "dbpass-123", "sa-content-321"].iter().all(|v| !env.contains(v)), "{env}");
+        assert!(["rnd_fake", "dbpass-123", "anapass-1", "sa-content-321"].iter().all(|v| !env.contains(v)), "{env}");
     }
+    // A list Render fails to answer (not a 404) fails the import, saying which: read as "none",
+    // the service's Redis would be missing without a word.
+    let (code, out, err) = run(&["--service", "srv-d0xxxxxxxxxxxxxxxxxx"], Some(KEY)).await;
+    assert!(code != Some(0) && out.is_empty() && err.contains("the Redis instances") && err.contains("500"), "{err}");
     // A name two services have is refused with both, each with its id; by its id it's read, and
     // its file is kept unless `--force` says otherwise, before Render is asked anything.
     let (code, out, err) = run(&["--service", "api"], Some(KEY)).await;
