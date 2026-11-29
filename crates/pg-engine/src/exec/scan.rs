@@ -1916,7 +1916,9 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, kept: &mut Option<KeptRows>, note
                         }
                     }
                     if ok {
-                        if !secondary && let Some(kr) = kept.as_mut() {
+                        if let Some(kr) = kept.as_mut()
+                            && (!secondary || (kr.entries && values.is_none()))
+                        {
                             kr.keep(&dkey, bytes);
                         }
                         out.push(dkey);
@@ -2412,7 +2414,12 @@ type QualValues = Option<crate::txn::toast::Reader>;
 /// `values` (rows read with their values when None).
 fn qual_row(t: &Table, key: &[u8], bytes: &[u8], need: Option<&[bool]>, values: &mut QualValues) -> Result<Row> {
     let Some(reader) = values.as_mut().filter(|_| crate::storage::toast::has_external(bytes)) else {
-        return decode_table_row(t, bytes);
+        // (The quals' columns alone where reading a row notes nothing, `sizing::note_read`:
+        // the others were made and dropped, a customer's five strings for c_nationkey.)
+        return match need {
+            Some(n) if !super::sizing::tracked(t.oid) => decode_table_row_need(t, bytes, n),
+            _ => decode_table_row(t, bytes),
+        };
     };
     let ncols = t.columns.len();
     let (_, data) = split_header(bytes)?;
@@ -2430,12 +2437,18 @@ fn qual_row(t: &Table, key: &[u8], bytes: &[u8], need: Option<&[bool]>, values: 
 }
 
 /// The rows a bitmap index scan read to check its conditions on (a GIN, GiST, SP-GiST or
-/// BRIN index's candidates: `bitmap_keys`), by data key, for the heap scan to take rather
-/// than fetch them again. Up to `KEPT_BYTES` of them; past that none are kept.
+/// BRIN index's candidates, and a btree or hash index's entries' rows: `bitmap_keys`), by data
+/// key, for the heap scan to take rather than fetch them again. Up to `KEPT_BYTES` of them; past that none are kept.
 struct KeptRows {
     rows: std::collections::HashMap<Vec<u8>, bytes::Bytes>,
     bytes: usize,
     over: bool,
+    /// The rows a btree or hash index's entries were fetched to check are kept too, where they
+    /// were read with their values (`bitmap_keys`): the heap scan fetched each a second time
+    /// (TPC-H q08's and q05's customers of a nation under their hash builds: half of the
+    /// builds' instructions). Not a locked scan's (a lock reads the row again) or under
+    /// EXPLAIN ANALYZE.
+    entries: bool,
 }
 
 const KEPT_BYTES: usize = 8 << 20;
@@ -2503,7 +2516,12 @@ fn bitmap_checked<'a>(q: &'a BitmapQual, unchecked: &[usize], out: &mut Vec<&'a 
 /// index scans read each of them (`KeptRows`; only under a snapshot, which the rows read
 /// later would be read at too).
 fn bitmap_rows(s: &ScanPlan, q: &BitmapQual, notes: &mut BitmapNotes, ctx: &ExecCtx) -> Result<(Vec<Vec<u8>>, Option<Vec<bytes::Bytes>>)> {
-    let mut kept = ctx.snapshot().is_some().then(|| KeptRows { rows: Default::default(), bytes: 0, over: false });
+    let mut kept = ctx.snapshot().is_some().then(|| KeptRows {
+        rows: Default::default(),
+        bytes: 0,
+        over: false,
+        entries: s.mark.is_none() && !ctx.instrumented(),
+    });
     let mut keys = bitmap_keys(&s.table, q, &mut kept, notes, ctx)?;
     // (Rows stored in heap order are in it by key already, as the bitmap's keys come:
     // looking each one's TID up is for EXPLAIN ANALYZE's pages.)
