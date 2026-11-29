@@ -252,6 +252,12 @@ Never while typing in a field or a terminal, and never over the agents, which ha
 The letter after `G` is caught before the page's own handlers (in the capture phase), so it never
 also acts on the page: a change's `A` approves and secrets' `H` opens its history.
 
+⌘K goes places too (`lib/jump.ts`), as Linear's and Vercel's do: before, its "Search or ask" only
+asked. Typing lists the pages of the products this rolld runs, every project and its secrets, and
+every resource (with its project), each matched by the start of any word ("shop sec", "cache"), from
+the workspace store the sidebar already holds, so nothing is fetched. ↑ ↓ pick, Enter opens, and the
+last row still asks roll. The input is a combobox over a listbox, so a screen reader follows the pick.
+
 ## The project page
 
 - **An empty project** shows one list of what it can run (`workspace/add-list.tsx`, Railway's
