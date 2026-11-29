@@ -237,6 +237,8 @@ export interface Run {
   rebuild_on_base?: boolean;
   /** A web service's page loaded before a deploy keeps talking to the deployment that served it, for a day (`x-deployment-id`, `?dpl=`, or the `__roll_dpl` cookie). */
   skew_protection?: boolean;
+  /** Continuous profiling: the language's profiler (Node, Python) built in and started with the instances, which push CPU and heap profiles to roll. */
+  profiling?: boolean;
   /** At max_instances with every instance at its concurrency, a request waits this long (1–60 s) for a slot, then gets a 429; unset, the least busy takes it past its concurrency. */
   queue_s?: number;
   /** A deploy whose image has a known vulnerability this severe or worse fails before it goes live (a rollback never does). */
@@ -812,6 +814,16 @@ export interface Instance {
   in_flight: number;
 }
 
+/** Where a custom domain's records are written for the customer (`…/domains/{host}/configure`):
+ *  Cloudflare and DigitalOcean with their API token, a `roll://` reference; Route 53 and Cloud
+ *  DNS with no key (the role or the workload identity pool trusts roll's issuer). */
+export type DnsAt =
+  | { provider: "cloudflare"; cloudflare_token: string }
+  | { provider: "digitalocean"; digitalocean_token: string }
+  | { provider: "route53"; role_arn: string; hosted_zone_id: string }
+  | { provider: "clouddns"; workload_identity_provider: string; project: string; managed_zone: string; service_account?: string };
+export type DnsProvider = DnsAt["provider"];
+
 export interface Domain {
   hostname: string;
   kind: "roll" | "custom";
@@ -1023,6 +1035,8 @@ export interface Plan {
   next_cache?: boolean;
   /** Its Node build writes source maps: it starts with `--enable-source-maps`. */
   source_maps?: boolean;
+  /** The profiler the build added (`run.profiling`). */
+  profiler?: "node" | "python";
 }
 
 export interface RootCandidate {
@@ -1340,6 +1354,29 @@ export interface AppMetrics {
   step_minutes: number;
   series: AppSeries[];
   cut: boolean;
+}
+
+/** A merged profile's frame: its own value and its subtree's, callees largest first. */
+export interface ProfileFrame {
+  name: string;
+  self: number;
+  total: number;
+  children: ProfileFrame[];
+}
+export type ProfileType = "cpu" | "heap";
+/** The profiles an environment's instances pushed (`run.profiling`), merged: a flamegraph from `root` (at most 1,000 frames named, the rest of each frame's callees one `other`). CPU time is added up over them; heap is their average snapshot (one instance's memory in use). */
+export interface Profiles {
+  type: ProfileType;
+  /** CPU nanoseconds over the profiles merged, or bytes in use in their average snapshot. */
+  unit: "nanoseconds" | "bytes";
+  minutes: number;
+  deployment: string | null;
+  /** How many profiles it merged. */
+  profiles: number;
+  /** The deployments the window has profiles of (whichever one was asked for), each one's count. */
+  deployments: { deployment: string; profiles: number }[];
+  cut: boolean;
+  flamegraph: ProfileFrame;
 }
 
 /** A file `POST /v1/apps/import` reads: roll's own, Compose, or another platform's (Heroku's
@@ -2071,6 +2108,8 @@ export const appsApi = {
   errors: (id: string, e: string, minutes = 1440) => call<{ minutes: number; groups: ErrorGroup[]; scanned: number; cut: boolean }>("GET", `${env(id, e)}/errors${qs({ minutes })}`),
   appMetrics: (id: string, e: string, minutes = 60) => call<AppMetrics>("GET", `${env(id, e)}/app-metrics${qs({ minutes })}`),
   traces: (id: string, e: string, minutes = 60) => call<{ minutes: number; traces: TraceSummary[]; cut: boolean }>("GET", `${env(id, e)}/traces${qs({ minutes })}`),
+  /** The environment's merged profile (`run.profiling`): one deployment's, or all. */
+  profiles: (id: string, e: string, type: ProfileType = "cpu", minutes = 60, deployment?: string) => call<Profiles>("GET", `${env(id, e)}/profiles${qs({ type, minutes, deployment })}`),
   trace: (id: string, e: string, trace: string) => call<{ trace: string; spans: Span[] }>("GET", `${env(id, e)}/traces/${enc(trace)}`),
   usage: (id: string, e: string, days = 30) => call<Usage>("GET", `${env(id, e)}/usage${qs({ days })}`),
 
@@ -2103,7 +2142,7 @@ export const appsApi = {
   addDomain: (id: string, e: string, hostname: string) => call<Domain>("POST", `${env(id, e)}/domains`, { hostname }),
   verifyDomain: (id: string, e: string, host: string) => call<Domain>("POST", `${env(id, e)}/domains/${enc(host)}/verify`),
   claimDomain: (id: string, e: string, host: string) => call<{ claimed: false; txt: { name: string; value: string } } | { claimed: true; domain: Domain }>("POST", `${env(id, e)}/domains/${enc(host)}/claim`),
-  configureDomain: (id: string, e: string, host: string, cloudflareToken: string, replace = false) => call<Domain>("POST", `${env(id, e)}/domains/${enc(host)}/configure`, { cloudflare_token: cloudflareToken, ...(replace ? { replace: true } : {}) }),
+  configureDomain: (id: string, e: string, host: string, at: DnsAt, replace = false) => call<Domain>("POST", `${env(id, e)}/domains/${enc(host)}/configure`, { ...at, ...(replace ? { replace: true } : {}) }),
   removeDomain: (id: string, e: string, host: string) => call<null>("DELETE", `${env(id, e)}/domains/${enc(host)}`),
   redirectDomain: (id: string, e: string, host: string, to: string | null) => call<Domain>("PATCH", `${env(id, e)}/domains/${enc(host)}`, { redirect_to: to }),
   /** Send a custom domain to another of the app's ports (null: the service's own). */

@@ -4,6 +4,7 @@
  */
 
 import { withSession } from "./code-token";
+import { startEarly, viaEarly } from "./prefetch";
 import { apiHeaders, onApiStatus, ROLL_API } from "./roll-api";
 
 export const TASKS_API = `${ROLL_API}/v1/tasks`;
@@ -438,7 +439,18 @@ function qs(params: object) {
 
 const enc = encodeURIComponent;
 
-async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+/** Through `viaEarly` (lib/prefetch.ts): a GET a route started early is taken, a write drops those. */
+function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  return viaEarly(method, `${TASKS_API}${path}`, () => send<T>(method, path, body));
+}
+
+/** Start the GETs the tasks page will make (its route's `loader`: on hover, and as its navigation starts). */
+export function prefetchTasks(...paths: string[]) {
+  for (const path of paths) startEarly(`${TASKS_API}${path}`, () => send("GET", path, undefined, true));
+}
+
+// `quiet`: started early, so it never asks for sign-in itself.
+async function send<T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> {
   const res = await fetch(
     `${TASKS_API}${path}`,
     withSession({
@@ -448,7 +460,7 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
       cache: "no-store",
     }),
   );
-  onApiStatus(res.status);
+  if (!quiet) onApiStatus(res.status);
   const text = await res.text();
   let data: unknown = null;
   try {

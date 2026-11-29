@@ -157,6 +157,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/forms/{{form}}/submissions"), get(form_submissions))
         .route(&format!("{env}/forms/{{form}}/submissions/{{sub}}"), axum::routing::delete(delete_form_submission))
         .route(&format!("{env}/traces"), get(traces))
+        .route(&format!("{env}/profiles"), get(profiles))
         .route(&format!("{env}/traces/{{trace}}"), get(trace))
         .route(&format!("{env}/usage"), get(usage))
         .route(&format!("{env}/runs"), get(runs).post(run_now))
@@ -291,7 +292,7 @@ async fn claim_domain(State(apps): S, Path((id, env, host)): Path<(String, Strin
 }
 
 async fn configure_domain(State(apps): S, Path((id, env, host)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
-    ok(apps.configure_domain(&id, &env, &host, body(&b)?, asker(&ext)).await?)
+    ok(apps.configure_domain(&id, &env, &host, body(&b)?, asker(&ext), actor(&ext)).await?)
 }
 
 async fn silences(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
@@ -1741,6 +1742,39 @@ async fn traces(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q
 #[derive(Deserialize)]
 struct VitalsQuery {
     minutes: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct ProfilesQuery {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    minutes: Option<i64>,
+    deployment: Option<String>,
+    format: Option<String>,
+}
+
+/// `GET …/profiles?type=cpu|heap&minutes=&deployment=&format=`: the environment's merged
+/// profile ([`crate::profiles`]): a flamegraph, or with `format=pprof` the pprof itself.
+async fn profiles(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<ProfilesQuery>) -> R {
+    let kind = match q.kind.as_deref() {
+        None => crate::pprof::Kind::Cpu,
+        Some(k) => crate::pprof::Kind::parse(k).ok_or_else(|| Error::BadRequest("type is cpu or heap".into()))?,
+    };
+    let (minutes, deployment) = (q.minutes.unwrap_or(60), q.deployment.as_deref().filter(|d| !d.is_empty()));
+    match q.format.as_deref() {
+        None | Some("json") => ok_marked(&apps, &id, &env, apps.profiles(&id, &env, kind, minutes, deployment).await?).await,
+        Some("pprof") => {
+            let body = apps.profiles_pprof(&id, &env, kind, minutes, deployment).await?;
+            let file = format!("attachment; filename=\"{}-{}.pb.gz\"", env, kind.as_str());
+            let mut r = ([(axum::http::header::CONTENT_TYPE, "application/octet-stream".to_string()), (axum::http::header::CONTENT_DISPOSITION, file), (axum::http::header::CACHE_CONTROL, "no-store".to_string())], body).into_response();
+            // Its frames' names are the app's own words, as the JSON answer's are.
+            if outside(&apps, &id, &env).await {
+                r.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, axum::http::HeaderValue::from_static("true"));
+            }
+            Ok(r)
+        }
+        Some(_) => Err(Error::BadRequest("format is json or pprof".into())),
+    }
 }
 
 async fn error_state(State(apps): S, Path((id, env, fp)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {

@@ -250,6 +250,9 @@ are then paused too (put them again to resume them).
   stay, since a branch usually serves the same pages, but none of its browser keys work there (a
   key works only on its own cluster, below): a page pointed at a branch, roll previews' included,
   needs a browser key of the branch's own.
+- Discover's saved searches don't come along: they are roll's catalogue's, not the cluster's
+  data, and a branch (a roll preview's too) starts with none. A view the branch needs is saved
+  there again (its URL opens the same view on either cluster).
 
 `a_branch_acts_as_none_of_its_parents` in the same file covers it.
 
@@ -586,8 +589,8 @@ API key based remote cluster security; `search-control` `remotes.rs`, `search-es
 `<alias>:<index>`, when both have the same owner: one person's, or both the operator's (admins
 act for the owner, they can't link two owners' clusters). Never across owners: names are global,
 so a remote naming another person's cluster is refused exactly as one naming a cluster that
-doesn't exist (404 from the route, the same 400 from `PUT _cluster/settings`). Both must be
-Elasticsearch-flavor.
+doesn't exist (404 from the route, the same 400 from `PUT _cluster/settings`). Both must be of
+one flavor (Elasticsearch and OpenSearch clusters don't link to each other, as outside roll).
 
 - **Linking**: `PUT /v1/search/clusters/{id}/remotes/{alias}` `{cluster, skip_unavailable?,
   access?}` makes a `cross_cluster` API key on the remote with `access` (Elasticsearch's shape,
@@ -630,7 +633,9 @@ Elasticsearch-flavor.
   index's capabilities merged as local ones are), `_resolve/index`, `_resolve/cluster` and
   `_remote/info`. An expression is authorized on the remotes only when every remote its alias
   pattern matches is a link; `*:index` over a link and a loopback remote is authorized locally,
-  whole.
+  whole. A loopback's part is authorized (and its wildcards narrowed) as this cluster's own
+  index names, never as the literal `alias:index`, where the search plans it and on the state it
+  plans with: a remote that becomes a loopback after the request's own check is checked too.
 - **Aggregations**: every aggregation, pipelines included, answers what one cluster holding all
   the data would. Each cluster reduces its part partially and the local cluster does the final
   reduce from their internal state (`search-aggs` `wire`): HyperLogLog sketches, t-digests and
@@ -661,14 +666,30 @@ Elasticsearch-flavor.
   one cluster is its opener's alone too. `search_after` with a point in time pages exactly: each hit's `_shard_doc`
   tiebreaker carries its cluster above its shard, and every cluster continues from the last
   hit's place in that order.
-- **OpenSearch-flavor clusters**: `cluster.remote.*` and `_remote/info` answer as OpenSearch
-  3.9 does (`skip_unavailable` defaults to `false`, a seed or proxy address must be
-  `host:port`, no `cluster_credentials`), and a remote naming a roll cluster goes through the
-  same owner check. Linking them is left: OpenSearch has no `cross_cluster` API keys, so links
-  between OpenSearch-flavor clusters need a credential model of their own (probably an
-  internal user on the remote with a search-only role, issued and sealed as links' keys are).
-  Until then a search naming `alias:index` on them is refused (400), loopback remotes included,
-  where OpenSearch searches a loopback.
+- **OpenSearch-flavor clusters** link as OpenSearch's clusters do (architecture.md,
+  "Cross-cluster search"). `cluster.remote.*` and `_remote/info` answer as OpenSearch 3.9 does
+  (`skip_unavailable` defaults to `false`, a seed or proxy address must be `host:port`, no
+  `cluster_credentials`), with the same owner check. The route makes an internal user
+  `roll-remote-<random>` on the remote whose one role is the link's ceiling (`access`:
+  `{"search": [{"names": [...]}]}` only, `read` and shard lookups on those names), its password
+  sealed as a key is; no `api_key` (OpenSearch has no cross-cluster keys). That user signs in only
+  on roll's own link calls, never with Basic auth, and only on the cluster it was made on. The
+  remote takes the user the local cluster sends (name, backend roles, its own security roles,
+  attributes) and authorizes it with its own role mappings and roles, within the ceiling, so a
+  user mapped only locally is refused there (one 403 for the request, or the cluster skipped
+  with `skip_unavailable: true`). Anyone who can manage the local cluster's security can assert
+  any user, as between OpenSearch clusters: the ceiling is what the link reaches. Whatever the
+  ceiling's patterns, a link never reaches the remote's dot-prefixed, hidden or system indices,
+  hidden or system data streams, or aliases over them; the ceiling takes names and `*` patterns
+  only (no `${…}` templates, no `/regex/`); a link runs no inference on the remote (`semantic`,
+  `sparse_vector`, a reranker: 400); a link's request names no further remote, loopbacks
+  included (the remote's 403). `_search`, `_count`, `_msearch`, `_field_caps`, `_resolve/index`
+  and scrolls cross the link (roll has no `_plugins/_asynchronous_search`); `_clusters` has
+  OpenSearch's `total`, `successful` and `skipped`; a point in time on a remote index is
+  OpenSearch's 400 (`invalid id: [null]`); SQL and PPL stay local, as in OpenSearch. Loopback
+  remotes are searched as OpenSearch searches them, their indices authorized as this cluster's
+  own: a user needs the index permission a local search would. Only OpenSearch users reach a
+  remote: the owner's per-index scope or a key gets the plugin's 403.
 - **ES|QL** (`search-es` `xpack/esql/ccs.rs`): `FROM <alias>:<index>` (`*:logs-*`,
   `local,remote:idx`) answers as one cluster holding all the data would, as Elasticsearch 9.5.5
   answers it. Each cluster runs its **part**: the source, the commands that work row by row
@@ -945,6 +966,8 @@ origins (browser search), once they're on main.
 | POST | `/v1/search/clusters/{id}/unload` | sleep now (`{"unloaded": false}` while requests run) |
 | GET | `/v1/search/clusters/{id}/indices` | `_cat/indices` as JSON numbers: health, status, shards, docs, sizes; docs and sizes of open indices come from the engine (as `_stats` reports them: Lucene documents, nested ones included, unflushed writes included). Wakes the cluster |
 | POST | `/v1/search/clusters/{id}/request` | console: `{method, path, body?}` (a JSON body, sent byte for byte so `_source` keeps its key order, or a string such as NDJSON, sent as is) → `{status, headers, body, took_ms, truncated}`; an answer the cluster streams (`_inference/…/_stream`) is passed through as it comes instead, with its status and `Content-Type: text/event-stream`. Accepts bodies up to the cluster's `max_body_mb` (the request may be up to twice that plus 1 MiB, for JSON escapes) |
+| GET, POST | `/v1/search/clusters/{id}/saved-searches` | Discover's saved searches, by name: `{saved_searches: [{id, name, view, mode, made_by, updated_by, created_at, updated_at}]}` (not the whole view: that's one search's own GET); save `{name, search}` → 201 with the saved search. `search` is the view: `{view, time_field?, mode, query?, filters?, range?, columns?, sort?}`, `mode` `kql`/`esql` on Elasticsearch-flavor clusters and `dql`/`ppl` on OpenSearch ones, `filters` at most 50 `{field, value, negate}` (a string of at most 4 KiB, a number or a boolean; `kql` and `dql` only, a 400 with `esql` or `ppl`), `range` `{last: "15m"\|null}` or `{gte, lt}` (epoch ms), `sort` `{column, field, order}` or null; a name is 1 to 128 characters (no control, bidi or zero-width characters), a query at most 16 KiB, the whole view at most 32 KiB as JSON. Unknown keys are 400, a name the cluster has already (trimmed) 409, at most 200 a cluster (409 past it). Read for listing, write for saving; MCP: `search_list_saved_searches`, `search_save_search` |
+| GET, PUT, DELETE | `/v1/search/clusters/{id}/saved-searches/{search}` | one, with its whole view (`search`); `PUT {name?, search?}` renames it, replaces its view, or both, recording `updated_by`; `DELETE` → 204. MCP: `search_get_saved_search`, `search_update_saved_search`, `search_delete_saved_search` |
 | GET | `/v1/search/clusters/{id}/usage?days=30` | loaded seconds, GiB-hours, requests, stored GiB-months, provider tokens (`input_tokens`, `output_tokens`; not priced), cost, and the same workload on Elastic Cloud Hosted, an Amazon OpenSearch Service domain and OpenSearch Serverless |
 | GET | `/v1/search/clusters/{id}/metrics?range=1h\|24h\|14d` | request metrics (architecture.md, "Observability"): `{range, step_s, from, to, points, totals}`; each point (`at`, the start of its step: a minute for `1h`, 15 minutes for `24h`, 2 hours for `14d`; only steps with requests) and `totals` hold `all`, `search`, `index` and `other`, each `{requests, rate, 2xx, 4xx, 5xx, rejected, p50_ms, p95_ms, p99_ms}` (`rate` per second; `rejected`: 429s; percentiles `null` when nothing ran). Includes what the cluster's node recorded since the last metering pass |
 | GET | `/v1/search/clusters/{id}/slowlog` | the search and indexing slow logs, newest first, at most 500: `{entries, max_entries}`, each entry Elasticsearch's JSON slow log line (`@timestamp`, `log.level`, `log.logger`, `elasticsearch.index.name`, `elasticsearch.shard.id`, `elasticsearch.slowlog.{message,took,took_millis,source,total_hits,stats,search_type,total_shards,id,routing}`) |
@@ -1625,8 +1648,9 @@ deterministic (#396).
    with one final reduce, `scroll` and point in time across clusters, the dashboard's Remote
    clusters panel, OpenSearch 3.9's `cluster.remote.*` answers, ES|QL `FROM <alias>:<index>`
    (each cluster's part up to its first breaker, `STATS` merged from partial states,
-   `ENRICH`'s remote modes, `_clusters`). Left: linking OpenSearch-flavor clusters (no `cross_cluster` keys there:
-   it needs a credential model and a review of its own).
+   `ENRICH`'s remote modes, `_clusters`). In review (`feature/search-os-remote-links`): linking
+   OpenSearch-flavor clusters as OpenSearch's link, the remote mapping the user sent within the
+   link's ceiling (architecture.md, "Cross-cluster search"; a security review of its own).
 6. **The Rally losses left by the full rerun** (Round 10, vectors, #268: Elasticsearch 9.1+ runs no merge while less than ~93.5 GB of disk is free, and this host was 91-98% full, so Round 9's Elasticsearch races were held on vectors and noaa (4 of 6); the harness now sets `indices.merge.disk.check_interval=0`. With merges flowing, the force-merged vector losses are gone and dense_vector `100-1000_multiple_segments` (2.30x) was the one loss with ranges apart; Round 12 makes it a tie (0.97, 6.13 against 6.35 ms; 0.83 at equal foreign load): each segment now searches a beam sized to its share of the shard, as Lucene 10.5 does, −33% instructions per query, recall unchanged. Round 11, noaa and nyc_taxis rerun with merges flowing at `769dd6744` (#340): Round 9's noaa claims held (every range-field query ahead in median, all ties; `conjunction_big_range_big_term` 7.4 against 12.2 ms, faster in 6 of 6 rounds; indexing 0.75, ahead in 6 of 6), and nyc_taxis wasn't held at all (its 0-merge races are Elasticsearch's merge policy). What changed: nyc_taxis `distance_amount_agg` leads by less (46 against 78 ms, 0.59; Round 9's 118 was load), its `range` now leads (0.88), and Elasticsearch now indexes nyc_taxis faster in median (1.03 docs/s, bulk p50 1.04, ties)) (docs/benchmarks/search.md: Round 8, every Rally
    track against Elasticsearch 9.5.5 and OpenSearch 3.9 at `83fac5982`; Round 9, the four tracks
    #29 fixed rerun at `c2b47b251`, three alternating rounds each, noaa six; Round 11, noaa and
@@ -2275,11 +2299,53 @@ deterministic (#396).
    table. The table shows the chosen columns (or the document) newest first, or by a column; a row
    opens the document's JSON. The view, time field, mode, query, range, columns and sort are the
    URL's hash (`#discover?view=…`), to bookmark or share; every request it sends can be shown and
-   opened in the console. Slice 2 in progress (`feature/search-discover-2`): saved searches (roll's
-   control plane per cluster is the first choice, so they outlive an index and agents see them), a document's surrounding
-   documents (`search_after` both ways on the time field), a field's chart (top values, or a
-   histogram over the query and range) with whole-range statistics where they're cheap, and
-   timestamps in the viewer's zone.
+   opened in the console.
+
+   Slice 2 in review (`feature/search-discover-2`):
+   - Saved searches (Kibana's saved searches, OpenSearch Dashboards' saved queries): the view,
+     time field, mode, query, filters, range, columns and sort under a name. They're opened, saved
+     as new or over the one opened (a dot on the button while it differs), renamed and deleted
+     from the bar's Saved panel (`components/search/discover-saved.tsx`), and `#discover?saved=<id>`
+     opens one (the hash keeps `saved` beside the view, so an edited one reloads edited). They
+     live in roll's catalogue per cluster (`search_saved_searches`,
+     `crates/search-control/src/saved.rs`; at most 200 a cluster, every part bounded), not in
+     the cluster. So they outlive the indices they read, don't show in the tenant's own indices,
+     and agents reach them through roll MCP (`search_*_saved_search*`). A branch or preview starts
+     with none.
+   - Filter pills (Kibana's): + and − in KQL and DQL add a `match_phrase` filter (`must_not` when
+     left out) instead of editing the query; a pill inverts or goes. A text field's pill filters
+     its keyword multi-field, where the values shown come from. ES|QL and PPL keep the `WHERE`
+     line (line breaks and tabs in a value escaped), and a saved ES|QL or PPL search has no pills.
+   - Surrounding documents (Kibana's context view): from an opened row, the anchor (highlighted)
+     among the 5 newer and 5 older documents, five more a click on either side (that side alone,
+     after its last document). They're found by `search_after` from the anchor's own sort values
+     (the time field, then `_doc`) both ways, over every time, and as in Kibana the query is
+     dropped and the filter pills kept; documents without a time value are left out, as Kibana
+     leaves them out. Sort values go back as the cluster's own text, so a `date_nanos` time field
+     (past 2^53) stays exact; when any of the view's indices map it as `date_nanos`, it sorts with
+     `numeric_type: date_nanos`. `_doc` is per shard, so a "more" that ends between two documents
+     of one time and one `_doc` number on different shards can skip the second (Kibana has the
+     same tie at the anchor).
+   - A field's chart from the sidebar's Visualize, over the whole query and range in one request
+     (`components/search/discover-chart.tsx`): a keyword's top 10 values (+ and −), a number's
+     spread (`variable_width_histogram`) or a date over time (a bar narrows the range). Beside it,
+     the range's documents, the share with a value (`missing`), distinct values (`cardinality`,
+     an estimate past 3,000), `min`/`max`, and numbers' `avg`.
+   - Times in the table, the histogram, the sidebar and the chart are in the viewer's zone, to the
+     millisecond, with the zone shown and a switch to UTC (kept in the browser). Date histograms
+     get `time_zone`, so days start at the zone's midnight. The table reads the time field as
+     epoch milliseconds from `fields`, so a custom date format in `_source` shows right.
+   - The chart's and the surrounding documents' requests are shown and open in the console, one
+     at a time, like the view's.
+
+   Left for later: `roll search` commands for saved searches, Kibana's disabled and pinned pills,
+   and Discover on several clusters at once. Smaller items from review round 2:
+   - Saved search names still accept a few invisible characters (soft hyphen, Hangul fillers,
+     U+180E, U+2800, variation selectors, the tag block): widen `saved.rs`'s `invisible`.
+   - The number chart is one tab stop per bar, marked only by its fill. Make it one focusable
+     chart with arrow keys.
+   - `updated_by` is only in `CREATE TABLE`. Nothing deployed has the table, but a dev or preview
+     rolld that ran the round-1 head needs `search_saved_searches` dropped (or an `ALTER TABLE`).
 34. **Cross-cluster replication** (Elastic's follower indices, `_ccr`; OpenSearch's
    `_plugins/_replication`; compatibility.md lists it as none): disaster recovery in another
    region, and read-only copies near readers. roll can make a follower cheap: segments are already

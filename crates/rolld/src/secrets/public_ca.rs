@@ -1,9 +1,11 @@
 //! roll secrets' publicly trusted certificates (docs/secrets.md, "Publicly trusted
 //! certificates"): the ACME client is the edge's (`roll_edge::acme::order`, dns-01 through
-//! `roll_edge::acme::Cloudflare` or `roll_edge::acme::Route53`), talking to the CA through a
-//! guarded client: public addresses only (`roll_net::PublicOnly`, the literal-host check), no
-//! redirects, no proxy, a timeout and a bounded read. Route 53 is always its fixed public
-//! endpoint, through `PublicOnly` with no redirects. A deployment that allows private addresses
+//! `roll_edge::acme::Cloudflare`, `roll_edge::acme::Route53` or `roll_edge::acme::Rfc2136`),
+//! talking to the CA through a guarded client: public addresses only (`roll_net::PublicOnly`, the
+//! literal-host check), no redirects, no proxy, a timeout and a bounded read. Route 53 is always its
+//! fixed public endpoint, through `PublicOnly` with no redirects. An RFC 2136 server is the
+//! tenant's: its name is resolved through `PublicOnly` (a literal checked as a URL's is) once per
+//! check or order, and that address dialled. A deployment that allows private addresses
 //! (`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE`, local development) reaches them, and
 //! `ROLL_SECRETS_ACME_CA_FILE` adds a root for a test CA's own HTTPS (Pebble's).
 
@@ -11,10 +13,11 @@ use axum::http::{Request, Response};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use instant_acme::{Account, AccountCredentials, BodyWrapper, BytesResponse, ExternalAccountKey, HttpClient, NewAccount, RevocationReason};
-use roll_edge::acme::{AwsKeys, Cloudflare, DnsProvider, Route53, Solver, Timing};
+use roll_edge::acme::{AwsKeys, Cloudflare, DnsProvider, Rfc2136, Route53, Solver, Timing};
 use roll_secrets::Value;
 use roll_secrets::public_certs::{DnsCredential, Order, Ordered, PUBLIC_CAS, PublicCa, Revoke, RevokeReason};
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -61,8 +64,39 @@ impl RollPublicCa {
         Ok(Guarded { http: b.build().map_err(|e| e.to_string())?, allow_private: self.allow_private })
     }
 
-    fn solver(&self, dns: &DnsCredential) -> Result<Dns, String> {
+    /// An RFC 2136 server (`host:port`, as roll secrets keeps it) at an address the guard allows.
+    async fn dns_server(&self, server: &str) -> Result<SocketAddr, String> {
+        let u = url::Url::parse(&format!("http://{server}/")).map_err(|_| format!("{server} isn't a host and port"))?;
+        let (Some(host), Some(port)) = (u.host_str(), u.port_or_known_default()) else { return Err(format!("{server} isn't a host and port")) };
+        if !self.allow_private && roll_net::literal_private_host(&u) {
+            return Err(format!("{host} is a private address"));
+        }
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+            return Ok(SocketAddr::new(ip, port));
+        }
+        let resolved = async {
+            let addrs: Vec<SocketAddr> = if self.allow_private {
+                tokio::net::lookup_host((host, port)).await.map_err(|e| e.to_string())?.collect()
+            } else {
+                use reqwest::dns::Resolve;
+                let n: reqwest::dns::Name = host.parse().map_err(|_| format!("{host} isn't a name"))?;
+                roll_net::PublicOnly.resolve(n).await.map_err(|e| e.to_string())?.collect()
+            };
+            addrs.into_iter().next().ok_or_else(|| format!("{host} has no address"))
+        };
+        let mut addr = tokio::time::timeout(Duration::from_secs(10), resolved).await.map_err(|_| format!("resolving {host} timed out"))??;
+        addr.set_port(port);
+        Ok(addr)
+    }
+
+    async fn solver(&self, dns: &DnsCredential) -> Result<Dns, String> {
         match dns {
+            DnsCredential::Rfc2136 { target, secret } => {
+                let key = roll_secrets::public_certs::tsig_secret(secret.expose()).ok_or("the TSIG secret isn't base64")?;
+                let addr = self.dns_server(&target.server).await.map_err(|e| format!("RFC 2136: {e}"))?;
+                Rfc2136::new(addr, &target.zone, &target.key_name, &target.algorithm, &key).map(|r| Dns::Rfc2136(Arc::new(r))).map_err(|e| format!("{e:#}"))
+            }
             DnsCredential::Cloudflare(token) => Cloudflare::new(token.expose(), &self.cloudflare_api).map(|c| Dns::Cloudflare(Arc::new(c))).map_err(|e| e.to_string()),
             DnsCredential::Route53 { access_key_id, secret_access_key, session_token } => {
                 let http = reqwest::Client::builder()
@@ -108,7 +142,7 @@ impl RollPublicCa {
                 (account, Some(Value::new(serde_json::to_string(&creds).map_err(|e| e.to_string())?)))
             }
         };
-        let solver = Solver::Dns01(self.solver(o.dns)?.provider());
+        let solver = Solver::Dns01(self.solver(o.dns).await?.provider());
         let cert = roll_edge::acme::order(&account, &solver, o.names, self.timing).await.map_err(|e| format!("{e:#}"))?;
         Ok(Ordered { chain: Value::new(cert.chain), private_key: Value::new(cert.key), account: created })
     }
@@ -134,6 +168,7 @@ impl RollPublicCa {
 enum Dns {
     Cloudflare(Arc<Cloudflare>),
     Route53(Arc<Route53>),
+    Rfc2136(Arc<Rfc2136>),
 }
 
 impl Dns {
@@ -141,6 +176,7 @@ impl Dns {
         match self {
             Dns::Cloudflare(c) => c,
             Dns::Route53(r) => r,
+            Dns::Rfc2136(r) => r,
         }
     }
 }
@@ -169,15 +205,20 @@ impl PublicCa for RollPublicCa {
     }
 
     fn check(&self, dns: &DnsCredential, names: &[String]) -> Result<(), String> {
-        let dns = self.solver(dns)?;
         Self::block(async {
+            let dns = self.solver(dns).await?;
+            let records: Vec<String> = names.iter().map(|n| format!("_acme-challenge.{}", n.trim_start_matches("*."))).collect();
+            if let Dns::Rfc2136(r) = &dns {
+                // The zone's authority, and a probe value written and removed at each name.
+                return r.check(&records).await.map_err(|e| format!("{e:#}"));
+            }
             // The zone the order's TXT record goes in (an apex name's zone is the name itself).
-            for n in names {
-                let record = format!("_acme-challenge.{}", n.trim_start_matches("*."));
+            for record in &records {
                 match &dns {
-                    Dns::Cloudflare(cf) => cf.zone_for(&record).await.map(drop),
+                    Dns::Cloudflare(cf) => cf.zone_for(record).await.map(drop),
                     // Its zone, and the TXT set read: an order keeps the set's other values.
-                    Dns::Route53(r53) => r53.check(&record).await,
+                    Dns::Route53(r53) => r53.check(record).await,
+                    Dns::Rfc2136(_) => unreachable!("checked above"),
                 }
                 .map_err(|e| format!("{e:#}"))?;
             }
@@ -186,13 +227,17 @@ impl PublicCa for RollPublicCa {
     }
 
     fn zones(&self, dns: &DnsCredential, records: &[String]) -> Result<Vec<String>, String> {
-        let dns = self.solver(dns)?;
+        if let Some(zone) = dns.rfc2136_zone() {
+            return Ok(vec![zone; records.len()]);
+        }
         Self::block(async {
+            let dns = self.solver(dns).await?;
             let mut out = Vec::with_capacity(records.len());
             for record in records {
                 let zone = match &dns {
                     Dns::Cloudflare(cf) => cf.zone_for(record).await,
                     Dns::Route53(r53) => r53.zone_for(record).await,
+                    Dns::Rfc2136(_) => unreachable!("answered above"),
                 };
                 out.push(zone.map_err(|e| format!("{e:#}"))?);
             }

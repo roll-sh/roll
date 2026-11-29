@@ -1478,10 +1478,12 @@ impl Store {
         // to a target that also got it first-hand).
         db.migrate("apps:notify_once_escalated", |c| {
             c.execute("DELETE FROM notify_deliveries WHERE id NOT IN (SELECT MIN(id) FROM notify_deliveries GROUP BY target, event, escalated)", ())?;
-            c.execute("DROP INDEX IF EXISTS notify_once", ())?;
-            c.execute("CREATE UNIQUE INDEX IF NOT EXISTS notify_once_escalated ON notify_deliveries (target, event, escalated)", ())?;
             Ok(())
         })?;
+        // At every start, not once: an older binary run in between (a rollback) makes
+        // `notify_once (target, event)` again, and it would refuse every escalated copy.
+        db.execute("DROP INDEX IF EXISTS notify_once", ())?;
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS notify_once_escalated ON notify_deliveries (target, event, escalated)", ())?;
         // A link revocation that failed waits until `next_at` (doubling, an hour at most); one
         // failing an hour is said once (`reported`).
         db.add_column("link_revocations", "next_at", "INTEGER NOT NULL DEFAULT 0")?;

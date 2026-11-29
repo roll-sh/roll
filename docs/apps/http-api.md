@@ -162,6 +162,7 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | `DELETE /v1/apps/services/{id}/environments/{env}/visitors/{visitor}` | | 204: that session ends now (`visitor` is its `id`; they sign in again to come back); 404 when none; audited (`audit.visitor.signed_out`) | write |
 | `GET /v1/apps/services/{id}/environments/{env}/traces?minutes=&min_ms=` | | `{ minutes, traces: TraceSummary[], cut }`: recent traces (5–10,080 minutes, default 60), newest first, at most 100; `min_ms` keeps the slower ones | read |
 | `GET /v1/apps/services/{id}/environments/{env}/traces/{trace}` | | `{ trace, spans: Span[] }` in start order (the last week's); 404 when none | read |
+| `GET /v1/apps/services/{id}/environments/{env}/profiles?type=&minutes=&deployment=&format=` | | `Profiles`: the profiles its instances pushed (`run.profiling`) over the last minutes (5–10,080, default 60), merged: `type` `cpu` (default; nanoseconds, added up) or `heap` (bytes in use, averaged over the snapshots merged: a gauge), one deployment's or all, the newest 600 of them at most (`cut`). `format=pprof`: the merge as a gzip'd pprof (`application/octet-stream`) for `go tool pprof`, marked `x-roll-outside: true` for a preview environment as the JSON is `outside`; 400 for another type or format | read |
 | `GET /v1/apps/services/{id}/environments/{env}/usage?days=` | | `Usage` | read |
 | `GET /v1/apps/services/{id}/environments/{env}/runs` | | `CronRun[]` | read |
 | `POST /v1/apps/services/{id}/environments/{env}/runs` | | 202 `CronRun` (run now) | deploy* |
@@ -200,7 +201,7 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | `DELETE /v1/apps/services/{id}/environments/{env}/silences/{sid}` | | 204: alerts go out again from now | write |
 | `GET /v1/apps/services/{id}/environments/{env}/deploys/{dep}/image` | | `application/x-tar`, streamed: the deployment's image as `docker save` writes it, for `docker load` (roll secrets' reveal rule there, as an instance's files; `image.exported` audited); 409 for one never built or pruned, 400 where the node's runtime can't hand it out (its registry holds it) | reveal |
 | `POST /v1/apps/services/{id}/environments/{env}/domains/{host}/claim` | | `{ claimed: false, txt: { name, value } }` (the `_roll-challenge` TXT to add, beside any value there: a token of this environment's own, kept a week) or, once DNS has it, `{ claimed: true, domain: Domain }`: the domain moved here in one write, verified, its certificate asked again, and the holder's `domain.expired` (`reason: claimed`); 400 when no other environment's custom domain holds the name, 409 when it moved meanwhile or the service's or project's domain cap is reached | admin (the holder may be production) |
-| `POST /v1/apps/services/{id}/environments/{env}/domains/{host}/configure` | `{ cloudflare_token: string /* a roll:// reference to a Cloudflare API token, Zone:DNS:Edit on the domain's zone; read as the caller (refused unless they may reveal it; a sensitive key too, since it goes only to Cloudflare's API), for this call only, never kept */; replace?: boolean /* delete the name's A and AAAA records (its old host) for the CNAME */ }` | `Domain`, checked: where `record` asks, its `_roll-challenge` TXT, then its CNAME (flattened at an apex), written there first; 409 naming the name's A and AAAA records when it has some and `replace` isn't set (the TXT is written all the same) (400 with Cloudflare's answer when it refuses; 400 for a wildcard, whose records are added by hand) | deploy on production, else write |
+| `POST /v1/apps/services/{id}/environments/{env}/domains/{host}/configure` | `{ provider?: "cloudflare" \| "route53" \| "clouddns" \| "digitalocean" /* where the domain's DNS is; cloudflare when left out. Only the provider's own fields are taken */; cloudflare_token?: string /* cloudflare: a roll:// reference to a Cloudflare API token, Zone:DNS:Edit on the domain's zone; read as the caller (refused unless they may reveal it; a sensitive key too, since it goes only to Cloudflare's API), for this call only, never kept */; digitalocean_token?: string /* digitalocean: a roll:// reference to a DigitalOcean API token with the domain scope, read as Cloudflare's is, under its own use (apps.dnsdigitalocean), and sent only to DigitalOcean's API */; role_arn?: string /* route53: the role roll assumes (arn:aws:iam::<account>:role/<name>) with its issuer's token for this environment (sub roll-apps:<project>:<service>:<env>, aud roll-apps-dns, an audience no instance is given): no key, and the session isn't kept */; hosted_zone_id?: string /* route53: the domain's hosted zone (Z…) */; workload_identity_provider?: string /* clouddns: the workload identity pool's provider that trusts roll's issuer (projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>), allows the audience roll-apps-dns and takes this environment's subject alone; the token is Route 53's (the same sub and aud), never one for the provider's own name */; project?: string /* clouddns: the Google Cloud project the zone is in */; managed_zone?: string /* clouddns: the zone's name */; service_account?: string /* clouddns: a service account to act as; left out, the environment's own principal in the pool (its subject's, never the pool) writes */; replace?: boolean /* delete the name's A and AAAA records (its old host) for the CNAME */ }` | `Domain`, checked: where `record` asks, its `_roll-challenge` TXT (beside the name's other values), then its CNAME (flattened at an apex at Cloudflare; a 400 at the others, which hold none there), written there first; 409 naming the name's A and AAAA records when it has some and `replace` isn't set (the TXT is written all the same) (400 with the provider's answer when it refuses; 400 at DigitalOcean, where a replace isn't one change, when the name holds anything but A, AAAA and CNAME records, before any is deleted, and one naming the values deleted when the CNAME then fails; 400 for a wildcard, whose records are added by hand; 400 for another provider's field; 403 when roll's issuer signs nothing for the environment, an untrusted preview's). Each call that reaches a provider is audited (`domain.configured`: the hostname, provider, `replace` and `result`, with the role or the pool's provider, never a token) | deploy on production, else write |
 | `PATCH /v1/apps/services/{id}/environments/{env}/domains/{host}` | `{ redirect_to?: string \| null, port?: number \| null }` (a field left out stays) | `Domain` (`redirect_to`: another hostname of the environment that serves it: no loops or chains; null serves the app again. `port`: another of the app's ports this hostname goes to, Railway's target port, published from the next deploy (until then the host answers 502, never the main port); null: the service's own. A web service's custom domain only, not in a closed environment (409)) | deploy* (it changes what a hostname serves) |
 | `DELETE /v1/apps/services/{id}/environments/{env}/domains/{host}` | | 204 | delete |
 
@@ -407,6 +408,11 @@ type Run = {
    *  images moves in its registry (checked hourly on the owner). */
   rebuild_on_base?: boolean;
   queue_s?: number; /* 1–60: a web service's hard limit: at max_instances with every instance at its concurrency, a request waits this long for a slot, then a 429 (counted over capacity); unset, the least busy instance takes it past its concurrency */
+  /** The language's continuous profiler (Cloud Profiler's, Pyroscope's; README, "Profiling"): a generated Dockerfile
+   *  gets Node's (`@datadog/pprof` and roll's push loop, by NODE_OPTIONS' --require) or Python's (`pyroscope-io`, by
+   *  PYTHONPATH's sitecustomize), pinned; the plan's `profiler` says which. Instances get a sealed `ROLL_PROFILE_URL`
+   *  (whatever the source: an app may push pprof there itself) and push CPU and heap profiles each minute. */
+  profiling?: boolean;
   skew_protection?: boolean; /* a web service: a request that names a deployment (x-deployment-id, ?dpl=, or the __roll_dpl cookie each page load gets), not a page load, goes to it when it's one of the last three live before the live one, which went live less than a day ago */
   /** A deploy whose image has a known vulnerability this severe or worse fails before it goes live: the scan runs
    *  before the rollout, and a scan that can't run or finish fails it too. Never a rollback's. Changing it is a deploy. */
@@ -819,6 +825,8 @@ type Plan = {
   /** Its Node build writes source maps (`--sourcemap`, or tsc with `sourceMap`): it starts with
    *  `--enable-source-maps` joined into NODE_OPTIONS (README, "Errors"). */
   source_maps?: boolean;
+  /** The profiler the build added (`run.profiling`): `node` or `python`. */
+  profiler?: "node" | "python";
 };
 
 /** Wired on a node today: postgres (DATABASE_URL and its parts: PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE, PGOPTIONS, PGSSLMODE), redis (REDIS_URL, REDIS_REST_URL/TOKEN) and search. */
@@ -852,6 +860,14 @@ type RouteStat = { method: string; route: string; requests: number; errors: numb
 type TraceSummary = { trace: string; name: string; service: string; start_ms: number; ms: number; spans: number; error: boolean };
 /** A span (OTLP's, as kept): ids in hex, times in Unix nanoseconds, its string/number/bool attributes. */
 type Span = { trace: string; span: string; parent?: string; name: string; service?: string; start: number; end: number; error?: boolean; attrs?: [string, string][] };
+/** A merged profile: its unit (`nanoseconds` of CPU over the profiles merged, or `bytes` in use in their average
+ *  snapshot: one instance's heap, not the snapshots added up), how many profiles it merged, the deployments the
+ *  window has whichever one was asked for (each one's count, for choosing one; the newest 100), and the merge as a
+ *  tree from `root` (each frame's own value and its subtree's, callees largest first; at most 1,000 frames named, the
+ *  rest of each frame's callees one `other`). */
+type Profiles = { type: "cpu" | "heap"; unit: "nanoseconds" | "bytes"; minutes: number; deployment: string | null; profiles: number;
+  deployments: { deployment: string; profiles: number }[]; cut: boolean; flamegraph: Frame };
+type Frame = { name: string; self: number; total: number; children: Frame[] };
 type Analytics = { minutes: number; step: number /* minutes a point of series stands for */; page_views: number; visitors: number;
   pages: { path: string; views: number; visitors: number }[]; referrers: { host: string /* the referring site's, never this one's */; views: number }[];
   countries: { country: string /* the edge's CF-IPCountry */; views: number }[];
@@ -1013,3 +1029,16 @@ not the API) takes an environment's traces, log records and metrics from its ins
 (`application/x-protobuf`) or JSON (`application/json`), gzip or not, at most 8 MiB; 200 with an
 empty export response. The token in the path is the credential (`traces: true` sets a sealed
 `OTEL_EXPORTER_OTLP_ENDPOINT` to it); any other is a 404.
+
+`POST /_roll/profiles/{id}/{env}/{token}?deployment=&instance=` on the apps listener (any host; not
+the API) takes one pprof profile (gzip or not, at most 1 MiB) from an environment's instances, and
+`POST /_roll/profiles/{id}/{env}/{token}/push.v1.PusherService/Push` Pyroscope's push (Connect,
+`application/proto`, with `Content-Encoding: gzip` or not; at most 4 MiB as sent and 8 MiB
+unpacked, its profiles gzip or not, labelled `roll_deployment` and `roll_instance`). The token is
+the environment's `rlr_` instance token (`run.profiling` sets a sealed `ROLL_PROFILE_URL` to the
+first); any other is a 404, as is any push while `run.profiling` is off or once the service is
+deleted. A CPU profile (`cpu`, else `wall`, else `samples` times a period in nanoseconds) or a heap
+profile (`inuse_space`) is kept, `{kept: "cpu" | "heap"}`; anything else, 400; over 120 profiles a
+minute an environment, 429. An environment keeps at most 1 GiB of profiles (each counted as at
+least 4 KiB): its oldest hours are deleted to make room, and once the current hour's alone are that
+much, 429 until the next.
