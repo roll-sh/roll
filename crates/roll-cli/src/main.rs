@@ -1,5 +1,6 @@
 mod access;
 mod mcp_install;
+mod mcp_upstream;
 mod agent;
 mod automation;
 mod code;
@@ -30,6 +31,8 @@ mod import_tree;
 mod secrets;
 mod apps;
 mod heroku;
+mod platform_api;
+mod render;
 mod aws_login;
 mod login;
 mod sys;

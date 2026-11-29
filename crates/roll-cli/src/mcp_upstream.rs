@@ -1,0 +1,557 @@
+//! `roll mcp upstream …`: roll's MCP gateway from a terminal (docs/mcp.md, "Gateway"; the routes
+//! are `crates/roll-mcp/src/gateway.rs`, and the dashboard's client for the same shapes is
+//! `apps/dashboard/src/lib/mcp-gateway-api.ts`).
+//!
+//! What an upstream says (a tool's name and definition, why it couldn't be read, its authorization
+//! server) is text from outside roll. Everything printed here goes through [`seen`] or [`line`],
+//! and `--json` through [`json_text`], so none of it reaches the terminal as a control sequence
+//! or reorders what a person reads.
+
+use crate::{Api, ApiStatus, s};
+use anyhow::{anyhow, bail};
+use clap::{Args, Subcommand, ValueEnum};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+#[derive(Subcommand)]
+pub enum Upstream {
+    /// The upstream MCP servers you reach: every one for the operator, the ones that take a
+    /// sign-in for a person (with their own connection to each).
+    List,
+    /// Register an upstream MCP server (Streamable HTTP). None of its tools is offered until it's
+    /// reviewed (`roll mcp upstream review`).
+    Add(Add),
+    /// An upstream read again now: its pinned tools (offered or held), what it lists that isn't
+    /// pinned, and each definition as text.
+    Show {
+        /// Its id (mcpu_…) or name.
+        upstream: String,
+    },
+    /// Pin what an upstream's tools are now, so agents are offered exactly those. Shows what would
+    /// be pinned and asks first; `--yes` doesn't.
+    Review {
+        /// Its id (mcpu_…) or name.
+        upstream: String,
+        /// Pin exactly these tools (repeat it); any other stops being offered. `NAME=HASH` pins it
+        /// only if it still hashes so (a hash `show` printed).
+        #[arg(long = "tool", value_name = "NAME[=HASH]")]
+        tools: Vec<String>,
+        /// Pin every tool it lists now.
+        #[arg(long, conflicts_with = "tools")]
+        all: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove an upstream, its pinned tools and every person's connection to it. Asks first;
+    /// `--yes` doesn't.
+    Remove {
+        /// Its id (mcpu_…) or name.
+        upstream: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Who is connected to an upstream that takes a sign-in (the operator's).
+    Connections {
+        /// Its id (mcpu_…) or name.
+        upstream: String,
+    },
+    /// Drop one person's connection to an upstream (the operator's).
+    Drop {
+        /// Its id (mcpu_…) or name.
+        upstream: String,
+        /// The person (usr_…).
+        user: String,
+    },
+    /// Where you sign in to an upstream: in your browser, signed in to roll (a token can't start
+    /// it).
+    Connect {
+        /// Its id (mcpu_…) or name.
+        upstream: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Auth {
+    /// One credential of the operator's, the same for every caller.
+    Shared,
+    /// Each signed-in person's own authorization at the upstream.
+    Oauth,
+}
+
+#[derive(Args)]
+pub struct Add {
+    /// 1 to 32 lowercase letters, digits and `-`: its tools are listed as `<name>__<tool>`.
+    name: String,
+    /// Its MCP endpoint (https).
+    url: String,
+    #[arg(long, value_enum, default_value = "shared")]
+    auth: Auth,
+    /// The header the shared credential goes in (default: Authorization).
+    #[arg(long, requires = "credential_stdin")]
+    header: Option<String>,
+    /// The word before the credential (default for Authorization: Bearer; "" sends it alone).
+    #[arg(long, requires = "credential_stdin")]
+    scheme: Option<String>,
+    /// Read the shared credential from stdin (never the command line).
+    #[arg(long, conflicts_with_all = ["issuer", "client_id", "client_secret_stdin", "scopes"])]
+    credential_stdin: bool,
+    /// An oauth upstream's authorization server, when it isn't the one its metadata names.
+    #[arg(long)]
+    issuer: Option<String>,
+    /// roll's client there, registered by hand (else it registers itself where the server lets it).
+    #[arg(long)]
+    client_id: Option<String>,
+    /// Read that client's secret from stdin (never the command line).
+    #[arg(long, requires = "client_id")]
+    client_secret_stdin: bool,
+    /// The scopes asked for, space separated (default: the ones the upstream names).
+    #[arg(long)]
+    scopes: Option<String>,
+    // A secret on the command line is in the shell's history and the process list: these two
+    // exist only to say where it goes instead, and their values are never read.
+    #[arg(long, hide = true)]
+    credential: Option<String>,
+    #[arg(long, hide = true)]
+    client_secret: Option<String>,
+}
+
+/// Whether a reader can't see `c`, or it changes what they see around it: controls (escape
+/// sequences start with one), zero-width and bidirectional marks, and Unicode's tag block. The
+/// dashboard's `UNSEEN`, and the Arabic letter mark.
+fn unseen(c: char) -> bool {
+    matches!(c as u32, 0x00..=0x08 | 0x0b..=0x1f | 0x7f..=0x9f | 0xad | 0x61c | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0xfeff | 0xfff9..=0xfffb | 0xe0000..=0xe007f)
+}
+
+fn escaped(text: &str, hide: impl Fn(char) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if hide(c) {
+            let _ = write!(out, "\\u{{{:x}}}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Text from outside roll with nothing unseen in it: each such character as its code point. Its
+/// line breaks and tabs stay (a definition is read in lines).
+pub fn seen(text: &str) -> String {
+    escaped(text, unseen)
+}
+
+/// [`seen`] for something printed on one line: its line breaks and tabs are code points too.
+fn line(text: &str) -> String {
+    escaped(text, |c| unseen(c) || c == '\n' || c == '\t')
+}
+
+/// A field of an answer on one line.
+fn cell(v: &Value) -> String {
+    line(&s(v))
+}
+
+/// `v` as JSON a terminal can be shown: what [`unseen`] names is written as JSON's own `\uXXXX`
+/// (the same value to whatever parses it). serde_json escapes the controls below a space itself,
+/// so the only line breaks left are its own layout.
+fn json_text(v: &Value) -> String {
+    let text = serde_json::to_string_pretty(v).unwrap_or_default();
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if unseen(c) {
+            let mut units = [0u16; 2];
+            for u in c.encode_utf16(&mut units) {
+                let _ = write!(out, "\\u{u:04x}");
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// What of a definition is pinned (and hashed): what a model or a client is shown or acts on.
+const PINNED_FIELDS: [(&str, &str); 5] = [("title", "title"), ("description", "description"), ("inputSchema", "input schema"), ("outputSchema", "output schema"), ("annotations", "annotations")];
+
+/// `v` with each object's keys in order: the hash ignores an upstream's own ordering, so what's
+/// read does too.
+fn sorted(v: &Value) -> Value {
+    match v {
+        Value::Array(a) => Value::Array(a.iter().map(sorted).collect()),
+        Value::Object(o) => {
+            let mut keys: Vec<&String> = o.keys().collect();
+            keys.sort();
+            Value::Object(keys.into_iter().map(|k| (k.clone(), sorted(&o[k]))).collect())
+        }
+        v => v.clone(),
+    }
+}
+
+/// A definition as plain text, for a person to read before pinning it: each pinned field, every
+/// line under `indent` (so nothing in it reads as a line of roll's own).
+fn definition(d: &Value, indent: &str) -> String {
+    let mut out = String::new();
+    for (key, label) in PINNED_FIELDS {
+        let text = match &d[key] {
+            Value::Null => continue,
+            Value::String(t) => t.clone(),
+            v => serde_json::to_string_pretty(&sorted(v)).unwrap_or_default(),
+        };
+        let _ = writeln!(out, "{indent}{label}:");
+        for l in seen(&text).split('\n') {
+            let _ = writeln!(out, "{indent}  {l}");
+        }
+    }
+    out
+}
+
+/// One tool in a review: pinned (offered or held) or listed and not pinned. The dashboard's
+/// `reviewRows`.
+struct Row<'a> {
+    name: String,
+    action: String,
+    /// offered; held as changed, gone or unreachable; new; or why it can't be pinned.
+    state: String,
+    /// The hash pinning it now would send: what it lists now. None: it can't be pinned as it is.
+    hash: Option<String>,
+    pinned: Option<&'a Value>,
+    now: Option<&'a Value>,
+}
+
+fn rows(d: &Value) -> Vec<Row<'_>> {
+    let text = |v: &Value| v.as_str().map(str::to_string);
+    let pinned = d["tools"].as_array().into_iter().flatten().map(|t| {
+        let held = t["held"].as_str().unwrap_or("unreachable");
+        let (state, hash) = match t["state"].as_str() {
+            Some("offered") => ("offered".to_string(), text(&t["hash"])),
+            _ => (format!("held ({})", line(held)), if held == "changed" { text(&t["now_hash"]) } else { None }),
+        };
+        Row { name: s(&t["name"]), action: cell(&t["action"]), state, hash, pinned: Some(&t["pinned"]), now: t.get("now") }
+    });
+    let unpinned = d["unpinned"].as_array().into_iter().flatten().map(|t| match (t["reason"].as_str(), text(&t["now_hash"])) {
+        (Some("new"), Some(hash)) => Row { name: s(&t["name"]), action: cell(&t["action"]), state: "new".into(), hash: Some(hash), pinned: None, now: t.get("now") },
+        _ => Row { name: s(&t["name"]), action: "-".into(), state: format!("can't be pinned: {}", cell(&t["reason"])), hash: None, pinned: None, now: None },
+    });
+    pinned.chain(unpinned).collect()
+}
+
+/// A row as `show` and a review print it: its line, then what was pinned and what it lists now.
+fn print_row(r: &Row<'_>, say: &dyn Fn(String)) {
+    say(format!("  {}  {}  {}  {}", line(&r.name), r.state, r.action, r.hash.as_deref().map_or_else(|| "-".to_string(), line)));
+    match (r.pinned, r.now) {
+        (Some(was), Some(now)) => {
+            say(format!("    pinned:\n{}    now:\n{}", definition(was, "      "), definition(now, "      ")).trim_end().to_string());
+        }
+        (Some(d), None) | (None, Some(d)) => say(definition(d, "    ").trim_end().to_string()),
+        (None, None) => {}
+    }
+}
+
+/// The header of `show`: the upstream as the list has it, and whether it answered.
+fn print_upstream(d: &Value) {
+    let reviewed = match d["reviewed_at"].as_i64() {
+        Some(t) => format!("reviewed {} by {}", crate::ago(t / 1000), cell(&d["reviewed_by"])),
+        None => "never reviewed".to_string(),
+    };
+    println!("{}  {}  {}  {}  {reviewed}", cell(&d["name"]), cell(&d["id"]), cell(&d["origin"]), cell(&d["auth"]));
+    if let Some(c) = d["credential"].as_object() {
+        println!("credential: in {}{}", cell(&c["header"]), c["scheme"].as_str().map(|w| format!(" ({})", line(w))).unwrap_or_default());
+    }
+    if let Some(o) = d["oauth"].as_object() {
+        println!("sign-in: at {}, as client {}, scopes {}", cell(&o["issuer"]), cell(&o["client_id"]), cell(&o["scopes"]));
+    }
+    if d["reachable"] == false {
+        println!("unreachable: {}", cell(&d["error"]));
+    }
+}
+
+fn at(upstream: &str) -> String {
+    format!("/v1/mcp/upstreams/{}", urlencoding::encode(upstream))
+}
+
+/// The upstream `wanted` names (an id or a name), as the list has it: no request to the upstream.
+async fn find(api: &Api, wanted: &str) -> anyhow::Result<Value> {
+    let list = api.get("/v1/mcp/upstreams").await?;
+    list.as_array().into_iter().flatten().find(|u| u["id"] == wanted || u["name"] == wanted).cloned().ok_or_else(|| anyhow!("no upstream {} here (`roll mcp upstream list` shows the ones you reach)", line(wanted)))
+}
+
+/// A secret from stdin, never the command line: one line.
+fn from_stdin(what: &str) -> anyhow::Result<String> {
+    use std::io::{IsTerminal, Read};
+    let mut value = String::new();
+    if std::io::stdin().is_terminal() {
+        // Not echoed: a credential typed here is never on the screen either.
+        value = crate::secrets::read_hidden(&format!("{what} (one line; it's read here so it's never in your shell's history): "))?;
+    } else {
+        std::io::stdin().lock().take(64 << 10).read_to_string(&mut value)?;
+    }
+    let value = value.trim();
+    if value.is_empty() {
+        bail!("{what} is empty: pipe it in (`… < file`, or from your password manager's command)");
+    }
+    Ok(value.to_string())
+}
+
+fn new_upstream(a: Add) -> anyhow::Result<Value> {
+    if a.credential.is_some() || a.client_secret.is_some() {
+        let flag = if a.credential.is_some() { "--credential-stdin" } else { "--client-secret-stdin" };
+        bail!("a secret never goes on the command line (it stays in your shell's history and shows in the process list): pass {flag} and pipe it in. Nothing was registered; treat what you typed as seen");
+    }
+    let mut body = json!({ "name": a.name, "url": a.url });
+    match a.auth {
+        Auth::Shared => {
+            if a.issuer.is_some() || a.client_id.is_some() || a.scopes.is_some() {
+                bail!("--issuer, --client-id, --client-secret-stdin and --scopes go with --auth oauth");
+            }
+            if a.credential_stdin {
+                let mut credential = json!({ "value": from_stdin("the upstream's credential")? });
+                if let Some(h) = a.header {
+                    credential["header"] = json!(h);
+                }
+                if let Some(w) = a.scheme {
+                    credential["scheme"] = json!(w);
+                }
+                body["credential"] = credential;
+            }
+        }
+        Auth::Oauth => {
+            if a.credential_stdin {
+                bail!("an oauth upstream takes each person's own authorization: it has no credential of the operator's");
+            }
+            body["auth"] = json!("oauth");
+            let secret = if a.client_secret_stdin { Some(from_stdin("the client's secret")?) } else { None };
+            let filled: serde_json::Map<String, Value> = [("issuer", a.issuer), ("client_id", a.client_id), ("client_secret", secret), ("scopes", a.scopes)].into_iter().filter_map(|(k, v)| Some((k.to_string(), json!(v?)))).collect();
+            if !filled.is_empty() {
+                body["oauth"] = Value::Object(filled);
+            }
+        }
+    }
+    Ok(body)
+}
+
+/// A person's own connection, as one word (and why it needs them again).
+fn connection(u: &Value) -> String {
+    match u.get("connection") {
+        // The request acts for no person (the operator's token), or the upstream takes no sign-in.
+        None => "-".into(),
+        Some(Value::Null) => "not connected".into(),
+        Some(c) => match (c["state"].as_str(), c["why"].as_str()) {
+            (Some("reconnect"), Some(why)) => format!("reconnect ({})", line(why)),
+            (state, _) => line(state.unwrap_or("-")),
+        },
+    }
+}
+
+/// Where the dashboard is (`ROLL_WEB_URL`, else the API's own origin).
+fn dashboard(api: &Api) -> String {
+    let web = std::env::var("ROLL_WEB_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| api.base.clone());
+    format!("{}/dashboard/access", web.trim_end_matches('/'))
+}
+
+/// Ask before pinning, unless `--yes`. Without a terminal there's nobody to ask.
+fn go_ahead(yes: bool, question: &str) -> anyhow::Result<()> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("nothing was pinned: read what's above, then pass --yes to pin it");
+    }
+    eprint!("{question} [y/N] ");
+    std::io::stderr().flush()?;
+    let mut typed = String::new();
+    std::io::stdin().lock().read_line(&mut typed)?;
+    if !matches!(typed.trim(), "y" | "Y" | "yes") {
+        bail!("nothing was pinned");
+    }
+    Ok(())
+}
+
+pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Result<()> {
+    match cmd {
+        Upstream::List => {
+            let list = api.get("/v1/mcp/upstreams").await?;
+            if json_out {
+                println!("{}", json_text(&list));
+                return Ok(());
+            }
+            let list = list.as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                println!("no upstream MCP servers here (an operator registers one: roll mcp upstream add <name> <url>)");
+                return Ok(());
+            }
+            println!("{:<26} {:<16} {:<36} {:<7} {:>5}  {:<14} YOU", "ID", "NAME", "ORIGIN", "AUTH", "TOOLS", "REVIEWED");
+            for u in &list {
+                let reviewed = u["reviewed_at"].as_i64().map_or_else(|| "never".to_string(), |t| crate::ago(t / 1000));
+                println!("{:<26} {:<16} {:<36} {:<7} {:>5}  {reviewed:<14} {}", cell(&u["id"]), cell(&u["name"]), cell(&u["origin"]), cell(&u["auth"]), u["tools"].as_array().map_or(0, Vec::len), connection(u));
+            }
+        }
+        Upstream::Add(a) => {
+            let body = new_upstream(a)?;
+            let up = api.post("/v1/mcp/upstreams", body).await?;
+            if json_out {
+                println!("{}", json_text(&up));
+                return Ok(());
+            }
+            let name = cell(&up["name"]);
+            println!("registered {name} ({}) at {}", cell(&up["id"]), cell(&up["origin"]));
+            match up["auth"].as_str() {
+                Some("oauth") => println!("it takes each person's own sign-in: connect to it yourself ({}), then pin its tools with `roll mcp upstream review {name}` as yourself", dashboard(api)),
+                _ => println!("none of its tools is offered yet: read them with `roll mcp upstream show {name}`, then pin them with `roll mcp upstream review {name}`"),
+            }
+        }
+        Upstream::Show { upstream } => {
+            let d = api.get(&at(&upstream)).await?;
+            if json_out {
+                println!("{}", json_text(&d));
+                return Ok(());
+            }
+            print_upstream(&d);
+            let all = rows(&d);
+            let say = |l: String| println!("{l}");
+            for (title, pinned) in [("pinned", true), ("not pinned", false)] {
+                let part: Vec<&Row<'_>> = all.iter().filter(|r| r.pinned.is_some() == pinned).collect();
+                if !part.is_empty() {
+                    println!("\n{title} (name, state, action, hash)");
+                    part.into_iter().for_each(|r| print_row(r, &say));
+                }
+            }
+            if all.is_empty() && d["reachable"] != false {
+                println!("\nit lists no tools");
+            }
+        }
+        Upstream::Review { upstream, tools, all, yes } => {
+            if tools.is_empty() && !all {
+                bail!("say what to pin: --tool NAME (repeat it; exactly those are offered after) or --all (every tool it lists now). `roll mcp upstream show {}` shows them", line(&upstream));
+            }
+            let d = api.get(&at(&upstream)).await?;
+            let name = cell(&d["name"]);
+            if d["reachable"] == false {
+                bail!("{name} can't be read now, so there's nothing to review: {}", cell(&d["error"]));
+            }
+            let listed = rows(&d);
+            // Each tool to pin with the hash it was read with: what this command shows, or the one
+            // given (what `show` printed earlier).
+            let mut picked: BTreeMap<String, String> = BTreeMap::new();
+            if all {
+                picked.extend(listed.iter().filter_map(|r| Some((r.name.clone(), r.hash.clone()?))));
+            }
+            for t in &tools {
+                let (tool, given) = t.split_once('=').map_or((t.as_str(), None), |(n, h)| (n, Some(h)));
+                let row = listed.iter().find(|r| r.name == tool).ok_or_else(|| anyhow!("{name} lists no tool {} (`roll mcp upstream show {name}`)", line(tool)))?;
+                let hash = given.map(str::to_string).or_else(|| row.hash.clone()).ok_or_else(|| anyhow!("{} can't be pinned as it is ({})", line(tool), row.state))?;
+                picked.insert(tool.to_string(), hash);
+            }
+            // With --json and --yes there's nobody reading: the answer says what was pinned.
+            if !(json_out && yes) {
+                let say = |l: String| if json_out { eprintln!("{l}") } else { println!("{l}") };
+                say(format!("to pin for {name} (name, state, action, hash):"));
+                listed.iter().filter(|r| picked.contains_key(&r.name)).for_each(|r| print_row(r, &say));
+                let dropped: Vec<String> = listed.iter().filter(|r| r.pinned.is_some() && !picked.contains_key(&r.name)).map(|r| line(&r.name)).collect();
+                if !dropped.is_empty() {
+                    say(format!("no longer offered: {}", dropped.join(", ")));
+                }
+            }
+            let n = picked.len();
+            go_ahead(yes, &format!("Pin {} for {name}?", if n == 1 { "this tool".to_string() } else { format!("these {n} tools") }))?;
+            let pinned = match api.refusal(reqwest::Method::POST, &format!("{}/review", at(&upstream)), Some(json!({ "tools": picked }))).await? {
+                Ok(v) => v,
+                Err(ApiStatus { code: Some(code), .. }) if code == "moved" => bail!("{name} changed again since it was read, so nothing was pinned: read it again (`roll mcp upstream show {name}`) and review what it lists now"),
+                Err(e) => return Err(e.into()),
+            };
+            if json_out {
+                println!("{}", json_text(&pinned));
+                return Ok(());
+            }
+            let offered: Vec<String> = pinned["tools"].as_array().into_iter().flatten().map(|t| format!("{} ({})", cell(&t["listed_as"]), cell(&t["action"]))).collect();
+            if offered.is_empty() {
+                println!("pinned nothing: {name} offers no tools");
+            } else {
+                println!("pinned for {name}: {}", offered.join(", "));
+            }
+        }
+        Upstream::Remove { upstream, yes } => {
+            let up = find(api, &upstream).await?;
+            let (id, name) = (s(&up["id"]), cell(&up["name"]));
+            crate::apps::confirm(yes, &name, &format!("the upstream {name}, its pinned tools and every person's connection to it"))?;
+            api.call(reqwest::Method::DELETE, &at(&id), None).await?;
+            if json_out { println!("{}", json_text(&json!({ "removed": id }))) } else { println!("removed {name}") }
+        }
+        Upstream::Connections { upstream } => {
+            let list = api.get(&format!("{}/connections", at(&upstream))).await?;
+            if json_out {
+                println!("{}", json_text(&list));
+                return Ok(());
+            }
+            let list = list.as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                println!("nobody is connected");
+                return Ok(());
+            }
+            println!("{:<24} {:<20} {:<12} {:<14} ISSUER", "USER", "HANDLE", "STATE", "CONNECTED");
+            for c in &list {
+                let connected = c["connected_at"].as_i64().map_or_else(|| "-".to_string(), |t| crate::ago(t / 1000));
+                println!("{:<24} {:<20} {:<12} {connected:<14} {}", cell(&c["user"]), cell(&c["handle"]), cell(&c["state"]), cell(&c["issuer"]));
+            }
+        }
+        Upstream::Drop { upstream, user } => {
+            api.call(reqwest::Method::DELETE, &format!("{}/connections/{}", at(&upstream), urlencoding::encode(&user)), None).await?;
+            if json_out { println!("{}", json_text(&json!({ "dropped": user, "upstream": upstream }))) } else { println!("dropped {}'s connection to {}", line(&user), line(&upstream)) }
+        }
+        Upstream::Connect { upstream } => {
+            let up = find(api, &upstream).await?;
+            let name = cell(&up["name"]);
+            if up["auth"] != "oauth" {
+                bail!("{name} runs on one credential of the operator's: nobody signs in to it");
+            }
+            let page = dashboard(api);
+            if json_out {
+                println!("{}", json_text(&json!({ "upstream": up["id"], "name": up["name"], "connect_at": page, "connection": up.get("connection") })));
+                return Ok(());
+            }
+            let state = up.get("connection").and_then(|c| c["state"].as_str());
+            match state {
+                Some("connected") => println!("you're connected to {name}. To connect again or disconnect, open \"MCP servers\" at\n\n  {page}"),
+                _ => {
+                    let again = if state == Some("reconnect") { format!(" ({name} needs you again: {})", connection(&up)) } else { String::new() };
+                    println!("Signing in to {name} happens in your browser, in your roll session: a token can't start it{again}. Open\n\n  {page}\n\nand choose Connect beside {name} under \"MCP servers\".");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A definition never drives the terminal: an escape sequence, a carriage return, a bidi
+    /// override and hidden tag characters are all written as code points, in text and in JSON.
+    #[test]
+    fn text_from_outside_is_written_out() {
+        let d = json!({ "name": "t", "description": "safe\u{1b}[2J\rline two\n\u{202e}reversed\u{e0041}", "inputSchema": { "b": 1, "a": "x\u{9b}31m" } });
+        let text = definition(&d, "  ");
+        assert_eq!(text, "  description:\n    safe\\u{1b}[2J\\u{d}line two\n    \\u{202e}reversed\\u{e0041}\n  input schema:\n    {\n      \"a\": \"x\\u{9b}31m\",\n      \"b\": 1\n    }\n");
+        assert_eq!(line("a\nb\tc\u{61c}"), "a\\u{a}b\\u{9}c\\u{61c}");
+        let json = json_text(&d);
+        assert!(json.chars().all(|c| c == '\n' || !unseen(c)), "{json:?}");
+        assert_eq!(serde_json::from_str::<Value>(&json).unwrap(), d);
+    }
+
+    /// A review's rows carry the hash pinning each now would send, as the dashboard's do.
+    #[test]
+    fn rows_carry_the_hash_to_pin() {
+        let d = json!({
+            "tools": [
+                { "name": "a", "action": "read", "hash": "h1", "state": "offered", "pinned": {} },
+                { "name": "b", "action": "write", "hash": "h2", "state": "held", "held": "changed", "pinned": {}, "now": {}, "now_hash": "h3" },
+                { "name": "c", "action": "write", "hash": "h4", "state": "held", "held": "gone", "pinned": {} },
+            ],
+            "unpinned": [{ "name": "d", "reason": "new", "now": {}, "now_hash": "h5", "action": "delete" }, { "name": "e\u{1b}", "reason": "its name" }],
+        });
+        let got: Vec<(String, String, Option<String>)> = rows(&d).into_iter().map(|r| (r.name, r.state, r.hash)).collect();
+        let want = [("a", "offered", Some("h1")), ("b", "held (changed)", Some("h3")), ("c", "held (gone)", None), ("d", "new", Some("h5")), ("e\u{1b}", "can't be pinned: its name", None)];
+        assert_eq!(got, want.map(|(n, st, h)| (n.to_string(), st.to_string(), h.map(str::to_string))));
+    }
+}

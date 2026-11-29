@@ -790,6 +790,37 @@ impl Access {
         scope.outcome(&roll_auth::scope::Target::One(self.resource_as(true, product, kind, id)), action) == roll_auth::scope::Outcome::Allow
     }
 
+    /// Whether grant `g` is honoured now, as the gate decides it for every request: usable (not
+    /// revoked or expired, started, not waiting for an admin), not a decoy, not unused past the
+    /// policy's `max_idle_days`, and its OAuth client still one the policy lets connect. The one
+    /// test of a grant's standing: the gate's, and the one for what a grant set up that acts later.
+    pub fn standing(&self, g: &store::Grant, now: i64) -> Standing {
+        if !g.usable(now) {
+            return Standing::Unusable;
+        }
+        if g.decoy {
+            return Standing::Decoy;
+        }
+        let policy = self.policy_now();
+        if policy.idle(g, now) {
+            Standing::Idle
+        } else if !policy.allows_grant(g) {
+            Standing::ClientNotAllowed
+        } else {
+            Standing::Honoured
+        }
+    }
+
+    /// Whether grant `grant` (an operator's scoped token: no person behind it), as it is now, may
+    /// `action` `product`'s resource `id`: the gate would honour it ([`Access::standing`]) and its
+    /// rules allow it, an `ask` being a no. What such a token set up that acts later (a search
+    /// alert rule) acts only while this holds, so a token revoked, expired or idle stops it at
+    /// once. Blocking; never cached.
+    pub fn grant_reaches(&self, grant: &str, product: &str, kind: &str, id: &str, action: Action) -> bool {
+        let Ok(g) = self.store.get(grant) else { return false };
+        g.user.is_none() && self.standing(&g, code_sql::now_ms()) == Standing::Honoured && g.rules.outcome(&roll_auth::scope::Target::One(self.resource_as(false, product, kind, id)), action) == roll_auth::scope::Outcome::Allow
+    }
+
     /// The rule a person's grant gets for what they own of `product` (`Resolvers::owned_fn`):
     /// every action on each, by id. `None`: the product registers none, or they own nothing.
     pub fn own_rule(&self, product: &str, user: &str) -> Option<roll_auth::scope::Rule> {
@@ -1531,6 +1562,20 @@ impl Access {
     }
 }
 
+/// A grant's standing now ([`Access::standing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    Honoured,
+    /// Revoked, expired, not started yet, or waiting for an admin.
+    Unusable,
+    /// A decoy token: never honoured, and its use is reported.
+    Decoy,
+    /// Unused longer than the policy's `max_idle_days`.
+    Idle,
+    /// An OAuth connection whose client the policy no longer lets connect.
+    ClientNotAllowed,
+}
+
 /// The operator's rules for every grant (`PUT /v1/access/policy`): how long one may live, whether
 /// it must expire at all, and what needs more than one person to approve.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1973,20 +2018,16 @@ impl roll_auth::Grants for Access {
     /// evaluator answers their requests. Blocking; looked up on every call.
     fn grant(&self, id: &str) -> Option<roll_auth::Grant> {
         let g = self.store.get(id).ok()?;
-        // A decoy never allows anything, so it reaches nothing (reach doesn't list it).
-        if g.decoy {
-            return None;
-        }
-        // Stopped for being idle (the token policy), or an OAuth client the policy no longer lists,
-        // as the evaluator answers its requests.
-        if self.policy_now().idle(&g, code_sql::now_ms()) || !self.policy_now().allows_grant(&g) {
+        // Honoured as the evaluator answers its requests ([`Access::standing`]): a decoy reaches
+        // nothing, and an idle token or an OAuth client the policy no longer lists stops.
+        if self.standing(&g, code_sql::now_ms()) != Standing::Honoured {
             return None;
         }
         if let Some(user) = g.user.as_deref() {
             let people = self.people.get()?;
             people.person_now(user).ok()??;
         }
-        g.usable(code_sql::now_ms()).then(|| roll_auth::Grant { id: g.id.as_str().into(), name: g.name.as_str().into(), kind: g.kind(), scope: Arc::new(g.effective_rules(code_sql::now_ms(), |r| self.policy_now().asks_again(r))), user: g.user.as_deref().map(Into::into), ask_otherwise: g.ask_otherwise })
+        Some(roll_auth::Grant { id: g.id.as_str().into(), name: g.name.as_str().into(), kind: g.kind(), scope: Arc::new(g.effective_rules(code_sql::now_ms(), |r| self.policy_now().asks_again(r))), user: g.user.as_deref().map(Into::into), ask_otherwise: g.ask_otherwise })
     }
 
     /// A person's session grant now (their memberships), for what they made that acts later:

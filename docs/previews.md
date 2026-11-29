@@ -2708,7 +2708,27 @@ type Settings = {
     whichever node holds the change's preview; the `@replay` runs start there.
   (`engine.rs::writes_are_replayed_on_copies_of_both_previews_data`).
 - **GitHub PR**, through roll code's GitHub outbox (durable, retried, sent on the repo's owner):
-  - one comment, edited in place, with a table of services, URLs, status, data branches and cost;
+  - one comment, edited in place. Under its heading, one line says what needs a person, most
+    serious first (Chromatic's and Argos's "N changes need review"; Vercel's is one status
+    table): "**2 things need you:** 1 browser check failed; 3 pages differ from main." or
+    "Ready: nothing needs you.", then "Worth a look: …" for what's only that. It's the sheet's
+    verdict strip, rule for rule and word for word (`github/verdict.rs` and
+    `apps/dashboard/src/lib/preview-verdict.ts`; both tests read
+    `crates/code-control/tests/fixtures/preview-verdict.json`, so a rule changed on one side
+    fails the other's), all but roll's reviewer's read, plus what only the comment's record
+    carries and the line would otherwise deny: a preview that failed or waits for a writer,
+    main's code breaking on the change's migrated data, and the open notes on its pages. The
+    line is counts and branch names only, never a page's or a person's words. Under it, in the
+    line's order, what stopped it or waits on someone in full: a failed preview's output, main's
+    code breaking, the secret values it serves, failed browser checks, an API that removes
+    operations or breaks callers, migration risks, a visual review that waits or was refused,
+    the notes. Only then the details: the table of services and URLs, the data branches, the
+    picture, schema changes, the release's time, the folded page checks (the line's new
+    problems, new errors, endpoints and routes are in its counts) and the cost. A part is said
+    once: a visual review someone accepted, browser checks that passed and an API that only
+    gained operations stay among the details. A GitLab or Bitbucket merge request's note is
+    the same text
+    (`github::verdict::tests::a_preview_comment_leads_with_what_needs_a_person`);
   - a commit status `roll/preview` on the head. A preview removed before it was ready (the change
     landed or closed) settles its pending status to success, so a commit now on the default branch
     never waits on it; a failure stays;
@@ -3191,7 +3211,9 @@ type Settings = {
   plus a "Previews" overlay on the canvas that draws each
   preview's branches next to their parents.
 - **The verdict** (`lib/preview-verdict.ts`, the strip a preview's sheet leads with): what changed
-  against main and what waits on someone, most serious first, each jumping to its section. When
+  against main and what waits on someone, most serious first, each jumping to its section
+  (failed browser checks, removed API operations and a refused visual review among them). The pull request's comment
+  leads with the same items in one line (`github/verdict.rs`; one fixture checks both). When
   the change has roll's reviewer on, its read of the preview leads (Percy's Visual Review Agent):
   "roll's reviewer: the diff explains 9 of 12 changed pages; 3 it doesn't". roll's reviewer gets,
   beside the diff, the facts the change's preview reported at the head it reviews

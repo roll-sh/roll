@@ -219,13 +219,17 @@ The answer streams in, then its sources (`*` marks the cited ones). Over HTTP it
 the base URL:
 
 ```python
-import html
+import os, re
 from openai import OpenAI
 client = OpenAI(base_url=os.environ["ELASTICSEARCH_URL"] + "/_roll/openai/v1", api_key=os.environ["ELASTICSEARCH_API_KEY"])
 r = client.chat.completions.create(model="help", messages=[{"role": "user", "content": "how do I reset my password?"}])
 # The answer is made literal for markdown renderers: its markdown characters arrive as numeric
-# entities, so render it as markdown, or decode them to print it.
-print(html.unescape(r.choices[0].message.content), r.model_extra["roll"]["sources"])
+# entities, so render it as markdown, or to print it show a kept link (allow_links) as
+# "label <url>" and decode exactly those thirteen (a general HTML decoder also turns a link's
+# "&copy=" into "©=").
+text = re.sub(r"\[([^\]]*)\]\(([^)]*)\)\ufeff? ?", r"\1 <\2> ", r.choices[0].message.content)
+text = re.sub(r"&#(33|35|38|42|60|62|91|92|93|95|96|124|126);", lambda m: chr(int(m[1])), text)
+print(text, r.model_extra["roll"]["sources"])
 ```
 
 A web page can ask too, with a browser key whose `limits.chat` names the profile (its turns and

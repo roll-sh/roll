@@ -216,7 +216,10 @@ rewrites it.
   `Connecting shape="lines"` now, the words kept as what a screen reader hears: 13 by hand
   (lines inside a ternary or an early return), 15 by the codemod, which learned the same words.
   #1211's slow log line joined `ALLOWED`. Inline status words (a select's option, "Load more"
-  turning into "Loading…", "Reading history…" beside a blame) stay words.
+  turning into "Loading…", "Reading history…" beside a blame) stay words. The last panels holding one shimmering
+  word got the skeleton too (2026-11-29): Queues' six `Empty` panels through `EmptyLoading`
+  (`queues/ui.tsx`), a repo's roll.toml and the agents' share list. Left as words, on purpose: a
+  form field's "Loading owners…", a dropdown's "Loading repos…", the conversation's own placeholder.
 
 ### Who's asking
 
@@ -251,6 +254,10 @@ The sealing crypto (`@noble/*` in `lib/agents-seal.ts`, for keys set on a machin
 secret request) now loads on the first seal: 402 → 386 KiB before content. What's left of the
 agents in the shell (`layer`, `agents-store`, `identity`, about 61 KiB) is what the header's counts
 and the sidebar's running agents render.
+
+Measured again 2026-11-29 after the error page, ⌘K's places and the error reports: 392 KiB of scripts
+before content (+6 KiB). Kept as is. The biggest part, the palette (about 4 KiB compressed), could
+load on the first ⌘K, but that's about 1% of first load against a wait on the first press.
 
 ## On a phone
 
@@ -377,10 +384,10 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Loading states inside lines of text.** What's left of the hand-written ones is inline: a
-   status word beside other words (a blame's "Reading history…", a select's "Loading groups…"
-   option, "Load more" turning into "Loading…"). Those are right as words. Look once more at the
-   ones that stand alone in a panel cell and would read better as a skeleton row.
+1. **Weight, measured where the machine is quiet.** The slow-link time to content can't be read
+   on this server while its load average is about 60 (7.0 s, against 4.2 s measured quieter, with
+   only 6 KiB more script: the browser's own work is what slowed). Measure it again when the load
+   is down, or on the laptop.
 
 Looked at and fixed in a review of every page at 1440 px against Linear and Vercel (2026-11-29,
 contact sheets held and loaded): the header's crumb was lowercase on every product page ("redis",

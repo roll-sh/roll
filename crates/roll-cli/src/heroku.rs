@@ -7,9 +7,10 @@
 //! Neither the token nor a config var's value goes in an error, a note or a log: an answer's body
 //! is never quoted, and a refusal says what to check instead.
 
+use crate::platform_api::{Client, checked_token, env_token};
 use anyhow::{Context, bail, ensure};
 use reqwest::StatusCode;
-use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue, RANGE};
+use reqwest::header::{ACCEPT, RANGE};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -23,10 +24,6 @@ const API_ENV: &str = "ROLL_HEROKU_API";
 
 /// The netrc entry the Heroku CLI writes at `heroku login`.
 const NETRC_MACHINE: &str = "api.heroku.com";
-
-/// The most of one answer that's read. Heroku caps an app's config vars at 64 KiB; nothing read
-/// here comes near this.
-const ANSWER_MAX: usize = 4 << 20;
 
 /// What was read from Heroku, as roll.toml and what to do by hand.
 pub struct Live {
@@ -42,7 +39,7 @@ pub struct Live {
 
 /// The Heroku token: `HEROKU_API_KEY`, else the password of the Heroku CLI's netrc entry.
 fn token() -> anyhow::Result<Zeroizing<String>> {
-    let found = match std::env::var("HEROKU_API_KEY").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+    let found = match env_token("HEROKU_API_KEY") {
         Some(t) => Some(("HEROKU_API_KEY", t)),
         None => netrc().map(|t| ("the netrc entry for api.heroku.com", t)),
     };
@@ -51,10 +48,7 @@ fn token() -> anyhow::Result<Zeroizing<String>> {
             "no Heroku token: set HEROKU_API_KEY to one (`heroku auth:token` prints your login's; `heroku authorizations:create --scope read-protected` makes a scoped one, which reads config vars and changes nothing), or run `heroku login`, which writes one to your netrc file"
         );
     };
-    let t = Zeroizing::new(t);
-    // It goes in a header: said here, where the error can't hold it.
-    ensure!(t.bytes().all(|b| b.is_ascii_graphic()), "{from} doesn't hold a Heroku token (it has spaces or characters a token never has)");
-    Ok(t)
+    checked_token("Heroku", from, t)
 }
 
 /// The Heroku CLI's token in the user's netrc file (`~/.netrc`; `_netrc` on Windows).
@@ -98,29 +92,8 @@ fn netrc_password(text: &str, machine: &str) -> Option<String> {
     None
 }
 
-/// The API's base URL: Heroku's, or the tests' fake on a loopback address.
-fn base() -> anyhow::Result<String> {
-    let Some(given) = std::env::var(API_ENV).ok().filter(|v| !v.trim().is_empty()) else {
-        return Ok(API.into());
-    };
-    let url = url::Url::parse(given.trim()).ok();
-    let loopback = url.as_ref().is_some_and(|u| {
-        u.scheme() == "http"
-            && match u.host() {
-                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-                _ => false,
-            }
-    });
-    ensure!(loopback, "{API_ENV} is for roll's own tests: it only takes http://127.0.0.1:<port> (unset it to read Heroku)");
-    Ok(given.trim().trim_end_matches('/').to_string())
-}
-
 struct Heroku {
-    http: reqwest::Client,
-    base: String,
-    /// `Bearer <token>`, marked sensitive.
-    auth: HeaderValue,
+    api: Client,
     app: String,
 }
 
@@ -128,61 +101,28 @@ impl Heroku {
     fn new(app: &str) -> anyhow::Result<Heroku> {
         // A name or an id, as Heroku writes them: it goes in a path.
         ensure!(!app.is_empty() && app.len() <= 64 && app.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "--app is the Heroku app's name (a-z, 0-9 and -), as `heroku apps` lists it");
-        let base = base()?;
-        let token = token()?;
-        let mut auth = HeaderValue::from_str(&format!("Bearer {}", token.as_str())).map_err(|_| anyhow::anyhow!("the Heroku token has characters a header can't hold"))?;
-        auth.set_sensitive(true);
-        // No redirects (the token is for this host), a timeout on everything, and https only
-        // unless it's the tests' fake.
-        let mut http = reqwest::Client::builder()
-            .user_agent("roll")
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .https_only(base.starts_with("https://"));
-        // The fake is plain HTTP on this machine: through `HTTP_PROXY` the proxy would be sent
-        // the request whole, token and all. (Heroku's own is https: a proxy only tunnels it.)
-        if !base.starts_with("https://") {
-            http = http.no_proxy();
-        }
-        let http = http.build()?;
-        Ok(Heroku { http, base, auth, app: app.to_ascii_lowercase() })
+        Ok(Heroku { api: Client::new("Heroku", API, API_ENV, &token()?)?, app: app.to_ascii_lowercase() })
     }
 
-    /// `GET /apps/{app}{path}`: its JSON, read up to [`ANSWER_MAX`], and whether Heroku said
-    /// there's more (206). The answer's body is never in an error: it may hold config vars.
+    /// `GET /apps/{app}{path}`: its JSON, and whether Heroku said there's more (206).
     async fn get(&self, path: &str, what: &str, range: Option<&str>) -> anyhow::Result<(Value, bool)> {
         let what = format!("Heroku: {}'s {what}", self.app);
-        let mut req = self.http.get(format!("{}/apps/{}{path}", self.base, self.app)).header(ACCEPT, "application/vnd.heroku+json; version=3").header(AUTHORIZATION, self.auth.clone());
-        if let Some(r) = range {
-            req = req.header(RANGE, r);
-        }
-        // reqwest's error names the URL (no token is in it) and why; never a header.
-        let mut res = req.send().await.with_context(|| what.clone())?;
-        let status = res.status();
-        if !status.is_success() {
-            bail!("{what}: {}", self.refusal(status, path));
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = res.chunk().await.with_context(|| what.clone())? {
-            ensure!(body.len() + chunk.len() <= ANSWER_MAX, "{what}: the answer is over {} MiB", ANSWER_MAX >> 20);
-            body.extend_from_slice(&chunk);
-        }
-        let v = serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("{what}: the answer isn't JSON"))?;
+        let mut headers = vec![(ACCEPT, "application/vnd.heroku+json; version=3")];
+        headers.extend(range.map(|r| (RANGE, r)));
+        let (v, status) = self.api.get(&format!("/apps/{}{path}", self.app), &[], &headers, &what, |status| self.refusal(status, path)).await?;
         Ok((v, status == StatusCode::PARTIAL_CONTENT))
     }
 
-    /// What a status that isn't a success means, and what to check.
-    fn refusal(&self, status: StatusCode, path: &str) -> String {
-        match status.as_u16() {
+    /// What a status that isn't a success means, and what to check (none: nothing of Heroku's
+    /// own to say).
+    fn refusal(&self, status: StatusCode, path: &str) -> Option<String> {
+        Some(match status.as_u16() {
             401 => "Heroku didn't take the token (401). Check HEROKU_API_KEY, or the login in your netrc file: `heroku auth:token` prints a current one".into(),
             403 if path == "/config-vars" => "the token may not read config vars (403). A scoped authorization needs `read-protected`: `heroku authorizations:create --scope read-protected`".into(),
             403 => format!("the token may not read {} (403). Check that your account has access to the app (its team's too), and that a scoped authorization has `read`", self.app),
             404 => format!("Heroku has no app {} that this token sees (404). Check the name (`heroku apps` lists them) and the account the token is for", self.app),
-            429 => "Heroku's rate limit is used up for this account (429): try again in a few minutes".into(),
-            300..=399 => format!("Heroku answered with a redirect ({status}), which isn't followed"),
-            _ => format!("Heroku answered {status}"),
-        }
+            _ => return None,
+        })
     }
 
     /// The latest release's version and its slug's commit, when it's the one that runs (a failed
