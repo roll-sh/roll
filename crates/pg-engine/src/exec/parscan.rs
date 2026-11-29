@@ -2394,6 +2394,9 @@ pub struct ParScan {
     /// An unordered aggregation's workers' parts, sent as they end (`Spec::unordered`):
     /// read once every chunk is done.
     tail: Option<Receiver<Msg>>,
+    /// The scan's probe's keys (`Decode::keyed`), for the rows its fills passed over by them
+    /// (`trailing`).
+    keyed: Option<Arc<KeySet>>,
 }
 
 /// What an inline scan's chunks run with (a worker's own state, `work`).
@@ -2699,7 +2702,7 @@ impl ParScan {
     #[cold]
     #[inline(never)]
     fn passed(&self) -> u32 {
-        let n = self.d.keyed.as_ref().map_or(0, |k| k.passed.swap(0, std::sync::atomic::Ordering::Relaxed));
+        let n = self.keyed.as_ref().map_or(0, |k| k.passed.swap(0, std::sync::atomic::Ordering::Relaxed));
         n.min(u32::MAX as u64) as u32
     }
 }
@@ -3082,6 +3085,7 @@ impl ParScan {
         let (tx, rx) = channel::<Job>();
         let rx = Arc::new(Mutex::new(rx));
         let d = Arc::new(d);
+        let keyed = d.keyed.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tail_tx, tail) = match d.spec.as_ref().is_some_and(|s| s.unordered) {
             true => {
@@ -3121,6 +3125,7 @@ impl ParScan {
             stop,
             inline: None,
             tail,
+            keyed,
         };
         let ahead = workers.len() * AHEAD + 1;
         p.workers = workers;
@@ -3136,6 +3141,7 @@ impl ParScan {
     pub fn start_inline(scans: Vec<Source>, d: Decode) -> ParScan {
         INLINE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let lazy = LazyBuf::new(&d);
+        let keyed = d.keyed.clone();
         ParScan {
             pending: scans.into(),
             results: VecDeque::new(),
@@ -3148,6 +3154,7 @@ impl ParScan {
             stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             inline: Some(Box::new(Inline { cur: None, d: Arc::new(d), scratch: Default::default(), lazy, batch: RowBatch::default() })),
             tail: None,
+            keyed,
         }
     }
 
