@@ -632,9 +632,8 @@ A tool is one route, called through the gated router with the caller's own token
 tool here: `POST /v1/mcp/upstreams/{id}/tools/{tool}/call`.
 
 - **The action is the pin's.** The catalogue row says `Act::Pinned`: the gate reads the tool's pin
-  and decides the call as `read` (the pinned `readOnlyHint` is `true`), `delete` (`destructiveHint`
-  is `true`, which wins when both are), or `write` (anything else, a hint that isn't a boolean
-  included). The upstream's word decides nothing after the review: a tool that later claims to only
+  and decides the call as `read` (the pinned `readOnlyHint` is `true`), else `delete` (the pinned
+  `destructiveHint` is `true`), else `write` (a hint that isn't a boolean says nothing). The upstream's word decides nothing after the review: a tool that later claims to only
   read is still the write it was pinned as, and held.
 - **A tool that isn't pinned has no action.** The gate decides it as a read of the upstream, so
   only a token that reaches the upstream learns it isn't there (404), and nobody is asked to

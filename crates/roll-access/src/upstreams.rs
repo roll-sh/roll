@@ -149,14 +149,14 @@ pub fn tool_name_ok(name: &str) -> bool {
 }
 
 /// The action a call of a tool is, from its annotations as reviewed: a tool that says it only
-/// reads is `read`, one that says it destroys is `delete`, anything else `write`. A hint that
+/// reads is `read`; otherwise one that says it destroys is `delete`, and anything else `write`
+/// (MCP's `destructiveHint` means something only when the tool isn't read-only). A hint that
 /// isn't a boolean says nothing.
 pub fn action_of(definition: &Value) -> Action {
     let hint = |k: &str| definition["annotations"][k].as_bool();
     match (hint("readOnlyHint"), hint("destructiveHint")) {
-        // Both at once is the upstream contradicting itself: the stronger one decides.
-        (_, Some(true)) => Action::Delete,
         (Some(true), _) => Action::Read,
+        (_, Some(true)) => Action::Delete,
         _ => Action::Write,
     }
 }
@@ -325,7 +325,7 @@ mod tests {
     use serde_json::json;
 
     /// The pin follows what a model is shown, not how the upstream writes it; the action follows
-    /// the annotations, the stronger one when they contradict.
+    /// the annotations.
     #[test]
     fn a_pin_is_the_definition_and_its_action() {
         let a = json!({ "name": "search", "description": "Search issues", "inputSchema": { "type": "object", "properties": { "q": { "type": "string" } } }, "annotations": { "readOnlyHint": true } });
@@ -340,7 +340,7 @@ mod tests {
         assert_eq!(action_of(&a), Action::Read);
         assert_eq!(action_of(&json!({ "name": "t" })), Action::Write, "no hint is a write");
         assert_eq!(action_of(&json!({ "annotations": { "readOnlyHint": "true" } })), Action::Write, "a hint that isn't a boolean says nothing");
-        assert_eq!(action_of(&json!({ "annotations": { "readOnlyHint": true, "destructiveHint": true } })), Action::Delete);
+        assert_eq!(action_of(&json!({ "annotations": { "readOnlyHint": false, "destructiveHint": true } })), Action::Delete);
         assert!(name_problem("github").is_none() && name_problem("postgres").is_some() && name_problem("git_hub").is_some() && name_problem("Git").is_some());
         assert!(tool_name_ok("create_issue") && !tool_name_ok("a/b") && !tool_name_ok(""));
     }
