@@ -19,7 +19,9 @@
 //!   linkifyjs links a bare `localhost/x`), and before every `@`: no GFM, marked, markdown-it
 //!   (linkify too), remark or linkifyjs autolink spans it, and it's invisible.
 //! - **Direction controls dropped** (U+202A–202E, U+2066–2069, U+200E/F, U+061C): they could make
-//!   text read as a URL or a citation it isn't.
+//!   text read as a URL or a citation it isn't. **So are control characters** (C0 and C1, but `\n`
+//!   and `\t`), before the joiners are placed: a client or an HTML parser that dropped one later
+//!   would join what it separated (`http\u{1}:/\u{1}/…`), and a terminal would run its escapes.
 //! - `\r` and `\r\n` become `\n`.
 //!
 //! [`unliteral`] undoes it for history: a client sends an earlier answer back as it got it.
@@ -71,22 +73,22 @@ fn bidi(c: char) -> bool {
 }
 
 /// An answer as the model wrote it, from the text sent (history a client sends back): the
-/// [`LITERAL`] entities decoded and the word joiners and [`LINK_END`]s removed (direction
-/// controls stay gone).
+/// [`LITERAL`] entities (exactly as roll writes them) decoded and the word joiners and the
+/// [`LINK_END`] after each kept link removed (direction and control characters stay gone).
 pub fn unliteral(sent: &str) -> String {
     let mut out = String::with_capacity(sent.len());
     let mut rest = sent;
     while let Some(i) = rest.find(['&', WORD_JOINER, LINK_END]) {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        if let Some(r) = rest.strip_prefix([WORD_JOINER, LINK_END]) {
+        if let Some(r) = rest.strip_prefix(WORD_JOINER).or_else(|| rest.strip_prefix(LINK_END).filter(|_| out.ends_with(')'))) {
             rest = r;
             continue;
         }
         let decoded = rest.strip_prefix("&#").and_then(|r| {
             let end = r.find(';').filter(|&e| e > 0 && e <= 3)?;
             let c = char::from_u32(r[..end].parse().ok()?)?;
-            LITERAL.contains(&c).then_some((c, 2 + end + 1))
+            (LITERAL.contains(&c) && (c as u32).to_string() == r[..end]).then_some((c, 2 + end + 1))
         });
         match decoded {
             Some((c, len)) => {
@@ -176,7 +178,7 @@ impl Sanitizer {
 
     /// One character the model wrote, as literal text.
     fn literal(&mut self, c: char, out: &mut String) {
-        if bidi(c) {
+        if bidi(c) || (c.is_control() && c != '\n' && c != '\t') {
             return;
         }
         let [p5, p4, p3, p2, p1] = self.prev;
@@ -355,7 +357,7 @@ mod tests {
                 assert_eq!(run(&[&text[..at], &text[at..]], &allowed), whole, "[{name}] split at {at}");
             }
             // History: what was sent reads back as what the model wrote.
-            if !text.contains(['\r', WORD_JOINER]) && !text.chars().any(bidi) {
+            if !text.contains(['\r', WORD_JOINER, LINK_END]) && !text.chars().any(|c| bidi(c) || (c.is_control() && c != '\n' && c != '\t')) {
                 assert_eq!(unliteral(&whole), text, "[{name}] read back");
             }
         }
@@ -363,10 +365,12 @@ mod tests {
 
     #[test]
     fn literal_text_and_kept_links() {
+        // History decodes exactly what roll wrote: a model's own `&#091;` or U+FEFF stays.
+        assert_eq!(unliteral("&#91;1&#93; &#091; &#+91; [x](u)\u{FEFF} 1\u{FEFF}2"), "[1] &#091; &#+91; [x](u) 1\u{FEFF}2");
         assert_eq!(sanitize("![x](https://e/p) <img> a|b ~c~ *d* `e` #f &amp; \\[", None), "&#33;&#91;x&#93;(https:\u{2060}/\u{2060}/e/p) &#60;img&#62; a&#124;b &#126;c&#126; &#42;d&#42; &#96;e&#96; &#35;f &#38;amp; &#92;&#91;");
         assert_eq!(
-            sanitize("www.e.com see evil.com/p?d=S сайт.рф help@e.com mailto:x ftp://e 10:30 3.14 \u{202E}x\u{202C} LocalHost/x", None),
-            "www\u{2060}.\u{2060}e.\u{2060}com see evil.\u{2060}com/p?d=S сайт.\u{2060}рф help\u{2060}@e.\u{2060}com mailto:\u{2060}x ftp:\u{2060}/\u{2060}/e 10:30 3.\u{2060}14 x Local\u{2060}Host/x"
+            sanitize("www.e.com see evil.com/p?d=S сайт.рф help@e.com mailto:x ftp://e 10:30 3.14 \u{202E}x\u{202C} LocalHost/x http\u{1}:/\u{85}/1\u{1b}]0;t\u{7}\tz", None),
+            "www\u{2060}.\u{2060}e.\u{2060}com see evil.\u{2060}com/p?d=S сайт.\u{2060}рф help\u{2060}@e.\u{2060}com mailto:\u{2060}x ftp:\u{2060}/\u{2060}/e 10:30 3.\u{2060}14 x Local\u{2060}Host/x http:\u{2060}/\u{2060}/1&#93;0;t\tz"
         );
         let ok = Some(vec!["https://help.acme.test/pw".to_string(), "https://help.acme.test/(x)".to_string()]);
         assert_eq!(

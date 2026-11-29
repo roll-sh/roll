@@ -9,8 +9,11 @@ cd "$here/../../.."
 work="${CARGO_TARGET_DIR:-target}/chat-renderers"
 mkdir -p "$work"
 work="$(cd "$work" && pwd)"
-npm ci --silent --no-audit --no-fund --prefix "$here"
+npm ci --silent --no-audit --no-fund --ignore-scripts --prefix "$here"
 node "$here/gen.mjs" crates/search-es/tests/fixtures/chat-markup.json "$work/inputs.json"
+# A test that didn't run leaves no outputs: never check a previous run's.
+rm -f "$work/outputs.json"
 ROLL_SANITIZE_IN="$work/inputs.json" ROLL_SANITIZE_OUT="$work/outputs.json" \
   cargo test -q -p search-es --lib xpack::chat::answer::tests::sanitize_inputs_for_renderers -- --ignored --exact
+[ -s "$work/outputs.json" ] || { echo "sanitize_inputs_for_renderers didn't run: no outputs" >&2; exit 1; }
 node "$here/check.mjs" "$work/inputs.json" "$work/outputs.json"

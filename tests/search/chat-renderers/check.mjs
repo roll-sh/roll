@@ -1,12 +1,13 @@
 // The sanitizer's outputs (gen.mjs's inputs, through answer.rs) rendered as chat clients render
 // them, failing on any link but to an allowed URL, any image, raw HTML or a table with a raw `|`,
 // and on an input whose chunkings came out differently:
-//   - markdown: markdown-it 14 (plain; linkify; linkify with fuzzyIP and fuzzyEmail;
-//     markdown-it-linkify-images), marked 15 (gfm) and remark-gfm;
-//   - linkifiers over rendered markdown: linkifyjs over marked's text, Autolinker over
-//     markdown-it's HTML;
+//   - markdown: markdown-it 15 (plain; linkify; linkify with fuzzyIP and fuzzyEmail;
+//     markdown-it-linkify-images), marked 18 (gfm) and remark-gfm;
+//   - linkifiers over rendered markdown: linkifyjs over marked's text as a DOM has it (entities
+//     decoded, U+0000 dropped), Autolinker over markdown-it's HTML;
 //   - plain text as `roll search chat` prints it (kept links as `label <url>`, the thirteen
-//     entities decoded), through linkifyjs and Autolinker.
+//     entities decoded, control characters but `\n` and `\t` dropped), through linkifyjs and
+//     Autolinker.
 //   node check.mjs <inputs.json> <outputs.json>
 import fs from "node:fs";
 import MarkdownIt from "markdown-it";
@@ -27,9 +28,19 @@ mdFuzzy.linkify.set({ fuzzyIP: true, fuzzyEmail: true, fuzzyLink: true });
 const mdImages = new MarkdownIt({ html: true, linkify: true }).use(linkifyImages);
 const remark = (s) => toHtml(toHast(fromMarkdown(s, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] }), { allowDangerousHtml: true }), { allowDangerousHtml: true });
 const anchors = (hrefs) => hrefs.map((h) => `<a href="${h}">`).join("");
-const textOf = (html) => html.replace(/<a [^>]*>.*?<\/a>/gs, "").replace(/<[^>]+>/g, " ");
+const NAMED = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+const textOf = (html) =>
+  html
+    .replace(/<a [^>]*>.*?<\/a>/gs, "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\u0000/g, "")
+    .replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (_, e) => (e[0] === "#" ? String.fromCodePoint(e[1].toLowerCase() === "x" ? parseInt(e.slice(2), 16) : Number(e.slice(1))) : NAMED[e.toLowerCase()]));
 // What `roll search chat` prints (crates/roll-cli/src/search_chat.rs, `plain`).
-const plain = (s) => s.replace(/\[([^\]]*)\]\(([^)]*)\)\uFEFF? ?/g, "$1 <$2> ").replace(/&#(33|35|38|42|60|62|91|92|93|95|96|124|126);/g, (_, n) => String.fromCodePoint(Number(n)));
+const plain = (s) =>
+  s
+    .replace(/\[([^\]]*)\]\(([^)]*)\)\uFEFF? ?/g, "$1 <$2> ")
+    .replace(/&#(33|35|38|42|60|62|91|92|93|95|96|124|126);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "");
 const MARKDOWN = {
   "markdown-it": (s) => mdPlain.render(s),
   "markdown-it+linkify": (s) => mdLink.render(s),
