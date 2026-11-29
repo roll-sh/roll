@@ -7,7 +7,7 @@ import { allFindings, deletedProjects, recoverEnvironment, recoverProject, type 
 import { resourceKey } from "@/lib/workspace-resources";
 import { loadWorkspace, useWorkspace, type WorkspaceState } from "@/lib/workspace-store";
 import { AppShell } from "../app-shell";
-import { Loaded, LoadFailed, Skeleton, SkeletonCards } from "../loading";
+import { Loaded, LoadFailed, SkeletonCards } from "../loading";
 import { AgentRow, threadsOf, useAgentsState } from "./agents";
 import { FleetPanel, LoosePanel, MonthPanel, NewProjectCard, NextSteps, Panel, ProjectCard } from "./home-panels";
 import { HomePrompt } from "./home-prompt";
@@ -35,25 +35,27 @@ export function Home() {
   const emptiest = ws.projects.find((p) => !p.resources.length) ?? ws.projects[0];
 
   return (
-    <AppShell crumb="Home" wide>
-      <header className="flex flex-wrap items-end gap-x-4 gap-y-3">
-        <div className="min-w-0">
-          <h1 className="text-[20px] font-semibold tracking-[-0.045em]">Home</h1>
-          <div className="mt-0.5 flex h-[19px] items-center text-[12.5px] text-muted">
-            {known ? summary(ws.projects, tally(ws.inventory.values())) : ready ? "Projects didn't load" : <Skeleton className="h-2.5 w-56" />}
-          </div>
-        </div>
+    <AppShell
+      wide
+      // The page's title and its one button live in the top bar: the content starts with the content.
+      crumb={
+        <>
+          <h1 className="font-medium">Home</h1>
+          {known && <span className="truncate font-normal text-subtle max-lg:hidden">{summary(ws.projects, tally(ws.inventory.values()))}</span>}
+        </>
+      }
+      actions={
         <button
           onClick={openNewProject}
-          className="ml-auto flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-line-2 bg-raised px-2.5 text-[12px] text-fg inset-shadow-highlight transition-colors duration-150 hover:border-line-3"
+          className="flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line-2 px-2 text-[12px] text-muted transition-colors duration-150 hover:border-line-3 hover:text-fg"
         >
           <Plus className="size-3.5" />
           New project
         </button>
-      </header>
-
+      }
+    >
       {(wants.length > 0 || waiting > 0) && (
-        <ul className="arrive mt-3 flex flex-wrap gap-1.5">
+        <ul className="arrive mb-3 flex flex-wrap gap-1.5">
           {waiting > 0 && (
             <li>
               <button onClick={() => showAgents({ kind: "canvas" })} className={`${PILL} border-accent/35 text-accent`}>
@@ -73,7 +75,7 @@ export function Home() {
         </ul>
       )}
 
-      <div className="mt-5 grid items-start gap-3 lg:grid-cols-12">
+      <div className="grid items-start gap-3 lg:grid-cols-12">
         <div className="flex min-w-0 flex-col gap-3 lg:col-span-8">
           <HomePrompt agents={agents} problem={problem} ideas={ideas(ws)} />
 
