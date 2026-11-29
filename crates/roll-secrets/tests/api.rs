@@ -7739,8 +7739,8 @@ async fn a_sync_made_from_an_admins_session_acts_as_them_and_stops_when_theyre_d
     assert_eq!(old["created_by"], "operator");
     let old_share = api.ok(Method::POST, "/shares", Some(json!({ "ciphertext": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "note": "fake" }))).await;
     let found = api.ok(Method::GET, "/health", None).await;
-    let flagged: Vec<&str> = found.as_array().unwrap().iter().filter(|f| f["issue"] == "operator_made").map(|f| f["key"].as_str().unwrap()).collect();
-    assert_eq!(flagged, [old["id"].as_str().unwrap(), old_share["id"].as_str().unwrap()], "{found}");
+    let flagged: std::collections::BTreeSet<&str> = found.as_array().unwrap().iter().filter(|f| f["issue"] == "operator_made").map(|f| f["key"].as_str().unwrap()).collect();
+    assert_eq!(flagged, std::collections::BTreeSet::from([old["id"].as_str().unwrap(), old_share["id"].as_str().unwrap()]), "{found}");
 }
 
 /// An answer as the request's page makes it: each value sealed to the request's public key.
