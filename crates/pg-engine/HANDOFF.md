@@ -27293,6 +27293,14 @@ code 316 of its 669 runs fail, with the changes none):
   nothing is removed: both manifests' files are there for whichever one a restart finds. No test
   fails an fsync (the injection fails what takes space), so this path is read, not run.
 
+**Gates** (these commits on `23080970a1`, load 27-66): `tools/quick-check.sh` with
+`QC_CHECKED=1`: clippy 16 warnings, none new in a changed file; 406 tests in 21 binaries, and
+again built `verify-checked`; crash seeds 1-3 x 2, `power_cut_at_every_point` and
+`power_cut_after_a_full_disk_at_every_point`; regress 51,148 / 51,150, 0 newly differing;
+isolation 1,647 / 1,648; pg_dump_tap 14,609 passed. `disk_full`, `wire` and `wire_waits` 20 of
+20 each on the quick-check's verify binaries, the three at once. `tools/crash-binary.py` seeds
+1-3 and `--power drop` seeds 1-3 against that build's roll-engine (verify profile, not dist): ok.
+
 **Left.** After a manifest's directory fsync fails the store carries on with the manifest it
 had, which is safe (above) but not what PostgreSQL does with a failed fsync (PANIC): stopping the
 store there, as at a failed WAL fsync, needs an fsync-failure injection to test. Connection
