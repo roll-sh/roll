@@ -3587,9 +3587,9 @@ impl ScanNode {
                 _ => it,
             };
             // (A table's rows read in their order from column blocks, storage format 5: made of
-            // the columns read alone, as a heap fetch's are, `fetch_mask`.)
+            // the columns read alone, as a heap fetch's are, `read_mask`.)
             if plain && !self.secondary && self.keys.is_none() && it.has_cols() {
-                it.read_cols(self.fetch_mask(ctx));
+                it.read_cols(read_mask(&self.plan, self.need.as_deref(), self.proj.as_deref(), self.am.is_some() || self.ios_cols.is_some()));
             }
             StoreIter::Fwd(Box::new(it))
         });

@@ -250,11 +250,15 @@ impl LazyRows {
     }
 
     /// `make`, the columns `mask` doesn't mark NULL (a reader of those alone: `Scan::read_cols`).
-    /// (An instance a caller, `keep` inlined in it: a selective filter's or a keyed probe's runs
-    /// keep few rows or none, and the others cost a test each, their stretches noted at once.
-    /// Never inlined: the callers are format 4's functions too.)
+    pub fn make_cols(&mut self, batch: &mut RowBatch, from: usize, keep: &dyn Fn(usize) -> bool, mask: Option<&[bool]>) {
+        self.make_cols_with(batch, from, keep, mask)
+    }
+
+    /// `make_cols`, an instance a caller with `keep` inlined in it (a reader that makes every
+    /// row, or drops most: a test a row left unmade, their stretches noted at once). Never
+    /// inlined itself: its callers' code stays as it is.
     #[inline(never)]
-    pub fn make_cols<F: Fn(usize) -> bool>(&mut self, batch: &mut RowBatch, from: usize, keep: F, mask: Option<&[bool]>) {
+    pub fn make_cols_with<F: Fn(usize) -> bool>(&mut self, batch: &mut RowBatch, from: usize, keep: F, mask: Option<&[bool]>) {
         // (`n` rows of `run` from its row `j0` on stay unmade: the last such run goes on, or one starts.)
         fn stay(left: &mut Vec<ColRun>, run: &ColRun, j0: usize, n: usize) {
             let (at, row) = (run.at + j0 as u32, run.row + j0 as u32);

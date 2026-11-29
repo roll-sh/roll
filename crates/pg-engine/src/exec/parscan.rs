@@ -1586,10 +1586,11 @@ fn fill_lazy(f: &mut Box<dyn FillRows>, batch: &mut RowBatch, lazy: &mut LazyRow
 /// make rows of those). (Out of line: `Reader::for_decode` stays inlined in the workers' loop.)
 #[cold]
 #[inline(never)]
-fn fill_reads(src: &mut Source, mask: &Option<Arc<[bool]>>) {
+fn fill_reads(src: &mut Source, mask: &Option<Arc<[bool]>>, lazy: &mut LazyRows, d: &Decode) {
     if let Source::Fill(f) = src {
         f.read_cols(mask.clone());
     }
+    fill_wants(src, lazy, d);
 }
 
 /// A lazy reader of an aggregating scan whose probe's keys were read from an index (`Decode::
@@ -1600,8 +1601,6 @@ fn fill_reads(src: &mut Source, mask: &Option<Arc<[bool]>>) {
 /// aggregate's input, `Decode::spec`): a scan whose rows go on one by one is read as far as
 /// its consumer takes them (a LIMIT), each row counted with those dropped before it, and the
 /// rows passed over in a block aren't told apart by where they lie.
-#[cold]
-#[inline(never)]
 fn fill_wants(src: &Source, lazy: &mut LazyRows, d: &Decode) {
     if let (Source::Fill(f), Some(set), Some(_)) = (src, &d.keyed, &d.spec)
         && f.keyed()
@@ -1610,8 +1609,8 @@ fn fill_wants(src: &Source, lazy: &mut LazyRows, d: &Decode) {
     }
 }
 
-/// The rows a fill passed over by their keys since the last call (`fill_wants`, `LazyRows::
-/// take_passed`): read, as those a `Pre` drops are.
+/// The rows a reader's fills passed over by their keys (`fill_wants`, `LazyRows::take_passed`):
+/// read, as those a `Pre` drops are. An aggregating chunk's, counted at its end (`partial_chunk`).
 #[cold]
 #[inline(never)]
 fn took_passed(lazy: &mut LazyRows) -> u64 {
@@ -1626,7 +1625,7 @@ fn took_passed(lazy: &mut LazyRows) -> u64 {
 #[cold]
 #[inline(never)]
 fn make_marked(lazy: &mut LazyRows, batch: &mut RowBatch, from: usize, skip: &[u8], off: bool, mask: Option<&[bool]>) {
-    lazy.make_cols(batch, from, |i| off || skip.get(i - from).is_none_or(|f| *f != DROP), mask);
+    lazy.make_cols_with(batch, from, |i| off || skip.get(i - from).is_none_or(|f| *f != DROP), mask);
 }
 
 impl<'c> Reader<'c> {
@@ -1643,12 +1642,18 @@ impl<'c> Reader<'c> {
     fn for_decode(mut self, d: &Decode) -> Self {
         if let Some(l) = &mut self.lazy {
             self.mask = d.need.clone();
-            fill_reads(self.src, &self.mask);
-            if d.keyed.is_some() {
-                fill_wants(self.src, l, d);
-            }
+            fill_reads(self.src, &self.mask, l, d);
         }
         self
+    }
+
+    /// The rows its fills passed over by their keys (`took_passed`; none without a lazy reader).
+    #[inline]
+    fn passed(&mut self) -> u64 {
+        match &mut self.lazy {
+            Some(l) => took_passed(l),
+            None => 0,
+        }
     }
 
 
@@ -1687,7 +1692,6 @@ impl<'c> Reader<'c> {
         Some(Ok(start..start + n))
     }
 
-    #[cfg(test)]
     fn next_row(&mut self) -> Option<Result<(&[u8], &[u8])>> {
         self.next_row_with(None, &mut 0, &mut false)
     }
@@ -1712,10 +1716,6 @@ impl<'c> Reader<'c> {
                             // (Without `Pre` every row is read by index.)
                             if pre.is_none() && !l.is_empty() {
                                 l.make_cols(self.batch, 0, &|_| true, self.mask.as_deref());
-                            }
-                            // (Rows of other keys the fill passed over: read, as dropped ones.)
-                            if l.wants() {
-                                *skipped += took_passed(l) as u32;
                             }
                             r
                         }
@@ -2788,14 +2788,7 @@ fn partial_chunk<'d>(
             pre = None;
         }
         if let Some(pre) = &mut pre {
-            let run = scan.next_run();
-            // (Rows of other keys the fill passed over, storage format 5: read, as dropped ones.)
-            if let Some(l) = &mut scan.lazy
-                && l.wants()
-            {
-                read += took_passed(l);
-            }
-            let run = match run {
+            let run = match scan.next_run() {
                 Some(Ok(run)) => run,
                 Some(Err(e)) => return (send_part(&mut pa, &mut read) && out.send(Msg::Err(e)).is_ok(), pa),
                 None => break,
@@ -2825,14 +2818,12 @@ fn partial_chunk<'d>(
             pre.eval_nums();
             pre.fates(&mut fates);
             // (The rows of column blocks the row path reads made, of this run: not those the probe
-            // takes as columns, `Pre::joins`. None to make where the batch drops every row: a
-            // probe's keys read from an index, `Decode::keyed`, leave most runs so.)
+            // takes as columns, `Pre::joins`.)
             if let Some(l) = &mut scan.lazy
                 && !l.is_empty()
-                && fates.iter().any(|f| *f != DROP)
             {
                 let r = run.clone();
-                l.make_cols(scan.batch, r.start, |i| i < r.end && fates[i - r.start] != DROP && !pre.joins(i - r.start), scan.mask.as_deref());
+                l.make_cols(scan.batch, r.start, &|i| i < r.end && fates[i - r.start] != DROP && !pre.joins(i - r.start), scan.mask.as_deref());
             }
             let mut taken = 0;
             for (r, i) in run.enumerate() {
@@ -2870,11 +2861,7 @@ fn partial_chunk<'d>(
             }
             continue;
         }
-        // (`over`: rows of other keys the fill passed over, storage format 5: read too.)
-        let mut over = 0u32;
-        let r = scan.next_row_with(None, &mut over, &mut false);
-        read += over as u64;
-        let Some(r) = r else { break };
+        let Some(r) = scan.next_row() else { break };
         n += 1;
         if n.is_multiple_of(4096) && stopped() {
             return (false, pa);
@@ -2903,6 +2890,8 @@ fn partial_chunk<'d>(
         }
     }
     scratch.flush(&d.stages);
+    // (Rows of other keys the chunk's fills passed over, storage format 5: read too.)
+    read += scan.passed();
     (send_part(&mut pa, &mut read) && out.send(Msg::Done(0, 0)).is_ok(), pa)
 }
 
