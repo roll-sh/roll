@@ -3790,9 +3790,16 @@ roll completions bash|zsh|fish|powershell
   direnv, python-dotenv and roll's own import; Node and dotenv (npm) keep the backslashes, and
   Compose keeps the one before `` ` ``. A carriage return is read as `\r` by sh and Node. direnv
   refuses a value ending with `\`. `docker` (`--env-file`) has no quoting at all: lines are taken
-  as written, and a value with a line break is refused. `roll secrets import` and the dashboard's
-  paste read both quotes, over several lines. The cases are
-  `crates/roll-secrets/src/dotenv-cases.json`, read by the server's and the dashboard's tests.
+  as written, and a value with a line break is refused. roll reads `.env` files with one function,
+  `roll_secrets_ref::parse_dotenv` (`roll secrets import` and the paste on the server,
+  `roll run --env-file`, `roll apps vars --from-file`), and its rules again in
+  `apps/dashboard/src/lib/dotenv.ts` (the paste's preview, roll apps' paste and raw editor, and the
+  VS Code extension). Both quotes go on over several lines; inside double quotes `\\`, `\"`, `\$`
+  and `` \` `` are the character, `\r` a carriage return, `\n` and `\t` (which files written before
+  this quoting have) a line break and a tab, and a backslash before anything else stays. Only a
+  comment may follow a closing quote, and any other value is trimmed and ends at ` #`. The cases
+  are `crates/roll-secrets/src/dotenv-cases.json`, read by `roll-secrets-ref`'s and the
+  dashboard's and the extension's tests.
 - `roll run --watch [--interval 5]` keeps the command as a child and restarts it (SIGTERM, then
   SIGKILL after 10 s) when the environment changes. It polls `…/digest`, a hash of the folder's
   effective keys, versions, fingerprints and links, and of what their references reach (in this

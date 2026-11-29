@@ -4,6 +4,7 @@
  */
 
 import { operatorHeaders, withSession } from "./code-token";
+import { readDotenv } from "./dotenv";
 import { ApiError, apiHeaders, call, callPage, onApiStatus, ROLL_API } from "./roll-api";
 import { followScreen, streamSse, type ScreenHandlers } from "./sse";
 
@@ -418,63 +419,19 @@ export interface NewService {
 
 /**
  * `.env` text as variables, the way `roll apps vars --from-file` reads it (roll-cli's
- * `parse_env`): `KEY=value` lines, `export` allowed, `#` comments and blank lines skipped, a value
- * in quotes read by {@link quoted} (it may go on over the next lines), any other as written.
- * `errors` names the lines it can't read (1-based): one that isn't `KEY=value`, or the line a quote
+ * `parse_env`), as every `.env` roll writes is read back ({@link readDotenv}): a quoted value may
+ * go on over the next lines. A key set twice is its last value. `errors` names the lines it can't read (1-based): one that isn't `KEY=value`, or the line a quote
  * opens on when nothing closes it. The lines after such a quote are still read.
  */
 export function parseEnv(text: string): { vars: Record<string, string>; errors: number[] } {
   // No prototype: `__proto__` and `toString` are names like any other.
   const vars: Record<string, string> = Object.create(null);
   const errors: number[] = [];
-  const lines = text.split(/\r?\n/);
-  let i = 0;
-  while (i < lines.length) {
-    // Only the start: a quoted value may end its first line with spaces.
-    const line = lines[i++].trimStart().replace(/^export\s+/, "");
-    if (!line.trimEnd() || line.startsWith("#")) continue;
-    const eq = line.indexOf("=");
-    const key = eq > 0 ? line.slice(0, eq).trim() : "";
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
-      errors.push(i);
-      continue;
-    }
-    const rest = line.slice(eq + 1).trimStart();
-    if (rest[0] !== '"' && rest[0] !== "'") {
-      vars[key] = rest.trimEnd();
-      continue;
-    }
-    const read = quoted(rest[0], rest.slice(1), lines, i);
-    if (!read) {
-      errors.push(i);
-      continue;
-    }
-    vars[key] = read.value;
-    i = read.next;
+  for (const read of readDotenv(text)) {
+    if ("error" in read) errors.push(read.line);
+    else vars[read.key] = read.value;
   }
   return { vars, errors };
-}
-
-/**
- * A quoted `.env` value, from just after its opening quote `q` to its closing one, going on from
- * `lines[next]` for as many lines as it takes: the value and the line after it. Single quotes are
- * literal. Inside double quotes `\\`, `\"`, `\$` and `` \` `` are the character and `\r` a
- * carriage return, as {@link envValue} writes them; `\n` and `\t` are a line break and a tab,
- * which files written before it have; a backslash before anything else stays, as in a shell.
- * Nothing when the quote never closes, or something other than a comment follows it.
- */
-function quoted(q: string, first: string, lines: string[], next: number): { value: string; next: number } | undefined {
-  const escapes: Record<string, string> = { "\\": "\\", '"': '"', $: "$", "`": "`", n: "\n", r: "\r", t: "\t" };
-  let value = "";
-  for (let line = first; ; line = lines[next++], value += "\n") {
-    for (let at = 0; at < line.length; at++) {
-      const c = line[at];
-      if (c === q) return /^\s*$|^\s+#/.test(line.slice(at + 1)) ? { value, next } : undefined;
-      if (c !== "\\" || q === "'" || at + 1 === line.length) value += c;
-      else value += escapes[line[++at]] ?? `\\${line[at]}`;
-    }
-    if (next >= lines.length) return undefined;
-  }
 }
 
 /**
