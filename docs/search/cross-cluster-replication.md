@@ -20,8 +20,8 @@ In roll, segments are immutable objects keyed by a random id (`search/seg/<id>.s
 shared by branches across clusters. Every acknowledged operation on a fleet is in object storage
 before the client hears back (`--search-sync-objects`). So a follower in the same object store
 can point its own manifests at the leader's segments and replay only the WAL tail after them. No
-data is copied, and the leader does no work for it: the leader may sleep while its follower
-serves reads.
+data is copied, and once the follow is authorized (§5) the leader does no work for it: the
+leader may sleep while its follower serves reads.
 
 This doc builds on what exists, with names and code locations as of `1ecb3cfcb`:
 - the object layout (`search-store` `keys.rs`), shard manifests (`manifest.rs`), the per-node
@@ -30,7 +30,7 @@ This doc builds on what exists, with names and code locations as of `1ecb3cfcb`:
   `remotes.rs`) and metering (`search-control` `meter.rs`).
 
 The client surface was observed on private `elasticsearch:9.5.5` and `opensearch:3.9.0` pairs
-(461 calls). Elasticsearch's source was not read.
+(461 calls), both with security off. Elasticsearch's source was not read.
 
 ## 1. What clients see
 
@@ -147,103 +147,189 @@ Leader settings and aliases arrive on the poll, all of them (unlike Elasticsearc
 - **Force merge on a follower answers 200 and does nothing.** Its segments are the leader's.
 - **`remote_cluster` / `leader_alias` must be a link** (README, "Cross-cluster search"), never an
   arbitrary seed address. That is already true of every remote that roll can reach.
+- **Security wasn't observed.** Both runs had security off, so privilege errors, `use_roles` and
+  the document and field security refusal come from the secured runs at the start of slice 1a
+  (§5).
 
 ## 2. A follower in the same object store
 
 ### The follower index
 
 A follower index is an ordinary index of the follower cluster with a `follow` record in its
-metadata:
-- the leader's cluster id, index name and uuid;
-- the link alias;
-- the parameters;
-- `state`: following, paused or failed.
+metadata. The record holds:
+- the leader's catalog id, the leader index's uuid, and the link alias;
+- the leader's **history id** (below);
+- the parameters and `state` (following, paused or failed).
 
-Each follower shard's manifest carries a `follow` section:
-- the leader manifest it is based on (`(epoch, generation)`);
-- its replay position: the leader epoch, its node, the last WAL object applied, and
-  `max_seq_no`.
+Each follower shard's manifest carries a `follow` section: the leader manifest its state comes
+from (`(epoch, generation)`) and its cursor (below).
+
+**The leader's identity in the store.** Objects are keyed by cluster name (`search/c/<name>/`),
+and a deleted cluster's name is freed at once (`Control::keep_deleted`). So a follower never
+trusts a name:
+- **At every check** it resolves the leader's catalog id to its current name through the link
+  row, and matches the index by uuid, never by name.
+- **It stops** when the name no longer belongs to that id.
+- **The history id.** Leader manifests and cluster states carry a `history` id: random, set when
+  the cluster is created, rolled by every restore and every reset (`reset.rs`), and copied by a
+  branch. A manifest with another history id is another history, whatever its epoch or
+  generation says. That's how a follower tells a restored or reset leader from a newer write.
+  Epochs alone can't: `claim_next` starts again at 1 after a delete and restore.
 
 **Bootstrap** (Elasticsearch's restore from the remote, OpenSearch's `BOOTSTRAPPING`):
-1. The follower's owner reads the leader's latest cluster state and shard manifests. It reads
-   them as objects, without the leader's lease and without waking it.
+1. The follower's owner reads the leader's latest cluster state and shard manifests as objects,
+   without the leader's lease and without waking it, trusting them by the rule below.
 2. It creates the index from the leader's metadata (uuid of its own, settings overrides
    validated as each dialect does).
-3. It writes one manifest per shard naming the leader's segments and live-docs generations, as
-   `Store::branch` does for a whole cluster, with the leader manifest's `local_checkpoint` as
-   its base.
+3. It writes one manifest per shard naming the leader's segments and live-docs generations, and
+   the leader manifest's own `wal` ranges.
 
-Nothing is copied; a 500 GB index follows in the time it takes to write its manifests.
+Unlike `Store::branch`, it copies those ranges **open**. A branch freezes them and cuts at
+`until_ms`, which is right for a fixed point and wrong for a live leader. Nothing is copied: a
+500 GB index follows in the time it takes to write its manifests.
 
-### The tail: reading the leader's WAL from the store
+### The invariant
 
-The leader's operations after its manifest are in WAL objects: `search/wal/<node>/<seq>.zst`,
-one stream per node shared by every cluster on it, with a shard's records in one zstd block and
-a directory of blocks with min/max `seq_no`. The follower reads them directly:
-- **Which nodes.** The leader manifest's `wal` sources name the nodes and ranges before its
-  owner's tenure. The current tenure is the newest ownership marker
-  `search/c/<leader>/owner/<epoch>`. The marker needs to record the node that claimed it, and
-  the first WAL sequence it wrote; that's a small addition to `claim_next`.
-- **Which bytes.** The directory of each new object on that node, then a range read of the
-  leader shard's block only. Records are filtered as replay filters them: cluster, index uuid,
-  shard and epoch (`wal/replay.rs`).
-- **When.** Polling with `LIST` every second would cost about $13 a month per follower at
-  S3's prices. So the leader's owner tells the follower's owner instead: it keeps an in-memory
-  registry of the follower clusters that follow its indices, refreshed from the catalog
-  (`search_followers`) every minute. When it ships a WAL object holding one of those shards, it
-  sends a fleet message (in process or signed, as links send) naming the object key. The
-  follower `GET`s that object. A `LIST` every 30 s catches a lost message. An idle leader costs
-  its followers nothing, and a sleeping one is never woken.
+> **A follower shard's state is always one trusted leader manifest M, plus the replay of M's
+> own `wal` ranges up to the follower's cursor.**
 
-**Applying only what the leader kept (decision).** After a takeover, the leader's new owner
-keeps the old owner's WAL objects that existed when it listed them ("frozen at what exists",
-`wal/replay.rs`). An old owner that lost its lease may still ship one more object, which nobody
-acknowledged and the new owner never replays. The follower must not apply it either. The rule:
-- The follower applies a batch of objects of epoch E only after reading them, and then finding
-  no ownership marker newer than E.
-- A new owner writes its marker before it lists anything (`claim_next` comes first, `node.rs`),
-  and object stores list after write consistently.
-- So every object the follower read before the newer marker existed was in the new owner's
-  frozen set. Every operation the follower applies is part of the leader's history.
-- When a newer marker appears, the follower finishes epoch E from the new owner's first
-  manifest's frozen range and moves on.
+Everything below keeps it, and it is what makes rebases, a follower takeover, and a leader
+reset, restore or takeover correct with no special case:
+- **Rebase on a newer trusted manifest M'.** The buffered tail survives only when the cursor
+  lies inside a range M' names: same node, same epoch, with `from` at or before the cursor.
+  Then the follower drops the buffered operations at or below M''s `local_checkpoint`.
+- **Otherwise** it drops the whole buffer and replays M''s ranges from their start. That covers
+  a leader that was reset or restored (another history id), a new tenure, and a follower behind
+  M'. The operations are all in the store, so this costs a replay, never a copy.
+- **A follower takeover** loads the follower's manifest (M and the cursor) and continues from
+  there.
+
+The follower never flushes segments of its own and writes no WAL record. Its manifest names M's
+segments and ranges, so a takeover replays the same objects again (idempotent by `seq_no`).
+
+### Trusting what the leader wrote (decision)
+
+After a takeover, the leader's new owner keeps the old owner's WAL objects that existed when it
+listed them ("frozen at what exists", `wal/replay.rs`). A deposed owner may still land one more
+WAL object, a manifest or a cluster state: a manifest write lists, checks the fence, then puts
+(`lib.rs` `put_manifest`). Nobody acknowledged that write, and the new owner never keeps it.
+The follower must not apply it either.
+
+**The rule: the follower trusts an object of epoch E only if, after reading it, ownership marker E
+exists and is the newest.** This covers WAL objects, shard manifests and cluster states alike.
+- **Why it holds.** A new owner writes its marker before it lists or reads anything
+  (`claim_cluster` puts, then lists; `node.rs`), and the store lists after write consistently.
+  So an object read before a newer marker existed is in the new owner's frozen set.
+- **The guarantee.** The follower may apply an operation the leader hadn't acknowledged yet, but
+  never one outside the leader's history. Elasticsearch's followers make the same promise, up to
+  the global checkpoint.
+- **An empty marker listing stops the follower.** It means the cluster is being deleted, or a
+  name was taken again; its identity check above decides which.
+- **Buckets filled by asynchronous replication can't be used.** The rule needs list-after-write
+  consistency, as the leader's own fencing does (`claim_cluster`). §3 says so too.
+
+**Tenure boundaries come from the leader's manifests, not the marker.**
+- The marker is empty, written before anything is read, and deleted by the next claim
+  (`lib.rs` `claim_cluster`). It's only the "is E still current" signal.
+- When a shard attaches in a new tenure, its commit point records `WalSource { node, cluster,
+  from, since_ms, epoch }` before the tenure's first record for the shard (`lib.rs` 1005-1017).
+  That's the follower's tenure boundary.
+- A tenure with no such manifest for a shard wrote nothing for it.
+- **The previous tenure's end** is the frozen range (`to`, `skip`) the new tenure's attach
+  manifest records.
+- **The gap while that range isn't written yet.** Attaching is lazy (a shard's first write, or
+  a commit after replay found records: `persist/mod.rs`). Until then, a follower that read an
+  object after the newer marker can't apply it. Two changes close that gap:
+  - **A followed leader attaches eagerly.** When a cluster has followers, its new owner writes the
+    freeze at once, one manifest per shard that replayed records. So the follower waits for one
+    write, not for the leader's next flush.
+  - **A drain freezes the range itself** when the newest tenure wrote no manifest for a shard. It
+    freezes the previous tenure's range at what exists, as a new owner would. This is safe: a
+    tenure that never attached wrote no operation and reused no `seq_no`. Promotion (§4) relies
+    on it.
+
+**Filters, the cursor and gaps.** The follower has a tail reader of its own: `Store::replay`
+freezes another node's open range, which would turn an upload still in flight into a permanent
+`skip`.
+- **Filters.** It reads records exactly as replay does: cluster, index uuid, shard, `since_ms`
+  and epoch, all from the leader's `WalSource`.
+- **The cursor** is a prefix: the highest file number n with everything at or below n applied or
+  known skipped. Uploads complete out of order (four at once; the remote mark moves only over a
+  completed prefix, `wal/mod.rs`), so file n+1 can show before n.
+- **A gap in a live tenure means wait.** A gap is final only through the next tenure's `skip`,
+  or, for an earlier run of the same node, through a later manifest whose checkpoint passes it.
+- **`seq_no` holes.** After replay, the leader fills `seq_no` holes without a WAL record
+  (`persist/mod.rs`, `shard/mod.rs`). The follower fills them at the same tenure boundary, or
+  its checkpoint and lag stall until the next rebase.
+
+**Mapping changes (decision, a WAL format change in slice 1a).** The follower reads a WAL object
+as soon as it's visible, which can be before the leader's new cluster state is in the store, so
+ordering on acknowledgements can't help.
+- Each WAL record of an operation carries the mapping version it needs. `WalRecord` gains the
+  field.
+- The follower holds a record until the leader's trusted state reaches that version.
+
+The other choice, putting the state object before the WAL object, would add a store `PUT` to the
+leader's write path for every mapping change.
+
+**Store requests.**
+- **The notification.**
+  - The leader's owner keeps an in-memory registry of the follower clusters that follow its
+    indices, refreshed from the catalog (`search_followers`) every minute.
+  - A follow call also registers on the leader's owner directly, when the leader is loaded, so
+    the first minute isn't slow.
+  - When the owner ships a WAL object holding a followed shard, it sends a fleet message (in
+    process or signed, as links send) naming the object key and the leader's state generation.
+- **Polling** costs about $13 a month per follower at S3's prices (one `LIST` a second), so
+  it's the fallback only: a `LIST` every 30 s catches a lost message.
+- **What's left.** The trust rule costs one marker `LIST` per applied batch. The follower reads
+  `state/` only when the notification's state generation moved.
+- **Under sustained writes,** that's still about one `LIST` a second per follower. The benchmark
+  in §8 counts it, and the follower may batch wider (2 s) when the bill says so.
+- **An idle leader** costs its followers nothing, and a sleeping one is never woken.
 
 The other choice was Elasticsearch's: ask the leader's primary for operations up to its global
 checkpoint. That needs the leader loaded and serving, which costs it a wake and CPU per
-follower, and it's what roll doesn't need.
+follower.
 
-**Rebasing instead of flushing (decision).**
-- The follower replays the tail into its in-memory buffer, as a following engine applies
-  operations: the leader's `_seq_no`, `_primary_term` and `_version` are kept.
-- It never flushes segments of its own. When the leader writes a new manifest (a flush or a
-  merge), the follower rebases on it: its searcher switches to the leader's new segments, and
-  it drops buffered operations at or below the new `local_checkpoint`.
-- Then it writes its own manifest (its epoch, fenced as every write is) naming the new base.
-- A follower in the same store therefore writes no segment, and no WAL record of its own: its
-  manifest keeps the leader's WAL range from its position alive, so a takeover replays the
-  same objects again (idempotent by `seq_no`).
-
-### Retention: the follower's manifest is its lease
+### Retention: what a follower holds, and who pays
 
 The GC deletes a segment, live-docs or WAL object only when no retained manifest, pin or reset
-copy under `search/c/` in the bucket names it, in two passes an hour apart (`gc/mod.rs`). A
-follower's manifest names the leader's segments it's based on and the leader's WAL from its
-position. So:
-- **Merges on the leader** write new segments and a new manifest. The old segments stay alive
-  while the follower's last manifest names them; the follower rebases, and they become garbage
-  an hour later.
-- **Searches in flight on the follower** hold the old segments as today: point in time and
-  scrolls write pins.
-- **A paused follower** still names its WAL range, which holds the leader's WAL. That's
-  Elasticsearch's retention lease, and it expires the same way:
-  - after `index.soft_deletes.retention_lease.period` (12 h) the follower drops the WAL range
-    from its manifest;
-  - on resume it rebases on the leader's newest manifest instead of replaying.
+copy under `search/c/` names it. It needs two passes a grace apart, and the grace is the GC
+interval (`--search-gc-interval`, an hour by default).
 
-  roll never loses a follower to an expired lease. Elasticsearch's resume would fail there.
-- **The leader's `_stats`** shows each follower's lease in Elasticsearch's id format, from
-  the catalog's followers. **`_ccr/forget_follower`** drops the follower's WAL range, so its
-  next step rebases. That's harmless, as on Elasticsearch, where the lease comes back.
+- **Segments.** A follower's manifest naming the leader's segments is a reference exactly as a
+  branch's is (`gc/mod.rs`). So:
+  - **Leader merges.** The old segments stay alive while the follower's manifest names them; the
+    follower rebases, and they become garbage a grace later.
+  - **Searches in flight on the follower** hold them as today: point in time and scrolls write
+    pins.
+- **WAL: in `wal`, rewritten as the leader moves.** The GC reads WAL references from
+  `ShardManifest.wal` only. So the follower's ranges are `WalSource`s there, with `cluster` set to
+  the leader's name, as a branch's are; that works with today's collector and an older one. The
+  follower rewrites its manifest on every rebase and every leader tenure change, because the
+  leader's own manifest stops naming a range once it flushes.
+- **The WAL is every tenant's.** One stream per node holds every cluster on it. So an open range
+  on the leader's node keeps every later file of that node until the range ends. Three rules
+  bound it:
+  - **A paused or failed follower holds no WAL.** At the pause it drops the leader ranges from
+    its manifest and keeps only M's segments. On resume it rebases on the leader's newest trusted
+    manifest and its ranges, which is always a complete state. So a resume never needs a lease,
+    and none can expire under it.
+  - **A following follower rewrites its manifest at least every 10 minutes** as a heartbeat, and
+    its manifest records when (`held_at`).
+  - **The GC honours a follower's leader ranges only while `held_at` is under an hour old.**
+    The GC carries the expiry out itself, with no wake and no owner. A follower whose owner
+    vanished holds at most an hour of a node's WAL, and then rebases when it's loaded again.
+- **Who pays.** A follower holds node WAL only up to its lag, and never more than an hour. roll
+  carries that, as it carries the leader's own WAL today: WAL isn't billed. Segments are billed
+  as §6 says.
+- **`index.soft_deletes.retention_lease.period`** is accepted and shown, but it bounds nothing:
+  roll's hold is the hour above, whatever the setting says.
+- **The leader's `_stats`** shows each follower's lease in Elasticsearch's id format, built from
+  the catalog's followers, with `retaining_seq_no` at the follower's cursor.
+  **`_ccr/forget_follower`** makes that follower drop its ranges and rebase: harmless, as on
+  Elasticsearch, where the lease comes back.
 
 ### Fencing on the fleet
 
@@ -253,19 +339,17 @@ The follower is an ordinary cluster:
   ended stops at its next write, as for any cluster.
 - **It writes only under its own prefix.** It never takes the leader's lease, never writes a
   marker there, and never needs the leader loaded.
-- **Its position is in its manifests.** On a takeover, the new owner loads the follower's
-  manifests and continues from the position they record.
-- **Lag** is the leader's newest acknowledged operation, the max `seq_no` in the WAL objects it
-  has shipped, minus the follower's applied `seq_no`, in operations and milliseconds. It feeds
-  `_ccr/stats` (`leader_global_checkpoint`, `follower_global_checkpoint`,
-  `time_since_last_read_millis`) and `_status`'s `syncing_details`.
+- **Lag** is the max `seq_no` in the leader's trusted WAL objects minus the follower's applied
+  `seq_no`, in operations and milliseconds. It feeds `_ccr/stats` (`leader_global_checkpoint`,
+  `follower_global_checkpoint`, `time_since_last_read_millis`) and `_status`'s
+  `syncing_details`.
 - **Expected lag when both clusters are loaded:** under two seconds. That's the WAL's ship
-  interval (1 s), the notification, a `GET`, and the refresh interval.
+  interval (1 s), the notification, a `GET`, the marker `LIST` and the refresh interval.
 
-**A following cluster stays loaded (decision).** A sleeping follower would lag without bound,
-and disaster recovery expects a live copy, so a cluster with an active follower index keeps its
-lease and is metered as loaded. Pausing every follower lets it sleep again. A lazy follower,
-which sleeps and catches up when woken, is a later slice for read copies.
+**A following cluster stays loaded (decision).** A sleeping follower would lag without bound, and
+disaster recovery expects a live copy. So a cluster with an active follower index keeps its lease
+and is metered as loaded. Pausing every follower lets it sleep again. A lazy follower, which
+sleeps and catches up when woken, is a later slice for read copies.
 
 ### Read-only
 
@@ -273,7 +357,7 @@ which sleeps and catches up when woken, is a later slice for read copies.
   not an `index.blocks.*` setting, which a tenant could clear. Only unfollow, `_stop` or
   promotion removes it.
 - **Writes are refused before parsing,** in `write.rs` `check_target`, and metadata writes in
-  `api/indices.rs` and `aliases.rs`. The refusals are each dialect's, listed above.
+  `api/indices.rs` and `aliases.rs`. The refusals are each dialect's (§1).
 - **What each dialect allows:**
   - Elasticsearch: `PUT _settings`, refresh, force merge, close, open and delete.
   - OpenSearch: refresh only.
@@ -283,230 +367,303 @@ which sleeps and catches up when woken, is a later slice for read copies.
 
 ### Mappings, settings, aliases
 
-- **When.** Before applying a WAL batch, the follower checks the leader's cluster state
-  generation: a `LIST` of `state/`, which is small. When it moved, the follower copies the
-  leader index's metadata.
-- **What, on Elasticsearch:** the mapping, the aliases, and the parse-time settings.
-- **What, on OpenSearch:** all of the settings, plus aliases and mapping.
-- **Order.** The leader publishes a dynamic mapping update to its cluster state before it
-  applies the operation that caused it (`write.rs`). Slice 1 must also make sure the state
-  object is in the store before that operation's WAL batch is acknowledged. Otherwise the record
-  must carry its mapping version, so the follower never applies an operation it can't map yet.
+The follower copies the leader index's metadata from the leader's trusted cluster state when the
+notification's state generation moves, and in any case before applying a record whose mapping
+version it doesn't have yet.
+- **Elasticsearch's flavor:** the mapping, the aliases, and the parse-time settings.
+- **OpenSearch's flavor:** all of the settings, plus aliases and mapping.
 
 ### When the leader merges, is deleted or is restored
 
+Each row follows from the invariant:
+
 | Leader event | Follower |
 |---|---|
-| Merge, force merge, expunge (roll previews' masking too) | Rebases on the new segments. A follower of a masked leader is masked too, as on Elasticsearch. |
-| Index closed | Stops at its position; resumes when it reopens (`read_exceptions` meanwhile, as observed). |
-| Index deleted | Keeps its last manifest, readable and read-only. Stats show `fatal_exception` (`index_not_found_exception`) on Elasticsearch's flavor; OpenSearch's goes to `PAUSED` with an `AutoPaused:` reason. Resume answers each dialect's errors. Unfollow or promotion keeps the data. |
-| Index created again under the same name | Each dialect's uuid-mismatch error on resume. |
-| Cluster deleted (kept 7 days) | Same as index deleted. The kept copy names the segments too, and the follower's own manifests keep alive what it needs, even after the purge. |
-| Cluster restored | Same catalog id and index uuids. The leader's history restarts at the restore (`restored_at`), so the follower rebases on the restored manifests. |
-| Reset (`POST …/reset`) | History rewritten: the follower rebases on the reset manifests, discarding operations past them, and logs it. |
+| Merge, force merge, expunge (roll previews' masking too) | Rebases on the new manifest. A follower of a masked leader is masked too, as on Elasticsearch. |
+| Takeover (a new tenure) | Finishes the old tenure's range up to its freeze, then follows the new one from its attach manifest. |
+| Index closed | Stops at its cursor, and resumes when the index reopens (`read_exceptions` meanwhile, as observed). |
+| Index deleted | Keeps its state, readable and read-only. Stats show `fatal_exception` (`index_not_found_exception`) on Elasticsearch's flavor; OpenSearch's goes to `PAUSED` with an `AutoPaused:` reason. Resume answers each dialect's errors. Unfollow or promotion keeps the data. |
+| Index created again under the same name | Another uuid: each dialect's uuid-mismatch error on resume. |
+| Cluster deleted (kept for `deleted_retention`, 7 days) | Marker listing empty: following stops, and the follower keeps its state. The kept copy (`deleted_<id>_…`) holds the leader's final, flushed state, which promotion uses (§4). |
+| Cluster restored, or reset (`POST …/reset`) | Another history id: the follower drops its buffer and rebases on the leader's manifests of the new history. It never serves a mix of two. Elasticsearch has no such case: a restored leader index there is a new uuid. |
 
 ## 3. A follower in another region's object store
 
-On roll cloud each region has its own fleet and bucket. A follower in region B can't name region
-A's objects, because region B's GC doesn't see region A's manifests and the other way round.
-So it copies segments once, and replays the tail from region A.
+> **Sketch.** Nothing here is built before slice 7. This section is reviewed again before then,
+> on its tenancy points in particular.
 
-- **Reads go bucket to node.**
-  - The follower's owner asks region A's fleet, as a link request does, with the link's
-    credential (the leader's own security authenticates it).
-  - Region A answers with presigned `GET` URLs for exactly the keys the follower needs: manifests,
-    state, WAL blocks and segments.
-  - Bytes go from region A's bucket to region B's node; region A's nodes only sign. The leader
-    never serves data.
+On roll cloud each region has its own fleet and bucket. A follower in region B can't name region
+A's objects, because region B's GC doesn't see region A's manifests and the other way round. So
+it copies segments once and replays the tail from region A. A bucket that region A's bucket
+replicates into asynchronously can't serve as the source: the trust rule (§2) needs
+list-after-write consistency.
+
+- **Who asks, and for what.**
+  - Region B's fleet calls region A's fleet, fleet-to-fleet authenticated (the signed fleet
+    message), never with a tenant's key alone.
+  - Region A checks the follow's grant (§5) and derives the objects to serve from the leader's
+    trusted manifests itself. It never signs a key the caller names.
+- **Segments by presigned `GET`.** For segments and live-docs objects, region A answers with
+  presigned `GET` URLs, so the bytes go from region A's bucket to region B's node and region A's
+  nodes only sign.
+- **WAL blocks served, not signed.** A WAL object holds every tenant's records on its node, and
+  its directory names every cluster and index on it (`wal/object.rs`). So region A never hands
+  out a URL to one. It serves the leader shard's block itself (blocks are small), or signs a URL
+  restricted to that block's byte `Range`.
 - **Copy once, same key.**
-  - A segment is copied to region B's bucket under the same key, `search/seg/<id>.seg`. The ids
+  - A segment or live-docs object is copied to region B's bucket under the same key. Segment ids
     are random 128-bit values, so keys can't collide.
-  - Two followers of one leader in region B share one copy, and their manifests read as the
-    leader's do.
-  - Region B's GC keeps the copy while a manifest names it.
-- **Checksums:**
-  - The `PUT` carries `x-amz-checksum-crc32c` of the bytes as read, so the target store checks
-    the transfer.
-  - Before a manifest names the copy, the follower checks the segment's own whole-file CRC with
-    the codec (`segment_verifier`, which downloads already run).
-  - WAL records carry crc32c already. A mismatch is a retry, never a manifest entry.
-- **Retries:**
-  - Copies are idempotent by key: a `PUT` is atomic, and a repeated one writes the same bytes.
-  - They retry with backoff up to `max_retry_delay`. Failures show in `read_exceptions` and in
-    `_status`'s `reason`.
-  - A shard stays at its last good position until its copy succeeds.
-- **Holding the leader's objects.** Region A must keep what region B hasn't copied yet:
-  - When it signs, region A writes a hold, `search/c/<leader>/hold/<follower id>/<shard>.json`,
-    naming those segments and the WAL range.
-  - Region A's GC treats holds as roots until they expire (the lease period, 12 h, renewed by
-    each signing). A follower region that disappears can't pin the leader's storage for more
-    than 12 h.
-- **Durability in region B.** Region A can't keep region B's position safe, so a remote follower
-  writes the operations it replays to its own WAL in region B, until the segments holding them
-  are copied. After region A is lost, region B has its manifests plus its WAL.
+  - Two followers of one leader in region B share one copy.
+  - Each copy is pinned in region B as it lands (`Store::write_pin` is a GC root), until the
+    shard's manifest names it. A copy that takes longer than region B's grace would otherwise
+    lose its first segments.
+- **Checksums.** Each copy is compared with the source object's stored checksum (crc32c, which
+  every object roll writes would record from slice 7). That covers every object kind, live docs
+  included. The codec's whole-file CRC check (`segment_verifier`) stays as a second check on
+  segments. A mismatch is a retry, never a manifest entry.
+- **Retries.** Copies are idempotent by key, retried with backoff up to `max_retry_delay`, and
+  shown in `read_exceptions` and `_status`'s `reason`. A shard stays at its last good state
+  until its copy succeeds.
+- **Holding the leader's objects in region A.**
+  - When it signs, region A writes a hold, before it returns the URLs. The hold is keyed by the
+    leader's catalog id and kept outside the cluster's prefix (`search/holds/<leader id>/…`), so
+    deleting the leader, the disaster this is for, doesn't remove it.
+  - Holds are a new GC root kind, beside manifests, pins and reset copies. They expire after an
+    hour unless a signing renews them.
+  - A copy that outlives its hold finds the objects gone after two GC passes. It then restarts
+    from the leader's current manifest.
+- **Durability in region B.** A remote follower writes the operations it replays to its own WAL
+  in region B, until the segments holding them are copied: an attached shard whose
+  `local_checkpoint` is the copied base, trimmed by `write_manifest` as today. That's a second
+  shard mode beside the same-store one, which writes no WAL.
 - **Bandwidth.**
-  - The initial copy is the leader's stored bytes. After that, new and merged segments are
-    copied.
-  - A tiered merge policy rewrites each byte a few times. So a segment is copied only once it
-    has been in the leader's manifests for `copy_delay` (10 min); meanwhile the tail replays from
-    the WAL, which is much smaller. Short-lived small segments are merged away before anyone
-    copies them.
+  - The initial copy is the leader's stored bytes. After that, new and merged segments are copied.
+  - A segment is copied only once it has been in the leader's manifests for `copy_delay`
+    (10 min); meanwhile the tail replays from the WAL. Short-lived segments are merged away
+    before anyone copies them.
+  - A force merge on the leader copies the index again, and `copy_delay` doesn't help there.
 - **Customer-owned buckets** (a follower storing into the customer's own account) need a
-  per-cluster store, which roll doesn't have (one store per node today). That's a later slice:
-  - its credentials would be a roll secrets reference, bound with `bind_ref` and read with
-    `resolve_as`, its maker re-checked on every use, as snapshot repositories' references are;
-  - the key would never be logged or returned.
+  per-cluster store, which roll doesn't have (one store per node today). Its credentials would be
+  a roll secrets reference, bound with `bind_ref` and read with `resolve_as` (the maker re-checked
+  on every use, as snapshot repositories' references are), and never logged or returned.
 
 ## 4. Promotion when the leader is lost
 
 - **Elasticsearch:** pause, close, `_ccr/unfollow`, open. **OpenSearch:** `_stop`. Both stop
-  where the follower is: neither waits to catch up.
-- **roll adds `promote`** (`POST /v1/search/clusters/{id}/followers/{index}/promote`):
-  1. It drains to the end of the leader's WAL in the store, applying the batch-and-marker rule
-     to the last object.
-  2. Then it unfollows: a final manifest under the follower's epoch with no `follow` section,
-     and the index metadata without the marker.
-  3. The index then writes its own WAL and segments. The shared segments stay shared, by key.
+  where the follower is.
+- **roll's unfollow has to make the follower's tail its own,** because a follower that never
+  flushes keeps its tail only in memory and in the leader's WAL. That is:
+  1. freeze the leader ranges its manifest names, at what exists;
+  2. attach the shard to its own WAL;
+  3. write a final manifest under the follower's epoch: no `follow` section, the frozen leader
+     ranges still named for the unflushed tail (so a crash right after loses nothing), and the
+     index metadata without the marker.
 
-What roll can promise:
-- **Same store, a fleet:**
-  - **RPO 0** for acknowledged writes. Every acknowledged operation is in object storage
-    (`sync_objects` is required on a fleet), and the drain reads to the end.
-  - **RTO:** the drain (seconds) plus one manifest write per shard, under a minute.
-  - This protects against losing or deleting the leader cluster, not the region.
-- **A single node without `--search-sync-objects`:** acknowledged operations can be on local
-  disk only, so the RPO is the WAL's ship interval (1 s).
-- **Another region:**
+  The shared segments stay shared, by key.
+- **`promote`** (`POST /v1/search/clusters/{id}/followers/{index}/promote`) is unfollow after a
+  **drain**. The drain applies the leader's trusted objects up to the end of its WAL, passing the
+  last tenure boundary as §2 defines it, freezing that tenure itself if it never attached.
+- **A deleted leader.** When the leader cluster was deleted and its kept copy exists, promotion
+  rebases on the kept copy instead. A delete flushes and unloads the cluster before it branches
+  the storage aside, so the kept copy holds every acknowledged operation in segments.
+- **Promotion is per index.** A cluster of 200 indices is 200 calls with no common point in
+  time. A cluster-level promote comes in slice 5. Index templates, pipelines, lifecycle policies,
+  users and keys don't follow, as on Elasticsearch.
+
+**What roll can promise.**
+- **RPO 0 for acknowledged writes,** in the same store, on a fleet, when all of these hold:
+  - the fleet runs `sync_objects`, which it must;
+  - the follower's manifest names every range its buffer came from, which it does by
+    construction (§2, "Retention");
+  - the drain passes the last tenure boundary, freezing it itself when needed (§2);
+  - the follower knows the leader's last tenure. If the leader moved to another node and was then
+    deleted before the follower noticed (the fallback `LIST` is 30 s), only the kept copy has the
+    last tenure's operations. So RPO 0 also needs `deleted_retention` above zero, the default, or
+    a follower that had seen the last tenure.
+- **RTO:** the drain (seconds) plus one manifest write per shard. That's under a minute for one
+  index on a loaded, caught-up follower.
+- **What it protects against:** deleting, resetting or losing the leader cluster. It doesn't
+  cover a damaged object, because both sides read the same segment objects, or the region. A
+  delete is already restorable for 7 days; the follower adds a copy that stays live and
+  readable.
+- **A single node without `--search-sync-objects`:** acknowledged operations can be on local disk
+  only, so the RPO is the WAL's ship interval (1 s).
+- **Another region (sketch):**
   - **RPO:** the follower's lag at the moment of loss (seconds when healthy).
   - **RTO:** one manifest write per shard, then repointing clients (DNS).
-  - `_ccr/stats` shows the lag to plan with. The dashboard alerts when it passes a threshold.
 
 **Split brain.**
-- **One writer per index, always.**
+- **One writer per index, always.** The promoted index and the leader are different shards under
+  different cluster prefixes, and they share only immutable objects, so there's no shared
+  mutable state to fight over.
   - Promotion is a manifest write under the follower's epoch.
   - A follow step still running on an old owner is fenced at its next write.
   - A promoted index never applies a leader operation again.
-- **Promotion never follows back.**
-  - If the leader's region returns, its cluster keeps running as before; roll doesn't fence it.
-  - Elasticsearch doesn't fence it either, and a region that can't be reached can't be fenced.
-  - Following again in either direction is an explicit new follow, which bootstraps from
-    scratch.
-  - Which copy takes writes is the customer's choice (DNS), and the dashboard shows both as
-    writable.
+- **Promotion never follows back.** If the leader comes back (a region returns), it keeps running
+  as before. roll doesn't fence it, nor does Elasticsearch, and a region that can't be reached
+  can't be fenced. Following again in either direction is an explicit new follow. Which copy
+  takes writes is the customer's choice, and the dashboard shows both as writable.
 
 ## 5. Security
 
+**Not observed yet.** Both reference runs had security off (`xpack.security.enabled=false`,
+`DISABLE_SECURITY_PLUGIN=true`). So nothing below about either dialect's privileges, error texts
+or `use_roles` comes from an observation. Slice 1a starts with the secured runs, before it fixes
+any error text.
+
 - **Both sides authorize.**
   - **On the follower cluster:** the caller needs each dialect's follower-side privileges.
-    Elasticsearch: `manage_follow_index` on the follower name, and `manage_ccr` for
-    auto-follow (both in roll's privilege table already). OpenSearch: the replication actions on
-    the follower.
-  - **On the leader:** the link authorizes, as links already do. On Elasticsearch's flavor, the
-    `cross_cluster` key's `replication` access names the leader indices (roll's keys accept
-    `replication` already; `read_ccr` on the leader's side). `forget_follower` needs
-    `manage_leader_index`. On OpenSearch's flavor, the link user's role gets a `replicate`
-    section of names, beside `search`. The link's ceiling bounds both.
-- **Never across tenants by accident.**
-  - A link joins clusters of one owner, or exists because its maker administers both;
-    `link_holds` re-checks the maker on every use.
-  - Following checks the link at the follow, at every resume, and at least once a minute while
-    it runs.
-  - A link that stops holding pauses the follower with a `security_exception` reason. Nothing
-    else lets one tenant read another's objects.
-- **No document or field security.** The follower reads objects directly, so the leader's
-  per-user DLS and FLS can't apply. A follow is refused when the link's privileges on the leader
-  index carry document or field security. Elasticsearch refuses those too, though that wasn't
-  observed here: slice 1 checks it against the image with security on.
-- **No hidden, system or dot-prefixed indices,** and no data stream backing indices except
-  through `data_stream_name`. This matches the link ceiling.
+    Elasticsearch: `manage_follow_index` on the follower name, and `manage_ccr` for auto-follow
+    (both in roll's privilege table already). OpenSearch: the replication actions on the
+    follower.
+  - **On the leader:**
+    - Elasticsearch's flavor: the link's `cross_cluster` key's `replication` access names the
+      leader indices (roll's keys accept `replication` already), with `read_ccr` on the leader's
+      side. `forget_follower` needs `manage_leader_index`.
+    - OpenSearch's flavor: the link user's role gets a `replicate` section of names, beside
+      `search`.
+- **The leader's own security decides, written down as a grant (decision).** The follower reads
+  objects with the node's own bucket credentials, so nothing in the store can stop it.
+  Invalidating the key on the leader must still cut the follower off, and the leader must not
+  be woken on a schedule. So:
+  - **Where the decision is made.** At follow and at every resume, the follower's owner asks
+    the leader's owner, as a link request does: it wakes the leader and evaluates the key or link
+    user in its loaded security state, document and field security included.
+  - **The grant row.** A yes becomes a row in the search catalog: `search_follow_grants`, with
+    the follower, the leader index's uuid, the key id or link user, and the key's expiry.
+  - **When the leader's security changes,** in the same step, the leader's owner re-evaluates
+    every grant that names the changed key, user or role, and deletes those that no longer hold.
+    The leader is loaded whenever its security changes, so revocation needs no extra wake.
+    Changes include:
+    - a key invalidated or expiring;
+    - a role changed, document or field security included;
+    - a user deleted;
+    - the link removed.
+  - **What the follower checks.** Before applying each batch it reads its grant (a catalog read,
+    cached for at most 10 s) and pauses with a `security_exception` reason when it's gone. A
+    revoked key stops a follower within 10 s.
+  - **The other choice** was to evaluate the leader's stored security state on the follower's
+    owner. That would be a second evaluator of the leader's security, which roll doesn't have
+    anywhere else.
+- **The maker's rights.** `link_holds` re-checks the link's maker (catalog and roll-access) at
+  least once a minute. A link joins clusters of one owner, or exists because its maker
+  administers both. In the same store the link is the only boundary, since the bucket has none,
+  which is why the identity checks in §2 matter.
+- **No document or field security.** A follow is refused when the link's privileges on the leader
+  index carry document or field security, and a grant is deleted when they gain it. The follower
+  reads whole objects, so the leader's per-user filters can't apply. Elasticsearch is said to
+  refuse those too; the secured run checks it.
+- **No hidden, system or dot-prefixed indices,** in a follow or in an auto-follow pattern's
+  matches, and no data stream backing indices except through `data_stream_name`. This matches
+  the link ceiling.
 - **Audit.** Follow, pause, resume, unfollow, stop and promote are audited on the follower
-  cluster, and so is every hold region A writes.
+  cluster. Grant decisions and deletions are audited on the leader.
 
 **`/v1/search` routes** (`docs/search/README.md`'s API table; rows in `roll-access` `catalog.rs`;
-followers run on the follower's owner, under `/v1/search/clusters/{id}/`):
+they run on the follower's owner, under `/v1/search/clusters/{id}/`):
 
 | Route | Catalogue | MCP |
 |---|---|---|
 | `GET …/{id}/followers` (each follower index: leader, state, lag, last error) | R | `search_list_followers` |
 | `POST …/{id}/followers/{index}/pause` | W | `search_pause_follower` |
 | `POST …/{id}/followers/{index}/resume` | W | `search_resume_follower` |
-| `POST …/{id}/followers/{index}/promote` | D (irreversible) | none: `no-tool.txt`, "a person's call: promotion can't be undone" |
+| `POST …/{id}/followers/{index}/promote` | D (`Delete`: "make irreversible", as `reset` is) | none: `no-tool.txt`, "a person's call: promotion can't be undone" |
 
-Following itself, auto-follow patterns, and unfollow stay on the cluster's REST API (`_ccr/…`,
-`_plugins/_replication/…`), authorized by the cluster's own security, as every REST call is. The
-dashboard's follow form calls them through `…/{id}/request`. A body field added to these routes
-goes in the tool's arguments or `no-field.txt`. `pnpm test:mcp-sweep` runs the tools.
+- **Where following itself lives.** Following, auto-follow patterns and unfollow stay on the
+  cluster's REST API (`_ccr/…`, `_plugins/_replication/…`), authorized by the cluster's own
+  security, as every REST call is.
+- **The dashboard's follow form** calls them through `…/{id}/request`, which is `ADMIN`. So the
+  form needs admin on the follower cluster.
+- **The leader's side** gets `GET …/{id}/followed_by` and a route to drop one when links cross
+  owners (slice 6): the leader's owner must see who follows it.
+- **Fields and tools.** A body field added to these routes goes in the tool's arguments or
+  `no-field.txt`. `pnpm test:mcp-sweep` runs the tools.
 
 ## 6. Metering
 
 - **Same store:**
-  - **Stored GB-months:** only what the follower alone keeps alive, i.e. its `own_bytes`
-    against the leader. The leader pays for the shared segments as today.
-  - That's a decision. Branches pay for their shared segments in full today, and keep doing so.
-    A follower pays only for what it alone holds, because the point is a cheap copy, and charging
-    both clusters for one set of bytes would bill the customer twice for one object.
+  - **Stored GB-months (decision).** A follower index pays only for the segments it alone keeps
+    alive: what its manifests name and the leader's latest manifests don't.
+    - That's computed per index. `cluster_usage` computes `own_bytes` against one parent, but a
+      follower cluster can follow several leaders and hold ordinary indices of its own.
+    - The leader pays for the shared segments, as today.
+    - Branches still pay for their shared segments in full. A follower doesn't, because the point
+      is a cheap copy, and billing both clusters for one set of bytes would bill the customer
+      twice for one object.
+  - **A paused follower is billed as a branch:** its stored bytes in full. It holds the leader's
+    old segments while costing the leader nothing.
+  - **A promoted index is an ordinary index,** billed on its stored bytes in full, as a branch is.
   - **Loaded hours:** as for any loaded cluster, while it follows.
   - **Requests:** the follower's own searches.
-  - **Store reads:** the follower's object reads (`GET`s and the 30 s `LIST`s) are roll's cost,
-    counted per follower (`replication_reads`) and folded into the loaded-hour price until they
-    show up in the bill.
-- **Another region:**
-  - **Stored GB-months:** in full in region B, since it's a real copy there.
-  - **Transfer:** a new meter, `replicated_bytes` (inter-region transfer, at cost), on the
-    follower's owner.
-  - The follower's own WAL is part of its storage.
+  - **WAL held:** not billed, bounded as §2 says.
+  - **Store reads:** the follower's object reads are roll's cost, counted per follower
+    (`replication_reads`) and folded into the loaded-hour price until they show up in the bill.
+- **Another region (sketch):** stored GB-months in full in region B (it's a real copy there), a
+  new meter `replicated_bytes` (inter-region transfer, at cost) on the follower's owner, and the
+  follower's own WAL as part of its storage. Bytes held for it in region A are billed to nobody
+  until slice 7 decides.
 - **Price comparison:** the dashboard compares a follower's price with Elastic Cloud's CCR (a
   second deployment) and Amazon OpenSearch Service's (a second domain), as it does for clusters.
 
 ## 7. Slices
 
-1. **Same store, same owner, Elasticsearch's flavor:**
-   - `_ccr/follow`, `pause_follow`, `resume_follow`, `unfollow`, `_ccr/stats`, `_ccr/info`;
-   - read-only and the metadata sync;
-   - the retention view and `forget_follower`.
+1. **1a: the store primitive and its invariants,** with `_ccr/follow`, `_ccr/info` and
+   `_ccr/unfollow` on Elasticsearch's flavor, same store, same owner. It brings:
+   - the secured reference runs (§5);
+   - the history id, the trust rule, and tenure boundaries read from the leader's manifests;
+   - eager attach on a followed leader;
+   - the tail reader, its cursor and gap rules, and the rebase invariant;
+   - ranges in `wal` with the GC's one-hour `held_at` bound;
+   - the mapping version in WAL records;
+   - the grant row and its re-evaluation;
+   - the drain, because unfollow needs freeze-and-attach anyway. RPO 0 therefore arrives here,
+     with the drain, not with `promote`.
 
-   The follower is loaded while it follows. This slice brings the leader-to-follower WAL
-   notification, the owner-marker node field and the `search_followers` catalog table, and it
-   holds every rule above that doesn't mention another region.
-2. **OpenSearch's flavor:** `_start`, `_pause`, `_resume`, `_stop`, `_status`, `_update`,
+   Followers poll here; the notification comes in 1b.
+2. **1b:** pause and resume, `_ccr/stats`, the metadata sync, the leader's notification and
+   registry, the retention view, and `forget_follower`.
+3. **OpenSearch's flavor:** `_start`, `_pause`, `_resume`, `_stop`, `_status`, `_update`,
    `follower_stats` and `leader_stats`.
-3. **Auto-follow,** both dialects' rules.
-4. **`/v1/search` followers routes,** catalogue rows, MCP tools, the dashboard (follow form, lag,
-   promote) and `promote`.
-5. **Links between owners** through an explicit grant (a link made by someone who administers
-   both).
-6. **Another region:** presigned reads, the copy with checksums, holds, the follower's own WAL,
-   `copy_delay` and `replicated_bytes`.
-7. **Lazy followers** for read copies (sleep, catch up on wake).
-8. **Customer-owned buckets,** once clusters can have a store of their own.
+4. **Auto-follow,** both dialects' rules.
+5. **`/v1/search` followers routes,** catalogue rows, MCP tools, the dashboard (follow form, lag,
+   promote), `promote` and the cluster-level promote.
+6. **Links between owners** through an explicit grant (a link made by someone who administers
+   both), with the leader-side routes.
+7. **Another region,** after §3's second review.
+8. **Lazy followers** for read copies (sleep, catch up on wake).
+9. **Customer-owned buckets,** once clusters can have a store of their own.
 
 ## 8. Tests
 
-Lean, one per invariant, durability and fleet first:
-- **GC keeps what a follower names** (search-store `tests/`): a leader merge leaves the old
-  segments and WAL alive while a follower's manifest names them. After the follower rebases,
-  two GC passes delete them. An expired hold in region A stops protecting its objects.
-- **Only the leader's history is applied** (search-store): a WAL object a fenced owner ships
-  after the new marker is never applied. The test builds the objects and the marker in the
-  order a race would produce, deterministically, with no timing.
-- **Leader takeover mid-follow** (search-server `tests/`): after the leader's owner changes
-  under load, the follower's documents equal the leader's acknowledged ones, compared on `_id`,
-  `_seq_no` and `_version`.
+Lean: one per invariant, durability and fleet first, and none that waits on real time in the merge
+gate.
+- **GC keeps what a follower names** (search-store `tests/`):
+  - a leader merge leaves the old segments and WAL alive while a follower's manifest names them;
+  - after the follower rebases, two passes delete them.
+- **A stale hold is let go** (search-store): a follower's leader WAL range whose `held_at` is over
+  an hour old is collected, with its cluster asleep. That's the retention bound.
+- **Only the leader's history is applied** (search-store). A deposed owner's WAL object and its
+  manifest land after the new marker, and neither is applied or rebased on. The test builds the
+  objects and markers in the order a race would produce, with no timing.
+- **No mixed history** (search-store): a leader reset, and a leader deleted and restored under
+  the same name with the same index uuids (epochs starting again at 1), each leave the follower
+  on exactly one leader history.
+- **Leader takeover mid-follow** (search-server `tests/`), built from objects in a fixed order:
+  the follower's documents equal the leader's, compared on `_id`, `_seq_no` and `_version`.
 - **Follower takeover** (search-control `tests/cluster.rs`, several nodes in one process): the
   new owner continues from the manifest, with no duplicates and no gap, and the old owner's next
   write is fenced.
-- **Promotion** (search-control `tests/cluster.rs`): delete the leader cluster mid-write, promote
-  the follower, and get every acknowledged document. That's the RPO 0 claim.
+- **Promotion** (search-control `tests/cluster.rs`): the leader moves to another node and is lost
+  before its new tenure commits. Promote the follower, and every acknowledged document is there.
+  That's the case where RPO 0 can fail; a plain delete mid-write passes for free.
 - **Read-only and the surface** (search-es `tests/`, fixtures checked against both references):
-  - each dialect's refusals and errors;
-  - unfollow and `_stop` make the index writable;
-  - a paused follower is missing from `_ccr/stats`.
-- **Tenancy** (search-control `control.rs`):
+  each dialect's refusals and errors, and unfollow and `_stop` making the index writable.
+- **Tenancy** (search-control `control.rs`, with a clock the test owns):
   - a follow through a link that doesn't hold is refused;
-  - revoking the link pauses the follower within a minute;
-  - a leader role with document security refuses the follow.
-- **Another region** (search-store, a fake second store): a corrupted copy fails its CRC, is
-  retried and is never named by a manifest.
+  - invalidating the key on the leader pauses the follower;
+  - a leader role that gains document security deletes the grant.
 - **Performance** (benchmarks, not CI): lag under a sustained `_bulk` load on a benchmark lane,
-  and the store requests per follower per hour, both recorded in docs/benchmarks/search.md
-  before slice 1 lands.
+  and the store requests per follower per hour (marker `LIST`s included), both recorded in
+  docs/benchmarks/search.md before slice 1b lands.
+- **Another region** tests come with slice 7: a corrupted copy fails its checksum and is retried,
+  and an expired hold restarts the copy.
