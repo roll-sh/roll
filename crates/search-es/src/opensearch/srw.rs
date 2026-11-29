@@ -639,8 +639,9 @@ async fn ubi_ratings(ctx: &Ctx<'_>, index: &str, max_rank: u32, start: &str, end
     let mut order: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut queries: Vec<(String, EventCells)> = Vec::new();
     let mut read = 0usize;
-    // The text kept (each query twice, each document once, with their maps' share): charged as
-    // it's kept, and a list past the bound is refused before anything is stored.
+    // The text kept (each query twice and again per cell, as COEC copies it, each document twice,
+    // with their maps' share): charged as it's kept, and a list past the bound is refused before
+    // anything is stored.
     let mut kept = 0usize;
     let mut refused: Option<EsError> = None;
     let scroll_id = loop {
