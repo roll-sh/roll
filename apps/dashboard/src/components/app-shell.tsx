@@ -25,9 +25,10 @@ import { Sidebar } from "./workspace/sidebar";
  * (docs/code/agents-design.md): the sidebar (projects, the month's spend) flush on the base, the
  * page an inset panel with its top bar (the crumb, the page's buttons, the agents, sign-in), and
  * the ⌘K "Ask roll" palette. `bleed` gives the page the whole panel under the top bar (the
- * project canvas) instead of the centred column.
+ * project canvas) instead of the centred column; `wide` gives the column the room a page of
+ * side-by-side panels needs (Home).
  */
-export function AppShell({ crumb, actions, bleed = false, children }: { crumb: ReactNode; actions?: ReactNode; bleed?: boolean; children: ReactNode }) {
+export function AppShell({ crumb, actions, bleed = false, wide = false, children }: { crumb: ReactNode; actions?: ReactNode; bleed?: boolean; wide?: boolean; children: ReactNode }) {
   const { state } = useMarkState();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [drawer, setDrawer] = useState(false);
@@ -88,7 +89,7 @@ export function AppShell({ crumb, actions, bleed = false, children }: { crumb: R
                 <ContentBoundary>{children}</ContentBoundary>
               </main>
             ) : (
-              <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 md:px-6">
+              <main className={`mx-auto w-full flex-1 px-4 py-6 md:px-6 ${wide ? "max-w-[1480px]" : "max-w-6xl"}`}>
                 <ContentBoundary>{children}</ContentBoundary>
               </main>
             )}
