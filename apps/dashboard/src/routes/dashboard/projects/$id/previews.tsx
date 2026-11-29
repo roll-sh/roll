@@ -2,6 +2,7 @@ import { createFileRoute, useLocation, useNavigate } from "@tanstack/react-route
 import { feedbackFrom, resolveFrom, reviewPageFrom } from "@/components/workspace/preview-feedback";
 import { ProjectPreviews } from "@/components/workspace/previews";
 import { pageHead } from "@/lib/head";
+import { prefetch, prefetchOnce } from "@/lib/roll-api";
 import { useWorkspace } from "@/lib/workspace-store";
 
 /** A project's previews (docs/previews.md); `?preview=pv_…` opens one, `&go=<service>` sends
@@ -10,6 +11,10 @@ import { useWorkspace } from "@/lib/workspace-store";
  * the page its Review asks to accept. */
 export const Route = createFileRoute("/dashboard/projects/$id/previews")({
   head: () => pageHead({ title: "Previews" }),
+  loader: ({ params }) => {
+    prefetch(`/v1/previews?project=${encodeURIComponent(params.id)}`);
+    prefetchOnce(`/v1/previews/projects/${encodeURIComponent(params.id)}/settings`);
+  },
   component: Page,
 });
 

@@ -122,9 +122,15 @@ export function call<T>(method: string, path: string, body?: unknown, headers?: 
   return headers && method === "GET" ? fresh() : viaEarly(method, `${ROLL_API}${path}`, fresh);
 }
 
-/** Start the GETs a page will make (a route's `loader`: on hover, and as its navigation starts). */
+/** Start the GETs a page will make (a route's `loader`: on hover, and as its navigation starts).
+ *  The page polls, so a revisit shows its last answer at once (lib/prefetch.ts). */
 export function prefetch(...paths: string[]) {
   for (const path of paths) startEarly(`${ROLL_API}${path}`, () => callOnce("GET", path, undefined, undefined, true));
+}
+
+/** `prefetch` for a page that reads once: never a remembered answer, which would stay on screen. */
+export function prefetchOnce(...paths: string[]) {
+  for (const path of paths) startEarly(`${ROLL_API}${path}`, () => callOnce("GET", path, undefined, undefined, true), false);
 }
 
 /** rolld couldn't be reached at all (not running, the network, CORS): the browser's own words

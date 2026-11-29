@@ -99,7 +99,9 @@ Every client goes through one wrapper, `viaEarly`: `roll-api.ts`'s `call` (Redis
 Postgres, streams), roll code's, queues' (`prefetchQueues`), tasks' (`prefetchTasks`), storage's
 (`prefetchStorage`) and secrets' (`prefetchSecrets`). The
 routes that use it are Redis, NoSQL and search (list and database), Postgres (`/databases`), Code,
-streams, the queues overview, tasks, storage and a project's secrets. Storage's and secrets'
+streams, the queues overview, tasks, storage, a project's secrets, MCP and access, Approvals, and a
+project's members, logs, metrics and previews. Pages that read once (members, logs, metrics, a
+project's secrets) start with `prefetchOnce`: a hover's answer, never a remembered one. Storage's and secrets'
 held answers are keyed by who's asking as well as the path (a console session, an account, a
 token), so a sign-in or a switch between a hover and a click never hands one person's answer to
 another. A storage prefetch never ends an expired console session or asks for sign-in.
@@ -180,9 +182,7 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Prefetch for the remaining pages:** MCP and access, members, logs and metrics, previews, a
-   repo's pages. Each is a `loader` with the paths its page reads first, `instant` where it polls.
-2. **Keep it that way:** a check that fails on a new page-level "Loading…" line or spinner in
+1. **Keep it that way:** a check that fails on a new page-level "Loading…" line or spinner in
    `apps/dashboard/src/components` and names `Connecting`/`Loaded` as the fix. Other threads add
    pages every day; agree it with them first, since it would fail their CI.
 
