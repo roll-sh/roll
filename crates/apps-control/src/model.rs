@@ -229,7 +229,8 @@ pub const DRAIN_SOURCES: [&str; 6] = ["runtime", "http", "build", "audit", "trac
 pub struct NotifyTarget {
     pub id: String,
     pub project: String,
-    /// `webhook`, `slack`, `discord`, `email` (the project's owner).
+    /// `webhook`, `slack`, `discord`, `teams`, `googlechat`, `pagerduty`, `opsgenie`, `email` (the
+    /// project's owner), or `chat` (cards with buttons through one of roll code's chat installs).
     pub kind: String,
     /// The URL's host, for recognising it (the URL itself is a secret).
     pub host: String,

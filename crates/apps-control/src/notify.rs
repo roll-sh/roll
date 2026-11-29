@@ -1,5 +1,6 @@
 //! Notifications (docs/apps/README.md, "Notifications"): a project's events go to its targets, a
-//! webhook (JSON, signed with HMAC-SHA256), a Slack or a Discord incoming webhook, or email to the
+//! webhook (JSON, signed with HMAC-SHA256), a Slack or a Discord incoming webhook, a card through
+//! one of roll code's chat installs ([`crate::chat`]), or email to the
 //! project's owner (on by default: a project's first service adds it, once; Render's and Vercel's).
 //! Email only ever goes to the owner's own account address ([`crate::integrations::Mailbox`]),
 //! never to one a caller names, so no tenant can make roll mail a stranger.
@@ -93,7 +94,7 @@ pub const ALERT_KINDS: [&str; 13] = ["check.down", "heartbeat.missed", "deploy.f
 const MAX_ALERTS: usize = 100;
 
 /// Targets per project.
-const MAX_TARGETS: usize = 20;
+pub(crate) const MAX_TARGETS: usize = 20;
 /// After the first try: the waits before the next ones.
 const RETRY_S: [i64; 5] = [30, 120, 600, 1800, 3600];
 
@@ -106,6 +107,10 @@ impl Apps {
             return Err(Error::BadRequest(format!("unknown field {k}")));
         }
         let kind = o.get("kind").and_then(Value::as_str).unwrap_or("webhook").to_string();
+        // Who administers the install decides that: its own route asks them.
+        if kind == "chat" {
+            return Err(Error::BadRequest("a chat target is made with POST …/projects/{project}/chat (an install and a channel)".into()));
+        }
         // An on-call service's key: the target's secret, sealed, never shown again.
         let mut key = None;
         let (url, host) = if kind == "pagerduty" || kind == "opsgenie" {
@@ -184,7 +189,7 @@ impl Apps {
 
     /// A target's events and filters from a body: what's absent is `current`'s (an edit), else
     /// the defaults (a new one). A service by its name or id, kept by id; only the project's.
-    async fn target_fields(self: &Arc<Self>, project: &str, o: &serde_json::Map<String, Value>, current: Option<&NotifyTarget>) -> Result<(Vec<String>, crate::store::TargetFilters)> {
+    pub(crate) async fn target_fields(self: &Arc<Self>, project: &str, o: &serde_json::Map<String, Value>, current: Option<&NotifyTarget>) -> Result<(Vec<String>, crate::store::TargetFilters)> {
         let events: Vec<String> = match o.get("events") {
             // Absent: what it had (an edit) or the defaults (a new one); null: the defaults, as POST's.
             None => current.map_or_else(|| DEFAULT_EVENTS.map(String::from).to_vec(), |c| c.events.clone()),
@@ -846,6 +851,11 @@ impl Apps {
         }
         if t.kind == "pagerduty" || t.kind == "opsgenie" {
             return self.send_oncall(t, url, secret.unwrap_or(""), e, title, text, link.as_deref()).await;
+        }
+        // A card through one of roll code's chat installs, with buttons where a person can act.
+        if t.kind == "chat" {
+            let links: Vec<(&str, &str)> = [("Open in roll", link.as_deref()), ("Acknowledge", ack.as_deref())].into_iter().filter_map(|(l, u)| u.map(|u| (l, u))).collect();
+            return self.send_chat(t, url, e, title, text, &links).await;
         }
         let body = match t.kind.as_str() {
             // Slack reads `<…>` as links and mentions (`<!channel>`) and `&` as an entity start:

@@ -5,7 +5,8 @@
 //!   agent tokens can't);
 //! - the platforms' endpoints under `/v1/code/chat/…`, which any node answers: each request is
 //!   verified (Slack's signing secret, Discord's Ed25519; stale timestamps refused), recorded in
-//!   `chat_actions` once per platform id, acknowledged, and handled by the worker.
+//!   `chat_actions` once per platform id, acknowledged, and handled by the worker;
+//! - a person's own chat identities under `/v1/code/chat/links` ([`super::product`]).
 
 use super::{Platform, discord, install_by_team};
 use crate::api::Body;
@@ -33,6 +34,7 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/chat/slack/interactions", post(slack_interactions))
         .route("/v1/code/chat/discord/oauth", get(discord_oauth))
         .route("/v1/code/chat/discord/interactions", post(discord_interactions))
+        .merge(super::product::routes())
 }
 
 fn platform(p: &str) -> Result<Platform> {
