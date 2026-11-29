@@ -168,8 +168,8 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
     `_plugins/_search_relevance`: any other write (documents, `_bulk`, by-query, `_reindex`
     into one), mapping, settings or block change answers 403 `cluster_block_exception`, and a
     store can't be cloned, split or shrunk. Its marker is a private setting: no creation,
-    `_settings`, template or restore (`index_settings`, `ignore_index_settings`) sets or removes
-    one, and a store restores with the settings it was snapshotted with. No ingest or search
+    `_settings`, template or restore (`index_settings`, `ignore_index_settings`, which refuse
+    roll's private settings) sets or removes one, and a store restores with the settings it was snapshotted with. No ingest or search
     pipeline runs on a store, a template's included. Deleting a store is allowed (the Workbench
     makes it again); an index of a store's name made some other way is refused (409), never
     read or written.
