@@ -25,8 +25,10 @@
 :root {
   --bg: #000000;
   --fg: #ededed;
-  --muted: #8f8f8f;
-  --subtle: #5c5c5c;
+  /* Text levels pass WCAG AA on every surface they sit on: muted ≥ 6.3:1, subtle ≥ 4.6:1
+     (docs/dashboard-polish.md, "Accessibility"). */
+  --muted: #959595;
+  --subtle: #7e7e7e;
   --panel: #0a0a0a;
   --panel-2: #111111;
   --line: #1f1f1f;
@@ -43,8 +45,8 @@
   :root {
     --bg: #fafafa;
     --fg: #0a0a0a;
-    --muted: #6b6b6b;
-    --subtle: #9a9a9a;
+    --muted: #5a5a5a;
+    --subtle: #6e6e6e;
     --panel: #ffffff;
     --panel-2: #f4f4f4;
     --line: #ebebeb;
@@ -126,8 +128,8 @@
 [data-agents] {
   --bg: #08090a;
   --fg: #f7f8f8;
-  --muted: #8a8f98;
-  --subtle: #62666d;
+  --muted: #989da6;
+  --subtle: #81858c;
   --panel: #141518;
   --panel-2: #1a1b1e;
   --line: rgb(255 255 255 / 5.5%);
@@ -171,8 +173,8 @@
   [data-agents] {
     --bg: #f1f1f2;
     --fg: #121316;
-    --muted: #63666d;
-    --subtle: #8f9299;
+    --muted: #55585f;
+    --subtle: #696c73;
     --panel: #ffffff;
     --panel-2: #f2f2f4;
     --line: rgb(16 17 20 / 6.5%);
