@@ -161,7 +161,7 @@ export function Streams() {
 
   return (
     <AppShell
-      crumb="streams"
+      crumb="Streams"
       actions={
         <button onClick={() => setCreating((c) => !c)} disabled={offline} className={primary}>
           <Plus className="size-3.5" /> New stream

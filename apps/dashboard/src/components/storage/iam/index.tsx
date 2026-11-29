@@ -47,7 +47,7 @@ export function StorageIam() {
       crumb={
         <>
           <Link href="/dashboard/storage" className="text-muted hover:text-fg">
-            storage
+            Storage
           </Link>{" "}
           <span className="text-subtle">/</span> IAM
         </>

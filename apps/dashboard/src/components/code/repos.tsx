@@ -80,7 +80,7 @@ export function CodeRepos() {
 
   return (
     <CodeShell
-      crumb="code"
+      crumb="Code"
       actions={
         <button onClick={() => setCreating((c) => !c)} disabled={offline || !info} className={primary}>
           <Plus className="size-3.5" /> New repository

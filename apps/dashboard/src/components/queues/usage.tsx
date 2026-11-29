@@ -29,7 +29,7 @@ export function QueuesUsage() {
   return (
     <QueuesShell
       title="Usage"
-      crumb="usage"
+      crumb="Usage"
       description="Metered on messages, GB-months stored and connection-hours. Nothing is billed while a vhost sleeps but its storage."
       loading={poll.loading && !poll.error && !poll.offline}
       offline={poll.offline && !u}

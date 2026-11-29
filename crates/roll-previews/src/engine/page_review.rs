@@ -2,7 +2,9 @@
 //! visitor is on, what the change's record already says against main's preview, page by page (the
 //! first page with its widths, modes and browsers at `/`, another page by its path, a state by
 //! the page it starts on). Read from the same view the sheet reads, so the page's words are
-//! masked as they are there; accepting stays in roll.
+//! masked as they are there; accepting stays in roll. A problem that names an element says where
+//! (a kind's first one by its selector, a broken link by its path), so the panel outlines it on
+//! the page the visitor is on.
 
 use super::Engine;
 use crate::Result;
@@ -15,7 +17,9 @@ impl Engine {
     /// `path` on `service` of preview `id`, as `{branch, state, pages: [...]}`: each entry's key,
     /// share of pixels changed against main's, who accepted or refused it at this head, the
     /// problems it has that main's page doesn't, and its pictures on this host (main's only when
-    /// the preview is trusted: a fork's page script reads whatever this answers).
+    /// the preview is trusted: a fork's page script reads whatever this answers). An
+    /// accessibility kind carries its first element's selector when the record has one roll
+    /// accepts (`selector_ok`, the note crop's check): the page's own, about its own DOM.
     pub async fn page_review(&self, id: &str, service: &str, path: &str) -> Result<Value> {
         let path = path.split(['?', '#']).next().unwrap_or("");
         // A path of a page is one of its keys' (2000 at most); anything longer is no page's.
@@ -59,7 +63,8 @@ impl Engine {
                 "pictures": pictures(key),
             })
         };
-        let a11y_kinds = |a: Option<&crate::PageA11y>| -> Vec<Value> { a.map(|a| a.issues.iter().take(10).map(|i| json!({ "kind": i.kind, "count": i.count })).collect()).unwrap_or_default() };
+        let selector = |i: &crate::A11yIssue| i.selector.clone().filter(|s| crate::settings::selector_ok(s));
+        let a11y_kinds = |a: Option<&crate::PageA11y>| -> Vec<Value> { a.map(|a| a.issues.iter().take(10).map(|i| json!({ "kind": i.kind, "count": i.count, "selector": selector(i) })).collect()).unwrap_or_default() };
         let broken = |l: Option<&crate::PageLinks>| -> Vec<Value> { l.map(|l| l.broken.iter().take(5).map(|b| json!({ "path": b.path, "status": b.status })).collect()).unwrap_or_default() };
         let mut pages = Vec::new();
         if first && path == "/" {

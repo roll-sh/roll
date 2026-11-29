@@ -115,7 +115,7 @@ export function Databases() {
 
   return (
     <AppShell
-      crumb="databases"
+      crumb="Databases"
       actions={
         <button onClick={() => setCreating((c) => !c)} disabled={offline} className={primary}>
           <Plus className="size-3.5" /> New database

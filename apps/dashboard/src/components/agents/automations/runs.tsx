@@ -19,6 +19,7 @@ import { SheetHeader } from "./sheet";
 import { Named } from "./named";
 import { QuietButton, RunStatus, StepGlyph, stepIcon, Tile, triggerIcon, useAutomations } from "./shared";
 import { triggerSource } from "@/lib/automations-ui";
+import { Connecting } from "@/components/ui";
 
 /** One automation's runs, newest first. */
 export function RunHistory({ automation, list }: { automation: string; list?: AutomationsView["list"] }) {
@@ -97,7 +98,7 @@ export function RunDetail({ run: id, onThread }: { run: string; onThread?: (thre
     return (
       <>
         <SheetHeader title="Run" />
-        <p className="py-16 text-center text-[13px] text-subtle">{error ?? <span className="shimmer">Loading the run…</span>}</p>
+        {error ? <p className="py-16 text-center text-[13px] text-subtle">{error}</p> : <div className="px-6 py-8"><Connecting shape="lines" rows={4} label="Loading the run…" /></div>}
       </>
     );
   const total = took(runStart(run) ?? run.created_at, run.finished_at, now);

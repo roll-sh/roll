@@ -52,6 +52,11 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   // `?settings=services` (a service's Settings links here) opens the project's settings there.
   const asked = useLocation({ select: (l) => (l.search as { settings?: string }).settings });
   const [settings, setSettings] = useState(asked === "services");
+  // `?add=service` (a tab with nothing to show yet links here) opens the Add menu.
+  const askedAdd = useLocation({ select: (l) => (l.search as { add?: string }).add === "service" });
+  useEffect(() => {
+    if (askedAdd) setAdding(true);
+  }, [askedAdd]);
   /** Where a new service's card goes while its sheet is open. */
   const [newService, setNewService] = useState<{ x: number; y: number } | null>(null);
   const live = useProjectServices(project.id, ws.kinds.has("service"));

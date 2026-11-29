@@ -138,40 +138,55 @@ pub enum Error {
     /// For a moment only (the service is moving between nodes): a 503, worth a retry.
     #[error("{0}")]
     Unavailable(String),
-    #[error("apps database: {0}")]
-    Db(#[from] code_sql::Error),
+    /// A database failure, as the reference its own words were logged with where it was made
+    /// (`From<code_sql::Error>`). Those words are SQL, table names and values, so the error
+    /// never holds them: whatever prints it (an answer, a deployment's `error`, an event, a log
+    /// a team reads) says `internal error (ref …)`, to find the line by.
+    #[error("internal error (ref {0})")]
+    Db(String),
     #[error("{0}")]
     Internal(String),
 }
 
+impl From<code_sql::Error> for Error {
+    fn from(e: code_sql::Error) -> Self {
+        Error::Db(db_failed("apps", &e))
+    }
+}
+
 impl From<anyhow::Error> for Error {
     fn from(e: anyhow::Error) -> Self {
-        Error::Internal(e.to_string())
+        Error::Internal(outward(&e))
     }
 }
 
-impl Error {
-    /// Its words for someone outside roll: an answer, a deployment's `error`, a commit status. A
-    /// database failure's own are SQL, table names and values, so they go to the log with a
-    /// reference and only `internal error (ref …)` goes out, to find the line by.
-    pub fn outward(&self) -> String {
-        match self {
-            Error::Db(e) => db_failed(e),
-            e => e.to_string(),
-        }
-    }
-}
-
-fn db_failed(e: &code_sql::Error) -> String {
+/// A database failure's own words into roll's log, and the reference to find them by.
+fn db_failed(whose: &str, e: &code_sql::Error) -> String {
     let reference = model::random(10);
-    tracing::error!(%reference, error = %e, "apps: a database error");
-    format!("internal error (ref {reference})")
+    // A write that lost a race is run again by code-sql (this is made inside its closure), and a
+    // row that isn't there may be all a caller wanted to know: neither is an error by itself, and
+    // when one ends a request its line is still here to find.
+    if matches!(e.code(), Some("40001" | "40P01")) || matches!(e, code_sql::Error::NoRows) {
+        tracing::info!(%reference, error = %e, "{whose}: a database conflict or a missing row");
+    } else {
+        tracing::error!(%reference, error = %e, "{whose}: a database error");
+    }
+    reference
 }
 
-/// [`Error::outward`] for an error on its way through `anyhow` (a deploy's).
+/// The workspace's failure as apps': its database's own words stay in the log too.
+pub(crate) fn workspace_failed(e: roll_workspace::Error) -> Error {
+    match e {
+        roll_workspace::Error::Db(db) => Error::Db(db_failed("apps: the workspace", &db)),
+        e => Error::Internal(e.to_string()),
+    }
+}
+
+/// An error on its way through `anyhow` (a deploy's), in words for someone outside roll: a
+/// database failure that never became an [`Error`] is logged and referred to as one is.
 pub(crate) fn outward(e: &anyhow::Error) -> String {
     match e.chain().find_map(|c| c.downcast_ref::<code_sql::Error>()) {
-        Some(db) => db_failed(db),
+        Some(db) => Error::Db(db_failed("apps", db)).to_string(),
         None => e.to_string(),
     }
 }
@@ -1011,7 +1026,7 @@ impl Apps {
             Some(ws) => match ws.get(roll_workspace::Scope::All, project) {
                 Ok(p) => Ok(p.name),
                 Err(roll_workspace::Error::NotFound(_)) => Err(Error::BadRequest(format!("no project {project}"))),
-                Err(e) => Err(Error::Internal(e.to_string())),
+                Err(e) => Err(workspace_failed(e)),
             },
             None => Ok(project.strip_prefix("prj_").unwrap_or(project).to_string()),
         }
@@ -1227,11 +1242,17 @@ impl Apps {
     }
 
     /// `GET /v1/apps/services?limit=&after=`: a page of [`Apps::services`] in the same order,
-    /// at most `limit` (1–500) after the service `after`.
-    pub async fn services_page(self: &Arc<Self>, project: Option<String>, after: Option<String>, limit: usize) -> Result<Vec<Service>> {
+    /// at most `limit` (1–500) after the service `after`, and the `after` of the page that
+    /// follows (none: this is the last). The gate may drop rows from a page afterwards (a token
+    /// that reaches only some services), so a client pages by that id, never by counting rows.
+    pub async fn services_page(self: &Arc<Self>, project: Option<String>, after: Option<String>, limit: usize) -> Result<(Vec<Service>, Option<String>)> {
         let limit = limit.clamp(1, MAX_SERVICES_PAGE);
-        let rows = self.db(move |s| s.services_page(project.as_deref(), after.as_deref(), limit)).await?;
-        self.views(rows).await
+        // One more than asked: whether anything follows, without a count.
+        let mut rows = self.db(move |s| s.services_page(project.as_deref(), after.as_deref(), limit + 1)).await?;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let next = more.then(|| rows.last().map(|r| r.id.clone())).flatten();
+        Ok((self.views(rows).await?, next))
     }
 
     pub async fn service(self: &Arc<Self>, id: &str) -> Result<Service> {
