@@ -173,7 +173,7 @@ impl Secrets {
         if !caller.allows(Action::Delete, &at) {
             caller.need(Action::Reveal, &at)?;
             let by: Option<String> = self.db.read(|c| c.query_row("SELECT issued_by FROM leases WHERE id = ?", [id], |r| r.get(0)))?;
-            if by.as_deref() != Some(caller.principal.as_str()) {
+            if by.as_deref() != Some(caller.did()) {
                 return Err(Error::Forbidden(format!("{id} wasn't issued to you: renewing another's lease needs delete on {env}")));
             }
         }
@@ -212,7 +212,7 @@ impl Secrets {
         if !caller.allows(Action::Delete, &at) {
             caller.need(Action::Reveal, &at)?;
             let by: Option<String> = self.db.read(|c| c.query_row("SELECT issued_by FROM leases WHERE id = ?", [id], |r| r.get(0)))?;
-            if by.as_deref() != Some(caller.principal.as_str()) {
+            if by.as_deref() != Some(caller.did()) {
                 return Err(Error::Forbidden(format!("{id} wasn't issued to you: ending another's lease needs delete on {env}")));
             }
         }

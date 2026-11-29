@@ -7,6 +7,12 @@
 //! A tool is offered and callable only while what the upstream lists for it hashes to what was
 //! pinned ([`definition_hash`]): a description or schema changed after review holds the tool
 //! until the operator reviews again. The credential is only ever kept sealed.
+//!
+//! An upstream's `auth` is `shared` (one credential of the operator's, for every caller) or `oauth`
+//! (each signed-in person's own authorization there). A person's tokens are a row of
+//! `mcp_upstream_connections`, sealed by rolld's key to the person, the upstream and the
+//! authorization server that issued them; a sign-in under way is a row of `mcp_upstream_connects`,
+//! found by its `state`'s hash and taken exactly once.
 
 use crate::{Access, Error, Result, new_id};
 use code_sql::{OptionalExtension, params};
@@ -30,6 +36,42 @@ CREATE TABLE IF NOT EXISTS mcp_upstreams (
     created_at INTEGER NOT NULL,
     created_by TEXT NOT NULL
 ) WITHOUT ROWID;
+-- A person's own authorization to an `oauth` upstream. `sealed` is {access, refresh?}, sealed to
+-- (person, upstream, issuer); NULL once the connection needs the person to connect again.
+CREATE TABLE IF NOT EXISTS mcp_upstream_connections (
+    upstream_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    issuer TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    sealed TEXT,
+    scopes TEXT,
+    state TEXT NOT NULL,
+    why TEXT,
+    expires_at INTEGER,
+    connected_at INTEGER NOT NULL,
+    refreshed_at INTEGER,
+    -- Counts every change of the tokens: a refresh stores only over the version it read.
+    version INTEGER NOT NULL,
+    -- A node refreshing it now holds it until then (rotating refresh tokens are used once).
+    refreshing_until INTEGER,
+    PRIMARY KEY (upstream_id, user_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS mcp_upstream_connections_user ON mcp_upstream_connections (user_id);
+-- A sign-in under way: its `state` (kept as a hash) is the person's session's, and is taken once.
+CREATE TABLE IF NOT EXISTS mcp_upstream_connects (
+    state_hash TEXT PRIMARY KEY,
+    upstream_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    issuer TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    verifier_sealed TEXT NOT NULL,
+    scopes TEXT,
+    return_to TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS mcp_upstream_tools (
     upstream_id TEXT NOT NULL,
     name TEXT NOT NULL,
@@ -51,6 +93,149 @@ pub const UPSTREAMS_MAX: i64 = 50;
 pub const TOOLS_MAX: usize = 256;
 pub const DEFINITION_MAX: usize = 64 << 10;
 const NAME_MAX: usize = 32;
+/// Sign-ins one person may have under way at once (the oldest goes), and how long one lasts.
+const CONNECTS_MAX: i64 = 8;
+pub const CONNECT_FOR_MS: i64 = 10 * 60_000;
+/// How long a node refreshing a connection holds it.
+const REFRESH_HOLD_MS: i64 = 30_000;
+
+/// The columns `auth` and `oauth_…` came after the table (phase 2): added where it's older.
+pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
+    db.add_column("mcp_upstreams", "auth", "TEXT NOT NULL DEFAULT 'shared'")?;
+    db.add_column("mcp_upstreams", "oauth_issuer", "TEXT")?;
+    db.add_column("mcp_upstreams", "oauth_client_id", "TEXT")?;
+    db.add_column("mcp_upstreams", "oauth_client_how", "TEXT")?;
+    db.add_column("mcp_upstreams", "oauth_client_sealed", "TEXT")?;
+    db.add_column("mcp_upstreams", "oauth_scopes", "TEXT")
+}
+
+/// How an upstream takes its callers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Auth {
+    /// One credential of the operator's (or none), the same for every caller.
+    Shared,
+    /// Each signed-in person's own authorization at the upstream (MCP's OAuth).
+    Oauth,
+}
+
+impl Auth {
+    pub fn parse(s: &str) -> Option<Auth> {
+        match s {
+            "shared" => Some(Auth::Shared),
+            "oauth" => Some(Auth::Oauth),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Auth::Shared => "shared",
+            Auth::Oauth => "oauth",
+        }
+    }
+}
+
+/// How roll is a client of an `oauth` upstream's authorization server, as an answer shows it
+/// (never a client secret).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct OauthView {
+    /// The authorization server people's tokens come from: the operator's choice, else the first
+    /// one the upstream named when someone first connected. It doesn't move after.
+    pub issuer: Option<String>,
+    pub client_id: Option<String>,
+    /// Where the client id is from: `operator` (set at registration), `registered` (dynamic
+    /// client registration) or `document` (a Client ID Metadata Document roll serves).
+    pub client: Option<String>,
+    /// The scopes asked for, when the operator chose them.
+    pub scopes: Option<String>,
+}
+
+/// roll's client at an upstream's authorization server, as stored.
+#[derive(Clone)]
+pub struct OauthClient {
+    pub client_id: String,
+    pub how: String,
+    /// Its secret, sealed to the upstream, when it has one.
+    pub sealed: Option<String>,
+}
+
+/// A new `oauth` upstream's settings, all optional. `secret` seals the client's secret to the id.
+pub struct NewOauth<'a> {
+    pub issuer: Option<String>,
+    pub client_id: Option<String>,
+    pub secret: Option<SealFn<'a>>,
+    pub scopes: Option<String>,
+}
+
+/// A sign-in under way ([`Access::begin_connect`]).
+#[derive(Clone)]
+pub struct Connect {
+    pub upstream_id: String,
+    pub user_id: String,
+    pub session_id: String,
+    pub issuer: String,
+    pub resource: String,
+    pub client_id: String,
+    pub verifier_sealed: String,
+    pub scopes: Option<String>,
+    pub return_to: String,
+}
+
+/// A person's connection to an `oauth` upstream as an answer shows it: never a token (what's
+/// sealed isn't serialized, and the type has no `Debug`).
+#[derive(Clone, Serialize)]
+pub struct Connection {
+    pub upstream: String,
+    pub user: String,
+    pub handle: String,
+    pub issuer: String,
+    /// `connected`, or `reconnect`: its tokens stopped working and the person connects again.
+    pub state: String,
+    /// Why it needs a reconnect, in roll's words.
+    pub why: Option<String>,
+    pub scopes: Option<String>,
+    pub expires_at: Option<i64>,
+    pub connected_at: i64,
+    pub refreshed_at: Option<i64>,
+    #[serde(skip)]
+    pub resource: String,
+    #[serde(skip)]
+    pub sealed: Option<String>,
+    #[serde(skip)]
+    pub version: i64,
+}
+
+impl Connection {
+    pub fn connected(&self) -> bool {
+        self.state == "connected" && self.sealed.is_some()
+    }
+}
+
+const CONNECTION: &str = "upstream_id, user_id, handle, issuer, state, why, scopes, expires_at, connected_at, refreshed_at, resource, sealed, version";
+
+fn connection_row(r: &code_sql::Row<'_>) -> code_sql::Result<Connection> {
+    Ok(Connection {
+        upstream: r.get(0)?,
+        user: r.get(1)?,
+        handle: r.get(2)?,
+        issuer: r.get(3)?,
+        state: r.get(4)?,
+        why: r.get(5)?,
+        scopes: r.get(6)?,
+        expires_at: r.get(7)?,
+        connected_at: r.get(8)?,
+        refreshed_at: r.get(9)?,
+        resource: r.get(10)?,
+        sealed: r.get(11)?,
+        version: r.get(12)?,
+    })
+}
+
+/// A `state` or a PKCE verifier: 260 bits, in characters both may be written with.
+pub fn new_state() -> String {
+    crate::random(52)
+}
 /// A listed name is at most 128 characters (MCP's limit): the upstream's name, `__`, the tool's.
 const TOOL_NAME_MAX: usize = 128 - NAME_MAX - 2;
 
@@ -63,6 +248,9 @@ pub struct Upstream {
     pub url: String,
     /// Where its credential goes (never the value).
     pub credential: Option<CredentialView>,
+    pub auth: Auth,
+    /// roll's client at its authorization server (an `oauth` upstream's).
+    pub oauth: Option<OauthView>,
     pub protocol: Option<String>,
     pub reviewed_at: Option<i64>,
     pub reviewed_by: Option<String>,
@@ -104,16 +292,25 @@ pub struct Pinned {
     pub action: Action,
 }
 
-const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by";
+const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes";
 
 fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
     let header: Option<String> = r.get(3)?;
     let scheme: Option<String> = r.get(4)?;
+    let auth: String = r.get(10)?;
+    // A row whose mode doesn't read is the one that sends nobody's credential anywhere.
+    let auth = Auth::parse(&auth).unwrap_or(Auth::Oauth);
+    let oauth = match auth {
+        Auth::Oauth => Some(OauthView { issuer: r.get(11)?, client_id: r.get(12)?, client: r.get(13)?, scopes: r.get(14)? }),
+        Auth::Shared => None,
+    };
     Ok(Upstream {
         id: r.get(0)?,
         name: r.get(1)?,
         url: r.get(2)?,
         credential: header.map(|header| CredentialView { header, scheme }),
+        auth,
+        oauth,
         protocol: r.get(5)?,
         reviewed_at: r.get(6)?,
         reviewed_by: r.get(7)?,
@@ -233,12 +430,23 @@ impl Access {
     }
 
     /// A new upstream. `seal` seals its credential to the new id (rolld's key); what's stored is
-    /// only what it answers.
-    pub fn create_upstream(&self, name: &str, url: &str, credential: Option<(CredentialView, SealFn<'_>)>, created_by: &str) -> Result<Upstream> {
+    /// only what it answers. With `oauth` it takes each person's own authorization, and no
+    /// credential of the operator's.
+    pub fn create_upstream(&self, name: &str, url: &str, credential: Option<(CredentialView, SealFn<'_>)>, oauth: Option<NewOauth<'_>>, created_by: &str) -> Result<Upstream> {
         if let Some(why) = name_problem(name) {
             return Err(Error::BadRequest(why));
         }
+        if oauth.is_some() && credential.is_some() {
+            return Err(Error::BadRequest("an oauth upstream takes each person's own authorization: it has no credential of the operator's".into()));
+        }
         let id = new_id(ID_PREFIX);
+        let auth = if oauth.is_some() { Auth::Oauth } else { Auth::Shared };
+        let (issuer, client_id, scopes) = oauth.as_ref().map(|o| (o.issuer.clone(), o.client_id.clone(), o.scopes.clone())).unwrap_or_default();
+        let client_sealed = match oauth.as_ref().and_then(|o| o.secret) {
+            Some(seal) => Some(seal(&id).map_err(Error::Internal)?),
+            None => None,
+        };
+        let how = client_id.as_ref().map(|_| "operator");
         let sealed = match &credential {
             Some((view, seal)) => Some(SealedCredential { header: view.header.clone(), scheme: view.scheme.clone(), sealed: seal(&id).map_err(Error::Internal)? }),
             None => None,
@@ -253,20 +461,219 @@ impl Access {
                 return Err(Error::Conflict(format!("at most {UPSTREAMS_MAX} upstreams")));
             }
             c.execute(
-                "INSERT INTO mcp_upstreams (id, name, url, cred_header, cred_scheme, cred_sealed, protocol, reviewed_at, reviewed_by, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)",
-                params![id, name, url, sealed.as_ref().map(|s| s.header.clone()), sealed.as_ref().and_then(|s| s.scheme.clone()), sealed.as_ref().map(|s| s.sealed.clone()), now, created_by],
+                "INSERT INTO mcp_upstreams (id, name, url, cred_header, cred_scheme, cred_sealed, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_client_sealed, oauth_scopes) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, name, url, sealed.as_ref().map(|s| s.header.clone()), sealed.as_ref().and_then(|s| s.scheme.clone()), sealed.as_ref().map(|s| s.sealed.clone()), now, created_by, auth.as_str(), issuer, client_id, how, client_sealed, scopes],
             )?;
             Ok(c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ?"), [&id], upstream_row)?)
         })
     }
 
-    /// Remove an upstream and its pins, by id.
-    pub fn delete_upstream(&self, id: &str) -> Result<()> {
-        let n = self.store.db.write(|c| {
+    /// Remove an upstream, its pins and every person's connection to it, by id: the people whose
+    /// connections went with it.
+    pub fn delete_upstream(&self, id: &str) -> Result<Vec<String>> {
+        let (n, dropped) = self.store.db.write(|c| {
+            let dropped: Vec<String> = c.query("SELECT user_id FROM mcp_upstream_connections WHERE upstream_id = ? ORDER BY user_id", [id], |r| r.get(0))?;
+            c.execute("DELETE FROM mcp_upstream_connections WHERE upstream_id = ?", [id])?;
+            c.execute("DELETE FROM mcp_upstream_connects WHERE upstream_id = ?", [id])?;
             c.execute("DELETE FROM mcp_upstream_tools WHERE upstream_id = ?", [id])?;
-            Ok::<_, Error>(c.execute("DELETE FROM mcp_upstreams WHERE id = ?", [id])?)
+            Ok::<_, Error>((c.execute("DELETE FROM mcp_upstreams WHERE id = ?", [id])?, dropped))
         })?;
-        if n == 0 { Err(Error::NotFound(format!("no upstream {id}"))) } else { Ok(()) }
+        if n == 0 { Err(Error::NotFound(format!("no upstream {id}"))) } else { Ok(dropped) }
+    }
+
+    /// roll's client at an `oauth` upstream's authorization server, by id: `None` until the
+    /// operator set one or roll registered.
+    pub fn upstream_client(&self, id: &str) -> Result<Option<OauthClient>> {
+        let row: Option<(Option<String>, Option<String>, Option<String>)> =
+            self.store.db.read(|c| c.query_row("SELECT oauth_client_id, oauth_client_how, oauth_client_sealed FROM mcp_upstreams WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional())?;
+        Ok(match row {
+            Some((Some(client_id), how, sealed)) => Some(OauthClient { client_id, how: how.unwrap_or_else(|| "operator".into()), sealed }),
+            _ => None,
+        })
+    }
+
+    /// The authorization server an `oauth` upstream's people sign in at: `issuer` if it has none
+    /// yet, else the one it has (the first to be written stays).
+    pub fn pin_issuer(&self, id: &str, issuer: &str) -> Result<String> {
+        self.store.db.write(|c| {
+            c.execute("UPDATE mcp_upstreams SET oauth_issuer = ? WHERE id = ? AND oauth_issuer IS NULL", params![issuer, id])?;
+            let now: Option<String> = c.query_row("SELECT oauth_issuer FROM mcp_upstreams WHERE id = ?", [id], |r| r.get(0)).optional()?.flatten();
+            now.ok_or_else(|| Error::NotFound(format!("no upstream {id}")))
+        })
+    }
+
+    /// The client roll registered for an upstream (or its metadata document's URL): kept if the
+    /// upstream has none yet, and the one it has is answered (the first to be written stays).
+    pub fn keep_client(&self, id: &str, client: &OauthClient) -> Result<OauthClient> {
+        self.store.db.write(|c| {
+            c.execute(
+                "UPDATE mcp_upstreams SET oauth_client_id = ?, oauth_client_how = ?, oauth_client_sealed = ? WHERE id = ? AND oauth_client_id IS NULL",
+                params![client.client_id, client.how, client.sealed, id],
+            )?;
+            Ok::<_, Error>(())
+        })?;
+        self.upstream_client(id)?.ok_or_else(|| Error::NotFound(format!("no upstream {id}")))
+    }
+
+    /// Start a person's sign-in: kept by its `state`'s hash until it's taken or lapses. Lapsed
+    /// ones go, and a person's oldest past [`CONNECTS_MAX`].
+    pub fn begin_connect(&self, state: &str, c: &Connect) -> Result<()> {
+        let (hash, now) = (crate::hash(state), code_sql::now_ms());
+        self.store.db.write(|db| {
+            db.execute("DELETE FROM mcp_upstream_connects WHERE expires_at < ?", [now])?;
+            let mine: i64 = db.query_row("SELECT COUNT(*) FROM mcp_upstream_connects WHERE user_id = ?", [&c.user_id], |r| r.get(0))?;
+            if mine >= CONNECTS_MAX {
+                db.execute(
+                    "DELETE FROM mcp_upstream_connects WHERE state_hash IN (SELECT state_hash FROM mcp_upstream_connects WHERE user_id = ? ORDER BY expires_at LIMIT ?)",
+                    params![c.user_id, mine - CONNECTS_MAX + 1],
+                )?;
+            }
+            db.execute(
+                "INSERT INTO mcp_upstream_connects (state_hash, upstream_id, user_id, session_id, issuer, resource, client_id, verifier_sealed, scopes, return_to, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![hash, c.upstream_id, c.user_id, c.session_id, c.issuer, c.resource, c.client_id, c.verifier_sealed, c.scopes, c.return_to, now + CONNECT_FOR_MS],
+            )?;
+            Ok::<_, Error>(())
+        })
+    }
+
+    /// Take the sign-in `state` names: it's gone whoever asked, so a `state` works once. `None`:
+    /// there's none, or it lapsed.
+    pub fn take_connect(&self, state: &str) -> Result<Option<Connect>> {
+        let (hash, now) = (crate::hash(state), code_sql::now_ms());
+        self.store.db.write(|db| {
+            let found = db
+                .query_row(
+                    "SELECT upstream_id, user_id, session_id, issuer, resource, client_id, verifier_sealed, scopes, return_to, expires_at FROM mcp_upstream_connects WHERE state_hash = ?",
+                    [&hash],
+                    |r| {
+                        let c = Connect { upstream_id: r.get(0)?, user_id: r.get(1)?, session_id: r.get(2)?, issuer: r.get(3)?, resource: r.get(4)?, client_id: r.get(5)?, verifier_sealed: r.get(6)?, scopes: r.get(7)?, return_to: r.get(8)? };
+                        Ok((c, r.get::<_, i64>(9)?))
+                    },
+                )
+                .optional()?;
+            db.execute("DELETE FROM mcp_upstream_connects WHERE state_hash = ?", [&hash])?;
+            Ok::<_, Error>(found.filter(|(_, expires)| *expires >= now).map(|(c, _)| c))
+        })
+    }
+
+    /// A person's connection to an upstream, by the upstream's id.
+    pub fn connection(&self, upstream: &str, user: &str) -> Result<Option<Connection>> {
+        Ok(self.store.db.read(|c| c.query_row(&format!("SELECT {CONNECTION} FROM mcp_upstream_connections WHERE upstream_id = ? AND user_id = ?"), params![upstream, user], connection_row).optional())?)
+    }
+
+    /// Everyone connected to an upstream, by id.
+    pub fn connections(&self, upstream: &str) -> Result<Vec<Connection>> {
+        Ok(self.store.db.read(|c| c.query(&format!("SELECT {CONNECTION} FROM mcp_upstream_connections WHERE upstream_id = ? ORDER BY handle, user_id"), [upstream], connection_row))?)
+    }
+
+    /// A person's connections, to every upstream.
+    pub fn connections_of(&self, user: &str) -> Result<Vec<Connection>> {
+        Ok(self.store.db.read(|c| c.query(&format!("SELECT {CONNECTION} FROM mcp_upstream_connections WHERE user_id = ? ORDER BY upstream_id"), [user], connection_row))?)
+    }
+
+    /// A person connected: their tokens (`sealed`) replace whatever connection they had. The
+    /// upstream must still be there, taking people's own authorization from this `issuer`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect(&self, upstream: &str, user: &str, handle: &str, issuer: &str, resource: &str, sealed: &str, scopes: Option<&str>, expires_at: Option<i64>) -> Result<()> {
+        let now = code_sql::now_ms();
+        self.store.db.write(|c| {
+            let at: Option<Option<String>> = c.query_row("SELECT oauth_issuer FROM mcp_upstreams WHERE id = ? AND auth = 'oauth'", [upstream], |r| r.get(0)).optional()?;
+            if at.flatten().as_deref() != Some(issuer) {
+                return Err(Error::Conflict("the upstream was removed or registered again while you signed in: connect again".into()));
+            }
+            c.execute(
+                "INSERT INTO mcp_upstream_connections (upstream_id, user_id, handle, issuer, resource, sealed, scopes, state, why, expires_at, connected_at, refreshed_at, version, refreshing_until) VALUES (?, ?, ?, ?, ?, ?, ?, 'connected', NULL, ?, ?, NULL, 1, NULL)
+                 ON CONFLICT (upstream_id, user_id) DO UPDATE SET handle = excluded.handle, issuer = excluded.issuer, resource = excluded.resource, sealed = excluded.sealed, scopes = excluded.scopes, state = 'connected', why = NULL, expires_at = excluded.expires_at, connected_at = excluded.connected_at, refreshed_at = NULL, version = mcp_upstream_connections.version + 1, refreshing_until = NULL",
+                params![upstream, user, handle, issuer, resource, sealed, scopes, expires_at, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Hold a connection for a refresh of the tokens read at `version`: false when they moved
+    /// since, or another node holds it (it stores the new ones; read the connection again).
+    pub fn hold_refresh(&self, upstream: &str, user: &str, version: i64) -> Result<bool> {
+        let now = code_sql::now_ms();
+        let n = self.store.db.write(|c| {
+            Ok::<_, Error>(c.execute(
+                "UPDATE mcp_upstream_connections SET refreshing_until = ? WHERE upstream_id = ? AND user_id = ? AND version = ? AND state = 'connected' AND (refreshing_until IS NULL OR refreshing_until < ?)",
+                params![now + REFRESH_HOLD_MS, upstream, user, version, now],
+            )?)
+        })?;
+        Ok(n == 1)
+    }
+
+    /// A refresh's new tokens, stored over the version they were made from (and the hold let go).
+    pub fn refreshed(&self, upstream: &str, user: &str, version: i64, sealed: &str, scopes: Option<&str>, expires_at: Option<i64>) -> Result<bool> {
+        let now = code_sql::now_ms();
+        let n = self.store.db.write(|c| {
+            Ok::<_, Error>(c.execute(
+                "UPDATE mcp_upstream_connections SET sealed = ?, scopes = COALESCE(?, scopes), expires_at = ?, refreshed_at = ?, version = version + 1, refreshing_until = NULL WHERE upstream_id = ? AND user_id = ? AND version = ? AND state = 'connected'",
+                params![sealed, scopes, expires_at, now, upstream, user, version],
+            )?)
+        })?;
+        Ok(n == 1)
+    }
+
+    /// A refresh that neither stored nor ended the connection lets its hold go.
+    pub fn release_refresh(&self, upstream: &str, user: &str, version: i64) -> Result<()> {
+        self.store.db.write(|c| {
+            c.execute("UPDATE mcp_upstream_connections SET refreshing_until = NULL WHERE upstream_id = ? AND user_id = ? AND version = ?", params![upstream, user, version])?;
+            Ok(())
+        })
+    }
+
+    /// The tokens read at `version` stopped working: they're dropped, and the connection waits
+    /// for its person to connect again. False when it moved since (someone connected again).
+    pub fn needs_reconnect(&self, upstream: &str, user: &str, version: i64, why: &str) -> Result<bool> {
+        let n = self.store.db.write(|c| {
+            Ok::<_, Error>(c.execute(
+                "UPDATE mcp_upstream_connections SET state = 'reconnect', why = ?, sealed = NULL, expires_at = NULL, version = version + 1, refreshing_until = NULL WHERE upstream_id = ? AND user_id = ? AND version = ?",
+                params![why, upstream, user, version],
+            )?)
+        })?;
+        Ok(n == 1)
+    }
+
+    /// Drop a person's connection to an upstream: what it was, for whoever revokes its tokens.
+    pub fn disconnect(&self, upstream: &str, user: &str) -> Result<Option<Connection>> {
+        self.store.db.write(|c| {
+            let was = c.query_row(&format!("SELECT {CONNECTION} FROM mcp_upstream_connections WHERE upstream_id = ? AND user_id = ?"), params![upstream, user], connection_row).optional()?;
+            c.execute("DELETE FROM mcp_upstream_connections WHERE upstream_id = ? AND user_id = ?", params![upstream, user])?;
+            c.execute("DELETE FROM mcp_upstream_connects WHERE upstream_id = ? AND user_id = ?", params![upstream, user])?;
+            Ok::<_, Error>(was)
+        })
+    }
+
+    /// One row of the audit log for what happened to a person's connection (source `gateway`):
+    /// `what` is `connect`, `disconnect`, `drop` (the operator's) or `reconnect` (its tokens
+    /// stopped working); `by` who did it. Never a token.
+    pub fn connection_event(&self, what: &str, upstream: &str, user: &str, by: &str, detail: Value) {
+        let mut args = serde_json::json!({ "user": user, "by": by });
+        if let (Some(a), Some(d)) = (args.as_object_mut(), detail.as_object()) {
+            a.extend(d.clone());
+        }
+        self.store.audit(&crate::store::AuditEvent {
+            id: new_id("aud"),
+            at: code_sql::now_ms(),
+            grant_id: None,
+            grant_name: None,
+            source: "gateway".into(),
+            tool: None,
+            // As accounts' events are written: no request, the event's name where a route goes.
+            method: "-".into(),
+            route: format!("mcp.connection.{what}"),
+            product: Some("mcp".into()),
+            action: None,
+            resource: Some(upstream.to_string()),
+            decision: what.to_string(),
+            approval: None,
+            status: 200,
+            args: Some(args),
+            ip: None,
+            duration_ms: 0,
+            client: None,
+        });
     }
 
     /// An upstream's credential as stored (sealed), by id.

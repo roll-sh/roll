@@ -1,0 +1,215 @@
+import { Check, ChevronRight, Info, Server, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  authorizeHref,
+  browser,
+  connectLanding,
+  gatewayApi,
+  landingNotice,
+  withoutLanding,
+  type ConnectOutcome,
+  type OfferedTool,
+  type Upstream,
+} from "@/lib/mcp-gateway-api";
+import { btn, ErrorNote, Panel } from "../ui";
+import { ActionChip, RegisterUpstream, UpstreamReview } from "./mcp-upstream-admin";
+import { relative, usePoll } from "./shell";
+
+/**
+ * The MCP servers roll fronts (docs/mcp.md, "Gateway"). Everyone signed in sees the ones they
+ * reach, connects their own account to one that takes a sign-in, and reads which tools it gives
+ * their agents; an admin also registers servers and reviews what each lists. Hidden while the
+ * list doesn't answer (a roll code token, or a rolld without the gateway).
+ */
+export function McpServers({ admin }: { admin: boolean }) {
+  const { data: upstreams, refresh } = usePoll(() => gatewayApi.upstreams().catch(() => null), 15_000);
+  const [landing, setLanding] = useState<{ outcome: ConnectOutcome; upstream: string | null } | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const section = useRef<HTMLDivElement>(null);
+
+  // A sign-in's way back: say how it went once, and take it out of the address (a reload, or a
+  // copied link, shouldn't say it again).
+  useEffect(() => {
+    const l = connectLanding(window.location.search);
+    if (!l) return;
+    setLanding(l);
+    window.history.replaceState(window.history.state, "", `${window.location.pathname}${withoutLanding(window.location.search)}${window.location.hash}`);
+  }, []);
+  // Back where they pressed Connect, once the panel is there.
+  const shown = upstreams !== null;
+  useEffect(() => {
+    if (landing && shown) section.current?.scrollIntoView({ block: "center" });
+  }, [landing, shown]);
+
+  if (!upstreams) return null;
+  // Nothing to connect to and nothing to say: a person who isn't an admin sees no empty panel.
+  if (upstreams.length === 0 && !admin && !landing) return null;
+  const notice = landing && landingNotice(landing);
+  return (
+    <div ref={section} id="mcp-servers">
+      <Panel
+        title="MCP servers"
+        aside={
+          <span className="flex items-center gap-3">
+            {upstreams.length > 0 && <span className="font-mono text-[12px] text-subtle">{upstreams.length}</span>}
+            {admin && !adding && (
+              <button onClick={() => setAdding(true)} className={btn}>
+                Add a server
+              </button>
+            )}
+          </span>
+        }
+      >
+        <p className="border-b border-line px-5 py-2.5 text-[12px] text-muted">
+          Other MCP servers behind roll&apos;s. Their tools are listed to your agents beside roll&apos;s own, named after the server, and
+          every call goes through your tokens&apos; rules, approvals and the audit log.
+        </p>
+        {notice && (
+          <p role="status" className="rise flex items-start gap-2 border-b border-line px-5 py-3 text-[13px]">
+            {notice.ok ? <Check className="mt-0.5 size-4 shrink-0 text-ok" strokeWidth={1.5} /> : <Info className="mt-0.5 size-4 shrink-0 text-muted" strokeWidth={1.5} />}
+            <span className={`min-w-0 flex-1 ${notice.ok ? "text-fg" : "text-muted"}`}>{notice.text}</span>
+            <button onClick={() => setLanding(null)} className="p-0.5 text-subtle hover:text-fg" aria-label="Dismiss">
+              <X className="size-3.5" strokeWidth={1.5} />
+            </button>
+          </p>
+        )}
+        {adding && (
+          <RegisterUpstream
+            onCancel={() => setAdding(false)}
+            onMade={async (made) => {
+              setAdding(false);
+              await refresh();
+              // Nothing is offered before a review: open it.
+              setOpen(made.id);
+            }}
+          />
+        )}
+        {upstreams.length === 0 && !adding && (
+          <div className="flex items-center gap-3 px-5 py-4 text-[12px] text-subtle">
+            <Server className="size-4 shrink-0" strokeWidth={1.5} />
+            None yet. Add a server, then review what it lists: an agent is offered only the tools you pinned.
+          </div>
+        )}
+        <ul className="divide-y divide-line">
+          {upstreams.map((u) => (
+            <UpstreamRow key={u.id} u={u} admin={admin} open={open === u.id} onToggle={() => setOpen((o) => (o === u.id ? null : u.id))} refresh={refresh} onGone={() => setOpen(null)} />
+          ))}
+        </ul>
+      </Panel>
+    </div>
+  );
+}
+
+function UpstreamRow({ u, admin, open, onToggle, refresh, onGone }: { u: Upstream; admin: boolean; open: boolean; onToggle: () => void; refresh: () => Promise<void>; onGone: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const run = async (f: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await f();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const connect = () =>
+    run(async () => {
+      const { authorize_url } = await gatewayApi.connect(u.id, window.location.pathname);
+      const href = authorizeHref(authorize_url);
+      if (!href) throw new Error(`${u.name}'s sign-in page isn't a web address, so roll didn't open it.`);
+      browser.leave(href);
+    });
+  const disconnect = () =>
+    run(async () => {
+      await gatewayApi.disconnect(u.id);
+      await refresh();
+    });
+  const conn = u.connection;
+  return (
+    <li>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-5 py-3">
+        <button onClick={onToggle} aria-expanded={open} className="flex min-w-0 items-center gap-2 text-left">
+          <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-150 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} strokeWidth={1.5} />
+          <span className="font-mono text-[13px] font-medium">{u.name}</span>
+        </button>
+        <span className="min-w-0 truncate font-mono text-[12px] text-subtle">{u.origin}</span>
+        <span className="font-mono text-[12px] text-subtle">{u.tools.length === 0 ? "not reviewed" : u.tools.length === 1 ? "1 tool" : `${u.tools.length} tools`}</span>
+        <span className="ml-auto flex flex-wrap items-center gap-3 text-[12px]">
+          {u.auth === "shared" ? (
+            <span className="text-muted">the operator&apos;s credential</span>
+          ) : conn === undefined ? (
+            <span className="text-muted">takes each person&apos;s sign-in: sign in to roll as yourself to connect</span>
+          ) : conn === null ? (
+            <>
+              <span className="text-subtle">Not connected</span>
+              <button onClick={() => void connect()} disabled={busy} className={btn}>
+                {busy ? <span className="shimmer">Opening…</span> : "Connect"}
+              </button>
+            </>
+          ) : conn.state === "connected" ? (
+            <>
+              <span className="flex items-center gap-1.5 text-fg" title={`connected ${relative(conn.connected_at)}`}>
+                <span className="size-1.5 rounded-full bg-ok" aria-hidden />
+                Connected
+              </span>
+              <button onClick={() => void disconnect()} disabled={busy} className={btn}>
+                Disconnect
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="text-fg">Needs you to connect again</span>
+              <button onClick={() => void connect()} disabled={busy} className={btn}>
+                {busy ? <span className="shimmer">Opening…</span> : "Reconnect"}
+              </button>
+              <button onClick={() => void disconnect()} disabled={busy} className={btn}>
+                Disconnect
+              </button>
+            </>
+          )}
+        </span>
+        {conn?.state === "reconnect" && conn.why && <p className="basis-full pl-5.5 text-[12px] text-muted">{conn.why}</p>}
+        {error && (
+          <div className="basis-full">
+            <ErrorNote error={error} />
+          </div>
+        )}
+      </div>
+      {open && (admin ? <UpstreamReview upstream={u} refresh={refresh} onGone={onGone} /> : <OfferedTools u={u} />)}
+    </li>
+  );
+}
+
+/** What a server gives a person's agent: its pinned tools, as they're listed, each with its action. */
+function OfferedTools({ u }: { u: Upstream }) {
+  return (
+    <div className="border-t border-line bg-panel-2 px-5 py-3 text-[12px]">
+      {u.tools.length === 0 ? (
+        <p className="text-subtle">No tools yet: an admin reviews what this server lists before any of it is offered.</p>
+      ) : (
+        <>
+          <p className="mb-2 text-muted">
+            {u.auth === "oauth" ? "Listed to your agents while you're connected, and run there as you:" : "Listed to the operator's tokens, with the operator's credential:"}
+          </p>
+          <ToolList tools={u.tools} />
+        </>
+      )}
+    </div>
+  );
+}
+
+function ToolList({ tools }: { tools: OfferedTool[] }) {
+  return (
+    <ul className="grid gap-x-6 gap-y-1.5 sm:grid-cols-2">
+      {tools.map((t) => (
+        <li key={t.name} className="flex min-w-0 items-center gap-2">
+          <span className="min-w-0 truncate font-mono">{t.listed_as}</span>
+          <ActionChip action={t.action} />
+        </li>
+      ))}
+    </ul>
+  );
+}

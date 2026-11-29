@@ -23,6 +23,7 @@ mod push_scan;
 mod reconcile;
 mod reviews;
 pub(crate) mod sync;
+mod verdict;
 
 pub use notify::{preview_comment_for, preview_states};
 pub use reconcile::Reconciled;

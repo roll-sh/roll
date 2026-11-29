@@ -12,6 +12,7 @@ import { storageApi } from "@/lib/storage-api";
 import { freeSpot, service as serviceView } from "@/lib/workspace-resources";
 import { PlaceError, refreshInventory, workspace } from "@/lib/workspace-store";
 import { Label } from "../workspace/inspector";
+import { Connecting } from "../ui";
 
 type Db = ProjectImport["databases"][string]["kind"];
 
@@ -386,7 +387,7 @@ export function ImportPane({ project, spot, onDone, repo, git, template }: { pro
       </div>
       </>
       )}
-      {given && busy === "reading" && <p className="mt-2 text-[12px] text-subtle"><span className="shimmer">Reading it…</span></p>}
+      {given && busy === "reading" && <div className="mt-2 text-[12px] text-subtle"><Connecting shape="lines" rows={2} label="Reading it…" /></div>}
       {error && <p className="mt-2 text-[11.5px] text-danger">{error}</p>}
       {read && (
         <div className="rise mt-3">

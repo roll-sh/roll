@@ -551,8 +551,8 @@ export function profileCode(kind: ProfileCode, profile: string, question: string
   const q = JSON.stringify(question || "How do I reset my password?");
   if (kind === "openai") {
     return `# pip install openai
-import html
 import os
+import re
 from openai import OpenAI
 
 # The cluster's OpenAI-compatible route; an API key (or a browser key whose limits.chat names
@@ -564,11 +564,16 @@ stream = client.chat.completions.create(
     messages=[{"role": "user", "content": ${q}}],
     stream=True,
 )
+LINK = re.compile(r"\\[([^\\]]*)\\]\\(([^)]*)\\)\\ufeff? ?")
+LITERAL = re.compile(r"&#(33|35|38|42|60|62|91|92|93|95|96|124|126);")
 roll = None
 for chunk in stream:
-    # Markdown's characters arrive as entities (render the text as markdown, or decode them).
+    # Markdown's characters arrive as entities: render the text as markdown, or show a kept link
+    # as "label <url>" and decode exactly roll's thirteen (a general HTML decoder also turns a
+    # link's "&copy=" into "©=").
     if chunk.choices and chunk.choices[0].delta.content:
-        print(html.unescape(chunk.choices[0].delta.content), end="", flush=True)
+        text = LINK.sub(r"\\1 <\\2> ", chunk.choices[0].delta.content)
+        print(LITERAL.sub(lambda m: chr(int(m[1])), text), end="", flush=True)
     roll = (chunk.model_extra or {}).get("roll") or roll
 print()
 for s in (roll or {}).get("sources", []):
@@ -595,9 +600,10 @@ for await (const bytes of resp.body) {
     const event = /^event: (.*)$/m.exec(block)?.[1];
     const data = JSON.parse(/^data: (.*)$/m.exec(block)?.[1] ?? "null");
     // The answer is text: render it as text, never as HTML, and link only the sources' own fields.
-    // Markdown's characters arrive as numeric entities: render it as markdown, or decode them.
+    // Markdown's characters arrive as numeric entities: render it as markdown, or show a kept
+    // link as "label <url>" and decode exactly roll's thirteen.
     if (event === "sources") sources = data.sources;
-    else if (event === "delta") process.stdout.write(data.text.replace(/&#(\\d+);/g, (_, n) => String.fromCodePoint(Number(n))));
+    else if (event === "delta") process.stdout.write(data.text.replace(/\\[([^\\]]*)\\]\\(([^)]*)\\)\\uFEFF? ?/g, "$1 <$2> ").replace(/&#(33|35|38|42|60|62|91|92|93|95|96|124|126);/g, (_, n) => String.fromCodePoint(Number(n))));
     else if (event === "done") console.log("\\ncited", data.cited, sources.map((s) => \`[\${s.n}] \${s._index}/\${s._id}\`));
     else if (event === "error") throw new Error(JSON.stringify(data.error));
   }

@@ -667,9 +667,7 @@ function PlanView({ state }: { state: { plan?: Plan; error?: string } | null }) 
     return (
       <>
         <Label>Build plan</Label>
-        <p className="text-[11.5px] text-subtle">
-          <span className="shimmer">Reading the tree…</span>
-        </p>
+        <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Reading the tree…" /></div>
       </>
     );
   return <PlanDetails plan={state.plan} />;

@@ -1343,7 +1343,10 @@ pub enum AppsCmd {
     /// with what isn't carried over, or appended to ./roll.toml with `--write`; `roll up --all`
     /// applies it. `--from heroku --app NAME` reads a running Heroku app instead of a file,
     /// through Heroku's API from this machine with your Heroku token (`HEROKU_API_KEY`, or the
-    /// Heroku CLI's login): its process types, dyno sizes, add-ons and domains.
+    /// Heroku CLI's login): its process types, dyno sizes, add-ons and domains. `--from render
+    /// --service NAME_OR_ID` (or `--project NAME --environment NAME`, for every service of a
+    /// Render environment) reads running Render services the same way, with `RENDER_API_KEY`:
+    /// their instance types, instances, disks, databases and domains.
     #[command(alias = "import-compose")]
     Import {
         /// The file (default: the one of those here).
@@ -1356,10 +1359,23 @@ pub enum AppsCmd {
         /// With `--from heroku`: the running Heroku app to read, by its name.
         #[arg(long, value_name = "NAME", conflicts_with = "file")]
         app: Option<String>,
-        /// With `--app`: write the app's config vars to this `.env` file, which only you can
-        /// read (0600), for `roll apps vars --from-file`. Without it they aren't read at all.
-        /// They're never printed and never in roll.toml; an add-on's and Heroku's own are left out.
-        #[arg(long, value_name = "FILE", requires = "app")]
+        /// With `--from render`: the running Render service to read, by its name or its id
+        /// (`srv-…`).
+        #[arg(long, value_name = "NAME_OR_ID", conflicts_with_all = ["file", "app", "project"])]
+        service: Option<String>,
+        /// With `--from render`: the Render project whose environment (`--environment`) is read,
+        /// every service of it.
+        #[arg(long, value_name = "NAME", requires = "environment", conflicts_with_all = ["file", "app"])]
+        project: Option<String>,
+        /// With `--project`: the Render environment to read (`production`).
+        #[arg(long, value_name = "NAME", requires = "project")]
+        environment: Option<String>,
+        /// With `--app` or `--from render`: write the variables (Heroku's config vars; a Render
+        /// service's own and its env groups') to this `.env` file, which only you can read
+        /// (0600), for `roll apps vars --from-file`. Several Render services get a file each,
+        /// the service's name before the extension (`old.env`: `old.api.env`). The values are
+        /// never printed and never in roll.toml; a database's and the platform's own are left out.
+        #[arg(long, value_name = "FILE")]
         vars_out: Option<PathBuf>,
         /// Replace `--vars-out`'s file if it exists.
         #[arg(long, requires = "vars_out")]
@@ -2011,18 +2027,24 @@ async fn all_services(api: &Api, path: &str) -> anyhow::Result<Value> {
     let (mut all, mut after): (Vec<Value>, Option<String>) = (Vec::new(), None);
     loop {
         let cursor = after.as_deref().map(|a| format!("&after={}", enc(a))).unwrap_or_default();
-        let page = api.get(&format!("{path}{sep}limit={PAGE}{cursor}")).await?.as_array().cloned().unwrap_or_default();
+        let (page, next) = api.get_page(&format!("{path}{sep}limit={PAGE}{cursor}")).await?;
+        let page = page.as_array().cloned().unwrap_or_default();
         let last = page.last().map(|l| s(&l["id"]));
         // A roll from before pages answers them all each time: once is the list.
-        if after.is_some() && last == after {
+        if after.is_some() && next.is_none() && last == after {
             break;
         }
         let n = page.len();
         all.extend(page);
-        if n != PAGE {
-            break;
-        }
-        after = last;
+        // The next page starts where roll says, never where this one's rows end: a token that
+        // reaches only some services gets a short page (the rest dropped after the cut), or an
+        // empty one, with its own services still to come. A roll from before it said so ends
+        // on a short page.
+        after = match next {
+            Some(next) => Some(next),
+            None if n == PAGE => last,
+            None => break,
+        };
     }
     Ok(Value::Array(all))
 }
@@ -2470,85 +2492,19 @@ fn confirm(yes: bool, name: &str, what: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `.env` text as variables, the way the dashboard reads it (`parseEnv`): `KEY=value` lines,
-/// `export` allowed, `#` comments and blank lines skipped, a value in quotes read by [`quoted`]
-/// (it may go on over the next lines), any other as written. The 1-based lines it can't read come
-/// back too: one that isn't `KEY=value`, or the line a quote opens on when nothing closes it. The
-/// lines after such a quote are still read.
+/// `.env` text as variables, as every `.env` roll writes is read back
+/// (`roll_secrets_ref::parse_dotenv`; the dashboard's `parseEnv` follows it), and the 1-based lines
+/// it can't read: one that isn't `KEY=value`, or the line a quote opens on when nothing closes it.
+/// The lines after such a quote are still read.
 fn parse_env(text: &str) -> (Vec<(String, String)>, Vec<usize>) {
-    let lines: Vec<&str> = text.lines().collect();
     let (mut vars, mut bad) = (Vec::new(), Vec::new());
-    let mut i = 0;
-    while i < lines.len() {
-        // Only the start: a quoted value may end its first line with spaces.
-        let line = lines[i].trim_start();
-        i += 1;
-        let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
-        if line.trim_end().is_empty() || line.starts_with('#') {
-            continue;
+    for read in roll_secrets_ref::parse_dotenv(text) {
+        match read {
+            Ok(e) => vars.push((e.key, e.value)),
+            Err(e) => bad.push(e.line),
         }
-        let Some((k, v)) = line.split_once('=') else {
-            bad.push(i);
-            continue;
-        };
-        let k = k.trim();
-        if k.is_empty() || k.starts_with(|c: char| c.is_ascii_digit()) || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            bad.push(i);
-            continue;
-        }
-        let v = v.trim_start();
-        let v = match v.chars().next() {
-            Some(q @ ('\'' | '"')) => match quoted(q, &v[1..], &lines[i..]) {
-                Some((v, more)) => {
-                    i += more;
-                    v
-                }
-                None => {
-                    bad.push(i);
-                    continue;
-                }
-            },
-            _ => v.trim_end().to_string(),
-        };
-        vars.push((k.to_string(), v));
     }
     (vars, bad)
-}
-
-/// A quoted `.env` value, from just after its opening quote `q` to its closing one, going on over
-/// as many of `next` (the lines after) as it takes: the value and how many of those lines it
-/// used. Single quotes are literal. Inside double quotes `\\`, `\"`, `\$` and `` \` `` are the
-/// character and `\r` a carriage return, as `roll_secrets_ref::dotenv_value` writes them; `\n` and
-/// `\t` are a line break and a tab, which files written before it have; a backslash before
-/// anything else stays, as in a shell. `None` when the quote never closes, or something other
-/// than a comment follows it.
-fn quoted(q: char, first: &str, next: &[&str]) -> Option<(String, usize)> {
-    let (mut out, mut line, mut used) = (String::new(), first, 0);
-    loop {
-        let mut it = line.char_indices();
-        while let Some((at, c)) = it.next() {
-            if c == q {
-                let after = &line[at + 1..];
-                let ends = after.trim().is_empty() || (after.starts_with(char::is_whitespace) && after.trim_start().starts_with('#'));
-                return ends.then_some((out, used));
-            }
-            if c != '\\' || q == '\'' {
-                out.push(c);
-                continue;
-            }
-            match it.next() {
-                Some((_, e @ ('\\' | '"' | '$' | '`'))) => out.push(e),
-                Some((_, 'n')) => out.push('\n'),
-                Some((_, 'r')) => out.push('\r'),
-                Some((_, 't')) => out.push('\t'),
-                Some((_, e)) => out.extend(['\\', e]),
-                None => out.push('\\'),
-            }
-        }
-        line = next.get(used)?;
-        used += 1;
-        out.push('\n');
-    }
 }
 
 /// The files `roll apps import` knows by name, and what each is.
@@ -2582,6 +2538,38 @@ fn write_imported(toml_text: &str) -> anyhow::Result<()> {
 fn import_kind(path: &Path) -> Option<&'static str> {
     let name = path.file_name()?.to_str()?;
     IMPORTABLE.iter().find(|(n, _)| *n == name).map(|(_, k)| *k)
+}
+
+/// An imported app's variables as the `.env` file `--vars-out` names (`header` its first comment
+/// line), saying what was written, what was left out, and the command that sets them on each of
+/// `services`. The file is made new, for this user only: never written through a link someone
+/// left there, and one that's there is only replaced with `force` (the caller refused it already
+/// without).
+fn write_vars_out(file: &Path, force: bool, header: &str, vars: &[(String, String)], left_out: &[String], services: &[String]) -> anyhow::Result<()> {
+    if force && file.symlink_metadata().is_ok() {
+        std::fs::remove_file(file).with_context(|| format!("replacing {}", file.display()))?;
+    }
+    crate::secrets::write_private(file, &dotenv(header, vars, &[]))?;
+    eprintln!("wrote {} {} to {} (only you can read it){}", vars.len(), if vars.len() == 1 { "variable" } else { "variables" }, file.display(), if left_out.is_empty() { String::new() } else { format!("; left out: {}", left_out.join(", ")) });
+    for svc in services {
+        eprintln!("  roll apps vars --from-file {} -s {svc}", file.display());
+    }
+    if !git_ignores(file) {
+        eprintln!("warning: git doesn't ignore {}: add it to .gitignore before a commit takes it", file.display());
+    }
+    Ok(())
+}
+
+/// The `.env` file of one of several imported services: `file` with the service's name before
+/// its extension (`old.env`: `old.api.env`; `.env`: `.env.api`), which `*.env` and `.env*` in a
+/// .gitignore both still match.
+fn vars_file_of(file: &Path, service: &str) -> PathBuf {
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let named = match name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()) {
+        Some((stem, ext)) => format!("{stem}.{service}.{ext}"),
+        None => format!("{name}.{service}"),
+    };
+    file.with_file_name(named)
 }
 
 /// One `KEY=value` line of a `.env` file, its value quoted as every `.env` roll writes is
@@ -5594,18 +5582,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 if !live.left_out.is_empty() {
                     header.push_str(&format!("\n# left out (an add-on's, or Heroku's own): {}", live.left_out.join(", ")));
                 }
-                if force && file.symlink_metadata().is_ok() {
-                    std::fs::remove_file(file).with_context(|| format!("replacing {}", file.display()))?;
-                }
-                // Made new, for this user only: never written through a link someone left there.
-                crate::secrets::write_private(file, &dotenv(&header, vars, &[]))?;
-                eprintln!("wrote {} {} to {} (only you can read it){}", vars.len(), if vars.len() == 1 { "variable" } else { "variables" }, file.display(), if live.left_out.is_empty() { String::new() } else { format!("; left out: {}", live.left_out.join(", ")) });
-                for svc in &live.services {
-                    eprintln!("  roll apps vars --from-file {} -s {svc}", file.display());
-                }
-                if !git_ignores(file) {
-                    eprintln!("warning: git doesn't ignore {}: add it to .gitignore before a commit takes it", file.display());
-                }
+                write_vars_out(file, force, &header, vars, &live.left_out, &live.services)?;
             }
             if !json_out {
                 if !write {
@@ -5615,7 +5592,59 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             json!({ "toml": live.toml, "notes": live.notes, "services": live.services, "vars_file": vars_out, "written": written, "left_out": live.left_out })
         }
-        AppsCmd::Import { file, from, write, .. } => {
+        AppsCmd::Import { from, write, service, project, environment, vars_out, force, .. } if service.is_some() || project.is_some() => {
+            anyhow::ensure!(from.as_deref() == Some("render"), "--service and --project read running Render services: say `--from render`");
+            let select = match (service, project, environment) {
+                (Some(s), ..) => crate::render::Select::Service(s),
+                (None, Some(project), Some(environment)) => crate::render::Select::Environment { project, environment },
+                _ => bail!("--project goes with --environment: the Render environment whose services are read"),
+            };
+            let taken = |f: &Path| !force && f.symlink_metadata().is_ok();
+            // Before Render is asked anything: one service's file is the one named, and it's kept.
+            if let Some(f) = vars_out.as_deref().filter(|f| matches!(select, crate::render::Select::Service(_)) && taken(f)) {
+                bail!("{} is there already: name another file, or replace it with --force", f.display());
+            }
+            let live = crate::render::read(&select).await?;
+            // One service's variables go in the file named; several services get a file each.
+            let files: Vec<Option<PathBuf>> = live.services.iter().map(|s| vars_out.as_deref().filter(|_| !s.vars.is_empty()).map(|f| if live.services.len() == 1 { f.to_path_buf() } else { vars_file_of(f, &s.name) })).collect();
+            if let Some(f) = files.iter().flatten().find(|f| taken(f)) {
+                bail!("{} is there already: name another file, or replace it with --force", f.display());
+            }
+            let mut notes = live.notes;
+            if vars_out.is_none() {
+                notes.push("the variables weren't written: `--vars-out FILE` writes them to a file only you can read".into());
+            }
+            for n in &notes {
+                eprintln!("# {n}");
+            }
+            if write {
+                write_imported(&live.toml)?;
+            }
+            // Last, so a refusal above leaves no file of values behind.
+            for (s, file) in live.services.iter().zip(&files) {
+                let Some(file) = file else {
+                    if vars_out.is_some() {
+                        eprintln!("{} has no variables to write", s.name);
+                    }
+                    continue;
+                };
+                let mut header = format!("{} on Render (roll apps import --from render): set them with `roll apps vars --from-file {} -s {}`, then delete this file", s.name, file.display(), s.name);
+                if !s.left_out.is_empty() {
+                    header.push_str(&format!("\n# left out (a Render database's, or Render's own): {}", s.left_out.join(", ")));
+                }
+                write_vars_out(file, force, &header, &s.vars, &s.left_out, std::slice::from_ref(&s.name))?;
+            }
+            if !json_out {
+                if !write {
+                    print!("{}", live.toml);
+                }
+                return Ok(());
+            }
+            let services: Vec<Value> = live.services.iter().zip(&files).map(|(s, file)| json!({ "name": s.name, "vars_file": file, "written": if file.is_some() { s.vars.iter().map(|(k, _)| k.as_str()).collect::<Vec<&str>>() } else { Vec::new() }, "left_out": s.left_out })).collect();
+            json!({ "toml": live.toml, "notes": notes, "services": services })
+        }
+        AppsCmd::Import { file, from, write, vars_out, .. } => {
+            anyhow::ensure!(vars_out.is_none(), "--vars-out goes with a running app: `--from heroku --app NAME`, or `--from render --service NAME`");
             let path = match file {
                 Some(f) => f,
                 None => {
@@ -6972,26 +7001,6 @@ mod tests {
         let (back, bad) = parse_env(&text);
         assert!(bad.is_empty(), "{text}");
         assert_eq!(back, tricky.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>(), "{text}");
-    }
-
-    /// Apps' `.env` files (`--reveal`, `--pull`, `--vars-out`) are quoted as roll secrets' are
-    /// (its table: the dashboard's `toEnv` is checked against it too), and read back unchanged.
-    #[test]
-    fn a_written_dot_env_is_quoted_as_roll_secrets_quotes_and_reads_back() {
-        let cases: Vec<Value> = serde_json::from_str(include_str!("../../roll-secrets/src/dotenv-cases.json")).unwrap();
-        assert!(cases.len() >= 18);
-        for c in &cases {
-            let (value, quoted) = (c["value"].as_str().unwrap(), c["quoted"].as_str().unwrap());
-            assert_eq!(env_line("K", value), format!("K={quoted}"), "{}", c["case"]);
-            let (back, bad) = parse_env(&format!("A=1\nK={quoted}\nZ=2\n"));
-            assert_eq!((back, bad), (vec![("A".into(), "1".into()), ("K".into(), value.into()), ("Z".into(), "2".into())], vec![]), "{}", c["case"]);
-        }
-        // What the writer before it left in double quotes still reads: `\n`, `\t`, a bare `$`.
-        let (old, bad) = parse_env("PEM=\"it's\\nab\\\\nc\\t\\r\\n \\\"q\\\" $HOME `x`\"\nC='a' # why\nD=\"\\q\"\n");
-        assert_eq!((old, bad), (vec![("PEM".into(), "it's\nab\\nc\t\r\n \"q\" $HOME `x`".into()), ("C".into(), "a".into()), ("D".into(), "\\q".into())], vec![]));
-        // A quote nothing closes is that line's error; the lines after it are still read.
-        let (rest, bad) = parse_env("A='open\nB=2\nC=\"open too\nD='a'b\nE=5\n");
-        assert_eq!((rest, bad), (vec![("B".into(), "2".into()), ("E".into(), "5".into())], vec![1, 3, 4]));
     }
 
     /// A shell sourcing a written file (`set -a; . ./.env`, direnv) gets the value and runs nothing.

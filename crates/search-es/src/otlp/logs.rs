@@ -42,6 +42,8 @@ pub const MAX_VALUE_BYTES: usize = 1024 * 1024;
 pub const MAX_DEPTH: usize = 8;
 /// Values (attributes, entries of arrays and key-value lists) one record may hold.
 pub const MAX_VALUES: usize = 10_000;
+/// An index name's longest (Elasticsearch's limit), for `elasticsearch.index`.
+pub(super) const MAX_INDEX_BYTES: usize = 255;
 /// Data streams one request may write.
 pub const MAX_TARGETS: usize = 64;
 /// The most NDJSON one internal `_bulk` carries.
@@ -86,11 +88,14 @@ pub struct Budget {
     /// Bytes of the record being built.
     record_bytes: u64,
     record_values: usize,
+    /// Bytes of records kept past their own record ([`Budget::keep`]: metrics' documents, held
+    /// until the request's end).
+    kept: u64,
 }
 
 impl Budget {
     pub fn new(held: Reservation) -> Budget {
-        Budget { held, owed: 0, record_bytes: 0, record_values: 0 }
+        Budget { held, owed: 0, record_bytes: 0, record_values: 0, kept: 0 }
     }
 
     fn charge(&mut self, bytes: u64) -> Result<(), Fail> {
@@ -132,6 +137,21 @@ impl Budget {
         self.charge(bytes as u64)
     }
 
+    /// The record being built is kept (a data point in a document still being built): it stays
+    /// charged until [`Budget::release_kept`], and the next record starts its own [`MAX_VALUES`].
+    pub(super) fn keep(&mut self) {
+        self.kept += std::mem::take(&mut self.record_bytes);
+        self.record_values = 0;
+    }
+
+    /// What [`Budget::keep`] held is given back (its documents were written).
+    pub(super) fn release_kept(&mut self) {
+        let n = std::mem::take(&mut self.kept);
+        let from_owed = n.min(self.owed);
+        self.owed -= from_owed;
+        self.held.release(n - from_owed);
+    }
+
     /// The record was written out (or rejected): its values are given back.
     pub(super) fn record_done(&mut self) {
         let n = std::mem::take(&mut self.record_bytes);
@@ -166,12 +186,23 @@ pub struct Batch {
     pub truncated: u64,
     /// The first rejection's reason.
     pub reason: Option<String>,
+    /// How many records each document holds, in order (metrics' documents group data points);
+    /// empty when each holds one.
+    pub weights: Vec<u64>,
+    /// The distinct reasons of the first rejections (at most [`MAX_REASONS`]).
+    pub(super) reasons: Vec<String>,
     pub(super) targets: HashSet<String>,
 }
+
+/// Distinct rejection reasons kept for an answer.
+pub(super) const MAX_REASONS: usize = 10;
 
 impl Batch {
     pub(super) fn reject(&mut self, why: String) {
         self.rejected += 1;
+        if self.reasons.len() < MAX_REASONS && !self.reasons.contains(&why) {
+            self.reasons.push(why.clone());
+        }
         self.reason.get_or_insert(why);
     }
 
@@ -330,9 +361,10 @@ fn base64_encode(b: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(b)
 }
 
-/// Attributes that decide where a record goes: kept past [`MAX_ATTRIBUTES`].
+/// Attributes that decide where a record goes or how a metric is written: kept past
+/// [`MAX_ATTRIBUTES`].
 fn routing_key(k: &str) -> bool {
-    k == "data_stream.dataset" || k == "data_stream.namespace"
+    matches!(k, "data_stream.dataset" | "data_stream.namespace" | "elasticsearch.index" | "elasticsearch.mapping.hints")
 }
 
 /// Adds an attribute, counting it as dropped past [`MAX_ATTRIBUTES`].
@@ -432,19 +464,42 @@ pub(super) struct Context {
 pub(super) struct Rendered {
     pub(super) dataset: Option<String>,
     pub(super) namespace: Option<String>,
+    /// Its `elasticsearch.index` attribute (metrics' documents go there when it's set), when
+    /// it's an index name's length at most; `index_too_long` when it's longer (never copied).
+    pub(super) index: Option<String>,
+    pub(super) index_too_long: bool,
     pub(super) json: String,
 }
 
 /// A context's tree as rendered: its JSON charged, then its tree's charge given back. Its
 /// routing attributes are kept made valid, so a record never copies them again.
 pub(super) fn render(c: Context, scope: bool, budget: &mut Budget) -> Result<Rendered, Fail> {
+    render_as(c, scope, false, budget)
+}
+
+/// [`render`]; for `metrics`, the attributes as the exporter writes time series dimensions:
+/// without the routing ones and the mapping hints, a key-value list as its JSON text.
+pub(super) fn render_as(mut c: Context, scope: bool, metrics: bool, budget: &mut Budget) -> Result<Rendered, Fail> {
     let pick = |k: &str| c.attributes.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
     let dataset = pick("data_stream.dataset").map(dataset_base).filter(|d| !d.is_empty());
     let namespace = pick("data_stream.namespace").map(|n| sanitize(n, 100)).filter(|n| !n.is_empty());
-    let json = context_json(c, scope).to_json();
+    let named = if metrics { pick("elasticsearch.index") } else { None };
+    let index_too_long = named.is_some_and(|i| i.len() > MAX_INDEX_BYTES);
+    let index = named.filter(|_| !index_too_long).map(str::to_string);
+    if metrics {
+        dimensions(&mut c.attributes);
+    }
+    let json = context_json(c, scope, metrics).to_json();
     budget.ndjson(json.len())?;
     budget.record_done();
-    Ok(Rendered { dataset, namespace, json })
+    Ok(Rendered { dataset, namespace, index, index_too_long, json })
+}
+
+/// Attributes as Elasticsearch's own OTLP endpoint writes them on metrics' documents: its
+/// routing ones (`data_stream.*`, `elasticsearch.index`) and `elasticsearch.mapping.hints` left
+/// out; a key-value list stays an object (mapped `flattened` by `otel@mappings`).
+pub(super) fn dimensions(m: &mut Map) {
+    m.retain(|k, _| !matches!(k.as_str(), "data_stream.type" | "data_stream.dataset" | "data_stream.namespace" | "elasticsearch.index" | "elasticsearch.mapping.hints"));
 }
 
 /// A rendered context's charge given back (another replaces it).
@@ -517,17 +572,21 @@ pub(super) fn timestamp(nanos: u64) -> String {
     chrono::DateTime::from_timestamp(secs, sub).unwrap_or_default().format("%Y-%m-%dT%H:%M:%S%.9fZ").to_string()
 }
 
-fn context_json(c: Context, scope: bool) -> Value {
+/// A context's part of its records' documents. Metrics' is Elasticsearch's own endpoint's: no
+/// `dropped_attributes_count` when it's 0, and no empty scope name.
+fn context_json(c: Context, scope: bool, metrics: bool) -> Value {
     let mut m = Map::new();
     if scope {
-        if let Some(n) = c.name {
+        if let Some(n) = c.name.filter(|n| !(metrics && n.is_empty())) {
             m.insert("name".into(), Value::from(n));
         }
-        if let Some(v) = c.version {
+        if let Some(v) = c.version.filter(|v| !(metrics && v.is_empty())) {
             m.insert("version".into(), Value::from(v));
         }
     }
-    m.insert("dropped_attributes_count".into(), Value::from(c.dropped.min(u64::from(u32::MAX))));
+    if !metrics || c.dropped > 0 {
+        m.insert("dropped_attributes_count".into(), Value::from(c.dropped.min(u64::from(u32::MAX))));
+    }
     m.insert("attributes".into(), Value::Obj(c.attributes));
     if let Some(u) = c.schema_url {
         m.insert("schema_url".into(), Value::from(u));
@@ -582,7 +641,11 @@ fn emit(out: &mut Batch, budget: &mut Budget, rec: Record, scope: &Rendered, res
 /// The data stream a document of `kind` (`logs`, `traces`) goes to, counted against
 /// [`MAX_TARGETS`]; `None` (the record rejected) past it.
 pub(super) fn admit(out: &mut Batch, kind: &str, dataset: &str, namespace: &str) -> Option<String> {
-    let index = format!("{kind}-{dataset}-{namespace}");
+    admit_index(out, format!("{kind}-{dataset}-{namespace}"))
+}
+
+/// [`admit`] for an index named outright (a metric's `elasticsearch.index`).
+pub(super) fn admit_index(out: &mut Batch, index: String) -> Option<String> {
     if !out.targets.contains(&index) {
         if out.targets.len() >= MAX_TARGETS {
             out.reject(format!("a request writes at most {MAX_TARGETS} data streams"));
@@ -596,7 +659,11 @@ pub(super) fn admit(out: &mut Batch, kind: &str, dataset: &str, namespace: &str)
 /// Appends a document's `create` line and its text, the resource and scope spliced in as
 /// rendered, charged before it's written.
 pub(super) fn push_doc(out: &mut Batch, budget: &mut Budget, index: &str, doc: Value, scope: &Rendered, resource: &Rendered) -> Result<(), Fail> {
-    let action = obj! { "create" => obj! { "_index" => index } }.to_json();
+    push_line(out, budget, obj! { "create" => obj! { "_index" => index } }.to_json(), doc, scope, resource)
+}
+
+/// [`push_doc`] with its `create` line as given (metrics' carry their dynamic templates).
+pub(super) fn push_line(out: &mut Batch, budget: &mut Budget, action: String, doc: Value, scope: &Rendered, resource: &Rendered) -> Result<(), Fail> {
     // The record's own fields, without the closing brace; the resource and scope go in as
     // rendered once ([`Rendered`]), charged before anything is written.
     let mut head = doc.to_json();

@@ -695,7 +695,7 @@ pub type LifetimeCap = Box<dyn Fn(&roll_auth::scope::Scope) -> Option<(u32, Stri
 /// What a user who isn't an admin reaches, and so what their tokens can (docs/accounts.md, "What a
 /// session can reach"): roll code and agents through their own owners, and every product whose
 /// routes rolld's gate lets a person's session call (rolld's `auth::tests` holds the two together).
-pub const USER_REACH: [&str; 6] = ["code", "agents", "workspace", "search", "secrets", "previews"];
+pub const USER_REACH: [&str; 7] = ["code", "agents", "workspace", "search", "secrets", "previews", "mcp"];
 
 impl Access {
     pub fn open(target: &code_sql::Target, pg: code_sql::PgOptions, config: Config, resolvers: Resolvers) -> Result<Arc<Access>> {

@@ -829,7 +829,7 @@ impl Apps {
         if crossed {
             match self.rollback(service, env, dep, Some(who), true, false).await {
                 Ok(live) => out["live"] = json!(live.id),
-                Err(e) => out["waiting"] = json!(e.outward()),
+                Err(e) => out["waiting"] = json!(e.to_string()),
             }
         }
         Ok(out)

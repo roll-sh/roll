@@ -109,25 +109,49 @@ func sameJSON(a, b any) bool {
 	return a == b
 }
 
-// unsetJSON: what the API leaves out of an answer when it's the default (false, nothing, none).
-func unsetJSON(v any) bool {
-	switch x := v.(type) {
-	case nil:
+// What the API leaves out of a service's `run` when it's a default that isn't "nothing"
+// (crates/apps-control/src/model.rs: `skip_serializing_if` on a true, or on a named default), by
+// its path in the answer.
+var appRunDefaults = map[string]any{"public": true, "restart": "always", "rollout.overlap": true}
+
+func under(at, key string) string {
+	if at == "" {
+		return key
+	}
+	return at + "." + key
+}
+
+// unsetJSON: is `v` what the API leaves out of an answer at `at`? Its default: the one
+// `defaults` names for the path, else false, nothing, none.
+func unsetJSON(v any, at string, defaults map[string]any) bool {
+	if v == nil {
 		return true
+	}
+	if d, ok := defaults[at]; ok {
+		return sameJSON(v, d)
+	}
+	switch x := v.(type) {
 	case bool:
 		return !x
 	case []any:
 		return len(x) == 0
 	case map[string]any:
-		return len(x) == 0
+		// An object the answer leaves out whole: every key of it at its default.
+		for k, w := range x {
+			if !unsetJSON(w, under(at, k), defaults) {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }
 
 // holdsJSON: does the API's `got` still say everything the configuration's `want` does? Keys
 // only the API has are its defaults, at any depth; a null in the configuration asks for the
-// default, whatever that is.
-func holdsJSON(want, got any) bool {
+// default, whatever that is; a key the API leaves out is at its default (`defaults`, by path
+// from `at`; a list's items share the list's path).
+func holdsJSON(want, got any, at string, defaults map[string]any) bool {
 	switch x := want.(type) {
 	case nil:
 		return true
@@ -138,10 +162,10 @@ func holdsJSON(want, got any) bool {
 		}
 		for k, v := range x {
 			if w, ok := y[k]; ok {
-				if !holdsJSON(v, w) {
+				if !holdsJSON(v, w, under(at, k), defaults) {
 					return false
 				}
-			} else if !unsetJSON(v) {
+			} else if !unsetJSON(v, under(at, k), defaults) {
 				return false
 			}
 		}
@@ -152,7 +176,7 @@ func holdsJSON(want, got any) bool {
 			return false
 		}
 		for i := range x {
-			if !holdsJSON(x[i], y[i]) {
+			if !holdsJSON(x[i], y[i], at, defaults) {
 				return false
 			}
 		}
@@ -162,8 +186,9 @@ func holdsJSON(want, got any) bool {
 }
 
 // shapedJSON is the API's `got` cut to what the configuration's `want` names, so a change made
-// elsewhere shows as that change and nothing else.
-func shapedJSON(want, got any) any {
+// elsewhere shows as that change and nothing else. A key the API left out at a named default
+// reads as that default.
+func shapedJSON(want, got any, at string, defaults map[string]any) any {
 	switch x := want.(type) {
 	case nil:
 		return nil
@@ -175,7 +200,9 @@ func shapedJSON(want, got any) any {
 		out := map[string]any{}
 		for k, v := range x {
 			if w, ok := y[k]; ok {
-				out[k] = shapedJSON(v, w)
+				out[k] = shapedJSON(v, w, under(at, k), defaults)
+			} else if d, ok := defaults[under(at, k)]; ok && v != nil {
+				out[k] = d
 			} else if v == nil {
 				out[k] = nil
 			}
@@ -190,7 +217,7 @@ func shapedJSON(want, got any) any {
 		for i := range y {
 			out[i] = y[i]
 			if i < len(x) {
-				out[i] = shapedJSON(x[i], y[i])
+				out[i] = shapedJSON(x[i], y[i], at, defaults)
 			}
 		}
 		return out
@@ -200,7 +227,8 @@ func shapedJSON(want, got any) any {
 
 // readBackJSON is a JSON attribute after a read: its own text while the API still says what it
 // names, else the API's values for those keys. Unset stays unset: nothing is read into it.
-func readBackJSON(had types.String, got json.RawMessage) types.String {
+// `defaults` are the values the API leaves out of this answer, by path.
+func readBackJSON(had types.String, got json.RawMessage, defaults map[string]any) types.String {
 	want, err := jsonObject(had)
 	if err != nil || want == nil {
 		return had
@@ -208,10 +236,10 @@ func readBackJSON(had types.String, got json.RawMessage) types.String {
 	dec := json.NewDecoder(bytes.NewReader(got))
 	dec.UseNumber()
 	var have any
-	if err := dec.Decode(&have); err != nil || holdsJSON(want, have) {
+	if err := dec.Decode(&have); err != nil || holdsJSON(want, have, "", defaults) {
 		return had
 	}
-	out, err := json.Marshal(shapedJSON(want, have))
+	out, err := json.Marshal(shapedJSON(want, have, "", defaults))
 	if err != nil {
 		return had
 	}

@@ -851,9 +851,21 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     };
     // The MCP gateway (docs/mcp.md, "Gateway"): its routes are the API's, so the calls `/v1/mcp`
     // makes for an upstream's tools pass the gate like any other tool's.
-    let gateway = access::mcp_gateway(&access, args.secret_key().as_deref().map(String::as_str), auth.enforcing());
+    let gateway = access::mcp_gateway(&access, args.secret_key().as_deref().map(String::as_str), auth.enforcing(), access::api_url(&args), args.web_url.clone());
     if let Some(g) = &gateway {
         router = router.merge(roll_mcp::gateway::routes(g.clone()));
+        // Someone who can't sign in any more (disabled or deleted): their own sign-ins to upstream
+        // MCP servers end, and the authorization servers are told (docs/mcp.md, "A person's own
+        // sign-in"). A demoted admin keeps theirs: it never rested on being an admin.
+        let (g, people) = (g.clone(), offboarding.clone());
+        offboarding.on_offboarded(Box::new(move |user| {
+            match people.user(user) {
+                Ok(u) if !u.disabled => return Ok(()),
+                Ok(_) | Err(roll_accounts::Error::NotFound(_)) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+            tokio::runtime::Handle::current().block_on(g.person_offboarded(user))
+        }));
     }
     let mcp_config = roll_mcp::Config { api_url: access::api_url(&args), web_url: args.web_url.clone(), locked: auth.enforcing(), products: mcp_products, access: Some(access.clone()), inspector: access::mcp_inspector(), gateway };
     let gated = auth.layer(router.clone());

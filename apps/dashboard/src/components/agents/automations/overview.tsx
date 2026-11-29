@@ -20,6 +20,7 @@ import { MachineIcon, ProjectIcon } from "../identity";
 import { useStepSummary } from "./builder";
 import { SheetHeader, useSheet } from "./sheet";
 import { inTime, QuietButton, RunDot, stepIcon, Tile, triggerIcon, useAutomations, WeekStrip } from "./shared";
+import { Connecting } from "@/components/ui";
 
 const RECENT = 5;
 
@@ -35,7 +36,7 @@ export function Overview({ id, list }: { id: string; list?: AutomationsView["lis
     return (
       <>
         <SheetHeader title={loaded ? "Not here any more" : "Loading…"} subtitle={loaded ? "It was deleted" : undefined} />
-        <p className="p-6 text-[13px] text-muted">{loaded ? "Pick another automation from the list." : <span className="shimmer">Loading…</span>}</p>
+        {loaded ? <p className="p-6 text-[13px] text-muted">Pick another automation from the list.</p> : <div className="p-6"><Connecting shape="lines" rows={3} label="Loading the automation…" /></div>}
       </>
     );
   const edit = () => setAgentsView({ kind: "automations", list, open: id, tab: "edit" });
