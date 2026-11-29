@@ -24983,77 +24983,164 @@ blocks (format 4), one with `ROLL_COLBLOCKS=1` (format 5), each TPC-H SF1 loaded
 and closed cleanly; user instructions of the engine's cgroup, one run of each form on lane C (A
 and B for point and range reads), 3 runs a query after a warm-up of the 22 (`~/.cache/a311/
 ftable.sh`, `ftsum.py`). The switch is off by default and stays so until every row here is level
-or better. Now (step 2, fourth piece: binary `r23`, the candidate's code on `9cfd1322f`, 342's 24-byte `Value` in; the keyed
+or better. Now (step 2, fifth piece: binary `r30`, the candidate's first commit on `23080970a`, before its
+rebase onto `327d513a5` (354's keyed probe and 355's full-disk fixes in); the keyed
 fetch measured by `~/.cache/a311/keyed/keyed.sh`, q02's form; point and range reads in four pairs):
 
 | | format 4 | format 5 | |
 |---|---|---|---|
-| TPC-H q01 (G) | 7.289 | 5.206 | -28.6% |
-| TPC-H q02 (G) | 2.217 | 2.185 | -1.4% |
-| TPC-H q03 (G) | 4.082 | 4.183 | +2.5% |
-| TPC-H q04 (G) | 1.340 | 1.421 | +6.0% |
-| TPC-H q05 (G) | 2.750 | 2.985 | +8.5% |
-| TPC-H q06 (G) | 3.370 | 3.460 | +2.6% |
-| TPC-H q07 (G) | 3.454 | 3.345 | -3.1% |
-| TPC-H q08 (G) | 1.391 | 1.328 | -4.5% |
-| TPC-H q09 (G) | 7.596 | 7.166 | -5.7% |
-| TPC-H q10 (G) | 5.520 | 5.590 | +1.3% |
-| TPC-H q11 (G) | 0.753 | 0.746 | -0.8% |
-| TPC-H q12 (G) | 5.874 | 3.942 | -32.9% |
-| TPC-H q13 (G) | 3.868 | 3.807 | -1.6% |
-| TPC-H q14 (G) | 1.362 | 1.494 | +9.7% |
-| TPC-H q15 (G) | 2.294 | 2.382 | +3.8% |
-| TPC-H q16 (G) | 2.784 | 2.787 | +0.1% |
-| TPC-H q17 (G) | 2.856 | 2.795 | -2.1% |
-| TPC-H q18 (G) | 15.395 | 16.046 | +4.2% |
-| TPC-H q19 (G) | 0.470 | 0.417 | -11.2% |
-| TPC-H q20 (G) | 0.846 | 0.864 | +2.2% |
-| TPC-H q21 (G) | 5.238 | 5.074 | -3.1% |
-| TPC-H q22 (G) | 0.620 | 0.605 | -2.4% |
-| TPC-H, the 22 (G) | 81.37 | 77.83 | -4.3% |
-| VmHWM over the 22 (MB) | 1,651 | 1,427 | -13.6% |
-| TPC-H SF1 load (user G) | 693.3 | 765.6 | +10.4% |
-| load VmHWM (MB) | 1,369 | 1,389 | +1.5% |
-| store on disk (MB) | 583.3 | 552.0 | -5.4% |
-| bulk copy_in (G) | 6.420 | 6.420 | +0.0% |
-| bulk create_index (G) | 3.735 | 3.733 | -0.0% |
-| bulk create_unique_index (G) | 2.678 | 2.678 | -0.0% |
-| bulk copy_out (G) | 2.359 | 2.359 | -0.0% |
-| bulk insert_select (G) | 4.434 | 4.457 | +0.5% |
-| bulk update_half (G) | 12.438 | 12.484 | +0.4% |
-| bulk delete_quarter (G) | 6.729 | 7.945 | +18.1% |
-| bulk vacuum (G) | 1.722 | 1.884 | +9.4% |
-| bulk analyze (G) | 0.466 | 0.670 | +43.7% |
-| bulk count_after (G) | 0.360 | 0.294 | -18.4% |
-| bulk seq_count (G) | 0.174 | 0.176 | +1.1% |
-| bulk seq_sum (G) | 0.323 | 0.273 | -15.5% |
-| bulk count_star (G) | 0.174 | 0.176 | +1.2% |
-| bulk sum_a (G) | 0.323 | 0.273 | -15.5% |
-| range read, 100 rows (instructions / read; 4 pairs) | 556,696 | 618,404 | +11.1% |
-| point select (instructions / select; 4 pairs) | 56,736 | 57,847 | +2.0% |
-| keyed fetch, q02's form (instructions / key) | 2,480 | 2,251 | -9.2% |
+| TPC-H q01 (G) | 7.392 | 5.223 | -29.3% |
+| TPC-H q02 (G) | 2.187 | 2.152 | -1.6% |
+| TPC-H q03 (G) | 4.019 | 4.126 | +2.7% |
+| TPC-H q04 (G) | 1.323 | 1.413 | +6.8% |
+| TPC-H q05 (G) | 2.709 | 2.964 | +9.4% |
+| TPC-H q06 (G) | 3.400 | 3.464 | +1.9% |
+| TPC-H q07 (G) | 3.392 | 3.327 | -1.9% |
+| TPC-H q08 (G) | 1.369 | 1.316 | -3.9% |
+| TPC-H q09 (G) | 7.506 | 7.170 | -4.5% |
+| TPC-H q10 (G) | 5.500 | 5.546 | +0.8% |
+| TPC-H q11 (G) | 0.737 | 0.730 | -0.9% |
+| TPC-H q12 (G) | 5.924 | 3.923 | -33.8% |
+| TPC-H q13 (G) | 3.876 | 3.783 | -2.4% |
+| TPC-H q14 (G) | 1.333 | 1.466 | +10.0% |
+| TPC-H q15 (G) | 2.308 | 2.382 | +3.2% |
+| TPC-H q16 (G) | 2.769 | 2.769 | +0.0% |
+| TPC-H q17 (G) | 2.866 | 2.784 | -2.8% |
+| TPC-H q18 (G) | 15.332 | 15.847 | +3.4% |
+| TPC-H q19 (G) | 0.468 | 0.417 | -10.9% |
+| TPC-H q20 (G) | 0.837 | 0.856 | +2.2% |
+| TPC-H q21 (G) | 5.181 | 5.037 | -2.8% |
+| TPC-H q22 (G) | 0.618 | 0.602 | -2.6% |
+| TPC-H, the 22 (G) | 81.04 | 77.30 | -4.6% |
+| VmHWM over the 22 (MB) | 1,640 | 1,417 | -13.6% |
+| TPC-H SF1 load (user G) | 681.7 | 738.4 | +8.3% |
+| load VmHWM (MB) | 1,361 | 1,360 | -0.1% |
+| store on disk (MB) | 583.0 | 551.8 | -5.4% |
+| bulk copy_in (G) | 6.324 | 6.324 | +0.0% |
+| bulk create_index (G) | 3.580 | 3.580 | -0.0% |
+| bulk create_unique_index (G) | 2.528 | 2.527 | -0.0% |
+| bulk copy_out (G) | 2.267 | 2.267 | +0.0% |
+| bulk insert_select (G) | 4.416 | 4.439 | +0.5% |
+| bulk update_half (G) | 12.339 | 12.355 | +0.1% |
+| bulk delete_quarter (G) | 6.680 | 7.877 | +17.9% |
+| bulk vacuum (G) | 1.703 | 1.864 | +9.5% |
+| bulk analyze (G) | 0.455 | 0.663 | +45.7% |
+| bulk count_after (G) | 0.363 | 0.295 | -18.8% |
+| bulk seq_count (G) | 0.174 | 0.176 | +1.2% |
+| bulk seq_sum (G) | 0.326 | 0.274 | -15.9% |
+| bulk count_star (G) | 0.174 | 0.176 | +1.1% |
+| bulk sum_a (G) | 0.326 | 0.274 | -15.9% |
+| range read, 100 rows (instructions / read; 4 pairs) | 541,469 | 461,110 | -14.8% |
+| point select (instructions / select; 4 pairs) | 55,225 | 53,339 | -3.4% |
+| keyed fetch, q02's form (instructions / key) | 2,413 | 2,179 | -9.7% |
 
 **Against the coordinator's rule** (step 3 once the 22 are at or under format 4's total and no
-query is more than ~10% worse): the 22 are **4.3% under** format 4's total (81.37 -> 77.83 G; -2.5%
-after step 2's third piece), peak memory -13.6%, the store -5.4%, and **no query is more than 10%
-worse** now: q14 +9.7%, q05 +8.5%, q04 +6.0%, q18 +4.2%, q15 +3.8%, q06 +2.6%, q03 +2.5%; q07 -3.1%,
-q08 -4.5%, q09 -5.7% (they were +8.7%, -1.0%, +0.2%). Not yet level: range reads +11.1%, point
-selects +2.0%, the load +10.4%, DELETE +18.1%, VACUUM +9.4%, ANALYZE +43.7%. A keyed fetch is 9%
-cheaper than format 4's. The flip rule stands: nothing measured may be worse than format 4 first.
+query is more than ~10% worse): the 22 are **4.6% under** format 4's total (81.04 -> 77.30 G), peak
+memory -13.6%, the store -5.4%, no query more than 10% worse (q14 +10.0%, q05 +9.4%, q04 +6.8%, q18
++3.4%, q15 +3.2%, q03 +2.7%), and now **range reads -14.8% and point selects -3.4%** (+11.1% and
++2.0% after the fourth piece; point selects' four format 5 runs 53,641 / 53,309 / 53,067 and one of
+44,789, left out). Not yet level: the load +8.3%, DELETE +17.9%, VACUUM +9.5%, ANALYZE +45.7%, and
+q14 / q05 / q04 / q18. A keyed fetch is 10% cheaper than format 4's. The flip rule stands: nothing
+measured may be worse than format 4 first.
 
-What is left, by cause (profiles of format 5 on `r17` and `r20`; `r23` measures the same):
-- **q14 +9.7%, q05 +8.5%**: q05's parallel keyed fill of lineitem copies a run's columns into the
+What is left, by cause (profiles of format 5 on `r17`, `r20` and `r23`):
+- **q14 +10.0%, q05 +9.4%**: q05's parallel keyed fill of lineitem copies a run's columns into the
   batch (`gather_runs`, `fill_keyed_lazy`: about 7% of format 4's query more than format 4's
-  `decode_split`; runs of about four rows each); q14's keyed lineitem fetches and its part lookup
-  aren't the batch path. Next after (b) and (c), or with (c)'s scans.
-- **q18 +4.2%** (+3.1% after the third piece): its parallel index chunks' lazy fill
+  `decode_split`; runs of about four rows each); q14's parallel index chunks' keyed lineitem fetches
+  make each row of the columns read (`get_sorted_keyed`, `rows_into`: +1.8k of 17.3k samples on
+  `r23`), where the dense ranges' are left unmade. `cand/a311-11`.
+- **q18 +3.4%** (+3.1% after the third piece): its parallel index chunks' lazy fill
   (`IndexChunk::fill_index_lazy`, `LazyRows::row_of` per row and `push`).
-- **A point select and a range read make their rows** from columns where format 4 hands out the
-  stored bytes: +2.0% / +11.1%. A range read's `rows_into` of the two columns it reads is ~7% of
-  it. The way out is the scan's consumer taking the columns it picks from the block (next piece,
-  (b), `cand/a311-10`).
-- **Maintenance and the load**: DELETE +18%, VACUUM +9%, ANALYZE +44% (their scans make rows), the
-  load +10% (the encoder and its checks, the key column's too): step 3 ((c), `cand/a311-11`).
+- **Maintenance and the load** (`r23`'s profiles, the engine's own samples): ANALYZE +44% and
+  VACUUM +10% are the rows of column blocks their scans make (`rows_into`, `make_cols`: ANALYZE
+  reads every row and keeps a sample; VACUUM sizes a sample and decodes the indexed columns);
+  DELETE +18% and the load +9% are the writer: the encoder (`encode_lens`) and its checks (each
+  row made back one at a time, each key found by a binary search: `ColDir::value`, `key_seek`).
+  `cand/a311-11`.
+
+## Storage format 5: column blocks, step 2, fifth piece: an index scan's picked columns from the block (agent 311)
+
+The coordinator's next piece after the fourth (`cand/a311-9`): "the scan's consumer taking the
+columns it picks straight from the block, as parscan does": the range read (+11.1%) and the point
+select (+2.0%) at or under format 4. Format 5 only; format 4's paths as they were (switch off
+below). The table above ("where the default flip stands") has format 5 against format 4 after it.
+
+What they did: an index scan whose rows go to the client as their stored values (`each_picked`,
+`Stored::Cols`) read each row of a column block made, all its columns (the read mask's, NULL for
+the others), then the wire writer walked it to the columns it sends; and where the writer doesn't
+send a type from its stored value (a numeric: `o_totalprice`, in both), the row was decoded again
+(`projected_row`). Format 4 hands out the stored bytes as they are.
+
+- **A loop of format 5's own** (`ScanNode::each_picked_cols`, chosen once per execution when the
+  store writes column blocks): the index's entries' rows fetched as `next_secondary_ref` fetches
+  them, but the rows of column blocks left unmade (`next_secondary_cols`, `fetch_dense_cols`:
+  `TxnScan::fill_batch_lazy`; a run of entries with one key, which goes out owned, made), each
+  offered from its block (`pick_col`): the values of the columns picked alone, as a row of those
+  (`ColDir::picked_into`), or, where one of them is a type the wire writer doesn't send from its
+  stored value (`cols_unsent`) or the consumer turns one down, a row of those columns decoded
+  straight from the block (`ColDir::decoded`).
+- **A unique key's row** (`each_picked_point_cols`, `point_probe_cols`): the probe's row fetched as
+  a column block's block and row (`Txn::get_one_found_snap`, `Store::get_found_with`), not made,
+  and offered as `pick_col` offers it.
+- Format 4's `each_picked`, `each_picked_point`, `point_probe`, `next_secondary_ref` and
+  `fetch_dense_ref` keep their text (`each_picked`'s dispatch at its top aside); the copies call
+  nothing format 4's inlined.
+
+Tried on the way: the first `pick_col` made a declined row whole (every column through
+`ColDir::value`) before decoding it: format 5's range read 618k -> 710k instructions (+14.6%,
+`r24`); decoded from the block, 618k -> 470k (`r25`).
+
+Format 5 against format 4 (one binary each): `r23` (fourth piece, on `9cfd1322f`) -> `r30` (on
+`23080970a`): range reads +11.1 -> -14.8% (format 5 618,404 -> 461,110 instructions a read; format 4
+556,696 -> 541,469 with the base's own changes), point selects +2.0 -> -3.4% (57,847 -> 53,339;
+format 4 56,736 -> 55,225); the 22 -4.3 -> -4.6%; q05 +8.5 -> +9.4% and q14 +9.7 -> +10.0%
+(format 4's got cheaper in the base: nothing here is on their paths), q18 +4.2 -> +3.4%. On format
+5 alone (`r23` -> `r26`, the candidate's code before its rebases, four pairs each): range reads
+619,906 -> 469,486 (-24.3%), point selects 58,095 -> 54,259 (-6.6%).
+
+**A hash join's probe keys over column blocks** (the candidate's second commit, on `327d513a5`:
+measured by tests only, its numbers to come with the next table). 354's `Decode::keyed` (a probe of
+an indexed integer column reads its keys' index entries first; the workers drop a row of another
+key before reading any column: TPC-H q17 -40% on format 4) was off where the store writes column
+blocks. It takes them now: `probe_keys` no longer turns them away, and `Pre::decode_lazy_split`
+takes the rows the key set finds by their keys (`keyed_whole`, from the batch's keys: a row left
+unmade has its key) and decodes only those from their blocks (`decode_lazy_whole`,
+`cols::decode_cols_lazy_only`). `parallel_scan`'s 14 tests pass with column blocks off and on.
+Without it the table's format 5 column would miss what 354's path gives format 4.
+
+**Not done: the PGO pair.** The merged-profile PGO pair of format 4 against format 5 (HANDOFF
+"Reproducible PGO training") was asked for this candidate; it was deferred while the head moved
+under the candidate and not built: still to do, on the head it lands on.
+
+A block a huge last row ends apart (348's `SstWriter::end_apart`, in the base) is read back from
+the column block it made and its rows put again, with column blocks on as with them off: test
+`a_big_row_ends_a_column_block_apart` (rows read back as written, the first block a column block).
+
+**Switch off** (plain dist on `23080970a`: **h18** that commit, **r30** the candidate on it; two
+alternating pairs, lane C 2.7-3.6 foreign cores; BENCH has every cell): every query within
++-0.16% but q13 +0.56 / +0.16% (its windows' spread, as on the last bases); the bulk steps within
++-0.16% but CREATE UNIQUE INDEX -0.56 / -0.16% and UPDATE +0.15 / +0.29%; range reads -0.49 /
+0.00%, point selects -1.54%. The candidate's code on `724d778db` (**h17** / **r28**) read the same:
+every query within +-0.19% but q13 +0.64 / -0.24% and q11 -0.41 / -0.32%, UPDATE -0.02 / +0.10%.
+Format 4's `each_picked` grows by its two dispatches (732 -> 764 instructions on `r28`);
+`each_picked_point`, `point_probe`, `next_secondary_ref`, `fetch_dense_ref`, `next_raw` and the
+wire writer are the base's (`entry_prefix` and `rescan` differ by 16 bytes of padding).
+**No-padding control** (the same two commits built without `-x86-branches-within-32B-boundaries`,
+two pairs, 13 queries and the bulk steps): every query within +-0.15% but q11 +0.01 / +0.33%;
+UPDATE +0.01 / -0.01% (the padded pair's +0.15 / +0.29% is placement), CREATE UNIQUE INDEX +0.42 /
+-0.04%, ANALYZE -0.95 / 0.00%, the other steps within +-0.10%.
+
+**Quick-check** (`QC_CHECKED=1`) on the candidate's first commit on `23080970a`, switch off: tests
+467 passed in 25 binaries, the checked build's 467, crash seeds 1-3 x 2 and the power cut, regress
+51,148 / 51,150 0 newly differing, isolation 1,647 / 1,648, pg_dump 14,609. With `ROLL_COLBLOCKS=1
+ROLL_MEMTABLE_BYTES=1048576` (the diagnostic commit on top): the same counts. On `724d778db` one
+switch-off run had `storage::tests::reverse_scan_matches_forward` fail (a reverse scan of hot ranges
+after the test drops its pins: two rows more than the forward scan); it passed in the four runs
+since, with column blocks on and off. On `6571fba84` (355's full-disk fixes in): `disk_full` and
+`crash_random::power_cut_after_a_full_disk_at_every_point` pass with `ROLL_COLBLOCKS=1` (how many
+column blocks their flushes write was not counted). The column-block writer writes nothing itself:
+`body2` encodes in memory and the block goes out through `write_block` / `finish` as format 4's,
+so 355's cleanup of a failed writer's file and its 53100 apply to it as they are.
 
 ## Storage format 5: column blocks, step 2, fourth piece: a lookup batch of format 5's own, comparisons and decodes from the columns (agent 311)
 
