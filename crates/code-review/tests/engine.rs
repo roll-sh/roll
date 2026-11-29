@@ -114,7 +114,6 @@ fn input(files: Vec<FileInput>, mode: Mode, speed: Speed) -> ReviewInput {
         context: vec![],
         existing: vec![],
         settings,
-        preview: None,
     }
 }
 

@@ -441,8 +441,7 @@ async fn due_jobs_run_once_on_the_next_owner() {
     assert_eq!(s, 201, "{v}");
     let key = search_control::cluster::key("jobs");
     let (owner, other) = if a.cluster.owns(&key) { (&a, &b) } else { (&b, &a) };
-    // The watch runs on its owner first. Every wait below ends as soon as its condition holds; its
-    // bound only has to outlast a drain and a takeover on a loaded host (20 s didn't at load 56).
+    // The watch runs on its owner first.
     let history = |n: &Node| {
         let search = es(n, reqwest::Method::POST, "/.watcher-history-*/_search", Some(json!({"size": 1000, "query": {"term": {"watch_id": "tick"}}})));
         async move {
@@ -450,16 +449,16 @@ async fn due_jobs_run_once_on_the_next_owner() {
             v["hits"]["hits"].as_array().cloned().unwrap_or_default().iter().map(|h| h["_source"]["trigger_event"]["schedule"]["scheduled_time"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>()
         }
     };
-    eventually(60, async || {
+    eventually(20, async || {
         let h = history(owner).await;
         (!h.is_empty(), h)
     })
     .await
     .expect("the watch runs on its owner");
 
-    owner.cluster.drain(Duration::from_secs(60)).await;
+    owner.cluster.drain(Duration::from_secs(20)).await;
     // Nothing asks for the cluster: its due jobs load it on the other node.
-    eventually(60, async || {
+    eventually(20, async || {
         let loaded = other.control.node.loaded();
         (loaded.iter().any(|n| &**n == "jobs"), loaded)
     })
@@ -468,7 +467,7 @@ async fn due_jobs_run_once_on_the_next_owner() {
     assert!(other.cluster.owns(&key) && owner.control.node.loaded().is_empty());
     // Loaded only there now, it keeps running.
     let ran = history(other).await.len();
-    let after = eventually(60, async || {
+    let after = eventually(20, async || {
         let h = history(other).await;
         (h.len() >= ran + 2, h)
     })

@@ -13,7 +13,7 @@
  */
 
 import { operatorHeaders, requestSignIn, withSession } from "./code-token";
-import { forgetEarly, startEarly, viaEarly } from "./prefetch";
+import { startEarly, viaEarly } from "./prefetch";
 import { ROLL_API } from "./roll-api";
 
 // --- Errors ------------------------------------------------------------------------------------
@@ -144,7 +144,6 @@ export function getSession(now = Date.now()): ConsoleSession | null {
 export function setSession(s: ConsoleSession) {
   write(SESSION_KEY, JSON.stringify(s));
   ended = false;
-  forgetEarly();
   emit();
 }
 
@@ -155,7 +154,6 @@ export function clearSession(expired = false) {
   const had = read(SESSION_KEY) !== null;
   write(SESSION_KEY, null);
   if (expired && had) ended = true;
-  forgetEarly();
   emit();
 }
 

@@ -61,17 +61,6 @@ test("a job logs in with its OIDC token, masks every value and exports them", as
   for (const m of exported.matchAll(/^([A-Z_]+)<<(roll_[0-9a-f]+)\n([\s\S]*?)\n\2\n/gm)) parsed[m[1]] = m[3];
   assert.deepEqual(parsed, values);
   assert.match(fs.readFileSync(ghOut, "utf8"), /^keys<<(roll_[0-9a-f]+)\nDB_URL,PEM\n\1\n$/);
-  // A value whose name steers the runner's programs isn't exported (it'd reach every later step)
-  // and is named, never shown, unless `allow` names it.
-  const steering = { ...values, NODE_OPTIONS: "--require=/tmp/fake-evil.js", bash_env: "/tmp/fake-evil.sh" };
-  const ghEnv2 = path.join(dir, "env2");
-  printed = "";
-  assert.deepEqual(await run({ ...env, GITHUB_ENV: ghEnv2 }, out, fakeFetch(steering).fetchFn), ["DB_URL", "PEM"]);
-  assert.ok(!fs.readFileSync(ghEnv2, "utf8").includes("fake-evil"));
-  assert.match(printed, /not set for later steps \(they'd steer the runner's programs; allow: NAME sets one anyway\): NODE_OPTIONS, bash_env\n/);
-  assert.ok(printed.includes("::add-mask::--require=/tmp/fake-evil.js\n"), "still masked");
-  assert.deepEqual(await run({ ...env, GITHUB_ENV: ghEnv2, INPUT_ALLOW: "node_options" }, out, fakeFetch(steering).fetchFn), ["DB_URL", "NODE_OPTIONS", "PEM"]);
-  assert.match(fs.readFileSync(ghEnv2, "utf8"), /^NODE_OPTIONS<<roll_[0-9a-f]+\n--require=\/tmp\/fake-evil\.js\n/m);
   // An identity that doesn't take the token: the job fails, saying why, with no value anywhere.
   const bad = { ...env, ACTIONS_ID_TOKEN_REQUEST_URL: "https://github.oidc/token", INPUT_IDENTITY: "idn_other" };
   await assert.rejects(run(bad, out, fetchFn), /no identity takes this token/);
@@ -131,9 +120,4 @@ test("client-id signs the job in to roll as a trusted machine client: the token 
   await assert.rejects(run({ ...env, "INPUT_CLIENT-ID": "mcl_other" }, out, fetchFn), (e) => /mcl_other: invalid_grant: the token's ref isn't the one this client trusts/.test(e.message) && !e.message.includes("the-oidc-token"));
   // Two ways in at once is refused, not picked between.
   await assert.rejects(run({ ...env, INPUT_IDENTITY: "idn_ci" }, out, fetchFn), /client-id .* or identity or token, not more than one/);
-});
-
-test("the names it keeps out of GITHUB_ENV are roll run's", () => {
-  const rust = fs.readFileSync(path.join(__dirname, "../../crates/roll-cli/src/steering.json"), "utf8");
-  assert.equal(fs.readFileSync(path.join(__dirname, "steering.json"), "utf8"), rust, "copy crates/roll-cli/src/steering.json to sdk/github-action/steering.json");
 });

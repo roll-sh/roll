@@ -41,18 +41,6 @@ impl Branched {
     }
 }
 
-/// What [`Brancher::restore`] did.
-#[derive(Debug)]
-pub enum PutBack {
-    /// The branch is as the point left it.
-    Done(Branched),
-    /// Recorded by the product, carried out when the branch next loads (as the services start):
-    /// never asked again.
-    Later(Branched),
-    /// Final: not put back, and the branch stays as it was (why).
-    Not(String),
-}
-
 /// What [`Brancher::columns`] fails with when the parent sleeps: reading its columns would wake
 /// it (and keep it awake), which suggestions aren't worth.
 #[derive(Debug)]
@@ -125,16 +113,14 @@ pub trait Brancher: Send + Sync {
     }
 
     /// Whether a restore point goes back only into the very branch it was saved from (put back
-    /// from that branch's own history: NoSQL, Redis; or from a copy only that branch can be reset
-    /// to: search), so a reset that makes a new branch drops it.
+    /// from that branch's own history: NoSQL, Redis), so a reset that makes a new branch drops it.
     fn points_need_their_branch(&self) -> bool {
         false
     }
 
     /// Put `branch` back as `point` (a [`Self::snapshot`] of it) left it, in place where the
-    /// product can (its ref and credentials kept). `None` where it can't. An error is tried
-    /// again at the next converge; [`PutBack::Not`] is final.
-    async fn restore(&self, _parent: &str, _branch: &str, _kept: Option<&str>, _point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<PutBack>> {
+    /// product can (its ref and credentials kept). `None` where it can't.
+    async fn restore(&self, _parent: &str, _branch: &str, _kept: Option<&str>, _point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<Branched>> {
         Ok(None)
     }
 

@@ -46,9 +46,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 roll-debug-scan.workspace = true
-# The fake Cognito checks each request's SigV4 with S3's own verifier (tests/api.rs).
-s3-proto.workspace = true
-chrono.workspace = true
 http-body-util.workspace = true
 # RFC 2136 public certificates: the real client against a fake TSIG-checking server (tests/api.rs).
 anyhow.workspace = true

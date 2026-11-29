@@ -310,7 +310,24 @@ const STS_CONTENT_TYPE: &str = "application/x-www-form-urlencoded; charset=utf-8
 /// SigV4 for `GetCallerIdentity` to STS's global endpoint (us-east-1): the `Authorization`
 /// header and `X-Amz-Date`, signing content-type, host and the date.
 fn sigv4_get_caller_identity(key_id: &str, secret: &str, now: time::OffsetDateTime) -> (Value, String) {
-    crate::aws::sigv4(STS_HOST, "us-east-1", "sts", STS_CONTENT_TYPE, &[], crate::aws_identity::BODY.as_bytes(), key_id, secret, now)
+    use hmac::{Hmac, Mac};
+    use sha2::{Digest, Sha256};
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let hmac = |k: &[u8], m: &str| {
+        let mut h = <Hmac<Sha256> as Mac>::new_from_slice(k).expect("any key length");
+        h.update(m.as_bytes());
+        h.finalize().into_bytes().to_vec()
+    };
+    let date = format!("{:04}{:02}{:02}", now.year(), now.month() as u8, now.day());
+    let amz = format!("{date}T{:02}{:02}{:02}Z", now.hour(), now.minute(), now.second());
+    let signed = "content-type;host;x-amz-date";
+    let canonical = format!("POST\n/\n\ncontent-type:{STS_CONTENT_TYPE}\nhost:{STS_HOST}\nx-amz-date:{amz}\n\n{signed}\n{}", hex(&Sha256::digest(crate::aws_identity::BODY.as_bytes())));
+    let scope = format!("{date}/us-east-1/sts/aws4_request");
+    let to_sign = format!("AWS4-HMAC-SHA256\n{amz}\n{scope}\n{}", hex(&Sha256::digest(canonical.as_bytes())));
+    let k = zeroize::Zeroizing::new(format!("AWS4{secret}"));
+    let k = hmac(&hmac(&hmac(&hmac(k.as_bytes(), &date), "us-east-1"), "sts"), "aws4_request");
+    let sig = hex(&hmac(&k, &to_sign));
+    (Value::new(format!("AWS4-HMAC-SHA256 Credential={key_id}/{scope}, SignedHeaders={signed}, Signature={sig}")), amz)
 }
 
 /// Every roll-prefixed credential's answer, decoys' too: nothing tells them apart.

@@ -19,17 +19,11 @@
  * served over plain http (a dashboard reached over a tailnet by its name) has no `crypto.subtle`,
  * and older Safari has no X25519 in it. Only the randomness is the browser's
  * (`crypto.getRandomValues`, there in every context). Nothing here keeps the key.
- *
- * The libraries load on the first seal, not with the page: the header's agents import this module
- * on every dashboard page, and sealing happens only when someone sets a key.
  */
-const noble = () =>
-  Promise.all([import("@noble/ciphers/aes"), import("@noble/curves/ed25519"), import("@noble/hashes/hkdf"), import("@noble/hashes/sha2")]).then(([aes, curves, hkdf, sha2]) => ({
-    gcm: aes.gcm,
-    x25519: curves.x25519,
-    hkdf: hkdf.hkdf,
-    sha256: sha2.sha256,
-  }));
+import { gcm } from "@noble/ciphers/aes";
+import { x25519 } from "@noble/curves/ed25519";
+import { hkdf } from "@noble/hashes/hkdf";
+import { sha256 } from "@noble/hashes/sha2";
 import type { SealedSecret } from "./agents-api";
 
 const INFO = new TextEncoder().encode("roll-seal-v1");
@@ -71,7 +65,6 @@ export function sealUpstreamKey(sealKey: string, upstream: string, key: string, 
 async function seal(sealKey: string, context: string, key: string, fixed?: SealFixed, bad = "the machine's seal key isn't an X25519 key"): Promise<SealedSecret> {
   const daemon = fromB64url(sealKey);
   if (daemon.length !== 32) throw new Error(bad);
-  const { gcm, x25519, hkdf, sha256 } = await noble();
   const eph = fixed?.ephemeral ?? crypto.getRandomValues(new Uint8Array(32));
   const epk = x25519.getPublicKey(eph);
   const shared = x25519.getSharedSecret(eph, daemon);

@@ -2,7 +2,7 @@ import { HorizonMark } from "@roll/brand";
 import { Boxes, Check, Copy, Database, ExternalLink, Eye, Inbox, ListChecks, Moon, Package, Pin, RefreshCw, RotateCcw, Search, Smartphone, SquareTerminal, Sun, Trash2, Waves, X, Zap, type LucideIcon } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { appsApi, followShell as followAppsShell } from "@/lib/apps-api";
-import { codeApi, type PreviewRead } from "@/lib/code-api";
+import { codeApi } from "@/lib/code-api";
 import { Confirm } from "@/components/ui";
 import { TerminalScreen } from "@/components/terminal-screen";
 import { type RestorePoint, endpointSlower, type EndpointTime, a11yWords, checkSummary, seoWords, duration, followLogs, followShell, downloadFiles, openUrl, pageGroup, pageLabel, previewsApi, noteCropUrl, qrUrl, screenshotUrl, resourceId, thanMain, type CaughtMail, type PageCheck, type Preview, type TextDiff, type PreviewActivity, type PreviewVisitor, type PreviewKind, type PreviewShare, type PreviewWebhook, type RequestLine, type ServiceMetrics, type ErrorGroup, type TraceSummary, type TraceSpan, type RouteTime, type Repeated, UNTAKEN_STORIES } from "@/lib/previews-api";
@@ -331,11 +331,11 @@ export function PreviewSheet({
                 </ul>
               </>
             )}
-            {(!!p.earlier?.length || !!p.gone?.some((x) => x.startable)) && (
+            {!!p.earlier?.length && (
               <>
                 <Label>Earlier pushes</Label>
                 <ul className="space-y-1">
-                  {p.earlier?.map((x) => (
+                  {p.earlier.map((x) => (
                     <li key={`${x.service}@${x.revision}`} className="flex items-center gap-2 text-[12px]">
                       <span className="shrink-0 text-soft">{x.service}</span>
                       <span className="shrink-0 font-mono text-[10.5px] text-subtle">{x.revision.replace(/^cs_/, "").slice(0, 10)}</span>
@@ -350,24 +350,6 @@ export function PreviewSheet({
                       </a>
                     </li>
                   ))}
-                  {p.gone
-                    ?.filter((x) => x.startable)
-                    .slice(0, 5)
-                    .map((x) => (
-                      <li key={`gone:${x.service}@${x.revision}`} className="flex items-center gap-2 text-[12px]">
-                        <span className="shrink-0 text-soft">{x.service}</span>
-                        <span className="shrink-0 font-mono text-[10.5px] text-subtle">{x.revision.replace(/^cs_/, "").slice(0, 10)}</span>
-                        <span className="shrink-0 text-[10.5px] text-subtle">not kept</span>
-                        <button
-                          disabled={busy !== null || gone}
-                          onClick={() => run(`start:${x.service}@${x.revision}`, () => previewsApi.startPush(p.id, x.revision, x.service))}
-                          className="ml-auto shrink-0 text-[11px] text-muted hover:text-fg disabled:opacity-40"
-                          title={`Kept again in place of the oldest kept push of ${x.service}, on the preview's data; its link starts it on the next visit`}
-                        >
-                          {busy === `start:${x.service}@${x.revision}` ? <span className="shimmer">Starting…</span> : "Start again"}
-                        </button>
-                      </li>
-                    ))}
                 </ul>
               </>
             )}
@@ -1443,31 +1425,11 @@ function RegressionsAccept({ p }: { p: Preview }) {
   );
 }
 
-/** roll's reviewer's read of the preview's changed pages: its latest review of the change, when
- * that read preview results (fetched again when the head or the visual review moves). */
-function useReviewerRead(p: Preview): PreviewRead | null {
-  const [read, setRead] = useState<PreviewRead | null>(null);
-  const change = p.visual_review?.state === "changed" ? p.change : null;
-  useEffect(() => {
-    if (!change) return setRead(null);
-    let live = true;
-    codeApi.reviews(change).then(
-      (all) => live && setRead(all.filter((r) => r.reviewer.kind === "roll" && !r.dismissed && r.ai?.preview).at(-1)?.ai?.preview ?? null),
-      () => live && setRead(null),
-    );
-    return () => {
-      live = false;
-    };
-  }, [change, p.head, p.visual_review?.pages.length]);
-  return read;
-}
-
 /** What the sheet leads with: what changed against main and what waits on someone, most serious
  * first, each jumping to its section below (Vercel's deployment summary). Says nothing new when
  * there's nothing, once the preview has been compared. */
 function VerdictStrip({ p, onTab }: { p: Preview; onTab: (tab: "Requests" | "Errors") => void }) {
-  const read = useReviewerRead(p);
-  const items = verdict(p, read);
+  const items = verdict(p);
   const jump = (target: VerdictTarget) => {
     const reduce = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     const go = () => document.querySelector(`[data-section="${target}"]`)?.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
@@ -2205,7 +2167,7 @@ function Errors({ preview: p }: { preview: Preview }) {
 
 /** A look at a data branch (Neon's Tables): its tables as the branch's own role sees them, and a
  * table's first rows, read-only, cells as text (the branch's data, masked as the preview's is). */
-/** Restore points (Neon's snapshots): the preview's Postgres, NoSQL, Redis, stream and search data saved now and put back later,
+/** Restore points (Neon's snapshots): the preview's Postgres, NoSQL, Redis and stream data saved now and put back later,
  * after a test run or a demo changed it. Putting one back is the preview's next converge. */
 function RestorePoints({ previewId, busy, run }: { previewId: string; busy: string | null; run: (key: string, fn: () => Promise<Preview>) => Promise<boolean> }) {
   const [points, setPoints] = useState<{ points: RestorePoint[]; max: number } | null>(null);

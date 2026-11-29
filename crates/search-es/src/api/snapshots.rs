@@ -859,18 +859,9 @@ pub async fn put_repository(ctx: &Ctx<'_>) -> EsResult<Reply> {
         return Reply::acknowledged();
     }
     // A repository Elasticsearch wrote is read only: its snapshots list from its own data, and
-    // no test object goes into it. Reading the bucket is the verification's first step, so a
-    // bucket it can't read (a refused token, a client it can't make) fails as the verification
-    // does.
-    match elastic_repository(ctx, &registered_name).await {
-        Ok(true) => return Reply::acknowledged(),
-        Ok(false) => {}
-        Err(e) => {
-            return Err(match &registered {
-                Some((n, r)) if e.kind != "repository_verification_exception" => s3::unreachable(n, &s3::prefix(r), e),
-                _ => e,
-            });
-        }
+    // no test object goes into it.
+    if elastic_repository(ctx, &registered_name).await? {
+        return Reply::acknowledged();
     }
     // The snapshots already in the bucket show from now on.
     if let Some((name, repo)) = registered {

@@ -46,8 +46,7 @@ const earlyKey = (path: string) => `${ROLL_API}${path}|${JSON.stringify(apiHeade
 /** Start the reads a project's secrets page makes first (its route's `loader`: on hover, and as its navigation starts). */
 export function prefetchSecrets(project: string) {
   const P = `/v1/secrets/projects/${enc(project)}`;
-  // Not instant: the secrets page doesn't poll, so a remembered answer would stay on screen.
-  for (const path of [P, `${P}/required`, `${P}/health`]) startEarly(earlyKey(path), () => send("GET", path, undefined, true), false);
+  for (const path of [P, `${P}/required`, `${P}/health`]) startEarly(earlyKey(path), () => send("GET", path, undefined, true));
 }
 
 // `quiet`: started early, so it never asks for sign-in itself.

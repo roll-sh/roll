@@ -153,12 +153,6 @@ pub trait LinkProvider: Send + Sync {
         let _ = r#ref;
         None
     }
-    /// Another of the project's records `ref` acts through, as (kind, ref): a Cognito rotator's AWS
-    /// role. `Secrets::provider_for` asks that one's maker too.
-    fn through(&self, r#ref: &str) -> Option<(String, String)> {
-        let _ = r#ref;
-        None
-    }
     /// The current value of a `live` field.
     fn read(&self, r#ref: &str, field: &str, link: &Link) -> Result<Value>;
     /// A new credential for a `managed` or `dynamic` field's credential, labelled `label` in

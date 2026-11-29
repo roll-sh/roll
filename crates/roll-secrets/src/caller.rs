@@ -255,9 +255,6 @@ impl Secrets {
         {
             return Err(Error::Link(format!("{kind} {ref} was registered by {by}, who may no longer manage project {project}: an admin of it registers it again", ref = r#ref)));
         }
-        if let Some((kind, r)) = p.through(r#ref) {
-            self.provider_for(&kind, &r)?;
-        }
         Ok(p)
     }
 

@@ -1,4 +1,3 @@
-import type { PreviewRead } from "./code-api";
 import { checkSummary, endpointSlower, type Preview } from "./previews-api";
 
 /** A section of the preview's sheet a verdict item jumps to. */
@@ -15,20 +14,9 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
 
 /** What a preview's sheet leads with (Vercel's deployment summary, Chromatic's build status):
  * what changed against main and what waits on someone, most serious first, each pointing at its
- * section. Empty when nothing is new. Built from the preview's record, led by roll's reviewer's
- * read of its changed pages (`read`, the change's latest roll review's) when it's about this head:
- * advice, so it never says a page is accepted. */
-export function verdict(p: Preview, read?: PreviewRead | null): VerdictItem[] {
+ * section. Empty when nothing is new. Built only from the preview's record. */
+export function verdict(p: Preview): VerdictItem[] {
   const out: VerdictItem[] = [];
-  if (read && read.head === p.head && p.visual_review?.state === "changed") {
-    const total = read.explained.length + read.unexplained.length + read.unjudged.length;
-    const missing = read.unexplained.length;
-    out.push({
-      target: "visual",
-      text: `roll's reviewer: the diff explains ${read.explained.length} of ${plural(total, "changed page")}${missing ? `; ${missing} it doesn't` : ""}`,
-      tone: missing ? "attention" : "note",
-    });
-  }
   const served = p.served_secrets?.length ?? 0;
   if (served) out.push({ target: "secrets", text: `${plural(served, "secret value")} in what it serves`, tone: "danger" });
   const failed = p.services.filter((s) => s.state === "failed").length;

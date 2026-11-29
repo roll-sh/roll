@@ -28,10 +28,6 @@ describe("verdict", () => {
       ["routes", "1 route slower than main", "note"],
       ["visual", "1 page moves by itself", "note"],
     ]);
-    // roll's reviewer's read leads, only for this head.
-    const read = { head: "h", explained: [{ page: "/", why: "a" }], unexplained: [{ page: "/p", why: "b" }], unjudged: [] };
-    expect(verdict({ ...p, head: "h" }, read)[0]).toEqual({ target: "visual", text: "roll's reviewer: the diff explains 1 of 2 changed pages; 1 it doesn't", tone: "attention" });
-    expect(verdict({ ...p, head: "older" }, read)[0].target).toBe("services");
   });
 
 });

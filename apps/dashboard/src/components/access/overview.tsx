@@ -91,7 +91,7 @@ export function AccessOverview() {
         )}
         {activity && activity.calls > 0 && <AgentActivity activity={activity} />}
         {alerts && alerts.length > 0 && <Alerts list={alerts} />}
-        {grants === null ? !error && <Connecting /> : <Grants grants={grants.filter((g) => !machineGrants.has(g.id))} refresh={refresh} />}
+        {grants === null && !error ? <Connecting /> : <Grants grants={(grants ?? []).filter((g) => !machineGrants.has(g.id))} refresh={refresh} />}
         {machines && (
           <MachineClients
             clients={machines}

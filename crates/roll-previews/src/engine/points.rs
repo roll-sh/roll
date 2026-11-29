@@ -3,12 +3,11 @@
 //! copy-on-write branch of each of the preview's branches whose product can put one back
 //! ([`crate::ports::Brancher::restores`]: Postgres, whose branch keeps its endpoint,
 //! `DATABASE_URL` and role; NoSQL and Redis, put back from their own history; streams, branched
-//! again from the point; search, reset in place from the point's copy, its credentials kept). Putting one back is a converge step, as a reset is: the services
+//! again from the point). Putting one back is a converge step, as a reset is: the services
 //! sleep meanwhile, the seed doesn't run again (the point holds what it made), and a point
 //! masked by other rules than the resource's now is never put back (changed rules delete them).
 
 use super::Engine;
-use crate::ports::PutBack;
 use crate::store::{PointData, RestorePoint};
 use crate::{Desired, Error, Preview, Result, ResourceState, State, branch_name};
 
@@ -60,7 +59,7 @@ impl Engine {
             self.store.add_point_data(id, label, by, at, &d)?;
         }
         let saved = self.store.restore_points(id)?.into_iter().find(|p| p.id == point);
-        let Some(saved) = saved else { return Err(Error::Conflict("nothing to save: restore points hold Postgres, NoSQL, Redis, stream and search branches, and this preview has none ready".into())) };
+        let Some(saved) = saved else { return Err(Error::Conflict("nothing to save: restore points hold Postgres, NoSQL, Redis and stream branches, and this preview has none ready".into())) };
         self.store.log(id, &format!("{by} saved restore point {point}{} ({})", if label.is_empty() { String::new() } else { format!(" \"{label}\"") }, saved.data.join(", ")))?;
         Ok(saved)
     }
@@ -148,26 +147,14 @@ impl Engine {
         }
         self.store.set_resource(&r.id, res.kind, &res.parent, |x| x.state = ResourceState::Resetting)?;
         let back = b.restore(&res.parent, branch, res.kept.as_deref(), &p.r#ref, name, res.mode).await.map_err(|e| anyhow::anyhow!("putting {key} back to restore point {}: {e:#}", p.point))?;
-        let (back, later) = match back {
-            Some(PutBack::Done(back)) => (back, false),
-            Some(PutBack::Later(back)) => (back, true),
-            // Final: the branch is as it was, and serves again.
-            Some(PutBack::Not(why)) => {
-                self.store.set_resource(&r.id, res.kind, &res.parent, |x| x.state = ResourceState::Ready)?;
-                let said = format!("{key}: restore point {} wasn't put back: {why}", p.point);
-                self.store.log(&r.id, &said)?;
-                return Ok(Some(said));
-            }
-            None => anyhow::bail!("{key} can't be put back to a restore point"),
-        };
+        let Some(back) = back else { anyhow::bail!("{key} can't be put back to a restore point") };
         self.store.set_resource(&r.id, res.kind, &res.parent, |x| {
             x.r#ref = Some(back.r#ref.clone());
             x.kept = back.kept.clone();
             x.state = ResourceState::Ready;
             x.error = None;
         })?;
-        let when = if later { " (it applies when the services start)" } else { "" };
-        self.store.log(&r.id, &format!("put {key} back as restore point {} left it{when}", p.point))?;
+        self.store.log(&r.id, &format!("put {key} back as restore point {} left it", p.point))?;
         Ok(None)
     }
 }

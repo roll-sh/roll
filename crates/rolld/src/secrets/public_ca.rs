@@ -5,10 +5,7 @@
 //! literal-host check), no redirects, no proxy, a timeout and a bounded read. Route 53 is always its
 //! fixed public endpoint, through `PublicOnly` with no redirects. An RFC 2136 server is the
 //! tenant's: its name is resolved through `PublicOnly` (a literal checked as a URL's is) once per
-//! check or order, and that address dialled, all of it within one budget
-//! (`roll_dns_update::CHECK_BUDGET`, `ORDER_BUDGET`), so a slow server fails its own check or
-//! order and never holds the request thread or the node's certificate job for long. An order's
-//! values are waited on at each of the zone's nameservers, resolved the same way. A deployment that allows private addresses
+//! check or order, and that address dialled. A deployment that allows private addresses
 //! (`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE`, local development) reaches them, and
 //! `ROLL_SECRETS_ACME_CA_FILE` adds a root for a test CA's own HTTPS (Pebble's).
 
@@ -67,15 +64,38 @@ impl RollPublicCa {
         Ok(Guarded { http: b.build().map_err(|e| e.to_string())?, allow_private: self.allow_private })
     }
 
-    /// `budget`: how long an RFC 2136 client's work may take in all.
-    async fn solver(&self, dns: &DnsCredential, budget: Duration) -> Result<Dns, String> {
+    /// An RFC 2136 server (`host:port`, as roll secrets keeps it) at an address the guard allows.
+    async fn dns_server(&self, server: &str) -> Result<SocketAddr, String> {
+        let u = url::Url::parse(&format!("http://{server}/")).map_err(|_| format!("{server} isn't a host and port"))?;
+        let (Some(host), Some(port)) = (u.host_str(), u.port_or_known_default()) else { return Err(format!("{server} isn't a host and port")) };
+        if !self.allow_private && roll_net::literal_private_host(&u) {
+            return Err(format!("{host} is a private address"));
+        }
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+            return Ok(SocketAddr::new(ip, port));
+        }
+        let resolved = async {
+            let addrs: Vec<SocketAddr> = if self.allow_private {
+                tokio::net::lookup_host((host, port)).await.map_err(|e| e.to_string())?.collect()
+            } else {
+                use reqwest::dns::Resolve;
+                let n: reqwest::dns::Name = host.parse().map_err(|_| format!("{host} isn't a name"))?;
+                roll_net::PublicOnly.resolve(n).await.map_err(|e| e.to_string())?.collect()
+            };
+            addrs.into_iter().next().ok_or_else(|| format!("{host} has no address"))
+        };
+        let mut addr = tokio::time::timeout(Duration::from_secs(10), resolved).await.map_err(|_| format!("resolving {host} timed out"))??;
+        addr.set_port(port);
+        Ok(addr)
+    }
+
+    async fn solver(&self, dns: &DnsCredential) -> Result<Dns, String> {
         match dns {
             DnsCredential::Rfc2136 { target, secret } => {
                 let key = roll_secrets::public_certs::tsig_secret(secret.expose()).ok_or("the TSIG secret isn't base64")?;
-                let addr = dns_addrs(&target.server, self.allow_private).await.map_err(|e| format!("RFC 2136: {e}"))?[0];
-                let allow_private = self.allow_private;
-                let nameservers: roll_dns_update::Resolve = Arc::new(move |host: String| Box::pin(async move { dns_addrs(&format!("{}:53", host.trim_end_matches('.')), allow_private).await.map_err(anyhow::Error::msg) }));
-                Rfc2136::new(addr, &target.zone, &target.key_name, &target.algorithm, &key).map(|r| Dns::Rfc2136(Arc::new(r.with_budget(budget).with_nameservers(nameservers)))).map_err(|e| format!("{e:#}"))
+                let addr = self.dns_server(&target.server).await.map_err(|e| format!("RFC 2136: {e}"))?;
+                Rfc2136::new(addr, &target.zone, &target.key_name, &target.algorithm, &key).map(|r| Dns::Rfc2136(Arc::new(r))).map_err(|e| format!("{e:#}"))
             }
             DnsCredential::Cloudflare(token) => Cloudflare::new(token.expose(), &self.cloudflare_api).map(|c| Dns::Cloudflare(Arc::new(c))).map_err(|e| e.to_string()),
             DnsCredential::Route53 { access_key_id, secret_access_key, session_token } => {
@@ -122,7 +142,7 @@ impl RollPublicCa {
                 (account, Some(Value::new(serde_json::to_string(&creds).map_err(|e| e.to_string())?)))
             }
         };
-        let solver = Solver::Dns01(self.solver(o.dns, roll_dns_update::ORDER_BUDGET).await?.provider());
+        let solver = Solver::Dns01(self.solver(o.dns).await?.provider());
         let cert = roll_edge::acme::order(&account, &solver, o.names, self.timing).await.map_err(|e| format!("{e:#}"))?;
         Ok(Ordered { chain: Value::new(cert.chain), private_key: Value::new(cert.key), account: created })
     }
@@ -142,38 +162,6 @@ impl RollPublicCa {
             Err(e) => Err(problem(e)),
         }
     }
-}
-
-/// A DNS server (`host:port`: an RFC 2136 server as roll secrets keeps it, or a zone's
-/// nameserver) at the addresses the guard allows, at least one.
-async fn dns_addrs(server: &str, allow_private: bool) -> Result<Vec<SocketAddr>, String> {
-    let u = url::Url::parse(&format!("http://{server}/")).map_err(|_| format!("{server} isn't a host and port"))?;
-    let (Some(host), Some(port)) = (u.host_str(), u.port_or_known_default()) else { return Err(format!("{server} isn't a host and port")) };
-    if !allow_private && roll_net::literal_private_host(&u) {
-        return Err(format!("{host} is a private address"));
-    }
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-    let resolved = async {
-        let addrs: Vec<SocketAddr> = if allow_private {
-            tokio::net::lookup_host((host, port)).await.map_err(|e| e.to_string())?.collect()
-        } else {
-            use reqwest::dns::Resolve;
-            let n: reqwest::dns::Name = host.parse().map_err(|_| format!("{host} isn't a name"))?;
-            roll_net::PublicOnly.resolve(n).await.map_err(|e| e.to_string())?.collect()
-        };
-        Ok::<_, String>(addrs)
-    };
-    let mut addrs = tokio::time::timeout(Duration::from_secs(10), resolved).await.map_err(|_| format!("resolving {host} timed out"))??;
-    if addrs.is_empty() {
-        return Err(format!("{host} has no address"));
-    }
-    for a in &mut addrs {
-        a.set_port(port);
-    }
-    Ok(addrs)
 }
 
 /// A DNS provider's client, for one check or order.
@@ -218,7 +206,7 @@ impl PublicCa for RollPublicCa {
 
     fn check(&self, dns: &DnsCredential, names: &[String]) -> Result<(), String> {
         Self::block(async {
-            let dns = self.solver(dns, roll_dns_update::CHECK_BUDGET).await?;
+            let dns = self.solver(dns).await?;
             let records: Vec<String> = names.iter().map(|n| format!("_acme-challenge.{}", n.trim_start_matches("*."))).collect();
             if let Dns::Rfc2136(r) = &dns {
                 // The zone's authority, and a probe value written and removed at each name.
@@ -243,7 +231,7 @@ impl PublicCa for RollPublicCa {
             return Ok(vec![zone; records.len()]);
         }
         Self::block(async {
-            let dns = self.solver(dns, roll_dns_update::CHECK_BUDGET).await?;
+            let dns = self.solver(dns).await?;
             let mut out = Vec::with_capacity(records.len());
             for record in records {
                 let zone = match &dns {

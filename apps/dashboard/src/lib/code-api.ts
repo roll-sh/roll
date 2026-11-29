@@ -873,17 +873,6 @@ export interface ReviewAi {
     dropped: { invalid: number; duplicates: number; unverified: number; low_confidence: number };
     skipped_files: SkippedFile[] | number;
   };
-  /** Which of the change's preview's changed pages the diff explains, when it read preview results (advice; a person still reviews them). */
-  preview?: PreviewRead | null;
-}
-
-/** roll's reviewer's read of a preview at `head` (a changeset's hex, as the preview's `head`). The first page is `/`. */
-export interface PreviewRead {
-  head: string;
-  explained: { page: string; why: string }[];
-  unexplained: { page: string; why: string }[];
-  /** Changed pages it didn't judge (past the 40 it's shown, or nothing said). */
-  unjudged: string[];
 }
 
 export interface ReviewerSettings {

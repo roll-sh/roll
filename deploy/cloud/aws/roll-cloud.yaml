@@ -652,13 +652,8 @@ Resources:
           # Not isolated work: a failing check is customer code failing.
           group: [{ prefix: "service:" }]
           lastStatus: [STOPPED]
-          # Not a placement that lost its resources ("TaskFailedToStart: RESOURCE:CPU" when ECS
-          # rebalances zones while instances come and go): no node ran, none crashed. A pull or
-          # start error still counts.
           $or:
-            - stopCode: [EssentialContainerExited]
-            - stopCode: [TaskFailedToStart]
-              stoppedReason: [{ anything-but: { prefix: "TaskFailedToStart: RESOURCE:" } }]
+            - stopCode: [EssentialContainerExited, TaskFailedToStart]
             - stoppedReason: [{ prefix: Task failed container health checks }]
       Targets:
         - { Id: logs, Arn: !GetAtt TaskEventLogs.Arn }

@@ -213,21 +213,6 @@ struct FakeKeyVendors {
     salesforce: Mutex<FakeSalesforce>,
     prisma: Mutex<FakePrisma>,
     paddle: Mutex<FakePaddle>,
-    cognito: Mutex<FakeCognito>,
-}
-
-/// Cognito's app client `rollfakeclient1` in pool `eu-west-1_RollFake1`: its secrets' ids (two at
-/// most, never none), each value `fake-cognito-secret-<n>`, and how many were made. It starts with
-/// the client's own first secret, `rollfakeclient1--0`.
-struct FakeCognito {
-    secrets: Vec<String>,
-    made: u32,
-}
-
-impl Default for FakeCognito {
-    fn default() -> Self {
-        FakeCognito { secrets: vec!["rollfakeclient1--0".into()], made: 0 }
-    }
 }
 
 /// A Prisma Cloud tenant on `api2.eu.prismacloud.io`: its access keys by id as (secret, service
@@ -288,7 +273,6 @@ const SONARCLOUD_TOKENS: &str = "https://sonarcloud.io/api/user_tokens/";
 const JENKINS: &str = "https://jenkins.example.com/";
 const JENKINS_TOKENS: &str = "user/roll-bot/descriptorByName/jenkins.security.ApiTokenProperty/";
 const SALESFORCE: &str = "https://acme-rollfake.my.salesforce.com/services/";
-const COGNITO: &str = "https://cognito-idp.eu-west-1.amazonaws.com/";
 
 /// A form body as JSON: `{name: value}`.
 fn form_json(b: &str) -> Value {
@@ -322,52 +306,6 @@ fn cloudflare_policies(named: bool) -> Value {
 }
 
 impl FakeKeyVendors {
-    /// Cognito's JSON API, each call SigV4-signed (checked by s3-proto's verifier) with a session
-    /// [`FakeSts`] gave: ASIA<n>, secret-<n>, token-<n>.
-    fn cognito(&self, method: &str, headers: &[(&str, &Secret)], body: Option<(&str, &Secret)>) -> (u16, Value) {
-        use sha2::Digest;
-        let error = |code: &str| (400, json!({ "__type": format!("com.amazonaws.cognito#{code}"), "message": "fake" }));
-        let (content_type, body) = body.map(|(t, b)| (t, b.expose().to_string())).unwrap_or_default();
-        let mut hs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.expose())).collect();
-        hs.extend([("host", "cognito-idp.eu-west-1.amazonaws.com"), ("content-type", content_type)]);
-        let req = s3_proto::sigv4::Request { method, path: "/", query: "", headers: &hs };
-        let hash: String = sha2::Sha256::digest(body.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-        let n = hs.iter().find(|(k, _)| *k == "authorization").and_then(|(_, a)| a.split("Credential=ASIA").nth(1)).and_then(|r| r.split('/').next()).unwrap_or_default().to_string();
-        let signed = s3_proto::sigv4::authenticate_service(&req, chrono::Utc::now().timestamp(), "cognito-idp", &hash, |ak| (ak == format!("ASIA{n}")).then(|| format!("secret-{n}")));
-        let token = hs.iter().find(|(k, _)| *k == "x-amz-security-token").map(|(_, t)| *t);
-        if !matches!(signed, Ok(Some(_))) || token != Some(format!("token-{n}").as_str()) || content_type != "application/x-amz-json-1.1" {
-            return (400, json!({ "__type": "UnrecognizedClientException" }));
-        }
-        let asked: Value = serde_json::from_str(&body).unwrap();
-        if (&asked["UserPoolId"], &asked["ClientId"]) != (&json!("eu-west-1_RollFake1"), &json!("rollfakeclient1")) {
-            return error("ResourceNotFoundException");
-        }
-        let target = hs.iter().find(|(k, _)| *k == "x-amz-target").map(|(_, t)| *t).unwrap_or_default();
-        let mut c = self.cognito.lock().unwrap();
-        match target.strip_prefix("AWSCognitoIdentityProviderService.").unwrap_or_default() {
-            "ListUserPoolClientSecrets" => (200, json!({ "ClientSecrets": c.secrets.iter().map(|id| json!({ "ClientSecretId": id, "ClientSecretCreateDate": 1 })).collect::<Vec<_>>() })),
-            "AddUserPoolClientSecret" if c.secrets.len() >= 2 => error("LimitExceededException"),
-            "AddUserPoolClientSecret" => {
-                c.made += 1;
-                let id = format!("rollfakeclient1--{}", c.made);
-                c.secrets.push(id.clone());
-                (200, json!({ "ClientSecretDescriptor": { "ClientSecretId": id, "ClientSecretValue": format!("fake-cognito-secret-{}", c.made), "ClientSecretCreateDate": 1 } }))
-            }
-            "DeleteUserPoolClientSecret" => {
-                let id = asked["ClientSecretId"].as_str().unwrap_or_default();
-                if !c.secrets.iter().any(|s| s == id) {
-                    error("ResourceNotFoundException")
-                } else if c.secrets.len() == 1 {
-                    error("InvalidParameterException")
-                } else {
-                    c.secrets.retain(|s| s != id);
-                    (200, Value::Null)
-                }
-            }
-            _ => error("UnknownOperationException"),
-        }
-    }
-
     /// Prisma Cloud's login (an access key's pair for a session) and its access keys, each call
     /// signed in with a session.
     fn prisma(&self, method: &str, rest: &str, auth: &str, body: Value) -> (u16, Value) {
@@ -551,9 +489,6 @@ impl FakeKeyVendors {
         }
         if let Some(rest) = url.strip_prefix(PADDLE) {
             return Some(self.paddle(method, rest, &header("authorization"), body.map(|(_, b)| serde_json::from_str(b.expose()).unwrap()).unwrap_or(Value::Null)));
-        }
-        if url == COGNITO {
-            return Some(self.cognito(method, headers, body));
         }
         let (vendor, rest, authorized) = if let Some(rest) = url.strip_prefix(GITLAB_TOKENS) {
             self.gitlab_admins.lock().unwrap().push(header("private-token"));
@@ -6461,74 +6396,6 @@ async fn an_iam_users_access_keys_take_turns() {
     assert_eq!(api.call(Method::DELETE, &format!("/aws-users/{}", user["id"].as_str().unwrap()), None).await.0, StatusCode::CONFLICT);
 }
 
-/// A Cognito app client's secrets take turns as an IAM user's keys do, through the project's AWS
-/// role (no credential stored), each session narrowed to the three client secret actions on the
-/// one pool: a scheduled rotation adds the second secret and deletes the old one after the grace
-/// period; a leak's deletes it at once.
-#[tokio::test]
-async fn a_cognito_app_clients_secrets_rotate_through_the_projects_aws_role() {
-    let api = Api::new().await;
-    *api.sts.pinned.lock().unwrap() = Some(format!("roll-secrets:{}", api.project));
-    let role = api.ok(Method::POST, "/aws-roles", Some(json!({ "name": "cognito", "role_arn": "arn:aws:iam::123456789012:role/roll" }))).await;
-    let target = json!({ "region": "eu-west-1", "user_pool_id": "eu-west-1_RollFake1", "client_id": "rollfakeclient1", "aws_role": role["id"] });
-    let add = |credential: Option<&str>| {
-        let mut b = json!({ "name": "web", "vendor": "cognito", "target": target });
-        if let Some(c) = credential {
-            b["credential"] = json!(c);
-        }
-        api.call(Method::POST, "/saas", Some(b))
-    };
-    assert_eq!(add(Some("fake-stored-key")).await.0, StatusCode::BAD_REQUEST, "no credential: the role signs in");
-    let (status, r) = add(None).await;
-    assert_eq!(status, StatusCode::CREATED, "{r}");
-    let id = r["id"].as_str().unwrap().to_string();
-    // Every session is the rotator's own, and can only touch the pool's client secrets.
-    let policy = json!({ "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Action": ["cognito-idp:ListUserPoolClientSecrets", "cognito-idp:AddUserPoolClientSecret", "cognito-idp:DeleteUserPoolClientSecret"], "Resource": "arn:aws:cognito-idp:eu-west-1:123456789012:userpool/eu-west-1_RollFake1" }] });
-    let last = || {
-        let (name, p) = api.sts.last.lock().unwrap().clone().unwrap();
-        (name, serde_json::from_str::<Value>(&p.unwrap()).unwrap())
-    };
-    assert_eq!(last(), (format!("roll-cognito-{id}"), policy.clone()));
-
-    let link = |field: &str| json!({ "kind": "saas", "ref": id, "field": field, "mode": "managed", "options": { "rotate_days": 30 } });
-    api.ok(Method::POST, "/environments/production/changes", Some(json!({ "ops": [{ "op": "set", "key": "COGNITO_CLIENT_SECRET", "link": link("secret") }, { "op": "set", "key": "COGNITO_CLIENT_ID", "link": link("id") }] }))).await;
-    let values = || async {
-        let v = api.values("production", "/").await;
-        (v["values"]["COGNITO_CLIENT_SECRET"].as_str().unwrap().to_string(), v["values"]["COGNITO_CLIENT_ID"].as_str().unwrap().to_string())
-    };
-    let secrets = || api.sent.10.cognito.lock().unwrap().secrets.clone();
-    assert_eq!(values().await, ("fake-cognito-secret-1".to_string(), "rollfakeclient1".to_string()));
-    assert_eq!(secrets(), ["rollfakeclient1--0", "rollfakeclient1--1"]);
-    // Both slots are taken: a rotation is refused, and nothing is deleted to make room.
-    assert_eq!(api.call(Method::POST, "/environments/production/secrets/COGNITO_CLIENT_SECRET/rotate", None).await.0, StatusCode::CONFLICT);
-    // The client's own first secret retired by its owner, the rotation comes due.
-    api.sent.10.cognito.lock().unwrap().secrets.remove(0);
-    let p = api.project.clone();
-    api.db
-        .write(move |c| {
-            let state: String = c.query_row("SELECT link_state FROM secrets WHERE project_id = ? AND key = 'COGNITO_CLIENT_SECRET'", [p.as_str()], |r| r.get(0))?;
-            let mut state: Value = serde_json::from_str(&state).unwrap();
-            state["issued_at"] = json!(0);
-            c.execute("UPDATE secrets SET link_state = ? WHERE project_id = ? AND key = 'COGNITO_CLIENT_SECRET'", [state.to_string().as_str(), p.as_str()])
-        })
-        .unwrap();
-    let s = api.secrets.clone();
-    tokio::task::spawn_blocking(move || s.sweep().unwrap()).await.unwrap();
-    assert_eq!(values().await.0, "fake-cognito-secret-2");
-    assert_eq!(secrets(), ["rollfakeclient1--1", "rollfakeclient1--2"], "the old secret works through its grace");
-    end_grace(&api).await;
-    assert_eq!(secrets(), ["rollfakeclient1--2"]);
-    assert_eq!(last(), (format!("roll-cognito-{id}"), policy));
-
-    // A leak rotates at once and deletes the leaked secret with no grace.
-    api.ok(Method::PATCH, "", Some(json!({ "leaks": { "rotate": "managed" } }))).await;
-    assert_eq!(leak_in_code(&api, "fake-cognito-secret-2").await, [("COGNITO_CLIENT_SECRET".to_string(), false)]);
-    assert_eq!(values().await.0, "fake-cognito-secret-3");
-    assert_eq!(secrets(), ["rollfakeclient1--3"]);
-    assert!(!api.ok(Method::GET, "/audit", None).await.to_string().contains("fake-cognito-secret"), "never a value");
-    assert_eq!(api.call(Method::DELETE, &format!("/aws-roles/{}", role["id"].as_str().unwrap()), None).await.0, StatusCode::CONFLICT, "the role is in use");
-}
-
 #[tokio::test]
 async fn a_workload_logs_in_with_its_oidc_token_for_a_short_lived_scoped_token() {
     let api = Api::new().await;
@@ -9373,8 +9240,6 @@ struct FakeCa {
     txt: Mutex<BTreeMap<(String, String), Vec<String>>>,
     /// The next Route 53 order in this zone waits ([`Pause`]).
     pause: Mutex<Option<Pause>>,
-    /// RFC 2136: the zone's nameservers' addresses, by name ([`FakeDns`]'s NS set).
-    nameservers: Mutex<BTreeMap<String, std::net::SocketAddr>>,
 }
 
 impl FakeCa {
@@ -9384,7 +9249,7 @@ impl FakeCa {
         root.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         root.distinguished_name.push(rcgen::DnType::CommonName, "roll fake public root");
         let root_pem = root.self_signed(&root_key).unwrap().pem();
-        FakeCa { root, root_key, root_pem, orders: Mutex::default(), dns: Mutex::default(), revoked: Mutex::default(), txt: Mutex::default(), pause: Mutex::default(), nameservers: Mutex::default() }
+        FakeCa { root, root_key, root_pem, orders: Mutex::default(), dns: Mutex::default(), revoked: Mutex::default(), txt: Mutex::default(), pause: Mutex::default() }
     }
 
     /// The credential, as the fake provider takes it: what it was, or its refusal.
@@ -9419,7 +9284,7 @@ impl roll_secrets::public_certs::PublicCa for FakeCa {
     }
 
     fn check(&self, dns: &roll_secrets::public_certs::DnsCredential, names: &[String]) -> Result<(), String> {
-        if let Some(client) = rfc2136(dns, &self.nameservers) {
+        if let Some(client) = rfc2136(dns) {
             let records: Vec<String> = names.iter().map(|n| format!("_acme-challenge.{}", n.trim_start_matches("*."))).collect();
             tokio::runtime::Handle::current().block_on(client.check(&records)).map_err(|e| format!("{e:#}"))?;
         }
@@ -9448,7 +9313,7 @@ impl roll_secrets::public_certs::PublicCa for FakeCa {
         self.signed_in(o.dns).expect("the registration's DNS credential");
         // RFC 2136 as roll_edge::acme::order writes it: every value added and served, the CA
         // looks, every value removed again.
-        if let Some(dns) = rfc2136(o.dns, &self.nameservers) {
+        if let Some(dns) = rfc2136(o.dns) {
             let records: std::collections::BTreeSet<String> = o.names.iter().map(|n| format!("_acme-challenge.{}", n.trim_start_matches("*."))).collect();
             let seen = tokio::runtime::Handle::current().block_on(async {
                 for r in &records {
@@ -9518,22 +9383,12 @@ impl roll_secrets::public_certs::PublicCa for FakeCa {
     }
 }
 
-/// The real RFC 2136 client for an RFC 2136 credential, pointed at the server it names, within a
-/// budget small for tests, and waiting for the `nameservers` (none: the server only).
-fn rfc2136(dns: &roll_secrets::public_certs::DnsCredential, nameservers: &Mutex<BTreeMap<String, std::net::SocketAddr>>) -> Option<roll_dns_update::Rfc2136> {
+/// The real RFC 2136 client for an RFC 2136 credential, pointed at the server it names.
+fn rfc2136(dns: &roll_secrets::public_certs::DnsCredential) -> Option<roll_dns_update::Rfc2136> {
     let roll_secrets::public_certs::DnsCredential::Rfc2136 { target, secret } = dns else { return None };
     let key = roll_secrets::public_certs::tsig_secret(secret.expose()).expect("a checked secret");
     let client = roll_dns_update::Rfc2136::new(target.server.parse().unwrap(), &target.zone, &target.key_name, &target.algorithm, &key).unwrap();
-    let client = client.with_poll(std::time::Duration::from_millis(10)).with_budget(std::time::Duration::from_secs(2));
-    let ns = nameservers.lock().unwrap().clone();
-    if ns.is_empty() {
-        return Some(client);
-    }
-    let resolve: roll_dns_update::Resolve = Arc::new(move |host: String| {
-        let addr = ns.get(host.trim_end_matches('.')).copied();
-        Box::pin(async move { addr.map(|a| vec![a]).ok_or_else(|| anyhow::anyhow!("no address")) })
-    });
-    Some(client.with_nameservers(resolve))
+    Some(client.with_poll(std::time::Duration::from_millis(10), std::time::Duration::from_secs(5)))
 }
 
 /// The TSIG key [`FakeDns`] takes (`roll-acme`, hmac-sha256).
@@ -9542,34 +9397,18 @@ const FAKE_TSIG_KEY: &[u8] = b"roll-fake-tsig-key-for-tests-only";
 /// A primary DNS server for `roll-fake.test` taking RFC 2136 updates signed with
 /// [`FAKE_TSIG_KEY`]: every message's MAC is verified and every answer signed; a message signed
 /// with another key is answered NOTAUTH with an unsigned BADSIG (RFC 8945 §5.3.2). It keeps the
-/// zone's TXT values and each update it took (`add NAME VALUE`, `remove NAME VALUE`). Its NS set
-/// is `ns1.roll-fake.test` and `ns2.roll-fake.test` ([`FakeDns::secondary`]). `stall`: it reads
-/// each message and never answers.
+/// zone's TXT values and each update it took (`add NAME VALUE`, `remove NAME VALUE`).
 #[derive(Clone, Default)]
 struct FakeDns {
     txt: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
     updates: Arc<Mutex<Vec<String>>>,
-    stall: Arc<std::sync::atomic::AtomicBool>,
-    /// A secondary: how many more TXT queries it answers with nothing (its transfer behind).
-    lag: Option<Arc<std::sync::atomic::AtomicUsize>>,
-    /// TXT queries a secondary was asked.
-    asked: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl FakeDns {
     async fn serve() -> (FakeDns, String) {
-        Self::listen(FakeDns::default()).await
-    }
-
-    /// A secondary of this server: it serves the zone's TXT values unsigned, as a public
-    /// nameserver does, but only from its `late + 1`-th query on.
-    async fn secondary(&self, late: usize) -> (FakeDns, String) {
-        Self::listen(FakeDns { txt: self.txt.clone(), lag: Some(Arc::new(late.into())), ..FakeDns::default() }).await
-    }
-
-    async fn listen(dns: FakeDns) -> (FakeDns, String) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
+        let dns = FakeDns::default();
         let served = dns.clone();
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
@@ -9582,7 +9421,7 @@ impl FakeDns {
 
     async fn answer(&self, mut tcp: tokio::net::TcpStream) -> std::io::Result<()> {
         use hickory_proto::op::{Message, OpCode, ResponseCode};
-        use hickory_proto::rr::rdata::{NS, SOA, TXT, tsig::TsigAlgorithm};
+        use hickory_proto::rr::rdata::{SOA, TXT, tsig::TsigAlgorithm};
         use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, TSigResponseContext, TSigner};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut len = [0u8; 2];
@@ -9590,25 +9429,6 @@ impl FakeDns {
         let mut req = vec![0u8; u16::from_be_bytes(len) as usize];
         tcp.read_exact(&mut req).await?;
         let msg = Message::from_vec(&req).unwrap();
-        if self.stall.load(std::sync::atomic::Ordering::SeqCst) {
-            return std::future::pending().await;
-        }
-        if let Some(lag) = &self.lag {
-            use std::sync::atomic::Ordering::SeqCst;
-            self.asked.fetch_add(1, SeqCst);
-            let mut resp = Message::response(msg.metadata.id, msg.metadata.op_code);
-            resp.add_queries(msg.queries.clone());
-            resp.metadata.authoritative = true;
-            let behind = lag.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok();
-            if let Some(q) = msg.queries.first().filter(|_| !behind) {
-                let n = q.name().to_string().trim_end_matches('.').to_ascii_lowercase();
-                for v in self.txt.lock().unwrap().get(&n).into_iter().flatten() {
-                    resp.add_answer(Record::from_rdata(q.name().clone(), 60, RData::TXT(TXT::new(vec![v.clone()]))));
-                }
-            }
-            let out = resp.to_vec().unwrap();
-            return tcp.write_all(&[&(out.len() as u16).to_be_bytes()[..], &out].concat()).await;
-        }
         let signer = TSigner::new(FAKE_TSIG_KEY.to_vec(), TsigAlgorithm::HmacSha256, Name::from_ascii("roll-acme.").unwrap(), 300).unwrap();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let id = msg.metadata.id;
@@ -9644,11 +9464,6 @@ impl FakeDns {
                         RecordType::SOA => {
                             let soa = SOA::new(Name::from_ascii("ns1.roll-fake.test.").unwrap(), Name::from_ascii("admin.roll-fake.test.").unwrap(), 1, 3600, 600, 86400, 60);
                             resp.add_answer(Record::from_rdata(zone, 60, RData::SOA(soa)));
-                        }
-                        RecordType::NS => {
-                            for ns in ["ns1.roll-fake.test.", "ns2.roll-fake.test."] {
-                                resp.add_answer(Record::from_rdata(zone.clone(), 60, RData::NS(NS(Name::from_ascii(ns).unwrap()))));
-                            }
                         }
                         _ => {
                             let n = q.name().to_string().trim_end_matches('.').to_ascii_lowercase();
@@ -9860,10 +9675,8 @@ async fn route53_proves_public_certificates_as_the_projects_aws_role_or_an_acces
 
 /// RFC 2136 (BIND, Knot, PowerDNS) proves a public certificate's names with a TSIG key on the
 /// tenant's own server: the key is checked by a probe value written and removed at each name (a key
-/// the server refuses is a 400 and nothing is kept), and an order's values are added, served by
-/// every nameserver of the zone (a secondary behind waited for), looked at and removed again. A
-/// server too slow fails its own order within the budget, as the registration's problem, and the
-/// pass goes on to the next. The secret is never answered.
+/// the server refuses is a 400 and nothing is kept), and an order's values are added, served,
+/// looked at and removed again. The secret is never answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rfc2136_proves_public_certificates_with_a_tsig_key_on_the_tenants_server() {
     use base64::Engine as _;
@@ -9871,10 +9684,6 @@ async fn rfc2136_proves_public_certificates_with_a_tsig_key_on_the_tenants_serve
     let ca = Arc::new(FakeCa::new());
     api.secrets.set_public_ca(ca.clone());
     let (dns, server) = FakeDns::serve().await;
-    // A hidden primary: the zone's nameservers are two secondaries, one a transfer behind.
-    let (_, ns1) = dns.secondary(0).await;
-    let (secondary, ns2) = dns.secondary(3).await;
-    *ca.nameservers.lock().unwrap() = BTreeMap::from([("ns1.roll-fake.test".to_string(), ns1.parse().unwrap()), ("ns2.roll-fake.test".to_string(), ns2.parse().unwrap())]);
     let b64 = |k: &[u8]| base64::engine::general_purpose::STANDARD.encode(k);
     let new = |domains: Value, secret: &str| json!({ "name": "self-hosted", "directory_url": roll_secrets::public_certs::PUBLIC_CAS[0], "domains": domains, "dns_provider": "rfc2136", "rfc2136": { "server": server, "zone": "Roll-Fake.test.", "key_name": "roll-acme" }, "dns_credential": secret, "eab_kid": "kid-roll-fake", "eab_hmac_key": "cm9sbC1mYWtlLWhtYWM" });
     let (s, e) = api.call(Method::POST, "/public-certs", Some(new(json!(["www.roll-fake.test"]), &b64(b"roll-fake-tsig-key-the-wrong-one")))).await;
@@ -9896,32 +9705,6 @@ async fn rfc2136_proves_public_certificates_with_a_tsig_key_on_the_tenants_serve
     let order: Vec<String> = dns.updates.lock().unwrap()[4..].to_vec();
     assert_eq!(order, ["add _acme-challenge.roll-fake.test order-1", "add _acme-challenge.www.roll-fake.test order-1", "remove _acme-challenge.roll-fake.test order-1", "remove _acme-challenge.www.roll-fake.test order-1"]);
     assert!(dns.txt.lock().unwrap().is_empty(), "every value removed after the order");
-    assert!(secondary.asked.load(std::sync::atomic::Ordering::SeqCst) > 3, "the order waited until the secondary behind served the values");
-
-    // A server that stops answering fails its own order within the budget (not an exchange's
-    // 10 s), as the registration's problem with the hour's wait; the pass orders the next one.
-    let mut slow = new(json!(["api.roll-fake.test"]), &b64(FAKE_TSIG_KEY));
-    slow["name"] = json!("slow");
-    api.ok(Method::POST, "/public-certs", Some(slow)).await;
-    let other = json!({ "name": "web", "directory_url": roll_secrets::public_certs::PUBLIC_CAS[0], "domains": ["web.roll-fake.test"], "dns_provider": "cloudflare", "dns_credential": "fake-cf-dns-token", "eab_kid": "kid-roll-fake", "eab_hmac_key": "cm9sbC1mYWtlLWhtYWM" });
-    api.ok(Method::POST, "/public-certs", Some(other)).await;
-    dns.stall.store(true, std::sync::atomic::Ordering::SeqCst);
-    let sweep = || {
-        let s = api.secrets.clone();
-        async move { tokio::task::spawn_blocking(move || s.sweep_public_certs().unwrap()).await.unwrap() }
-    };
-    let started = std::time::Instant::now();
-    let out = sweep().await;
-    assert!(started.elapsed() < roll_dns_update::TIMEOUT, "{:?}", started.elapsed());
-    assert_eq!((out.rotated, out.failed), (1, 1));
-    let listed = api.ok(Method::GET, "/public-certs", None).await;
-    let status = |name: &str| listed.as_array().unwrap().iter().find(|c| c["name"] == name).unwrap().clone();
-    let slow = status("slow");
-    assert!(slow["status"] == "failing" && slow["last_error"].as_str().unwrap().contains("answers too slowly"), "{slow}");
-    assert_eq!(status("web")["status"], "issued");
-    let orders = ca.orders.lock().unwrap().len();
-    sweep().await;
-    assert_eq!(ca.orders.lock().unwrap().len(), orders, "not tried again within the hour");
 }
 
 /// Two of roll's orders writing one Route 53 name (`*.example.com` and `example.com`, which share

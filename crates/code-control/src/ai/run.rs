@@ -196,12 +196,6 @@ impl Code {
         if last.is_some_and(|v| v.head == head_id) && !j.full && forced.is_none() {
             return self.skip(&c);
         }
-        // Asked for the preview's results, which a review of this head read meanwhile.
-        if j.requested_by.as_deref() == Some(super::preview::PREVIEW_TRIGGER)
-            && last.is_some_and(|v| v.head == head_id && v.ai.as_ref().is_some_and(|a| a.get("preview").is_some_and(|p| !p.is_null())))
-        {
-            return self.skip(&c);
-        }
         let mb = self.merge_base(&r, &head)?;
         let Some(mb) = mb else { return self.skip(&c) };
         let all = self.store.compare(&r.id, &mb, &head)?;
@@ -366,7 +360,6 @@ impl Code {
             context,
             existing,
             settings: settings.clone(),
-            preview: super::preview::preview_facts(&c, &head.to_string()),
         };
         let engine = Engine::new(chosen.provider.clone(), chosen.secondary_model.clone());
 
@@ -437,8 +430,7 @@ impl Code {
         self.stage(j, "posting", None);
         let header = header(&choice, settings.speed, &result, incremental);
         let mut body = engine::render_body(&result, &header);
-        // A finding dropped as one of roll's open threads is still open, as after an incremental review.
-        let (verdict, lowered) = engine::guard_approval(&result.verdict, &result.skipped, incremental || result.dropped_duplicates > 0, open_roll);
+        let (verdict, lowered) = engine::guard_approval(&result.verdict, &result.skipped, incremental, open_roll);
         if let Some(why) = lowered {
             body.push_str(&format!("\n\n_{why}_"));
         }
@@ -492,7 +484,6 @@ impl Code {
             "list_price_usd": price.list_usd,
             "skipped_files": result.skipped,
             "details": engine::ai_summary(&result),
-            "preview": result.preview,
         });
         self.db.set_review_ai(&review.id, &ai)?;
         let usage = UsageRow {
@@ -528,12 +519,6 @@ impl Code {
         self.meter(&usage, reservation.as_mut())?;
         if let Ok(Some(v)) = self.db.review(&review.id) {
             self.emit(&r.id, "review", serde_json::to_value(&v).unwrap_or_default());
-        }
-        // The preview's results may have come while it ran.
-        if result.preview.is_none()
-            && let Err(e) = self.preview_read_owed(&c.id).await
-        {
-            tracing::warn!(change = %c.id, error = %e, "scheduling roll's review of the preview's results");
         }
         Ok(("done", Some(review.id)))
     }

@@ -1,18 +1,15 @@
 import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agentsSurface, resetAgentsSurface, setAgentsView } from "@/lib/agents-surface";
 import { setActiveClient } from "@/lib/agents-client";
 import { approval, mirrored, project, run, thread } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents, type AgentsHarness } from "@/test/agents-render";
 import { MarkStateProvider } from "../mark-state";
-import { AgentsControl, loadSurface } from "./agents-control";
+import { AgentsControl } from "./agents-control";
 import { AgentsPage } from "./agents-page";
 import { CanvasEngine } from "./canvas-engine";
 import { defaultProject } from "./new-thread";
-
-// The header loads the canvas lazily (agents-control.tsx): have its code in before a test opens it.
-beforeAll(() => loadSurface(), 30_000);
 
 let conn: { client: AgentsHarness["client"] | null; services: ReturnType<typeof fakeServices> | null; error: string | null } = { client: null, services: null, error: null };
 vi.mock("./use-connection", () => ({ useAgentsConnection: () => conn, useDemoParam: () => false }));

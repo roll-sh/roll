@@ -17,9 +17,7 @@
 #                             services' recent events and the stopped nodes' reasons
 #
 # Settings: ROLL_CLOUD_STACK (roll-cloud), AWS_REGION (us-east-1), BAKE_SECONDS (600),
-# ALARM_WAIT (3000: how long a deploy waits for alarms in ALARM, or instances without a node,
-# to clear), ROLL_DEPLOY_STATE (where the previous revision is kept for `rollback`),
-# CARGO_BUILD_JOBS.
+# ALARM_WAIT (2400: how long a deploy waits for alarms already in ALARM to clear), ROLL_DEPLOY_STATE (where the previous revision is kept for `rollback`), CARGO_BUILD_JOBS.
 set -euo pipefail
 
 STACK=${ROLL_CLOUD_STACK:-roll-cloud}
@@ -31,7 +29,7 @@ STATE=${ROLL_DEPLOY_STATE:-${RUNNER_TEMP:-${XDG_STATE_HOME:-$HOME/.local/state}}
 POLL=${POLL:-15}
 CANARY_TIMEOUT=${CANARY_TIMEOUT:-1500}
 NODE_TIMEOUT=${NODE_TIMEOUT:-900}
-ALARM_WAIT=${ALARM_WAIT:-3000}
+ALARM_WAIT=${ALARM_WAIT:-2400}
 
 log() { printf '%s deploy: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die() { log "error: $*"; exit 1; }
@@ -144,24 +142,6 @@ alarming() {
 
 # ── deploy ──
 
-# Whether the tcp-resets alarm counts the NLB's health checks of instances without a node: its
-# definition before #1337 has no UnHealthyHostCount term to take them out.
-resets_count_health_checks() {
-  aws cloudwatch describe-alarms --alarm-names "$STACK-tcp-resets" --output json |
-    jq -e '.MetricAlarms[0] and ([.MetricAlarms[0].Metrics[]? | .MetricStat.Metric.MetricName // empty] | index("UnHealthyHostCount") == null)' >/dev/null
-}
-
-# The most unhealthy hosts behind the load balancer in any of the last 5 minutes (the healthy-nodes
-# alarm's target group): instances without a node, waiting for one or for scale-in.
-unhealthy_hosts() {
-  local dims queries now
-  dims=$(aws cloudwatch describe-alarms --alarm-names "$STACK-healthy-nodes" --query 'MetricAlarms[0].Dimensions' --output json)
-  queries=$(jq -nc --argjson d "$dims" '[{Id: "u", ReturnData: true, MetricStat: {Metric: {Namespace: "AWS/NetworkELB", MetricName: "UnHealthyHostCount", Dimensions: $d}, Period: 60, Stat: "Maximum"}}]')
-  now=$(date -u +%s)
-  aws cloudwatch get-metric-data --metric-data-queries "$queries" --start-time "$(iso $(( now - 300 )))" --end-time "$(iso "$now")" --output json |
-    jq '[.MetricDataResults[0].Values[]] | max // 0 | floor'
-}
-
 # Registers task definition $1 again with every container on image $2; prints the new ARN.
 register_with_image() {
   aws ecs describe-task-definition --task-definition "$1" --include TAGS --output json |
@@ -225,20 +205,13 @@ cmd_deploy() {
     return 0
   fi
   # Never start while an alarm is in ALARM; wait for it to clear (one the last deploy left, say)
-  # rather than fail, up to ALARM_WAIT. While the tcp-resets alarm still counts the health checks
-  # of instances without a node (a stack from before #1337), also wait until there are none: the
-  # last deploy's leftovers would trip it during this one's bake.
-  local current waited=0 hosts=0 unhealthy
-  resets_count_health_checks && hosts=1
+  # rather than fail, up to ALARM_WAIT.
+  local current waited=0
   while :; do
     current=$(alarming)
-    if [ -z "$current" ] && (( hosts )); then
-      unhealthy=$(unhealthy_hosts)
-      [ "$unhealthy" = 0 ] || current="$unhealthy instance(s) without a node behind the load balancer in the last 5 minutes (their health checks count as resets)"
-    fi
     [ -n "$current" ] || break
-    (( waited < ALARM_WAIT )) || die "still not clear after ${ALARM_WAIT}s, not deploying: $current"
-    log "waiting before deploying: $current"
+    (( waited < ALARM_WAIT )) || die "alarms in ALARM for ${ALARM_WAIT}s, not deploying: $current"
+    log "waiting for alarms in ALARM to clear before deploying: $current"
     sleep 60
     waited=$(( waited + 60 ))
   done
@@ -489,7 +462,7 @@ case "${1:-}" in
     "cmd_$cmd" "$@"
     ;;
   *)
-    sed -n '2,22p' "$0" >&2
+    sed -n '2,19p' "$0" >&2
     exit 2
     ;;
 esac

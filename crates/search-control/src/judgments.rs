@@ -244,11 +244,9 @@ pub fn expired(meta: &Value, now: i64) -> bool {
 }
 
 /// The lists built from clicks to delete in `st`: past their days, or whose source index lost
-/// its analytics, went, or was replaced (another uuid), or is among `cleared` (the indices whose
-/// analytics rows this pass deleted: turned off and on again since, it has them on, but not the
-/// rows a list was built from). Deleted in the metering pass, beside the analytics rows, as
-/// suggestions built from analytics are.
-pub fn orphaned(st: &search_es::meta::ClusterState, now: i64, cleared: &[String]) -> Vec<String> {
+/// its analytics, went, or was replaced (another uuid). Deleted in the metering pass, beside the
+/// analytics rows, as suggestions built from analytics are.
+pub fn orphaned(st: &search_es::meta::ClusterState, now: i64) -> Vec<String> {
     let ix = &st.metadata.indices;
     ix.values()
         .filter(|i| i.name.starts_with(PREFIX))
@@ -259,7 +257,7 @@ pub fn orphaned(st: &search_es::meta::ClusterState, now: i64, cleared: &[String]
             }
             let source = meta["clicks"]["index"].as_str().unwrap_or("");
             let uuid = meta["clicks"]["index_uuid"].as_str();
-            let live = !cleared.iter().any(|c| c == source) && ix.get(source).is_some_and(|s| search_es::analytics::enabled(s) && uuid.is_none_or(|u| u == s.uuid));
+            let live = ix.get(source).is_some_and(|s| search_es::analytics::enabled(s) && uuid.is_none_or(|u| u == s.uuid));
             !live || expired(&meta, now)
         })
         .map(|i| i.name.clone())
@@ -366,10 +364,6 @@ impl Control {
                 let meta = m["mappings"]["_meta"].get(META)?;
                 let name = index.strip_prefix(PREFIX)?;
                 let mut row = json!({ "name": name, "index": index });
-                // Its sweep runs where the cluster is loaded; until then reads refuse it.
-                if expired(meta, crate::control::now()) {
-                    row["expired"] = json!(true);
-                }
                 for k in ["source", "queries", "ratings", "built_at", "clicks"] {
                     if let Some(x) = meta.get(k) {
                         row[k] = x.clone();
@@ -481,13 +475,12 @@ impl Control {
 
     /// The metering pass's part, for the clusters loaded here: deletes the lists built from clicks
     /// whose source lost its analytics, or that are past their days ([`orphaned`]).
-    /// `cleared`: by catalog id, the indices whose analytics rows the pass deleted.
-    pub(crate) async fn run_judgment_lists(&self, cleared: &std::collections::HashMap<String, Vec<String>>) {
+    pub(crate) async fn run_judgment_lists(&self) {
         for name in self.node.loaded() {
             let Some(l) = self.node.get_loaded(&name) else { continue };
-            let (st, id) = (l.cluster.state(), l.id().to_string());
+            let st = l.cluster.state();
             drop(l);
-            let gone = orphaned(&st, crate::control::now(), cleared.get(&id).map_or(&[], Vec::as_slice));
+            let gone = orphaned(&st, crate::control::now());
             if gone.is_empty() {
                 continue;
             }

@@ -70,8 +70,6 @@ reqwest = { workspace = true, features = ["rustls"] }
 ring.workspace = true
 roll-auth.workspace = true
 roll-edge.workspace = true
-# RFC 2136 public certificates: its budgets and the nameserver resolver (secrets/public_ca.rs).
-roll-dns-update.workspace = true
 # roll secrets' public certificates: the edge's ACME client, over a guarded HTTP client of rolld's.
 instant-acme.workspace = true
 roll-workspace.workspace = true

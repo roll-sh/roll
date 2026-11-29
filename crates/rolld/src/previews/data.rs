@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use reqwest::Method;
 use roll_previews::Kind;
 use roll_previews::Mode;
-use roll_previews::ports::{Branched, Brancher, PutBack, Usage};
+use roll_previews::ports::{Branched, Brancher, Usage};
 use roll_previews::MASK_BASE_PREFIX;
 use serde_json::{Value, json};
 
@@ -125,9 +125,9 @@ impl Brancher for Postgres {
 
     /// pg-control's reset from another branch (`from`: the restore point): same branch,
     /// endpoint, `DATABASE_URL` and role (made again, same password).
-    async fn restore(&self, parent: &str, branch: &str, _kept: Option<&str>, point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<PutBack>> {
+    async fn restore(&self, parent: &str, branch: &str, _kept: Option<&str>, point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<Branched>> {
         self.0.post(&format!("/v1/projects/{}/branches/{}/reset", seg(parent), seg(branch)), json!({ "from": point })).await?;
-        Ok(Some(PutBack::Done(Branched { r#ref: branch.to_string(), kept: Some(APP_ROLE.into()) })))
+        Ok(Some(Branched { r#ref: branch.to_string(), kept: Some(APP_ROLE.into()) }))
     }
 
     /// From the parent's history (pg-control's point in time: unix seconds).
@@ -478,12 +478,12 @@ impl Brancher for Redis {
     /// `history_retention_s`): back to the second its point was cut at, the point's `parent_at`.
     /// Same id, URL and password; clients are disconnected, and the replaced state is archived by
     /// redis-control. Only a point that's this branch's own.
-    async fn restore(&self, _parent: &str, branch: &str, _kept: Option<&str>, point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<PutBack>> {
+    async fn restore(&self, _parent: &str, branch: &str, _kept: Option<&str>, point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<Branched>> {
         let (p, b) = (self.0.get(&format!("/v1/redis/databases/{}", seg(point))).await?, self.0.get(&format!("/v1/redis/databases/{}", seg(branch))).await?);
         anyhow::ensure!(!b["id"].is_null() && p["parent_id"] == b["id"], "restore point {point} isn't a copy of Redis database {branch}");
         let at = p["parent_at"].as_i64().ok_or_else(|| anyhow::anyhow!("restore point {point} says no time"))?;
         self.0.post(&format!("/v1/redis/databases/{}/restore", seg(branch)), json!({ "at": at })).await?;
-        Ok(Some(PutBack::Done(Branched::plain(branch))))
+        Ok(Some(Branched::plain(branch)))
     }
 
     /// Its parent is the preview's branch it was copied from (gone after a reset: the guard then
@@ -635,12 +635,12 @@ impl Brancher for Nosql {
     /// In place, from the branch's own history (NoSQL's point-in-time restore, kept 7 days): back
     /// to the second its point was cut at, the point's `parent_at`. Same id, endpoint and
     /// credentials; the replaced state is archived by NoSQL. Only a point that's this branch's own.
-    async fn restore(&self, _parent: &str, branch: &str, _kept: Option<&str>, point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<PutBack>> {
+    async fn restore(&self, _parent: &str, branch: &str, _kept: Option<&str>, point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<Branched>> {
         let (p, b) = (self.0.get(&format!("/v1/nosql/databases/{}", seg(point))).await?, self.0.get(&format!("/v1/nosql/databases/{}", seg(branch))).await?);
         anyhow::ensure!(!b["id"].is_null() && p["parent_id"] == b["id"], "restore point {point} isn't a copy of NoSQL database {branch}");
         let at = p["parent_at"].as_i64().ok_or_else(|| anyhow::anyhow!("restore point {point} says no time"))?;
         self.0.post(&format!("/v1/nosql/databases/{}/restore", seg(branch)), json!({ "at": at })).await?;
-        Ok(Some(PutBack::Done(Branched::plain(branch))))
+        Ok(Some(Branched::plain(branch)))
     }
 
     async fn delete_snapshot(&self, _parent: &str, from: &str, snapshot: &str, _kept: Option<&str>, name: &str) -> anyhow::Result<()> {
@@ -878,11 +878,11 @@ impl Brancher for Stream {
     /// the services are deployed again with them. Nothing is copied (its chunk rows name the
     /// point's objects), and the point stays, so it can be put back again, even after a reset.
     /// Only one of the preview's own copies (named `<name>-…`).
-    async fn restore(&self, parent: &str, branch: &str, _kept: Option<&str>, point: &str, name: &str, _mode: Mode) -> anyhow::Result<Option<PutBack>> {
+    async fn restore(&self, parent: &str, branch: &str, _kept: Option<&str>, point: &str, name: &str, _mode: Mode) -> anyhow::Result<Option<Branched>> {
         let p = self.0.get(&format!("/v1/streams/{}", seg(point))).await?;
         anyhow::ensure!(p["name"].as_str().is_some_and(|n| n.starts_with(&format!("{name}-"))), "restore point {point} isn't a copy of the preview's stream {name}");
         self.delete(parent, branch, name).await?;
-        self.branch(point, name, Mode::Branch).await.map(|b| Some(PutBack::Done(b)))
+        self.branch(point, name, Mode::Branch).await.map(Some)
     }
 
     async fn delete(&self, parent: &str, branch: &str, name: &str) -> anyhow::Result<()> {
@@ -1378,45 +1378,8 @@ impl Brancher for Search {
         self.branch(branch, name, Mode::Branch).await.map(Some)
     }
 
-    fn restores(&self) -> bool {
-        true
-    }
-
-    /// A point is a copy of this very branch, and roll search resets a branch only from a copy
-    /// of it: a reset (a new branch) drops them.
-    fn points_need_their_branch(&self) -> bool {
-        true
-    }
-
-    /// In place, from the point's copy (roll search's reset `from`): only indices, data streams
-    /// and their aliases come from it; the branch keeps its id, password, data key, API and
-    /// browser keys and settings as they are now, so the services' credentials still work. The
-    /// answer's `reset` decides, never its message: `applied`; `dropped` (final: the branch was
-    /// written meanwhile and stays as it was); `pending` (recorded: the branch's next load, as the
-    /// services start, applies it, so it's never sent again). A 400, or a 404 for a copy that's
-    /// gone, is final too; anything else recorded nothing and is tried again.
-    async fn restore(&self, _parent: &str, branch: &str, _kept: Option<&str>, point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<PutBack>> {
-        let e = match self.0.post(&format!("/v1/search/clusters/{}/reset", seg(branch)), json!({ "from": point })).await {
-            Ok(v) if v["reset"] == "applied" => return Ok(Some(PutBack::Done(Branched::plain(branch)))),
-            Ok(v) => anyhow::bail!("roll search answered the reset with {}", v["reset"]),
-            Err(e) => e,
-        };
-        let Some(r) = e.downcast_ref::<super::Refused>() else { return Err(e) };
-        Ok(Some(match (r.status.as_u16(), r.reset.as_deref()) {
-            (409, Some("dropped")) => PutBack::Not("the branch was written to meanwhile, and it stays as it was".into()),
-            (503, Some("pending")) => PutBack::Later(Branched::plain(branch)),
-            (400, _) => PutBack::Not(r.error.clone()),
-            (404, _) => match self.0.get(&format!("/v1/search/clusters/{}", seg(point))).await {
-                Err(gone) if is_404(&gone) => PutBack::Not("its copy is gone".into()),
-                _ => return Err(e),
-            },
-            _ => return Err(e),
-        }))
-    }
-
     /// As the preview's branch goes: its data key revoked, its password changed, then deleted;
-    /// its parent is the branch it was copied from (`parent_id` stays when that's gone; a reset
-    /// from it keeps the branch's id, so the copy is still its child).
+    /// its parent is the branch it was copied from (`parent_id` stays when that's gone).
     async fn delete_snapshot(&self, _parent: &str, from: &str, snapshot: &str, kept: Option<&str>, name: &str) -> anyhow::Result<()> {
         self.retire(from, snapshot, kept).await?;
         self.delete(from, snapshot, name).await
@@ -1809,58 +1772,22 @@ mod tests {
         assert!(super::browse_rows_sql("users").is_none());
     }
 
-    /// A real roll search in process: its control and its `/v1/search` API's address.
-    async fn search_node(home: &std::path::Path, objects: &str) -> (std::sync::Arc<search_control::Control>, std::net::SocketAddr) {
-        let mut cfg = search_control::SearchConfig::local(home.to_path_buf());
-        cfg.gc_interval = None;
-        cfg.unsealed_secrets = true;
-        let es = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        cfg.http_port = es.local_addr().unwrap().port();
-        let control = search_control::Control::new(cfg, search_store::test_objects(objects)).await.unwrap();
-        tokio::spawn(search_server::serve(es, control.node.clone(), search_server::ListenOptions::default()));
-        let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = api.local_addr().unwrap();
-        let router = search_control::api::router(control.clone());
-        tokio::spawn(async move { axum::serve(api, router).await });
-        (control, addr)
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_search_restore_point_is_put_back_in_place_and_deleted() {
-        use roll_previews::ports::{Brancher as _, PutBack};
-        use serde_json::{Value, json};
-        let home = tempfile::tempdir().unwrap();
-        let (control, addr) = search_node(home.path(), "previews-points").await;
-        let search = super::Search(super::super::Api::new(addr));
-        let http = reqwest::Client::new();
-        http.post(format!("http://{addr}/v1/search/clusters")).json(&json!({ "name": "shop" })).send().await.unwrap().error_for_status().unwrap();
-        let b = search.branch("shop", "pv-points", roll_previews::Mode::Branch).await.unwrap();
-        // The preview's services' own credentials: what they write, and what they read back.
-        let kept: Value = serde_json::from_str(b.kept.as_deref().unwrap()).unwrap();
-        let (url, key) = (kept["ELASTICSEARCH_URL"].as_str().unwrap().to_string(), kept["ELASTICSEARCH_API_KEY"].as_str().unwrap().to_string());
-        let doc = |method: reqwest::Method, id: &str| http.request(method, format!("{url}/items/_doc/{id}?refresh=true")).header("authorization", format!("ApiKey {key}"));
-        let status = |r: reqwest::RequestBuilder| async move { r.send().await.unwrap().status().as_u16() };
-        assert_eq!(status(doc(reqwest::Method::PUT, "seeded").json(&json!({ "n": 1 }))).await, 201);
-        let point = search.snapshot("shop", &b.r#ref, "pv-points-p1").await.unwrap().unwrap();
-        assert_eq!(status(doc(reqwest::Method::PUT, "later").json(&json!({ "n": 2 }))).await, 201);
-
-        let back = search.restore("shop", &b.r#ref, b.kept.as_deref(), &point.r#ref, "pv-points", roll_previews::Mode::Branch).await.unwrap();
-        assert!(matches!(back, Some(PutBack::Done(ref d)) if d.r#ref == b.r#ref), "{back:?}");
-        assert_eq!(status(doc(reqwest::Method::GET, "later")).await, 404, "written after the point: gone");
-        assert_eq!(status(doc(reqwest::Method::GET, "seeded")).await, 200, "the point's document, read with the services' key");
-
-        search.delete_snapshot("shop", &b.r#ref, &point.r#ref, point.kept.as_deref(), "pv-points-p1").await.unwrap();
-        let gone = http.get(format!("http://{addr}/v1/search/clusters/{}", point.r#ref)).send().await.unwrap().status().as_u16();
-        assert_eq!(gone, 404, "the point's copy is deleted");
-        control.shutdown().await.unwrap();
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_masked_search_branch_shows_no_original_value() {
         use roll_previews::ports::Brancher as _;
         use serde_json::{Value, json};
         let home = tempfile::tempdir().unwrap();
-        let (control, addr) = search_node(home.path(), "previews-mask").await;
+        let mut cfg = search_control::SearchConfig::local(home.path().to_path_buf());
+        cfg.gc_interval = None;
+        cfg.unsealed_secrets = true;
+        let es = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        cfg.http_port = es.local_addr().unwrap().port();
+        let control = search_control::Control::new(cfg, search_store::test_objects("previews-mask")).await.unwrap();
+        tokio::spawn(search_server::serve(es, control.node.clone(), search_server::ListenOptions::default()));
+        let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = api.local_addr().unwrap();
+        let router = search_control::api::router(control.clone());
+        tokio::spawn(async move { axum::serve(api, router).await });
         let http = reqwest::Client::new();
         let post = |path: String, body: Value| {
             let req = http.post(format!("http://{addr}{path}")).json(&body);

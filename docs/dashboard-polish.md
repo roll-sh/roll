@@ -99,9 +99,7 @@ Every client goes through one wrapper, `viaEarly`: `roll-api.ts`'s `call` (Redis
 Postgres, streams), roll code's, queues' (`prefetchQueues`), tasks' (`prefetchTasks`), storage's
 (`prefetchStorage`) and secrets' (`prefetchSecrets`). The
 routes that use it are Redis, NoSQL and search (list and database), Postgres (`/databases`), Code,
-streams, the queues overview, tasks, storage, a project's secrets, MCP and access, Approvals, and a
-project's members, logs, metrics and previews. Pages that read once (members, logs, metrics, a
-project's secrets) start with `prefetchOnce`: a hover's answer, never a remembered one. Storage's and secrets'
+streams, the queues overview, tasks, storage and a project's secrets. Storage's and secrets'
 held answers are keyed by who's asking as well as the path (a console session, an account, a
 token), so a sign-in or a switch between a hover and a click never hands one person's answer to
 another. A storage prefetch never ends an expired console session or asks for sign-in.
@@ -112,84 +110,9 @@ each):
   about 175 ms with this.
 - A direct click: about 500 ms either way. The loader starts at the same moment the page would.
 
-**Going back to a page** (Linear's instant revisits): when a route's path was answered within the
-last 60 s, the page's first GET takes that last answer at once, and the request started on the
-way in is held for its next round. A page that polls shows the fresh data a moment later.
-- Only paths a route prefetches with `instant` on are remembered. That's a fixed set of list
-  reads, never a reveal.
-- The secrets page doesn't poll, so it starts with `instant` off.
-- A write forgets every remembered answer.
-
-Measured: a Redis database page opened a second time with a direct click, every API call
-delayed 400 ms. Content appears in about 478 ms on main, and 66–101 ms with no skeleton with this.
-
 For a new page whose first GETs are known, add
 `loader: () => prefetch("/v1/…", "/v1/…")` to its route, with the paths exactly as its client
 asks for them.
-
-### Failing
-
-- When rolld can't be reached, `roll-api.ts` says so in words: "Can't reach rolld at ….
-  Is it running?" That's `Unreachable`, a `TypeError` as fetch's own is, so existing checks still
-  hold. Pages no longer show the browser's "Failed to fetch".
-- A page's first read that fails shows `LoadFailed` (`components/loading.tsx`) in the place the
-  skeleton held: what didn't load, why, and Try again. Home, a missing project and the account
-  page use it. The product pages keep their "rolld isn't running" panel, which says how to start
-  it.
-- Nothing pretends to have loaded:
-  - Home shows "—" for the month's figures, not `$0.00`, when the projects didn't load;
-  - MCP and access and Approvals no longer draw "No tokens…" or "Nothing waits for you" under a
-    failed read.
-- The sidebar keeps it short ("Projects didn't load. Try again"; the full reason is in its
-  tooltip and on the page).
-
-### Keeping it that way
-
-Decided 2026-11-29: a ratchet, not a rule for everyone at once. `src/lib/loading-lines.test.ts`
-fails on a page's own loading line in `src/components` and names the fix:
-`python3 apps/dashboard/scripts/loading-codemod.py apps/dashboard/src/components --write`
-rewrites it.
-- The test matches what that script rewrites: a `<p>` or `<div>` whose whole content is a
-  "Loading …" line. Buttons, `<option>`s and lines mixing in an error don't count.
-- It was green on main when it landed. Lines in other threads' open PRs that predate it are in
-  its `ALLOWED` set, so it never turns someone's CI red for work that predates it. At landing that
-  was #1211's `search/performance.tsx: Loading metrics…`.
-- Why a test and not a lint rule: there's no ESLint in the dashboard, and the dashboard's vitest
-  run is part of every gate already.
-
-### Who's asking
-
-Everything `lib/prefetch.ts` holds or remembers is dropped whenever the caller changes: sign-in,
-sign-out, another token, another account, or the storage console's session (`notifyTokenChanged`,
-`setToken`, `setSession`, `clearSession`). Signed-in people use a session cookie, so the keys alone
-can't tell two people apart. Before this, signing in as someone else within a minute could show the
-last person's list for a moment.
-
-### Weight
-
-Every dashboard page used to download the agents canvas, about 336 KiB compressed of its 800 KiB of
-scripts, before its own content showed: the header's `AgentsControl` imported it statically. Now
-it loads the canvas lazily:
-- 3 s after the page loads, once the browser is idle (idle alone came while the page still waited
-  for its data);
-- or when the pointer rests on the agents pill;
-- or when the agents open.
-
-Measured on Home with a production build (alternating runs):
-
-| | main | now |
-| --- | --- | --- |
-| scripts before the projects show | 800 KiB | 402 KiB |
-| to content on a 1.6 Mbit/s, 150 ms link | 6.2 s | 4.2 s |
-| to content on a 9 Mbit/s link | about 1.4 s | about 1.4 s (the API's round trips dominate) |
-
-Opening the agents after that warm-up is unchanged. Opening them within the first 3 s waits for the
-canvas's code, a trade made on purpose.
-
-The sealing crypto (`@noble/*` in `lib/agents-seal.ts`, for keys set on a machine, a gateway or a
-secret request) now loads on the first seal: 402 → 386 KiB before content. What's left of the
-agents in the shell (`layer`, `agents-store`, `identity`, about 61 KiB) is what the header's counts
-and the sidebar's running agents render.
 
 ## The project page
 
@@ -230,13 +153,11 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Prefetch for a repo's pages** (`/dashboard/code/$owner/$repo`): its first reads through roll
-   code's client, `instant` where they poll.
-2. **Errors after the first read:** find what each open page does when its poll starts failing.
-   The Redis list swaps to its "rolld isn't running" panel; others may keep old data with no
-   word. Settle on one quiet way to say it ("Can't reach rolld, retrying", as Linear shows when
-   it goes offline) and keep the data on screen.
-
-Looked at and left: the agents surface's first load. "Connecting…" under the thinking mark is
-its design system's full-window state (docs/code/agents-design.md). It honours the loading rules,
-and the canvas's layout isn't known until its data arrives, so a skeleton would only guess.
+1. **Keep it that way:** a check that fails on a new page-level "Loading…" line or spinner in
+   `apps/dashboard/src/components` and names `Connecting`/`Loaded` as the fix. Other threads add
+   pages every day; agree it with them first, since it would fail their CI.
+2. **Instant revisits:** keep each page's last answer for the session and show it at once on the
+   next visit while the fresh one loads (Linear's local cache). Prefetch covers the first visit
+   from a hover; this covers going back.
+3. **The agents surface's first load** ("Connecting…" in the centre of the canvas): the canvas's
+   frame and cards' places, as the dashboard pages now do.

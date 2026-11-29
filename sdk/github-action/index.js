@@ -11,21 +11,6 @@ const fs = require("node:fs");
 
 const KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-// Names that steer the runner's own programs (a loader, a shell, a runtime's or a tool's flags):
-// roll's list (crates/roll-cli/src/steering.json; test.js keeps this copy equal). In GITHUB_ENV
-// one reaches every later step of the job, so a folder's writer (often narrower than the job:
-// a key-scoped rule, an agent's token) could run code with everything the job holds. GitHub's
-// runner refuses NODE_OPTIONS from GITHUB_ENV for the same reason
-// (https://github.blog/changelog/2023-10-05-github-actions-node_options-is-now-restricted-from-github_env/).
-const STEERING = require("./steering.json");
-
-/** Whether `name` steers the runner's programs (any case), as roll's `steers_here`. */
-function steersHere(name) {
-  const n = name.toUpperCase();
-  if (STEERING.inert.includes(n)) return false;
-  return STEERING.names.includes(n) || STEERING.prefixes.some((p) => n.startsWith(p)) || STEERING.suffixes.some((s) => n.endsWith(s));
-}
-
 /** Fails with roll's message (never a value). */
 async function call(fetchFn, api, method, path, token, body) {
   const res = await fetchFn(api + path, {
@@ -207,32 +192,23 @@ async function run(env, out, fetchFn = fetch) {
       if (line.trim()) out.write(`::add-mask::${line}\n`);
     }
   }
-  const toEnv = input("export") !== "false";
-  // Into GITHUB_ENV, a name that steers the runner's programs only when `allow` names it (any
-  // case); each left out is named, never its value. A step's outputs steer nothing.
-  const allow = input("allow").split(/[\s,]+/).filter(Boolean).map((a) => a.toUpperCase());
-  const leftOut = toEnv ? keys.filter((k) => steersHere(k) && !allow.includes(k.toUpperCase())) : [];
-  const allowed = toEnv ? keys.filter((k) => steersHere(k) && allow.includes(k.toUpperCase())) : [];
-  if (leftOut.length) out.write(`roll secrets: not set for later steps (they'd steer the runner's programs; allow: NAME sets one anyway): ${leftOut.join(", ")}\n`);
-  if (allowed.length) out.write(`roll secrets: set though they steer the runner's programs (allow): ${allowed.join(", ")}\n`);
-  const exported = keys.filter((k) => !leftOut.includes(k));
   const lines = [];
-  for (const k of exported) {
+  for (const k of keys) {
     if (!KEY.test(k)) throw new Error(`${k} isn't a name a process environment can hold`);
     const value = String(v.values[k]);
     const d = delimiter(value);
     lines.push(`${k}<<${d}\n${value}\n${d}\n`);
   }
-  const exportTo = toEnv ? env.GITHUB_ENV : env.GITHUB_OUTPUT;
-  if (!exportTo) throw new Error(toEnv ? "GITHUB_ENV isn't set" : "GITHUB_OUTPUT isn't set");
+  const exportTo = input("export") === "false" ? env.GITHUB_OUTPUT : env.GITHUB_ENV;
+  if (!exportTo) throw new Error(input("export") === "false" ? "GITHUB_OUTPUT isn't set" : "GITHUB_ENV isn't set");
   fs.appendFileSync(exportTo, lines.join(""), { mode: 0o600 });
   if (env.GITHUB_OUTPUT) {
-    const names = exported.join(",");
+    const names = keys.join(",");
     const d = delimiter(names);
     fs.appendFileSync(env.GITHUB_OUTPUT, `keys<<${d}\n${names}\n${d}\n`);
   }
-  out.write(`roll secrets: ${exported.length} key${exported.length === 1 ? "" : "s"} from ${environment}${path === "/" ? "" : `:${path}`}\n`);
-  return exported;
+  out.write(`roll secrets: ${keys.length} key${keys.length === 1 ? "" : "s"} from ${environment}${path === "/" ? "" : `:${path}`}\n`);
+  return keys;
 }
 
 module.exports = { run, candidatesOf };

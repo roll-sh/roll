@@ -6,7 +6,6 @@ import { Link } from "./link";
 import { GitHubMark, GoogleMark } from "./agents/brand-icons";
 import { SsoSection } from "./account-sso";
 import { AppShell } from "./app-shell";
-import { LoadFailed } from "./loading";
 import { Connecting } from "./ui";
 
 const card = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
@@ -52,8 +51,11 @@ export function AccountPage() {
   return (
     <AppShell crumb="Account">
       {session.status === "signed_in" && !user && failed ? (
-        <div className="mx-auto max-w-3xl">
-          <LoadFailed what="Your account" error={failed} onRetry={() => void reload()} />
+        <div className="mx-auto max-w-3xl text-[13px] text-muted">
+          <p>Your account didn&apos;t load: {failed}</p>
+          <button type="button" onClick={() => void reload()} className="mt-3 rounded-lg border border-line-2 px-2.5 py-1.5 text-[12px] text-fg transition-colors hover:bg-fg/[0.04]">
+            Try again
+          </button>
         </div>
       ) : session.status === "loading" || (session.status === "signed_in" && !user) ? (
         <div className="mx-auto max-w-3xl">

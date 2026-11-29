@@ -451,9 +451,7 @@ ReviewAi = {mode: "standard" | "deep" | "max", chosen_by: "auto-heuristic" | "au
             tokens: {input, output, cache_write, cache_read}, price_usd /* charged */, list_price_usd,
             skipped_files: [{path, reason}],
             details: {model, effort, requests, files_reviewed, findings,
-                      dropped: {invalid, duplicates, unverified, low_confidence}, skipped_files},
-            preview: null | {head /* the changeset's hex, as the preview's */, explained: [{page, why}],
-                             unexplained: [{page, why}], unjudged: string[]} /* advice: which of its preview's changed pages the diff explains */}
+                      dropped: {invalid, duplicates, unverified, low_confidence}, skipped_files}}
 ReviewerSettings = {enabled, mode: "auto" | "standard" | "deep" | "max",
                     auto: {deep_paths: string[], max_paths: string[], standard_below_lines, classifier: "heuristic" | "model"},
                     speed, auto_review, drafts, required, profile: "chill" | "assertive", ignore: string[],
