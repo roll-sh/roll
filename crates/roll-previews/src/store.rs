@@ -40,6 +40,14 @@ CREATE TABLE IF NOT EXISTS previews (
     updated_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS previews_project ON previews (project_id);
+-- A pass reads the previews that are due by this (`Store::due_rows`); a settled one's is the
+-- largest there is, past every read.
+CREATE INDEX IF NOT EXISTS previews_next_at ON previews (next_at);
+-- Projects a node that doesn't discover asked the one that does to look at (`Store::want_discovery`).
+CREATE TABLE IF NOT EXISTS discover_wanted (
+    project_id TEXT PRIMARY KEY,
+    at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS resources (
     preview_id TEXT NOT NULL,
     kind TEXT NOT NULL,
@@ -933,6 +941,9 @@ fn kept_aad(id: &str, kind: Kind, parent: &str, of: &str) -> String {
     format!("preview-kept:{id}:{}:{parent}:{of}", kind.as_str())
 }
 
+/// In `discover_wanted`, in a project's place: every project (a node's feed lagged).
+pub const DISCOVER_ALL: &str = "*";
+
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
     let desired: String = r.get(11)?;
     let state: String = r.get(12)?;
@@ -1177,13 +1188,16 @@ impl Store {
     // ── settings ──
 
     pub fn settings(&self, project: &str) -> Result<Settings> {
-        let raw: Option<String> = self.db.read(|c| c.query_row("SELECT json FROM settings WHERE project_id = ?", [project], |r| r.get(0)).optional())?;
         // Only checked settings are stored; a row that doesn't parse (an older version's) is the
         // defaults with previews off, never a guess.
-        match raw.and_then(|s| serde_json::from_str::<Settings>(&s).ok()) {
-            Some(s) => self.open_rules(project, s),
-            None => Ok(Settings::default()),
-        }
+        Ok(self.stored_settings(project)?.unwrap_or_default())
+    }
+
+    /// A project's rules as stored: `None` when it has none, or they don't parse (a newer
+    /// version's, say), which is neither on nor off.
+    pub fn stored_settings(&self, project: &str) -> Result<Option<Settings>> {
+        let raw: Option<String> = self.db.read(|c| c.query_row("SELECT json FROM settings WHERE project_id = ?", [project], |r| r.get(0)).optional())?;
+        raw.and_then(|s| serde_json::from_str::<Settings>(&s).ok()).map(|s| self.open_rules(project, s)).transpose()
     }
 
     /// The rules' variables (`env`, `env_for`) with each pasted value sealed (`v1:…`, bound to
@@ -1544,6 +1558,7 @@ impl Store {
             c.execute("DELETE FROM masking_notices WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM visit_sessions WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM visit_tickets WHERE project_id = ?", [project])?;
+            c.execute("DELETE FROM discover_wanted WHERE project_id = ?", [project])?;
             Ok::<_, Error>(())
         })
     }
@@ -1619,6 +1634,41 @@ impl Store {
             Some(p) => c.query(&format!("SELECT {COLUMNS} FROM previews WHERE project_id = ? ORDER BY created_at DESC, id"), [p], row),
             None => c.query(&format!("SELECT {COLUMNS} FROM previews ORDER BY created_at DESC, id"), (), row),
         })?)
+    }
+
+    /// The previews a pass converges: those whose `next_at` has come, newest first (read by
+    /// `previews_next_at`, so a pass with nothing due reads no row).
+    pub fn due_rows(&self, now: i64) -> Result<Vec<Row>> {
+        Ok(self.db.read(|c| c.query(&format!("SELECT {COLUMNS} FROM previews WHERE next_at <= ? ORDER BY created_at DESC, id"), params![now], row))?)
+    }
+
+    /// Ask the node that discovers to look at `projects` on its next pass (a node that heard of a
+    /// change to them and doesn't discover itself); [`DISCOVER_ALL`] asks for every project.
+    pub fn want_discovery(&self, projects: &[String]) -> Result<()> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            for p in projects {
+                c.execute("INSERT INTO discover_wanted (project_id, at) VALUES (?, ?) ON CONFLICT (project_id) DO NOTHING", params![p, now])?;
+            }
+            Ok::<_, Error>(())
+        })
+    }
+
+    /// The projects other nodes asked to be discovered, each handed out once: taken before they're
+    /// discovered, so one asked for again meanwhile is discovered again. One read when there are
+    /// none.
+    pub fn take_discovery_wanted(&self) -> Result<Vec<String>> {
+        let any: Vec<String> = self.db.read(|c| c.query("SELECT project_id FROM discover_wanted LIMIT 1", (), |r| r.get(0)))?;
+        if any.is_empty() {
+            return Ok(any);
+        }
+        self.db.write(|c| {
+            let wanted: Vec<String> = c.query("SELECT project_id FROM discover_wanted ORDER BY project_id", (), |r| r.get(0))?;
+            for p in &wanted {
+                c.execute("DELETE FROM discover_wanted WHERE project_id = ?", [p])?;
+            }
+            Ok::<_, Error>(wanted)
+        })
     }
 
     /// Change a preview's row in one write. `f` gets the row as stored and edits it; the edit is

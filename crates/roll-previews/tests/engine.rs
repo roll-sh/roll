@@ -58,6 +58,46 @@ async fn a_change_gets_a_full_preview_that_follows_pushes_and_goes_when_it_lands
     assert_eq!(*e.code.forgotten.lock(), vec![p.id.clone()]);
 }
 
+/// A roll code event wakes only the previews of the projects whose repo it names: another
+/// project's change, pushed to at the same moment with no event heard of it, waits for the sweep.
+/// A preview that's due converges on any pass, whoever woke it.
+#[tokio::test]
+async fn a_roll_code_event_wakes_only_its_repos_previews() {
+    // The sweep is far off: only what an event names is discovered.
+    let e = env_with_config(json!({ "enabled": true }), |c| c.discover_every = std::time::Duration::from_secs(3600));
+    let blog = e.ws.create("", "blog", "", None).unwrap();
+    e.ws.place(roll_workspace::Scope::All, &blog.id, roll_workspace::Kind::Repo, "acme/blog", 0.0, 0.0).unwrap();
+    e.engine.store.put_settings(&blog.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true })).unwrap()).unwrap();
+    e.code.heads.lock().insert("acme/blog@main".into(), "cs_blog0".into());
+    e.code.open(change("chg_web", 1));
+    e.code.open(ChangeInfo { repo: "acme/blog".into(), ..change("chg_blog", 2) });
+    e.engine.pass().await.unwrap();
+    let (web, blog_pv) = (e.code.last_report("chg_web"), e.code.last_report("chg_blog"));
+    assert_eq!((web.state, blog_pv.state), (State::Ready, State::Ready));
+    let deployed = |id: &str, svc: &str| e.apps.deployed.lock()[&(id.to_string(), svc.to_string())].clone();
+
+    // Both changes are pushed to; roll code's event names acme/web only.
+    e.code.edit("chg_web", |c| c.head = "cs_1b".into());
+    e.code.edit("chg_blog", |c| c.head = "cs_2b".into());
+    e.code.repos_changed.lock().repos.push("acme/web".into());
+    e.engine.tick().await.unwrap();
+    assert_eq!(deployed(&web.id, "web"), "cs_1b", "the event's repo's preview follows its push");
+    assert_eq!(e.engine.store.row(&blog_pv.id).unwrap().head, "cs_2a", "another repo's preview isn't looked at");
+    assert_eq!(deployed(&blog_pv.id, "blog"), "cs_2a");
+
+    // Something asked of the other project's preview makes it due: it converges on the next
+    // pass, with no event (and its project is discovered, so it follows its push too).
+    e.engine.refresh(&blog_pv.id).unwrap();
+    e.engine.tick().await.unwrap();
+    assert_eq!(deployed(&blog_pv.id, "blog"), "cs_2b", "a due preview converges whoever woke the pass");
+
+    // An event that may have gone unheard (the feed lagged) discovers every project.
+    e.code.edit("chg_blog", |c| c.head = "cs_2c".into());
+    e.code.repos_changed.lock().missed = true;
+    e.engine.tick().await.unwrap();
+    assert_eq!(deployed(&blog_pv.id, "blog"), "cs_2c");
+}
+
 /// A follower of the event feed (the dashboard, roll MCP's feeds) waiting for what comes next
 /// hears a preview made at once, not at its next poll; with nothing new, the wait ends empty.
 #[tokio::test]

@@ -352,7 +352,7 @@ impl Engine {
             return Err(Error::Conflict(format!("the project has {busy} previews, its max_previews: delete one first")));
         }
         let (row, made) = self.store.create(&n)?;
-        self.kick();
+        self.kick_project(project_id);
         Ok((self.store.view(row)?, made))
     }
 
@@ -386,6 +386,9 @@ impl Engine {
         // skips), and whether its opener is a dependency bot the project skips (`skip_authors`).
         let says = pull_title.as_deref().and_then(title_says);
         for project in projects {
+            // Whatever the push does to its previews, the project's next discovery places them
+            // (its slots, its TTLs).
+            self.want(&project.id);
             let rows = self.store.rows(Some(&project.id))?;
             let s = self.store.settings(&project.id)?;
             let bot = p.pull.as_ref().and_then(|pl| pl.author.as_deref()).is_some_and(|a| crate::glob::any(&s.skip_authors, a)) && says != Some(true);
@@ -530,7 +533,7 @@ impl Engine {
             row.next_at = 0;
             row.attempts = 0;
         })?;
-        self.kick();
+        self.kick_project(&r.project_id);
         self.store.view(r)
     }
 
@@ -551,7 +554,7 @@ impl Engine {
             row.attempts = 0;
         })?;
         self.usage_read.lock().remove(id);
-        self.kick();
+        self.kick_project(&r.project_id);
         self.store.view(r)
     }
 
@@ -590,7 +593,7 @@ impl Engine {
             self.store.log(&r.id, &format!("built again by the deploy hook {:?}{by}", hook.name))?;
             rebuilt.push(r.id);
         }
-        self.kick();
+        self.kick_project(&hook.project);
         Ok((rebuilt, false))
     }
 
@@ -621,6 +624,9 @@ impl Engine {
     /// Every live preview of `project` asked to converge again (its rules or its bypass secret
     /// changed): a settled one converges on nothing by itself. [`Engine::kick`] after it.
     pub fn reconverge(&self, project: &str) -> Result<()> {
+        // And discovers it first, as a change of its rules needs (a change they now match, or no
+        // longer do; previews turned off).
+        self.want(project);
         for r in self.store.rows(Some(project))? {
             if r.desired == Desired::Active {
                 self.store.update(&r.id, |row| row.next_at = 0)?;
@@ -687,8 +693,8 @@ impl Engine {
         let (hook, token) = self.store.create_webhook(id, &svc.name, path, by, maker, label)?;
         self.store.log(id, &format!("a webhook URL for {path} made by {by} ({}{})", hook.id, if label.is_empty() { String::new() } else { format!(", \"{label}\"") }))?;
         // A backend whose own gate serves the service (roll apps) is told at the next converge.
-        self.store.update(id, |row| row.next_at = 0)?;
-        self.kick();
+        let r = self.store.update(id, |row| row.next_at = 0)?;
+        self.kick_project(&r.project_id);
         Ok((hook, format!("{}{path}?roll_hook={token}", url.trim_end_matches('/'))))
     }
 
@@ -718,8 +724,8 @@ impl Engine {
         tokio::task::spawn_blocking(move || store.put_snapshot(&pid, &h, &n, &png)).await.map_err(|e| Error::Internal(e.to_string()))??;
         self.store.set_runtime_fact(id, "snapshots_due", Some(&true))?;
         self.store.log(id, &format!("a snapshot from the team's tests: {name}"))?;
-        self.store.update(id, |row| row.next_at = 0)?;
-        self.kick();
+        let r = self.store.update(id, |row| row.next_at = 0)?;
+        self.kick_project(&r.project_id);
         Ok(serves)
     }
 
@@ -1269,7 +1275,7 @@ impl Engine {
         let names: Vec<&str> = vars.keys().map(String::as_str).collect();
         self.store.log(id, &if names.is_empty() { "its own variables removed".to_string() } else { format!("its own variables: {}", names.join(", ")) })?;
         self.store.update(id, |row| row.next_at = 0)?;
-        self.kick();
+        self.kick_project(&r.project_id);
         Ok(vars)
     }
 
@@ -1292,7 +1298,7 @@ impl Engine {
                 }
             }
         })?;
-        self.kick();
+        self.kick_project(&r.project_id);
         self.store.view(r)
     }
 
