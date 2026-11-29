@@ -281,7 +281,7 @@ export function MachineNode({ machine }: { machine: Machine }) {
                       className="inline-flex min-w-0 items-center gap-1.5 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-muted"
                       title={[p.name, p.version, p.auth === "ready" ? "logged in" : p.detail].filter(Boolean).join(" · ") || undefined}
                     >
-                      <span className={`size-1 shrink-0 rounded-full ${p.auth === "ready" && machine.online ? "bg-ok" : "bg-subtle"}`} aria-label={p.auth === "ready" ? "Logged in" : "Unknown"} />
+                      <span className={`size-1 shrink-0 rounded-full ${p.auth === "ready" && machine.online ? "bg-ok" : "bg-subtle"}`} role="img" aria-label={p.auth === "ready" ? "Logged in" : "Unknown"} />
                       <span className="truncate">{p.name}</span>
                     </span>
                   )}
@@ -376,7 +376,7 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
           <span data-line className="flex shrink-0 items-center gap-1" title={project.git.dirty ? "Uncommitted changes" : undefined}>
             <GitBranch className="size-3" />
             {project.git.branch}
-            {project.git.dirty && <span className="size-1 rounded-full bg-muted" aria-label="dirty" />}
+            {project.git.dirty && <span className="size-1 rounded-full bg-muted" role="img" aria-label="dirty" />}
           </span>
         )}
         <span className="min-w-0 flex-1 truncate" title={project.path}>

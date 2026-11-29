@@ -84,7 +84,7 @@ impl From<Effect> for Outcome {
 /// The products a rule can name (`"*"` names them all). New products add their name here.
 pub const PRODUCTS: &[&str] = &[
     "workspace", "postgres", "redis", "storage", "streams", "nosql", "queues", "tasks", "code", "agents", "secrets", "apps",
-    "previews", "search", "observability", "access",
+    "previews", "search", "observability", "access", "mcp",
 ];
 
 /// One resource: by its product's own id, or every resource in a workspace project.

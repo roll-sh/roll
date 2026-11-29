@@ -142,6 +142,13 @@ pub struct Settings {
     /// their bodies (sealed, bounded), so `POST …/replay` replays them on fresh copies of both
     /// previews' data (off by default: a body can hold what a visitor typed).
     pub replay_writes: bool,
+    /// The app's sign-in a replay sends first, once to each side's run on its copy (Speedscale's
+    /// token transforms, Signadot's SmartTests run as a test user): one request, its JSON body's
+    /// `$NAME`s from the preview's own environment, as `github.login`'s are. Its requests then
+    /// carry the session that answer made. `github.login` is browser steps, which a replay
+    /// doesn't take: it needs this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_login: Option<ReplayLogin>,
     /// The release checked at each head (PlanetScale's deploy requests, pgroll's expand/contract):
     /// `check` rehearses it on the parents as they are now at every head of a change (not only
     /// when it's queued), beside main's code on its migrated data; `required` also keeps the
@@ -363,6 +370,73 @@ impl LoginRule {
                 _ => None,
             })
             .collect()
+    }
+}
+
+/// `replay_login`: the request that signs a replay in, and where its answer holds the session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayLogin {
+    /// The service signed in to (unset: the first, as `github.login`'s page is). Only its
+    /// replayed requests carry the session: a cookie is its host's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    /// `POST` (unset), `PUT` or `PATCH`.
+    #[serde(default = "post", skip_serializing_if = "is_post")]
+    pub method: String,
+    pub path: String,
+    /// A JSON object, sent as `application/json`. A string in it may be `$NAME`, a variable of the
+    /// preview's own environment, put in by roll at the replay and never kept.
+    pub body: serde_json::Value,
+    /// The top-level field of a JSON answer that holds a token, sent as `Authorization: Bearer`
+    /// (unset: the answer's cookies, and its `Authorization` header when it has one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer: Option<String>,
+}
+
+fn post() -> String {
+    "POST".into()
+}
+
+fn is_post(m: &str) -> bool {
+    m == "POST"
+}
+
+/// The longest `replay_login.body`, as JSON.
+pub const MAX_REPLAY_LOGIN_BODY: usize = 4 << 10;
+
+impl ReplayLogin {
+    pub fn ok(&self) -> bool {
+        let name = |n: &str, max: usize| (1..=max).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        ["POST", "PUT", "PATCH"].contains(&self.method.as_str())
+            && page_path_ok(&self.path)
+            && self.body.is_object()
+            && serde_json::to_vec(&self.body).is_ok_and(|b| b.len() <= MAX_REPLAY_LOGIN_BODY)
+            && self.service.as_deref().is_none_or(|s| name(s, 63))
+            && self.bearer.as_deref().is_none_or(|b| name(b, 64))
+    }
+
+    /// The body with each `$NAME` string replaced by what `var` gives for it (`Err`: the name it
+    /// has nothing for), and the values put in.
+    pub fn body_with(&self, var: impl Fn(&str) -> Option<String>) -> std::result::Result<(Vec<u8>, Vec<String>), String> {
+        let (mut body, mut used) = (self.body.clone(), Vec::new());
+        // Its values, without recursion: a body is at most `MAX_REPLAY_LOGIN_BODY` of them.
+        let mut todo = vec![&mut body];
+        while let Some(v) = todo.pop() {
+            match v {
+                serde_json::Value::String(t) => {
+                    if let Some(name) = var_ref(t) {
+                        let value = var(name).ok_or_else(|| name.to_string())?;
+                        used.push(value.clone());
+                        *t = value;
+                    }
+                }
+                serde_json::Value::Array(a) => todo.extend(a.iter_mut()),
+                serde_json::Value::Object(o) => todo.extend(o.values_mut()),
+                _ => {}
+            }
+        }
+        Ok((serde_json::to_vec(&body).map_err(|e| e.to_string())?, used))
     }
 }
 
@@ -637,6 +711,7 @@ impl Default for Settings {
             release: None,
             rehearse_when_queued: false,
             replay_writes: false,
+            replay_login: None,
             release_checks: ReleaseChecksRule::Off,
             teardown: None,
             masking: BTreeMap::new(),
@@ -901,6 +976,9 @@ impl Settings {
         {
             return bad(format!("github.login: a page of the first service's and 1 to {MAX_STEPS} steps, as a state's; a type step's text may be $NAME, a variable of the preview's"));
         }
+        if self.replay_login.as_ref().is_some_and(|l| !l.ok()) {
+            return bad(format!("replay_login: a path, a JSON object body up to {MAX_REPLAY_LOGIN_BODY} bytes (a string in it may be $NAME, a variable of the preview's), a method of POST, PUT or PATCH, a service's name and a bearer field's name"));
+        }
         let br = &self.github.browsers;
         if br.iter().enumerate().any(|(i, b)| !BROWSERS.contains(&b.as_str()) || br[..i].contains(b)) {
             return bad(format!("github.browsers: some of {}, each once (Chromium always takes the screenshot)", BROWSERS.join(", ")));
@@ -967,8 +1045,9 @@ fn merge(into: &mut Value, patch: &Value) {
             for (k, v) in b {
                 match a.get_mut(k) {
                     // `resources`, `env`, `env_for` and `masking` are maps: a patch replaces them
-                    // whole, so a key can be removed.
-                    Some(slot) if v.is_object() && !matches!(k.as_str(), "resources" | "env" | "env_for" | "masking" | "routes") => merge(slot, v),
+                    // whole, so a key can be removed. `replay_login` is one request: replaced
+                    // whole too, so its body never keeps a field of the one before.
+                    Some(slot) if v.is_object() && !matches!(k.as_str(), "resources" | "env" | "env_for" | "masking" | "routes" | "replay_login") => merge(slot, v),
                     _ => {
                         a.insert(k.clone(), v.clone());
                     }

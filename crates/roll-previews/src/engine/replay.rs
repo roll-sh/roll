@@ -6,7 +6,10 @@
 //! preview>` on fresh copies of its branches (deleted after) and are asked there, never on the
 //! branches they serve from (a GET can act too); with the project's `replay_writes`, the writes
 //! the change's preview kept (runtime.rs keeps them, sealed) are replayed there as well: never
-//! main's preview's, whose visitors' bodies the change's code has never been sent.
+//! main's preview's, whose visitors' bodies the change's code has never been sent. With the
+//! project's `replay_login` each side's run signs in first, once, with its own preview's
+//! variables, and its requests carry the session that made: held here while the replay runs,
+//! never stored, logged or put on its record.
 
 use super::*;
 
@@ -21,6 +24,23 @@ const REPLAY_FOR: std::time::Duration = std::time::Duration::from_secs(180);
 const ACTS: [&str; 6] = ["logout", "log-out", "signout", "sign-out", "unsubscribe", "confirm"];
 /// The most writes replayed (the newest; replayed oldest first, as state builds up).
 const WRITES_MAX: usize = 20;
+
+/// What a replay found: how each request answered, why it couldn't run on copies of both
+/// previews' data (the GETs then asked of the previews as they serve, kept writes not replayed),
+/// and how its sign-in went.
+struct Replayed {
+    requests: Vec<crate::ReplayedRequest>,
+    copies_error: Option<anyhow::Error>,
+    sign_in: Option<crate::ReplaySignIn>,
+}
+
+/// Both runs signed in: the service whose requests carry a session, the change's run's and
+/// main's run's.
+struct Sessions {
+    service: String,
+    ours: crate::ports::Session,
+    theirs: crate::ports::Session,
+}
 
 /// What a replay of writes made, to undo whatever happened (an error, the time running out).
 #[derive(Default)]
@@ -46,7 +66,7 @@ impl Engine {
         if self.store.runtime_fact::<crate::Replay>(id, "replay")?.is_some_and(|x| x.ok.is_none() && x.head == r.build() && now - x.at < REPLAY_FOR.as_millis() as i64 + 60_000) {
             return Err(Error::Conflict("it's being replayed".into()));
         }
-        let asked = crate::Replay { head: r.build().to_string(), by: by.to_string(), at: self.store.now_ms()?, ok: None, requests: Vec::new(), error: None, copies_error: None };
+        let asked = crate::Replay { head: r.build().to_string(), by: by.to_string(), at: self.store.now_ms()?, ok: None, requests: Vec::new(), error: None, copies_error: None, sign_in: None };
         self.store.set_runtime_fact(id, "replay", Some(&asked))?;
         self.store.log(id, &format!("{by} asked for its recent requests to be replayed against main's preview"))?;
         let (me, pid, base) = (self.clone(), id.to_string(), asked.clone());
@@ -58,12 +78,14 @@ impl Engine {
             me.off_copies(&pid, on_copies.into_inner()).await;
             let one_line = |e: &anyhow::Error| format!("{e:#}").lines().next().unwrap_or("").chars().take(300).collect::<String>();
             let done = match ran {
-                Ok((requests, copies_error)) => {
+                Ok(Replayed { requests, copies_error, sign_in }) => {
                     let copies_error = match copies_error {
                         Some(e) => Some(me.mask_text(&pid, &one_line(&e)).await.unwrap_or_default()),
                         None => None,
                     };
-                    crate::Replay { ok: Some(!requests.iter().any(|q| q.differs())), requests, copies_error, ..asked.clone() }
+                    // Nothing exercised isn't "the same": both sides refused every request.
+                    let ok = !requests.iter().any(|q| q.differs()) && requests.iter().any(|q| q.exercised);
+                    crate::Replay { ok: Some(ok), requests, copies_error, sign_in, ..asked.clone() }
                 }
                 Err(e) => crate::Replay { ok: Some(false), error: Some(me.mask_text(&pid, &one_line(&e)).await.unwrap_or_default()), ..asked.clone() },
             };
@@ -73,7 +95,18 @@ impl Engine {
                 (None, false) => format!(" on copies of both previews' data ({writes} write(s))"),
                 _ => String::new(),
             };
-            let _ = me.store.log(&pid, &format!("replayed {} request(s) against main's preview{on}: {differ} answered differently", done.requests.len()));
+            let refused = done.requests.iter().filter(|q| !q.exercised).count();
+            let refused = if refused > 0 { format!(", {refused} not exercised (401 or 403 on both)") } else { String::new() };
+            let _ = me.store.log(&pid, &format!("replayed {} request(s) against main's preview{on}: {differ} answered differently{refused}", done.requests.len()));
+            match &done.sign_in {
+                Some(crate::ReplaySignIn { signed_in: true, .. }) => {
+                    let _ = me.store.log(&pid, &format!("both runs signed in first (replay_login): {} request(s) carried the session", done.requests.iter().filter(|q| q.signed_in).count()));
+                }
+                Some(crate::ReplaySignIn { why, .. }) => {
+                    let _ = me.store.log(&pid, &format!("replayed signed out: {}", why.as_deref().unwrap_or("its sign-in said nothing")));
+                }
+                None => {}
+            }
             if let Some(e) = &done.copies_error {
                 let _ = me.store.log(&pid, &format!("not on copies of the data (GETs asked as they serve, kept writes not replayed): {e}"));
             }
@@ -84,7 +117,7 @@ impl Engine {
 
     /// The GETs, then the writes; `Some` error when it couldn't run on copies of both previews'
     /// data (the GETs then asked of the previews as they serve, kept writes not replayed).
-    async fn replayed(&self, id: &str, on_copies: &Mutex<OnCopies>) -> anyhow::Result<(Vec<crate::ReplayedRequest>, Option<anyhow::Error>)> {
+    async fn replayed(&self, id: &str, on_copies: &Mutex<OnCopies>) -> anyhow::Result<Replayed> {
         let r = self.store.row(id)?;
         let main = self.main_preview(&r).await?.ok_or_else(|| anyhow::anyhow!("the project has no preview of main"))?;
         let ours = self.store.services(id)?;
@@ -116,6 +149,9 @@ impl Engine {
             Ok(tag) => (Some(tag), None),
             Err(e) => (None, Some(e)),
         };
+        // Each side's run signs in first, once (`replay_login`); the session never leaves here.
+        let (sessions, sign_in) = self.sign_in_runs(&r, &main, tag.as_deref(), &names).await;
+        let session_for = |svc: &str| sessions.as_ref().filter(|s| s.service == svc);
         let own_access = self.store.access(id)?.filter(|a| a.required()).map(|a| a.token);
         let main_access = self.store.access(&main.id)?.filter(|a| a.required()).map(|a| a.token);
         let url_of = |list: &[crate::Service], name: &str| list.iter().find(|s| s.name == name).map(|s| s.url.clone()).unwrap_or_default();
@@ -127,10 +163,13 @@ impl Engine {
                 let tag = tag.as_deref();
                 async move {
                     let (a, b) = match tag {
-                        // roll's runtime reads its own services past their gate.
+                        // roll's runtime reads its own services past their gate, each run with
+                        // its own side's session.
                         Some(tag) => {
                             let run = format!("{svc}@{tag}");
-                            tokio::join!(self.apps.fetch(id, &run, "", None, path, false), self.apps.fetch(main_id, &run, "", None, path, false))
+                            let s = session_for(svc);
+                            let get = |session| crate::ports::Ask { method: "GET", path, content_type: None, body: Vec::new(), session };
+                            tokio::join!(self.apps.send(id, &run, get(s.map(|s| &s.ours))), self.apps.send(main_id, &run, get(s.map(|s| &s.theirs))))
                         }
                         None => tokio::join!(self.apps.fetch(id, svc, &ours_url, own_access, path, false), self.apps.fetch(main_id, svc, &theirs_url, main_access, path, false)),
                     };
@@ -145,7 +184,8 @@ impl Engine {
                     Err(_) => Some(none()),
                 };
                 let (Some(a), Some(b)) = (read(a), read(b)) else { continue };
-                out.push(compared(service, "GET".into(), path, a, b));
+                let signed_in = session_for(&service).is_some();
+                out.push(compared(service, "GET".into(), path, a, b, signed_in));
             }
         }
         // The change's own writes, one at a time on both (state builds up), only on the copies.
@@ -154,12 +194,11 @@ impl Engine {
                 use base64::Engine as _;
                 let body = base64::engine::general_purpose::STANDARD.decode(&w.body).unwrap_or_default();
                 let run = format!("{}@{tag}", w.service);
-                let (a, b) = tokio::join!(
-                    self.apps.send(id, &run, &w.method, &w.path, w.content_type.as_deref(), body.clone()),
-                    self.apps.send(&main.id, &run, &w.method, &w.path, w.content_type.as_deref(), body),
-                );
+                let s = session_for(&w.service);
+                let write = |body, session| crate::ports::Ask { method: &w.method, path: &w.path, content_type: w.content_type.as_deref(), body, session };
+                let (a, b) = tokio::join!(self.apps.send(id, &run, write(body.clone(), s.map(|s| &s.ours))), self.apps.send(&main.id, &run, write(body, s.map(|s| &s.theirs))));
                 let read = |x: anyhow::Result<Option<crate::ports::Fetched>>| x.unwrap_or_else(|_| Some(none())).ok_or_else(|| anyhow::anyhow!("this server can't send a write to {}", w.service));
-                out.push(compared(w.service.clone(), w.method.clone(), w.path.clone(), read(a)?, read(b)?));
+                out.push(compared(w.service.clone(), w.method.clone(), w.path.clone(), read(a)?, read(b)?, s.is_some()));
             }
         }
         // Said as its logs are: a path is its code's to choose.
@@ -167,7 +206,59 @@ impl Engine {
         for (q, p) in out.iter_mut().zip(masked) {
             q.path = p;
         }
-        Ok((out, copies_error))
+        Ok(Replayed { requests: out, copies_error, sign_in })
+    }
+
+    /// The project's sign-in (`replay_login`) sent to each side's run on its copy, once, each
+    /// with its own preview's variables: the sessions both made, and what the record says (`None`:
+    /// the project has no sign-in). Both or neither: a signed-in side against a signed-out one
+    /// would differ everywhere. Never to a service as it serves: a sign-in writes a session into
+    /// the data it's sent to, and what it answers would open the preview itself.
+    async fn sign_in_runs(&self, r: &Row, main: &Row, tag: Option<&str>, names: &[&str]) -> (Option<Sessions>, Option<crate::ReplaySignIn>) {
+        let no = |why: String| (None, Some(crate::ReplaySignIn { signed_in: false, why: Some(why) }));
+        let (rule, steps) = match self.store.settings(&r.project_id) {
+            Ok(s) => (s.replay_login, s.github.login.is_some()),
+            Err(e) => return no(format!("the project's rules couldn't be read: {e}")),
+        };
+        let Some(rule) = rule else {
+            // Browser steps need a browser on each run: a replay takes a request.
+            return if steps { no("the project signs in with browser steps (github.login); a replay signs in with a request: replay_login".into()) } else { (None, None) };
+        };
+        let Some(tag) = tag else {
+            return no("it didn't run on copies of both previews' data, and a sign-in is only sent to a run on a copy".into());
+        };
+        let Some(service) = rule.service.clone().or_else(|| self.store.services(&r.id).ok().and_then(|v| v.into_iter().next()).map(|s| s.name)) else {
+            return no("it has no service to sign in to".into());
+        };
+        if !names.contains(&service.as_str()) {
+            return no(format!("none of the replayed requests is {service}'s, where it signs in"));
+        }
+        let run = format!("{service}@{tag}");
+        let side = |p: &Row| {
+            let (rule, run) = (&rule, &run);
+            let p = p.clone();
+            async move {
+                let made: anyhow::Result<crate::ports::Session> = async {
+                    let body = self.replay_login_body(&p, rule).await?;
+                    let answer = self.apps.sign_in(&p.id, run, &rule.method, &rule.path, body).await?.ok_or_else(|| anyhow::anyhow!("this server can't sign in to {}", rule.service.as_deref().unwrap_or("it")))?;
+                    session_of(answer, rule).map_err(|why| anyhow::anyhow!(why))
+                }
+                .await;
+                match made {
+                    Ok(s) => Ok(s),
+                    // One line, with that side's own values masked.
+                    Err(e) => {
+                        let line: String = format!("{e:#}").lines().next().unwrap_or("").chars().take(200).collect();
+                        Err(self.mask_text(&p.id, &line).await.unwrap_or_else(|_| "its sign-in failed".into()))
+                    }
+                }
+            }
+        };
+        match tokio::join!(side(r), side(main)) {
+            (Ok(ours), Ok(theirs)) => (Some(Sessions { service, ours, theirs }), Some(crate::ReplaySignIn { signed_in: true, why: None })),
+            (Err(e), _) => no(format!("its own run: {e}")),
+            (_, Err(e)) => no(format!("main's run: {e}")),
+        }
     }
 
     /// The writes the change's preview kept (`replay_writes`) of a service both run, each once
@@ -278,12 +369,48 @@ fn replay_copies<'a>(r: &'a Row, main: &'a Row) -> [(&'a Row, String); 2] {
 }
 
 /// A request's answers on both, compared: the status, and a JSON object answer's top-level fields.
-fn compared(service: String, method: String, path: String, a: crate::ports::Fetched, b: crate::ports::Fetched) -> crate::ReplayedRequest {
+fn compared(service: String, method: String, path: String, a: crate::ports::Fetched, b: crate::ports::Fetched, signed_in: bool) -> crate::ReplayedRequest {
     let (removed, added) = match (top_level_keys(&a), top_level_keys(&b)) {
         (Some(o), Some(m)) => (m.iter().filter(|k| !o.contains(k)).cloned().collect(), o.iter().filter(|k| !m.contains(k)).cloned().collect()),
         _ => (Vec::new(), Vec::new()),
     };
-    crate::ReplayedRequest { service, method, path, status: a.status, main_status: b.status, removed, added }
+    let exercised = crate::ReplayedRequest::exercised_by(a.status, b.status);
+    crate::ReplayedRequest { service, method, path, status: a.status, main_status: b.status, removed, added, signed_in, exercised }
+}
+
+/// The session a sign-in's answer made: its cookies (the last of a name; never one it clears,
+/// never roll's own), and its `Authorization` header or, with `bearer`, that field of its JSON
+/// answer as a bearer token. `Err`: why it's no session (said by its method, path and status
+/// only: an answer's body can hold what was sent).
+fn session_of(a: crate::ports::SignInAnswer, rule: &crate::settings::ReplayLogin) -> std::result::Result<crate::ports::Session, String> {
+    let asked = format!("{} {}", rule.method, rule.path);
+    if !(200..400).contains(&a.status) {
+        return Err(if a.status == 0 { format!("{asked} got no answer") } else { format!("{asked} answered {}", a.status) });
+    }
+    // What a header can carry back: visible ASCII.
+    let sendable = |v: &str| !v.is_empty() && v.bytes().all(|b| (0x20..0x7f).contains(&b));
+    let mut cookies: Vec<(&str, &str)> = Vec::new();
+    for c in a.set_cookies.iter().take(crate::ports::SIGN_IN_COOKIES) {
+        let mut parts = c.split(';');
+        let Some((name, value)) = parts.next().and_then(|kv| kv.split_once('=')).map(|(k, v)| (k.trim(), v.trim())) else { continue };
+        let cleared = value.is_empty() || parts.any(|p| p.trim().split_once('=').is_some_and(|(k, v)| k.eq_ignore_ascii_case("max-age") && v.trim().parse::<i64>().is_ok_and(|n| n <= 0)));
+        let rolls = name.starts_with("roll_") || name.starts_with("__roll");
+        cookies.retain(|(n, _)| *n != name);
+        if !cleared && !rolls && sendable(name) && sendable(value) {
+            cookies.push((name, value));
+        }
+    }
+    let cookie = (!cookies.is_empty()).then(|| cookies.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join("; "));
+    let token = || {
+        let field = rule.bearer.as_deref()?;
+        let v: serde_json::Value = serde_json::from_slice(&a.body).ok()?;
+        v.get(field)?.as_str().map(|t| format!("Bearer {t}"))
+    };
+    let authorization = a.authorization.clone().or_else(token).filter(|v| sendable(v) && v.len() <= crate::ports::SIGN_IN_HEADER_MAX);
+    if cookie.is_none() && authorization.is_none() {
+        return Err(format!("{asked} answered {} with no cookie or token to carry", a.status));
+    }
+    Ok(crate::ports::Session { cookie, authorization })
 }
 
 /// No answer (refused, timed out).

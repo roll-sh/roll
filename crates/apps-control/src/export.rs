@@ -21,9 +21,7 @@ impl Apps {
     /// ref.
     pub async fn export_project(self: &Arc<Self>, project: &str, body: Value) -> Result<Value> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| k.as_str() != "databases") {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["databases"])?;
         let names: HashMap<String, String> = match o.get("databases") {
             None | Some(Value::Null) => HashMap::new(),
             Some(Value::Object(m)) if m.len() <= 200 => m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect(),

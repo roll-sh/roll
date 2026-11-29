@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { appsApi, type Source, type Transfer, type TransferAccepted } from "@/lib/apps-api";
+import { appsApi, refused, type Source, type Transfer, type TransferAccepted } from "@/lib/apps-api";
 import { loadWorkspace } from "@/lib/workspace-store";
 import { btn, input, Panel } from "../ui";
 import { until, type Runner } from "./shared";
@@ -68,7 +68,13 @@ export function TransfersPanel({ project, projectName, runner }: { project: stri
   if (!incoming.length && !done) return null;
   const accept = (t: Transfer) =>
     runner.run(`accept:${t.id}`, async () => {
-      setDone(await appsApi.acceptTransfer(t.id));
+      setDone(
+        await appsApi.acceptTransfer(t.id).catch((e: unknown) => {
+          // Cancelled, expired or accepted elsewhere since it was listed: its card goes.
+          if (refused(e, "stale")) void load();
+          throw e;
+        }),
+      );
       // Its card is on this canvas now.
       await Promise.all([load(), loadWorkspace()]);
     });

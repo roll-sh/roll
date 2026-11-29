@@ -4,16 +4,49 @@ The contract between `crates/apps-control` (`/v1/apps`) and its clients:
 `apps/dashboard/src/lib/apps-api.ts`, `roll` (`crates/roll-cli/src/apps.rs`) and the MCP tools on
 feature/roll-mcp. Change them together.
 
-- Bodies are JSON unless a route says otherwise. Every error is `{"error": string}` with the
-  status below. Times are unix milliseconds. Ids: `svc_…`, `dep_…`, `run_…` (12 lowercase base32
+- Bodies are JSON unless a route says otherwise. Every error is `{"error": string, "code"?: string}`
+  with the status below: `error` says it to a person, `code` (one of "Error codes") says why to a
+  client that acts on it. A body field a route doesn't take is a 400 naming the ones it does
+  (`unknown field nmae: this takes name, source, build or run`). A 500 from roll's own database
+  says only `internal error (ref <id>)`: the cause is in rolld's log, on the line with that
+  `reference`, never in an answer, a deployment's `error` or a commit status. Times are unix
+  milliseconds. Ids: `svc_…`, `dep_…`, `run_…` (12 lowercase base32
   characters after the prefix).
 - The routes sit behind rolld's gate (the operator token, or roll MCP's scoped tokens). roll
   apps checks no token itself, except a deploy hook's own (`/v1/apps/hooks/…`, the secret in its
-  URL). A project at its spend limit answers 402 on what would run (deploys, jobs, wakes).
+  URL). A project at its spend limit answers 409 `spend_limit` on what would run (deploys, jobs,
+  consoles, sandboxes), and its visitors get a 402 page.
 - `{env}` is an environment name: 1–32 characters of `[a-z0-9-]`, not starting or ending with
   `-`. `production` is the one environment that `deploy` (not `write`) guards.
 - Live streams are server-sent events (`text/event-stream`): each event is `data: <json>`; the
   stream starts with what is already there (`?tail=N` lines) and follows until the client goes.
+
+## Error codes
+
+A refusal a client can do something about carries a `code` beside `error`. Branch on the code,
+never on the words of `error`, which change. A refusal without one says all it has in its status
+(a 400 is a request to fix, a 404 isn't there or isn't yours, a 503 is worth trying again in a
+moment), so there are no `not_found` or `conflict` codes. Every code is a 409 today; new ones may
+come, so treat one you don't know as its status.
+
+| Code | Status | Meaning | What to do |
+|---|---|---|---|
+| `frozen` | 409 | The environment's deploy freeze is on | Wait for it to end or lift it (`freeze: null`); an admin deploys anyway with `X-Roll-Override: 1`. A rollback to what was live is never frozen |
+| `held` | 409 | The environment's deploys are held (by a person, or after a rollback) and this service's can't wait built beside the live one | Deploy it by hand, or end the hold (`held: false`) |
+| `needs_approval` | 409 | The deployment waits for the environment's approvals | `POST …/deploys/{dep}/approve` by people who didn't start it, or an admin's `X-Roll-Override: 1` |
+| `paused` | 409 | The environment is paused | Resume it (`PUT …/environments/{env}` with `paused: false`), then ask again |
+| `spend_limit` | 409 | The project reached its spending limit for the month | Raise it (`PUT /v1/apps/projects/{project}/limits`) or wait for the month to turn |
+| `not_deployed` | 409 | Nothing is deployed in the environment yet (nothing to open a console in, run a job on, promote or roll back from) | Deploy it first |
+| `image_gone` | 409 | The deployment's image isn't kept: never built, or pruned | Deploy its revision again |
+| `stale` | 409 | What the request acts on moved on since it was read: a transfer no longer pending, a deploy, job or run no longer running, a rollout not waiting, a closed alert, a link or domain changed meanwhile | Read it again and decide from what's there now |
+| `name_taken` | 409 | The name is taken: a service's in the project (a deleted one holds its name for 48 hours), or a hostname | Pick another; for a deleted service's, restore it or delete it for good |
+| `domain_held` | 409 | The custom domain is another service's | If it's yours, prove it and take it: `POST …/domains/{host}/claim` |
+| `dns_conflict` | 409 | `…/configure` found records at the name that point elsewhere | Send it again with `replace: true` to swap them for roll's CNAME |
+| `move_blocked` | 409 | Something ties the service to its project (links, routes, a private network, sandboxes, preview environments): `error` names them | Remove them, then move or offer it again |
+| `secrets_switch` | 409 | The move would change which project's secrets its environments get | Move it with `secrets: "switch"` once that's meant |
+| `already_offered` | 409 | The service is offered to another project already | Cancel that transfer first |
+| `limit_reached` | 409 | A fixed cap is reached (log drains, notification targets, custom domains, open silences, shells, tunnels, sandboxes, jobs at once): `error` says which | Remove or end one, then ask again |
+| `idempotency_key_reused` | 409 | The `Idempotency-Key` was used for another deploy | Send a new key |
 
 ## Routes and actions
 
@@ -49,7 +82,7 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | `POST /v1/apps/projects/{project}/preview-domain/verify` | | `Domain` (active once its DNS checks out, else pending with what DNS answered) | write |
 | `DELETE /v1/apps/projects/{project}/preview-domain` | | 204 (its names answer nothing; the environments keep their labels for another) | delete |
 | `POST /v1/apps/import` | `{ roll_toml }`, `{ compose }`, another platform's file (`{ render }` a Blueprint's render.yaml, `{ fly }` fly.toml, `{ railway }` railway.json or railway.toml, `{ heroku, procfile? }` app.json and its Procfile; read as roll.toml with `notes` on what isn't carried over) (each at most 1 MiB; one at a time), `{ repo, revision? }` (that roll code repo's root roll.toml, at its default branch's head unless a revision is named: a "deploy to roll" link), or `{ git, branch? }` (a public Git repository's root roll.toml by URL, at most 64 KiB, at its branch's head; https, no credentials, a public address). From a repo or a Git URL, an app that names only a `root` becomes that repository's source at that folder (a Git URL's following the branch it was read from), not an upload | `ProjectImport` (read, nothing made: checked as `roll up --all` checks it; 400 says what's wrong) | read |
-| `GET /v1/apps/services?project=&deleted=` | | `Service[]`; `deleted=true`: `{id, project, name, deleted_at, purge_at}[]` (unix ms, newest first), the deleted services kept for a restore until `purge_at`, 48 hours after the delete | read |
+| `GET /v1/apps/services?project=&deleted=&limit=&after=` | | `Service[]`, oldest first: every one, or with `limit` (1–500) or `after` (a service's id: the last one of the page before) a page of at most `limit` (100 when only `after` is given), where a page shorter than `limit` is the last; 400 when `after` names no service; `deleted=true`: `{id, project, name, deleted_at, purge_at}[]` (unix ms, newest first), the deleted services kept for a restore until `purge_at`, 48 hours after the delete, never paged | read |
 | `POST /v1/apps/services` | `NewService` | 201 `Service` | deploy* (a repo or image source deploys production at once; write for an upload source) |
 | `GET /v1/apps/projects/{project}/services` | | `Service[]` | read |
 | `POST /v1/apps/projects/{project}/services` | `NewService` (`project` may be left out) | 201 `Service` | deploy* (as above) |
@@ -75,8 +108,8 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | `POST /v1/apps/projects/{project}/chat` | `{ install: string /* one of roll code's chat installs: chi_… */, channel: string /* its id there */, events?, environments?, services?, previews?, escalate? }` (the rest as a target's) | 201 `NotifyTarget` (`kind: "chat"`, `host` the platform and workspace): the project's events as cards in that channel, with buttons on `deploy.ready` (Approve where the environment asks for approvals, else Put live), `rollout.waiting` (Next step, Put it all live, Roll back) and `crash_loop` (Roll back); a press calls that route as the person who pressed, through the gate (README, "Answering from Slack or Discord"). 400 for an install that doesn't exist or that the caller doesn't administer (said the same way), or where chat isn't set up; 403 for a token (a person's call: signed in, or the operator); 409 past 20 targets. Edited, tested, listed and removed as any target | admin |
 | `POST /v1/apps/projects/{project}/notifications/{nid}/test` | | `{ ok, code, error }` (sent now, not retried) | write |
 | `GET /v1/apps/projects/{project}/notifications/{nid}/deliveries` | | `Delivery[]`, newest first (50) | read |
-| `GET /v1/apps/projects/{project}/alerts` | | `Alert[]`: its open alerts (from the opening event until one closing its key: an `alert.resolved`, or a live deploy for a failed one), newest first, at most 100 | read |
-| `GET /v1/apps/projects/{project}/alerts/{aid}` | | `Alert`, open or closed (closed ones are kept a week); 404 for another project's or a gone one. Open alerts are kept for as long as they're open, until their environment is deleted | read |
+| `GET /v1/apps/projects/{project}/alerts?state=&before=&limit=` | | `Alert[]`, newest first by the event that opened them, at most `limit` (1–100, default 100). `state`: `open` (the default: from the opening event until one closing its key, an `alert.resolved` or a live deploy for a failed one), `closed` (the project's history: each with its `closed_at`, kept 30 days) or `all`; anything else is a 400. `before`: only alerts opened before that event (the last one's `seq`: the next page; a page shorter than `limit` is the last) | read |
+| `GET /v1/apps/projects/{project}/alerts/{aid}` | | `Alert`, open or closed (closed ones are kept 30 days, a project's newest 10,000 at most); 404 for another project's or a gone one. Open alerts are kept for as long as they're open, until their environment is deleted | read |
 | `POST /v1/apps/projects/{project}/alerts/{aid}/ack` | | `Alert` acknowledged: its escalations stop (it stays open until it clears); again: as it is (who acknowledged first stays); 409 once it's closed, 404 for another project's; `alert.acked` and `audit.alert.acked` | write |
 | `POST /v1/apps/projects/{project}/notifications/{nid}/deliveries/{did}/redeliver` | | `Delivery` (pending again from its first try, its id kept: a receiver that dedupes on `X-Roll-Delivery` sees one event); 409 while it's still pending, or for an on-call target's event of an alert a later event opened or closed since (it would undo it) | write |
 | `GET /v1/apps/projects/{project}/drains` | | `LogDrain[]` (the URL never returned, only its host) | read |
@@ -188,7 +221,7 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | `PUT /v1/apps/services/{id}/environments/{env}/private-network` | `{ secret, routes, kind?, login_server? }` (a private network into the customer's own, Cloud Run's Direct VPC egress and Fly's WireGuard peering: `secret` is `roll://<this env>/…`, the WireGuard config in roll secrets, bound to whoever sets it and read as them at each use (400 another environment's, 403 one they may not reveal); the config must be one `[Interface]` with an `Address` and `[Peer]`s: `PostUp`/`PostDown`/`PreUp`/`PreDown`, `DNS`, `Table`, `FwMark` and a full tunnel (`AllowedIPs` `0.0.0.0/0` or `::/0`) are 400s, said without the config's text; `routes`: 1–20 `{ name, target }`, `name` a DNS name with a dot (`db.acme.corp`, never under `.internal`) that answers on the project network, `target` `host:port` in the customer's network (WireGuard: an address inside the config's `AllowedIPs`; Tailscale: a tailnet address or a `….ts.net` name, not port 1055; never loopback, link-local or broadcast), each port its own (400), each name one service's in the project environment (409); `kind` `wireguard` (the default) or `tailscale`: the secret is then a Tailscale auth key (one token), the node userspace and ephemeral with no capability, its routes through its SOCKS5 server (a target may be a MagicDNS name), and `login_server` a Headscale control server's http(s) URL (one line, nothing a command line could split). A closed environment's peer answers on its closed network and reaches its endpoint through a network of its own) | `PrivateNetwork` (its peer made now when something is deployed) | admin (it reaches into the customer's network, read as the setter) |
 | `DELETE /v1/apps/services/{id}/environments/{env}/private-network` | | 204 (its peer and forwarders stop now) | admin |
 | `GET /v1/apps/services/{id}/environments/{env}/sandboxes` | | `Sandbox[]`, oldest first | read |
-| `POST /v1/apps/services/{id}/environments/{env}/sandboxes` | `{ image?, ttl_s?, cpu?, memory_mb?, variables?, network? }` (a short-lived container to run commands in, Vercel Sandbox's and Fly Machines': the live deployment's image, or `image` (a public one); up for `ttl_s` (60–86400, default 600) then removed by the owner's minute sweep; `cpu` 0.25–4 (0.5), `memory_mb` 256–8192 (512), metered as a console for as long as it ran; `variables` (false): the live deployment's variables and files, as a console has them, its links reached through them; `network`: `none` (default: a network of its own, the internet and nothing of the project) or `environment` (its private network); a closed environment's are always on its network (`none` asked is a 400). At most 10 per environment (409); 409 with nothing deployed; 402 at the spend limit, 409 paused) | 201 `Sandbox` | admin (it runs anything, with the variables when asked, as a shell) |
+| `POST /v1/apps/services/{id}/environments/{env}/sandboxes` | `{ image?, ttl_s?, cpu?, memory_mb?, variables?, network? }` (a short-lived container to run commands in, Vercel Sandbox's and Fly Machines': the live deployment's image, or `image` (a public one); up for `ttl_s` (60–86400, default 600) then removed by the owner's minute sweep; `cpu` 0.25–4 (0.5), `memory_mb` 256–8192 (512), metered as a console for as long as it ran; `variables` (false): the live deployment's variables and files, as a console has them, its links reached through them; `network`: `none` (default: a network of its own, the internet and nothing of the project) or `environment` (its private network); a closed environment's are always on its network (`none` asked is a 400). At most 10 per environment (409); 409 with nothing deployed, at the spend limit or paused) | 201 `Sandbox` | admin (it runs anything, with the variables when asked, as a shell) |
 | `GET /v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}` | | `Sandbox` | read |
 | `DELETE /v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}` | | 204 (stopped and removed now) | admin |
 | `POST /v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}/exec` | `{ command, timeout_s? }` (`sh -c <command>`, at most 64 KiB; killed after `timeout_s`, 1–600, default 60) | `{ exit_code: number \| null, timed_out, stdout, stderr, truncated }` (each stream's first 1 MiB as text, `truncated` when more was dropped; `exit_code` null when it was killed at its timeout). 409 once the sandbox ended. Audited without its text (`sandbox.command`, its length and exit code) | admin |
@@ -958,7 +991,7 @@ type NotifyTarget = { id: string; project: string; kind: "webhook" | "slack" | "
   created_at: number; secret?: string };
 /** An open alert: one of check.down, heartbeat.missed, deploy.failed and the alert.* kinds, outside
  *  previews. Its id is its incident's (its key and opening event), the same on every node. */
-type Alert = { id: string /* alr_… */; kind: string; service: string; environment: string; about: string /* the opening message's title */; opened_at: number; closed_at?: number /* closed (only when read by id) */; acked: { by: string; at: number } | null; escalated_at: number | null };
+type Alert = { id: string /* alr_… */; seq: number /* its opening event's: what a list's next page is `before` */; kind: string; service: string; environment: string; about: string /* the opening message's title */; opened_at: number; closed_at?: number /* a closed one's: read by id, or listed with state=closed|all */; acked: { by: string; at: number } | null; escalated_at: number | null };
 type Delivery = { id: string; event: number; kind: string; status: "pending" | "delivered" | "failed"; attempts: number; code: number | null; error: string | null; at: number };
 type RunStatus = "running" | "succeeded" | "failed" | "skipped" | "timed_out" | "canceled";
 type CronRun = { id: string; deployment: string; status: RunStatus; exit_code: number | null; started_at: number; finished_at: number | null; attempt: number /* which try of its due time: 1, then up to run.retries more after a failure */ };

@@ -5,6 +5,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { WaitingApprovals } from "./access/waiting";
 import { AgentsControl } from "./agents/agents-control";
 import { AskPanel } from "./ask";
+import { DialogSheet } from "./agents/ui/dialog";
 import { ContentBoundary } from "./error-page";
 import { GoKeys } from "./go-keys";
 import { NavProgress } from "./loading";
@@ -39,7 +40,6 @@ export function AppShell({ crumb, actions, bleed = false, children }: { crumb: R
         e.preventDefault();
         setPaletteOpen((o) => !o);
       }
-      if (e.key === "Escape") setPaletteOpen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -104,19 +104,20 @@ export function AppShell({ crumb, actions, bleed = false, children }: { crumb: R
         <ReauthDialog />
         <GoKeys />
 
-        {paletteOpen && (
-          <div
-            className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-[18vh] backdrop-blur-sm"
-            onMouseDown={(e) => e.target === e.currentTarget && setPaletteOpen(false)}
-          >
-            <div className="rise relative w-full max-w-xl">
-              <button onClick={() => setPaletteOpen(false)} aria-label="Close" className="absolute -top-9 right-0 text-subtle hover:text-fg">
-                <X className="size-5" />
-              </button>
-              <AskPanel autoFocus />
-            </div>
-          </div>
-        )}
+        {/* A dialog like the others (agents/ui/dialog.tsx): focus stays inside and goes back after,
+            Escape and a press outside close it. */}
+        <DialogSheet
+          open={paletteOpen}
+          onClose={() => setPaletteOpen(false)}
+          label="Ask roll"
+          viewportClassName="fixed inset-0 z-[125] flex items-start justify-center overflow-y-auto px-4 pt-[18vh]"
+          className="relative w-full max-w-xl"
+        >
+          <button onClick={() => setPaletteOpen(false)} aria-label="Close" className="absolute -top-9 right-0 text-subtle hover:text-fg">
+            <X className="size-5" />
+          </button>
+          <AskPanel autoFocus />
+        </DialogSheet>
       </div>
     </LucideProvider>
   );

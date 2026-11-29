@@ -287,16 +287,74 @@ also acts on the page: a change's `A` approves and secrets' `H` opens its histor
 `HorizonMark` shows the static mark (its text colour masked by `horizonSvg()`) until its canvas
 draws the first frame, so the logo is there in the server's HTML.
 
+## Accessibility (axe-core, WCAG 2.1 A and AA, every page, dark and light)
+
+Fixed (2026-11-29):
+
+- A Horizon mark or globe passed `label=""` (beside words that already say roll) was an image with
+  no name on every page; an empty label now hides it (`aria-hidden`), a label still names it.
+- The project page's closed agents drawer was hidden from screen readers but still took focus;
+  it's `inert` while closed.
+- An accent link inside a sentence differed from the text by colour alone (1.8:1). Links in a
+  `<p>`, or a div marked `data-prose`, get a faint accent underline, full on hover.
+- Streams' partitions select had no name; the queues overview's figures were links inside a `<dl>`
+  (not allowed there); two status dots in the agents canvas had a label on a plain span.
+
+- Dialogs (axe and a Tab walk with each one open): the ⌘K palette and the keys list (`?`) weren't
+  dialogs to a screen reader and Tab walked out of them onto the page behind. Both are the shared
+  `DialogSheet` now (agents/ui/dialog.tsx): named, focus kept inside and given back, Escape and a
+  press outside close them. The agents popup isn't modal on purpose (the sidebar stays in reach),
+  so it dropped `aria-modal`; opening it from a link left focus on the page, and now it takes the
+  keyboard (unless a field inside already did) and gives it back on close.
+
+- Focus you can't see (a Tab walk over the main pages, checking each focused control shows a ring
+  or a border): every control does, but three closed panels faded to nothing while their controls
+  stayed in the Tab order. The project's Add menu, the header's "waiting for approval" popover and
+  an app's Save bar are `inert` while closed now, as the account menu and secrets' history already
+  were. The canvas's cards show focus with their accent border, inputs in a box with the box's.
+
+- Reduced motion (every page with "reduce" on and the API slowed, sampling
+  `document.getAnimations()`): everything holds still except a busy card's border on the agents
+  canvas, which kept breathing (1.6 s, forever). It now holds at its peak, so the card still reads
+  as busy. What's left are 150 ms colour and opacity fades on hover, which don't move anything.
+  Canvas engines and motion's springs aren't CSS animations; they read `useReducedMotion`.
+
+- Text contrast, chosen 2026-11-29 (the watchdog: a reversible choice, so pick and write it
+  down). Nearly every axe failure left was `--subtle`, 2.6 to 3.5:1 against AA's 4.5:1, on the
+  agents ladder (Linear's values) and on the public pages' root tokens alike. The choice: pass AA
+  everywhere, and lift `--muted` with it so the two levels stay a step apart, rather than keep
+  Linear's values (they fail) or raise subtle only for small text (two greys for one meaning).
+
+  | tokens | `--muted` | `--subtle` |
+  | --- | --- | --- |
+  | agents, dark | `#8a8f98` → `#989da6` (5.3 → 6.3:1) | `#62666d` → `#81858c` (3.0 → 4.65:1) |
+  | agents, light | `#63666d` → `#55585f` (5.1 → 6.3:1) | `#8f9299` → `#696c73` (2.8 → 4.66:1) |
+  | root, dark | `#8f8f8f` → `#959595` (5.8 → 6.3:1) | `#5c5c5c` → `#7e7e7e` (2.8 → 4.65:1) |
+  | root, light | `#6b6b6b` → `#5a5a5a` (4.9 → 6.3:1) | `#9a9a9a` → `#6e6e6e` (2.6 → 4.64:1) |
+
+  Ratios are the worst case over the surfaces each sits on. To go back, restore the left-hand
+  values in globals.css (four lines a mode) and docs/code/agents-design.md's "Text levels"; the
+  review page has before and after.
+
+Left, in the agents canvas's own design: a view's options button inside the views tab list, and
+draggable cards (`role="button"`) holding buttons of their own. Both work by keyboard; fixing them
+means a different structure, not a label.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The deploy reload lands on the page being left.** `lib/stale-build.ts` reloads on
-   `vite:preloadError`, which fires before the navigation commits, so the tab reloads the old page
-   and the person clicks again. Told the deploy thread (2026-11-29); if it stays, reload to the
-   destination's href instead.
+1. **The accent as text in light mode.** `#4c8dff` on white is 3.2:1, so accent text (the
+   primary link, a "Manage" link, a selected state's label) fails AA in light mode only; the dark
+   ladder passes. A text shade of the accent for light mode (about `#2563d9`, 5.2:1), leaving
+   dots, borders and pulses on `#4c8dff`.
 2. **Errors that reach someone.** The page's Copy is the only report today. A client error log
    needs a rolld route and an access catalogue row, so it needs another thread.
+
+Looked at and left: where a deploy's reload lands. After G C on a tab whose build was replaced,
+the URL is already the destination when the chunk fails (the router commits it first), so the
+reload opens Code, a second reload (TanStack's own) opens it again, then the error page shows.
+Logged per load, 2026-11-29.
 
 Looked at and fixed at first run (a fresh rolld with nothing made, every list page, desktop and
 phone): every product page already has an empty state with a first action. The account page,
