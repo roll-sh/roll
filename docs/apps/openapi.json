@@ -1521,6 +1521,35 @@
         "x-roll-action": "write"
       }
     },
+    "/v1/apps/projects/{project}/transfers": {
+      "get": {
+        "description": "Answers `Transfer[]` offered to the project and from it, newest first.",
+        "operationId": "getProjectsProjectTransfers",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`Transfer[]` offered to the project and from it, newest first"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List transfers",
+        "tags": [
+          "projects"
+        ],
+        "x-roll-action": "read"
+      }
+    },
     "/v1/apps/projects/{project}/usage": {
       "get": {
         "description": "Answers `ProjectUsage`: a month's use (`YYYY-MM`, this one by default; 400 for a month to come) by service and environment at roll's prices, each service's previews as one row (`previews: true`), deleted services as one (`deleted: true`), most costly first; this month's projected to its end at the pace so far.",
@@ -6728,6 +6757,132 @@
           "services"
         ],
         "x-roll-action": "deploy"
+      }
+    },
+    "/v1/apps/services/{id}/transfer": {
+      "post": {
+        "description": "Answers 201 `Transfer { id, service, service_name, from_project, to_project, by, created_at, expires_at, state: \"pending\", decided_by, decided_at, offered? }`, pending for 7 days; 409 for a project of the same owner (move it), one already pending, or naming what holds it on its own side (routes to or from its project's services, a private network, running sandboxes, open preview environments, tokens that name it by its id). Nothing of the target project is checked or said here (README, \"Moving to another owner\").",
+        "operationId": "postServicesIdTransfer",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "`{ project }` (a project of another owner)"
+        },
+        "responses": {
+          "201": {
+            "description": "201 `Transfer { id, service, service_name, from_project, to_project, by, created_at, expires_at, state: \"pending\", decided_by, decided_at, offered? }`, pending for 7 days; 409 for a project of the same owner (move it), one already pending, or naming what holds it on its own side (routes to or from its project's services, a private network, running sandboxes, open preview environments, tokens that name it by its id). Nothing of the target project is checked or said here (README, \"Moving to another owner\")"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Transfer service",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "admin"
+      }
+    },
+    "/v1/apps/services/{id}/transfers": {
+      "get": {
+        "description": "Answers `Transfer[]`, newest first; `state` `pending`, `accepted`, `cancelled` or `expired` (pending past `expires_at`); a pending one's `offered: { source, environments: string[] }` is the service's source and environments.",
+        "operationId": "getServicesIdTransfers",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`Transfer[]`, newest first; `state` `pending`, `accepted`, `cancelled` or `expired` (pending past `expires_at`); a pending one's `offered: { source, environments: string[] }` is the service's source and environments"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List transfers",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "read"
+      }
+    },
+    "/v1/apps/transfers/{tid}/accept": {
+      "post": {
+        "description": "Answers `{ id, project, transfer, dropped: string[], left_out: string[], domains: string[], paused: string[], source }`: the service is the target project's (on the service's owner node), stopped. `paused` is its environments, each paused until its new owner resumes it; `dropped` counts its links either way and names what was its own (logins, deploy hooks, followed tags, a Git URL's followed branch, bypass tokens, visitors' ways in, heartbeats, its instances' address tokens, a roll code repo source), `left_out` its `roll://` variables and a count of the old project's secrets, `domains` its custom domains, pending again until their new tokens' TXT records are in DNS, `source` what it deploys from now (a Git URL's environments follow no branch until given one). Nothing of the old owner's is named. Its open streams (log follows, `…/changes`, shells, tunnels) end, and a rollback restores no variables from before it. 409 when it isn't pending (accepted, cancelled, expired), the service moved or was deleted since, or something holds it (what holds it in the target project named; what holds it on its old owner's side, and tokens that name it by id, counted); 403 for a scoped token or session without admin on apps in the target project; an accept that failed after its write answers 5xx and is finished by accepting again, which answers this (409 once it's finished); until then resuming one of its environments is a 503.",
+        "operationId": "postTransfersTidAccept",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{ id, project, transfer, dropped: string[], left_out: string[], domains: string[], paused: string[], source }`: the service is the target project's (on the service's owner node), stopped. `paused` is its environments, each paused until its new owner resumes it; `dropped` counts its links either way and names what was its own (logins, deploy hooks, followed tags, a Git URL's followed branch, bypass tokens, visitors' ways in, heartbeats, its instances' address tokens, a roll code repo source), `left_out` its `roll://` variables and a count of the old project's secrets, `domains` its custom domains, pending again until their new tokens' TXT records are in DNS, `source` what it deploys from now (a Git URL's environments follow no branch until given one). Nothing of the old owner's is named. Its open streams (log follows, `…/changes`, shells, tunnels) end, and a rollback restores no variables from before it. 409 when it isn't pending (accepted, cancelled, expired), the service moved or was deleted since, or something holds it (what holds it in the target project named; what holds it on its old owner's side, and tokens that name it by id, counted); 403 for a scoped token or session without admin on apps in the target project; an accept that failed after its write answers 5xx and is finished by accepting again, which answers this (409 once it's finished); until then resuming one of its environments is a 503"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Accept transfer",
+        "tags": [
+          "transfers"
+        ],
+        "x-roll-action": "admin on the target project"
+      }
+    },
+    "/v1/apps/transfers/{tid}/cancel": {
+      "post": {
+        "description": "Answers `Transfer` cancelled; 409 when it isn't pending.",
+        "operationId": "postTransfersTidCancel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`Transfer` cancelled; 409 when it isn't pending"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cancel transfer",
+        "tags": [
+          "transfers"
+        ],
+        "x-roll-action": "admin on the service or on either project"
       }
     }
   },

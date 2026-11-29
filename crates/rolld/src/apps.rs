@@ -1076,6 +1076,20 @@ impl apps_control::integrations::Visitors for AccountsVisitors {
     }
 }
 
+/// The tokens that name a service by its id, from roll-access (the one place tokens are decided):
+/// what holds a service's transfer to another owner, and what's revoked as one lands.
+pub struct AccessGrants(pub Arc<roll_access::Access>);
+
+impl apps_control::integrations::ServiceGrants for AccessGrants {
+    fn naming(&self, service: &str) -> anyhow::Result<Vec<String>> {
+        Ok(self.0.naming("apps", service)?.into_iter().map(|g| format!("{} ({})", roll_access::plain(&g.name), g.id)).collect())
+    }
+
+    fn revoke_naming(&self, service: &str, why: &str) -> anyhow::Result<usize> {
+        Ok(self.0.revoke_naming("apps", service, why)?.len())
+    }
+}
+
 /// Where an `access.sso` environment's visitors start signing in: roll-accounts' sign-in as a
 /// visit (no account of roll's comes of it).
 pub struct AccountsSignIn(pub Arc<roll_accounts::Accounts>);

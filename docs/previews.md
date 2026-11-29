@@ -3012,8 +3012,9 @@ type Settings = {
   the review's `ai.preview` and the first line of its body under the header. It's advice: it never
   accepts, refuses or resolves anything, and the visual review still needs a person. The strip
   shows it only while the visual review is `changed` and only for the preview's own head. When
-  the pictures come after roll reviewed that head, the change is reviewed there once more to read
-  them (priced as a review; docs/code/reviews.md, "Preview results").
+  the pictures come after roll reviewed that head (the usual case), a small job reads them onto
+  that review from the diff's file list and hunk headers, on the cheaper model and priced on its
+  own tokens, never a second review (docs/code/reviews.md, "Preview results").
 - **CLI**: `roll preview ls|show|open|create|rm|sleep|wake|refresh|reset|keep|start-push|accept|screenshot|share|env|connect|mail|notes|points|logs [-f]|activity|requests|visitors|settings|usage|bypass|wait|up|down|masks|errors|metrics|traces|hooks|shell|cp|forward|fetch|try|swap`.
   - `roll preview up [--project P] [--repo owner/name] [--name N] [--no-wait] [--timeout S] [--force]`
     previews a checkout's working tree as it is, as `netlify deploy` and `vercel deploy` do from a
