@@ -2167,6 +2167,7 @@ mod tests {
                 ("apps_create_incident", "state", new_incident),
                 ("apps_set_private_network", "kind", after(between(include_str!("../../apps-control/src/peering.rs"), "let kind = match o.get(\"kind\")", "};"), "Some(\"")),
                 ("apps_configure_domain", "provider", after(between(include_str!("../../apps-control/src/dns.rs"), "const FIELDS", "];"), "(\"")),
+                ("apps_list_alerts", "state", after(between(include_str!("../../apps-control/src/store.rs"), "impl AlertState {", "\n}\n"), "Some(\"")),
                 ("apps_add_notification", "kind", notification_kinds),
                 ("apps_add_notification", "region", after(notify, "(\"pagerduty\", \"")),
                 ("apps_deploy_vulnerabilities", "severity", severity),
