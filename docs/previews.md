@@ -258,18 +258,28 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   streams, a branch of the preview's stream (its chunk rows name the same objects), put back by
   branching that copy again under the preview's stream's name, since a stream's offsets only move
   forward: a new stream id and key, so its services are deployed again with them, and the point
-  outlives a reset), at most 3 per preview. `POST
+  outlives a reset; search, a copy of the preview's branch made without `at`, put back by roll
+  search's reset `from` in place: only indices, data streams and their aliases come from the
+  copy, and the branch keeps its id, password, data key, API keys, browser keys and settings as
+  they are now, so the services' credentials still work; an empty point puts back no indices,
+  security kept), at most 3 per preview. `POST
   …/restore-points/{point}/restore` puts the data back on the next converge, as a reset does:
   the services sleep meanwhile, and the seed doesn't run again (the point holds what it made).
-  A reset that makes a new branch (Redis's, a new database) deletes the points' part of it: they
-  go back only into the branch they were saved from (`Brancher::points_need_their_branch`).
+  A reset that makes a new branch (Redis's, a new database; search's) deletes the points' part of
+  it: they go back only into the branch they were saved from (`Brancher::points_need_their_branch`).
+  Search reads its reset's answer by its `reset` field, never its message: `applied` is put
+  back; `dropped` (the branch was written meanwhile and stays as it was), a 400, or a 404 for a
+  copy that's gone is final, and the activity says the point wasn't put back; `pending` is
+  recorded by roll search and applied by the branch's next load, so it's never sent again and
+  counts as put back ("it applies when the services start"); any other 409, 503 or 5xx recorded
+  nothing and is tried again at the next converge. `own_bytes` keeps counting only the branch's
+  own data through resets and copy deletes, so cost and `max_bytes` read it as before.
   A point is masked as the branch was. New masking rules delete the points masked by the old
   ones, and a point is never put back under rules other than its own. A resource moving to
   structure-only, or no longer wanted, takes its points with it, and the preview's deletion
-  deletes them all. Saving and putting back say who asked in its activity. Search branches and
-  buckets aren't saved yet: re-branching a search copy would chain its browser keys off the
-  copy's (roll search adds a `reset {from}` in place, its Next), and roll storage refuses to
-  delete a bucket that has branches, so a bucket needs a put-back on roll storage's side (Next). The sheet's Data branches has them (Save now, Restore, Delete);
+  deletes them all. Saving and putting back say who asked in its activity. Buckets aren't saved
+  yet: roll storage refuses to delete a bucket that has branches, so a bucket needs a put-back on
+  roll storage's side (Next). The sheet's Data branches has them (Save now, Restore, Delete);
   `roll preview points <id> [--save [label] | --restore <point> | --delete <point>]`. Checked
   live in `scripts/preview-cost.sh` (a table made after the point is gone once it's put
   back, on the same `DATABASE_URL`). Its services sleep for it and, as after a reset, the preview
@@ -1957,6 +1967,29 @@ land on the change.
   button then says "No main preview"); a path that isn't one on that host (`//…`) is none. The
   script reads whether it's served by roll previews (`__ROLL_MAIN__`: `false` on roll apps' hosts,
   whose pages keep the button hidden and never send it to the app).
+- The toolbar's **Review** shows the page the reviewer is on against main's preview, without going
+  back to roll's sheet (Vercel's toolbar, Chromatic's UI Review). It lists each of the page's
+  entries in the change's visual review: the first page at `/` with its widths, modes and
+  browsers; another page by its path (`svc:/path` on another service); a state by the page it
+  starts on. For each entry it shows:
+  - its share of pixels changed against main's, and who accepted or refused it at this head;
+  - the accessibility, console, link and SEO problems it has that main's page doesn't, with the
+    page's own examples (the record's `page_health`, `page_a11y`, `page_links` and each page's
+    `against`: masked and cut as the sheet shows them);
+  - main's picture, this push's, and where they differ.
+
+  The button reads `Review · 2.4% · 2 new` once the page differs or adds problems. `GET /__roll/review.json?path=` on the
+  preview's own host answers it, and `GET /__roll/review.png?page=&pic=after|before|diff` serves
+  the pictures behind the same gate. Main's screenshots open only for signed-in sessions, so these
+  aren't the sheet's public signed links. Both are for a team visitor only, as Main is: someone in
+  through the link's cookie or a team session. A share link's guest, the CI bypass, a public
+  preview's visitor and another preview's visitor get a 404 or 401, and the request never reaches
+  the app. At most 12 entries per page, each with at most 10 accessibility kinds and 5 broken
+  links. A fork's preview gets its own picture only: its page script reads whatever this answers,
+  and main's pictures are main's data. **Accept in roll** opens roll's sheet at that page
+  (`?fb_page=<page>`), where the signed-in person accepts it with "Accept this page", as Resolve
+  does. The page only opens a link, so the page's own script can't accept for anyone.
+  `the_toolbar_shows_the_pages_own_review`.
 - A reviewer sets the project's feature flags for their own view (Vercel's Flags Explorer): with
   `flags` (`[{name, options}]`, at most 20, each name and option 1-60 letters, digits, `-`, `_` or
   `.`), the page's toolbar gets "Flags": each flag a choice (the app's own, or one of its
@@ -2187,8 +2220,8 @@ previews in it), the operator and admins see every project.
 | `POST /v1/previews/{id}/reset` | `{resources?: ["postgres:prj_…"]}` | `Preview`: re-branch from the parents |
 | `POST /v1/previews/{id}/rehearse` | | 202 `Preview`: its next converge rehearses the change's release on fresh, masked branches of its Postgres parents as they are now (`rehearsal`); 400 for a default branch's preview, 409 without a `release` or a Postgres branch |
 | `GET /v1/previews/{id}/restore-points` | | `{points: [{id, label, by, at, data}], max}`: oldest first, `data` the resources it holds (`postgres:prj_…`) |
-| `POST /v1/previews/{id}/restore-points` | `{label?}` (one line, 60 characters at most) | 201 `{id, label, by, at, data}`: its Postgres, NoSQL, Redis and stream data saved now; 409 while it isn't ready, past `max`, or with nothing to save |
-| `POST /v1/previews/{id}/restore-points/{point}/restore` | | `Preview`: the data put back as the point left it, on its next converge (no seed); `delete`, as a reset is |
+| `POST /v1/previews/{id}/restore-points` | `{label?}` (one line, 60 characters at most) | 201 `{id, label, by, at, data}`: its Postgres, NoSQL, Redis, stream and search data saved now; 409 while it isn't ready, past `max`, or with nothing to save |
+| `POST /v1/previews/{id}/restore-points/{point}/restore` | | `Preview`: the data put back as the point left it, on its next converge (no seed), for each of its Postgres, NoSQL, Redis, stream and search branches; `delete`, as a reset is |
 | `DELETE /v1/previews/{id}/restore-points/{point}` | | 204 |
 | `GET /v1/previews/{id}/screenshot` | | `image/png`: the first service's page at the preview's head (404 when it has none); `?previous=1` the one before, `?view=phone` at a phone's width, `?base=1` the default branch's preview's, `?page=/pricing` another of `github.pages`, `?diff=base` or `?diff=previous` where it differs from that one or the one before (the page faded, changed pixels marked red) |
 | `GET /v1/previews/{id}/screenshot.png?exp=&sig=` | | `image/png` behind a signed, expiring link, without credentials (403 otherwise): the pull request comment's image; `&diff=base` under its own signature, the diff against main |
@@ -2932,6 +2965,23 @@ type Settings = {
   last seen, the service and its title, opening to its newest sample; the last hour, 6 or 24),
   plus a "Previews" overlay on the canvas that draws each
   preview's branches next to their parents.
+- **The verdict** (`lib/preview-verdict.ts`, the strip a preview's sheet leads with): what changed
+  against main and what waits on someone, most serious first, each jumping to its section. When
+  the change has roll's reviewer on, its read of the preview leads (Percy's Visual Review Agent):
+  "roll's reviewer: the diff explains 9 of 12 changed pages; 3 it doesn't". roll's reviewer gets,
+  beside the diff, the facts the change's preview reported at the head it reviews
+  (`Change.preview`: each changed page with how much changed and whether someone accepted it or
+  it moves by itself, the first page's words against main, the API's breaking changes and the
+  migration risks; text only, never pictures). Every string came from the preview's own code, so
+  it's bounded (40 pages, 20 lines of each kind, 200 bytes a string), escaped JSON in one tagged
+  block of the user message, and never in the cached system prompt. It answers which changed
+  pages the diff explains and which it doesn't, one sentence each; pages it wasn't shown or didn't
+  judge are listed as not judged, and a page it names that wasn't shown is dropped. The read is
+  the review's `ai.preview` and the first line of its body under the header. It's advice: it never
+  accepts, refuses or resolves anything, and the visual review still needs a person. The strip
+  shows it only while the visual review is `changed` and only for the preview's own head. When
+  the pictures come after roll reviewed that head, the change is reviewed there once more to read
+  them (priced as a review; docs/code/reviews.md, "Preview results").
 - **CLI**: `roll preview ls|show|open|create|rm|sleep|wake|refresh|reset|keep|accept|screenshot|share|env|connect|mail|notes|points|logs [-f]|activity|requests|visitors|settings|usage|bypass|wait|up|down|masks|errors|metrics|traces|hooks|shell|cp|forward|fetch|try|swap`.
   - `roll preview up [--project P] [--repo owner/name] [--name N] [--no-wait] [--timeout S] [--force]`
     previews a checkout's working tree as it is, as `netlify deploy` and `vercel deploy` do from a
@@ -3295,7 +3345,7 @@ In progress, each in a pull request of its own:
   or its GitHub issue closed by someone who can push, resolves it; Jira and Asana through an
   automation trigger after, one-way today);
 - the page's own review in the toolbar (Vercel's toolbar, Chromatic's UI Review: whether this
-  page changed against main and what it adds, Accept opening roll);
+  page changed against main and what it adds, Accept opening roll; #1302);
 - an earlier push started again from the sheet, the CLI and MCP.
 
 Landed from it: team access on a project's own preview domain (#1258, roll apps' side #1277), a
@@ -3303,13 +3353,13 @@ live Previews list following the event feed (#1269), what a note's reviewer saw 
 browser (#1264), writes replayed on fresh copies of both previews' data, GETs too (#1273), and a
 member's preview of a project with a search cluster checked (#1254).
 
-1. **roll's reviewer reads the visual and API results** (Percy's Visual Review Agent): which of a
-   change's visual changes its diff explains, as the verdict's first line; model output never
-   accepts anything.
-2. **Restore points for search and buckets**: search's on roll search's reset from a copy (#1149:
-   the answer's `reset` says `applied`, `dropped` or `pending`; `dropped`, a 400 and a 404 are
-   final, `pending` is never sent again, and any other 409, 503 or 5xx is tried again at the next
-   converge); buckets need a put-back on roll storage's side.
+1. **roll's reviewer reads the visual and API results** (Percy's Visual Review Agent), in review in
+   its own pull request: which of a change's visual changes its diff explains, as the verdict's
+   first line and the review's ("The verdict" under Surfaces); model output never accepts
+   anything.
+2. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
+   refuses to delete a bucket that has branches). Search's landed, on roll search's reset from a
+   copy (#1149).
 3. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
 4. **Previews for the members thread's next products**: search is a member product (#808).
    Checked on 2026-11-27: a member's previews of a project with a cluster keep their role (the

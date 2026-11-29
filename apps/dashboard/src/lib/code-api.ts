@@ -7,7 +7,7 @@
  */
 
 import { getToken, requestSignIn, withSession } from "./code-token";
-import { forgetEarly, startEarly, takeEarly } from "./prefetch";
+import { startEarly, viaEarly } from "./prefetch";
 import { ROLL_API } from "./roll-api";
 import { streamSse } from "./sse";
 
@@ -873,6 +873,17 @@ export interface ReviewAi {
     dropped: { invalid: number; duplicates: number; unverified: number; low_confidence: number };
     skipped_files: SkippedFile[] | number;
   };
+  /** Which of the change's preview's changed pages the diff explains, when it read preview results (advice; a person still reviews them). */
+  preview?: PreviewRead | null;
+}
+
+/** roll's reviewer's read of a preview at `head` (a changeset's hex, as the preview's `head`). The first page is `/`. */
+export interface PreviewRead {
+  head: string;
+  explained: { page: string; why: string }[];
+  unexplained: { page: string; why: string }[];
+  /** Changed pages it didn't judge (past the 40 it's shown, or nothing said). */
+  unjudged: string[];
 }
 
 export interface ReviewerSettings {
@@ -1380,14 +1391,7 @@ export function createCodeApi(
   };
 
   /** A GET a route started early (`prefetch`, lib/prefetch.ts) is taken instead of asked again; any write drops those. */
-  const call = <T>(method: string, path: string, body?: unknown): Promise<T> => {
-    if (method !== "GET") forgetEarly();
-    else {
-      const early = takeEarly(`${base}${path}`);
-      if (early) return (early as Promise<T>).catch(() => send<T>(method, path, body));
-    }
-    return send<T>(method, path, body);
-  };
+  const call = <T>(method: string, path: string, body?: unknown): Promise<T> => viaEarly(method, `${base}${path}`, () => send<T>(method, path, body));
 
   /**
    * Landing answers 409 with the conflicting paths and 422 with blockers; those are results, not

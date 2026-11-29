@@ -22,6 +22,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type Keyboard
 import { Combobox, ComboboxItem, ComboboxList, ComboboxSearchInput } from "./combobox";
 import { cn, popupMotion } from "./cn";
 import { useLayer } from "./layer";
+import { Connecting } from "../../ui";
 
 export interface PickerOption {
   id: string;
@@ -452,7 +453,7 @@ export function Picker(props: PickerProps) {
                 })}
               </ComboboxList>
               {emptyText && rows.length === 0 && <p className="px-3 py-5 text-center text-[12.5px] text-subtle">{emptyText}</p>}
-              {remote.loading && mode === "rows" && <p className="shimmer px-3 py-2 text-[12px] text-subtle">Loading…</p>}
+              {remote.loading && mode === "rows" && <div className="px-3 py-2 text-[12px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>}
               {(problem || createError) && (
                 <div className="flex items-center gap-2 border-t border-line px-3 py-2 text-[12px] text-muted" data-picker-problem>
                   <TriangleAlert aria-hidden className="size-3.5 shrink-0 text-subtle" />

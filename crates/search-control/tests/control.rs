@@ -5660,6 +5660,15 @@ async fn cross_cluster_search_between_linked_clusters() {
         let (s, v) = e.es(&user, "pass-word-1", Method::GET, "/app*,me:*,-me:app/_search", None).await;
         let shown: Vec<&str> = v["hits"]["hits"].as_array().map(|h| h.iter().filter_map(|h| h["_index"].as_str()).collect()).unwrap_or_default();
         assert_eq!((s, shown), (200, vec!["app"]), "{v}");
+        // The APIs that don't plan remotes refuse a loopback, as written, before reading it.
+        for (method, path, body) in [
+            (Method::GET, "/me:secret/_count", None),
+            (Method::GET, "/me:*/_search?scroll=1m", None),
+            (Method::POST, "/me:secret/_delete_by_query", Some(json!({ "query": { "match_all": {} } }))),
+        ] {
+            let (s, v) = e.es(&user, "pass-word-1", method, path, body).await;
+            assert!(!(200..300).contains(&s) && !v.to_string().contains("secret doc"), "{path}: {s} {v}");
+        }
         assert_eq!(e.es(&app, &app_pw, Method::PUT, "/_security/role/me_star", Some(json!({ "indices": [{ "names": ["me*"], "privileges": ["read"] }] }))).await.0, 200);
         assert_eq!(e.es(&app, &app_pw, Method::PUT, "/_security/user/m", Some(json!({ "password": "pass-word-2", "roles": ["me_star"] }))).await.0, 200);
         assert_eq!(e.es(&format!("m@{app}"), "pass-word-2", Method::GET, "/me:secret/_search", None).await.0, 403);
@@ -8380,6 +8389,51 @@ async fn otlp_logs_land_in_otel_data_streams_with_an_otel_key() {
         let (_, v) = e.es(&u, &p, Method::GET, "/_data_stream/logs-*", None).await;
         assert_eq!(v["data_streams"], json!([]), "no data stream was made: {v}");
     }
+}
+
+/// Discover's saved searches are the cluster's, in roll's catalogue: kept under a unique name with
+/// who saved them (and who last changed them), listed by name, renamed or given a new view, and
+/// removed; a view that isn't the dashboard's (an unknown key, another flavor's language, a filter
+/// of another shape) is a 400, a name taken or a full cluster a 409.
+/// Another person's cluster has none to read or write (404 on every route), as for the cluster's
+/// other routes; read and write are the catalogue's rows (`rolld --test auth`).
+#[tokio::test]
+async fn saved_searches_are_kept_per_cluster() {
+    use reqwest::Method;
+    let e = env().await;
+    let (_, c) = e.call_as("alice", Method::POST, "/v1/search/clusters", Some(json!({"name": "views"}))).await;
+    let base = format!("/v1/search/clusters/{}/saved-searches", c["id"].as_str().unwrap());
+    let view = json!({"view": "logs-*", "time_field": "@timestamp", "mode": "kql", "query": "status >= 500", "filters": [{"field": "host", "value": "web-1", "negate": true}], "range": {"last": "24h"}, "columns": ["host"], "sort": null});
+    let (s, saved) = e.call_as("alice", Method::POST, &base, Some(json!({"name": "Errors", "search": view}))).await;
+    assert_eq!((s, &saved["search"], saved["made_by"].as_str()), (201, &view, Some("usr_alice")), "{saved}");
+    let id = saved["id"].as_str().unwrap().to_string();
+    let one = format!("{base}/{id}");
+    let (s, v) = e.call_as("alice", Method::POST, &base, Some(json!({"name": " Errors ", "search": view}))).await;
+    assert_eq!(s, 409, "a name is the cluster's once: {v}");
+    for (bad, why) in [(json!({"view": "logs", "mode": "ppl"}), "kql, esql"), (json!({"view": "logs", "mode": "kql", "size": 5}), "no field [size]"), (json!({"view": "logs", "mode": "kql", "filters": [{"field": "a"}]}), "{field, value, negate}")] {
+        let (s, v) = e.call_as("alice", Method::POST, &base, Some(json!({"name": "B", "search": bad}))).await;
+        assert!(s == 400 && v.to_string().contains(why), "{s} {v}");
+    }
+    // Bob reaches none of it.
+    for (m, path, body) in [(Method::GET, &base, None), (Method::POST, &base, Some(json!({"name": "x", "search": view}))), (Method::GET, &one, None), (Method::PUT, &one, Some(json!({"name": "x"}))), (Method::DELETE, &one, None)] {
+        assert_eq!(e.call_as("bob", m.clone(), path, body).await.0, 404, "{m} {path}");
+    }
+    let (s, other) = e.call_as("alice", Method::POST, &base, Some(json!({"name": "Other", "search": view}))).await;
+    assert_eq!(s, 201, "{other}");
+    let (s, v) = e.call_as("alice", Method::PUT, &one, Some(json!({"name": "Other"}))).await;
+    assert_eq!(s, 409, "a rename onto another's name: {v}");
+    let (s, v) = e.call_as("bob", Method::PUT, &one, Some(json!({"name": "5xx"}))).await;
+    assert_eq!(s, 404, "{v}");
+    let (s, v) = e.call_as("alice", Method::PUT, &one, Some(json!({"name": "5xx", "search": {"view": "logs-*", "mode": "esql", "query": "STATS n = COUNT(*)"}}))).await;
+    assert_eq!((s, v["name"].as_str(), v["search"]["mode"].as_str(), v["updated_by"].as_str()), (200, Some("5xx"), Some("esql"), Some("usr_alice")), "{v}");
+    // The list is names and views; the whole spec is one search's own.
+    let (_, list) = e.call_as("alice", Method::GET, &base, None).await;
+    assert_eq!(list["saved_searches"].as_array().map(|a| a.iter().map(|x| (x["name"].clone(), x["view"].clone(), x.get("search").is_some())).collect::<Vec<_>>()), Some(vec![(json!("5xx"), json!("logs-*"), false), (json!("Other"), json!("logs-*"), false)]), "{list}");
+    // A full cluster refuses one more: with two kept, a cap of two refuses a third (the API's is 200).
+    let row = search_control::store::SavedRow { id: "ss_x".into(), name: "x".into(), spec: "{}".into(), made_by: None, updated_by: None, created_at: 0, updated_at: 0 };
+    assert_eq!(e.control.store.add_saved_search(c["id"].as_str().unwrap(), &row, 2).unwrap(), Err(search_control::store::SavedRefused::Full));
+    assert_eq!(e.call_as("alice", Method::DELETE, &one, None).await.0, 204);
+    assert_eq!(e.call_as("alice", Method::GET, &one, None).await.0, 404);
 }
 
 /// A request to the Elasticsearch port with a cluster's own credentials.

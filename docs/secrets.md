@@ -325,6 +325,13 @@ id-token: write`. A job using it: [GitHub Actions](secrets/platforms.md#github-a
   step's outputs) inside a random heredoc delimiter no value contains, so a multi-line value
   (a PEM key) arrives whole and can't add variables of its own. A key that doesn't resolve fails
   the step, naming it.
+- A value whose name steers the runner's own programs (`roll run`'s list: `PATH`, `NODE_OPTIONS`,
+  `LD_PRELOAD`, `BASH_ENV`, `GIT_*`, `*_OPTS`…) isn't written to `GITHUB_ENV`, where it would reach
+  every later step: it's named (`not set for later steps …: NODE_OPTIONS`), still masked, and left
+  out of `keys`. `allow: NODE_OPTIONS` (comma- or space-separated, any case) exports one anyway.
+  GitHub's runner refuses `NODE_OPTIONS` from `GITHUB_ENV` itself since 2.309.0
+  ([changelog](https://github.blog/changelog/2023-10-05-github-actions-node_options-is-now-restricted-from-github_env/)).
+  The step's outputs (`export: false`) steer nothing and get every value.
 - No dependencies: Node's own `fetch`, nothing to bundle or audit.
 - **`client-id: mcl_…`** signs the job in to roll for any product as a trusted machine client
   (docs/permissions.md, "Machine clients": `roll token client create --github owner/repo`), with
@@ -1635,7 +1642,7 @@ use stays) and is retried, as any failed rotation or revocation is.
 For the vendors below, roll speaks the vendor's own API, so there's no endpoint to write. A project
 registers a vendor credential roll may issue and revoke keys with (`POST …/saas {name, vendor,
 target, credential, credential_expires_at?}`, `admin`; `roll secrets saas add NAME --vendor sendgrid`, the credential on
-stdin), and a key linked to it in `managed` mode (`{kind: "saas", ref: "sas_…", field: "secret" |
+stdin; Cognito takes none and acts as one of the project's AWS roles, below), and a key linked to it in `managed` mode (`{kind: "saas", ref: "sas_…", field: "secret" |
 "id", mode: "managed"}`, from the dashboard's Link a resource too) gets a fresh vendor secret on
 every rotation. It works as a rotator does: it rotates every `rotate_days` or on demand, and the
 old key is revoked after `grace_minutes`. `secret` is the vendor's secret (masked) and `id` is
@@ -1701,6 +1708,8 @@ instead of at the first rotation:
   credential's own app is refused, as rotating it would end roll's credential) and the consumer's
   staged sets;
 - Prisma Cloud: signing in (`POST /login`), then the access keys (`GET /access_keys`);
+- Cognito: no credential; the app client's secrets (`ListUserPoolClientSecrets`), as the
+  project's AWS role with the session every rotation takes (below);
 - Paddle: the key's own rotations (`GET /api-keys/{api_key_id}/rotations`, made with the key,
   which needs no permission and activates nothing); the key must be the one `api_key_id` names.
 
@@ -1721,6 +1730,7 @@ instead of at the first rotation:
 | `jenkins` | `{host: "ci.example.com", user}` | an API token of `user` (Jenkins lets only a user make their own) | `GET https://{host}/crumbIssuer/api/json` (none on a 404), then `POST https://{host}/user/{user}/descriptorByName/jenkins.security.ApiTokenProperty/generateNewToken`, form `newTokenName`, with the crumb (basic auth `user:token`) → `data.tokenUuid`, `data.tokenValue`; then `GET /whoami/api/json` with the new token, which must name `user` | the crumb, then `POST …/ApiTokenProperty/revoke`, form `tokenUuid` |
 | `prismacloud` | `{api: "api.prismacloud.io" \| another of Prisma Cloud's API hosts, service_account, prisma_id?, expires_days?: 1-730}` | a System Admin's access key as `ACCESS_KEY_ID:SECRET` | `POST https://{api}/login {username, password, prismaId?}` → `token`, then `POST https://{api}/access_keys {name, serviceAccountName, expiresOn?}` (`x-redlock-auth`) → `id`, `secretKey`; then `POST /login` with the new key | `DELETE …/access_keys/{id}` |
 | `paddle` | `{api_key_id: "apikey_…", expires_days?: 1-730}` | the rotatable API key itself (`pdl_live_apikey_…`, or `pdl_sdbx_apikey_…` for the sandbox) | self-rotating: `POST https://{api.paddle.com \| sandbox-api.paddle.com}/api-keys/{api_key_id}/rotations {grace_period_seconds, new_key_expires_at?}` with the key (Bearer) → `data.new_key` (kept as the registration's credential), then `GET …/rotations/{id}` with the new key (`id` is `api_key_id`) | nothing: Paddle ends the old secret `grace_period_seconds` after the new one is first used |
+| `cognito` | `{region: "eu-west-1", user_pool_id: "eu-west-1_…", client_id, aws_role: "awr_…"}` (a confidential app client, and the project's AWS role roll acts as) | none: a session of `aws_role` | `ListUserPoolClientSecrets {UserPoolId, ClientId}`, then `AddUserPoolClientSecret {UserPoolId, ClientId}` at `https://cognito-idp.{region}.amazonaws.com/` (AWS JSON 1.1, SigV4 with the session) → `ClientSecretDescriptor.ClientSecretId`, `.ClientSecretValue`, which Cognito generates (`id` is `client_id`) | `DeleteUserPoolClientSecret {UserPoolId, ClientId, ClientSecretId}` |
 | `salesforce` | `{domain: "acme.my.salesforce.com", app_id: "0xI…", consumer_id}` (a local external client app and its OAuth consumer) | another external client app's consumer key and secret as `KEY:SECRET`, with the client credentials flow and a run-as user that may manage the app's OAuth credentials | `POST https://{domain}/services/oauth2/token` (client credentials), then any set still staged promoted (below), then `POST https://{domain}/services/data/v65.0/apps/oauth/credentials/{app_id}/{consumer_id}/staged` (Bearer) → `key` (`id`), `secret`, `expirationDate` | a set never promoted: `DELETE …/staged/{staged id}`; the consumer's credential: `PATCH …/staged/{the next set} {command: "rotate"}`, which promotes the next set and ends it |
 
 - **Auth0 has no grace period.** `rotate-secret` replaces the app's secret at once: the old one
@@ -1849,6 +1859,30 @@ instead of at the first rotation:
     new one.
   - A backup holds the key as it was then: a restore of an older backup brings back a secret Paddle
     has ended. Replace it (`PATCH …/saas/{id} {credential}`) after such a restore.
+- **Cognito: app client secrets, through the project's AWS role.** A confidential user pool app
+  client keeps up to two client secrets
+  ([`AddUserPoolClientSecret`](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_AddUserPoolClientSecret.html),
+  [`ListUserPoolClientSecrets`](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_ListUserPoolClientSecrets.html),
+  [`DeleteUserPoolClientSecret`](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_DeleteUserPoolClientSecret.html)),
+  and they take turns as an IAM user's access keys do ("AWS"): each rotation lists the client's
+  secrets, adds one Cognito generates, and deletes the one it replaces after `grace_minutes` (at
+  once after a leak, with `leaks.rotate`). The registration stores no credential (one sent is a
+  400): roll acts as `aws_role`, one of the project's AWS roles (`…/aws-roles`, either trust), and
+  only while whoever registered the role may still manage the project, as for the rotator itself.
+  Each call takes a session of its own named `roll-cognito-<rotator id>` (a trust policy's
+  `sts:RoleSessionName` condition can take `roll-cognito-*`), with an inline session policy that
+  allows only `cognito-idp:ListUserPoolClientSecrets`, `AddUserPoolClientSecret` and
+  `DeleteUserPoolClientSecret` on `arn:aws:cognito-idp:{region}:{the role's account}:userpool/{user_pool_id}`,
+  so the role's own policy needs those three on the pool and nothing it allows besides reaches
+  roll's sessions. Requests go to Cognito's regional host, `cognito-idp.{region}.amazonaws.com`,
+  never a URL the registration names; `region` is a commercial AWS region and `user_pool_id` must be
+  in it. A client with two secrets already is refused (409 `in_use`), never pruned: a client
+  starts with the secret Cognito made with it, so linking adds roll's beside it, and the next
+  rotation fails until that first one is deleted once your apps use roll's (`aws cognito-idp
+  delete-user-pool-client-secret`), as it does inside the last grace period. One environment per
+  registration. Link `COGNITO_CLIENT_SECRET` to `secret` and `COGNITO_CLIENT_ID` to `id` (the
+  client's id, which doesn't change). The role can't be deleted while a Cognito rotator uses it,
+  and the registration's credential can't be replaced (another role is another registration).
 
 Vendors that AWS Secrets Manager's managed external secrets cover and roll doesn't, and why (only
 public APIs that make, check and end a credential are built):
@@ -1866,10 +1900,11 @@ public APIs that make, check and end a credential are built):
 Requests go out from rolld's guarded client, as a rotator's calls do: HTTPS to a public address, no
 redirects, a 15-second timeout, at most 64 KiB of answer. The hosts are the vendors' own, except
 Okta's and Auth0's tenant domains, a self-managed GitLab's host, a Databricks workspace's host, a
-SonarQube Server's host, a Jenkins controller's host and a Salesforce org's My Domain host, which must be hostnames (no IP literal, no port) and then pass the same guard; Datadog's site and Prisma Cloud's API host must be one of their documented ones, and Paddle's host follows from the key (`api.paddle.com`, or `sandbox-api.paddle.com` for a sandbox key). The credential is sealed with the project's data key, bound to the registration's
+SonarQube Server's host, a Jenkins controller's host and a Salesforce org's My Domain host, which must be hostnames (no IP literal, no port) and then pass the same guard; Datadog's site and Prisma Cloud's API host must be one of their documented ones, and Paddle's host follows from the key (`api.paddle.com`, or `sandbox-api.paddle.com` for a sandbox key), and Cognito's from the pool's region (`cognito-idp.{region}.amazonaws.com`). The credential is sealed with the project's data key, bound to the registration's
 id, vendor and target, so a row pointed at another host no longer opens; it's never answered,
 logged or audited, and the list shows the vendor and target only. A vendor's answer is never part
-of an error: errors name the vendor, the step and the status (`okta answered 401 issuing a key`).
+of an error: errors name the vendor, the step and the status (`okta answered 401 issuing a key`;
+Cognito's add AWS's error code, `cognito answered 400 (LimitExceededException) adding a client secret`).
 A key the vendor no longer has (404) counts as revoked. Deleting a registration is refused while a
 key links to it or a retired key waits out its grace period, as with rotators.
 
@@ -3490,8 +3525,11 @@ it, and leaves out dynamic keys and what doesn't resolve instead of failing the 
   - A product's one-off use for a person's request (`Secrets::use_once`: roll apps writing a
     domain's records) reads it only when an admin of its folder opted it in for that one use,
     with the tag `use-<product>-<use>` (`roll secrets allow-use apps.dns CF_TOKEN` tags it
-    `use-apps-dns`), and only for the product's fixed host ("Other roll products"). A writer
-    can't add or remove a `use-…` tag, and a promote leaves the target's as they are.
+    `use-apps-dns`), and only for the product's fixed host ("Other roll products"). A use is
+    one host: roll apps' DigitalOcean token has its own, `apps.dnsdigitalocean`
+    (`use-apps-dnsdigitalocean`), so a key opted in for Cloudflare's API is never sent to
+    DigitalOcean's. A writer can't add or remove a `use-…` tag, and a promote leaves the
+    target's as they are.
 - Nothing tests a guess against it either: no fingerprint, weakness or typed-key misfit shows for
   it, comparing environments says `hidden`, a local file's diff skips it, and the leak scan
   (`POST …/leaks`) doesn't match it. roll code's own scans of pushed code still do: a sensitive
@@ -3559,7 +3597,7 @@ roll secrets get     KEY [--raw]
 roll secrets totp    KEY [--wait]                               # a TOTP key's current code and the seconds left
 roll secrets set     KEY=VALUE… | KEY (value from stdin) [--comment] [--tag]
 roll secrets rm      KEY…
-roll secrets allow-use apps.dns KEY… [--off]                   # a sensitive key for one of roll's uses (the folder's admin only)
+roll secrets allow-use apps.dns KEY… [--off]                   # a sensitive key for one of roll's uses (the folder's admin only): apps.dns (Cloudflare), apps.dnsdigitalocean
 roll secrets import  .env [--overwrite]                         # one change (.env or JSON)
 roll secrets edit                                               # the folder in $EDITOR, one change
 roll secrets set     KEY --generate 48                          # a random value made locally
@@ -3608,7 +3646,7 @@ roll secrets transit sign NAME | verify NAME SIGNATURE | hmac NAME | public NAME
 roll secrets transit import NAME [--vault-version N]                                # the key on stdin
 roll secrets kubernetes [--name N] [--namespace NS] [--refresh 1h] [--url URL]   # ESO manifests
 roll secrets reach [KEY]                     # who and what can read it
-roll run [-p project] [-e production] [--path /] [--env-file .env]… [--allow-unresolved] [--totp-codes] [--watch] [--mask | --no-mask] [--fallback FILE [--fallback-max-age 7d]] -- <command…>
+roll run [-p project] [-e production] [--path /] [--env-file .env]… [--allow-unresolved] [--totp-codes] [--watch] [--mask | --no-mask] [--allow NAME]… [--fallback FILE [--fallback-max-age 7d]] -- <command…>
 roll ssh [-p project] [-e production] [--cert SSH_CERT] [--identity SSH_KEY] -- <ssh arguments…>
 roll completions bash|zsh|fish|powershell
 ```
@@ -3666,6 +3704,21 @@ roll completions bash|zsh|fish|powershell
   that read its values. `--keep-roll-credentials` passes them on (a script that calls `roll`).
   Every `_URI` or `_URL` name counts too (a webhook's path or a `?token=` carries a credential), except roll's own addresses (`ROLL_API_URL`, `ROLL_WEB_URL`…) unless they carry a password. `roll apps exec` and
   `roll secrets render --exec` drop the same names.
+- `roll run` never lets a value steer this machine's own programs. An environment's values are
+  whoever-can-write-them's, often narrower than the person or job running the command (an agent's
+  token, a CI job's workload grant, a review app, a contractor's folder rule); one
+  `NODE_OPTIONS=--require=…`, `BASH_ENV` or `LD_PRELOAD` would run their code with everything the
+  machine holds. So a value from roll (the environment's, or an env file's `roll://` reference)
+  whose name is a loader's, a shell's, a runtime's or a tool's (`PATH`, `HOME`, `LD_*`, `DYLD_*`,
+  `NODE_*`, `npm_config_*`, `GIT_*`, `PYTHON*`, `JAVA_*`, `SSH_*`, `*_OPTS`, `*_OPTIONS`,
+  `*_PROXY`, `CC`, `MAKEFLAGS`…, in any case; a few inert ones such as `NODE_ENV` and `RUST_LOG`
+  are set) is left out and named on stderr (`not set here (they'd steer this machine's programs;
+  --allow NAME sets one anyway): NODE_OPTIONS`), never its value. `--allow NAME` (repeatable, any
+  case) sets one for that run. The shell's own variables and an env file's plain values are this
+  machine's and stay. The list is `crates/roll-cli/src/steering.json`, shared with `roll apps dev`
+  and the GitHub Action; GitHub's runner refuses `NODE_OPTIONS` from `GITHUB_ENV` for the same
+  reason. `roll secrets render --exec` puts no value in its command's environment (they go to the
+  file), and `roll secrets agent` starts no command.
 - `roll run --watch [--interval 5]` keeps the command as a child and restarts it (SIGTERM, then
   SIGKILL after 10 s) when the environment changes. It polls `…/digest`, a hash of the folder's
   effective keys, versions, fingerprints and links, and of what their references reach (in this
@@ -5196,7 +5249,7 @@ Agent's templates do).
     The checks `bind_ref` makes, as the caller now: the one project that holds and stands for the
     resource, reveal on the folder, no protected environment for an untrusted copy, and no
     untrusted caller. `to` is the one host the product sends the value to, fixed in its code
-    (roll apps' `roll_edge::acme::Cloudflare::API`).
+    (roll apps' `roll_edge::acme::Cloudflare::API`, and `apps_control::dns::DigitalOcean::API`).
     - A sensitive key only by its owner's opt-in, as AWS resource policies and Vault's per-path
       policies let a secret's owner name its one consumer. Otherwise someone who may reveal the
       folder but not read the key would have roll act with it wherever it reaches (a DNS token
@@ -5204,7 +5257,11 @@ Agent's templates do).
     - The opt-in is for one named use: `use_id`, a fixed id the product passes, a constant next
       to its fixed host (`apps.dns`, `apps_control::integrations::DNS_USE`). A key is opted in by
       the tag `use-<product>-<use>` (`use-apps-dns`; `roll secrets allow-use apps.dns CF_TOKEN`,
-      `--off` to take it away). A tag rather than a field because tags already live in the
+      `--off` to take it away). A use id names one fixed host, never two: a product that sends
+      a value to another host passes another id, so an opt-in never reaches a host its admin
+      didn't name. roll apps' are `apps.dns` (a Cloudflare token, to Cloudflare's API) and
+      `apps.dnsdigitalocean` (`DNS_USE_DIGITALOCEAN`, `use-apps-dnsdigitalocean`: a DigitalOcean
+      token, to `https://api.digitalocean.com`). A tag rather than a field because tags already live in the
       key's versions: history, rollback, change requests and the dashboard carry it with no new
       field in the contract.
     - The opt-in is the key's, not its value's, as an AWS resource policy is the secret's
@@ -7328,7 +7385,7 @@ isn't in the workspace is 404.
 | `PATCH /rotators/{id}` | `{name?, url?}` | `Rotator` (`admin`; a new URL is checked first, and makes the caller the rotator's `created_by` (the audit row names both; a workload identity's login is a 400); a name change keeps the maker) |
 | `POST /rotators/{id}/rotate-secret` | | `Rotator & {secret}` (`admin`; the new signing secret, shown once) |
 | `GET /saas` | | `SaasRotator[]` (`read` on the project; never the credential) |
-| `POST /saas` | `{name, vendor, target, credential, credential_expires_at?}` (`credential_expires_at`: when the credential ends at the vendor, ms, in the future) | 201 `SaasRotator` (`admin`; never the credential; `credential_expires_at` when given) |
+| `POST /saas` | `{name, vendor, target, credential?, credential_expires_at?}` (`credential` for every vendor but `cognito`, which takes none) (`credential_expires_at`: when the credential ends at the vendor, ms, in the future) | 201 `SaasRotator` (`admin`; never the credential; `credential_expires_at` when given) |
 | `DELETE /saas/{id}` | | 204; 409 while a key links to it or a retired key waits (`admin`) |
 | `PATCH /saas/{id}` | `SaasRotatorChange` | `SaasRotator` (`admin`; a new `credential` is checked with the vendor first, read only, and a refused one is a 400 that changes nothing; a new `credential` makes the caller the registration's `created_by`, so its links act at the replacer's rights from then on, and the audit row names both (a workload identity's login is a 400); a name or date change keeps the maker; never the credential) |
 | `GET /public-certs` | | `PublicCert[]` (`read` on the project; never a credential, the EAB key or the private key; `aws_role`, `rfc2136`, `renewals_asked` and `renew_after`, the caps' state) |
@@ -7497,7 +7554,7 @@ type ProjectFindings = { project: string; project_name: string; findings: Findin
 type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "operator_made" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy }; // decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
 type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
 type Rotator = { id: string; name: string; host: string; created_at: number; created_by: string };
-type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
+type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
 // PATCH …/saas/{id}: the vendor and target stay. `credential_expires_at`: absent keeps it (a new
 // credential drops the old one's), null clears it, ms in the future sets it.
 type SaasRotatorChange = { name?: string; credential?: string; credential_expires_at?: number | null };
