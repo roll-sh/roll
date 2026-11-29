@@ -686,7 +686,7 @@ fn release(c: &Result<Ctx, String>, budget: &mut Budget) {
 
 /// A point's outcome: added to its document (its charge kept) or rejected (given back).
 fn take(out: &mut Batch, budget: &mut Budget, groups: &mut Groups, at: &At<'_>, m: &Metric, raw: Step<Raw>) -> Result<(), Fail> {
-    let kept = match (raw, &at.resource, &at.scope) {
+    let kept = match (raw, at.resource, at.scope) {
         (Step::Stop(f), _, _) => return Err(f),
         (_, Err(why), _) | (_, _, Err(why)) => {
             out.reject(why.clone());
