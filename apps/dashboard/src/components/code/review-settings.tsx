@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { codeApi, shortId, type Repo, type ReviewRules, type ReviewSettings } from "@/lib/code-api";
 import { clampApprovals, parseGlobs, rulesPatch, tightened } from "@/lib/review";
-import { btn, input, Panel, primary } from "../ui";
+import { btn, Connecting, input, Panel, primary } from "../ui";
 import type { Run } from "./shared";
 
 const TOGGLES: { key: keyof ReviewRules; label: string; hint: string }[] = [
@@ -72,9 +72,7 @@ export function ReviewSettingsPanel({ repo, writer, tick, busy, run }: { repo: R
   if (!data || !rules) {
     return (
       <Panel title="Reviews">
-        <p className={`px-5 py-4 text-[12px] ${error ? "text-danger" : "text-subtle"}`}>
-          {error ?? <span className="shimmer">Loading review rules…</span>}
-        </p>
+        {error ? <p className="px-5 py-4 text-[12px] text-danger">{error}</p> : <div className="px-5 py-4"><Connecting shape="lines" rows={2} label="Loading review rules…" /></div>}
       </Panel>
     );
   }

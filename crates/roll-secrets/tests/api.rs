@@ -7727,11 +7727,13 @@ async fn a_sync_made_from_an_admins_session_acts_as_them_and_stops_when_theyre_d
     api.secrets.sweep().unwrap();
     assert_eq!(api.sync.pushes.lock().unwrap().len(), 1, "nothing pushed once they're no admin");
     assert_eq!(shared().await, json!(null), "the other project stops reading their folder");
+    // Their link's page is the 410, before anyone seals a value, naming no one; the request closes.
     let token = ask["token"].as_str().unwrap();
-    let public = api.call(Method::GET, &format!("/v1/secrets/value-requests/{token}"), None).await.1["public_key"].as_str().unwrap().to_string();
-    let (s, e) = api.call(Method::POST, &format!("/v1/secrets/value-requests/{token}/answer"), Some(answer(ask["id"].as_str().unwrap(), &public, &[("ASKED", "fake-asked")]))).await;
-    assert_eq!(s, StatusCode::GONE, "their link writes nothing: {e}");
-    assert_eq!(api.values("staging", "/asked").await["values"]["ASKED"], json!(null));
+    let (s, e) = api.call(Method::GET, &format!("/v1/secrets/value-requests/{token}"), None).await;
+    assert!(s == StatusCode::GONE && !e.to_string().contains("usr_"), "{s} {e}");
+    let asked = api.ok(Method::GET, "/value-requests", None).await;
+    let asked = asked.as_array().unwrap().iter().find(|r| r["id"] == ask["id"]).unwrap().clone();
+    assert!(asked["open"] == false && asked["cancelled_at"].is_i64(), "{asked}");
     assert_eq!(api.call(Method::POST, &format!("/v1/secrets/shares/{}/open", share["id"].as_str().unwrap()), None).await.0, StatusCode::NOT_FOUND, "their share ends unopened");
     // One made as the operator account (the deployment's token, or an admin's session before
     // makers were people) stays as it was, and health says so.

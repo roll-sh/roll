@@ -255,6 +255,15 @@ async fn clusters_and_requests() {
     assert_eq!(u["requests"], 17, "the node's request counts are metered: {u}");
     assert!(u["loaded_seconds"].as_i64().unwrap() >= 1, "{u}");
 
+    // health alerts: a rule made here gets a webhook secret made here, shown once and never again
+    let out = e.roll(&["search", "alerts", "create", "app", "--metric", "p99_ms", "--op", ">", "--threshold", "500", "--window", "5m", "--webhook", "https://hooks.example.test/roll/T0"]).await;
+    let secret = out.lines().find_map(|l| l.split_once("it): ").map(|(_, s)| s.to_string())).unwrap_or_else(|| panic!("{out}"));
+    assert_eq!(secret.len(), 48, "{out}");
+    let list = e.roll(&["search", "alerts", "list", "app"]).await;
+    assert!(list.contains("ok      p99_ms > 500 over 5m") && !list.contains(&secret), "{list}");
+    let rules = e.roll_json(&["search", "alerts", "list", "app"]).await;
+    assert_eq!(rules["rules"][0]["targets"][0]["url"], "https://hooks.example.test/…", "{rules}");
+
     // delete
     let out = e.roll(&["search", "clusters", "delete", "app-past"]).await;
     assert!(out.starts_with("deleted app-past"), "{out}");
@@ -388,7 +397,7 @@ async fn inference_endpoints() {
 /// `roll search chat`: a profile made over an index, then a question streamed through the
 /// control route with its sources listed (the cited one marked), and the answer object with
 /// `--json`. The test plugin's streaming service answers with its messages in capitals, roll's
-/// rules included, so `[1]` is cited.
+/// rules included, so `[1]` is cited, and the question's URL split by tabs prints split.
 #[tokio::test]
 async fn chat_answers_with_sources() {
     let e = env().await;
@@ -400,9 +409,11 @@ async fn chat_answers_with_sources() {
     let out = e.roll(&["search", "chat", "profiles", "create", "kb", "help", "--index", "articles", "--inference-id", "cc", "--field", "title"]).await;
     assert!(out.contains("chat profile help on kb"), "{out}");
     assert!(e.roll(&["search", "chat", "profiles", "list", "kb"]).await.contains("index articles"));
-    let out = e.roll(&["search", "chat", "kb", "help", "how do I reset my password?"]).await;
-    // Markdown's characters arrive as entities and print as themselves.
+    let out = e.roll(&["search", "chat", "kb", "help", "how do I reset my password? see http\t:/\t/16843009/x"]).await;
+    // Markdown's characters arrive as entities and print as themselves, and what the sanitizer
+    // kept apart stays apart in the terminal (a tab isn't dropped between `http` and `:`).
     assert!(out.contains("YOU ANSWER THE USER'S QUESTION") && out.contains("LIKE [1] OR [2][3]") && !out.contains("&#91;") && out.contains("*[1] articles/pw  Resetting a password"), "{out}");
+    assert!(out.contains("16843009/X") && !out.to_lowercase().contains("http://"), "{out}");
     let v = e.roll_json(&["search", "chat", "kb", "help", "how do I reset my password?"]).await;
     assert_eq!((v["cited"].clone(), v["sources"][0]["_id"].clone(), v["finish_reason"].clone()), (serde_json::json!([1]), serde_json::json!("pw"), serde_json::json!("stop")), "{v}");
     e.roll(&["search", "chat", "profiles", "delete", "kb", "help"]).await;

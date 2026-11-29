@@ -6781,6 +6781,195 @@ async fn the_embedding_pool_takes_turns_caps_queues_and_meters_cpu() {
     let _ = std::fs::remove_dir_all(&model);
 }
 
+/// Health alerts: a rule fires and recovers once each, delivered to a signed webhook and a chat
+/// channel of the maker's own install (never another's), each change once whatever the passes,
+/// and a change still owed superseded by the newer one (the webhook refused its first try, so
+/// only the recovery is sent again, with the newer `seq`); every send asks again whether the
+/// rule's maker (a person, an operator's token, each asked as what it is) may still read the
+/// cluster, a rule whose maker may not stops and says so, and a chat send asks whether the
+/// install is still theirs (its line saying when its state began); test sends are limited; and with private addresses
+/// refused, a webhook at one is refused when made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn health_alerts_fire_and_recover_once_each() {
+    use hmac::Mac;
+    use reqwest::Method;
+    use std::sync::Mutex;
+    type Seen = Arc<Mutex<Vec<(axum::http::HeaderMap, String)>>>;
+    async fn receiver() -> (u16, Seen) {
+        let seen: Seen = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let keep = seen.clone();
+        // The first POST is refused, so the change it carried is still owed when the next comes.
+        let router = axum::Router::new().fallback(move |headers: axum::http::HeaderMap, body: String| {
+            let mut seen = keep.lock().unwrap();
+            seen.push((headers, body));
+            let status = if seen.len() == 1 { axum::http::StatusCode::INTERNAL_SERVER_ERROR } else { axum::http::StatusCode::OK };
+            async move { status }
+        });
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        (port, seen)
+    }
+    #[derive(Default)]
+    struct Chat(Mutex<Vec<(String, String)>>, std::sync::atomic::AtomicBool);
+    #[async_trait::async_trait]
+    impl search_control::alerts::AlertChat for Chat {
+        async fn may_use(&self, _made_by: &str, platform: &str, install: &str) -> Result<bool, String> {
+            Ok(platform == "slack" && install == "chi_mine" && !self.1.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        async fn post(&self, _install: &str, channel: &str, text: &str) -> Result<(), String> {
+            self.0.lock().unwrap().push((channel.to_string(), text.to_string()));
+            Ok(())
+        }
+    }
+    let (port, seen) = receiver().await;
+    // Tries again an hour on: nothing here is retried by the clock.
+    let e = env_with(|c| {
+        c.alerts_allow_private = true;
+        c.alert_retry = Duration::from_secs(3600);
+    })
+    .await;
+    let chat = Arc::new(Chat::default());
+    e.control.set_alert_chat(chat.clone());
+    // Who may still read the cluster: rolld asks roll-access (a person's rights, a token's); here a
+    // list of makers as the hook is told them.
+    let readers = Arc::new(Mutex::new(vec!["Person(\"usr_pat\")".to_string(), "Token(\"tok_ci\")".to_string()]));
+    let reads = readers.clone();
+    e.control.set_alert_makers(Arc::new(move |maker: search_control::alerts::Maker<'_>, _cluster: &str| reads.lock().unwrap().contains(&format!("{maker:?}"))));
+    let c = e.post("/v1/search/clusters", json!({"name": "watched"})).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let (u, p) = creds(&c);
+    let secret = "a-receivers-secret-0123";
+    let webhook = json!({"type": "webhook", "url": format!("http://127.0.0.1:{port}/hooks/roll"), "secret": secret});
+    let rule = json!({"name": "traffic stopped", "metric": "request_rate", "op": "<", "threshold": 0.05, "window": "2m", "targets": [webhook, {"type": "slack", "install": "chi_mine", "channel": "C1"}]});
+    // Someone else's install, a copied URL as a chat target, a bad window: refused.
+    let theirs = json!({"metric": "request_rate", "op": "<", "threshold": 1, "window": "2m", "targets": [{"type": "slack", "install": "chi_theirs", "channel": "C1"}]});
+    for bad in [theirs, json!({"metric": "p99_ms", "op": ">", "threshold": 1, "window": "5s", "targets": [webhook.clone()]}), json!({"metric": "p99_ms", "op": ">", "threshold": 1, "window": "5m", "targets": [{"type": "slack", "url": "https://hooks.slack.com/x"}]})] {
+        let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/alerts"), Some(bad)).await;
+        assert_eq!(s, 400, "{v}");
+    }
+    let (s, r) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/alerts"), Some(rule)).await;
+    assert_eq!(s, 201, "{r}");
+    assert_eq!((&r["state"], &r["targets"][0]["url"]), (&json!("ok"), &json!(format!("http://127.0.0.1:{port}/…"))), "the path and secret never shown: {r}");
+    assert!(!r.to_string().contains(secret));
+    let rule_id = r["id"].as_str().unwrap().to_string();
+
+    // No requests yet: it fires, once (the passes start the worker; waiting for it here).
+    for _ in 0..2 {
+        e.control.sample().await.unwrap();
+        e.control.deliver_alerts().await;
+    }
+    let state = |v: &Value| v["rules"][0]["state"].as_str().unwrap_or_default().to_string();
+    assert_eq!(state(&e.get(&format!("/v1/search/clusters/{id}/alerts")).await), "firing");
+    // Traffic again: it recovers, once.
+    for _ in 0..10 {
+        assert_eq!(e.es(&u, &p, Method::GET, "/", None).await.0, 200);
+    }
+    for _ in 0..2 {
+        e.control.sample().await.unwrap();
+        e.control.deliver_alerts().await;
+    }
+    assert_eq!(state(&e.get(&format!("/v1/search/clusters/{id}/alerts")).await), "ok");
+
+    // The webhook refused the firing; the recovery superseded it, so only the recovery came after.
+    let got = seen.lock().unwrap().clone();
+    let events: Vec<(String, i64)> = got.iter().map(|(_, b)| serde_json::from_str::<Value>(b).unwrap()).map(|v| (v["event"].as_str().unwrap().to_string(), v["seq"].as_i64().unwrap())).collect();
+    assert_eq!(events, [("search.alert.firing".to_string(), 1), ("search.alert.resolved".to_string(), 2)]);
+    for (h, body) in &got {
+        let ts = h["x-roll-timestamp"].to_str().unwrap();
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(format!("{ts}.{body}").as_bytes());
+        assert_eq!(h["x-roll-signature-256"].to_str().unwrap(), format!("sha256={}", hex::encode(mac.finalize().into_bytes())));
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!((&v["cluster"]["id"], &v["rule"]["id"], &v["rule"]["window"]), (&json!(id), &json!(rule_id), &json!("2m")), "{v}");
+    }
+    let posted = chat.0.lock().unwrap().clone();
+    assert_eq!(posted.len(), 2, "{posted:?}");
+    // Each line says when its state began (chat has no `seq`: a late line reads as the older one).
+    assert!(posted[0].1.contains("firing at ") && posted[1].1.contains("resolved at ") && posted.iter().all(|(ch, t)| ch == "C1" && t.contains("watched") && t.contains(" UTC")), "{posted:?}");
+    let d = e.get(&format!("/v1/search/clusters/{id}/alerts/{rule_id}/deliveries")).await;
+    let count = |status: &str| d["deliveries"].as_array().unwrap().iter().filter(|d| d["status"] == status).count();
+    assert_eq!((count("delivered"), count("superseded")), (3, 1), "{d}");
+
+    // The install no longer the maker's: a test send posts nothing and says why; another test
+    // send right after is refused.
+    chat.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/alerts/{rule_id}/test"), Some(json!({}))).await;
+    assert_eq!(s, 202, "{v}");
+    let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/alerts/{rule_id}/test"), Some(json!({}))).await;
+    assert_eq!(s, 429, "{v}");
+    e.control.deliver_alerts().await;
+    assert_eq!(chat.0.lock().unwrap().len(), 2, "posted through an install that isn't the maker's any more");
+    let d = e.get(&format!("/v1/search/clusters/{id}/alerts/{rule_id}/deliveries")).await;
+    let chat_test = d["deliveries"].as_array().unwrap().iter().find(|d| d["event"] == "search.alert.test" && d["target"] == 1).cloned().unwrap_or_default();
+    assert!(chat_test["last_error"].as_str().is_some_and(|e| e.contains("no longer")), "{d}");
+
+    // A person's rule and an operator token's send while their maker may read the cluster, each
+    // asked as who they are; once one may not (a person removed, a token revoked), its rules send
+    // nothing, and say they stopped.
+    let rule_by = |maker: &'static str| {
+        let (e, id) = (&e, id.clone());
+        let body = json!({"metric": "month_cost_usd", "op": ">", "threshold": 1000, "targets": [{"type": "webhook", "url": format!("http://127.0.0.1:{port}/hooks/roll"), "secret": secret}]});
+        async move { e.control.create_alert(&id, maker, serde_json::from_value(body).unwrap()).await.unwrap()["id"].as_str().unwrap().to_string() }
+    };
+    let sent = |rule: String| {
+        let (e, id, seen) = (&e, id.clone(), seen.clone());
+        async move {
+            let before = seen.lock().unwrap().len();
+            assert_eq!(e.call(Method::POST, &format!("/v1/search/clusters/{id}/alerts/{rule}/test"), Some(json!({}))).await.0, 202);
+            e.control.deliver_alerts().await;
+            let d = e.get(&format!("/v1/search/clusters/{id}/alerts/{rule}/deliveries")).await;
+            let sent = seen.lock().unwrap().len() > before;
+            assert!(sent || d["deliveries"][0]["last_error"].as_str().is_some_and(|e| e.contains("may no longer read")), "{d}");
+            sent
+        }
+    };
+    assert!(sent(rule_by("usr_pat").await).await, "a person who may read the cluster");
+    // Theirs too, firing (any cost is >= 0).
+    let fires = json!({"metric": "month_cost_usd", "op": ">=", "threshold": 0, "targets": [{"type": "webhook", "url": format!("http://127.0.0.1:{port}/hooks/roll"), "secret": secret}]});
+    let fires = e.control.create_alert(&id, "usr_pat", serde_json::from_value(fires).unwrap()).await.unwrap()["id"].as_str().unwrap().to_string();
+    let before = seen.lock().unwrap().len();
+    e.control.sample().await.unwrap();
+    e.control.deliver_alerts().await;
+    assert_eq!(seen.lock().unwrap().len(), before + 1, "it fires");
+    readers.lock().unwrap().retain(|m| m != "Person(\"usr_pat\")");
+    assert!(!sent(rule_by("usr_pat").await).await, "a person who may no longer");
+    assert!(sent(rule_by("operator-token:tok_ci").await).await, "a token, asked as a token, that may");
+    readers.lock().unwrap().clear();
+    assert!(!sent(rule_by("operator-token:tok_ci").await).await, "a token that may no longer");
+    // One pass that finds a maker may not only skips their rules (a lookup that failed reads the
+    // same); the second in a row stops them.
+    e.control.sample().await.unwrap();
+    let rules = e.get(&format!("/v1/search/clusters/{id}/alerts")).await;
+    assert!(rules["rules"].as_array().unwrap().iter().all(|r| r["state"] != "maker_lost"), "{rules}");
+    e.control.sample().await.unwrap();
+    let rules = e.get(&format!("/v1/search/clusters/{id}/alerts")).await;
+    let all = rules["rules"].as_array().unwrap();
+    assert_eq!(all.iter().filter(|r| r["state"] == "maker_lost" && r["reason"].as_str().is_some_and(|why| why.contains("may no longer read"))).count(), 5, "{rules}");
+    assert_eq!(all.iter().find(|r| r["id"] == rule_id.as_str()).map(|r| r["state"].clone()), Some(json!("ok")), "the operator's rule runs on: {rules}");
+    // The person may read the cluster again: their rules start again, and the one that fires says
+    // so again (what it owed while stopped was never sent).
+    readers.lock().unwrap().push("Person(\"usr_pat\")".to_string());
+    let before = seen.lock().unwrap().len();
+    e.control.sample().await.unwrap();
+    e.control.deliver_alerts().await;
+    let rules = e.get(&format!("/v1/search/clusters/{id}/alerts")).await;
+    let state = |rule: &str| rules["rules"].as_array().unwrap().iter().find(|r| r["id"] == rule).map(|r| r["state"].clone());
+    assert_eq!((state(&fires), rules["rules"].as_array().unwrap().iter().filter(|r| r["state"] == "maker_lost").count()), (Some(json!("firing")), 2), "only the token's stay stopped: {rules}");
+    let got = seen.lock().unwrap()[before..].iter().map(|(_, b)| serde_json::from_str::<Value>(b).unwrap()).collect::<Vec<_>>();
+    assert!(got.len() == 1 && got[0]["event"] == "search.alert.firing" && got[0]["rule"]["id"] == fires.as_str() && got[0]["seq"] == 2, "{got:?}");
+
+    // Private addresses refused when made, written as an address or a name that is one.
+    let e = env().await;
+    let c = e.post("/v1/search/clusters", json!({"name": "guarded"})).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    for host in ["127.0.0.1", "localhost."] {
+        let rule = json!({"metric": "month_cost_usd", "op": ">", "threshold": 1000, "targets": [{"type": "webhook", "url": format!("http://{host}:9/"), "secret": secret}]});
+        let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/alerts"), Some(rule)).await;
+        assert!(s == 400 && v.to_string().contains("private"), "{host}: {s} {v}");
+    }
+}
+
 /// Provider tokens are metered per cluster (not priced: the provider bills them): an answered
 /// completion's and a streamed one's, the provider's own figures, reach the cluster's usage on
 /// the next metering pass, the first's although the cluster unloaded in between, each once.
@@ -8420,6 +8609,42 @@ async fn evaluate_scores_configurations_on_judged_queries() {
     }
 }
 
+/// On an OpenSearch-flavor cluster, evaluate reads a Search Relevance Workbench judgment list by
+/// its id (the plugin's API made it), never an index of its store's name made some other way; an
+/// Elasticsearch cluster has none to read.
+#[tokio::test]
+async fn evaluate_reads_a_workbench_judgment_list() {
+    use reqwest::Method;
+    let e = env().await;
+    let c = e.post("/v1/search/clusters", json!({"name": "srw-os", "flavor": "opensearch"})).await;
+    let (u, p) = creds(&c);
+    let id = c["id"].as_str().unwrap().to_string();
+    for (i, title) in [("1", "red shoe"), ("2", "blue shoe")] {
+        assert!(e.es(&u, &p, Method::PUT, &format!("/goods/_doc/{i}?refresh=true"), Some(json!({"title": title}))).await.0 < 300);
+    }
+    let judgment = json!({"name": "j", "type": "IMPORT_JUDGMENT", "judgmentRatings": [{"query": "red shoe", "ratings": [{"docId": "1", "rating": "3"}, {"docId": "2", "rating": "0"}]}]});
+    let (s, made) = e.es(&u, &p, Method::PUT, "/_plugins/_search_relevance/judgments", Some(judgment)).await;
+    assert_eq!(s, 200, "{made}");
+    let jid = made["judgment_id"].as_str().unwrap();
+    let configs = json!([{"name": "title", "request": {"query": {"match": {"title": "{{query}}"}}}}]);
+    let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/indices/goods/evaluate"), Some(json!({"judgment_id": jid, "configurations": configs}))).await;
+    assert_eq!((s, &v["configurations"][0]["score"], &v["judgment_id"]), (200, &json!(1.0), &json!(jid)), "{v}");
+    let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/indices/goods/evaluate"), Some(json!({"judgment_id": "nope", "configurations": configs}))).await;
+    assert_eq!(s, 404, "{v}");
+    // An id is a plain id, never another of the plugin's routes.
+    let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/indices/goods/evaluate"), Some(json!({"judgment_id": "_search", "configurations": configs}))).await;
+    assert_eq!(s, 400, "{v}");
+    // An index of the store's name that the Workbench didn't make isn't read.
+    assert_eq!(e.es(&u, &p, Method::DELETE, "/search-relevance-judgment", None).await.0, 200);
+    let forged = json!({"status": "COMPLETED", "type": "IMPORT_JUDGMENT", "judgmentRatings": []});
+    assert!(e.es(&u, &p, Method::PUT, &format!("/search-relevance-judgment/_doc/{jid}?refresh=true"), Some(forged)).await.0 < 300);
+    let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/indices/goods/evaluate"), Some(json!({"judgment_id": jid, "configurations": configs}))).await;
+    assert_eq!(s, 409, "{v}");
+    let es = e.post("/v1/search/clusters", json!({"name": "srw-es"})).await;
+    let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{}/indices/goods/evaluate", es["id"].as_str().unwrap()), Some(json!({"judgment_id": jid, "configurations": configs}))).await;
+    assert!(s == 400 && v.to_string().contains("OpenSearch-flavor"), "{s} {v}");
+}
+
 /// Judgments from clicks: searches with analytics on count what they showed at each position,
 /// `search_click` events what was clicked there, and `_from_clicks` rates each document as
 /// OpenSearch's implicit judgments do (COEC) on the same events, after the metering pass too.
@@ -8625,8 +8850,8 @@ async fn otlp_logs_land_in_otel_data_streams_with_an_otel_key() {
     let e = env().await;
 
     // The OTLP intake: an `otel` key writes logs over OTLP/HTTP in JSON and in protobuf (gzip'd, as
-    // a Collector sends them) into OpenTelemetry's data streams, as OTel-native documents, and can't
-    // read them back; a read key's records are refused with the cluster's 403.
+    // a Collector sends them), traces and metrics into OpenTelemetry's data streams, as OTel-native
+    // documents, and can't read them back; a read key's records are refused with the cluster's 403.
     {
         use reqwest::Method;
         let c = e.post("/v1/search/clusters", json!({"name": "otel"})).await;
@@ -8707,9 +8932,45 @@ async fn otlp_logs_land_in_otel_data_streams_with_an_otel_key() {
         assert_eq!((&v["hits"]["hits"][0]["_source"]["duration"], &v["hits"]["hits"][0]["_source"]["kind"]), (&json!(250000000), &json!("Server")), "{v}");
         let (_, v) = e.es(&u, &p, Method::POST, "/logs-*.otel-*/_search", Some(json!({"query": {"term": {"event_name": "exception"}}}))).await;
         assert_eq!(v["hits"]["hits"][0]["_source"]["trace_id"], "abababababababababababababababab", "{v}");
+        // Metrics, as Elasticsearch 9.5.5's own endpoint writes them: a gauge, a counter (its
+        // temporality keeps it apart) and a cumulative histogram (what SDKs send) in documents of
+        // their own, each value mapped by its dynamic template in the time series data stream (its
+        // timestamps near now).
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 - 60_000_000_000;
+        let (t, start, attrs) = (now.to_string(), (now - 10_000_000_000).to_string(), json!([{"key": "host.name", "value": {"stringValue": "web-1"}}]));
+        let metrics = json!({"resourceMetrics": [{"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "checkout"}}]}, "scopeMetrics": [{"scope": {"name": "app"}, "metrics": [
+            {"name": "cpu.utilization", "unit": "1", "gauge": {"dataPoints": [{"startTimeUnixNano": start, "timeUnixNano": t, "asDouble": 0.25, "attributes": attrs}]}},
+            {"name": "orders", "unit": "1", "sum": {"aggregationTemporality": 2, "isMonotonic": true, "dataPoints": [{"startTimeUnixNano": start, "timeUnixNano": t, "asInt": "42", "attributes": attrs}]}},
+            {"name": "latency", "unit": "ms", "histogram": {"aggregationTemporality": 2, "dataPoints": [{"startTimeUnixNano": start, "timeUnixNano": t, "count": "4", "sum": 50,
+                "bucketCounts": ["1", "3", "0"], "explicitBounds": [10, 20]}]}}]}]}]});
+        let r = e.http.post(format!("{}/_otlp/v1/metrics", e.es)).header("authorization", format!("ApiKey {key}")).json(&metrics).send().await.unwrap();
+        assert_eq!((r.status().as_u16(), r.text().await.unwrap()), (200, "{}".to_string()));
+        assert_eq!(e.es(&u, &p, Method::POST, "/metrics-*.otel-*/_refresh", None).await.0, 200);
+        let (_, v) = e.es(&u, &p, Method::POST, "/metrics-generic.otel-default/_search", None).await;
+        let hits: Vec<&serde_json::Value> = v["hits"]["hits"].as_array().unwrap().iter().map(|h| &h["_source"]).collect();
+        let doc = |m: &str| hits.iter().find(|d| d["metrics"].get(m).is_some()).copied().unwrap_or(&serde_json::Value::Null);
+        assert_eq!(hits.len(), 3, "{v}");
+        assert_eq!((&doc("cpu.utilization")["metrics"]["cpu.utilization"], &doc("cpu.utilization")["attributes"]["host.name"]), (&json!(0.25), &json!("web-1")), "{v}");
+        assert_eq!((&doc("orders")["temporality"], &doc("latency")["temporality"]), (&json!("cumulative"), &json!("cumulative")), "{v}");
+        let (_, v) = e.es(&u, &p, Method::GET, "/metrics-*.otel-*/_field_caps?fields=metrics.*", None).await;
+        let types: Vec<_> = ["metrics.cpu.utilization", "metrics.orders", "metrics.latency"].iter().map(|f| v["fields"][f].as_object().and_then(|o| o.keys().next().cloned())).collect();
+        assert_eq!(types, [Some("double".to_string()), Some("long".into()), Some("exponential_histogram".into())], "{v}");
+        // OTLP/JSON past its 4 MiB is a 413 (protobuf goes to the cluster's body limit).
+        let big = format!(r#"{{"resourceMetrics":[],"pad":"{}"}}"#, "x".repeat(4 * 1024 * 1024));
+        let r = e.http.post(format!("{}/_otlp/v1/metrics", e.es)).header("authorization", format!("ApiKey {key}")).header("content-type", "application/json").body(big).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 413);
         // The key writes and never reads (a wildcard would just find nothing it may read).
         let (s, v) = as_key(&e, &key, Method::POST, "/logs-generic.otel-default/_search", None).await;
         assert_eq!(s, 403, "{v}");
+        let (s, v) = as_key(&e, &key, Method::POST, "/metrics-generic.otel-default/_search", None).await;
+        assert_eq!(s, 403, "{v}");
+        // A point that names an index outside the key's streams (`elasticsearch.index`) is refused
+        // as any write there is, and nothing is made.
+        let elsewhere = json!({"resourceMetrics": [{"scopeMetrics": [{"metrics": [{"name": "x", "gauge": {"dataPoints": [{"timeUnixNano": t, "asDouble": 1.0,
+            "attributes": [{"key": "elasticsearch.index", "value": {"stringValue": "other-tenant"}}]}]}}]}]}]});
+        let r = e.http.post(format!("{}/_otlp/v1/metrics", e.es)).header("authorization", format!("ApiKey {key}")).json(&elsewhere).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 403);
+        assert_eq!(e.es(&u, &p, Method::GET, "/other-tenant", None).await.0, 404);
         // A read key's records are refused, not half-written.
         let (_, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/keys"), Some(json!({"name": "reader", "access": "read"}))).await;
         let reader = v["api_key"].as_str().unwrap().to_string();

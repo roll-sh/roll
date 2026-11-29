@@ -32,9 +32,17 @@ pub const RULES: &[Rule] = &[
     // roll's MCP server answers 401 itself, naming the OAuth metadata; grants are decided by the
     // evaluator before it, and each tool call goes through the gate again.
     Rule { route: "/v1/mcp", access: Access::Product("MCP: 401 with OAuth discovery without a token") },
-    // The MCP gateway's registry and its calls: the operator's, or a scoped token's as the
-    // catalogue decides (a call is the action its tool was pinned with).
-    Rule { route: "/v1/mcp/upstreams", access: Access::Operator },
+    // The MCP gateway (docs/mcp.md, "Gateway"). Its registry is the operator's, or a scoped
+    // token's as the catalogue decides. People reach what is their own: the list (the upstreams
+    // that take their own sign-in), signing in to one and out of it, and a call of its tools as
+    // themselves (a call is the action its tool was pinned with; the route refuses a person the
+    // operator's shared credential).
+    Rule { route: "/v1/mcp/upstreams", access: Access::User("the MCP gateway: the upstreams that take a person's own sign-in") },
+    Rule { route: "/v1/mcp/upstreams/{id}", access: Access::Operator },
+    Rule { route: "/v1/mcp/upstreams/{id}/connect", access: Access::User("the MCP gateway: a person signs in to an upstream with their own account") },
+    Rule { route: "/v1/mcp/upstreams/{id}/connect/client", access: Access::Public("the MCP gateway's client metadata document, which an upstream's authorization server fetches: who roll is and where a code may be sent") },
+    Rule { route: "/v1/mcp/upstreams/{id}/connection", access: Access::User("the MCP gateway: a person ends their own connection to an upstream") },
+    Rule { route: "/v1/mcp/upstreams/{id}/tools/{tool}/call", access: Access::User("the MCP gateway: a call of an upstream's tool, as the person it acts for") },
     Rule { route: "/v1/mcp/server-card", access: Access::Public("MCP's server card: who roll's MCP server is and where to connect, before connecting") },
     // Scoped tokens: the operator's, and each signed-in user's own (the routes check which).
     Rule { route: "/v1/access", access: Access::User("access: a user's own tokens, approvals and audit") },
@@ -361,7 +369,10 @@ mod tests {
             .filter_map(|r| r.route.strip_prefix("/v1/").filter(|p| !p.contains('/')))
             .filter(|p| *p != "access")
             .collect();
-        let mut want: Vec<&str> = served.iter().copied().chain(["code", "agents"]).collect();
+        // The gateway's routes for people sit under `/v1/mcp/upstreams` (`/v1/mcp` itself is the
+        // MCP server's): the upstreams that take a person's own sign-in.
+        assert!(matches!(super::RULES.iter().find(|r| r.route == "/v1/mcp/upstreams").map(|r| r.access), Some(Access::User(_))));
+        let mut want: Vec<&str> = served.iter().copied().chain(["code", "agents", "mcp"]).collect();
         let mut reach = roll_access::USER_REACH.to_vec();
         want.sort_unstable();
         reach.sort_unstable();

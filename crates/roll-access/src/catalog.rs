@@ -498,6 +498,9 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/access/clients/{id}", "a token revokes no machine clients: the operator, or a person signed in, revokes their own"),
     ("/v1/access/clients/{id}/rotate", "a token rotates no machine client's credential: the operator, or a person signed in, rotates their own"),
     ("/v1/access/audit/sinks", "where the audit log is sent is the operator's choice"),
+    ("/v1/mcp/upstreams/{id}/connect", "a token never signs a person in to an upstream MCP server: a person does, signed in to roll"),
+    ("/v1/mcp/upstreams/{id}/connect/callback", "a sign-in to an upstream MCP server ends in the browser session that started it, never with a token"),
+    ("/v1/mcp/upstreams/{id}/connection", "a token never ends a person's connection to an upstream MCP server: the person does, signed in, or the operator drops it"),
     ("/v1/access/audit/sinks/{id}", "where the audit log is sent is the operator's choice"),
     ("/v1/access/audit/sinks/{id}/retry", "where the audit log is sent is the operator's choice"),
     ("/v1/secrets/issuer/rotate", "roll's OIDC issuer key signs for every project: rotating it is the operator's"),
@@ -1275,6 +1278,10 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/mcp/upstreams/{id}", "mcp", R, one(&["id"], crate::upstreams::KIND)),
     row("DELETE", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("POST", "/v1/mcp/upstreams/{id}/review", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    // Who is connected to an upstream that takes people's own sign-in, and dropping one of them:
+    // other people's names, so the operator's (never a token of theirs: no row answers one).
+    row("GET", "/v1/mcp/upstreams/{id}/connections", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("DELETE", "/v1/mcp/upstreams/{id}/connections/{user}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("POST", "/v1/mcp/upstreams/{id}/tools/{tool}/call", "mcp", Act::Pinned("tool"), one(&["id"], crate::upstreams::KIND)),
     // rolld's own.
     row("GET", "/v1/info", "access", R, Tgt::AnyGrant),
@@ -1590,6 +1597,14 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/search/clusters/{id}/remotes", "search", R, one(PG, "cluster")),
     row("PUT", "/v1/search/clusters/{id}/remotes/{alias}", "search", ADMIN, one(PG, "cluster")).lends(Lend::Each(search_remote)),
     row("DELETE", "/v1/search/clusters/{id}/remotes/{alias}", "search", ADMIN, one(PG, "cluster")),
+    // Health alerts (search-control's `alerts`): a rule makes roll send what it observes of the
+    // cluster to a URL or a channel (write); their secrets are never answered.
+    row("GET", "/v1/search/clusters/{id}/alerts", "search", R, one(PG, "cluster")),
+    row("POST", "/v1/search/clusters/{id}/alerts", "search", W, one(PG, "cluster")),
+    row("GET", "/v1/search/clusters/{id}/alerts/{rule}", "search", R, one(PG, "cluster")),
+    row("DELETE", "/v1/search/clusters/{id}/alerts/{rule}", "search", D, one(PG, "cluster")),
+    row("POST", "/v1/search/clusters/{id}/alerts/{rule}/test", "search", W, one(PG, "cluster")),
+    row("GET", "/v1/search/clusters/{id}/alerts/{rule}/deliveries", "search", R, one(PG, "cluster")),
     // Inference endpoints keyed by a project's secret: making one changes the cluster as the
     // console does; roll secrets checks `reveal` on the secret itself, as the caller.
     row("GET", "/v1/search/clusters/{id}/inference/secrets", "search", R, one(PG, "cluster")),

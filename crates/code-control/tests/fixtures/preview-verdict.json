@@ -1,0 +1,110 @@
+{
+  "about": "Previews and what their verdict says of them. Two writers read this file and must agree: the preview sheet's strip (apps/dashboard/src/lib/preview-verdict.ts, its test) and the pull request comment (crates/code-control/src/github/verdict.rs, its test). `verdict` is both sides' items in order (`target` is the sheet's section); `line` is the comment's second line. Each case's `preview` is laid over `base`. `state`, `main_on_change` and `notes` are the comment's record's (the sheet's rules don't read them).",
+  "base": {
+    "id": "pv_1",
+    "slug": "pr7-shop",
+    "state": "ready",
+    "services": [{ "name": "web", "url": "https://web-pr7-shop.preview.roll.site", "state": "ready" }],
+    "resources": [],
+    "sleeping_usd_month": 0.0123,
+    "active_usd_hour": 0.0143,
+    "dashboard_url": "https://roll.sh/dashboard/projects/prj_x/previews?preview=pv_1",
+    "screenshot_url": "https://api.roll.sh/v1/previews/pv_1/screenshot.png?exp=1&sig=ab"
+  },
+  "cases": [
+    {
+      "name": "nothing new",
+      "preview": {},
+      "verdict": [],
+      "line": "Ready: nothing needs you."
+    },
+    {
+      "name": "a failed browser check and pages waiting for review",
+      "preview": {
+        "browser_checks": [
+          { "service": "web", "name": "checkout", "state": "failed" },
+          { "service": "web", "name": "home", "state": "passed" }
+        ],
+        "visual_review": {
+          "state": "changed",
+          "branch": "main",
+          "percent": 8.04,
+          "by": null,
+          "pages": [
+            { "path": "", "percent": 8.04, "by": null },
+            { "path": "/pricing", "percent": 2.0, "by": null },
+            { "path": "/about", "percent": 0.4, "by": null }
+          ]
+        }
+      },
+      "verdict": [
+        { "target": "browser", "text": "1 browser check failed", "tone": "danger" },
+        { "target": "visual", "text": "3 pages differ from main", "tone": "attention" }
+      ],
+      "line": "**2 things need you:** 1 browser check failed; 3 pages differ from main."
+    },
+    {
+      "name": "every rule at once",
+      "preview": {
+        "head": "h",
+        "services": [
+          { "name": "web", "url": "https://web-pr7-shop.preview.roll.site", "state": "failed" },
+          { "name": "wiki", "url": "https://wiki-pr7-shop.preview.roll.site", "state": "sleeping" }
+        ],
+        "served_secrets": [{ "key": "STRIPE_KEY", "path": "/app.js" }],
+        "schema_risks": ["users.email becomes NOT NULL"],
+        "base_change": {
+          "branch": "main",
+          "percent": 0.3,
+          "phone_percent": null,
+          "api": { "added": [], "removed": ["DELETE /users/{id}"], "added_n": 0, "removed_n": 1 },
+          "api_breaking": ["GET /users: limit becomes required"],
+          "errors_added": 1,
+          "links_added": 1,
+          "endpoints": [
+            { "path": "/a", "ms": 90, "status": 200, "main_ms": 30, "slower": true, "shape_changes": [{ "path": "total", "main": "number", "now": "string" }] }
+          ]
+        },
+        "new_errors": { "branch": "main", "total": 2, "errors": [{ "service": "web", "title": "TypeError" }] },
+        "slower_routes": { "branch": "main", "routes": [{ "name": "GET /a", "p50_ms": 400, "main_p50_ms": 100 }] },
+        "visual_review": {
+          "state": "changed",
+          "branch": "main",
+          "percent": 0.3,
+          "by": null,
+          "required": true,
+          "head": "h",
+          "pages": [
+            { "path": "", "percent": 0.2, "by": null },
+            { "path": "/p", "percent": 0.3, "by": "ada", "unstable": true }
+          ]
+        }
+      },
+      "verdict": [
+        { "target": "secrets", "text": "1 secret value in what it serves", "tone": "danger" },
+        { "target": "services", "text": "1 service failed", "tone": "danger" },
+        { "target": "api", "text": "2 breaking API changes", "tone": "danger" },
+        { "target": "endpoints", "text": "1 endpoint's answer changed shape", "tone": "danger" },
+        { "target": "schema", "text": "1 migration risk", "tone": "danger" },
+        { "target": "checks", "text": "2 new problems against main", "tone": "danger" },
+        { "target": "errors", "text": "2 new errors against main", "tone": "danger" },
+        { "target": "visual", "text": "1 page differs from main: review before it lands", "tone": "attention" },
+        { "target": "endpoints", "text": "1 endpoint slower than main", "tone": "note" },
+        { "target": "routes", "text": "1 route slower than main", "tone": "note" },
+        { "target": "visual", "text": "1 page moves by itself", "tone": "note" }
+      ],
+      "line": "**8 things need you:** 1 secret value in what it serves; 1 service failed; 2 breaking API changes; 1 endpoint's answer changed shape; 1 migration risk; 2 new problems against main; 2 new errors against main; 1 page differs from main: review before it lands. Worth a look: 1 endpoint slower than main; 1 route slower than main; 1 page moves by itself."
+    },
+    {
+      "name": "a refused review, and what only the comment's record carries",
+      "preview": {
+        "state": "failed",
+        "visual_review": { "state": "refused", "branch": "main", "percent": 8.04, "by": "ada", "reason": "The Pay button moved", "pages": [{ "path": "", "percent": 8.04, "by": null }] },
+        "main_on_change": { "asked": 2, "broke": [["/orders", 500, 200]] },
+        "notes": [{ "path": "/pricing", "note": "The heading is cut off", "by": "ada" }]
+      },
+      "verdict": [{ "target": "visual", "text": "the visual review was refused", "tone": "danger" }],
+      "line": "**4 things need you:** the preview failed; main's code breaks on its migrated data; the visual review was refused; 1 open note on its pages."
+    }
+  ]
+}

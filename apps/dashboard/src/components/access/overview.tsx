@@ -49,6 +49,7 @@ import { btn, Connecting, CopyButton, danger, EmptyPanel, ErrorNote, input, Pane
 import { Builder } from "./builder";
 import { EnterprisePanel } from "./enterprise";
 import { MachineClients } from "./machine-clients";
+import { McpServers } from "./mcp-servers";
 import { AccessShell, relative, usePoll } from "./shell";
 
 /** `/dashboard/access`: how to connect a client, and every token and connection with what it may do. */
@@ -73,6 +74,7 @@ export function AccessOverview() {
           </p>
         )}
         <ConnectPanel />
+        <McpServers admin={me?.kind === "operator"} />
         {me?.kind === "operator" && <PolicyPanel />}
         {me?.kind === "user" && (
           <p className="text-[12px] text-muted">

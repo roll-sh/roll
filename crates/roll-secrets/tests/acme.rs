@@ -77,10 +77,23 @@ impl HttpClient for InProcess {
     }
 }
 
+/// One account, `usr_root`, an admin until demoted.
+#[derive(Default)]
+struct Root {
+    demoted: std::sync::atomic::AtomicBool,
+}
+
+impl roll_secrets::People for Root {
+    fn person(&self, user: &str) -> Result<Option<roll_secrets::Person>, String> {
+        Ok((user == "usr_root").then(|| roll_secrets::Person { admin: !self.demoted.load(std::sync::atomic::Ordering::SeqCst), code_owner: None }))
+    }
+}
+
 struct Setup {
     router: Router,
     client: InProcess,
     world: Arc<World>,
+    root: Arc<Root>,
     db: code_sql::Db,
     project: String,
     _dir: tempfile::TempDir,
@@ -95,6 +108,8 @@ impl Setup {
         fresh_secrets_db(&dir.path().join("secrets.db"));
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("secrets.db")), "secrets").unwrap();
         let opts = Options { keyring: Ok(Keyring::new(&"k".repeat(32), None).unwrap()), key_source: roll_secrets::KeySource::Env, links: Default::default(), syncs: Default::default(), open: true, trust_forwarded_for: false, web_url: None, deliver: None, grants: None, people: None, kms: None, sts: None, outside: None, directory: None, github: None, gateways: None, clouds: None, workloads: None };
+        let root = Arc::new(Root::default());
+        let opts = Options { people: Some(root.clone()), ..opts };
         let secrets = Arc::new(Secrets::new(db.clone(), ws.clone(), opts).unwrap());
         secrets.watch_workspace();
         secrets.set_public_api(API.into());
@@ -102,15 +117,24 @@ impl Setup {
         secrets.set_acme_checks(world.clone());
         let router = roll_workspace::router(ws).merge(roll_secrets::router(secrets));
         let client = InProcess { router: router.clone(), posts: Default::default() };
-        let mut s = Setup { router, client, world, db, project: String::new(), _dir: dir };
+        let mut s = Setup { router, client, world, root, db, project: String::new(), _dir: dir };
         s.project = s.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" }))).await.1["id"].as_str().unwrap().to_string();
         s
     }
 
     /// The operator, on the project's routes (`/cas…`) or any other (`/v1/…`).
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.send(method, path, body, false).await
+    }
+
+    /// As [`Setup::call`], or from root's session (as rolld's gate marks an admin's).
+    async fn send(&self, method: Method, path: &str, body: Option<Value>, as_root: bool) -> (StatusCode, Value) {
         let path = if path.starts_with("/v1/") { path.to_string() } else { format!("/v1/secrets/projects/{}{path}", self.project) };
-        let req = Request::builder().method(method).uri(path).header("content-type", "application/json").body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap();
+        let mut req = Request::builder().method(method).uri(path).header("content-type", "application/json").body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap();
+        if as_root {
+            req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_root".into(), handle: "root".into(), admin: true, code_owner: None, session: "ses_root".into() });
+            req.extensions_mut().insert(roll_auth::Operator);
+        }
         let resp = self.router.clone().oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -268,4 +292,11 @@ async fn an_acme_client_gets_certificates_from_a_projects_ca_only_with_a_live_bi
     assert_eq!(problem(account.new_order(&NewOrder::new(&[dns("api.svc.internal")])).await.err().unwrap()), "unauthorized");
     let listed = s.ok(Method::GET, &format!("/cas/{id}/acme"), None).await;
     assert!(listed["bindings"].as_array().unwrap().iter().any(|b| b["id"] == eab["key_id"] && b["revoked_at"].is_i64() && b["accounts"] == 1));
+
+    // A binding made from an admin's session is theirs: its account stops once they're no admin.
+    let (status, theirs) = s.send(Method::POST, &format!("/cas/{id}/acme/eab"), Some(json!({ "label": "root's" })), true).await;
+    assert_eq!((status, theirs["created_by"].as_str()), (StatusCode::CREATED, Some("usr_root")), "{theirs}");
+    let root_account = s.account(&directory, Some(&theirs)).await.unwrap();
+    s.root.demoted.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(problem(root_account.new_order(&NewOrder::new(&[dns("primary.db.svc.internal")])).await.err().unwrap()), "unauthorized");
 }
