@@ -330,7 +330,7 @@ func (r *appServiceResource) Read(ctx context.Context, req resource.ReadRequest,
 	if m.Type.ValueString() == "" {
 		m.Type = types.StringValue("web")
 	}
-	m.Run, m.Build = readBackJSON(m.Run, s.run), readBackJSON(m.Build, s.build)
+	m.Run, m.Build = readBackJSON(m.Run, s.run, appRunDefaults), readBackJSON(m.Build, s.build, nil)
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
 

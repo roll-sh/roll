@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -26,7 +27,8 @@ type fakeApps struct {
 	services map[string]map[string]any
 	vars     map[string]map[string]any // svc/env/name → {value, sealed}
 	domains  map[string]map[string]any // svc/env/host → Domain
-	envs     map[string]map[string]any // svc/env → Environment (not production)
+	envs     map[string]map[string]any // svc/env → Environment
+	puts     map[string]map[string]any // svc/env → its last PUT's body
 	links    map[string]map[string]any // svc/kind/ref → Link
 	notify   map[string]map[string]any // id → NotifyTarget (+ url)
 	logins   map[string]string         // svc → "user:token"
@@ -42,6 +44,20 @@ func merge(into, patch map[string]any) {
 		} else {
 			into[k] = v
 		}
+	}
+}
+
+// asAnswered takes out of a service's run settings what the API leaves out of its answers: the
+// defaults that aren't false or empty (model.rs: `public`, `restart`, `rollout.overlap`).
+func asAnswered(run map[string]any) {
+	if run["public"] == true {
+		delete(run, "public")
+	}
+	if run["restart"] == "always" {
+		delete(run, "restart")
+	}
+	if rollout, ok := run["rollout"].(map[string]any); ok && rollout["overlap"] == true {
+		delete(rollout, "overlap")
 	}
 }
 
@@ -195,6 +211,7 @@ func (f *fakeApps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// roll's defaults, which the answer always carries.
 		run := map[string]any{"type": "web", "min_instances": 0, "max_instances": 3, "memory_mb": 512, "cpu": 0.5, "concurrency": 50, "health_timeout_s": 60}
 		merge(run, body["run"].(map[string]any))
+		asAnswered(run)
 		build := map[string]any{"builder": "auto"}
 		if b, ok := body["build"].(map[string]any); ok {
 			merge(build, b)
@@ -218,6 +235,7 @@ func (f *fakeApps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case http.MethodPatch:
 			s["name"], s["source"] = body["name"], body["source"]
 			merge(s["run"].(map[string]any), body["run"].(map[string]any))
+			asAnswered(s["run"].(map[string]any))
 			if b, ok := body["build"].(map[string]any); ok {
 				merge(s["build"].(map[string]any), b)
 			}
@@ -226,6 +244,7 @@ func (f *fakeApps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			delete(f.logins, parts[0])
 			// Production goes with its service.
 			delete(f.envs, parts[0]+"/production")
+			delete(f.puts, parts[0]+"/production")
 			write(204, nil)
 			return
 		}
@@ -286,8 +305,10 @@ func (f *fakeApps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			for k, v := range body {
 				e[k] = v
 			}
+			f.puts[id] = body
 		case http.MethodDelete:
 			delete(f.envs, id)
+			delete(f.puts, id)
 			write(204, nil)
 			return
 		}
@@ -357,8 +378,9 @@ func asList(v any) []string {
 }
 
 // The private Git service, environments, log drain, link, notification target and data source
-// each step adds: the Git token, the branch, the drain's filter line, the link's prefix line, the
-// target's filter line, and how the data source names the service.
+// each step adds: the Git token, the branch, the drain's URL and filter line, the link's prefix
+// line, the target's filter line, and how the data source names the service. Staging's password
+// and the drain's URL and header are write-only.
 const more = `
 resource "roll_app_service" "site" {
   name         = "site"
@@ -370,7 +392,9 @@ resource "roll_app_environment" "staging" {
   service = roll_app_service.web.id
   name    = "staging"
   branch  = %q
-  settings = jsonencode({ rate_limit = { per_minute = 600 }, traces = true })
+  settings = jsonencode({ rate_limit = { per_minute = 600 }, traces = true, access = { signed_in = true } })
+  access_password_wo         = "staging's password"
+  access_password_wo_version = 1
 }
 resource "roll_app_environment" "production" {
   service  = roll_app_service.web.id
@@ -378,10 +402,12 @@ resource "roll_app_environment" "production" {
   settings = jsonencode({ allow_ips = ["203.0.113.0/24"] })
 }
 resource "roll_app_log_drain" "logs" {
-  url      = "https://logs.example.com/v1/logs"
-  format   = "otlp"
-  headers  = { authorization = "Bearer k1" }
-  services = [roll_app_service.web.id]
+  url_wo             = %q
+  url_wo_version     = 1
+  format             = "otlp"
+  headers_wo         = { authorization = "Bearer k1" }
+  headers_wo_version = 1
+  services           = [roll_app_service.web.id]
   %s
 }
 resource "roll_app_link" "orders" {
@@ -418,34 +444,56 @@ func idOf(name string) resource.ImportStateIdFunc {
 	}
 }
 
+// notInState checks that no resource's state holds any of `secrets`.
+func notInState(secrets ...string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		for name, r := range s.RootModule().Resources {
+			for k, v := range r.Primary.Attributes {
+				for _, secret := range secrets {
+					if strings.Contains(v, secret) {
+						return fmt.Errorf("%s.%s holds %q", name, k, secret)
+					}
+				}
+			}
+		}
+		return nil
+	}
+}
+
 func TestAppsAsCode(t *testing.T) {
 	t.Parallel()
-	f := &fakeApps{services: map[string]map[string]any{}, vars: map[string]map[string]any{}, domains: map[string]map[string]any{}, envs: map[string]map[string]any{}, links: map[string]map[string]any{}, notify: map[string]map[string]any{}, logins: map[string]string{}, drains: map[string]map[string]any{}, sealed: map[string]map[string]any{}}
+	f := &fakeApps{services: map[string]map[string]any{}, vars: map[string]map[string]any{}, domains: map[string]map[string]any{}, envs: map[string]map[string]any{}, puts: map[string]map[string]any{}, links: map[string]map[string]any{}, notify: map[string]map[string]any{}, logins: map[string]string{}, drains: map[string]map[string]any{}, sealed: map[string]map[string]any{}}
 	srv := httptest.NewServer(f)
 	defer srv.Close()
 	// web's run and build settings, as jsonencode writes them, and the same run settings by hand:
-	// other key order, other spacing, 15 as 15.0.
+	// other key order, other spacing, 15 as 15.0. The last three are roll's defaults, which the
+	// API leaves out of its answers: naming them plans nothing either.
 	const encoded = `
   run = jsonencode({
     health_path    = "/healthz"
     health_every_s = 15
     pre_deploy     = "bin/migrate"
     schedules      = [{ name = "sweep", schedule = "0 * * * *", command = "bin/sweep" }]
+    public         = true
+    restart        = "always"
+    rollout        = { overlap = true }
   })
   build = jsonencode({ watch = ["web/**"], timeout_s = 900 })`
 	const byHand = `
   run = <<-JSON
     { "schedules": [ { "command": "bin/sweep", "schedule": "0 * * * *", "name": "sweep" } ],
-      "pre_deploy": "bin/migrate",   "health_every_s": 15.0, "health_path": "/healthz" }
+      "pre_deploy": "bin/migrate",   "health_every_s": 15.0, "health_path": "/healthz",
+      "rollout": { "overlap": true }, "restart": "always", "public": true }
   JSON
   build = "{\"timeout_s\":900,\"watch\":[\"web/**\"]}"`
-	config := func(max int, level string, run string, more string) string {
-		return fmt.Sprintf(`
+	provider := fmt.Sprintf(`
 provider "roll" {
   api_url = %q
   token   = "rlt_terraform"
   project = "prj_a"
-}
+}`, srv.URL)
+	config := func(max int, level string, run string, more string) string {
+		return fmt.Sprintf(`%s
 resource "roll_app_service" "web" {
   name          = "web"
   image         = "nginx:1.27"
@@ -475,7 +523,7 @@ resource "roll_app_domain" "www" {
   hostname = "www.example.com"
 }
 %s
-`, srv.URL, max, run, level, more)
+`, provider, max, run, level, more)
 	}
 	// setting reads a service's run or build setting as the fake holds it (nil: unset).
 	setting := func(service, part, key string) any {
@@ -507,7 +555,11 @@ resource "roll_app_domain" "www" {
 		return nil
 	}
 	var drain string // the drain's id, as the first step made it
-	first := config(2, "info", encoded, fmt.Sprintf(more, "glpat-1", "main", `sources = ["runtime", "http"]`, `prefix = "ORDERS"`, `events = ["deploy.failed"]`, "id = roll_app_service.web.id"))
+	const drainURL = "https://logs.example.com/v1/logs?token=tok_drain"
+	first := config(2, "info", encoded, fmt.Sprintf(more, "glpat-1", "main", drainURL, `sources = ["runtime", "http"]`, `prefix = "ORDERS"`, `events = ["deploy.failed"]`, "id = roll_app_service.web.id"))
+	changed := func(drainURL string) string {
+		return config(3, "debug", `run = jsonencode({ health_path = "/healthz", health_every_s = 30 })`, fmt.Sprintf(more, "glpat-2", "develop", drainURL, `environments = ["production"]`, `prefix = "SHOP"`, `environments = ["production"]`, `name = "web"`))
+	}
 	unchanged := resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}}
 	value := func(k string) any {
 		f.mu.Lock()
@@ -522,6 +574,16 @@ resource "roll_app_domain" "www" {
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){"roll": providerserver.NewProtocol6WithError(New("test")())},
 		Steps: []resource.TestStep{
+			// A password in `settings` would be in the plan and the state: it has a write-only attribute.
+			{
+				Config: provider + `
+resource "roll_app_environment" "open" {
+  service  = "svc_a"
+  name     = "staging"
+  settings = jsonencode({ access = { password = "in the plan" } })
+}`,
+				ExpectError: regexp.MustCompile(`access\.password has an attribute`),
+			},
 			{
 				Config: first,
 				Check: resource.ComposeAggregateTestCheckFunc(
@@ -532,13 +594,27 @@ resource "roll_app_domain" "www" {
 					settingIs("web", "build", "timeout_s", 900),
 					settingIs("nightly", "run", "schedule", "0 3 * * *"),
 					resource.TestCheckResourceAttr("roll_app_service.nightly", "schedule", "0 3 * * *"),
-					// Each environment's settings, production's too, went with its PUT.
+					// Each environment's settings, production's too, went with its PUT, and staging's
+					// write-only password in its `access`.
 					func(*terraform.State) error {
-						if got := fmt.Sprint(envSetting("staging", "rate_limit"), envSetting("production", "allow_ips")); got != "map[per_minute:600] [203.0.113.0/24]" {
+						if got := fmt.Sprint(envSetting("staging", "rate_limit"), envSetting("production", "allow_ips"), envSetting("staging", "access")); got != "map[per_minute:600] [203.0.113.0/24] map[password:staging's password signed_in:true]" {
 							return fmt.Errorf("the environments' settings: %s", got)
 						}
 						return nil
 					},
+					// Taking production over says nothing about waiting for CI: the file doesn't.
+					func(*terraform.State) error {
+						f.mu.Lock()
+						defer f.mu.Unlock()
+						for id, body := range f.puts {
+							if _, sent := body["wait_for_ci"]; sent || len(f.puts) != 2 {
+								return fmt.Errorf("%s's PUT: %v (of %d)", id, body, len(f.puts))
+							}
+						}
+						return nil
+					},
+					// What's write-only is in no resource's state.
+					notInState("staging's password", "tok_drain", "Bearer k1"),
 					// The drain: its URL and header went in, and only its host comes back.
 					resource.TestCheckResourceAttr("roll_app_log_drain.logs", "host", "logs.example.com"),
 					resource.TestCheckResourceAttr("roll_app_log_drain.logs", "sources.#", "2"),
@@ -547,7 +623,7 @@ resource "roll_app_domain" "www" {
 						drain = a["id"]
 						f.mu.Lock()
 						defer f.mu.Unlock()
-						if got := fmt.Sprint(f.sealed[drain]); got != "map[headers:map[authorization:Bearer k1] url:https://logs.example.com/v1/logs]" || a["secret"] != "whsec_"+drain {
+						if got := fmt.Sprint(f.sealed[drain]); got != "map[headers:map[authorization:Bearer k1] url:"+drainURL+"]" || a["secret"] != "whsec_"+drain {
 							return fmt.Errorf("the drain: %s, secret %s", got, a["secret"])
 						}
 						return nil
@@ -574,7 +650,7 @@ resource "roll_app_domain" "www" {
 			},
 			// The same settings written another way plan nothing, and neither do roll's defaults for
 			// the settings the configuration doesn't name (cpu, concurrency, the builder).
-			{Config: config(2, "info", byHand, fmt.Sprintf(more, "glpat-1", "main", `sources = ["runtime", "http"]`, `prefix = "ORDERS"`, `events = ["deploy.failed"]`, "id = roll_app_service.web.id")), ConfigPlanChecks: unchanged},
+			{Config: config(2, "info", byHand, fmt.Sprintf(more, "glpat-1", "main", drainURL, `sources = ["runtime", "http"]`, `prefix = "ORDERS"`, `events = ["deploy.failed"]`, "id = roll_app_service.web.id")), ConfigPlanChecks: unchanged},
 			{
 				// A setting the configuration names, changed elsewhere, is put back; one it doesn't name is left.
 				PreConfig: func() {
@@ -592,7 +668,7 @@ resource "roll_app_domain" "www" {
 			},
 			{
 				// Changed in place: the service's size and run settings (a key taken out is its default again, and so is its whole build), the variable's value, the environment's branch, the drain's filters, the link's prefix and the target's filters (their secrets stay).
-				Config: config(3, "debug", `run = jsonencode({ health_path = "/healthz", health_every_s = 30 })`, fmt.Sprintf(more, "glpat-2", "develop", `environments = ["production"]`, `prefix = "SHOP"`, `environments = ["production"]`, `name = "web"`)),
+				Config: changed(drainURL),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					settingIs("web", "run", "health_every_s", 30),
 					settingIs("web", "run", "pre_deploy", nil),
@@ -624,13 +700,21 @@ resource "roll_app_domain" "www" {
 					},
 				),
 			},
+			// A write-only URL on another host than the drain's is another drain, though nothing
+			// in the state changes.
+			{
+				Config:             changed("https://elsewhere.example.com/v1/logs?token=tok_drain"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+				ConfigPlanChecks:   resource.ConfigPlanChecks{PostApplyPreRefresh: []plancheck.PlanCheck{plancheck.ExpectResourceAction("roll_app_log_drain.logs", plancheck.ResourceActionReplace)}},
+			},
 			// A service's run and build come in unset (nothing says which keys are the configuration's).
 			{ResourceName: "roll_app_service.web", ImportState: true, ImportStateVerify: true, ImportStateVerifyIgnore: []string{"run", "build"}},
-			{ResourceName: "roll_app_log_drain.logs", ImportState: true, ImportStateVerify: true, ImportStateVerifyIgnore: []string{"url", "headers", "secret"}, ImportStateIdFunc: func(s *terraform.State) (string, error) {
+			{ResourceName: "roll_app_log_drain.logs", ImportState: true, ImportStateVerify: true, ImportStateVerifyIgnore: []string{"url_wo_version", "headers_wo_version", "secret"}, ImportStateIdFunc: func(s *terraform.State) (string, error) {
 				a := s.RootModule().Resources["roll_app_log_drain.logs"].Primary.Attributes
 				return a["project"] + "/" + a["id"], nil
 			}},
-			{ResourceName: "roll_app_environment.staging", ImportState: true, ImportStateVerify: true, ImportStateVerifyIgnore: []string{"variables_from", "settings"}, ImportStateIdFunc: idOf("roll_app_environment.staging")},
+			{ResourceName: "roll_app_environment.staging", ImportState: true, ImportStateVerify: true, ImportStateVerifyIgnore: []string{"variables_from", "settings", "access_password_wo_version"}, ImportStateIdFunc: idOf("roll_app_environment.staging")},
 			{ResourceName: "roll_app_link.orders", ImportState: true, ImportStateVerify: true, ImportStateIdFunc: idOf("roll_app_link.orders")},
 			{ResourceName: "roll_app_notification.hook", ImportState: true, ImportStateVerify: true, ImportStateVerifyIgnore: []string{"url", "secret"}, ImportStateIdFunc: func(s *terraform.State) (string, error) {
 				a := s.RootModule().Resources["roll_app_notification.hook"].Primary.Attributes

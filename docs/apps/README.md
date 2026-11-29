@@ -2948,8 +2948,8 @@ the rest of a public repository's checks is unauthenticated and rate-limited per
 repo or a Git URL, its root and branch, its type, port, start command and size, and a private
 repository's `git_username` and sensitive `git_token`, never read back; importable by id), `roll_app_variable` (sensitive, `sealed` replaces it, never read back) and `roll_app_domain`
 (its `target` to point a CNAME at; importable as `svc_…/<env>/<host>`), `roll_app_environment`
-(another environment: its branch, wait for CI, variables copied from another when it's made;
-`svc_…/<name>`), `roll_app_link` (a resource's connection variables; the prefix changes in place
+(another environment: its branch, wait for CI, variables copied from another when it's made, its
+visitors' password and access token as write-only attributes; `svc_…/<name>`), `roll_app_link` (a resource's connection variables; the prefix changes in place
 and keeps the credential; `svc_…/<kind>/<ref>`), `roll_app_notification` (a webhook, Slack,
 Discord or email target and its filters; the URL is never read back, a webhook's secret is kept from
 when it's made; `prj_…/<id>`), `roll_app_log_drain` (below), and the data source
@@ -2978,17 +2978,30 @@ A cron service's `schedule` is an attribute too (`type = "cron"`, `schedule = "0
 a key of `run` beside its `timezone` and `retries`. The JSON is compared by meaning, so key order
 and spacing plan nothing, and only the keys the file names are read back: one of those changed
 elsewhere is put back at the next apply, and roll's defaults for the rest never show as a change.
-A key taken out of the file goes back to its default (the PATCH's `null`).
+A key taken out of the file goes back to its default (the PATCH's `null`). The API leaves three
+run settings out of its answers at defaults that aren't "off" (`public`, `restart`,
+`rollout.overlap`): the provider knows those, so naming one at its default plans nothing.
 
 `roll_app_environment` takes the rest of an environment's PUT the same way, as `settings`
 (`rate_limit`, `firewall`, `allow_ips`, `checks`, its own `run` sizes…), and may name
 `production` for the one the service came with. Settings are sent when the file changes and not
 read back: the API answers some of them in another shape than it takes them, so reading them
-would show changes nobody made. `roll_app_log_drain` is a project's log drain (a URL with its
-format and headers, or a roll storage bucket, or a roll search cluster; its sources and filters
-change in place; `prj_…/<id>`): its URL and headers are sealed by roll and never answered, so
-they're write-only in Terraform, and a change made to them elsewhere isn't detected. The
-provider's README has each resource's rules.
+would show changes nobody made. `wait_for_ci` is sent only when the file sets it, so taking
+production over doesn't turn it off.
+
+Credentials stay out of the plan and the state (write-only attributes, Terraform 1.11+, each
+with a `…_version` to bump when it changes). `settings` refuses `access.password` and
+`access.token`: they're `access_password_wo` and `access_token_wo`, put into the PUT's `access`
+beside whatever `settings` says of it (the API takes `access` whole, so they go with every PUT).
+`roll_app_log_drain` is a project's log drain (a URL with its format and headers, or a roll
+storage bucket, or a roll search cluster; its sources and filters change in place;
+`prj_…/<id>`). roll seals its URL and headers and never answers them, so a change made to them
+elsewhere isn't detected: `headers_wo` is write-only and replaces the drain's headers when
+`headers_wo_version` changes, a URL with a login or a token in it goes in `url_wo`, and `url`
+(kept in the state, sensitive) refuses a login. Its signing secret is the one credential the
+state keeps: roll gives it once, when the drain is made, and the receiver needs it. An imported
+drain's URL is taken as the file states it, unless its host isn't the one roll answers, which
+plans a new drain. The provider's README has each resource's rules.
 
 ## An image built on your machine
 
