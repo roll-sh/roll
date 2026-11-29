@@ -601,7 +601,7 @@ name one by its id or its name.
 
 | route | who | what |
 | --- | --- | --- |
-| `GET /v1/mcp/upstreams` | mcp read; a signed-in person | the upstreams the caller's rules reach: `[{id, name, origin, auth, credential, oauth, protocol, reviewed_at, reviewed_by, created_at, created_by}]`; `origin` is the URL's scheme, host and port (a path or query can hold a key, so neither is answered); `credential` is `{header, scheme}` or `null`, never a value; `oauth` (an `oauth` upstream's) is `{issuer, client_id, client, scopes}`, never a secret. A person who isn't an admin sees the `oauth` upstreams only. For the person the request acts for, each `oauth` upstream carries `connection`: `{state, why, issuer, scopes, expires_at, connected_at, refreshed_at}` (`state` is `connected` or `reconnect`), or `null` |
+| `GET /v1/mcp/upstreams` | mcp read; a signed-in person | the upstreams the caller's rules reach: `[{id, name, origin, auth, credential, oauth, protocol, reviewed_at, reviewed_by, created_at, created_by}]`; `origin` is the URL's scheme, host and port (a path or query can hold a key, so neither is answered); `credential` is `{header, scheme}` or `null`, never a value; `oauth` (an `oauth` upstream's) is `{issuer, client_id, client, scopes}`, never a secret. A person who isn't an admin sees the `oauth` upstreams only. For the person the request acts for, each `oauth` upstream carries `connection`: `{state, why, issuer, scopes, expires_at, connected_at, refreshed_at}` (`state` is `connected` or `reconnect`), or `null`. Each carries `tools`: what was pinned for it, `[{name, listed_as, action}]` (never a definition: that's the reviewer's to read, below), so a person sees what connecting gives their agent |
 | `POST /v1/mcp/upstreams` | mcp admin | `{name, url, credential?: {header?, scheme?, value}}`, or `{name, url, auth: "oauth", oauth?: {issuer?, client_id?, client_secret?, scopes?}}` → 201 the upstream. `name`: 1 to 32 lowercase letters, digits and `-`, not one of roll's own tool prefixes. `credential` is the operator's alone to set (a token is refused it, 403), and so is an `oauth` upstream altogether |
 | `GET /v1/mcp/upstreams/{id}` | mcp read | the upstream, read again now: `reachable`, `error`, `tools` (each pinned tool: `name`, `listed_as`, `action`, `hash`, `state` `offered` or `held`, `held` `changed`, `gone` or `unreachable`, `pinned` and, when it changed, `now` and `now_hash`) and `unpinned` (what it lists that isn't pinned: `{name, reason, now, now_hash, action}`) |
 | `POST /v1/mcp/upstreams/{id}/review` | mcp admin | read what the upstream lists and pin it → the upstream as `GET` answers it. With `{"tools": {"<name>": "<hash>"}}`, exactly those, each only if it still hashes so (the `now_hash` a `GET` showed): a tool that moved in between is a 409 `moved`, and nothing is pinned |
@@ -837,6 +837,29 @@ instructions. A metadata-only connection lists none of them.
 
 Its tests are in `crates/roll-mcp/tests/gateway.rs`, against a fake upstream on loopback, and
 for people's sign-ins a fake authorization server beside it.
+
+### In the dashboard
+
+"MCP servers" on `/dashboard/access` (`apps/dashboard/src/components/access/mcp-servers.tsx`,
+through `lib/mcp-gateway-api.ts`) is all of the above for a person at a screen:
+
+- **Everyone signed in** sees the upstreams they reach, each with its origin, how many tools
+  were pinned for it and, opened, those tools as an agent lists them with their action. One that
+  takes a sign-in has Connect (the browser goes to `authorize_url`, only if it's a web address),
+  Reconnect with why, and Disconnect. The way back (`?mcp_connect=`) is said once, in one line,
+  and taken out of the address; a person with nothing to connect to sees no panel.
+- **An admin** also registers an upstream (a shared credential's value is typed once and never
+  shown again) and reviews it: every tool it lists now against what was pinned (offered; held:
+  changed, gone or unreachable; new; or why it can't be pinned), ticked or not, and pinned with
+  the hashes that `GET` answered. A changed tool shows what moved, line by line. A 409 `moved`
+  pins nothing and reads the upstream again. Below it: who is connected, with Drop, and removing
+  the upstream (its name typed to confirm).
+- **A definition is only ever text.** It's the upstream's own words and, once pinned, a model's
+  instructions: never HTML, never a link, and characters a reader can't see (controls,
+  zero-width and bidirectional marks, Unicode's tag block) are written out as their code points.
+
+Its tests are `apps/dashboard/src/components/access/mcp-servers.test.tsx`: a person's landing,
+Connect and Disconnect; an admin's review pinning the hashes it was shown, and a 409 read again.
 
 ## Approvals
 
@@ -1332,7 +1355,7 @@ previews are listed once those products are on.
 | `access_get_token` | One token. | `GET /v1/access/tokens/{id}` |
 | `access_tighten_token` | A token's rules narrowed to what it used (a proposal; applying it is the operator's). | `GET /v1/access/tokens/{id}/tighten` |
 | `access_token_networks` | The networks a token was used from, first and last seen. | `GET /v1/access/tokens/{id}/networks` |
-| `mcp_list_upstreams` | The other MCP servers roll fronts that this connection reaches (the [gateway](#gateway)): id, name, origin (never the path), whose credential a call carries (`auth`), where a shared one goes (never the value), your own connection to one that takes your sign-in, protocol and when its tools were last reviewed. | `GET /v1/mcp/upstreams` |
+| `mcp_list_upstreams` | The other MCP servers roll fronts that this connection reaches (the [gateway](#gateway)): id, name, origin (never the path), whose credential a call carries (`auth`), where a shared one goes (never the value), your own connection to one that takes your sign-in, protocol, when its tools were last reviewed, and the tools pinned for it (name and action). | `GET /v1/mcp/upstreams` |
 | `workspace_list_projects` | Workspace projects, each with the resources on its canvas (kind, ref, position). | `GET /v1/workspace/projects` |
 | `workspace_get_project` | A workspace project and its resources. | `GET /v1/workspace/projects/{id}` |
 | `workspace_create_project` | A new workspace project to group resources. | `POST /v1/workspace/projects` |
@@ -1587,7 +1610,7 @@ previews are listed once those products are on.
 | `search_delete_site_verification` | Drop a site's verification. | `DELETE /v1/search/clusters/{cluster}/site-verifications/{site}` |
 | `search_refresh` | Make what was just indexed searchable now. | `POST /v1/search/clusters/{cluster}/indices/{index}/refresh` |
 | `search_analyze` | The tokens an index's analyzer makes of some text, or a chain tried inline (`tokenizer`, `filter`, `char_filter`, `explain`) (read). | `POST /v1/search/clusters/{cluster}/indices/{index}/analyze` |
-| `search_evaluate` | One or two search configurations (a body with `{{query}}`, or a template) scored against judged queries, inline or a stored list by name (`judgments_list`), by `_rank_eval` (nDCG@10 by default), and compared query by query: the difference and the queries that got better or worse (read). | `POST /v1/search/clusters/{cluster}/indices/{index}/evaluate` |
+| `search_evaluate` | One or two search configurations (a body with `{{query}}`, or a template) scored against judged queries, inline, a stored list by name (`judgments_list`) or a Workbench list (`judgment_id`), by `_rank_eval` (nDCG@10 by default), and compared query by query: the difference and the queries that got better or worse (read). | `POST /v1/search/clusters/{cluster}/indices/{index}/evaluate` |
 | `search_list_judgments` | The cluster's stored judgment lists: source, queries, ratings, when built. | `GET /v1/search/clusters/{cluster}/judgments` |
 | `search_get_judgments` | A stored judgment list's judged queries, in `search_evaluate`'s shape. | `GET /v1/search/clusters/{cluster}/judgments/{name}` |
 | `search_put_judgments` | Make or replace a stored judgment list (an index, `roll-judgments-<name>`). | `PUT /v1/search/clusters/{cluster}/judgments/{name}` |
@@ -1938,10 +1961,10 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
 
 1. **The MCP gateway, after phase 2.** Phase 1 (#1411) fronts upstreams with one shared
    credential; phase 2 gives an `oauth` upstream each signed-in person's
-   [own authorization](#a-persons-own-sign-in). What's left, in order: the dashboard's page (a
-   person's "MCP servers" list with Connect and Disconnect, which today is the API alone and
-   lands on `/dashboard/access` with `?mcp_connect=`; then registering and reviewing upstreams
-   for admins) and `roll mcp upstream …`; a person's tokens in roll secrets once it has a home
+   [own authorization](#a-persons-own-sign-in); the dashboard has both
+   ([In the dashboard](#in-the-dashboard): a person's "MCP servers" with Connect and
+   Disconnect, an admin's registering and reviewing). What's left, in order:
+   `roll mcp upstream …`; a person's tokens in roll secrets once it has a home
    for a credential that is a person's and no project's (they're sealed in roll-access until
    then, and why is written there); a `roll://` reference as the shared credential once
    upstreams belong to a workspace project (`bind_ref` needs one).

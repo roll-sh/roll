@@ -257,6 +257,8 @@ pub static INDEX_SETTINGS: &[IndexSetting] = &[
     // roll's own: search analytics (`crate::analytics`). No default, so `include_defaults` is
     // Elasticsearch's.
     s!("index.roll.analytics.enabled", Dflt::None, B, Dynamic),
+    // roll's own: marks the Search Relevance Workbench's stores (`crate::opensearch::srw`).
+    s!("index.roll.search_relevance.store", Dflt::None, Str, Private),
     // roll's own: query suggestions built from search analytics (`crate::query_suggestions`).
     // Defaults are applied where they're read, so `include_defaults` stays Elasticsearch's.
     s!("index.roll.suggestions.block", Dflt::None, List, Dynamic),
