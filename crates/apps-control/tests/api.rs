@@ -2711,7 +2711,8 @@ async fn a_project_over_its_spend_limit_is_paused_until_the_limit_is_raised() {
     let (_, s) = call(&w.api, "GET", &format!("/v1/apps/services/{id}"), None).await;
     assert!(s["environments"][0]["attention"].as_array().is_some_and(|a| a.contains(&json!("capped"))), "{s}");
     assert_eq!(visit(&w, &host, "/").await.0, StatusCode::PAYMENT_REQUIRED);
-    assert_eq!(call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/deploys"), Some(json!({}))).await.0, StatusCode::CONFLICT);
+    let (st, refused) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/deploys"), Some(json!({}))).await;
+    assert!(st == StatusCode::CONFLICT && refused["code"] == "spend_limit", "{st} {refused}");
     // Raised: it answers again.
     call(&w.api, "PUT", &limits, Some(json!({"hard_usd": 50}))).await;
     get_until(&w.api, &limits, |l| l["capped"] == false).await;
@@ -3382,7 +3383,7 @@ async fn a_deploy_freeze_holds_deploys_but_never_a_rollback() {
     let (_, env) = call(&w.api, "PUT", &base, Some(json!({"freeze": {"reason": "the launch"}}))).await;
     assert_eq!((env["frozen"].as_bool(), env["freeze"]["reason"].as_str()), (Some(true), Some("the launch")), "{env}");
     let (st, r) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({"image": "nginx:1.28"}))).await;
-    assert!(st == StatusCode::CONFLICT && r.to_string().contains("deploys are frozen: the launch"), "{st} {r}");
+    assert!(st == StatusCode::CONFLICT && r["code"] == "frozen" && r.to_string().contains("deploys are frozen: the launch"), "{st} {r}");
     assert_eq!(call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await.0, StatusCode::CONFLICT);
     // A hook (automation): built beside the live one, not put live.
     let (_, h) = call(&w.api, "POST", &format!("{base}/hook"), None).await;
@@ -3612,7 +3613,7 @@ async fn a_held_domain_is_claimed_by_proving_its_dns() {
     let domains = |id: &str| format!("/v1/apps/services/{id}/environments/production/domains");
     assert_eq!(call(&w.api, "POST", &domains(&a), Some(json!({"hostname": "shop.acme.dev"}))).await.0, StatusCode::CREATED);
     let (st, v) = call(&w.api, "POST", &domains(&b), Some(json!({"hostname": "shop.acme.dev"}))).await;
-    assert!(st == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains("/claim"), "{v}");
+    assert!(st == StatusCode::CONFLICT && v["code"] == "domain_held" && v["error"].as_str().unwrap().contains("/claim"), "{v}");
     let claim = format!("{}/shop.acme.dev/claim", domains(&b));
     let (st, c) = call(&w.api, "POST", &claim, None).await;
     assert_eq!((st, c["claimed"].as_bool(), c["txt"]["name"].as_str()), (StatusCode::OK, Some(false), Some("_roll-challenge.shop.acme.dev")), "{c}");
@@ -9452,7 +9453,8 @@ fn summary(method: &str, path: &str) -> String {
 
 /// docs/apps/openapi.json is the contract's routes (docs/apps/http-api.md, "Routes and actions")
 /// as OpenAPI 3.1, and the contract lists exactly the routes the router serves: a route added
-/// to one and not the others fails here. `ROLL_OPENAPI=write` writes the spec again.
+/// to one and not the others fails here. `ROLL_OPENAPI=write` writes the spec again. Its "Error
+/// codes" table is the codes the crate answers (`Code::ALL`), in that order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_openapi_spec_is_the_contract_and_the_router() {
     let w = world().await;
@@ -9485,6 +9487,10 @@ async fn the_openapi_spec_is_the_contract_and_the_router() {
     let undocumented: Vec<_> = served.difference(&documented).collect();
     let unserved: Vec<_> = documented.difference(&served).collect();
     assert!(undocumented.is_empty() && unserved.is_empty(), "served but not in http-api.md: {undocumented:?}\nin http-api.md but not served: {unserved:?}");
+    let codes: Vec<&str> = apps_control::Code::ALL.iter().map(|c| c.as_str()).collect();
+    let table = contract.split_once("\n## Error codes\n").map_or("", |(_, rest)| rest.split("\n## ").next().unwrap());
+    let listed: Vec<&str> = table.lines().filter_map(|l| l.strip_prefix("| `")?.split_once('`').map(|(code, _)| code)).collect();
+    assert_eq!(listed, codes, "http-api.md's \"Error codes\" lists Code::ALL, one row each");
     // The spec: one operation per row, its parameters from the path, the contract's words as
     // its description, the permission it needs as `x-roll-action`.
     let mut paths = serde_json::Map::new();
@@ -9509,7 +9515,7 @@ async fn the_openapi_spec_is_the_contract_and_the_router() {
         "security": [{ "bearer": [] }],
         "components": {
             "securitySchemes": { "bearer": { "type": "http", "scheme": "bearer", "description": "A roll token (`rlt_…`, `rlo_…`, `usr_…`) or the operator's" } },
-            "responses": { "Error": { "description": "What's wrong: 400 a bad request, 401/403 not allowed, 404 not found, 409 a conflict, 413 too large, 429 too many", "content": { "application/json": { "schema": { "type": "object", "required": ["error"], "properties": { "error": { "type": "string" } } } } } } },
+            "responses": { "Error": { "description": "What's wrong: 400 a bad request, 401/403 not allowed, 404 not found, 409 a conflict, 413 too large, 429 too many", "content": { "application/json": { "schema": { "type": "object", "required": ["error"], "properties": { "error": { "type": "string", "description": "What's wrong, for a person" }, "code": { "anyOf": [{ "enum": codes }, { "type": "string" }], "description": "Why, for a client that acts on it (docs/apps/http-api.md, \"Error codes\"); absent when the status says it all. More may come: one a client doesn't know is its status" } } } } } } },
         },
         "paths": paths,
     });

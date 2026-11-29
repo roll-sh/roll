@@ -163,6 +163,15 @@ asks for them.
     and `RouteError`, the router's `defaultErrorComponent` (a loader that threw, or a route's code
     that didn't arrive). The route one draws the frame itself (`InFrame`), loaded lazily so it
     costs public pages nothing; if even that code won't load, the page stands alone.
+  - The agents surface loads on demand, from the header, outside `ContentBoundary`. If its code
+    doesn't arrive, the popup says so in its own place ("The agents didn't load…", Reload) and the
+    page under it stays. Before, the failure reached the route's error page. The sealing crypto
+    (`agents-seal.ts`) loads on demand too, but it fails as a rejected promise that its callers
+    already show as an error, so it needs nothing more.
+  - The crumb names the page that broke ("Code", "Project"), from the route's own head, which is in
+    the route tree rather than the code that didn't arrive.
+  - Off `/dashboard` (a repo, a share, sign-in), the error page sits under the public header and
+    above its footer, as those pages' 404 does.
   - A dashboard path that leads nowhere says "Nothing rolls here" in the frame too, with Home.
     Public pages keep their 404.
   - The deploy case: TanStack Router already reloads once when a route's code is missing, but its
@@ -278,20 +287,59 @@ also acts on the page: a change's `A` approves and secrets' `H` opens its histor
 `HorizonMark` shows the static mark (its text colour masked by `horizonSvg()`) until its canvas
 draws the first frame, so the logo is there in the server's HTML.
 
+## Accessibility (axe-core, WCAG 2.1 A and AA, every page, dark and light)
+
+Fixed (2026-11-29):
+
+- A Horizon mark or globe passed `label=""` (beside words that already say roll) was an image with
+  no name on every page; an empty label now hides it (`aria-hidden`), a label still names it.
+- The project page's closed agents drawer was hidden from screen readers but still took focus;
+  it's `inert` while closed.
+- An accent link inside a sentence differed from the text by colour alone (1.8:1). Links in a
+  `<p>`, or a div marked `data-prose`, get a faint accent underline, full on hover.
+- Streams' partitions select had no name; the queues overview's figures were links inside a `<dl>`
+  (not allowed there); two status dots in the agents canvas had a label on a plain span.
+
+- Dialogs (axe and a Tab walk with each one open): the ⌘K palette and the keys list (`?`) weren't
+  dialogs to a screen reader and Tab walked out of them onto the page behind. Both are the shared
+  `DialogSheet` now (agents/ui/dialog.tsx): named, focus kept inside and given back, Escape and a
+  press outside close them. The agents popup isn't modal on purpose (the sidebar stays in reach),
+  so it dropped `aria-modal`; opening it from a link left focus on the page, and now it takes the
+  keyboard (unless a field inside already did) and gives it back on close.
+
+- Focus you can't see (a Tab walk over the main pages, checking each focused control shows a ring
+  or a border): every control does, but three closed panels faded to nothing while their controls
+  stayed in the Tab order. The project's Add menu, the header's "waiting for approval" popover and
+  an app's Save bar are `inert` while closed now, as the account menu and secrets' history already
+  were. The canvas's cards show focus with their accent border, inputs in a box with the box's.
+
+Left, in the agents canvas's own design: a view's options button inside the views tab list, and
+draggable cards (`role="button"`) holding buttons of their own. Both work by keyboard; fixing them
+means a different structure, not a label.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Lazy pieces that fail where they are.** The agents surface (`loadSurface` in
-   `agents-control.tsx`) and the sealing crypto (`agents-seal.ts`) load on demand. After a deploy
-   their import can fail like a route's. The surface sits in the header, outside
-   `ContentBoundary`, so its failure reaches the route's error page and takes the whole page down.
-   It should fail in place ("The agents didn't load. Reload"), with the page kept.
-2. **Public pages' error in their own frame.** Off `/dashboard`, `RouteError` stands alone on the
-   base. A repo page should keep the public header (`PublicShell`, already in the entry through
-   `NotFound`), as its 404 does.
-3. **Errors that reach someone.** The page's Copy is the only report today. A client error log
+1. **Your call: `--subtle` text contrast.** Nearly every remaining axe failure is one token:
+   `--subtle` is #62666d in dark (3.0 to 3.45:1 on the ladder's surfaces) and #8f9299 in light
+   (2.8 to 3.1:1). WCAG AA asks 4.5:1 for text this size. The nearest passing values,
+   #7e8289 in dark and #6b6e75 in light, land next to `--muted` (#8a8f98 and #63666d), so the
+   ladder would lose a step. These are Linear's values, written in docs/code/agents-design.md, so
+   this is the user's decision. Options: keep them (Linear does); raise `--subtle` and accept a
+   three-step text ladder (`--fg`, `--muted`, `--faint`); or raise it only for text under 14 px.
+2. **Errors that reach someone.** The page's Copy is the only report today. A client error log
    needs a rolld route and an access catalogue row, so it needs another thread.
+
+Looked at and left: where a deploy's reload lands. After G C on a tab whose build was replaced,
+the URL is already the destination when the chunk fails (the router commits it first), so the
+reload opens Code, a second reload (TanStack's own) opens it again, then the error page shows.
+Logged per load, 2026-11-29.
+
+Looked at and fixed at first run (a fresh rolld with nothing made, every list page, desktop and
+phone): every product page already has an empty state with a first action. The account page,
+signed out, was one grey line with nothing to press; it now says what it's for and offers Sign in,
+back to the account after (#1396).
 
 Looked at and fixed at tablet width (820 px and 1024 px, every page): the project's header cut off
 Add and the gear. The six project tabs and the header's buttons only fit side by side from 1280

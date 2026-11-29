@@ -16,6 +16,10 @@ pub fn error_span(minutes: i64) -> i64 {
 
 /// The least time between two rebuilds by one deploy hook (ms).
 pub const HOOK_EVERY: i64 = 60_000;
+
+/// How often the leader reads every unresolved note's work item, whatever roll code said changed
+/// ([`Engine::tend_fixed_notes`]).
+pub const FIXED_NOTES_SWEPT_EVERY: std::time::Duration = std::time::Duration::from_secs(180);
 /// Why a fork's preview takes no picture of a reviewer's own screen: the capture runs in the
 /// page, so its code could ask for the whole monitor and keep the frames, or send a picture of
 /// its own as the reviewer's.
@@ -132,25 +136,49 @@ impl Engine {
 
     /// Notes whose work item (or its GitHub issue) someone who speaks for the team closed,
     /// resolved by roll and said on the change once (Marker.io's and Jam's two-way sync): only
-    /// from that state, never from anyone's words; a reopen leaves the note resolved. roll
-    /// code's `work` events nudge a pass; the state is read again every pass, so none is missed.
+    /// from that state, never from anyone's words; a reopen leaves the note resolved.
+    ///
+    /// Only the notes of the work items roll code's `work` events named are read, on the node
+    /// that heard them (the repo's owner; the write that resolves a note decides who says so).
+    /// The leader also reads every note's item each [`FIXED_NOTES_SWEPT_EVERY`], and at once when
+    /// its feed lagged: an event nobody heard costs that long, never the resolve. Either way one
+    /// read of the notes and one batched read of their items ([`Source::works_closed`]), and
+    /// nothing at all on a pass with neither.
+    ///
+    /// [`Source::works_closed`]: crate::ports::Source::works_closed
     pub async fn tend_fixed_notes(&self) {
-        let open = match self.store.open_note_work() {
+        let changed = self.source.work_changed();
+        let sweep = (self.leader)() && {
+            let mut at = self.fixed_notes_swept.lock();
+            let due = changed.missed || at.is_none_or(|t| t.elapsed() >= FIXED_NOTES_SWEPT_EVERY);
+            if due {
+                *at = Some(std::time::Instant::now());
+            }
+            due
+        };
+        if !sweep && changed.numbers.is_empty() {
+            return;
+        }
+        let open = match self.store.open_note_work((!sweep).then_some(changed.numbers.as_slice())) {
             Ok(o) => o,
             Err(e) => {
                 tracing::warn!(error = %e, "previews: reading the notes' work items");
                 return;
             }
         };
-        for (preview, note, change, number) in open {
-            let closed = match self.source.work_closed(&change, number).await {
-                Ok(Some(what)) => what,
-                Ok(None) => continue,
-                Err(e) => {
-                    tracing::warn!(preview = %preview, error = %e, "previews: reading a note's work item");
-                    continue;
-                }
-            };
+        if open.is_empty() {
+            return;
+        }
+        let items: Vec<(String, u64)> = open.iter().map(|(_, _, change, number)| (change.clone(), *number)).collect();
+        let closed = match self.source.works_closed(&items).await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "previews: reading the notes' work items' state");
+                return;
+            }
+        };
+        for ((preview, note, change, _), closed) in open.into_iter().zip(closed) {
+            let Some(closed) = closed else { continue };
             // Once: only the write that resolves it says so.
             match self.store.resolve_note(&preview, &note, crate::notes::ROLL) {
                 Ok(true) => {}

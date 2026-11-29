@@ -19,7 +19,7 @@
 
 use crate::model::{DeployStatus, LinkKind};
 use crate::store::Revocation;
-use crate::{Apps, Error, Result};
+use crate::{Apps, Code, Error, Result};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -109,7 +109,7 @@ impl Apps {
                 tracing::warn!(service, kind = kind.as_str(), r#ref, error = %e, "apps: a rotation's unused credential couldn't be revoked");
             }
             swapped?;
-            return Err(Error::Conflict("the link changed meanwhile: try again".into()));
+            return Err(Error::Refused(Code::Stale, "the link changed meanwhile: try again".into()));
         }
         self.settings_changed();
         self.changed(service);
