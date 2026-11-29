@@ -184,31 +184,46 @@ impl LazyRows {
     }
 
     /// `make`, the columns `mask` doesn't mark NULL (a reader of those alone: `Scan::read_cols`).
-    pub fn make_cols(&mut self, batch: &mut RowBatch, from: usize, keep: &dyn Fn(usize) -> bool, mask: Option<&[bool]>) {
+    /// (An instance a caller, `keep` inlined in it: a selective filter's or a keyed probe's runs
+    /// keep few rows or none, and the others cost a test each, their stretches noted at once.
+    /// Never inlined: the callers are format 4's functions too.)
+    #[inline(never)]
+    pub fn make_cols<F: Fn(usize) -> bool>(&mut self, batch: &mut RowBatch, from: usize, keep: F, mask: Option<&[bool]>) {
+        // (`n` rows of `run` from its row `j0` on stay unmade: the last such run goes on, or one starts.)
+        fn stay(left: &mut Vec<ColRun>, run: &ColRun, j0: usize, n: usize) {
+            let (at, row) = (run.at + j0 as u32, run.row + j0 as u32);
+            match left.last_mut() {
+                Some(ColRun { at: la, n: ln, buf: lb, row: lr }) if *lb == run.buf && *la + *ln == at && *lr + *ln == row => *ln += n as u32,
+                _ => left.push(ColRun { at, n: n as u32, buf: run.buf, row }),
+            }
+        }
         let mut left = Vec::with_capacity(self.runs.len());
         let (mut at, mut rows, mut ends) = (Vec::new(), Vec::new(), Vec::new());
         for run in std::mem::take(&mut self.runs) {
-            let blk = self.block(run.buf).clone();
             let (a, n) = (run.at as usize, run.n as usize);
             at.clear();
             rows.clear();
             ends.clear();
-            for j in 0..n {
+            // (The first row of the stretch left unmade that the next kept row ends.)
+            let mut j0 = 0;
+            for j in a.max(from) - a..n {
                 let i = a + j;
-                if i >= from && keep(i) {
+                if keep(i) {
+                    if j > j0 {
+                        stay(&mut left, &run, j0, j - j0);
+                    }
+                    j0 = j + 1;
                     at.push(i);
                     rows.push(run.row + j as u32);
-                    continue;
                 }
-                // (Left unmade: the run of them goes on, or one starts.)
-                match left.last_mut() {
-                    Some(ColRun { at: la, n: ln, buf: lb, row: lr }) if *lb == run.buf && *la + *ln == i as u32 && *lr + *ln == run.row + j as u32 => *ln += 1,
-                    _ => left.push(ColRun { at: i as u32, n: 1, buf: run.buf, row: run.row + j as u32 }),
-                }
+            }
+            if n > j0 {
+                stay(&mut left, &run, j0, n - j0);
             }
             if at.is_empty() {
                 continue;
             }
+            let blk = self.block(run.buf).clone();
             // (The run's rows made a column at a time, into one buffer.)
             let mut buf = Vec::with_capacity(at.iter().map(|&i| batch.ents[i].len as usize).sum());
             blk.rows_into(&rows, mask, &mut buf, &mut ends);
