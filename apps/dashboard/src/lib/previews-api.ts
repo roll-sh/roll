@@ -569,6 +569,8 @@ export interface PreviewUsage {
 export interface PreviewBypass {
   enabled: boolean;
   created_at: number | null;
+  /** Who made it, by their handle (`operator`: the operator, and one made before makers were kept). It opens previews only while they still may. */
+  made_by?: string | null;
   header: string;
   /** Only in the answer that made it. */
   secret?: string;
@@ -581,6 +583,8 @@ export interface PreviewHook {
   branches: string[];
   created_at: number;
   fired_at: number | null;
+  /** Who made it, by their handle (`operator`: the operator, and one made before makers were kept). It works only while they may still open the project's previews. */
+  made_by?: string;
 }
 
 export type PreviewSource = { branch: string; change?: never } | { change: string; branch?: never };

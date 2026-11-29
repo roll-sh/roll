@@ -323,7 +323,9 @@ CREATE TABLE IF NOT EXISTS hooks (
     branches TEXT NOT NULL,
     hash TEXT NOT NULL UNIQUE,
     created_at INTEGER NOT NULL,
-    fired_at INTEGER
+    fired_at INTEGER,
+    created_by TEXT,
+    maker TEXT
 );
 
 CREATE TABLE IF NOT EXISTS project_domains (
@@ -340,7 +342,10 @@ CREATE TABLE IF NOT EXISTS git_skips (
 CREATE TABLE IF NOT EXISTS bypass (
     project_id TEXT PRIMARY KEY,
     hash TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    created_by TEXT,
+    maker TEXT,
+    maker_checked INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS runtime_facts (
     preview_id TEXT NOT NULL,
@@ -581,6 +586,13 @@ pub struct Access {
     /// The project's bypass secret's SHA-256 (hex), for automation (`x-roll-preview-bypass`);
     /// never for a fork's (`trusted: false`) preview.
     pub bypass: Option<String>,
+    /// The preview's project (whose bypass secret and rule these are).
+    pub project: String,
+    /// Who made the bypass secret (`usr_…`), whose rights it works at; none for the operator's
+    /// (and one from before makers were kept).
+    pub bypass_maker: Option<String>,
+    /// When its maker was last asked whether they still may.
+    pub bypass_checked: i64,
 }
 
 impl Access {
@@ -609,11 +621,33 @@ pub struct Hook {
     pub created_at: i64,
     /// When it last rebuilt anything.
     pub fired_at: Option<i64>,
+    /// Who made it, by their handle (`operator`: the operator, and every hook from before
+    /// makers were kept).
+    pub made_by: String,
+    /// The person (`usr_…`) it works at the rights of; none for the operator's.
+    #[serde(skip)]
+    pub maker: Option<String>,
 }
+
+/// A hook's columns, as [`hook_row`] reads them.
+const HOOK_COLUMNS: &str = "id, project_id, name, branches, created_at, fired_at, created_by, maker";
 
 fn hook_row(r: &code_sql::Row<'_>) -> code_sql::Result<Hook> {
     let globs: String = r.get(3)?;
-    Ok(Hook { id: r.get(0)?, project: r.get(1)?, name: r.get(2)?, branches: serde_json::from_str(&globs).unwrap_or_default(), created_at: r.get(4)?, fired_at: r.get(5)? })
+    let made_by = r.get::<_, Option<String>>(6)?.unwrap_or_else(|| OPERATOR.into());
+    Ok(Hook { id: r.get(0)?, project: r.get(1)?, name: r.get(2)?, branches: serde_json::from_str(&globs).unwrap_or_default(), created_at: r.get(4)?, fired_at: r.get(5)?, made_by, maker: r.get(7)? })
+}
+
+/// Who made what nobody signed in made (and what was made before makers were kept).
+pub const OPERATOR: &str = "operator";
+
+/// A project's bypass secret, without the secret ([`Store::bypass_made`]).
+#[derive(Clone, Debug)]
+pub struct BypassMade {
+    pub created_at: i64,
+    /// Who made it, by their handle ([`OPERATOR`]: the operator, and one from before makers
+    /// were kept).
+    pub made_by: String,
 }
 
 /// How many people [`Store::visitors`] names.
@@ -1080,6 +1114,14 @@ impl Store {
         if !db.has_column("shares", "maker_checked")? {
             db.add_column("shares", "maker_checked", "INTEGER NOT NULL DEFAULT 0")?;
         }
+        // Who made a project's bypass secret and each deploy hook (`created_by`: their handle;
+        // `maker`: the person, `usr_…`), as a share link has. One from before has neither and
+        // stays the operator's: it works until rotated or deleted.
+        for (table, column, kind) in [("bypass", "created_by", "TEXT"), ("bypass", "maker", "TEXT"), ("bypass", "maker_checked", "INTEGER NOT NULL DEFAULT 0"), ("hooks", "created_by", "TEXT"), ("hooks", "maker", "TEXT")] {
+            if !db.has_column(table, column)? {
+                db.add_column(table, column, kind)?;
+            }
+        }
         // Who a share link is for, and whether its visitors may leave notes (as guests).
         // What a page's change against the baseline is (`visual::compare`'s signature).
         // How a note's crop was taken, when as its reviewer saw it.
@@ -1211,7 +1253,9 @@ impl Store {
     /// stays as it is. Sealing with no key refuses: a pasted value is never written in the clear.
     /// A replay's sign-in's body (`replay_login.body`) is sealed whole, bound to the project: a
     /// value in it may be a password. With no key, only a body of nothing but `$NAME`s and
-    /// references is kept (as it is: it holds no value of its own).
+    /// references is kept (as it is: it holds no value of its own). The app's sign-in's steps
+    /// (`github.login.steps`) are sealed whole the same way where one types a value of its own;
+    /// steps of nothing but `$NAME`s stay as they are.
     fn rules_values(&self, project: &str, mut s: Settings, open: bool) -> Result<Settings> {
         let aad = |scope: &str, name: &str| format!("preview-rules:{project}:{scope}:{name}");
         let each = |scope: &str, vars: &mut std::collections::BTreeMap<String, String>| -> Result<()> {
@@ -1246,6 +1290,21 @@ impl Store {
                 (false, None, Some(sealer)) => login.body = crate::settings::LoginBody::at_rest(sealer.seal(&aad, &login.body.json())),
                 (false, None, None) if login.body.has_literal() => {
                     return Err(Error::BadRequest("replay_login: body: a value in it is kept sealed with ROLL_SECRET_KEY, which this node doesn't have: set it, or name the value as a variable of the preview's ($NAME) or in roll secrets (roll://ENV/KEY)".into()));
+                }
+                _ => {}
+            }
+        }
+        if let Some(login) = &mut s.github.login {
+            let aad = aad(crate::settings::GITHUB_LOGIN_SCOPE, "steps");
+            match (open, login.steps.sealed(), self.sealer.get()) {
+                (true, Some(sealed), Some(sealer)) => {
+                    let opened = sealer.open(&aad, sealed).and_then(|json| crate::settings::LoginSteps::from_json(&json));
+                    login.steps = opened.ok_or_else(|| Error::Internal(format!("{project}'s github.login doesn't open with this ROLL_SECRET_KEY")))?;
+                }
+                (true, Some(_), None) => return Err(Error::Internal(format!("{project}'s github.login is sealed with ROLL_SECRET_KEY, which this node doesn't have"))),
+                (false, None, Some(sealer)) if !login.steps.literals().is_empty() => login.steps = crate::settings::LoginSteps::at_rest(sealer.seal(&aad, &login.steps.json())),
+                (false, None, None) if !login.steps.literals().is_empty() => {
+                    return Err(Error::BadRequest("github.login: steps: a typed value is kept sealed with ROLL_SECRET_KEY, which this node doesn't have: set it, or name the value as a variable of the preview's ($NAME)".into()));
                 }
                 _ => {}
             }
@@ -3305,31 +3364,33 @@ impl Store {
 
     /// A preview's access token, and whether its project requires it.
     pub fn access(&self, id: &str) -> Result<Option<Access>> {
-        let row: Option<(Option<String>, String, Option<String>, bool)> = self.db.read(|c| {
+        type Raw = (Option<String>, String, Option<String>, bool, Option<String>, Option<i64>);
+        let row: Option<Raw> = self.db.read(|c| {
             c.query_row(
-                "SELECT p.token, p.project_id, b.hash, p.trusted FROM previews p LEFT JOIN bypass b ON b.project_id = p.project_id WHERE p.id = ?",
+                "SELECT p.token, p.project_id, b.hash, p.trusted, b.maker, b.maker_checked FROM previews p LEFT JOIN bypass b ON b.project_id = p.project_id WHERE p.id = ?",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()
         })?;
-        let Some((token, project, bypass, trusted)) = row else { return Ok(None) };
+        let Some((token, project, bypass, trusted, bypass_maker, bypass_checked)) = row else { return Ok(None) };
         let mode = self.settings(&project)?.access;
         // A fork's preview never opens to the project's secret: CI that visits it would hand the
         // secret to the fork's code.
-        Ok(Some(Access { token: token.unwrap_or_default(), mode, bypass: bypass.filter(|_| trusted) }))
+        Ok(Some(Access { token: token.unwrap_or_default(), mode, bypass: bypass.filter(|_| trusted), project, bypass_maker, bypass_checked: bypass_checked.unwrap_or(0) }))
     }
 
     /// A new bypass secret for `project`'s private previews (replacing any): returned once,
     /// kept only as its SHA-256 (`rpb_…`, a roll secret leak scanning finds; one made before
-    /// checksums still works until rotated).
-    pub fn rotate_bypass(&self, project: &str) -> Result<(String, i64)> {
+    /// checksums still works until rotated). `by`: who made it, by their handle; `maker`: who
+    /// they are (`usr_…`; none for the operator), whose rights it works at from now on.
+    pub fn rotate_bypass(&self, project: &str, by: &str, maker: Option<&str>) -> Result<(String, i64)> {
         let secret = roll_auth::credentials::new_secret("rpb_");
         let (hash, now) = (bypass_hash(&secret), self.now_ms()?);
         self.db.write(|c| {
             c.execute(
-                "INSERT INTO bypass (project_id, hash, created_at) VALUES (?, ?, ?) ON CONFLICT (project_id) DO UPDATE SET hash = excluded.hash, created_at = excluded.created_at",
-                params![project, hash, now],
+                "INSERT INTO bypass (project_id, hash, created_at, created_by, maker, maker_checked) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (project_id) DO UPDATE SET hash = excluded.hash, created_at = excluded.created_at, created_by = excluded.created_by, maker = excluded.maker, maker_checked = excluded.maker_checked",
+                params![project, hash, now, by, maker, now],
             )?;
             Ok::<_, Error>(())
         })?;
@@ -3357,7 +3418,7 @@ impl Store {
 
     /// A new hook for `project`'s previews of `branches` (globs): its secret, returned once and
     /// kept only as its SHA-256 (`rlb_…`, a roll secret leak scanning finds).
-    pub fn create_hook(&self, project: &str, name: &str, branches: &[String]) -> Result<(Hook, String)> {
+    pub fn create_hook(&self, project: &str, name: &str, branches: &[String], by: &str, maker: Option<&str>) -> Result<(Hook, String)> {
         let secret = roll_auth::credentials::new_secret("rlb_");
         let (id, hash, now) = (format!("hk_{}", crate::new_id()), bypass_hash(&secret), self.now_ms()?);
         let globs = serde_json::to_string(branches).map_err(|e| Error::Internal(e.to_string()))?;
@@ -3366,15 +3427,15 @@ impl Store {
             if n >= MAX_HOOKS {
                 return Err(Error::Conflict(format!("the project has {MAX_HOOKS} deploy hooks: delete one first")));
             }
-            c.execute("INSERT INTO hooks (id, project_id, name, branches, hash, created_at) VALUES (?, ?, ?, ?, ?, ?)", params![id, project, name, globs, hash, now])?;
+            c.execute("INSERT INTO hooks (id, project_id, name, branches, hash, created_at, created_by, maker) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", params![id, project, name, globs, hash, now, by, maker])?;
             Ok(())
         })?;
-        Ok((Hook { id, project: project.to_string(), name: name.to_string(), branches: branches.to_vec(), created_at: now, fired_at: None }, secret))
+        Ok((Hook { id, project: project.to_string(), name: name.to_string(), branches: branches.to_vec(), created_at: now, fired_at: None, made_by: by.to_string(), maker: maker.map(str::to_string) }, secret))
     }
 
     /// `project`'s hooks (never their secrets).
     pub fn hooks(&self, project: &str) -> Result<Vec<Hook>> {
-        Ok(self.db.read(|c| c.query("SELECT id, project_id, name, branches, created_at, fired_at FROM hooks WHERE project_id = ? ORDER BY created_at, id", [project], hook_row))?)
+        Ok(self.db.read(|c| c.query(&format!("SELECT {HOOK_COLUMNS} FROM hooks WHERE project_id = ? ORDER BY created_at, id"), [project], hook_row))?)
     }
 
     pub fn delete_hook(&self, project: &str, id: &str) -> Result<()> {
@@ -3388,7 +3449,7 @@ impl Store {
     /// The hook a secret is, if it's a live one.
     pub fn hook_by_secret(&self, secret: &str) -> Result<Option<Hook>> {
         let hash = bypass_hash(secret);
-        Ok(self.db.read(|c| c.query_row("SELECT id, project_id, name, branches, created_at, fired_at FROM hooks WHERE hash = ?", [hash.as_str()], hook_row).optional())?)
+        Ok(self.db.read(|c| c.query_row(&format!("SELECT {HOOK_COLUMNS} FROM hooks WHERE hash = ?"), [hash.as_str()], hook_row).optional())?)
     }
 
     /// Records a firing at `now` unless the hook fired less than `every` ms ago: whether it
@@ -3426,9 +3487,53 @@ impl Store {
         Ok(self.db.read(|c| c.query_row("SELECT 1 FROM git_skips WHERE project_id = ? AND repo = ? AND branch = ?", [project, repo, branch], |_| Ok(())).optional())?.is_some())
     }
 
-    /// When `project`'s bypass secret was made, if it has one.
-    pub fn bypass_created(&self, project: &str) -> Result<Option<i64>> {
-        Ok(self.db.read(|c| c.query_row("SELECT created_at FROM bypass WHERE project_id = ?", [project], |r| r.get(0)).optional())?)
+    /// When `project`'s bypass secret was made and by whom, if it has one.
+    pub fn bypass_made(&self, project: &str) -> Result<Option<BypassMade>> {
+        Ok(self.db.read(|c| {
+            c.query_row("SELECT created_at, created_by FROM bypass WHERE project_id = ?", [project], |r| {
+                Ok(BypassMade { created_at: r.get(0)?, made_by: r.get::<_, Option<String>>(1)?.unwrap_or_else(|| OPERATOR.into()) })
+            })
+            .optional()
+        })?)
+    }
+
+    /// `project`'s bypass secret's maker was just asked about (and still may).
+    pub fn bypass_maker_checked(&self, project: &str, now: i64) -> Result<()> {
+        self.db.write(|c| c.execute("UPDATE bypass SET maker_checked = ? WHERE project_id = ?", params![now, project]).map(drop))?;
+        Ok(())
+    }
+
+    /// The bypass secrets a person made whose maker was last asked about at `before` or
+    /// earlier: `(project, maker, when asked)`.
+    pub fn bypass_makers_due(&self, before: i64) -> Result<Vec<(String, String, i64)>> {
+        Ok(self.db.read(|c| c.query("SELECT project_id, maker, maker_checked FROM bypass WHERE maker IS NOT NULL AND maker_checked <= ? ORDER BY project_id", [before], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?)
+    }
+
+    /// Deletes `project`'s bypass secret if it's still `maker`'s (they may no longer: one
+    /// someone else rotated in since stays). Who made it, by their handle, when it went.
+    pub fn end_bypass(&self, project: &str, maker: &str) -> Result<Option<String>> {
+        self.db.write(|c| {
+            let by: Option<Option<String>> = c.query_row("SELECT created_by FROM bypass WHERE project_id = ? AND maker = ?", params![project, maker], |r| r.get(0)).optional()?;
+            let Some(by) = by else { return Ok::<_, Error>(None) };
+            c.execute("DELETE FROM bypass WHERE project_id = ? AND maker = ?", params![project, maker])?;
+            Ok(Some(by.unwrap_or_else(|| OPERATOR.into())))
+        })
+    }
+
+    /// Notes `asked` as preview `id`'s replay, unless one asked after `since` is still running
+    /// (no outcome yet), whatever its head: that one, and nothing is written. One write, so two
+    /// asks at once (on two nodes too) are one replay.
+    pub fn start_replay(&self, id: &str, asked: &crate::Replay, since: i64) -> Result<Option<crate::Replay>> {
+        let json = serde_json::to_string(asked).map_err(|e| Error::Internal(e.to_string()))?;
+        self.db.write(|c| {
+            let was: Option<String> = c.query_row("SELECT json FROM runtime_facts WHERE preview_id = ? AND kind = 'replay'", [id], |r| r.get(0)).optional()?;
+            let going = was.and_then(|j| serde_json::from_str::<crate::Replay>(&j).ok()).filter(|x| x.ok.is_none() && x.at > since);
+            if going.is_some() {
+                return Ok::<_, Error>(going);
+            }
+            c.execute("INSERT INTO runtime_facts (preview_id, kind, json) VALUES (?1, 'replay', ?2) ON CONFLICT (preview_id, kind) DO UPDATE SET json = excluded.json", params![id, json])?;
+            Ok(None)
+        })
     }
 
     /// Whether any preview but `except` has a service from `repo`.

@@ -1117,13 +1117,16 @@ AES-256-GCM, as roll's reviewer keys are), each bound to its row: a preview's ow
 the preview), the rules' pasted `env`/`env_for` values (to the project, scope and name; a
 `roll://` reference isn't a secret and stays as it is), a replay's sign-in's body
 (`replay_login.body`, whole, to the project: a value in it may be a pasted password; roll secrets'
-forty-ninth review found it in the clear), the screenshot links' signing key, and
+forty-ninth review found it in the clear), the app's sign-in's steps where one types a value of
+its own (`github.login.steps`, whole, to the project: a typed text that isn't a `$NAME` may be a
+pasted password; the sixteenth product review found it in the clear, and answered to every
+reader), the screenshot links' signing key, and
 what a branch's product handed out once (`kept`: a stream's SASL secret, a queue user's password,
 a bucket key's secret, a search branch's keys; to the preview, the resource and the earlier push
 or restore point it's a copy for; roll search's review of #1054 found it in the clear). They
 open inside the store as they're read. With no key, a pasted value is refused (400, naming
 `ROLL_SECRET_KEY`), never written in the clear (a sign-in's body of nothing but `$NAME`s and
-references holds no value and is kept); the signing key is then this process's own, kept
+references, and steps that type nothing but `$NAME`s, hold no value and are kept); the signing key is then this process's own, kept
 in memory only (its links stop at a restart: local development); a branch's `kept` is written as
 it is, since its services need it (local development too). A database from before is sealed
 the moment the key comes (`Store::set_sealer`), in one write with SQLite's `secure_delete` on and
@@ -1512,7 +1515,23 @@ thirty-fourth review found them in the clear.
     **A secret made before 2026-11-28 (#1287) has no checksum, so no scanner can find it: rotate
     it once** (`roll preview bypass <project> --rotate`, then put the new one in CI). The old one
     keeps working until then; `roll preview bypass <project>` says when the current one was made
-    (`created_at`). A fork's preview (`trusted: false`) never opens to
+    (`created_at`) and by whom (`made_by`).
+    **It's its maker's**, as a share link is (roll secrets' rule: what a person made acts only
+    at their rights now). Whoever rotates it is kept with it (the person signed in, or the
+    person behind a token; nobody for the operator), and each use asks whether they may still
+    open the project's previews (`Visitors::maker_reaches`: an account that still signs in, with
+    a role that reveals a preview), at most once every 5 minutes: the header at previews' own
+    gate, a test's snapshot, and each converge that hands the hash to roll apps. roll apps' gate
+    checks the header against its own copy of the hash and asks nobody, and a settled preview
+    isn't converged by itself, so every pass of the engine asks about each person-made secret
+    that's due too (`Engine::tend_bypasses`): the previews roll apps serves lose it within the
+    same 5 minutes and a pass. Once they may not, the secret is deleted (unless someone else
+    rotated in a new one meanwhile), the activity of each of the project's previews says whose it
+    was, they all converge again, and CI gets 401s until someone who may rotates it: a member
+    taken off the project doesn't keep a header that opens every private preview. **A secret made
+    before 2026-11-29 has no maker and keeps working as the operator's** (`made_by: "operator"`)
+    until it's rotated or deleted: rotate it once to tie it to a person
+    (`a_signed_in_person_gets_into_a_team_preview`). A fork's preview (`trusted: false`) never opens to
     it: CI that visited one would hand the secret to the fork's code. Send the header only to the
     preview's own origin (`page.route` on the base URL, never `extraHTTPHeaders`, which a page can
     send anywhere). CI gets each preview's plain URL from the GitHub deployment
@@ -1715,6 +1734,11 @@ deploy hooks are a secret URL the CMS's publish webhook calls. roll's are the sa
   anyway, so it restarts it. Each preview's activity says which hook and from what address.
 - **At most once a minute per hook:** a CMS that saves often makes one rebuild, not one per save.
 - **Anything but a live hook is a 404**, so the URL tells a guesser nothing.
+- **It's its maker's**, as the bypass secret and a share link are: who made it is kept with it
+  (`made_by` in the list), and each call asks whether they may still open the project's
+  previews. Once they may not, the hook is deleted and its URL is that same 404, whoever calls
+  it. A hook made before 2026-11-29 has no maker and keeps working as the operator's
+  (`made_by: "operator"`) until it's deleted.
 
 The rebuild is a number on the preview, part of what each service was deployed with, so a
 rebuild that's asked while a deploy is under way still runs once it's done, and converging again
@@ -2432,22 +2456,22 @@ previews in it), the operator and admins see every project.
 | `GET /v1/previews/{id}/routes?minutes=` | | `{ minutes, main, routes: [{ name, count, p50_ms, p95_ms, main_p50_ms, main_count, slower, repeated?, grew?, budget_ms, over_budget }] }`: each route's time from its traces (a trace's root span's name, as an SDK names a request by its route), against the same route on main's preview (the repo's default branch's, else the project's baseline; `main` its id), the slower ones first: `slower` with at least 5 traces on both sides and a p50 half again main's and 100 ms more. Names masked |
 | `PUT /v1/previews/{id}/files?service=&path=` | a tar, at most 100 MiB | `{ service, path }`: its files written under the directory `path`, said in the activity. Admin |
 | `GET /v1/previews/{id}/requests` | | `{requests: [{at, service, method, path, status, ms, trace?}]}`: its latest 200 requests through roll's runtime, newest first (Vercel's request log): never the query, which can carry a token, and the path masked as its logs are (a path is its code's to choose); `ms` until the answer's headers; `trace` where the project keeps traces (the one its `traceparent` named, or the one roll's proxy started for it). Kept in memory on the preview's holder (runs there) and gone with its last service; a roll apps instance's requests are roll apps' own. The sheet's Requests tab, errors at a glance; `roll preview requests <id> [--errors]` |
-| `POST /v1/previews/{id}/replay` | | 202 `{head, by, at, ok: null, requests: []}`: its recent GETs (its own and main's preview's request logs, newest first, each once, 40 at most, never roll's `/__roll/` paths) asked of it and of main's preview again, in the background, on fresh copies of both previews' data where both run on roll's runtime, and with the project's `replay_writes` the writes the change's preview kept (oldest first, 20 at most; never main's preview's) there too (see "Replaying on copies"); with the project's `replay_login` each side's run on its copy signs in first, once, and that service's requests carry the session it made; `replay` on the preview has them at its head once done (`{…, ok, requests: [{service, method, path, status, main_status, removed, added, signed_in, exercised}], error, copies_error, sign_in}`: `removed`/`added` a JSON answer's top-level fields main's has and its hasn't, or the other way; 0 is no answer; `signed_in` it carried the session on both sides; `exercised` false when both sides refused it (401 or 403): not run, so never "the same", and `ok` is false when nothing was exercised; `copies_error` why it couldn't run on copies of both previews' data, so its GETs were asked of them as they serve and kept writes weren't replayed, null when it ran on copies; `sign_in` `{signed_in, why}`, null when the project has no sign-in, and never the session); 409 for a fork's preview, or one already replaying; 400 for a branch's (`roll preview replay <id>`, the Requests tab's Replay) |
+| `POST /v1/previews/{id}/replay` | | 202 `{head, by, at, ok: null, requests: []}`: its recent GETs (its own and main's preview's request logs, newest first, each once, 40 at most, never roll's `/__roll/` paths) asked of it and of main's preview again, in the background, on fresh copies of both previews' data where both run on roll's runtime, and with the project's `replay_writes` the writes the change's preview kept (oldest first, 20 at most; never main's preview's) there too (see "Replaying on copies"); with the project's `replay_login` each side's run on its copy signs in first, once, and that service's requests carry the session it made; `replay` on the preview has them at its head once done (`{…, ok, requests: [{service, method, path, status, main_status, removed, added, signed_in, exercised}], error, copies_error, sign_in}`: `removed`/`added` a JSON answer's top-level fields main's has and its hasn't, or the other way; 0 is no answer; `signed_in` it carried the session on both sides; `exercised` false when both sides refused it (401 or 403): not run, so never "the same", and `ok` is false when nothing was exercised; `copies_error` why it couldn't run on copies of both previews' data, so its GETs were asked of them as they serve and kept writes weren't replayed, null when it ran on copies; `sign_in` `{signed_in, why}`, null when the project has no sign-in, and never the session); 409 for a fork's preview, or one already replaying (one at a time a preview, whatever its head: a replay asked for before a push still runs after it); 400 for a branch's (`roll preview replay <id>`, the Requests tab's Replay) |
 | `GET /v1/previews/{id}/metrics` | | `{services: [{service, cpu, memory_bytes, memory_mb}]}`: what its running services use right now (Render's and Railway's metrics): cores of CPU and resident memory, against the memory each runs with. It comes from `docker stats` for roll's runtime. For roll apps' instances it's their last finished minute (`…/environments/pv-…/metrics`), with memory per instance. A sleeping service isn't listed. 404 for no such preview. It runs on the preview's holder, and is read again at most every 10 s, however many sheets ask. The sheet shows it on each running service, read every 15 s while it's open |
 | `GET /v1/previews/{id}/errors?minutes=` | | `{minutes, groups: [{service, fingerprint, kind, title, count, first_seen, last_seen, sample, trace?}]}`: its services' errors in the last `minutes` (5–1,440, 60 by default, rounded up to a 15-minute step), grouped as roll apps groups an environment's (Sentry's issues and Vercel's runtime logs, from the output alone; docs/apps/http-api.md): a stack trace (Python, JVM, Node, Go) joined from its lines, or an error line, by what it is (its type and first frames with numbers and ids taken out). `fingerprint` names a group (keyed under a random key per process, so it says nothing of the error and changes on a restart); `kind` is `python`, `java`, `node`, `go` or `line`; `sample` is the newest one whole (8 KiB at most); newest first; `trace` the kept trace its sample names, if any. Title and sample are masked as its logs are, a value a cut split included (its start at a line's end is `***` too): its code can print its secrets. Its values are read (an audited read) only when there's an error. A roll apps service's are roll apps' own (`…/environments/pv-…/errors`, its 50 most frequent); a `roll.toml` service's are read from its container's last 2,000 lines in the span (`docker logs --timestamps --since`, at most 4 MiB a stream for at most 10 s), masked before they're grouped, its newest 50. A runtime that doesn't stamp lines gives none (its tail's old crash would read as new). 404 for no such preview. It runs on the preview's holder and is read again at most every 10 s for a span, however many ask. The sheet's Errors tab |
 | `GET /v1/previews/{id}/errors/count?minutes=` | | `{minutes, count}`: how many errors those groups hold. Nothing in them leaves, so nothing is masked and no values are read. Kept as long. A row of the Previews tab shows the last hour's once it's on screen, three rows at a time |
 | `GET /v1/previews/{id}/activity` | | `Activity[]`, newest first |
 | `GET /v1/previews/{id}/visitors` | | `[{who, last_at}]`: the last 8 people signed in to roll who opened it (`access: "team"`), by their handle, latest first; `last_at` is as of their session's last 5-minute recheck. Share links and the CI bypass aren't people and aren't listed |
-| `GET /v1/previews/projects/{project}/settings` | | `Settings`; `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, for every caller |
-| `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial) | `Settings`, `replay_login.body` masked as the GET's. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, and for a pasted value with no `ROLL_SECRET_KEY`; 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too) |
+| `GET /v1/previews/projects/{project}/settings` | | `Settings`; `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, and `github.login.steps` with every typed text that isn't a `$NAME` as `"***"`, for every caller |
+| `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial) | `Settings`, `replay_login.body` and `github.login.steps` masked as the GET's. A `"***"` typed by a step of `github.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `github.login.steps` on a selector that typed no value before, and for a pasted value with no `ROLL_SECRET_KEY`; 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too) |
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
 | `GET /v1/previews/projects/{project}/usage` | | `{previews, sleeping_usd_month, active_usd_hour, month_to_date_usd, bytes, spent_usd_month, max_usd_month}` |
-| `GET /v1/previews/projects/{project}/bypass` | | `{enabled, created_at, header}` (never the secret) |
-| `POST /v1/previews/projects/{project}/bypass` | | 201 `{enabled, created_at, header, secret}`: a new secret, shown only here; the old one stops working |
-| `GET /v1/previews/projects/{project}/hooks` | | `{hooks: [{id, name, branches, created_at, fired_at}]}` (never their secrets) |
-| `POST /v1/previews/projects/{project}/hooks` | `{name, branches?}` (1–64 characters; globs, `["*"]` by default; at most 20 hooks a project) | 201 `{hook, path}`: `path` is `/v1/previews/hooks/rlb_…`, shown only here (kept as its SHA-256) |
+| `GET /v1/previews/projects/{project}/bypass` | | `{enabled, created_at, made_by, header}` (never the secret); `made_by`: its maker's handle, `"operator"` for the operator's and for one made before makers were kept, null with none |
+| `POST /v1/previews/projects/{project}/bypass` | | 201 `{enabled, created_at, made_by, header, secret}`: a new secret, shown only here; the old one stops working. It's the caller's (the person signed in, or behind the token): it opens previews only while they still may |
+| `GET /v1/previews/projects/{project}/hooks` | | `{hooks: [{id, name, branches, created_at, fired_at, made_by}]}` (never their secrets) |
+| `POST /v1/previews/projects/{project}/hooks` | `{name, branches?}` (1–64 characters; globs, `["*"]` by default; at most 20 hooks a project) | 201 `{hook, path}`: `path` is `/v1/previews/hooks/rlb_…`, shown only here (kept as its SHA-256). It's the caller's, as the bypass secret is |
 | `DELETE /v1/previews/projects/{project}/hooks/{hook}` | | 204 |
-| `POST /v1/previews/hooks/{secret}` | any (ignored: a CMS's own payload) | 202 `{rebuilt: [preview ids], coalesced}`: every active preview of the hook's project whose branch a glob matches is built again at its head with nothing cached (roll apps' `no_cache`; the runtime builds at each start), each said in its activity with the caller's address. At most once a minute per hook (`coalesced: true`, nothing done). No token: the secret is the credential (rolld's gate lets `/v1/previews/hooks` through); anything but a live hook is a 404. A leaked `rlb_` secret is revoked like a token (`Access::on_leaked`) |
+| `POST /v1/previews/hooks/{secret}` | any (ignored: a CMS's own payload) | 202 `{rebuilt: [preview ids], coalesced}`: every active preview of the hook's project whose branch a glob matches is built again at its head with nothing cached (roll apps' `no_cache`; the runtime builds at each start), each said in its activity with the caller's address. At most once a minute per hook (`coalesced: true`, nothing done). No token: the secret is the credential (rolld's gate lets `/v1/previews/hooks` through); anything but a live hook is a 404, one whose maker may no longer open the project's previews included (it's deleted at that call). A leaked `rlb_` secret is revoked like a token (`Access::on_leaked`) |
 | `DELETE /v1/previews/projects/{project}/bypass` | | 204 |
 
 - 400: a bad body or setting. 404: no such preview, project or repo. 409: the change already has
@@ -2541,7 +2565,7 @@ type Settings = {
   max_usd_month: number;              // 0: no cap; once the month's cost reaches it, new previews wait
   secrets: { base: string; allow_production: boolean };      // "development", false
   env: Record<string, string>;        // overrides every service gets
-  github: { comment: boolean; status: boolean; deployment: boolean; screenshot: boolean; baseline: boolean; pages: string[]; hide: string[]; budget: { load_ms: number; bytes: number }; openapi?: string; endpoints?: string[]; states?: {name, page, steps}[]; login?: {page, steps} /* a type step's text may be "$NAME" */; modes?: {name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string}[]; storybook?: string /* "web" or "web:/storybook/" */; story_runs?: number /* 1 to 4 containers side by side, 40 stories each (1) */; browsers?: ("firefox" | "webkit" | "webkit-phone")[] };   // all true but screenshot; pages, hide: []; budget 0s (none); openapi: the first service's OpenAPI JSON path, compared with main's; endpoints: up to 5 GET paths timed against main's
+  github: { comment: boolean; status: boolean; deployment: boolean; screenshot: boolean; baseline: boolean; pages: string[]; hide: string[]; budget: { load_ms: number; bytes: number }; openapi?: string; endpoints?: string[]; states?: {name, page, steps}[]; login?: {page, steps} /* a type step's text may be "$NAME" and any other typed text is sealed at rest and answered as "***" which a write may send back to keep it */; modes?: {name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string}[]; storybook?: string /* "web" or "web:/storybook/" */; story_runs?: number /* 1 to 4 containers side by side, 40 stories each (1) */; browsers?: ("firefox" | "webkit" | "webkit-phone")[] };   // all true but screenshot; pages, hide: []; budget 0s (none); openapi: the first service's OpenAPI JSON path, compared with main's; endpoints: up to 5 GET paths timed against main's
   access: "link" | "team" | "public"; // "link": a preview's URLs need its link; "team": a person signed in to roll who may open the project
   visual_review: "off" | "check" | "required";   // the roll/visual review; required also blocks landing in roll ("off")
   feedback: boolean;                  // a feedback button on its pages for people who came in through roll (true)
@@ -2661,7 +2685,13 @@ type Settings = {
     runs, one at a time, and is compared as a GET is (the status, a JSON answer's top-level
     fields). Then the runs stop and the copies are deleted (`Brancher::delete_snapshot`, never
     `delete`), whatever happened, also when the 3 minutes run out; a copy a crash left behind is
-    cleared by its name before the next replay makes it again.
+    cleared by its name before the next replay makes it again. The copies and runs are named by
+    the preview, so a preview has one replay at a time whatever its head: one asked for while
+    another runs is a 409, also after a push moved the head (the running one's record shows only
+    at the head it was asked at, so the 409 says it was asked before the push), and two asks at
+    once are one replay. A second one would otherwise clear the first one's copies by their names
+    while its runs still served from them
+    (`recent_requests_are_replayed_against_mains_preview`).
   - **Signed in** (Speedscale's token transforms, Signadot's SmartTests run as a test user).
     Replayed requests carry none of a visitor's headers, so an app's signed-in routes answer 401
     on both sides, which exercises nothing. With the project's `replay_login` each side's run
@@ -3074,7 +3104,18 @@ type Settings = {
     preview's own environment (its secrets, resolved untrusted unless the project allows
     production and the change is trusted, without dynamic credentials; then the project's and
     its own variables, a `roll://` reference never as text), put in by the engine at the run,
-    added to the preview's masks, and never kept. The sign-in goes to the browser as the first
+    added to the preview's masks, and never kept. Any other typed text is typed as written, and
+    may be a password someone pasted, so it's treated as one, as `replay_login.body`'s values
+    are (`settings::LoginSteps`, after `LoginBody`): steps that hold one are sealed whole in the
+    database, `GET …/settings` answers it as `"***"` to every caller (roll MCP's
+    `previews_settings` reads that route), and it's in the preview's masks, so its logs, a
+    screenshot run's words and a `try`'s answer hide it (6 characters or more, as every mask).
+    The steps are one list, replaced whole, so a write that sends `"***"` back keeps the value
+    that step's selector had (the nth `"***"` on a selector, its nth value): steps read, changed
+    and written back don't ask for the password again. A `"***"` with nothing to keep (a new
+    selector) is a 400; `$NAME` is still the better place for a password, since a variable is
+    rotated without touching the rules
+    (`screenshots_sign_in_first_on_a_trusted_preview`). The sign-in goes to the browser as the first
     line of its container's stdin, into a file `shot.js` reads and removes: never a command line,
     an environment variable, a log or the record (`ports::Login`'s `Debug` says only its page).
     The run signs in before the first page, and its cookies stay in the browser for every page,

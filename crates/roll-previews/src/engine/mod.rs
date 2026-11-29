@@ -521,6 +521,7 @@ impl Engine {
         }
         while set.join_next().await.is_some() {}
         self.tend_leases().await;
+        self.tend_bypasses().await;
         self.tend_drains().await;
         self.tend_tells().await;
         self.tend_fixed_notes().await;

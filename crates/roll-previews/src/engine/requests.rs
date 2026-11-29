@@ -566,8 +566,10 @@ impl Engine {
     }
 
     /// A deploy hook for `project`'s previews of `branches` (globs; `["*"]`: every one): its path,
-    /// shown once (`/v1/previews/hooks/rlb_…`).
-    pub fn create_hook(&self, project: &str, name: &str, branches: &[String]) -> Result<(crate::store::Hook, String)> {
+    /// shown once (`/v1/previews/hooks/rlb_…`). `by`: who made it, by their handle; `maker`: who
+    /// they are (`usr_…`; none for the operator): it works only while they may still open the
+    /// project's previews, as a share link does.
+    pub fn create_hook(&self, project: &str, name: &str, branches: &[String], by: &str, maker: Option<&str>) -> Result<(crate::store::Hook, String)> {
         self.workspace_project(project)?;
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
@@ -576,7 +578,7 @@ impl Engine {
         if branches.is_empty() || branches.len() > crate::settings::MAX_BRANCH_GLOBS || branches.iter().any(|b| b.is_empty() || b.len() > 200) {
             return Err(Error::BadRequest(format!("branches: 1–{} globs of 1–200 characters", crate::settings::MAX_BRANCH_GLOBS)));
         }
-        let (hook, secret) = self.store.create_hook(project, name, branches)?;
+        let (hook, secret) = self.store.create_hook(project, name, branches, by, maker)?;
         Ok((hook, format!("/v1/previews/hooks/{secret}")))
     }
 
@@ -584,9 +586,16 @@ impl Engine {
     /// of the hook's project whose branch a glob matches is built again at its head, with nothing
     /// cached. At most once a [`HOOK_EVERY`] (a CMS that saves often makes one rebuild, not one a
     /// save: `coalesced`). Anything but a live hook is the same 404. `from`: the caller's address,
-    /// for each preview's activity.
+    /// for each preview's activity. What a person made acts only at their rights now: a hook
+    /// whose maker may no longer open the project's previews is deleted at its next call (the same
+    /// 404), whoever calls it. It reads roll's accounts: call it off the async workers.
     pub fn run_hook(&self, secret: &str, from: Option<&str>) -> Result<(Vec<String>, bool)> {
         let Some(hook) = self.store.hook_by_secret(secret)? else { return Err(Error::NotFound("no such hook".into())) };
+        if hook.maker.as_deref().is_some_and(|maker| !self.maker_reaches(maker, &hook.project)) {
+            self.store.delete_hook(&hook.project, &hook.id)?;
+            tracing::warn!(project = %hook.project, hook = %hook.id, by = %hook.made_by, "previews: a deploy hook ended: its maker may no longer open the project's previews");
+            return Err(Error::NotFound("no such hook".into()));
+        }
         if !self.store.fire_hook(&hook.id, self.store.now_ms()?, HOOK_EVERY)? {
             return Ok((Vec::new(), true));
         }
