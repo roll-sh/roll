@@ -926,3 +926,68 @@ fn offset_frames() {
     drop(s);
     eng.shutdown();
 }
+
+/// Grouping sets within work_mem (`exec::groupsets`). Sorted ones past work_mem run as
+/// PostgreSQL's GroupAggregate does, a phase per rollup over its input sorted (the Sort
+/// below, then each phase's sort of the rows for the next: their files). Hashed ones take
+/// each row into every set's table as it comes: the rows, in their order, and the temporary
+/// files are PostgreSQL 18.6's. Past hash_mem they spill as nodeAgg's do (a table of stale
+/// statistics: ten groups estimated, 20,010 found): PostgreSQL's rows and its one file,
+/// the batches' order not yet its (compared sorted).
+#[test]
+fn grouping_sets_spill() {
+    std::thread::Builder::new().stack_size(64 << 20).spawn(grouping_sets).unwrap().join().unwrap();
+}
+
+fn grouping_sets() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "postgres").unwrap();
+    for sql in [
+        "CREATE TABLE gs (id int, a int, s text)",
+        "INSERT INTO gs SELECT g, (g::int8 * 7919 % 20011)::int, md5(g::text) FROM generate_series(1, 20000) g",
+        "ANALYZE gs",
+        "CREATE TABLE gh (id int, a int, s text) WITH (autovacuum_enabled = off)",
+        "INSERT INTO gh SELECT g, g % 10, md5((g % 10)::text) FROM generate_series(1, 2000) g",
+        "ANALYZE gh",
+        "INSERT INTO gh SELECT g, g, md5(g::text) FROM generate_series(2001, 22000) g",
+    ] {
+        q(&mut s, sql).unwrap();
+    }
+    let two = "SELECT a % 1000, id % 7, count(*), max(s) FROM gs GROUP BY GROUPING SETS ((a % 1000), (id % 7))";
+    let mixed = "SELECT a % 100, count(*), sum(id) FROM gs GROUP BY GROUPING SETS ((a % 100), ())";
+    let rollup = "SELECT a % 10, id % 7, count(*), max(s) FROM gs GROUP BY ROLLUP (a % 10, id % 7)";
+    let cube = "SELECT a % 10, id % 7, count(*), sum(id) FROM gs GROUP BY CUBE (a % 10, id % 7)";
+    let spilled = "SELECT a, s, count(*), max(id) FROM gh GROUP BY GROUPING SETS ((a), (s))";
+    let spilled_mixed = "SELECT a, count(*), sum(id) FROM gh GROUP BY GROUPING SETS ((a), ())";
+    for (work_mem, sql, want, files) in [
+        ("64kB", two, "bc80177bd17f6bb7ea93189ef4399be4", 2),
+        ("64kB", mixed, "bea3a42c21c4f54f36253118f21ba1b0", 1),
+        ("64kB", rollup, "942338c4ee98619633fd94e9669a5428", 1),
+        ("64kB", cube, "6716cda78ca5840c875b16d81006de8b", 2),
+        ("1MB", mixed, "dff49e034896a6d474d59f57a0e35a3e", 0),
+        ("4MB", two, "36e2bfb5957190f7aba90be61c2ec487", 0),
+        ("4MB", rollup, "d4b1516b0a1888ea9738b525dd9d02d3", 0),
+        ("4MB", cube, "e721c641678c3b83fa02cd1154f6cf95", 0),
+        ("64kB", spilled, "fd170f894a764a062b79915c720db4e4", 1),
+        ("64kB", spilled_mixed, "ca1d380ab131bf20e417272e9d647360", 1),
+    ] {
+        q(&mut s, &format!("SET work_mem = '{work_mem}'")).unwrap();
+        q(&mut s, "SELECT pg_stat_force_next_flush()").unwrap();
+        let f0 = int(&mut s, "SELECT temp_files FROM pg_stat_database WHERE datname = current_database()");
+        let got = one(&mut s, &format!("SELECT md5(string_agg(x::text, ',')) FROM ({sql}) x"));
+        assert_eq!(temp_files(dir.path()), 0);
+        q(&mut s, "SELECT pg_stat_force_next_flush()").unwrap();
+        let f1 = int(&mut s, "SELECT temp_files FROM pg_stat_database WHERE datname = current_database()");
+        assert_eq!(f1 - f0, files, "{work_mem} {sql}: temp files");
+        // (The spilled tables' batches: compared sorted, in a statement of its own, whose sort
+        // has a file too.)
+        let got = match sql.contains(" gh ") {
+            true => one(&mut s, &format!("SELECT md5(string_agg(x::text, ',' ORDER BY x::text)) FROM ({sql}) x")),
+            false => got,
+        };
+        assert_eq!(got, Value::Text(want.into()), "{work_mem} {sql}");
+    }
+    drop(s);
+    eng.shutdown();
+}

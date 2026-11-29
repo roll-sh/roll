@@ -401,6 +401,8 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             srfs: srfs.clone(),
             cur: None,
         }),
+        // (Grouping sets are a node of their own: none of their code in `AggNode`.)
+        Plan::Agg { input, groups, sets: Some(sets), aggs } => super::groupsets::open(plan, input, groups, sets, aggs, ctx)?,
         Plan::Agg {
             input,
             groups,

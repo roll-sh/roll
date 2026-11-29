@@ -21253,6 +21253,44 @@ pub fn agg_split(plan: &Arc<Plan>, ctx: &ExecCtx) -> bool {
     find(&level_node(plan, ctx)).unwrap_or(false)
 }
 
+/// What a grouping-sets aggregation's node (`exec::groupsets`) asks of its plan `plan`,
+/// from one estimate: whether EXPLAIN shows it sorted (a GroupAggregate whose rollups sort
+/// the input: `sets_sorted`'s answer) and its input's width (`estimate`'s input_width).
+pub fn sets_strategy(plan: &Arc<Plan>, ctx: &ExecCtx) -> (bool, f64) {
+    fn find(n: &ExNode) -> Option<bool> {
+        if n.node_type == "Aggregate" {
+            return Some(n.strategy == Some("Sorted"));
+        }
+        n.children.iter().find_map(find)
+    }
+    let n = level_node(plan, ctx);
+    (find(&n).unwrap_or(false), n.children.first().map_or(0, |c| c.width) as f64)
+}
+
+/// What hashed grouping sets' tables take from the planner, from one estimate of the
+/// aggregation's input `input`: each set's estimated groups (estimate_num_groups over its
+/// expressions, as the plan's own rows count them: `set_group_estimates` takes a key that
+/// isn't a column for 200 groups, and the table it sizes isn't PostgreSQL's) and the keys
+/// that group nothing more (`agg_redundant_keys`').
+pub fn sets_tables(input: &Arc<Plan>, groups: &[Expr], sets: &[Vec<usize>], ctx: &ExecCtx) -> (Vec<f64>, Vec<bool>) {
+    let o = estimate_options();
+    let mut b = estimate_builder(input, ctx, &o);
+    let n = b.level(input);
+    let est = sets
+        .iter()
+        .map(|set| {
+            let exprs: Vec<Expr> = set.iter().filter_map(|i| groups.get(*i).cloned()).collect();
+            b.group_num_groups(&exprs, &n.cols, n.rows)
+        })
+        .collect();
+    let ng = groups.len();
+    let red = match ng >= 2 {
+        true => b.redundant_keys(input, groups, Some(sets), &n.cols),
+        false => Vec::new(),
+    };
+    (est, if red.len() == ng { red } else { vec![false; ng] })
+}
+
 /// The EXPLAIN node of `plan` (a query level's top), with costs.
 fn level_node(plan: &Arc<Plan>, ctx: &ExecCtx) -> ExNode {
     let o = Options {

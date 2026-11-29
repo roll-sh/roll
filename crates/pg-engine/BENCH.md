@@ -1065,6 +1065,102 @@ dist 681 both); `Block::seek` 5,477 / 5,428 / 5,428. Range read profile shares (
 `ScanNode::each_picked` 34.36 -> 32.34. Range read pair 1 and the TPC-B pair read 0.3-1.3 foreign
 cores; the rest 1.7-3.3 in their windows.
 
+## Query memory, round 10: grouping sets a node of their own, within work_mem (2026-11-28, agent 353)
+
+Plain dist builds (`tools/dist.sh`): **b0** `724d778db` (the base's engine code), **n3** the
+candidate's code (`cand/a353`); PostgreSQL 18.6 (the image by digest). Lane C through
+`tools/lane.sh`, one pair a hold; the lane's foreign load read 4.5-7.6 cores in every hold and
+1.3-3.8 cores inside the windows (the brief's limit is 1.0), so user instructions are compared,
+never cycles. Harness: agent 346's (`~/.cache/a353/bench`: `mem.sh`, `fpair.sh`, `tpair.sh`).
+HANDOFF "Query memory, round 10" has what changed and why.
+
+**Byte identity, plain dist** (`~/.cache/a353/asmeq.py b0 n3`, output `runs/asmeq-n3.txt`):
+
+| | b0 | n3 |
+|---|---|---|
+| functions | 37,971 | 38,019 (all 37,971 of b0's, 48 new: 17,917 instructions) |
+| equal instruction for instruction | | 37,970 |
+| differing | | 1: `exec::nodes::open_node` (9,879 -> 9,869 instructions, 54,529 -> 54,433 bytes) |
+| lost, or under another name | | 0, 0 |
+| `AggNode::run` | 9,631 instructions, 50,137 bytes | the same |
+| reachable from `run` by direct references | 18,251 functions (4,970,699 instructions) | 1 differs: `open_node` |
+
+Again on origin's `23080970a` (b1) against the candidate rebased onto it (n4,
+`runs/asmeq-n4.txt`): 37,974 functions, all in n4, 37,973 equal, `open_node` the one that
+differs (9,879 -> 9,869), none lost or renamed, 48 new.
+
+The first form (n1) had `run` at 9,675 instructions, `Plan::clone` 1,715 -> 1,807,
+`bind_simple_select` one call changed and `Vec<Vec<usize>>::clone` gone (inlined), with 13
+functions under new names (HANDOFF has why).
+
+**Memory**, 1M rows `(id int, a int, s text)`, work_mem 4 MB, peak anon+shmem of the server's
+cgroup over the level before the query (MB), temp files and their bytes; every result's hash
+in order equals PostgreSQL's:
+
+| query | b0 | n3 | PostgreSQL 18.6 | n3's files | PostgreSQL's |
+|---|---|---|---|---|---|
+| `GROUPING SETS ((a % 1000), (id % 7))`, count(*), max(s) | 260.2 | **15.6** | 35.2 | 2, 100.4 MB | 4, 102.4 MB |
+| `GROUPING SETS ((a % 100), ())`, count(*), sum(id) | 198.7 | **23.2** | 10.3 | 1, 18.13 MB | 1, 18.13 MB |
+| `ROLLUP (a % 10, id % 7)`, count(*), max(s) | 260.1 | **21.0** | 30.5 | 1, 54.2 MB | 3, 51.2 MB |
+| `CUBE (a % 10, id % 7)`, count(*), sum(id) | 214.1 | **22.8** | 14.1 | 2, 40.3 MB | 2, 44.3 MB |
+
+(b0 writes no file: it holds the input. At 1M rows all four run sorted, in PostgreSQL too.)
+
+**Fitting queries**, 20,000 rows, each 40 times in its own perf window, M user instructions a
+query (the server's cgroup), two pairs:
+
+| query (plan) | b0 | n3 | pair 1 | pair 2 |
+|---|---|---|---|---|
+| two hashed sets (HashAggregate) | 140.57 | 108.13 | -23.08% | -23.07% |
+| a hashed set and () (MixedAggregate) | 108.01 | 82.92 | -23.23% | -23.17% |
+| ROLLUP (MixedAggregate) | 158.36 | 110.61 | -30.15% | -30.21% |
+| CUBE (MixedAggregate) | 185.62 | 121.78 | -34.39% | -34.48% |
+| plain GROUP BY | 64.12 | 64.12 | +0.013% | (n2: +0.046%) |
+| two sets, enable_hashagg off (sorted in memory), a server's first query | 163.54 | 163.62 | +0.04% | |
+| the same, alone in a server | 163.61 | 163.89 | +0.17% | +0.21% |
+| ROLLUP, enable_hashagg off, alone | 136.25 | 136.69 | +0.32% | |
+| two sets, enable_hashagg off, after the four hashed queries | 162.74 | 169.42 / 166.16 | +4.10% | +2.11% |
+| ROLLUP, enable_hashagg off, after them | 135.89 | 136.88 / 137.30 | +0.72% | +1.03% |
+
+| two sets, enable_hashagg off, after 215 plain GROUP BY queries | 163.41 | 163.61 | +0.12% | |
+| the same, after 43 more hashed two-sets queries | 163.81 | 164.01 | +0.12% | |
+
+The two "after the four hashed queries" rows are the open item: in that order (the gate
+script's: 172 hashed queries, then the sorted ROLLUP, then the sorted two sets) the same query
+in the same binary cost 166-169 M where it costs 163.6 M first; the base's is 163.5 M first and
+162.7 M there. With a profiler attached to every query of that order it read 162.9 M
+(+0.15%): it follows timing. The server's anon level is flat over 1,000 queries on both builds
+(32.3 MB: nothing is left behind), all of it is in the query's thread, and profiles
+(`instructions:upp`) of the two states of n3 differ by mimalloc's slow paths (0.2 -> 2.1 M)
+and by 2 M each way between the node's loop, `Value::cmp_total` and `group_key`.
+
+**TPC-H** SF1, plain dist, G user instructions a query, hashes equal:
+
+| | q01 | q13 | q16 | q18 |
+|---|---|---|---|---|
+| pair 1, b0 -> n3 | 7.3921 -> 7.3920 (-0.001%) | 3.8495 -> 3.8579 (+0.22%) | 2.7696 -> 2.7690 (-0.020%) | 15.3299 -> 15.3411 (+0.073%) |
+| pair 2 | 7.3920 -> 7.3920 (-0.001%) | 3.8529 -> 3.8712 (+0.47%) | 2.7700 -> 2.7698 (-0.009%) | 15.3279 -> 15.3296 (+0.011%) |
+| q13, twelve windows an arm | | b0 3.8527-3.8794, median 3.8621; n3 3.8418-3.8877, median 3.8544 (-0.20%) | | |
+
+**Hashed sets against PostgreSQL 18.6**, 20,000 rows; `gk` four int columns of 2-5 values;
+`gh` a table analyzed at 2,000 rows of 10 values, then 20,000 rows of distinct ones (10 groups
+estimated). EXPLAIN ANALYZE's `Batches / Memory Usage kB / Disk Usage kB`, and whether the rows
+come in PostgreSQL's order:
+
+| statement, work_mem | roll (n3) | PostgreSQL | order |
+|---|---|---|---|
+| 2, 3, 4, 8 tables of `gk`, a table and (), 4 MB | 1 / 40, 56, 64, 112, 32 | the same | equal |
+| `((a % 100), ())` of 20,000 rows, 1 MB | 1 / 289 | 1 / 289 | equal |
+| ROLLUP, CUBE, 4 MB | 1 / 553, 1 / 1593 | the same | equal |
+| `((a % 1000), (id % 7))`, max(s), 4 MB | 1 / 665 | 1 / 729 | equal |
+| `gh`: `((a), (s))`, 256 kB | 41 / 593 / 3408 | 41 / 609 / 3408 | as a set |
+| `gh`: `((a), (s))`, 128 kB | 41 / 321 / 3424 | 41 / 329 / 3424 | as a set |
+| `gh`: `((a), (s))`, 64 kB | 249 / 193 / 3432 | 788 / 200 / 3432 | as a set |
+| `gh`: `((a), ())`, 256 kB | 5 / 553 / 672 | 5 / 545 / 672 | as a set |
+| `gh`: `((a), ())`, 64 kB | 85 / 169 / 752 | 85 / 169 / 768 | as a set |
+| `gh`: `((a), (s), (id))`, 1 MB | 13 / 2161 / 5144 | 13 / 1793 / 5128 | as a set |
+| for comparison, the GROUP BY's own spill (unchanged): `gh` GROUP BY a, 64 kB | 21 / 177 / 704 | 85 / 169 / 768 | |
+
 ## Query memory, round 9: DISTINCT aggregates presorted, a GroupAggregate over a Sort streamed, an Incremental Sort group past work_mem, extsort's Disk; grouping sets' PGO gate (2026-11-27, agent 346)
 
 HANDOFF "Query memory, round 9" has what changed. Plain dist builds (`tools/dist.sh`): **b0**
@@ -1940,8 +2036,8 @@ branch, the primary key's index read too, entries up to 1/16 of the rows; **n3**
 (`cand/a354`'s code: one call of `decode_cols_only`, entries up to 1/20). One pair a hold; `lane.sh` read 3.8-7.0
 foreign cores on the lane's 8 CPUs, the harness 1.3-3.4 on the server's 4 (no pair met the 1.0
 rule): instructions decide. Every result hash equal across each pair; peak anon+shmem over the
-pass 1,602-1,608 MB on every arm. The candidate is rebased since onto origin's `23080970a`
-(agent 348's index builds and TRUNCATE: none of these files).
+pass 1,602-1,608 MB on every arm. The candidate is rebased since onto origin's `26bb79173`
+(agent 348's index builds and TRUNCATE, agent 353's grouping sets node: none of these files).
 
 ### Plain dist, G user instructions a run, b0 against n3
 
@@ -2108,6 +2204,79 @@ foreign cores by `lane.sh` (1.4-2.2 on the server's CPUs).
   1.25x), q05 2.32 G 1.37x pgrust's 1.69 (from 1.40x).
 - In process (lane A, 6.7-6.8 foreign cores), n3 / n4: point select 30,447.1 / 30,401.9 user
   instructions an op, `range_scan_100` 378,573.6 / 378,566.0.
+
+### Plain dist, G user instructions a run, n4 against n5 (third candidate: a btree bitmap's rows kept for the heap scan)
+
+**n5** is n4 with the third candidate's change (HANDOFF "Round 19, third candidate"). Lane C,
+5.7-6.8 foreign cores by `lane.sh` (2.2-3.5 on the server's CPUs).
+
+| query | n4 / n5 pair 1 (G) | n5 / n4 pair 2 (G) | % per pair |
+|---|---|---|---|
+| q01 | 7.391 / 7.392 | 7.392 / 7.391 | +0.01, +0.01 |
+| q02 | 2.185 / 2.185 | 2.185 / 2.185 | +0.00, -0.00 |
+| q03 | 4.019 / 4.021 | 4.020 / 4.020 | +0.05, +0.01 |
+| q04 | 1.323 / 1.323 | 1.323 / 1.323 | -0.01, +0.01 |
+| q05 | 2.648 / 2.608 | 2.612 / 2.646 | -1.50, -1.28 |
+| q06 | 3.398 / 3.397 | 3.398 / 3.398 | -0.01, +0.00 |
+| q07 | 3.361 / 3.365 | 3.365 / 3.365 | +0.11, +0.00 |
+| q08 | 1.263 / 1.227 | 1.227 / 1.264 | -2.80, -2.90 |
+| q09 | 7.453 / 7.455 | 7.450 / 7.452 | +0.03, -0.03 |
+| q10 | 5.120 / 5.119 | 5.121 / 5.128 | -0.01, -0.14 |
+| q11 | 0.733 / 0.732 | 0.733 / 0.733 | -0.11, -0.04 |
+| q12 | 5.920 / 5.921 | 5.920 / 5.921 | +0.01, -0.01 |
+| q13 | 3.844 / 3.846 | 3.850 / 3.852 | +0.06, -0.05 |
+| q14 | 1.331 / 1.337 | 1.331 / 1.330 | +0.44, +0.11 |
+| q15 | 2.316 / 2.316 | 2.318 / 2.316 | -0.00, +0.10 |
+| q16 | 2.770 / 2.768 | 2.768 / 2.768 | -0.08, -0.02 |
+| q17 | 1.635 / 1.634 | 1.634 / 1.634 | -0.01, -0.00 |
+| q18 | 15.044 / 15.058 | 15.044 / 15.059 | +0.09, -0.10 |
+| q19 | 0.468 / 0.468 | 0.468 / 0.468 | -0.04, +0.01 |
+| q20 | 0.837 / 0.837 | 0.837 / 0.837 | -0.01, -0.01 |
+| q21 | 5.190 / 5.191 | 5.191 / 5.191 | +0.01, -0.00 |
+| q22 | 0.618 / 0.618 | 0.618 / 0.618 | -0.02, +0.03 |
+| the 22 | 78.87 / 78.82 | 78.81 / 78.90 | -0.06, -0.12 |
+
+- n5 against n4: **q08 1.263 -> 1.227 G (-2.80 / -2.90%), q05 2.648 -> 2.608 G (-1.50 /
+  -1.28%)**, the 22 -0.06 / -0.12%; every hash equal, peak anon+shmem 1,604-1,607 MB. The rest
+  within +-0.14% but q14's 1.337 in pair 1 (+0.44%; 1.331 in pair 2, and 1.331-1.337 on every
+  arm of this round: its spread).
+
+### PGO (both arms built from the base's, n3's, n4's and n5's trainings merged), pn4c against pn5
+
+| query | pn4c / pn5 pair 1 (G) | pn5 / pn4c pair 2 (G) | % per pair |
+|---|---|---|---|
+| q01 | 7.387 / 7.388 | 7.387 / 7.387 | +0.01, +0.00 |
+| q02 | 1.889 / 1.884 | 1.888 / 1.884 | -0.27, +0.18 |
+| q03 | 3.653 / 3.653 | 3.652 / 3.652 | +0.01, +0.01 |
+| q04 | 1.218 / 1.218 | 1.218 / 1.218 | +0.00, +0.01 |
+| q05 | 2.324 / 2.281 | 2.281 / 2.319 | -1.84, -1.64 |
+| q06 | 3.267 / 3.267 | 3.267 / 3.267 | -0.00, -0.00 |
+| q07 | 2.951 / 2.947 | 2.951 / 2.951 | -0.13, +0.00 |
+| q08 | 1.104 / 1.065 | 1.064 / 1.103 | -3.49, -3.58 |
+| q09 | 6.555 / 6.557 | 6.557 / 6.557 | +0.02, -0.01 |
+| q10 | 4.795 / 4.795 | 4.787 / 4.795 | -0.00, -0.16 |
+| q11 | 0.635 / 0.634 | 0.652 / 0.635 | -0.17, +2.64 |
+| q12 | 5.935 / 5.935 | 5.935 / 5.935 | +0.00, +0.00 |
+| q13 | 3.381 / 3.377 | 3.421 / 3.398 | -0.12, +0.67 |
+| q14 | 1.166 / 1.164 | 1.164 / 1.166 | -0.18, -0.18 |
+| q15 | 2.276 / 2.276 | 2.276 / 2.277 | +0.00, -0.07 |
+| q16 | 2.292 / 2.292 | 2.291 / 2.291 | -0.01, +0.01 |
+| q17 | 1.652 / 1.652 | 1.652 / 1.652 | -0.01, -0.02 |
+| q18 | 13.524 / 13.530 | 13.516 / 13.538 | +0.05, -0.17 |
+| q19 | 0.431 / 0.432 | 0.432 / 0.431 | +0.04, +0.03 |
+| q20 | 0.724 / 0.724 | 0.724 / 0.724 | -0.04, -0.09 |
+| q21 | 4.831 / 4.831 | 4.830 / 4.830 | +0.01, -0.01 |
+| q22 | 0.545 / 0.545 | 0.545 / 0.545 | +0.03, +0.04 |
+| the 22 | 72.54 / 72.45 | 72.49 / 72.56 | -0.12, -0.09 |
+
+- pn5 against pn4c (n4's code): **q08 -3.49 / -3.58%, q05 -1.84 / -1.64%**, the 22 -0.12 /
+  -0.09%. pn5's q11 0.652 G and q13 3.421 G in pair 2 are single runs (0.634 and 3.377 in pair
+  1; the same two queries stood out on the base arm in the second candidate's pair, each time
+  in the pass that ran first in its hold). Every hash equal; peak anon+shmem 1,602-1,608 MB;
+  2.6-3.3 foreign cores by `lane.sh` (1.2-1.5 on the server's CPUs). `tools/pgo-layout.py
+  diff`: 0 of 300 functions differ.
+- Against the standing's others (not rerun): q08 1.065 G is 1.15x PostgreSQL's 0.93 (1.26x at
+  the round's start), q05 2.28 G 1.35x pgrust's 1.69 (from 1.41x).
 
 ## Analytic CPU, round 18: numeric sums of computed numbers, LIKE's literal patterns on stored bytes (2026-11-27, agent 345)
 
