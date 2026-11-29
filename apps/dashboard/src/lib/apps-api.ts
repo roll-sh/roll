@@ -2016,7 +2016,7 @@ export const appsApi = {
   slo: (id: string, e: string) => call<SloReport>("GET", `${env(id, e)}/slo`),
   sbom: (id: string, e: string, d: string) => call<unknown>("GET", `${dep(id, e, d)}/sbom`),
   /** Its image's signed SLSA provenance (a DSSE envelope), when roll built it. */
-  provenance: (id: string, e: string, d: string) => call<{ payloadType: string; payload: string; signatures: { keyid: string; sig: string }[] }>("GET", `${dep(id, e, d)}/provenance`),
+  provenance: (id: string, e: string, d: string) => call<ProvenanceEnvelope>("GET", `${dep(id, e, d)}/provenance`),
   /** A failed deployment explained by its repo owner's model: kept, unless `again` asks anew (charged again). */
   explain: (id: string, e: string, d: string, again = false) => call<Explanation>("POST", `${dep(id, e, d)}/explain${qs({ again })}`),
   vulnerabilities: (id: string, e: string, d: string) => call<{ scan: ScanSummary | null; vulnerabilities: Vulnerability[] }>("GET", `${dep(id, e, d)}/vulnerabilities`),
@@ -2412,6 +2412,75 @@ export const hostOf = (url: string | null | undefined) => {
 };
 
 export const shortSha = (sha: string | null | undefined) => (sha ? sha.slice(0, 7) : "");
+
+/** A build's signed provenance as the API answers it: a DSSE envelope, its in-toto statement base64 in `payload`. */
+export interface ProvenanceEnvelope {
+  payloadType: string;
+  payload: string;
+  signatures: { keyid: string; sig: string }[];
+}
+
+/** What a provenance statement says, as a person reads it (`roll apps provenance` prints the same). */
+export interface Provenance {
+  /** The image it's about: its name and digest. */
+  subjects: { name: string; sha256: string }[];
+  builder: string;
+  buildType: string;
+  /** Where the source came from (a repo, a Git URL, `roll up`), and the revision built. */
+  source: string | null;
+  revision: string | null;
+  /** What the build resolved: the commit, each base image by digest. */
+  from: { uri: string; digest: string }[];
+  provider: string | null;
+  framework: string | null;
+  dockerfileSha256: string | null;
+  /** The build variables' names, never their values. */
+  variables: string[];
+  startedOn: string | null;
+  finishedOn: string | null;
+  signatures: number;
+}
+
+/** The statement inside an envelope (SLSA v1, as `apps-control/src/provenance.rs` writes it); null when it isn't one. */
+export function readProvenance(envelope: ProvenanceEnvelope): Provenance | null {
+  let st: unknown;
+  try {
+    st = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(envelope.payload), (c) => c.charCodeAt(0))));
+  } catch {
+    return null;
+  }
+  const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+  const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+  const text = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+  const predicate = obj(obj(st).predicate);
+  const def = obj(predicate.buildDefinition);
+  const run = obj(predicate.runDetails);
+  const external = obj(def.externalParameters);
+  const internal = obj(def.internalParameters);
+  const src = obj(external.source);
+  const builder = text(obj(run.builder).id);
+  if (!builder) return null;
+  const digestOf = (v: unknown) => {
+    const [algo, hex] = Object.entries(obj(v))[0] ?? [];
+    return algo && typeof hex === "string" ? `${algo}:${hex}` : "";
+  };
+  const where = [text(src.repo) ?? text(src.url) ?? (src.kind === "upload" ? "roll up" : null), text(src.root)].filter(Boolean).join(" · ");
+  return {
+    subjects: list(obj(st).subject).map((s) => ({ name: text(obj(s).name) ?? "", sha256: text(obj(obj(s).digest).sha256) ?? "" })),
+    builder,
+    buildType: text(def.buildType) ?? "",
+    source: where || null,
+    revision: text(external.revision),
+    from: list(def.resolvedDependencies).map((d) => ({ uri: text(obj(d).uri) ?? "", digest: digestOf(obj(d).digest) })),
+    provider: text(internal.provider),
+    framework: text(internal.framework),
+    dockerfileSha256: text(internal.dockerfile_sha256),
+    variables: list(internal.variables).filter((v): v is string => typeof v === "string"),
+    startedOn: text(obj(run.metadata).startedOn),
+    finishedOn: text(obj(run.metadata).finishedOn),
+    signatures: envelope.signatures?.length ?? 0,
+  };
+}
 
 export function sourceLabel(s: Source) {
   switch (s.kind) {

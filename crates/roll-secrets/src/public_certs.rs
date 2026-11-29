@@ -1422,7 +1422,11 @@ impl Secrets {
         if rows.iter().any(|r| r.previous_serial.is_some() && r.previous(now).is_none()) {
             self.db.write(|c| c.execute("UPDATE public_certs SET previous_certificate = NULL, previous_serial = NULL, previous_not_after = NULL WHERE previous_not_after <= ?", [now]))?;
         }
-        for r in rows.into_iter().filter(|r| r.due_at() <= now).take(5) {
+        // The longest due first (then by id), so rows that keep failing, each tried again an hour
+        // later, never keep the others out of a pass's five.
+        let mut due: Vec<_> = rows.into_iter().filter(|r| r.due_at() <= now).collect();
+        due.sort_by(|a, b| (a.due_at(), &a.id).cmp(&(b.due_at(), &b.id)));
+        for r in due.into_iter().take(5) {
             match self.order_public_cert(ca.as_ref(), &r) {
                 Ok(true) => out.rotated += 1,
                 Ok(false) => {}
