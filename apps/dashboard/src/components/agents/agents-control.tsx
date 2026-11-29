@@ -1,7 +1,7 @@
 import { Plus } from "lucide-react";
 import { useReducedMotion } from "@roll/brand";
 import { AnimatePresence, motion, type Transition } from "motion/react";
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { DRAWER, FADE_IN, POP_OUT } from "@/lib/agents-motion";
 import { useEnteringValue, usePresenceTracks } from "./presence";
@@ -12,7 +12,17 @@ import { useAgentNotifications } from "@/lib/agents-notify";
 import type { AgentsServices } from "@/lib/agents-services";
 import { desktop, useDesktop } from "@/lib/desktop";
 import { useOwnerSettings } from "@/lib/owner-settings";
-import { AgentsSurface, CenterNote, Trouble } from "./agents-page";
+import { CenterNote, Trouble } from "./center-note";
+
+/** The canvas and everything under it (the biggest part of the dashboard's code), loaded when the
+ *  agents first open, or before that once the page is idle, never on a page's first load. */
+let loaded: typeof import("./agents-page").AgentsSurface | null = null;
+export const loadSurface = () =>
+  import("./agents-page").then((m) => {
+    loaded = m.AgentsSurface;
+    return m;
+  });
+const LazySurface = lazy(() => loadSurface().then((m) => ({ default: m.AgentsSurface })));
 import { NoOwner } from "./no-owner";
 import { SignIn } from "../code/sign-in";
 import { useAgentsSnapshot, useHold, useMarkDriver } from "./use-agents";
@@ -31,6 +41,22 @@ export function AgentsControl({ pill = true }: { pill?: boolean } = {}) {
   // The page's own surface (`/dashboard/agents`) may show another owner: follow it.
   const active = useSyncExternalStore(activeClient.subscribe, activeClient.get, () => null);
   const client = active ?? conn.client;
+
+  // The canvas's code, a few seconds after the page loaded and once the browser is idle: opening
+  // the agents stays instant, and the page's own first load (its code and data) never shares the
+  // network with it. Idle alone came while the page still waited for its data.
+  useEffect(() => {
+    const warm = () => void loadSurface().catch(() => {});
+    let idle = 0;
+    const t = setTimeout(() => {
+      if ("requestIdleCallback" in window) idle = window.requestIdleCallback(warm, { timeout: 4000 });
+      else warm();
+    }, 3000);
+    return () => {
+      clearTimeout(t);
+      if (idle) window.cancelIdleCallback(idle);
+    };
+  }, []);
 
   // ⌘J, and links that open the popup (before the popup writes its own state into the URL).
   useLayoutEffect(() => {
@@ -99,7 +125,8 @@ function Counts({ client, services, pill }: { client: AgentsClient; services: Ag
 function Pill({ count, waiting, first }: { count: number; waiting: number; first?: string }) {
   const live = count > 0 || waiting > 0;
   return (
-    <div className={`flex h-[30px] shrink-0 items-stretch overflow-hidden rounded-lg border text-[12px] transition-colors ${live ? "border-accent/40" : "border-line hover:border-line-2"}`}>
+    // Resting on it starts the canvas's code, if the idle warm-up hasn't yet.
+    <div onPointerEnter={() => void loadSurface().catch(() => {})} className={`flex h-[30px] shrink-0 items-stretch overflow-hidden rounded-lg border text-[12px] transition-colors ${live ? "border-accent/40" : "border-line hover:border-line-2"}`}>
       <button
         onClick={() => showAgents(waiting > 0 && first ? { kind: "thread", thread: first } : { kind: "canvas" })}
         className={`flex items-center gap-2 px-2.5 whitespace-nowrap transition-colors hover:bg-panel-2 ${live ? "text-fg" : "text-muted hover:text-fg"}`}
@@ -166,7 +193,13 @@ function Popup({ client, services, error, need, admin, retry, demo }: Pick<Retur
       {open && (
         <PopupFrame key="agents">
           {client && services ? (
-            <AgentsSurface client={client} services={services} demo={demo} admin={admin} chrome="popup" onClose={hideAgents} />
+            <Suspense fallback={<CenterNote shimmer>Connecting…</CenterNote>}>
+              {/* Already loaded (warmed, or opened before): straight in, no Suspense round. */}
+              {(() => {
+                const Surface = loaded ?? LazySurface;
+                return <Surface client={client} services={services} demo={demo} admin={admin} chrome="popup" onClose={hideAgents} />;
+              })()}
+            </Suspense>
           ) : (
             <CenterNote shimmer={!error} action={need === "owner" ? <NoOwner /> : retry ? <Trouble onRetry={retry} /> : need === "sign-in" ? <SignIn /> : undefined}>
               {error ?? "Connecting…"}
