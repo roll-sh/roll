@@ -164,8 +164,16 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Keep it that way:** a check that fails on a new page-level "Loading…" line or spinner in
+1. **One way to fail.** When rolld is down or a read is refused, each page says it differently:
+   `Offline` on the product lists, `ErrorNote`, a red line, or a raw message. Give every page's
+   first read one failure state: what happened, in words, and Try again. Show it in the place the
+   skeleton held, the way the account page now does.
+2. **Prefetch for the remaining pages:** MCP and access, members, logs and metrics, previews, a
+   repo's pages. Each is a `loader` with the paths its page reads first, `instant` where it polls.
+3. **Keep it that way:** a check that fails on a new page-level "Loading…" line or spinner in
    `apps/dashboard/src/components` and names `Connecting`/`Loaded` as the fix. Other threads add
    pages every day; agree it with them first, since it would fail their CI.
-2. **The agents surface's first load** ("Connecting…" in the centre of the canvas): the canvas's
-   frame and cards' places, as the dashboard pages now do.
+
+Looked at and left: the agents surface's first load. "Connecting…" under the thinking mark is
+its design system's full-window state (docs/code/agents-design.md). It honours the loading rules,
+and the canvas's layout isn't known until its data arrives, so a skeleton would only guess.
