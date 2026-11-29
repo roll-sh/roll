@@ -814,6 +814,12 @@ pub enum AppsCmd {
         #[arg(long)]
         remove: bool,
     },
+    /// A database's data when moving in (Heroku's `pg:copy`, Fly's `fly pg import`):
+    /// `roll apps data copy` copies a Postgres database into the one the service is linked to.
+    Data {
+        #[command(subcommand)]
+        cmd: DataCmd,
+    },
     /// Short-lived containers to run commands in (Vercel Sandbox, Fly Machines): the live image
     /// or a public one, without the environment's variables or network unless asked; removed at
     /// their end (`--ttl`, default 10 minutes). Admin.
@@ -3802,6 +3808,80 @@ async fn transfer(api: &Api, json_out: bool, cmd: TransferCmd) -> anyhow::Result
 }
 
 #[derive(Subcommand)]
+pub enum DataCmd {
+    /// Copy a Postgres database into the database the service is linked to: `pg_dump` piped into
+    /// `psql` in a container on the environment's network, in one transaction (a copy that fails
+    /// leaves the target as it was). The source's URL is a variable of the environment
+    /// (`--from-var OLD_DATABASE_URL`), a `roll://` reference (`--from-secret`), or read from
+    /// stdin (`--from-url < url.txt`: kept as a sealed variable first, never an argument).
+    /// Refused when the target has tables, unless `--into-existing`. Prints each table's rows,
+    /// then the totals; exits as the copy did.
+    Copy {
+        #[command(flatten)]
+        target: Target,
+        /// The environment's variable that holds the source's `postgres://` URL. With
+        /// `--from-url`: the name the URL from stdin is kept under (default `OLD_DATABASE_URL`).
+        #[arg(long, value_name = "NAME", conflicts_with = "from_secret")]
+        from_var: Option<String>,
+        /// Read the source's URL from stdin and keep it as a sealed variable of the environment
+        /// (`--from-var`'s name, or `OLD_DATABASE_URL`), then copy from it. Remove it after with
+        /// `roll apps vars --unset`.
+        #[arg(long, conflicts_with = "from_secret")]
+        from_url: bool,
+        /// A `roll://` reference to the source's URL in roll secrets
+        /// (`roll://production/OLD_DATABASE_URL`), read once as you.
+        #[arg(long, value_name = "ROLL_REF")]
+        from_secret: Option<String>,
+        /// Copy into a database that already has tables (a name the dump also makes fails the
+        /// copy, and nothing is changed).
+        #[arg(long)]
+        into_existing: bool,
+        /// Which linked Postgres database, when the service is linked to several.
+        #[arg(long, value_name = "DATABASE")]
+        link: Option<String>,
+    },
+}
+
+async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
+    let DataCmd::Copy { target, from_var, from_url, from_secret, into_existing, link } = cmd;
+    let svc = service(api, &target).await?;
+    let env = env_path(&svc, &target.env);
+    let mut body = json!({ "into_existing": into_existing });
+    if let Some(l) = link {
+        body["link"] = json!(l);
+    }
+    match (from_url, from_var, from_secret) {
+        (true, name, _) => {
+            // From stdin into a sealed variable at once: from here on it's only named.
+            let name = name.unwrap_or_else(|| "OLD_DATABASE_URL".to_string());
+            let url = secret_from_stdin("the source's URL")?;
+            api.call(reqwest::Method::PATCH, &format!("{env}/variables"), Some(json!({ "set": { name.as_str(): url }, "seal": [name] }))).await?;
+            if !json_out {
+                eprintln!("kept as the sealed variable {name} of {} (the app gets it at its next deploy; remove it once the data is in: roll apps vars --unset {name})", target.env);
+            }
+            body["from_var"] = json!(name);
+        }
+        (false, Some(name), _) => body["from_var"] = json!(name),
+        (false, None, Some(reference)) => body["from_secret_ref"] = json!(reference),
+        (false, None, None) => bail!("say where the source's URL is: --from-var NAME (a variable of {}), --from-secret roll://… or --from-url (read from stdin)", target.env),
+    }
+    let job = api.post(&format!("{env}/data/copy"), body).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&job)?);
+        return Ok(());
+    }
+    // It runs as a job: its output is the job's log, to its end.
+    let id = s(&job["id"]);
+    follow(api, &format!("{env}/jobs/{}/logs?follow=1", enc(&id))).await?;
+    let done = api.get(&format!("{env}/jobs/{}", enc(&id))).await?;
+    match done["exit_code"].as_i64() {
+        Some(0) => Ok(()),
+        Some(code) => std::process::exit(code.clamp(1, 255) as i32),
+        None => bail!("the copy {}", s(&done["status"])),
+    }
+}
+
+#[derive(Subcommand)]
 pub enum SandboxCmd {
     /// An environment's sandboxes and when each ends.
     Ls {
@@ -3967,6 +4047,7 @@ async fn sandbox(api: &Api, json_out: bool, cmd: SandboxCmd) -> anyhow::Result<(
 pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> {
     let out = match cmd {
         AppsCmd::Sandbox { cmd } => return sandbox(api, json_out, cmd).await,
+        AppsCmd::Data { cmd } => return data(api, json_out, cmd).await,
         AppsCmd::Transfer { cmd } => return transfer(api, json_out, cmd).await,
         AppsCmd::PrivateNetwork { target, secret, tailscale, login_server, route, remove } => {
             let svc = service(api, &target).await?;

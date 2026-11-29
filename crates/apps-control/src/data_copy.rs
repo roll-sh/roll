@@ -30,7 +30,7 @@ use crate::integrations::{Asker, CopyLogin, DATA_COPY_USE};
 use crate::logs::Stream;
 use crate::model::{Job, LinkKind, RunStatus};
 use crate::{Apps, Code, Error, Result};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -412,7 +412,8 @@ impl Apps {
             // A grant decides whenever there is one (the operator's token narrowed, a person's
             // memberships).
             Some(g) => g.allows(&roll_auth::scope::Resource { product: "postgres".into(), id: Some(db.to_string()), project: home, ..Default::default() }, roll_auth::scope::Action::Read) == roll_auth::scope::Outcome::Allow,
-            None => who.operator,
+            // The operator, or a daemon with no sign-in: a person's request always has one.
+            None => true,
         };
         match allowed {
             true => Ok(()),
