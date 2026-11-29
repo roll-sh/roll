@@ -920,6 +920,55 @@ pub struct Fetched {
     pub truncated: bool,
 }
 
+/// The session a replay's sign-in made on one side's run (`replay_login`): what that run's
+/// replayed requests carry. Held only while the replay runs: never stored, logged or shown, and
+/// never on the replay's record (its `Debug` says only what it holds).
+#[derive(Clone, Default, PartialEq)]
+pub struct Session {
+    /// A `Cookie` header's value (`a=1; b=2`).
+    pub cookie: Option<String>,
+    /// An `Authorization` header's value.
+    pub authorization: Option<String>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session").field("cookie", &self.cookie.is_some()).field("authorization", &self.authorization.is_some()).finish()
+    }
+}
+
+/// A request replayed on a copy of a preview's data ([`Apps::send`]): a GET, or a kept write,
+/// with the session its run's sign-in made when the replay signed in there.
+pub struct Ask<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub content_type: Option<&'a str>,
+    pub body: Vec<u8>,
+    pub session: Option<&'a Session>,
+}
+
+/// A replay's sign-in as the service answered it ([`Apps::sign_in`]): its status, and what a
+/// session is made of. Credentials, as a [`Session`] is.
+pub struct SignInAnswer {
+    pub status: u16,
+    /// Its `Set-Cookie` headers, at most [`SIGN_IN_COOKIES`], each up to [`SIGN_IN_HEADER_MAX`].
+    pub set_cookies: Vec<String>,
+    /// Its `Authorization` header, when the app answers one (devise-jwt's way).
+    pub authorization: Option<String>,
+    /// Its body, read as [`Fetched`]'s is (a token in a JSON answer).
+    pub body: Vec<u8>,
+}
+
+impl std::fmt::Debug for SignInAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignInAnswer").field("status", &self.status).field("set_cookies", &self.set_cookies.len()).field("authorization", &self.authorization.is_some()).finish_non_exhaustive()
+    }
+}
+
+/// The most cookies a replay's sign-in keeps, and the longest header it reads.
+pub const SIGN_IN_COOKIES: usize = 20;
+pub const SIGN_IN_HEADER_MAX: usize = 4 << 10;
+
 /// The most of a page `GET …/fetch` reads.
 pub const FETCH_MAX: usize = 256 << 10;
 
@@ -1201,10 +1250,17 @@ pub trait Apps: Send + Sync {
     async fn fetch(&self, _preview: &str, _service: &str, _url: &str, _access: Option<&str>, _path: &str, _head: bool) -> anyhow::Result<Option<Fetched>> {
         Ok(None)
     }
-    /// `method` `path` with `body` sent to the service as [`Self::fetch`] reads it (a write replayed
-    /// on a copy of the preview's data): its answer, read as `fetch` reads one. `None` where this
-    /// backend can't (roll apps' services: roll apps' proxy).
-    async fn send(&self, _preview: &str, _service: &str, _method: &str, _path: &str, _content_type: Option<&str>, _body: Vec<u8>) -> anyhow::Result<Option<Fetched>> {
+    /// A request sent to the service as [`Self::fetch`] reads it (one replayed on a copy of the
+    /// preview's data: a GET, or a kept write), carrying its session when the replay signed in
+    /// on that run: its answer, read as `fetch` reads one. `None` where this backend can't (roll
+    /// apps' services: roll apps' proxy).
+    async fn send(&self, _preview: &str, _service: &str, _ask: Ask<'_>) -> anyhow::Result<Option<Fetched>> {
+        Ok(None)
+    }
+    /// A replay's sign-in (`replay_login`: `method` `path` with a JSON `body`) sent to a replay's
+    /// run on a copy (`<name>@replay-…`, never a service as it serves), as [`Self::send`] sends a
+    /// write: its answer, with what a session is made of. `None` where this backend can't.
+    async fn sign_in(&self, _preview: &str, _service: &str, _method: &str, _path: &str, _body: Vec<u8>) -> anyhow::Result<Option<SignInAnswer>> {
         Ok(None)
     }
     /// Whether `service` can be swapped for a laptop's process here (`roll preview swap`): roll's

@@ -6,7 +6,7 @@
 //! `roll apps use` (a service made elsewhere: the dashboard, a repo). Commands other than
 //! `roll up` find it in a parent directory too, as git finds its repo.
 
-use crate::{Api, s};
+use crate::{Api, ApiStatus, s};
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -685,6 +685,9 @@ pub enum AppsCmd {
     /// live before it, newest first; `--vulnerabilities DEP`: its image's known vulnerabilities,
     /// most severe first (`--severity high`: high or worse); `--explain DEP`: why a failed
     /// deployment failed, read by the model of the repo's owner (kept; `--again` asks anew).
+    /// `--source DEP`: a folder upload's files as deployed, and `--build-output DEP`: a static
+    /// build's files as served; each lists them, or with `--path FILE` reads one (`--out` writes
+    /// it to a file).
     Deploys {
         #[command(flatten)]
         target: Target,
@@ -701,7 +704,17 @@ pub enum AppsCmd {
         /// A deployment's SBOM (CycloneDX JSON, from its image scan): printed, or written with `-o`.
         #[arg(long, value_name = "DEPLOYMENT", conflicts_with_all = ["commits", "vulnerabilities", "explain"])]
         sbom: Option<String>,
-        #[arg(long, short = 'o', requires = "sbom")]
+        /// The files a folder upload deployed (kept until the deployment is pruned).
+        #[arg(long, value_name = "DEPLOYMENT", conflicts_with_all = ["commits", "vulnerabilities", "explain", "sbom", "build_output"])]
+        source: Option<String>,
+        /// The files a static build serves.
+        #[arg(long, value_name = "DEPLOYMENT", conflicts_with_all = ["commits", "vulnerabilities", "explain", "sbom"])]
+        build_output: Option<String>,
+        /// With `--source` or `--build-output`: this file, not the list.
+        #[arg(long, value_name = "FILE")]
+        path: Option<String>,
+        /// Where `--sbom`, or a file read with `--path`, is written.
+        #[arg(long, short = 'o', visible_alias = "out", value_name = "FILE")]
         output: Option<PathBuf>,
         /// Keep a deployment from pruning, so rolling back to it stays instant.
         #[arg(long, value_name = "DEPLOYMENT", conflicts_with_all = ["commits", "vulnerabilities", "explain", "sbom", "unpin"])]
@@ -1328,7 +1341,9 @@ pub enum AppsCmd {
     /// render.yaml, fly.toml, railway.json or railway.toml, Heroku's app.json (with the Procfile
     /// beside it), or a Procfile alone (a service per process), each known by its name; printed
     /// with what isn't carried over, or appended to ./roll.toml with `--write`; `roll up --all`
-    /// applies it.
+    /// applies it. `--from heroku --app NAME` reads a running Heroku app instead of a file,
+    /// through Heroku's API from this machine with your Heroku token (`HEROKU_API_KEY`, or the
+    /// Heroku CLI's login): its process types, dyno sizes, add-ons and domains.
     #[command(alias = "import-compose")]
     Import {
         /// The file (default: the one of those here).
@@ -1338,6 +1353,17 @@ pub enum AppsCmd {
         from: Option<String>,
         #[arg(long)]
         write: bool,
+        /// With `--from heroku`: the running Heroku app to read, by its name.
+        #[arg(long, value_name = "NAME", conflicts_with = "file")]
+        app: Option<String>,
+        /// With `--app`: write the app's config vars to this `.env` file, which only you can
+        /// read (0600), for `roll apps vars --from-file`. Without it they aren't read at all.
+        /// They're never printed and never in roll.toml; an add-on's and Heroku's own are left out.
+        #[arg(long, value_name = "FILE", requires = "app")]
+        vars_out: Option<PathBuf>,
+        /// Replace `--vars-out`'s file if it exists.
+        #[arg(long, requires = "vars_out")]
+        force: bool,
     },
     /// The environment's deploy hook: a new secret URL that deploys it (printed once; the old
     /// one stops working), or `--remove`.
@@ -1502,12 +1528,38 @@ pub enum AppsCmd {
         no_escalate: bool,
     },
     /// The project's open alerts, newest first (who acknowledged each); `--ack ID` acknowledges
-    /// one, so it isn't escalated (it stays open until it clears).
+    /// one, so it isn't escalated (it stays open until it clears). `--closed`: its history, the
+    /// alerts that closed (kept 30 days), with how long each lasted; `--all`: both.
     Alerts {
         #[command(flatten)]
         target: Target,
         #[arg(long, value_name = "ID")]
         ack: Option<String>,
+        /// The alerts that closed, newest first, instead of the open ones.
+        #[arg(long, conflicts_with_all = ["ack", "all"])]
+        closed: bool,
+        /// Open and closed ones together.
+        #[arg(long, conflicts_with = "ack")]
+        all: bool,
+        /// The next page: alerts older than this one (the `seq` the page before ended at).
+        #[arg(long, value_name = "SEQ", conflicts_with = "ack")]
+        before: Option<i64>,
+        /// At most this many (1–100).
+        #[arg(long, conflicts_with = "ack")]
+        limit: Option<u32>,
+    },
+    /// The environment's uptime and browser checks as they stand. `--screenshot NAME`: a browser
+    /// check's last failure as the page looked (a PNG); `--trace NAME`: its Playwright trace (a
+    /// zip for `npx playwright show-trace`). Both are binary: written to `--out`, or piped.
+    Checks {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, value_name = "CHECK", conflicts_with = "trace")]
+        screenshot: Option<String>,
+        #[arg(long, value_name = "CHECK")]
+        trace: Option<String>,
+        #[arg(long, short = 'o', value_name = "FILE")]
+        out: Option<PathBuf>,
     },
     /// The project's status page: shown (its address and incidents); made or changed (`--title`,
     /// `--item SERVICE/ENV/check:NAME` or `…/heartbeat:NAME`: every check and heartbeat without
@@ -1863,6 +1915,27 @@ fn write_link(dir: &Path, v: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What `roll` adds to a refusal, by its code (docs/apps/http-api.md, "Error codes"): where the
+/// API's words name a header, a field or a route, the flag or the command that is it here.
+fn hint(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "frozen" => "an admin deploys through the freeze with `--override`; `roll apps rollback` is never frozen",
+        "needs_approval" => "`roll apps approve <deployment>` approves it (someone who didn't start it), or an admin's `--override`",
+        "paused" => "`roll apps env --resume` resumes it",
+        "spend_limit" => "`roll apps limits --hard <usd>` raises the limit",
+        "dns_conflict" => "`--replace` swaps those records for roll's CNAME",
+        _ => return None,
+    })
+}
+
+/// A command's result, a refusal with a code `roll` has a hint for said with it.
+pub(crate) fn hinted<T>(r: anyhow::Result<T>) -> anyhow::Result<T> {
+    r.map_err(|e| match ApiStatus::code_of(&e).and_then(hint) {
+        Some(h) => anyhow::anyhow!("{e:#}\n{h}"),
+        None => e,
+    })
+}
+
 /// The project id `p` names (an id, or a project's name).
 /// `api`, with `X-Roll-Override: 1` when `over`: a deploy past the environment's freeze, which
 /// needs admin (a deploy token can't).
@@ -1921,13 +1994,55 @@ async fn service(api: &Api, t: &Target) -> anyhow::Result<Value> {
         Some(p) => format!("/v1/apps/services?project={}", enc(&project_id(api, p).await?)),
         None => "/v1/apps/services".into(),
     };
-    let all = api.get(&path).await?;
+    let all = all_services(api, &path).await?;
     let found: Vec<&Value> = all.as_array().into_iter().flatten().filter(|x| x["name"] == key.as_str()).collect();
     match found.as_slice() {
         [one] => Ok((*one).clone()),
         [] => bail!("no service named {key}"),
         _ => bail!("{} services are named {key}: pass --project", found.len()),
     }
+}
+
+/// Every service `path` lists (`/v1/apps/services`, with its own query if any), read a page at
+/// a time so no one answer holds them all.
+async fn all_services(api: &Api, path: &str) -> anyhow::Result<Value> {
+    const PAGE: usize = 200;
+    let sep = if path.contains('?') { '&' } else { '?' };
+    let (mut all, mut after): (Vec<Value>, Option<String>) = (Vec::new(), None);
+    loop {
+        let cursor = after.as_deref().map(|a| format!("&after={}", enc(a))).unwrap_or_default();
+        let page = api.get(&format!("{path}{sep}limit={PAGE}{cursor}")).await?.as_array().cloned().unwrap_or_default();
+        let last = page.last().map(|l| s(&l["id"]));
+        // A roll from before pages answers them all each time: once is the list.
+        if after.is_some() && last == after {
+            break;
+        }
+        let n = page.len();
+        all.extend(page);
+        if n != PAGE {
+            break;
+        }
+        after = last;
+    }
+    Ok(Value::Array(all))
+}
+
+/// A file a route answers as it is (an image, a zip): written to `out`, or to a pipe, never to a
+/// terminal. `what` names it in the refusal and the note.
+async fn save_binary(api: &Api, path: &str, out: Option<&Path>, what: &str) -> anyhow::Result<()> {
+    use std::io::{IsTerminal, Write};
+    if out.is_none() && std::io::stdout().is_terminal() {
+        bail!("{what} is binary: write it with --out FILE, or pipe it");
+    }
+    let bytes = api.open_stream(path).await?.bytes().await?;
+    match out {
+        Some(p) => {
+            std::fs::write(p, &bytes).with_context(|| format!("can't write {}", p.display()))?;
+            eprintln!("wrote {} ({} bytes)", p.display(), bytes.len());
+        }
+        None => std::io::stdout().lock().write_all(&bytes)?,
+    }
+    Ok(())
 }
 
 /// The deleted service a target names (by id or name, among the deleted ones).
@@ -2401,6 +2516,18 @@ const IMPORTABLE: [(&str, &str); 10] = [
     ("Procfile", "procfile"),
 ];
 
+/// An import's `[apps]` and `[databases]` appended to ./roll.toml (`roll apps import --write`).
+fn write_imported(toml_text: &str) -> anyhow::Result<()> {
+    let existing = std::fs::read_to_string("roll.toml").unwrap_or_default();
+    anyhow::ensure!(!existing.contains("[apps.") && !existing.contains("[databases."), "roll.toml declares [apps] or [databases] already: merge by hand (print without --write)");
+    let joined = if existing.trim().is_empty() { toml_text.to_string() } else { format!("{}\n\n{toml_text}", existing.trim_end()) };
+    // Written only if it reads back as a project.
+    parse_project(&joined).context("the joined roll.toml wouldn't parse; print without --write and merge by hand")?;
+    std::fs::write("roll.toml", joined)?;
+    eprintln!("wrote roll.toml: `roll up --all --dry-run` shows what it would do");
+    Ok(())
+}
+
 /// What a file is, by its name.
 fn import_kind(path: &Path) -> Option<&'static str> {
     let name = path.file_name()?.to_str()?;
@@ -2720,9 +2847,10 @@ pub async fn up(api: &Api, json_out: bool, u: Up) -> anyhow::Result<()> {
     let git = git_head(&dir);
     let svc = match (&u.target.service, &link) {
         (Some(_), _) => service(api, &u.target).await?,
-        (None, Some(l)) => api.get(&format!("/v1/apps/services/{}", enc(&s(&l["service"])))).await.map_err(|e| {
+        (None, Some(l)) => api.get(&format!("/v1/apps/services/{}", enc(&s(&l["service"])))).await.map_err(|e| match ApiStatus::status_of(&e) {
             // Linked to a service that's gone: say what brings it back or links another.
-            anyhow::anyhow!("{e:#}\nthis directory is linked (.roll/app.json) to {}, which isn't there: `roll apps restore -s {}` if it was deleted in the last 48 hours, or `roll apps use <name>` to link another", s(&l["service"]), s(&l["service"]))
+            Some(reqwest::StatusCode::NOT_FOUND) => anyhow::anyhow!("{e:#}\nthis directory is linked (.roll/app.json) to {}, which isn't there: `roll apps restore -s {}` if it was deleted in the last 48 hours, or `roll apps use <name>` to link another", s(&l["service"]), s(&l["service"])),
+            _ => e,
         })?,
         (None, None) => {
             // Read here first: a tree nothing builds makes no service (a roll.toml `[app]` can
@@ -2775,9 +2903,10 @@ pub async fn up(api: &Api, json_out: bool, u: Up) -> anyhow::Result<()> {
                     None => s(&api.post("/v1/workspace/projects", json!({ "name": name })).await?["id"]),
                 },
             };
-            let svc = api.post("/v1/apps/services", json!({ "project": project, "name": name, "source": { "kind": "upload" } })).await.map_err(|e| {
+            let svc = api.post("/v1/apps/services", json!({ "project": project, "name": name, "source": { "kind": "upload" } })).await.map_err(|e| match ApiStatus::code_of(&e) {
                 // Another machine already made it: link to it rather than make a second.
-                anyhow::anyhow!("{e:#}\nif that's this directory's service made from another machine, `roll apps use {name} -p {project}` links it here")
+                Some("name_taken") => anyhow::anyhow!("{e:#}\nif that's this directory's service made from another machine, `roll apps use {name} -p {project}` links it here"),
+                _ => e,
             })?;
             eprintln!("made service {} in project {}", s(&svc["name"]), project);
             // What the code talks to, said once: roll apps links the database's variables in.
@@ -2864,7 +2993,8 @@ pub async fn up(api: &Api, json_out: bool, u: Up) -> anyhow::Result<()> {
     let status = res.status();
     let dep: Value = res.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
-        bail!("{}", dep["error"].as_str().unwrap_or(status.as_str()));
+        // A refusal as `Api::call`'s is: its code too (a freeze's `--override`).
+        return Err(anyhow::Error::new(ApiStatus { status, message: dep["error"].as_str().unwrap_or(status.as_str()).to_string(), code: dep["code"].as_str().map(str::to_string) }));
     }
     if json_out || u.detach {
         println!("{}", serde_json::to_string_pretty(&dep)?);
@@ -2996,6 +3126,17 @@ fn looks_secret(name: &str) -> bool {
 }
 
 /// How long ago, as a person reads it (`12s ago`, `3m ago`, `5h ago`, `2d ago`).
+/// How long something lasted: `45s`, `12m`, `3h 5m`, `2d 4h`.
+fn lasted(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        3600..86400 => format!("{}h {}m", s / 3600, s % 3600 / 60),
+        _ => format!("{}d {}h", s / 86400, s % 86400 / 3600),
+    }
+}
+
 fn ago(ms: i64) -> String {
     let s = ms.max(0) / 1000;
     match s {
@@ -3287,7 +3428,8 @@ fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
 fn git_ignores(path: &std::path::Path) -> bool {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     let name = path.file_name().map(std::path::Path::new).unwrap_or(path);
-    match std::process::Command::new("git").arg("-C").arg(dir).args(["check-ignore", "-q"]).arg(name).status() {
+    // Outside a repository git says so on stderr: not this command's to print.
+    match std::process::Command::new("git").arg("-C").arg(dir).args(["check-ignore", "-q"]).arg(name).stderr(std::process::Stdio::null()).status() {
         // 0: ignored; 1: not ignored; 128: not a repository.
         Ok(s) => s.code() != Some(1),
         Err(_) => true,
@@ -3864,7 +4006,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 Some(p) => format!("/v1/apps/services?project={}", enc(&project_id(api, &p).await?)),
                 None => "/v1/apps/services".into(),
             };
-            let v = api.get(&path).await?;
+            let v = all_services(api, &path).await?;
             if !json_out {
                 for svc in v.as_array().into_iter().flatten() {
                     print_service(svc);
@@ -4348,6 +4490,79 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             return Ok(());
         }
+        AppsCmd::Deploys { target, source, build_output, path: file, output, .. } if source.is_some() || build_output.is_some() => {
+            let svc = service(api, &target).await?;
+            let (dep, what) = match (source, build_output) {
+                (Some(d), _) => (d, "source"),
+                (_, Some(d)) => (d, "output"),
+                _ => unreachable!("the arm's guard"),
+            };
+            let base = format!("{}/deploys/{}/{what}", env_path(&svc, &target.env), enc(&dep));
+            let Some(file) = file else {
+                anyhow::ensure!(output.is_none(), "--out writes one file: name it with --path");
+                let v = api.get(&base).await?;
+                if !json_out {
+                    for f in v["files"].as_array().into_iter().flatten() {
+                        let link = f["link"].as_str().map(|l| format!(" -> {l}")).unwrap_or_default();
+                        println!("{:>10}  {}{link}", f["bytes"].as_u64().unwrap_or(0), s(&f["path"]));
+                    }
+                    if v["truncated"] == true {
+                        eprintln!("(more files than one answer lists)");
+                    }
+                    if let Some(n) = v["hidden"].as_u64().filter(|n| *n > 0) {
+                        eprintln!("({n} not shown: named as a secret's)");
+                    }
+                    return Ok(());
+                }
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            };
+            let v = api.get(&format!("{base}?path={}", enc(&file))).await?;
+            // The API reads text back (UTF-8, at most 1 MiB): anything else it only sizes.
+            let Some(text) = v["text"].as_str() else {
+                bail!("{file} is {} bytes and binary or over 1 MiB: roll reads back text only", v["bytes"].as_u64().unwrap_or(0));
+            };
+            match output {
+                Some(p) => {
+                    std::fs::write(&p, text).with_context(|| format!("can't write {}", p.display()))?;
+                    eprintln!("wrote {} ({} bytes)", p.display(), text.len());
+                }
+                None => print!("{text}"),
+            }
+            return Ok(());
+        }
+        AppsCmd::Checks { target, screenshot, trace, out } => {
+            let svc = service(api, &target).await?;
+            let base = env_path(&svc, &target.env);
+            if let Some(check) = &screenshot {
+                save_binary(api, &format!("{base}/checks/{}/screenshot", enc(check)), out.as_deref(), "a screenshot").await?;
+                return Ok(());
+            }
+            if let Some(check) = &trace {
+                save_binary(api, &format!("{base}/checks/{}/trace", enc(check)), out.as_deref(), "a trace").await?;
+                return Ok(());
+            }
+            anyhow::ensure!(out.is_none(), "--out goes with --screenshot or --trace");
+            let env = api.get(&base).await?;
+            let states = env["check_states"].clone();
+            if !json_out {
+                for c in states.as_array().into_iter().flatten() {
+                    let state = match c["up"].as_bool() {
+                        None => "not tried",
+                        Some(false) => "down",
+                        Some(true) if c["slow"] == true => "slow",
+                        Some(true) => "up",
+                    };
+                    let took = c["ms"].as_u64().map(|ms| format!("{ms} ms")).unwrap_or_default();
+                    let error = c["error"].as_str().map(|e| format!("  {e}")).unwrap_or_default();
+                    // A browser check's last failure is kept: say how to read it.
+                    let kept = if c["failure_at"].is_i64() { "  (a failure is kept: --screenshot, --trace)" } else { "" };
+                    println!("{:<24} {state:<10} {took:>8}{error}{kept}", s(&c["name"]));
+                }
+                return Ok(());
+            }
+            if states.is_null() { json!([]) } else { states }
+        }
         AppsCmd::Slo { target } => {
             let svc = service(api, &target).await?;
             let r = api.get(&format!("{}/slo", env_path(&svc, &target.env))).await?;
@@ -4602,7 +4817,8 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             json!({ "url": url })
         }
-        AppsCmd::Deploys { target, commits: None, status, actor, search, every_env, .. } => {
+        AppsCmd::Deploys { target, commits: None, status, actor, search, every_env, path, output, .. } => {
+            anyhow::ensure!(path.is_none() && output.is_none(), "--path and --out go with --source or --build-output (--out with --sbom too)");
             let svc = service(api, &target).await?;
             let q: Vec<String> = [("status", status), ("actor", actor), ("q", search)].into_iter().filter_map(|(k, v)| v.map(|v| format!("{k}={}", enc(&v)))).collect();
             let qs = if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) };
@@ -5345,7 +5561,50 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
-        AppsCmd::Import { file, from, write } => {
+        AppsCmd::Import { from, write, app: Some(app), vars_out, force, .. } => {
+            anyhow::ensure!(from.as_deref() == Some("heroku"), "--app reads a running Heroku app: say `--from heroku --app {app}`");
+            // Before Heroku is asked anything: a file that's there is kept.
+            if let Some(f) = vars_out.as_deref().filter(|f| !force && f.symlink_metadata().is_ok()) {
+                bail!("{} is there already: name another file, or replace it with --force", f.display());
+            }
+            let procfile = std::fs::read_to_string("Procfile").ok();
+            let live = crate::heroku::read(&app, vars_out.is_some(), procfile.as_deref()).await?;
+            for n in &live.notes {
+                eprintln!("# {n}");
+            }
+            if write {
+                write_imported(&live.toml)?;
+            }
+            // Last, so a refusal above leaves no file of values behind.
+            let written: Vec<&str> = live.vars.iter().flatten().map(|(k, _)| k.as_str()).collect();
+            if let (Some(file), Some(vars)) = (&vars_out, &live.vars) {
+                let to = live.services.first().map(String::as_str).unwrap_or("<service>");
+                let mut header = format!("{app} on Heroku (roll apps import --from heroku): set them with `roll apps vars --from-file {} -s {to}`, then delete this file", file.display());
+                if !live.left_out.is_empty() {
+                    header.push_str(&format!("\n# left out (an add-on's, or Heroku's own): {}", live.left_out.join(", ")));
+                }
+                if force && file.symlink_metadata().is_ok() {
+                    std::fs::remove_file(file).with_context(|| format!("replacing {}", file.display()))?;
+                }
+                // Made new, for this user only: never written through a link someone left there.
+                crate::secrets::write_private(file, &dotenv(&header, vars, &[]))?;
+                eprintln!("wrote {} {} to {} (only you can read it){}", vars.len(), if vars.len() == 1 { "variable" } else { "variables" }, file.display(), if live.left_out.is_empty() { String::new() } else { format!("; left out: {}", live.left_out.join(", ")) });
+                for svc in &live.services {
+                    eprintln!("  roll apps vars --from-file {} -s {svc}", file.display());
+                }
+                if !git_ignores(file) {
+                    eprintln!("warning: git doesn't ignore {}: add it to .gitignore before a commit takes it", file.display());
+                }
+            }
+            if !json_out {
+                if !write {
+                    print!("{}", live.toml);
+                }
+                return Ok(());
+            }
+            json!({ "toml": live.toml, "notes": live.notes, "services": live.services, "vars_file": vars_out, "written": written, "left_out": live.left_out })
+        }
+        AppsCmd::Import { file, from, write, .. } => {
             let path = match file {
                 Some(f) => f,
                 None => {
@@ -5395,13 +5654,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 eprintln!("# {n}");
             }
             if write {
-                let existing = std::fs::read_to_string("roll.toml").unwrap_or_default();
-                anyhow::ensure!(!existing.contains("[apps.") && !existing.contains("[databases."), "roll.toml declares [apps] or [databases] already: merge by hand (print without --write)");
-                let joined = if existing.trim().is_empty() { toml_text.clone() } else { format!("{}\n\n{toml_text}", existing.trim_end()) };
-                // Written only if it reads back as a project.
-                parse_project(&joined).context("the joined roll.toml wouldn't parse; print without --write and merge by hand")?;
-                std::fs::write("roll.toml", joined)?;
-                eprintln!("wrote roll.toml: `roll up --all --dry-run` shows what it would do");
+                write_imported(&toml_text)?;
                 return Ok(());
             }
             if !json_out {
@@ -5906,7 +6159,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             eprintln!("{} MiB of {deployment}'s image", n >> 20);
             return Ok(());
         }
-        AppsCmd::Alerts { target, ack } => {
+        AppsCmd::Alerts { target, ack, closed, all, before, limit } => {
             let svc = service(api, &target).await?;
             let path = format!("/v1/apps/projects/{}/alerts", enc(&s(&svc["project"])));
             let when = |v: &Value| v.as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or_default();
@@ -5918,15 +6171,28 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 }
                 a
             } else {
-                let v = api.get(&path).await?;
+                let state = if all { "all" } else if closed { "closed" } else { "open" };
+                let q: Vec<String> = [(state != "open").then(|| format!("state={state}")), before.map(|b| format!("before={b}")), limit.map(|l| format!("limit={l}"))].into_iter().flatten().collect();
+                let v = api.get(&if q.is_empty() { path } else { format!("{path}?{}", q.join("&")) }).await?;
                 if !json_out {
-                    for a in v.as_array().into_iter().flatten() {
-                        let state = match a["acked"]["by"].as_str() {
-                            Some(by) => format!("acked by {by}"),
-                            None if a["escalated_at"].is_i64() => "escalated".into(),
-                            None => "open".into(),
+                    let rows = v.as_array().cloned().unwrap_or_default();
+                    for a in &rows {
+                        let acked = a["acked"]["by"].as_str();
+                        let state = match (a["closed_at"].as_i64(), a["opened_at"].as_i64()) {
+                            // A closed one: how long it lasted, and who had acknowledged it.
+                            (Some(end), Some(start)) => format!("closed after {}{}", lasted(end - start), acked.map(|by| format!(", acked by {by}")).unwrap_or_default()),
+                            _ => match acked {
+                                Some(by) => format!("acked by {by}"),
+                                None if a["escalated_at"].is_i64() => "escalated".into(),
+                                None => "open".into(),
+                            },
                         };
                         println!("{}  {}  {:<16} {}  {}", s(&a["id"]), when(&a["opened_at"]), state, s(&a["kind"]), s(&a["about"]));
+                    }
+                    // A full page may have more behind it: say how to read on.
+                    if let Some(last) = rows.last().and_then(|a| a["seq"].as_i64()).filter(|_| rows.len() as u32 >= limit.unwrap_or(100).clamp(1, 100)) {
+                        let which = if all { " --all" } else if closed { " --closed" } else { "" };
+                        eprintln!("older: roll apps alerts{which} --before {last}");
                     }
                     return Ok(());
                 }

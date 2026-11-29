@@ -5837,7 +5837,9 @@ fn read_hidden(prompt: &str) -> anyhow::Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
-fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
+/// `text` into a new file at `path` that only this user can open: 0600, or on Windows an access
+/// list of the user and the Administrators set before its first byte. Never an existing file.
+pub(crate) fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
     use std::io::Write;
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
@@ -5902,7 +5904,7 @@ async fn post_login(api: &Api, proof: Value) -> anyhow::Result<(String, i64)> {
     if !status.is_success() {
         // Kept as a status: a failing server (5xx) is no answer to `--fallback`, a refusal isn't.
         let message = format!("logging in with the workload identity: {}", v["error"].as_str().map(String::from).unwrap_or_else(|| status.to_string()));
-        return Err(anyhow::Error::new(crate::ApiStatus { status, message }));
+        return Err(anyhow::Error::new(crate::ApiStatus { status, message, code: None }));
     }
     let token = v["token"].as_str().map(str::to_string).context("the login answered no token")?;
     // Without it every request would log in again: an answer that isn't roll's.

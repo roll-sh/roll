@@ -2,6 +2,7 @@ import { useNavigate, useLocation } from "@tanstack/react-router";
 import { X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { agentsSurface } from "@/lib/agents-surface";
+import { DialogSheet } from "./agents/ui/dialog";
 
 /**
  * Keys between pages (Linear's "G then H"): `G` and then a letter goes somewhere, `?` lists them.
@@ -65,42 +66,39 @@ export function GoKeys() {
     return () => window.removeEventListener("keydown", onKey, true);
   }, [navigate, project]);
 
-  if (!help) return null;
   return (
-    <div className="fixed inset-0 z-50 grid place-items-center bg-[var(--scrim)] px-4" onMouseDown={(e) => e.target === e.currentTarget && setHelp(false)}>
-      <div role="dialog" aria-label="Keyboard shortcuts" className="rise w-full max-w-sm rounded-xl border border-line-2 bg-sheet p-4 shadow-sheet inset-shadow-highlight">
-        <div className="flex items-center justify-between">
-          <h2 className="text-[13px] font-semibold tracking-[-0.02em]">Keyboard shortcuts</h2>
-          <button type="button" onClick={() => setHelp(false)} aria-label="Close" className="grid size-6 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg">
-            <X className="size-3.5" />
-          </button>
-        </div>
-        <ul className="mt-3 space-y-1.5 text-[12.5px]">
-          {PLACES.filter((p) => p.href(project)).map((p) => (
-            <li key={p.key} className="flex items-center justify-between gap-3">
-              <span className="text-muted">{p.label}</span>
-              <span className="flex gap-1">
-                <Key>G</Key>
-                <Key>{p.key.toUpperCase()}</Key>
-              </span>
-            </li>
-          ))}
-          <li className="flex items-center justify-between gap-3">
-            <span className="text-muted">Search or ask</span>
-            <Key>⌘K</Key>
-          </li>
-          <li className="flex items-center justify-between gap-3">
-            <span className="text-muted">The agents</span>
-            <Key>⌘J</Key>
-          </li>
-          <li className="flex items-center justify-between gap-3">
-            <span className="text-muted">These shortcuts</span>
-            <Key>?</Key>
-          </li>
-        </ul>
-        {!project && <p className="mt-3 text-[11.5px] text-subtle">In a project, G then P, S, V, L or M goes to its canvas, secrets, previews, logs or metrics.</p>}
+    <DialogSheet open={help} onClose={() => setHelp(false)} label="Keyboard shortcuts" className="w-full max-w-sm rounded-xl border border-line-2 bg-sheet p-4 shadow-sheet inset-shadow-highlight">
+      <div className="flex items-center justify-between">
+        <h2 className="text-[13px] font-semibold tracking-[-0.02em]">Keyboard shortcuts</h2>
+        <button type="button" onClick={() => setHelp(false)} aria-label="Close" className="grid size-6 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg">
+          <X className="size-3.5" />
+        </button>
       </div>
-    </div>
+      <ul className="mt-3 space-y-1.5 text-[12.5px]">
+        {PLACES.filter((p) => p.href(project)).map((p) => (
+          <li key={p.key} className="flex items-center justify-between gap-3">
+            <span className="text-muted">{p.label}</span>
+            <span className="flex gap-1">
+              <Key>G</Key>
+              <Key>{p.key.toUpperCase()}</Key>
+            </span>
+          </li>
+        ))}
+        <li className="flex items-center justify-between gap-3">
+          <span className="text-muted">Search or ask</span>
+          <Key>⌘K</Key>
+        </li>
+        <li className="flex items-center justify-between gap-3">
+          <span className="text-muted">The agents</span>
+          <Key>⌘J</Key>
+        </li>
+        <li className="flex items-center justify-between gap-3">
+          <span className="text-muted">These shortcuts</span>
+          <Key>?</Key>
+        </li>
+      </ul>
+      {!project && <p className="mt-3 text-[11.5px] text-subtle">In a project, G then P, S, V, L or M goes to its canvas, secrets, previews, logs or metrics.</p>}
+    </DialogSheet>
   );
 }
 

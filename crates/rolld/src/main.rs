@@ -849,7 +849,13 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         Some(_) => vec![std::sync::Arc::new(access::CodeTools)],
         None => Vec::new(),
     };
-    let mcp_config = roll_mcp::Config { api_url: access::api_url(&args), web_url: args.web_url.clone(), locked: auth.enforcing(), products: mcp_products, access: Some(access.clone()), inspector: access::mcp_inspector() };
+    // The MCP gateway (docs/mcp.md, "Gateway"): its routes are the API's, so the calls `/v1/mcp`
+    // makes for an upstream's tools pass the gate like any other tool's.
+    let gateway = access::mcp_gateway(&access, args.secret_key().as_deref().map(String::as_str), auth.enforcing());
+    if let Some(g) = &gateway {
+        router = router.merge(roll_mcp::gateway::routes(g.clone()));
+    }
+    let mcp_config = roll_mcp::Config { api_url: access::api_url(&args), web_url: args.web_url.clone(), locked: auth.enforcing(), products: mcp_products, access: Some(access.clone()), inspector: access::mcp_inspector(), gateway };
     let gated = auth.layer(router.clone());
     // roll code's agents relay acts on a caller's behalf through the gate too.
     if let Some(c) = &code {

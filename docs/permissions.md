@@ -370,7 +370,7 @@ type Selector =
 
 type Product = "workspace" | "postgres" | "redis" | "storage" | "streams" | "nosql" | "queues"
   | "tasks" | "code" | "agents" | "secrets" | "apps" | "previews" | "search" | "observability"
-  | "access";
+  | "access" | "mcp";
 type Action = "read" | "write" | "delete" | "reveal" | "deploy" | "admin" | "scan";
 ```
 
@@ -389,6 +389,12 @@ the usual combinations, so this stays explicit without being tedious.
 | `deploy` | change production | land a change on a default branch, deploy, roll back or promote to production, bypass a merge queue |
 | `admin` | manage access and settings | IAM users and policies, API keys, stream ACLs, owner settings, webhooks, tokens (product `access`) |
 | `scan` | ask whether text holds a stored value, never see one | roll secrets' `POST …/scan` (a git server's pre-receive hook, docs/secrets.md): whole candidates of 16 characters or more only |
+
+A call of an upstream MCP server's tool through roll's gateway
+(`POST /v1/mcp/upstreams/{id}/tools/{tool}/call`) is classified from the tool's pin, never from
+what the request or the upstream says: `read` when its annotations said `readOnlyHint: true` at
+its last review, `delete` when they said `destructiveHint: true`, else `write`
+([mcp.md](mcp.md#what-a-call-is)). A tool that isn't pinned can't be called.
 
 A route whose effect depends on its body is classified from the body. Comments are stripped
 first, so they can't hide what runs, and anything that makes or changes credentials or privileges
@@ -559,7 +565,9 @@ and **environment** where the product says (a secrets environment, an app enviro
   its id, a Postgres endpoint under its project, a Redis replica under its database, and a code
   change, thread or work item under its repo (`owner/name`). tasks' queues, topics, schedules and
   functions are `queue:<name>`, `topic:<name>`, `schedule:<id>` and `function:<id>`, so a rule for
-  a queue never matches a topic of the same name.
+  a queue never matches a topic of the same name. An upstream MCP server (product `mcp`) named by
+  its name is checked under its id (`mcpu_…`): removed and registered again under the same name,
+  it's a new resource that no old rule reaches.
 
 Moving a resource into or out of a workspace project changes which tokens reach it, so the
 workspace's membership routes (`PUT`/`DELETE …/projects/{id}/resources/{kind}/{ref}`) need
@@ -1490,6 +1498,18 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `DELETE /v1/access/oauth/devices/{code}` | operator or person | refuse it: its next poll answers `access_denied` |
 
 OAuth's public endpoints (discovery, registration, token, revocation) are in [mcp.md](mcp.md#authorization).
+
+The MCP gateway's routes are product `mcp` (its resources are upstream MCP servers, `mcpu_…`;
+[mcp.md](mcp.md#gateway) has their bodies and answers):
+
+| route | who | what |
+| --- | --- | --- |
+| `GET /v1/mcp/upstreams` | mcp read | the upstreams the caller's rules reach (never a credential) |
+| `POST /v1/mcp/upstreams` | mcp admin | register one; its credential is the operator's alone to set |
+| `GET /v1/mcp/upstreams/{id}` | mcp read | one, with its pinned tools and which are held |
+| `POST /v1/mcp/upstreams/{id}/review` | mcp admin | pin what it lists now |
+| `DELETE /v1/mcp/upstreams/{id}` | mcp admin | remove it |
+| `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete | one call of a pinned tool, as the action it was pinned with |
 
 ## Classification
 

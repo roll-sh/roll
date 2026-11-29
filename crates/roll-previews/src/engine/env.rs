@@ -193,11 +193,7 @@ impl Engine {
     pub(super) async fn login_for(&self, r: &Row, rule: &crate::settings::LoginRule) -> anyhow::Result<crate::ports::Login> {
         let mut steps = rule.steps.clone();
         if !rule.names().is_empty() {
-            let s = self.store.settings(&r.project_id)?;
-            let untrusted = !(s.secrets.allow_production && r.trusted);
-            let (secrets, _, _) = self.resolve_secrets(r, untrusted, false, "login").await?;
-            let own = project_env(&s, r.branch.as_deref()).into_iter().chain(self.store.vars(&r.id)?).filter(|(_, v)| !crate::settings::is_reference(v));
-            let vars: std::collections::HashMap<String, String> = secrets.into_iter().chain(own).collect();
+            let vars = self.login_vars(r).await?;
             let mut used = Vec::new();
             for st in &mut steps {
                 if let crate::settings::Step::Type(_, text) = st
@@ -211,6 +207,27 @@ impl Engine {
             self.add_masks(&r.id, used);
         }
         Ok(crate::ports::Login { page: rule.page.clone(), steps })
+    }
+
+    /// What a sign-in's `$NAME`s are read from: the preview's own environment, as a start of
+    /// its would get it.
+    async fn login_vars(&self, r: &Row) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        let s = self.store.settings(&r.project_id)?;
+        let untrusted = !(s.secrets.allow_production && r.trusted);
+        let (secrets, _, _) = self.resolve_secrets(r, untrusted, false, "login").await?;
+        let own = project_env(&s, r.branch.as_deref()).into_iter().chain(self.store.vars(&r.id)?).filter(|(_, v)| !crate::settings::is_reference(v));
+        Ok(secrets.into_iter().chain(own).collect())
+    }
+
+    /// `replay_login`'s body for `r`'s run, its `$NAME`s from `r`'s own environment (never the
+    /// other side's), each masked wherever the preview's words are kept. A fork's preview signs
+    /// in with nothing.
+    pub(super) async fn replay_login_body(&self, r: &Row, rule: &crate::settings::ReplayLogin) -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(r.trusted, "a fork's preview signs in with nothing (its code would get what's sent)");
+        let vars = self.login_vars(r).await?;
+        let (body, used) = rule.body_with(|name| vars.get(name).cloned()).map_err(|name| anyhow::anyhow!("replay_login's ${name} isn't a variable of the preview's"))?;
+        self.add_masks(&r.id, used);
+        Ok(body)
     }
 
     /// The runtime saw a service start, stop or fail: keep the preview's state truthful.

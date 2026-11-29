@@ -414,6 +414,11 @@ pub struct FakeApps {
     /// `<preview> <method> <path>` (unset: 200).
     pub sent: Mutex<Vec<(String, String, String)>>,
     pub sent_status: Mutex<HashMap<String, u16>>,
+    /// A replay's sign-ins (`sign_in`): (preview, service, the body it sent). Each is answered
+    /// with a session cookie of that preview's own, and `private` paths answer 401 to a request
+    /// that doesn't carry it.
+    pub sign_ins: Mutex<Vec<(String, String, String)>>,
+    pub private: Mutex<Vec<String>>,
     /// What a service answers on its health path (unset: the backend can't tell).
     pub answers: Mutex<Option<(u16, String)>>,
     /// How many health checks find the service still starting (asked again later).
@@ -562,7 +567,14 @@ impl Apps for FakeApps {
         }
         Ok(Some(roll_previews::ports::Fetched { status, headers: Vec::new(), body: Vec::new(), truncated: false }))
     }
-    async fn send(&self, preview: &str, service: &str, method: &str, path: &str, _: Option<&str>, _: Vec<u8>) -> anyhow::Result<Option<roll_previews::ports::Fetched>> {
+    async fn sign_in(&self, preview: &str, service: &str, _: &str, _: &str, body: Vec<u8>) -> anyhow::Result<Option<roll_previews::ports::SignInAnswer>> {
+        self.sign_ins.lock().push((preview.to_string(), service.to_string(), String::from_utf8_lossy(&body).into_owned()));
+        // The session, a cookie it clears, and roll's own (never the app's to carry).
+        let set_cookies = vec![format!("sid=session-of-{preview}; Path=/; HttpOnly"), "flash=; Max-Age=0".to_string(), "__roll_dpl=cs_1; Path=/".to_string()];
+        Ok(Some(roll_previews::ports::SignInAnswer { status: 200, set_cookies, authorization: None, body: Vec::new() }))
+    }
+    async fn send(&self, preview: &str, service: &str, ask: roll_previews::ports::Ask<'_>) -> anyhow::Result<Option<roll_previews::ports::Fetched>> {
+        let roll_previews::ports::Ask { method, path, session, .. } = ask;
         if !self.runtime.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -572,6 +584,11 @@ impl Apps for FakeApps {
             self.started.lock().push((preview.to_string(), service.to_string(), t.revision, vars));
         }
         self.sent.lock().push((preview.to_string(), service.to_string(), method.to_string()));
+        // Signed out (or with another run's session) on a private path.
+        let own = format!("sid=session-of-{preview}");
+        if self.private.lock().iter().any(|p| p == path) && session.and_then(|s| s.cookie.as_deref()) != Some(own.as_str()) {
+            return Ok(Some(roll_previews::ports::Fetched { status: 401, headers: Vec::new(), body: Vec::new(), truncated: false }));
+        }
         let status = self.sent_status.lock().get(&format!("{preview} {method} {path}")).copied().unwrap_or(200);
         Ok(Some(roll_previews::ports::Fetched { status, headers: Vec::new(), body: Vec::new(), truncated: false }))
     }

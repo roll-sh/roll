@@ -242,18 +242,30 @@ export function PopupFrame({ children }: { children: ReactNode }) {
     ],
     String(reduced),
   );
+  // Not modal (the sidebar stays in reach), but opening it takes the keyboard there, unless
+  // something inside already took focus (the New agent message box), and closing gives it back.
+  const sheet = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = sheet.current;
+    const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (el && !el.contains(document.activeElement)) el.focus({ preventScroll: true });
+    return () => {
+      if (before?.isConnected && (!document.activeElement || document.activeElement === document.body || el?.contains(document.activeElement))) before.focus({ preventScroll: true });
+    };
+  }, []);
   return (
     <div className={`pointer-events-none fixed inset-0 z-50 *:pointer-events-auto ${present ? "" : "*:pointer-events-none"}`} data-state={present ? "open" : "closing"} inert={!present} aria-hidden={!present || undefined}>
       {/* From md up it sits beside the dashboard's sidebar (projects, running agents), which stays
           in reach: the agents are part of the page, not another one. */}
       <motion.div className="absolute inset-0 bg-(--scrim) backdrop-blur-[2px] md:left-56" style={{ opacity: scrim }} onMouseDown={hideAgents} aria-hidden />
       <motion.div
+        ref={sheet}
+        tabIndex={-1}
         role="dialog"
-        aria-modal="true"
         aria-label="Agents"
         data-surface
         data-agents
-        className="absolute inset-0 overflow-hidden bg-bg text-fg md:inset-y-2 md:right-2 md:left-56 md:rounded-xl md:border md:border-line-2 md:shadow-sheet"
+        className="absolute inset-0 overflow-hidden bg-bg text-fg md:inset-y-2 md:right-2 md:left-56 md:rounded-xl md:border md:border-line-2 md:shadow-sheet outline-none"
         style={{ opacity: fade, scale, y }}
       >
         {children}
