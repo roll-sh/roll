@@ -444,7 +444,7 @@ body {
  * so what's laid over them (the shade around the part in focus) doesn't follow the page's scheme.
  */
 :root {
-  --shot-shade: rgb(0 0 0 / 46%);
+  --shot-shade: rgb(0 0 0 / 40%);
   --shot-ease: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
