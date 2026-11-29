@@ -58,6 +58,8 @@ export function WaitingApprovals() {
       <div
         role="dialog"
         aria-label="Requests waiting for your approval"
+        aria-hidden={!open}
+        inert={!open}
         className={`absolute top-full right-0 z-40 mt-1.5 w-[340px] max-w-[calc(100vw-2rem)] origin-top-right rounded-xl border border-line-2 bg-popover shadow-pop inset-shadow-highlight transition-[opacity,transform] duration-150 ease-out-soft motion-reduce:transition-none ${
           open ? "scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"
         }`}
