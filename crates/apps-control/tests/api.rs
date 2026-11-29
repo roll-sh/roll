@@ -5125,22 +5125,32 @@ async fn heartbeats_ping_and_go_missed() {
     assert_eq!(kinds, ["heartbeat.missed", "alert.resolved"], "missed once, then resolved: {ev}");
     // Missed again and removed while it is: its alert resolves (nothing would ping it now).
     w.apps.cron_pass(code_sql::now_ms() + 7_400_000).await;
+    let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
+    let missed: Vec<i64> = ev["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "heartbeat.missed" && e["data"]["heartbeat"] == "backup").map(|e| e["seq"].as_i64().unwrap()).collect();
+    assert_eq!(missed.len(), 2, "missed again: {ev}");
     let alerts = format!("/v1/apps/projects/{}/alerts", w.project);
     let open = || async { call(&w.api, "GET", &alerts, None).await.1.as_array().unwrap().len() };
+    // This miss's own alert, by the event that opened it: the first miss's reads as open too,
+    // until the notifier has read its resolve.
+    let mut alert = Value::Null;
     for _ in 0..400 {
-        if open().await == 1 {
+        alert = call(&w.api, "GET", &alerts, None).await.1.as_array().unwrap().iter().find(|a| a["seq"] == missed[1]).cloned().unwrap_or(Value::Null);
+        if !alert.is_null() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(!alert.is_null(), "the second miss opened an alert of its own");
     assert_eq!(open().await, 1, "the miss opened an alert");
     assert_eq!(call(&w.api, "PUT", &base, Some(json!({"heartbeats": []}))).await.0, StatusCode::OK);
+    let one = format!("{alerts}/{}", alert["id"].as_str().unwrap());
     for _ in 0..400 {
-        if open().await == 0 {
+        if call(&w.api, "GET", &one, None).await.1["closed_at"].is_i64() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(call(&w.api, "GET", &one, None).await.1["closed_at"].is_i64(), "the removal closed that alert");
     assert_eq!(open().await, 0, "the removed heartbeat's alert closed");
 }
 
@@ -7504,13 +7514,15 @@ async fn secret_values_are_revealed_only_as_roll_secrets_allows() {
 /// `run.cpu_target`, `run.memory_target` and `run.latency_target_ms`: a web service whose
 /// instances stay over the target for the window gets another (one at a time), and goes back
 /// down once they'd be under it.
+///
+/// The reaper's ticks are this test's own, ten seconds apart on a clock it moves by hand, and
+/// the CPU each instance used between two of them is what it says ([`Fake::add_cpu`]): nothing
+/// here is measured against the wall clock. Each clock starts an hour ahead of it, so the
+/// background reaper's ticks (stamped before these) measure nothing in between.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_web_service_scales_on_its_cpu() {
-    let w = world_with(|c| {
-        c.live.cpu_window = Duration::from_millis(100);
-        c.live.scale_down_after = Duration::ZERO;
-    })
-    .await;
+    const TICK: Duration = Duration::from_secs(10);
+    let w = world().await;
     let (svc, d) = image_service(&w, "render", json!({"port": 80, "min_instances": 1, "max_instances": 3, "cpu_target": 50})).await;
     assert_eq!(d["status"], "active", "{d}");
     let id = svc["id"].as_str().unwrap().to_string();
@@ -7521,21 +7533,37 @@ async fn a_web_service_scales_on_its_cpu() {
     fn running(w: &World, id: &str) -> Vec<String> {
         w.fake.instances(id).into_iter().filter(|(_, _, st)| *st == FakeState::Running).map(|(n, _, _)| n).collect()
     }
-    async fn until(w: &World, id: &str, n: usize) {
-        let live = w.apps.live(id, "production");
-        for _ in 0..100 {
-            live.tick().await;
+    /// One tick, ten seconds after the last: each running instance used `share` of its CPU
+    /// (`run.cpu`, half a core) meanwhile.
+    async fn tick(w: &World, id: &str, at: &mut Instant, share: f64) {
+        for n in running(w, id) {
+            w.fake.add_cpu(&n, share * 0.5 * TICK.as_secs_f64());
+        }
+        *at += TICK;
+        w.apps.live(id, "production").tick_at(*at).await;
+    }
+    /// Ticks until `n` run: within three windows and waits, or never.
+    async fn until(w: &World, id: &str, at: &mut Instant, share: f64, n: usize) {
+        for _ in 0..36 {
+            tick(w, id, at, share).await;
             if running(w, id).len() == n {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
         }
         panic!("never {n} running: {:?}", w.fake.instances(id));
     }
-    until(&w, &id, 1).await;
+    let ahead = || Instant::now() + Duration::from_secs(3600);
+    // Its floor, and its first measure: idle.
+    let mut at = ahead();
+    tick(&w, &id, &mut at, 0.0).await;
+    assert_eq!(running(&w, &id).len(), 1, "{:?}", w.fake.instances(&id));
     let busy = running(&w, &id)[0].clone();
-    w.fake.set_busy(&busy, 0.9);
-    until(&w, &id, 2).await;
+    // Over the target for half the window is no reason yet.
+    for _ in 0..3 {
+        tick(&w, &id, &mut at, 0.9).await;
+    }
+    assert_eq!(running(&w, &id).len(), 1, "half a minute at 90% isn't the window's: {:?}", w.fake.instances(&id));
+    until(&w, &id, &mut at, 0.9, 2).await;
     // Each instance's own CPU and memory, its last hour by minute (Railway's per replica).
     let (_, m) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/metrics?minutes=60"), None).await;
     let each = m["by_instance"].as_array().unwrap_or_else(|| panic!("{m}"));
@@ -7544,10 +7572,7 @@ async fn a_web_service_scales_on_its_cpu() {
     assert!(hot["cpu"].as_array().unwrap().last().unwrap().as_f64().unwrap() > 0.1, "{hot}");
     assert_eq!(hot["memory_bytes"].as_array().unwrap().last().unwrap().as_u64(), Some(64 << 20), "{hot}");
     assert_eq!(hot["minutes"].as_array().unwrap().len(), hot["cpu"].as_array().unwrap().len());
-    for n in running(&w, &id) {
-        w.fake.set_busy(&n, 0.05);
-    }
-    until(&w, &id, 1).await;
+    until(&w, &id, &mut at, 0.05, 1).await;
     // As a scraper reads them (Prometheus' text format).
     let req = Request::builder().uri(format!("/v1/apps/services/{id}/environments/production/metrics?format=prometheus")).body(Body::empty()).unwrap();
     let resp = w.api.clone().oneshot(req).await.unwrap();
@@ -7555,13 +7580,15 @@ async fn a_web_service_scales_on_its_cpu() {
     let text = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(text.contains(&format!("# TYPE roll_apps_instances gauge\nroll_apps_instances{{service=\"render\",service_id=\"{id}\",environment=\"production\"}} ")), "{text}");
     // On memory too (Render's target memory): over 70% of its 512 MB, another; under, back.
-    until(&w, &mid, 1).await;
+    let mut at = ahead();
+    tick(&w, &mid, &mut at, 0.0).await;
+    assert_eq!(running(&w, &mid).len(), 1, "{:?}", w.fake.instances(&mid));
     w.fake.set_memory(&running(&w, &mid)[0], 480 << 20);
-    until(&w, &mid, 2).await;
+    until(&w, &mid, &mut at, 0.0, 2).await;
     for n in running(&w, &mid) {
         w.fake.set_memory(&n, 64 << 20);
     }
-    until(&w, &mid, 1).await;
+    until(&w, &mid, &mut at, 0.0, 1).await;
     // On its answers' p95 (`run.latency_target_ms`, Heroku's response-time autoscaling): over the
     // target for the window, another instance, said with from, to and why (Render's scaling events).
     let (st, slow) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "slow", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80, "min_instances": 1, "max_instances": 3, "latency_target_ms": 50}, "variables": {"FAKE_SLOW_MS": "150"} }))).await;
@@ -7570,12 +7597,13 @@ async fn a_web_service_scales_on_its_cpu() {
     settled(&w, &sid, "production", slow["environments"][0]["latest"]["id"].as_str().unwrap()).await;
     assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{sid}"), Some(json!({"run": {"latency_target_ms": 10}}))).await.0, StatusCode::BAD_REQUEST);
     let h = host(&slow["environments"][0]["url"]);
-    let live = w.apps.live(&sid, "production");
+    let mut at = ahead();
     let mut scaled = false;
-    // A window's p95 needs 20 answers.
+    // A window's p95 needs 20 answers: each tick closes the window they came in.
     for _ in 0..60 {
         futures::future::join_all((0..24).map(|_| visit(&w, &h, "/"))).await;
-        live.tick().await;
+        at += Duration::from_secs(60);
+        w.apps.live(&sid, "production").tick_at(at).await;
         if running(&w, &sid).len() >= 2 {
             scaled = true;
             break;
