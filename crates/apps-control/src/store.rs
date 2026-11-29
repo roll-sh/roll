@@ -759,9 +759,10 @@ CREATE TABLE IF NOT EXISTS state (
 ) WITHOUT ROWID;
 -- A service offered to another owner's project (moving.rs): `pending` until it's `accepted` or
 -- `cancelled`; a pending one past `expires_at` reads as `expired`. An accepted one keeps its
--- answer (`result`), `stopped_at` is when what ran before it was stopped, and `settled_at` when
--- everything that follows its write was done (NULL: still to finish, by a repeated accept or its
--- owner's next resume).
+-- answer (`result`), `stopped_at` is when what ran before it was stopped, `revoked_at` when the
+-- tokens that named it by id were revoked (each once: what its new owner starts or makes later is
+-- left alone), and `settled_at` when everything that follows its write was done (NULL: still to
+-- finish, by a repeated accept or its owner's next resume; nothing of it is resumed until then).
 CREATE TABLE IF NOT EXISTS service_transfers (
     id TEXT PRIMARY KEY,
     service TEXT NOT NULL,
@@ -776,6 +777,7 @@ CREATE TABLE IF NOT EXISTS service_transfers (
     decided_at INTEGER,
     result TEXT,
     stopped_at INTEGER,
+    revoked_at INTEGER,
     settled_at INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS service_transfers_service ON service_transfers (service, created_at);
@@ -1150,7 +1152,18 @@ fn end_incidents_in(c: &code_sql::Conn<'_>, project: &str, service: &str, at: i6
     Ok(())
 }
 
-const TRANSFER_COLS: &str = "id, service, service_name, from_project, to_project, by_actor, created_at, expires_at, state, decided_by, decided_at, settled_at, stopped_at";
+/// `service`'s open alerts close and their waiting escalations are dropped, inside the write that
+/// takes it out of its project: an alert is its project's (who acknowledges it, where it
+/// escalates), so one left open would stay the old project's to acknowledge, keep a repeat in the
+/// new one from opening its own, and send its close to the old project's escalation target.
+/// Nobody is told: what's wrong still is opens again, in the project it's in now.
+fn close_alerts_of(c: &code_sql::Conn<'_>, service: &str, at: i64) -> code_sql::Result<()> {
+    c.execute("UPDATE alert_escalations SET state = 'dropped' WHERE state = 'waiting' AND alert IN (SELECT id FROM apps_alerts WHERE service = ? AND closed_at IS NULL)", [service])?;
+    c.execute("UPDATE apps_alerts SET closed_at = ? WHERE service = ? AND closed_at IS NULL", params![at, service])?;
+    Ok(())
+}
+
+const TRANSFER_COLS: &str = "id, service, service_name, from_project, to_project, by_actor, created_at, expires_at, state, decided_by, decided_at, settled_at, stopped_at, revoked_at";
 
 /// A transfer as kept, a pending one past its expiry read as `expired` (`now`: the database's clock).
 fn transfer_row(r: &code_sql::Row<'_>, now: i64) -> code_sql::Result<Transfer> {
@@ -1171,6 +1184,7 @@ fn transfer_row(r: &code_sql::Row<'_>, now: i64) -> code_sql::Result<Transfer> {
         decided_at: r.get(10)?,
         settling: state_is_accepted && r.get::<_, Option<i64>>(11)?.is_none(),
         stopped: r.get::<_, Option<i64>>(12)?.is_some(),
+        revoked: r.get::<_, Option<i64>>(13)?.is_some(),
         offered: None,
     })
 }
@@ -1197,6 +1211,9 @@ pub struct Transfer {
     /// What ran before its accept was stopped (once: what its new owner starts later stays up).
     #[serde(skip)]
     pub stopped: bool,
+    /// The tokens that named it by id were revoked (once: one its new owner makes later stays).
+    #[serde(skip)]
+    pub revoked: bool,
     /// What a pending one offers, for whoever decides on it ([`crate::Apps::transfers`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offered: Option<Offered>,
@@ -1727,7 +1744,9 @@ impl Store {
                 return Err(Error::Conflict("a link was made to or from it meanwhile: remove it first".into()));
             }
             move_in(c, id, from, to, name)?;
-            // An incident its checks opened ends on the old project's status page, with the move.
+            // An incident its checks opened ends on the old project's status page, with the move,
+            // and its open alerts close there.
+            close_alerts_of(c, id, now)?;
             Ok(end_incidents_in(c, from, id, now)?)
         })
     }
@@ -1802,6 +1821,26 @@ impl Store {
             if n == 0 {
                 let state = c.query_row(&format!("SELECT {TRANSFER_COLS} FROM service_transfers WHERE id = ?"), [id], |r| transfer_row(r, now)).optional()?.map_or_else(|| "gone".to_string(), |t| t.state);
                 return Err(Error::Conflict(format!("that transfer is {state}")));
+            }
+            // What held the offer, again here: one made since it was read holds it too. Its old
+            // owner's side isn't the acceptor's to read, so it's said without what.
+            let own_routes = c.query_row("SELECT 1 FROM environments WHERE service = ? AND routes IS NOT NULL AND routes <> '' AND routes <> '[]' LIMIT 1", [service], |_| Ok(())).optional()?.is_some();
+            let previews = c.query_row("SELECT 1 FROM environments WHERE service = ? AND ephemeral <> 0 LIMIT 1", [service], |_| Ok(())).optional()?.is_some();
+            let peered = c.query_row("SELECT 1 FROM env_peering WHERE service = ? LIMIT 1", [service], |_| Ok(())).optional()?.is_some();
+            let sandboxes = c.query_row("SELECT 1 FROM sandboxes WHERE service = ? LIMIT 1", [service], |_| Ok(())).optional()?.is_some();
+            // Routes name a service by its name in their project: the old project's to it, and
+            // the new one's to a service of its name.
+            let routed: Vec<(String, String)> = c.query(
+                "SELECT s.project, e.routes FROM environments e JOIN services s ON s.id = e.service WHERE s.project IN (?, ?) AND s.id <> ? AND s.deleted_at IS NULL AND e.routes IS NOT NULL AND e.routes <> ''",
+                params![from, to, service],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let names_it = |p: &str| routed.iter().any(|(project, j)| project == p && serde_json::from_str::<Vec<crate::model::Route>>(j).is_ok_and(|rs| rs.iter().any(|r| r.service == name)));
+            if names_it(to) {
+                return Err(Error::Conflict(format!("a route in that project to a service named {name} was made meanwhile: remove it first")));
+            }
+            if own_routes || previews || peered || sandboxes || names_it(from) {
+                return Err(Error::Conflict("it changed on its owner's side as it was accepted (a route, a private network, a sandbox or a preview environment): they see what when they offer it again".into()));
             }
             // `named`: the old side's. `dropped`: the new owner's, with nothing of the old
             // owner's other resources named.
@@ -1892,6 +1931,17 @@ impl Store {
             for e in tags {
                 both(format!("{e} deploying its repository's tags"));
             }
+            // A Git URL's branch is still its old owner's to push to: what they push next would
+            // be built and put live here, with this project's secrets, once it's resumed
+            // (`Apps::watch_git`). No environment follows one until its new owner names it.
+            let mut source: Source = json(&c.query_row("SELECT source FROM services WHERE id = ?", [service], |r| r.get::<_, String>(0))?)?;
+            if matches!(source, Source::Git { .. }) {
+                let followed: Vec<(String, String)> = c.query("SELECT name, branch FROM environments WHERE service = ? AND branch IS NOT NULL ORDER BY name", [service], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                c.execute("UPDATE environments SET branch = NULL, tag_seen = NULL WHERE service = ?", [service])?;
+                for (e, b) in followed {
+                    both(format!("{e} following its repository's branch {b}: it deploys no new commit until it's given a branch to follow"));
+                }
+            }
 
             // Credentials its old owner knows. A private environment stays private: its row
             // stays, with no token or password that lets anyone in.
@@ -1949,7 +1999,6 @@ impl Store {
                 c.execute("UPDATE domains SET status = 'pending', token = ?, error = NULL, verified_at = NULL, created_at = ?, prove_txt = 1 WHERE hostname = ?", params![random(24), now, host])?;
             }
 
-            let mut source: Source = json(&c.query_row("SELECT source FROM services WHERE id = ?", [service], |r| r.get::<_, String>(0))?)?;
             if let Source::Repo { repo, .. } = &source {
                 named.push(format!("its source, the roll code repo {repo} (it deploys with roll up until it's given one)"));
                 dropped.push("its source, a roll code repo of its old owner's (it deploys with roll up until it's given one)".to_string());
@@ -1964,6 +2013,16 @@ impl Store {
                 c.execute("DELETE FROM state WHERE key = ?", [format!("sched-paused:{service}/{e}")])?;
             }
 
+            // Its variables as each deployment went live with them, and a view's own values: a
+            // rollback would bring back what its old owner removed before offering it. Without
+            // them a rollback runs the old image with the variables as they are.
+            for table in ["deploy_vars", "deploy_overrides"] {
+                c.execute(&format!("DELETE FROM {table} WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)"), [service])?;
+            }
+
+            // Its open alerts were its old project's, and the ones a silence of theirs held back.
+            close_alerts_of(c, service, now)?;
+            c.execute("DELETE FROM held_alerts WHERE service = ?", [service])?;
             end_incidents_in(c, from, service, now)?;
             move_in(c, service, from, to, name)?;
 
@@ -1992,6 +2051,20 @@ impl Store {
     pub fn transfer_stopped(&self, id: &str) -> Result<()> {
         let now = self.now()?;
         self.db.execute("UPDATE service_transfers SET stopped_at = COALESCE(stopped_at, ?) WHERE id = ? AND state = 'accepted'", params![now, id])?;
+        Ok(())
+    }
+
+    /// Whether `service` went to another owner in the last `within_ms`, or is still being
+    /// finished there ([`crate::Apps::open_stream`]).
+    pub fn just_transferred(&self, service: &str, within_ms: i64) -> Result<bool> {
+        let now = self.now()?;
+        Ok(self.db.query_row("SELECT 1 FROM service_transfers WHERE service = ? AND state = 'accepted' AND (settled_at IS NULL OR decided_at > ?) LIMIT 1", params![service, now - within_ms], |_| Ok(())).optional()?.is_some())
+    }
+
+    /// The tokens that named an accepted transfer's service by id were revoked.
+    pub fn transfer_revoked(&self, id: &str) -> Result<()> {
+        let now = self.now()?;
+        self.db.execute("UPDATE service_transfers SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ? AND state = 'accepted'", params![now, id])?;
         Ok(())
     }
 
@@ -5305,6 +5378,20 @@ impl Store {
     pub fn set_paused(&self, service: &str, env: &str, on: bool) -> Result<()> {
         self.db.execute("UPDATE environments SET paused = ? WHERE service = ? AND name = ?", params![on as i64, service, env])?;
         Ok(())
+    }
+
+    /// An environment its pause schedule paused is resumed, only while the schedule's mark
+    /// (`key`, as it was read: `mark`) is still there, in one write that takes the mark: whether
+    /// it was. Anything that pauses it for good in between (a transfer's accept) takes the mark
+    /// in its own write, so a schedule that read the mark just before resumes nothing.
+    pub fn resume_scheduled(&self, service: &str, env: &str, key: &str, mark: &str) -> Result<bool> {
+        self.db.write(|c| {
+            if c.execute("DELETE FROM state WHERE key = ? AND value = ?", [key, mark])? == 0 {
+                return Ok(false);
+            }
+            c.execute("UPDATE environments SET paused = 0 WHERE service = ? AND name = ?", [service, env])?;
+            Ok(true)
+        })
     }
 
     /// A new generated name for an environment: refused when another environment has it.

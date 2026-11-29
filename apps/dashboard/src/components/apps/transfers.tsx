@@ -104,8 +104,9 @@ export function TransfersPanel({ project, projectName, runner }: { project: stri
       {done && (
         <div className="space-y-1 border-t border-line px-5 py-4 text-[13px] text-muted">
           <p className="text-fg">
-            {done.id} is {projectName}'s now, stopped{done.paused.length > 0 && <> ({done.paused.join(", ")} paused)</>}. It deploys from {sourceText(done.source)}. Resume an environment
-            once you trust what it runs: it starts with {projectName}'s secrets.
+            {done.id} is {projectName}'s now, stopped{done.paused.length > 0 && <> ({done.paused.join(", ")} paused)</>}. It deploys from {sourceText(done.source)}
+            {done.source.kind === "git" && ", following no branch (nothing pushed there deploys until an environment is given one)"}. Resume an environment once you trust what it runs: it
+            starts with {projectName}'s secrets.
           </p>
           {done.dropped.map((d) => (
             <p key={d}>Dropped {d}.</p>

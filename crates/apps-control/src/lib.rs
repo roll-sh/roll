@@ -489,6 +489,15 @@ pub struct Apps {
     ws_shells: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicUsize>>>,
     /// Open tunnels per environment ([`tunnel::MAX_TUNNELS`]).
     tunnels: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicUsize>>>,
+    /// What ends a service's open streams (log follows, its change events, shells, tunnels) when
+    /// it goes to another owner ([`Apps::streams_of`], [`Apps::end_streams_of`]).
+    streams: Mutex<HashMap<String, CancellationToken>>,
+    /// One at a time per service: a transfer's accept and what follows it, and an environment's
+    /// resume ([`Apps::transfer_lock`]).
+    transfer_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Counted up when a service changes project: the drainer forgets which project each
+    /// service's lines go to ([`drains`]).
+    pub(crate) services_moved: std::sync::atomic::AtomicU64,
     pub(crate) client: hyper_util::client::legacy::Client<hyper_util::client::legacy::connect::HttpConnector, axum::body::Body>,
     /// HTTP/2 without TLS (prior knowledge), for h2c apps ([`model::Run::h2c`]).
     pub(crate) client_h2: hyper_util::client::legacy::Client<hyper_util::client::legacy::connect::HttpConnector, axum::body::Body>,
@@ -514,6 +523,10 @@ impl Default for OncallApis {
         }
     }
 }
+
+/// How long after a service went to another owner none of its streams opens
+/// ([`Apps::open_stream`]): longer than a request waits between rolld's gate and its handler.
+const STREAM_HOLD_MS: i64 = 30_000;
 
 pub(crate) fn env_key(service: &str, env: &str) -> String {
     format!("{service}/{env}")
@@ -806,6 +819,9 @@ impl Apps {
             sessions: Mutex::new(HashMap::new()),
             ws_shells: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
+            transfer_locks: Mutex::new(HashMap::new()),
+            services_moved: Default::default(),
             notify_client: net::client(cfg_allow, Duration::from_secs(10)),
             site_proxy_client: net::client(cfg_allow, Duration::from_secs(30)),
             scrape_client: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().timeout(Duration::from_secs(10)).build().expect("a client"),
@@ -5093,20 +5109,74 @@ impl Apps {
         Ok(json!({ "slo": slo, "availability": show(avail), "latency": latency, "burning": burning, "routes": routes }))
     }
 
-    /// Pause or resume an environment (`PUT … {paused}`, its pause schedule): at once on its
-    /// owner, what runs stops; resumed, the next tick starts what it wants again.
+    /// What a stream of `service`'s (a log follow, its change events, a shell, a tunnel) ends on:
+    /// cancelled when it goes to another owner.
+    fn streams_of(&self, service: &str) -> CancellationToken {
+        self.streams.lock().entry(service.to_string()).or_default().clone()
+    }
+
+    /// A stream of `service`'s is about to open: what it ends on ([`Apps::streams_of`]), or a 503
+    /// while the service is going to another owner and for [`STREAM_HOLD_MS`] after. rolld's gate
+    /// decided who may open it before this ran, by the project the service was in then: a request
+    /// let through as its old owner's, arriving just after their streams were ended, opens none.
+    /// (One let through before the accept's write holds a token that the accept then cancels.)
+    pub(crate) async fn open_stream(self: &Arc<Self>, service: &str) -> Result<CancellationToken> {
+        let gone = self.streams_of(service);
+        let sid = service.to_string();
+        if self.db(move |s| s.just_transferred(&sid, STREAM_HOLD_MS)).await? {
+            return Err(Error::Unavailable("the service is moving to another owner; try again in a moment".into()));
+        }
+        Ok(gone)
+    }
+
+    /// Every open stream of `service`'s ends ([`Apps::streams_of`]); ones opened from here on
+    /// are its new owner's.
+    pub(crate) fn end_streams_of(&self, service: &str) {
+        if let Some(t) = self.streams.lock().remove(service) {
+            t.cancel();
+        }
+        self.close_sessions_of(service);
+    }
+
+    /// Held by a transfer's accept from its write until what follows is done, by each later try
+    /// at finishing it, and by an environment's resume: a resume never runs beside the stopping
+    /// of what ran before, and two tries never stop and start the same instances.
+    pub(crate) fn transfer_lock(&self, service: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.transfer_locks.lock().entry(service.to_string()).or_default().clone()
+    }
+
+    /// Pause or resume an environment (`PUT … {paused}`): at once on its owner, what runs stops;
+    /// resumed, the next tick starts what it wants again.
     pub(crate) async fn set_env_paused(self: &Arc<Self>, service: &str, env: &str, on: bool) -> Result<()> {
-        // Resumed after it came from another owner: what its accept left to do is done first.
+        self.pause_env(service, env, on, None).await.map(|_| ())
+    }
+
+    /// [`Apps::set_env_paused`]. `scheduled`: its pause schedule's resume, with the schedule's
+    /// mark (key, value) as it was read; it resumes only while that mark is still there
+    /// ([`store::Store::resume_scheduled`]). Whether it changed.
+    pub(crate) async fn pause_env(self: &Arc<Self>, service: &str, env: &str, on: bool, scheduled: Option<(&str, &str)>) -> Result<bool> {
+        // A resume waits for a transfer's accept to finish, and holds off the next one.
+        let lock = self.transfer_lock(service);
+        let _one = if on { None } else { Some(lock.lock().await) };
+        // Resumed after it came from another owner: what its accept left to do is done first,
+        // and until all of it is (what ran before stopped, the tokens that named it revoked, its
+        // card moved) nothing of it starts.
         if !on {
-            self.settle_transfers(service).await;
-            // Still not stopped (the store away): nothing of it starts beside what ran before.
+            self.settle_transfers_locked(service).await;
             let sid = service.to_string();
-            if self.db(move |s| s.unsettled_transfers(&sid)).await?.iter().any(|t| !t.stopped) {
+            if !self.db(move |s| s.unsettled_transfers(&sid)).await?.is_empty() {
                 return Err(Error::Unavailable("its transfer from another owner is still being finished; try again in a moment".into()));
             }
         }
         let (sid, e) = (service.to_string(), env.to_string());
-        self.db(move |s| s.set_paused(&sid, &e, on)).await?;
+        match scheduled.map(|(k, m)| (k.to_string(), m.to_string())) {
+            Some((key, mark)) => {
+                if !self.db(move |s| s.resume_scheduled(&sid, &e, &key, &mark)).await? {
+                    return Ok(false);
+                }
+            }
+            None => self.db(move |s| s.set_paused(&sid, &e, on)).await?,
+        }
         // Resumed: its secrets are watched again (a watch ends itself while it's paused).
         if !on {
             self.watch_secrets_of(service).await;
@@ -5140,7 +5210,7 @@ impl Apps {
             live.tick().await;
         }
         self.changed(service);
-        Ok(())
+        Ok(true)
     }
 
     /// An environment's metrics over the last `minutes`: a point a minute for up to a week, a

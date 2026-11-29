@@ -17,9 +17,10 @@
 //! claims the transfer and moves the service in one write ([`crate::store::Store::accept_transfer`]):
 //! what tied it to its old owner and every credential they know goes there, and it lands paused,
 //! so none of its code runs with the new project's secrets until its new owner resumes it. What
-//! follows the write (its instances stopped, tokens that name it revoked, its canvas card) can
-//! run again ([`Apps::settle_transfer`]): a repeated accept or its owner's next resume finishes
-//! what a crash left.
+//! follows the write (its instances stopped and its open streams ended, tokens that name it
+//! revoked, its canvas card) can run again ([`Apps::settle_transfers`]): a repeated accept or its
+//! owner's next resume finishes what a crash left, one try at a time ([`Apps::transfer_lock`]),
+//! and no environment is resumed until all of it is done.
 
 use crate::model::LinkKind;
 use crate::store::{Accept, Offered, ServiceRow, Transfer};
@@ -215,6 +216,8 @@ impl Apps {
         }
         let (sid, old, new, name) = (svc.id.clone(), svc.project.clone(), target.clone(), svc.name.clone());
         self.db(move |s| s.move_service(&sid, &old, &new, &name)).await?;
+        // Its lines go to its new project's drains from here.
+        self.services_moved.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (redeployed, failed) = self.settle_move(&ws, &svc, &envs, &target).await;
         self.audit("service.moved", &svc.id, "", actor, json!({ "from": svc.project, "to": target })).await;
         Ok(json!({ "id": svc.id, "project": target, "redeployed": redeployed, "failed": failed }))
@@ -256,6 +259,7 @@ impl Apps {
             decided_at: None,
             settling: false,
             stopped: false,
+            revoked: false,
             offered: None,
         };
         let row = t.clone();
@@ -297,16 +301,23 @@ impl Apps {
     /// offered to (rolld's gate checks it by the transfer too; a rule on the service alone, its
     /// old owner's, never reaches it). Both sides are checked; then one write claims it, moves
     /// the service and pauses it ([`crate::store::Store::accept_transfer`]), and what follows is
-    /// [`Apps::settle_transfer`], before the answer. One accepted whose after-steps didn't
-    /// finish is finished by accepting it again, and answers what it answered.
+    /// [`Apps::settle_transfers`], before the answer. One accepted whose after-steps didn't
+    /// finish is finished by accepting it again, and answers what it answered; once they're
+    /// done, accepting it again is a 409 as for any transfer that isn't pending.
     pub async fn accept_transfer(self: &Arc<Self>, tid: &str, grants: [Option<&roll_auth::Grant>; 2], actor: Option<String>) -> Result<Value> {
         let t = tid.to_string();
         let t = self.db(move |s| s.transfer(&t)).await?;
         if !Self::admin_there(grants, &t.to_project) {
             return Err(Error::Forbidden("accepting it needs admin on apps in the project it's offered to".into()));
         }
+        // From here to the answer nothing else finishes it or resumes one of its environments:
+        // read again, as another accept may have gone first.
+        let lock = self.transfer_lock(&t.service);
+        let _one = lock.lock().await;
+        let id = t.id.clone();
+        let t = self.db(move |s| s.transfer(&id)).await?;
         if t.settling {
-            self.settle_transfer(&t).await?;
+            self.settle_locked(&t.id).await?;
             let id = t.id.clone();
             return Ok(self.db(move |s| s.transfer_result(&id)).await?.unwrap_or_else(|| json!({ "id": t.service, "project": t.to_project, "transfer": t.id })));
         }
@@ -347,10 +358,12 @@ impl Apps {
         for holder in &done.holders {
             self.changed(holder);
         }
+        // Its lines go to its new project's drains from here, never its old one's.
+        self.services_moved.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Its entries as drains read them (best effort, as drains are; the trail has them).
         let line = |text: String| crate::logs::LogLine { t: code_sql::now_ms(), stream: crate::logs::Stream::System, instance: None, deployment: None, text, level: None, trace: None };
         self.logs.to_drains(&format!("audit:{}/", svc.id), line(json!({ "event": "audit.service.transferred", "data": { "transfer": t.id, "service": svc.id, "from": svc.project, "to": t.to_project, "actor": actor } }).to_string()));
-        self.settle_transfer(&t).await?;
+        self.settle_locked(&t.id).await?;
         Ok(done.answer)
     }
 
@@ -358,45 +371,35 @@ impl Apps {
     /// settled only once every one is done (so an error here leaves it for the next try: a
     /// repeated accept, a resume of one of its environments, or [`Apps::settle_transfers`] when
     /// its owner node resumes it):
-    /// nothing of the service runs (it was paused in the write; what ran before it is stopped
-    /// and removed, with the old project's secrets it held; once, so what its new owner starts
-    /// later stays up); tokens that name it by its id, made since the accept looked, are revoked;
+    /// nothing of the service runs and nobody still follows it ([`Apps::stop_transferred`];
+    /// once, so what its new owner starts later stays up); tokens that name it by its id, made
+    /// since the accept looked, are revoked (once too: one its new owner makes later is theirs);
     /// its card and home go to the new project.
-    pub(crate) async fn settle_transfer(self: &Arc<Self>, t: &Transfer) -> Result<()> {
+    /// One try at a time: the caller holds the service's [`Apps::transfer_lock`], and the
+    /// transfer is read again here, so a try that waited for another does only what's left.
+    async fn settle_locked(self: &Arc<Self>, tid: &str) -> Result<()> {
+        let id = tid.to_string();
+        let t = self.db(move |s| s.transfer(&id)).await?;
+        if !t.settling {
+            return Ok(());
+        }
         let service = t.service.as_str();
         if !t.stopped {
-            // Nothing queued builds or goes live behind it; nothing that ran keeps running.
-            let sid = t.service.clone();
-            for d in self.db(move |s| s.pending_deployments(&sid)).await? {
-                self.cancel(service, &d.environment, &d.id).await.ok();
-            }
-            let sid = t.service.clone();
-            for e in self.db(move |s| s.environments(&sid)).await? {
-                let runs: Vec<String> = self.running_runs.lock().iter().filter(|(_, (s, en))| s == service && *en == e.name).map(|(id, _)| id.clone()).collect();
-                for id in runs {
-                    if let Some(c) = self.cancels.lock().get(&id) {
-                        c.cancel();
-                    }
-                }
-                self.teardown_live(service, &e.name).await;
-                // What this node remembers of it is what the write left: paused, and its gate.
-                self.live(service, &e.name).set_paused(e.paused);
-                self.set_access_cache(service, &e.name, None);
-            }
-            self.close_sessions_of(service);
-            for name in self.deps.runtime.list(Some(service)).await {
-                self.deps.runtime.remove(&name).await;
-            }
+            self.stop_transferred(service).await?;
             let id = t.id.clone();
             self.db(move |s| s.transfer_stopped(&id)).await?;
         }
         // A token made to name it after the accept looked: revoked, never left to follow it.
-        if let Some(g) = self.service_grants.get().cloned() {
-            let (sid, why) = (t.service.clone(), format!("named service {} by its id as it went to another owner ({})", t.service, t.id));
-            let n = tokio::task::spawn_blocking(move || g.revoke_naming(&sid, &why)).await.map_err(|e| Error::Internal(e.to_string()))?.map_err(|e| Error::Internal(format!("revoking the tokens that name it: {e}")))?;
-            if n > 0 {
-                tracing::warn!(service, transfer = %t.id, revoked = n, "apps: tokens naming a transferred service by its id were made as it was accepted: revoked");
+        if !t.revoked {
+            if let Some(g) = self.service_grants.get().cloned() {
+                let (sid, why) = (t.service.clone(), format!("named service {} by its id as it went to another owner ({})", t.service, t.id));
+                let n = tokio::task::spawn_blocking(move || g.revoke_naming(&sid, &why)).await.map_err(|e| Error::Internal(e.to_string()))?.map_err(|e| Error::Internal(format!("revoking the tokens that name it: {e}")))?;
+                if n > 0 {
+                    tracing::warn!(service, transfer = %t.id, revoked = n, "apps: tokens naming a transferred service by its id were made as it was accepted: revoked");
+                }
             }
+            let id = t.id.clone();
+            self.db(move |s| s.transfer_revoked(&id)).await?;
         }
         // Its card, unless its new owner has moved it on since.
         let sid = t.service.clone();
@@ -424,14 +427,82 @@ impl Apps {
         Ok(())
     }
 
-    /// A service this node owns now, or an environment of it about to be resumed: its accepted
-    /// transfers whose after-steps a crash left (the write was in, the answer never went) are
-    /// finished first ([`Apps::resume_service`], [`Apps::set_env_paused`]), so nothing that ran
-    /// with its old project's secrets is kept or started again.
+    /// The stop step of an accepted transfer: nobody who followed the service still does (log
+    /// follows of every kind, its change events, shells, tunnels: opened by its old owner's
+    /// people, they'd read what its new owner's instances print and who visits them); nothing
+    /// queued builds or goes live behind it; nothing that ran keeps running, with the old
+    /// project's secrets it held. An error (a deploy that wouldn't cancel, an instance the
+    /// runtime still lists) leaves it not stopped, for the next try.
+    async fn stop_transferred(self: &Arc<Self>, service: &str) -> Result<()> {
+        self.end_streams_of(service);
+        // What this node remembers of each environment is what the write left: paused, before
+        // anything is stopped, so a request in between wakes nothing.
+        let sid = service.to_string();
+        let envs = self.db(move |s| s.environments(&sid)).await?;
+        for e in &envs {
+            if let Some(l) = self.lives.lock().get(&crate::env_key(service, &e.name)).cloned() {
+                l.set_paused(e.paused);
+            }
+        }
+        let sid = service.to_string();
+        for d in self.db(move |s| s.pending_deployments(&sid)).await? {
+            // One that finished in between is a 409: the read below says whether any is left.
+            if let Err(e) = self.cancel(service, &d.environment, &d.id).await {
+                tracing::warn!(service, deployment = %d.id, error = %e, "apps: a transferred service's deploy didn't cancel");
+            }
+        }
+        let sid = service.to_string();
+        let left = self.db(move |s| s.pending_deployments(&sid)).await?;
+        if !left.is_empty() {
+            return Err(Error::Unavailable(format!("{} of its deploys didn't cancel; try again in a moment", left.len())));
+        }
+        for e in &envs {
+            let runs: Vec<String> = self.running_runs.lock().iter().filter(|(_, (s, en))| s == service && *en == e.name).map(|(id, _)| id.clone()).collect();
+            for id in runs {
+                if let Some(c) = self.cancels.lock().get(&id) {
+                    c.cancel();
+                }
+            }
+            self.teardown_live(service, &e.name).await;
+            self.live(service, &e.name).set_paused(e.paused);
+            self.set_access_cache(service, &e.name, None);
+        }
+        // Whatever the runtime still has of it goes, and is seen gone: a removal that failed
+        // (it says nothing) never counts as stopped.
+        let mut left = self.deps.runtime.list(Some(service)).await;
+        for round in 0..5 {
+            if left.is_empty() {
+                break;
+            }
+            if round > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            for name in &left {
+                self.deps.runtime.remove(name).await;
+            }
+            left = self.deps.runtime.list(Some(service)).await;
+        }
+        if !left.is_empty() {
+            return Err(Error::Unavailable(format!("{} of what ran before it moved couldn't be removed; try again in a moment", plural(left.len(), "instance"))));
+        }
+        Ok(())
+    }
+
+    /// A service this node owns now: its accepted transfers whose after-steps a crash left (the
+    /// write was in, the answer never went) are finished first ([`Apps::resume_service`]), so
+    /// nothing that ran with its old project's secrets is kept or started again.
     pub(crate) async fn settle_transfers(self: &Arc<Self>, service: &str) {
+        let lock = self.transfer_lock(service);
+        let _one = lock.lock().await;
+        self.settle_transfers_locked(service).await;
+    }
+
+    /// [`Apps::settle_transfers`], for a caller that holds the service's [`Apps::transfer_lock`]
+    /// (an environment about to be resumed, [`Apps::pause_env`]).
+    pub(crate) async fn settle_transfers_locked(self: &Arc<Self>, service: &str) {
         let sid = service.to_string();
         for t in self.db(move |s| s.unsettled_transfers(&sid)).await.unwrap_or_default() {
-            if let Err(e) = self.settle_transfer(&t).await {
+            if let Err(e) = self.settle_locked(&t.id).await {
                 tracing::warn!(service, transfer = %t.id, error = %e, "apps: an accepted transfer's after-steps didn't finish: tried again when it's accepted again or resumed");
             }
         }

@@ -1124,6 +1124,23 @@ impl Store {
         })?)
     }
 
+    /// Live tokens and connections (not workloads), newest first, with a rule (or a rule allowed
+    /// for a while) for `product` or `*` that names `name` itself, as a resource's id or a
+    /// project's: never the ones that name every resource. The same indexed read as
+    /// [`Store::naming`], and a superset as it is.
+    pub fn naming_only(&self, product: &str, name: &str) -> Result<Vec<Grant>> {
+        Ok(self.db.read(|c| {
+            c.query(
+                &format!(
+                    "SELECT {GRANT_COLUMNS} FROM {GRANT_FROM} WHERE g.id IN (SELECT grant_id FROM grant_names WHERE product IN (?, '*') AND name = ?) \
+                     AND g.kind <> 'workload' AND g.revoked_at IS NULL ORDER BY g.created_at DESC, g.id"
+                ),
+                params![product, name],
+                grant_row,
+            )
+        })?)
+    }
+
     /// A setting (JSON), by key: `notify` (where approvals are posted).
     pub fn setting(&self, key: &str) -> Result<Option<Value>> {
         let v: Option<String> = self.db.read(|c| c.query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0)).optional())?;

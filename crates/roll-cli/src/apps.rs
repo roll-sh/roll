@@ -3568,8 +3568,9 @@ pub enum TransferCmd {
     },
     /// Accept a transfer offered to one of your projects: the service moves there stopped (every
     /// environment paused until you resume it, when it gets this project's secrets); what it had
-    /// of its old owner's (links, roll:// references, logins, hooks, tokens) is dropped, and its
-    /// custom domains wait for their new TXT records.
+    /// of its old owner's (links, roll:// references, logins, hooks, tokens) is dropped, a Git
+    /// repository's branch is no longer followed, and its custom domains wait for their new TXT
+    /// records.
     Accept { id: String },
     /// Cancel a transfer you offered, or decline one offered to you.
     Cancel { id: String },
@@ -3605,7 +3606,7 @@ async fn transfer(api: &Api, json_out: bool, cmd: TransferCmd) -> anyhow::Result
                 let src = &v["source"];
                 match src["kind"].as_str() {
                     Some("image") => println!("  it deploys the image {}", s(&src["image"])),
-                    Some("git") => println!("  it deploys the Git repository {}", s(&src["url"])),
+                    Some("git") => println!("  it deploys the Git repository {}, following no branch: nothing pushed there deploys until you give an environment one (roll apps env -e <env> --branch <name>)", s(&src["url"])),
                     _ => println!("  it deploys what you upload (roll up)"),
                 }
                 let paused: Vec<String> = v["paused"].as_array().into_iter().flatten().map(s).collect();

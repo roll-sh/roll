@@ -2539,7 +2539,8 @@ secrets), a private network and running sandboxes (on the old project's network)
 the target project to a service of its name. Its environments' project secrets are named next: they
 become the target project's of those names (or none), so the move goes ahead only with `{"secrets":
 "switch"}`. Then, in one write (links checked again there), an incident its checks opened ends on
-the old project's status page, what it used so far stays the old project's month (as when a service
+the old project's status page, its open alerts close there (their waiting escalations dropped: what's
+still wrong opens again in the new project), what it used so far stays the old project's month (as when a service
 is deleted, so moving never brings a spend down), it joins the new one, and its previews' hostnames
 move to the target's preview domain (a label taken there is a 409); its canvas card and its home go
 with it. Every live environment then redeploys its live deployment onto the new project's network
@@ -2568,11 +2569,16 @@ what it would get from the project; no MCP tool: taking a service in is a person
 gate reads the target project from the transfer, so a rule on the service, its old owner's, never
 reaches the accept. Accepting checks both sides again (what holds it on its old owner's side is
 only counted there, and tokens that name it by id too), then one write claims the transfer, pending
-to accepted, so it happens once, and in that same write:
+to accepted, so it happens once. That write checks what holds it once more (routes either way, a
+private network, sandboxes, preview environments: one made since they were read is a 409, and
+nothing moved), and in that same write:
 
 - **It moves**, as a move does: `services.project` is the new project, which is what rolld's gate
   reads for every apps route (never a canvas card), so its old project's tokens and members lose it
-  as its new one's gain it. An incident its checks opened ends on the old project's status page.
+  as its new one's gain it. An incident its checks opened ends on the old project's status page,
+  and its open alerts close (their waiting escalations dropped, and the ones a silence held back):
+  an alert is its project's to acknowledge and escalate, so what's still wrong opens again in the
+  new one.
 - **It lands stopped.** Every environment is paused, and nothing of a pause schedule resumes it.
   Its code is someone else's: none of it runs with the new project's secrets, on its network or on
   its bill until its new owner resumes an environment (`roll apps env -e production --resume`,
@@ -2583,7 +2589,13 @@ to accepted, so it happens once, and in that same write:
   references, logins (Git, registry, roll's GitHub App), deploy hooks, the image tag it followed
   (`follow_tag`) and the repository tags it deployed, and a roll code repo as its source (it's an
   upload service until it's given one). A Git URL or an image stays its source, and the answer's
-  `source` says which.
+  `source` says which. A Git URL's branch is no longer followed (`dropped` names it): the
+  repository is still its old owner's to push to, so no commit there is built and put live until
+  its new owner gives an environment a branch (`roll apps env -e production --branch main`).
+- **What its old owner removed stays removed.** The variables each deployment went live with
+  (what a rollback restores) and a view's own values go: a rollback after a transfer runs the old
+  image with the variables as they are now, as `keep_variables` does, and never brings back a
+  value its old owner took out before offering it.
 - **Every credential its old owner knows goes or is made anew**: protection bypass tokens, each
   private environment's access token, password, callers, sign-in provider and webhook URLs (the
   environment stays private, with no way in until it's given new ones), visitors' sessions,
@@ -2593,14 +2605,23 @@ to accepted, so it happens once, and in that same write:
   so a CNAME proves nothing here: each is active again only once its new token's TXT record
   (`_roll-challenge.<host>`) is in DNS, put there by whoever holds the name.
 
-Then, before it answers, what follows the write: the instances that ran before the accept are
-stopped and removed, with the old project's secrets they held; a token made to name it by id after
-the accept looked is revoked; its card and home go to the new project's canvas. Each step can run
-again, and the transfer is settled only once all are done: an accept that failed part-way answers
-an error, and accepting again finishes and answers what the first would have. The service's owner
-node finishes it too when it resumes the service after a crash, and resuming an environment
-finishes it first (a 503 while what ran before still isn't stopped). What ran before is stopped
-once: what its new owner starts later isn't touched by a later finish.
+Then, before it answers, what follows the write: every stream of the service that was open ends
+(log follows of its output, its requests, builds, jobs and runs, its change events, shells and
+tunnels: opened by its old owner's people, they'd go on reading what it prints and who visits it;
+none opens while the accept is being finished or for 30 seconds after it, a 503, so a request let
+through as its old owner's just before the write opens nothing after);
+queued and running deploys are cancelled; the instances that ran before the accept are stopped and
+removed, with the old project's secrets they held, and the runtime is read again to see them gone;
+a token made to name it by id after the accept looked is revoked; its card and home go to the new
+project's canvas; its lines go to the new project's log drains at once. Each step can run again,
+one try at a time for a service, and the transfer is settled only once all are done: an accept
+that failed part-way answers an error, and accepting again finishes and answers what the first
+would have (once it's settled, accepting again is a 409, as for any transfer that isn't pending).
+The service's owner node finishes it too when it resumes the service after a crash, and resuming
+an environment finishes it first: a 503 until every step is done, so nothing starts while a token
+that named it is still live or its card is still the old project's. What ran before is stopped
+once and those tokens are revoked once: what its new owner starts, and a token they make for it,
+isn't touched by a later finish.
 
 The answer names nothing of the old owner's: `dropped` counts its links and names what was the
 service's own, `left_out` names the `roll://` variables (the service's own names) and counts the

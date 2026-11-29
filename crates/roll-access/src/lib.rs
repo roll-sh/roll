@@ -801,12 +801,14 @@ impl Access {
     /// id (rules an approval allowed for a while too). A rule on an id matches the resource in
     /// whatever project it's in (`roll_auth::scope`), so such a grant follows it when it goes to
     /// another owner: a product asks before one does (apps' transfers). Decoys allow nothing,
-    /// and workload grants last minutes on an identity's rule: neither counts. Blocking.
+    /// and workload grants last minutes on an identity's rule: neither counts. One indexed read
+    /// of the unrevoked grants whose rules name `id` at all ([`store::Store::naming_only`]: a
+    /// superset, a project of that name among them), judged here. Blocking.
     pub fn naming(&self, product: &str, id: &str) -> Result<Vec<store::Grant>> {
         use roll_auth::scope::{Resources, Rule, Selector};
         let now = code_sql::now_ms();
         let names = |r: &Rule| (r.product == product || r.product == "*") && matches!(&r.resources, Resources::Some(some) if some.iter().any(|s| matches!(s, Selector::Id { id: named, .. } if named == id)));
-        Ok(self.store.list()?.into_iter().filter(|g| g.live(now) && !g.decoy && (g.rules.0.iter().any(names) || g.temporary.iter().any(|t| t.until > now && names(&t.rule)))).collect())
+        Ok(self.store.naming_only(product, id)?.into_iter().filter(|g| g.live(now) && !g.decoy && (g.rules.0.iter().any(names) || g.temporary.iter().any(|t| t.until > now && names(&t.rule)))).collect())
     }
 
     /// Revoke each of them ([`Access::naming`]), with why and an audit row each: the resource

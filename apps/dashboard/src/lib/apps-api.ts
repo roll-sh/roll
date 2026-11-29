@@ -325,7 +325,8 @@ export interface Transfer {
 
 /** What accepting a transfer did. Nothing of the old owner's is named: `dropped` and `left_out`
  *  count their links and secrets; `domains` wait for their new TXT records; every environment
- *  in `paused` stays stopped until it's resumed; `source` is what it deploys from now. */
+ *  in `paused` stays stopped until it's resumed (a 503 until the accept has finished); `source`
+ *  is what it deploys from now (a Git URL's branch is no longer followed: `dropped` says so). */
 export interface TransferAccepted {
   id: string;
   project: string;
