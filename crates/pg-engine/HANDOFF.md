@@ -17410,6 +17410,30 @@ found two faults of the first form, both where another source comes to a key too
 its entries are being put in (the rows were pushed before the limit moved): the rows past the last entry are
 now taken back (`undo_past`), and that entry's own row too when no version of it was taken yet.
 
+Rebased onto `6571fba84` (agent 355's full-disk rule in `storage/`: no conflict) as **cand/a352-2** (`6bb1f076f`,
+this section `92efa58e4`): the same quick-check with `disk_full` added, all green on `92efa58e4`: 29 test
+binaries, clippy 16 warnings, none new in a changed file, tests 452 passed in 25 binaries, crash seeds 1-3 x 2
+rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_point`, checked 452 passed, regress
+51,148 / 51,150 (0 newly differing), isolation 1,647 / 1,648, pg_dump 14,609 passed. (cand/a352 is the same two
+commits on `23080970a`.)
+
+**The shipped build** (agent 347's rule, HANDOFF "Reproducible PGO training": each arm trained once,
+`tools/dist-pgo.sh --profile-only`, the base `23080970a` and the change `3a82ecf54`; both arms built from the two
+profiles merged; staleness 0.00% in both; BENCH has the table). `tools/pgo-layout.py diff`: 15 of the 300 hottest
+functions differ, 2.09% of the counts, every one storage's: the scan's (`Scan::fill_batch_rows` 32.2k -> 22.1k
+bytes, `Scan::position` 31.1k -> 27.0k, `Cursor::fill` 11.2k -> 11.5k, `Cursor::head`, `SstReader::find_block`
+the same 1,124 bytes: their symbols are renamed by the impl blocks' new order, so the diff lists each as gone and
+new) and the point reader's by 32-64 bytes (`first_raw`, `file_first`, `file_get`, `get_sorted_snap`). At the
+server (`l0probe.sh` with a point select cell, lane B at 6.4-6.6 foreign cores: instructions only; two pairs,
+both orders, base -> new): the 1,000-row read with none newer -0.62 / -0.66%, with 30 in an L0 file -1.62 /
+-1.61%, with as many again in the memtable -2.92 / -2.92%; the 100-row read -0.45 / -0.31%, -0.96 / -1.10%,
+-2.32 / -2.16%; the point select +0.23 / +0.06% and +0.24 / -0.96% (level: its cells move that much with the
+memtable's state). A newer version there: in an L0 file 1,950 / 1,917 -> 1,377 / 1,378 instructions, in the
+memtable 2,188 / 2,180 -> 1,403 / 1,384, where a row of the read is 1,603 all told. TPC-H SF 0.1's 22 (lane C,
+two alternating passes): 12.4918 / 12.4928 G -> 12.4814 / 12.4829 G (-0.08%), hashes equal. So the shipped build
+gains more than the plain one (why was not looked into). One pair more is not counted: in one arm the load ended
+a compaction short (three L0 files under the first reads), which the harness now loads again for.
+
 **Tried and dropped** (in the branch's history on `wip/a352`; `~/.cache/a352/patches/`): the stop's place from
 the restart words inside the stop instance (`stop-lim.patch`), the stop's entry index found before the run
 (`stop-index.patch`), both above.
@@ -17421,6 +17445,102 @@ values moved, the buffer read on at once. (3) A deletion among the newer sources
 merge (`undo`): a bulk DELETE's tombstones over L1 go the old way, a row each (agents 348 / 351 have that
 path). (4) What each further L0 file costs a read that finds nothing of its range in it: ~3.5k a file a read
 in process (its cursor, block and seek).
+
+### Round 23, second part: the L0 merge lands (on the read path's candidate)
+
+**What changed**: agent 305's L0 merge (`~/.cache/a305/patches/l0-merge-3f0f6d320.patch`, as agents 306 / 313 / 322
+gated it four times; the code unchanged). `Store::merge_l0`: one file before the L0 trigger, L0's files are merged
+into one L0 file instead of into L1 when they are all flushed memtables' (no ingested commit, no linked run), no range
+deletion is pending, L0 is under half a target file and the L1 files it would be merged with hold more than
+`L0_MERGE_RATIO` (2) times its bytes; a key's versions newest first, the first at or before the gc horizon kept (a
+deletion too: it hides what L1 holds), the older ones dropped. `StoreOptions::l0_merge` (on by default; tests of the
+compaction policy switch it off). `Store::l1_inputs` is `compact_within`'s choice of L1 inputs, shared.
+
+One change to the patch, for agent 355's full-disk contract ("The full disk at every write"): the merge changes a
+copy of the manifest and adopts it once the file's write succeeded, as 355's flush and compaction do (it changed
+the store's manifest first: a manifest write that failed would have left it naming the merged file and not the
+inputs the view still reads); a file that could not be opened, or whose manifest was for certain not written, goes
+again; a writer that fails takes its file along (355's `Unfinished`). Test
+`crash_random::power_cut_after_a_full_disk_in_an_l0_merge` (`--features powerloss`): each operation of a merge
+that takes space refused in turn, that one alone (the merge then run again) or from it on with the process dead
+after the step; the merge fails with 53100 alone, L0 and L1 are as before (every key read, no unfinished file, no
+table file the manifest doesn't name), the next merge succeeds, and after the power cut the store opens, reads the
+same and compacts.
+
+**Why it passes now.** Every earlier gate failed on the range reads across the TPC-B write cycle (+1.2 to +3.2% a
+100-row or 1,000-row read: the merged file keeps the big table's newer versions in L0 about three flushes longer).
+With cand/a352 a newer version costs a server read 1.2-1.5k instructions (2.0k before), and what a read pays per
+*source* in its range (each fetch's seek, its block, the positions handed back: by the profile about a third of
+the ~30k an L0 file adds to a 1,000-row read here, an estimate) weighs more beside it. The merge trades sources
+for versions: by the cycle's samples its one merged file with three flushes' versions adds 38-46k to the read, what
+1.3-1.5 separate files add (21-30k for one, 53-63k for two), where the compactions' way has the read over three
+files a quarter of the time (+88-97k).
+
+**The gate** (plain dist; one binary, **m7** = cand/a352 + the merge + a switch read from the environment,
+`A352_NO_MERGE`, which is not in the candidate; BENCH has the tables):
+
+- Reads across the write cycle (313's `cycle.sh`: 34 rounds of 7,040 TPC-B-like transactions at 32 clients, each
+  read for 2 s after each round, the whole cgroup's user instructions a read; lane A at 5.6-5.7 foreign cores; two
+  pairs, both orders; merge off -> on): the 100-row read 322,144 -> 321,831 (-0.10%) and 324,337 -> 320,947
+  (-1.05%); the 1,000-row read 2,152,725 -> 2,143,122 (-0.45%) and 2,149,951 -> 2,151,923 (+0.09%); select-only
+  39,170 -> 36,071 (-7.9%) and 38,773 -> 37,328 (-3.7%). Within +0.2% in both pairs (rounds 15-19: +1.5 / +1.6%,
+  +0.5..+1.5%, +2.6 / +3.2%, +2.9 / +4.3%). Select-only's totals hold one 2 s sample that a compaction ran in
+  (112-130k a read) in each merge-off run; without those samples it reads -2.6% and +2.1% (a memtable flush in a
+  sample moves it 5-8%): not resolved to 0.2% by this harness, never worse in the totals, as in every round before.
+  Events: 7 flushes and 3 compactions without the merge, 6-7 flushes, one merge and 2 compactions with it.
+- The write side (333's `split.sh`: 160,000 TPC-B-like transactions warmed, then the window counted under
+  `enable_seqscan=off`, 8 clients, by thread class; lane A at 2.2-3.3 foreign cores on the server's CPUs), merge
+  off -> on. **Over 480,000 transactions** (337's window): 343.1k -> 336.8k (-1.8%) and 351.9k -> 335.0k (-4.8%)
+  user instructions a transaction; the flush thread 44.7k -> 36.4k and 48.4k -> 35.9k (-18%, -26%: two compactions
+  of pgbench_accounts in the window -> one); the connection threads 286.6k -> 286.7k and 289.8k -> 287.8k (level);
+  bytes written 8,122 -> 8,084 and 8,362 -> 8,070 a transaction; peak anon+shmem 627 / 715 -> 607 / 715 MB. **By
+  333's 160,000-transaction window**: 350.4k -> 298.5k and 352.7k -> 319.5k (-14.8%, -9.4%), the flush thread
+  63.4k -> 14.2k and 62.4k -> 20.1k: the window holds one compaction without the merge and none with it, so it
+  overstates the gain, as 337 said of short windows; the 480,000 window is the one to quote.
+- TPC-H SF 0.1 (two alternating passes against cand/a352's build): the 22 13.7496 / 13.7499 G against 13.7496 /
+  13.7502 G, hashes equal; no L0 merge runs in it (the load's files are ingested commits: 0 "merged L0" lines, 16
+  compactions in both).
+
+The gain is smaller than round 18's -9.9% because the flush thread is: 100k a transaction then, 45-48k since the
+32 MB memtable (333) and the compact estimate records (337). What the merge takes now is every third compaction of
+the big table: 6 flushes to a compaction instead of 4 (3 flushes, the merge, 3 more).
+
+**Checks** (cand/a352-3: `8c382f39d` on cand/a352-2). `tools/quick-check.sh` with `QC_CHECKED=1` and
+`QC_TESTS="crash_bulk storage_linked_gc crash_ctids big_tables parallel_scan heap_order_scan pk_clustered
+stored_filters disk_full"` on `8c382f39d` (on `6571fba84`, after the last rebase): 30 test binaries, clippy 16
+warnings, none new in a changed file, tests 458 passed in 26 binaries (`l0_merges_read_as_compactions`,
+`disk_full`, `crash_random` among them), crash seeds 1-3 x 2 rounds, `power_cut_at_every_point` and
+`power_cut_after_a_full_disk_at_every_point`, checked 458 passed, regress 51,148 / 51,150 (0 newly differing),
+isolation 1,647 / 1,648, pg_dump 14,609 passed. `power_cut_after_a_full_disk_in_an_l0_merge` with quick-check's
+power cut binary: ok (a merge takes space in 6 operations: 12 runs with one refused, 1.1 s); quick-check doesn't
+name it, the train's powerloss stage runs the binary's tests. `tools/crash-binary.py` seeds 1-3 and `--power
+drop` seed 1 against m7 (the merge as 305 wrote it, before the manifest copy, with the measuring switch): ok.
+
+**Not done.** The shipped build's pair for the merge itself (it changes the flush thread's code alone: no function
+of a read path or a commit; the read path's pair is above). 32 clients (322's -9.9% was there): not measured
+again. The measured binary is the patch as 305 wrote it plus the measuring switch (a `OnceLock` read in
+`merge_l0`, once a merge); the candidate has no switch and the manifest copy, which changes what a failed
+manifest write leaves, nothing a run without one does. No plain dist build of the candidate's exact code was
+made, and the full-disk test was not run against the merge before the manifest copy (by reading, it fails there
+on the merged file left unnamed).
+
+**Agent 351's table rewrite** (`cand/a351-2`, HANDOFF "Bulk writes, round 31": a bulk DELETE's scan writes the
+rows it leaves; `Store::install_rewrites` puts them in the place of the base files and the commit's deletion runs
+when all of them are still the view's): read, no objection. The two meet in `maybe_compact` (351's install comes
+first there, then this merge, then the compaction) and in `StoreOptions` (a field each): whoever lands second has
+a textual merge to make, nothing else. A merge can't take a rewrite's files from under it: it leaves L0 alone while
+any linked run is in L0 (`commit_ts`: the rewrite's deletion runs are such), and the install checks its files by
+id and gives the rewrite up otherwise, as after a compaction. One thing for 351: `compaction_due` (what keeps a
+rewrite from starting when a compaction is about to take its base files) should count this merge's trigger too
+(L0 one file under `l0_compaction_trigger`, all of them flushed memtables' files, `merge_l0`'s conditions): a
+rewrite started then is written and then given up at its install.
+
+**Left.** (1) The merge's own knobs were never tuned for the 32 MB memtable: it merges once between compactions
+(the merged file is then over half a target file); a second merge, or a bigger bound, would take the big table to
+one compaction in nine or more flushes; the reads may allow it now (the merged file's 38-46k is ~0.7-0.85k a
+version if it holds the ~55 a 1,000-row range that three flushes bring, an estimate), to be gated the same way. (2) With the per-source cost the larger part of what an L0 file costs a range read (the per-fetch setting
+up, "Left" above), fewer and denser L0 files are the direction for reads too. (3) zstd -1 for L1 rewrites and the
+block cache's copy lost at each compaction (341's list) stand as they were.
 
 ## Short write transactions, round 22: the estimate's change records were never restored (agent 341)
 

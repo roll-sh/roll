@@ -761,7 +761,7 @@ fn lookups_below_a_hash_join(s: &mut Session) {
 /// (given up a chunk); a filter that can't fail (the key looked up before it runs).
 const IOS_AHEAD_QUERIES: &[&str] = &[
     "SELECT c.k, d.name FROM big2 c JOIN dsel d ON d.k = c.k",
-    "SELECT c.k, d.name FROM big2 c JOIN dsel d ON d.k = c.k WHERE c.k NOT IN (SELECT k FROM dall WHERE k % 5 = 0) AND c.k IS NOT NULL",
+    "SELECT c.k, d.name FROM big2 c JOIN dsel d ON d.k = c.k WHERE c.k NOT IN (SELECT k FROM dall WHERE k % 5 = 0)",
     "SELECT c.k, d.name FROM big2 c JOIN dsel d ON d.k = c.k WHERE c.k % 7 <> 3 AND c.k NOT IN (SELECT k FROM dall WHERE k % 5 = 0)",
     "SELECT c.k, d.k FROM big2 c JOIN dall d ON d.k = c.k WHERE c.k < 9000",
 ];

@@ -8,16 +8,19 @@
 //! last level is the only source. `EntryWalk` reads such a range where it lies: a seek in
 //! the block the range before ended in, then the block's entries one after another.
 //!
-//! Only when the last level alone can hold a key of the range (`EntryWalk::range` says
-//! whether it read it): no frozen source, no L0 file, no range deletion, a memtable without
-//! a key of the range's relation, in a store that doesn't write column blocks (storage
-//! format 5 reads its blocks its own way). Every other range is the merging scan's, as
-//! before.
+//! Only when the last level alone holds the range's keys (`EntryWalk::range` says whether it
+//! read it): no source above it, a memtable, a frozen source or an L0 file, has a key of the
+//! range (`EntryWalk::above_clear`: each one's next key at or after the range's start is
+//! looked up once and kept, so ranges that follow one another ask a source nothing until
+//! they pass that key), no range deletion is pending, and the store doesn't write column
+//! blocks (storage format 5 reads its blocks its own way). Every other range is the
+//! merging scan's, as before.
 
-use super::View;
 use super::cache::CachedBlock;
+use super::{Frozen, Memtable, View};
 use super::sst::{BlockPos, key_ts, user_key};
 use crate::error::Result;
+use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -37,10 +40,41 @@ pub struct EntryWalk {
     pos: BlockPos,
     /// The user key whose newest visible version the walk has passed.
     decided: Vec<u8>,
+    /// Per source above the last level (the memtable, the frozen sources, L0's files, in that
+    /// order), keys it is known to hold no version of (`Gap`; None: not looked up yet).
+    above: Vec<Option<Gap>>,
     /// Its store writes column blocks: no range is read here.
     cols: bool,
     /// Ranges read (`RANGES`).
     ranges: u64,
+}
+
+/// Keys a source holds no version of: every user key from `from` up to `to` (None: to its
+/// end). A version written to the memtable since is past the walk's snapshot.
+struct Gap {
+    from: Vec<u8>,
+    to: Option<Vec<u8>>,
+}
+
+/// The user key of the first entry of memtable `m` at or after `start` (None: none).
+fn mem_next(m: &Memtable, start: &[u8]) -> Option<Vec<u8>> {
+    m.map.range::<[u8], _>((Bound::Included(start), Bound::Unbounded)).next().map(|e| user_key(e.key()).to_vec())
+}
+
+/// The user key of the first entry of file `f` at or after `start` (None: none).
+fn file_next(f: &super::sst::SstReader, start: &[u8]) -> Result<Option<Vec<u8>>> {
+    if f.meta.last_key.as_slice() < start {
+        return Ok(None);
+    }
+    let mut pos = BlockPos::default();
+    for i in f.find_block(start)..f.block_count() {
+        let b = f.block(i)?;
+        b.seek(start, &mut pos);
+        if pos.index() < b.len() {
+            return Ok(Some(user_key(pos.key()).to_vec()));
+        }
+    }
+    Ok(None)
 }
 
 impl Drop for EntryWalk {
@@ -55,20 +89,54 @@ impl super::Store {
     /// A reader of key ranges from the last level at snapshot `ts` (made after the
     /// snapshot's commits are visible, as `point_reader`).
     pub fn entry_walk(&self, ts: u64) -> EntryWalk {
-        EntryWalk { view: self.view(), ts, file: 0, idx: 0, block: None, pos: BlockPos::default(), decided: Vec::new(), cols: self.opts.colblocks, ranges: 0 }
+        let view = self.view();
+        let above = (0..1 + view.imm.len() + view.l0.len()).map(|_| None).collect();
+        EntryWalk { view, ts, file: 0, idx: 0, block: None, pos: BlockPos::default(), decided: Vec::new(), above, cols: self.opts.colblocks, ranges: 0 }
     }
 }
 
 impl EntryWalk {
+    /// Whether no source above the last level holds a version of a key in [start, end): each
+    /// source's first key at or after `start` is at or past `end` (kept as the source's `Gap`
+    /// for the ranges after this one; user keys are prefix-free, so every key of the range
+    /// sorts between the two). A key there, a version the snapshot doesn't see too: false.
+    fn above_clear(&mut self, start: &[u8], end: &[u8]) -> Result<bool> {
+        let view = &*self.view;
+        for (i, gap) in self.above.iter_mut().enumerate() {
+            if let Some(g) = gap
+                && g.from.as_slice() <= start
+                && g.to.as_deref().is_none_or(|t| end <= t)
+            {
+                continue;
+            }
+            let next = match i.checked_sub(1) {
+                None if view.mem.is_empty() || !view.mem.may_hold_range(start, end) => continue,
+                None => mem_next(&view.mem, start),
+                Some(j) => match (view.imm.get(j), j.checked_sub(view.imm.len()).and_then(|k| view.l0.get(k))) {
+                    (Some(Frozen::Mem(m)), _) if m.is_empty() || !m.may_hold_range(start, end) => continue,
+                    (Some(Frozen::Mem(m)), _) => mem_next(m, start),
+                    (Some(Frozen::Sst(f)), _) | (None, Some(f)) => file_next(f, start)?,
+                    (None, None) => continue,
+                },
+            };
+            if next.as_deref().is_some_and(|k| k < end) {
+                return Ok(false);
+            }
+            *gap = Some(Gap { from: start.to_vec(), to: next });
+        }
+        Ok(true)
+    }
+
     /// The values of the rows visible at the snapshot with a user key in [start, end)
     /// (`end` not empty), in key order, each lent to `f` until it says false (enough): what
-    /// `Scan::next_value` of `Store::scan` of the range gives. Ok(false): not read here (the
-    /// last level isn't the range's only source), `f` not called.
+    /// `Scan::next_value` of `Store::scan` of the range gives. Ok(false): not read here (a
+    /// source above the last level has a key of the range, or a range deletion is pending),
+    /// `f` not called.
     pub fn range(&mut self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8]) -> bool) -> Result<bool> {
-        let view = &*self.view;
-        if self.cols || !view.imm.is_empty() || !view.l0.is_empty() || !view.rdels.is_empty() || end.is_empty() || (!view.mem.is_empty() && view.mem.may_hold_range(start, end)) {
+        if self.cols || !self.view.rdels.is_empty() || end.is_empty() || !self.above_clear(start, end)? {
             return Ok(false);
         }
+        let view = &*self.view;
         let l1 = &view.l1;
         // The first entry at or after `start`: in the block held when `start` falls in it past
         // its first entry (at the first, the block before could hold the range's start).
@@ -227,9 +295,27 @@ mod tests {
             .unwrap());
             assert_eq!(one, scanned(k, store.visible_ts())[..1.min((k % 7) as usize)], "key {k}");
         }
-        // A write to the relation since: the memtable may hold a key of the range.
-        store.commit(vec![(entry(40, 9), Some(Bytes::from_static(b"added")))], |_| Ok(())).unwrap();
-        assert_eq!(walked(&mut store.entry_walk(store.visible_ts()), 40), None);
-        assert_eq!(scanned(40, store.visible_ts()).len(), 6);
+        // Writes to the relation since, in the memtable and then in an L0 file: a range one of
+        // them has a key of is the merging scan's, the others are still read here.
+        store.commit(vec![(entry(40, 9), Some(Bytes::from_static(b"added"))), (entry(120, 0), None)], |_| Ok(())).unwrap();
+        for flushed in [false, true] {
+            if flushed {
+                store.flush_memtables().unwrap();
+            }
+            let ts = store.visible_ts();
+            let mut w = store.entry_walk(ts);
+            for k in [38, 39, 40, 41, 42, 119, 120, 121, 5, 299, 40] {
+                match walked(&mut w, k) {
+                    Some(got) => assert_eq!(got, scanned(k, ts), "key {k}, flushed {flushed}"),
+                    None => assert!(k == 40 || k == 120, "key {k}, flushed {flushed}: not read"),
+                }
+            }
+            assert_eq!(walked(&mut w, 40), None, "flushed {flushed}");
+            assert_eq!(walked(&mut w, 120), None, "flushed {flushed}");
+            assert_eq!(scanned(40, ts).len(), 6);
+        }
+        // (A snapshot before the writes doesn't see them: their keys' ranges are still left
+        // to the scan, which passes the newer versions.)
+        assert_eq!(walked(&mut store.entry_walk(old), 40), None);
     }
 }
