@@ -269,23 +269,24 @@ impl Ddl<'_, '_> {
                     // not a copy of each row's key and value.)
                     let mut scan = self.ctx.txn.borrow().scan(&ranges[i].0, &ranges[j - 1].1);
                     let mut batch = crate::storage::batch::RowBatch::default();
+                    let (mut lz, cols) = (crate::storage::batch::LazyRows::default(), scan.has_cols());
                     loop {
                         if batch.pos() >= batch.len() {
                             batch.clear();
-                            scan.fill_batch(&mut batch, 256)?;
+                            fill_sample(&mut scan, &mut batch, &mut lz, cols)?;
                             if batch.is_empty() {
                                 break;
                             }
                         }
                         let row = batch.pos();
                         batch.advance();
-                        let (k, bytes) = batch.get(row);
+                        let k = batch.key(row);
                         while k >= ranges[at].1.as_slice() {
                             at += 1;
                             page()?;
                         }
                         seen += 1;
-                        offer(&mut || Err(bytes.to_vec()));
+                        offer(&mut || Err(stored_row(&batch, &lz, row)));
                     }
                     // (The run's last pages without rows.)
                     for _ in at + 1..j {
@@ -300,18 +301,18 @@ impl Ddl<'_, '_> {
                 // copy of each row's key and value.)
                 let mut scan = self.ctx.txn.borrow().scan(&start, &end);
                 let mut batch = crate::storage::batch::RowBatch::default();
+                let (mut lz, cols) = (crate::storage::batch::LazyRows::default(), scan.has_cols());
                 let mut i = 0usize;
                 loop {
                     if batch.pos() >= batch.len() {
                         batch.clear();
-                        scan.fill_batch(&mut batch, 256)?;
+                        fill_sample(&mut scan, &mut batch, &mut lz, cols)?;
                         if batch.is_empty() {
                             break;
                         }
                     }
                     let at = batch.pos();
                     batch.advance();
-                    let (_, bytes) = batch.get(at);
                     i += 1;
                     let i = i - 1;
                     self.ctx.check()?;
@@ -330,7 +331,7 @@ impl Ddl<'_, '_> {
                         progress.set(2, blocks_done);
                         self.vacuum_delay_point(1)?;
                     }
-                    offer(&mut || Err(bytes.to_vec()));
+                    offer(&mut || Err(stored_row(&batch, &lz, at)));
                 }
             }
             sampled = chosen.is_some();
@@ -1098,6 +1099,31 @@ fn splitmix(seed: u64) -> impl FnMut() -> u64 {
 /// Sampling pages, not rows, matters for a column clustered by page (TPC-H's l_orderkey:
 /// an order's lines share a page): the rows sampled from one page repeat its values, and
 /// n_distinct comes out as low as Postgres's does.
+/// ANALYZE's next batch of the table's rows: a scan with column blocks among its sources
+/// (storage format 5) leaves their rows unmade (`lz`), since only those the sample takes are
+/// read (`stored_row`); any other fills as a scan does.
+fn fill_sample(scan: &mut crate::txn::TxnScan, batch: &mut crate::storage::batch::RowBatch, lz: &mut crate::storage::batch::LazyRows, cols: bool) -> Result<()> {
+    match cols {
+        true => {
+            lz.clear();
+            scan.fill_batch_lazy(batch, lz, 256)
+        }
+        false => scan.fill_batch(batch, 256),
+    }
+}
+
+/// Row `i` of `batch` as stored, made from its column block when `fill_sample` left it unmade.
+fn stored_row(batch: &crate::storage::batch::RowBatch, lz: &crate::storage::batch::LazyRows, i: usize) -> Vec<u8> {
+    match lz.row_of(i) {
+        Some((blk, row)) => {
+            let mut v = Vec::new();
+            blk.rows_into(&[row], None, &mut v, &mut Vec::with_capacity(1));
+            v
+        }
+        None => batch.get(i).1.to_vec(),
+    }
+}
+
 fn sampled_blocks(blocks: usize, targ: usize) -> Option<Vec<bool>> {
     if blocks <= targ {
         return None;

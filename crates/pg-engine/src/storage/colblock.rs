@@ -349,16 +349,28 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) ->
         &s.rows[r][a as usize..b as usize]
     };
     for c in 0..s.ncols {
-        let nulls: Vec<bool> = (0..n).map(|r| val(r, c)[0] == tag::NULL).collect();
-        let any_null = nulls.iter().any(|x| *x);
-        let tags: Vec<u8> = (0..n).map(|r| val(r, c)[0]).filter(|t| *t != tag::NULL).collect();
+        // (The column's tags in one pass: any NULL, the first other, all that one, all booleans.)
+        let null = |r: usize| val(r, c)[0] == tag::NULL;
+        let (mut any_null, mut first, mut same, mut bools) = (false, None, true, true);
+        for r in 0..n {
+            let t = val(r, c)[0];
+            if t == tag::NULL {
+                any_null = true;
+                continue;
+            }
+            match first {
+                None => first = Some(t),
+                Some(f) => same &= t == f,
+            }
+            bools &= matches!(t, tag::TRUE | tag::FALSE);
+        }
         let put_nulls = |pay: &mut Vec<u8>| {
             if any_null {
-                let mut bm = vec![0u8; n.div_ceil(8)];
-                for (r, x) in nulls.iter().enumerate() {
-                    bm[r / 8] |= (*x as u8) << (r % 8);
+                let at = pay.len();
+                pay.resize(at + n.div_ceil(8), 0);
+                for r in (0..n).filter(|&r| null(r)) {
+                    pay[at + r / 8] |= 1 << (r % 8);
                 }
-                pay.extend_from_slice(&bm);
             }
         };
         let raw = |dir: &mut Vec<u8>, pay: &mut Vec<u8>| {
@@ -376,12 +388,10 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) ->
                 pay.extend_from_slice(val(r, c));
             }
         };
-        let Some(&t) = tags.first() else {
+        let Some(t) = first else {
             dir.extend_from_slice(&[0, 0]);
             continue;
         };
-        let same = tags.iter().all(|x| *x == t);
-        let bools = tags.iter().all(|x| matches!(*x, tag::TRUE | tag::FALSE));
         if bools {
             dir.extend_from_slice(&[2, any_null as u8]);
             put_nulls(&mut pay);
@@ -395,8 +405,8 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) ->
         if let Some(w) = fixed_width(t) {
             dir.extend_from_slice(&[1, t, w, any_null as u8]);
             put_nulls(&mut pay);
-            for (r, &null) in nulls.iter().enumerate() {
-                match null {
+            for r in 0..n {
+                match null(r) {
                     true => pay.extend(std::iter::repeat_n(0, w as usize)),
                     false => pay.extend_from_slice(&val(r, c)[1..]),
                 }
@@ -404,7 +414,7 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) ->
             continue;
         }
         if t == tag::NUMERIC {
-            let parts: Option<Vec<(u32, i64, usize)>> = (0..n).filter(|r| !nulls[*r]).map(|r| num_parts(val(r, c))).collect();
+            let parts: Option<Vec<(u32, i64, usize)>> = (0..n).filter(|&r| !null(r)).map(|r| num_parts(val(r, c))).collect();
             if let Some(parts) = parts
                 && parts.iter().all(|p| p.0 == parts[0].0)
             {
@@ -414,8 +424,8 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) ->
                 dir.extend_from_slice(&[w, any_null as u8]);
                 put_nulls(&mut pay);
                 let mut it = parts.iter();
-                for &null in &nulls {
-                    let x = if null { 0 } else { it.next().unwrap().1 };
+                for r in 0..n {
+                    let x = if null(r) { 0 } else { it.next().unwrap().1 };
                     pay.extend_from_slice(&x.to_le_bytes()[..w as usize]);
                 }
                 continue;
@@ -424,7 +434,7 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) ->
             continue;
         }
         if matches!(t, tag::TEXT | tag::BYTEA) {
-            let bodies: Option<Vec<&[u8]>> = (0..n).map(|r| if nulls[r] { Some(&[][..]) } else { str_body(val(r, c)) }).collect();
+            let bodies: Option<Vec<&[u8]>> = (0..n).map(|r| if null(r) { Some(&[][..]) } else { str_body(val(r, c)) }).collect();
             let Some(bodies) = bodies else {
                 raw(&mut dir, &mut pay);
                 continue;
@@ -433,7 +443,7 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) ->
             let mut distinct: Vec<&[u8]> = Vec::new();
             let mut codes = Vec::with_capacity(n);
             for (r, b) in bodies.iter().enumerate() {
-                if nulls[r] {
+                if null(r) {
                     codes.push(0u8);
                     continue;
                 }
@@ -490,18 +500,21 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) ->
     out.extend_from_slice(&pay);
     out.extend_from_slice(&[0; 8]);
     out.extend_from_slice(&(vbase as u32).to_le_bytes());
-    // (Checked: every row made back from the section is the row it was, every key found
-    // where it is.)
+    // (Checked: every row made back from the section is the row it was, all of them a column
+    // at a time (`rows_into`), and every key the key column's at its row, the keys ascending
+    // there: so a seek finds each where it is.)
     let Some(d) = ColDir::parse(out, vbase, out.len()) else { return false };
-    let mut buf = Vec::new();
-    for (r, row) in rows.iter().enumerate() {
-        buf.clear();
-        d.row(out, r, &mut buf);
-        if buf != *row {
+    let all: Vec<u32> = (0..n as u32).collect();
+    let (mut buf, mut ends) = (Vec::with_capacity(vlen + n * 8), Vec::with_capacity(n));
+    d.rows_into(out, &all, None, &mut buf, &mut ends);
+    let mut o = 0;
+    for (row, &e) in rows.iter().zip(&ends) {
+        if buf[o..e] != **row {
             return false;
         }
+        o = e;
     }
-    if kc.is_some() && !keys.iter().enumerate().all(|(r, k)| d.key_seek(out, k).is_some_and(|(x, same, _)| same && x as usize == r)) {
+    if kc.is_some() && !d.keys_are(out, keys) {
         return false;
     }
     true
@@ -654,6 +667,18 @@ impl ColDir {
         self.keys.is_some()
     }
 
+    /// Whether the key column holds `keys`, row by row, ascending (the encoder's check of the
+    /// column it wrote: then `key_seek` finds each key at its row).
+    fn keys_are(&self, d: &[u8], keys: &[&[u8]]) -> bool {
+        let Some(k) = self.keys.as_ref() else { return false };
+        let (l, c) = (k.len as usize, k.c as usize);
+        let pre = &d[k.pre as usize..k.pre as usize + c];
+        let num = |r: usize| (k.word.get(d, r), k.ver.get(d, r));
+        keys.len() == self.n as usize
+            && keys.iter().enumerate().all(|(r, sk)| sk.len() == l && &sk[..c] == pre && num(r) == (be(&sk[c..l - 8]), be(&sk[l - 8..])))
+            && (1..keys.len()).all(|r| num(r - 1) < num(r))
+    }
+
     /// The first row whose key is at or after `sk` (a store key: user key, then version), by the
     /// key column: (row, whether its user key is `sk`'s, its commit ts). None: no key column, `sk`
     /// not of its length, or after the last row.
@@ -744,6 +769,72 @@ impl ColDir {
                 super::row::decode_value(scratch, &mut 0)?
             }
         })
+    }
+
+    /// `row::stored_tuple_len` of row `r` (the heap tuple's length its values give, the columns
+    /// `null` marks taken as nulls), from the columns' layouts, where every value is of a kind
+    /// sized so: a NULL, a fixed-size value of its column's own type, a boolean, ASCII text in a
+    /// text, varchar or char(n) column. None: one isn't (the row is made and sized as stored).
+    pub fn tuple_len(&self, d: &[u8], r: usize, types: &[crate::types::DataType], null: &[bool]) -> Option<usize> {
+        use crate::catalog::relsize::tuple_header;
+        use crate::types::DataType as T;
+        if (self.ncols as usize) < types.len() {
+            return None;
+        }
+        // (As `stored_tuple_len_with` lays them out: after a header without a null bitmap.)
+        let mut off = tuple_header(types.len(), false);
+        let mut has_null = false;
+        for (c, ty) in types.iter().enumerate() {
+            let col = &self.cols[c];
+            if col.kind == Kind::Null || is_null(d, col.nulls, r) {
+                has_null = true;
+                continue;
+            }
+            let as_null = null.get(c).copied().unwrap_or(false);
+            let at = col.at as usize;
+            let (len, al) = match (col.kind, ty) {
+                (Kind::Bool, T::Bool) if matches!(d[at + r], tag::TRUE | tag::FALSE) => (1, 1),
+                (Kind::Fixed { tag: t, .. }, _) => match (ty, t) {
+                    (T::Int2, tag::INT2) => (2, 2),
+                    (T::Int4, tag::INT4) | (T::Date, tag::DATE) | (T::Float4, tag::FLOAT4) => (4, 4),
+                    (T::Int8, tag::INT8) | (T::Float8, tag::FLOAT8) | (T::Timestamp(_), tag::TIMESTAMP) | (T::Timestamptz(_), tag::TIMESTAMPTZ) => (8, 8),
+                    _ => return None,
+                },
+                (Kind::Str { tag: tag::TEXT, .. } | Kind::Dict { tag: tag::TEXT, .. }, T::Text | T::Varchar(_) | T::Bpchar(_)) => {
+                    let v = match col.kind {
+                        Kind::Str { .. } => {
+                            let (a, b) = self.str_span(d, c, r);
+                            &d[a..b]
+                        }
+                        _ => self.dict(d, c, d[at + r]),
+                    };
+                    if !v.is_ascii() {
+                        return None;
+                    }
+                    // (A char(n)'s value is sized padded to n characters; a short varlena
+                    // unaligned, else aligned to 4.)
+                    let payload = match ty {
+                        T::Bpchar(m) if *m > 4 => v.len().max((*m - 4) as usize),
+                        _ => v.len(),
+                    };
+                    match as_null {
+                        true => has_null = true,
+                        false if payload < 127 => off += payload + 1,
+                        false => off = ((off + 3) & !3) + payload + 4,
+                    }
+                    continue;
+                }
+                _ => return None,
+            };
+            match as_null {
+                true => has_null = true,
+                false => off = ((off + al - 1) & !(al - 1)) + len,
+            }
+        }
+        if has_null {
+            off += tuple_header(types.len(), true) - tuple_header(types.len(), false);
+        }
+        Some(off)
     }
 
     /// Row `r`'s TID (heap block, offset), in a block of rows that keep theirs.
@@ -1146,5 +1237,38 @@ mod tests {
         let mut c = a.clone();
         c[0] = row::ROW_HEADER_EXT;
         assert!(!encode(&[&c], 0, &mut out) && out.is_empty());
+    }
+
+    /// A block's keys written as a key column (table rows' keys: a prefix, a row id, a version)
+    /// are found by a seek at their rows; keys out of order never make a key column.
+    #[test]
+    fn keyed_sections_find_their_keys() {
+        for n in [1usize, 2, 60, 300] {
+            let enc: Vec<Vec<u8>> = (0..n).map(|i| stored(&[Value::Int4(i as i32), Value::Text("k".into())], true, 1000 + i as u64)).collect();
+            let keys: Vec<Vec<u8>> = (0..n)
+                .map(|i| {
+                    let mut k = b"\x01tbl".to_vec();
+                    k.extend_from_slice(&(i as u64 * 3 + 5).to_be_bytes());
+                    k.extend_from_slice(&(!(77 + (i % 2) as u64)).to_be_bytes());
+                    k
+                })
+                .collect();
+            let refs: Vec<&[u8]> = enc.iter().map(|v| v.as_slice()).collect();
+            let krefs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+            let mut out = Vec::new();
+            assert!(encode_keyed(&refs, &krefs, 0, &mut out), "n {n}");
+            let d = ColDir::parse(&out, 0, out.len()).unwrap();
+            assert!(d.has_keys(), "n {n}");
+            for (r, k) in keys.iter().enumerate() {
+                assert_eq!(d.key_seek(&out, k).map(|(x, same, _)| (x, same)), Some((r as u32, true)), "n {n} row {r}");
+            }
+            assert_eq!(d.rows(&out), enc.concat());
+            if n > 1 {
+                let rev: Vec<&[u8]> = krefs.iter().rev().copied().collect();
+                let mut out = Vec::new();
+                let ok = encode_keyed(&refs, &rev, 0, &mut out);
+                assert!(!ok || !ColDir::parse(&out, 0, out.len()).unwrap().has_keys(), "n {n}");
+            }
+        }
     }
 }
