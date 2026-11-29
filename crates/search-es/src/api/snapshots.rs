@@ -1882,14 +1882,13 @@ pub async fn restore(ctx: &Ctx<'_>) -> EsResult<Reply> {
             return Err(EsError::new(500, "snapshot_restore_exception", format!("[{repo}:{snap}] cannot modify setting [{k}] on restore")));
         }
     }
-    // As at creation: no request sets a private setting, or takes one away.
-    let dialect = ctx.state().metadata.dialect;
-    crate::meta::index_settings::reject_private(dialect, &index_settings)?;
-    let mut ignored = Settings::default();
-    for k in &ignore_settings {
-        ignored.set(k.clone(), "");
+    // As at creation: no request sets one of roll's private settings, or takes one away.
+    // Elasticsearch's own (a mount's `index.store.snapshot.*`) come through here as before.
+    let mut named = Settings::default();
+    for k in index_settings.keys().chain(ignore_settings.iter()).filter(|k| k.starts_with("index.roll.")) {
+        named.set(k.clone(), "");
     }
-    crate::meta::index_settings::reject_private(dialect, &ignored)?;
+    crate::meta::index_settings::reject_private(ctx.state().metadata.dialect, &named)?;
     let rename = match (&rename_pattern, &rename_replacement) {
         (Some(p), r) => Some((regex::Regex::new(p).map_err(|e| EsError::illegal_argument(e.to_string()))?, r.clone().unwrap_or_default())),
         _ => None,
