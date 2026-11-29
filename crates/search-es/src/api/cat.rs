@@ -773,10 +773,20 @@ pub fn count(ctx: &Ctx) -> EsResult<Reply> {
     let req = crate::search::parse_request(ctx, None, None)?;
     let st = ctx.state();
     let mut source = crate::search_source::SearchSource { query: req.source.query.clone(), ..Default::default() };
-    if let Some(Value::Obj(body)) = ctx.body()?
-        && let Some(q) = body.get("query")
-    {
-        source.query = Some(crate::query::parse_query(q, ctx.raw_json(), &[crate::json::locate::Seg::Key("query")])?.0);
+    // A body holds the query, and nothing else; `q` isn't read beside one.
+    if let Some(Value::Obj(body)) = ctx.body()? {
+        if ctx.query("q").is_some() {
+            return Err(EsError::illegal_argument(format!("request [{}] contains unrecognized parameter: [q]", ctx.path)));
+        }
+        for (k, v) in &body {
+            match k.as_str() {
+                "query" => source.query = Some(crate::query::parse_query(v, ctx.raw_json(), &[crate::json::locate::Seg::Key("query")])?.0),
+                other => {
+                    let (l, c) = ctx.raw_json().and_then(|src| crate::json::locate::key_location(src, &[], other)).unwrap_or((1, 1));
+                    return Err(EsError::parsing(l, c, format!("request does not support [{other}]")));
+                }
+            }
+        }
     }
     let mut total = 0i64;
     for t in crate::search::shard_targets(ctx.cluster, &st, &req)? {

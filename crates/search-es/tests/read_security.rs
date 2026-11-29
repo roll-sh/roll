@@ -244,8 +244,12 @@ async fn request_runtime_fields_never_widen_read_security() {
         (
             "POST",
             "/_aliases",
-            r#"{"actions":[{"add":{"index":"shared","alias":"pub-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"shared","alias":"all-a"}},{"add":{"index":"fam","alias":"fam-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"dsx-one","alias":"dsx-a","filter":{"term":{"tenant":"a"}}}}]}"#,
+            r#"{"actions":[{"add":{"index":"shared","alias":"pub-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"shared","alias":"all-a"}},{"add":{"index":"fam","alias":"fam-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"dsx-one","alias":"dsx-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"shared","alias":"fls-a","filter":{"bool":{"must_not":{"term":{"tenant":"b"}}}}}}]}"#,
         ),
+        // `fls` and `flsa` see only `note`: the field their restriction reads is hidden from
+        // them (`fls` by its role's query, `flsa` through alias `fls-a`).
+        ("PUT", "/_security/role/fls", r#"{"indices":[{"names":["shared"],"privileges":["read"],"query":{"bool":{"must_not":{"term":{"tenant":"b"}}}},"field_security":{"grant":["note"]}}]}"#),
+        ("PUT", "/_security/role/flsa", r#"{"indices":[{"names":["fls-a"],"privileges":["read"],"field_security":{"grant":["note"]}}]}"#),
         ("PUT", "/_security/role/pub", r#"{"indices":[{"names":["pub-a","fam-a","dsx-a"],"privileges":["read","indices:admin/validate/query"]}]}"#),
         ("PUT", "/_security/role/puball", r#"{"indices":[{"names":["pub-a","all-a"],"privileges":["read"]}]}"#),
         ("PUT", "/_security/role/pubw", r#"{"indices":[{"names":["pub-a"],"privileges":["all"]}]}"#),
@@ -261,7 +265,7 @@ async fn request_runtime_fields_never_widen_read_security() {
         let (s, v) = call(&c, m, u, b, None).await;
         assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
     }
-    for user in ["pub", "puball", "pubw", "getonly", "getname", "dls", "mgr", "neg", "nega"] {
+    for user in ["pub", "puball", "pubw", "getonly", "getname", "dls", "mgr", "neg", "nega", "fls", "flsa"] {
         let body = format!(r#"{{"password":"{user}-password-1","roles":["{user}"]}}"#);
         assert_eq!(call(&c, "PUT", &format!("/_security/user/{user}"), &body, None).await.0, 200, "{user}");
     }
@@ -345,6 +349,17 @@ async fn request_runtime_fields_never_widen_read_security() {
     ];
     for (who, (s, v), count) in counts {
         assert!(s == 200 && v.as_array().and_then(|rows| rows.first()).and_then(|row| row.get("count")).map(Value::to_es_string).as_deref() == Some(count), "{who}: {s} {}", v.to_json());
+    }
+    // Field level security hides fields from the reader, never from its own restriction: a
+    // restriction that reads a field the reader may not see holds in searches as in gets (a
+    // negated clause on a field taken for unmapped would show every document).
+    for (user, index) in [("fls", "shared"), ("flsa", "fls-a")] {
+        let (s, v) = call(&c, "POST", &format!("/{index}/_search"), r#"{"query":{"match_all":{}}}"#, Some(user)).await;
+        assert!(s == 200 && hits(&v) == 1 && v.to_json().contains("a-only") && !v.to_json().contains("b-only") && !v.to_json().contains("tenant"), "{user}, search: {s} {}", v.to_json());
+        let (s, v) = call(&c, "GET", &format!("/{index}/_count"), "", Some(user)).await;
+        assert!(s == 200 && v.get("count").and_then(Value::as_i64) == Some(1), "{user}, count: {s} {}", v.to_json());
+        let gets = (call(&c, "GET", &format!("/{index}/_doc/a"), "", Some(user)).await, call(&c, "GET", &format!("/{index}/_doc/b"), "", Some(user)).await);
+        assert!(gets.0.0 == 200 && gets.0.1.to_json().contains("a-only") && gets.1.0 == 404, "{user}, gets: {} / {}", gets.0.1.to_json(), gets.1.1.to_json());
     }
     // Where the bound ends, and what it's asked for: an alias without a filter that the role
     // names too lifts it; a role that only gets is bounded as one that searches; a get of the

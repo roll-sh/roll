@@ -55,6 +55,9 @@ pub struct QueryCtx<'a> {
     pub cluster: &'a Cluster,
     pub st: &'a ClusterState,
     pub idx: &'a IndexMeta,
+    /// The fields the context's reader sees. A query expands a pattern over it through
+    /// [`QueryCtx::matching`] only, never `table.matching`: a security filter's expansions
+    /// are checked there.
     pub table: &'a Arc<FieldTable>,
     pub searcher: &'a Searcher,
     pub now_ms: i64,
@@ -306,9 +309,16 @@ impl<'a> QueryCtx<'a> {
     /// change a mapping could give a field the filter reads a script that answers what the
     /// filter wants, for every document. A filter that names a field which is only a runtime
     /// field doesn't build (`runtime_only`): its documents are hidden, whatever the clause.
+    ///
+    /// It is built on the index's whole field table, never the reader's: field level security
+    /// hides fields from what the reader sees and queries, not from its own restriction
+    /// (Elasticsearch runs a role query on the shard's reader, below field level security). A
+    /// role's query on a field the same role hides would otherwise find it unmapped, and a
+    /// negated clause on an unmapped field excludes nothing.
     pub fn for_security(&self) -> EsResult<QueryCtx<'a>> {
+        let table: &'a Arc<FieldTable> = self.table.base.as_ref().unwrap_or(self.table);
         // A role query reads no other document (`Reader::Unset`): Elasticsearch's can't fetch.
-        let mut c = QueryCtx::new(self.cluster, self.st, self.idx, self.table, self.searcher, self.now_ms, Reader::Unset);
+        let mut c = QueryCtx::new(self.cluster, self.st, self.idx, table, self.searcher, self.now_ms, Reader::Unset);
         c.shard = self.shard;
         // The owner's filter: a browser key's policy doesn't hold it (its `filter` is in it).
         c.owner.set(true);

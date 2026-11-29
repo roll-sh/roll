@@ -1380,13 +1380,14 @@ Checked against Elasticsearch 9.5.5 (captures in
     `_terms_enum` answers no terms;
   - a change to the index's mapping or settings through the alias is refused (403).
 - Document level security, a role's query or an alias bound alike, differs from Elasticsearch
-  9.5.5 in four places, each checked against it:
+  9.5.5 in five places, each checked against it:
   - **Indexed fields only.** A role query reads no runtime field, where Elasticsearch's reads the
     mapping's: there a runtime field mapped over the field a role query reads decides what the
     reader sees. On roll it reads the indexed field. A role query, or the filter of an alias
     that bounds the reader, that names a field which is only a runtime field doesn't build: by
     its name, as a composite's sub-field (`comp.flag`), or by a pattern or object path that
-    reaches it (`exists` on `obj` or `obj.fl*`, a `fields` pattern such as `*`). The reader's
+    reaches it (`exists` on `obj` or `obj.fl*`, a `fields` pattern such as `*`, or free text
+    with no `fields` at all, which searches the index's default fields: `*`). The reader's
     searches on the index fail (400), its reads by id answer not found for every id, and it
     reads nothing there, whatever the clause (a negated clause on a field taken for unmapped
     would show every document). A field no mapping has is unmapped, as on Elasticsearch. Two
@@ -1402,7 +1403,15 @@ Checked against Elasticsearch 9.5.5 (captures in
     Elasticsearch does; `rewrite` is refused, with Elasticsearch's message.
   - **Refusals' shape.** `suggest` and `profile` answer Elasticsearch's 400
     `security_exception` (roll answered a validation exception before).
-  What matches it, and was wrong before: a `terms` or `multi_terms` aggregation with
+  - **A bounding alias and field level security.** A restriction is built on the index's
+    fields, never on the ones the reader's field level security leaves it, as Elasticsearch
+    builds a role query. That holds for the filter of an alias that bounds the reader too: a
+    role naming only the alias, whose `field_security` hides the field the alias's filter
+    reads, still reads only what the alias shows. On Elasticsearch the alias's filter sees the
+    field as unmapped there, and a negated one shows every document.
+  What matches it, and was wrong before: a role's query on a field the same role's
+  `field_security` hides restricts searches as it does gets (searches took the field for
+  unmapped, so a negated clause showed every document); a `terms` or `multi_terms` aggregation with
   `min_doc_count: 0` lists only the terms of documents the reader sees; `has_child`,
   `has_parent`, their inner hits and the `children` and `parent` aggregations don't reach a
   hidden parent or child; a role granting gets alone restricts gets by its query and fields; and
