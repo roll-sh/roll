@@ -163,6 +163,15 @@ asks for them.
     and `RouteError`, the router's `defaultErrorComponent` (a loader that threw, or a route's code
     that didn't arrive). The route one draws the frame itself (`InFrame`), loaded lazily so it
     costs public pages nothing; if even that code won't load, the page stands alone.
+  - The agents surface loads on demand, from the header, outside `ContentBoundary`. If its code
+    doesn't arrive, the popup says so in its own place ("The agents didn't load…", Reload) and the
+    page under it stays. Before, the failure reached the route's error page. The sealing crypto
+    (`agents-seal.ts`) loads on demand too, but it fails as a rejected promise that its callers
+    already show as an error, so it needs nothing more.
+  - The crumb names the page that broke ("Code", "Project"), from the route's own head, which is in
+    the route tree rather than the code that didn't arrive.
+  - Off `/dashboard` (a repo, a share, sign-in), the error page sits under the public header and
+    above its footer, as those pages' 404 does.
   - A dashboard path that leads nowhere says "Nothing rolls here" in the frame too, with Home.
     Public pages keep their 404.
   - The deploy case: TanStack Router already reloads once when a route's code is missing, but its
@@ -282,15 +291,10 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Lazy pieces that fail where they are.** The agents surface (`loadSurface` in
-   `agents-control.tsx`) and the sealing crypto (`agents-seal.ts`) load on demand. After a deploy
-   their import can fail like a route's. The surface sits in the header, outside
-   `ContentBoundary`, so its failure reaches the route's error page and takes the whole page down.
-   It should fail in place ("The agents didn't load. Reload"), with the page kept.
-2. **Public pages' error in their own frame.** Off `/dashboard`, `RouteError` stands alone on the
-   base. A repo page should keep the public header (`PublicShell`, already in the entry through
-   `NotFound`), as its 404 does.
-3. **Errors that reach someone.** The page's Copy is the only report today. A client error log
+1. **First run, every page.** A new owner with nothing made yet: each page's empty state, its
+   words, and one first action, checked the way the project page's was (desktop and phone, dark
+   and light).
+2. **Errors that reach someone.** The page's Copy is the only report today. A client error log
    needs a rolld route and an access catalogue row, so it needs another thread.
 
 Looked at and fixed at tablet width (820 px and 1024 px, every page): the project's header cut off
