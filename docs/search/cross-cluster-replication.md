@@ -85,6 +85,8 @@ A new follower starts from a full copy of the leader's settings.
   already exist`.
 - **Unfollow:** 400 `cannot convert the follower index [f] to a non-follower, because it has not
   been closed`, or `…has not been paused`.
+- **Unfollow a plain index, or unfollow twice:** 400 `illegal_argument_exception` `index [x] is not
+  a follower index`.
 - **Paused, plain or missing index:** 404 `resource_not_found_exception` `No shard follow tasks
   for follower indices [x]`.
 - **`forget_follower` with `{}`:** 500 `null_pointer_exception`.
@@ -162,7 +164,8 @@ metadata. The record holds:
 - the parameters and `state` (following, paused or failed).
 
 Each follower shard's manifest carries a `follow` section: the leader manifest its state comes
-from (`(epoch, generation)`) and its cursor (below).
+from (its full version: epoch, generation and token, since two puts can share the first two) and
+its cursor (below).
 
 **The leader's identity in the store.** Objects are keyed by cluster name (`search/c/<name>/`),
 and a deleted cluster's name is freed at once (`Control::keep_deleted`). So a follower never
@@ -249,10 +252,12 @@ a late manifest of the old owner is the newest key too, and nothing in the store
 one the new owner adopted. So the new owner says what it adopted:
 - **The adoption record.** A tenure of a followed cluster writes
   `search/c/<leader>/adopted/<epoch>.json`, listing the shard manifest versions and the cluster
-  state version it read after its claim (`recover_shards`). It writes it before it serves
-  anything.
+  state version it read after its claim (`recover_shards`), each as the full version, token
+  included. It writes it before it serves anything.
 - **When the cluster had no follower at its load,** the follow's authorization wake (§5) writes
-  the record. A leader knows it's followed from the same catalog table the notification registry
+  the record, from what the tenure kept of its read at the claim (`Commit.recovery`), never from a
+  new listing: a listing at the wake would name a deposed owner's manifest that landed after the
+  load. A leader knows it's followed from the same catalog table the notification registry
   reads.
 - **The rule beyond the current tenure.** The follower trusts an object of an epoch below E when,
   after reading it, marker E is still the newest and tenure E's adoption record names the
@@ -354,8 +359,8 @@ interval (`--search-gc-interval`, an hour by default).
     then drops the leader ranges from its manifest (above). On resume it rebases on the leader's
     newest trusted manifest and its ranges, which is always a complete state. So a resume never
     needs a lease, and none can expire under it.
-  - **A following follower rewrites its manifest at least every 10 minutes** as a heartbeat, and
-    its manifest records when (`held_at`).
+  - **A following follower rewrites its manifest at least every 10 minutes**, and its manifest
+    records when its cursor last moved (`held_at`: progress, not a heartbeat; §9).
   - **The GC honours a follower's leader ranges only while `held_at` is under an hour old.**
     The GC carries the expiry out itself, with no wake and no owner. A follower whose owner
     vanished holds at most an hour of a node's WAL, and then rebases when it's loaded again.
@@ -491,14 +496,13 @@ list-after-write consistency.
   where the follower is.
 - **roll's unfollow.** Elasticsearch's unfollow comes after a pause, and a paused follower has
   already flushed its tail into its own segments and dropped the leader ranges (§2). So unfollow
-  is:
-  1. write a final manifest under the follower's epoch with no `follow` section, and the index
-     metadata without the marker;
-  2. attach the shard to its own WAL. Its manifest names no leader range, so there's nothing to
-     replay first.
+  is one step: write a final manifest under the follower's epoch with no `follow` section, and
+  the index metadata without the marker. Its manifest names no leader range, so there's nothing
+  to replay; the shard attaches to its own WAL lazily, at its first write, as every idle shard
+  does.
 
   OpenSearch's `_stop` comes without a pause, so it first stops at the cursor and flushes, as a
-  pause does, then does the same two steps. The shared segments stay shared, by key.
+  pause does, then does the same step. The shared segments stay shared, by key.
 - **`promote`** (`POST /v1/search/clusters/{id}/followers/{index}/promote`) is a **drain**, then
   the flush, then unfollow.
   - The drain applies the leader's trusted objects up to the end of its WAL. It passes the last
@@ -523,11 +527,13 @@ list-after-write consistency.
     inside the GC's hold on the files;
   - the follower knows the leader's last tenure. If the leader moved to another node and was then
     deleted before the follower noticed (the fallback `LIST` is 30 s), only the kept copy has the
-    last tenure's operations. So RPO 0 also needs `deleted_retention` above zero, the default, or
-    a follower that had seen the last tenure.
+    last tenure's operations. So RPO 0 also needs `deleted_retention` above zero, the default.
+    Without a kept copy the RPO is the follower's lag at the delete: it finds no marker, fails and
+    flushes at its cursor. §9 has the drain that would close that.
 - **RTO:** the drain (seconds) plus one manifest write per shard. That's under a minute for one
   index on a loaded, caught-up follower.
-- **What it protects against:** deleting, resetting or losing the leader cluster. It doesn't
+- **What it protects against:** deleting or losing the leader cluster. A reset is followed (§4),
+  so it isn't one of them. It doesn't
   cover a damaged object, because both sides read the same segment objects, or the region. A
   delete is already restorable for 7 days; the follower adds a copy that stays live and
   readable.
@@ -694,7 +700,9 @@ gate.
   - a deposed owner's WAL object and its manifest land after the new marker, and neither is
     applied or rebased on;
   - an idle shard's manifest of an older epoch that the new tenure's adoption record names is
-    trusted, and a late one of the same epoch that the record doesn't name is not.
+    trusted, and a late one of the same epoch that the record doesn't name is not;
+  - on a leader that was serving when the follow arrived, the late manifest lands between the
+    load and the wake-time adoption record, and it isn't trusted.
 - **No mixed history** (search-store): a leader reset, and a leader deleted and restored under
   the same name with the same index uuids (epochs starting again at 1), each leave the follower
   on exactly one leader history.
@@ -764,4 +772,30 @@ None of these blocks the design; each is settled, with a test where it says so, 
   - **Absent ids.** A cluster that exists today has no id, and an absent id compares as its own
     history, rolled at its first followed load.
 - **A branch of a follower cluster** copies the `follow` record. It doesn't follow, and its
-  indices open as paused followers, since previews branch clusters.
+  indices open as paused followers, since previews branch clusters. A branch to a past moment
+  goes only to a leader manifest the follower was based on, or refuses the moment: the GC may
+  have let go of the leader WAL its older generations name.
+- **A following shard never takes the ordinary commit path.** Elasticsearch lets a following
+  index close and keeps it `active` in info and stats, and roll's close, unload, `_flush` and the
+  heap trigger all run the full commit, which attaches the shard to the node's WAL and writes its
+  own segments. A close is a stop (flush the tail, drop the ranges, rebase at reopen); an unload
+  writes the cursor and nothing else. Unfollow then needs no attach step: attaching stays lazy.
+- **The pause point is durable before the flush.** Write the cursor and close the ranges at it
+  in one manifest, then flush, then drop them, so a crash mid-pause reloads to an exact point (a
+  follower paused for a revoked grant must not replay what arrived after).
+- **An unfinished stop-flush keeps its cluster loaded** (or reloads it), so a tail never lives
+  only in the leader's WAL.
+- **The follow record and the shards' manifests aren't one write.** The record's state is written
+  first, as the intent, and a load completes it: a shard that still names ranges under a paused
+  or failed record is flushed.
+- **The adoption record's edges.** The wake that writes it also freezes shards that replayed
+  records, so a later follower isn't left behind an idle leader. A newest marker with no record
+  (a tenure that missed the follower, or one that claims and never serves) ends with the
+  follower asking the leader's owner for it. Records are deleted with older markers, written
+  once per tenure, and carry the history id, since their key has no token.
+- **A deleted leader drains before the follower flushes.** A follower that finds its leader
+  cluster or index deleted freezes its current range at what exists, then flushes; no later
+  owner can contradict the freeze. That gives RPO 0 without a kept copy, and for a deleted
+  leader index, whose tombstone is a manifest of the current epoch.
+- **Promotion onto a kept copy checks it isn't moving backwards**, since a delete of a cluster
+  that wasn't loaded takes the lease without a claim.
