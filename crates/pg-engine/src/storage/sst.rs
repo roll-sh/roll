@@ -4788,6 +4788,47 @@ mod tests {
         assert_eq!(b.value(&pos).unwrap().len(), 1 << 20);
     }
 
+    /// A writer of column blocks (storage format 5) ends a block whose last row is past twice
+    /// its target apart as format 4's does: the rows before it a column block, the big row a
+    /// block of its own, every row read back as it was written.
+    #[test]
+    fn a_big_row_ends_a_column_block_apart() {
+        use crate::types::Value;
+        let dir = tempfile::tempdir().unwrap();
+        let k = |i: u32| {
+            let mut k = vec![0, 0, 0, 0, 0, 0, 0, 0x29];
+            k.extend_from_slice(&i.to_be_bytes());
+            k.extend_from_slice(&(!5u64).to_be_bytes());
+            k
+        };
+        let row = |i: u32, n: usize| {
+            let mut b = vec![super::super::row::ROW_HEADER];
+            put_varint(&mut b, 7);
+            b.extend(super::super::row::encode_row(&[Value::Int4(i as i32), Value::Text("x".repeat(n).into())]));
+            b
+        };
+        let ids: Vec<u32> = (0..20).chain([30]).chain(40..43).collect();
+        let rows: Vec<Vec<u8>> = ids.iter().map(|&i| row(i, if i == 30 { 1 << 20 } else { 90 })).collect();
+        let mut w = SstWriter::create(dir.path(), 1, true).unwrap();
+        w.colblocks();
+        for (&i, v) in ids.iter().zip(&rows) {
+            w.add(&k(i), Some(&v[..])).unwrap();
+        }
+        let r = SstReader::open(dir.path(), w.finish().unwrap(), BlockCache::new(16 << 20)).unwrap();
+        let counts: Vec<u32> = r.index.at.iter().map(|a| a.2).collect();
+        assert_eq!(counts, [20, 1, 3]);
+        assert!(r.block(0).unwrap().is_cols());
+        let mut got = Vec::new();
+        for b in 0..counts.len() {
+            let e = r.block(b).unwrap().expand();
+            for j in 0..e.len() {
+                got.push((e.key(j).to_vec(), e.value_ref(j).unwrap().to_vec()));
+            }
+        }
+        let want: Vec<(Vec<u8>, Vec<u8>)> = ids.iter().zip(&rows).map(|(&i, v)| (k(i), v.clone())).collect();
+        assert_eq!(got, want);
+    }
+
     /// A file of index entries alone has no bloom filter (every key passes); one with rows
     /// has one that passes every key it holds.
     #[test]

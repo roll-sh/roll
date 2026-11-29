@@ -746,6 +746,21 @@ impl ColDir {
         })
     }
 
+    /// Row `r`'s TID (heap block, offset), in a block of rows that keep theirs.
+    pub fn tid_of(&self, d: &[u8], r: usize) -> Option<(u32, u16)> {
+        self.tid.then(|| (self.tb.get(d, r) as u32, self.to.get(d, r) as u16))
+    }
+
+    /// Row `r`'s values of the columns `cols` (each below `ncols`), in that order, onto `out`
+    /// as the stored values of a row of those columns alone are (after a row's header: their
+    /// count, then each value as `value` writes it).
+    pub fn picked_into(&self, d: &[u8], r: usize, cols: &[u32], out: &mut Vec<u8>) {
+        put_varint(out, cols.len() as u64);
+        for &c in cols {
+            self.value(d, c as usize, r, out);
+        }
+    }
+
     /// Column `c`'s value in row `r` as the row stores it (tag and payload) onto `out`.
     #[inline]
     pub fn value(&self, d: &[u8], c: usize, r: usize, out: &mut Vec<u8>) {
