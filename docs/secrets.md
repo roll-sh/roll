@@ -428,6 +428,10 @@ Three ways, as the best products offer (the steps for each, and a sidecar agent:
   the driver's provider directory. It needs no Kubernetes permissions. A pod's token goes only to
   an `https://` API (`-allow-http` for a cluster-local rolld), and `-api` (the chart's `apis`) pins
   which APIs SecretProviderClasses may name; a mount, login and read together, takes 30 s at most.
+  `format: dotenv` quotes each value as every `.env` roll writes is ("Quoting" under `roll run`:
+  the provider's Go port of `dotenv_value`, checked against the same table of cases), so a pod
+  that sources the mounted file gets each value back, a certificate's line breaks included, and
+  runs nothing in it.
 - **Pull (`sdk/kubernetes-operator`)**: a `RollSecret` names an environment and a folder (and a
   project or an identity, when not the operator's own), and the operator keeps a Secret beside it
   in step. It logs in with its own service account token through a workload identity, so roll
@@ -3781,7 +3785,8 @@ roll completions bash|zsh|fish|powershell
   `format=shell` and `format=dotenv` still answer every value (a caller other than `roll` picks
   what to set).
 - Quoting. Every `.env` roll writes (`format=dotenv`, the dashboard's `.env` download, `export`,
-  `edit` and `mount`) quotes a value with one function, `roll_secrets_ref::dotenv_value`, so a
+  `edit` and `mount`) quotes a value with one function, `roll_secrets_ref::dotenv_value` (the CSI
+  provider's `format: dotenv` with its Go port, `dotenvValue` in `sdk/csi-provider`), so a
   shell sourcing the file (`set -a; . ./.env`) gets the value back and runs nothing in it:
   - a plain value (letters, digits and `-_./:@+,=%`) as it is;
   - otherwise in single quotes, line breaks included, unless it holds a `'`, a carriage return or
@@ -3798,14 +3803,15 @@ roll completions bash|zsh|fish|powershell
   refuses a value ending with `\`. `docker` (`--env-file`) has no quoting at all: lines are taken
   as written, and a value with a line break is refused. roll reads `.env` files with one function,
   `roll_secrets_ref::parse_dotenv` (`roll secrets import` and the paste on the server,
-  `roll run --env-file`, `roll apps vars --from-file`), and its rules again in
+  `roll run --env-file`, `roll apps vars --from-file`; `roll secrets check`'s template and roll
+  apps' example file through its names-only `dotenv_names`), and its rules again in
   `apps/dashboard/src/lib/dotenv.ts` (the paste's preview, roll apps' paste and raw editor, and the
   VS Code extension). Both quotes go on over several lines; inside double quotes `\\`, `\"`, `\$`
   and `` \` `` are the character, `\r` a carriage return, `\n` and `\t` (which files written before
   this quoting have) a line break and a tab, and a backslash before anything else stays. Only a
   comment may follow a closing quote, and any other value is trimmed and ends at ` #`. The cases
-  are `crates/roll-secrets/src/dotenv-cases.json`, read by `roll-secrets-ref`'s and the
-  dashboard's and the extension's tests.
+  are `crates/roll-secrets/src/dotenv-cases.json`, read by `roll-secrets-ref`'s, the CSI
+  provider's, the dashboard's and the extension's tests.
 - `roll run --watch [--interval 5]` keeps the command as a child and restarts it (SIGTERM, then
   SIGKILL after 10 s) when the environment changes. It polls `…/digest`, a hash of the folder's
   effective keys, versions, fingerprints and links, and of what their references reach (in this
@@ -5283,7 +5289,7 @@ restore the database copy on a spare node, and `backup verify` the newest projec
 ### Checking against a template
 
 `roll secrets check .env.example` compares the keys a `.env`-style template names (`KEY=…`,
-`export KEY=…`, a bare `KEY`; not comments) with the keys the environment has, its imports and base
+`export KEY=…`, a bare `KEY`; not comments, nor the inner lines of a quoted value) with the keys the environment has, its imports and base
 included, by name only: it reads no value, so `read` is enough. It lists each `missing` key and each
 `extra` one, and fails when one is missing (with `--strict`, also when there's an extra), so a CI
 step catches a variable the code started reading before an environment has it.
@@ -5314,8 +5320,9 @@ would go, so it carries the shape of the configuration and no value.
   does one to a key that isn't set or doesn't resolve. Nothing new runs on the server.
 - `roll run --watch` and `roll secrets render --watch` follow every environment a file references
   too (their digests), and renew each dynamic credential's lease at its own project.
-- A dotenv file is one `KEY=value` per line (quoted values on one line; a quote that runs past its
-  line is refused), and its errors name the line, never its text.
+- A dotenv file is read as every `.env` is ("Quoting" under `roll run`): one `KEY=value` per
+  line, a quoted value going on over as many lines as it takes; a quote nothing closes is refused,
+  and its errors name the line, never its text.
 
 ### Other roll products
 
