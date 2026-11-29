@@ -21,7 +21,7 @@ import { isStaleChunkError } from "@/lib/stale-build";
 const Shell = lazy(() => import("./app-shell").then((m) => ({ default: m.AppShell })));
 
 /** Catches what its children throw while rendering; `resetKey` changing clears it (a navigation). */
-class Catch extends Component<{ resetKey?: unknown; fallback: (error: unknown, reset: () => void) => ReactNode; children: ReactNode }, { error: unknown; caught: boolean }> {
+export class Catch extends Component<{ resetKey?: unknown; fallback: (error: unknown, reset: () => void) => ReactNode; children: ReactNode }, { error: unknown; caught: boolean }> {
   state = { error: null as unknown, caught: false };
   static getDerivedStateFromError(error: unknown) {
     return { error, caught: true };
