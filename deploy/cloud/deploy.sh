@@ -18,8 +18,9 @@
 #
 # Settings: ROLL_CLOUD_STACK (roll-cloud), AWS_REGION (us-east-1), BAKE_SECONDS (600),
 # ALARM_WAIT (3000: how long a deploy waits for alarms in ALARM, or instances without a node,
-# to clear), ROLL_DEPLOY_STATE (where the previous revision is kept for `rollback`),
-# CARGO_BUILD_JOBS.
+# to clear), SETTLE_SECONDS (1200: how long the canary may take to settle before its bake on a
+# stack from before #1337), ROLL_DEPLOY_STATE (where the previous revision is kept for
+# `rollback`), CARGO_BUILD_JOBS.
 set -euo pipefail
 
 STACK=${ROLL_CLOUD_STACK:-roll-cloud}
@@ -32,6 +33,7 @@ POLL=${POLL:-15}
 CANARY_TIMEOUT=${CANARY_TIMEOUT:-1500}
 NODE_TIMEOUT=${NODE_TIMEOUT:-900}
 ALARM_WAIT=${ALARM_WAIT:-3000}
+SETTLE_SECONDS=${SETTLE_SECONDS:-1200}
 
 log() { printf '%s deploy: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die() { log "error: $*"; exit 1; }
@@ -285,9 +287,40 @@ cmd_deploy() {
   aws ecs update-service --cluster "$CLUSTER" --service "$CANARY" --task-definition "$next" --desired-count 1 >/dev/null
   wait_rolled_out "$CANARY" "$next" "$CANARY_TIMEOUT"
 
+  # 1b. settle, before a stack from before #1337 only: the canary's instance stood behind the load
+  # balancer without a node until the canary started (and the last deploy may have left one), and
+  # each health check of such an instance counts as a tcp reset there. Wait until no instance is
+  # without a node and tcp-resets is quiet again, so the bake measures the canary serving. Any
+  # other alarm fails the deploy here as in the bake, and so does tcp-resets still in ALARM 5
+  # minutes after every instance is healthy (its window is 5 minutes): those resets are real. The
+  # bake that follows still watches everything for its full length.
+  local bad
+  if (( hosts )); then
+    local settle_until=$(( SECONDS + SETTLE_SECONDS )) healthy_at=0 why all
+    while :; do
+      all=$(alarming)
+      bad=$(tr '\t' '\n' <<<"$all" | grep -v -x -e "$STACK-tcp-resets" -e '' | paste -sd ' ' -) || true
+      [ -z "$bad" ] || die "in ALARM while the canary settles: $bad"
+      [ "$(service "$CANARY" | jq -r '.runningCount')" = 1 ] || die "the canary stopped while it settled"
+      unhealthy=$(unhealthy_hosts)
+      if [ "$unhealthy" = 0 ]; then
+        (( healthy_at )) || healthy_at=$SECONDS
+        [ -n "$all" ] || break
+        (( SECONDS - healthy_at < 300 )) || die "in ALARM with every instance healthy for 5 minutes: $STACK-tcp-resets"
+        why="tcp-resets in ALARM, every instance healthy for $(( SECONDS - healthy_at ))s"
+      else
+        healthy_at=0
+        why="$unhealthy instance(s) without a node behind the load balancer"
+      fi
+      (( SECONDS < settle_until )) || die "the canary didn't settle in ${SETTLE_SECONDS}s: $why"
+      log "settling before the bake: $why"
+      sleep 30
+    done
+  fi
+
   # 2. bake: the alarms stay quiet and the canary stays up.
   log "baking for ${BAKE_SECONDS}s, watching: $ALARMS"
-  local until=$(( SECONDS + BAKE_SECONDS )) bad
+  local until=$(( SECONDS + BAKE_SECONDS ))
   while (( SECONDS < until )); do
     bad=$(alarming)
     [ -z "$bad" ] || die "in ALARM during the bake: $bad"
@@ -514,7 +547,7 @@ case "${1:-}" in
     "cmd_$cmd" "$@"
     ;;
   *)
-    sed -n '2,22p' "$0" >&2
+    sed -n '2,23p' "$0" >&2
     exit 2
     ;;
 esac

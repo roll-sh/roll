@@ -21,6 +21,11 @@
   rolls ECS also rebalances zones, and on 2026-11-29 an instance it launched stayed without a
   node from 10:24 to past 11:10. That outlasted the wait and failed 1ecb3cfcb (#1409); the next
   merge deploys.
+  The canary's own new instance also has no node for about 3 minutes before the canary starts,
+  enough to trip the old alarm in the bake (668f96b07 and b62317055, #1430). So before the bake
+  the canary now settles (#1433): no instance without a node and tcp-resets quiet, any other alarm
+  still failing it. The roll's spare instances can still trip ECS's own alarm check until the stack
+  update.
 - **Open tabs survive deploys** (#1385): each image carries the last 10 builds' dashboard assets,
   a miss under `/assets/` is a 404 nothing caches (`no-store`, Cloudflare `BYPASS`), and a tab
   whose chunk still fails to load reloads once. During a roll a node of the older build doesn't

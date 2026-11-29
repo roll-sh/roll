@@ -4,6 +4,7 @@ import type { WorkspaceProject } from "@/lib/workspace-api";
 import { input, panel } from "../ui";
 import { Link } from "@/components/link";
 import { ProjectBoard } from "./project-board";
+import { NoServices } from "./project-logs";
 
 const RANGES = [
   { label: "Last hour", minutes: 60 },
@@ -82,6 +83,8 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
       live = false;
     };
   }, [shown, envName, range]);
+
+  if (services?.length === 0) return <NoServices project={project}>When this project runs a web service, its requests, errors and latency show here, the worst first.</NoServices>;
 
   return (
     <div className="mx-auto max-w-5xl space-y-4 px-6 py-6">
