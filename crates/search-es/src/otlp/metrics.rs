@@ -154,6 +154,21 @@ struct Group {
     scope: usize,
 }
 
+/// A block's resource or scope as rendered, with its identity (its JSON and its routing): held
+/// for the block's own points, and copied into [`Groups::contexts`] only when one of them starts
+/// a document.
+struct Ctx {
+    rendered: Rendered,
+    id: u128,
+}
+
+/// What a context held for the request's documents costs beyond its JSON: its slot (in a list
+/// that doubles) and its place in the index of held contexts.
+pub const CONTEXT_COST: usize = 2 * std::mem::size_of::<Rendered>() + std::mem::size_of::<(u128, usize)>() + 32;
+
+/// An index name's longest (Elasticsearch's limit), for `elasticsearch.index`.
+const MAX_INDEX_BYTES: usize = 255;
+
 /// A request's documents, in the order their first points came: one per data stream, resource,
 /// scope, timestamp, start, unit, temporality and attributes, across the whole request (two
 /// blocks of the same resource and scope share their documents, as Elasticsearch's do).
@@ -162,16 +177,30 @@ struct Groups {
     list: Vec<Group>,
     /// A document's identity (hashed as it's read, never written out) to its place in `list`.
     by_key: HashMap<u128, usize>,
-    /// Every resource and scope rendered so far, each with its identity's hash; held (charged)
-    /// until the documents that splice them in are written.
-    contexts: Vec<(Rendered, u128)>,
+    /// The resources and scopes the documents splice in, each once (by identity), charged
+    /// ([`CONTEXT_COST`] and its JSON) until the documents are written.
+    contexts: Vec<Rendered>,
+    held: HashMap<u128, usize>,
 }
 
-/// Where a block's points go: its resource and scope (in [`Groups::contexts`], or why every
-/// point of theirs is rejected) and its scope's routing.
-struct At {
-    resource: Result<usize, String>,
-    scope: Result<usize, String>,
+impl Groups {
+    /// A context's place in `contexts`, held (and charged) on its first use.
+    fn hold(&mut self, budget: &mut Budget, c: &Ctx) -> Result<usize, Fail> {
+        if let Some(&i) = self.held.get(&c.id) {
+            return Ok(i);
+        }
+        budget.text(CONTEXT_COST + c.rendered.json.len())?;
+        self.contexts.push(Rendered { dataset: c.rendered.dataset.clone(), namespace: c.rendered.namespace.clone(), index: c.rendered.index.clone(), json: c.rendered.json.clone() });
+        self.held.insert(c.id, self.contexts.len() - 1);
+        Ok(self.contexts.len() - 1)
+    }
+}
+
+/// Where a block's points go: its resource and scope (or why every point of theirs is
+/// rejected) and its scope's routing.
+struct At<'a> {
+    resource: &'a Result<Ctx, String>,
+    scope: &'a Result<Ctx, String>,
     route: Option<String>,
 }
 
@@ -424,7 +453,8 @@ fn entries(v: &Value) -> usize {
     }
 }
 
-/// Streams a value into a document's identity, top-level keys sorted (nothing is written out).
+/// Streams a value into a document's identity, every object's keys sorted (nothing is written
+/// out).
 fn identity(h: &mut xxhash_rust::xxh3::Xxh3, v: &Value) {
     let text = |h: &mut xxhash_rust::xxh3::Xxh3, s: &str| {
         h.update(&(s.len() as u64).to_le_bytes());
@@ -445,9 +475,11 @@ fn identity(h: &mut xxhash_rust::xxh3::Xxh3, v: &Value) {
         Value::Obj(o) => {
             h.update(b"o");
             h.update(&(o.len() as u64).to_le_bytes());
-            for (k, x) in o {
+            let mut keys: Vec<&String> = o.keys().collect();
+            keys.sort();
+            for k in keys {
                 text(h, k);
-                identity(h, x);
+                identity(h, &o[k.as_str()]);
             }
         }
         // A number's text is a few bytes.
@@ -460,7 +492,7 @@ fn identity(h: &mut xxhash_rust::xxh3::Xxh3, v: &Value) {
 
 /// Adds a decoded point to the request's documents; whether it was kept (else rejected).
 #[allow(clippy::too_many_arguments)]
-fn add(out: &mut Batch, budget: &mut Budget, groups: &mut Groups, m: &Metric, mut raw: Raw, at: &At, resource: usize, scope: usize) -> Result<bool, Fail> {
+fn add(out: &mut Batch, budget: &mut Budget, groups: &mut Groups, m: &Metric, mut raw: Raw, at: &At<'_>, resource: &Ctx, scope: &Ctx) -> Result<bool, Fail> {
     let name = m.name.as_deref().unwrap_or_default();
     if raw.time == 0 {
         out.reject(format!("data point without a timestamp, ignoring {name}"));
@@ -477,15 +509,21 @@ fn add(out: &mut Batch, budget: &mut Budget, groups: &mut Groups, m: &Metric, mu
             return Ok(false);
         }
     };
-    let doc_count = hinted(&raw, "_doc_count").then_some(if matches!(m.shape, Shape::Gauge | Shape::Sum) { 1 } else { raw.count });
+    // `_doc_count` takes a positive count: a histogram with none gets no field.
+    let doc_count = Some(if matches!(m.shape, Shape::Gauge | Shape::Sum) { 1 } else { raw.count }).filter(|n| *n > 0 && hinted(&raw, "_doc_count"));
     // The value, its name twice (the `metrics` key and the `metrics.<name>` template key) and
     // the template's value: all held until the request's documents are written.
-    budget.text(entries(&value) * VALUE_COST + 2 * (VALUE_COST + name.len()) + "metrics.".len() + VALUE_COST)?;
-    let sc = &groups.contexts[scope].0;
+    let held = entries(&value) * VALUE_COST + 2 * (VALUE_COST + name.len()) + "metrics.".len() + VALUE_COST;
+    budget.text(held)?;
+    let sc = &scope.rendered;
     // The point's own routing attributes, else its scope's (a resource's don't route), else the
     // scope's routing, else `generic`.
     let named = raw.attributes.get("elasticsearch.index").and_then(Value::as_str).filter(|i| !i.is_empty()).map(str::to_string).or_else(|| sc.index.clone());
     let (index, stream) = match named {
+        Some(index) if index.len() > MAX_INDEX_BYTES => {
+            out.reject(format!("elasticsearch.index longer than {MAX_INDEX_BYTES} bytes, ignoring {name}"));
+            return Ok(false);
+        }
         Some(index) => (super::logs::admit_index(out, index), None),
         None => {
             let (mut dataset, namespace) = target_from(&raw.attributes, sc, &Rendered::default());
@@ -506,8 +544,8 @@ fn add(out: &mut Batch, budget: &mut Budget, groups: &mut Groups, m: &Metric, mu
     }
     h.update(&raw.time.to_le_bytes());
     h.update(&raw.start.to_le_bytes());
-    h.update(&groups.contexts[resource].1.to_le_bytes());
-    h.update(&groups.contexts[scope].1.to_le_bytes());
+    h.update(&resource.id.to_le_bytes());
+    h.update(&scope.id.to_le_bytes());
     let mut keys: Vec<&String> = raw.attributes.keys().collect();
     keys.sort();
     h.update(&(keys.len() as u64).to_le_bytes());
@@ -517,10 +555,19 @@ fn add(out: &mut Batch, budget: &mut Budget, groups: &mut Groups, m: &Metric, mu
     }
     let key = h.digest128();
     let at_doc = match groups.by_key.get(&key) {
-        Some(&i) => i,
+        Some(&i) => {
+            // Joining a document: what the point decoded (its attributes, its buckets) goes; only
+            // its value and name stay held.
+            if !groups.list[i].metrics.contains_key(name) {
+                budget.record_done();
+                budget.text(held)?;
+            }
+            i
+        }
         None => {
             let stream_len = stream.as_ref().map_or(0, |(d, n)| d.len() + n.len());
             budget.text(GROUP_COST + index.len() + stream_len + m.unit.len())?;
+            let (resource, scope) = (groups.hold(budget, resource)?, groups.hold(budget, scope)?);
             groups.list.push(Group {
                 index,
                 stream,
@@ -593,29 +640,35 @@ fn flush(out: &mut Batch, budget: &mut Budget, groups: Groups) -> Result<(), Fai
             d.insert("_doc_count".into(), Value::from(n));
         }
         d.insert("_metric_names_hash".into(), Value::from(hash));
-        let (res, sc) = (&groups.contexts[g.resource].0, &groups.contexts[g.scope].0);
+        let (res, sc) = (&groups.contexts[g.resource], &groups.contexts[g.scope]);
         push_line(out, budget, action, Value::Obj(d), sc, res)?;
         out.weights.push(weight);
     }
+    // The documents' points and held contexts (charged as they were kept).
     budget.release_kept();
-    for (c, _) in &groups.contexts {
-        budget.sent(c.json.len());
-    }
     Ok(())
 }
 
-/// A decoded context rendered for metrics (with its schema URL) and kept in `groups`, or its
-/// rejection.
-fn finish(ctx: Result<Context, String>, schema: Option<String>, scope: bool, budget: &mut Budget, groups: &mut Groups) -> Result<Result<usize, String>, Fail> {
+/// A decoded context rendered for metrics (with its schema URL) for its block's points, or its
+/// rejection. Its JSON stays charged until [`release`].
+fn finish(ctx: Result<Context, String>, schema: Option<String>, scope: bool, budget: &mut Budget) -> Result<Result<Ctx, String>, Fail> {
     match ctx {
         Ok(mut c) => {
             if schema.is_some() {
                 c.schema_url = schema;
             }
-            let r = render_as(c, scope, true, budget)?;
-            let id = xxhash_rust::xxh3::xxh3_128(r.json.as_bytes());
-            groups.contexts.push((r, id));
-            Ok(Ok(groups.contexts.len() - 1))
+            let rendered = render_as(c, scope, true, budget)?;
+            let mut h = xxhash_rust::xxh3::Xxh3::new();
+            for part in [Some(&rendered.json), rendered.dataset.as_ref(), rendered.namespace.as_ref(), rendered.index.as_ref()] {
+                match part {
+                    Some(p) => {
+                        h.update(&(p.len() as u64 + 1).to_le_bytes());
+                        h.update(p.as_bytes());
+                    }
+                    None => h.update(&0u64.to_le_bytes()),
+                }
+            }
+            Ok(Ok(Ctx { rendered, id: h.digest128() }))
         }
         Err(why) => {
             budget.record_done();
@@ -624,8 +677,15 @@ fn finish(ctx: Result<Context, String>, schema: Option<String>, scope: bool, bud
     }
 }
 
+/// A block's context given back as its block ends (a document that uses it holds its own copy).
+fn release(c: &Result<Ctx, String>, budget: &mut Budget) {
+    if let Ok(c) = c {
+        budget.sent(c.rendered.json.len());
+    }
+}
+
 /// A point's outcome: added to its document (its charge kept) or rejected (given back).
-fn take(out: &mut Batch, budget: &mut Budget, groups: &mut Groups, at: &At, m: &Metric, raw: Step<Raw>) -> Result<(), Fail> {
+fn take(out: &mut Batch, budget: &mut Budget, groups: &mut Groups, at: &At<'_>, m: &Metric, raw: Step<Raw>) -> Result<(), Fail> {
     let kept = match (raw, &at.resource, &at.scope) {
         (Step::Stop(f), _, _) => return Err(f),
         (_, Err(why), _) | (_, _, Err(why)) => {
@@ -636,19 +696,16 @@ fn take(out: &mut Batch, budget: &mut Budget, groups: &mut Groups, at: &At, m: &
             out.reject(why);
             false
         }
-        (Step::Ok(raw), Ok(res), Ok(sc)) => add(out, budget, groups, m, raw, at, *res, *sc)?,
+        (Step::Ok(raw), Ok(res), Ok(sc)) => add(out, budget, groups, m, raw, at, res, sc)?,
     };
     if kept { budget.keep() } else { budget.record_done() }
     Ok(())
 }
 
-/// The batch, its rejections' reasons in Elasticsearch's answer.
-fn answered(mut out: Batch) -> Batch {
-    if out.rejected > 0 {
-        let reasons: String = out.reasons.iter().map(|r| format!(" - {r}\n")).collect();
-        out.reason = Some(format!("Ignored {} data points due to the following reasons:\n{reasons}", out.rejected));
-    }
-    out.finish()
+/// Elasticsearch's answer message for `rejected` data points and their reasons.
+pub fn message(rejected: u64, reasons: &[String]) -> String {
+    let lines: String = reasons.iter().map(|r| format!(" - {r}\n")).collect();
+    format!("Ignored {rejected} data points due to the following reasons:\n{lines}")
 }
 
 // --- protobuf ---------------------------------------------------------------------------------
@@ -774,7 +831,7 @@ fn point_pb(b: &[u8], shape: Shape, budget: &mut Budget, batch: &mut Batch) -> S
 /// A `Metric` (`name = 1`, `unit = 3`; its data: `gauge = 5`, `sum = 7`, `histogram = 9`,
 /// `exponential_histogram = 10`, `summary = 11`, each with `data_points = 1`, and
 /// `aggregation_temporality = 2` and (a sum's) `is_monotonic = 3`).
-fn metric_pb(b: &[u8], out: &mut Batch, budget: &mut Budget, groups: &mut Groups, at: &At) -> Result<(), Fail> {
+fn metric_pb(b: &[u8], out: &mut Batch, budget: &mut Budget, groups: &mut Groups, at: &At<'_>) -> Result<(), Fail> {
     let (mut name, mut unit) = (None, String::new());
     for f in Fields::new(b) {
         let (n, w) = f?;
@@ -839,7 +896,7 @@ pub fn from_protobuf(body: &[u8], _now_ms: i64, budget: &mut Budget) -> Result<B
                 _ => {}
             }
         }
-        let resource = finish(ctx, schema, false, budget, &mut groups)?;
+        let resource = finish(ctx, schema, false, budget)?;
         for g in Fields::new(rm) {
             let (gn, gw) = g?;
             if gn != 2 {
@@ -857,18 +914,20 @@ pub fn from_protobuf(body: &[u8], _now_ms: i64, budget: &mut Budget) -> Result<B
                 }
             }
             let route = ctx.as_ref().ok().and_then(scope_route);
-            let scope = finish(ctx, schema, true, budget, &mut groups)?;
-            let at = At { resource: resource.clone(), scope, route };
+            let scope = finish(ctx, schema, true, budget)?;
+            let at = At { resource: &resource, scope: &scope, route };
             for h in Fields::new(sm) {
                 let (hn, hw) = h?;
                 if hn == 2 {
                     metric_pb(hw.bytes()?, &mut out, budget, &mut groups, &at)?;
                 }
             }
+            release(&scope, budget);
         }
+        release(&resource, budget);
     }
     flush(&mut out, budget, groups)?;
-    Ok(answered(out))
+    Ok(out.finish())
 }
 
 // --- JSON -----------------------------------------------------------------------------------
@@ -932,7 +991,7 @@ fn point_json(v: &Value, budget: &mut Budget, batch: &mut Batch) -> Step<Raw> {
     Step::Ok(r)
 }
 
-fn metric_json(v: &Value, out: &mut Batch, budget: &mut Budget, groups: &mut Groups, at: &At) -> Result<(), Fail> {
+fn metric_json(v: &Value, out: &mut Batch, budget: &mut Budget, groups: &mut Groups, at: &At<'_>) -> Result<(), Fail> {
     let name = v.get("name").and_then(Value::as_str).map(|n| name_text(n, budget, out)).transpose()?.filter(|n| !n.is_empty());
     let unit = v.get("unit").and_then(Value::as_str).map(|u| name_text(u, budget, out)).transpose()?.unwrap_or_default();
     let shapes = [
@@ -967,19 +1026,21 @@ pub fn from_json(body: &Value, _now_ms: i64, budget: &mut Budget) -> Result<Batc
     let Some(list) = list.as_array() else { return Err(Fail::Malformed("resourceMetrics isn't a list".into())) };
     for rm in list {
         let ctx = context_or(context_json_in(rm.get("resource"), get(rm, "schemaUrl", "schema_url"), false, budget, &mut out))?;
-        let resource = finish(ctx, None, false, budget, &mut groups)?;
+        let resource = finish(ctx, None, false, budget)?;
         for sm in get(rm, "scopeMetrics", "scope_metrics").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
             let ctx = context_or(context_json_in(sm.get("scope"), get(sm, "schemaUrl", "schema_url"), true, budget, &mut out))?;
             let route = ctx.as_ref().ok().and_then(scope_route);
-            let scope = finish(ctx, None, true, budget, &mut groups)?;
-            let at = At { resource: resource.clone(), scope, route };
+            let scope = finish(ctx, None, true, budget)?;
+            let at = At { resource: &resource, scope: &scope, route };
             for m in sm.get("metrics").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
                 metric_json(m, &mut out, budget, &mut groups, &at)?;
             }
+            release(&scope, budget);
         }
+        release(&resource, budget);
     }
     flush(&mut out, budget, groups)?;
-    Ok(answered(out))
+    Ok(out.finish())
 }
 
 #[cfg(test)]
@@ -1154,7 +1215,7 @@ mod tests {
         // 9.5.5's answer, plus the four points it drops uncounted or writes unchecked.
         let es_rejected = es.pointer(&["answer", "rejected"]).and_then(Value::as_i64).unwrap() as u64;
         assert_eq!(out.rejected, es_rejected + 4);
-        let message = out.reason.unwrap();
+        let message = message(out.rejected, &out.reasons);
         for line in es.pointer(&["answer", "message"]).and_then(Value::as_str).unwrap().lines().skip(1) {
             assert!(message.contains(line), "{line} in {message}");
         }
@@ -1183,6 +1244,13 @@ mod tests {
         let metric = [field(1, &[b'n'; 4096]), field(5, &points)].concat();
         let mut b = Budget::new(Reservation::new(MemoryBudget::new(256 * 1024)));
         assert!(matches!(from_protobuf(&request("lib", &[metric]), 0, &mut b), Err(Fail::Tripped(_))));
+        // 200,000 empty resource blocks: each block's context goes as the block ends, and none is
+        // held, since no point uses it.
+        let limit = MemoryBudget::new(16 * 1024 * 1024);
+        let mut b = Budget::new(Reservation::new(limit.clone()));
+        let out = from_protobuf(&[0x0a, 0x00].repeat(200_000), 0, &mut b).unwrap();
+        assert_eq!((out.accepted, out.rejected), (0, 0));
+        assert!(limit.used() <= 64 * 1024, "{} held after empty blocks", limit.used());
         // A point past MAX_VALUES (buckets included) is rejected before it's built further.
         let wide: Vec<u8> = (0..super::super::logs::MAX_VALUES + 1).flat_map(|_| 1u64.to_le_bytes()).collect();
         let wide = [field(1, b"w"), field(9, &[field(1, &[fixed64(3, T), field(6, &wide)].concat()), uint(2, 1)].concat())].concat();

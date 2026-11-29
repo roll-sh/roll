@@ -225,12 +225,20 @@ async fn export(ctx: &Ctx<'_>, signal: Signal) -> EsResult<Reply> {
     {
         return Err(busy(ctx, internal::error_from_body(*status as u16, &obj! { "error" => error.clone() })));
     }
-    let reason = batch
-        .reason
-        .clone()
-        .or_else(|| first.as_ref().and_then(|(_, e)| e.get("reason").and_then(Value::as_str)).map(str::to_string))
-        .or_else(|| (batch.truncated > 0).then(|| format!("{} values were cut at {} bytes", batch.truncated, logs::MAX_VALUE_BYTES)));
-    Ok(answer(signal, proto, batch.rejected + failed_records, reason.as_deref()))
+    let bulk_reason = first.as_ref().and_then(|(_, e)| e.get("reason").and_then(Value::as_str)).map(str::to_string);
+    let rejected = batch.rejected + failed_records;
+    let reason = if signal == Signal::Metrics && rejected > 0 {
+        // Elasticsearch's words, counting every point the answer does (its documents' too).
+        let mut reasons = std::mem::take(&mut batch.reasons);
+        if let Some(r) = bulk_reason.filter(|r| reasons.len() < logs::MAX_REASONS && !reasons.contains(r)) {
+            reasons.push(r);
+        }
+        Some(metrics::message(rejected, &reasons))
+    } else {
+        batch.reason.clone().or(bulk_reason)
+    }
+    .or_else(|| (batch.truncated > 0).then(|| format!("{} values were cut at {} bytes", batch.truncated, logs::MAX_VALUE_BYTES)));
+    Ok(answer(signal, proto, rejected, reason.as_deref()))
 }
 
 #[cfg(test)]

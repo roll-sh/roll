@@ -359,9 +359,10 @@ fn base64_encode(b: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(b)
 }
 
-/// Attributes that decide where a record goes: kept past [`MAX_ATTRIBUTES`].
+/// Attributes that decide where a record goes or how a metric is written: kept past
+/// [`MAX_ATTRIBUTES`].
 fn routing_key(k: &str) -> bool {
-    k == "data_stream.dataset" || k == "data_stream.namespace"
+    matches!(k, "data_stream.dataset" | "data_stream.namespace" | "elasticsearch.index" | "elasticsearch.mapping.hints")
 }
 
 /// Adds an attribute, counting it as dropped past [`MAX_ATTRIBUTES`].

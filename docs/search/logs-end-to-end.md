@@ -69,9 +69,16 @@ rather than `prost`, one record at a time, off the reactor.
       a point's, then its scope's.
   - **Memory.** The limits are logs', per data point. Points are held, charged, until the
     request's documents are written (`Budget::keep`). Each new document is charged
-    `GROUP_COST` plus its strings, each point both copies of its metric's name. Names and units
-    are cut at 1 KiB. A refused document counts all of its data points in
-    `rejectedDataPoints`.
+    `GROUP_COST` plus its strings, each point its value and both copies of its metric's name. A
+    point that joins a document gives back what else it decoded. A resource's or scope's
+    rendered context goes when its block ends. It's held for the request only once a document
+    uses it, once per identity (its JSON and routing), charged `CONTEXT_COST` plus its JSON, so
+    empty or repeated blocks hold nothing. Names and units are cut at 1 KiB. An
+    `elasticsearch.index` over 255 bytes is refused. A refused document counts all of its data
+    points in `rejectedDataPoints`, and the answer's "Ignored N data points" counts them too.
+  - A `_doc_count` hint on a histogram with no count writes no `_doc_count`, which takes a
+    positive count. 9.5.5's behaviour for that case wasn't captured. Nested key-value lists
+    are compared without regard to key order when points are grouped.
 - **Left.**
   - A per-item 429 inside the `_bulk` is reported in `partial_success` rather than retried (roll's
     `_bulk` doesn't make per-item 429s today).

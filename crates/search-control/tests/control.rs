@@ -8100,6 +8100,13 @@ async fn otlp_logs_land_in_otel_data_streams_with_an_otel_key() {
         assert_eq!(s, 403, "{v}");
         let (s, v) = as_key(&e, &key, Method::POST, "/metrics-generic.otel-default/_search", None).await;
         assert_eq!(s, 403, "{v}");
+        // A point that names an index outside the key's streams (`elasticsearch.index`) is refused
+        // as any write there is, and nothing is made.
+        let elsewhere = json!({"resourceMetrics": [{"scopeMetrics": [{"metrics": [{"name": "x", "gauge": {"dataPoints": [{"timeUnixNano": t, "asDouble": 1.0,
+            "attributes": [{"key": "elasticsearch.index", "value": {"stringValue": "other-tenant"}}]}]}}]}]}]});
+        let r = e.http.post(format!("{}/_otlp/v1/metrics", e.es)).header("authorization", format!("ApiKey {key}")).json(&elsewhere).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 403);
+        assert_eq!(e.es(&u, &p, Method::GET, "/other-tenant", None).await.0, 404);
         // A read key's records are refused, not half-written.
         let (_, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/keys"), Some(json!({"name": "reader", "access": "read"}))).await;
         let reader = v["api_key"].as_str().unwrap().to_string();
