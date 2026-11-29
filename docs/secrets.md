@@ -1343,14 +1343,16 @@ whoever reads the whole project; under a policy that keeps `leaks.rotate` manage
 within two weeks: links' certificates are replaced by roll, a CSR's only by whoever asked; `key` is
 its names, `path` its CA), `operator_made` (a sync, a workload identity, a folder shared with
 another project (`key` the project), an open secret request or share link, a gateway, a live ACME
-binding, or a live placeholder or dynamic lease, made as the operator account: "made by the
+binding, or a live placeholder, made as the operator account: "made by the
 operator account: re-save to bind it to a person". Before makers
 were people, an admin's session made them as `operator`, which would act forever after the admin
 was demoted or disabled; nothing is migrated, since nothing tells those from what the deployment's
 own token made. Making the sync again, or the identity (or setting its pinned keys again), sharing
 the folder again, asking or sharing again, adding the gateway again, or making a new ACME binding
-(and revoking the old), from a person's session binds it to them; an old placeholder or lease ends
-by itself (revoke it to end it sooner). `key` is its id, an identity's, share's, gateway's or
+(and revoking the old), from a person's session binds it to them; an old placeholder ends by itself
+(revoke it to end it sooner). Dynamic leases aren't flagged: the deployment's own token takes them
+as `operator` too, and one an admin's session took before leases were the person's ends at its
+expiry (revoke it to end it sooner). `key` is its id, an identity's, share's, gateway's or
 binding's environment and folder empty),
 `stored_cloud_key` (a recommendation: a sync that signs in to AWS, Google or Azure with a key
 stored in roll where it could sign in without one; `key` is the sync's id, the detail says what to
@@ -6328,7 +6330,7 @@ and the operator always pass):
   a secret request, a gateway, an ACME binding, a placeholder and a dynamic lease, so offboarding
   revokes an admin's leases too), though the audit log names it `operator`: it acts only while
   they're still an admin or a member who may. Rows from before that are `operator`, which always
-  passes; health flags them (`operator_made`);
+  passes; health flags them (`operator_made`), except leases, which end at their expiry;
 - what a person **registers** through a token of theirs (a sink, a notify URL, a provider) is
   theirs (`Caller::made_by` stores `usr_…`): it outlives the token, at their rights now. A row from
   before that names the token stands for its person through roll-access (`Grants::owner`). What a
