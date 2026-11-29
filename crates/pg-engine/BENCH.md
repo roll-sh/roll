@@ -1166,6 +1166,20 @@ M user instructions a query (40 runs), G for TPC-H (two windows an arm, q13 six)
 | q16 | 2.2934, 2.2926 | 2.2936, 2.2938 | +0.030% |
 | q18 | 13.7848, 13.7756 | 13.7633, 13.7635 | -0.122% |
 
+**Dropped: `AggNode` without its grouping-sets code** (**n6**: n5 with the 453 dead lines
+gone; `run` 50,137 -> 44,727 bytes). Plain dist, M instructions a query, two pairs (the arms in
+both orders); TPC-H in G, two windows an arm, q13 six:
+
+| | n5 | n6 | pair 1 | pair 2 |
+|---|---|---|---|---|
+| plain GROUP BY | 64.09 | 64.02 | -0.111%, -0.106% | -0.091%, -0.095% |
+| GroupAggregate (enable_hashagg off) | 61.36 | 61.28 | -0.138% | -0.125% |
+| grouped count(DISTINCT) | 96.13 | 96.30 | **+0.178%** | **+0.134%** |
+| string_agg(... ORDER BY) under GROUP BY | 167.38 | 167.34 | -0.021% | -0.000% |
+| two hashed sets / sorted ROLLUP | 107.95 / 132.24 | 107.95 / 132.24 | +0.002% / +0.001% | +0.000% / +0.001% |
+| q01 / q16 / q18 | 7.3920 / 2.7692 / 15.3340 | 7.3920 / 2.7703 / 15.3267 | +0.000% / +0.040% / -0.048% | |
+| q13 | 3.8444-3.8619, median 3.8458 | 3.8421-3.8723, median 3.8541 | +0.215% | |
+
 **TPC-H** SF1, plain dist, G user instructions a query, hashes equal:
 
 | | q01 | q13 | q16 | q18 |

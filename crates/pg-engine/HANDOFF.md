@@ -15510,9 +15510,25 @@ code, the gate script's order: the allocator's lottery above; the fix isn't in p
 of `agg_state_chunks` for the node would make `run` the base's on the shipped build too: not
 made (a table of aggregate OIDs twice), since nothing measured moves.
 
-**Dropped:** n2's sort of row numbers in place of the rows (no second type to merge): sorted
-sets in memory +2.3 / +6.1% (an indirection a comparison). Step (b), deleting `AggNode`'s
-grouping-sets code, wasn't tried: it changes `run`'s text, and is a candidate of its own.
+**Dropped:**
+- **`AggNode` without its grouping-sets code** (step (b); patch
+  `~/.cache/a353/patches/aggnode-without-grouping-sets.diff`, on `cand/a353-3`: the `sets`
+  field, `run`'s tail, `hashed_sets`, `sorted_sets`, `set_key`, `set_mask`, `finish_group`,
+  `pass_through`, and `explain::sets_sorted` / `set_group_estimates`: 453 lines; **n6**).
+  `run` 50,137 -> 44,727 bytes, `open_node` 54,433 -> 54,273, the binary 42 kB smaller. Plain
+  dist, n5 -> n6, two pairs with the arms in both orders (M instructions a query): plain GROUP
+  BY 64.09 -> 64.02 (-0.11 / -0.11%, and -0.09 / -0.10%), a GroupAggregate (enable_hashagg
+  off) -0.14 / -0.13%, grouped count(DISTINCT) 96.13 -> 96.30 (**+0.18 / +0.13%**),
+  string_agg(... ORDER BY) under GROUP BY -0.02 / -0.00%, grouping sets level (+0.00%). TPC-H
+  q01 +0.000%, q16 +0.040%, q18 -0.048%, q13 +0.2% on medians of six windows (inside its
+  spread: 3.842-3.872 G in both arms). Not a clear win: 0.1% for the plain grouping against
+  0.13-0.18% the other way for grouped DISTINCT aggregates, which is past the gate, and
+  nothing in TPC-H. So it stays out, and the merged-profile pair wasn't built for it (two
+  trainings and two builds, about four hours, for a change the plain pair already decides).
+  What it would take to keep: find what `run` without the tail does differently for a
+  DISTINCT aggregate's rows (the loop's code is the same text) and gate again.
+- n2's sort of row numbers in place of the rows (no second type to merge): sorted sets in
+  memory +2.3 / +6.1% (an indirection a comparison).
 
 **Verification** (`cand/a353-2`)**:** `tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS=query_spill`, after
 the last rebase, on `9a03a5f7f` (the code commit `aebca315f` on `23080970a` with this section
@@ -15543,9 +15559,9 @@ differing; isolation 1,647 / 1,648; pg_dump_tap 14,609 passed.
   `set_key`, `group_key` in `hashed_sets` / `sorted_sets`: dead now) and so does any loop
   that makes one small vector a row and drops the last: the allocator's slow path there is
   worth a look wherever a count moves with the order of statements.
-- Step (b), then one spill for both nodes (`setspill` and `hashspill` are two copies), and
-  the 8 kB in `hashspill`'s limits: each changes `run` or what it calls, so each needs the
-  plain GROUP BY's gate.
+- `AggNode`'s dead grouping-sets code (the dropped step above), one spill for both nodes
+  (`setspill` and `hashspill` are two copies), and the 8 kB in `hashspill`'s limits: each
+  changes `run` or what it calls, so each needs the plain GROUP BY's gate.
 
 ## Query memory, round 9: DISTINCT aggregates presorted as PostgreSQL's plan sorts them, a GroupAggregate over a Sort streamed, an Incremental Sort group past work_mem, extsort's Disk through merge passes; grouping sets' PGO gate settled: dropped (agent 346)
 
