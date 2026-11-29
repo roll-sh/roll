@@ -1341,7 +1341,9 @@ pub enum AppsCmd {
     /// render.yaml, fly.toml, railway.json or railway.toml, Heroku's app.json (with the Procfile
     /// beside it), or a Procfile alone (a service per process), each known by its name; printed
     /// with what isn't carried over, or appended to ./roll.toml with `--write`; `roll up --all`
-    /// applies it.
+    /// applies it. `--from heroku --app NAME` reads a running Heroku app instead of a file,
+    /// through Heroku's API from this machine with your Heroku token (`HEROKU_API_KEY`, or the
+    /// Heroku CLI's login): its process types, dyno sizes, add-ons and domains.
     #[command(alias = "import-compose")]
     Import {
         /// The file (default: the one of those here).
@@ -1351,6 +1353,17 @@ pub enum AppsCmd {
         from: Option<String>,
         #[arg(long)]
         write: bool,
+        /// With `--from heroku`: the running Heroku app to read, by its name.
+        #[arg(long, value_name = "NAME", conflicts_with = "file")]
+        app: Option<String>,
+        /// With `--app`: write the app's config vars to this `.env` file, which only you can
+        /// read (0600), for `roll apps vars --from-file`. Without it they aren't read at all.
+        /// They're never printed and never in roll.toml; an add-on's and Heroku's own are left out.
+        #[arg(long, value_name = "FILE", requires = "app")]
+        vars_out: Option<PathBuf>,
+        /// Replace `--vars-out`'s file if it exists.
+        #[arg(long, requires = "vars_out")]
+        force: bool,
     },
     /// The environment's deploy hook: a new secret URL that deploys it (printed once; the old
     /// one stops working), or `--remove`.
@@ -2503,6 +2516,18 @@ const IMPORTABLE: [(&str, &str); 10] = [
     ("Procfile", "procfile"),
 ];
 
+/// An import's `[apps]` and `[databases]` appended to ./roll.toml (`roll apps import --write`).
+fn write_imported(toml_text: &str) -> anyhow::Result<()> {
+    let existing = std::fs::read_to_string("roll.toml").unwrap_or_default();
+    anyhow::ensure!(!existing.contains("[apps.") && !existing.contains("[databases."), "roll.toml declares [apps] or [databases] already: merge by hand (print without --write)");
+    let joined = if existing.trim().is_empty() { toml_text.to_string() } else { format!("{}\n\n{toml_text}", existing.trim_end()) };
+    // Written only if it reads back as a project.
+    parse_project(&joined).context("the joined roll.toml wouldn't parse; print without --write and merge by hand")?;
+    std::fs::write("roll.toml", joined)?;
+    eprintln!("wrote roll.toml: `roll up --all --dry-run` shows what it would do");
+    Ok(())
+}
+
 /// What a file is, by its name.
 fn import_kind(path: &Path) -> Option<&'static str> {
     let name = path.file_name()?.to_str()?;
@@ -3403,7 +3428,8 @@ fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
 fn git_ignores(path: &std::path::Path) -> bool {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     let name = path.file_name().map(std::path::Path::new).unwrap_or(path);
-    match std::process::Command::new("git").arg("-C").arg(dir).args(["check-ignore", "-q"]).arg(name).status() {
+    // Outside a repository git says so on stderr: not this command's to print.
+    match std::process::Command::new("git").arg("-C").arg(dir).args(["check-ignore", "-q"]).arg(name).stderr(std::process::Stdio::null()).status() {
         // 0: ignored; 1: not ignored; 128: not a repository.
         Ok(s) => s.code() != Some(1),
         Err(_) => true,
@@ -5535,7 +5561,50 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
-        AppsCmd::Import { file, from, write } => {
+        AppsCmd::Import { from, write, app: Some(app), vars_out, force, .. } => {
+            anyhow::ensure!(from.as_deref() == Some("heroku"), "--app reads a running Heroku app: say `--from heroku --app {app}`");
+            // Before Heroku is asked anything: a file that's there is kept.
+            if let Some(f) = vars_out.as_deref().filter(|f| !force && f.symlink_metadata().is_ok()) {
+                bail!("{} is there already: name another file, or replace it with --force", f.display());
+            }
+            let procfile = std::fs::read_to_string("Procfile").ok();
+            let live = crate::heroku::read(&app, vars_out.is_some(), procfile.as_deref()).await?;
+            for n in &live.notes {
+                eprintln!("# {n}");
+            }
+            if write {
+                write_imported(&live.toml)?;
+            }
+            // Last, so a refusal above leaves no file of values behind.
+            let written: Vec<&str> = live.vars.iter().flatten().map(|(k, _)| k.as_str()).collect();
+            if let (Some(file), Some(vars)) = (&vars_out, &live.vars) {
+                let to = live.services.first().map(String::as_str).unwrap_or("<service>");
+                let mut header = format!("{app} on Heroku (roll apps import --from heroku): set them with `roll apps vars --from-file {} -s {to}`, then delete this file", file.display());
+                if !live.left_out.is_empty() {
+                    header.push_str(&format!("\n# left out (an add-on's, or Heroku's own): {}", live.left_out.join(", ")));
+                }
+                if force && file.symlink_metadata().is_ok() {
+                    std::fs::remove_file(file).with_context(|| format!("replacing {}", file.display()))?;
+                }
+                // Made new, for this user only: never written through a link someone left there.
+                crate::secrets::write_private(file, &dotenv(&header, vars, &[]))?;
+                eprintln!("wrote {} {} to {} (only you can read it){}", vars.len(), if vars.len() == 1 { "variable" } else { "variables" }, file.display(), if live.left_out.is_empty() { String::new() } else { format!("; left out: {}", live.left_out.join(", ")) });
+                for svc in &live.services {
+                    eprintln!("  roll apps vars --from-file {} -s {svc}", file.display());
+                }
+                if !git_ignores(file) {
+                    eprintln!("warning: git doesn't ignore {}: add it to .gitignore before a commit takes it", file.display());
+                }
+            }
+            if !json_out {
+                if !write {
+                    print!("{}", live.toml);
+                }
+                return Ok(());
+            }
+            json!({ "toml": live.toml, "notes": live.notes, "services": live.services, "vars_file": vars_out, "written": written, "left_out": live.left_out })
+        }
+        AppsCmd::Import { file, from, write, .. } => {
             let path = match file {
                 Some(f) => f,
                 None => {
@@ -5585,13 +5654,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 eprintln!("# {n}");
             }
             if write {
-                let existing = std::fs::read_to_string("roll.toml").unwrap_or_default();
-                anyhow::ensure!(!existing.contains("[apps.") && !existing.contains("[databases."), "roll.toml declares [apps] or [databases] already: merge by hand (print without --write)");
-                let joined = if existing.trim().is_empty() { toml_text.clone() } else { format!("{}\n\n{toml_text}", existing.trim_end()) };
-                // Written only if it reads back as a project.
-                parse_project(&joined).context("the joined roll.toml wouldn't parse; print without --write and merge by hand")?;
-                std::fs::write("roll.toml", joined)?;
-                eprintln!("wrote roll.toml: `roll up --all --dry-run` shows what it would do");
+                write_imported(&toml_text)?;
                 return Ok(());
             }
             if !json_out {
