@@ -3,19 +3,26 @@
 ## Deploy status
 
 - **Live:** whatever `deploy/cloud/deploy.sh status` (or `curl https://api.roll.sh/v1/info`, its
-  `commit` and `started_at`) says. As of 2026-11-28 20:09 UTC that's 9c2dd239c. Merges deploy on
-  their own again since 68c117c (18:05 UTC), after 15 days of rollbacks.
+  `commit` and `started_at`) says. Merges deploy on their own again since 68c117c (2026-11-28
+  18:05 UTC), after 15 days of rollbacks: nine green deploys by 2026-11-29 00:50.
 - **The cause of those rollbacks** (#1307): the system database (PlanetScale Postgres,
   `max_connections` 50) ran out of connections. A node of the new build opened about 13 under
   `ROLL_SYSTEM_DB_CONNECTIONS=8`. The canary fit; the roll's extra node exited 1 at startup
   (`53300: remaining connection slots are reserved`) until `task-failures` or the circuit breaker
   rolled the deploy back. The budget is now a hard cap per node (`code_sql::limit_connections`).
-- **Broken:** `roll-cloud-tcp-resets` goes to ALARM for about 30 minutes after a deploy, and the
-  preflight then refuses the next one (it built, and the next merge deploys). Being found out with
-  `deploy.sh diagnose`'s resets breakdown.
-- **Next:** the stack update (search in `ROLL_PRODUCTS`, `SystemDbConnections` 7, the deploy
-  role reading the nodes' logs); roll apps on the fleet needs stack resources of its own
-  (docs/apps/README.md, "On the fleet").
+- **Still failing some deploys:** `roll-cloud-tcp-resets` counts the NLB's health checks of
+  instances without a node (about 970 resets a minute each). It goes to ALARM after every
+  deploy, and whenever ECS rebalances zones between deploys, which strands an instance. A
+  deploy waits for it to clear before it starts (#1342), but a roll that starts as it climbs is
+  rolled back (f2da3472e, 2026-11-29 02:17, issue #1362). `task-failures` also counts a
+  placement that lost its CPU during such a rebalance (`TaskFailedToStart: RESOURCE:CPU`), which
+  isn't a crash. The template fixes both (#1337, #1364). They take effect with the stack update.
+- **The one thing the user owes: the stack update.** Run it with AWS credentials for the stack
+  (deploy/cloud/README.md, "Stack updates"), passing `SystemDbConnections=7`. It also turns on
+  search (`ROLL_PRODUCTS`) and lets the deploy role read the nodes' logs (`diagnose` prints a
+  crashed node's last lines).
+- **Later:** roll apps on the fleet needs stack resources of its own (docs/apps/README.md, "On the
+  fleet").
 - **When a deploy fails,** the workflow opens the issue "Production deploys are failing" (label
   `deploy-failure`) with why, and the next green deploy closes it.
 
