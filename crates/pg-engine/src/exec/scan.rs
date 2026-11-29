@@ -3579,13 +3579,19 @@ impl ScanNode {
                 && self.only.is_none()
                 && !self.plan.sys
                 && !matches!(self.plan.access, Access::Tid { .. } | Access::TidRange(_));
-            StoreIter::Fwd(Box::new(match it.source() {
+            let mut it = match it.source() {
                 Some(src) if plain => {
                     self.toast = Some(std::cell::RefCell::new(crate::txn::toast::Reader::new(src.clone())));
                     it.raw()
                 }
                 _ => it,
-            }))
+            };
+            // (A table's rows read in their order from column blocks, storage format 5: made of
+            // the columns read alone, as a heap fetch's are, `fetch_mask`.)
+            if plain && !self.secondary && self.keys.is_none() && it.has_cols() {
+                it.read_cols(self.fetch_mask(ctx));
+            }
+            StoreIter::Fwd(Box::new(it))
         });
     }
 

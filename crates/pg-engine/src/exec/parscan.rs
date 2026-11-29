@@ -1575,7 +1575,7 @@ fn fill_reads(src: &mut Source, mask: &Option<Arc<[bool]>>) {
 #[cold]
 #[inline(never)]
 fn make_marked(lazy: &mut LazyRows, batch: &mut RowBatch, from: usize, skip: &[u8], off: bool, mask: Option<&[bool]>) {
-    lazy.make_cols(batch, from, &|i| off || skip.get(i - from).is_none_or(|f| *f != DROP), mask);
+    lazy.make_cols(batch, from, |i| off || skip.get(i - from).is_none_or(|f| *f != DROP), mask);
 }
 
 impl<'c> Reader<'c> {
@@ -2758,12 +2758,14 @@ fn partial_chunk<'d>(
             pre.eval_nums();
             pre.fates(&mut fates);
             // (The rows of column blocks the row path reads made, of this run: not those the probe
-            // takes as columns, `Pre::joins`.)
+            // takes as columns, `Pre::joins`. None to make where the batch drops every row: a
+            // probe's keys read from an index, `Decode::keyed`, leave most runs so.)
             if let Some(l) = &mut scan.lazy
                 && !l.is_empty()
+                && fates.iter().any(|f| *f != DROP)
             {
                 let r = run.clone();
-                l.make_cols(scan.batch, r.start, &|i| i < r.end && fates[i - r.start] != DROP && !pre.joins(i - r.start), scan.mask.as_deref());
+                l.make_cols(scan.batch, r.start, |i| i < r.end && fates[i - r.start] != DROP && !pre.joins(i - r.start), scan.mask.as_deref());
             }
             let mut taken = 0;
             for (r, i) in run.enumerate() {
