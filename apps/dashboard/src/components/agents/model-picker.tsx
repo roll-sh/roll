@@ -139,7 +139,7 @@ const isMac = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(n
 const jumpLabel = (i: number) => (isMac() ? `⌘${i + 1}` : `Ctrl ${i + 1}`);
 
 const triggerClass =
-  "group/model-trigger inline-flex h-7 min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-[12px] text-fg outline-none transition-colors hover:bg-fg/[0.06] focus-visible:ring-2 focus-visible:ring-accent/60 data-popup-open:bg-fg/[0.06] disabled:cursor-not-allowed disabled:opacity-50";
+  "group/model-trigger inline-flex h-7 min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[12px] font-medium text-fg outline-none transition-colors hover:bg-fg/[0.06] focus-visible:ring-2 focus-visible:ring-accent/60 data-popup-open:bg-fg/[0.06] disabled:cursor-not-allowed disabled:opacity-50";
 
 /** A list row and a sidebar row are 28px; the list has 4px of padding above and below. */
 const ROW = 28;
@@ -235,7 +235,8 @@ export function ModelPicker({
         <span className="max-w-48 min-w-0 truncate">{label}</span>
         {!many && (t.effort || t.fast || t.context) && (
           <span className="flex shrink-0 items-center gap-1 text-muted group-hover/model-trigger:text-fg group-data-popup-open/model-trigger:text-fg">
-            {t.effort && <span className="max-w-24 truncate">{t.effort}</span>}
+            {/* Narrow: the model's name stays, its effort goes (it read "Medium" alone). */}
+            {t.effort && <span className="max-w-24 truncate @max-[28rem]/composer:hidden">{t.effort}</span>}
             {t.fast && <Zap aria-hidden className="size-3 fill-current" />}
             {t.context && <span className="max-w-16 truncate text-[11px]">{t.context}</span>}
           </span>
@@ -867,11 +868,11 @@ export function PermissionsMenu({
             type="button"
             aria-label={`Permissions: ${current.label}`}
             title={current.hint}
-            className="flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-[12px] text-muted outline-none hover:bg-fg/[0.06] hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/60 data-popup-open:bg-fg/[0.06] data-popup-open:text-fg"
+            className="flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[12px] font-medium text-soft outline-none hover:bg-fg/[0.06] hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/60 data-popup-open:bg-fg/[0.06] data-popup-open:text-fg"
           />
         }
       >
-        <Icon aria-hidden className="size-3.5" />
+        <Icon aria-hidden className="size-3.5 text-muted" />
         {current.label}
         <ChevronDown aria-hidden className="size-3 text-subtle" />
       </MenuTrigger>

@@ -156,23 +156,34 @@ fn make_dir(path: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
     b.create(dir).with_context(|| format!("making {}", dir.display()))?;
+    // The directory and every one above it to `/`: a writable parent can rename the directory
+    // away as surely as a writable directory can remove the file (OpenSSH's `secure_filename`).
     #[cfg(unix)]
-    shared_dir(dir, &std::fs::metadata(dir).with_context(|| format!("reading {}", dir.display()))?)?;
+    {
+        let full = std::fs::canonicalize(dir).with_context(|| format!("reading {}", dir.display()))?;
+        for (i, d) in full.ancestors().enumerate() {
+            shared_dir(d, &std::fs::metadata(d).with_context(|| format!("reading {}", d.display()))?, i == 0)?;
+        }
+    }
     Ok(())
 }
 
 /// Refuses a directory another local user can change: one they could delete or rename the
-/// credential in, so the next login presents the spent bootstrap token again and the machine's
+/// credential (or a directory holding it) in, so the next login presents the spent bootstrap token again and the machine's
 /// chain is revoked. It must be this user's or root's, and writable by no one else unless sticky
 /// (`/tmp`, where only a file's owner may remove it). OpenSSH's StrictModes asks the same.
+///
+/// A directory above it may also be group-writable when the group is this user's own primary one
+/// (a umask of 002 makes every directory so, with a group of one).
 #[cfg(unix)]
-fn shared_dir(dir: &Path, meta: &std::fs::Metadata) -> anyhow::Result<()> {
+fn shared_dir(dir: &Path, meta: &std::fs::Metadata, own: bool) -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt;
-    // SAFETY: geteuid has no preconditions and can't fail.
-    let me = unsafe { libc::geteuid() };
+    // SAFETY: geteuid and getegid have no preconditions and can't fail.
+    let (me, my_group) = unsafe { (libc::geteuid(), libc::getegid()) };
     let d = dir.display();
     anyhow::ensure!(meta.uid() == me || meta.uid() == 0, "{d} belongs to uid {}, not this user (uid {me}) or root, so roll won't keep a machine credential there: pick a directory of this user's (ROLL_MACHINE_CREDENTIAL_FILE)", meta.uid());
-    anyhow::ensure!(meta.mode() & 0o022 == 0 || meta.mode() & 0o1000 != 0, "{d} can be written by its group or others (mode {:o}), so another user could remove the machine credential: `chmod 700 {d}`, or pick a directory of this user's (ROLL_MACHINE_CREDENTIAL_FILE)", meta.mode() & 0o7777);
+    let writers = if own || meta.gid() != my_group { 0o022 } else { 0o002 };
+    anyhow::ensure!(meta.mode() & writers == 0 || meta.mode() & 0o1000 != 0, "{d} can be written by its group or others (mode {:o}), so another user could remove the machine credential: `chmod go-w {d}`, or pick a directory of this user's (ROLL_MACHINE_CREDENTIAL_FILE)", meta.mode() & 0o7777);
     Ok(())
 }
 

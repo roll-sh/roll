@@ -2,6 +2,7 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { AlertRow } from "@/components/apps/notifications";
 import { appsApi, type OpenAlert } from "@/lib/apps-api";
+import { ApiError } from "@/lib/roll-api";
 import { pageHead } from "@/lib/head";
 
 /**
@@ -22,9 +23,11 @@ export const Route = createFileRoute("/dashboard/apps/alerts")({
         return;
       }
       let live = true;
-      appsApi.alerts(project).then(
-        (list) => live && setFound(list.find((a) => a.id === alert) ?? null),
-        (e: unknown) => live && setError(e instanceof Error ? e.message : String(e)),
+      // By id: an alert past the newest 100 open ones is found too. Gone (another project's, or
+      // closed a week ago): as closed.
+      appsApi.alert(project, alert).then(
+        (a) => live && setFound(a.closed_at === undefined ? a : null),
+        (e: unknown) => live && (e instanceof ApiError && e.status === 404 ? setFound(null) : setError(e instanceof Error ? e.message : String(e))),
       );
       return () => {
         live = false;
@@ -44,7 +47,7 @@ export const Route = createFileRoute("/dashboard/apps/alerts")({
         {error ? (
           <p className="text-[13px] text-danger">{error}</p>
         ) : found === undefined ? (
-          <p className="shimmer text-[13px] text-muted">Reading the project's alerts…</p>
+          <p className="shimmer text-[13px] text-muted">Reading the alert…</p>
         ) : found === null ? (
           <p className="text-[13px] text-muted">It isn't open any more: it cleared, or it's another project's.</p>
         ) : (

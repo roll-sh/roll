@@ -355,10 +355,12 @@ pub enum Secrets {
         request: bool,
     },
     /// Let one of roll's own uses read keys once, sensitive ones too, for its fixed host:
-    /// `roll secrets allow-use apps.dns CF_TOKEN` (roll apps writing a domain's records). Adds the
-    /// tag `use-apps-dns`; only an admin of the folder may. `--off` takes it away.
+    /// `roll secrets allow-use apps.dns CF_TOKEN` (roll apps writing a domain's records at
+    /// Cloudflare; `apps.dnsdigitalocean` for a DigitalOcean token: a use is one host). Adds the
+    /// tag `use-apps-dns` (`use-apps-dnsdigitalocean`); only an admin of the folder may. `--off`
+    /// takes it away.
     AllowUse {
-        /// The use: `apps.dns`.
+        /// The use: `apps.dns` (Cloudflare) or `apps.dnsdigitalocean`.
         #[arg(value_name = "USE")]
         use_id: String,
         #[arg(required = true)]
@@ -656,7 +658,7 @@ pub enum Secrets {
     #[command(subcommand, name = "ssh-cas")]
     SshCas(SshCasCmd),
     /// Publicly trusted certificates from Let's Encrypt, ZeroSSL or Google (ACME, dns-01 through
-    /// Cloudflare or Route 53): list, add (the DNS credential on stdin), show, change, renew,
+    /// Cloudflare, Route 53 or RFC 2136): list, add (the DNS credential on stdin), show, change, renew,
     /// revoke, remove.
     #[command(subcommand, name = "public-certs", alias = "public-cert")]
     PublicCerts(PublicCertsCmd),
@@ -950,7 +952,7 @@ pub enum Secrets {
 pub(crate) const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Everyday", &["setup", "ls", "get", "set", "rm", "edit", "import", "export", "render", "check", "scan", "doctor", "find", "totp", "mount", "agent"]),
     ("Environments and changes", &["envs", "history", "diff", "promote", "rollback", "requests", "expire", "required"]),
-    ("Access", &["tokens", "identities", "reach", "share", "shares", "open", "request", "imports", "exports", "bind", "unbind"]),
+    ("Access", &["tokens", "identities", "reach", "share", "shares", "open", "request", "imports", "exports", "bind", "unbind", "allow-use"]),
     (
         "Resources and rotation",
         &[
@@ -1774,6 +1776,42 @@ pub enum CasCmd {
     Rm { id: String },
 }
 
+/// RFC 2136's server, zone and TSIG key (`--dns rfc2136`).
+#[derive(clap::Args, Default)]
+pub struct Rfc2136Args {
+    /// RFC 2136: the DNS server that takes the updates (the zone's primary), HOST[:PORT].
+    #[arg(long, value_name = "HOST:PORT")]
+    server: Option<String>,
+    /// RFC 2136: the zone every name is in.
+    #[arg(long)]
+    zone: Option<String>,
+    /// RFC 2136: the TSIG key's name, as the server has it.
+    #[arg(long, value_name = "NAME")]
+    tsig_key: Option<String>,
+    /// RFC 2136: hmac-sha256 (the default) or hmac-sha512.
+    #[arg(long, value_name = "ALGORITHM", value_parser = ["hmac-sha256", "hmac-sha512"])]
+    tsig_algorithm: Option<String>,
+}
+
+impl Rfc2136Args {
+    fn given(&self) -> bool {
+        self.server.is_some() || self.zone.is_some() || self.tsig_key.is_some() || self.tsig_algorithm.is_some()
+    }
+
+    /// The target these flags make over `current` (a registration's, or none for a new one).
+    fn over(self, current: &Value) -> anyhow::Result<Value> {
+        let pick = |flag: Option<String>, field: &str, what: &str| match flag.or_else(|| current[field].as_str().map(String::from)) {
+            Some(v) => Ok(v),
+            None => bail!("RFC 2136 needs {what}"),
+        };
+        let mut t = json!({ "server": pick(self.server, "server", "--server")?, "zone": pick(self.zone, "zone", "--zone")?, "key_name": pick(self.tsig_key, "key_name", "--tsig-key")? });
+        if let Some(a) = self.tsig_algorithm.or_else(|| current["algorithm"].as_str().map(String::from)) {
+            t["algorithm"] = json!(a);
+        }
+        Ok(t)
+    }
+}
+
 #[derive(Subcommand)]
 pub enum PublicCertsCmd {
     /// Each one's names, status, end, next renewal and the renewal caps.
@@ -1781,19 +1819,22 @@ pub enum PublicCertsCmd {
     Ls,
     /// Register a certificate for these names; roll orders it in the background (minutes) and
     /// renews it. The DNS provider's credential comes on stdin (asked for without echo on a
-    /// terminal): Cloudflare's API token, or Route 53's ACCESS_KEY_ID:SECRET_ACCESS_KEY unless
-    /// --aws-role names one of the project's AWS roles (no key kept). With --eab-kid, the EAB HMAC
-    /// key comes next (another line).
+    /// terminal): Cloudflare's API token, Route 53's ACCESS_KEY_ID:SECRET_ACCESS_KEY unless
+    /// --aws-role names one of the project's AWS roles (no key kept), or RFC 2136's TSIG secret
+    /// (base64, as tsig-keygen prints it). With --eab-kid, the EAB HMAC key comes next (another
+    /// line).
     Add {
         name: String,
         /// A DNS name or a wildcard (*.example.com); repeatable.
         #[arg(long = "domain", required = true, value_name = "NAME")]
         domains: Vec<String>,
-        #[arg(long, value_parser = ["cloudflare", "route53"])]
+        #[arg(long, value_parser = ["cloudflare", "route53", "rfc2136"])]
         dns: String,
         /// Route 53 as this project AWS role (`roll secrets aws-roles`) instead of an access key.
         #[arg(long, value_name = "ROLE")]
         aws_role: Option<String>,
+        #[command(flatten)]
+        rfc2136: Rfc2136Args,
         /// letsencrypt (the default), letsencrypt-staging, zerossl, google, google-test, or a
         /// directory URL the operator allows.
         #[arg(long, default_value = "letsencrypt")]
@@ -1824,6 +1865,10 @@ pub enum PublicCertsCmd {
         credential: bool,
         #[arg(long, value_name = "ROLE")]
         aws_role: Option<String>,
+        /// RFC 2136: another server, zone or key (the rest stay; the secret too, unless
+        /// --credential).
+        #[command(flatten)]
+        rfc2136: Rfc2136Args,
     },
     /// Order a new certificate now (one an hour, three a week: each spends the CA's limit for the
     /// names); every linked key rotates once it's issued.
@@ -2715,7 +2760,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             // roll secrets' `names::use_tag`: `<product>.<use>`, each a-z and 0-9.
             let tag = match use_id.split_once('.') {
                 Some((p, u)) if [p, u].iter().all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())) => format!("use-{p}-{u}"),
-                _ => bail!("{use_id} isn't a use (one is apps.dns)"),
+                _ => bail!("{use_id} isn't a use (they are apps.dns and apps.dnsdigitalocean)"),
             };
             let list = c.call(Method::GET, &format!("{env}/secrets?{}", c.q()), None).await?;
             let mut ops = vec![];
@@ -7710,13 +7755,20 @@ async fn public_certs(c: &Client<'_>, cmd: PublicCertsCmd, json_out: bool) -> an
                 println!("{}  {:<16} {:<8} {}  {until}{}  {}", s(&p["id"]), s(&p["name"]), s(&p["status"]), names(p), renews(p), caps(p));
             }
         }
-        PublicCertsCmd::Add { name, domains, dns, aws_role, ca, eab_kid, rotate_days } => {
+        PublicCertsCmd::Add { name, domains, dns, aws_role, rfc2136, ca, eab_kid, rotate_days } => {
             let directory = PUBLIC_CAS.iter().find(|(n, _)| *n == ca).map_or(ca.clone(), |(_, url)| url.to_string());
             let mut body = json!({ "name": name, "directory_url": directory, "domains": domains, "dns_provider": dns });
+            if rfc2136.given() && dns != "rfc2136" {
+                bail!("--server, --zone and --tsig-key are RFC 2136's (--dns rfc2136)");
+            }
             match (&aws_role, dns.as_str()) {
-                (Some(_), "cloudflare") => bail!("--aws-role is Route 53's"),
-                (Some(role), _) => body["aws_role"] = json!(role),
+                (Some(role), "route53") => body["aws_role"] = json!(role),
+                (Some(_), _) => bail!("--aws-role is Route 53's"),
                 (None, "route53") => body["dns_credential"] = json!(*credential_line("Route 53 access key (ACCESS_KEY_ID:SECRET_ACCESS_KEY): ")?),
+                (None, "rfc2136") => {
+                    body["rfc2136"] = rfc2136.over(&Value::Null)?;
+                    body["dns_credential"] = json!(*credential_line("TSIG secret (base64, as tsig-keygen prints it): ")?);
+                }
                 (None, _) => body["dns_credential"] = json!(*credential_line("Cloudflare API token (Zone DNS edit on the names' zones): ")?),
             }
             if let Some(kid) = eab_kid {
@@ -7739,9 +7791,11 @@ async fn public_certs(c: &Client<'_>, cmd: PublicCertsCmd, json_out: bool) -> an
             if json_out {
                 return print(&p);
             }
-            let dns = match p["aws_role"].as_str() {
-                Some(role) => format!("route53 as AWS role {role}"),
-                None => s(&p["dns_provider"]),
+            let t = &p["rfc2136"];
+            let dns = match (p["aws_role"].as_str(), t.is_object()) {
+                (Some(role), _) => format!("route53 as AWS role {role}"),
+                (None, true) => format!("rfc2136 at {}, zone {}, TSIG key {} ({})", s(&t["server"]), s(&t["zone"]), s(&t["key_name"]), s(&t["algorithm"])),
+                (None, false) => s(&p["dns_provider"]),
             };
             println!("{}  {}  {}", s(&p["id"]), s(&p["name"]), s(&p["status"]));
             println!("  names     {}", names(&p).replace(',', ", "));
@@ -7763,9 +7817,15 @@ async fn public_certs(c: &Client<'_>, cmd: PublicCertsCmd, json_out: bool) -> an
             }
             println!("  made by   {}, {}", s(&p["created_by"]), day(p["created_at"].as_i64().unwrap_or_default()));
         }
-        PublicCertsCmd::Set { id, name, domains, rotate_days, credential, aws_role } => {
+        PublicCertsCmd::Set { id, name, domains, rotate_days, credential, aws_role, rfc2136 } => {
             let id = public_cert_id(c, &id).await?;
             let mut body = json!({});
+            if rfc2136.given() {
+                let list = c.call(Method::GET, &base, None).await?;
+                let current = list.as_array().into_iter().flatten().find(|p| p["id"] == id.as_str()).map(|p| p["rfc2136"].clone()).unwrap_or_default();
+                anyhow::ensure!(current.is_object(), "--server, --zone and --tsig-key are an RFC 2136 registration's");
+                body["rfc2136"] = rfc2136.over(&current)?;
+            }
             if let Some(n) = name {
                 body["name"] = json!(n);
             }
@@ -7783,7 +7843,7 @@ async fn public_certs(c: &Client<'_>, cmd: PublicCertsCmd, json_out: bool) -> an
             if credential {
                 body["dns_credential"] = json!(*credential_line("The DNS provider's new credential: ")?);
             }
-            anyhow::ensure!(body.as_object().is_some_and(|b| !b.is_empty()), "nothing to change: --name, --domain, --rotate-days, --credential or --aws-role");
+            anyhow::ensure!(body.as_object().is_some_and(|b| !b.is_empty()), "nothing to change: --name, --domain, --rotate-days, --credential, --aws-role, --server, --zone or --tsig-key");
             let v = c.call(Method::PATCH, &format!("{base}/{}", enc(&id)), Some(body)).await?;
             if json_out {
                 return print(&v);

@@ -1,6 +1,7 @@
 /** Client for the rolld control-plane API (Postgres: crates/pg-control/src/api.rs; streams: crates/stream-broker/src/http; Redis: redis-api.ts). */
 
 import { operatorHeaders, requestSignIn, withSession } from "./code-token";
+import { startEarly, viaEarly } from "./prefetch";
 import { withReauth } from "./reauth";
 
 /** The API as browsers reach it (`VITE_ROLL_API`, built in), and the server's default. */
@@ -74,6 +75,11 @@ export interface Info {
   version: string;
   node: string;
   products: Product[];
+  /** The commit this node's image was built from, and when it was made (null outside roll cloud). */
+  commit?: string | null;
+  committed_at?: string | null;
+  /** When this node started: about when the deploy reached it. */
+  started_at?: string;
 }
 
 export interface QueryResult {
@@ -106,12 +112,22 @@ export class ApiError extends Error {
   }
 }
 
-/** A product API call; sudo mode's refusal asks the person to confirm, then runs it once more. */
+/**
+ * A product API call; sudo mode's refusal asks the person to confirm, then runs it once more. A GET
+ * a route started early (`prefetch`) is taken instead of asked again; any write drops those.
+ */
 export function call<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
-  return withReauth(() => callOnce<T>(method, path, body, headers));
+  const fresh = () => withReauth(() => callOnce<T>(method, path, body, headers));
+  // A GET with headers of its own isn't the one a route started.
+  return headers && method === "GET" ? fresh() : viaEarly(method, `${ROLL_API}${path}`, fresh);
 }
 
-async function callOnce<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
+/** Start the GETs a page will make (a route's `loader`: on hover, and as its navigation starts). */
+export function prefetch(...paths: string[]) {
+  for (const path of paths) startEarly(`${ROLL_API}${path}`, () => callOnce("GET", path, undefined, undefined, true));
+}
+
+async function callOnce<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>, quiet = false): Promise<T> {
   const res = await fetch(
     `${ROLL_API}${path}`,
     withSession({
@@ -121,7 +137,7 @@ async function callOnce<T>(method: string, path: string, body?: unknown, headers
       cache: "no-store",
     }),
   );
-  onApiStatus(res.status);
+  if (!quiet) onApiStatus(res.status);
   const text = await res.text();
   let data = null;
   try {

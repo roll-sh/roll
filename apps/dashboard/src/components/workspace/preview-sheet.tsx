@@ -2,7 +2,7 @@ import { HorizonMark } from "@roll/brand";
 import { Boxes, Check, Copy, Database, ExternalLink, Eye, Inbox, ListChecks, Moon, Package, Pin, RefreshCw, RotateCcw, Search, Smartphone, SquareTerminal, Sun, Trash2, Waves, X, Zap, type LucideIcon } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { appsApi, followShell as followAppsShell } from "@/lib/apps-api";
-import { codeApi } from "@/lib/code-api";
+import { codeApi, type PreviewRead } from "@/lib/code-api";
 import { Confirm } from "@/components/ui";
 import { TerminalScreen } from "@/components/terminal-screen";
 import { type RestorePoint, endpointSlower, type EndpointTime, a11yWords, checkSummary, seoWords, duration, followLogs, followShell, downloadFiles, openUrl, pageGroup, pageLabel, previewsApi, noteCropUrl, qrUrl, screenshotUrl, resourceId, thanMain, type CaughtMail, type PageCheck, type Preview, type TextDiff, type PreviewActivity, type PreviewVisitor, type PreviewKind, type PreviewShare, type PreviewWebhook, type RequestLine, type ServiceMetrics, type ErrorGroup, type TraceSummary, type TraceSpan, type RouteTime, type Repeated, UNTAKEN_STORIES } from "@/lib/previews-api";
@@ -13,6 +13,7 @@ import { formatBytes } from "@/lib/roll-api";
 import { Head, Label, Rows, Stat, Tabs } from "./inspector";
 import { FeedbackForm, replyBody, replyOf, type PreviewFeedback } from "./preview-feedback";
 import { errorText, host, money, previewOf, since, STATE_LABEL, StateDot } from "./previews-common";
+import { Connecting } from "../ui";
 
 /** Refuse a visual change (Chromatic's Deny): asks why in one line first, then refuses every page. */
 function RefuseButton({ disabled, busy, onRefuse }: { disabled: boolean; busy: boolean; onRefuse: (why: string) => void }) {
@@ -96,6 +97,7 @@ export function PreviewSheet({
   onClose,
   feedback,
   resolve,
+  reviewPage,
   onFeedbackPosted,
 }: {
   preview: Preview;
@@ -110,6 +112,8 @@ export function PreviewSheet({
   feedback?: PreviewFeedback;
   /** A note the preview page's Resolve names (its review id), to resolve on the change. */
   resolve?: string;
+  /** The page the preview page's Review opened roll for (its key, `""` the first): its review first. */
+  reviewPage?: string;
   /** It was posted (the link that brought it is spent). */
   onFeedbackPosted?: () => void;
 }) {
@@ -183,6 +187,7 @@ export function PreviewSheet({
                 <NoteThread previewId={p.id} change={p.change} review={resolve} where={p} onDone={onFeedbackPosted} />
               </div>
             )}
+            {reviewPage !== undefined && <PageFromReview p={p} page={reviewPage} busy={busy} gone={gone} run={run} />}
             {p.state === "awaiting_approval" &&
               (p.pull?.fork ? (
                 <div className="mb-3 flex items-center gap-2 rounded-lg border border-accent/40 bg-accent/[0.06] px-2.5 py-2 text-[11.5px] text-muted">
@@ -1073,7 +1078,7 @@ function ActivityList({ id, updated }: { id: string; updated: number }) {
     };
   }, [id, updated]);
   if (error) return <p className="text-[11.5px] text-danger">{error}</p>;
-  if (!items) return <p className="text-[11.5px] text-subtle">Loading…</p>;
+  if (!items) return <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>;
   return (
     <>
       {visitors.length > 0 && (
@@ -1438,11 +1443,31 @@ function RegressionsAccept({ p }: { p: Preview }) {
   );
 }
 
+/** roll's reviewer's read of the preview's changed pages: its latest review of the change, when
+ * that read preview results (fetched again when the head or the visual review moves). */
+function useReviewerRead(p: Preview): PreviewRead | null {
+  const [read, setRead] = useState<PreviewRead | null>(null);
+  const change = p.visual_review?.state === "changed" ? p.change : null;
+  useEffect(() => {
+    if (!change) return setRead(null);
+    let live = true;
+    codeApi.reviews(change).then(
+      (all) => live && setRead(all.filter((r) => r.reviewer.kind === "roll" && !r.dismissed && r.ai?.preview).at(-1)?.ai?.preview ?? null),
+      () => live && setRead(null),
+    );
+    return () => {
+      live = false;
+    };
+  }, [change, p.head, p.visual_review?.pages.length]);
+  return read;
+}
+
 /** What the sheet leads with: what changed against main and what waits on someone, most serious
  * first, each jumping to its section below (Vercel's deployment summary). Says nothing new when
  * there's nothing, once the preview has been compared. */
 function VerdictStrip({ p, onTab }: { p: Preview; onTab: (tab: "Requests" | "Errors") => void }) {
-  const items = verdict(p);
+  const read = useReviewerRead(p);
+  const items = verdict(p, read);
   const jump = (target: VerdictTarget) => {
     const reduce = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     const go = () => document.querySelector(`[data-section="${target}"]`)?.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
@@ -1928,7 +1953,7 @@ function Requests({ preview: p }: { preview: Preview }) {
       {error ? (
         <p className="text-[11.5px] text-danger">{error}</p>
       ) : !list ? (
-        <p className="text-[11.5px] text-subtle">Loading…</p>
+        <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       ) : !shown.length ? (
         <p className="text-[11.5px] text-subtle">{list.length ? "No errors among its latest requests." : "No requests through roll yet (services on roll apps keep their own)."}</p>
       ) : (
@@ -2142,7 +2167,7 @@ function Errors({ preview: p }: { preview: Preview }) {
       {error ? (
         <p className="text-[11.5px] text-danger">{error}</p>
       ) : !list ? (
-        <p className="text-[11.5px] text-subtle">Loading…</p>
+        <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       ) : !list.length ? (
         <p className="text-[11.5px] text-subtle">No errors in its output.</p>
       ) : (
@@ -2180,7 +2205,7 @@ function Errors({ preview: p }: { preview: Preview }) {
 
 /** A look at a data branch (Neon's Tables): its tables as the branch's own role sees them, and a
  * table's first rows, read-only, cells as text (the branch's data, masked as the preview's is). */
-/** Restore points (Neon's snapshots): the preview's Postgres, NoSQL, Redis and stream data saved now and put back later,
+/** Restore points (Neon's snapshots): the preview's Postgres, NoSQL, Redis, stream and search data saved now and put back later,
  * after a test run or a demo changed it. Putting one back is the preview's next converge. */
 function RestorePoints({ previewId, busy, run }: { previewId: string; busy: string | null; run: (key: string, fn: () => Promise<Preview>) => Promise<boolean> }) {
   const [points, setPoints] = useState<{ points: RestorePoint[]; max: number } | null>(null);
@@ -2643,7 +2668,7 @@ function Logs({ preview: p }: { preview: Preview }) {
       {error ? (
         <p className="text-[11.5px] text-danger">{error}</p>
       ) : !lines ? (
-        <p className="text-[11.5px] text-subtle">Loading…</p>
+        <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       ) : (
         <>
           {(q.trim() || problems || stderrOnly) && lines.length > 0 && (
@@ -2750,5 +2775,36 @@ function MainOnChangeLine({ m }: { m: NonNullable<Preview["main_on_change"]> }) 
     <span className="min-w-0 break-words font-mono text-[11px] text-danger tabular-nums" title={title}>
       main's code breaks on this data: {broke.slice(0, 3).map((x) => `${x.path} ${said(x.status)} (main ${said(x.main_status)})`).join(" · ")}
     </span>
+  );
+}
+
+/** The page a preview page's Review opened roll for: how much it differs from main's and who
+ * accepted it at this push, with its own Accept (the page only links here: accepting is a signed-in
+ * person's, in roll). */
+function PageFromReview({ p, page, busy, gone, run }: { p: Preview; page: string; busy: string | null; gone: boolean; run: (key: string, fn: () => Promise<Preview>) => Promise<boolean> }) {
+  const review = p.visual_review;
+  const pg = review?.pages.find((x) => x.path === page);
+  const label = page === "" ? "Its first page" : pageLabel(page);
+  return (
+    <div className="mb-3 flex items-center gap-2 rounded-lg border border-line-2 px-2.5 py-2 text-[11.5px]" aria-label="The page you came from">
+      <span className="min-w-0 flex-1 text-muted">
+        <span className="font-mono text-[11px] text-fg">{label}</span>{" "}
+        {!review || !pg
+          ? `has nothing to review against ${review?.branch ?? "main"} at this push.`
+          : pg.by
+            ? `was accepted by ${pg.by} at this push.`
+            : `differs from ${review.branch} by ${Math.max(pg.percent, 0.1).toFixed(1)}%${pg.refused ? `; refused by ${pg.refused.by}` : ""}.`}
+      </span>
+      {review && pg && !pg.by && (
+        <button
+          type="button"
+          disabled={busy !== null || gone}
+          onClick={() => run(`accept:${pg.path}`, () => previewsApi.acceptVisual(p.id, review.head, pg.path))}
+          className="h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-white/[0.05] disabled:opacity-40"
+        >
+          {busy === `accept:${pg.path}` ? "Accepting…" : "Accept this page"}
+        </button>
+      )}
+    </div>
   );
 }

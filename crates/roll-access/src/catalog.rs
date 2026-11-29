@@ -200,13 +200,25 @@ fn apps_drain_bucket(b: &Value) -> Vec<Lent> {
     b.get("bucket").and_then(Value::as_str).map(|r| Lent { kind: "bucket".into(), r#ref: r.into(), action: Action::Write, folder: None, key: None }).into_iter().collect()
 }
 
-/// A domain's `cloudflare_token`, a `roll://` reference apps reads once as the caller to write the
-/// records (roll secrets' `use_once`, nothing kept): reveal on its folder, so an `ask` there is an
-/// approval naming it. Its project is the one the reference names, else the service's. Anything
-/// else lends nothing: apps refuses it before reading anything (400, "a reference, never the
-/// token").
+/// A domain's DNS token (`cloudflare_token`, or `digitalocean_token` when `provider` says so), a
+/// `roll://` reference apps reads once as the caller to write the records (roll secrets'
+/// `use_once`, nothing kept; each provider's under its own use id, `apps.dns` and
+/// `apps.dnsdigitalocean`, so a sensitive key opted in for one host is never sent to the other):
+/// reveal on its folder, so an `ask` there is an approval naming it.
+/// Its project is the one the reference names, else the service's. Anything else lends nothing:
+/// apps refuses it before reading anything (400, "a reference, never the token"), and the keyless
+/// providers (`route53`, `clouddns`) read no secret at all.
 fn apps_dns_token(b: &Value) -> Vec<Lent> {
-    let Some(Ok(Some(r))) = b.get("cloudflare_token").and_then(Value::as_str).map(roll_secrets_ref::Reference::parse) else { return Vec::new() };
+    // The field apps reads for the provider named (none named: Cloudflare), never another's.
+    let field = match b.get("provider") {
+        None | Some(Value::Null) => "cloudflare_token",
+        Some(p) => match p.as_str() {
+            Some("cloudflare") => "cloudflare_token",
+            Some("digitalocean") => "digitalocean_token",
+            _ => return Vec::new(),
+        },
+    };
+    let Some(Ok(Some(r))) = b.get(field).and_then(Value::as_str).map(roll_secrets_ref::Reference::parse) else { return Vec::new() };
     vec![Lent { kind: "secret".into(), r#ref: r.project.unwrap_or_default(), action: Action::Reveal, folder: Some((r.env, r.path)), key: Some(r.key) }]
 }
 
@@ -1570,6 +1582,17 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/search/clusters/{id}/audit", "search", R, one(PG, "cluster")),
     // Search analytics: the indices' query text, aggregated; a read of the cluster's data.
     row("GET", "/v1/search/clusters/{id}/analytics", "search", R, one(PG, "cluster")),
+    // Discover's saved searches (views of the cluster, kept in roll's catalogue): reading them is
+    // a read of the cluster, keeping, renaming or removing one a write (no data goes with it).
+    row("GET", "/v1/search/clusters/{id}/saved-searches", "search", R, one(PG, "cluster")),
+    row("POST", "/v1/search/clusters/{id}/saved-searches", "search", W, one(PG, "cluster")),
+    row("GET", "/v1/search/clusters/{id}/saved-searches/{search}", "search", R, one(PG, "cluster")),
+    row("PUT", "/v1/search/clusters/{id}/saved-searches/{search}", "search", W, one(PG, "cluster")),
+    row("DELETE", "/v1/search/clusters/{id}/saved-searches/{search}", "search", W, one(PG, "cluster")),
+    // A chat profile's answer (docs/search/rag.md): a read of what the profile retrieves, run as
+    // the cluster's owner, answered by the owner's model under the profile's daily token cap.
+    // The profile names its index or search application, so it stays the cluster's.
+    row("POST", "/v1/search/clusters/{id}/chat/{profile}", "search", R, one(PG, "cluster")),
     row("*", "/v1/search/clusters/{id}/", "search", M, one(PG, "cluster")),
     // An index's routes are about those indices (`{index}`: a name, or on reads an expression),
     // so a rule can grant some of a cluster's indices. The console (`request`) and the index list
@@ -1914,6 +1937,7 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/projects/{project}/notifications/{nid}/deliveries/{did}/redeliver", "apps", W, one(&["project"], "project")),
     // A project's open alerts, and acknowledging one (it stops its escalation): read and write.
     row("GET", "/v1/apps/projects/{project}/alerts", "apps", R, one(&["project"], "project")),
+    row("GET", "/v1/apps/projects/{project}/alerts/{aid}", "apps", R, one(&["project"], "project")),
     row("POST", "/v1/apps/projects/{project}/alerts/{aid}/ack", "apps", W, one(&["project"], "project")),
     // A project's log drains: every service's output POSTed out of roll, signed. Adding one sends
     // runtime output elsewhere and its signing secret comes back once: reveal. The URL is never
@@ -2040,8 +2064,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/services/{id}/environments/{env}/wake", "apps", W, one(PG, "service")).env(EnvFrom::Param("env")),
     // Checking a domain changes nothing a person sees.
     row("POST", "/v1/apps/services/{id}/environments/{env}/domains/{host}/verify", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
-    // Writing a domain's records at the customer's Cloudflare with their token (a `roll://`
-    // reference roll secrets checks they may reveal): what pointing the domain here is.
+    // Writing a domain's records at the customer's DNS provider, with their token where it takes
+    // one (a `roll://` reference roll secrets checks they may reveal): what pointing the domain
+    // here is.
     row("POST", "/v1/apps/services/{id}/environments/{env}/domains/{host}/configure", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).lends(Lend::Each(apps_dns_token)),
     // Quieting an environment's alerts for a while: what changing its alerts is (deploy on
     // production, else write); ending one only lets them out again.

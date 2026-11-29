@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { codeApi, type Repo, type WorkItem, type WorkState } from "@/lib/code-api";
 import { Picker } from "../agents/ui/picker";
-import { ago, btn, input, panel, primary } from "../ui";
+import { ago, btn, Connecting, input, panel, primary } from "../ui";
 import { Field, formatLease, SourceBadge, useNow, type Run } from "./shared";
 
 const COLUMNS: { state: WorkState; label: string; hint: string }[] = [
@@ -74,9 +74,7 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
       {error && <p className="text-[13px] text-danger">{error}</p>}
 
       {items === null ? (
-        <p className="text-[13px] text-subtle">
-          <span className="shimmer">Loading work…</span>
-        </p>
+        <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading work…" /></div>
       ) : (
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
           {COLUMNS.map((col) => {
