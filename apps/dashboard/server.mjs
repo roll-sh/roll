@@ -1,12 +1,14 @@
 // `pnpm --filter dashboard start`: the production dashboard on Node. Serves the built client
-// (`dist/client`, hashed assets cached for good) and hands every other request to TanStack Start's
-// fetch handler (`dist/server/server.js`).
+// (`dist/client`; hashed assets, this build's and the last builds', cached for good and a miss
+// never: `assets.mjs`) and hands every other request to TanStack Start's fetch handler
+// (`dist/server/server.js`).
 //
 //   node server.mjs [-H <host>] [-p <port>]     (or HOST / PORT; default all interfaces, 3000)
 import { extname } from "node:path";
 import { parseArgs } from "node:util";
 import { serve } from "srvx";
 import { staticMiddleware } from "srvx/static";
+import { serveAssets } from "./assets.mjs";
 import app from "./dist/server/server.js";
 
 const { values } = parseArgs({
@@ -14,7 +16,7 @@ const { values } = parseArgs({
 });
 
 const dir = new URL("./dist/client", import.meta.url).pathname;
-const assets = staticMiddleware({ dir, maxAge: 31_536_000, immutable: true });
+const assets = serveAssets(dir);
 const files = staticMiddleware({ dir });
 /** Types of files in public/ that srvx's table doesn't know (`curl roll.sh/install.sh | sh`). */
 const TYPES = { ".sh": "application/x-sh" };
