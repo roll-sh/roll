@@ -252,7 +252,7 @@ The `roll` CLI calls Heroku's Platform API from your machine. Your Heroku token 
 | Standard-2X, Private-S, Shield-S | 1024 | 1 |
 | Performance-M, Private-M, Shield-M | 2560 | 2 |
 | Performance-L, Private-L, Shield-L | 14336 | 8 |
-| Performance-L-RAM, Performance-XL, Performance-2XL | 16384 | 4, 8, 8 |
+| Performance-L-RAM, Performance-XL, Performance-2XL, and their Private and Shield sizes | 16384 | 4, 8, 8 |
 | a Fir size, `dyno-<n>c-<m>gb` | `<m>` GB | `<n>` |
 
 A roll instance has at most 16384 MB and 8 vCPU. A larger dyno gets the most, and a note says
@@ -267,7 +267,7 @@ Not carried over, and said in a note:
   domain"](#move-a-domain).
 - **The stack, the buildpacks and the region.** roll detects the build.
 - **The release that runs.** The note names its version and its commit, so that you can deploy
-  the same commit.
+  the same commit. There is no note if the latest release is not the one that runs.
 - **A process type that is scaled to 0.** It is declared. Take it out of `roll.toml` to leave it
   stopped.
 
@@ -281,6 +281,8 @@ the file, and a note names each one:
   read instead, from the table below.
 
 A `DATABASE_URL` that you set yourself, for a database that is not an add-on, stays in the file.
+So does the variable of an add-on that another app owns and this app only attaches: the import
+reads this app's own add-ons. Take it out if the service links a roll database instead.
 
 If Heroku refuses the token, the command says what to check:
 

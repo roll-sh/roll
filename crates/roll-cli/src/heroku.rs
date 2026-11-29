@@ -180,11 +180,12 @@ impl Heroku {
         }
     }
 
-    /// The latest release's version and its slug's commit. Nothing if either can't be read: the
-    /// import doesn't need them.
+    /// The latest release's version and its slug's commit, when it's the one that runs (a failed
+    /// release phase leaves an older one current). Nothing if they can't be read: the import
+    /// doesn't need them.
     async fn release(&self) -> Option<(i64, Option<String>)> {
         let (list, _) = self.get("/releases", "releases", Some("version ..; order=desc, max=1")).await.ok()?;
-        let latest = list.as_array()?.first()?;
+        let latest = list.as_array()?.first().filter(|r| r["current"] != false)?;
         let version = latest["version"].as_i64()?;
         let commit = match latest["slug"]["id"].as_str().filter(|id| !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
             Some(id) => self.get(&format!("/slugs/{id}"), "slug", None).await.ok().and_then(|(s, _)| s["commit"].as_str().map(str::to_string)),

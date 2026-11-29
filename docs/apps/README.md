@@ -2472,9 +2472,9 @@ never reaches rolld, so the API's import and the dashboard don't have it. The to
 `HEROKU_API_KEY`, else the password of the netrc entry for `api.heroku.com` that `heroku login`
 writes (`~/.netrc`, `_netrc` on Windows); with neither, the command says how to get one
 (`heroku auth:token`, or `heroku authorizations:create --scope read-protected` for one that only
-reads). It reads the app (stack, region), its formation, add-ons, domains, the latest release
-with its slug's commit (left out if they can't be read) and, only with `--vars-out`, its config
-vars. `apps_build::imports::heroku_app_to_toml` builds what the `app.json` importer builds, and
+reads). It reads the app (stack, region), its formation, its own add-ons (not ones another app owns and
+this one attaches), domains, the latest release with its slug's commit (left out if they can't
+be read, or if it isn't the one that runs) and, only with `--vars-out`, its config vars. `apps_build::imports::heroku_app_to_toml` builds what the `app.json` importer builds, and
 is given the config vars' names only, so no value can reach roll.toml or a note:
 
 - each formation type is a service (`<app>-web`, `<app>-worker`; `<app>` alone for one), its
@@ -2501,9 +2501,7 @@ an error: a 401, 403 or 404 says what to check (the token, the token's scope or 
 access, the app's name). `ROLL_HEROKU_API` points the CLI at another API for roll's own tests,
 and only takes plain http on a loopback address, so it can't send a token off the machine.
 `roll-cli/tests/apps.rs::a_running_heroku_app_is_imported_through_its_api` runs the CLI against a
-fake API. Render isn't read this way yet: its API has services and env vars, but the mapping
-(env groups, disks, a Blueprint's `fromDatabase`) is the Blueprint importer's, so `render.yaml`
-stays the way in.
+fake API. Only Heroku is read this way: for Render, `render.yaml` is the way in.
 
 ## A Procfile's other processes
 
