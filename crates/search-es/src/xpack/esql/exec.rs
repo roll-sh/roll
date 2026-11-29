@@ -3281,9 +3281,11 @@ fn part_named(s: &str) -> String {
 }
 
 /// Whether `s` may be read straight from the shards ([`super::columnar`]): not when the client
-/// has document or field level security on one of its indices (searches apply those).
+/// has document or field level security on one of its indices, or reaches one only through
+/// filtered aliases (searches apply those).
 fn direct_read(s: &Source) -> bool {
-    internal::caller().and_then(|c| c.security).is_none_or(|sec| !s.indices.iter().any(|i| sec.restricts(crate::xpack::security::dls::READ, i)))
+    use crate::xpack::security::dls::READ;
+    internal::caller().and_then(|c| c.security).is_none_or(|sec| !s.indices.iter().any(|i| sec.restricts(READ, i) || sec.alias_bounds(READ, i)))
 }
 
 fn verification_plain(msg: &str) -> EsError {

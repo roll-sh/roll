@@ -20,6 +20,15 @@ async fn call_as(c: &Cluster, method: &str, uri: &str, body: &str, auth: Option<
     (r.status, parse(&r.body).ok().flatten().unwrap_or(Value::Null))
 }
 
+/// As roll's per-index routes call the cluster: the owner narrowed to the index names `scope`.
+async fn call_scoped(c: &Cluster, method: &str, uri: &str, body: &str, scope: &str) -> (u16, Value) {
+    let mut req = if body.is_empty() { EsRequest::new(method, uri) } else { EsRequest::json(method, uri, body.to_string()) };
+    req.verified = Some(search_es::rest::Verified::ClusterUser("elastic".into()));
+    req.headers.push((search_es::xpack::security::INDEX_SCOPE_HEADER.into(), scope.to_string()));
+    let r = search_es::handle(c, req).await;
+    (r.status, parse(&r.body).ok().flatten().unwrap_or(Value::Null))
+}
+
 /// Index `p`: `1` is red (visible), `2` blue (hidden); `secret` is hidden on both. User `r` reads
 /// `p` and `others` under that role.
 async fn cluster(others: &str) -> Cluster {
@@ -140,8 +149,11 @@ fn global_count(v: &Value) -> Option<i64> {
 /// aggregation, and one without a script named like a hidden field reads nothing of it. The same
 /// holds for an API key's role descriptors (what a browser or roll secrets is handed; a top-level
 /// `knn` too) and a browser key's `filter`, whose own bans (an expensive `prefix`) don't refuse
-/// it. A filtered alias's filter is not security: runtime fields apply to it, as Elasticsearch
-/// 9.5.5 applies them.
+/// it. A filtered alias's filter is not security for a reader of its index by name: runtime
+/// fields apply to it, and gets and suggesters read past it, as on Elasticsearch 9.5.5. It bounds
+/// a reader that reaches the index only through the alias (a role naming the alias, roll's
+/// per-index routes): nothing reads a document outside the filter, by id, by suggestion, by a
+/// query's lookup or behind a shadowing runtime field.
 #[tokio::test]
 async fn request_runtime_fields_never_widen_read_security() {
     let c = cluster(r#""none""#).await;
@@ -186,6 +198,46 @@ async fn request_runtime_fields_never_widen_read_security() {
     assert_eq!((s, hits(&v)), (200, 1), "{}", v.to_json());
     let (s, v) = call(&c, "POST", "/reds/_search", &search, None).await;
     assert_eq!((s, hits(&v), global_count(&v)), (200, 2, Some(2)), "{}", v.to_json());
+
+    // Tenant b's document is outside alias `pub-a`. `code` and `body` are what a lookup of it
+    // would match document `a` by; only it holds `pelican`.
+    let setup = [
+        ("PUT", "/shared", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"code":{"type":"keyword"},"peer":{"type":"keyword"},"sug":{"type":"completion"}}}}"#),
+        ("PUT", "/shared/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only","peer":"k9","body":"quiet harbor","sug":"seal"}"#),
+        ("PUT", "/shared/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only","code":"k9","body":"quiet harbor pelican","sug":"seabird"}"#),
+        ("POST", "/_aliases", r#"{"actions":[{"add":{"index":"shared","alias":"pub-a","filter":{"term":{"tenant":"a"}}}}]}"#),
+        ("PUT", "/_security/role/pub", r#"{"indices":[{"names":["pub-a"],"privileges":["read"]}]}"#),
+        ("PUT", "/_security/user/pub", r#"{"password":"pub-password-1","roles":["pub"]}"#),
+    ];
+    for (m, u, b) in setup {
+        assert!(call(&c, m, u, b, None).await.0 < 300, "{m} {u}");
+    }
+    // Each read, the status a bounded reader gets, and what the answer holds when it read b.
+    let reads = [
+        ("POST", "/pub-a/_search", r#"{"suggest":{"s":{"prefix":"sea","completion":{"field":"sug"}}}}"#, 400, "b-only"),
+        ("POST", "/pub-a/_search", r#"{"suggest":{"s":{"text":"pelicam","term":{"field":"body"}}}}"#, 400, "pelican"),
+        ("GET", "/pub-a/_doc/b", "", 404, "b-only"),
+        ("GET", "/pub-a/_source/b", "", 404, "b-only"),
+        ("POST", "/pub-a/_mget", r#"{"ids":["a","b"]}"#, 200, "b-only"),
+        ("POST", "/pub-a/_explain/b", r#"{"query":{"match_all":{}}}"#, 404, "explanation"),
+        ("POST", "/pub-a/_termvectors/b", r#"{"fields":["body"]}"#, 200, "pelican"),
+        ("POST", "/pub-a/_mtermvectors", r#"{"docs":[{"_id":"b","fields":["body"]}]}"#, 200, "pelican"),
+        ("POST", "/pub-a/_terms_enum", r#"{"field":"note"}"#, 200, "b-only"),
+        ("POST", "/pub-a/_search", r#"{"runtime_mappings":{"tenant":{"type":"keyword","script":"emit('a')"}},"query":{"match_all":{}}}"#, 200, "b-only"),
+        ("POST", "/pub-a/_search", r#"{"query":{"terms":{"peer":{"index":"pub-a","id":"b","path":"code"}}}}"#, 200, "a-only"),
+        ("POST", "/pub-a/_search", r#"{"query":{"more_like_this":{"fields":["body"],"like":[{"_index":"pub-a","_id":"b"}],"min_term_freq":1,"min_doc_freq":1}}}"#, 200, "a-only"),
+    ];
+    for (m, u, b, status, read_b) in reads {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s == 200 && v.to_json().contains(read_b), "a reader of the index by name, {m} {u} {b}: {s} {}", v.to_json());
+        for (who, (s, v)) in [("the role", call(&c, m, u, b, Some("pub")).await), ("the per-index route", call_scoped(&c, m, u, b, "pub-a").await)] {
+            assert!(s == status && !v.to_json().contains(read_b), "{who}, {m} {u} {b}: {s} {}", v.to_json());
+        }
+    }
+    // What the alias shows is still read.
+    for (who, (s, v)) in [("the role", call(&c, "POST", "/pub-a/_mget", r#"{"ids":["a","b"]}"#, Some("pub")).await), ("the per-index route", call_scoped(&c, "POST", "/pub-a/_mget", r#"{"ids":["a","b"]}"#, "pub-a").await)] {
+        assert!(s == 200 && v.to_json().contains("a-only") && v.to_json().contains(r#""found":false"#), "{who}: {s} {}", v.to_json());
+    }
 }
 
 /// A search on a point in time reads under its reader's role as it is now, as Elasticsearch's

@@ -1368,6 +1368,14 @@ Checked against Elasticsearch 9.5.5 (captures in
 - A point in time keeps only its alias filters: each search on it applies its reader's document
   and field level security as the roles are then, as Elasticsearch does (a scroll keeps its
   opener's, as Elasticsearch's scroll context does).
+- A filtered alias bounds a reader that reaches its index only through filtered aliases (roll's
+  per-index routes on an alias, a role or API key naming only the alias), where Elasticsearch
+  applies the filter to searches alone: gets, `_mget`, `_explain`, term vectors and queries'
+  lookups don't read a document outside the filters (not found), a request's runtime fields don't
+  apply to them, `suggest` is refused (400, as under document level security) and `_terms_enum`
+  answers no terms. A reader of the index by name, or through an alias without a filter, gets
+  Elasticsearch's behaviour. A role's query or field security granted on a data stream alias
+  applies to the data stream's backing indices too.
 - The shard request cache charges each entry what it holds (its aggregations and key) until it
   goes, and the cluster's entries together hold at most `indices.requests.cache.size` (1% of the
   node's budget), the least recently used going first. Searches on a point in time don't use

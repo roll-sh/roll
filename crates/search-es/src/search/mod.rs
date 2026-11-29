@@ -514,20 +514,30 @@ pub fn resolve_targets(cluster: &Cluster, st: &ClusterState, req: &SearchRequest
 
 /// The documents of `index` `req`'s reader may read ([`SearchRequest::security`], the caller's
 /// current rights): document level security filters what the principal reads, as an alias
-/// filter does, but kept apart, since the request's runtime fields don't apply to it.
+/// filter does, but kept apart, since the request's runtime fields don't apply to it. The
+/// filters of the aliases a reader reaches the index only through are part of it
+/// ([`crate::xpack::security::dls`]'s alias rule): the request's runtime fields can't shadow
+/// what they read either.
 pub(crate) fn reader_documents(cluster: &Cluster, req: &SearchRequest, index: &str) -> EsResult<Option<crate::query::Query>> {
+    use crate::xpack::security::dls::READ;
     let security = match &req.security {
-        Some(sec) => sec.documents(cluster, crate::xpack::security::dls::READ, index)?,
+        Some(sec) => sec.documents(cluster, READ, index)?,
         None => None,
     };
     // `DlsFlsRequestValidator`: suggesters read the terms of every document, and a profile
-    // shows the restriction's query, so neither runs where documents are restricted.
-    if security.is_some() {
+    // shows the restriction's query, so neither runs where documents are restricted. Suggesters
+    // don't run under an alias bound either (they'd read past the alias's filter, a completion
+    // option's `_source` included); a profile does: it shows at most the alias's own filter.
+    if let (Some(_), Some(sec)) = (&security, &req.security) {
+        let by_role = sec.role_queries(READ, index);
         let mut errors = Vec::new();
         if req.source.suggest.is_some() {
-            errors.push("Suggest isn't supported if document level security is enabled".to_string());
+            errors.push(match by_role {
+                true => "Suggest isn't supported if document level security is enabled".to_string(),
+                false => "Suggest isn't supported through a filtered alias unless the caller may read its index by name".to_string(),
+            });
         }
-        if req.source.profile {
+        if req.source.profile && by_role {
             errors.push("A search request cannot be profiled if document level security is enabled".to_string());
         }
         if !errors.is_empty() {
@@ -1949,7 +1959,8 @@ fn cacheable(req: &SearchRequest, t: &Target) -> bool {
     // writes the cache: its answers depend on what it may read, here and in every index its
     // queries look documents up in, which the key can't hold (Elasticsearch disables the cache
     // in similar cases, e.g. templated role queries).
-    if t.security.as_ref().is_some_and(|s| s.restricts_anything()) {
+    // Nor one a filtered alias bounds here: the bound is the reader's, not the key's.
+    if t.security.as_ref().is_some_and(|s| s.restricts_anything()) || t.filter.security.is_some() {
         return false;
     }
     let text = format!("{src:?}");

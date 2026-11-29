@@ -1009,7 +1009,16 @@ documents or fields the direct shard reads give way to searches, which apply the
 level security covers every read path a field's content or name can come out of: `_source`
 (hits, gets, inner hits), `fields`, scripts' `params._source` and `doc` (script fields, runtime
 fields, sort scripts), term vectors, field caps and mappings (`control.rs`
-`reads_beyond_the_request_take_the_callers_privileges`, 22 requests and 3 listings). They answer with Elasticsearch's own status and body, and pass the query string through
+`reads_beyond_the_request_take_the_callers_privileges`, 22 requests and 3 listings). A filtered
+alias in the path bounds the request to the documents the alias shows, which Elasticsearch
+promises only for searches: a get, `mget`, `_explain` or term vectors of a document outside the
+filter answers as for a missing document, a query's lookup of one finds nothing, a request's
+runtime field can't shadow a field the filter reads, and suggesters and `_terms_enum`, which
+read every document's terms, don't run there (a 400 for `suggest`, no terms). The same holds
+for an API key or role of the cluster that names only filtered aliases of an index; whoever may
+read the index by its name, or through an alias without a filter, reads as on Elasticsearch.
+Writes aren't bounded: an alias's filter never held them (`read_security.rs`
+`request_runtime_fields_never_widen_read_security`). They answer with Elasticsearch's own status and body, and pass the query string through
 (`refresh`, `routing`, `size`, …). A write names exactly one index; a name starting with `_` is
 refused (those are Elasticsearch's own APIs: use the console). Bodies may be up to the cluster's
 `max_body_mb`.

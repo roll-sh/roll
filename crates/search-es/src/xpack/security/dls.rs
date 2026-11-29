@@ -14,6 +14,16 @@
 //! Searches take the document restriction as a filter of each target, as an alias filter; gets
 //! answer "not found" for a document outside it. Hidden fields are left out of `_source`, and
 //! queries and aggregations see them as unmapped.
+//!
+//! **A filtered alias bounds a reader that reaches the index only through it** (roll's own rule:
+//! Elasticsearch applies an alias's filter to searches alone, so a get by id, a suggester or a
+//! request's runtime field reads past it). Where a set of role entries grants the action on no
+//! name of the index itself (its name, its data stream's) but on aliases of it that are all
+//! filtered, the set's documents are the ones those filters show, a restriction like a role
+//! query's ([`ReadSecurity::documents`]). That is what a grant on a filtered alias promises: an
+//! index-scoped request ([`super::INDEX_SCOPE_HEADER`]), an API key or a role naming only the
+//! alias. A reader that may read the index by name, or through an alias without a filter, reads
+//! as on Elasticsearch.
 
 use super::privileges::{self, IndexGrant, Permission};
 use super::{Effective, Principal};
@@ -40,8 +50,10 @@ struct Inner {
     eff: Effective,
     /// Some role entry restricts documents or fields, or a browser key's policy applies.
     restricted: bool,
-    /// The aliases of each index that has some.
-    aliases: std::collections::HashMap<String, Vec<String>>,
+    /// The aliases of each index (a data stream's aliases for its backing indices), with their
+    /// filters: every index's when a role entry restricts something, else those of the indices
+    /// some alias filters (the only ones an alias can bound).
+    aliases: std::collections::HashMap<String, Vec<(String, Option<Value>)>>,
     /// `_user` of templated role queries.
     user: Value,
     /// The salt of masked fields' hashes (OpenSearch Security).
@@ -238,11 +250,7 @@ impl ReadSecurity {
         let browser = super::browser::policy(ctx);
         let restricted = restricts || browser.is_some();
         let st = ctx.state();
-        // Only what decides restrictions reads the aliases ([`ReadSecurity::granting`]).
-        let aliases = match restricted {
-            true => st.metadata.indices.values().filter(|i| !i.aliases.is_empty()).map(|i| (i.name.clone(), i.aliases.keys().cloned().collect())).collect(),
-            false => Default::default(),
-        };
+        let aliases = aliases_of(&st, restricted);
         let left = |n: fn(&super::browser::Policy) -> i64| std::sync::atomic::AtomicI64::new(browser.as_ref().map_or(i64::MAX, n));
         let fetch_left = left(|b| b.max_result_window);
         let inference_left = left(|b| b.max_inference);
@@ -356,8 +364,10 @@ impl ReadSecurity {
     }
 
     /// A set's entries granting `action` on `index` (or on its data stream); without one, the
-    /// entries granting it on an alias of the index, which the index was read through.
-    fn granting<'a>(&self, set: &'a [Permission], action: &str, index: &str) -> Vec<&'a IndexGrant> {
+    /// entries granting it on an alias of the index, which the index was read through, and the
+    /// filters of those aliases when every one of them has a filter (the alias bound: empty
+    /// when the set reads the index by name or through an alias without a filter).
+    fn granting<'a>(&'a self, set: &'a [Permission], action: &str, index: &str) -> (Vec<&'a IndexGrant>, Vec<&'a Value>) {
         let parent = self.0.eff.parents.get(index);
         let restricted = self.0.eff.restricted(index);
         let entries = |names: &dyn Fn(&str) -> bool| -> Vec<&'a IndexGrant> {
@@ -367,21 +377,36 @@ impl ReadSecurity {
                 .collect()
         };
         let direct = entries(&|n| privileges::index_pattern_matches(n, index) || parent.is_some_and(|ds| privileges::index_pattern_matches(n, ds)));
-        match self.0.aliases.get(index) {
-            Some(aliases) if direct.is_empty() => entries(&|n| aliases.iter().any(|a| privileges::index_pattern_matches(n, a))),
-            _ => direct,
-        }
+        let Some(aliases) = self.0.aliases.get(index).filter(|_| direct.is_empty()) else { return (direct, Vec::new()) };
+        let through = entries(&|n| aliases.iter().any(|(a, _)| privileges::index_pattern_matches(n, a)));
+        let granted: Vec<&'a (String, Option<Value>)> = aliases.iter().filter(|(a, _)| through.iter().any(|g| g.names.iter().any(|n| privileges::index_pattern_matches(n, a)))).collect();
+        let bound = match granted.iter().all(|(_, filter)| filter.is_some()) {
+            true => granted.into_iter().filter_map(|(_, filter)| filter.as_ref()).collect(),
+            false => Vec::new(),
+        };
+        (through, bound)
+    }
+
+    /// Whether filtered aliases bound what `action` reads of `index`: some set of the reader's
+    /// role entries reaches the index only through them (the module's alias rule). What reads
+    /// the terms of every document (suggesters, `_terms_enum`) or the shards themselves doesn't
+    /// run for such a reader, as under a role query.
+    pub fn alias_bounds(&self, action: &str, index: &str) -> bool {
+        self.0.aliases.contains_key(index) && self.sets().any(|set| !self.granting(set, action, index).1.is_empty())
     }
 
     /// Whether `action` reads every document of `idx` (`TransportTermsEnumAction.canAccess`):
     /// in each set, an entry without a query, or one whose query rewrites to `match_all` on the
     /// index.
     pub fn reads_every_document(&self, cluster: &Cluster, action: &str, idx: &crate::meta::IndexMeta) -> EsResult<bool> {
+        if self.alias_bounds(action, &idx.name) {
+            return Ok(false);
+        }
         if !self.0.restricted {
             return Ok(true);
         }
         for set in self.sets() {
-            let entries = self.granting(set, action, &idx.name);
+            let (entries, _) = self.granting(set, action, &idx.name);
             if entries.is_empty() || entries.iter().any(|g| g.query.is_none()) {
                 continue;
             }
@@ -400,14 +425,19 @@ impl ReadSecurity {
     }
 
     /// The query a document of `index` must match to be read by `action`, `None` when every
-    /// document may be.
+    /// document may be: each set's role queries, and the filters of the aliases a set reaches
+    /// the index only through (the module's alias rule).
     pub fn documents(&self, cluster: &Cluster, action: &str, index: &str) -> EsResult<Option<crate::query::Query>> {
-        if !self.0.restricted {
+        if !self.0.restricted && !self.0.aliases.contains_key(index) {
             return Ok(None);
         }
+        let any_of = |should: Vec<Value>| obj! { "bool" => obj! { "should" => Value::Arr(should), "minimum_should_match" => 1 } };
         let mut filters = Vec::new();
         for set in self.sets() {
-            let entries = self.granting(set, action, index);
+            let (entries, bound) = self.granting(set, action, index);
+            if !bound.is_empty() {
+                filters.push(any_of(bound.into_iter().cloned().collect()));
+            }
             if entries.is_empty() || entries.iter().any(|g| g.query.is_none()) {
                 continue;
             }
@@ -417,7 +447,7 @@ impl ReadSecurity {
                     should.push(self.role_query(cluster, q)?);
                 }
             }
-            filters.push(obj! { "bool" => obj! { "should" => Value::Arr(should), "minimum_should_match" => 1 } });
+            filters.push(any_of(should));
         }
         let q = match filters.len() {
             0 => return Ok(None),
@@ -427,13 +457,23 @@ impl ReadSecurity {
         crate::query::parse_stored(&q).map(Some)
     }
 
+    /// Whether a role query restricts the documents `action` reads of `index`: document level
+    /// security itself, not an alias bound ([`ReadSecurity::alias_bounds`]).
+    pub fn role_queries(&self, action: &str, index: &str) -> bool {
+        self.0.restricted
+            && self.sets().any(|set| {
+                let (entries, _) = self.granting(set, action, index);
+                !entries.is_empty() && entries.iter().all(|g| g.query.is_some())
+            })
+    }
+
     /// Whether document or field level security applies to `action` on `index`.
     pub fn restricts(&self, action: &str, index: &str) -> bool {
         if !self.0.restricted {
             return false;
         }
         self.sets().any(|set| {
-            let entries = self.granting(set, action, index);
+            let (entries, _) = self.granting(set, action, index);
             !entries.is_empty() && (entries.iter().all(|g| g.query.is_some()) || entries.iter().all(|g| g.field_security.is_some()) || entries.iter().any(|g| !g.masked.is_empty()))
         })
     }
@@ -446,7 +486,7 @@ impl ReadSecurity {
         let mut sets = Vec::new();
         let mut masks = Vec::new();
         for set in self.sets() {
-            let entries = self.granting(set, action, index);
+            let (entries, _) = self.granting(set, action, index);
             if masks.is_empty() {
                 masks = entries.iter().filter(|g| !g.masked.is_empty()).map(|g| g.masked.clone()).collect();
             }
@@ -482,6 +522,39 @@ impl ReadSecurity {
         super::users::verify_role_query(&rendered)?;
         Ok(rendered)
     }
+}
+
+/// The aliases of each index with their filters ([`Inner::aliases`]): an index's own, and for a
+/// data stream's backing indices the data stream aliases over it (filtered per data stream).
+/// `every`: of every index that has some; else only of the indices some alias filters.
+fn aliases_of(st: &crate::meta::ClusterState, every: bool) -> std::collections::HashMap<String, Vec<(String, Option<Value>)>> {
+    let md = &st.metadata;
+    let backing = |ds: &str| md.data_streams.get(ds).into_iter().flat_map(|d| d.indices.iter());
+    // The indices some alias filters: usually none, and then nothing is copied.
+    let filtered: std::collections::HashSet<&str> = match every {
+        true => Default::default(),
+        false => {
+            let own = md.indices.values().filter(|i| i.aliases.values().any(|m| m.filter.is_some())).map(|i| i.name.as_str());
+            let streams = md.data_stream_aliases.values().flat_map(|dsa| dsa.filters.keys()).flat_map(|ds| backing(ds)).map(String::as_str);
+            own.chain(streams).collect()
+        }
+    };
+    let wanted = |index: &str| every || filtered.contains(index);
+    let mut out: std::collections::HashMap<String, Vec<(String, Option<Value>)>> = std::collections::HashMap::new();
+    if !every && filtered.is_empty() {
+        return out;
+    }
+    for i in md.indices.values().filter(|i| !i.aliases.is_empty() && wanted(&i.name)) {
+        out.insert(i.name.clone(), i.aliases.iter().map(|(a, m)| (a.clone(), m.filter.clone())).collect());
+    }
+    for (alias, dsa) in &md.data_stream_aliases {
+        for ds in &dsa.data_streams {
+            for index in backing(ds).filter(|i| wanted(i)) {
+                out.entry(index.clone()).or_default().push((alias.clone(), dsa.filters.get(ds).cloned()));
+            }
+        }
+    }
+    out
 }
 
 /// Whether a query rewrites to `match_all` on `idx` (`Rewriteable.rewrite` of its builder):
