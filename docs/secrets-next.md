@@ -4,6 +4,26 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-11-29 06:40.** The forty-seventh review is done. It found three live bugs, all fixed. Landed since 00:20, each with main's CI green and after a check of the merged tree wherever main had moved under it:
+- #1353 (123089c3d): item 1, live. `roll run` and the GitHub Action never put a name that steers the machine's own programs (`NODE_OPTIONS`, `LD_PRELOAD`, `BASH_ENV`, `PATH`…) into a command's environment from a folder. There's one list (`crates/roll-cli/src/steering.json`) with roll apps' `exec`, a byte-equal copy in the Action guarded by its test, and `--allow NAME`.
+- #1363 (5bcf8c796): items 2 and 4.
+  - A token's or identity's approval counts, and opts keys in, only while its grant still reaches admin there now.
+  - The `Debug` scanner sees `&str`/`Box<str>`/`Bytes`/`Value` fields, tuple and one-line shapes, and `value`/`*_key` names, over code-github and code-review too. apps-control's `SecretVar` and `Gate` and code-github's installation tokens print without their secrets.
+- #1360 (1fba0296b): items 3 and 5, live. One time budget per RFC 2136 check (60 s) and order (3 min), so a slow tenant server fails its own order and not the node's sweep. Orders wait for every nameserver before the CA looks. The probe and the 16-tag cap from item 6 are also done.
+- #1347 (e4edaf482) and #1367 (ebdb6bbfd): managed rotation for Amazon Cognito app client secrets, through a project's AWS role.
+  - `retire_original` (the maker's opt-in) gets a new client past its two full slots.
+  - A leak deletes the leaked secret, never the original.
+  - The Terraform provider knows every SaaS vendor, checked against the rotator table.
+- #1348 (319910e7b): `roll secrets allow-use` gets its help heading. #1297 had broken roll-cli's binary tests for every thread; roll search reported it.
+
+In flight:
+- an admin's session approval recorded as the person, so it stops counting on demotion; roll-cli under the `Debug` scan;
+- the forty-eighth review.
+
+Left:
+- items 7 and 8 of the 11:30 ranking (the user's call).
+
+
 **State, 2026-11-29 00:20.** The forty-sixth review is done. It found no live security bug and one live correctness bug, which is fixed. Landed since 19:10, each with main's CI green and after a check of the merged tree wherever main had moved under it:
 - #1323 (4dc8d9944): items 1 and 2.
   - A promote, Compare and roll search's `store_batch` keep the target key's `use-…` opt-ins and its `sensitive` tag (`names::carried_tags`). Before, a writer's promote onto an opted-in key failed, and an admin's silently dropped the opt-in.
