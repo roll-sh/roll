@@ -1035,7 +1035,7 @@ access made from a session or with the operator's token writes one audit row:
 type AuditEvent = {
   id: string; at: number;
   grant_id: string | null; grant_name: string | null; // null: the operator; a change's: the token it's about
-  source: "api" | "mcp" | "access" | "leak" | "workload";
+  source: "api" | "mcp" | "access" | "leak" | "workload" | "accounts" | "gateway";
   tool: string | null;
   method: string; route: string;      // the route pattern, never the path
   product: Product | null; action: Action | null; resource: string | null;
@@ -1064,6 +1064,10 @@ type AuditEvent = {
   refresh token: `roll logout`, an MCP client signing out) has a `revoke` row by `its client`. A
   person reading their tokens' rows sees who else changed one (an admin), not from where. roll's own acts have rows too: a leaked token revoked (`leak`), a
   workload's token revoked (`workload`).
+- **A person's sign-in to an upstream MCP server** (`source: "gateway"`, docs/mcp.md "A person's
+  own sign-in"): `decision` is `connect`, `disconnect` (their own), `drop` (the operator's, or the
+  upstream removed) or `reconnect` (its tokens stopped working), `route` `mcp.connection.<that>`,
+  `resource` the upstream, `args.user` whose connection and `args.by` who did it. Never a token.
 - The resource id is recorded (the user needs to know which database was dropped); paths, query
   strings and headers are not.
 - Arguments are redacted before they're stored: any field named like a password, secret, token,
@@ -1512,12 +1516,20 @@ The MCP gateway's routes are product `mcp` (its resources are upstream MCP serve
 
 | route | who | what |
 | --- | --- | --- |
-| `GET /v1/mcp/upstreams` | mcp read | the upstreams the caller's rules reach (never a credential) |
-| `POST /v1/mcp/upstreams` | mcp admin | register one; its credential is the operator's alone to set |
+| `GET /v1/mcp/upstreams` | mcp read; a signed-in person | the upstreams the caller's rules reach (never a credential); a person who isn't an admin sees the ones that take their own sign-in |
+| `POST /v1/mcp/upstreams` | mcp admin | register one; its credential is the operator's alone to set, and so is one that takes people's own sign-in |
 | `GET /v1/mcp/upstreams/{id}` | mcp read | one, with its pinned tools and which are held |
 | `POST /v1/mcp/upstreams/{id}/review` | mcp admin | pin what it lists now |
 | `DELETE /v1/mcp/upstreams/{id}` | mcp admin | remove it |
-| `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete | one call of a pinned tool, as the action it was pinned with |
+| `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete; a signed-in person on an upstream that takes their sign-in | one call of a pinned tool, as the action it was pinned with |
+| `GET /v1/mcp/upstreams/{id}/connections` | mcp admin | who signed in to an upstream with their own account (never a token) |
+| `DELETE /v1/mcp/upstreams/{id}/connections/{user}` | mcp admin | drop one person's connection |
+| `POST /v1/mcp/upstreams/{id}/connect`, its `/callback`, `DELETE /v1/mcp/upstreams/{id}/connection` | a person, in their session | sign in to an upstream with their own account, and end it: never a token (no row; the gate refuses one) |
+
+`mcp` is a product a person's own token can name (`USER_REACH`), for the upstreams that take
+their own sign-in: a call there goes out as the person, with their authorization at the
+upstream. An upstream on the operator's shared credential is never a person's: the route refuses
+their token whatever its rules say.
 
 ## Classification
 

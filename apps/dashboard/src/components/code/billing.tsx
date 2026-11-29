@@ -96,7 +96,7 @@ export function BillingUsage({ owner, busy, run }: { owner: string; busy: string
         }
       >
         {!usage || !billing ? (
-          <p className={`px-5 py-4 text-[12px] ${error ? "text-danger" : "text-subtle"}`}>{error ?? <span className="shimmer">Loading usage…</span>}</p>
+          error ? <p className="px-5 py-4 text-[12px] text-danger">{error}</p> : <div className="px-5 py-4"><Connecting shape="lines" rows={2} label="Loading usage…" /></div>
         ) : (
           <div className="space-y-6 px-5 py-4">
             <Stats

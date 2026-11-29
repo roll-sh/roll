@@ -103,6 +103,8 @@ pub async fn run(api: &Api, as_json: bool, chat: Chat) -> anyhow::Result<()> {
     body["stream"] = json!(true);
     let mut res = api.open_post_stream(&path, &body).await?;
     let (mut buf, mut sources, mut done) = (String::new(), Value::Null, Value::Null);
+    // The last delta ended with a kept link's `<url> `: a space starting the next is that one.
+    let mut spaced = false;
     use std::io::Write;
     let mut out = std::io::stdout();
     while let Some(piece) = res.chunk().await? {
@@ -115,10 +117,14 @@ pub async fn run(api: &Api, as_json: bool, chat: Chat) -> anyhow::Result<()> {
                 "sources" => sources = data["sources"].clone(),
                 "delta" => {
                     // The answer as text: markdown's characters arrive as entities (rag.md,
-                    // "Answers leave as text"), shown here as themselves; control characters
-                    // other than newlines are dropped, so a model can't move the terminal's
-                    // cursor or retitle it.
-                    let text: String = plain(data["text"].as_str().unwrap_or_default()).chars().filter(|c| !c.is_control() || *c == '\n').collect();
+                    // "Answers leave as text"), shown here as themselves. roll sends no control
+                    // character but `\n` and `\t`; any other is dropped too, so the terminal's
+                    // cursor and title stay put (never a tab: dropping a character between two
+                    // the sanitizer kept apart would join them).
+                    let raw = data["text"].as_str().unwrap_or_default();
+                    let text: String = plain(raw).chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect();
+                    let text = if spaced { text.strip_prefix(' ').unwrap_or(&text) } else { &text };
+                    spaced = raw.ends_with(")\u{FEFF}");
                     print!("{text}");
                     out.flush()?;
                 }
@@ -214,16 +220,48 @@ async fn profiles(api: &Api, as_json: bool, cmd: Profiles) -> anyhow::Result<()>
     Ok(())
 }
 
-/// An answer's text for a terminal: the numeric entities roll writes markdown's characters as
-/// (`&#91;` for `[`, exactly those thirteen) decoded; anything else stays as it came.
+/// An answer's text for a terminal: a kept link (`[label](url)`, with links allowed: the only
+/// raw `[` roll sends, with an invisible U+FEFF after it) as `label <url>` and a space, so a
+/// terminal that links URLs ends it at the source's URL and not in the model's next characters
+/// (linkifyjs takes a `>` into a URL, never a space); and the numeric entities roll writes markdown's
+/// characters as (`&#91;` for `[`, exactly those thirteen) decoded; anything else stays as it
+/// came.
 fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('[') {
+        out.push_str(&decoded(&rest[..i]));
+        let r = &rest[i + 1..];
+        let link = r.find("](").filter(|&l| !r[..l].contains(['[', ']'])).and_then(|l| r[l + 2..].find(')').map(|u| (l, l + 2 + u)));
+        match link {
+            Some((l, u)) => {
+                out.push_str(&decoded(&r[..l]));
+                out.push_str(" <");
+                out.push_str(&r[l + 2..u]);
+                out.push_str("> ");
+                rest = &r[u + 1..];
+                rest = rest.strip_prefix('\u{FEFF}').unwrap_or(rest);
+                rest = rest.strip_prefix(' ').unwrap_or(rest);
+            }
+            None => {
+                out.push('[');
+                rest = r;
+            }
+        }
+    }
+    out.push_str(&decoded(rest));
+    out
+}
+
+/// `text` with roll's thirteen entities decoded.
+fn decoded(text: &str) -> String {
     const LITERAL: [char; 13] = ['&', '\\', '`', '~', '|', '<', '>', '[', ']', '!', '*', '_', '#'];
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find("&#") {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let c = rest[2..].find(';').filter(|&e| (1..=3).contains(&e)).and_then(|e| rest[2..2 + e].parse::<u32>().ok().and_then(char::from_u32).map(|c| (c, e)));
+        let c = rest[2..].find(';').filter(|&e| (1..=3).contains(&e)).and_then(|e| rest[2..2 + e].parse::<u32>().ok().and_then(char::from_u32).filter(|c| (*c as u32).to_string() == rest[2..2 + e]).map(|c| (c, e)));
         match c {
             Some((c, e)) if LITERAL.contains(&c) => {
                 out.push(c);
@@ -237,4 +275,12 @@ fn plain(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn answers_print_as_text_and_kept_links_end_at_their_url() {
+        assert_eq!(super::plain("[Reset &#42;now&#42;](https://help.acme.test/pw)\u{FEFF}?d=S &#91;1&#93; &#38;#91; &copy; &#091; &#+91;"), "Reset *now* <https://help.acme.test/pw> ?d=S [1] &#91; &copy; &#091; &#+91;");
+    }
 }

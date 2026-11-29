@@ -1,13 +1,17 @@
 //! Another platform's file as roll.toml text (Render's Heroku migration, Railway's and Koyeb's
 //! imports): Render's `render.yaml` (Blueprint), Fly's `fly.toml`, Railway's `railway.json` or
 //! `railway.toml`, and Heroku's `app.json` with its `Procfile`, or a `Procfile` alone; and a running
-//! Heroku app as its Platform API answers it ([`heroku_app_to_toml`]). What maps onto roll.toml does
+//! Heroku app as its Platform API answers it ([`heroku_app_to_toml`]), or running Render services
+//! as Render's API does ([`render_services_to_toml`]). What maps onto roll.toml does
 //! (services, their kind, start and pre-deploy commands, ports, health paths, instances, memory,
 //! variables, Postgres and Redis as roll's own databases linked from what uses them); the rest is
 //! a note saying what wasn't carried over. Reads text only, as [`crate::project::compose_to_toml`].
 
 use crate::project::ProjectError;
 use toml::{Table, Value};
+
+mod render_live;
+pub use render_live::{RENDER_OWN, RenderDatabase, RenderImport, RenderImported, RenderLive, RenderService, RenderVar, render_services_to_toml};
 
 fn err(m: impl Into<String>) -> ProjectError {
     ProjectError(m.into())
@@ -29,10 +33,16 @@ struct Out {
 }
 
 impl Out {
+    /// A new service named after `name`. Two of a file's that come to one name here (`worker_1`
+    /// and `worker-1`, or names alike in their first 32) are refused: one would be lost in the
+    /// other, without a word.
     fn app(&mut self, name: &str) -> Result<&mut Table, ProjectError> {
         let n = name_of(name);
         if n.is_empty() {
             return Err(err(format!("{name:?} has no name roll can use (a-z, 0-9 and -)")));
+        }
+        if self.apps.contains_key(&n) {
+            return Err(err(format!("{name:?} would be the service {n} here, as another of the file's already is (roll's names are a-z, 0-9 and -, at most 32): rename one of them")));
         }
         Ok(self.apps.entry(n).or_insert_with(|| Value::Table(Table::new())).as_table_mut().expect("a table"))
     }
@@ -373,8 +383,17 @@ pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String,
         dbs.extend(heroku_addon(&mut out, plan));
     }
     let mut procs = crate::procfile_lines(procfile.unwrap_or(""));
+    let unread = crate::procfile_unread(procfile.unwrap_or(""));
+    if !unread.is_empty() {
+        let lines = unread.iter().take(8).map(usize::to_string).collect::<Vec<_>>().join(", ");
+        let more = if unread.len() > 8 { format!(" and {} more", unread.len() - 8) } else { String::new() };
+        out.notes.push(format!("Procfile line {lines}{more} isn't carried over: a process is `name: command`, its name of letters, digits, _ and -"));
+    }
     let release = procs.iter().position(|(k, _)| k == "release").map(|i| procs.remove(i).1);
     if procs.is_empty() {
+        if release.is_some() {
+            out.notes.push("the Procfile names no process but release: a web service is made with no start command (roll runs what the build detects), and release runs before its deploys".into());
+        }
         procs.push(("web".into(), String::new()));
     }
     // Heroku's release phase runs once per app: roll runs it before its web service's deploys.
@@ -490,6 +509,14 @@ fn dyno_size(size: &str) -> Option<(f64, f64)> {
 /// Text from Heroku's answers as a note prints it: no control characters, at most 200.
 fn plain(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
+/// A custom domain's name as the argument of the `roll domains add` a note prints: a name as DNS
+/// writes one (`*` for a wildcard), quoted where a shell would read it as a pattern. `None` for
+/// one that isn't.
+fn domain_arg(host: &str) -> Option<String> {
+    let ok = !host.is_empty() && host.len() <= 253 && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.*".contains(&b)) && !host.starts_with('-');
+    ok.then(|| if host.contains('*') { format!("'{host}'") } else { host.to_string() })
 }
 
 /// A variable's name as a shell and a `.env` file take it.
@@ -635,14 +662,12 @@ pub fn heroku_app_to_toml(h: &HerokuApp<'_>) -> Result<HerokuImport, ProjectErro
         services.push(name);
     }
     for d in h.domains.as_array().into_iter().flatten().filter(|d| d["kind"] == "custom") {
-        // A name as DNS writes one (`*` for a wildcard): it goes in a command to paste.
-        let Some(host) = d["hostname"].as_str().filter(|n| !n.is_empty() && n.len() <= 253 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.*".contains(&b)) && !n.starts_with('-')) else {
+        // It goes in a command to paste.
+        let Some((host, arg)) = d["hostname"].as_str().and_then(|h| Some((h, domain_arg(h)?))) else {
             out.notes.push("a custom domain with a name roll can't read isn't carried over".into());
             continue;
         };
         let to = if web { services[0].as_str() } else { "<service>" };
-        // Quoted where a shell would read it as a pattern.
-        let arg = if host.contains('*') { format!("'{host}'") } else { host.to_string() };
         out.notes.push(format!("{host}: not carried over: `roll domains add {arg} -s {to}`, then change its DNS records to what that prints"));
     }
     if let (Some(stack), region) = (h.app["stack"]["name"].as_str(), h.app["region"]["name"].as_str()) {
@@ -716,5 +741,11 @@ mod tests {
         let (t, notes) = procfile_to_toml("worker: node jobs.js\nrelease: node migrate.js\n").unwrap();
         assert!(!t.contains("pre_deploy") && notes.iter().any(|n| n.contains("release (node migrate.js) isn't carried over")), "{t} {notes:?}");
         assert!(procfile_to_toml("# nothing yet\n").is_err());
+        // Nothing goes missing without a word: two processes that would share a name here are
+        // refused, and a line that isn't read or a Procfile with only a release phase is noted.
+        let e = procfile_to_toml("web: node web.js\nworker_1: node a.js\nworker-1: node b.js\n").unwrap_err().to_string();
+        assert!(e.contains("\"worker-1\"") && e.contains("rename one"), "{e}");
+        let (t, notes) = procfile_to_toml("Worker.x: node jobs.js\nrelease: node migrate.js\n").unwrap();
+        assert!(t.contains("pre_deploy = \"node migrate.js\"") && !t.contains("start") && notes.iter().any(|n| n.contains("Procfile line 1 isn't carried over")) && notes.iter().any(|n| n.contains("no process but release")), "{t} {notes:?}");
     }
 }

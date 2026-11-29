@@ -46,7 +46,7 @@ export function ReviewerPanel({ repo, writer, tick, busy, run }: { repo: Repo; w
   if (!view || !form) {
     return (
       <Panel title="roll reviewer">
-        <p className={`px-5 py-4 text-[12px] ${error ? "text-danger" : "text-subtle"}`}>{error ?? <span className="shimmer">Loading reviewer…</span>}</p>
+        {error ? <p className="px-5 py-4 text-[12px] text-danger">{error}</p> : <div className="px-5 py-4"><Connecting shape="lines" rows={2} label="Loading reviewer…" /></div>}
       </Panel>
     );
   }

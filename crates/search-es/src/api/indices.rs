@@ -1013,6 +1013,8 @@ pub async fn put_settings(ctx: &Ctx<'_>) -> EsResult<Reply> {
             let only_blocks = update.keys().all(|k| k.starts_with("index.blocks."));
             if !only_blocks {
                 blocks::check(indices.iter().map(|i| i.as_ref()), Level::MetadataWrite)?;
+            } else {
+                blocks::check_stores(indices.iter().map(|i| i.as_ref()))?;
             }
             let scope_of = |k: &str| index_settings::lookup_in(d, k).map(|d| d.scope).unwrap_or_else(|| index_settings::group_scope(k));
             let non_dynamic: Vec<&String> = update.keys().filter(|k| scope_of(k) != Scope::Dynamic).collect();
@@ -1239,6 +1241,7 @@ async fn set_block(ctx: &Ctx<'_>, value: bool) -> EsResult<Reply> {
         .cluster
         .update(move |st| {
             let names = resolve::resolve(st, &exprs, &opts, now)?;
+            crate::meta::blocks::check_stores(names.iter().map(|n| st.metadata.indices[n].as_ref()))?;
             for n in &names {
                 let mut ni = (*st.metadata.indices[n]).clone();
                 if ni.settings.get(key) != Some(if value { "true" } else { "false" }) {

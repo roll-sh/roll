@@ -7,9 +7,10 @@ feature/roll-mcp. Change them together.
 - Bodies are JSON unless a route says otherwise. Every error is `{"error": string, "code"?: string}`
   with the status below: `error` says it to a person, `code` (one of "Error codes") says why to a
   client that acts on it. A body field a route doesn't take is a 400 naming the ones it does
-  (`unknown field nmae: this takes name, source, build or run`). A 500 from roll's own database
+  (`unknown field nmae: this takes name, source, build or run`). A failure of roll's own database
   says only `internal error (ref <id>)`: the cause is in rolld's log, on the line with that
-  `reference`, never in an answer, a deployment's `error` or a commit status. Times are unix
+  `reference`, never in an answer, a deployment's `error`, an event, a service's log or a commit
+  status. Times are unix
   milliseconds. Ids: `svc_…`, `dep_…`, `run_…` (12 lowercase base32
   characters after the prefix).
 - The routes sit behind rolld's gate (the operator token, or roll MCP's scoped tokens). roll
@@ -82,7 +83,7 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | `POST /v1/apps/projects/{project}/preview-domain/verify` | | `Domain` (active once its DNS checks out, else pending with what DNS answered) | write |
 | `DELETE /v1/apps/projects/{project}/preview-domain` | | 204 (its names answer nothing; the environments keep their labels for another) | delete |
 | `POST /v1/apps/import` | `{ roll_toml }`, `{ compose }`, another platform's file (`{ render }` a Blueprint's render.yaml, `{ fly }` fly.toml, `{ railway }` railway.json or railway.toml, `{ heroku, procfile? }` app.json and its Procfile; read as roll.toml with `notes` on what isn't carried over) (each at most 1 MiB; one at a time), `{ repo, revision? }` (that roll code repo's root roll.toml, at its default branch's head unless a revision is named: a "deploy to roll" link), or `{ git, branch? }` (a public Git repository's root roll.toml by URL, at most 64 KiB, at its branch's head; https, no credentials, a public address). From a repo or a Git URL, an app that names only a `root` becomes that repository's source at that folder (a Git URL's following the branch it was read from), not an upload | `ProjectImport` (read, nothing made: checked as `roll up --all` checks it; 400 says what's wrong) | read |
-| `GET /v1/apps/services?project=&deleted=&limit=&after=` | | `Service[]`, oldest first: every one, or with `limit` (1–500) or `after` (a service's id: the last one of the page before) a page of at most `limit` (100 when only `after` is given), where a page shorter than `limit` is the last; 400 when `after` names no service; `deleted=true`: `{id, project, name, deleted_at, purge_at}[]` (unix ms, newest first), the deleted services kept for a restore until `purge_at`, 48 hours after the delete, never paged | read |
+| `GET /v1/apps/services?project=&deleted=&limit=&after=` | | `Service[]`, oldest first: every one, or with `limit` (1–500) or `after` (a service's id: the `X-Roll-Next-After` of the page before) a page of at most `limit` (100 when only `after` is given). A page with more after it answers the header `X-Roll-Next-After: <id>`, the `after` of the next page; the last page has none. Page by that header, never by counting rows: a scoped token or a member is answered only the services it can read, dropped after the page is cut, so a page can be short or empty with more behind it; 400 when `after` names no service; `deleted=true`: `{id, project, name, deleted_at, purge_at}[]` (unix ms, newest first), the deleted services kept for a restore until `purge_at`, 48 hours after the delete, never paged | read |
 | `POST /v1/apps/services` | `NewService` | 201 `Service` | deploy* (a repo or image source deploys production at once; write for an upload source) |
 | `GET /v1/apps/projects/{project}/services` | | `Service[]` | read |
 | `POST /v1/apps/projects/{project}/services` | `NewService` (`project` may be left out) | 201 `Service` | deploy* (as above) |
