@@ -5789,7 +5789,7 @@ async fn unseal(api: &Api, status: bool, nodes: Vec<String>) -> anyhow::Result<(
 }
 
 /// A line read from the terminal on stdin without echoing it.
-fn read_hidden(prompt: &str) -> anyhow::Result<String> {
+pub(crate) fn read_hidden(prompt: &str) -> anyhow::Result<String> {
     use std::io::{BufRead as _, Write as _};
     eprint!("{prompt}");
     std::io::stderr().flush()?;

@@ -277,11 +277,11 @@ async fn find(api: &Api, wanted: &str) -> anyhow::Result<Value> {
 
 /// A secret from stdin, never the command line: one line.
 fn from_stdin(what: &str) -> anyhow::Result<String> {
-    use std::io::{BufRead, IsTerminal, Read};
+    use std::io::{IsTerminal, Read};
     let mut value = String::new();
     if std::io::stdin().is_terminal() {
-        eprint!("{what} (one line; it's read here so it's never in your shell's history): ");
-        std::io::stdin().lock().read_line(&mut value)?;
+        // Not echoed: a credential typed here is never on the screen either.
+        value = crate::secrets::read_hidden(&format!("{what} (one line; it's read here so it's never in your shell's history): "))?;
     } else {
         std::io::stdin().lock().take(64 << 10).read_to_string(&mut value)?;
     }
