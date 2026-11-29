@@ -6,6 +6,7 @@
 
 use super::{Engine, preview_key};
 use crate::ports::{DrainLine, DrainSource, Drains};
+use crate::store::Row;
 use crate::{Desired, ServiceState};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -32,9 +33,8 @@ pub(crate) struct Draining {
 impl Engine {
     /// A follower for each running service of the previews this node holds, while their project
     /// has a drain for previews' output; followers of previews that went are forgotten.
-    pub(super) async fn tend_drains(self: &Arc<Self>) {
+    pub(super) async fn tend_drains(self: &Arc<Self>, rows: &[Row]) {
         let Some(drains) = self.drains.get().cloned() else { return };
-        let Ok(rows) = self.store.rows(None) else { return };
         let mut wanted: HashMap<String, bool> = HashMap::new();
         let mut kept: HashSet<String> = HashSet::new();
         for r in rows.iter().filter(|r| r.desired == Desired::Active) {

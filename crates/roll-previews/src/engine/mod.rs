@@ -676,16 +676,17 @@ impl Engine {
         while set.join_next().await.is_some() {}
         // What reads every preview this node may hold: on the timer, however many passes events
         // and requests wake in between.
-        let tend = pass != Pass::Woken;
-        if tend {
+        // Which previews a node holds isn't stored, so they're all read: once for both.
+        let held = if pass == Pass::Woken { None } else { self.store.rows(None).ok() };
+        if let Some(rows) = &held {
             self.tend_leases().await;
-            self.tend_drains().await;
+            self.tend_drains(rows).await;
         }
         self.tend_tells().await;
         self.tend_fixed_notes().await;
         self.tend_routes();
-        if tend {
-            self.note_refused_egress().await;
+        if let Some(rows) = held {
+            self.note_refused_egress(rows).await;
         }
         // Services those converges deployed at a new head, woken so their first visit is warm (a
         // few at a time, off the pass).
@@ -925,8 +926,7 @@ impl Engine {
 
     /// What the egress proxies of this node's previews refused since they were last asked: said
     /// in each preview's activity, a host once.
-    async fn note_refused_egress(&self) {
-        let Ok(rows) = self.store.rows(None) else { return };
+    async fn note_refused_egress(&self, rows: Vec<Row>) {
         // Each project's rules read once, however many previews it has.
         let mut rules: HashMap<String, Option<Settings>> = HashMap::new();
         for r in rows.into_iter().filter(|r| r.desired == Desired::Active) {
