@@ -1456,7 +1456,9 @@ async fn a_mounted_env_is_a_pipe_that_follows_changes_and_goes_with_the_login() 
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     let s = start().await;
     let at = ["secrets", "-p", "shop", "-e", "production"];
-    ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake one"]].concat(), None).await;
+    // A name that would steer this machine's programs is never served (direnv's `dotenv` and Node's
+    // `--env-file` load this file too): left out, and named once on stderr.
+    ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake one", "NODE_OPTIONS=--require=/tmp/fake-evil.js"]].concat(), None).await;
     let token = ok(&s.api, &[], &["secrets", "-p", "shop", "tokens", "create", "mount", "--for-env", "production"], None).await.trim().to_string();
     let work = s._dir.path().join("app");
     std::fs::create_dir_all(&work).unwrap();
@@ -1468,6 +1470,8 @@ async fn a_mounted_env_is_a_pipe_that_follows_changes_and_goes_with_the_login() 
     assert!(std::fs::read_to_string(work.join(".gitignore")).unwrap().lines().any(|l| l == "/.env"));
     let read = || read_pipe(&env_file);
     assert_eq!(read().await, "GREETING=\"fake one\"\n");
+    let said = log.lock().unwrap().clone();
+    assert!(said.contains("NODE_OPTIONS") && !said.contains("fake-evil"), "{said}");
     ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-two"]].concat(), None).await;
     let started = std::time::Instant::now();
     loop {
