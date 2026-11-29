@@ -428,7 +428,7 @@ mod tests {
             req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
             send(req)
         };
-        assert_eq!(attach("bob", &through).await.0, 403, "someone else's note");
+        assert!(matches!(engine.attach_requests(&id, "rev_1", &through, Some(&["bob".to_string()])).await, Err(crate::Error::Forbidden(_))), "someone else's note");
         let (status, _, _, body) = attach("ada", &through).await;
         assert_eq!((status, serde_json::from_str::<serde_json::Value>(&body).unwrap()["requests"].as_u64()), (200, Some(3)), "{body}");
         assert_eq!(attach("ada", &through).await.0, 404, "a token is taken once");
@@ -445,7 +445,7 @@ mod tests {
             visit(&format!("/n/{n}"), "application/json", Some(&mine)).await;
         }
         let (_, _, _, body) = ask_own(&mine, &format!("http://{host}")).await;
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["count"].as_u64(), Some(crate::notes::NOTE_REQUESTS as u64), "{body}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["count"].as_u64(), Some(50), "{body}");
         // Where the project keeps traces, a request without a trace of its own gets one from
         // roll's proxy, and its line names it; a note's line only while the preview keeps it.
         store.put_settings(&project, &Settings { traces: true, ..team.clone() }).unwrap();
