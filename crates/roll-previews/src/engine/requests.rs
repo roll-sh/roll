@@ -47,7 +47,7 @@ impl Engine {
     /// 500, oldest first): `GET …/notes`, and the page's button by path.
     pub async fn open_notes(&self, preview: &str) -> anyhow::Result<Vec<crate::notes::Note>> {
         let Ok(row) = self.store.row(preview) else { return Ok(Vec::new()) };
-        let mut here = self.open_notes_in(std::slice::from_ref(&row)).await?.remove(preview).unwrap_or_default();
+        let mut here = self.open_notes_in([&row]).await?.remove(preview).unwrap_or_default();
         let cropped = self.store.cropped_notes(preview)?;
         let work = self.store.note_work(preview)?;
         for n in &mut here {
@@ -67,8 +67,8 @@ impl Engine {
     /// without a read per row. A branch's preview has no change to hold notes.
     ///
     /// [`Source::feedback_of`]: crate::ports::Source::feedback_of
-    pub async fn open_notes_in(&self, rows: &[crate::store::Row]) -> anyhow::Result<std::collections::HashMap<String, Vec<crate::notes::Note>>> {
-        let with: Vec<(&str, &str)> = rows.iter().filter_map(|r| Some((r.id.as_str(), r.change_id.as_deref()?))).collect();
+    pub async fn open_notes_in<'a>(&self, rows: impl IntoIterator<Item = &'a crate::store::Row>) -> anyhow::Result<std::collections::HashMap<String, Vec<crate::notes::Note>>> {
+        let with: Vec<(&str, &str)> = rows.into_iter().filter_map(|r| Some((r.id.as_str(), r.change_id.as_deref()?))).collect();
         if with.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
@@ -98,10 +98,11 @@ impl Engine {
     /// anywhere: marked `outside`, replies too, so roll MCP's lockdown withholds them and the
     /// dashboard says so.
     pub async fn project_notes(&self, rows: &[crate::store::Row], unanswered: bool, after: Option<(i64, String)>, limit: usize) -> anyhow::Result<(Vec<crate::notes::ProjectNote>, Option<String>)> {
-        let rows: Vec<crate::store::Row> = rows.iter().filter(|r| r.desired != crate::Desired::Deleted).cloned().collect();
-        let mut open = self.open_notes_in(&rows).await?;
+        // One being deleted has none: its pages are going.
+        let live = || rows.iter().filter(|r| r.desired != crate::Desired::Deleted);
+        let mut open = self.open_notes_in(live()).await?;
         let mut all: Vec<crate::notes::ProjectNote> = Vec::new();
-        for r in &rows {
+        for r in live() {
             let Some(change) = &r.change_id else { continue };
             for mut note in open.remove(&r.id).unwrap_or_default() {
                 let waits = note.unanswered();

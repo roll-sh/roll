@@ -2219,7 +2219,7 @@ land on the change.
   - **The count.** Each row of `GET /v1/previews` says `notes: {open, unanswered}` when its
     preview has any: the notes nobody has resolved, and how many of those nobody but their author
     has said anything under. `?notes=open` keeps the previews with any, `?notes=unanswered` those
-    with one that waits.
+    with one that waits. A preview being deleted counts none (its pages are going).
   - **One read, not one per preview.** The list reads its rows' notes together: one query of roll
     code's reviews for all their changes (`Db::preview_note_reviews`: comment reviews that start
     as a note or a reply, not dismissed; 200 changes a query) and one of what previews keeps as

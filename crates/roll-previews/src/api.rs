@@ -284,8 +284,9 @@ async fn list(AxState(e): S, axum::Extension(visible): axum::Extension<Visible>,
         Ok(rows.into_iter().filter(|r| visible.sees(&r.project_id) && state.is_none_or(|s| r.state == s)).collect::<Vec<_>>())
     })
     .await?;
-    // Every row's open notes, counted in one read of them all (never one per row).
-    let open = e.open_notes_in(&rows).await.map_err(|err| Error::Internal(format!("{err:#}")))?;
+    // Every row's open notes, counted in one read of them all (never one per row). One being
+    // deleted counts none, as the project's notes list none of its.
+    let open = e.open_notes_in(rows.iter().filter(|r| r.desired != crate::Desired::Deleted)).await.map_err(|err| Error::Internal(format!("{err:#}")))?;
     blocking(e, move |e| {
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
