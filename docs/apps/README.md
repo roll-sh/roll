@@ -6,6 +6,9 @@ Dockerfile, a public image, or an auto-detected build. HTTP services **scale to 
 first request, and cost nothing while idle**. Workers stay up, cron jobs run on a schedule, and
 every deployment is immutable with instant rollback.
 
+New to roll apps? [Getting started](getting-started.md) is a first deploy in steps. [Moving from
+another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Vercel onto roll apps.
+
 - Code: `crates/apps-build` (source detection and build plans; no I/O but reading the tree),
   `crates/apps-control` (the store, deploy queue, runtimes, the waking proxy, logs, metrics,
   metering, `/v1/apps`), mounted by `crates/rolld/src/apps.rs`.
@@ -2323,8 +2326,8 @@ from the file stays until removed by hand. The file is checked before anything i
 `root` or `image`, a root inside the directory, links to declared databases, kinds `postgres`
 or `redis`. `roll apps import [file] [--write]` turns another platform's file into these entries
 locally, knowing each by its name (a Compose file, render.yaml, fly.toml, railway.json or
-railway.toml, Heroku's app.json with the Procfile beside it; `--from` when the name doesn't
-say; `import-compose` is the same command), with the converters the API's import uses. A Compose file goes in like this
+railway.toml, Heroku's app.json with the Procfile beside it, or a Procfile alone; `--from` when
+the name doesn't say; `import-compose` is the same command), with the converters the API's import uses. A Compose file goes in like this
 (Railway's Compose import): image and build services become `[apps]` (the container's port,
 its environment as variables), Postgres and Redis containers become roll databases linked from
 what `depends_on` them, and what isn't carried over (volumes, networks, commands, health checks)
@@ -2371,7 +2374,36 @@ web one's pre-deploy, Heroku Postgres and Redis as roll's databases linked from 
 detects builds; disks and mounts, set in Settings; env groups, roll secrets hold shared values),
 and the file is checked as `roll up --all` checks it before it's answered. The converters' unit
 test reads one of each; `api.rs::a_compose_file_is_read_as_a_project_without_making_anything`
-reads a Render Blueprint over the API.
+reads a Render Blueprint over the API. `roll apps import` also reads a Procfile with no
+`app.json` ("A Procfile's other processes", below).
+
+## A Procfile's other processes
+
+A service runs one process, so a deploy takes one line of a Procfile: `web:` for a web service
+and `worker:` for a worker ("Builds in detail"). Heroku runs every process of the file as one
+app. Here each of the others needs a service of its own, and the plan says so instead of
+dropping them: `the Procfile's clock, worker aren't run by this service: make a service for each
+with its command as the start command, or run roll apps import for a roll.toml with a service
+per process`. The note is in `roll apps plan`, the build log and New service's plan. A worker's
+plan also says that it doesn't run the Procfile's `release:`, which is a web service's
+pre-deploy. A service that names its own start command reads no Procfile and says nothing of
+one, and neither does a cron, a static site or a tree with its own Dockerfile.
+`tests.rs::a_plan_names_the_procfiles_processes_it_leaves_out`.
+
+To run the other processes:
+
+- **By hand**: make a service for each. A worker service runs the `worker:` line
+  (`roll apps create jobs -p shop --repo acme/shop --type worker`). For a process of another
+  name, give a worker its command (`roll apps set -s clock --start "python clock.py"`).
+- **As a file**: `roll apps import` in a checkout with a Procfile and none of the other files it
+  knows prints roll.toml with an `[apps.<process>]` per process. `web` is a web service, every
+  other process is a worker with its command as `start`, and `release:` is the web service's
+  `run.pre_deploy` (with no `web:` it's a note: no service runs it). `roll up --all` makes them.
+  Beside another platform's file, that file is the import and `roll apps import Procfile` reads
+  this one; `--from procfile` reads a Procfile of another name. A Procfile's lines are read by
+  one parser for a build and an import (`apps_build::procfile_lines`). The API's import and the
+  dashboard's "From a file" take a Procfile only beside an `app.json` (`heroku` with
+  `procfile`). `imports.rs::render_fly_railway_and_heroku_files_read_as_roll_toml`.
 
 ## An environment's own data
 
@@ -5193,7 +5225,8 @@ so the next step (a Dockerfile, the root directory) is plain.
 - A **Procfile** (Heroku's; Nixpacks and Railpack read it too) moves a Heroku app over unchanged:
   `web:` is a web service's start command and `worker:` a worker's when the service names
   none, and `release:` is a web service's pre-deploy command (Heroku's release phase, once per
-  app: never a worker's or a cron's) when the service sets none; the plan's notes say which. A
+  app: never a worker's or a cron's) when the service sets none; the plan's notes say which, and
+  name the processes this service leaves out ("A Procfile's other processes"). A
   tree's own Dockerfile keeps its `CMD` and reads no Procfile, a static site stays one, and a
   package of a JS workspace built from the repo's root doesn't take the root's Procfile.
 - **Migrations and a health route, suggested** (`fly launch`'s release command, Render's
