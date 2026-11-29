@@ -414,6 +414,10 @@ impl Apps {
         let mut queues: HashMap<String, Queue> = HashMap::new();
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let mut preview_rx = self.preview_lines_rx.lock().take();
+        // A service that changed project (a move, a transfer's accept) is read again at once:
+        // its lines never go to its old project's drains for what's left of REFRESH.
+        let moved = || self.services_moved.load(std::sync::atomic::Ordering::SeqCst);
+        let mut moved_seen = moved();
         loop {
             tokio::select! {
                 got = async { match preview_rx.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
@@ -431,6 +435,11 @@ impl Apps {
                 }
                 got = tap.recv() => {
                     let Some((key, line)) = got else { return };
+                    let now_moved = moved();
+                    if now_moved != moved_seen {
+                        moved_seen = now_moved;
+                        services.clear();
+                    }
                     // Which of a drain's sources the line is, and whose.
                     let (source, service, env) = if let Some((s, e)) = key.strip_prefix("env:").and_then(|k| k.split_once('/')) {
                         ("runtime", s.to_string(), e.to_string())
