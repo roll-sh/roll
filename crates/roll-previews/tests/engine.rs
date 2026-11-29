@@ -1434,6 +1434,9 @@ async fn a_rules_reference_to_another_environment_needs_its_writers_reveal_there
             self.0.lock().push((kind, untrusted));
             if maker == "usr_b" { Ok(()) } else { Err(format!("{maker} may not reveal staging:/payments")) }
         }
+        fn read(&self, _: &str, _: (roll_workspace::Kind, &str), _: bool, _: &str, maker: &str) -> Result<String, String> {
+            Err(format!("{maker} reads nothing here"))
+        }
     }
     let e = env(json!({ "enabled": true }));
     let reveal = Arc::new(StagingOnly::default());
