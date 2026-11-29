@@ -1966,6 +1966,9 @@ async fn a_start_s_dynamic_credentials_live_as_long_as_it_runs() {
     let held = || e.engine.store.leases(Some(&p.id)).unwrap().into_iter().map(|l| l.lease).collect::<Vec<_>>();
     let (_, vars) = e.engine.env(&p.id, "web").await.unwrap();
     assert_eq!((password(&vars).as_deref(), held()), (Some("pw-1"), vec!["lease-1".to_string()]));
+    // And the preview's key for its other services (`x-roll-preview-key`), by name.
+    let key = e.engine.store.service_key(&p.id).unwrap();
+    assert!(key.is_some() && vars.iter().find(|(k, _)| k == "ROLL_PREVIEW_KEY").map(|(_, v)| v.clone()) == key, "{vars:?}");
     e.apps.running.lock().insert(web.clone());
     e.engine.pass().await.unwrap();
     assert!(e.secrets.renewed.lock().is_empty() && e.secrets.revoked.lock().is_empty(), "far from its end: left alone");

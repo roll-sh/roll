@@ -2948,6 +2948,30 @@ impl Store {
         Ok(hex::encode(&m.finalize().into_bytes()[..16]))
     }
 
+    /// The key a preview's own services call each other with through its gate
+    /// (`ROLL_PREVIEW_KEY`, sent as `x-roll-preview-key`), derived as its SMTP password is from its
+    /// id and how often it was rebuilt: nothing kept, another preview's never opens this one, and
+    /// a rebuild's services start with a new one while the old one stops at once. None for a
+    /// preview being deleted, and for a fork's whose server reaches nothing outside roll
+    /// (`egress_forks`): whoever wrote that code could carry the key out in a page a reviewer's
+    /// browser leaves with, and then talk to their own code from outside, around the egress rule.
+    pub fn service_key(&self, id: &str) -> Result<Option<String>> {
+        use hmac::Mac;
+        let Ok(r) = self.row(id) else { return Ok(None) };
+        if r.desired == crate::Desired::Deleted {
+            return Ok(None);
+        }
+        if !r.trusted && self.settings(&r.project_id)?.egress_for(false) == crate::settings::EgressRule::Roll {
+            return Ok(None);
+        }
+        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        m.update(b"service:");
+        m.update(id.as_bytes());
+        m.update(b":");
+        m.update(self.rebuilds(id)?.to_string().as_bytes());
+        Ok(Some(format!("rpk_{}", hex::encode(&m.finalize().into_bytes()[..16]))))
+    }
+
     /// A preview's service's address for roll's OIDC issuer (`ROLL_OIDC_URL`), derived from its id
     /// and name with the store's key: one service's never gets another's tokens.
     pub fn oidc_token(&self, id: &str, service: &str) -> Result<String> {

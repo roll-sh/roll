@@ -125,6 +125,13 @@ impl EnvSource for Engine {
         for other in services.iter().filter(|_| !replay) {
             set(&mut env, &format!("ROLL_PREVIEW_URL_{}", env_suffix(&other.name)), other.url.clone());
         }
+        // The key that opens them to it (`x-roll-preview-key`; the runtime's gate): its own
+        // preview's only, never a name its repo or rules chose, and out of what the preview shows.
+        env.retain(|(k, _)| k != "ROLL_PREVIEW_KEY");
+        if !replay && let Some(key) = self.store.service_key(&r.id)? {
+            self.add_masks(preview, vec![key.clone()]);
+            set(&mut env, "ROLL_PREVIEW_KEY", key);
+        }
         set(&mut env, "PORT", spec.port.to_string());
         set(&mut env, "ROLL_REPO", svc.repo.clone());
         set(&mut env, "ROLL_CHANGESET", rev.clone());

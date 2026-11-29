@@ -19,7 +19,7 @@ use crate::{Engine, Error, Result};
 /// Where a ticket comes back to on the preview's own host.
 pub const PATH: &str = "/__roll/visit";
 /// How long a ticket is good for, and a session.
-const TICKET_MS: i64 = 60_000;
+pub(crate) const TICKET_MS: i64 = 60_000;
 pub const SESSION_S: i64 = 12 * 3600;
 
 /// The session cookie's name on a preview's hosts.
