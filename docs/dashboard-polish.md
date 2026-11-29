@@ -110,6 +110,17 @@ each):
   about 175 ms with this.
 - A direct click: about 500 ms either way. The loader starts at the same moment the page would.
 
+**Going back to a page** (Linear's instant revisits): when a route's path was answered within the
+last 60 s, the page's first GET takes that last answer at once, and the request started on the
+way in is held for its next round. A page that polls shows the fresh data a moment later.
+- Only paths a route prefetches with `instant` on are remembered. That's a fixed set of list
+  reads, never a reveal.
+- The secrets page doesn't poll, so it starts with `instant` off.
+- A write forgets every remembered answer.
+
+Measured: a Redis database page opened a second time with a direct click, every API call
+delayed 400 ms. Content appears in about 478 ms on main, and 66–101 ms with no skeleton with this.
+
 For a new page whose first GETs are known, add
 `loader: () => prefetch("/v1/…", "/v1/…")` to its route, with the paths exactly as its client
 asks for them.
@@ -156,8 +167,5 @@ Ranked by what a person notices first. The top item is in progress.
 1. **Keep it that way:** a check that fails on a new page-level "Loading…" line or spinner in
    `apps/dashboard/src/components` and names `Connecting`/`Loaded` as the fix. Other threads add
    pages every day; agree it with them first, since it would fail their CI.
-2. **Instant revisits:** keep each page's last answer for the session and show it at once on the
-   next visit while the fresh one loads (Linear's local cache). Prefetch covers the first visit
-   from a hover; this covers going back.
-3. **The agents surface's first load** ("Connecting…" in the centre of the canvas): the canvas's
+2. **The agents surface's first load** ("Connecting…" in the centre of the canvas): the canvas's
    frame and cards' places, as the dashboard pages now do.
