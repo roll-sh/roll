@@ -2033,10 +2033,41 @@ impl Ddl<'_, '_> {
         // each row's key and value.)
         let mut scan = self.ctx.txn.borrow().scan(&start, &crate::storage::keys::prefix_end(&start));
         let mut batch = crate::storage::batch::RowBatch::default();
+        // (A scan with column blocks, storage format 5: each such row's tuple length from its
+        // block (`ColDir::tuple_len`), and a row sized so made of the indexed columns alone, the
+        // others whole; `lens` by the batch's rows. With a TOAST table to freeze, only where
+        // every row is sized: a row sized below the threshold is never read whole for it.)
+        let sizing_all = modelled.is_none() && kept_live.is_none() && estimated.is_none();
+        let fast = scan.has_cols() && need.is_some() && (toast_frozen.is_none() || sizing_all);
+        let (mut lz, mut lens) = (crate::storage::batch::LazyRows::default(), Vec::<Option<usize>>::new());
         loop {
             if batch.pos() >= batch.len() {
                 batch.clear();
-                scan.fill_batch(&mut batch, 256)?;
+                lens.clear();
+                match fast {
+                    true => {
+                        lz.clear();
+                        scan.fill_batch_lazy(&mut batch, &mut lz, 256)?;
+                        lens.resize(batch.len(), None);
+                        for run in lz.runs() {
+                            let blk = lz.block(run.buf);
+                            let dir = blk.col_dir().expect("a column block");
+                            for j in 0..run.n {
+                                lens[(run.at + j) as usize] = dir.tuple_len(blk.data(), (run.row + j) as usize, &types, &virt_mask);
+                            }
+                        }
+                        // (Debug builds make them whole: the sizing's check decodes the row.)
+                        let mask = need.as_deref().filter(|_| !cfg!(debug_assertions));
+                        let small = |i: usize| lens[i].is_some_and(|l| l <= crate::exec::sizing::TOAST_THRESHOLD);
+                        if !lz.is_empty() {
+                            lz.make_cols(&mut batch, 0, &small, mask);
+                        }
+                        if !lz.is_empty() {
+                            lz.make_cols(&mut batch, 0, &|_| true, None);
+                        }
+                    }
+                    false => scan.fill_batch(&mut batch, 256)?,
+                }
                 if batch.is_empty() {
                     break;
                 }
@@ -2063,9 +2094,13 @@ impl Ddl<'_, '_> {
             }
             let sizing = modelled.is_none() && kept_live.is_none() && (estimated.is_none() || rows <= SIZED_SAMPLE);
             let stored = match sizing {
-                true => {
-                    crate::storage::row::stored_tuple_len(crate::exec::scan::row_data(bytes)?, &types, &virt_mask)
-                }
+                true => match lens.get(at).copied().flatten() {
+                    Some(len) => {
+                        debug_assert_eq!(Some(len), crate::storage::row::stored_tuple_len(crate::exec::scan::row_data(bytes)?, &types, &virt_mask));
+                        Some(len)
+                    }
+                    None => crate::storage::row::stored_tuple_len(crate::exec::scan::row_data(bytes)?, &types, &virt_mask),
+                },
                 _ => None,
             };
             may_toast |= stored.is_none_or(|len| len > crate::exec::sizing::TOAST_THRESHOLD);
