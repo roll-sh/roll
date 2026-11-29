@@ -2687,7 +2687,7 @@ of a value reaches the mapping):
 They're written only by `--vars-out FILE`, by the writer Render's import uses
 (`apps.rs::imported_services`): a new 0600 file per service, refused if it exists unless
 `--force`, written last. A sealed variable's value isn't answered by Railway's API, and a note
-says so. `ROLL_RAILWAY_API` points the CLI at another API for roll's own tests, and only takes
+says to set each one by hand. `ROLL_RAILWAY_API` points the CLI at another API for roll's own tests, and only takes
 plain http on a loopback address. Nothing here was run against Railway itself: the queries were
 written from Railway's published schema, and
 `roll-cli/tests/apps.rs::a_running_railway_project_is_imported_through_its_api` runs the CLI

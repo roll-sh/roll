@@ -538,7 +538,7 @@ pub fn railway_project_to_toml(r: &RailwayLive<'_>) -> Result<RailwayImport, Pro
     if !regions.is_empty() {
         out.notes.push(format!("Railway's region ({}) isn't carried over", regions.into_iter().collect::<Vec<_>>().join(", ")));
     }
-    out.notes.push("Railway doesn't answer a sealed variable's value: one that's sealed there isn't among the variables, so set it yourself".into());
+    out.notes.push("Railway's API doesn't answer a sealed variable's value: set each sealed variable yourself (it's missing from the variables, or its value there isn't the real one)".into());
     out.notes.push("what Railway sets when a replica starts isn't among its variables: roll sets PORT too, and code that reads RAILWAY_PUBLIC_DOMAIN, RAILWAY_SERVICE_NAME, RAILWAY_REPLICA_ID or RAILWAY_GIT_COMMIT_SHA reads ROLL_PUBLIC_URL, ROLL_SERVICE, ROLL_INSTANCE or ROLL_GIT_COMMIT instead".into());
     let (toml, notes) = out.finish()?;
     Ok(RailwayImport { toml, notes, services })

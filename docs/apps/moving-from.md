@@ -501,8 +501,8 @@ has these:
 - **Railway's own variables**: `PORT` and every `RAILWAY_*`. The note has the `ROLL_*` variable
   to read instead, from the table below.
 
-Railway's API does not answer the value of a sealed variable. A sealed variable is not in the
-file: set it by hand.
+Railway's API does not answer the value of a sealed variable. Set each sealed variable by hand:
+it is missing from the file, or its value there is not the real one.
 
 If Railway refuses the token, the command says what to check:
 
