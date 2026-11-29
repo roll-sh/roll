@@ -408,8 +408,8 @@ provider "elasticstack" {
   isn't seen until the file changes. A key taken out is left as it is: set it to `null` (or
   `false`) first to turn it off. An access token or password in it lands in the state as
   written. `name = "production"` takes over the environment the service came with: its branch
-  stays `roll_app_service`'s, and destroying the resource leaves production and its settings as
-  they are.
+  stays `roll_app_service`'s, its `wait_for_ci` is this resource's (off unless the file says),
+  and destroying the resource leaves production and its settings as they are.
 
 - A log drain's `url` and `headers` are write-only: roll seals them and answers only the host and
   the headers' names, so they're kept from the file (sensitive, in the state) and a change made
