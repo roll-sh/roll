@@ -2,7 +2,7 @@ import { HorizonMark } from "@roll/brand";
 import { Check, CircleHelp, ExternalLink, Pin, PinOff, Rocket, RotateCcw, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { appsApi, FUNCTION_ROUTES, runFunctions, deploymentUrl, followChanges, followLog, formatMs, isPending, shortSha, stepDurations, TRIGGER_LABEL, type BuildStep, type Deployment, type DeployStatus, type DeployCommits, type Environment, type Explanation, type LogLine, type ScanSummary, type Vulnerability } from "@/lib/apps-api";
-import { btn, panel } from "../ui";
+import { btn, Connecting, panel } from "../ui";
 import { PlanDetails } from "./new-service";
 import { usePageVisible } from "./live";
 import { clock, DeployBadge, LogView, since, SureButton, type Runner } from "./shared";
@@ -130,7 +130,7 @@ export function Deployments({
   const activeId = env.active?.id ?? null;
   const now = Date.now();
 
-  if (deploys === null) return <p className="text-[13px] text-subtle"><span className="shimmer">Loading deployments…</span></p>;
+  if (deploys === null) return <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading deployments…" /></div>;
   if (deploys.length === 0)
     return (
       <section className={`${panel} flex flex-col items-start gap-2 p-6`}>

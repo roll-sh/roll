@@ -28,7 +28,7 @@ import {
 } from "@/lib/storage-api";
 import { sessionDownload, storageHeaders } from "@/lib/storage-session";
 import { Drawer, iconBtn, LoadMore, Section, Spinner } from "../tasks/ui";
-import { btn, danger, ErrorNote, input, panel, primary, useCopy } from "../ui";
+import { btn, Connecting, danger, ErrorNote, input, panel, primary, useCopy } from "../ui";
 import { Progress, Segmented } from "./shared";
 
 const PAGE = 200;
@@ -920,9 +920,7 @@ function ObjectDrawer({
     >
       {error && <p className="px-5 py-4 text-[13px] text-danger">{error}</p>}
       {!info && !error && (
-        <p className="px-5 py-6 text-[13px] text-subtle">
-          <span className="shimmer">Loading object…</span>
-        </p>
+        <div className="px-5 py-6 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading object…" /></div>
       )}
       {info && (
         <>

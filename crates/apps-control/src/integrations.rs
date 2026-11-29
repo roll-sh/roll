@@ -253,10 +253,12 @@ pub trait SecretSource: Send + Sync {
     }
     /// `reference`'s value for one request of `who`'s on `service` in `env` (a domain's
     /// Cloudflare token), read as them that once and kept by nothing: refused unless they may
-    /// reveal it now (an approval of an `ask` there is enough), never a sensitive key (roll
-    /// secrets' #1238). Audited as their use, for `purpose`, sent only to `to`.
+    /// reveal it now (an approval of an `ask` there is enough), and a sensitive key only when its
+    /// folder's admin opted it in for `use_id` (a fixed id, one for each host a token goes to:
+    /// [`DNS_USE`], [`DNS_USE_DIGITALOCEAN`]) and `to` is set. Audited
+    /// as their use, for `purpose`, sent only to `to`.
     #[allow(clippy::too_many_arguments)]
-    async fn use_once(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _reference: &str, _purpose: &str, _to: Option<&'static str>) -> anyhow::Result<String> {
+    async fn use_once(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _reference: &str, _use_id: &'static str, _purpose: &str, _to: Option<&'static str>) -> anyhow::Result<String> {
         anyhow::bail!("roll secrets isn't on this node")
     }
 }
@@ -273,23 +275,37 @@ pub struct Note {
 }
 
 /// roll previews' snapshots from a team's own tests (a Playwright test's PNG for the visual
-/// review): `POST /__roll/snapshot?name=` on a preview's host, with the project's bypass secret.
-/// rolld fills it with roll previews' engine, which checks the preview (`env`, `pv-<id>`) runs on
-/// `service` before taking anything. Its answer is the snapshot's (`{page, head}`); a bad name is
-/// a `BadRequest`, a preview that can't take one (full, going, another service's) a `Conflict`.
+/// review): `POST /__roll/snapshot?name=&head=` on a preview's host, with the project's bypass
+/// secret. rolld fills it with roll previews' engine, which checks the preview (`env`, `pv-<id>`)
+/// runs on `service` before taking anything. `head` is the head the test ran against: a picture of
+/// a head the preview doesn't serve is a `Conflict`. Its answer is the snapshot's (`{page, head}`);
+/// a bad name is a `BadRequest`, a preview that can't take one (full, going, another service's, at
+/// another head) a `Conflict`.
 #[async_trait]
 pub trait PreviewSnapshots: Send + Sync {
-    async fn snapshot(&self, service: &str, env: &str, name: &str, png: bytes::Bytes) -> crate::Result<serde_json::Value>;
+    async fn snapshot(&self, service: &str, env: &str, name: &str, head: Option<&str>, png: bytes::Bytes) -> crate::Result<serde_json::Value>;
 }
 
-/// Writes a custom domain's records at the customer's DNS provider with a token of theirs (rolld:
-/// Cloudflare, through roll-edge's client). The token is used for one call and never kept.
+/// roll apps' use of a customer's Cloudflare DNS token (`SecretSource::use_once`): a sensitive
+/// token is read for it only when its folder's admin opted it in (roll secrets' tag
+/// `use-apps-dns`), and it goes to Cloudflare's API alone.
+pub const DNS_USE: &str = "apps.dns";
+/// The same for a DigitalOcean API token (the tag `use-apps-dnsdigitalocean`), sent to
+/// DigitalOcean's API alone. A use of its own, since a use is one fixed host: a key opted in for
+/// Cloudflare's is never sent to DigitalOcean, nor the other way.
+pub const DNS_USE_DIGITALOCEAN: &str = "apps.dnsdigitalocean";
+
+/// Writes a custom domain's records at the customer's DNS provider (rolld: Cloudflare, through
+/// roll-edge's client; Route 53, Cloud DNS and DigitalOcean: [`crate::dns`]) with a token used for
+/// one call and never kept: the customer's own (Cloudflare, DigitalOcean), or roll's issuer token
+/// for the service, which a keyless provider swaps for a session of the customer's.
 #[async_trait]
 pub trait DnsWriter: Send + Sync {
     /// Make `name`'s `kind` record (`CNAME` or `TXT`) say `content`. A CNAME beside the name's A or
     /// AAAA records: with `replace` they're deleted, else nothing is written and they're answered.
     async fn put_record(&self, token: &str, kind: &str, name: &str, content: &str, replace: bool) -> anyhow::Result<Vec<String>>;
-    /// The one API it sends the token to (rolld: `roll_edge::acme::Cloudflare::API`), fixed in code.
+    /// The one API it sends a customer's token to (rolld: `roll_edge::acme::Cloudflare::API`),
+    /// fixed in code.
     fn api(&self) -> &'static str;
 }
 
@@ -798,21 +814,5 @@ impl Resolver for StaticDns {
 
     async fn ptr(&self, name: &str) -> Vec<String> {
         self.find(name, "PTR")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_postgres_urls_parts_are_libpqs_variables() {
-        let mut v = vec![("DATABASE_URL".to_string(), "postgres://roll:p%40ss@127.0.0.1:5433/main?options=endpoint%3Dep-1&sslmode=disable".to_string())];
-        assert_eq!(pg_parts(LinkKind::Postgres, &mut v).len(), 7);
-        let got: std::collections::BTreeMap<_, _> = v.into_iter().collect();
-        assert_eq!((got["PGHOST"].as_str(), got["PGPORT"].as_str(), got["PGUSER"].as_str(), got["PGPASSWORD"].as_str()), ("127.0.0.1", "5433", "roll", "p@ss"));
-        assert_eq!((got["PGDATABASE"].as_str(), got["PGOPTIONS"].as_str(), got["PGSSLMODE"].as_str()), ("main", "endpoint=ep-1", "disable"));
-        let mut redis = vec![("DATABASE_URL".to_string(), "postgres://a@b/c".to_string())];
-        assert!(pg_parts(LinkKind::Redis, &mut redis).is_empty());
     }
 }

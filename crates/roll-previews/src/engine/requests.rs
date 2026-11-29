@@ -48,8 +48,10 @@ impl Engine {
         let work = self.store.note_work(preview)?;
         for n in &mut here {
             n.work = work.get(&n.id).map(|(number, url)| crate::notes::NoteWork { number: *number, url: url.clone() });
-            n.crop = cropped.contains_key(&n.id);
-            n.crop_as = cropped.get(&n.id).cloned().flatten();
+            let (seen, own) = cropped.get(&n.id).cloned().unzip();
+            n.crop = seen.is_some();
+            n.crop_as = seen.flatten();
+            n.crop_own = own.flatten().is_some();
         }
         Ok(here)
     }
@@ -122,6 +124,44 @@ impl Engine {
             tracing::warn!(preview = %id, error = %e, "previews: saying a note became a work item");
         }
         Ok(crate::notes::NoteWork { number, url: at })
+    }
+
+    /// Notes whose work item (or its GitHub issue) someone who speaks for the team closed,
+    /// resolved by roll and said on the change once (Marker.io's and Jam's two-way sync): only
+    /// from that state, never from anyone's words; a reopen leaves the note resolved. roll
+    /// code's `work` events nudge a pass; the state is read again every pass, so none is missed.
+    pub async fn tend_fixed_notes(&self) {
+        let open = match self.store.open_note_work() {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::warn!(error = %e, "previews: reading the notes' work items");
+                return;
+            }
+        };
+        for (preview, note, change, number) in open {
+            let closed = match self.source.work_closed(&change, number).await {
+                Ok(Some(what)) => what,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(preview = %preview, error = %e, "previews: reading a note's work item");
+                    continue;
+                }
+            };
+            // Once: only the write that resolves it says so.
+            match self.store.resolve_note(&preview, &note, crate::notes::ROLL) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    tracing::warn!(preview = %preview, error = %e, "previews: resolving a fixed note");
+                    continue;
+                }
+            }
+            let _ = self.store.log(&preview, &format!("roll resolved a note: {closed} closed"));
+            let said = code_control::review::preview_note::reply_body(&note, &format!("Resolved by roll: {closed} closed."));
+            if let Err(e) = self.source.say(&change, &said).await {
+                tracing::warn!(preview = %preview, error = %e, "previews: saying a note was resolved by its fix");
+            }
+        }
     }
 
     /// [`Engine::notes_of`] by the preview's environment name (`pv-<id>`, as roll apps knows it).
@@ -483,6 +523,15 @@ impl Engine {
         Some(format!("previews' deploy hook {:?} of project {}", hook.name, hook.project))
     }
 
+    /// A project's bypass secret found where it shouldn't be (roll-access's leak scanning): it
+    /// stops opening the project's previews at once. Says whose it was, or `None` when it's no
+    /// live one.
+    pub fn revoke_leaked_bypass(&self, secret: &str) -> Option<String> {
+        let project = self.store.delete_bypass_by_secret(secret).ok()??;
+        tracing::warn!(project = %project, "previews: a leaked bypass secret was revoked");
+        Some(format!("previews' bypass secret of project {project}"))
+    }
+
     /// A link to the preview for someone outside the team, open for `hours` (1–720), on its own
     /// token: the answer is the only time the link is shown. Only where the preview isn't public
     /// (`access: link` or `team`); a public one needs none.
@@ -582,7 +631,7 @@ impl Engine {
     /// again, the oldest kept push of that service going in its place, and its link starts it
     /// on the next request (on the preview's data: its own copy went when it was dropped). A
     /// trusted preview's only: a fork's earlier heads don't run.
-    pub async fn restart_push(&self, gone: &crate::store::GonePush, by: &str) -> Result<String> {
+    pub async fn restart_push(&self, gone: &crate::store::GonePush, by: &str, from: &str) -> Result<String> {
         let r = self.store.row(&gone.preview)?;
         if r.desired == Desired::Deleted {
             return Err(Error::Conflict("the preview is being deleted".into()));
@@ -610,8 +659,27 @@ impl Engine {
         }
         let url = self.store.pinned(&r.id)?.into_iter().find(|p| p.service == gone.service && p.revision == gone.revision).map(|p| p.url).unwrap_or_default();
         let short: String = gone.revision.strip_prefix("cs_").unwrap_or(&gone.revision).chars().take(10).collect();
-        self.store.log(&r.id, &format!("{by} started {}'s earlier push {short} again from its link", gone.service))?;
+        self.store.log(&r.id, &format!("{by} started {}'s earlier push {short} again {from}", gone.service))?;
         Ok(url)
+    }
+
+    /// `POST …/pushes/{revision}/start`: [`Self::restart_push`] from roll (the sheet, `roll
+    /// preview start-push`, MCP) for one of this preview's gone pushes ([`crate::Preview::gone`])
+    /// at `revision` (of `service`, needed when several services' pushes at it went). The same
+    /// rules as its link's page, but the caller's grant is the gate, so a public preview's too.
+    pub async fn start_push(&self, id: &str, revision: &str, service: Option<&str>, by: &str) -> Result<crate::Preview> {
+        let gone: Vec<_> = self.store.gone_pushes(id)?.into_iter().filter(|(_, s, rev, _)| rev == revision && service.is_none_or(|w| w == s)).collect();
+        let (host, service) = match gone.as_slice() {
+            [] if self.store.pinned(id)?.iter().any(|p| p.revision == revision && service.is_none_or(|w| w == p.service)) => return Err(Error::Conflict(format!("the preview still keeps {revision}: open its link"))),
+            [] => return Err(Error::NotFound(format!("no earlier push {revision} the preview no longer keeps"))),
+            [(host, s, _, _)] => (host.clone(), s.clone()),
+            many => return Err(Error::BadRequest(format!("pushes of {} went at {revision}: name the service", many.iter().map(|g| g.1.as_str()).collect::<Vec<_>>().join(", ")))),
+        };
+        if host.starts_with("apps:") {
+            return Err(Error::Conflict(format!("{service} is a roll apps service: its earlier builds are roll apps' own")));
+        }
+        self.restart_push(&crate::store::GonePush { preview: id.to_string(), service, revision: revision.to_string(), current_url: None }, by, "from roll").await?;
+        self.store.preview(id)
     }
 
     /// A note a guest left through share link `share` (its `notes` on): posted on the change as
@@ -642,7 +710,55 @@ impl Engine {
         };
         self.store.fill_guest_slot(id, &slot, &review)?;
         self.store.log(id, &format!("{by} left a note through share link {}", share.id))?;
+        // The picture of their tab they took, when they did: the note's, as a guest's. The note
+        // stands without it (one gone past its half hour).
+        if !n.screen.is_empty()
+            && let Some((image, mime)) = self.store.take_screen(id, &n.screen, &format!("share:{}", share.id))?
+        {
+            self.store.set_own_crop(id, &review, &image, &mime, "guest")?;
+        }
         Ok(review)
+    }
+
+    /// `POST /__roll/screen`: a picture a reviewer took of their own tab in their browser, checked
+    /// ([`crate::notes::screen_ok`]) and kept until their note claims it (the token it answers):
+    /// a share link's guest's within their link's notes an hour, the team's for whoever posts
+    /// the note in roll ([`Engine::attach_screen`]).
+    pub async fn keep_screen(&self, id: &str, guest: Option<&crate::store::LiveShare>, image: Vec<u8>) -> Result<String> {
+        if let Some(share) = guest {
+            if !share.notes {
+                return Err(Error::Forbidden("this share link doesn't take notes".into()));
+            }
+            let since = self.store.now_ms()? - 3_600_000;
+            if self.store.guest_notes_since(id, &share.id, since)? >= crate::notes::GUEST_PER_HOUR {
+                return Err(Error::Conflict(format!("{} notes an hour through one share link: try again later", crate::notes::GUEST_PER_HOUR)));
+            }
+        }
+        let owner = guest.map_or_else(|| "team".to_string(), |s| format!("share:{}", s.id));
+        let (store, id) = (self.store.clone(), id.to_string());
+        tokio::task::spawn_blocking(move || {
+            let mime = crate::notes::screen_ok(&image).map_err(Error::BadRequest)?;
+            store.keep_screen(&id, &owner, &image, mime)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("checking a picture: {e}")))?
+    }
+
+    /// `POST …/notes/{note}/screen`: the picture its reviewer took on the page (its token, from
+    /// the page's button), kept as the note's, the reviewer's own. Only its author attaches one
+    /// (`by`: every name the caller goes by; `None` for the operator), and a token is taken once.
+    pub async fn attach_screen(&self, id: &str, note: &str, token: &str, by: Option<&[String]>) -> Result<()> {
+        let r = self.store.row(id)?;
+        let change = r.change_id.as_deref().ok_or_else(|| Error::BadRequest("only a change's preview has notes".into()))?;
+        let notes = self.source.feedback(change).await.map_err(|e| Error::Internal(format!("{e:#}")))?;
+        let n = notes.iter().find(|n| n.id == note).ok_or_else(|| Error::NotFound(format!("no note {note} on this preview's change")))?;
+        let author = n.by.trim_start_matches('@');
+        if by.is_some_and(|names| !names.iter().any(|b| b.trim_start_matches('@').eq_ignore_ascii_case(author))) {
+            return Err(Error::Forbidden("only the note's own author attaches their picture".into()));
+        }
+        let (image, mime) = self.store.take_screen(id, token, "team")?.ok_or_else(|| Error::NotFound("no such picture waiting (they wait half an hour)".into()))?;
+        self.store.set_own_crop(id, note, &image, &mime, "team")?;
+        Ok(())
     }
 
     /// A review just made on `change` by `by` (`body`): a note tells `change_author`, a reply

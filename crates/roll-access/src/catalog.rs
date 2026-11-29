@@ -200,13 +200,25 @@ fn apps_drain_bucket(b: &Value) -> Vec<Lent> {
     b.get("bucket").and_then(Value::as_str).map(|r| Lent { kind: "bucket".into(), r#ref: r.into(), action: Action::Write, folder: None, key: None }).into_iter().collect()
 }
 
-/// A domain's `cloudflare_token`, a `roll://` reference apps reads once as the caller to write the
-/// records (roll secrets' `use_once`, nothing kept): reveal on its folder, so an `ask` there is an
-/// approval naming it. Its project is the one the reference names, else the service's. Anything
-/// else lends nothing: apps refuses it before reading anything (400, "a reference, never the
-/// token").
+/// A domain's DNS token (`cloudflare_token`, or `digitalocean_token` when `provider` says so), a
+/// `roll://` reference apps reads once as the caller to write the records (roll secrets'
+/// `use_once`, nothing kept; each provider's under its own use id, `apps.dns` and
+/// `apps.dnsdigitalocean`, so a sensitive key opted in for one host is never sent to the other):
+/// reveal on its folder, so an `ask` there is an approval naming it.
+/// Its project is the one the reference names, else the service's. Anything else lends nothing:
+/// apps refuses it before reading anything (400, "a reference, never the token"), and the keyless
+/// providers (`route53`, `clouddns`) read no secret at all.
 fn apps_dns_token(b: &Value) -> Vec<Lent> {
-    let Some(Ok(Some(r))) = b.get("cloudflare_token").and_then(Value::as_str).map(roll_secrets_ref::Reference::parse) else { return Vec::new() };
+    // The field apps reads for the provider named (none named: Cloudflare), never another's.
+    let field = match b.get("provider") {
+        None | Some(Value::Null) => "cloudflare_token",
+        Some(p) => match p.as_str() {
+            Some("cloudflare") => "cloudflare_token",
+            Some("digitalocean") => "digitalocean_token",
+            _ => return Vec::new(),
+        },
+    };
+    let Some(Ok(Some(r))) = b.get(field).and_then(Value::as_str).map(roll_secrets_ref::Reference::parse) else { return Vec::new() };
     vec![Lent { kind: "secret".into(), r#ref: r.project.unwrap_or_default(), action: Action::Reveal, folder: Some((r.env, r.path)), key: Some(r.key) }]
 }
 
@@ -624,42 +636,44 @@ pub const NESTS: &[&str] = &["/v1/storage"];
 /// The row for a request by its path alone (what a catch-all hides, or a tool's route).
 pub fn by_path(method: &str, path: &str) -> Option<Found> {
     let path = path.split('?').next().unwrap_or(path);
-    if OPERATOR_ONLY.iter().any(|(r, _)| match_pattern(r, path).is_some()) {
+    if OPERATOR_ONLY.iter().any(|(r, _)| score(r, path).is_some()) {
         return None;
     }
+    // Every row is tried (a request under a catch-all, each tool's route), so rows are scored
+    // without allocating; only the one that wins has its parameters read.
     let exact = ROWS
         .iter()
         .filter(|r| !r.route.ends_with('/'))
         .filter_map(|r| {
-            let (score, params) = match_pattern(r.route, path)?;
-            Some(((score, method_rank(r, method)?), r, params))
+            let rank = method_rank(r, method)?;
+            Some(((score(r.route, path)?, rank), r))
         })
-        .max_by_key(|(k, ..)| *k);
-    if let Some((_, row, params)) = exact {
-        return Some(Found { row, params: Some(params) });
+        .max_by_key(|(k, _)| *k);
+    if let Some((_, row)) = exact {
+        return Some(Found { row, params: match_pattern(row.route, path).map(|(_, p)| p) });
     }
     ROWS.iter()
         .filter(|r| r.route.ends_with('/'))
         .filter_map(|r| {
-            let params = match_prefix(r.route, path)?;
-            Some(((r.route.len(), method_rank(r, method)?), r, params))
+            let rank = method_rank(r, method)?;
+            prefix_fits(r.route, path).then_some(((r.route.len(), rank), r))
         })
-        .max_by_key(|(k, ..)| *k)
-        .map(|(_, row, params)| Found { row, params: Some(params) })
+        .max_by_key(|(k, _)| *k)
+        .map(|(_, row)| Found { row, params: match_prefix(row.route, path) })
 }
 
 /// How a route pattern is classified for grants, whatever the method: its product, `by path` (a
 /// catch-all whose real routes have rows), `operator only` (on purpose), or `None`: no row, so no
 /// grant can call it. rolld logs it for every route at startup; `rolld/tests/auth.rs` reads it.
 pub fn classified(route: &str) -> Option<&'static str> {
-    if OPERATOR_ONLY.iter().any(|(r, _)| shape(r) == shape(route)) {
+    let shape = shape(route);
+    if INDEX.operator_only.contains(&shape) {
         return Some("operator only");
     }
-    let shape = shape(route);
-    if let Some(r) = ROWS.iter().find(|r| self::shape(r.route) == shape) {
+    if let Some(r) = own_rows(&shape).next() {
         return Some(r.product);
     }
-    if let Some(r) = ROWS.iter().filter(|r| r.route.ends_with('/') && shape.starts_with(&self::shape(r.route))).max_by_key(|r| r.route.len()) {
+    if let Some((_, r)) = INDEX.prefixes.iter().filter(|(s, _)| shape.starts_with(s.as_str())).max_by_key(|(_, r)| r.route.len()) {
         return Some(r.product);
     }
     if FORWARDS.iter().any(|(r, _, _)| *r == route) {
@@ -679,8 +693,15 @@ pub fn classified(route: &str) -> Option<&'static str> {
 /// covers it.
 pub fn method_by_prefix(method: &str, route: &str) -> bool {
     let shape = shape(route);
-    let own = ROWS.iter().any(|r| self::shape(r.route) == shape && (r.method == "*" || r.method == method));
-    !own && !OPERATOR_ONLY.iter().any(|(r, _)| self::shape(r) == shape) && ROWS.iter().any(|r| r.route.ends_with('/') && shape.starts_with(&self::shape(r.route)))
+    let own = own_rows(&shape).any(|r| r.method == "*" || r.method == method);
+    !own && !INDEX.operator_only.contains(&shape) && INDEX.prefixes.iter().any(|(s, _)| shape.starts_with(s.as_str()))
+}
+
+/// The rows whose own route has this shape, in the catalogue's order: an exact route's, or a
+/// prefix row's when the route is that prefix itself (`/v1/storage/`).
+fn own_rows(shape: &str) -> impl Iterator<Item = &'static Row> {
+    let exact = INDEX.exact.get(shape).into_iter().flatten().copied();
+    exact.chain(INDEX.prefixes.iter().filter(move |(s, _)| s == shape).map(|(_, r)| *r))
 }
 
 /// Whether `method route`, decided by a prefix row, was looked at (`prefix-reviewed.txt`, one
@@ -726,6 +747,37 @@ fn match_pattern(pattern: &str, path: &str) -> Option<(usize, Vec<(String, Strin
         }
     }
     (pat.len() == segs.len()).then_some((statics, params))
+}
+
+/// Whether `pattern` matches `path`, and how many of its segments are static: [`match_pattern`]'s
+/// score, allocating nothing.
+fn score(pattern: &str, path: &str) -> Option<usize> {
+    score_segments(pattern.trim_start_matches('/').split('/'), path.trim_start_matches('/').split('/'))
+}
+
+fn score_segments<'p, 's>(mut pat: impl Iterator<Item = &'p str>, mut segs: impl Iterator<Item = &'s str>) -> Option<usize> {
+    let mut statics = 0;
+    loop {
+        match (pat.next(), segs.next()) {
+            (None, None) => return Some(statics),
+            (Some(p), s) if p.strip_prefix("{*").is_some_and(|rest| rest.ends_with('}')) => return s.map(|_| statics),
+            (Some(p), Some(s)) => match p.strip_prefix('{').and_then(|p| p.strip_suffix('}')) {
+                Some(_) if !s.is_empty() => {}
+                Some(_) => return None,
+                None if p == s => statics += 1,
+                None => return None,
+            },
+            _ => return None,
+        }
+    }
+}
+
+/// [`match_prefix`] without its parameters.
+fn prefix_fits(prefix: &str, path: &str) -> bool {
+    let base = prefix.trim_end_matches('/').trim_start_matches('/');
+    let n = base.split('/').count();
+    let segs = path.trim_start_matches('/').split('/');
+    segs.clone().count() > n && score_segments(base.split('/'), segs.take(n)).is_some()
 }
 
 /// A prefix row (`/a/{x}/`) against a path with something after it.
@@ -1023,6 +1075,16 @@ fn secrets_import_action(b: &Value) -> Action {
 }
 
 /// A replacing import writes the file's keys too.
+/// Rotating a link redeploys the environment it names, or every one that uses the link
+/// (production among them) when it names none: `deploy` too unless it names one other than
+/// production, as a deploy there is.
+fn apps_rotate_also(b: &Value) -> Vec<Action> {
+    match b.get("environment").and_then(Value::as_str) {
+        Some(e) if e != "production" => Vec::new(),
+        _ => vec![Action::Deploy],
+    }
+}
+
 fn secrets_import_also(b: &Value) -> Vec<Action> {
     if b["replace"] == true { vec![Action::Write] } else { Vec::new() }
 }
@@ -1464,6 +1526,10 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/search/clusters/{id}/password", "search", ADMIN, one(PG, "cluster")).capable(&[Action::Reveal]).lends(Lend::Each(search_secret_write)),
     // A deleted cluster back (its id still resolves while it is kept): a write, like a create.
     row("POST", "/v1/search/clusters/{id}/restore", "search", W, one(PG, "cluster")),
+    // A branch's indices back to a copy of it (roll previews' restore points): it discards what
+    // was written since, so a delete, as every reset is; the copy named in the body is one the
+    // caller may write (search checks it).
+    row("POST", "/v1/search/clusters/{id}/reset", "search", D, one(PG, "cluster")),
     // Any request as the cluster's owner. One that answers or sets a credential (decided by
     // search on the API the cluster routes it to) needs reveal too: the gate says whether the
     // grant has it (`capable`), without reading the body.
@@ -1516,6 +1582,17 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/search/clusters/{id}/audit", "search", R, one(PG, "cluster")),
     // Search analytics: the indices' query text, aggregated; a read of the cluster's data.
     row("GET", "/v1/search/clusters/{id}/analytics", "search", R, one(PG, "cluster")),
+    // Discover's saved searches (views of the cluster, kept in roll's catalogue): reading them is
+    // a read of the cluster, keeping, renaming or removing one a write (no data goes with it).
+    row("GET", "/v1/search/clusters/{id}/saved-searches", "search", R, one(PG, "cluster")),
+    row("POST", "/v1/search/clusters/{id}/saved-searches", "search", W, one(PG, "cluster")),
+    row("GET", "/v1/search/clusters/{id}/saved-searches/{search}", "search", R, one(PG, "cluster")),
+    row("PUT", "/v1/search/clusters/{id}/saved-searches/{search}", "search", W, one(PG, "cluster")),
+    row("DELETE", "/v1/search/clusters/{id}/saved-searches/{search}", "search", W, one(PG, "cluster")),
+    // A chat profile's answer (docs/search/rag.md): a read of what the profile retrieves, run as
+    // the cluster's owner, answered by the owner's model under the profile's daily token cap.
+    // The profile names its index or search application, so it stays the cluster's.
+    row("POST", "/v1/search/clusters/{id}/chat/{profile}", "search", R, one(PG, "cluster")),
     row("*", "/v1/search/clusters/{id}/", "search", M, one(PG, "cluster")),
     // An index's routes are about those indices (`{index}`: a name, or on reads an expression),
     // so a rule can grant some of a cluster's indices. The console (`request`) and the index list
@@ -1559,6 +1636,14 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/search/clusters/{id}/synonyms/{set}/{rule}", "search", R, one(PG, "cluster")),
     row("PUT", "/v1/search/clusters/{id}/synonyms/{set}/{rule}", "search", W, one(PG, "cluster")),
     row("DELETE", "/v1/search/clusters/{id}/synonyms/{set}/{rule}", "search", W, one(PG, "cluster")),
+    // Judgment lists are indices of the cluster (`roll-judgments-<name>`); their routes name no
+    // index, so they're for a grant on the whole cluster.
+    row("GET", "/v1/search/clusters/{id}/judgments", "search", R, one(PG, "cluster")),
+    row("GET", "/v1/search/clusters/{id}/judgments/{name}", "search", R, one(PG, "cluster")),
+    row("PUT", "/v1/search/clusters/{id}/judgments/{name}", "search", W, one(PG, "cluster")),
+    row("DELETE", "/v1/search/clusters/{id}/judgments/{name}", "search", D, one(PG, "cluster")),
+    // Reads the index's click analytics and writes the list.
+    row("POST", "/v1/search/clusters/{id}/judgments/{name}/_from_clicks", "search", W, one(PG, "cluster")),
     row("GET", "/v1/search/clusters/{id}/query_rules", "search", R, one(PG, "cluster")),
     row("GET", "/v1/search/clusters/{id}/query_rules/{ruleset}", "search", R, one(PG, "cluster")),
     row("PUT", "/v1/search/clusters/{id}/query_rules/{ruleset}", "search", W, one(PG, "cluster")),
@@ -1756,8 +1841,10 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/secrets", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").filters_keys(),
     // A batch writes only keys the grant reaches: roll secrets refuses one naming others.
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/changes", "secrets", W, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").filters_keys(),
-    // A watcher's read of what changed since the values it holds: values, so reveal.
-    row("POST", "/v1/secrets/projects/{project}/environments/{env}/values/delta", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path"),
+    // A watcher's read of what changed since the values it holds: values, so reveal. It and the
+    // folder's digest (what a watch polls) are worked out over the keys the grant reaches.
+    row("POST", "/v1/secrets/projects/{project}/environments/{env}/values/delta", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").filters_keys(),
+    row("GET", "/v1/secrets/projects/{project}/environments/{env}/digest", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").filters_keys(),
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/value", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
     // A TOTP key's current code is a credential: reveal, never the prefix's read.
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/totp", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
@@ -1812,6 +1899,8 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/hosts", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
     row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/hosts", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
     // Purging a secret's history can't be undone.
+    // A rotation rewrites every key sharing the credential: roll-secrets asks write on each.
+    row("POST", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/rotate", "secrets", W, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/purge", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
     // A change request's current and proposed values, for its approvers.
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/values", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path"),
@@ -1850,6 +1939,10 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/projects/{project}/notifications/{nid}/test", "apps", W, one(&["project"], "project")),
     row("GET", "/v1/apps/projects/{project}/notifications/{nid}/deliveries", "apps", R, one(&["project"], "project")),
     row("POST", "/v1/apps/projects/{project}/notifications/{nid}/deliveries/{did}/redeliver", "apps", W, one(&["project"], "project")),
+    // A project's open alerts, and acknowledging one (it stops its escalation): read and write.
+    row("GET", "/v1/apps/projects/{project}/alerts", "apps", R, one(&["project"], "project")),
+    row("GET", "/v1/apps/projects/{project}/alerts/{aid}", "apps", R, one(&["project"], "project")),
+    row("POST", "/v1/apps/projects/{project}/alerts/{aid}/ack", "apps", W, one(&["project"], "project")),
     // A project's log drains: every service's output POSTed out of roll, signed. Adding one sends
     // runtime output elsewhere and its signing secret comes back once: reveal. The URL is never
     // answered (only its host).
@@ -1890,6 +1983,9 @@ static ROWS: &[Row] = &[
     // its code reads them: reveal on that resource too.
     row("PUT", "/v1/apps/services/{id}/links/{kind}/{ref}", "apps", W, one(PG, "service")).lends(Lend::Path("kind", "ref")),
     row("DELETE", "/v1/apps/services/{id}/links/{kind}/{ref}", "apps", W, one(PG, "service")),
+    // A new credential for a link, the service redeployed with it and the old one revoked:
+    // admin on the service (its credentials), and reveal on the resource, as linking it.
+    row("POST", "/v1/apps/services/{id}/links/{kind}/{ref}/rotate", "apps", ADMIN, one(PG, "service")).lends(Lend::Path("kind", "ref")).needs_too(apps_rotate_also),
     row("*", "/v1/apps/services/{id}", "apps", M, one(PG, "service")),
     // A worker scaled on a stream group's lag has apps read that stream for it, and a web service's
     // pushes consume one (and dead-letter into it): read there too, write with a dead letter.
@@ -1937,6 +2033,8 @@ static ROWS: &[Row] = &[
     // Who's signed in to a gated environment (emails of a provider's visitors), and ending one's
     // session: it only takes access away.
     row("GET", "/v1/apps/services/{id}/environments/{env}/visitors", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
+    // What browsers reported an environment's CSP blocked (`csp_reports`): read on the service.
+    row("GET", "/v1/apps/services/{id}/environments/{env}/csp-reports", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     row("DELETE", "/v1/apps/services/{id}/environments/{env}/visitors/{visitor}", "apps", W, one(PG, "service")).env(EnvFrom::Param("env")),
     // A volume's backups: making one changes nothing the app sees (write, production too);
     // restoring one replaces the volume's files (delete, as restoring over a branch is).
@@ -1970,8 +2068,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/services/{id}/environments/{env}/wake", "apps", W, one(PG, "service")).env(EnvFrom::Param("env")),
     // Checking a domain changes nothing a person sees.
     row("POST", "/v1/apps/services/{id}/environments/{env}/domains/{host}/verify", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
-    // Writing a domain's records at the customer's Cloudflare with their token (a `roll://`
-    // reference roll secrets checks they may reveal): what pointing the domain here is.
+    // Writing a domain's records at the customer's DNS provider, with their token where it takes
+    // one (a `roll://` reference roll secrets checks they may reveal): what pointing the domain
+    // here is.
     row("POST", "/v1/apps/services/{id}/environments/{env}/domains/{host}/configure", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).lends(Lend::Each(apps_dns_token)),
     // Quieting an environment's alerts for a while: what changing its alerts is (deploy on
     // production, else write); ending one only lets them out again.
@@ -2044,6 +2143,12 @@ static ROWS: &[Row] = &[
     // Putting a restore point back replaces the data the preview has now, as a reset does.
     row("POST", "/v1/previews/{id}/restore-points/{point}/restore", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     row("POST", "/v1/previews/{id}/rehearse", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    // An earlier push it no longer keeps, started again (its 410 page's button, from roll).
+    row("POST", "/v1/previews/{id}/pushes/{revision}/start", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    // Its recent GETs, and with `replay_writes` its kept writes, asked of it and main's preview
+    // again: the writes only on fresh copies of both previews' data, deleted after, so nothing
+    // the previews serve from changes: write, as a visit's own write is.
+    row("POST", "/v1/previews/{id}/replay", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     // A share link lets someone outside the team in, its token only in the answer: reveal, as the
     // bypass secret is. Listing (no tokens) is read and revoking one is delete, by the prefix.
     row("POST", "/v1/previews/{id}/shares", "previews", REVEAL, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
@@ -2051,6 +2156,9 @@ static ROWS: &[Row] = &[
     // A preview's own variables come back with their values: reveal (setting them is write, by
     // the prefix).
     row("GET", "/v1/previews/{id}/env", "previews", REVEAL, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    // Setting a preview's variables answers all of them, values too: hidden from a grant that
+    // can't reveal them (as reading them is).
+    row("PUT", "/v1/previews/{id}/env", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(&["vars"]),
     // The share link with its access token, as a QR code for a phone (previews-next): the token in
     // another encoding, so reveal as the link itself is.
     row("GET", "/v1/previews/{id}/qr.png", "previews", REVEAL, one(PG, "preview")).env(EnvFrom::Fixed("preview")),

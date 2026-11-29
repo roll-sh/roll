@@ -10,7 +10,7 @@ import {
   type Permission,
   type StorageInfo,
 } from "@/lib/storage-api";
-import { btn, CopyButton, ErrorNote, input, Panel, primary, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, ErrorNote, input, Panel, primary, useCopy } from "../ui";
 import { Field, Segmented, useAction } from "./shared";
 
 const SDKS = ["aws cli", "JS (v3)", "boto3", "rclone"] as const;
@@ -105,9 +105,7 @@ export function KeysTab({ info, buckets }: { info: StorageInfo; buckets: Bucket[
           className="lg:col-span-3"
         >
           {keys === null ? (
-            <p className="px-5 py-6 text-[13px] text-subtle">
-              <span className="shimmer">Loading keys…</span>
-            </p>
+            <div className="px-5 py-6 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading keys…" /></div>
           ) : keys.length === 0 ? (
             <p className="px-5 py-6 text-[13px] text-muted">
               No access keys yet. S3 clients sign every request with an access key id and secret (SigV4); create one to

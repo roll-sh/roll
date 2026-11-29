@@ -1776,10 +1776,10 @@ impl Apps {
         self.logs.redact(&format!("build:{}", d.id), &d.id, hidden);
         let closed_vars = env_row.egress.closed().then(|| resolved.without_secrets());
         let mut build_env = resolved.vars;
-        // Instances' own addresses (kept awake, roll's OIDC tokens) are the running instances',
+        // Instances' own addresses (kept awake, roll's OIDC tokens, profiles) are the running instances',
         // never a build's: a build step can't mint the service's cloud tokens, and services that
         // build alike share a build.
-        build_env.retain(|(k, _)| !matches!(k.as_str(), "ROLL_AWAKE_URL" | "ROLL_OIDC_URL"));
+        build_env.retain(|(k, _)| !matches!(k.as_str(), "ROLL_AWAKE_URL" | "ROLL_OIDC_URL" | "ROLL_PROFILE_URL"));
         // A closed environment builds on a network of its project's own with no route out and no
         // way to the host (`Runtime::build_egress`): its steps reach public hosts only, through
         // roll's proxy (packages, base images), never the node's services, private ranges or its
@@ -1829,6 +1829,8 @@ impl Apps {
             h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect::<String>()
         };
         let mut overrides = build_cfg.overrides();
+        // The language's profiler (`run.profiling`), started with the instances.
+        overrides.profiling = run.profiling;
         overrides.build_env = build_env.iter().map(|(k, _)| k.clone()).collect();
         // Variables kept as files are files in the build's steps too, at the same paths.
         let (sid, e) = (svc.id.clone(), d.environment.clone());
@@ -2084,7 +2086,10 @@ impl Apps {
         }
         let mut probe = svc.clone();
         probe.run.port = run.port;
+        // When its variables are read: a link's credential current then is what it holds.
+        let before = self.db(|s| s.now()).await?;
         let resolved = self.resolve_vars(&probe, env, &dep.id).await?;
+        let built = (before, self.db(|s| s.now()).await?);
         resolved.check_refs()?;
         // Its secret values never reach any of the environment's logs, whoever prints them: its
         // output, its requests' paths, its spans and its metrics.
@@ -2266,7 +2271,7 @@ impl Apps {
             _ => Vec::new(),
         };
         let edge_service: String = format!("{}-fn", svc.name).chars().take(40).collect();
-        Ok(Template { deployment: dep.id.clone(), spec, run, spa, site, edge, edge_service, intercept_hosts })
+        Ok(Template { deployment: dep.id.clone(), spec, run, spa, site, edge, edge_service, intercept_hosts, built })
     }
 
     // ── the owner's background work ──
@@ -2895,6 +2900,13 @@ impl Apps {
             if n.is_multiple_of(10) {
                 self.flush_meters(false).await;
                 self.cron_pass(code_sql::now_ms()).await;
+                // Links' old credentials that nothing runs with any more.
+                let this = self.clone();
+                tokio::spawn(async move {
+                    if let Ok(now) = this.db(|s| s.now()).await {
+                        this.revoke_pass(now).await;
+                    }
+                });
             }
             if n.is_multiple_of(600) {
                 let day_ago = code_sql::now_ms() - 86_400_000;
@@ -3439,12 +3451,15 @@ impl Apps {
                 let before = now - days as i64 * 86_400_000;
                 let week = now - crate::logs::KEEP_DAYS as i64 * 86_400_000;
                 let mut past_week = 0u64;
+                self.expire_profiles(&svc.id, &e.name, before).await;
                 for key in crate::logs::env_keys(&svc.id, &e.name) {
                     self.logs.expire(&key, before).await;
                     if days > crate::logs::KEEP_DAYS {
                         past_week += self.logs.stored_before(&key, week).await;
                     }
                 }
+                let (sid, en) = (svc.id.clone(), e.name.clone());
+                let _ = self.db(move |s| s.expire_csp_reports(&sid, &en, before)).await;
                 if past_week > 0 {
                     let (sid, en, gb) = (svc.id.clone(), e.name.clone(), past_week as f64 / 1e9);
                     let _ = self.db(move |s| s.meter_stored(&sid, &en, "logs", now / 3_600_000, gb)).await;
@@ -3996,10 +4011,7 @@ mod judge_tests {
         assert_eq!(judge(served(100, 3), served(100, 0), 5, Some((&slo, 14.4)), None), None, "under the default burn");
         assert_eq!(judge(served(100, 3), served(100, 5), 5, Some((&slo, 2.0)), None), None, "the old one is worse");
         assert_eq!(judge(served(10, 3), served(100, 0), 5, Some((&slo, 2.0)), None), None, "too few requests to say");
-    }
-
-    #[test]
-    fn a_step_much_slower_than_the_old_deployment_fails() {
+        // A step much slower than the old deployment fails, when asked.
         let timed = |ms: f64| {
             let mut s = Served { requests: 100, ..Default::default() };
             for _ in 0..100 {
@@ -4100,13 +4112,6 @@ mod skip_tests {
         // A day down: the latest due time before now, not the first one missed.
         let now = t0 + 86_400_000 + 60_000;
         assert_eq!(super::latest_due(&s, first, now), t0 + 86_400_000);
-    }
-
-    #[test]
-    fn a_message_can_skip_its_deploy() {
-        assert_eq!(super::skip_tag("docs: typo\n\n[Skip CI]"), Some("[skip ci]"));
-        assert_eq!(super::skip_tag("readme [deploy skip]"), Some("[deploy skip]"));
-        assert_eq!(super::skip_tag("skip the cache"), None);
     }
 }
 

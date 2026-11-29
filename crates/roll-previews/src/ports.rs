@@ -41,6 +41,18 @@ impl Branched {
     }
 }
 
+/// What [`Brancher::restore`] did.
+#[derive(Debug)]
+pub enum PutBack {
+    /// The branch is as the point left it.
+    Done(Branched),
+    /// Recorded by the product, carried out when the branch next loads (as the services start):
+    /// never asked again.
+    Later(Branched),
+    /// Final: not put back, and the branch stays as it was (why).
+    Not(String),
+}
+
 /// What [`Brancher::columns`] fails with when the parent sleeps: reading its columns would wake
 /// it (and keep it awake), which suggestions aren't worth.
 #[derive(Debug)]
@@ -113,14 +125,16 @@ pub trait Brancher: Send + Sync {
     }
 
     /// Whether a restore point goes back only into the very branch it was saved from (put back
-    /// from that branch's own history: NoSQL, Redis), so a reset that makes a new branch drops it.
+    /// from that branch's own history: NoSQL, Redis; or from a copy only that branch can be reset
+    /// to: search), so a reset that makes a new branch drops it.
     fn points_need_their_branch(&self) -> bool {
         false
     }
 
     /// Put `branch` back as `point` (a [`Self::snapshot`] of it) left it, in place where the
-    /// product can (its ref and credentials kept). `None` where it can't.
-    async fn restore(&self, _parent: &str, _branch: &str, _kept: Option<&str>, _point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<Branched>> {
+    /// product can (its ref and credentials kept). `None` where it can't. An error is tried
+    /// again at the next converge; [`PutBack::Not`] is final.
+    async fn restore(&self, _parent: &str, _branch: &str, _kept: Option<&str>, _point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<PutBack>> {
         Ok(None)
     }
 
@@ -579,6 +593,17 @@ pub trait Source: Send + Sync {
     /// can't.
     async fn work_item(&self, _change: &str, _title: &str, _body: &str, _labels: &[&str], _outside: bool) -> anyhow::Result<Option<(u64, String)>> {
         Ok(None)
+    }
+    /// What closed work item `number` of the change's repo, when someone who speaks for the team
+    /// did (roll code's `Code::work_closed_by_team`: done or closed in roll, or its GitHub issue
+    /// closed by someone who can push): a note made that item is resolved by it. `None` while
+    /// it's open, for anyone else's close, and where this source can't tell.
+    async fn work_closed(&self, _change: &str, _number: u64) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+    /// A comment on the change said by roll itself (no person): a note resolved by its fix.
+    async fn say(&self, _change: &str, _body: &str) -> anyhow::Result<()> {
+        Ok(())
     }
     /// The git commit of a changeset.
     async fn git_commit(&self, _repo: &str, _revision: &str) -> anyhow::Result<Option<String>> {
@@ -1116,6 +1141,12 @@ pub trait Apps: Send + Sync {
     /// proxy past its gate; a roll apps service through roll apps' proxy at its `url`, with the
     /// preview's link token (`access`) as a visitor's cookie. `None` where this backend can't.
     async fn fetch(&self, _preview: &str, _service: &str, _url: &str, _access: Option<&str>, _path: &str, _head: bool) -> anyhow::Result<Option<Fetched>> {
+        Ok(None)
+    }
+    /// `method` `path` with `body` sent to the service as [`Self::fetch`] reads it (a write replayed
+    /// on a copy of the preview's data): its answer, read as `fetch` reads one. `None` where this
+    /// backend can't (roll apps' services: roll apps' proxy).
+    async fn send(&self, _preview: &str, _service: &str, _method: &str, _path: &str, _content_type: Option<&str>, _body: Vec<u8>) -> anyhow::Result<Option<Fetched>> {
         Ok(None)
     }
     /// Whether `service` can be swapped for a laptop's process here (`roll preview swap`): roll's

@@ -29,6 +29,8 @@ tokio-postgres = "0.7"
 # roll secrets: MySQL servers outside roll (rotation and dynamic logins); rustls with ring, no zlib.
 # roll secrets: mongodb+srv:// seeds for MongoDB outside roll.
 hickory-resolver = "0.26"
+# roll secrets' RFC 2136 dns-01 (roll-dns-update): DNS UPDATE messages and TSIG, with ring's HMAC.
+hickory-proto = { version = "0.26", features = ["dnssec-ring"] }
 # SQL Server outside roll (roll secrets): TLS through the workspace's tokio-rustls.
 tiberius = { version = "0.13", default-features = false, features = ["rustls", "tds73"] }
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
@@ -103,6 +105,7 @@ pg-storage = { path = "crates/pg-storage" }
 pg-proxy = { path = "crates/pg-proxy" }
 # roll cloud's edge: TLS, SNI and Host routing, PROXY protocol, ACME.
 roll-edge = { path = "crates/roll-edge" }
+roll-dns-update = { path = "crates/roll-dns-update" }
 # ACME (DNS-01) for the edge's certificates; ring, like the rest of the workspace's rustls.
 instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
 stream-log = { path = "crates/stream-log" }
@@ -193,6 +196,7 @@ roll-intercept = { path = "crates/roll-intercept" }
 roll-secrets = { path = "crates/roll-secrets" }
 roll-secrets-chain = { path = "crates/roll-secrets-chain" }
 roll-secrets-ref = { path = "crates/roll-secrets-ref" }
+roll-debug-scan = { path = "crates/roll-debug-scan" }
 roll-keyshares = { path = "crates/roll-keyshares" }
 code-store = { path = "crates/code-store" }
 code-git = { path = "crates/code-git" }

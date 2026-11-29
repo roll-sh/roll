@@ -62,6 +62,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/services/{id}/links", get(links))
         .route("/v1/apps/services/{id}/activity", get(activity))
         .route("/v1/apps/services/{id}/links/{kind}/{ref}", put(put_link).delete(delete_link))
+        .route("/v1/apps/services/{id}/links/{kind}/{ref}/rotate", post(rotate_link))
         .route("/v1/apps/events", get(events))
         .route("/v1/apps/services/{id}/changes", get(changes))
         .route("/v1/apps/projects/{project}/notifications", get(targets).post(add_target))
@@ -88,6 +89,9 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/projects/{project}/notifications/{nid}/test", post(test_target))
         .route("/v1/apps/projects/{project}/notifications/{nid}/deliveries", get(deliveries))
         .route("/v1/apps/projects/{project}/notifications/{nid}/deliveries/{did}/redeliver", post(redeliver))
+        .route("/v1/apps/projects/{project}/alerts", get(alerts))
+        .route("/v1/apps/projects/{project}/alerts/{aid}", get(alert))
+        .route("/v1/apps/projects/{project}/alerts/{aid}/ack", post(ack_alert))
         .route("/v1/apps/services/{id}/registry", put(put_registry).delete(delete_registry))
         .route("/v1/apps/services/{id}/deploys", get(service_deploys))
         .route("/v1/apps/services/{id}/git-login", put(put_git_login).delete(delete_git_login))
@@ -142,6 +146,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/visitors/{{visitor}}"), axum::routing::delete(sign_out_visitor))
         .route(&format!("{env}/fetch"), get(fetch_page))
         .route(&format!("{env}/vitals"), get(vitals))
+        .route(&format!("{env}/csp-reports"), get(csp_reports))
         .route(&format!("{env}/app-metrics"), get(app_metrics))
         .route(&format!("{env}/errors"), get(errors))
         .route(&format!("{env}/errors/{{fingerprint}}"), axum::routing::patch(error_state))
@@ -149,6 +154,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/forms/{{form}}/submissions"), get(form_submissions))
         .route(&format!("{env}/forms/{{form}}/submissions/{{sub}}"), axum::routing::delete(delete_form_submission))
         .route(&format!("{env}/traces"), get(traces))
+        .route(&format!("{env}/profiles"), get(profiles))
         .route(&format!("{env}/traces/{{trace}}"), get(trace))
         .route(&format!("{env}/usage"), get(usage))
         .route(&format!("{env}/runs"), get(runs).post(run_now))
@@ -247,7 +253,7 @@ async fn claim_domain(State(apps): S, Path((id, env, host)): Path<(String, Strin
 }
 
 async fn configure_domain(State(apps): S, Path((id, env, host)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
-    ok(apps.configure_domain(&id, &env, &host, body(&b)?, asker(&ext)).await?)
+    ok(apps.configure_domain(&id, &env, &host, body(&b)?, asker(&ext), actor(&ext)).await?)
 }
 
 async fn silences(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
@@ -634,6 +640,14 @@ async fn put_link(State(apps): S, Path((id, kind, r)): Path<(String, String, Str
     ok(l)
 }
 
+/// A new credential for the link, its environments redeployed with it, the old one revoked once
+/// nothing runs with it (`rotate.rs`). 202 while a redeploy is still going.
+async fn rotate_link(State(apps): S, Path((id, kind, r)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
+    // Audited by the rotation itself, once the swap commits.
+    let rot = apps.rotate_link(&id, &kind, &r, if b.is_empty() { json!({}) } else { body(&b)? }, actor(&ext)).await?;
+    Ok((if rot.live { StatusCode::OK } else { StatusCode::ACCEPTED }, Json(rot)).into_response())
+}
+
 async fn delete_link(State(apps): S, Path((id, kind, r)): Path<(String, String, String)>, ext: Extensions) -> R {
     apps.delete_link(&id, &kind, &r).await?;
     apps.settings_changed();
@@ -728,6 +742,18 @@ async fn deliveries(State(apps): S, Path((project, nid)): Path<(String, String)>
 
 async fn redeliver(State(apps): S, Path((project, nid, did)): Path<(String, String, String)>) -> R {
     ok(apps.redeliver(&project, &nid, &did).await?)
+}
+
+async fn alerts(State(apps): S, Path(project): Path<String>) -> R {
+    ok(apps.alerts(&project).await?)
+}
+
+async fn alert(State(apps): S, Path((project, aid)): Path<(String, String)>) -> R {
+    ok(apps.alert(&project, &aid).await?)
+}
+
+async fn ack_alert(State(apps): S, Path((project, aid)): Path<(String, String)>, ext: Extensions) -> R {
+    ok(apps.ack_alert(&project, &aid, actor(&ext)).await?)
 }
 
 #[derive(Deserialize)]
@@ -1679,6 +1705,39 @@ struct VitalsQuery {
     minutes: Option<i64>,
 }
 
+#[derive(Deserialize)]
+struct ProfilesQuery {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    minutes: Option<i64>,
+    deployment: Option<String>,
+    format: Option<String>,
+}
+
+/// `GET …/profiles?type=cpu|heap&minutes=&deployment=&format=`: the environment's merged
+/// profile ([`crate::profiles`]): a flamegraph, or with `format=pprof` the pprof itself.
+async fn profiles(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<ProfilesQuery>) -> R {
+    let kind = match q.kind.as_deref() {
+        None => crate::pprof::Kind::Cpu,
+        Some(k) => crate::pprof::Kind::parse(k).ok_or_else(|| Error::BadRequest("type is cpu or heap".into()))?,
+    };
+    let (minutes, deployment) = (q.minutes.unwrap_or(60), q.deployment.as_deref().filter(|d| !d.is_empty()));
+    match q.format.as_deref() {
+        None | Some("json") => ok_marked(&apps, &id, &env, apps.profiles(&id, &env, kind, minutes, deployment).await?).await,
+        Some("pprof") => {
+            let body = apps.profiles_pprof(&id, &env, kind, minutes, deployment).await?;
+            let file = format!("attachment; filename=\"{}-{}.pb.gz\"", env, kind.as_str());
+            let mut r = ([(axum::http::header::CONTENT_TYPE, "application/octet-stream".to_string()), (axum::http::header::CONTENT_DISPOSITION, file), (axum::http::header::CACHE_CONTROL, "no-store".to_string())], body).into_response();
+            // Its frames' names are the app's own words, as the JSON answer's are.
+            if outside(&apps, &id, &env).await {
+                r.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, axum::http::HeaderValue::from_static("true"));
+            }
+            Ok(r)
+        }
+        Some(_) => Err(Error::BadRequest("format is json or pprof".into())),
+    }
+}
+
 async fn error_state(State(apps): S, Path((id, env, fp)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
     let body = body(&b)?;
     let out = apps.set_error_state(&id, &env, &fp, body.clone()).await?;
@@ -1719,6 +1778,10 @@ async fn app_metrics(State(apps): S, Path((id, env)): Path<(String, String)>, Qu
 
 async fn vitals(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<VitalsQuery>) -> R {
     ok_marked(&apps, &id, &env, apps.vitals(&id, &env, q.minutes.unwrap_or(1440)).await?).await
+}
+
+async fn csp_reports(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<VitalsQuery>) -> R {
+    ok_marked(&apps, &id, &env, apps.csp_reports(&id, &env, q.minutes.unwrap_or(1440)).await?).await
 }
 
 #[derive(Deserialize)]

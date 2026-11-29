@@ -32,7 +32,7 @@ import {
   type SnapshotRow,
 } from "@/lib/search-snapshots";
 import { Field, Segmented } from "../redis/shared";
-import { ago, btn, ErrorNote, input, Panel, primary } from "../ui";
+import { ago, btn, Connecting, ErrorNote, input, Panel, primary } from "../ui";
 import { Check, ConsoleButton, DeleteButton, useBusy } from "./actions";
 import { RequestPreview } from "./request-preview";
 import { Policies } from "./slm-policies";
@@ -120,7 +120,7 @@ function useSnapshots(cluster: SearchCluster) {
 export function SnapshotsTab({ cluster, onOpenConsole }: { cluster: SearchCluster; onOpenConsole: (text: string) => void }) {
   const data = useSnapshots(cluster);
   const { repos } = data;
-  if (!repos) return <p className="text-[13px] text-subtle"><span className="shimmer">Loading snapshots…</span></p>;
+  if (!repos) return <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading snapshots…" /></div>;
   return (
     <div className="space-y-6">
       <ErrorNote error={data.error} />

@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use roll_previews::engine::Config;
-use roll_previews::ports::{Apps, Branched, Brancher, ChangeInfo, ServiceSpec, Source, Target, Usage};
+use roll_previews::ports::{Apps, Branched, Brancher, ChangeInfo, PutBack, ServiceSpec, Source, Target, Usage};
 use roll_previews::{Engine, Kind, Mode, Preview, ServiceState, Settings, Store};
 use roll_workspace::Workspace;
 
@@ -33,6 +33,10 @@ pub struct FakeCode {
     pub comments: Mutex<Vec<(String, String, String, bool)>>,
     /// Work items made on changes' repos.
     pub works: Mutex<Vec<MadeWork>>,
+    /// Work items closed by the team, by number: what closed.
+    pub closed: Mutex<HashMap<u64, String>>,
+    /// Comments roll itself said on changes: (change, body).
+    pub said: Mutex<Vec<(String, String)>>,
     /// The `health` path every service says it has.
     pub health: Mutex<Option<String>>,
     /// The page states every service's `roll.toml` names (`[[preview.states]]`).
@@ -103,6 +107,13 @@ impl Source for FakeCode {
         let mut all = self.works.lock();
         all.push((change.into(), title.into(), body.into(), labels.iter().map(|l| l.to_string()).collect(), outside));
         Ok(Some((all.len() as u64, "https://roll.test/acme/web/work".into())))
+    }
+    async fn work_closed(&self, _change: &str, number: u64) -> anyhow::Result<Option<String>> {
+        Ok(self.closed.lock().get(&number).cloned())
+    }
+    async fn say(&self, change: &str, body: &str) -> anyhow::Result<()> {
+        self.said.lock().push((change.into(), body.into()));
+        Ok(())
     }
     async fn paths_between(&self, _repo: &str, from: &str, to: &str) -> anyhow::Result<Option<Vec<String>>> {
         Ok(self.between.lock().get(&format!("{from}..{to}")).cloned())
@@ -268,10 +279,10 @@ impl Brancher for FakeData {
         let live = self.branches.lock().clone();
         Ok(self.from.lock().iter().filter(|(child, of)| *of == branch && live.contains(*child)).count())
     }
-    async fn restore(&self, _parent: &str, branch: &str, _kept: Option<&str>, point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<Branched>> {
+    async fn restore(&self, _parent: &str, branch: &str, _kept: Option<&str>, point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<PutBack>> {
         anyhow::ensure!(self.branches.lock().contains(point), "no restore point {point}");
         self.restored.lock().push((branch.to_string(), point.to_string()));
-        Ok(Some(Branched::plain(branch.to_string())))
+        Ok(Some(PutBack::Done(Branched::plain(branch.to_string()))))
     }
     async fn delete_snapshot(&self, parent: &str, _from: &str, snapshot: &str, _kept: Option<&str>, name: &str) -> anyhow::Result<()> {
         if self.fail_snapshot_deletes.load(Ordering::SeqCst) > 0 {
@@ -383,6 +394,10 @@ pub struct FakeApps {
     /// what each such start was given: (preview, service, revision, variables).
     pub env_source: Mutex<Option<std::sync::Weak<dyn roll_previews::ports::EnvSource>>>,
     pub started: Mutex<Vec<(String, String, String, Vars)>>,
+    /// Writes sent to a service (`send`): (preview, service, method); what each answers by
+    /// `<preview> <method> <path>` (unset: 200).
+    pub sent: Mutex<Vec<(String, String, String)>>,
+    pub sent_status: Mutex<HashMap<String, u16>>,
     /// What a service answers on its health path (unset: the backend can't tell).
     pub answers: Mutex<Option<(u16, String)>>,
     /// How many health checks find the service still starting (asked again later).
@@ -528,6 +543,19 @@ impl Apps for FakeApps {
         if let Some(body) = self.json.lock().get(&format!("{preview} {path}")) {
             return Ok(Some(roll_previews::ports::Fetched { status, headers: vec![("content-type".into(), "application/json".into())], body: body.clone().into_bytes(), truncated: false }));
         }
+        Ok(Some(roll_previews::ports::Fetched { status, headers: Vec::new(), body: Vec::new(), truncated: false }))
+    }
+    async fn send(&self, preview: &str, service: &str, method: &str, path: &str, _: Option<&str>, _: Vec<u8>) -> anyhow::Result<Option<roll_previews::ports::Fetched>> {
+        if !self.runtime.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let source = self.env_source.lock().as_ref().and_then(|w| w.upgrade());
+        if let Some(source) = source {
+            let (t, vars) = source.env(preview, service).await?;
+            self.started.lock().push((preview.to_string(), service.to_string(), t.revision, vars));
+        }
+        self.sent.lock().push((preview.to_string(), service.to_string(), method.to_string()));
+        let status = self.sent_status.lock().get(&format!("{preview} {method} {path}")).copied().unwrap_or(200);
         Ok(Some(roll_previews::ports::Fetched { status, headers: Vec::new(), body: Vec::new(), truncated: false }))
     }
     fn requests(&self, preview: &str) -> Vec<roll_previews::RequestLine> {

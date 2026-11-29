@@ -89,12 +89,18 @@ CREATE TABLE IF NOT EXISTS public_cert_revocations (
     failed_at INTEGER,
     PRIMARY KEY (cert_id, serial)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS public_cert_dns_claims (
-    name TEXT PRIMARY KEY,
-    holder TEXT NOT NULL,
-    until INTEGER NOT NULL
-) WITHOUT ROWID;
 ";
+
+/// The Route 53 record sets (and RFC 2136 names) orders hold (zone and name), made after lib.rs drops the table they
+/// were by name alone in (claims last minutes: none worth keeping goes).
+pub(crate) const DNS_CLAIMS: &str = "
+CREATE TABLE IF NOT EXISTS public_cert_dns_claims (
+    zone TEXT NOT NULL,
+    name TEXT NOT NULL,
+    holder TEXT NOT NULL,
+    until INTEGER NOT NULL,
+    PRIMARY KEY (zone, name)
+) WITHOUT ROWID;";
 
 /// The columns a registration gained after it shipped (lib.rs adds them to an older table). The
 /// sweep's marks: `rolled_serial`, the serial every linked key was rolled to; `rolled_at`, when (or
@@ -108,6 +114,9 @@ pub(crate) const ADDED: &[(&str, &str)] = &[
     ("rolled_at", "INTEGER"),
     ("linked_at", "INTEGER"),
     ("aws_role", "TEXT"),
+    ("dns_held_since", "INTEGER"),
+    // RFC 2136's server, zone and TSIG key name and algorithm (JSON: `Rfc2136Target`).
+    ("dns_target", "TEXT"),
 ];
 
 pub(crate) const KIND: &str = "public_cert";
@@ -133,6 +142,9 @@ const MAX_NAMES: usize = 100;
 const CLAIM_MS: i64 = 15 * 60_000;
 /// How long a failed order waits before it's tried again (unless asked sooner).
 const RETRY_MS: i64 = 60 * 60_000;
+/// How long another order may hold a registration's Route 53 record sets (or RFC 2136 names)
+/// before that's the registration's problem (`last_error`): an order holds them for minutes.
+const HELD_PROBLEM_MS: i64 = 60 * 60_000;
 /// How long a node holds rolling a registration's keys to its certificate.
 const ROLL_HOLD_MS: i64 = 2 * 60_000;
 /// How long after a key took a registration's certificate its keys are looked at again: a key
@@ -205,6 +217,9 @@ pub enum DnsProvider {
     /// Amazon Route 53, as one of the project's AWS roles (`aws_role`: no key stored) or with an
     /// access key (`ACCESS_KEY_ID:SECRET_ACCESS_KEY`).
     Route53,
+    /// RFC 2136 DNS UPDATE signed with a TSIG key (BIND, Knot, PowerDNS, Windows DNS): the server
+    /// and zone in `rfc2136` ([`Rfc2136Target`]), the key's secret (base64) the credential.
+    Rfc2136,
 }
 
 impl DnsProvider {
@@ -212,6 +227,7 @@ impl DnsProvider {
         match self {
             DnsProvider::Cloudflare => "cloudflare",
             DnsProvider::Route53 => "route53",
+            DnsProvider::Rfc2136 => "rfc2136",
         }
     }
 
@@ -219,6 +235,7 @@ impl DnsProvider {
         match s {
             "cloudflare" => Some(DnsProvider::Cloudflare),
             "route53" => Some(DnsProvider::Route53),
+            "rfc2136" => Some(DnsProvider::Rfc2136),
             _ => None,
         }
     }
@@ -226,9 +243,104 @@ impl DnsProvider {
     /// Whether it can prove a wildcard (dns-01 can; an http-01 solver couldn't).
     fn wildcards(self) -> bool {
         match self {
-            DnsProvider::Cloudflare | DnsProvider::Route53 => true,
+            DnsProvider::Cloudflare | DnsProvider::Route53 | DnsProvider::Rfc2136 => true,
         }
     }
+
+    /// Whether an order holds its records in `public_cert_dns_claims` ([`Secrets::claim_records`]).
+    fn claims(self) -> bool {
+        matches!(self, DnsProvider::Route53 | DnsProvider::Rfc2136)
+    }
+}
+
+/// The TSIG algorithms RFC 2136 registrations take (roll-dns-update's).
+pub const RFC2136_ALGORITHMS: &[&str] = &["hmac-sha256", "hmac-sha512"];
+
+/// Where RFC 2136 writes a registration's records: the server (`host:port`, port 53 unless
+/// given; a tenant's choice, so rolld dials public addresses only), the zone every name is in, and
+/// the TSIG key's name and algorithm (`hmac-sha256` unless given). The key's secret is the
+/// registration's sealed `dns_credential`, never here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rfc2136Target {
+    pub server: String,
+    pub zone: String,
+    pub key_name: String,
+    #[serde(default = "default_algorithm")]
+    pub algorithm: String,
+}
+
+fn default_algorithm() -> String {
+    RFC2136_ALGORITHMS[0].to_string()
+}
+
+/// `s` as a DNS name: lowercased, no trailing dot, labels of letters, digits, `-` and `_`.
+fn dns_name(s: &str) -> Option<String> {
+    let s = s.trim().trim_end_matches('.').to_ascii_lowercase();
+    let ok = !s.is_empty() && s.len() <= 253 && s.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    ok.then_some(s)
+}
+
+impl Rfc2136Target {
+    /// Checked and in one spelling: `server` as `host:port` (`[v6]:port`), names lowercased.
+    fn checked(&self) -> Result<Rfc2136Target> {
+        let server = self.server.trim();
+        let bad = || Error::BadRequest(format!("rfc2136.server is the DNS server's host and port (ns1.example.com:53, 203.0.113.53, [2001:db8::53]:53), not {server:?}"));
+        let (host, port) = match server.strip_prefix('[') {
+            Some(rest) => {
+                let (h, after) = rest.split_once(']').ok_or_else(bad)?;
+                let ip: std::net::Ipv6Addr = h.parse().map_err(|_| bad())?;
+                (format!("[{ip}]"), if after.is_empty() { None } else { Some(after.strip_prefix(':').ok_or_else(bad)?) })
+            }
+            None => match server.parse::<std::net::Ipv6Addr>() {
+                Ok(ip) => (format!("[{ip}]"), None),
+                Err(_) => {
+                    let (h, p) = server.split_once(':').map_or((server, None), |(h, p)| (h, Some(p)));
+                    (dns_name(h).ok_or_else(bad)?, p)
+                }
+            },
+        };
+        let port: u16 = match port {
+            None => 53,
+            Some(p) => p.parse().ok().filter(|p| *p != 0).ok_or_else(bad)?,
+        };
+        let zone = dns_name(&self.zone).ok_or_else(|| Error::BadRequest(format!("rfc2136.zone is the zone the names are in (like example.com), not {:?}", self.zone)))?;
+        let key_name = dns_name(&self.key_name).ok_or_else(|| Error::BadRequest(format!("rfc2136.key_name is the TSIG key's name as the server has it (like roll-acme), not {:?}", self.key_name)))?;
+        let algorithm = self.algorithm.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !RFC2136_ALGORITHMS.contains(&algorithm.as_str()) {
+            return Err(Error::BadRequest(format!("rfc2136.algorithm is {}, not {:?}", RFC2136_ALGORITHMS.join(" or "), self.algorithm)));
+        }
+        Ok(Rfc2136Target { server: format!("{host}:{port}"), zone, key_name, algorithm })
+    }
+}
+
+/// Every name (a wildcard's base) is the zone or under it, so its `_acme-challenge` record is too.
+fn in_zone(domains: &[String], zone: &str) -> Result<()> {
+    let under = format!(".{zone}");
+    match domains.iter().map(|d| d.strip_prefix("*.").unwrap_or(d)).find(|d| *d != zone && !d.ends_with(&under)) {
+        Some(d) => Err(Error::BadRequest(format!("{d} isn't in RFC 2136 zone {zone}: a registration's names are all in its zone"))),
+        None => Ok(()),
+    }
+}
+
+/// A restored registration's RFC 2136 target (backup.rs), checked as registering it checks it:
+/// one for RFC 2136, none for the others.
+pub(crate) fn restored_target(dns: DnsProvider, target: Option<&str>, domains: &[String]) -> Result<Option<Rfc2136Target>> {
+    match (dns, target) {
+        (DnsProvider::Rfc2136, Some(t)) => {
+            let t = serde_json::from_str::<Rfc2136Target>(t).map_err(|_| Error::BadRequest("its RFC 2136 server and zone aren't readable".into()))?.checked()?;
+            in_zone(domains, &t.zone)?;
+            Ok(Some(t))
+        }
+        (DnsProvider::Rfc2136, None) => Err(Error::BadRequest("it holds no RFC 2136 server and zone".into())),
+        (_, _) => Ok(None),
+    }
+}
+
+/// A TSIG secret as tsig-keygen prints it: base64 (padded or not), 1 to 1024 bytes.
+pub fn tsig_secret(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim().trim_end_matches('=');
+    base64::engine::general_purpose::STANDARD_NO_PAD.decode(s).ok().filter(|k| !k.is_empty() && k.len() <= 1024)
 }
 
 /// What rolld's client proves the names with, opened for one check or order.
@@ -238,6 +350,9 @@ pub enum DnsCredential {
     /// AWS credentials for Route 53: a session of the project's role (with its token), or the
     /// access key the registration holds.
     Route53 { access_key_id: String, secret_access_key: Value, session_token: Option<Value> },
+    /// RFC 2136: the server, zone and key ([`Rfc2136Target`], checked), and the key's secret
+    /// (base64: [`tsig_secret`] reads it).
+    Rfc2136 { target: Rfc2136Target, secret: Value },
 }
 
 impl DnsCredential {
@@ -245,6 +360,16 @@ impl DnsCredential {
         match self {
             DnsCredential::Cloudflare(_) => DnsProvider::Cloudflare,
             DnsCredential::Route53 { .. } => DnsProvider::Route53,
+            DnsCredential::Rfc2136 { .. } => DnsProvider::Rfc2136,
+        }
+    }
+
+    /// What an RFC 2136 order's records are claimed by: the server and the zone (the zone's
+    /// names are one server's to write; another server's zone of the same name is another).
+    pub fn rfc2136_zone(&self) -> Option<String> {
+        match self {
+            DnsCredential::Rfc2136 { target, .. } => Some(format!("rfc2136:{}/{}", target.server, target.zone)),
+            _ => None,
         }
     }
 }
@@ -305,8 +430,14 @@ pub struct Revoke<'a> {
 pub trait PublicCa: Send + Sync {
     /// Whether roll may order from `directory`: [`PUBLIC_CAS`] and the operator's list.
     fn allows(&self, directory: &str) -> bool;
-    /// Check the DNS credential before it's kept, read only: it sees each name's zone.
+    /// Check the DNS credential before it's kept: it sees each name's zone (read only), or for
+    /// RFC 2136 it may write each name's `_acme-challenge` record (a probe value added and
+    /// removed: only an update shows that).
     fn check(&self, dns: &DnsCredential, names: &[String]) -> std::result::Result<(), String>;
+    /// The hosted zone (its id) each of `records` (`_acme-challenge` names) is written in with
+    /// `dns`, in order: what an order's records are claimed by (read only). Not asked for RFC 2136,
+    /// whose zone is the registration's ([`DnsCredential::rfc2136_zone`]).
+    fn zones(&self, dns: &DnsCredential, records: &[String]) -> std::result::Result<Vec<String>, String>;
     /// Order a certificate (blocks, minutes at most). Errors never hold a credential.
     fn order(&self, order: Order<'_>) -> std::result::Result<Ordered, String>;
     /// Revoke a certificate the account ordered (blocks; one already revoked counts as revoked),
@@ -326,6 +457,9 @@ pub struct PublicCert {
     /// Route 53 as this project AWS role (no key stored); none: the key it was given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aws_role: Option<String>,
+    /// RFC 2136's server, zone and key name and algorithm (never the key's secret).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rfc2136: Option<Rfc2136Target>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eab_kid: Option<String>,
     /// As set; none: two thirds of the certificate's lifetime.
@@ -394,12 +528,16 @@ pub struct NewPublicCert {
     pub directory_url: String,
     pub domains: Vec<String>,
     pub dns_provider: String,
-    /// Cloudflare's API token, or Route 53's `ACCESS_KEY_ID:SECRET_ACCESS_KEY`; none with `aws_role`.
+    /// Cloudflare's API token, Route 53's `ACCESS_KEY_ID:SECRET_ACCESS_KEY` (none with
+    /// `aws_role`), or RFC 2136's TSIG secret (base64).
     #[serde(default)]
     pub dns_credential: Option<Value>,
     /// Route 53 only: the project's AWS role (`…/aws-roles`) roll writes the records as.
     #[serde(default)]
     pub aws_role: Option<String>,
+    /// RFC 2136 only (and needed): the server, zone and TSIG key name and algorithm.
+    #[serde(default)]
+    pub rfc2136: Option<Rfc2136Target>,
     #[serde(default)]
     pub eab_kid: Option<String>,
     #[serde(default)]
@@ -422,6 +560,10 @@ pub struct PublicCertChange {
     /// Route 53 only: write the records as this project AWS role from now on, instead of a key.
     #[serde(default)]
     pub aws_role: Option<String>,
+    /// RFC 2136 only: another server, zone or key (the secret stays unless `dns_credential` comes
+    /// too).
+    #[serde(default)]
+    pub rfc2136: Option<Rfc2136Target>,
     /// `null` goes back to the default.
     #[serde(default, deserialize_with = "some")]
     pub rotate_days: Option<Option<u64>>,
@@ -655,9 +797,10 @@ struct Row {
     aws_role: Option<String>,
     /// Renewals asked for: (when, for a leak).
     asked: Vec<(i64, bool)>,
+    target: Option<Rfc2136Target>,
 }
 
-const COLUMNS: &str = "id, project_id, name, directory, domains, dns_provider, eab_kid, rotate_days, CASE WHEN certificate IS NULL THEN 0 ELSE 1 END, serial, not_before, not_after, issued_at, renew_requested, last_error, failed_at, created_at, created_by, previous_serial, previous_not_after, aws_role, asked_renewals";
+const COLUMNS: &str = "id, project_id, name, directory, domains, dns_provider, eab_kid, rotate_days, CASE WHEN certificate IS NULL THEN 0 ELSE 1 END, serial, not_before, not_after, issued_at, renew_requested, last_error, failed_at, created_at, created_by, previous_serial, previous_not_after, aws_role, asked_renewals, dns_target";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
     let domains: String = r.get(4)?;
@@ -685,6 +828,7 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
         previous_not_after: r.get(19)?,
         aws_role: r.get(20)?,
         asked: r.get::<_, Option<String>>(21)?.and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_default(),
+        target: r.get::<_, Option<String>>(22)?.and_then(|t| serde_json::from_str(&t).ok()),
     })
 }
 
@@ -720,6 +864,7 @@ impl Row {
             domains: self.domains.clone(),
             dns_provider: self.dns,
             aws_role: self.aws_role.clone(),
+            rfc2136: self.target.clone(),
             eab_kid: self.eab_kid.clone(),
             rotate_days: self.rotate_days,
             status,
@@ -879,17 +1024,21 @@ impl Secrets {
         if !ca.allows(&directory) {
             return Err(Error::BadRequest(format!("{directory} isn't a CA roll orders from: one of {} (the operator adds others with ROLL_SECRETS_ACME_ALLOW)", PUBLIC_CAS.join(", "))));
         }
-        let dns = DnsProvider::parse(&n.dns_provider).ok_or_else(|| Error::BadRequest(format!("dns_provider is cloudflare or route53, not {:?}", n.dns_provider)))?;
+        let dns = DnsProvider::parse(&n.dns_provider).ok_or_else(|| Error::BadRequest(format!("dns_provider is cloudflare, route53 or rfc2136, not {:?}", n.dns_provider)))?;
         let domains = check_domains(&n.domains, dns)?;
         check_rotate_days(n.rotate_days)?;
         let role = n.aws_role.as_deref().map(str::trim);
+        let target = n.rfc2136.as_ref().map(Rfc2136Target::checked).transpose()?;
+        if let Some(t) = &target {
+            in_zone(&domains, &t.zone)?;
+        }
         let eab = match (&n.eab_kid, &n.eab_hmac_key) {
             (None, None) => None,
             (Some(kid), Some(key)) if !kid.trim().is_empty() && base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(key.expose().trim().trim_end_matches('=')).is_ok_and(|k| !k.is_empty()) => Some((kid.trim().to_string(), key)),
             _ => return Err(Error::BadRequest("External Account Binding is eab_kid and eab_hmac_key (base64url), both or neither".into())),
         };
         let dek = self.project(project)?;
-        let cred = self.resolve_dns(project, dns, n.dns_credential.as_ref(), role, CHECK_LABEL).map_err(as_bad_request)?;
+        let cred = self.resolve_dns(project, dns, n.dns_credential.as_ref(), role, target.as_ref(), CHECK_LABEL).map_err(as_bad_request)?;
         ca.check(&cred, &domains).map_err(|e| Error::BadRequest(format!("roll couldn't use this {} credential: {e}", dns.as_str())))?;
         let id = names::new_id("pcr", 16);
         // A role's registration holds no key: its sealed credential is empty.
@@ -899,13 +1048,14 @@ impl Secrets {
         let by = self.maker_of(caller)?;
         let now = self.db.now_ms()?;
         let domains_json = crate::json(&domains);
+        let target_json = target.as_ref().map(crate::json);
         self.db.write(|c| {
             if c.query_row("SELECT 1 FROM public_certs WHERE project_id = ? AND name = ?", [project, &n.name], |_| Ok(())).optional()?.is_some() {
                 return Err(Error::Conflict("exists", format!("a public certificate named {} exists", n.name)));
             }
             c.execute(
-                "INSERT INTO public_certs (id, project_id, name, directory, domains, dns_provider, dns_credential, aws_role, eab_kid, eab_key, rotate_days, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, project, n.name, directory, domains_json, dns.as_str(), credential, role, eab.as_ref().map(|(k, _)| k.clone()), eab_key, n.rotate_days.map(|d| d as i64), now, by],
+                "INSERT INTO public_certs (id, project_id, name, directory, domains, dns_provider, dns_credential, aws_role, dns_target, eab_kid, eab_key, rotate_days, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, project, n.name, directory, domains_json, dns.as_str(), credential, role, target_json, eab.as_ref().map(|(k, _)| k.clone()), eab_key, n.rotate_days.map(|d| d as i64), now, by],
             )?;
             audit::record(c, self.keys()?, project, caller, "public_cert.add", None, None, &[], &format!("added public certificate {} for {} from {directory}", n.name, domains.join(", ")), now)
         })?;
@@ -937,15 +1087,31 @@ impl Secrets {
             }
         }
         let role = ch.aws_role.as_deref().map(str::trim);
-        let fresh = ch.dns_credential.is_some() || role.is_some();
+        let target = match (&ch.rfc2136, r.dns) {
+            (Some(t), DnsProvider::Rfc2136) => Some(t.checked()?),
+            (Some(_), _) => return Err(Error::BadRequest(format!("rfc2136 is an RFC 2136 registration's, and {} proves names through {}", r.name, r.dns.as_str()))),
+            (None, _) => None,
+        };
+        // RFC 2136's names stay in its zone, whichever of the two changes.
+        if let Some(t) = target.as_ref().or(r.target.as_ref()) {
+            in_zone(domains.as_deref().unwrap_or(r.domains.as_slice()), &t.zone)?;
+        }
+        let fresh = ch.dns_credential.is_some() || role.is_some() || target.is_some();
         let replacer = fresh.then(|| self.replacer(caller)).transpose()?;
-        // A new credential (a token, a key, or a role instead): sealed, with the role it names.
+        // A new credential (a token, a key, a role instead, or RFC 2136's server, zone or key):
+        // sealed, with the role or target it names.
         let credential = match fresh {
             true => {
-                let cred = self.resolve_dns(project, r.dns, ch.dns_credential.as_ref(), role, CHECK_LABEL).map_err(as_bad_request)?;
+                // RFC 2136's target alone keeps the secret it has.
+                let key = match (&ch.dns_credential, r.dns) {
+                    (Some(k), _) => Some(k.clone()),
+                    (None, DnsProvider::Rfc2136) => Some(self.stored_dns_key(&dek, &r)?),
+                    (None, _) => None,
+                };
+                let cred = self.resolve_dns(project, r.dns, key.as_ref(), role, target.as_ref().or(r.target.as_ref()), CHECK_LABEL).map_err(as_bad_request)?;
                 let names = domains.as_deref().unwrap_or(r.domains.as_slice());
                 ca.check(&cred, names).map_err(|e| Error::BadRequest(format!("roll couldn't use this {} credential: {e}", r.dns.as_str())))?;
-                let kept = if role.is_some() { Value::new(String::new()) } else { ch.dns_credential.clone().unwrap_or_else(|| Value::new(String::new())) };
+                let kept = if role.is_some() { Value::new(String::new()) } else { key.unwrap_or_else(|| Value::new(String::new())) };
                 Some((dek.seal(&aad(project, id, &format!("dns:{}", r.dns.as_str())), &kept), role.map(String::from)))
             }
             false => {
@@ -977,7 +1143,15 @@ impl Secrets {
             if let (Some((sealed, role)), Some(by)) = (&credential, &replacer) {
                 moved = replace_registration_credential(c, Registration::PublicCertDns, id, sealed, by)?;
                 c.execute("UPDATE public_certs SET aws_role = ?, renew_requested = 1, failed_at = NULL WHERE id = ?", params![role, id])?;
-                changed.push(if role.is_some() { "AWS role" } else { "DNS credential" });
+                if let Some(t) = &target {
+                    c.execute("UPDATE public_certs SET dns_target = ? WHERE id = ?", params![crate::json(t), id])?;
+                    changed.push("RFC 2136 server, zone and key");
+                }
+                if role.is_some() {
+                    changed.push("AWS role");
+                } else if ch.dns_credential.is_some() {
+                    changed.push("DNS credential");
+                }
             }
             if let Some(d) = ch.rotate_days.filter(|d| *d != r.rotate_days) {
                 c.execute("UPDATE public_certs SET rotate_days = ? WHERE id = ?", params![d.map(|d| d as i64), id])?;
@@ -1192,17 +1366,34 @@ impl Secrets {
     /// (`label` names the session).
     fn dns_credential(&self, dek: &Dek, r: &Row, label: &str) -> Result<DnsCredential> {
         if r.aws_role.is_some() {
-            return self.resolve_dns(&r.project, r.dns, None, r.aws_role.as_deref(), label);
+            return self.resolve_dns(&r.project, r.dns, None, r.aws_role.as_deref(), None, label);
         }
+        let key = self.stored_dns_key(dek, r)?;
+        self.resolve_dns(&r.project, r.dns, Some(&key), None, r.target.as_ref(), label)
+    }
+
+    /// The token, key or secret registration `r` keeps (empty for an AWS role's), opened.
+    fn stored_dns_key(&self, dek: &Dek, r: &Row) -> Result<Value> {
         let sealed: Vec<u8> = self.db.read(|c| c.query_row("SELECT dns_credential FROM public_certs WHERE id = ?", [&r.id], |x| x.get(0)))?;
-        let key = dek.open(&aad(&r.project, &r.id, &format!("dns:{}", r.dns.as_str())), &sealed)?;
-        self.resolve_dns(&r.project, r.dns, Some(&key), None, label)
+        Ok(dek.open(&aad(&r.project, &r.id, &format!("dns:{}", r.dns.as_str())), &sealed)?)
     }
 
     /// `dns`'s credential from the token or key given, or a session of the project's AWS role
     /// `role` (Route 53's, which needs no stored key: #945's roles, through roll's issuer or an
-    /// ExternalId). Exactly one of them.
-    fn resolve_dns(&self, project: &str, dns: DnsProvider, key: Option<&Value>, role: Option<&str>, label: &str) -> Result<DnsCredential> {
+    /// ExternalId). Exactly one of them. RFC 2136 takes its target and the key's secret.
+    fn resolve_dns(&self, project: &str, dns: DnsProvider, key: Option<&Value>, role: Option<&str>, target: Option<&Rfc2136Target>, label: &str) -> Result<DnsCredential> {
+        match (dns, target) {
+            (DnsProvider::Rfc2136, Some(t)) => {
+                return match (key, role) {
+                    (Some(k), None) if tsig_secret(k.expose()).is_some() => Ok(DnsCredential::Rfc2136 { target: t.clone(), secret: Value::new(k.expose().trim().to_string()) }),
+                    (_, Some(_)) => Err(Error::BadRequest("aws_role is Route 53's: RFC 2136 takes the TSIG key's secret as dns_credential".into())),
+                    _ => Err(Error::BadRequest("an RFC 2136 dns_credential is the TSIG key's secret in base64, as tsig-keygen prints it (1 to 1024 bytes)".into())),
+                };
+            }
+            (DnsProvider::Rfc2136, None) => return Err(Error::BadRequest("RFC 2136 needs rfc2136: {server, zone, key_name, algorithm?}".into())),
+            (_, Some(_)) => return Err(Error::BadRequest(format!("rfc2136 is RFC 2136's, not {}'s", dns.as_str()))),
+            (_, None) => {}
+        }
         match (dns, key, role) {
             (DnsProvider::Cloudflare, Some(t), None) if !t.expose().trim().is_empty() => Ok(DnsCredential::Cloudflare(Value::new(t.expose().to_string()))),
             (DnsProvider::Cloudflare, _, _) => Err(Error::BadRequest("a Cloudflare dns_credential is an API token with Zone DNS edit on the names' zones (aws_role is Route 53's)".into())),
@@ -1212,6 +1403,7 @@ impl Secrets {
                 Ok(DnsCredential::Route53 { access_key_id: s.access_key_id.expose().to_string(), secret_access_key: s.secret_access_key, session_token: Some(s.session_token) })
             }
             (DnsProvider::Route53, _, _) => Err(Error::BadRequest("Route 53 takes aws_role (one of the project's AWS roles: no key stored) or dns_credential (an access key as ACCESS_KEY_ID:SECRET_ACCESS_KEY), not both".into())),
+            (DnsProvider::Rfc2136, _, _) => unreachable!("RFC 2136 is answered above"),
         }
     }
 
@@ -1291,71 +1483,120 @@ impl Secrets {
     }
 
     /// Claim, order and keep one registration's certificate. `Ok(false)`: another node holds it,
-    /// or another order (of any project) holds one of its Route 53 record names.
+    /// or another order holds one of its Route 53 record sets or RFC 2136 names.
     fn order_public_cert(&self, ca: &dyn PublicCa, r: &Row) -> Result<bool> {
         let now = self.db.now_ms()?;
-        // Route 53 keeps a name's values in one set, read and written whole: two of roll's orders
-        // writing it at once would drop one's value. So an order holds its record names, in the
-        // same write as the registration, for as long as it holds that (released after cleanup).
-        let records = match r.dns {
-            DnsProvider::Route53 => challenge_records(&r.domains),
-            DnsProvider::Cloudflare => vec![],
-        };
-        let holder = names::new_id("dnc", 12);
         let claimed = self.db.write(|c| {
-            for name in &records {
-                if c.query_row("SELECT 1 FROM public_cert_dns_claims WHERE name = ? AND until > ?", params![name, now], |_| Ok(())).optional()?.is_some() {
-                    return Ok::<_, Error>(false);
-                }
-            }
-            if c.execute(
-                "UPDATE public_certs SET claimed_until = ? WHERE id = ? AND (claimed_until IS NULL OR claimed_until <= ?) AND COALESCE(serial, '') = ? AND renew_requested = ?",
-                params![now + CLAIM_MS, r.id, now, r.serial.clone().unwrap_or_default(), r.renew_requested as i64],
-            )? != 1
-            {
-                return Ok(false);
-            }
-            for name in &records {
-                c.execute("INSERT INTO public_cert_dns_claims (name, holder, until) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET holder = excluded.holder, until = excluded.until", params![name, holder, now + CLAIM_MS])?;
-            }
-            Ok(true)
+            Ok::<_, Error>(
+                c.execute(
+                    "UPDATE public_certs SET claimed_until = ? WHERE id = ? AND (claimed_until IS NULL OR claimed_until <= ?) AND COALESCE(serial, '') = ? AND renew_requested = ?",
+                    params![now + CLAIM_MS, r.id, now, r.serial.clone().unwrap_or_default(), r.renew_requested as i64],
+                )? == 1,
+            )
         })?;
         if !claimed {
             return Ok(false);
         }
-        let result = self.order_claimed(ca, r);
-        if !records.is_empty() {
+        let holder = names::new_id("dnc", 12);
+        let result = self.order_claimed(ca, r, &holder);
+        if r.dns.claims() {
             let _ = self.db.write(|c| c.execute("DELETE FROM public_cert_dns_claims WHERE holder = ?", [&holder]));
         }
         let now = self.db.now_ms()?;
-        let caller = Caller::consumer(JOB);
         match result {
-            Ok(()) => Ok(true),
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                // Held: the next pass tries again. Held past an hour, it's the registration's
+                // problem, as a failed order is (with the hour's wait before the next try).
+                let since: Option<i64> = self.db.read(|c| c.query_row("SELECT dns_held_since FROM public_certs WHERE id = ?", [&r.id], |x| x.get(0)).optional())?.flatten();
+                if since.is_some_and(|t| now - t >= HELD_PROBLEM_MS) {
+                    let why = match r.dns {
+                        DnsProvider::Rfc2136 => "another order has held its RFC 2136 challenge records for over an hour (a registration of the same names on the same server and zone)",
+                        _ => "another order has held its Route 53 challenge records for over an hour (a registration of the same names in the same hosted zone)",
+                    };
+                    self.order_failed(r, why, false, now)?;
+                }
+                Ok(false)
+            }
             Err(e) => {
                 // Never the order's details beyond what the error says (it names no credential).
                 let why: String = e.to_string().chars().take(300).collect();
-                let _ = self.db.write(|c| {
-                    c.execute("UPDATE public_certs SET claimed_until = NULL, renew_requested = 0, last_error = ?, failed_at = ? WHERE id = ?", params![why, now, r.id])?;
-                    audit::record(c, self.keys()?, &r.project, &caller, "public_cert.failed", None, None, &[], &format!("ordering public certificate {} failed: {why}", r.name), now)
-                });
-                // Every key it renews says so: rotation.failed, and health's rotation_failing.
-                if r.has_cert {
-                    for (slug, path, key, _) in self.public_cert_keys(&r.project, &r.id)? {
-                        self.note_rotation(&r.project, &slug, &path, &key, Some(&format!("renewing public certificate {} failed: {why}", r.name)), false);
-                    }
-                }
+                self.order_failed(r, &why, true, now)?;
                 Err(e)
             }
         }
     }
 
-    fn order_claimed(&self, ca: &dyn PublicCa, r: &Row) -> Result<()> {
+    /// An order that failed (`ordered`: it was claimed and tried) or was held too long, as `why`:
+    /// on the registration (`last_error`, the hour's wait), in the audit log, and on every key it
+    /// renews (rotation.failed, and health's rotation_failing). A held one keeps a renewal asked
+    /// for, and has no claim to let go.
+    fn order_failed(&self, r: &Row, why: &str, ordered: bool, now: i64) -> Result<()> {
+        let caller = Caller::consumer(JOB);
+        let _ = self.db.write(|c| {
+            match ordered {
+                true => c.execute("UPDATE public_certs SET claimed_until = NULL, renew_requested = 0, last_error = ?, failed_at = ? WHERE id = ?", params![why, now, r.id])?,
+                false => c.execute("UPDATE public_certs SET last_error = ?, failed_at = ? WHERE id = ?", params![why, now, r.id])?,
+            };
+            audit::record(c, self.keys()?, &r.project, &caller, "public_cert.failed", None, None, &[], &format!("ordering public certificate {} failed: {why}", r.name), now)
+        });
+        if r.has_cert {
+            for (slug, path, key, _) in self.public_cert_keys(&r.project, &r.id)? {
+                self.note_rotation(&r.project, &slug, &path, &key, Some(&format!("renewing public certificate {} failed: {why}", r.name)), false);
+            }
+        }
+        Ok(())
+    }
+
+    /// Route 53 keeps a name's values in one set per hosted zone, read and written whole: two of
+    /// roll's orders writing it at once would drop one's value. So an order holds its record sets
+    /// (zone and name: a same-named zone in another account is another set) for as long as it
+    /// holds the registration (released after cleanup). `false`: another order holds one; the
+    /// registration is let go, and when it was first held kept. RFC 2136 adds and removes single
+    /// values, so its orders can't drop each other's; they hold their names all the same (by server
+    /// and zone), so one name never carries two of roll's challenges at once.
+    fn claim_records(&self, r: &Row, holder: &str, records: &[(String, String)]) -> Result<bool> {
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            for (zone, name) in records {
+                if c.query_row("SELECT 1 FROM public_cert_dns_claims WHERE zone = ? AND name = ? AND until > ?", params![zone, name, now], |_| Ok(())).optional()?.is_some() {
+                    c.execute("UPDATE public_certs SET claimed_until = NULL, dns_held_since = COALESCE(dns_held_since, ?) WHERE id = ?", params![now, r.id])?;
+                    return Ok::<_, Error>(false);
+                }
+            }
+            for (zone, name) in records {
+                c.execute(
+                    "INSERT INTO public_cert_dns_claims (zone, name, holder, until) VALUES (?, ?, ?, ?) ON CONFLICT (zone, name) DO UPDATE SET holder = excluded.holder, until = excluded.until",
+                    params![zone, name, holder, now + CLAIM_MS],
+                )?;
+            }
+            c.execute("UPDATE public_certs SET dns_held_since = NULL WHERE id = ?", [&r.id])?;
+            Ok(true)
+        })
+    }
+
+    /// `false`: another order holds one of its Route 53 record sets or RFC 2136 names
+    /// ([`Secrets::claim_records`]).
+    fn order_claimed(&self, ca: &dyn PublicCa, r: &Row, holder: &str) -> Result<bool> {
         let dek = self.project(&r.project)?;
         // Ordering acts for whoever registered it, as they are now.
         if !self.registration_reaches(&r.created_by, &[(Action::Admin, Scope::whole(&r.project))])? {
             return Err(Error::Link(format!("public certificate {} was registered by {}, who may no longer manage this project: an admin registers it again", r.name, r.created_by)));
         }
         let dns = self.dns_credential(&dek, r, &format!("public-cert-{}", r.id))?;
+        if r.dns.claims() {
+            let records = challenge_records(&r.domains);
+            let zones = match dns.rfc2136_zone() {
+                Some(zone) => vec![zone; records.len()],
+                None => ca.zones(&dns, &records).map_err(Error::Link)?,
+            };
+            if zones.len() != records.len() {
+                return Err(Error::Link("the DNS provider didn't name a zone for every challenge record".into()));
+            }
+            if !self.claim_records(r, holder, &zones.into_iter().zip(records).collect::<Vec<_>>())? {
+                return Ok(false);
+            }
+        }
         let eab_key: Option<Vec<u8>> = self.db.read(|c| c.query_row("SELECT eab_key FROM public_certs WHERE id = ?", [&r.id], |x| x.get(0)))?;
         let eab_key = eab_key.map(|k| dek.open(&aad(&r.project, &r.id, &format!("eab:{}", r.directory)), &k)).transpose()?;
         let account: Option<Vec<u8>> = self.db.read(|c| c.query_row("SELECT credentials FROM public_cert_accounts WHERE project_id = ? AND directory = ?", [&r.project, &r.directory], |x| x.get(0)).optional())?;
@@ -1394,7 +1635,7 @@ impl Secrets {
             )?;
             audit::record(c, self.keys()?, &r.project, &caller, "public_cert.issued", None, None, &[], &format!("{} issued public certificate {} (serial {}, until {end})", r.directory, r.name, leaf.serial), now)
         })?;
-        Ok(())
+        Ok(true)
     }
 
     /// The keys linked to registration `id`.

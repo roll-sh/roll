@@ -431,7 +431,7 @@ async fn eventually<T: std::fmt::Debug>(secs: u64, mut check: impl AsyncFnMut() 
 /// runs on the next owner with no request waking the cluster, and no scheduled run runs twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn due_jobs_run_once_on_the_next_owner() {
-    let (a, b) = two_nodes("fleet-jobs", |_| {}).await;
+    let (a, b) = two_nodes("fleet-jobs", |c| c.job_wake_interval = Some(Duration::from_millis(200))).await;
     let http = reqwest::Client::new();
     let (s, c) = call(&http, reqwest::Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": "jobs"}))).await;
     assert_eq!(s, 200, "{c}");
@@ -441,7 +441,8 @@ async fn due_jobs_run_once_on_the_next_owner() {
     assert_eq!(s, 201, "{v}");
     let key = search_control::cluster::key("jobs");
     let (owner, other) = if a.cluster.owns(&key) { (&a, &b) } else { (&b, &a) };
-    // The watch runs on its owner first.
+    // The watch runs on its owner first. Every wait below ends as soon as its condition holds; its
+    // bound only has to outlast a drain and a takeover on a loaded host (20 s didn't at load 56).
     let history = |n: &Node| {
         let search = es(n, reqwest::Method::POST, "/.watcher-history-*/_search", Some(json!({"size": 1000, "query": {"term": {"watch_id": "tick"}}})));
         async move {
@@ -449,16 +450,16 @@ async fn due_jobs_run_once_on_the_next_owner() {
             v["hits"]["hits"].as_array().cloned().unwrap_or_default().iter().map(|h| h["_source"]["trigger_event"]["schedule"]["scheduled_time"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>()
         }
     };
-    eventually(20, async || {
+    eventually(60, async || {
         let h = history(owner).await;
         (!h.is_empty(), h)
     })
     .await
     .expect("the watch runs on its owner");
 
-    owner.cluster.drain(Duration::from_secs(20)).await;
+    owner.cluster.drain(Duration::from_secs(60)).await;
     // Nothing asks for the cluster: its due jobs load it on the other node.
-    eventually(20, async || {
+    eventually(60, async || {
         let loaded = other.control.node.loaded();
         (loaded.iter().any(|n| &**n == "jobs"), loaded)
     })
@@ -467,7 +468,7 @@ async fn due_jobs_run_once_on_the_next_owner() {
     assert!(other.cluster.owns(&key) && owner.control.node.loaded().is_empty());
     // Loaded only there now, it keeps running.
     let ran = history(other).await.len();
-    let after = eventually(20, async || {
+    let after = eventually(60, async || {
         let h = history(other).await;
         (h.len() >= ran + 2, h)
     })
@@ -732,4 +733,33 @@ async fn ilm_rolls_an_index_over_on_its_own() {
     })
     .await
     .expect("the first document rolls the index over");
+}
+
+/// A reset asked of a node that doesn't own the branch runs on its owner, whose load carries it
+/// out under its claim (the commit points are fenced writes): either front reads the copy's data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_resets_on_its_owner() {
+    use reqwest::Method;
+    let (a, b) = two_nodes("reset", |_| {}).await;
+    let http = reqwest::Client::new();
+    let (s, p) = call(&http, Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": "rsf"}))).await;
+    assert_eq!(s, 200, "{p}");
+    let (s, v) = call(&http, Method::PUT, format!("{}/docs/_doc/1?refresh=true", a.rest), Some(("rsf", p["password"].as_str().unwrap())), Some(json!({"v": "seed"}))).await;
+    assert_eq!(s, 201, "{v}");
+    let (s, br) = call(&http, Method::POST, format!("{}/v1/search/clusters/rsf/branches", a.api), None, Some(json!({"name": "pv-rsf"}))).await;
+    assert_eq!(s, 200, "{br}");
+    let auth = Some(("pv-rsf", br["password"].as_str().unwrap()));
+    let put = async |v: &str| call(&http, Method::PUT, format!("{}/docs/_doc/1?refresh=true", a.rest), auth, Some(json!({"v": v}))).await.0;
+    assert_eq!(put("A").await, 200);
+    let (s, copy) = call(&http, Method::POST, format!("{}/v1/search/clusters/pv-rsf/branches", b.api), None, Some(json!({"name": "pv-rsf-copy"}))).await;
+    assert_eq!(s, 200, "{copy}");
+    assert_eq!(put("B").await, 200);
+    let key = search_control::cluster::key("pv-rsf");
+    let other = if a.cluster.owns(&key) { &b } else { &a };
+    let (s, v) = call(&http, Method::POST, format!("{}/v1/search/clusters/pv-rsf/reset", other.api), None, Some(json!({"from": "pv-rsf-copy"}))).await;
+    assert_eq!(s, 200, "{v}");
+    for n in [&a, &b] {
+        let (s, v) = call(&http, Method::GET, format!("{}/docs/_doc/1", n.rest), auth, None).await;
+        assert_eq!((s, &v["_source"]["v"]), (200, &json!("A")), "{v}");
+    }
 }

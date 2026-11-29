@@ -121,14 +121,10 @@ pub const SCAN_MIN_LEN: usize = 16;
 pub const TOKEN_SCANS_PER_MINUTE: i64 = 600;
 pub const TOKEN_SCAN_CANDIDATES_PER_MINUTE: i64 = 400_000;
 pub const TOKEN_SCAN_CANDIDATES_PER_HOUR: i64 = 2_000_000;
-/// One pusher's share of its token's (calls naming none share one): at most half the token's
-/// candidates, so one pusher, or one push, can't spend everyone else's.
+/// One pusher's calls a minute (calls naming none share one). Its candidates are half its
+/// token's, so one pusher, or one push, can't spend everyone else's; the project's, across every
+/// token, are five times a token's (`Of::caps`).
 pub const SCANS_PER_MINUTE: i64 = 60;
-pub const SCAN_CANDIDATES_PER_MINUTE: i64 = TOKEN_SCAN_CANDIDATES_PER_MINUTE / 2;
-pub const SCAN_CANDIDATES_PER_HOUR: i64 = TOKEN_SCAN_CANDIDATES_PER_HOUR / 2;
-/// The project's, across every token.
-pub const PROJECT_SCAN_CANDIDATES_PER_MINUTE: i64 = 2_000_000;
-pub const PROJECT_SCAN_CANDIDATES_PER_HOUR: i64 = 10_000_000;
 /// The most refs, and the longest pusher and ref, a hook's call names.
 const PUSH_REFS_MAX: usize = 100;
 const PUSHER_MAX: usize = 100;
@@ -251,19 +247,27 @@ enum Limit {
     Hour,
 }
 
+/// What a token's scanner may try (`Secrets::set_scan_candidates`; the constants above unless a
+/// test lowers them): candidates a minute and an hour. A pusher gets half, the project five times.
+#[derive(Clone, Copy)]
+pub(crate) struct Candidates {
+    pub minute: i64,
+    pub hour: i64,
+}
+
 impl Of {
     /// Calls a minute (none for the project), candidates a minute, candidates an hour.
-    fn caps(self) -> (Option<i64>, i64, i64) {
+    fn caps(self, t: Candidates) -> (Option<i64>, i64, i64) {
         match self {
-            Of::Pusher => (Some(SCANS_PER_MINUTE), SCAN_CANDIDATES_PER_MINUTE, SCAN_CANDIDATES_PER_HOUR),
-            Of::Token => (Some(TOKEN_SCANS_PER_MINUTE), TOKEN_SCAN_CANDIDATES_PER_MINUTE, TOKEN_SCAN_CANDIDATES_PER_HOUR),
-            Of::Project => (None, PROJECT_SCAN_CANDIDATES_PER_MINUTE, PROJECT_SCAN_CANDIDATES_PER_HOUR),
+            Of::Pusher => (Some(SCANS_PER_MINUTE), t.minute / 2, t.hour / 2),
+            Of::Token => (Some(TOKEN_SCANS_PER_MINUTE), t.minute, t.hour),
+            Of::Project => (None, t.minute * 5, t.hour * 5),
         }
     }
 
     /// `at most …`, for the 429 and the audit row.
-    fn said(self, limit: Limit, principal: &str, pusher: Option<&str>) -> String {
-        let (calls, minute, hour) = self.caps();
+    fn said(self, t: Candidates, limit: Limit, principal: &str, pusher: Option<&str>) -> String {
+        let (calls, minute, hour) = self.caps(t);
         let whose = match (self, pusher) {
             (Of::Pusher, Some(p)) => format!("{principal}'s budget for pusher {p}"),
             (Of::Pusher, None) => format!("{principal}'s budget for pushes naming no pusher"),
@@ -296,10 +300,9 @@ fn token_key(principal: &str) -> String {
 /// A scan of `n` tried candidates by `principal`'s hook in `project`, naming `pusher`, counted only
 /// when it fits every budget, in one write: the budget it would overspend and when that has room
 /// again (ms) otherwise, so a refused push spends nothing and its retry isn't refused longer. With
-/// `learn`, a pusher it names is kept as one this token's hook names ([`learn_pusher`]; `hook`:
-/// the token's name when it may only scan).
+/// `learn`, a pusher it names is kept as one this token's hook names ([`learn_pusher`]).
 #[allow(clippy::too_many_arguments)]
-fn spend(c: &Conn<'_>, project: &str, principal: &str, pusher: Option<&str>, learn: bool, hook: Option<&str>, now: i64, n: i64) -> Result<Option<(Of, Limit, i64)>> {
+fn spend(c: &Conn<'_>, t: Candidates, project: &str, principal: &str, pusher: Option<&str>, learn: bool, now: i64, n: i64) -> Result<Option<(Of, Limit, i64)>> {
     let minute = now / 60_000;
     let next = (minute + 1) * 60_000;
     let (share, whole) = (budget_key(principal, pusher), token_key(principal));
@@ -313,7 +316,7 @@ fn spend(c: &Conn<'_>, project: &str, principal: &str, pusher: Option<&str>, lea
             )?,
             Of::Project => c.query("SELECT minute, 0, candidates FROM scan_project_counts WHERE project_id = ? AND minute > ? ORDER BY minute", params![project, minute - 60], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?,
         };
-        let (calls_cap, minute_cap, hour_cap) = of.caps();
+        let (calls_cap, minute_cap, hour_cap) = of.caps(t);
         let (calls, tried) = rows.iter().find(|r| r.0 == minute).map_or((0, 0), |r| (r.1, r.2));
         let hour: Vec<(i64, i64)> = rows.iter().map(|r| (r.0, r.2)).collect();
         let over = if calls_cap.is_some_and(|cap| calls >= cap) {
@@ -334,23 +337,22 @@ fn spend(c: &Conn<'_>, project: &str, principal: &str, pusher: Option<&str>, lea
         params![project, minute, n],
     )?;
     if learn && let Some(p) = pusher {
-        learn_pusher(c, project, principal, p, hook, now)?;
+        learn_pusher(c, project, principal, p, now)?;
     }
     Ok(None)
 }
 
 /// Keep `pusher` as one `principal`'s hook named in an ordinary scan of `project` (inside the
-/// scan's write), with `hook`, the token's name when it may only scan (as it is now): what
-/// `set_breakglass` binds a bare login to, and what an unbound login on a list set before logins
-/// were bound needs, is a scan-only token's word. At most [`PUSHERS_MAX`] a token: more are
-/// counted, not kept.
-fn learn_pusher(c: &Conn<'_>, project: &str, principal: &str, pusher: &str, hook: Option<&str>, now: i64) -> Result<()> {
-    if c.execute("UPDATE scan_pushers SET last_ms = ?, hook = ? WHERE project_id = ? AND principal = ? AND pusher = ?", params![now, hook, project, principal, pusher])? > 0 {
+/// scan's write): who named whom, nothing about the token. Whether its word binds a bare login is
+/// asked of the token as it is now ([`Secrets::set_breakglass`], `allows_breakglass`): its rules
+/// can change after it scans. At most [`PUSHERS_MAX`] a token: more are counted, not kept.
+fn learn_pusher(c: &Conn<'_>, project: &str, principal: &str, pusher: &str, now: i64) -> Result<()> {
+    if c.execute("UPDATE scan_pushers SET last_ms = ? WHERE project_id = ? AND principal = ? AND pusher = ?", params![now, project, principal, pusher])? > 0 {
         return Ok(());
     }
     let kept: i64 = c.query_row("SELECT COUNT(*) FROM scan_pushers WHERE project_id = ? AND principal = ?", params![project, principal], |r| r.get(0))?;
     if kept < PUSHERS_MAX {
-        c.execute("INSERT INTO scan_pushers (project_id, principal, pusher, last_ms, hook) VALUES (?, ?, ?, ?, ?) ON CONFLICT (project_id, principal, pusher) DO NOTHING", params![project, principal, pusher, now, hook])?;
+        c.execute("INSERT INTO scan_pushers (project_id, principal, pusher, last_ms) VALUES (?, ?, ?, ?) ON CONFLICT (project_id, principal, pusher) DO NOTHING", params![project, principal, pusher, now])?;
     }
     Ok(())
 }
@@ -596,9 +598,9 @@ impl Secrets {
         if caller.principal != "operator" {
             let now = self.db.now_ms()?;
             // Break glass teaches roll no pusher: only an ordinary scan's pusher binds a login.
-            let hook = caller.grants.hook();
-            if let Some((of, limit, at)) = self.db.write(|c| spend(c, project, &caller.principal, push.pusher.as_deref(), !push.breakglass, hook, now, n))? {
-                let limit = of.said(limit, &caller.principal, push.pusher.as_deref());
+            let t = self.scan_candidates();
+            if let Some((of, limit, at)) = self.db.write(|c| spend(c, t, project, &caller.principal, push.pusher.as_deref(), !push.breakglass, now, n))? {
+                let limit = of.said(t, limit, &caller.principal, push.pusher.as_deref());
                 self.audit_now(project, caller, action, None, None, &[], &format!("refused a scan of {} candidates ({n} tried){said}: over {limit}", candidates.len()));
                 return Err(Error::TooMany(format!("scan budget spent: at most {limit}, and this call would try {n} more; it has room again {}", wait(at, now))));
             }
@@ -658,23 +660,54 @@ impl Secrets {
                 Entry::Pusher { .. } | Entry::Unbound(_) => {}
             }
         }
-        // An unbound login: only through a scan-only token (a hook's) that named it in an ordinary
-        // scan before, as `set_breakglass` would bind it. A token that may do more vouches for no one.
-        Ok(unbound && self.db.read(|c| c.query_row("SELECT 1 FROM scan_pushers WHERE project_id = ? AND principal = ? AND pusher = ? AND hook IS NOT NULL", params![project, caller.principal, pusher], |r| r.get::<_, i64>(0)).optional())?.is_some())
+        // An unbound login: only through a scan-only token (a hook's, as its grant is now, not as it
+        // was when it scanned) that named it in an ordinary scan before, as `set_breakglass` would
+        // bind it. A token that may do more vouches for no one.
+        Ok(unbound && caller.grants.hook().is_some() && self.db.read(|c| c.query_row("SELECT 1 FROM scan_pushers WHERE project_id = ? AND principal = ? AND pusher = ?", params![project, caller.principal, pusher], |r| r.get::<_, i64>(0)).optional())?.is_some())
     }
 
     /// Set [`Secrets::breakglass`] (an admin's; audited as `scan.breakglass`). A login is bound
     /// to a hook's token: `alice@token:<id>` only once that token's hook has named a pusher, and a
     /// bare `alice` becomes `alice@token:<id>` for the one scan-only token (a hook's) that has named
     /// alice: 400 when none has, or when several have (name one). A token that may do more than
-    /// scan (a person's, an admin's) could name anyone, so its word binds no bare login. Setting an
-    /// old list again binds it. What's stored comes back, with the hooks' names by token.
+    /// scan (a person's, an admin's) could name anyone, so its word binds no bare login. Whether a
+    /// token is a hook's is asked of roll-access now, once per token (its rules and name can change
+    /// after it scans). Setting an old list again binds it. What's stored comes back, with the
+    /// hooks' names by token.
+    /// A token's scanner budget in candidates a minute and an hour (a test's lower caps; the
+    /// constants are the defaults). A pusher gets half, the project five times.
+    pub fn set_scan_candidates(&self, minute: i64, hour: i64) {
+        *self.scan_candidates.lock().unwrap_or_else(|e| e.into_inner()) = Candidates { minute, hour };
+    }
+
+    fn scan_candidates(&self) -> Candidates {
+        *self.scan_candidates.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn set_breakglass(&self, project: &str, who: Vec<String>, caller: &Caller) -> Result<(Vec<String>, BTreeMap<String, String>)> {
         caller.need(Action::Admin, &Scope::project(project))?;
         if !breakglass_ok(&who) {
             return Err(Error::BadRequest(format!("breakglass is at most {BREAKGLASS_MAX} of: a pusher's login through one hook's token (alice@token:<id>, or alice for each token whose hook named alice), token:<id>, or *")));
         }
         self.project(project)?;
+        // Every token the list could bind, and its name if it's a hook's now: asked before the
+        // write (a write closure only touches the database), one lookup per token.
+        let mut tokens: std::collections::BTreeSet<String> = who.iter().filter_map(|w| match Entry::parse(w) {
+            Some(Entry::Token(t) | Entry::Pusher { token: t, .. }) => Some(t.to_string()),
+            _ => None,
+        }).collect();
+        for login in who.iter().filter_map(|w| match Entry::parse(w) {
+            Some(Entry::Unbound(login)) => Some(login),
+            _ => None,
+        }) {
+            tokens.extend(self.db.read(|c| c.query::<String>("SELECT principal FROM scan_pushers WHERE project_id = ? AND pusher = ? AND principal LIKE 'token:%'", params![project, login], |r| r.get(0)))?);
+        }
+        let mut hook_now: BTreeMap<String, String> = BTreeMap::new();
+        for t in tokens {
+            if let Some(name) = self.hook_now(&t)? {
+                hook_now.insert(t, name);
+            }
+        }
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             if !who.is_empty() {
@@ -692,8 +725,9 @@ impl Secrets {
                         bound.push(w.clone());
                     }
                     Some(Entry::Unbound(login)) => {
-                        let named: Vec<(String, Option<String>)> = c.query("SELECT principal, hook FROM scan_pushers WHERE project_id = ? AND pusher = ? AND principal LIKE 'token:%' ORDER BY principal", params![project, login], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                        let hooks: Vec<(String, String)> = named.iter().filter_map(|(t, h)| Some((t.clone(), h.clone()?))).collect();
+                        // A token that named them since the lookup above vouches for no one yet.
+                        let named: Vec<String> = c.query("SELECT principal FROM scan_pushers WHERE project_id = ? AND pusher = ? AND principal LIKE 'token:%' ORDER BY principal", params![project, login], |r| r.get(0))?;
+                        let hooks: Vec<(String, String)> = named.iter().filter_map(|t| Some((t.clone(), hook_now.get(t)?.clone()))).collect();
                         match hooks.as_slice() {
                             [(t, _)] => bound.push(format!("{login}@{t}")),
                             [] if named.is_empty() => return Err(Error::BadRequest(format!("no hook's token has named pusher {login} in this project yet: a login is bound to the token whose hook names it ({login}@token:<id>), so push once as {login} through that hook first"))),
@@ -715,19 +749,25 @@ impl Secrets {
             c.execute("UPDATE projects SET breakglass = ? WHERE project_id = ?", params![(!bound.is_empty()).then(|| json!(bound).to_string()), project])?;
             let summary = if bound.is_empty() { "no one may push past a pre-receive hook".to_string() } else { format!("may push past a pre-receive hook: {}", bound.join(", ")) };
             crate::audit::record(c, self.keys()?, project, caller, "scan.breakglass", None, None, &[], &summary, now)?;
-            // Each bound token's name, as its hook last said it, so an extra one stands out.
-            let mut hooks = BTreeMap::new();
-            for t in bound.iter().filter_map(|w| match Entry::parse(w) {
-                Some(Entry::Token(t) | Entry::Pusher { token: t, .. }) => Some(t),
-                _ => None,
-            }) {
-                let name: Option<Option<String>> = c.query_row("SELECT hook FROM scan_pushers WHERE project_id = ? AND principal = ? ORDER BY last_ms DESC LIMIT 1", params![project, t], |r| r.get(0)).optional()?;
-                if let Some(Some(n)) = name {
-                    hooks.insert(t.to_string(), n);
-                }
-            }
+            // Each bound hook token's name as roll-access has it now, so an extra one stands out.
+            let hooks: BTreeMap<String, String> = bound
+                .iter()
+                .filter_map(|w| match Entry::parse(w) {
+                    Some(Entry::Token(t) | Entry::Pusher { token: t, .. }) => Some((t.to_string(), hook_now.get(t)?.clone())),
+                    _ => None,
+                })
+                .collect();
             Ok((bound, hooks))
         })
+    }
+
+    /// `principal`'s name if it's a hook's token now (every rule `scan`, as
+    /// [`crate::access::Grants::hook`] has it): its grant looked up in roll-access, never cached.
+    /// Gone, revoked, or no roll-access here: not a hook.
+    fn hook_now(&self, principal: &str) -> Result<Option<String>> {
+        let Some(id) = principal.strip_prefix("token:") else { return Ok(None) };
+        let Some(g) = self.grants.as_ref().and_then(|g| g.grant(id)) else { return Ok(None) };
+        Ok(self.grant_grants(&g)?.hook().map(String::from))
     }
 
     /// One more call by `who` this minute, outside a scan (a backup verify counts as
