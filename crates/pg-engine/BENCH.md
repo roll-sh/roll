@@ -1125,14 +1125,46 @@ query (the server's cgroup), two pairs:
 | two sets, enable_hashagg off, after 215 plain GROUP BY queries | 163.41 | 163.61 | +0.12% | |
 | the same, after 43 more hashed two-sets queries | 163.81 | 164.01 | +0.12% | |
 
-The two "after the four hashed queries" rows are the open item: in that order (the gate
-script's: 172 hashed queries, then the sorted ROLLUP, then the sorted two sets) the same query
-in the same binary cost 166-169 M where it costs 163.6 M first; the base's is 163.5 M first and
-162.7 M there. With a profiler attached to every query of that order it read 162.9 M
-(+0.15%): it follows timing. The server's anon level is flat over 1,000 queries on both builds
-(32.3 MB: nothing is left behind), all of it is in the query's thread, and profiles
-(`instructions:upp`) of the two states of n3 differ by mimalloc's slow paths (0.2 -> 2.1 M)
-and by 2 M each way between the node's loop, `Value::cmp_total` and `group_key`.
+The two "after the four hashed queries" rows were the open item of `cand/a353-2`: in that
+order (the gate script's: 172 hashed queries, then the sorted ROLLUP, then the sorted two sets)
+the same query in the same binary cost 166-169 M where it costs 163.6 M first; with a profiler
+attached to every query of that order 162.9 M. Profiles (`instructions:upp`) of the two states
+differ by mimalloc's slow paths (0.2 -> 2.1 M): a key vector made and the last one freed each
+row took them whenever the block size's page was nearly full (HANDOFF has the mechanism).
+`cand/a353-3` (**n5**) makes none; base **b1** (`23080970a`), two pairs in the gate script's
+order and the sorted shapes alone:
+
+| query | b1 | n5 | pair 1 | pair 2 | alone |
+|---|---|---|---|---|---|
+| two sets, enable_hashagg off | 162.74 | 154.65 | -4.97% | -4.96% | -5.27%, -5.34% (163.4 -> 154.8, 154.6) |
+| ROLLUP, enable_hashagg off | 135.90 | 132.25 | -2.69% | -2.69% | -2.88% |
+| two hashed sets | 140.51 | 108.13 | -23.05% | -23.08% | |
+| a hashed set and () | 107.92 | 82.93 | -23.15% | -23.17% | |
+| ROLLUP | 158.38 | 110.62 | -30.16% | -30.10% | |
+| CUBE | 185.65 | 121.78 | -34.41% | -34.34% | |
+| plain GROUP BY | 64.10 | 64.09 | -0.010% | -0.018% | |
+
+`asmeq.py b1 n5`: 37,974 functions, 37,973 equal, `open_node` the one that differs, none lost
+or renamed, 48 new (18,125 instructions).
+
+**The shipped build** (agent 347's rule: **pA** `d4f1f8793`, **pB** n3's code on it, each arm
+trained once, both built from the two profiles merged). `tools/pgo-layout.py diff`: 1 of the
+300 hottest functions differs, `AggNode::run` 151,446 -> 147,663 bytes (0.065% of the counts):
+`agg_state_chunks`, inlined into it in pA, is out of line in pB, where the node calls it too.
+M user instructions a query (40 runs), G for TPC-H (two windows an arm, q13 six):
+
+| | pA | pB | |
+|---|---|---|---|
+| plain GROUP BY | 52.66 | 52.58 | -0.14% |
+| two hashed sets | 117.55 | 82.33 | -29.96% |
+| a hashed set and () | 86.98 | 60.79 | -30.11% |
+| ROLLUP | 135.03 | 83.98 | -37.81% |
+| CUBE | 161.97 | 93.07 | -42.54% |
+| two sets / ROLLUP, enable_hashagg off (n3's code, the gate script's order) | 141.62 / 113.90 | 144.83 / 114.46 | +2.27% / +0.50% |
+| q01 | 7.4060, 7.4060 | 7.4060, 7.4061 | +0.000% |
+| q13 | 3.3840-3.4072, median 3.3910 | 3.3803-3.4231, median 3.3938 | +0.083% |
+| q16 | 2.2934, 2.2926 | 2.2936, 2.2938 | +0.030% |
+| q18 | 13.7848, 13.7756 | 13.7633, 13.7635 | -0.122% |
 
 **TPC-H** SF1, plain dist, G user instructions a query, hashes equal:
 

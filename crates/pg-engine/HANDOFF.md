@@ -15326,9 +15326,12 @@ of header plus the allocator's rounding over n x 24; `Box<[Value]>` would save 8
 BENCH.md "Query memory, round 10" has the tables. Plain dist builds (`tools/dist.sh`): **b0**
 origin's `724d778db` (the engine code of `d4f1f8793`, the base); **n1 / n2** the first two
 forms; **n3** the candidate's code on it; **b1** origin's `23080970a` and **n4** the candidate
-rebased onto it (the byte-identity comparison made again). One candidate, `cand/a353-2` on
-`23080970a` (`cand/a353` is the same two commits on `d4f1f8793`). Scripts, binaries' symbol
-tables and the comparisons: `~/.cache/a353` (`asmeq.py`, `runs/asmeq-n3.txt`, `asmeq-n4.txt`).
+rebased onto it (the byte-identity comparison made again); **n5** n4 with the sorted sets'
+fix below. PGO builds by agent 347's rule (`tools/dist-pgo.sh`, both arms from the two
+trainings merged): **pA** `d4f1f8793`, **pB** n3's code on it. Candidates: `cand/a353-2` on
+`23080970a` (`cand/a353` is the same two commits on `d4f1f8793`), then `cand/a353-3`, the
+fix on top of it. Scripts, binaries' symbol tables and the comparisons: `~/.cache/a353`
+(`asmeq.py`, `runs/asmeq-n3.txt`, `asmeq-n4.txt`, `asmeq-n5.txt`).
 
 **What changed:** `exec/groupsets.rs` (`GroupingSetsNode`) and `exec/setspill.rs`, opened by
 `open_node` for a `Plan::Agg` whose `sets` is `Some`; `AggNode` and `hashspill` are not edited
@@ -15444,20 +15447,30 @@ window, so user instructions only, no cycles; the lane's own reading 4.5-7.6 cor
   hashed sets 140.57 -> 108.13 and 140.33 -> 107.95 (-23.1 / -23.1%), a hashed set and ()
   -23.2 / -23.2%, ROLLUP (MixedAggregate) -30.2 / -30.2%, CUBE -34.4 / -34.5%; plain GROUP BY
   64.12 -> 64.12 (+0.013%; n2 +0.046%). Results equal.
-- *Sorted sets in memory* (the same queries with enable_hashagg off): the first query of a
-  server +0.04% (two sets); alone +0.17 / +0.21% (two sets) and +0.32% (ROLLUP); after 215
-  plain GROUP BY queries +0.12%, after a block of hashed sets +0.12%: +0.1 to +0.3%, not
-  within +0.1%. **In one order it read much more**: after the four hashed blocks of the gate
-  script (two sets, a set and (), ROLLUP, CUBE: 172 queries) the sorted ROLLUP was +0.7 /
-  +1.0% and the sorted two sets after it +2.1 / +4.1% (the base's own is 0.5% cheaper at that
-  place than first); the same order with a profiler attached to every query: +0.15%. So it
-  follows timing, not the query. No memory is left behind (the server's anon level is flat
-  over 1,000 queries on both builds, 32.3 MB), every instruction of the window is in the
-  query's thread (a connection is a thread of its own), and the same binary's profile
-  (`instructions:upp`) in that state against the fresh one has mimalloc's slow paths
-  (`mi_find_page`, `_mi_malloc_generic`, `mi_heap_malloc_zero_aligned_at_generic`,
-  `_mi_page_free_collect`: 0.2 -> 2.1 M instructions a query) and 2 M moved each way between
-  the node's loop, `Value::cmp_total` and `group_key`. The cause isn't found: see Left.
+- *Sorted sets in memory* (the same queries with enable_hashagg off), n3: the first query of
+  a server +0.04%, alone +0.17 / +0.21% (two sets) and +0.32% (ROLLUP), but after the four
+  hashed blocks of the gate script (172 queries) +0.7 / +1.0% (ROLLUP) and +2.1 / +4.1% (two
+  sets), 0.15% with a profiler attached to every query: timing, not the query. No memory was
+  left behind (anon flat over 1,000 queries, 32.3 MB) and every instruction was in the
+  query's thread (a connection is a thread of its own); the same binary's profile
+  (`instructions:upp`) in that state had mimalloc's slow paths (`mi_find_page`,
+  `_mi_malloc_generic`, `mi_heap_malloc_zero_aligned_at_generic`, `_mi_page_free_collect`:
+  0.2 -> 2.1 M instructions a query). **The cause**: a row's normalised key (`group_key`) was
+  a vector made each row and each phase and the one before it freed: an allocation and a
+  free of one block size in turn. mimalloc frees into a page's local list and allocates from
+  its free list; when the block size's page has few free blocks left, every such pair
+  empties the free list and takes the generic path to swap the lists. How full that page is
+  when the loop starts follows what earlier connections' threads left (their pages are
+  abandoned and reclaimed), so it is the order and the timing that decide. `AggNode`'s
+  sorted sets have the same loop (the base read 0.5% less at that place than first: its
+  luck). **The fix** (`cand/a353-3`, n5): a row is compared with the one before it where
+  their grouping values lie (the buffered rows' own; past work_mem two vectors swapped a
+  row); only a normalising collation still makes a key a row. b1 -> n5, two pairs in the gate
+  script's order and alone: sorted two sets 162.74 -> 154.65 and 154.66 (-4.97 / -4.96%),
+  alone 163.4 -> 154.8 / 154.6 (-5.3%); sorted ROLLUP -2.69 / -2.69%, alone -2.88%; the
+  candidate's count no longer moves with the order (154.6-154.8 M, the base's 162.7-163.4).
+  Hashed shapes and plain GROUP BY as n3's (-23.0 to -34.4%; -0.010 / -0.018%). `asmeq.py b1
+  n5`: `open_node` the one function that differs, as before.
 - *TPC-H* SF1, q01 / q13 / q16 / q18, two pairs: q01 -0.001 / -0.001%, q16 -0.020 / -0.009%,
   q18 +0.073 / +0.011%, hashes equal. q13 read +0.22 / +0.47%, but its count moves 0.7%
   within an arm (its parallel workers' split): twelve windows an arm, medians 3.8621 ->
@@ -15480,11 +15493,28 @@ window, so user instructions only, no cycles; the lane's own reading 4.5-7.6 cor
   (agent 340's "where the model departs from nodeAgg wasn't found"). With the context
   counted, the node's one-table case has PostgreSQL's 85 batches and 169 kB.
 
+**The shipped build** (agent 347's rule; pA / pB, each arm trained once on its commit, both
+built from the two profiles merged, staleness 0 of 2,987 hot functions in each).
+`tools/pgo-layout.py diff`: 1 of the 300 hottest functions differs, `AggNode::run` (0.065%
+of the counts): 151,446 -> 147,663 bytes. Why: `agg_state_chunks` has one caller in the base
+(`AggNode::hash_spill`, inlined into `run`); the plain build keeps it out of line anyway
+(2,825 bytes), the profile-guided one inlines it there. The node is its second caller, so pB
+has it out of line (2,549 bytes) and `run` without it; every other helper has the same size
+in both. So on the shipped build `run`'s text is not the base's, by that one inlining. The
+pair (user instructions; foreign load 2.5-3.9 cores): plain GROUP BY 52.66 -> 52.58 M
+(-0.14%); two hashed sets 117.55 -> 82.33 (-30.0%), a hashed set and () -30.1%, ROLLUP
+-37.8%, CUBE -42.5%; TPC-H q01 7.4060 -> 7.4060 G (+0.000%), q16 +0.030%, q18 -0.122%, q13
+medians of six windows an arm +0.083% (3.380-3.423 G within an arm), hashes equal: inside
+the rule's A/A (0.13% a query, q13 0.36%). The sorted shapes read +0.5 / +2.3% there (n3's
+code, the gate script's order: the allocator's lottery above; the fix isn't in pB). A copy
+of `agg_state_chunks` for the node would make `run` the base's on the shipped build too: not
+made (a table of aggregate OIDs twice), since nothing measured moves.
+
 **Dropped:** n2's sort of row numbers in place of the rows (no second type to merge): sorted
 sets in memory +2.3 / +6.1% (an indirection a comparison). Step (b), deleting `AggNode`'s
 grouping-sets code, wasn't tried: it changes `run`'s text, and is a candidate of its own.
 
-**Verification:** `tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS=query_spill`, after
+**Verification** (`cand/a353-2`)**:** `tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS=query_spill`, after
 the last rebase, on `9a03a5f7f` (the code commit `aebca315f` on `23080970a` with this section
 as it stood): Clippy 16 warnings, none new in a changed file; 417 tests in 11 binaries passed,
 again built `--profile verify-checked` (417 passed); regress 51,148 / 51,150, 0 newly
@@ -15494,13 +15524,12 @@ disk was at 14 GB). New query_spill case `grouping_sets_spill`: ten statements, 
 and temp file counts PostgreSQL 18.6's (four sorted past work_mem, four hashed that fit, two
 hashed that spill: those compared sorted).
 
+**Verification** (`cand/a353-3`, the fix)**:** the same quick-check on `ef62dc14e`'s tree (the fix
+on `cand/a353-2`): Clippy 16 warnings, none new in a changed file; 417 tests in 11 binaries
+passed, again built `--profile verify-checked` (417 passed); regress 51,148 / 51,150, 0 newly
+differing; isolation 1,647 / 1,648; pg_dump_tap 14,609 passed.
+
 **Left** (largest first):
-- The sorted query in a server that ran the four hashed blocks (above): timing-dependent,
-  0.15% to 4.1% over five runs of that order, not seen in three other orders. What differs
-  from the base there: hashed sets hold no row (the scan's rows reuse a few blocks where the
-  base buffered 20,000), so a connection's thread leaves the allocator little; the engine's
-  `roll-trim` thread collects once a second. Until it is understood, sorted sets that fit are
-  +0.1 to +0.3% at best and the gate's +0.1% isn't met for them.
 - Spilled hashed sets: the batches' order (the spill starts a few groups from where
   PostgreSQL's does: Memory Usage is 8 kB over or under), 249 batches for 788 at 64 kB with
   two tables.
@@ -15510,6 +15539,10 @@ hashed that spill: those compared sorted).
 - Memory over PostgreSQL's in two cells (a set and () 23 / 10, CUBE 23 / 14): the rows
   buffered before the switch and the sorts hold `Value` rows (agent 342's 24-byte `Value`).
 - EXPLAIN ANALYZE of the sorted phases' sorts (nothing recorded, as in the base).
+- `AggNode`'s own sorted and hashed loops make and free vectors a row the same way (`hk`,
+  `set_key`, `group_key` in `hashed_sets` / `sorted_sets`: dead now) and so does any loop
+  that makes one small vector a row and drops the last: the allocator's slow path there is
+  worth a look wherever a count moves with the order of statements.
 - Step (b), then one spill for both nodes (`setspill` and `hashspill` are two copies), and
   the 8 kB in `hashspill`'s limits: each changes `run` or what it calls, so each needs the
   plain GROUP BY's gate.
