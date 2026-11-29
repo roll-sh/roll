@@ -27371,6 +27371,14 @@ connection taking `shared_lock` (`a connection while a role change commits: Err(
 and with a database that was current once never brought up to date again (the last check: the
 limit reads 3 for 5).
 
+**Gates** (cand/a355 and these commits on `23080970a1`, load 48-66): `tools/quick-check.sh`
+with `QC_CHECKED=1`: clippy 16 warnings, none new in a changed file; 409 tests in 22 binaries,
+and again built `verify-checked`; crash seeds 1-3 x 2 and the two power cut cases; regress
+51,148 / 51,150, 0 newly differing; isolation 1,647 / 1,648; pg_dump_tap 14,609 passed.
+`wire`, `wire_waits` and `disk_full` 20 of 20 each on the quick-check's verify binaries, the
+three at once; the new test 20 of 20 alone. `tools/crash-binary.py` seeds 1-3 and `--power drop`
+seeds 1-3 against that build's roll-engine (verify profile, not dist): ok.
+
 **Left.** `registry` (a mutex) is held through its file's write and two fsyncs by whoever
 changes it (a role change, CREATE / DROP DATABASE), and every connection takes it for its
 database's entry: the same kind of wait, shorter. A published snapshot of the entries would
