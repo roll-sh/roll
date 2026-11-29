@@ -430,13 +430,14 @@ impl Engine {
             loop {
                 let Some(e) = this.upgrade() else { return };
                 // Every node converges the previews it holds; the leader also discovers.
-                let now = tokio::time::Instant::now();
-                let pass = if now >= timer { Pass::Timer } else { Pass::Woken };
-                if pass == Pass::Timer {
-                    timer = now + e.cfg.interval;
-                }
+                let pass = if tokio::time::Instant::now() >= timer { Pass::Timer } else { Pass::Woken };
                 if let Err(err) = e.run(pass).await {
                     warn!(error = %err, "previews: a pass failed");
+                }
+                // The next timer pass an interval after this one ends, however long it took; a
+                // woken pass doesn't put it off.
+                if pass == Pass::Timer {
+                    timer = tokio::time::Instant::now() + e.cfg.interval;
                 }
                 let kicked = async {
                     match nudges.as_mut() {

@@ -669,9 +669,9 @@ pub trait Source: Send + Sync {
     /// A receiver that fires when roll code changed something (a nudge to pass sooner); what
     /// changed is [`Source::repos_changed`]'s to say.
     fn nudges(&self) -> Option<tokio::sync::broadcast::Receiver<()>>;
-    /// The repos the source said changed since this was last asked (roll code's `change`, `work`
-    /// and `push` events): only their projects are discovered until the next sweep. A source
-    /// that can't say which answers `missed`, and every project is.
+    /// The repos the source said changed since this was last asked (roll code's `change` and
+    /// `push` events, and its landings): only their projects are discovered until the next sweep.
+    /// A source that can't say which answers `missed`, and every project is.
     fn repos_changed(&self) -> ReposChanged {
         ReposChanged { repos: Vec::new(), missed: true }
     }
