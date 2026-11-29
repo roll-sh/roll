@@ -4270,9 +4270,9 @@ impl Store {
     /// session: a session is opened once) and its visitors ([`Store::visitors`]).
     pub fn open_visit_session(&self, ticket: &str, session: &str, id: &str, expires_at: i64, now: i64) -> Result<Option<VisitSession>> {
         self.db.write(|c| {
-            let row: Option<(String, String, String, String, i64, String, Option<i64>)> = c
+            let row = c
                 .query_row("SELECT preview_id, project_id, user_id, roll_session, expires_at, handle, session_until FROM visit_tickets WHERE hash = ?", [ticket], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?, r.get::<_, Option<i64>>(6)?))
                 })
                 .optional()?;
             c.execute("DELETE FROM visit_tickets WHERE hash = ? OR expires_at < ?", params![ticket, now])?;
