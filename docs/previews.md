@@ -1403,7 +1403,9 @@ thirty-fourth review found them in the clear.
   - The links roll hands out (`share_url`: the change, the pull request comment, the dashboard,
     `roll preview show`) carry the token as `?roll_access=…`. A request with it gets an
     `HttpOnly`, `SameSite=Lax` cookie for that preview and is redirected to the same URL without
-    the token, so the token doesn't stay in the address bar or in `Referer`.
+    the token, so the token doesn't stay in the address bar or in `Referer`. Followed again by
+    someone who already has the cookie, the link's token (and a share link's) is taken off the
+    URL before the service gets the request, under any access: a service never reads either.
   - Anything else gets a 401 page. It links "through roll": the project's Previews tab with
     `?preview=<id>&go=<service>`. A person signed in to roll is sent on to the service with its
     link, so a reviewer who comes from the pull request's plain URL gets in, and the token is
@@ -1575,14 +1577,17 @@ thirty-fourth review found them in the clear.
       });
       ```
 
-      The key (`rpk_…`, 128 bits) is a keyed hash of the preview's id and its rebuild count
+      The key (`rpk_…`, 128 bits) is a keyed hash of the preview's id, its rebuild count and
+      whether its code is the repo's own (a key a fork's code held opens nothing once the
+      preview is the repo's, nor the other way round)
       under the store's signing key, as its SMTP password and trace token are: nothing is kept,
       it opens that preview's hosts only (another preview's gate derives another), and it's
       compared in constant time. A rebuild (a deploy hook) restarts every service with a new one
       and the old one stops at once; a preview being deleted has none. It reaches a service as
       an environment value by name with the rest (never a command line), is set over any
       variable of that name the repo or the rules chose, is hidden in what the preview shows
-      (logs, errors, the activity), and the header never reaches the service called. A replay's
+      (logs, errors, the activity; after a restart or a move too, when the masks are read from
+      the store again), and the header never reaches the service called. A replay's
       run on a copy gets none.
       **A fork's preview** gets a key only where the project lets a fork's server reach outside
       roll (`egress_forks: "open"`). Under the default (`"roll"`) it gets none and its gate takes
@@ -1614,7 +1619,10 @@ thirty-fourth review found them in the clear.
       the link, there too), or under team access a one-use
       ticket (a minute) for the session's person and roll session, traded for a session of that
       host's own. Nobody was asked for that ticket, so its session's first request asks whether
-      its person still may, then every 5 minutes like any. Then the page's requests
+      its person still may, then every 5 minutes like any. That session ends when the one it was
+      handed on from does (the ticket carries its end), so going from host to host never makes a
+      visit longer than the 12 hours its sign-in gave. A share link handed on is in the activity
+      ("a share link opened it") as one followed at its first host is. Then the page's requests
       to its sibling services get in with `credentials: "include"` (a WebSocket, an image and a
       form's post need nothing), and the services never see the cookies. A cookie on the first
       host (`roll_pass_<preview>`: a hash of the way in and the services, never a token)
@@ -1631,6 +1639,24 @@ thirty-fourth review found them in the clear.
       A request from one of the preview's own pages that comes without the cookie (a `fetch`
       that left `credentials` out) gets a 401 that page's code may read, saying so. A page
       that can't send credentials calls its API through its own server, with the key.
+    - *Requests from another preview's pages.* Every preview is the same site, so a browser
+      sends a host's `SameSite=Lax` cookie with a request that another preview's page makes:
+      another tenant's code, or a fork's. So a request the gate lets in by a cookie (the link's,
+      a share link's, a session's) that names where it comes from (`Origin`: a `fetch`, a form's
+      post, a WebSocket) is let on only from that host itself or another of the preview's own
+      hosts; from anywhere else it gets a 403, with no CORS header, and never reaches the
+      service. A page load names no origin and works as before, as does anything sent with the
+      key, the bypass secret or a webhook's token. `Origin: null` (a form posted under
+      `Referrer-Policy: no-referrer`, which any page may set) is the host's own only when the
+      browser says the request is same-origin (`Sec-Fetch-Site`). A `GET` another preview's
+      page makes without `Origin` (an image, a script tag) still arrives with the cookie, as on
+      any site whose cookies are `Lax`: the page can't read its answer.
+    - *No service worker for a fork's code.* A service worker sees its host's navigations before
+      roll does, with what their URLs carry (the link's token, a share link's, a ticket through
+      `/__roll/pass`). A private preview of code from outside the repo answers a request for a
+      worker's script (`Service-Worker: script`, which a browser always sends and a page can't
+      forge) with a 403, so its code registers none. The repo's own code may: it is the team's,
+      and it holds the preview's key anyway. A public preview has no token to read.
     - A fork's preview never reaches a non-fork one, and no preview another: the key, the
       preflight's origins and the hand-off's hosts are all one preview's own.
     - **Services on roll apps** (`pv-` environments) are behind roll apps' gate, which has none

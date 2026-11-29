@@ -858,6 +858,12 @@ async fn a_previews_logs_and_job_output_hide_its_secrets() {
     e.apps.seed_exit.store(0, Ordering::SeqCst);
     e.engine.store.update(&p.id, |r| r.next_at = 0).unwrap();
     e.engine.pass().await.unwrap();
+    // The key its services call each other with too, on an engine that started none of them (after
+    // a restart or a move): from the store.
+    let key = e.engine.store.service_key(&p.id).unwrap().unwrap();
+    *e.apps.log.lock() = vec![format!("x-roll-preview-key: {key}")];
+    let fresh = roll_previews::Engine::new(e.engine.cfg.clone(), e.engine.store.clone(), e.ws.clone(), e.code.clone(), vec![e.pg.clone(), e.redis.clone(), e.search.clone()], e.apps.clone(), e.secrets.clone(), Box::new(|| true));
+    assert_eq!(fresh.logs(&p.id, None, 10).await.unwrap().1, ["x-roll-preview-key: ***"]);
     *e.apps.log.lock() = vec!["listening on :3000".into(), "charging with sk_test_51Hx9".into()];
     let (_, lines) = e.engine.logs(&p.id, None, 10).await.unwrap();
     assert_eq!(lines, ["listening on :3000", "charging with ***"]);

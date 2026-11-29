@@ -130,7 +130,8 @@ CREATE TABLE IF NOT EXISTS visit_tickets (
     user_id TEXT NOT NULL,
     roll_session TEXT NOT NULL,
     expires_at INTEGER NOT NULL,
-    handle TEXT NOT NULL DEFAULT ''
+    handle TEXT NOT NULL DEFAULT '',
+    session_until INTEGER
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS visit_sessions (
     hash TEXT PRIMARY KEY,
@@ -1149,6 +1150,10 @@ impl Store {
         }
         if !db.has_column("visit_tickets", "handle")? {
             db.add_column("visit_tickets", "handle", "TEXT NOT NULL DEFAULT ''")?;
+        }
+        // The end of the session a ticket was handed on from (none: a dashboard's ticket).
+        if !db.has_column("visit_tickets", "session_until")? {
+            db.add_column("visit_tickets", "session_until", "INTEGER")?;
         }
         if !db.has_column("shares", "opened_day")? {
             db.add_column("shares", "opened_day", "INTEGER")?;
@@ -2950,8 +2955,9 @@ impl Store {
 
     /// The key a preview's own services call each other with through its gate
     /// (`ROLL_PREVIEW_KEY`, sent as `x-roll-preview-key`), derived as its SMTP password is from its
-    /// id and how often it was rebuilt: nothing kept, another preview's never opens this one, and
-    /// a rebuild's services start with a new one while the old one stops at once. None for a
+    /// id, how often it was rebuilt and whether its code is the repo's own: nothing kept, another
+    /// preview's never opens this one, and a rebuild's services start with a new one while the
+    /// old one stops at once. None for a
     /// preview being deleted, and for a fork's whose server reaches nothing outside roll
     /// (`egress_forks`): whoever wrote that code could carry the key out in a page a reviewer's
     /// browser leaves with, and then talk to their own code from outside, around the egress rule.
@@ -2969,6 +2975,9 @@ impl Store {
         m.update(id.as_bytes());
         m.update(b":");
         m.update(self.rebuilds(id)?.to_string().as_bytes());
+        // Whose code holds it: one a fork's code had opens nothing once the preview is the
+        // repo's own (nor the other way round).
+        m.update(if r.trusted { b":repo" } else { b":fork" });
         Ok(Some(format!("rpk_{}", hex::encode(&m.finalize().into_bytes()[..16]))))
     }
 
@@ -4237,15 +4246,17 @@ impl Store {
     /// A one-use ticket for `user` (`handle`, signed in as roll session `roll_session`) into
     /// preview `id`, kept by its SHA-256. `false`, and nothing kept, unless the project has team
     /// access: read in the same write, so a change of access (which deletes tickets) can't miss it.
+    /// `session_until`: when the session it was handed on from ends (another of the preview's
+    /// hosts'), which the session it opens never outlasts; none for a ticket roll's dashboard gave.
     #[allow(clippy::too_many_arguments)]
-    pub fn put_visit_ticket(&self, hash: &str, id: &str, project: &str, user: &str, handle: &str, roll_session: &str, expires_at: i64) -> Result<bool> {
+    pub fn put_visit_ticket(&self, hash: &str, id: &str, project: &str, user: &str, handle: &str, roll_session: &str, expires_at: i64, session_until: Option<i64>) -> Result<bool> {
         self.db.write(|c| {
             if !team_access(c, project)? {
                 return Ok(false);
             }
             c.execute(
-                "INSERT INTO visit_tickets (hash, preview_id, project_id, user_id, handle, roll_session, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                params![hash, id, project, user, handle, roll_session, expires_at],
+                "INSERT INTO visit_tickets (hash, preview_id, project_id, user_id, handle, roll_session, expires_at, session_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                params![hash, id, project, user, handle, roll_session, expires_at, session_until],
             )?;
             Ok::<_, Error>(true)
         })
@@ -4253,18 +4264,20 @@ impl Store {
 
     /// A ticket used: it goes either way (and every expired one with it), and if it was this
     /// preview's, still good, and its project still has team access, a session (`session`, by
-    /// its SHA-256, until `expires_at`) takes its place in the same write. The session's
+    /// its SHA-256, until `expires_at`, or the end of the session its ticket was handed on from
+    /// if that comes first) takes its place in the same write. The session's
     /// person, roll session and project. Who it is goes in the preview's activity (once per
     /// session: a session is opened once) and its visitors ([`Store::visitors`]).
     pub fn open_visit_session(&self, ticket: &str, session: &str, id: &str, expires_at: i64, now: i64) -> Result<Option<VisitSession>> {
         self.db.write(|c| {
-            let row: Option<(String, String, String, String, i64, String)> = c
-                .query_row("SELECT preview_id, project_id, user_id, roll_session, expires_at, handle FROM visit_tickets WHERE hash = ?", [ticket], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            let row: Option<(String, String, String, String, i64, String, Option<i64>)> = c
+                .query_row("SELECT preview_id, project_id, user_id, roll_session, expires_at, handle, session_until FROM visit_tickets WHERE hash = ?", [ticket], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
                 })
                 .optional()?;
             c.execute("DELETE FROM visit_tickets WHERE hash = ? OR expires_at < ?", params![ticket, now])?;
-            let Some((_, project, user, roll_session, _, handle)) = row.filter(|(p, _, _, _, exp, _)| p == id && *exp >= now) else { return Ok(None) };
+            let Some((_, project, user, roll_session, _, handle, session_until)) = row.filter(|(p, _, _, _, exp, _, _)| p == id && *exp >= now) else { return Ok(None) };
+            let expires_at = session_until.map_or(expires_at, |until| until.min(expires_at));
             if !team_access(c, &project)? {
                 return Ok(None);
             }

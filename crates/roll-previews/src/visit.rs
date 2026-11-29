@@ -170,7 +170,7 @@ impl Engine {
         }
         let ticket = format!("rlv_{}", crate::store::new_token());
         let until = self.store.now_ms()? + TICKET_MS;
-        if !self.store.put_visit_ticket(&crate::store::bypass_hash(&ticket), id, &row.project_id, user, handle, session, until)? {
+        if !self.store.put_visit_ticket(&crate::store::bypass_hash(&ticket), id, &row.project_id, user, handle, session, until, None)? {
             return Err(Error::BadRequest("this preview's project doesn't let people in by signing in (access: team)".into()));
         }
         let mut path = url.path().to_string();
