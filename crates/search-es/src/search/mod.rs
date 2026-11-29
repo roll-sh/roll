@@ -499,18 +499,32 @@ pub fn alias_reach(
         if raw.starts_with('-') {
             continue;
         }
-        let base = resolve::authorization_name(raw, now_ms).map(|(b, _)| b).unwrap_or_else(|_| raw.clone());
+        // The selector stays: `logs::failures` reaches the failure indices of `logs` only, never
+        // its data indices (nor anything through an index alias).
+        let (base, failures) = match resolve::authorization_name(raw, now_ms) {
+            Ok((b, resolve::Selector::Failures)) => (b, true),
+            Ok((b, _)) => (b, false),
+            Err(_) => (raw.clone(), false),
+        };
         let e = &base;
-        if readable && (e == n || (resolve::is_wildcard(e) && crate::xcontent::filter::glob_match(e, n)) || st.metadata.data_streams.get(e.as_str()).is_some_and(|d| d.indices.iter().any(|i| i == n))) {
+        let names = |x: &str| x == e.as_str() || (resolve::is_wildcard(e) && crate::xcontent::filter::glob_match(e, x));
+        // What a data stream's part this expression reads holds `n`.
+        let part_holds = |d: &crate::meta::data_streams::DataStream| if failures { d.failure_indices.iter().any(|i| i == n) } else { d.indices.iter().any(|i| i == n) };
+        let reached = if failures {
+            st.metadata.data_streams.values().any(|d| names(&d.name) && part_holds(d))
+        } else {
+            e == n || (resolve::is_wildcard(e) && crate::xcontent::filter::glob_match(e, n)) || st.metadata.data_streams.get(e.as_str()).is_some_and(|d| part_holds(d))
+        };
+        if readable && reached {
             direct = true;
         }
         // Data stream aliases filter per data stream.
         for (a, dsa) in &st.metadata.data_stream_aliases {
-            if !(a == e || (resolve::is_wildcard(e) && crate::xcontent::filter::glob_match(e, a))) {
+            if !names(a) {
                 continue;
             }
             for ds in &dsa.data_streams {
-                if !st.metadata.data_streams.get(ds).is_some_and(|d| d.contains(n)) {
+                if !st.metadata.data_streams.get(ds).is_some_and(|d| part_holds(d)) {
                     continue;
                 }
                 via_alias = true;
@@ -520,8 +534,9 @@ pub fn alias_reach(
                 }
             }
         }
-        for (a, members) in aliases.iter() {
-            if !(*a == e.as_str() || (resolve::is_wildcard(e) && crate::xcontent::filter::glob_match(e, a))) {
+        // An index alias reaches no failure store.
+        for (a, members) in aliases.iter().filter(|_| !failures) {
+            if !names(a) {
                 continue;
             }
             if let Some((_, am)) = members.iter().find(|(i, _)| i.name == n) {

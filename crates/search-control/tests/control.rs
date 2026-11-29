@@ -7804,7 +7804,12 @@ async fn esql_reads_only_the_indices_the_grant_reaches() {
         (Method::PUT, "/shared", json!({"mappings": {"properties": {"tenant": {"type": "keyword"}, "secret": {"type": "keyword"}}}})),
         (Method::PUT, "/shared/_doc/1?refresh=true", json!({"tenant": "a"})),
         (Method::PUT, "/shared/_doc/2?refresh=true", json!({"tenant": "b", "secret": "s-of-b"})),
-        (Method::POST, "/_aliases", json!({"actions": [{"add": {"index": "shared", "alias": "pub-a", "filter": {"term": {"tenant": "a"}}}}]})),
+        // `pub-all` (unfiltered) and `sh-a` are aliases the grant doesn't reach.
+        (Method::POST, "/_aliases", json!({"actions": [
+            {"add": {"index": "shared", "alias": "pub-a", "filter": {"term": {"tenant": "a"}}}},
+            {"add": {"index": "shared", "alias": "pub-all"}},
+            {"add": {"index": "shared", "alias": "sh-a", "filter": {"term": {"tenant": "a"}}}},
+        ]})),
         (Method::PUT, "/tenant-a-2/_doc/1?refresh=true", json!({"t": "x", "label": "lab-a"})),
         (Method::PUT, "/_enrich/policy/pa", json!({"match": {"indices": "tenant-a-2", "match_field": "t", "enrich_fields": ["label"]}})),
         (Method::POST, "/_enrich/policy/pa/_execute", Value::Null),
@@ -7823,15 +7828,34 @@ async fn esql_reads_only_the_indices_the_grant_reaches() {
         (r.status().as_u16(), r.text().await.unwrap())
     };
     assert!(s == 200 && v.contains("\"a\"") && !v.contains("s-of-b") && !v.contains("\"b\""), "{s} {v}");
-    // A wildcard beside the alias, or the alias with a selector, still reads only its rows.
+    // A wildcard beside the alias (which matches `shared` itself and the unfiltered `pub-all`), or
+    // the alias with a selector, reads the alias's rows and no others.
     for query in ["FROM pub-a, * | KEEP tenant", "FROM pub-a, sh* | KEEP tenant", "FROM \"pub-a::data\" | KEEP tenant"] {
         let r = e.http.post(format!("{}/v1/search/clusters/esql/esql", e.api)).header("x-test-grant", alias_rules.clone()).header("x-test-index-scope", "pub-a").json(&json!({"query": query})).send().await.unwrap();
         let (s, v) = (r.status().as_u16(), r.text().await.unwrap());
-        assert!(!v.contains("\"b\""), "{query}: {s} {v}");
+        let v: Value = serde_json::from_str(&v).unwrap_or(Value::String(v));
+        assert_eq!((s, &v["values"]), (200, &json!([["a"]])), "{query}: {v}");
     }
-    let r = e.http.post(format!("{}/v1/search/clusters/esql/indices/pub-a::data/search", e.api)).header("x-test-grant", alias_rules.clone()).json(&json!({"query": {"match_all": {}}})).send().await.unwrap();
-    let (s, v) = (r.status().as_u16(), r.text().await.unwrap());
-    assert!(!v.contains("s-of-b") && !v.contains("\"b\""), "a search through the alias with a selector: {s} {v}");
+    // SQL reads as its client too: the owner's wildcard over `shared` and its filtered `sh-a`
+    // counts every row.
+    let (s, v) = e.es(&owner, &pw, Method::POST, "/_sql?format=json", Some(json!({"query": "SELECT COUNT(*) FROM \"sh*\""}))).await;
+    assert_eq!((s, &v["rows"]), (200, &json!([[2]])), "{v}");
+    // A data stream's failure store reaches only its failure indices: `logsx::failures` beside a
+    // filtered alias over `logsx` doesn't read the data the alias filters out.
+    for (m, path, body) in [
+        (Method::PUT, "/_index_template/logsx", json!({"index_patterns": ["logsx*"], "data_stream": {}, "template": {"data_stream_options": {"failure_store": {"enabled": true}}}})),
+        (Method::POST, "/logsx/_doc?refresh=true", json!({"@timestamp": "2026-01-01T00:00:00Z", "tenant": "a"})),
+        (Method::POST, "/logsx/_doc?refresh=true", json!({"@timestamp": "2026-01-01T00:00:00Z", "tenant": "b"})),
+        (Method::POST, "/_aliases", json!({"actions": [{"add": {"index": "logsx", "alias": "logsx-a", "filter": {"term": {"tenant": "a"}}}}]})),
+        (Method::PUT, "/_security/role/fsr", json!({"indices": [{"names": ["logsx-a"], "privileges": ["read"]}, {"names": ["logsx"], "privileges": ["read_failure_store"]}]})),
+        (Method::PUT, "/_security/user/fs", json!({"password": "fs-pass-1", "roles": ["fsr"]})),
+    ] {
+        let (s, v) = e.es(&owner, &pw, m.clone(), path, Some(body)).await;
+        assert!(s < 300, "{m} {path}: {s} {v}");
+    }
+    let (s, v) = e.es("fs@esql", "fs-pass-1", Method::GET, "/logsx-a,logsx::failures/_search", None).await;
+    assert_eq!((s, &v["hits"]["total"]["value"]), (200, &json!(1)), "{v}");
+    assert_eq!(v["hits"]["hits"][0]["_source"]["tenant"], "a", "{v}");
     for (index, query) in [("pub-a,-zz", "FROM shared METADATA _source"), ("pub-a", "FROM shared"), ("pub-a,-zz", "FROM pub-a METADATA _source")] {
         let r = e.http.post(format!("{}/v1/search/clusters/esql/indices/{index}/esql", e.api)).header("x-test-grant", alias_rules.clone()).json(&json!({"query": query})).send().await.unwrap();
         let (s, v) = (r.status().as_u16(), r.text().await.unwrap());

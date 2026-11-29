@@ -1948,7 +1948,7 @@ pub const DATA: &[&str] = &[
     "previews_connect", "previews_env", "previews_errors", "previews_fetch", "previews_get_trace", "previews_list_mail", "previews_logs", "previews_note_crop", "previews_read_mail", "previews_screenshot",
     "previews_tables", "previews_try_screenshot",
     "queues_peek",
-    "search_analytics", "search_explain", "search_get_document", "search_query", "search_suggestions", "search_test_query_ruleset",
+    "search_analytics", "search_esql", "search_esql_index", "search_explain", "search_get_document", "search_query", "search_suggestions", "search_test_query_ruleset",
     "secrets_get_values", "secrets_reveal", "secrets_scan", "secrets_totp", "secrets_version_value",
     "storage_read_object",
     "streams_read",
@@ -2760,7 +2760,7 @@ mod tests {
     fn a_metadata_connection_keeps_data_out() {
         const DATA_WORDS: &[&str] = &[
             "query", "read", "peek", "logs", "fetch", "mail", "tables", "value", "reveal", "document", "submission", "analytics", "message", "events", "event",
-            "screenshot", "crop", "totp", "scan", "source", "output", "run", "trace", "dead_letter", "suggestion", "visitor", "error", "explain", "sample",
+            "screenshot", "crop", "totp", "scan", "source", "output", "run", "trace", "dead_letter", "suggestion", "visitor", "error", "explain", "sample", "esql",
         ];
         const METADATA: &[(&str, &str)] = &[
             ("apps_list_cron_runs", "runs' times and states"),

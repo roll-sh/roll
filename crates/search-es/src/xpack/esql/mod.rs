@@ -299,6 +299,9 @@ fn body_time_zone(ctx: &Ctx, m: &Map) -> EsResult<Option<String>> {
 tokio::task_local! {
     /// Whom the running ES|QL query reads as ([`enrich_allowed`]).
     static CALLER: crate::xpack::security::Principal;
+    /// The caller's index permissions, built once per query ([`caller_reads`]); `None` for a
+    /// superuser, who reads every index.
+    static READS: Option<std::sync::Arc<crate::xpack::security::Effective>>;
 }
 
 /// Whether the running query's caller may use `ENRICH` policy `name`, checked where its table is
@@ -334,11 +337,19 @@ pub(super) fn enrich_allowed(cluster: &crate::Cluster, name: &str, table: Option
     }
 }
 
+/// Runs `f` (an [`exec::execute`]) as principal `p`: what [`enrich_allowed`], [`check_sources`] and
+/// [`caller_reads`] check against. The only way in for a caller outside this module (SQL).
+pub(crate) async fn as_caller<F: std::future::Future>(cluster: &crate::Cluster, p: crate::xpack::security::Principal, f: F) -> F::Output {
+    use crate::xpack::security::{effective, file_roles};
+    let reads = (!p.is_superuser()).then(|| std::sync::Arc::new(effective(&file_roles(cluster), &cluster.state(), &p)));
+    READS.scope(reads, CALLER.scope(p, f)).await
+}
+
 /// Whether the running query's caller may read index `index` by its own name (not only through
 /// an alias): what reading its shards directly, or reaching it by a raw wildcard, needs. No
 /// caller set (outside a query): no.
-pub(super) fn caller_reads(cluster: &crate::Cluster, index: &str) -> bool {
-    CALLER.try_with(|p| crate::xpack::security::allows_indices_of(cluster, p, "indices:data/read/esql", &[index.to_string()])).unwrap_or(false)
+pub(super) fn caller_reads(index: &str) -> bool {
+    READS.try_with(|r| r.as_ref().is_none_or(|e| e.allows_index("indices:data/read/esql", index))).unwrap_or(false)
 }
 
 /// The checks on a query's sources once its views are spliced in ([`exec`]'s `expand_views`):
@@ -455,7 +466,7 @@ async fn run_query(ctx: &Ctx<'_>, req: &Request, mem: &memory::Memory) -> EsResu
     // Its `ENRICH` policies are loaded as it runs (views spliced in first): each is checked
     // there as this caller ([`enrich_allowed`]).
     let caller = crate::xpack::security::principal(ctx).clone();
-    let result = CALLER.scope(caller, exec::execute(ctx.cluster, q, req.filter.clone(), &mut w, mem)).await;
+    let result = as_caller(ctx.cluster, caller, exec::execute(ctx.cluster, q, req.filter.clone(), &mut w, mem)).await;
     telemetry.record(kibana, Some(&used), result.is_err(), started.elapsed().as_millis() as i64);
     // Warnings recorded before a failure (the implicit limit's, added while analyzing) go out
     // with the error, as Elasticsearch's do.
