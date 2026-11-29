@@ -2,6 +2,7 @@ import { HorizonMark } from "@roll/brand";
 import { useLocation, useRouter, type ErrorComponentProps } from "@tanstack/react-router";
 import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { useMarkState, useMarkStateValue } from "./mark-state";
+import { PublicShell } from "./repo/public-header";
 import { isStaleChunkError } from "@/lib/stale-build";
 
 /**
@@ -46,13 +47,19 @@ export function ContentBoundary({ children }: { children: ReactNode }) {
 }
 
 /**
- * Inside the dashboard's frame on a dashboard path, else on its own: `children` is what goes in
- * the content area. If even the frame's code won't load (the deploy case), the page stands alone.
+ * Inside the dashboard's frame on a dashboard path, under the public header elsewhere (as a repo's
+ * 404 is): `children` is what goes in the content area. If even the dashboard frame's code won't
+ * load (the deploy case), the page stands alone.
  */
 export function InFrame({ crumb, children }: { crumb: string; children: ReactNode }) {
   const dashboard = useLocation({ select: (l) => l.pathname === "/dashboard" || l.pathname.startsWith("/dashboard/") });
   const alone = <div className="flex min-h-svh flex-1 items-center justify-center bg-bg px-4 py-16">{children}</div>;
-  if (!dashboard) return alone;
+  if (!dashboard)
+    return (
+      <PublicShell>
+        <main className="mx-auto flex w-full max-w-6xl flex-1 justify-center px-4 py-12">{children}</main>
+      </PublicShell>
+    );
   return (
     <Catch fallback={() => alone}>
       <Suspense fallback={null}>

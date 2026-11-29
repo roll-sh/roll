@@ -168,6 +168,8 @@ asks for them.
     page under it stays. Before, the failure reached the route's error page. The sealing crypto
     (`agents-seal.ts`) loads on demand too, but it fails as a rejected promise that its callers
     already show as an error, so it needs nothing more.
+  - Off `/dashboard` (a repo, a share, sign-in), the error page sits under the public header and
+    above its footer, as those pages' 404 does.
   - A dashboard path that leads nowhere says "Nothing rolls here" in the frame too, with Home.
     Public pages keep their 404.
   - The deploy case: TanStack Router already reloads once when a route's code is missing, but its
@@ -287,11 +289,11 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Public pages' error in their own frame.** Off `/dashboard`, `RouteError` stands alone on the
-   base. A repo page should keep the public header (`PublicShell`, already in the entry through
-   `NotFound`), as its 404 does.
-2. **Errors that reach someone.** The page's Copy is the only report today. A client error log
+1. **Errors that reach someone.** The page's Copy is the only report today. A client error log
    needs a rolld route and an access catalogue row, so it needs another thread.
+2. **The error page's crumb names the page.** It says "Error" where the page would have said
+   "Code" or the project's name; the route's own crumb (its `staticData` or title) would say where
+   you are.
 
 Looked at and fixed at tablet width (820 px and 1024 px, every page): the project's header cut off
 Add and the gear. The six project tabs and the header's buttons only fit side by side from 1280
