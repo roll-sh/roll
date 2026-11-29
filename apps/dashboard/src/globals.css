@@ -808,6 +808,14 @@ body {
   animation: busy-border 1.6s ease-in-out infinite;
 }
 
+/* Reduced motion: the border holds at its peak, so a busy card still reads as busy. */
+@media (prefers-reduced-motion: reduce) {
+  [data-card]:not([data-selected]) [data-drag][data-tone="busy"]::after {
+    animation: none;
+    opacity: 1;
+  }
+}
+
 /* A card well off screen (the engine's `data-off`) drops its animations: nothing out of sight repaints,
    and a paused animation still keeps its element a composited layer. They start again as it comes back.
    Named rather than `*`: a `*` made each card that crossed the line restyle all of itself (a fit after
