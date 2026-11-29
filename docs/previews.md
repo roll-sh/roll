@@ -1648,9 +1648,13 @@ thirty-fourth review found them in the clear.
       service. A page load names no origin and works as before, as does anything sent with the
       key, the bypass secret or a webhook's token. `Origin: null` (a form posted under
       `Referrer-Policy: no-referrer`, which any page may set) is the host's own only when the
-      browser says the request is same-origin (`Sec-Fetch-Site`). A `GET` another preview's
-      page makes without `Origin` (an image, a script tag) still arrives with the cookie, as on
-      any site whose cookies are `Lax`: the page can't read its answer.
+      browser says the request is same-origin (`Sec-Fetch-Site`). Not covered: a `GET` another
+      preview's page makes without `Origin` (an image, a `<script src>`) still arrives with the
+      cookie, because the two hosts are one site. That page can't read the answer, but an answer
+      that is itself a script (JSONP) runs in it. Telling such a request from the preview's own
+      page's needs `Referer`, which an app's `Referrer-Policy` may leave out, so roll doesn't
+      guess; a service that answers `GET`s with scripts holding a visitor's data should check
+      `Sec-Fetch-Site` itself, as it would behind any shared parent domain.
     - *No service worker for a fork's code.* A service worker sees its host's navigations before
       roll does, with what their URLs carry (the link's token, a share link's, a ticket through
       `/__roll/pass`). A private preview of code from outside the repo answers a request for a
