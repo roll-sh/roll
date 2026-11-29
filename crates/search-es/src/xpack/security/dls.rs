@@ -498,6 +498,12 @@ impl ReadSecurity {
         crate::query::parse_stored(&q).map(Some)
     }
 
+    /// Whether some documents of `index` are hidden from `action`, by a role query or an alias
+    /// bound ([`ReadSecurity::documents`] without building the query).
+    pub fn hides_documents(&self, action: &str, index: &str) -> bool {
+        self.role_queries(action, index) || self.alias_bounds(action, index)
+    }
+
     /// Whether a role query restricts the documents `action` reads of `index`: document level
     /// security itself, not an alias bound ([`ReadSecurity::alias_bounds`]).
     pub fn role_queries(&self, action: &str, index: &str) -> bool {

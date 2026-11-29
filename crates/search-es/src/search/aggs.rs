@@ -835,6 +835,10 @@ impl FieldLookup for Lookup<'_> {
         Some(search_aggs::field::JoinRelation { join_field, parent_filter: term(&parent), child_filter: term(&child) })
     }
 
+    fn filtered(&self) -> bool {
+        self.filter.alias.is_some() || self.filter.security.is_some()
+    }
+
     fn visible(&self) -> Option<QueryRef> {
         let q = self.filter.security.as_ref()?;
         let ctx = QueryCtx::new(self.cluster, self.st, &self.idx, &self.table, &self.searcher, self.now, crate::search::query::Reader::of(self.security.clone())).in_remote(self.remote.clone());

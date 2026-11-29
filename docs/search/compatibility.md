@@ -1383,8 +1383,11 @@ Checked against Elasticsearch 9.5.5 (captures in
   9.5.5 in four places, each checked against it:
   - **Indexed fields only.** A role query reads no runtime field, where Elasticsearch's reads the
     mapping's: there a runtime field mapped over the field a role query reads decides what the
-    reader sees. On roll it reads the indexed field, and a field that is only a runtime field is
-    unmapped in a role query (it matches nothing).
+    reader sees. On roll it reads the indexed field. A role query, or the filter of an alias
+    that bounds the reader, that names a field which is only a runtime field doesn't build: the
+    reader's requests on the index fail (400) and it reads nothing there, whatever the clause
+    (a negated clause on a field taken for unmapped would show every document). A field no
+    mapping has is unmapped, as on Elasticsearch.
   - **Term vectors' statistics.** `term_statistics`, `field_statistics` and `filter` are refused
     (400) for a reader some documents are hidden from, and `field_statistics` is off by default
     for it. Elasticsearch answers the shard's numbers, which say how many hidden documents hold
@@ -1398,8 +1401,13 @@ Checked against Elasticsearch 9.5.5 (captures in
   `has_parent`, their inner hits and the `children` and `parent` aggregations don't reach a
   hidden parent or child; a role granting gets alone restricts gets by its query and fields; and
   a role's query or field security granted on a data stream alias applies to the data stream's
-  backing indices. Scores, `explain` and `significant_terms`' background counts use the shard's
-  statistics, as on Elasticsearch.
+  backing indices. An `index_filter` is decided over what the reader sees: a point in time
+  counts it there, and field caps and `_terms_enum` never leave out an index some documents of
+  are hidden from the reader (Elasticsearch's can-match reads no terms; roll's rewrite would).
+  `_cat/count` counts as a search, so an alias's filter and document level security apply to it
+  (it summed the shards' documents before). `significant_terms`' background stays inside an
+  alias's filter and the reader's restriction. Scores and `explain` use the shard's statistics,
+  as on Elasticsearch.
 - The shard request cache charges each entry what it holds (its aggregations and key) until it
   goes, and the cluster's entries together hold at most `indices.requests.cache.size` (1% of the
   node's budget), the least recently used going first. Searches on a point in time don't use

@@ -359,6 +359,14 @@ pub trait FieldLookup: Send + Sync {
         self.root_filter()
     }
 
+    /// Whether something besides the request filters the search: the filter of an alias the
+    /// index was reached through, or the reader's document restriction (both are in
+    /// [`global_query`](Self::global_query)). `significant_terms` then counts its background
+    /// inside them, as Elasticsearch's `SignificanceLookup` refilters it.
+    fn filtered(&self) -> bool {
+        false
+    }
+
     /// The documents the search's reader may see, when something hides some from it (document
     /// level security; `None`: it sees every document). What reads past the matched documents
     /// keeps to them: `min_doc_count: 0`'s buckets of terms no match holds come from visible

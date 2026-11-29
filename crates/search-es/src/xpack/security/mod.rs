@@ -2066,20 +2066,21 @@ fn lookup_walk(v: &Value, parent: Option<&str>, out: &mut Vec<(&'static str, Str
     const SEARCH: &str = "indices:data/read/search";
     match v {
         Value::Obj(m) => {
-            let s = |k: &str| m.get(k).and_then(Value::as_str);
+            // A name as the readers take it: any scalar (`"index": 123` is the index `123`).
+            let s = |k: &str| m.get(k).filter(|v| !matches!(v, Value::Obj(_) | Value::Arr(_) | Value::Null)).map(Value::to_es_string);
             if parent == Some("indexed_shape") {
-                out.push((GET, s("index").unwrap_or("shapes").to_string()));
+                out.push((GET, s("index").unwrap_or_else(|| "shapes".to_string())));
             } else if let Some(i) = s("index") {
                 let lookup = m.contains_key("path") && (m.contains_key("id") || m.contains_key("query"));
                 if lookup || parent == Some("percolate") {
-                    out.push((GET, i.to_string()));
+                    out.push((GET, i));
                 }
             }
             if matches!(parent, Some("like" | "unlike")) && let Some(i) = s("_index") {
-                out.push((crate::search::LOOKUP_TERM_VECTORS, i.to_string()));
+                out.push((crate::search::LOOKUP_TERM_VECTORS, i));
             }
-            if s("type") == Some("lookup") && let Some(i) = s("target_index") {
-                out.push((SEARCH, i.to_string()));
+            if s("type").as_deref() == Some("lookup") && let Some(i) = s("target_index") {
+                out.push((SEARCH, i));
             }
             for (k, c) in m {
                 if !matches!(k.as_str(), "document" | "documents" | "params") {

@@ -767,15 +767,18 @@ pub fn templates(ctx: &Ctx) -> EsResult<Reply> {
 }
 
 pub fn count(ctx: &Ctx) -> EsResult<Reply> {
-    let names = index_options(ctx, IndicesOptions::STRICT_EXPAND_OPEN_FORBID_CLOSED)?;
+    // `RestCountAction` (cat) runs a `match_all` search: the filter of an alias the index was
+    // reached through and the caller's document level security both apply.
+    let req = crate::search::parse_request(ctx, None, None)?;
     let st = ctx.state();
+    let source = crate::search_source::SearchSource::default();
     let mut total = 0i64;
-    for n in &names {
-        if let Some(idx) = st.metadata.indices.get(n) {
-            for shard in 0..idx.number_of_shards() {
-                total += shard_docs(ctx, &st, idx, shard).0;
-            }
-        }
+    for t in crate::search::shard_targets(ctx.cluster, &st, &req)? {
+        let searcher = t.searcher()?;
+        let table = t.table();
+        let qctx = crate::search::query::QueryCtx::new(ctx.cluster, &st, &t.idx, &table, &searcher, ctx.now_ms, t.reader()).in_remote(t.remote());
+        let q = crate::search::shard_query(&qctx, &t, &source).map_err(|e| crate::search::query::shard_exception(&t.idx, e))?;
+        total += searcher.count(&q).map_err(crate::engine::convert::index_error)? as i64;
     }
     let mut t = table(ctx, columns!(ctx, COUNT));
     let now = ctx.now_ms;

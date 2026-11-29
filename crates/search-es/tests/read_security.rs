@@ -29,6 +29,20 @@ async fn call_scoped(c: &Cluster, method: &str, uri: &str, body: &str, scope: &s
     (r.status, parse(&r.body).ok().flatten().unwrap_or(Value::Null))
 }
 
+/// What the readers under a negated clause on `hidden` get of `shared`: `neg` by a role query,
+/// `nega` and the per-index route through alias `neg-a`, each a search and a get of `b`.
+async fn negated(c: &Cluster) -> Vec<(&'static str, (u16, Value))> {
+    let all = r#"{"query":{"match_all":{}}}"#;
+    vec![
+        ("a role query, search", call(c, "POST", "/shared/_search", all, Some("neg")).await),
+        ("a role query, get", call(c, "GET", "/shared/_doc/b", "", Some("neg")).await),
+        ("the role, search", call(c, "POST", "/neg-a/_search", all, Some("nega")).await),
+        ("the role, get", call(c, "GET", "/neg-a/_doc/b", "", Some("nega")).await),
+        ("the per-index route, search", call_scoped(c, "POST", "/neg-a/_search", all, "neg-a").await),
+        ("the per-index route, get", call_scoped(c, "GET", "/neg-a/_doc/b", "", "neg-a").await),
+    ]
+}
+
 /// Index `p`: `1` is red (visible), `2` blue (hidden); `secret` is hidden on both. User `r` reads
 /// `p` and `others` under that role.
 async fn cluster(others: &str) -> Cluster {
@@ -154,9 +168,10 @@ fn global_count(v: &Value) -> Option<i64> {
 /// a reader that reaches the index only through the alias (a role naming the alias, roll's
 /// per-index routes): nothing reads a document outside the filter, by id, by suggestion, by a
 /// query's lookup, across a join, in a term another tenant's documents hold (a profile, a
-/// rewrite, a zero-count bucket, a term's statistics) or behind a runtime field, the request's
-/// or the mapping's; and the index itself isn't changed through the alias. Where a role query
-/// has the same hole it is closed the same way.
+/// rewrite, a zero-count bucket, a term's statistics), in what an `index_filter` skips, in a
+/// count, or behind a runtime field, the request's or the mapping's; and the index itself isn't
+/// changed through the alias. Where a role query has the same hole it is closed the same way.
+/// A restriction that names a field which is only a runtime field hides every document.
 #[tokio::test]
 async fn request_runtime_fields_never_widen_read_security() {
     let c = cluster(r#""none""#).await;
@@ -223,7 +238,7 @@ async fn request_runtime_fields_never_widen_read_security() {
         (
             "POST",
             "/_aliases",
-            r#"{"actions":[{"add":{"index":"shared","alias":"pub-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"shared","alias":"all-a"}},{"add":{"index":"fam","alias":"fam-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"dsx-one","alias":"dsx-a","filter":{"term":{"tenant":"a"}}}}]}"#,
+            r#"{"actions":[{"add":{"index":"shared","alias":"pub-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"shared","alias":"all-a"}},{"add":{"index":"fam","alias":"fam-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"dsx-one","alias":"dsx-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"shared","alias":"neg-a","filter":{"bool":{"must_not":{"term":{"hidden":"yes"}}}}}}]}"#,
         ),
         ("PUT", "/_security/role/pub", r#"{"indices":[{"names":["pub-a","fam-a","dsx-a"],"privileges":["read","indices:admin/validate/query"]}]}"#),
         ("PUT", "/_security/role/puball", r#"{"indices":[{"names":["pub-a","all-a"],"privileges":["read"]}]}"#),
@@ -231,12 +246,17 @@ async fn request_runtime_fields_never_widen_read_security() {
         ("PUT", "/_security/role/getonly", r#"{"indices":[{"names":["pub-a"],"privileges":["indices:data/read/get"]}]}"#),
         ("PUT", "/_security/role/getname", r#"{"indices":[{"names":["pub-a"],"privileges":["read"]},{"names":["shared"],"privileges":["indices:data/read/get"]}]}"#),
         ("PUT", "/_security/role/dls", r#"{"indices":[{"names":["shared","fam"],"privileges":["read","indices:admin/validate/query"],"query":{"term":{"tenant":"a"}}}]}"#),
+        // `mgr` holds the index by its name (and the alias); `neg` and `nega` read under a
+        // negated clause on `hidden`, a field no mapping has yet.
+        ("PUT", "/_security/role/mgr", r#"{"indices":[{"names":["shared","pub-a"],"privileges":["manage"]}]}"#),
+        ("PUT", "/_security/role/neg", r#"{"indices":[{"names":["shared"],"privileges":["read"],"query":{"bool":{"must_not":{"term":{"hidden":"yes"}}}}}]}"#),
+        ("PUT", "/_security/role/nega", r#"{"indices":[{"names":["neg-a"],"privileges":["read"]}]}"#),
     ];
     for (m, u, b) in setup {
         let (s, v) = call(&c, m, u, b, None).await;
         assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
     }
-    for user in ["pub", "puball", "pubw", "getonly", "getname", "dls"] {
+    for user in ["pub", "puball", "pubw", "getonly", "getname", "dls", "mgr", "neg", "nega"] {
         let body = format!(r#"{{"password":"{user}-password-1","roles":["{user}"]}}"#);
         assert_eq!(call(&c, "PUT", &format!("/_security/user/{user}"), &body, None).await.0, 200, "{user}");
     }
@@ -258,6 +278,10 @@ async fn request_runtime_fields_never_widen_read_security() {
         // The terms a multi-term query rewrote into, in a profile and in `_validate`'s rewrite.
         ("POST", "/pub-a/_search", r#"{"profile":true,"query":{"prefix":{"note":{"value":"b","rewrite":"top_terms_10"}}}}"#, 400, "b-only", true),
         ("POST", "/pub-a/_validate/query?rewrite=true", r#"{"query":{"fuzzy":{"note":{"value":"b-onl"}}}}"#, 400, "b-only", true),
+        // An explanation, which prints the filters a query runs under.
+        ("POST", "/pub-a/_validate/query?explain=true", r#"{"query":{"term":{"note":"x"}}}"#, 400, "tenant:a", false),
+        // An `index_filter` only b's document matches: the shard isn't skipped when it is read.
+        ("POST", "/pub-a/_pit?keep_alive=1m", r#"{"index_filter":{"term":{"note":"b-only"}}}"#, 200, r#""skipped":0"#, true),
         // Buckets of the terms no matched document holds.
         ("POST", "/pub-a/_search", r#"{"size":0,"aggs":{"t":{"terms":{"field":"note","min_doc_count":0}}}}"#, 200, "b-only", true),
         // The other side of a join: a's answer's parent is b's, a's question's child is b's.
@@ -285,6 +309,38 @@ async fn request_runtime_fields_never_widen_read_security() {
     for (who, (s, v)) in [("the role", call(&c, "POST", "/pub-a/_mget", r#"{"ids":["a","b"]}"#, Some("pub")).await), ("the per-index route", call_scoped(&c, "POST", "/pub-a/_mget", r#"{"ids":["a","b"]}"#, "pub-a").await)] {
         assert!(s == 200 && v.to_json().contains("a-only") && v.to_json().contains(r#""found":false"#), "{who}: {s} {}", v.to_json());
     }
+    // A role query's reader is explained its own query, as Elasticsearch explains it: never
+    // the role's.
+    let (s, v) = call(&c, "POST", "/shared/_validate/query?explain=true", r#"{"query":{"term":{"note":"x"}}}"#, Some("dls")).await;
+    assert!(s == 200 && v.to_json().contains("note:x") && !v.to_json().contains("tenant"), "{s} {}", v.to_json());
+    // `index_filter` on field caps and `_terms_enum` says nothing of hidden documents: the
+    // answer is the same whether or not one matches (a reader by name sees the difference).
+    let lists = |prefix: &str| format!(r#"{{"index_filter":{{"prefix":{{"note":{{"value":"{prefix}","rewrite":"top_terms_1"}}}}}}}}"#);
+    let enums = |prefix: &str| format!(r#"{{"field":"note","index_filter":{{"prefix":{{"note":{{"value":"{prefix}","rewrite":"top_terms_1"}}}}}}}}"#);
+    for (api, body) in [("_field_caps?fields=note", &lists as &dyn Fn(&str) -> String), ("_terms_enum", &enums as &dyn Fn(&str) -> String)] {
+        let (hit, miss) = (body("b-"), body("zz"));
+        let by_name = (call(&c, "POST", &format!("/pub-a/{api}"), &hit, None).await.1.to_json(), call(&c, "POST", &format!("/pub-a/{api}"), &miss, None).await.1.to_json());
+        assert_ne!(by_name.0, by_name.1, "{api}: a reader of the index by name");
+        let bounded = [
+            ("the role", call(&c, "POST", &format!("/pub-a/{api}"), &hit, Some("pub")).await, call(&c, "POST", &format!("/pub-a/{api}"), &miss, Some("pub")).await),
+            ("the per-index route", call_scoped(&c, "POST", &format!("/pub-a/{api}"), &hit, "pub-a").await, call_scoped(&c, "POST", &format!("/pub-a/{api}"), &miss, "pub-a").await),
+            ("a role query", call(&c, "POST", &format!("/shared/{api}"), &hit, Some("dls")).await, call(&c, "POST", &format!("/shared/{api}"), &miss, Some("dls")).await),
+        ];
+        for (who, (s, with), (_, without)) in bounded {
+            assert!(s == 200 && with.to_json() == without.to_json(), "{who}, {api}: {s} {} / {}", with.to_json(), without.to_json());
+        }
+    }
+    // `_cat/count` counts as a search does: what the alias shows, what the reader may read.
+    let counts = [
+        ("a reader by name", call(&c, "GET", "/_cat/count/shared?format=json", "", None).await, "2"),
+        ("a reader by name, through the alias", call(&c, "GET", "/_cat/count/pub-a?format=json", "", None).await, "1"),
+        ("the role", call(&c, "GET", "/_cat/count/pub-a?format=json", "", Some("pub")).await, "1"),
+        ("the per-index route", call_scoped(&c, "GET", "/_cat/count/pub-a?format=json", "", "pub-a").await, "1"),
+        ("a role query", call(&c, "GET", "/_cat/count/shared?format=json", "", Some("dls")).await, "1"),
+    ];
+    for (who, (s, v), count) in counts {
+        assert!(s == 200 && v.to_json().contains(&format!(r#""count":"{count}""#)), "{who}: {s} {}", v.to_json());
+    }
     // Where the bound ends, and what it's asked for: an alias without a filter that the role
     // names too lifts it; a role that only gets is bounded as one that searches; a get of the
     // index by its name isn't bounded by a search grant on the alias.
@@ -301,6 +357,11 @@ async fn request_runtime_fields_never_widen_read_security() {
             assert!(s == 403 && v.to_json().contains("only through a filtered alias"), "{who}, PUT {uri}: {s} {}", v.to_json());
         }
     }
+    // Whoever holds the action on the index by its name changes it, by its name or the alias.
+    for (uri, body) in [("/shared/_mapping", r#"{"properties":{"extra1":{"type":"keyword"}}}"#), ("/pub-a/_mapping", r#"{"properties":{"extra2":{"type":"keyword"}}}"#)] {
+        let (s, v) = call(&c, "PUT", uri, body, Some("mgr")).await;
+        assert_eq!(s, 200, "PUT {uri}: {}", v.to_json());
+    }
     // And a runtime field the index's owner maps over the filter's field changes what the
     // alias shows a reader of the index by name (Elasticsearch's alias filter), never the bound.
     assert_eq!(call(&c, "PUT", "/shared/_mapping", shadow, None).await.0, 200);
@@ -309,6 +370,19 @@ async fn request_runtime_fields_never_widen_read_security() {
     assert!(s == 200 && v.to_json().contains("b-only"), "{s} {}", v.to_json());
     for (who, (s, v)) in [("the role", call(&c, "POST", "/pub-a/_search", all, Some("pub")).await), ("the per-index route", call_scoped(&c, "POST", "/pub-a/_search", all, "pub-a").await), ("a role query", call(&c, "POST", "/shared/_search", all, Some("dls")).await)] {
         assert!(s == 200 && v.to_json().contains("a-only") && !v.to_json().contains("b-only"), "{who}: {s} {}", v.to_json());
+    }
+    // A restriction on a field that is only a runtime field doesn't build: it hides every
+    // document, where a negated clause on a field taken for unmapped would show them all.
+    // While `hidden` is in no mapping, the negated clause excludes nothing, as on Elasticsearch.
+    for (who, (s, v)) in negated(&c).await {
+        assert!(s == 200 && v.to_json().contains("b-only"), "{who}, hidden unmapped: {s} {}", v.to_json());
+    }
+    let hidden = r#"{"runtime":{"hidden":{"type":"keyword","script":{"source":"emit(doc['note'].value == 'b-only' ? 'yes' : 'no')"}}}}"#;
+    assert_eq!(call(&c, "PUT", "/shared/_mapping", hidden, None).await.0, 200);
+    let (s, v) = call(&c, "POST", "/neg-a/_search", all, None).await;
+    assert!(s == 200 && v.to_json().contains("a-only") && !v.to_json().contains("b-only"), "the alias's filter on the runtime field: {s} {}", v.to_json());
+    for (who, (s, v)) in negated(&c).await {
+        assert!(!v.to_json().contains("b-only") && !v.to_json().contains("a-only"), "{who}, hidden a runtime field: {s} {}", v.to_json());
     }
 }
 
