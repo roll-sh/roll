@@ -175,6 +175,23 @@ pub struct Decode {
 /// one of the entry's columns, and how it is normalised.
 pub struct IosAhead {
     keys: Box<[(usize, super::pipe::Norm)]>,
+    /// Where the scan's filter raises no error for any entry (`never_fails`; none is one):
+    /// how many of the entry's columns, from its first, the keys are read from. The key is
+    /// then looked up before the columns after them are read and the filter runs: an entry
+    /// the probe turns away is neither (TPC-H q16's 85%).
+    first: Option<usize>,
+}
+
+/// Whether filter `k` gives an answer for every row without an error: tests of columns for
+/// NULL and against a list of integer constants, and their combinations.
+fn never_fails(k: &K) -> bool {
+    match k {
+        K::Col(_) | K::Const(_) => true,
+        K::IsNull(x, _) | K::Not(x) => never_fails(x),
+        K::IntIn(x, ..) => matches!(**x, K::Col(_)),
+        K::And(xs) | K::Or(xs) => xs.iter().all(never_fails),
+        _ => false,
+    }
 }
 
 impl IosAhead {
@@ -201,7 +218,12 @@ impl IosAhead {
                 _ => None,
             })
             .collect::<Option<Box<[_]>>>()?;
-        (!keys.is_empty()).then_some(IosAhead { keys })
+        let first = d
+            .filter
+            .as_ref()
+            .is_none_or(never_fails)
+            .then(|| keys.iter().filter_map(|k| read.iter().position(|x| x.0 == k.0)).max().map_or(0, |i| i + 1));
+        (!keys.is_empty()).then_some(IosAhead { keys, first })
     }
 }
 
@@ -2443,6 +2465,12 @@ fn run_job<'d>(
     held: Option<&mut Option<super::partial::Partials<'d>>>,
 ) -> bool {
     batch.clear();
+    // (An index-only scan below a hash join's probe, in a loop of its own: `run_rows` is the
+    // same code with it and without. An inline scan's slices go through `run_rows`.)
+    if let Some(a) = &d.ahead {
+        scratch.forget();
+        return run_ios_ahead(&mut Reader::new(&mut scan, batch, usize::MAX).for_decode(d), out, d, a, stopped, scratch, lazy);
+    }
     run_rows(&mut Reader::new(&mut scan, batch, usize::MAX).for_decode(d), out, d, stopped, scratch, lazy, held)
 }
 
@@ -2462,9 +2490,6 @@ fn run_rows<'d>(
         scratch.forget();
         if let Some(spec) = &d.spec {
             return work_partial(scan, &out, d, spec, stopped, scratch, lazy, held);
-        }
-        if let Some(a) = &d.ahead {
-            return run_ios_ahead(scan, out, d, a, stopped, scratch, lazy);
         }
         let mut batch = Vec::with_capacity(BATCH);
         // (Rows read since the last item sent.)
@@ -2701,17 +2726,20 @@ fn run_ios_ahead(scan: &mut Reader<'_>, out: Sender<Msg>, d: &Decode, a: &IosAhe
             (|| {
                 super::pipe::truncate_vals(&mut ios.vals);
                 let mut pos = 8;
-                for (col, ty, desc) in cols {
-                    match crate::storage::keys::decode_index_value(bytes, &mut pos, ty, *desc) {
-                        Some(v) => ios.vals.push((*col, v)),
-                        None => return Err(internal("an index entry that doesn't decode")),
+                // (The key's columns alone first, where the filter can wait: `IosAhead::first`.)
+                let looks = on;
+                let early = a.first.filter(|_| looks);
+                let mut read = |ios: &mut IosRow, cols: &[(usize, crate::types::DataType, bool)]| {
+                    for (col, ty, desc) in cols {
+                        match crate::storage::keys::decode_index_value(bytes, &mut pos, ty, *desc) {
+                            Some(v) => ios.vals.push((*col, v)),
+                            None => return Err(internal("an index entry that doesn't decode")),
+                        }
                     }
-                }
-                let pass = filter_pass(d, &ios);
-                if pass == Some(false) {
-                    return Ok(None);
-                }
-                if pass == Some(true) && on {
+                    Ok(())
+                };
+                // (Whether the probe's table has no candidate for the entry's key.)
+                let mut unmatched = |ios: &IosRow| {
                     super::pipe::truncate_row(&mut key, 0);
                     for &(c, nm) in a.keys.iter() {
                         key.push(super::pipe::norm(ios.col(c).cloned().unwrap_or(Value::Null), nm));
@@ -2722,10 +2750,21 @@ fn run_ios_ahead(scan: &mut Reader<'_>, out: Sender<Msg>, d: &Decode, a: &IosAhe
                     if tried == IOS_AHEAD_WINDOW {
                         on = won * 4 >= tried;
                     }
-                    if none {
-                        turned += 1;
-                        return Ok(None);
-                    }
+                    turned += none as u64;
+                    none
+                };
+                let split = early.unwrap_or(cols.len());
+                read(&mut ios, &cols[..split])?;
+                if early.is_some() && unmatched(&ios) {
+                    return Ok(None);
+                }
+                read(&mut ios, &cols[split..])?;
+                let pass = filter_pass(d, &ios);
+                if pass == Some(false) {
+                    return Ok(None);
+                }
+                if pass == Some(true) && early.is_none() && looks && unmatched(&ios) {
+                    return Ok(None);
                 }
                 let mut row = vec![Value::Null; ios.width];
                 for (i, v) in ios.vals.drain(..) {

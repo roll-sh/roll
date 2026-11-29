@@ -99,6 +99,12 @@ struct Ahead {
     inner: Box<[(usize, usize, Norm)]>,
     /// The stored columns walked: up to the last key column.
     upto: usize,
+    /// The key is looked up before the inner scan's stored comparisons run (they are the
+    /// whole filter and raise no error, `StoredCmps::exact`: a row the probe turns away
+    /// needn't be compared; TPC-H q07's lineitem rows, 92% turned away by l_suppkey before
+    /// l_shipdate, eight columns on, is read). False: the comparisons first, as the scan's
+    /// filter runs before the join.
+    first: bool,
     /// The key, reused.
     key: Vec<Value>,
     /// Rows whose key was looked up and those without a candidate, since the window began
@@ -1195,7 +1201,8 @@ impl Lookup {
             return None;
         }
         let upto = inner.last()?.0 + 1;
-        Some(Ahead { outer: outer.into(), inner: inner.into(), upto, key: Vec::new(), tried: 0, won: 0, off: false, turned: 0 })
+        let first = self.stored.as_ref().is_some_and(|(c, _)| c.exact());
+        Some(Ahead { outer: outer.into(), inner: inner.into(), upto, first, key: Vec::new(), tried: 0, won: 0, off: false, turned: 0 })
     }
 
     /// Whether the probe `p` after this stage has no candidate for stored row `bytes` joined
@@ -1209,7 +1216,8 @@ impl Lookup {
             return None;
         }
         let data = super::scan::row_data(bytes).ok()?;
-        if let Some((c, _)) = &self.stored
+        if !a.first
+            && let Some((c, _)) = &self.stored
             && !c.passes_with(data, l)?
         {
             return Some(true);
@@ -1241,7 +1249,11 @@ impl Lookup {
             a.off = a.won * 4 < a.tried;
             (a.tried, a.won) = (0, 0);
         }
-        Some(none)
+        if none || !a.first {
+            return Some(none);
+        }
+        // (A row with a candidate, its comparisons not run yet.)
+        self.stored.as_ref().and_then(|(c, _)| c.passes_with(data, l)).map(|pass| !pass)
     }
 
     /// `take` before a hash join's probe (`ahead`): a fetched row the probe has no candidate
