@@ -1085,7 +1085,7 @@ impl Accounts {
     /// A new invite for `email`: it, its token (the only copy) and its link.
     pub fn invite(&self, by: &str, email: &str, admin: bool, handle: Option<&str>) -> Result<(Invite, String, String)> {
         let email = normalize_email(email)?;
-        self.domain_ok(&email)?;
+        self.domain_ok_naming(&email)?;
         let handle = match handle.map(str::trim).filter(|h| !h.is_empty()) {
             Some(h) if slug(h) == h => Some(h.to_string()),
             Some(_) => return Err(Error::BadRequest("a handle is 1–39 characters of a-z, 0-9 and single hyphens".into(), None)),
@@ -1126,7 +1126,7 @@ impl Accounts {
     /// hash is replaced in the same write).
     pub fn resend_invite(&self, id: &str) -> Result<(Invite, String, String)> {
         if let Some(email) = self.db.read(|c| c.query_row("SELECT email FROM invites WHERE id = ?", [id], |r| r.get::<_, String>(0)).optional())? {
-            self.domain_ok(&email)?;
+            self.domain_ok_naming(&email)?;
         }
         let token = new_token("rli");
         let now = self.db.now_ms()?;
@@ -1289,7 +1289,7 @@ impl Accounts {
                 let url = zeroize::Zeroizing::new(format!("{}/signin?link={}", self.config.web_url, **t));
                 let text = format!("Sign in to roll with this link:\n\n{}\n\nOr enter this code where you asked for it: {}\n\n{foot}\n", *url, *code);
                 let lead = format!("Press the button to sign in as {email}.");
-                let html = mail::page(&mail::Page { heading: "Sign in to roll", lead: &lead, button: ("Sign in to roll", url.as_str()), code: Some((code.as_str(), "Or enter this code where you asked for it:")), foot });
+                let html = mail::page(&mail::Page { web: &self.config.web_url, heading: "Sign in to roll", lead: &lead, button: ("Sign in to roll", url.as_str()), code: Some((code.as_str(), "Or enter this code where you asked for it:")), foot });
                 (text, Some(html))
             }
             None => (format!("Your roll code is {}.\n\nIt works once, for the next 10 minutes. If you didn't ask for it, ignore this mail.\n", *code), None),

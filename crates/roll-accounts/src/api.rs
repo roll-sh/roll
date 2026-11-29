@@ -248,12 +248,7 @@ fn signed_in_response(a: &Accounts, user: &str, issued: Issued) -> Result<Respon
 async fn info(State(a): S) -> Json<Value> {
     let sso = blocking(&a, |a| a.sso_connections()).await.is_ok_and(|c| !c.is_empty());
     let passkey = a.webauthn_site().is_ok();
-    // Which addresses sign in at all: the sign-in page says so before anyone tries.
-    let domains = blocking(&a, |a| a.domain_policy()).await.unwrap_or_default();
-    Json(json!({
-        "providers": { "email": a.mail_on(), "github": a.config.github.is_some(), "google": a.config.google.is_some(), "sso": sso, "passkey": passkey },
-        "domains": domains.domains, "open": domains.open,
-    }))
+    Json(json!({ "providers": { "email": a.mail_on(), "github": a.config.github.is_some(), "google": a.config.google.is_some(), "sso": sso, "passkey": passkey } }))
 }
 
 async fn session(State(a): S, me: Me, owed: Owed, headers: HeaderMap) -> Result<Response> {
@@ -300,7 +295,7 @@ async fn email_start(State(a): S, b: Bytes) -> Result<Response> {
     }
     let EmailStart { email, invite, return_to } = body(&b)?;
     let email = crate::normalize_email(&email)?;
-    // An address outside the allowed domains is told so, by its domain alone.
+    // An address outside the allowed domains is told roll is invite-only, by its domain alone.
     let e2 = email.clone();
     blocking(&a, move |a| a.domain_ok(&e2)).await?;
     // A domain whose SSO connection enforces it signs in only there (its domain alone decides:
@@ -1239,7 +1234,7 @@ fn invite_sent(a: &Arc<Accounts>, invite: crate::Invite, token: String, url: Str
             invite.email, a.config.web_url
         );
         let text = format!("You're invited to roll.\n\nSign in here: {url}\n\n{foot}\n");
-        let html = crate::mail::page(&crate::mail::Page { heading: "You're invited to roll", lead: "Databases, storage, agents: your projects in one place.", button: ("Accept and sign in", &url), code: None, foot: &foot });
+        let html = crate::mail::page(&crate::mail::Page { web: &a.config.web_url, heading: "You're invited to roll", lead: "Databases, storage, agents: your projects in one place.", button: ("Accept and sign in", &url), code: None, foot: &foot });
         a.send_later(crate::Mail { to: invite.email.clone(), subject: "You're invited to roll".into(), text, html: Some(html) }, "invite");
     }
     let mut v = serde_json::to_value(&invite).map_err(|e| Error::Internal(e.to_string()))?;

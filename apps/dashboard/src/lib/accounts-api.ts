@@ -239,9 +239,6 @@ export interface DomainPolicy {
   open: boolean;
 }
 
-/** What `GET /v1/accounts` says before anyone signs in: the ways in, and whose addresses they take. */
-export type SignInInfo = { providers: Providers } & Partial<DomainPolicy>;
-
 /** "@roll.sh" or "@roll.sh, @roll.dev": the allowed domains as people write addresses. */
 export const atDomains = (domains: string[]) => domains.map((d) => `@${d}`).join(", ");
 
@@ -359,7 +356,7 @@ export interface SsoConnection {
 }
 
 export const accountsApi = {
-  info: () => call<SignInInfo>("GET", ""),
+  info: () => call<{ providers: Providers }>("GET", ""),
   /** Sign in through the SSO connection for the email's domain (`no_sso` when none answers). */
   ssoStart: (email: string, opts: { invite?: string; return_to?: string } = {}) => call<{ url: string }>("POST", "/sso/start", { email, ...opts }),
   /** Link the signed-in account through the SSO connection for its own email. */

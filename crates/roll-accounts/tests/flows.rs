@@ -339,16 +339,19 @@ async fn allowed_domains_decide_who_signs_in() {
     assert_eq!((a.status, a.json["code"].as_str()), (StatusCode::BAD_REQUEST, Some("lockout")), "{}", a.json);
     let a = env.call(&mut boss, Method::PUT, "/v1/accounts/domain-policy", Some(json!({ "domains": ["@Roll.sh"] }))).await;
     assert_eq!((a.status, &a.json), (StatusCode::OK, &json!({ "domains": ["roll.sh"], "open": false })));
-    assert_eq!(env.call(&mut Browser::default(), Method::GET, "/v1/accounts", None).await.json["domains"], json!(["roll.sh"]));
+    // Which domains are let in is the admins' to know: the public answer doesn't say.
+    assert!(env.call(&mut Browser::default(), Method::GET, "/v1/accounts", None).await.json.get("domains").is_none());
 
     // An account elsewhere stops at once; its address gets no mail and no invite, by its domain alone.
     assert_eq!(env.call(&mut ada, Method::GET, "/v1/accounts/me", None).await.status, StatusCode::UNAUTHORIZED);
     for email in ["ada@example.com", "nobody@example.com"] {
         let a = env.call(&mut Browser::default(), Method::POST, "/v1/accounts/email/start", Some(json!({ "email": email }))).await;
         assert_eq!((a.status, a.json["code"].as_str()), (StatusCode::FORBIDDEN, Some("domain_not_allowed")), "{}", a.json);
+        assert!(!a.json["error"].as_str().unwrap().contains("roll.sh"), "a stranger is told only that roll is invite-only: {}", a.json);
     }
     assert_eq!(location(&env.oauth(&mut Browser::default(), "github", json!({})).await), "https://roll.test/signin?error=domain_not_allowed");
-    assert_eq!(add("eve@example.com", false).await.json["code"], "domain_not_allowed");
+    let a = add("eve@example.com", false).await;
+    assert!(a.json["code"] == "domain_not_allowed" && a.json["error"].as_str().unwrap().contains("@roll.sh"), "an admin is told which: {}", a.json);
 
     // At an allowed domain, still only the people an admin added…
     assert!(env.accounts.email_start("chl_nobody", "new@roll.sh", None, None, None).unwrap().is_none());

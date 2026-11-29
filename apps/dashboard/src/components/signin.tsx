@@ -3,7 +3,7 @@ import { ArrowLeft, Fingerprint, LoaderCircle, Mail } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
-import { acceptSignIn, accountsApi, AccountsError, atDomains, refreshSession, useSession, type Provider, type Providers, type SignInAnswer, type SignInInfo } from "@/lib/accounts-api";
+import { acceptSignIn, accountsApi, AccountsError, refreshSession, useSession, type Provider, type Providers, type SignInAnswer } from "@/lib/accounts-api";
 import { GitHubMark, GoogleMark } from "./agents/brand-icons";
 import { TokenButton } from "./code/sign-in";
 import { useMarkState } from "./mark-state";
@@ -13,8 +13,8 @@ const ERRORS: Record<string, string> = {
   state: "That sign-in took too long or came from another browser. Try again.",
   provider: "The provider didn't let the sign-in through. Try again, or use another way.",
   unverified_email: "That account has no verified email address.",
-  not_invited: "No account has that address yet. Ask an admin to add you, then sign in again.",
-  domain_not_allowed: "That address can't sign in to this roll for now. Use your work address.",
+  not_invited: "roll is invite-only for now, and that address isn't invited yet. Ask for an invite, then sign in again.",
+  domain_not_allowed: "roll is invite-only for now, and that address isn't invited.",
   email_first: "Your first sign-in is by a link to your email. Enter your address below, then link this provider in your account settings.",
   bad_link: "That sign-in link was used or ran out. Enter your email for a new one.",
   invite_email: "That account's email isn't the one the invite was sent to.",
@@ -43,8 +43,7 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
   const navigate = useNavigate();
   const session = useSession();
   const { play, state } = useMarkState();
-  const [info, setInfo] = useState<SignInInfo | null>(null);
-  const providers = info?.providers ?? null;
+  const [providers, setProviders] = useState<Providers | null>(null);
   const [invited, setInvited] = useState<{ email: string } | "invalid" | null>(null);
   const [current, setCurrent] = useState<Step>(link ? { kind: "link" } : step === "second_factor" ? { kind: "mfa", recovery: false } : { kind: "start" });
   const [problem, setProblem] = useState<string | null>(error ? (ERRORS[error] ?? "That didn't work. Try again.") : null);
@@ -54,7 +53,7 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
   const dest = useRef(to);
 
   useEffect(() => {
-    accountsApi.info().then(setInfo, () => setInfo({ providers: { email: false, github: false, google: false } }));
+    accountsApi.info().then((i) => setProviders(i.providers), () => setProviders({ email: false, github: false, google: false }));
   }, []);
   useEffect(() => {
     if (invite) accountsApi.peekInvite(invite).then((i) => setInvited({ email: i.email }), () => setInvited("invalid"));
@@ -77,7 +76,6 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
   const explain = (e: unknown) => {
     if (!(e instanceof AccountsError)) return e instanceof Error ? e.message : String(e);
     if (e.code === "bad_code") return "That code isn't right, or it ran out.";
-    if (e.code === "domain_not_allowed" && info?.domains?.length) return `Use your ${atDomains(info.domains)} address: no other can sign in for now.`;
     return (e.code && ERRORS[e.code]) || e.message;
   };
   const run = async (f: () => Promise<void>) => {
@@ -222,7 +220,6 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
               providers={providers}
               busy={busy}
               defaultEmail={invited && invited !== "invalid" ? invited.email : ""}
-              domains={info?.domains ?? []}
               onOauth={oauth}
               onPasskey={passkey}
               onEmail={(email) =>
@@ -258,7 +255,7 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
                 onBack={() => setCurrent({ kind: "start" })}
               />
               <p className="mt-4 border-t border-line pt-3 text-[11.5px] leading-relaxed text-subtle">
-                Both work once, for 10 minutes. Nothing there? Check spam, or <SendAgain key={current.challenge} busy={busy} onSend={() => sendMail(current.email)} />. A mail only goes to an address that can sign in.
+                Both work once, for 10 minutes. Nothing there? Check spam, or <SendAgain key={current.challenge} busy={busy} onSend={() => sendMail(current.email)} />. A mail only goes to an address that&apos;s invited.
               </p>
             </>
           )}
@@ -323,7 +320,7 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
         </div>
 
         <div className="mt-5 flex flex-col items-center gap-2 text-center text-[11.5px] text-subtle">
-          {info?.domains?.length ? `Only ${atDomains(info.domains)} addresses can sign in for now.` : "roll is invite-only for now."}
+          roll is invite-only for now.
           <TokenButton label="Use an admin token" />
         </div>
       </div>
@@ -380,7 +377,6 @@ function Start({
   providers,
   busy,
   defaultEmail,
-  domains,
   onOauth,
   onEmail,
   onPasskey,
@@ -388,8 +384,6 @@ function Start({
   providers: Providers | null;
   busy: boolean;
   defaultEmail: string;
-  /** The only domains that sign in (none: any). */
-  domains: string[];
   onOauth: (p: Provider) => void;
   onEmail: (email: string) => void;
   onPasskey: () => void;
@@ -443,7 +437,7 @@ function Start({
             required
             value={email}
             onChange={(e) => setEmail(e.target.value)}
-            placeholder={domains.length === 1 ? `you@${domains[0]}` : "you@company.com"}
+            placeholder="you@company.com"
             className="h-10 w-full rounded-lg border border-line-2 bg-canvas px-3 text-[13px] outline-none transition-colors focus:border-accent/60"
           />
           <button type="submit" disabled={busy || !email.includes("@")} className="flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-fg text-[13px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">

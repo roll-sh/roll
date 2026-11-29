@@ -306,8 +306,10 @@ While roll is tested inside one company, only its addresses have accounts that w
   public mail domain (gmail.com…): 400 `domains`.
 - An admin's own address must stay on the list (400 `lockout`). The operator's token is never
   held to it, so a wrong list is always fixable.
-- `GET /v1/accounts` says `domains` and `open`, so the sign-in page tells people which address
-  to use before they try.
+- To anyone signing in, roll is invite-only and no more: the sign-in page says so, an address
+  outside the list is told "roll is invite-only for now, and that address isn't invited", and
+  `GET /v1/accounts` doesn't say which domains are let in. Admins and members are told the
+  domains (adding a tester, moving an address).
 - Other admins are mailed the change ([Admin alerts](#admin-alerts)).
 
 ### GitHub and Google
@@ -831,7 +833,7 @@ type MfaRequired = { status: "mfa_required"; methods: ("totp" | "recovery")[]; c
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/accounts` | | `{providers: {email: bool, github: bool, google: bool, sso: bool, passkey: bool}, domains: string[], open: bool}`: which sign-ins are configured, and whose addresses they take ("Who can sign in") |
+| `GET /v1/accounts` | | `{providers: {email: bool, github: bool, google: bool, sso: bool, passkey: bool}}`: which sign-ins are configured |
 | `GET /v1/accounts/session` | | `{status: "anonymous"}`, `MfaRequired` or `SignedIn` (always 200) |
 | `POST /v1/accounts/invites/peek` | `{token}` | `{email, expires_at}`; 404 for a used, revoked, expired or unknown invite |
 | `POST /v1/accounts/email/start` | `{email, invite?, return_to?}` | 202 `{challenge}` and `Set-Cookie` (the browser binding); 400 bad email; 403 `{code: "domain_not_allowed"}` outside the allowed domains, `{code: "sso_required"}` for a domain whose SSO connection enforces it; 503 `{code: "email_off"}` when mail isn't configured |
@@ -961,6 +963,11 @@ account has yet, is the operator's log only.
 
 ## Mail
 
+- A mail is plain text; the ones with something to press (the sign-in link, an invite) carry the
+  same thing as HTML too (`mail::page`): roll's logo, a heading, one button, the code. The logo
+  is the Horizon mark as a PNG the dashboard serves (`<web>/brand/horizon-dark.png`, exported
+  from the brand's geometry by `pnpm --filter @roll/brand export`, since mail programs don't
+  draw SVG) beside the name; a program that holds images back still shows the name.
 - `ROLL_ACCOUNTS_MAIL_FROM` (e.g. `roll <noreply@roll.sh>`) turns on mail through SES v2
   (`ses:SendEmail`; the SDK's default credentials and `AWS_REGION`).
 - `ROLL_ACCOUNTS_OUTBOX=<dir>` writes each mail to `<dir>/<ms>-<id>.json`

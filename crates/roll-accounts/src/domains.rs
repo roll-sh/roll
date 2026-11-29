@@ -39,10 +39,17 @@ impl DomainPolicy {
         self.open && !self.domains.is_empty() && self.allows(email)
     }
 
-    /// The refusal an address outside the list gets.
+    /// The refusal someone signing in from outside the list gets: roll is invite-only, and that's
+    /// all a stranger is told (which domains are let in is the admins' to know).
     pub(crate) fn refusal(&self) -> Error {
+        Error::Forbidden("roll is invite-only for now, and that address isn't invited".into(), "domain_not_allowed")
+    }
+
+    /// The same refusal for an admin adding someone, or a member moving their address: it names
+    /// the domains.
+    pub(crate) fn refusal_naming(&self) -> Error {
         let list: Vec<String> = self.domains.iter().map(|d| format!("@{d}")).collect();
-        Error::Forbidden(format!("only {} addresses can sign in to this roll for now", list.join(", ")), "domain_not_allowed")
+        Error::Forbidden(format!("only {} addresses can sign in for now (Who can sign in, on Testers)", list.join(", ")), "domain_not_allowed")
     }
 
     fn checked(mut self) -> Result<Self> {
@@ -98,6 +105,12 @@ impl Accounts {
     pub(crate) fn domain_ok(&self, email: &str) -> Result<()> {
         let p = self.domain_policy()?;
         if p.allows(email) { Ok(()) } else { Err(p.refusal()) }
+    }
+
+    /// [`Self::domain_ok`] for someone who may know the list (an admin, a member): it's named.
+    pub(crate) fn domain_ok_naming(&self, email: &str) -> Result<()> {
+        let p = self.domain_policy()?;
+        if p.allows(email) { Ok(()) } else { Err(p.refusal_naming()) }
     }
 }
 

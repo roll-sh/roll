@@ -19,7 +19,7 @@ impl Accounts {
             return Err(Error::Forbidden(format!("{name} manages your address: your organization requires its sign-in"), "sso_required"));
         }
         // An address outside the allowed domains would stop the account the moment it moved.
-        self.domain_ok(new)?;
+        self.domain_ok_naming(new)?;
         if let Some(name) = self.sso_required_for(new)? {
             return Err(Error::Forbidden(format!("addresses at that domain sign in with {name}: an account can't move there"), "sso_required"));
         }
