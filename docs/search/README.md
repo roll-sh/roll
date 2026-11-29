@@ -1345,9 +1345,11 @@ while it sleeps and nothing through its Elasticsearch API reads or changes them.
   clock for every node), and records each try only while the row is still its claim. Claims are
   fair between tenants (a cluster's owner, or an operator's cluster on its own): 8 sends at once
   on a node, a slot claimed again as each send ends, and at most 2 of a tenant's sends in flight
-  on every node together, the tenants with the fewest in flight first, each its oldest first. So
-  one tenant's backlog, or receivers that never answer, holds at most its 2 sends however busy the
-  worker is, and another tenant's alert takes the next free slot. A change still owed when the
+  on every node together, the tenants with the fewest in flight first and among them the one
+  served longest ago (round robin), each its oldest first. So one tenant's backlog, or receivers
+  that never answer, holds at most its 2 sends however busy the worker is, and another tenant's
+  alert takes the next free slot (modelled with every rule of 10 tenants flipping each pass at
+  receivers that never answer: one wait of a send's timeout, against an hour before). A change still owed when the
   rule changes again is `superseded`: no longer owed, so not tried again (it may have been tried
   already, or be in flight), and a receiver that was down gets the rule's state, not its
   history. A send whose
