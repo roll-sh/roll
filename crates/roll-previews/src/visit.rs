@@ -733,14 +733,16 @@ mod tests {
         let (id, other, main) = (previews[0].clone(), previews[1].clone(), previews[2].clone());
         let rules: Settings = serde_json::from_value(serde_json::json!({ "enabled": true, "visual_review": "check", "github": { "screenshot": true, "pages": ["/pricing"] } })).unwrap();
         store.put_settings(&project, &rules).unwrap();
-        // Main's pages, and the change's: its /pricing all changed, with two images main's lacks.
+        // Main's pages, and the change's: its /pricing all changed, with two images main's lacks
+        // (the first one's place kept) and a field whose kept selector isn't one roll accepts.
         let png = |v: u8| {
             let mut out = Vec::new();
             image::RgbaImage::from_pixel(4, 4, image::Rgba([v, v, v, 255])).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
             out
         };
         let pricing = |v: u8, missing_alt: u32| {
-            let issues = (missing_alt > 0).then(|| crate::A11yIssue { kind: "images".into(), count: missing_alt, first: None, impact: None, help: None }).into_iter().collect();
+            let issue = |kind: &str, count, selector: &str| crate::A11yIssue { kind: kind.into(), count, first: None, impact: None, help: None, selector: Some(selector.into()) };
+            let issues = if missing_alt > 0 { vec![issue("images", missing_alt, "main > img:nth-of-type(2)"), issue("fields", 1, "input{} body")] } else { Vec::new() };
             let report = crate::PageReport { a11y: Some(crate::PageA11y { issues, lang: true, title: true, seo: None }), ..Default::default() };
             vec![crate::ports::PageShot { path: "/pricing".into(), png: png(v), errors: 0, report }]
         };
@@ -777,11 +779,14 @@ mod tests {
             }
         };
         let (id_s, other_s) = (id.as_str(), other.as_str());
-        // In through roll: /pricing changed whole, with the two problems main's page doesn't have.
+        // In through roll: /pricing changed whole, with the three problems main's page doesn't have.
         let (status, r) = review(host, "/pricing", Some(id_s)).await;
         assert_eq!(status, 200, "{r}");
         let page = &r["pages"][0];
-        assert_eq!((r["pages"].as_array().map(Vec::len), page["page"].as_str(), page["percent"].as_f64(), page["added"]["a11y"].as_u64()), (Some(1), Some("/pricing"), Some(100.0), Some(2)), "{r}");
+        assert_eq!((r["pages"].as_array().map(Vec::len), page["page"].as_str(), page["percent"].as_f64(), page["added"]["a11y"].as_u64()), (Some(1), Some("/pricing"), Some(100.0), Some(3)), "{r}");
+        // Where the first image is, for the panel to outline; the field's selector isn't answered.
+        let kinds = &page["problems"]["a11y"];
+        assert_eq!((kinds[0]["kind"].as_str(), kinds[0]["selector"].as_str(), kinds[1]["kind"].as_str(), &kinds[1]["selector"]), (Some("images"), Some("main > img:nth-of-type(2)"), Some("fields"), &serde_json::Value::Null), "{r}");
         let before = page["pictures"]["before"].as_str().unwrap().to_string();
         let (status, picture) = get(host, before.clone(), Some(id_s)).await;
         assert!(status == 200 && picture.starts_with(b"\x89PNG"), "main's picture: {status}");

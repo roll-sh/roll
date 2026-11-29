@@ -193,6 +193,20 @@ impl Grant {
     }
 }
 
+/// In a request to a route that names none of its resource's indices but answers only what the
+/// grant reaches of it (the catalogue's `filters_index`; search's ES|QL): the indices the gate's
+/// decision reaches, as [`scope::Scope::indices_reaching`] says for the grant (and, for a person's
+/// own token, within their session). `None` in it: the whole resource. Absent: no grant (the
+/// operator's request).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexScope(pub Option<Vec<String>>);
+
+impl IndexScope {
+    pub fn on(extensions: &axum::http::Extensions) -> Option<&IndexScope> {
+        extensions.get::<IndexScope>()
+    }
+}
+
 /// In a request a person's own token made, beside its [`Grant`]: the person's session grant as it
 /// is now (docs/members.md, "Evaluation"). The token reaches only what both allow, so a product's
 /// second check asks both.
@@ -969,7 +983,7 @@ fn is_local(origin: &HeaderValue) -> bool {
 
 /// Response headers the dashboard may read besides the CORS-safelisted ones (with credentials
 /// allowed, `*` isn't an option).
-const EXPOSED: [&str; 9] = ["location", "retry-after", "www-authenticate", "content-disposition", "etag", "last-modified", "x-roll-changeset", "mcp-session-id", "x-request-id"];
+const EXPOSED: [&str; 10] = ["location", "retry-after", "www-authenticate", "content-disposition", "etag", "last-modified", "x-roll-changeset", "x-roll-next-after", "mcp-session-id", "x-request-id"];
 
 /// One CORS policy for every control-plane API: these origins, any method and request header,
 /// with credentials (the session cookie, docs/accounts.md).

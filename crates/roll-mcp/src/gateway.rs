@@ -13,19 +13,24 @@
 //!   resolves public addresses only (`roll_net::PublicOnly`), follows no redirect, and has
 //!   timeouts; an address written out is checked too (`literal_private_host`). Answers are read up
 //!   to a fixed size, never one the upstream names.
-//! - **The credential.** One header value for the upstream, set by the operator, sealed with
-//!   rolld's key and bound to the upstream's id. It's opened for each request and never answered,
-//!   logged or shown.
+//! - **The credential.** A `shared` upstream has one header value, set by the operator, sealed
+//!   with rolld's key and bound to the upstream's id. It's opened for each request and never
+//!   answered, logged or shown. An `oauth` upstream has none: each signed-in person authorizes
+//!   roll there themselves ([`connect`], [`oauth`]), and a call goes out with the token of the
+//!   person it acts for, in a session with the upstream that is theirs alone ([`Lane`]).
 //! - **Untrusted answers.** What an upstream answers is text from outside roll: it comes back in
 //!   an envelope marked `outside`, so lockdown withholds it ([`result`]), and never as roll's own
 //!   answer (an upstream can't pose as an approval or a refusal of roll's).
+
+mod connect;
+mod oauth;
 
 use axum::extract::{Path, State};
 use axum::http::{Extensions, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use roll_access::upstreams::{self, CredentialView, Pinned, Upstream};
+use roll_access::upstreams::{self, Auth, CredentialView, Pinned, Upstream};
 use roll_access::{Access, Error};
 use roll_auth::lockdown;
 use roll_auth::mcp::{CAPABILITIES, CLIENT_INFO, MODERN, VERSION};
@@ -53,12 +58,27 @@ const PAGES_MAX: usize = 8;
 /// Content blocks of a result passed on.
 const BLOCKS_MAX: usize = 64;
 const CREDENTIAL_MAX: usize = 4 << 10;
+
+/// How much of an answer is read, and how long it's waited for.
+#[derive(Clone, Copy)]
+struct Bounds {
+    limit: usize,
+    timeout: Duration,
+}
+
+const LIST: Bounds = Bounds { limit: PAGE_MAX, timeout: LIST_TIMEOUT };
+const CALL: Bounds = Bounds { limit: CALL_MAX, timeout: CALL_TIMEOUT };
 const URL_MAX: usize = 2048;
 
-/// Seals an upstream's credential (rolld: `ROLL_SECRET_KEY`), bound to the upstream's id.
+/// How many people's sessions with upstreams, and what they list, this node keeps at once.
+const LANES_MAX: usize = 4096;
+
+/// Seals what the gateway keeps (rolld: `ROLL_SECRET_KEY`), bound to what it's for: an upstream's
+/// credential to the upstream's id, a person's tokens to the person, the upstream and their
+/// issuer (`connect.rs`). What's sealed for one opens as no other.
 pub trait Seal: Send + Sync + 'static {
-    fn seal(&self, upstream: &str, value: &str) -> Result<String, String>;
-    fn open(&self, upstream: &str, sealed: &str) -> Result<String, String>;
+    fn seal(&self, bound: &str, value: &str) -> Result<String, String>;
+    fn open(&self, bound: &str, sealed: &str) -> Result<String, String>;
 }
 
 pub struct Settings {
@@ -72,17 +92,45 @@ pub struct Settings {
     /// How long what an upstream lists is believed before it's asked again ([`LIVE_FOR`]; tests
     /// shorten it).
     pub live_for: Duration,
+    /// This API's own address: where an authorization server sends a person's browser back.
+    pub api_url: String,
+    /// The dashboard's: where a person lands after signing in to an upstream.
+    pub web_url: String,
 }
 
 pub struct Gateway {
     access: Arc<Access>,
     client: reqwest::Client,
     settings: Settings,
-    /// What each upstream lists now (hashes by tool name), on this node, briefly.
+    /// What each upstream lists now (hashes by tool name), on this node, briefly: by [`Lane`],
+    /// since an `oauth` upstream lists to each person what it lists to them.
     live: Mutex<HashMap<String, Live>>,
-    /// Each upstream's session on this node.
+    /// Each lane's session with its upstream on this node.
     sessions: Mutex<HashMap<String, Session>>,
+    /// Authorization servers' metadata, briefly (`oauth.rs`).
+    servers: Mutex<HashMap<String, (Instant, Arc<oauth::Server>)>>,
+    /// One refresh of a person's tokens at a time on this node, by lane.
+    refreshing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     ids: std::sync::atomic::AtomicU64,
+}
+
+/// Whose requests to an upstream these are: everyone's (a `shared` upstream, with the operator's
+/// credential or none), or one person's own (an `oauth` upstream, with their token). Sessions and
+/// what an upstream lists are kept per lane, so nothing of one person's is another's.
+#[derive(Clone)]
+struct Lane {
+    key: String,
+    person: Option<String>,
+}
+
+impl Lane {
+    fn shared(up: &Upstream) -> Lane {
+        Lane { key: up.id.clone(), person: None }
+    }
+
+    fn of(up: &Upstream, user: &str) -> Lane {
+        Lane { key: format!("{}\n{user}", up.id), person: Some(user.to_string()) }
+    }
 }
 
 struct Live {
@@ -105,6 +153,11 @@ enum Failure {
     Unreachable(String),
     /// It answered a JSON-RPC error: its own words (text from outside roll).
     Rpc { code: i64, message: String },
+    /// It answered 401 to the credential it was sent.
+    Refused,
+    /// The caller has no authorization of their own to use there (an `oauth` upstream): roll's
+    /// words, and the `code` the refusal carries.
+    Person { code: &'static str, message: String },
 }
 
 impl Failure {
@@ -112,6 +165,17 @@ impl Failure {
         match self {
             Failure::Unreachable(w) => w.clone(),
             Failure::Rpc { code, message } => format!("the upstream answered JSON-RPC error {code}: {message}"),
+            Failure::Refused => "it refused roll's credential (HTTP 401)".to_string(),
+            Failure::Person { message, .. } => message.clone(),
+        }
+    }
+
+    /// The refusal a caller with no authorization of their own gets, if that's what this is.
+    fn person_refusal(&self) -> Option<Response> {
+        match self {
+            Failure::Person { code: code @ "no_person", message } => Some(refuse(StatusCode::FORBIDDEN, code, message.clone())),
+            Failure::Person { code, message } => Some(refuse(StatusCode::CONFLICT, code, message.clone())),
+            _ => None,
         }
     }
 }
@@ -129,6 +193,8 @@ pub struct Offered {
     pub definition: Value,
     /// roll's `approval` argument was added to its schema (the tool has none of its own).
     pub roll_approval: bool,
+    /// Its upstream takes each person's own sign-in: it's offered to the person it's listed for.
+    pub oauth: bool,
 }
 
 /// What an upstream lists now.
@@ -172,43 +238,95 @@ pub fn routes(gateway: Arc<Gateway>) -> Router {
         .route("/v1/mcp/upstreams/{id}", get(one).delete(remove))
         .route("/v1/mcp/upstreams/{id}/review", post(review))
         .route("/v1/mcp/upstreams/{id}/tools/{tool}/call", post(call))
+        .merge(connect::routes())
         .with_state(gateway)
 }
 
 type G = State<Arc<Gateway>>;
 
-async fn list(State(g): G) -> Result<Json<Value>, Error> {
-    let a = g.access.clone();
-    Ok(Json(json!(blocking(move || a.upstreams()).await?)))
+/// `GET /v1/mcp/upstreams`. The operator (and a token of its) sees every upstream; a person who
+/// isn't an admin sees the ones that take their own sign-in. For whoever the request acts for,
+/// each of those carries `connection`: theirs, or `null`. Each carries `tools`: what was pinned
+/// for it, by name and action alone (a definition is text from outside roll, read by whoever
+/// reviews it: `GET /v1/mcp/upstreams/{id}`).
+async fn list(State(g): G, ext: Extensions) -> Result<Json<Value>, Error> {
+    let (a, operator) = (g.access.clone(), g.operator(&ext));
+    let who = connect::person(&ext).map(|p| p.user.clone());
+    let rows = blocking(move || {
+        let mine = match &who {
+            Some(user) => a.connections_of(user)?,
+            None => Vec::new(),
+        };
+        let mut out = Vec::new();
+        for up in a.upstreams()?.into_iter().filter(|u| operator || u.auth == Auth::Oauth) {
+            let mut v = json!(up);
+            if up.auth == Auth::Oauth && who.is_some() {
+                v["connection"] = mine.iter().find(|c| c.upstream == up.id).map_or(Value::Null, connect::own_view);
+            }
+            let pins = a.pinned(&up.id)?;
+            v["tools"] = pins.iter().map(|p| json!({ "name": p.name, "listed_as": format!("{}{}{}", up.name, upstreams::SEPARATOR, p.name), "action": p.action })).collect();
+            out.push(v);
+        }
+        Ok(out)
+    })
+    .await?;
+    Ok(Json(json!(rows)))
 }
 
-/// `POST /v1/mcp/upstreams {name, url, credential?: {header?, scheme?, value}}`.
+/// `POST /v1/mcp/upstreams {name, url, credential?: {header?, scheme?, value}}`, or, for one that
+/// takes each person's own sign-in, `{name, url, auth: "oauth", oauth?: {issuer?, client_id?,
+/// client_secret?, scopes?}}`.
 async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+    // The registry is the operator's (and a token's it gave `admin` on mcp): a person who isn't
+    // an admin reaches this route for the list alone.
+    if !g.operator(&ext) {
+        return Err(Error::Forbidden("registering an upstream is the operator's".into()));
+    }
     let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
     let fields = body.as_object().ok_or_else(|| Error::BadRequest("the body is a JSON object".into()))?;
-    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "name" | "url" | "credential")) {
-        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream is name, url and credential")));
+    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "name" | "url" | "credential" | "auth" | "oauth")) {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream is name, url, auth, credential and oauth")));
     }
     let name = body["name"].as_str().unwrap_or_default().to_string();
     let url = body["url"].as_str().unwrap_or_default().trim().to_string();
     g.check_url(&url).map_err(Error::BadRequest)?;
+    let auth = match fields.get("auth") {
+        None | Some(Value::Null) => Auth::Shared,
+        Some(a) => a.as_str().and_then(Auth::parse).ok_or_else(|| Error::BadRequest("auth is \"shared\" (one credential of the operator's) or \"oauth\" (each person's own sign-in)".into()))?,
+    };
     let credential = match fields.get("credential") {
         None | Some(Value::Null) => None,
+        Some(_) if auth == Auth::Oauth => return Err(Error::BadRequest("an oauth upstream takes each person's own authorization: it has no credential of the operator's".into())),
         Some(c) => Some(g.new_credential(c, &ext)?),
+    };
+    let oauth = match (auth, fields.get("oauth")) {
+        (Auth::Oauth, o) => Some(g.new_oauth(o.unwrap_or(&Value::Null), &ext)?),
+        (Auth::Shared, None | Some(Value::Null)) => None,
+        (Auth::Shared, Some(_)) => return Err(Error::BadRequest("oauth goes with \"auth\": \"oauth\"".into())),
     };
     let (a, who) = (g.access.clone(), by(&ext));
     let seal = g.settings.seal.clone();
     let up = blocking(move || {
-        let sealing = credential.as_ref().map(|(view, value)| {
+        let sealer = |bound: fn(&str) -> String, value: String| {
             let seal = seal.clone();
-            let f = move |id: &str| seal.as_ref().ok_or_else(|| "no key to seal with".to_string())?.seal(id, &value.0);
-            (view.clone(), f)
-        });
-        a.create_upstream(&name, &url, sealing.as_ref().map(|(v, f)| (v.clone(), f as upstreams::SealFn<'_>)), &who)
+            move |id: &str| seal.as_ref().ok_or_else(|| "no key to seal with".to_string())?.seal(&bound(id), &value)
+        };
+        let sealing = credential.map(|(view, value)| (view, sealer(str::to_string, value.0)));
+        let secret = oauth.as_ref().and_then(|o| o.secret.as_ref()).map(|s| sealer(connect::client_bound, s.0.clone()));
+        let oauth = oauth.as_ref().map(|o| upstreams::NewOauth { issuer: o.issuer.clone(), client_id: o.client_id.clone(), secret: secret.as_ref().map(|f| f as upstreams::SealFn<'_>), scopes: o.scopes.clone() });
+        a.create_upstream(&name, &url, sealing.as_ref().map(|(v, f)| (v.clone(), f as upstreams::SealFn<'_>)), oauth, &who)
     })
     .await?;
-    tracing::info!(upstream = %up.id, name = %up.name, host = %host(&up.url), "an upstream MCP server was registered");
+    tracing::info!(upstream = %up.id, name = %up.name, host = %host(&up.url), auth = ?up.auth, "an upstream MCP server was registered");
     Ok((StatusCode::CREATED, Json(json!(up))).into_response())
+}
+
+/// A new `oauth` upstream's settings as its body gave them.
+struct NewOauth {
+    issuer: Option<String>,
+    client_id: Option<String>,
+    secret: Option<Secret>,
+    scopes: Option<String>,
 }
 
 /// A header value that never prints.
@@ -227,18 +345,30 @@ fn host(url: &str) -> String {
 
 /// `GET /v1/mcp/upstreams/{id}`: the upstream, its pinned tools, and which are held: what it
 /// lists now, read again, against what was reviewed.
-async fn one(State(g): G, Path(id): Path<String>) -> Result<Json<Value>, Error> {
+async fn one(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<Json<Value>, Error> {
     let (up, pins) = g.read(&id).await?;
-    let listed = g.list_live(&up).await;
+    // An `oauth` upstream is read as whoever asks: it lists to each person what it lists to them.
+    let listed = match g.lane(&up, &ext).await {
+        Ok(lane) => g.list_live(&up, &lane).await,
+        Err(f) => Err(f),
+    };
     Ok(Json(g.view(&up, &pins, listed)))
 }
 
-async fn remove(State(g): G, Path(id): Path<String>) -> Result<StatusCode, Error> {
+/// `DELETE /v1/mcp/upstreams/{id}`: the upstream, its pins and every person's connection to it.
+async fn remove(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<StatusCode, Error> {
     let (up, _) = g.read(&id).await?;
-    let (a, uid) = (g.access.clone(), up.id.clone());
-    blocking(move || a.delete_upstream(&uid)).await?;
+    let (a, uid, who) = (g.access.clone(), up.id.clone(), by(&ext));
+    let dropped = blocking(move || {
+        let dropped = a.delete_upstream(&uid)?;
+        for user in &dropped {
+            a.connection_event("drop", &uid, user, &who, json!({ "with": "the upstream was removed" }));
+        }
+        Ok(dropped)
+    })
+    .await?;
     g.forget(&up.id);
-    tracing::info!(upstream = %up.id, name = %up.name, "an upstream MCP server was removed");
+    tracing::info!(upstream = %up.id, name = %up.name, connections = dropped.len(), "an upstream MCP server was removed");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -248,12 +378,18 @@ async fn remove(State(g): G, Path(id): Path<String>) -> Result<StatusCode, Error
 async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
     let wanted: Option<Value> = if body.iter().all(u8::is_ascii_whitespace) { None } else { Some(serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?) };
     let (up, _) = g.read(&id).await?;
+    // An `oauth` upstream is reviewed by a person, with their own connection: what it lists to
+    // them is what's pinned for everyone.
+    let lane = match g.lane(&up, &ext).await {
+        Ok(l) => l,
+        Err(f) => return Ok(f.person_refusal().unwrap_or_else(|| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} couldn't be reviewed: {}", up.name, f.words())))),
+    };
     // Its protocol is read again too: a review starts from nothing.
     g.forget(&up.id);
     let fresh = Upstream { protocol: None, ..up.clone() };
-    let listed = match g.list_live(&fresh).await {
+    let listed = match g.list_live(&fresh, &lane).await {
         Ok(l) => l,
-        Err(f) => return Ok(refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} couldn't be reviewed: {}", up.name, f.words()))),
+        Err(f) => return Ok(f.person_refusal().unwrap_or_else(|| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} couldn't be reviewed: {}", up.name, f.words())))),
     };
     let chosen: Vec<Value> = match wanted.as_ref().map(|w| &w["tools"]) {
         None => listed.tools.clone(),
@@ -273,10 +409,10 @@ async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum
         }
         Some(_) => return Err(Error::BadRequest("tools is an object of each tool's name and the hash it was read with".into())),
     };
-    let protocol = g.session(&up.id).map_or_else(|| LEGACY[0].to_string(), |s| s.protocol);
+    let protocol = g.session(&lane.key).map_or_else(|| LEGACY[0].to_string(), |s| s.protocol);
     let (a, uid, who) = (g.access.clone(), up.id.clone(), by(&ext));
     let pins = blocking(move || a.pin(&uid, &protocol, &chosen, &who)).await?;
-    g.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&up.id);
+    g.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&lane.key);
     tracing::info!(upstream = %up.id, name = %up.name, tools = pins.len(), "an upstream MCP server's tools were reviewed");
     let (up, pins) = g.read(&up.id).await?;
     Ok(Json(g.view(&up, &pins, Ok(listed))).into_response())
@@ -302,8 +438,20 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
     {
         return Ok(refuse(StatusCode::CONFLICT, "reviewed", "this tool was reviewed again while the call was being decided: call it again"));
     }
-    match g.hashes(&up).await {
-        Err(why) => return Ok(refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} can't be checked against its review: {why}", up.name))),
+    // Whose call it is there: an `oauth` upstream is called as the person the request acts for,
+    // with their own token, or not at all.
+    let lane = match g.lane(&up, &ext).await {
+        Ok(l) => l,
+        Err(f) => return Ok(f.person_refusal().unwrap_or_else(|| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", f.words()))),
+    };
+    match g.hashes(&up, &lane).await {
+        Err(why) => {
+            // A connection that stopped working while it was read says so, as itself.
+            if let Some(r) = g.lane(&up, &ext).await.err().and_then(|f| f.person_refusal()) {
+                return Ok(r);
+            }
+            return Ok(refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} can't be checked against its review: {why}", up.name)));
+        }
         Ok(now) => match now.get(&pin.name) {
             Some(h) if *h == pin.hash => {}
             Some(_) => return Ok(refuse(StatusCode::CONFLICT, "held", format!("{}'s {} changed since it was reviewed: it's held until an operator reviews it again", up.name, pin.name))),
@@ -312,14 +460,18 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
     }
     let params = json!({ "name": pin.name, "arguments": arguments });
     let extra = param_headers(&pin.definition, &arguments);
-    let (is_error, blocks, structured) = match g.request(&up, "tools/call", params, extra, CALL_MAX, CALL_TIMEOUT).await {
+    let (is_error, blocks, structured) = match g.request(&up, &lane, "tools/call", params, extra, CALL).await {
         Ok(r) => {
             let blocks: Vec<Value> = r["content"].as_array().into_iter().flatten().take(BLOCKS_MAX).map(block).collect();
             (r["isError"] == true, blocks, if r["structuredContent"].is_object() { r["structuredContent"].clone() } else { Value::Null })
         }
         // Its own error is its answer (its words, marked as any of its text is).
         Err(f @ Failure::Rpc { .. }) => (true, vec![json!({ "type": "text", "upstream_text": f.words(), "outside": true })], Value::Null),
-        Err(Failure::Unreachable(why)) => {
+        Err(f) => {
+            if let Some(r) = f.person_refusal() {
+                return Ok(r);
+            }
+            let why = f.words();
             tracing::warn!(upstream = %up.id, host = %host(&up.url), "an upstream MCP call failed: {why}");
             return Ok(refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} didn't answer the call: {why}", up.name)));
         }
@@ -401,7 +553,36 @@ impl Gateway {
             b = b.dns_resolver(roll_net::PublicOnly);
         }
         let client = b.build().map_err(|e| e.to_string())?;
-        Ok(Arc::new(Gateway { access, client, settings, live: Default::default(), sessions: Default::default(), ids: Default::default() }))
+        Ok(Arc::new(Gateway { access, client, settings, live: Default::default(), sessions: Default::default(), servers: Default::default(), refreshing: Default::default(), ids: Default::default() }))
+    }
+
+    /// Whether a request is the operator's: its token, an admin's session, or a token the
+    /// operator made (the gate sends those on as the operator's); anyone on an open daemon.
+    fn operator(&self, ext: &Extensions) -> bool {
+        roll_auth::Operator::on(ext) || !self.settings.locked
+    }
+
+    /// Whose requests to `up` a request's are. A `shared` upstream's credential is the
+    /// operator's, for the operator and its tokens. An `oauth` upstream is used only as the
+    /// person the request acts for, once they've connected: nobody else's token is ever sent.
+    async fn lane(&self, up: &Upstream, ext: &Extensions) -> Result<Lane, Failure> {
+        match up.auth {
+            Auth::Shared if self.operator(ext) => Ok(Lane::shared(up)),
+            Auth::Shared => Err(Failure::Person { code: "no_person", message: format!("{} runs on one credential of the operator's: it's for the operator's own tokens", up.name) }),
+            Auth::Oauth => {
+                let Some(who) = connect::person(ext) else {
+                    return Err(Failure::Person {
+                        code: "no_person",
+                        message: format!("{} takes each person's own sign-in, and this caller acts for no person (the operator's token, or a machine client's): nobody else's authorization is sent for it", up.name),
+                    });
+                };
+                let conn = self.connection(up, &who.user).await?;
+                match self.unusable(up, conn.as_ref()) {
+                    Some(f) => Err(f),
+                    None => Ok(Lane::of(up, &who.user)),
+                }
+            }
+        }
     }
 
     /// Whether `url` may be an upstream: https on a public address, with no credentials in it.
@@ -421,6 +602,58 @@ impl Gateway {
             return Err("an upstream is on a public address".into());
         }
         Ok(())
+    }
+
+    /// A new `oauth` upstream's settings: an issuer to hold it to, roll's client there when the
+    /// operator registered one, and the scopes to ask for. All of it is the operator's to say: an
+    /// upstream that takes people's sign-ins is offered to everyone who can sign in to roll.
+    fn new_oauth(&self, o: &Value, ext: &Extensions) -> Result<NewOauth, Error> {
+        if roll_auth::Grant::on(ext).is_some() {
+            return Err(Error::Forbidden("an upstream that takes people's own sign-in is the operator's to register: a token registers shared ones".into()));
+        }
+        if self.settings.seal.is_none() {
+            return Err(Error::BadRequest("oauth upstreams aren't on this server (people's tokens need ROLL_SECRET_KEY)".into()));
+        }
+        let empty = serde_json::Map::new();
+        let fields = match o {
+            Value::Null => &empty,
+            Value::Object(f) => f,
+            _ => return Err(Error::BadRequest("oauth is an object: {issuer?, client_id?, client_secret?, scopes?}".into())),
+        };
+        if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "issuer" | "client_id" | "client_secret" | "scopes")) {
+            return Err(Error::BadRequest(format!("unknown oauth field {k:?}: issuer, client_id, client_secret and scopes")));
+        }
+        let text = |name: &str, max: usize| -> Result<Option<String>, Error> {
+            match fields.get(name) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) if !s.is_empty() && s.len() <= max && s.bytes().all(|b| (0x20..0x7f).contains(&b)) => Ok(Some(s.clone())),
+                Some(_) => Err(Error::BadRequest(format!("oauth.{name} is one line of at most {max} characters"))),
+            }
+        };
+        let issuer = text("issuer", URL_MAX)?;
+        if let Some(i) = &issuer {
+            let shaped = !i.contains(' ') && url::Url::parse(i).is_ok_and(|u| u.query().is_none() && u.fragment().is_none());
+            if !shaped || self.check_url(i).is_err() {
+                return Err(Error::BadRequest("oauth.issuer is an authorization server's issuer: an https URL on a public address".into()));
+            }
+        }
+        let (client_id, secret) = (text("client_id", 512)?, text("client_secret", CREDENTIAL_MAX)?.map(Secret));
+        if let Some(s) = &secret {
+            if client_id.is_none() {
+                return Err(Error::BadRequest("oauth.client_secret goes with oauth.client_id".into()));
+            }
+            // Whether something is a reference is roll secrets' parser's to say, exactly.
+            match Reference::parse(&s.0) {
+                Ok(None) => {}
+                Ok(Some(_)) => return Err(Error::BadRequest("a roll:// reference isn't a client secret's value (it would be sent as it's written)".into())),
+                Err(e) => return Err(Error::BadRequest(e.0)),
+            }
+        }
+        let scopes = match text("scopes", oauth::SCOPES_MAX)? {
+            None => None,
+            Some(s) => Some(oauth::scopes(&s).filter(|kept| *kept == s).ok_or_else(|| Error::BadRequest("oauth.scopes is scopes separated by single spaces".into()))?),
+        };
+        Ok(NewOauth { issuer, client_id, secret, scopes })
     }
 
     /// A new upstream's credential from its body: where it goes, and the value to seal. The
@@ -529,13 +762,34 @@ impl Gateway {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
     }
 
+    /// Forget an upstream's sessions and what it lists, in every lane.
     fn forget(&self, id: &str) {
-        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
-        self.live.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        let (of, own) = (format!("{id}\n"), id);
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| k != own && !k.starts_with(&of));
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| k != own && !k.starts_with(&of));
+        self.refreshing.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, lock| !k.starts_with(&of) || Arc::strong_count(lock) > 1);
     }
 
-    /// The header an upstream's credential goes in, opened for this request.
-    async fn credential(&self, up: &Upstream) -> Result<Option<(String, reqwest::header::HeaderValue)>, Failure> {
+    /// Forget one lane's session and what its upstream lists to it.
+    fn forget_lane(&self, lane: &Lane) {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&lane.key);
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&lane.key);
+        self.refreshing.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+
+    /// The header a request's credential goes in, opened for this request: a person's own token
+    /// in their lane (refreshed first when it's due, or when `renew`: the upstream refused it),
+    /// else the upstream's shared one.
+    async fn credential(&self, up: &Upstream, lane: &Lane, renew: bool) -> Result<Option<(String, reqwest::header::HeaderValue)>, Failure> {
+        if let Some(user) = &lane.person {
+            let token = self.person_token(up, user, renew).await?;
+            let mut header = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token.0)).map_err(|_| Failure::Unreachable("this person's token isn't a header value".into()))?;
+            header.set_sensitive(true);
+            return Ok(Some(("Authorization".to_string(), header)));
+        }
+        if up.auth == Auth::Oauth {
+            return Err(Failure::Person { code: "no_person", message: format!("{} takes each person's own sign-in", up.name) });
+        }
         let (a, id) = (self.access.clone(), up.id.clone());
         let Some(c) = blocking(move || a.upstream_credential(&id)).await.map_err(|_| Failure::Unreachable("its credential couldn't be read".into()))? else { return Ok(None) };
         let opened = self.settings.seal.as_ref().and_then(|s| s.open(&up.id, &c.sealed).ok()).map(Secret);
@@ -600,8 +854,11 @@ impl Gateway {
         if up.protocol.as_deref() != Some(MODERN) {
             let init = json!({ "jsonrpc": "2.0", "id": self.next_id(), "method": "initialize", "params": { "protocolVersion": LEGACY[0], "capabilities": {}, "clientInfo": client } });
             let p = self.post(&up.url, credential, Vec::new(), &init, HANDSHAKE_MAX, HANDSHAKE_TIMEOUT).await?;
-            if matches!(p.status, 401 | 403) {
-                return Err(Failure::Unreachable(format!("it refused roll's credential (HTTP {})", p.status)));
+            if p.status == 401 {
+                return Err(Failure::Refused);
+            }
+            if p.status == 403 {
+                return Err(Failure::Unreachable("it refused roll's credential (HTTP 403)".into()));
             }
             if (200..300).contains(&p.status)
                 && let Some(v) = p.answer.as_ref().and_then(|a| a["result"]["protocolVersion"].as_str())
@@ -618,8 +875,11 @@ impl Gateway {
         let s = Session { protocol: MODERN.to_string(), id: None };
         let discover = s.message(self.next_id(), "server/discover", json!({}));
         let p = self.post(&up.url, credential, s.headers("server/discover", &Value::Null), &discover, HANDSHAKE_MAX, HANDSHAKE_TIMEOUT).await?;
-        if matches!(p.status, 401 | 403) {
-            return Err(Failure::Unreachable(format!("it refused roll's credential (HTTP {})", p.status)));
+        if p.status == 401 {
+            return Err(Failure::Refused);
+        }
+        if p.status == 403 {
+            return Err(Failure::Unreachable("it refused roll's credential (HTTP 403)".into()));
         }
         let speaks = (200..300).contains(&p.status) && p.answer.as_ref().and_then(|a| a["result"]["supportedVersions"].as_array()).is_some_and(|v| v.iter().any(|x| x == MODERN));
         if speaks {
@@ -631,46 +891,71 @@ impl Gateway {
         }
     }
 
-    /// One request to the upstream in its session (opened if there's none; opened again, once, if
-    /// the upstream no longer knows it): the result.
-    async fn request(&self, up: &Upstream, method: &str, params: Value, extra: Vec<(String, String)>, limit: usize, timeout: Duration) -> Result<Value, Failure> {
-        let credential = self.credential(up).await?;
+    /// One request to the upstream in a lane: the result. A person's token the upstream refuses
+    /// is renewed once and the request sent again; refused again, their connection waits for
+    /// them to connect again.
+    async fn request(&self, up: &Upstream, lane: &Lane, method: &str, params: Value, extra: Vec<(String, String)>, bounds: Bounds) -> Result<Value, Failure> {
+        let mut renew = false;
+        loop {
+            let credential = self.credential(up, lane, renew).await?;
+            match (self.exchange(up, lane, &credential, (method, &params, extra.as_slice()), bounds).await, &lane.person) {
+                (Err(Failure::Refused), Some(_)) if !renew => renew = true,
+                (Err(Failure::Refused), Some(user)) => {
+                    let why = "the upstream refused the token its authorization server issued";
+                    return Err(match self.connection(up, user).await? {
+                        Some(conn) => self.lapsed(up, &conn, why).await,
+                        None => Failure::Unreachable(why.into()),
+                    });
+                }
+                (other, _) => return other,
+            }
+        }
+    }
+
+    /// One request to the upstream in its lane's session (opened if there's none; opened again,
+    /// once, if the upstream no longer knows it), with the credential given: the result.
+    async fn exchange(&self, up: &Upstream, lane: &Lane, credential: &Option<(String, reqwest::header::HeaderValue)>, (method, params, extra): (&str, &Value, &[(String, String)]), bounds: Bounds) -> Result<Value, Failure> {
         for attempt in 0..2 {
-            let session = match self.session(&up.id) {
+            let session = match self.session(&lane.key) {
                 Some(s) => s,
                 None => {
-                    let s = self.establish(up, &credential).await?;
-                    self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(up.id.clone(), s.clone());
+                    let s = self.establish(up, credential).await?;
+                    let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    if sessions.len() >= LANES_MAX {
+                        sessions.clear();
+                    }
+                    sessions.insert(lane.key.clone(), s.clone());
                     s
                 }
             };
             let msg = session.message(self.next_id(), method, params.clone());
-            let mut headers = session.headers(method, &params);
+            let mut headers = session.headers(method, params);
             if session.protocol == MODERN {
                 headers.extend(extra.iter().cloned());
             }
-            let mut p = self.post(&up.url, &credential, headers, &msg, limit, timeout).await?;
+            let mut p = self.post(&up.url, credential, headers, &msg, bounds.limit, bounds.timeout).await?;
             if p.status == 404 && session.id.is_some() && attempt == 0 {
-                self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&up.id);
+                self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&lane.key);
                 continue;
             }
             return match p.answer.as_mut() {
                 Some(a) if (200..300).contains(&p.status) && a["result"].is_object() => Ok(a["result"].take()),
                 Some(a) if a["error"].is_object() => Err(Failure::Rpc { code: a["error"]["code"].as_i64().unwrap_or(0), message: clip(a["error"]["message"].as_str().unwrap_or(""), 2000) }),
-                _ if matches!(p.status, 401 | 403) => Err(Failure::Unreachable(format!("it refused roll's credential (HTTP {})", p.status))),
+                _ if p.status == 401 => Err(Failure::Refused),
+                _ if p.status == 403 => Err(Failure::Unreachable("it refused roll's credential (HTTP 403)".into())),
                 _ => Err(Failure::Unreachable(format!("it answered HTTP {} without a JSON-RPC answer", p.status))),
             };
         }
         Err(Failure::Unreachable("its session couldn't be opened again".into()))
     }
 
-    /// What the upstream lists now, read from it: the tools that can be pinned, and the rest.
-    async fn list_live(&self, up: &Upstream) -> Result<Listed, Failure> {
+    /// What the upstream lists now in a lane, read from it: the tools that can be pinned, and the rest.
+    async fn list_live(&self, up: &Upstream, lane: &Lane) -> Result<Listed, Failure> {
         let mut listed = Listed { tools: Vec::new(), skipped: Vec::new() };
         let mut cursor: Option<String> = None;
         for _ in 0..PAGES_MAX {
             let params = cursor.as_ref().map_or_else(|| json!({}), |c| json!({ "cursor": c }));
-            let mut page = self.request(up, "tools/list", params, Vec::new(), PAGE_MAX, LIST_TIMEOUT).await?;
+            let mut page = self.request(up, lane, "tools/list", params, Vec::new(), LIST).await?;
             let Some(tools) = page["tools"].as_array_mut() else { return Err(Failure::Unreachable("its tools/list answered no tools".into())) };
             for t in tools.drain(..) {
                 let name = t["name"].as_str().unwrap_or_default().to_string();
@@ -697,25 +982,39 @@ impl Gateway {
             }
         }
         let hashes: HashMap<String, String> = listed.tools.iter().map(|t| (t["name"].as_str().unwrap_or_default().to_string(), upstreams::definition_hash(t))).collect();
-        self.live.lock().unwrap_or_else(|e| e.into_inner()).insert(up.id.clone(), Live { at: Instant::now(), stamp: (up.url.clone(), up.reviewed_at), hashes: Ok(Arc::new(hashes)) });
+        self.believe(lane, Live { at: Instant::now(), stamp: (up.url.clone(), up.reviewed_at), hashes: Ok(Arc::new(hashes)) });
         Ok(listed)
     }
 
-    /// Each tool the upstream lists now, by name, as its hash: read at most every `live_for`.
-    async fn hashes(&self, up: &Upstream) -> Result<Arc<HashMap<String, String>>, String> {
+    /// Keep what a lane's upstream lists, for a while: what's gone stale goes first when there
+    /// are too many, then all of it (it's read again).
+    fn believe(&self, lane: &Lane, live: Live) {
+        let mut all = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if all.len() >= LANES_MAX {
+            let keep = self.settings.live_for;
+            all.retain(|_, l| l.at.elapsed() < keep);
+            if all.len() >= LANES_MAX {
+                all.clear();
+            }
+        }
+        all.insert(lane.key.clone(), live);
+    }
+
+    /// Each tool the upstream lists now in a lane, by name, as its hash: read at most every `live_for`.
+    async fn hashes(&self, up: &Upstream, lane: &Lane) -> Result<Arc<HashMap<String, String>>, String> {
         let stamp = (up.url.clone(), up.reviewed_at);
-        if let Some(l) = self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&up.id)
+        if let Some(l) = self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&lane.key)
             && l.stamp == stamp
             && l.at.elapsed() < if l.hashes.is_ok() { self.settings.live_for } else { DOWN_FOR.min(self.settings.live_for) }
         {
             return l.hashes.clone();
         }
-        match self.list_live(up).await {
-            Ok(_) => self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&up.id).map(|l| l.hashes.clone()).unwrap_or_else(|| Err("it was removed".into())),
+        match self.list_live(up, lane).await {
+            Ok(_) => self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&lane.key).map(|l| l.hashes.clone()).unwrap_or_else(|| Err("it was removed".into())),
             Err(f) => {
                 let why = clip(&f.words(), 300);
                 tracing::info!(upstream = %up.id, host = %host(&up.url), "an upstream MCP server's tools couldn't be read: {why}");
-                self.live.lock().unwrap_or_else(|e| e.into_inner()).insert(up.id.clone(), Live { at: Instant::now(), stamp, hashes: Err(why.clone()) });
+                self.believe(lane, Live { at: Instant::now(), stamp, hashes: Err(why.clone()) });
                 Err(why)
             }
         }
@@ -727,16 +1026,27 @@ impl Gateway {
         blocking(move || Ok(a.upstreams()?.iter().any(|u| u.reviewed_at.is_some()))).await.unwrap_or(false)
     }
 
-    /// Every upstream's tools that are offered now: pinned, and listed by the upstream as they
-    /// were reviewed. An upstream that can't be read offers none (nothing unverified is listed).
-    pub async fn offered(self: &Arc<Self>) -> Vec<Offered> {
-        let a = self.access.clone();
+    /// Every upstream's tools that are offered now to whoever a request acts for (`person`):
+    /// pinned, and listed by the upstream as they were reviewed. An upstream that can't be read
+    /// offers none (nothing unverified is listed), and one that takes people's own sign-in offers
+    /// its tools only to a person who is connected, read as that person.
+    pub async fn offered(self: &Arc<Self>, person: Option<&str>) -> Vec<Offered> {
+        let (a, who) = (self.access.clone(), person.map(str::to_string));
         let read = blocking(move || {
+            let mine = match &who {
+                Some(user) => a.connections_of(user)?,
+                None => Vec::new(),
+            };
             let mut out = Vec::new();
             for up in a.upstreams()? {
+                let lane = match (up.auth, &who) {
+                    (Auth::Shared, _) => Lane::shared(&up),
+                    (Auth::Oauth, Some(user)) if mine.iter().any(|c| c.upstream == up.id && c.connected()) => Lane::of(&up, user),
+                    (Auth::Oauth, _) => continue,
+                };
                 let pins = a.pinned(&up.id)?;
                 if !pins.is_empty() {
-                    out.push((up, pins));
+                    out.push((up, pins, lane));
                 }
             }
             Ok(out)
@@ -749,13 +1059,13 @@ impl Gateway {
                 return Vec::new();
             }
         };
-        let live = futures::future::join_all(all.iter().map(|(up, _)| self.hashes(up))).await;
+        let live = futures::future::join_all(all.iter().map(|(up, _, lane)| self.hashes(up, lane))).await;
         let mut out = Vec::new();
-        for ((up, pins), now) in all.iter().zip(live) {
+        for ((up, pins, _), now) in all.iter().zip(live) {
             let Ok(now) = now else { continue };
             for p in pins.iter().filter(|p| now.get(&p.name) == Some(&p.hash)) {
                 let (definition, roll_approval) = definition(up, p);
-                out.push(Offered { name: format!("{}{}{}", up.name, upstreams::SEPARATOR, p.name), upstream: up.id.clone(), tool: p.name.clone(), action: p.action, definition, roll_approval });
+                out.push(Offered { name: format!("{}{}{}", up.name, upstreams::SEPARATOR, p.name), upstream: up.id.clone(), tool: p.name.clone(), action: p.action, definition, roll_approval, oauth: up.auth == Auth::Oauth });
             }
         }
         out

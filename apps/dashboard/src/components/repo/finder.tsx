@@ -2,6 +2,7 @@ import { File, Search } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { codeApi, isNotFound } from "@/lib/code-api";
+import { Connecting } from "../ui";
 
 const MAX_RESULTS = 50;
 /** Without a paths endpoint, walk at most this many directories. */
@@ -225,9 +226,7 @@ function Finder({ repo, rev, onClose }: { repo: string; rev: string; onClose: ()
         {error ? (
           <p className="px-4 py-3 text-[13px] text-danger">{error}</p>
         ) : !all ? (
-          <p className="px-4 py-3 text-[13px] text-subtle">
-            <span className="shimmer">Reading the tree…</span>
-          </p>
+          <div className="px-4 py-3 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Reading the tree…" /></div>
         ) : results.length === 0 ? (
           <p className="px-4 py-3 text-[13px] text-subtle">No files match.</p>
         ) : (

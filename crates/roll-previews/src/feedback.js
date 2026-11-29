@@ -117,10 +117,17 @@ textarea{min-height:72px;resize:vertical}
 .review .pics img{width:100%;height:64px;object-fit:cover;object-position:top;border-radius:4px;border:1px solid rgba(255,255,255,.14);background:#000}
 .review .bad{color:#ff6166}
 .review .accept{color:#4c8dff}
+.find{display:block;width:100%;padding:0;border:0;background:none;text-align:left;cursor:pointer}
+.find:hover,.find:focus-visible{color:#ededed}
+.find[aria-pressed=true]{color:#4c8dff}
+.find:disabled{color:#8f8f8f;cursor:default}
 .box{position:fixed;pointer-events:none;border:2px solid #4c8dff;border-radius:4px;background:rgba(76,141,255,.08);display:none}
-@media (prefers-reduced-motion:no-preference){.box{transition:all .12s ease-out}}
+.mark{position:fixed;pointer-events:none;border:2px solid #4c8dff;border-radius:6px;background:rgba(76,141,255,.08);opacity:0;visibility:hidden}
+.mark.on{opacity:1;visibility:visible}
+@media (prefers-reduced-motion:no-preference){.box{transition:all .12s ease-out}.mark{transition:opacity .2s ease-out,visibility 0s .2s}.mark.on{transition:opacity .2s ease-out}}
 </style>
 <div class="box"></div>
+<div class="mark"></div>
 <div class="list" hidden role="list" aria-label="Feedback on this page"></div>
 <form class="list flags" hidden aria-label="Flags for your view"></form>
 <div class="list review" hidden role="list" aria-label="This page against main's"></div>
@@ -270,6 +277,79 @@ textarea{min-height:72px;resize:vertical}
   const LABEL = (k) => (k === "" ? "This page" : k.startsWith("@") ? `At ${k.slice(1)}px` : k.startsWith("mode:") ? `Mode ${k.slice(5)}` : k.startsWith("browser:") ? `In ${k.slice(8)}` : k.startsWith("state:") ? `State ${k.slice(6)}` : k);
   const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
   const plural = (n, one, many) => `${n} new ${n === 1 ? one : many}`;
+  // A problem shown on the page itself (the Vercel toolbar's accessibility audit): one that names
+  // an element (a kind's first one by the selector roll's screenshot run kept for it, a broken
+  // link by its path) outlines it here and brings it into view: while its line is hovered or
+  // focused, and until the next click once clicked. The selector only goes to querySelector and
+  // the path is compared with the links' own, so nothing of the answer runs or becomes markup.
+  // The outline fades in 200 ms and follows the element as the page scrolls; with reduced motion
+  // it's there at once and the page jumps instead of gliding.
+  const mark = $(".mark"), calm = matchMedia("(prefers-reduced-motion: reduce)");
+  let marked = null, pinned = null;
+  const sized = (n) => { const r = n.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const unmark = () => {
+    marked = null;
+    mark.classList.remove("on");
+    removeEventListener("scroll", place, true);
+    removeEventListener("resize", place);
+  };
+  const place = () => {
+    if (!marked || !marked.isConnected) return unmark();
+    const r = marked.getBoundingClientRect();
+    Object.assign(mark.style, { left: `${r.left - 3}px`, top: `${r.top - 3}px`, width: `${r.width + 6}px`, height: `${r.height + 6}px` });
+  };
+  const markOn = (n, always) => {
+    marked = n;
+    addEventListener("scroll", place, { capture: true, passive: true });
+    addEventListener("resize", place);
+    const r = n.getBoundingClientRect();
+    const inView = r.top >= 0 && r.left >= 0 && r.right <= innerWidth && (r.bottom <= innerHeight || r.height > innerHeight);
+    if (always || !inView) n.scrollIntoView({ block: "center", inline: "nearest", behavior: calm.matches ? "auto" : "smooth" });
+    place();
+    mark.classList.add("on");
+  };
+  const unpin = () => {
+    if (pinned) pinned.setAttribute("aria-pressed", "false");
+    pinned = null;
+    unmark();
+  };
+  const find = (at) => {
+    let hit = null;
+    if (at.selector) {
+      try { hit = document.querySelector(at.selector); } catch { hit = null; }
+    } else if (at.path) {
+      hit = [...document.querySelectorAll("a[href]")].find((a) => a.origin === location.origin && a.pathname === at.path && sized(a)) || null;
+    }
+    return hit && hit !== host && sized(hit) ? hit : null;
+  };
+  const findable = (text, at) => {
+    const b = el("button", "muted find", text);
+    b.type = "button";
+    b.title = at.many ? "Show the first one on the page" : "Show it on the page";
+    b.setAttribute("aria-pressed", "false");
+    const peek = () => { const n = pinned ? null : find(at); if (n) markOn(n, false); };
+    const leave = () => { if (!pinned) unmark(); };
+    b.addEventListener("mouseenter", peek);
+    b.addEventListener("focus", peek);
+    b.addEventListener("mouseleave", leave);
+    b.addEventListener("blur", leave);
+    b.addEventListener("click", () => {
+      const was = pinned === b;
+      unpin();
+      if (was) return;
+      const n = find(at);
+      if (!n) {
+        // Not in this page as it is now (another width's or state's, or since removed).
+        b.textContent = `${text} · not on the page now`;
+        b.disabled = true;
+        return;
+      }
+      pinned = b;
+      b.setAttribute("aria-pressed", "true");
+      markOn(n, true);
+    });
+    return b;
+  };
   const reviewEntry = (pg, branch) => {
     const item = el("div", "note");
     item.setAttribute("role", "listitem");
@@ -286,11 +366,11 @@ textarea{min-height:72px;resize:vertical}
     if (added.seo > 0) said.push(plural(added.seo, "SEO problem", "SEO problems"));
     if (said.length) item.append(el("p", "bad", `${said.join(" · ")} against ${branch}`));
     const detail = [];
-    if (added.a11y > 0) for (const i of problems.a11y || []) detail.push(`${i.kind} ×${i.count}`);
-    if (added.links > 0) for (const b of problems.links || []) detail.push(`${b.path} ${b.status || "no answer"}`);
-    if (added.errors > 0) for (const e of [problems.first_error, problems.first_failed]) if (e) detail.push(e);
-    if (problems.errors > 0) detail.push(`${problems.errors} ${problems.errors === 1 ? "error" : "errors"} while it loaded`);
-    for (const d of detail.slice(0, 6)) item.append(el("div", "muted", d));
+    if (added.a11y > 0) for (const i of problems.a11y || []) detail.push([`${i.kind} ×${i.count}`, typeof i.selector === "string" && i.selector ? { selector: i.selector, many: i.count > 1 } : null]);
+    if (added.links > 0) for (const b of problems.links || []) detail.push([`${b.path} ${b.status || "no answer"}`, typeof b.path === "string" && b.path.startsWith("/") ? { path: b.path } : null]);
+    if (added.errors > 0) for (const e of [problems.first_error, problems.first_failed]) if (e) detail.push([e, null]);
+    if (problems.errors > 0) detail.push([`${problems.errors} ${problems.errors === 1 ? "error" : "errors"} while it loaded`, null]);
+    for (const [d, at] of detail.slice(0, 6)) item.append(at ? findable(d, at) : el("div", "muted", d));
     if (pg.unstable) item.append(el("div", "muted", "It moves by itself: the difference may be only that"));
     const pics = pg.pictures || {};
     if (pct > 0 && pics.after) {
@@ -330,18 +410,21 @@ textarea{min-height:72px;resize:vertical}
     reviewBtn.textContent = `Review${most > 0 ? ` · ${Math.max(most, 0.1).toFixed(1)}%` : ""}${added ? ` · ${added} new` : ""}`;
     reviewBtn.title = most > 0 || added ? `This page differs from ${branch}'s preview${added ? `: ${added} new ${added === 1 ? "problem" : "problems"}` : ""}` : `This page looks like ${branch}'s preview`;
     reviewBtn.hidden = false;
+    unpin();
     reviewList.replaceChildren(...r.pages.map((p) => reviewEntry(p, branch)));
   };
   if (MAIN && !GUEST) {
     reviewBtn.addEventListener("click", () => {
       reviewList.hidden = !reviewList.hidden;
       reviewBtn.setAttribute("aria-expanded", String(!reviewList.hidden));
+      if (reviewList.hidden) unpin();
     });
     let seen = null;
     const loadReview = () => {
       if (seen === location.pathname) return;
       seen = location.pathname;
       reviewBtn.hidden = reviewList.hidden = true;
+      unpin();
       fetch(`/__roll/review.json?path=${encodeURIComponent(location.pathname)}`, { credentials: "same-origin" })
         .then((r) => (r.ok ? r.json() : null))
         .then(review)

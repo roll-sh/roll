@@ -1678,11 +1678,11 @@
     },
     "/v1/apps/services": {
       "get": {
-        "description": "Answers `Service[]`, oldest first: every one, or with `limit` (1–500) or `after` (a service's id: the last one of the page before) a page of at most `limit` (100 when only `after` is given), where a page shorter than `limit` is the last; 400 when `after` names no service; `deleted=true`: `{id, project, name, deleted_at, purge_at}[]` (unix ms, newest first), the deleted services kept for a restore until `purge_at`, 48 hours after the delete, never paged.",
+        "description": "Answers `Service[]`, oldest first: every one, or with `limit` (1–500) or `after` (a service's id: the `X-Roll-Next-After` of the page before) a page of at most `limit` (100 when only `after` is given). A page with more after it answers the header `X-Roll-Next-After: <id>`, the `after` of the next page; the last page has none. Page by that header, never by counting rows: a scoped token or a member is answered only the services it can read, dropped after the page is cut, so a page can be short or empty with more behind it; 400 when `after` names no service; `deleted=true`: `{id, project, name, deleted_at, purge_at}[]` (unix ms, newest first), the deleted services kept for a restore until `purge_at`, 48 hours after the delete, never paged.",
         "operationId": "getServices",
         "responses": {
           "200": {
-            "description": "`Service[]`, oldest first: every one, or with `limit` (1–500) or `after` (a service's id: the last one of the page before) a page of at most `limit` (100 when only `after` is given), where a page shorter than `limit` is the last; 400 when `after` names no service; `deleted=true`: `{id, project, name, deleted_at, purge_at}[]` (unix ms, newest first), the deleted services kept for a restore until `purge_at`, 48 hours after the delete, never paged"
+            "description": "`Service[]`, oldest first: every one, or with `limit` (1–500) or `after` (a service's id: the `X-Roll-Next-After` of the page before) a page of at most `limit` (100 when only `after` is given). A page with more after it answers the header `X-Roll-Next-After: <id>`, the `after` of the next page; the last page has none. Page by that header, never by counting rows: a scoped token or a member is answered only the services it can read, dropped after the page is cut, so a page can be short or empty with more behind it; 400 when `after` names no service; `deleted=true`: `{id, project, name, deleted_at, purge_at}[]` (unix ms, newest first), the deleted services kept for a restore until `purge_at`, 48 hours after the delete, never paged"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"

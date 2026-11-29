@@ -192,6 +192,8 @@ pub static OS_INDEX_SETTINGS: &[IndexSetting] = &[
     s!("index.requests.cache.enable", D("true"), Bool, Dynamic),
     // roll's own: search analytics (`crate::analytics`), with no default to print.
     s!("index.roll.analytics.enabled", Dflt::None, Bool, Dynamic),
+    // roll's own: marks the Search Relevance Workbench's stores (`crate::opensearch::srw`).
+    s!("index.roll.search_relevance.store", Dflt::None, Str, Private),
     // roll's own: query suggestions (`crate::query_suggestions`), with no defaults to print.
     s!("index.roll.suggestions.block", Dflt::None, List, Dynamic),
     s!("index.roll.suggestions.block_prefix", Dflt::None, List, Dynamic),

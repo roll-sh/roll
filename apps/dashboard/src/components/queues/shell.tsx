@@ -70,7 +70,7 @@ export function QueuesShell({
 }) {
   useLoadingMark(loading && !offline);
   return (
-    <AppShell crumb={crumb ? `queues / ${crumb}` : "queues"} actions={offline ? undefined : actions}>
+    <AppShell crumb={crumb ? `Queues / ${crumb}` : "Queues"} actions={offline ? undefined : actions}>
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
           <h1 className="truncate text-2xl font-semibold tracking-[-0.04em]">{title}</h1>

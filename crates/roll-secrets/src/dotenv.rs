@@ -1,9 +1,7 @@
 //! `.env` files in and out (bulk paste, `roll secrets import`, `…/values?format=`).
 //!
-//! Parsing follows the common dotenv rules: `KEY=value`, an optional `export `, `#` comments,
-//! single quotes literal, double quotes with `\n`, `\"` and `\\` escapes, either quote over several
-//! lines, unquoted values trimmed and ended by ` #`. Values are written with
-//! `roll_secrets_ref::dotenv_value` (docs/secrets.md, "Quoting"), which this reads back.
+//! Read with `roll_secrets_ref::parse_dotenv` and written with `roll_secrets_ref::dotenv_value`
+//! (docs/secrets.md, "Quoting"), the one reader and writer every roll product uses.
 
 use crate::Value;
 use std::collections::BTreeMap;
@@ -18,73 +16,14 @@ pub struct Entry {
     pub sensitive: bool,
 }
 
-/// The entries of a `.env` file in order, or the first bad line (1-based) and why.
+/// The entries of a `.env` file in order (a key set twice keeps its first place and its last
+/// value), or the first bad line (1-based) and why.
 pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
     let mut out: Vec<Entry> = vec![];
-    let mut comment = String::new();
-    let lines: Vec<&str> = text.lines().collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i].trim_start_matches('\u{feff}');
-        let n = i + 1;
-        i += 1;
-        // Only the start: a quoted value may end its first line with spaces.
-        let t = line.trim_start();
-        if t.trim_end().is_empty() {
-            comment.clear();
-            continue;
-        }
-        if let Some(c) = t.strip_prefix('#') {
-            comment = c.trim().to_string();
-            continue;
-        }
-        let t = t.strip_prefix("export ").map(str::trim_start).unwrap_or(t);
-        let (key, rest) = t.split_once('=').ok_or_else(|| format!("line {n}: expected KEY=value"))?;
-        let key = key.trim();
-        crate::names::key(key).map_err(|e| format!("line {n}: {e}"))?;
-        let rest = rest.trim_start();
-        let value = if let Some(body) = rest.strip_prefix('"') {
-            let mut acc = String::new();
-            let mut cur = body.to_string();
-            loop {
-                match closing(&cur) {
-                    Some(end) => {
-                        acc.push_str(&cur[..end]);
-                        break;
-                    }
-                    None if i < lines.len() => {
-                        acc.push_str(&cur);
-                        acc.push('\n');
-                        cur = lines[i].to_string();
-                        i += 1;
-                    }
-                    None => return Err(format!("line {n}: the double quote isn't closed")),
-                }
-            }
-            unescape(&acc)
-        } else if let Some(body) = rest.strip_prefix('\'') {
-            let mut acc = body.to_string();
-            loop {
-                if let Some(end) = acc.find('\'') {
-                    acc.truncate(end);
-                    break acc;
-                }
-                if i >= lines.len() {
-                    return Err(format!("line {n}: the single quote isn't closed"));
-                }
-                acc.push('\n');
-                acc.push_str(lines[i]);
-                i += 1;
-            }
-        } else {
-            let v = match rest.find(" #") {
-                Some(at) => &rest[..at],
-                None => rest,
-            };
-            v.trim().to_string()
-        };
-        crate::names::value(&value).map_err(|e| format!("line {n}: {e}"))?;
-        let entry = Entry { key: key.to_string(), value: Value::new(value), comment: std::mem::take(&mut comment), sensitive: false };
+    for read in roll_secrets_ref::parse_dotenv(text) {
+        let e = read.map_err(|e| e.to_string())?;
+        crate::names::value(&e.value).map_err(|why| format!("line {}: {why}", e.line))?;
+        let entry = Entry { key: e.key, value: Value::new(e.value), comment: e.comment, sensitive: false };
         match out.iter_mut().find(|e| e.key == entry.key) {
             Some(e) => *e = entry,
             None => out.push(entry),
@@ -132,38 +71,6 @@ pub fn from_json(j: &serde_json::Value) -> Result<Vec<Entry>, String> {
         _ => return Err("json is an object of KEY: value or an array of {key, value}".into()),
     }
     Ok(out)
-}
-
-/// The position of the first `"` not escaped by a backslash.
-fn closing(s: &str) -> Option<usize> {
-    let mut escaped = false;
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '\\' if !escaped => escaped = true,
-            '"' if !escaped => return Some(i),
-            _ => escaped = false,
-        }
-    }
-    None
-}
-
-fn unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut it = s.chars();
-    while let Some(c) = it.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match it.next() {
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            Some(o) => out.push(o),
-            None => out.push('\\'),
-        }
-    }
-    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,22 +202,9 @@ mod tests {
         assert!(k8s_name("web-prod.v2", 253) && !k8s_name("Web", 253) && !k8s_name("a.b", 63) && !k8s_name("-a", 63));
     }
 
-    /// Every writer's quoting (`roll_secrets_ref::dotenv_value`, the dashboard's paste preview
-    /// reads the same table): each value is written as `quoted` and read back unchanged.
-    #[test]
-    fn dotenv_quoting_matches_the_shared_cases() {
-        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("dotenv-cases.json")).unwrap();
-        for c in &cases {
-            let (value, quoted) = (c["value"].as_str().unwrap(), c["quoted"].as_str().unwrap());
-            assert_eq!(roll_secrets_ref::dotenv_value(value), quoted, "{}", c["case"]);
-            let read = parse(&format!("A=1\nK={quoted}\nZ=2\n")).unwrap();
-            assert_eq!(read.iter().map(|e| (e.key.as_str(), e.value.expose())).collect::<Vec<_>>(), [("A", "1"), ("K", value), ("Z", "2")], "{}", c["case"]);
-        }
-    }
-
     #[test]
     fn dotenv_round_trips() {
-        let text = "# the database\nexport DATABASE_URL=postgres://u:p@h/db # prod\nNAME='it''s'\nKEY=\"line1\\nline2 \\\"q\\\"\"\nPEM=\"-----BEGIN-----\nabc\n-----END-----\"\n\nEMPTY=\n";
+        let text = "# the database\nexport DATABASE_URL=postgres://u:p@h/db # prod\nNAME='it' # why\nKEY=\"line1\\nline2 \\\"q\\\"\"\nPEM=\"-----BEGIN-----\nabc\n-----END-----\"\n\nEMPTY=\n";
         let e = parse(text).unwrap();
         let got: Vec<(&str, &str, &str)> = e.iter().map(|e| (e.key.as_str(), e.value.expose(), e.comment.as_str())).collect();
         assert_eq!(
