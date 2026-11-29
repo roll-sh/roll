@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { appsApi, formatMs, PRODUCTION, type Metrics, type Service } from "@/lib/apps-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
-import { input, panel } from "../ui";
+import { Connecting, input, panel } from "../ui";
 import { Link } from "@/components/link";
 import { ProjectBoard } from "./project-board";
 import { NoServices } from "./project-logs";
@@ -106,7 +106,7 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
       {services !== null && <ProjectBoard project={project.id} services={services} minutes={range.minutes} />}
       <section className={`${panel} overflow-hidden`} aria-label="Services">
         {rows === null ? (
-          <p className="px-4 py-3 text-[13px] text-muted">{services === null ? "Reading its services…" : "Reading their metrics…"}</p>
+          <div className="px-4 py-3"><Connecting shape="lines" rows={3} label={services === null ? "Reading its services…" : "Reading their metrics…"} /></div>
         ) : rows.length === 0 ? (
           <p className="px-4 py-3 text-[13px] text-muted">No web service runs in {envName}.</p>
         ) : (

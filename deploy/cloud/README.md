@@ -24,8 +24,11 @@
   The canary's own new instance also has no node for about 3 minutes before the canary starts,
   enough to trip the old alarm in the bake (668f96b07 and b62317055, #1430). So before the bake
   the canary now settles (#1433): no instance without a node and tcp-resets quiet, any other alarm
-  still failing it. The roll's spare instances can still trip ECS's own alarm check until the stack
-  update.
+  still failing it. A deploy that starts within moments of the last one finishing saw none of that
+  one's leftover instances yet (the load balancer's metrics lag), then waited them out in the
+  settle and failed (a30b64c89, 16:37): the preflight now also waits 5 minutes after the fleet last
+  changed (#1444), and up to 60 minutes in all. The roll's spare instances can still trip ECS's own
+  alarm check until the stack update.
 - **Open tabs survive deploys** (#1385): each image carries the last 10 builds' dashboard assets,
   a miss under `/assets/` is a 404 nothing caches (`no-store`, Cloudflare `BYPASS`), and a tab
   whose chunk still fails to load reloads once. During a roll a node of the older build doesn't

@@ -134,13 +134,18 @@ impl Heroku {
         auth.set_sensitive(true);
         // No redirects (the token is for this host), a timeout on everything, and https only
         // unless it's the tests' fake.
-        let http = reqwest::Client::builder()
+        let mut http = reqwest::Client::builder()
             .user_agent("roll")
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
-            .https_only(base.starts_with("https://"))
-            .build()?;
+            .https_only(base.starts_with("https://"));
+        // The fake is plain HTTP on this machine: through `HTTP_PROXY` the proxy would be sent
+        // the request whole, token and all. (Heroku's own is https: a proxy only tunnels it.)
+        if !base.starts_with("https://") {
+            http = http.no_proxy();
+        }
+        let http = http.build()?;
         Ok(Heroku { http, base, auth, app: app.to_ascii_lowercase() })
     }
 

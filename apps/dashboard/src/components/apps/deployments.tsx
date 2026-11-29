@@ -332,7 +332,7 @@ function Source({ which, service, env, d }: { which: "source" | "output"; servic
       <summary className="cursor-pointer px-3 py-2 text-fg">{which === "source" ? "Source" : "Output"}</summary>
       <div className="border-t border-line px-3 py-2">
         {error && <p className="text-danger">{error}</p>}
-        {!files && !error && <p className="shimmer text-muted">Reading…</p>}
+        {!files && !error && <div className="text-muted"><Connecting shape="lines" rows={2} label="Reading…" /></div>}
         {files && (
           <div className="grid gap-2 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
             <ul className="max-h-64 overflow-auto font-mono">
@@ -436,7 +436,7 @@ function Vulnerabilities({ service, env, d }: { service: string; env: string; d:
         )}
       </summary>
       {items === null ? (
-        <p className="mt-1.5 shimmer text-subtle">Reading…</p>
+        <div className="mt-1.5  text-subtle"><Connecting shape="lines" rows={2} label="Reading…" /></div>
       ) : (
         <ul className="mt-1.5 max-h-72 space-y-1 overflow-y-auto">
           {items.map((v) => (
