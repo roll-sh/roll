@@ -856,8 +856,8 @@ impl Secrets {
     /// person; an `operator` review recorded before that still counts); a person while they're an
     /// admin account or their session has admin there; a token while roll-access still has its
     /// grant and it allows admin there (a person's own within their session now); a workload
-    /// identity's login while its own rule and its maker both reach admin there. A revoked token's approval, a demoted
-    /// admin's, or a demoted person's token's, counts for nothing.
+    /// identity's login while its own rule and its maker both reach admin there. A revoked token's
+    /// approval, a demoted admin's, or a demoted person's token's, counts for nothing.
     fn admin_now(&self, by: &str, at: &Scope<'_>) -> bool {
         if by == "operator" {
             return true;

@@ -2384,8 +2384,12 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     let (s, r) = api.req(Method::POST, &format!("/environments/production/requests/{id}/review"), Some(approve.clone()), Some(&own)).await;
     assert_eq!((s, r["approvals"].as_i64(), r["state"].as_str()), (StatusCode::OK, Some(1), Some("open")), "{r}");
     let (_, r) = as_root(Method::POST, "/requests".into(), Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "mine" }] }))).await;
-    let (s, r) = api.req(Method::POST, &format!("/environments/production/requests/{}/review", r["id"].as_str().unwrap()), Some(approve), Some(&own)).await;
+    let mine = r["id"].as_str().unwrap().to_string();
+    let (s, r) = api.req(Method::POST, &format!("/environments/production/requests/{mine}/review"), Some(approve), Some(&own)).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{r}");
+    for id in [id, mine] {
+        api.ok(Method::POST, &format!("/environments/production/requests/{id}/close"), None).await;
+    }
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
 
     // A promotion into it is a change request too, with the values the browser never had.
