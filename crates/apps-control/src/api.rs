@@ -56,6 +56,9 @@ fn body(b: &Bytes) -> Result<Value, Error> {
     serde_json::from_slice(b).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))
 }
 
+/// A page's answer header: the `after` of the page that follows it. Absent on the last page.
+pub const NEXT_AFTER: axum::http::HeaderName = axum::http::HeaderName::from_static("x-roll-next-after");
+
 fn ok<T: serde::Serialize>(v: T) -> R {
     Ok(Json(v).into_response())
 }
@@ -596,7 +599,14 @@ async fn list_services(State(apps): S, Query(q): Query<ProjectQuery>) -> R {
         return ok(apps.deleted_services(q.project).await?);
     }
     if q.limit.is_some() || q.after.is_some() {
-        return ok(apps.services_page(q.project, q.after, q.limit.unwrap_or(100)).await?);
+        let (page, next) = apps.services_page(q.project, q.after, q.limit.unwrap_or(100)).await?;
+        let mut resp = Json(page).into_response();
+        // Where the next page starts, whatever the gate drops from this one (a token that reaches
+        // only some services sees a short page, or an empty one, with more behind it).
+        if let Some(v) = next.and_then(|id| axum::http::HeaderValue::from_str(&id).ok()) {
+            resp.headers_mut().insert(NEXT_AFTER, v);
+        }
+        return Ok(resp);
     }
     ok(apps.services(q.project).await?)
 }

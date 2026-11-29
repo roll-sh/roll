@@ -969,7 +969,7 @@ fn is_local(origin: &HeaderValue) -> bool {
 
 /// Response headers the dashboard may read besides the CORS-safelisted ones (with credentials
 /// allowed, `*` isn't an option).
-const EXPOSED: [&str; 9] = ["location", "retry-after", "www-authenticate", "content-disposition", "etag", "last-modified", "x-roll-changeset", "mcp-session-id", "x-request-id"];
+const EXPOSED: [&str; 10] = ["location", "retry-after", "www-authenticate", "content-disposition", "etag", "last-modified", "x-roll-changeset", "x-roll-next-after", "mcp-session-id", "x-request-id"];
 
 /// One CORS policy for every control-plane API: these origins, any method and request header,
 /// with credentials (the session cookie, docs/accounts.md).

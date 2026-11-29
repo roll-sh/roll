@@ -1227,11 +1227,17 @@ impl Apps {
     }
 
     /// `GET /v1/apps/services?limit=&after=`: a page of [`Apps::services`] in the same order,
-    /// at most `limit` (1–500) after the service `after`.
-    pub async fn services_page(self: &Arc<Self>, project: Option<String>, after: Option<String>, limit: usize) -> Result<Vec<Service>> {
+    /// at most `limit` (1–500) after the service `after`, and the `after` of the page that
+    /// follows (none: this is the last). The gate may drop rows from a page afterwards (a token
+    /// that reaches only some services), so a client pages by that id, never by counting rows.
+    pub async fn services_page(self: &Arc<Self>, project: Option<String>, after: Option<String>, limit: usize) -> Result<(Vec<Service>, Option<String>)> {
         let limit = limit.clamp(1, MAX_SERVICES_PAGE);
-        let rows = self.db(move |s| s.services_page(project.as_deref(), after.as_deref(), limit)).await?;
-        self.views(rows).await
+        // One more than asked: whether anything follows, without a count.
+        let mut rows = self.db(move |s| s.services_page(project.as_deref(), after.as_deref(), limit + 1)).await?;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let next = more.then(|| rows.last().map(|r| r.id.clone())).flatten();
+        Ok((self.views(rows).await?, next))
     }
 
     pub async fn service(self: &Arc<Self>, id: &str) -> Result<Service> {
