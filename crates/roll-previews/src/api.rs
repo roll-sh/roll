@@ -742,20 +742,21 @@ async fn attach_recording(AxState(e): S, Path((id, note)): Path<(String, String)
     Ok(Json(serde_json::json!({ "note": note, "recording": true })))
 }
 
-/// A note's session replay: `{note, origin, recording}`, for the dashboard's player. What a
-/// page's recorder sent, cleaned when it was kept: the page's own words all the same (a fork's
-/// preview's, and a guest's, marked outside), so never anything to run or to follow. Never
-/// cached: it's gone with its note.
+/// A note's session replay: `{note, origin, outside?, recording}`, for the dashboard's player.
+/// What a page's recorder sent, cleaned when it was kept: the page's own words all the same (a
+/// fork's preview's, and a guest's, marked outside), so never anything to run or to follow.
+/// Never cached: it's gone with its note.
 async fn note_recording(AxState(e): S, Path((id, note)): Path<(String, String)>) -> crate::Result<Response> {
     check_id(&id)?;
     if !crate::store::note_id_ok(&note) {
         return Err(Error::NotFound("that note has no session replay".into()));
     }
     let rec = e.note_recording(&id, &note).await?;
+    let outside = rec.guest || !e.store.row(&id)?.trusted;
     // The recording is JSON already (`recording::clean` wrote it): put in whole, never read again.
-    let body = format!("{{\"note\":{},\"origin\":{},\"recording\":{}}}", serde_json::json!(note), serde_json::json!(rec.origin), rec.json);
-    let mut resp = outside_if_untrusted(&e, &id, ([(axum::http::header::CONTENT_TYPE, "application/json"), (axum::http::header::CACHE_CONTROL, "private, no-store"), (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")], body).into_response());
-    if rec.guest {
+    let body = format!("{{\"note\":{},\"origin\":{},{}\"recording\":{}}}", serde_json::json!(note), serde_json::json!(rec.origin), if outside { "\"outside\":true," } else { "" }, rec.json);
+    let mut resp = ([(axum::http::header::CONTENT_TYPE, "application/json"), (axum::http::header::CACHE_CONTROL, "private, no-store"), (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")], body).into_response();
+    if outside {
         resp.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, axum::http::HeaderValue::from_static("true"));
     }
     Ok(resp)

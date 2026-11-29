@@ -175,6 +175,8 @@ fn node(mut n: Node, known: &mut HashMap<u32, Known>) -> Option<Node> {
     if n.i == 0 {
         return None;
     }
+    // An SVG element's name and its attributes' keep their case (`linearGradient`, `viewBox`);
+    // an HTML element's are lowercase, as what's checked by is.
     let Some(tag) = n.n.as_deref().map(str::to_ascii_lowercase) else {
         // Text: a field's own (a textarea's default value) is its value, kept as the element's.
         let text = n.x.take()?;
@@ -185,6 +187,10 @@ fn node(mut n: Node, known: &mut HashMap<u32, Known>) -> Option<Node> {
         return Some(Node { x: Some(if parent.masked && !parent.css { mask(&text) } else { text }), a: BTreeMap::new(), s: 0, ..n });
     };
     // Nothing that runs, nor what only shows where nothing runs; never roll's own toolbar.
+    let svg = n.s == 1;
+    if !svg {
+        n.a = std::mem::take(&mut n.a).into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect();
+    }
     if !name_ok(&tag, 64) || matches!(tag.as_str(), "script" | "noscript") || n.a.contains_key("data-roll-feedback") {
         return None;
     }
@@ -196,8 +202,9 @@ fn node(mut n: Node, known: &mut HashMap<u32, Known>) -> Option<Node> {
         field: field_of(&tag, &n.a),
     };
     known.insert(n.i, me);
-    let a = std::mem::take(&mut n.a).into_iter().filter_map(|(k, v)| attr(&k, &v, &me).map(|v| (k.to_ascii_lowercase(), v))).collect();
-    Some(Node { n: Some(tag), a, x: None, ..n })
+    let a = std::mem::take(&mut n.a).into_iter().filter_map(|(k, v)| attr(&k, &v, &me).map(|v| (k, v))).collect();
+    let name = if svg { n.n.take().unwrap_or(tag) } else { tag };
+    Some(Node { n: Some(name), a, x: None, ..n })
 }
 
 /// What a page sent as its recording, checked and made safe to keep: its shape and size, masked
@@ -251,8 +258,8 @@ pub fn clean(bytes: &[u8]) -> Result<String, String> {
                             return None;
                         }
                         match value {
-                            Some(v) => attr(&name, &v, &of).map(|v| (id, name.to_ascii_lowercase(), Some(v))),
-                            None => Some((id, name.to_ascii_lowercase(), None)),
+                            Some(v) => attr(&name, &v, &of).map(|v| (id, name, Some(v))),
+                            None => Some((id, name, None)),
                         }
                     })
                     .collect();

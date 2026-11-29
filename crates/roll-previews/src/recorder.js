@@ -50,7 +50,8 @@
       const n = name.toLowerCase();
       if (n.startsWith("on") || n === "srcdoc" || n === "value" || n === "checked" || n === "selected" || value.length > ATTR_MAX || runs(value)) continue;
       if (hide && (n === "src" || n === "srcset" || n === "poster" || n === "data" || n === "href")) continue;
-      a[n] = hide && (n === "alt" || n === "title" || n === "aria-label" || n === "placeholder" || n === "label") ? mask(value) : value;
+      // An SVG attribute's name keeps its case (`viewBox`).
+      a[name] = hide && (n === "alt" || n === "title" || n === "aria-label" || n === "placeholder" || n === "label") ? mask(value) : value;
     }
     if (tag === "input") {
       const type = (el.getAttribute("type") || "text").trim().toLowerCase();
@@ -193,7 +194,7 @@
         const n = name.toLowerCase();
         // A field's value, checked and selected are its state, said when it changes.
         if (n === "value" || n === "checked" || n === "selected") continue;
-        e.attr.push([ids.get(el), n, n in a ? a[n] : null]);
+        e.attr.push([ids.get(el), name, name in a ? a[name] : null]);
       }
     }
     for (const n of texts) {

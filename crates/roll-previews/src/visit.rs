@@ -514,6 +514,179 @@ mod tests {
         assert_eq!(opened("ada's share link ended: they may no longer open the project's previews"), 1);
     }
 
+    /// A note's session replay: the page's recording comes in with the note from the page's own
+    /// origin only, bounded; it's kept sealed, masked again by roll whatever the recorder did (a
+    /// typed value is never in it, nor a script or a handler); only the note's author attaches
+    /// it, once; whoever reads the note reads it in roll (a fork's marked outside), and nobody
+    /// reads it from the preview's host, nor through another preview, nor once the note is
+    /// resolved; the preview's teardown takes what's left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_notes_session_replay_is_kept_sealed_and_masked_for_its_readers() {
+        struct Hex;
+        impl crate::ports::Sealer for Hex {
+            fn seal(&self, aad: &str, plain: &str) -> String {
+                format!("v1:{}|{}", hex::encode(aad), hex::encode(plain))
+            }
+            fn open(&self, aad: &str, sealed: &str) -> Option<String> {
+                String::from_utf8(hex::decode(sealed.strip_prefix(&format!("v1:{}|", hex::encode(aad)))?).ok()?).ok()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("p.db");
+        let store = Arc::new(Store::open(&code_sql::Target::Sqlite(db.clone()), Default::default()).unwrap());
+        let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+        let project = ws.create("usr_ada", "shop", "", None).unwrap().id;
+        let new = crate::store::New {
+            project_id: project.clone(),
+            key: "pr1".into(),
+            project_name: "shop".into(),
+            repo: "acme/web".into(),
+            change_id: Some("chg_1".into()),
+            branch: None,
+            number: Some(1),
+            title: "t".into(),
+            github_pr: Some(1),
+            head: "cs_1".into(),
+            trusted: true,
+            state: crate::State::Ready,
+            expires_at: None,
+            created_by: "roll".into(),
+        };
+        let mut previews = Vec::new();
+        for (key, change) in [("pr1", "chg_1"), ("pr2", "chg_2")] {
+            let (row, _) = store.create(&crate::store::New { key: key.into(), change_id: Some(change.into()), ..new.clone() }).unwrap();
+            store.want_service(&row.id, "web", "acme/web", "cs_1", 512, &|h| format!("http://{h}.preview.test")).unwrap();
+            previews.push(row.id);
+        }
+        let (id, other) = (previews[0].clone(), previews[1].clone());
+        let cfg = RuntimeConfig { domain: "preview.test".into(), dashboard: Some("https://roll.test".into()), ..Default::default() };
+        let rt = Runtime::new(cfg, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store.clone());
+        let engine = Engine::new(crate::engine::Config { domain: "preview.test".into(), ..Default::default() }, store.clone(), ws, Arc::new(NoCode), Vec::new(), rt.clone(), Arc::new(NoSecrets), Box::new(|| false));
+        rt.attach(&engine);
+        let app = crate::api::router(engine.clone()).layer(axum::middleware::from_fn_with_state(rt.clone(), crate::runtime::route));
+        let host = "web-pr1-shop.preview.test";
+        // (status, x-roll-outside, body)
+        let send = |req: Request<axum::body::Body>| {
+            let app = app.clone();
+            async move {
+                let r = app.oneshot(req).await.unwrap();
+                let (status, outside) = (r.status().as_u16(), r.headers().contains_key(roll_auth::lockdown::OUTSIDE_HEADER));
+                (status, outside, String::from_utf8_lossy(&axum::body::to_bytes(r.into_body(), 4 << 20).await.unwrap()).to_string())
+            }
+        };
+        // In through `preview`'s link (its cookie): the page's own script, sending from its origin.
+        let cookie = |preview: &str| format!("roll_access_{preview}={}", store.access(preview).unwrap().unwrap().token);
+        let upload = |origin: &str, body: Vec<u8>| send(Request::post(crate::runtime::RECORDING_PATH).header(header::HOST, host).header(header::ORIGIN, origin).header(header::COOKIE, cookie(&id)).body(axum::body::Body::from(body)).unwrap());
+        let own = format!("http://{host}");
+        // What a recorder that masked nothing would send: a typed value, a password, a textarea's
+        // and an editable region's words, a card number the page marked, a script, a handler, a
+        // `javascript:` link, roll's own toolbar; then the same again as the page changes.
+        let recording = serde_json::json!({ "v": 1, "path": "/checkout?token=tok_in_the_query", "at": 4000, "events": [
+            { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [
+                { "i": 1, "p": 0, "n": "html" },
+                { "i": 2, "p": 1, "n": "body", "a": { "onload": "steal()" } },
+                { "i": 3, "p": 2, "n": "h1" }, { "i": 4, "p": 3, "x": "Pay now" },
+                { "i": 5, "p": 2, "n": "input", "a": { "type": "email", "value": "ada@typed.example", "placeholder": "Email" } },
+                { "i": 6, "p": 2, "n": "input", "a": { "type": "password", "value": "hunter2-typed" } },
+                { "i": 7, "p": 2, "n": "textarea", "a": { "value": "a typed letter" } }, { "i": 8, "p": 7, "x": "its default words" },
+                { "i": 9, "p": 2, "n": "div", "a": { "contenteditable": "" } }, { "i": 10, "p": 9, "x": "an edited draft" },
+                { "i": 11, "p": 2, "n": "p", "a": { "data-roll-mask": "", "title": "card 4111" } }, { "i": 12, "p": 11, "x": "4111 1111" },
+                { "i": 13, "p": 2, "n": "script" }, { "i": 14, "p": 13, "x": "steal()" },
+                { "i": 15, "p": 2, "n": "a", "a": { "href": " JavaScript:steal()", "class": "pay" } },
+                { "i": 16, "p": 2, "n": "div", "a": { "data-roll-feedback": "" } }, { "i": 17, "p": 16, "x": "roll's toolbar" },
+                { "i": 18, "p": 2, "n": "input", "a": { "type": "submit", "value": "Send it" } },
+            ] },
+            { "k": "mut", "t": 1500, "add": [{ "i": 20, "p": 9, "x": "more of the draft" }, { "i": 21, "p": 2, "n": "script" }, { "i": 22, "p": 21, "x": "steal()" }],
+              "attr": [[5, "value", "ada+more@typed.example"], [6, "type", "text"], [6, "value", "hunter2-shown"], [3, "onclick", "steal()"]],
+              "text": [[12, "4242 4242"], [4, "Paid"]] },
+            { "k": "scroll", "t": 2000, "id": 0, "x": 0, "y": 320 },
+            { "k": "click", "t": 3000, "x": 40, "y": 60 },
+        ] })
+        .to_string()
+        .into_bytes();
+        // Nothing is kept without the deployment key (nothing in the clear), and the page's
+        // script is told not to record.
+        let script = |cookie: String| send(Request::get("/__roll/feedback.js").header(header::HOST, host).header(header::COOKIE, cookie).body(axum::body::Body::empty()).unwrap());
+        assert_eq!(upload(&own, recording.clone()).await, (200, false, "{}".to_string()));
+        assert!(script(cookie(&id)).await.2.contains("recorder = null(host)"));
+        let _ = store.sealer.set(Arc::new(Hex));
+        assert!(script(cookie(&id)).await.2.contains("new MutationObserver"));
+        // From the page's own origin only, read no further than its cap, and only a recording.
+        assert_eq!(upload("https://evil.example", recording.clone()).await.0, 403);
+        assert_eq!(upload(&own, vec![b' '; crate::recording::MAX + 1]).await.0, 413);
+        assert_eq!(upload(&own, br#"{"v":1,"at":0,"events":[{"k":"click","t":0,"x":1,"y":1}]}"#.to_vec()).await.0, 400, "no snapshot");
+        assert_eq!(upload(&own, br#"{"v":1,"at":0,"events":[],"html":"<script>"}"#.to_vec()).await.0, 400, "not its shape");
+        let (status, _, body) = upload(&own, recording.clone()).await;
+        assert_eq!(status, 201, "{body}");
+        let token = serde_json::from_str::<serde_json::Value>(&body).unwrap()["recording"].as_str().unwrap().to_string();
+        assert!(token.starts_with("rrc_") && !body.contains("Pay now"), "a token, never the recording: {body}");
+        // At rest it's sealed, bound to its preview and its row: nothing of the page in the file.
+        let file = String::from_utf8_lossy(&std::fs::read(&db).unwrap()).to_string() + &std::fs::read(db.with_extension("db-wal")).map(|w| String::from_utf8_lossy(&w).to_string()).unwrap_or_default();
+        assert!(file.contains(&hex::encode(format!("preview-note-recording:{id}:{token}"))) && !file.contains("Pay now"), "sealed at rest");
+        // Ada's note (`rev_1`) takes it: its author only, a token once.
+        let attach = |preview: &str, who: &str, token: &str| {
+            let mut req = Request::post(format!("/v1/previews/{preview}/notes/rev_1/recording")).header(header::CONTENT_TYPE, "application/json").body(axum::body::Body::from(serde_json::json!({ "recording": token }).to_string())).unwrap();
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            send(req)
+        };
+        let read = |preview: &str, note: &str| send(Request::get(format!("/v1/previews/{preview}/notes/{note}/recording")).body(axum::body::Body::empty()).unwrap());
+        assert_eq!(read(&id, "rev_1").await.0, 404, "none until its note takes it");
+        assert_eq!(attach(&id, "bob", &token).await.0, 403, "someone else's note");
+        assert_eq!(attach(&other, "ada", &token).await.0, 404, "another preview's note takes none of this one's");
+        assert_eq!(attach(&id, "ada", &token).await.0, 200);
+        assert_eq!(attach(&id, "ada", &token).await.0, 404, "a token is taken once");
+        let (_, _, notes) = send(Request::get(format!("/v1/previews/{id}/notes")).body(axum::body::Body::empty()).unwrap()).await;
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&notes).unwrap()["notes"][0]["recording"], true, "{notes}");
+        // Whoever reads the note reads its replay in roll: what the page looked like and what was
+        // done, from the service's own origin, and nothing a person typed or that runs.
+        let (status, outside, body) = read(&id, "rev_1").await;
+        assert_eq!((status, outside), (200, false), "{body}");
+        let got: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((got["origin"].as_str(), got["recording"]["path"].as_str(), got["recording"]["at"].as_u64()), (Some("http://web-pr1-shop.preview.test"), Some("/checkout"), Some(4000)), "{body}");
+        for kept in ["Pay now", "Paid", "Email", "Send it", "\"class\":\"pay\"", "\"k\":\"scroll\"", "\"k\":\"click\""] {
+            assert!(body.contains(kept), "{kept} is the page's: {body}");
+        }
+        for typed in ["typed.example", "hunter2", "a typed letter", "its default words", "an edited draft", "more of the draft", "4111", "4242", "tok_in_the_query"] {
+            assert!(!body.contains(typed), "{typed} was typed, or marked: {body}");
+        }
+        for active in ["steal()", "script", "onload", "onclick", "JavaScript:", "roll's toolbar"] {
+            assert!(!body.contains(active), "{active} runs, or is roll's own: {body}");
+        }
+        let nodes = got["recording"]["events"][0]["nodes"].as_array().unwrap();
+        let attrs = |i: u64| nodes.iter().find(|n| n["i"] == i).map(|n| n["a"].clone()).unwrap_or_default();
+        assert_eq!(attrs(5)["value"], "•".repeat("ada@typed.example".len()), "a typed value is as many dots");
+        assert!(attrs(6).get("value").is_none(), "a password's value isn't kept, not its length: {}", attrs(6));
+        assert!(!got["recording"]["events"][1]["attr"].as_array().unwrap().iter().any(|a| a[0] == 6 && a[1] == "value"), "nor once the field shows it as text");
+        // A fork's preview may record; what it sent is its code's words wherever it's read.
+        store.update(&id, |r| r.trusted = false).unwrap();
+        let (status, outside, body) = read(&id, "rev_1").await;
+        assert!(status == 200 && outside && body.contains("\"outside\":true"), "{status} {body}");
+        store.update(&id, |r| r.trusted = true).unwrap();
+        // Nobody reads one from the preview's host (its page's code would be the one reading),
+        // whoever they came in as, and the app never answers for it; nor through another preview.
+        let from_host = |host: &str, cookie: Option<String>| {
+            let mut b = Request::get(format!("{}?note=rev_1", crate::runtime::RECORDING_PATH)).header(header::HOST, host);
+            if let Some(c) = cookie {
+                b = b.header(header::COOKIE, c);
+            }
+            send(b.body(axum::body::Body::empty()).unwrap())
+        };
+        let (status, _, body) = from_host(host, Some(cookie(&id))).await;
+        assert!(status == 404 && !body.contains("Pay now"), "{status} {body}");
+        assert_eq!(from_host(host, None).await.0, 401, "nor a visitor with no way in");
+        assert_eq!(from_host(host, Some(cookie(&other))).await.0, 401, "nor another preview's visitor");
+        assert_eq!(read(&other, "rev_1").await.0, 404);
+        assert_eq!(read(&id, "rev_2").await.0, 404, "a note that isn't the change's");
+        // Resolved, the note keeps none; the preview's teardown takes one that still waits.
+        engine.resolve_note(&id, "rev_1", "ada").await.unwrap();
+        assert_eq!(read(&id, "rev_1").await.0, 404);
+        assert!(store.recorded_notes(&id).unwrap().is_empty());
+        let (_, _, body) = upload(&own, recording).await;
+        let waiting = serde_json::from_str::<serde_json::Value>(&body).unwrap()["recording"].as_str().unwrap().to_string();
+        store.remove(&id).unwrap();
+        assert!(!store.claim_recording(&id, &waiting, "team", "rev_1").unwrap(), "gone with the preview");
+    }
+
     /// The toolbar's Review: someone in through roll (here the link's cookie) gets the page's own
     /// review against main's (its share of pixels changed, the problems main's page doesn't
     /// have, the pictures), a fork's without main's pictures; nobody without access, nor another
