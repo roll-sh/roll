@@ -153,6 +153,24 @@ asks for them.
   - The panel now shows only when nothing has loaded yet (`offline && <nothing>`, as the queues
     pages already did).
 
+- A page that breaks is roll's own page, not TanStack's "Something went wrong!" with a raw red box
+  (seen on roll.sh/dashboard/code during a deploy, 2026-11-29; `components/error-page.tsx`):
+  - The sidebar and the header stay; only the content area says "This page didn't load", with
+    Try again (`router.invalidate()`) and Reload. Every Horizon mark shows `error` while it's up
+    (`MarkStateProvider`). What the error said, the page and the first lines of its stack are
+    folded under Details, with Copy for a bug report.
+  - Two places catch: `ContentBoundary` around the content inside `AppShell` (a page's own render),
+    and `RouteError`, the router's `defaultErrorComponent` (a loader that threw, or a route's code
+    that didn't arrive). The route one draws the frame itself (`InFrame`), loaded lazily so it
+    costs public pages nothing; if even that code won't load, the page stands alone.
+  - A dashboard path that leads nowhere says "Nothing rolls here" in the frame too, with Home.
+    Public pages keep their 404.
+  - The deploy case: TanStack Router already reloads once when a route's code is missing, but its
+    guard is per error message for the whole tab session, and Safari's message ("Importing a
+    module script failed.") names no file, so after one deploy Safari never reloads again. The
+    deploy thread's `lib/stale-build.ts` reloads once a minute at most; this page is what shows
+    when that reload didn't help.
+
 ### Keeping it that way
 
 Decided 2026-11-29: a ratchet, not a rule for everyone at once. `src/lib/loading-lines.test.ts`
