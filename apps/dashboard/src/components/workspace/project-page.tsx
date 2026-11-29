@@ -1,35 +1,23 @@
-import { Bot, Eye, KeyRound, Lock, Moon, Plus, Search, Settings } from "lucide-react";
+import { Bot, Eye, Plus, Settings } from "lucide-react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Link } from "@/components/link";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
-import {
-  CREATABLE,
-  freeSpot,
-  KIND_BLURB,
-  KIND_LABEL,
-  missing,
-  monthOf,
-  projectMonth,
-  resourceKey,
-  service as serviceView,
-  suggestName,
-  usd,
-  type ResourceView,
-} from "@/lib/workspace-resources";
-import { spendOf, useWorkspace, workspace, type WorkspaceState } from "@/lib/workspace-store";
+import { freeSpot, missing, resourceKey, service as serviceView, suggestName, type ResourceView } from "@/lib/workspace-resources";
+import { useWorkspace, workspace, type WorkspaceState } from "@/lib/workspace-store";
 import { useProjectServices } from "../apps/live";
 import { appsApi } from "@/lib/apps-api";
 import { FolderDeploy } from "../apps/folder-deploy";
 import { ProjectDrift } from "../apps/project-drift";
-import { TemplateList } from "../apps/deploy-repo";
 import { NewServiceSheet } from "../apps/new-service";
 import { AppShell } from "../app-shell";
+import { SkeletonCrumb } from "../loading";
+import { useMarkBusy } from "../mark-state";
 import { Board, type Card } from "./board";
 import { Inspector, ResourceSheet, StagedSheet } from "./inspector";
 import { ProjectAgents, threadsOf, useAgents } from "./agents";
-import { KindTile } from "./kind";
+import { AddList } from "./add-list";
 import { ProjectIcon } from "./project-icon";
+import { ProjectTabs } from "./project-tabs";
 import { MissingProject } from "./missing-project";
 import { DeployChanges, stagedChanges } from "./deploy-changes";
 import { ProjectSettings } from "./project-settings";
@@ -47,6 +35,7 @@ export type ProjectTab = "canvas" | "previews" | "logs" | "metrics" | "members";
 export function ProjectPage({ id, tab = "canvas", children }: { id: string; tab?: ProjectTab; children?: ReactNode }) {
   const ws = useWorkspace();
   const project = ws.projects.find((p) => p.id === id);
+  if (!project && ws.status === "loading") return <ProjectLoading />;
   if (!project) return <MissingProject crumb="Project" to={(id) => `/dashboard/projects/${id}`} />;
   return (
     <Project key={project.id} ws={ws} project={project} tab={tab}>
@@ -131,9 +120,6 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     else void workspace.deploy(project.id);
   };
 
-  const month = monthOf(new Date());
-  const spend = spendOf(ws, project.resources);
-  const asleep = cards.filter((c) => c.type === "placed" && c.view.state === "idle").length;
 
   return (
     <AppShell
@@ -165,29 +151,19 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
               </button>
             </span>
           )}
-          <nav aria-label="Project views" className="flex h-7 items-center rounded-md border border-line-2 bg-canvas p-0.5">
-            {(["canvas", "previews", "logs", "metrics", "members"] as const).map((t) => (
-              <Link
-                key={t}
-                href={`/dashboard/projects/${encodeURIComponent(project.id)}${t === "canvas" ? "" : `/${t}`}`}
-                aria-current={tab === t ? "page" : undefined}
-                className={`flex h-full items-center rounded-[5px] px-2 text-[12px] font-medium transition-colors ${tab === t ? "bg-panel-3 text-fg" : "text-muted hover:text-fg"}`}
-              >
-                {t === "canvas" ? "Canvas" : t === "previews" ? "Previews" : t === "logs" ? "Logs" : t === "metrics" ? "Metrics" : "Members"}
-              </Link>
-            ))}
-          </nav>
+          <ProjectTabs project={project.id} current={tab} />
           {canvas && (
-            <button className={`${btn} ${overlay ? "border-line-3 bg-white/[0.06]" : ""}`} onClick={() => setOverlay((o) => !o)} aria-pressed={overlay} title="Each preview's branches beside their parents">
-              <Eye className="size-3.5" />
-              <span className="max-md:hidden">Previews</span>
+            <button
+              className={`grid size-7 place-items-center rounded-md transition-colors ${overlay ? "bg-fg/[0.07] text-fg" : "text-muted hover:bg-fg/[0.05] hover:text-fg"}`}
+              onClick={() => setOverlay((o) => !o)}
+              aria-pressed={overlay}
+              aria-label="Show previews on the canvas"
+              title="Show each preview's branches beside their parents"
+            >
+              <Eye className="size-4" />
             </button>
           )}
           <ProjectDrift project={project} />
-          <Link href={`/dashboard/projects/${project.id}/secrets`} className={btn} title="This project's secrets and environment variables">
-            <KeyRound className="size-3.5" />
-            <span className="max-md:hidden">Secrets</span>
-          </Link>
           <button className={`${btn} ${agentsOpen ? "border-line-3 bg-white/[0.06]" : ""}`} onClick={() => setAgentsOpen((o) => !o)} aria-pressed={agentsOpen} title="This project's agents">
             <Bot className="size-3.5" />
             <span className="max-md:hidden">Agents</span>
@@ -205,7 +181,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
         </>
       }
     >
-      <div className="absolute inset-x-0 top-0 bottom-7 overflow-clip">
+      <div className="absolute inset-0 overflow-clip">
         {!canvas && (
           <div className={`absolute inset-y-0 right-0 left-0 transition-[left] duration-300 ease-drawer motion-reduce:transition-none ${agentsOpen ? "md:left-[272px]" : ""}`}>
             {children}
@@ -230,9 +206,10 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
         </Board>}
         {canvas && cards.length === 0 && ws.status === "ready" && (
           <Empty
-            name={project.name}
-            kinds={CREATABLE.filter((k) => ws.kinds.has(k))}
-            onPick={stage}
+            ws={ws}
+            project={project}
+            onNew={stage}
+            onAttach={attach}
             drop={
               ws.kinds.has("service") ? (
                 <FolderDeploy
@@ -248,11 +225,10 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
                 />
               ) : null
             }
-            templates={ws.kinds.has("service") ? <TemplateList project={project.id} className="grid grid-cols-2 gap-2 sm:grid-cols-3" /> : null}
           />
         )}
         <ProjectAgents open={agentsOpen} repos={repos} onClose={() => setAgentsOpen(false)} />
-        <AddMenu open={canvas && adding} ws={ws} onClose={() => setAdding(false)} onNew={stage} onAttach={attach} />
+        <AddMenu open={canvas && adding} ws={ws} project={project} onClose={() => setAdding(false)} onNew={stage} onAttach={attach} />
         {error && (
           <button
             onClick={() => setError(null)}
@@ -312,136 +288,74 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
           ) : null}
         </Inspector>
       </div>
-      <footer className="absolute inset-x-0 bottom-0 flex h-7 items-center gap-4 overflow-hidden border-t border-line bg-canvas px-3 font-mono text-[10.5px] whitespace-nowrap text-subtle">
-        <span>
-          {project.resources.length} {project.resources.length === 1 ? "resource" : "resources"}
-        </span>
-        {asleep > 0 && (
-          <span className="flex items-center gap-1">
-            <Moon className="size-3" />
-            {asleep} scaled to zero
-          </span>
-        )}
-        <span className="flex items-center gap-1 max-sm:hidden">
-          <Lock className="size-3" />
-          only you
-        </span>
-        <span className="ml-auto">
-          {usd(spend.usd)} this month<span className="max-sm:hidden"> · ≈ {usd(projectMonth(spend.usd, month))} by {month.end}</span>
-        </span>
-      </footer>
       <DeployChanges ws={ws} project={project} open={reviewing} onClose={() => setReviewing(false)} />
       <ProjectSettings project={project} open={settings} initialTab={asked === "services" ? "apps" : "general"} onClose={() => setSettings(false)} />
     </AppShell>
   );
 }
 
-function Empty({ name, kinds, onPick, drop, templates }: { name: string; kinds: ResourceKind[]; onPick: (k: ResourceKind) => void; drop?: ReactNode; templates?: ReactNode }) {
+/** The project's frame while the workspace loads: its name's place in the header and the dot grid, so the
+ *  page doesn't move when it arrives. */
+function ProjectLoading() {
+  useMarkBusy(true);
   return (
-    <div className="pointer-events-none absolute inset-0 grid place-items-center p-4">
-      <div className="rise pointer-events-auto w-full max-w-[460px] text-center">
-        <h2 className="text-[18px] font-semibold tracking-[-0.045em]">What should {name} run?</h2>
-        <p className="mt-1 text-[12.5px] text-muted">Deploy your code, add a database or storage. Everything in a project scales to zero when it's idle.</p>
-        <div className="mt-5 grid grid-cols-2 gap-2 text-left sm:grid-cols-3">
-          {kinds.map((k) => (
-            <button
-              key={k}
-              onClick={() => onPick(k)}
-              className="rounded-[10px] border border-line-2 bg-sheet p-2.5 text-left shadow-card inset-shadow-highlight transition-[border-color,box-shadow] duration-150 hover:border-line-3 hover:shadow-card-hover"
-            >
-              <KindTile kind={k} />
-              <div className="mt-2 text-[12.5px] font-medium">{KIND_LABEL[k]}</div>
-              <div className="text-[11px] text-subtle">{KIND_BLURB[k]}</div>
-            </button>
-          ))}
+    <AppShell
+      bleed
+      crumb={<SkeletonCrumb />}
+    >
+      <div aria-busy="true" className="absolute inset-0 bg-[radial-gradient(var(--line-3)_1px,transparent_1.3px)] [background-size:20px_20px]">
+        <span className="sr-only" role="status">
+          Loading the project
+        </span>
+      </div>
+    </AppShell>
+  );
+}
+
+/**
+ * An empty project: what it could run, as one list (Railway's "What can we help with?"): deploy your
+ * code, a database or storage, its secrets and variables, or something already made. Then a folder
+ * dropped anywhere on that list's foot deploys it.
+ */
+function Empty({ ws, project, onNew, onAttach, drop }: { ws: WorkspaceState; project: WorkspaceProject; onNew: (k: ResourceKind) => void; onAttach: (v: ResourceView) => void; drop?: ReactNode }) {
+  return (
+    <div className="pointer-events-none absolute inset-0 overflow-y-auto p-4">
+      <div className="rise pointer-events-auto mx-auto flex min-h-full w-full max-w-[440px] flex-col justify-center py-6">
+        <h2 className="text-center text-[18px] font-semibold tracking-[-0.045em]">What should {project.name} run?</h2>
+        <p className="mt-1 text-center text-[12.5px] text-muted">Everything in a project scales to zero when it&apos;s idle.</p>
+        <div className="mt-5 overflow-hidden rounded-xl border border-line-2 bg-sheet shadow-card inset-shadow-highlight">
+          <AddList ws={ws} project={project} inline onNew={onNew} onAttach={onAttach} />
         </div>
-        {drop && <div className="mt-3 text-left">{drop}</div>}
-        {templates && (
-          <div className="mt-5 text-left">
-            <div className="mb-2 text-[11.5px] font-medium text-subtle">Or start from a template</div>
-            {templates}
-          </div>
-        )}
+        {drop && <div className="mt-3">{drop}</div>}
       </div>
     </div>
   );
 }
 
-/** "Add": a new resource (staged) or one that's in no project yet. */
+/** "Add": the same list as a menu from the header's button. */
 function AddMenu({
   open,
   ws,
+  project,
   onClose,
   onNew,
   onAttach,
 }: {
   open: boolean;
   ws: WorkspaceState;
+  project: WorkspaceProject;
   onClose: () => void;
   onNew: (k: ResourceKind) => void;
   onAttach: (v: ResourceView) => void;
 }) {
-  const [q, setQ] = useState("");
-  const input = useRef<HTMLInputElement>(null);
-  useEffect(() => {
-    if (open) {
-      setQ("");
-      requestAnimationFrame(() => input.current?.focus());
-    }
-  }, [open]);
-  const placed = new Set(ws.projects.flatMap((p) => p.resources.map(resourceKey)));
-  const match = (s: string) => s.toLowerCase().includes(q.trim().toLowerCase());
-  const fresh = CREATABLE.filter((k) => ws.kinds.has(k) && match(KIND_LABEL[k] + KIND_BLURB[k]));
-  const loose = [...ws.inventory.values()].filter((v) => !placed.has(resourceKey(v)) && match(v.name + KIND_LABEL[v.kind]));
-
   return (
     <div
-      className={`absolute top-2 right-2 z-30 w-[290px] origin-top-right rounded-xl border border-line-2 bg-popover shadow-pop inset-shadow-highlight transition-[opacity,transform] duration-150 ease-out-soft motion-reduce:transition-none ${
+      className={`absolute top-2 right-2 z-30 w-[310px] origin-top-right overflow-hidden rounded-xl border border-line-2 bg-popover shadow-pop inset-shadow-highlight transition-[opacity,transform] duration-150 ease-out-soft motion-reduce:transition-none ${
         open ? "scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"
       }`}
       onKeyDown={(e) => e.key === "Escape" && onClose()}
     >
-      <div className="flex items-center gap-2 border-b border-line px-2.5 py-2 text-subtle">
-        <Search className="size-3.5" />
-        <input
-          ref={input}
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key !== "Enter") return;
-            if (fresh[0]) onNew(fresh[0]);
-            else if (loose[0]) onAttach(loose[0]);
-          }}
-          placeholder="Add to this project…"
-          className="min-w-0 flex-1 bg-transparent text-[12.5px] text-fg outline-none placeholder:text-subtle"
-        />
-      </div>
-      <div className="max-h-[360px] overflow-y-auto p-1 [scrollbar-width:none]">
-        {fresh.length > 0 && <Group>New</Group>}
-        {fresh.map((k) => (
-          <Option key={k} kind={k} title={KIND_LABEL[k]} sub={KIND_BLURB[k]} right="$0 idle" onClick={() => onNew(k)} />
-        ))}
-        {loose.length > 0 && <Group>Not in a project</Group>}
-        {loose.map((v) => (
-          <Option key={resourceKey(v)} kind={v.kind} title={v.name} sub={`${KIND_LABEL[v.kind]} · ${v.sub}`} onClick={() => onAttach(v)} />
-        ))}
-        {!fresh.length && !loose.length && <p className="px-2 py-3 text-[12px] text-subtle">Nothing matches.</p>}
-      </div>
+      <AddList ws={ws} project={project} open={open} onNew={onNew} onAttach={onAttach} />
     </div>
-  );
-}
-
-const Group = ({ children }: { children: React.ReactNode }) => <div className="px-2 pt-1.5 pb-1 text-[10.5px] font-medium text-subtle">{children}</div>;
-
-function Option({ kind, title, sub, right, onClick }: { kind: ResourceKind; title: string; sub: string; right?: string; onClick: () => void }) {
-  return (
-    <button onClick={onClick} className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-white/[0.05]">
-      <KindTile kind={kind} />
-      <span className="min-w-0 flex-1 leading-tight">
-        <span className="block truncate text-[12.5px] font-medium">{title}</span>
-        <span className="block truncate text-[11px] text-subtle">{sub}</span>
-      </span>
-      {right && <span className="font-mono text-[10.5px] text-subtle">{right}</span>}
-    </button>
   );
 }

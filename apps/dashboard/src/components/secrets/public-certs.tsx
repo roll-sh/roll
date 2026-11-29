@@ -1,7 +1,7 @@
 import { Ban, Globe, KeyRound, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { Link } from "@/components/link";
-import type { AwsRole, NewPublicCert, PublicCert, PublicCertChange, PublicCertDns, RevokeReason } from "@/lib/secrets-api";
+import type { AwsRole, NewPublicCert, PublicCert, PublicCertChange, PublicCertDns, Rfc2136Target, RevokeReason } from "@/lib/secrets-api";
 import { secretsHref, useSecrets } from "./secrets-page";
 import { ActorMark, Chip, button, card, dangerButton, ErrorNote, errorText, field, ghost, label, primary, Section, stamp, until, useLoad } from "./ui";
 
@@ -14,14 +14,19 @@ const CAS = [
   { url: "https://dv.acme-v02.test-api.pki.goog/directory", name: "Google Trust Services (test)", eab: true },
 ] as const;
 
-const DNS: Record<PublicCertDns, string> = { cloudflare: "Cloudflare", route53: "Route 53" };
+const DNS: Record<PublicCertDns, string> = { cloudflare: "Cloudflare", route53: "Route 53", rfc2136: "RFC 2136" };
+const NO_TARGET: Rfc2136Target = { server: "", zone: "", key_name: "", algorithm: "hmac-sha256" };
 const NAME = /^[A-Za-z0-9_-]{1,64}$/;
 const DOMAIN = /^(\*\.)?(?!-)[a-z0-9-]{1,63}(\.(?!-)[a-z0-9-]{1,63})+$/;
 const REASONS: RevokeReason[] = ["unspecified", "keyCompromise", "superseded", "affiliationChanged", "cessationOfOperation"];
 
-/** Whether the credential fields hold something to send: one of the project's AWS roles (Route 53), or a token or key in its shape. */
+/** Whether the credential fields hold something to send: one of the project's AWS roles (Route 53), or a token, key or TSIG secret in its shape. */
 const credentialOk = (dns: PublicCertDns, role: string, credential: string) =>
-  (dns === "route53" && role !== "") || (dns === "route53" ? /^[A-Za-z0-9]{16,128}:\S+$/.test(credential.trim()) : credential.trim() !== "");
+  (dns === "route53" && role !== "") ||
+  (dns === "route53" ? /^[A-Za-z0-9]{16,128}:\S+$/.test(credential.trim()) : dns === "rfc2136" ? /^[A-Za-z0-9+/]+=*$/.test(credential.trim()) : credential.trim() !== "");
+
+/** RFC 2136's server, zone and key name are all there (the server checks them, and the key, at once). */
+const targetOk = (t: Rfc2136Target) => t.server.trim() !== "" && t.zone.trim() !== "" && t.key_name.trim() !== "";
 
 /** What the credential fields send: the role, else the token or key (typed in once; nothing reads it back). */
 const credentialBody = (dns: PublicCertDns, role: string, credential: string): Pick<PublicCertChange, "aws_role" | "dns_credential"> =>
@@ -39,8 +44,9 @@ function renewal(c: PublicCert, now = Date.now()) {
 
 /**
  * Publicly trusted certificates (docs/secrets.md, "Publicly trusted certificates"): roll orders them
- * from Let's Encrypt, ZeroSSL or Google over ACME, proves the names with dns-01 through Cloudflare or
- * Route 53, renews them, and rotates the keys linked to them. The DNS credential goes in once: no
+ * from Let's Encrypt, ZeroSSL or Google over ACME, proves the names with dns-01 through Cloudflare,
+ * Route 53 or a server taking RFC 2136 updates (BIND, Knot, PowerDNS), renews them, and rotates the
+ * keys linked to them. The DNS credential goes in once: no
  * answer ever holds it, so it's never shown again; a certificate's own form replaces it (or moves
  * Route 53 between an access key and a project AWS role) over `PATCH`, which orders at once.
  */
@@ -55,6 +61,7 @@ export function PublicCerts() {
   const [dns, setDns] = useState<PublicCertDns>("cloudflare");
   const [role, setRole] = useState("");
   const [credential, setCredential] = useState("");
+  const [target, setTarget] = useState<Rfc2136Target>(NO_TARGET);
   const [eabKid, setEabKid] = useState("");
   const [eabKey, setEabKey] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -66,7 +73,7 @@ export function PublicCerts() {
 
   const domains = names.split(/[\s,]+/).map((d) => d.trim().toLowerCase().replace(/\.$/, "")).filter(Boolean);
   const eab = CAS.find((c) => c.url === ca)?.eab ?? false;
-  const ok = NAME.test(name) && domains.length > 0 && domains.length <= 100 && domains.every((d) => DOMAIN.test(d)) && credentialOk(dns, role, credential) && (!eab || (eabKid.trim() !== "" && eabKey.trim() !== ""));
+  const ok = NAME.test(name) && domains.length > 0 && domains.length <= 100 && domains.every((d) => DOMAIN.test(d)) && credentialOk(dns, role, credential) && (dns !== "rfc2136" || targetOk(target)) && (!eab || (eabKid.trim() !== "" && eabKey.trim() !== ""));
 
   // What was typed in goes with the form: nothing reads it back.
   const reset = () => {
@@ -74,6 +81,7 @@ export function PublicCerts() {
     setName("");
     setNames("");
     setCredential("");
+    setTarget(NO_TARGET);
     setEabKid("");
     setEabKey("");
     setRole("");
@@ -82,6 +90,7 @@ export function PublicCerts() {
     setBusy("add");
     setError(null);
     const body: NewPublicCert = { name, directory_url: ca, domains, dns_provider: dns, ...credentialBody(dns, role, credential) };
+    if (dns === "rfc2136") body.rfc2136 = { server: target.server.trim(), zone: target.zone.trim(), key_name: target.key_name.trim(), algorithm: target.algorithm };
     if (eab) Object.assign(body, { eab_kid: eabKid.trim(), eab_hmac_key: eabKey.trim() });
     try {
       await api.addPublicCert(body);
@@ -169,6 +178,7 @@ export function PublicCerts() {
               ))}
             </span>
           </div>
+          {dns === "rfc2136" && <Rfc2136Fields target={target} setTarget={setTarget} />}
           <DnsFields dns={dns} roles={roles.data ?? []} rolesHref={rolesHref} role={role} setRole={setRole} credential={credential} setCredential={setCredential} />
           {eab && (
             <>
@@ -239,7 +249,7 @@ export function PublicCerts() {
                   </div>
                   <div className="mt-0.5 flex flex-wrap gap-x-3 pl-[22px] text-[11px] text-subtle">
                     <span>{caName(c.directory_url)}</span>
-                    <span>{c.aws_role ? `Route 53 as AWS role ${c.aws_role}` : DNS[c.dns_provider]}</span>
+                    <span>{c.aws_role ? `Route 53 as AWS role ${c.aws_role}` : c.rfc2136 ? `RFC 2136 at ${c.rfc2136.server}, zone ${c.rfc2136.zone}, key ${c.rfc2136.key_name}` : DNS[c.dns_provider]}</span>
                     {c.not_after && <span className="font-mono">until {day(c.not_after)}</span>}
                     {r.next && <span>{r.next}</span>}
                     <span className={c.renew_after ? "text-fg" : ""}>{r.caps}</span>
@@ -327,8 +337,32 @@ export function PublicCerts() {
   );
 }
 
+/** RFC 2136's server, zone and TSIG key name and algorithm (the key's secret is the credential field). */
+function Rfc2136Fields({ target, setTarget }: { target: Rfc2136Target; setTarget: (t: Rfc2136Target) => void }) {
+  const text = (key: "server" | "zone" | "key_name", title: string, placeholder: string) => (
+    <label>
+      <span className={label}>{title}</span>
+      <input value={target[key]} onChange={(e) => setTarget({ ...target, [key]: e.target.value })} placeholder={placeholder} spellCheck={false} className={`${field} font-mono text-[12px]`} />
+    </label>
+  );
+  return (
+    <>
+      {text("server", "Server (the zone's primary, host:port)", "ns1.example.com:53")}
+      {text("zone", "Zone (every name is in it)", "example.com")}
+      {text("key_name", "TSIG key name", "roll-acme")}
+      <label>
+        <span className={label}>TSIG algorithm</span>
+        <select value={target.algorithm} onChange={(e) => setTarget({ ...target, algorithm: e.target.value as Rfc2136Target["algorithm"] })} className={`${field} text-[12px]`}>
+          <option value="hmac-sha256">hmac-sha256</option>
+          <option value="hmac-sha512">hmac-sha512</option>
+        </select>
+      </label>
+    </>
+  );
+}
+
 /**
- * The DNS credential's fields: Cloudflare's API token, or for Route 53 one of the project's AWS
+ * The DNS credential's fields: Cloudflare's API token, RFC 2136's TSIG secret, or for Route 53 one of the project's AWS
  * roles (listed first: no key is kept) or an access key. A password field that's never filled from
  * an answer: the credential is typed in once.
  */
@@ -360,7 +394,9 @@ function DnsFields(p: { dns: PublicCertDns; roles: AwsRole[]; rolesHref: string;
       )}
       {!asRole && (
         <label className={p.dns === "route53" ? "" : "sm:col-span-2"}>
-          <span className={label}>{p.dns === "route53" ? "Access key (ACCESS_KEY_ID:SECRET_ACCESS_KEY)" : "API token (Zone DNS edit on the names' zones)"}</span>
+          <span className={label}>
+            {p.dns === "route53" ? "Access key (ACCESS_KEY_ID:SECRET_ACCESS_KEY)" : p.dns === "rfc2136" ? "TSIG secret (base64, as tsig-keygen prints it)" : "API token (Zone DNS edit on the names' zones)"}
+          </span>
           <input
             type="password"
             autoComplete="off"
@@ -378,6 +414,8 @@ function DnsFields(p: { dns: PublicCertDns; roles: AwsRole[]; rolesHref: string;
 
 function DnsHint({ dns, role, replacing = false }: { dns: PublicCertDns; role: string; replacing?: boolean }) {
   const then = replacing ? " roll orders a new certificate with it at once." : "";
+  if (dns === "rfc2136")
+    return `roll signs every update with the key and checks it by adding and removing a probe TXT value at each name's _acme-challenge record: let the key update _acme-challenge TXT records in the zone (BIND's update-policy). The secret is kept sealed and never shown again.${then}`;
   return dns === "route53" && role !== ""
     ? `roll writes the records as the role, a short session each time, named roll-public-cert-… and limited to _acme-challenge TXT records: give it route53:ChangeResourceRecordSets and ListResourceRecordSets on the zone, ListHostedZonesByName and GetChange.${then}`
     : replacing

@@ -7,6 +7,7 @@ import { AppShell } from "../app-shell";
 import { useMarkState } from "../mark-state";
 import { useLoadingMark } from "./hooks";
 import { ErrorNote } from "./ui";
+import { Connecting } from "../ui";
 
 const tabs = [
   { label: "Overview", href: "/dashboard/queues" },
@@ -86,9 +87,7 @@ export function QueuesShell({
       {offline ? (
         <QueuesOffline />
       ) : loading ? (
-        <p className="mt-10 text-[13px] text-subtle">
-          <span className="shimmer">Connecting to roll queues…</span>
-        </p>
+        <Connecting shape="list" />
       ) : (
         <div className="mt-6 space-y-4">{children}</div>
       )}

@@ -53,7 +53,7 @@ type Tab = (typeof TABS)[number];
 export function SearchClusterLoading() {
   return (
     <AppShell crumb="search">
-      <Connecting />
+      <Connecting shape="detail" />
     </AppShell>
   );
 }
@@ -110,7 +110,7 @@ export function SearchClusterPage({ id }: { id: string }) {
   if (!clusters || !info) {
     return (
       <AppShell crumb={crumb}>
-        <Connecting />
+        <Connecting shape="detail" />
       </AppShell>
     );
   }
@@ -958,7 +958,7 @@ function UsageTab({ cluster, info }: { cluster: SearchCluster; info: SearchInfo 
                 </tbody>
               </table>
             ) : (
-              <p className="text-[13px] text-subtle">Loading…</p>
+              <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
             )}
           </div>
         </Panel>

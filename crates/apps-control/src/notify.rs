@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// What a target can ask for; a new one gets the two that need someone.
-pub const EVENTS: [&str; 44] = [
+pub const EVENTS: [&str; 45] = [
     "deploy.started",
     "deploy.failed",
     "deploy.base_updated",
@@ -62,6 +62,9 @@ pub const EVENTS: [&str; 44] = [
     "instance.crashed",
     // Someone acknowledged an open alert (not by default; never an on-call page).
     "alert.acked",
+    // A rotated link's old credential still not revoked after an hour of tries (not by default;
+    // roll keeps trying).
+    "link.revoke_failed",
     // Who signed in to a gated environment, and who was turned away (for a SIEM; not by default).
     "visit.admitted",
     "visit.denied",
@@ -489,6 +492,13 @@ impl Apps {
     pub async fn alerts(self: &Arc<Self>, project: &str) -> Result<Vec<Alert>> {
         let p = project.to_string();
         self.db(move |s| s.open_alerts(&p, MAX_ALERTS)).await
+    }
+
+    /// `GET …/projects/{project}/alerts/{id}`: one of its alerts, open or closed (a week after it
+    /// closed, a 404, as another project's is).
+    pub async fn alert(self: &Arc<Self>, project: &str, id: &str) -> Result<Alert> {
+        let (p, i) = (project.to_string(), id.to_string());
+        self.db(move |s| s.alert(&p, &i)).await
     }
 
     /// `POST …/projects/{project}/alerts/{id}/ack`: idempotent (who acknowledged first stays);

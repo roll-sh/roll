@@ -135,7 +135,7 @@ export function CompareView() {
             <button className={primary} disabled={!picked.size || busy} onClick={promote}>
               {busy ? "Promoting…" : `Promote ${picked.size} to ${toName}`}
             </button>
-            <span className="text-[11.5px] text-subtle">Copies values, comments, tags and links as one change in {toName}.</span>
+            <span className="text-[11.5px] text-subtle">Copies values, comments, tags and links as one change in {toName}, which keeps its own opt-ins and sensitive tags.</span>
           </div>
           <ErrorNote error={error} className="mt-3" onDismiss={() => setError(null)} />
           {done && (

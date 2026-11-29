@@ -33,6 +33,9 @@ inputs:
     description: Export the values to the job's later steps as environment variables (true) or only to this step's outputs file (false).
     required: false
     default: "true"
+  allow:
+    description: Names (comma- or space-separated, any case) to export even though they steer the runner's own programs (PATH, NODE_OPTIONS, LD_PRELOAD, BASH_ENV, GIT_*, *_OPTS, …). Without it, such a value is left out of GITHUB_ENV and named, never shown.
+    required: false
   scan:
     description: Instead of exporting, fail when a line this change adds holds one of the project's stored values (fingerprints only; check out with `fetch-depth: 0`).
     required: false
@@ -42,7 +45,7 @@ inputs:
     required: false
 outputs:
   keys:
-    description: The names of the keys it read, comma-separated (never their values).
+    description: The names of the keys it exported, comma-separated (never their values).
   leaks:
     description: With scan, how many stored values the change adds.
 runs:

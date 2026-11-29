@@ -2149,7 +2149,7 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
             let caller = secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| Refused::Forbidden(e.to_string()))?;
             let project = secrets.project_for(&resource, to.project.as_deref()).map_err(|e| Refused::Invalid(e.to_string()))?;
             // Checked with the password about to be set: a password or pattern rule judges it now.
-            let batch = store_batch(&to, value.expose().to_string(), None);
+            let batch = store_batch(&to, store_tags(&secrets, &project, &to, &caller), value.expose().to_string(), None);
             drop(value);
             let slot = secrets.check_batch(&project, &to.environment, &batch, &caller).map_err(store_refusal)?.first().copied().unwrap_or(roll_secrets::SlotNow { version: 0, linked: false });
             // A link's value comes from the link (a live or dynamic one stores nothing written, a
@@ -2178,7 +2178,7 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
         let (secrets, who, to, target) = (self.0.clone(), who.clone(), to.clone(), target.clone());
         tokio::task::spawn_blocking(move || {
             let caller = secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| Refused::Forbidden(e.to_string()))?;
-            let batch = store_batch(&to, value.expose().to_string(), Some(target.version));
+            let batch = store_batch(&to, store_tags(&secrets, &target.project, &to, &caller), value.expose().to_string(), Some(target.version));
             drop(value);
             secrets.batch(&target.project, &to.environment, batch, &caller).map_err(store_refusal)?;
             // Written at `target.version`: one past it, or what a read shows (a caller who may
@@ -2190,13 +2190,22 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
     }
 }
 
+/// The tags a store sets: none (the key keeps its own) unless the caller chose some, and then
+/// theirs with the key's opt-ins and `sensitive` kept (`names::carried_tags`): choosing tags for a
+/// cluster's password never opts its key in or out. A key the caller can't read keeps no tags.
+fn store_tags(secrets: &roll_secrets::Secrets, project: &str, to: &search_control::secret_refs::StoreTo, caller: &roll_secrets::Caller) -> Option<Vec<String>> {
+    let chosen = to.tags.as_ref()?;
+    let now = secrets.secret(project, &to.environment, &to.path, &to.key, Some(roll_secrets::SecretType::Shared), caller).map(|s| s.tags).unwrap_or_default();
+    Some(roll_secrets::names::carried_tags(chosen, &now))
+}
+
 /// The one-key change that keeps a cluster's password (`if_version`: the slot's version read).
-fn store_batch(to: &search_control::secret_refs::StoreTo, value: String, if_version: Option<i64>) -> roll_secrets::Batch {
+fn store_batch(to: &search_control::secret_refs::StoreTo, tags: Option<Vec<String>>, value: String, if_version: Option<i64>) -> roll_secrets::Batch {
     let op = roll_secrets::Op::Set {
         key: to.key.clone(),
         value: Some(value),
         comment: Some("the search cluster's admin password, kept here by roll search".into()),
-        tags: to.tags.clone(),
+        tags,
         kind: Some(roll_secrets::SecretType::Shared),
         link: None,
         path: None,

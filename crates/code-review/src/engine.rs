@@ -5,6 +5,7 @@
 //! verified (`max`, `thorough`) and turned into a verdict by the profile.
 
 use crate::mode::{Mode, Speed};
+use crate::preview::{self, PageWhy, PreviewFacts, PreviewRead};
 use crate::prompt::{self, Annotated};
 use crate::provider::{Effort, Provider, ProviderError, Request, Stop, SystemBlock, Usage};
 use crate::schema;
@@ -65,6 +66,9 @@ pub struct ReviewInput {
     pub context: Vec<ContextBlock>,
     pub existing: Vec<Existing>,
     pub settings: ReviewerSettings,
+    /// The change's preview results at this head, when it has some (untrusted: the preview's
+    /// own pages and documents).
+    pub preview: Option<PreviewFacts>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -120,6 +124,8 @@ pub struct ReviewResult {
     pub files_reviewed: u32,
     pub effort: Option<Effort>,
     pub model: String,
+    /// Which of the preview's changed pages the diff explains (with preview results only).
+    pub preview: Option<PreviewRead>,
 }
 
 impl ReviewResult {
@@ -183,6 +189,8 @@ struct GroupOut {
     requests: u32,
     dropped_invalid: u32,
     dropped_duplicates: u32,
+    /// Each answer's `preview`.
+    preview: Vec<(Vec<PageWhy>, Vec<PageWhy>)>,
     error: Option<ProviderError>,
 }
 
@@ -269,7 +277,8 @@ impl Engine {
         }
         let done = std::sync::atomic::AtomicUsize::new(0);
         let context = render_context(&input.context, if speed == Speed::Thorough { self.limits.context_bytes * 2 } else { self.limits.context_bytes }, mode);
-        let ctx = Ctx { input, model: &model, effort, diagram, context: &context, budget };
+        let shown = input.preview.as_ref().filter(|f| !f.is_empty()).map(preview::render);
+        let ctx = Ctx { input, model: &model, effort, diagram, context: &context, budget, preview: shown.as_ref() };
         let concurrency = if speed == Speed::Fast { self.limits.fast_concurrency } else { self.limits.concurrency }.max(1);
         let mut results: Vec<(usize, GroupOut)> = futures::stream::iter(groups.into_iter().enumerate())
             .map(|(i, g)| {
@@ -301,7 +310,9 @@ impl Engine {
         let mut errors = Vec::new();
         let mut usage: BTreeMap<String, ModelUsage> = BTreeMap::new();
         let mut reviewed_groups = 0;
+        let mut reads = Vec::new();
         for (_, o) in results {
+            reads.extend(o.preview);
             if o.error.is_none() {
                 reviewed_groups += 1;
             }
@@ -328,6 +339,7 @@ impl Engine {
             }
         }
         out.usage = usage.into_values().collect();
+        out.preview = ctx.preview.and(input.preview.as_ref()).map(|f| preview::merge(f, reads));
         if reviewed_groups == 0 {
             // Every group failed: a bad key or an outage is an error, not an empty review.
             if let Some(e) = errors.into_iter().next() {
@@ -376,6 +388,9 @@ impl Engine {
             user.push_str("\n# Repository context\n\n");
             user.push_str(ctx.context);
         }
+        if let Some(p) = ctx.preview {
+            user.push_str(&p.text);
+        }
         user.push_str("\n# Diff\n");
         for (f, a) in files {
             let _ = write!(user, "\n## {} ({}, +{} -{})\n\n```\n{}```\n", f.path, f.status, a.additions, a.deletions, a.text);
@@ -406,6 +421,7 @@ impl Engine {
                 requests: 0,
                 dropped_invalid: 0,
                 dropped_duplicates: 0,
+                preview: Vec::new(),
                 error: None,
             };
             let max_out = self.limits.max_output_tokens;
@@ -485,6 +501,9 @@ impl Engine {
             if let Some(notes) = v.get("notes").and_then(Value::as_array) {
                 out.notes.extend(notes.iter().filter_map(Value::as_str).map(str::to_string));
             }
+            if let (Some(p), Some(answer)) = (ctx.preview, v.get("preview").filter(|x| x.is_object())) {
+                out.preview.push(preview::parse(answer, &p.shown));
+            }
             for f in v.get("findings").and_then(Value::as_array).into_iter().flatten() {
                 match validate(f, &g.files) {
                     Ok(f) => out.findings.push(f),
@@ -512,6 +531,7 @@ impl Engine {
         a.usage.extend(b.usage);
         a.requests += b.requests;
         a.dropped_invalid += b.dropped_invalid;
+        a.preview.extend(b.preview);
         // The pair failed only when both halves did (otherwise the failed half's files are
         // listed as skipped).
         a.error = match (a.error, b.error) {
@@ -654,6 +674,7 @@ struct Ctx<'a> {
     diagram: bool,
     context: &'a str,
     budget: u64,
+    preview: Option<&'a preview::Rendered>,
 }
 
 fn render_context(blocks: &[ContextBlock], max: usize, mode: Mode) -> String {
@@ -793,6 +814,10 @@ pub fn render_body(r: &ReviewResult, header: &str) -> String {
     let mut b = String::new();
     b.push_str(header.trim());
     b.push_str("\n\n");
+    if let Some(p) = &r.preview {
+        b.push_str(&preview::render_line(p));
+        b.push('\n');
+    }
     if !r.walkthrough.trim().is_empty() {
         b.push_str(r.walkthrough.trim());
         b.push_str("\n\n");

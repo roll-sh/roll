@@ -2927,13 +2927,28 @@ impl Store {
     }
 
     /// `by` resolved a note left on the preview's page (its review's id): the page stops listing
-    /// it. Resolving one already resolved changes nothing.
-    pub fn resolve_note(&self, preview: &str, review: &str, by: &str) -> Result<()> {
+    /// it. Resolving one already resolved changes nothing (`false`).
+    pub fn resolve_note(&self, preview: &str, review: &str, by: &str) -> Result<bool> {
         let now = self.now_ms()?;
         self.db.write(|c| {
-            c.execute("INSERT INTO resolved_notes (preview_id, review_id, by, at) VALUES (?, ?, ?, ?) ON CONFLICT (preview_id, review_id) DO NOTHING", params![preview, review, by, now])?;
-            Ok::<_, Error>(())
+            let n = c.execute("INSERT INTO resolved_notes (preview_id, review_id, by, at) VALUES (?, ?, ?, ?) ON CONFLICT (preview_id, review_id) DO NOTHING", params![preview, review, by, now])?;
+            Ok::<_, Error>(n > 0)
         })
+    }
+
+    /// The notes made work items that nobody has resolved, on a change's preview: (preview,
+    /// note, change, the item's number).
+    pub fn open_note_work(&self) -> Result<Vec<(String, String, String, u64)>> {
+        let rows: Vec<(String, String, String, i64)> = self.db.read(|c| {
+            c.query(
+                "SELECT w.preview_id, w.review_id, p.change_id, w.number FROM note_work w JOIN previews p ON p.id = w.preview_id \
+                 WHERE w.number > 0 AND p.change_id IS NOT NULL \
+                 AND NOT EXISTS (SELECT 1 FROM resolved_notes r WHERE r.preview_id = w.preview_id AND r.review_id = w.review_id) ORDER BY w.at",
+                params![],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+        })?;
+        Ok(rows.into_iter().map(|(p, n, c, num)| (p, n, c, num as u64)).collect())
     }
 
     /// The notes resolved on a preview's page (their reviews' ids).
@@ -3233,9 +3248,10 @@ impl Store {
     }
 
     /// A new bypass secret for `project`'s private previews (replacing any): returned once,
-    /// kept only as its SHA-256.
+    /// kept only as its SHA-256 (`rpb_…`, a roll secret leak scanning finds; one made before
+    /// checksums still works until rotated).
     pub fn rotate_bypass(&self, project: &str) -> Result<(String, i64)> {
-        let secret = format!("rpb_{}", new_token());
+        let secret = roll_auth::credentials::new_secret("rpb_");
         let (hash, now) = (bypass_hash(&secret), self.now_ms()?);
         self.db.write(|c| {
             c.execute(
@@ -3245,6 +3261,16 @@ impl Store {
             Ok::<_, Error>(())
         })?;
         Ok((secret, now))
+    }
+
+    /// Deletes the bypass secret this is, if it's a live one: the project whose it was.
+    pub fn delete_bypass_by_secret(&self, secret: &str) -> Result<Option<String>> {
+        let hash = bypass_hash(secret);
+        self.db.write(|c| {
+            let Some(project) = c.query_row("SELECT project_id FROM bypass WHERE hash = ?", [hash.as_str()], |r| r.get::<_, String>(0)).optional()? else { return Ok(None) };
+            c.execute("DELETE FROM bypass WHERE project_id = ? AND hash = ?", [project.as_str(), hash.as_str()])?;
+            Ok::<_, Error>(Some(project))
+        })
     }
 
     pub fn delete_bypass(&self, project: &str) -> Result<()> {
@@ -3416,6 +3442,12 @@ impl Store {
             )
             .optional()
         })?)
+    }
+
+    /// A preview's earlier pushes it no longer keeps (the latest [`GONE_KEPT`]), newest first:
+    /// each one's host (`apps:…` for a roll apps build), service, revision and when it went.
+    pub fn gone_pushes(&self, id: &str) -> Result<Vec<(String, String, String, i64)>> {
+        Ok(self.db.read(|c| c.query("SELECT host, service, revision, at FROM gone_pushes WHERE preview_id = ? ORDER BY at DESC, host", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))?)
     }
 
     /// [`Store::gone_push`] under a project's own preview domain (`base`): only that project's.
@@ -4380,6 +4412,16 @@ impl Store {
             p
         });
         let earlier = earlier.collect();
+        // A roll apps build's (`apps:` host) is roll apps' to keep; one of a service the preview
+        // no longer runs has nothing to start in.
+        let gone = self
+            .gone_pushes(&r.id)?
+            .into_iter()
+            .map(|(host, service, revision, at)| {
+                let startable = r.trusted && r.desired != Desired::Deleted && !host.starts_with("apps:") && services.iter().any(|(s, _)| s.name == service);
+                crate::Gone { service, revision, at, startable }
+            })
+            .collect();
         Ok(Preview {
             id: r.id,
             project: r.project_id,
@@ -4428,6 +4470,7 @@ impl Store {
             goes_at,
             reported_by,
             earlier,
+            gone,
             browser_checks,
             browser_checks_rule: match settings.browser_checks {
                 crate::settings::BrowserChecksRule::Report => None,
