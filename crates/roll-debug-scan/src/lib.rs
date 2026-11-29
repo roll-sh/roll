@@ -22,15 +22,17 @@ const TEXT: &[&str] = &["String", "str", "u8", "Bytes", "BytesMut", "HeaderValue
 
 /// Panic, naming every unchecked field, unless each `derive(Debug)` type under `src` with a
 /// credential-named text or bytes field is printed in `canary` (the source text of the crate's
-/// canary test, as `::Type>` or `::Type {`) or has a `Type.field: why` line in `list` (the reviewed
-/// list's text, `#` comments allowed). A tuple struct's field is `Type.0`, a tuple variant's
+/// canary test, as `::Type>` or `::Type {`) or has a `file.rs: Type.field: why` line in `list` (the
+/// reviewed list's text, `#` comments allowed; the file under `src`, so a line covers that one
+/// type, never another of the same name). A tuple struct's field is `Type.0`, a tuple variant's
 /// `Type.Variant.0`. `list_name` names the list in the messages.
 pub fn check(src: &Path, list_name: &str, list: &str, canary: &str) {
     let allowed: BTreeMap<&str, &str> = list
         .lines()
         .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
         .map(|l| {
-            let (field, why) = l.split_once(": ").unwrap_or_else(|| panic!("{list_name}: `Type.field: why`, not {l}"));
+            let at = l.find(": ").and_then(|f| l[f + 2..].find(": ").map(|w| f + 2 + w));
+            let (field, why) = at.map(|at| (&l[..at], &l[at + 2..])).unwrap_or_else(|| panic!("{list_name}: `file.rs: Type.field: why`, not {l}"));
             assert!(!why.trim().is_empty(), "{list_name}: {l}: say why");
             (field, why)
         })
@@ -51,10 +53,11 @@ pub fn check(src: &Path, list_name: &str, list: &str, canary: &str) {
         for field in credential_fields(text, &aliases) {
             let ty = &field[..field.find('.').unwrap()];
             let canaried = canary.contains(&format!("::{ty}>")) || canary.contains(&format!("::{ty} {{"));
-            if !canaried && !allowed.contains_key(field.as_str()) {
-                missing.push(format!("{file}: {field}"));
+            let at = format!("{file}: {field}");
+            if !canaried && !allowed.contains_key(at.as_str()) {
+                missing.push(at.clone());
             }
-            found.insert(field);
+            found.insert(at);
         }
     }
     missing.sort();

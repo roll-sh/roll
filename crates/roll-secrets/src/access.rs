@@ -757,6 +757,13 @@ impl Caller {
         self.maker.as_deref().unwrap_or(&self.principal)
     }
 
+    /// The person behind this caller: a signed-in person, the one behind an admin's session or
+    /// behind their own token. `None` for the operator itself, a token of the operator's, a
+    /// consumer or a sync (a workload identity's login: its maker, `Secrets::approver_of`).
+    pub fn behind(&self) -> Option<&str> {
+        if crate::access::is_person(&self.principal) { Some(&self.principal) } else { self.maker.as_deref() }
+    }
+
     /// Whether the caller can own personal overrides (people, not tokens or services).
     pub fn personal(&self) -> bool {
         !self.principal.starts_with("token:") && !self.principal.contains(':')

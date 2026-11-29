@@ -2372,6 +2372,22 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     let audit = api.ok(Method::GET, "/audit?action=approval", None).await;
     assert_eq!(audit[0]["action"], "approval.bypass");
 
+    // One person is one approver: an admin's session and their own token don't make two approvals,
+    // and their own token doesn't approve a request they opened.
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 2 }))).await;
+    let own = api.gate.issue("root's own", roll_secrets::access::rule(&api.project, None, None, &[roll_secrets::Action::Read, roll_secrets::Action::Write, roll_secrets::Action::Admin]), Some("usr_root"));
+    let as_root = async |method: Method, path: String, body: Option<Value>| api.signed_in("root", true, method, &format!("/v1/secrets/projects/{}/environments/production{path}", api.project), body).await;
+    let approve = json!({ "verdict": "approve" });
+    let id = api.ok(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "twice" }] }))).await["id"].as_str().unwrap().to_string();
+    let (s, r) = as_root(Method::POST, format!("/requests/{id}/review"), Some(approve.clone())).await;
+    assert_eq!((s, r["approvals"].as_i64()), (StatusCode::OK, Some(1)), "{r}");
+    let (s, r) = api.req(Method::POST, &format!("/environments/production/requests/{id}/review"), Some(approve.clone()), Some(&own)).await;
+    assert_eq!((s, r["approvals"].as_i64(), r["state"].as_str()), (StatusCode::OK, Some(1), Some("open")), "{r}");
+    let (_, r) = as_root(Method::POST, "/requests".into(), Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "mine" }] }))).await;
+    let (s, r) = api.req(Method::POST, &format!("/environments/production/requests/{}/review", r["id"].as_str().unwrap()), Some(approve), Some(&own)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{r}");
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
+
     // A promotion into it is a change request too, with the values the browser never had.
     api.set("staging", "KEY", "from-staging").await;
     let p = api.ok(Method::POST, "/environments/production/promote?from=staging", Some(json!({ "keys": ["KEY"] }))).await;
@@ -7504,7 +7520,7 @@ async fn a_reference_read_once_reads_as_the_caller_and_is_audited_as_theirs() {
     let apply = async || api.req(Method::POST, &format!("/environments/production/requests/{id}/apply"), None, Some(&writer)).await;
     let (status, r) = apply().await;
     assert_eq!((status, r["code"].as_str()), (StatusCode::CONFLICT, Some("approval_required")), "{r}");
-    let (status, r) = api.signed_in("root", true, Method::POST, &format!("/environments/production/requests/{id}/review"), Some(json!({ "verdict": "approve" }))).await;
+    let (status, r) = api.signed_in("root", true, Method::POST, &format!("/v1/secrets/projects/{}/environments/production/requests/{id}/review", api.project), Some(json!({ "verdict": "approve" }))).await;
     assert_eq!((status, r["reviews"][1]["by"].as_str()), (StatusCode::OK, Some("usr_root")), "{r}");
     *api.people.root_demoted.lock().unwrap() = true;
     let (status, r) = apply().await;
