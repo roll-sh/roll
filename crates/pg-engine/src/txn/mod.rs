@@ -5657,6 +5657,10 @@ impl crate::storage::batch::FillRows for TxnScan {
     fn fill_lazy(&mut self, b: &mut crate::storage::batch::RowBatch, lazy: &mut crate::storage::batch::LazyRows, max: usize) -> Result<()> {
         self.fill_batch_lazy(b, lazy, max)
     }
+
+    fn keyed(&self) -> bool {
+        matches!(&self.inner.lower, Lower::Store(_))
+    }
 }
 
 impl Iterator for TxnScan {

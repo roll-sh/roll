@@ -2094,13 +2094,17 @@ impl Ddl<'_, '_> {
             }
             let sizing = modelled.is_none() && kept_live.is_none() && (estimated.is_none() || rows <= SIZED_SAMPLE);
             let stored = match sizing {
-                true => match lens.get(at).copied().flatten() {
+                // (Format 5: the length its block gave, `lens`.)
+                true if fast => match lens.get(at).copied().flatten() {
                     Some(len) => {
                         debug_assert_eq!(Some(len), crate::storage::row::stored_tuple_len(crate::exec::scan::row_data(bytes)?, &types, &virt_mask));
                         Some(len)
                     }
                     None => crate::storage::row::stored_tuple_len(crate::exec::scan::row_data(bytes)?, &types, &virt_mask),
                 },
+                true => {
+                    crate::storage::row::stored_tuple_len(crate::exec::scan::row_data(bytes)?, &types, &virt_mask)
+                }
                 _ => None,
             };
             may_toast |= stored.is_none_or(|len| len > crate::exec::sizing::TOAST_THRESHOLD);
