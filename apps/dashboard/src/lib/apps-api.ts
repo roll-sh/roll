@@ -1764,6 +1764,11 @@ export interface LogDrain {
   headers: string[];
   /** How its lines go: roll's signed NDJSON, OpenTelemetry logs (OTLP/HTTP JSON), syslog (RFC 5424 over TLS), or NDJSON objects in an S3 bucket. */
   format: DrainFormat;
+  /** A search drain's only: each environment's finished minutes (requests, latency, CPU, memory,
+   *  instances) and each instance's go to its metrics data stream too. */
+  metrics?: boolean;
+  /** A search drain's metrics data stream (`metrics-roll.apps.otel-<namespace>`), once it has one. */
+  metrics_stream?: string;
   /** Only in the answer that made it. */
   secret?: string;
 }
@@ -2014,9 +2019,10 @@ export const appsApi = {
   notifyTargets: (project: string) => call<NotifyTarget[]>("GET", `/v1/apps/projects/${enc(project)}/notifications`),
   drains: (project: string) => call<LogDrain[]>("GET", `/v1/apps/projects/${enc(project)}/drains`),
   /** A drain to a URL, or (`bucket`) into a roll storage bucket on the project, an `s3` drain with a key roll mints for it. */
-  addDrain: (project: string, body: ({ url: string; format?: DrainFormat } | { bucket: string; prefix?: string } | { search: string; namespace?: string; retention_days?: number }) & DrainSettings) => call<LogDrain>("POST", `/v1/apps/projects/${enc(project)}/drains`, body),
-  /** Its sources, filters and headers (given ones replace; `headers` replaces them all); its URL and secret stay. */
-  updateDrain: (project: string, id: string, body: DrainSettings) => call<LogDrain>("PATCH", `/v1/apps/projects/${enc(project)}/drains/${enc(id)}`, body),
+  addDrain: (project: string, body: ({ url: string; format?: DrainFormat } | { bucket: string; prefix?: string } | { search: string; namespace?: string; retention_days?: number; metrics?: boolean }) & DrainSettings) => call<LogDrain>("POST", `/v1/apps/projects/${enc(project)}/drains`, body),
+  /** Its sources, filters and headers (given ones replace; `headers` replaces them all); its URL and secret stay.
+   *  `metrics`: a search drain's minutes on or off (on, for one without a metrics data stream, makes it). */
+  updateDrain: (project: string, id: string, body: DrainSettings & { metrics?: boolean }) => call<LogDrain>("PATCH", `/v1/apps/projects/${enc(project)}/drains/${enc(id)}`, body),
   testDrain: (project: string, id: string) => call<{ ok: boolean; code: number | null; error: string | null }>("POST", `/v1/apps/projects/${enc(project)}/drains/${enc(id)}/test`),
   /** A static site's forms with submissions kept. */
   forms: (id: string, e: string) => call<SiteForm[]>("GET", `${env(id, e)}/forms`),

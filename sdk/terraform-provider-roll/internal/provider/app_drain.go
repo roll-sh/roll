@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -42,6 +43,7 @@ type appLogDrainModel struct {
 	Search           types.String `tfsdk:"search"`
 	Namespace        types.String `tfsdk:"namespace"`
 	RetentionDays    types.Int64  `tfsdk:"retention_days"`
+	Metrics          types.Bool   `tfsdk:"metrics"`
 	Sources          types.List   `tfsdk:"sources"`
 	Environments     types.List   `tfsdk:"environments"`
 	Services         types.List   `tfsdk:"services"`
@@ -61,6 +63,7 @@ type appLogDrain struct {
 	Environments []string `json:"environments"`
 	Services     []string `json:"services"`
 	Previews     bool     `json:"previews"`
+	Metrics      bool     `json:"metrics"`
 	Stream       string   `json:"stream"`
 	Secret       string   `json:"secret"`
 }
@@ -158,6 +161,8 @@ func (r *appLogDrainResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"search":             schema.StringAttribute{Optional: true, PlanModifiers: target, Description: "Instead of a URL: a roll search cluster on the project's canvas, appended to with a key roll makes for the drain. Not read back."},
 			"namespace":          schema.StringAttribute{Optional: true, PlanModifiers: target, Description: "With search: the data stream is `logs-roll.apps-<namespace>` (random when left out; `stream` says). Not read back."},
 			"retention_days":     schema.Int64Attribute{Optional: true, PlanModifiers: []planmodifier.Int64{newTarget{}}, Description: "With search: how long the stream keeps its lines, 1–3650 (30 when left out). Not read back."},
+			"metrics": schema.BoolAttribute{Optional: true, Computed: true, PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+				Description: "With search: each environment's finished minutes (requests, latency, CPU, memory, instances) and each instance's go to the cluster's metrics data stream `metrics-roll.apps.otel-<namespace>` too. On when left out of a new drain; changed in place. Turning it on for a drain made without it makes that stream (30 days) and a new key for the drain."},
 			"sources":            schema.ListAttribute{Optional: true, Computed: true, ElementType: types.StringType, Default: listdefault.StaticValue(list("runtime")), Description: "What it's sent: some of runtime (the default), http, build, audit, traces and metrics."},
 			"environments":       schema.ListAttribute{Optional: true, Computed: true, ElementType: types.StringType, Default: listdefault.StaticValue(list()), Description: "Only these environments' (every one's when left out)."},
 			"services":           schema.ListAttribute{Optional: true, Computed: true, ElementType: types.StringType, Default: listdefault.StaticValue(list()), Validators: serviceIDs(), Description: "Only these services', by id (`roll_app_service.web.id`, not a name); every one's when left out."},
@@ -191,6 +196,9 @@ func (r *appLogDrainResource) ValidateConfig(ctx context.Context, req resource.V
 	}
 	if u, err := url.Parse(strings.TrimSpace(m.URL.ValueString())); given(m.URL) && err == nil && u.User != nil {
 		resp.Diagnostics.AddAttributeError(path.Root("url"), "a URL with a login in it", "url is kept in the state: a URL that carries a credential goes in url_wo (and url_wo_version), which isn't.")
+	}
+	if !m.Metrics.IsNull() && m.Search.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("metrics"), "metrics without a search cluster", "metrics is a search drain's; any other drain takes \"metrics\" in sources")
 	}
 	if !m.HeadersWO.IsNull() && m.URL.IsNull() && m.URLWO.IsNull() {
 		resp.Diagnostics.AddAttributeError(path.Root("headers_wo"), "headers without a URL", "a bucket's or a search cluster's drain is sent with a key roll makes for it")
@@ -240,6 +248,7 @@ func (m *appLogDrainModel) base() string {
 // stays out.
 func (m *appLogDrainModel) fill(d *appLogDrain) {
 	m.ID, m.Project, m.Host, m.Format, m.Previews = types.StringValue(d.ID), types.StringValue(d.Project), types.StringValue(d.Host), types.StringValue(d.Format), types.BoolValue(d.Previews)
+	m.Metrics = types.BoolValue(d.Metrics)
 	m.Sources, m.Environments, m.Services = strings2list(d.Sources), strings2list(d.Environments), strings2list(d.Services)
 	m.URLWO, m.HeadersWO = types.StringNull(), types.MapNull(types.StringType)
 	for v, got := range map[*types.String]string{&m.Secret: d.Secret, &m.Stream: d.Stream} {
@@ -291,6 +300,9 @@ func (r *appLogDrainResource) Create(ctx context.Context, req resource.CreateReq
 	}
 	if givenInt(m.RetentionDays) {
 		body["retention_days"] = m.RetentionDays.ValueInt64()
+	}
+	if !m.Metrics.IsNull() && !m.Metrics.IsUnknown() {
+		body["metrics"] = m.Metrics.ValueBool()
 	}
 	if h := headers(cfg.HeadersWO); len(h) > 0 {
 		body["headers"] = h
@@ -346,6 +358,9 @@ func (r *appLogDrainResource) Update(ctx context.Context, req resource.UpdateReq
 	}
 	if !m.HeadersWOVersion.Equal(state.HeadersWOVersion) {
 		body["headers"] = headers(cfg.HeadersWO)
+	}
+	if !m.Metrics.IsUnknown() && !m.Metrics.Equal(state.Metrics) {
+		body["metrics"] = m.Metrics.ValueBool()
 	}
 	var d appLogDrain
 	if err := r.c.call(ctx, http.MethodPatch, m.base()+"/"+url.PathEscape(m.ID.ValueString()), body, &d); err != nil {
