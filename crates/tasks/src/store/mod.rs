@@ -70,6 +70,24 @@ pub struct Page<T> {
     pub cursor: Option<String>,
 }
 
+/// An event with its place in the store's event log.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Logged {
+    /// Its sequence number: places are given in the order events become readable, one store wide.
+    pub seq: u64,
+    /// When it was stored.
+    pub at: Ms,
+    pub event: Event,
+}
+
+/// A page of the event log, oldest first ([`Store::event_after`]).
+#[derive(Clone, Debug, Default)]
+pub struct EventsAfter {
+    pub events: Vec<Logged>,
+    /// The cursor for the next read: everything at or below it has been read, or is gone.
+    pub next: u64,
+}
+
 /// Messages in a lane, earliest due first.
 #[derive(Clone, Debug, Default)]
 pub struct Due {
@@ -159,6 +177,16 @@ pub trait Store: Send + Sync + 'static {
     async fn event_put(&self, e: &Event) -> Result<()>;
     async fn event_get(&self, id: &str) -> Result<Option<Event>>;
     async fn event_list(&self, q: &EventQuery) -> Result<Page<Event>>;
+    /// The event log, read forward: events in the order they were first stored, after sequence
+    /// number `after`, oldest first, at most `limit` (1 to 1000). An event gets its number when
+    /// it's first stored and keeps it when it's stored again. Numbers follow the order events
+    /// become readable here, whoever writes them: once a read has answered a cursor, no event at
+    /// or below it turns up later, so a reader that goes on from `next` each time sees every
+    /// event exactly once. What it's given is durable (a crash never takes it back and gives its
+    /// number to another event). Events stored before the log existed aren't in it.
+    async fn event_after(&self, after: u64, limit: usize) -> Result<EventsAfter>;
+    /// The newest cursor: a reader that starts after it sees only events stored from now on.
+    async fn event_seq(&self) -> Result<u64>;
     async fn wait_put(&self, w: &Wait) -> Result<()>;
     async fn wait_delete(&self, w: &Wait) -> Result<()>;
     /// Waits for `event` with exactly this key (`None`: waits without a key).

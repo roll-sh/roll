@@ -1689,9 +1689,11 @@ From a 2026-11-26 comparison (the spec's anniversary post, Claude's connector do
    from roll-workspace's per-project log, #813), and fair shares on one clock (#760). Next as products add a
    readable log after a cursor: storage's notifications are a delivery outbox (rows exist only for
    a configured destination and go once delivered), so a feed needs a per-bucket log in storage
-   first; search's cluster health and previews' notes are their threads' routes to add; roll
-   tasks' runs ("a background job failed") need a run-finished log in tasks' stores (each backend),
-   which no thread owns yet: `GET /v1/tasks/runs` pages newest first and can't be followed.
+   first; search's cluster health and previews' notes are their threads' routes to add. roll
+   tasks' runs ("a background job failed"): decided, this thread added the sequence to tasks' own
+   event log, which already holds `roll/function.failed` and `roll/function.finished`
+   (`GET /v1/tasks/events?after=&limit=`, read forward after a cursor with no event skipped, on
+   each backend: SQLite, the log store, DynamoDB); the `tasks.event` feed follows on it.
 8. **`search` and `fetch` (ChatGPT's deep research).** Changes, work items (#745) and files by
    content across repos (#755: each repo on its owner's index, `skipped` said; a killed owner's
    repos come back skipped in time, #758). Next: preview notes once previews has a

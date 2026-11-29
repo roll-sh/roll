@@ -48,6 +48,47 @@ async fn steps_are_memoised_and_run_once() {
     assert_eq!(call["run_id"], run["id"]);
 }
 
+/// `GET /events?after=`: the event log read forward, a run's failure included.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_event_log_reads_forward_after_a_cursor() {
+    let env = env().await;
+    let app = MockApp::start("log").await;
+    app.function(json!({ "id": "boom", "retries": 0, "triggers": [{ "event": "go" }] }), |_| Err(Stop::Error { message: "kaput".into(), retriable: false }));
+    app.sync(&env).await;
+    env.post("/events", json!({ "name": "before" })).await;
+    // A reader that starts from now.
+    let start = env.get("/events?latest=1").await;
+    assert_eq!(start["events"], json!([]));
+    let mut cursor = start["next"].as_u64().unwrap();
+    env.post("/events", json!([{ "name": "a" }, { "name": "go" }, { "name": "b" }])).await;
+
+    // Pages of two, oldest first, each read waiting for the next event, until the failure came by.
+    let mut seen: Vec<Value> = Vec::new();
+    let deadline = now_ms() + 10_000;
+    while !seen.iter().any(|e| e["name"] == "roll/function.failed") {
+        assert!(now_ms() < deadline, "the run's failure never reached the log: {seen:?}");
+        let page = env.get(&format!("/events?after={cursor}&limit=2&wait=2")).await;
+        let events = page["events"].as_array().unwrap();
+        assert!(events.len() <= 2, "{page}");
+        let next = page["next"].as_u64().unwrap();
+        assert!(events.iter().all(|e| e["seq"].as_u64().unwrap() > cursor && e["seq"].as_u64().unwrap() <= next), "{page} after {cursor}");
+        cursor = next;
+        seen.extend(events.iter().cloned());
+    }
+    assert!(seen.windows(2).all(|p| p[0]["seq"].as_u64() < p[1]["seq"].as_u64()), "{seen:?}");
+    assert_eq!(seen[..3].iter().map(|e| e["name"].as_str().unwrap()).collect::<Vec<_>>(), ["a", "go", "b"]);
+    let failed = seen.iter().find(|e| e["name"] == "roll/function.failed").unwrap();
+    assert_eq!(failed["data"]["function_id"], "boom");
+    assert_eq!(failed["data"]["error"]["message"], "kaput");
+    assert!(failed["at"].as_i64().unwrap() > 0 && failed["id"].as_str().unwrap().starts_with("evt_"), "{failed}");
+
+    // Newest first is as it was, and the two don't mix.
+    assert_eq!(env.get("/events?name=a").await["items"][0]["name"], "a");
+    for mixed in ["/events?after=0&name=a", "/events?latest=1&after=3", "/events?wait=5"] {
+        assert_eq!(env.call(Method::GET, mixed, None).await.0, StatusCode::BAD_REQUEST, "{mixed}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sleep_resumes_later() {
     let env = env().await;
