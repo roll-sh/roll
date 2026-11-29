@@ -66,7 +66,7 @@ export function TestersPage() {
           <LoadFailed what="Testers" error={failed ?? ""} onRetry={() => void load()} />
         ) : (
           <div className="space-y-10">
-            <WhoCanSignIn policy={policy} users={users} onSaved={setPolicy} />
+            <WhoCanSignIn policy={policy} users={users} mine={session.status === "signed_in" ? session.user.email : ""} onSaved={setPolicy} />
             <People users={users} invites={invites} policy={policy} me={session.status === "signed_in" ? session.user.id : ""} reload={load} />
           </div>
         )}
@@ -75,11 +75,15 @@ export function TestersPage() {
   );
 }
 
-function WhoCanSignIn({ policy, users, onSaved }: { policy: DomainPolicy; users: User[]; onSaved: (p: DomainPolicy) => void }) {
-  const [text, setText] = useState(policy.domains.join(", "));
-  const [open, setOpen] = useState(policy.open);
+function WhoCanSignIn({ policy, users, mine, onSaved }: { policy: DomainPolicy; users: User[]; mine: string; onSaved: (p: DomainPolicy) => void }) {
+  // Nothing saved yet: the admin's own domain, open to everyone there, is offered (one press of
+  // Save); nothing holds until it's saved.
+  const suggested = policy.domains.length === 0 && mine.includes("@");
+  const [text, setText] = useState(suggested ? mine.slice(mine.lastIndexOf("@") + 1) : policy.domains.join(", "));
+  const [open, setOpen] = useState(suggested || policy.open);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
   const domains = parseDomains(text);
   const changed = domains.join(",") !== policy.domains.join(",") || (open && domains.length > 0) !== policy.open;
   // Accounts the list as typed would stop: said before saving, not found out after.
@@ -98,6 +102,7 @@ function WhoCanSignIn({ policy, users, onSaved }: { policy: DomainPolicy; users:
             setText(saved.domains.join(", "));
             setOpen(saved.open);
             onSaved(saved);
+            setSaved(true);
           } catch (err) {
             setError(errorText(err));
           } finally {
@@ -113,6 +118,7 @@ function WhoCanSignIn({ policy, users, onSaved }: { policy: DomainPolicy; users:
         </div>
         <p className="border-t border-line px-4 py-2.5 text-[12px] text-muted">
           {domains.length === 0 ? "No domain listed: any address an admin adds can sign in." : `Only ${atDomains(domains)} addresses can sign in. Everyone else is turned away, whoever added them.`}
+          {policy.domains.length === 0 && changed && <span className="text-subtle"> Suggested from your own address: nothing holds until you save.</span>}
         </p>
         <label className={`${choice} border-t border-line`}>
           <input type="radio" name="join" className="mt-0.5" checked={!open || domains.length === 0} onChange={() => setOpen(false)} />
@@ -137,7 +143,12 @@ function WhoCanSignIn({ policy, users, onSaved }: { policy: DomainPolicy; users:
               Stops {stops.length === 1 ? `${stops[0].email}'s account` : `${stops.length} accounts at other addresses`} until the list takes {stops.length === 1 ? "its domain" : "their domains"} again.
             </span>
           )}
-          {error && <span className="text-[12px] text-danger">{error}</span>}
+          {error && (
+            <span role="alert" className="arrive text-[12px] text-danger">
+              {error}
+            </span>
+          )}
+          {saved && !changed && !error && <span className="arrive text-[12px] text-muted">Saved. It holds from now.</span>}
         </div>
       </form>
     </Section>
@@ -205,7 +216,7 @@ function People({ users, invites, policy, me, reload }: { users: User[]; invites
         </button>
       </form>
       {added && (
-        <div className="mt-2 rounded-lg border border-accent/40 bg-accent/[0.05] p-3 text-[12px] text-muted">
+        <div key={added.email} className="arrive mt-2 rounded-lg border border-accent/40 bg-accent/[0.05] p-3 text-[12px] text-muted">
           Added <span className="text-fg">{added.email}</span>. They can sign in with that address now; if mail is set up they have this link too:
           <div className="mt-1.5 flex items-center gap-2">
             <span className="min-w-0 flex-1 truncate font-mono text-fg">{added.url}</span>
@@ -215,14 +226,18 @@ function People({ users, invites, policy, me, reload }: { users: User[]; invites
           </div>
         </div>
       )}
-      {error && <p className="mt-2 text-[12px] text-danger">{error}</p>}
+      {error && (
+        <p role="alert" className="arrive mt-2 text-[12px] text-danger">
+          {error}
+        </p>
+      )}
       {all.length > 8 && <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find by name, handle or address" aria-label="Find testers" className={`${field} mt-3 w-full`} />}
       {shown.length === 0 ? (
         <p className="mt-3 text-[12.5px] text-subtle">{all.length === 0 ? "Nobody yet. Add the first tester above." : "Nobody matches."}</p>
       ) : (
         <div className={`${card} mt-3`}>
           {shown.map((t) => (
-            <div key={t.key} className={`flex flex-wrap items-center gap-3 border-t border-line px-4 py-2.5 first:border-t-0 ${t.state === "off" ? "opacity-60" : ""}`}>
+            <div key={t.key} className={`arrive flex flex-wrap items-center gap-3 border-t border-line px-4 py-2.5 transition-opacity duration-200 first:border-t-0 ${t.state === "off" ? "opacity-60" : ""}`}>
               <span className="min-w-0 flex-1 leading-tight">
                 <span className="block truncate text-[12.5px]">
                   {t.user ? t.user.name || t.user.handle : t.email}
