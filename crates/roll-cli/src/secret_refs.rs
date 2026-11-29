@@ -40,50 +40,12 @@ impl Ref {
     }
 }
 
-/// A dotenv file's entries, in order: `KEY=value`, `export KEY=value`, values in single quotes
-/// (as written) or double quotes (`\n`, `\"`, `\\` unescaped); comments and blank lines skipped.
+/// A dotenv file's entries, in order, as every `.env` roll writes is read back
+/// (`roll_secrets_ref::parse_dotenv`; docs/secrets.md, "Quoting"): a quoted value may go on over
+/// several lines. The first line it can't read is an error naming the line, never its text: it may
+/// hold a value.
 pub fn parse_env_file(text: &str, file: &str) -> anyhow::Result<Vec<(String, String)>> {
-    let mut out = vec![];
-    for (n, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
-        // Errors name the line, never its text: it may hold a value.
-        let (key, raw) = line.split_once('=').ok_or_else(|| anyhow::anyhow!("{file}:{}: not KEY=value", n + 1))?;
-        let key = key.trim();
-        if key.is_empty() || !key.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            anyhow::bail!("{file}:{}: not a variable name before =", n + 1);
-        }
-        let raw = raw.trim();
-        let opened = raw.starts_with('"') || raw.starts_with('\'');
-        if opened && (raw.len() < 2 || !raw.ends_with(&raw[..1])) {
-            anyhow::bail!("{file}:{}: a quoted value runs past its line (multi-line values aren't read)", n + 1);
-        }
-        let value = if let Some(v) = raw.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
-            v.to_string()
-        } else if let Some(v) = raw.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
-            let mut s = String::with_capacity(v.len());
-            let mut chars = v.chars();
-            while let Some(c) = chars.next() {
-                match (c, c == '\\') {
-                    (_, true) => match chars.next() {
-                        Some('n') => s.push('\n'),
-                        Some(other) => s.push(other),
-                        None => s.push('\\'),
-                    },
-                    (c, false) => s.push(c),
-                }
-            }
-            s
-        } else {
-            // Unquoted: up to an inline comment.
-            raw.split(" #").next().unwrap_or_default().trim_end().to_string()
-        };
-        out.push((key.to_string(), value));
-    }
-    Ok(out)
+    roll_secrets_ref::parse_dotenv(text).into_iter().map(|r| r.map(|e| (e.key, e.value)).map_err(|e| anyhow::anyhow!("{file}:{}: {}", e.line, e.why))).collect()
 }
 
 /// The `roll://` references in a template's text, with where each starts and ends: a reference
@@ -118,8 +80,8 @@ mod tests {
             [("PORT", "8080"), ("DB_URL", "roll://production/DB_URL"), ("GREETING", "hi\nthere"), ("RAW", "a#b"), ("NOTE", "plain")].map(|(k, v)| (k.to_string(), v.to_string()))
         );
         let tpl = "url: \"roll://production/DB_URL\"\nkey: roll://shop@staging/KEY, port: 1";
-        let refused = parse_env_file("KEY=\"line one\nsecret=two\"\n", ".env").unwrap_err().to_string();
-        assert!(refused.contains(".env:1") && !refused.contains("secret"), "{refused}");
+        let refused = parse_env_file("A=1\nKEY=\"line one\nsecret=two\n", ".env").unwrap_err().to_string();
+        assert!(refused.contains(".env:2") && !refused.contains("secret"), "{refused}");
         assert_eq!(find_in_text(tpl).iter().map(|(s, e)| &tpl[*s..*e]).collect::<Vec<_>>(), ["roll://production/DB_URL", "roll://shop@staging/KEY"]);
     }
 }

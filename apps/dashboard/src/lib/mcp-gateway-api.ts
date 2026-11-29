@@ -1,0 +1,306 @@
+/**
+ * Client for roll's MCP gateway (`crates/roll-mcp/src/gateway.rs`, docs/mcp.md "Gateway"): the
+ * upstream MCP servers roll fronts, a person's own sign-in to one, and the operator's registry
+ * and reviews. Change both together.
+ */
+
+import { call } from "./roll-api";
+
+export type UpstreamAuth = "shared" | "oauth";
+/** What a pinned tool is decided as: its pinned `readOnlyHint`, else `destructiveHint`, else a write. */
+export type ToolAction = "read" | "write" | "delete";
+
+/** A person's own connection to an `oauth` upstream, never a token. */
+export interface OwnConnection {
+  /** `reconnect`: its tokens stopped working, and the person connects again. */
+  state: "connected" | "reconnect";
+  /** Why it needs a reconnect, in roll's words. */
+  why: string | null;
+  issuer: string;
+  scopes: string | null;
+  expires_at: number | null;
+  connected_at: number;
+  refreshed_at: number | null;
+}
+
+export interface OfferedTool {
+  name: string;
+  /** `<upstream>__<tool>`: its name in an agent's list. */
+  listed_as: string;
+  action: ToolAction;
+}
+
+export interface Upstream {
+  id: string;
+  name: string;
+  /** Scheme, host and port: a path can hold a key, so it's never answered. */
+  origin: string;
+  auth: UpstreamAuth;
+  /** Where a `shared` upstream's credential goes; never its value. */
+  credential: { header: string; scheme: string | null } | null;
+  oauth: { issuer: string | null; client_id: string | null; client: string | null; scopes: string | null } | null;
+  protocol: string | null;
+  reviewed_at: number | null;
+  reviewed_by: string | null;
+  created_at: number;
+  created_by: string;
+  /** An `oauth` upstream's, for the person the request acts for. Absent: it acts for no person (the operator's token). */
+  connection?: OwnConnection | null;
+  /** What was pinned for it, by name and action alone. */
+  tools: OfferedTool[];
+}
+
+/** A tool's definition as an upstream lists it: text from outside roll, only ever shown as text. */
+export type Definition = Record<string, unknown>;
+
+export interface PinnedTool extends OfferedTool {
+  hash: string;
+  state: "offered" | "held";
+  held?: "changed" | "gone" | "unreachable";
+  pinned: Definition;
+  /** What it lists now, when that isn't what was pinned. */
+  now?: Definition;
+  now_hash?: string;
+}
+
+/** A tool the upstream lists that isn't pinned: new, or one that can't be (`reason` says why). */
+export interface UnpinnedTool {
+  name: string;
+  reason: string;
+  now?: Definition;
+  now_hash?: string;
+  action?: ToolAction;
+}
+
+/** An upstream read again now, for its review. */
+export interface UpstreamDetail extends Omit<Upstream, "tools" | "connection"> {
+  reachable: boolean;
+  error: string | null;
+  tools: PinnedTool[];
+  unpinned: UnpinnedTool[];
+}
+
+/** Who is connected to an `oauth` upstream (the operator's view), never a token. */
+export interface UpstreamConnection extends OwnConnection {
+  upstream: string;
+  user: string;
+  handle: string;
+}
+
+export interface NewUpstream {
+  name: string;
+  url: string;
+  auth?: UpstreamAuth;
+  credential?: { header?: string; scheme?: string; value: string };
+  oauth?: { issuer?: string; client_id?: string; client_secret?: string; scopes?: string };
+}
+
+const at = (id: string) => `/v1/mcp/upstreams/${encodeURIComponent(id)}`;
+
+export const gatewayApi = {
+  /** The upstreams the caller reaches: every one for the operator, the `oauth` ones for a person.
+   *  A rolld from before `tools` was answered (a tab open across a deploy) lists none. */
+  upstreams: async () => (await call<Upstream[]>("GET", "/v1/mcp/upstreams")).map((u): Upstream => ({ ...u, tools: u.tools ?? [] })),
+  register: (u: NewUpstream) => call<Upstream>("POST", "/v1/mcp/upstreams", u),
+  /** Asks the upstream what it lists now: on opening a review, never on a timer. */
+  upstream: (id: string) => call<UpstreamDetail>("GET", at(id)),
+  /** Pins exactly `tools` (each name with the hash it was read with); 409 `moved` if one changed since. */
+  review: (id: string, tools: Record<string, string>) => call<UpstreamDetail>("POST", `${at(id)}/review`, { tools }),
+  remove: (id: string) => call<null>("DELETE", at(id)),
+  /** Where the person's browser goes to authorize roll at the upstream. */
+  connect: (id: string, returnTo: string) => call<{ authorize_url: string; expires_in: number }>("POST", `${at(id)}/connect`, { return_to: returnTo }),
+  disconnect: (id: string) => call<null>("DELETE", `${at(id)}/connection`),
+  connections: (id: string) => call<UpstreamConnection[]>("GET", `${at(id)}/connections`),
+  drop: (id: string, user: string) => call<null>("DELETE", `${at(id)}/connections/${encodeURIComponent(user)}`),
+};
+
+/** The browser leaves for an upstream's authorization server (a seam: tests stand in for it). */
+export const browser = {
+  leave: (url: string) => window.location.assign(url),
+};
+
+/**
+ * An authorization URL the browser may go to. The endpoint is the upstream's authorization
+ * server's choice, so only a web address is followed (never `javascript:` or another scheme).
+ */
+export function authorizeHref(url: string): string | null {
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" || u.protocol === "http:" ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+export const CONNECT_OUTCOMES = ["connected", "denied", "failed", "expired", "mismatch"] as const;
+export type ConnectOutcome = (typeof CONNECT_OUTCOMES)[number];
+
+/**
+ * How a sign-in went, as its callback told the page (`?mcp_connect=…&mcp_upstream=<name>`). A
+ * link can be written by anyone, so the outcome is one of roll's five and the name is shaped like
+ * an upstream's; anything else isn't a landing.
+ */
+export function connectLanding(search: string): { outcome: ConnectOutcome; upstream: string | null } | null {
+  const q = new URLSearchParams(search);
+  const outcome = q.get("mcp_connect") as ConnectOutcome | null;
+  if (!outcome || !CONNECT_OUTCOMES.includes(outcome)) return null;
+  const name = q.get("mcp_upstream");
+  return { outcome, upstream: name && /^[a-z0-9-]{1,32}$/.test(name) ? name : null };
+}
+
+/** The page's query without a landing's two keys (everything else is kept as written). */
+export function withoutLanding(search: string): string {
+  const q = new URLSearchParams(search);
+  q.delete("mcp_connect");
+  q.delete("mcp_upstream");
+  const rest = q.toString();
+  return rest ? `?${rest}` : "";
+}
+
+/** One calm line for a landing. */
+export function landingNotice(l: { outcome: ConnectOutcome; upstream: string | null }): { ok: boolean; text: string } {
+  const it = l.upstream ?? "the server";
+  switch (l.outcome) {
+    case "connected":
+      return { ok: true, text: `You're connected to ${it}. Your agents can use its tools as you.` };
+    case "denied":
+      return { ok: false, text: `You didn't allow roll at ${it}, so nothing was connected.` };
+    case "failed":
+      return { ok: false, text: `The sign-in to ${it} didn't finish. Connect again; if it keeps failing, an admin can check the server.` };
+    case "expired":
+      return { ok: false, text: "That sign-in took too long, or was already used. Connect again." };
+    case "mismatch":
+      return { ok: false, text: "That sign-in was started in another session, so it connected nobody. Connect again from here." };
+  }
+}
+
+/** A registration form's fields as the body the API takes: only what was filled in. */
+export function newUpstream(f: {
+  name: string;
+  url: string;
+  auth: UpstreamAuth;
+  header: string;
+  scheme: string;
+  value: string;
+  issuer: string;
+  clientId: string;
+  clientSecret: string;
+  scopes: string;
+}): NewUpstream {
+  const base = { name: f.name.trim(), url: f.url.trim() };
+  if (f.auth === "oauth") {
+    const filled = Object.entries({ issuer: f.issuer.trim(), client_id: f.clientId.trim(), client_secret: f.clientSecret, scopes: f.scopes.trim() }).filter(([, v]) => v);
+    return { ...base, auth: "oauth", ...(filled.length ? { oauth: Object.fromEntries(filled) } : {}) };
+  }
+  if (!f.value) return base;
+  // An empty scheme sends the value alone; the header defaults to Authorization on the server.
+  return { ...base, credential: { ...(f.header.trim() ? { header: f.header.trim() } : {}), scheme: f.scheme.trim(), value: f.value } };
+}
+
+/** One tool in a review: pinned (offered or held) or listed and not pinned. */
+export interface ReviewRow {
+  name: string;
+  action: ToolAction | null;
+  state: "offered" | "changed" | "gone" | "unreachable" | "new" | "skipped";
+  /** The hash pinning it now would send: what it lists now. Absent: it can't be pinned as it is. */
+  hash?: string;
+  pinned?: Definition;
+  now?: Definition;
+  /** Why it can't be pinned (`skipped`). */
+  reason?: string;
+}
+
+export function reviewRows(d: UpstreamDetail): ReviewRow[] {
+  const pinned = d.tools.map((t): ReviewRow => {
+    if (t.state === "offered") return { name: t.name, action: t.action, state: "offered", hash: t.hash, pinned: t.pinned };
+    const state = t.held ?? "unreachable";
+    return { name: t.name, action: t.action, state, hash: state === "changed" ? t.now_hash : undefined, pinned: t.pinned, now: t.now };
+  });
+  const unpinned = d.unpinned.map((t): ReviewRow =>
+    t.reason === "new" && t.now_hash ? { name: t.name, action: t.action ?? null, state: "new", hash: t.now_hash, now: t.now } : { name: t.name, action: null, state: "skipped", reason: t.reason },
+  );
+  return [...pinned, ...unpinned];
+}
+
+/** A review opens with what's offered now ticked: pinning it again changes nothing. */
+export const offeredNames = (rows: ReviewRow[]): string[] => rows.filter((r) => r.state === "offered").map((r) => r.name);
+
+/** Whether pinning `picked` would change what's offered. */
+export function reviewChanges(rows: ReviewRow[], picked: ReadonlySet<string>): boolean {
+  const pinnedNow = rows.filter((r) => r.pinned !== undefined);
+  return pinnedNow.some((r) => r.state !== "offered" || !picked.has(r.name)) || rows.some((r) => r.state === "new" && picked.has(r.name));
+}
+
+/** The body of a review: each ticked tool with the hash it was read with. */
+export function reviewBody(rows: ReviewRow[], picked: ReadonlySet<string>): Record<string, string> {
+  return Object.fromEntries(rows.filter((r) => r.hash && picked.has(r.name)).map((r) => [r.name, r.hash as string]));
+}
+
+// Characters a reader can't see, or that reorder what they see: controls, zero-width and
+// bidirectional marks, and Unicode's tag block (text hidden from people and read by models).
+const UNSEEN = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]|[\u{e0000}-\u{e007f}]/gu;
+
+/** Text from outside roll with nothing unseen in it: each such character written as its code point. */
+export const seen = (text: string): string => text.replace(UNSEEN, (c) => `\\u{${(c.codePointAt(0) ?? 0).toString(16)}}`);
+
+function sorted(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(sorted);
+  if (v && typeof v === "object") return Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted((v as Record<string, unknown>)[k])]));
+  return v;
+}
+
+/** What of a definition is pinned (and hashed): what a model or a client is shown or acts on. */
+const PINNED_FIELDS: [key: string, label: string][] = [
+  ["title", "title"],
+  ["description", "description"],
+  ["inputSchema", "input schema"],
+  ["outputSchema", "output schema"],
+  ["annotations", "annotations"],
+];
+
+/**
+ * A definition as plain text, for a person to read before pinning it: each pinned field, objects
+ * with their keys in order (the hash ignores an upstream's own ordering, so a diff does too).
+ */
+export function definitionText(d: Definition | undefined): string {
+  if (!d) return "";
+  const out: string[] = [];
+  for (const [key, label] of PINNED_FIELDS) {
+    const v = d[key];
+    if (v === undefined || v === null) continue;
+    const text = typeof v === "string" ? v : JSON.stringify(sorted(v), null, 2);
+    out.push(`${label}:`, ...seen(text).split("\n").map((l) => `  ${l}`));
+  }
+  return out.join("\n");
+}
+
+export interface DiffLine {
+  kind: "same" | "was" | "now";
+  text: string;
+}
+
+/** What changed between two texts, by line (the longest common run of lines kept). */
+export function diffLines(was: string, now: string): DiffLine[] {
+  const a = was ? was.split("\n") : [];
+  const b = now ? now.split("\n") : [];
+  // Two long texts: everything as removed and added, rather than a table of millions of cells.
+  if (a.length * b.length > 2_000_000) return [...a.map((text): DiffLine => ({ kind: "was", text })), ...b.map((text): DiffLine => ({ kind: "now", text }))];
+  const w = b.length + 1;
+  const lcs = new Uint32Array((a.length + 1) * w);
+  for (let i = a.length - 1; i >= 0; i--) {
+    for (let j = b.length - 1; j >= 0; j--) {
+      lcs[i * w + j] = a[i] === b[j] ? lcs[(i + 1) * w + j + 1] + 1 : Math.max(lcs[(i + 1) * w + j], lcs[i * w + j + 1]);
+    }
+  }
+  const out: DiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) out.push({ kind: "same", text: a[i++] }), j++;
+    else if (lcs[(i + 1) * w + j] >= lcs[i * w + j + 1]) out.push({ kind: "was", text: a[i++] });
+    else out.push({ kind: "now", text: b[j++] });
+  }
+  while (i < a.length) out.push({ kind: "was", text: a[i++] });
+  while (j < b.length) out.push({ kind: "now", text: b[j++] });
+  return out;
+}

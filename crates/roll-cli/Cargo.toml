@@ -105,6 +105,8 @@ roll-cluster.workspace = true
 # `tests/token.rs`: scoped tokens behind the real gate in process.
 roll-access.workspace = true
 roll-workspace.workspace = true
+# `tests/mcp_upstream.rs`: the MCP gateway behind the real gate in process.
+roll-mcp.workspace = true
 code-chat.workspace = true
 code-control.workspace = true
 code-sql.workspace = true
