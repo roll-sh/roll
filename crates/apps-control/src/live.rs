@@ -2800,6 +2800,23 @@ impl EnvLive {
     /// What it left at `keep` comes back in [`Exit::kept`].
     #[allow(clippy::too_many_arguments)]
     pub async fn run_checker(self: &Arc<Self>, image: &str, command: &str, vars: Vec<(String, String)>, timeout: Duration, log: LogSink, keep: &str, cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<Exit> {
+        let tpl = self.tool_template(image, command, vars, (1.0, 1024))?;
+        self.run_template(tpl, None, Some(log), timeout, cancel, Some(keep)).await
+    }
+
+    /// A tool's container (`crate::data_copy`: Postgres' own client tools): a public `image` on
+    /// the live deployment's network with `vars` only (none of the app's variables, files or
+    /// registry login), no port, volume, sidecar or name of its own there, at `size` (vCPU, MiB),
+    /// to its exit, `timeout` or `cancel`; metered to the service.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_tool(self: &Arc<Self>, image: &str, command: &str, vars: Vec<(String, String)>, size: (f64, u32), timeout: Duration, log: LogSink, cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<Exit> {
+        let tpl = self.tool_template(image, command, vars, size)?;
+        self.run_template(tpl, None, Some(log), timeout, cancel, None).await
+    }
+
+    /// The live deployment's template as another image's one-off: its network and labels, nothing
+    /// else of the app's.
+    fn tool_template(&self, image: &str, command: &str, vars: Vec<(String, String)>, (cpu, memory_mb): (f64, u32)) -> anyhow::Result<Template> {
         let mut tpl = (*self.template().ok_or_else(|| anyhow::anyhow!("no deployment"))?).clone();
         let s = &mut tpl.spec;
         (s.image, s.command, s.vars, s.port, s.volume, s.idle_stop_s, s.registry, s.health) = (image.to_string(), Some(command.to_string()), vars, None, None, None, None, None);
@@ -2807,8 +2824,8 @@ impl EnvLive {
         s.aliases.clear();
         s.files.clear();
         s.sidecars.clear();
-        (s.cpu, s.memory_mb, tpl.run.cpu, tpl.run.memory_mb) = (1.0, 1024, 1.0, 1024);
-        self.run_template(tpl, None, Some(log), timeout, cancel, Some(keep)).await
+        (s.cpu, s.memory_mb, tpl.run.cpu, tpl.run.memory_mb) = (cpu, memory_mb, cpu, memory_mb);
+        Ok(tpl)
     }
 
     async fn run_template(self: &Arc<Self>, tpl: Template, name: Option<String>, log: Option<LogSink>, timeout: Duration, cancel: tokio_util::sync::CancellationToken, keep: Option<&str>) -> anyhow::Result<Exit> {

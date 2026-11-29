@@ -657,6 +657,49 @@ impl Resources for RollResources {
         b.delete(r#ref, id, name).await
     }
 
+    /// A data copy's own role on a Postgres project (roll secrets' provider makes it, as a
+    /// managed link's: `CREATE ROLE … VALID UNTIL`, write and create, never the project's
+    /// password), and the server's major version for the tools' image.
+    async fn copy_login(&self, kind: LinkKind, r#ref: &str, ttl_minutes: u64) -> anyhow::Result<Option<apps_control::integrations::CopyLogin>> {
+        let (LinkKind::Postgres, Some(c)) = (kind, self.postgres.clone()) else { return Ok(None) };
+        let (api, r) = (self.products.clone(), r#ref.to_string());
+        blocking(move || {
+            let project = c.store.project(&r)?.ok_or_else(|| anyhow::anyhow!("no Postgres project {r}"))?;
+            let (url, handle) = crate::secrets::postgres_copy_role(&api, &r, ttl_minutes).map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(Some(apps_control::integrations::CopyLogin { url: url.expose().to_string(), kept: handle.to_string(), major: Some(project.pg_version) }))
+        })
+        .await
+    }
+
+    async fn end_copy_login(&self, kind: LinkKind, r#ref: &str, kept: &str) -> anyhow::Result<()> {
+        if kind != LinkKind::Postgres {
+            return Ok(());
+        }
+        let (api, r, handle) = (self.products.clone(), r#ref.to_string(), serde_json::from_str::<serde_json::Value>(kept)?);
+        blocking(move || crate::secrets::postgres_end_role(&api, &r, &handle).map_err(|e| anyhow::anyhow!("{e}"))).await
+    }
+
+    /// A URL that connects to one of this deployment's own endpoints, as `connection_uri` writes
+    /// them (`<endpoint>.<domain>`, or the proxy's own host with `options=endpoint=<endpoint>`):
+    /// the endpoint's project.
+    async fn roll_database(&self, url: &url::Url) -> Option<String> {
+        let c = self.postgres.clone()?;
+        let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+        if url.port().unwrap_or(5432) != c.config.public_port {
+            return None;
+        }
+        let endpoint = match &c.config.public_domain {
+            Some(domain) => host.strip_suffix(&format!(".{}", domain.to_ascii_lowercase()))?.to_string(),
+            None => {
+                if host != c.config.public_host.to_ascii_lowercase() {
+                    return None;
+                }
+                url.query_pairs().find(|(k, _)| k == "options").and_then(|(_, v)| v.split_whitespace().find_map(|o| o.strip_prefix("endpoint=").map(str::to_string)))?
+            }
+        };
+        blocking(move || Ok(c.store.endpoint(&endpoint)?.map(|e| e.project_id))).await.ok().flatten()
+    }
+
     async fn link_vars(&self, kind: LinkKind, r#ref: &str) -> anyhow::Result<Vec<(String, String)>> {
         match kind {
             // A tasks tenant: where its API is (as roll previews' tenant branch names it). Its

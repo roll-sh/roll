@@ -719,6 +719,61 @@ impl Postgres {
         let want = link.options.get("branch").and_then(Json::as_str).unwrap_or("main");
         p["branches"].as_array().into_iter().flatten().find(|b| b["name"] == want || b["id"] == want).cloned().ok_or_else(|| Error::Link(format!("postgres {project} has no branch {want}")))
     }
+
+    /// A role of its own on the link's branch: `issue`'s. `restore`: it may create in the
+    /// database too (schemas, trusted extensions), as loading a dump needs; never a link's own
+    /// option, only what [`postgres_copy_role`] asks for.
+    fn issue_role(&self, r#ref: &str, link: &Link, ttl: Option<u64>, restore: bool) -> roll_secrets::Result<Issued> {
+        let b = self.branch(r#ref, link)?;
+        let uri = b["connection_uri"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?.to_string();
+        let endpoint = b["endpoint"]["id"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?.to_string();
+        // Only letters and digits we made: nothing to escape.
+        let role = format!("roll_{}", random(12));
+        let password = random(32);
+        let until = match ttl {
+            Some(m) => format!("VALID UNTIL '{}'", chrono::Utc::now().checked_add_signed(chrono::Duration::minutes(m as i64 + 5)).unwrap_or_else(chrono::Utc::now).to_rfc3339()),
+            None => String::new(),
+        };
+        let mut grants = match link.options.get("permission").and_then(Json::as_str) {
+            Some("read") => "GRANT pg_read_all_data TO {r};",
+            _ => "GRANT pg_read_all_data, pg_write_all_data TO {r}; GRANT ALL ON SCHEMA public TO {r};",
+        }
+        .replace("{r}", &role);
+        if restore {
+            // The branch's database, by the name its URL connects to (quoted as an identifier).
+            let db = url::Url::parse(&uri).ok().map(|u| u.path().trim_start_matches('/').to_string()).filter(|d| !d.is_empty()).ok_or_else(|| Error::Link("the branch's URL names no database".into()))?;
+            grants.push_str(&format!(" GRANT CREATE ON DATABASE \"{}\" TO {role};", db.replace('"', "\"\"")));
+        }
+        // The SCRAM verifier, not the password: a statement that fails is logged by the compute.
+        let sql = format!("CREATE ROLE {role} LOGIN PASSWORD '{}' {until}; {grants}", scram_verifier(&password));
+        self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(&endpoint)), Some(json!({ "sql": sql })))?;
+        let mut url = url::Url::parse(&uri).map_err(|_| Error::Link("the branch's URL doesn't parse".into()))?;
+        let _ = url.set_username(&role);
+        let _ = url.set_password(Some(&password));
+        let parts = BTreeMap::from([
+            ("role_url".to_string(), Value::new(url.to_string())),
+            ("role_user".to_string(), Value::new(role.clone())),
+            ("role_password".to_string(), Value::new(password)),
+        ]);
+        Ok(Issued { expires_at: None, parts, handle: json!({ "role": role, "endpoint": endpoint }) })
+    }
+}
+
+/// A role for one data copy into a Postgres project's main branch (roll apps' `data copy`): as a
+/// managed link's role with `write`, and it may create in the database, good for `ttl_minutes`
+/// (the role's `VALID UNTIL`, should nothing end it). Its connection string, and the handle
+/// [`postgres_end_role`] takes.
+pub fn postgres_copy_role(api: &Api, r#ref: &str, ttl_minutes: u64) -> roll_secrets::Result<(Value, Json)> {
+    let link = Link { kind: "postgres".into(), r#ref: r#ref.to_string(), field: "role_url".into(), mode: Mode::Dynamic, options: Default::default() };
+    let mut issued = Postgres(api.clone()).issue_role(r#ref, &link, Some(ttl_minutes), true)?;
+    let url = issued.parts.remove("role_url").ok_or_else(|| Error::Link("postgres issued no role".into()))?;
+    Ok((url, issued.handle))
+}
+
+/// End a role [`postgres_copy_role`] made: its sessions ended, what it made given to the
+/// database's own role, then dropped.
+pub fn postgres_end_role(api: &Api, r#ref: &str, handle: &Json) -> roll_secrets::Result<()> {
+    Postgres(api.clone()).revoke(r#ref, handle)
 }
 
 impl LinkProvider for Postgres {
@@ -755,33 +810,7 @@ impl LinkProvider for Postgres {
         }
     }
     fn issue(&self, r#ref: &str, _: &str, link: &Link, _: &str, ttl: Option<u64>) -> roll_secrets::Result<Issued> {
-        let b = self.branch(r#ref, link)?;
-        let uri = b["connection_uri"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?.to_string();
-        let endpoint = b["endpoint"]["id"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?.to_string();
-        // Only letters and digits we made: nothing to escape.
-        let role = format!("roll_{}", random(12));
-        let password = random(32);
-        let until = match ttl {
-            Some(m) => format!("VALID UNTIL '{}'", chrono::Utc::now().checked_add_signed(chrono::Duration::minutes(m as i64 + 5)).unwrap_or_else(chrono::Utc::now).to_rfc3339()),
-            None => String::new(),
-        };
-        let grants = match link.options.get("permission").and_then(Json::as_str) {
-            Some("read") => "GRANT pg_read_all_data TO {r};",
-            _ => "GRANT pg_read_all_data, pg_write_all_data TO {r}; GRANT ALL ON SCHEMA public TO {r};",
-        }
-        .replace("{r}", &role);
-        // The SCRAM verifier, not the password: a statement that fails is logged by the compute.
-        let sql = format!("CREATE ROLE {role} LOGIN PASSWORD '{}' {until}; {grants}", scram_verifier(&password));
-        self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(&endpoint)), Some(json!({ "sql": sql })))?;
-        let mut url = url::Url::parse(&uri).map_err(|_| Error::Link("the branch's URL doesn't parse".into()))?;
-        let _ = url.set_username(&role);
-        let _ = url.set_password(Some(&password));
-        let parts = BTreeMap::from([
-            ("role_url".to_string(), Value::new(url.to_string())),
-            ("role_user".to_string(), Value::new(role.clone())),
-            ("role_password".to_string(), Value::new(password)),
-        ]);
-        Ok(Issued { expires_at: None, parts, handle: json!({ "role": role, "endpoint": endpoint }) })
+        self.issue_role(r#ref, link, ttl, false)
     }
     /// A decoy role (docs/secrets.md, "Decoys"): named and passworded as `issue`'s roles are, in
     /// the root branch's connection string. roll Postgres keeps no password for it: the proxy

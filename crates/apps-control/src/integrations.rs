@@ -708,6 +708,24 @@ pub trait Resources: Send + Sync {
     async fn unbranch(&self, _kind: LinkKind, _ref: &str, _kept: &str) -> anyhow::Result<()> {
         Ok(())
     }
+    /// A login of a data copy's own on a linked Postgres database (`crate::data_copy`): a role
+    /// made for the copy that may create in the database, good for `ttl_minutes` and ended with
+    /// [`Resources::end_copy_login`]. Never the database's own login where the product can issue
+    /// one. None: this kind issues none, and the copy connects as the link does.
+    async fn copy_login(&self, _kind: LinkKind, _ref: &str, _ttl_minutes: u64) -> anyhow::Result<Option<CopyLogin>> {
+        Ok(None)
+    }
+    /// End what [`Resources::copy_login`] made (`kept`): what the role made stays, the
+    /// database's own.
+    async fn end_copy_login(&self, _kind: LinkKind, _ref: &str, _kept: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// The roll Postgres database a connection URL reaches, when it's one of roll's own (its
+    /// endpoint's address, as a link gives it): its id, as a link's `ref` names it. None: a
+    /// database somewhere else.
+    async fn roll_database(&self, _url: &url::Url) -> Option<String> {
+        None
+    }
     /// How far `group` is behind on `stream` (messages, every partition): what a worker with
     /// `run.scale` follows.
     async fn backlog(&self, _stream: &str, _group: &str) -> anyhow::Result<u64> {
@@ -751,6 +769,27 @@ pub struct Minted {
     pub vars: Vec<(String, String)>,
     pub kept: String,
 }
+
+/// A data copy's own login ([`Resources::copy_login`]). Its `Debug` never shows the URL.
+#[derive(Clone)]
+pub struct CopyLogin {
+    /// The database's URL with the copy's role, as rolld reaches it.
+    pub url: String,
+    /// What ends it again.
+    pub kept: String,
+    /// The server's major version, when the product knows it: the tools' image follows it.
+    pub major: Option<u32>,
+}
+
+impl std::fmt::Debug for CopyLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CopyLogin").field("url", &"<redacted>").field("major", &self.major).finish()
+    }
+}
+
+/// roll apps' use of a `roll://` reference as a data copy's source (`SecretSource::use_once`): read
+/// for that one copy as whoever asked, kept by nothing, and given only to the copy's container.
+pub const DATA_COPY_USE: &str = "apps.datacopy";
 
 /// No data products on this node: links can't be made.
 pub struct NoResources;

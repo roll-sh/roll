@@ -43,6 +43,7 @@ pub mod scale;
 pub mod registry;
 pub mod config;
 pub mod cron;
+pub mod data_copy;
 pub mod ci_hosts;
 pub mod deploy;
 pub mod dns;
@@ -446,6 +447,8 @@ pub struct Apps {
     /// Jobs running on this node: id → its environment (`env_key`). Bounded per environment and
     /// per node, and canceled when the environment goes from this node.
     running_jobs: Mutex<HashMap<String, String>>,
+    /// Which of them are data copies (`data_copy`): one at a time in an environment.
+    copies: Mutex<std::collections::HashSet<String>>,
     /// Cron runs this process runs now (a takeover's cleanup spares them).
     /// Cron runs going on this node: run id → (service, environment).
     pub(crate) running_runs: Mutex<HashMap<String, (String, String)>>,
@@ -903,6 +906,7 @@ impl Apps {
             queues: Mutex::new(HashMap::new()),
             cancels: Mutex::new(HashMap::new()),
             running_jobs: Mutex::new(HashMap::new()),
+            copies: Mutex::default(),
             running_runs: Mutex::default(),
             hosts: Mutex::default(),
             hosts_gen: Default::default(),
