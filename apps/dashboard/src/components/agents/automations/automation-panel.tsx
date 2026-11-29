@@ -22,6 +22,7 @@ import { Builder } from "./builder";
 import { ConfigForm } from "./config-form";
 import { SheetHeader } from "./sheet";
 import { NumberField, PrimaryButton, QuietButton, Tile, triggerIcon, useAutomations, SizedSelect } from "./shared";
+import { Connecting } from "@/components/ui";
 
 /** Drafts by automation id (`new:<template>` for new ones), kept while the page is open. */
 const drafts = new Map<string, AutomationSpec>();
@@ -166,7 +167,7 @@ export function AutomationPanel({ view }: { view: AutomationsView & { open: stri
   if (!isNew && !automation)
     return (
       <PanelFrame title={loaded ? "Not here any more" : "Loading…"} subtitle={loaded ? "It was deleted" : ""} icon={null}>
-        <p className="p-6 text-[13px] text-muted">{loaded ? "Pick another automation from the list." : <span className="shimmer">Loading…</span>}</p>
+        {loaded ? <p className="p-6 text-[13px] text-muted">Pick another automation from the list.</p> : <div className="p-6"><Connecting shape="lines" rows={3} label="Loading the automation…" /></div>}
       </PanelFrame>
     );
 
