@@ -339,7 +339,7 @@ async fn request_runtime_fields_never_widen_read_security() {
         ("a role query", call(&c, "GET", "/_cat/count/shared?format=json", "", Some("dls")).await, "1"),
     ];
     for (who, (s, v), count) in counts {
-        assert!(s == 200 && v.to_json().contains(&format!(r#""count":"{count}""#)), "{who}: {s} {}", v.to_json());
+        assert!(s == 200 && v.as_array().and_then(|rows| rows.first()).and_then(|row| row.get("count")).map(Value::to_es_string).as_deref() == Some(count), "{who}: {s} {}", v.to_json());
     }
     // Where the bound ends, and what it's asked for: an alias without a filter that the role
     // names too lifts it; a role that only gets is bounded as one that searches; a get of the

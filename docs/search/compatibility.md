@@ -1384,7 +1384,8 @@ Checked against Elasticsearch 9.5.5 (captures in
   - **Indexed fields only.** A role query reads no runtime field, where Elasticsearch's reads the
     mapping's: there a runtime field mapped over the field a role query reads decides what the
     reader sees. On roll it reads the indexed field. A role query, or the filter of an alias
-    that bounds the reader, that names a field which is only a runtime field doesn't build: the
+    that bounds the reader, that names a field which is only a runtime field (by its name or
+    by a pattern such as `*`) doesn't build: the
     reader's requests on the index fail (400) and it reads nothing there, whatever the clause
     (a negated clause on a field taken for unmapped would show every document). A field no
     mapping has is unmapped, as on Elasticsearch.
