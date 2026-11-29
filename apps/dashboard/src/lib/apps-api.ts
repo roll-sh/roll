@@ -4,7 +4,7 @@
  */
 
 import { operatorHeaders, withSession } from "./code-token";
-import { ApiError, apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
+import { ApiError, apiHeaders, call, callPage, onApiStatus, ROLL_API } from "./roll-api";
 import { followScreen, streamSse, type ScreenHandlers } from "./sse";
 
 // ── shapes (docs/apps/http-api.md) ──
@@ -1967,14 +1967,17 @@ export const appsApi = {
   importProject: (file: ImportFile | { repo: string; revision?: string } | { git: string; branch?: string }) => call<ProjectImport>("POST", "/v1/apps/import", file),
 
   /** Every service (a project's, or all of them), read a page at a time: no one answer holds
-   *  them all. */
+   *  them all. The next page starts where roll says (`X-Roll-Next-After`), never where this
+   *  one's rows end: a member sees only their projects' services, dropped after the page is cut. */
   services: async (project?: string) => {
     const all: Service[] = [];
     for (let after: string | undefined; ; ) {
-      const page = await call<Service[]>("GET", `/v1/apps/services${qs({ project, limit: SERVICES_PAGE, after })}`);
+      const { page, next } = await callPage<Service[]>(`/v1/apps/services${qs({ project, limit: SERVICES_PAGE, after })}`);
       all.push(...page);
-      if (page.length < SERVICES_PAGE) return all;
-      after = page[page.length - 1].id;
+      // A roll from before it said where the next page starts ends on a short page.
+      const follows = next ?? (page.length === SERVICES_PAGE ? page[page.length - 1].id : undefined);
+      if (!follows || follows === after) return all;
+      after = follows;
     }
   },
   /** Makes the service and places its card; a repo or an image source deploys to production at once. */

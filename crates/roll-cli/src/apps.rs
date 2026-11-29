@@ -2011,18 +2011,24 @@ async fn all_services(api: &Api, path: &str) -> anyhow::Result<Value> {
     let (mut all, mut after): (Vec<Value>, Option<String>) = (Vec::new(), None);
     loop {
         let cursor = after.as_deref().map(|a| format!("&after={}", enc(a))).unwrap_or_default();
-        let page = api.get(&format!("{path}{sep}limit={PAGE}{cursor}")).await?.as_array().cloned().unwrap_or_default();
+        let (page, next) = api.get_page(&format!("{path}{sep}limit={PAGE}{cursor}")).await?;
+        let page = page.as_array().cloned().unwrap_or_default();
         let last = page.last().map(|l| s(&l["id"]));
         // A roll from before pages answers them all each time: once is the list.
-        if after.is_some() && last == after {
+        if after.is_some() && next.is_none() && last == after {
             break;
         }
         let n = page.len();
         all.extend(page);
-        if n != PAGE {
-            break;
-        }
-        after = last;
+        // The next page starts where roll says, never where this one's rows end: a token that
+        // reaches only some services gets a short page (the rest dropped after the cut), or an
+        // empty one, with its own services still to come. A roll from before it said so ends
+        // on a short page.
+        after = match next {
+            Some(next) => Some(next),
+            None if n == PAGE => last,
+            None => break,
+        };
     }
     Ok(Value::Array(all))
 }
