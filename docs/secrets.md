@@ -1872,9 +1872,11 @@ instead of at the first rotation:
   [`DeleteUserPoolClientSecret`](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_DeleteUserPoolClientSecret.html)),
   and they take turns as an IAM user's access keys do ("AWS"): each rotation lists the client's
   secrets, adds one Cognito generates, and deletes the one it replaces after `grace_minutes` (at
-  once after a leak, with `leaks.rotate`; with both slots full, a leak's rotation, or any with
-  `grace_minutes` 0, deletes roll's current secret first to make room, so the client's original
-  stays and the rotation isn't blocked). The registration stores no credential (one sent is a
+  once after a leak, with `leaks.rotate`; with both slots full, a leak's rotation deletes roll's
+  current, compromised secret first to make room, so the client's original stays and the rotation
+  isn't blocked). Only a leak's: a link configured with `grace_minutes` 0 adds first and deletes
+  the secret it replaces once the new one is stored, so with both slots full it's the 409 below (or
+  `retire_original`) as for any grace, never a deleted secret with no replacement. The registration stores no credential (one sent is a
   400): roll acts as `aws_role`, one of the project's AWS roles (`…/aws-roles`, either trust), and
   only while whoever registered the role may still manage the project, as for the rotator itself.
   Each call takes a session of its own named `roll-cognito-<rotator id>` (a trust policy's
@@ -3310,8 +3312,11 @@ the names with dns-01, renews them, and keys link to the result.
     is the key's secret in base64, as `tsig-keygen` prints it, sealed as Cloudflare's token is. The
     list shows `rfc2136`, never the secret. The server is the tenant's choice, so rolld resolves it
     through its guarded resolver once per check or order and dials that address, public addresses
-    only (`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE` for local development); every exchange is one TCP
-    connection within 10 seconds, and an answer over 16 KiB is refused. Since the server sets how
+    only (`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE` for local development); each exchange takes at most
+    10 seconds, one after another on one TCP connection to a server (opened again if the server
+    closed it while idle), so a check or an order over many names costs one handshake, not one a
+    name, and an answer over 16 KiB is refused. A name and its wildcard share one `_acme-challenge`
+    record, probed and read once. Since the server sets how
     long each exchange takes, all of a check's exchanges share one budget of 60 seconds, and all of
     an order's DNS work (its adds, the waits, its removes) one of 3 minutes, a third of each kept
     for removing values. Past it every step fails at once: a check is a 400, and an order fails as
