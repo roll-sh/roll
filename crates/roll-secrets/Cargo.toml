@@ -45,7 +45,15 @@ der.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+roll-debug-scan.workspace = true
+# The fake Cognito checks each request's SigV4 with S3's own verifier (tests/api.rs).
+s3-proto.workspace = true
+chrono.workspace = true
 http-body-util.workspace = true
+# RFC 2136 public certificates: the real client against a fake TSIG-checking server (tests/api.rs).
+anyhow.workspace = true
+hickory-proto.workspace = true
+roll-dns-update.workspace = true
 # ACME's flow test drives a real client in process (tests/acme.rs).
 instant-acme.workspace = true
 tempfile.workspace = true

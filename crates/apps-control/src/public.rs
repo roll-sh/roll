@@ -25,6 +25,10 @@ pub fn router(apps: Arc<Apps>) -> axum::Router {
             if req.uri().path().starts_with(OTLP) {
                 return otlp(apps, req).await;
             }
+            // Profiles from an environment's instances (`run.profiling`), with its token.
+            if req.uri().path().starts_with(crate::profiles::PATH) {
+                return crate::profiles::serve(apps, req).await;
+            }
             // An environment's runtime config, read by its instances with its token.
             if req.uri().path().starts_with(CONFIG) {
                 return runtime_config(apps, req).await;
@@ -244,6 +248,12 @@ async fn oidc_token(apps: Arc<Apps>, req: Request) -> Response {
     // instance gets one, or any service could sign a call to another's.
     if apps.roll_audience(&aud) {
         return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({ "error": format!("{aud} is on roll's apps domain: its pushes and scheduled calls are signed for it, and no instance may be") }))).into_response();
+    }
+    // The audience of roll writing a domain's records at Route 53 and Cloud DNS (`…/configure`)
+    // is roll's alone: a role or a pool's provider that trusts it trusts a person's call there,
+    // never the app's own code. In any case: a trust that compares it loosely isn't opened either.
+    if aud.eq_ignore_ascii_case(crate::dns::DNS_AUDIENCE) {
+        return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({ "error": format!("{aud} is the audience roll writes a domain's records with: no instance may have it") }))).into_response();
     }
     let (jwt, until) = match apps.service_token(&project, id, env, &aud).await {
         Ok(Some(t)) => t,
@@ -1794,18 +1804,23 @@ pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment:
         {
             r.headers_mut().insert(header::STRICT_TRANSPORT_SECURITY, v.clone());
         }
-        // CSP reports (`crate::csp`): roll's endpoint named, and each policy that reports nowhere
-        // sent there (the app's own report-to or report-uri kept).
+        // CSP reports (`crate::csp`): each policy that reports nowhere sent to roll (the app's own
+        // report-to or report-uri kept), and roll's endpoint named only then, under a name of its
+        // own (the app's `Reporting-Endpoints` stay as they are).
         if g.csp_reports {
-            r.headers_mut().append(axum::http::HeaderName::from_static("reporting-endpoints"), HeaderValue::from_static(crate::csp::ENDPOINTS));
+            let mut added = false;
             for name in [header::CONTENT_SECURITY_POLICY, header::CONTENT_SECURITY_POLICY_REPORT_ONLY] {
-                let policies: Vec<HeaderValue> = r.headers().get_all(&name).iter().map(crate::csp::with_reporting).collect();
-                if !policies.is_empty() {
+                let policies: Vec<(HeaderValue, bool)> = r.headers().get_all(&name).iter().map(crate::csp::with_reporting).collect();
+                if policies.iter().any(|(_, a)| *a) {
+                    added = true;
                     r.headers_mut().remove(&name);
-                    for v in policies {
+                    for (v, _) in policies {
                         r.headers_mut().append(name.clone(), v);
                     }
                 }
+            }
+            if added {
+                r.headers_mut().append(axum::http::HeaderName::from_static("reporting-endpoints"), HeaderValue::from_static(crate::csp::ENDPOINTS));
             }
         }
     }

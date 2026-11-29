@@ -121,14 +121,10 @@ pub const SCAN_MIN_LEN: usize = 16;
 pub const TOKEN_SCANS_PER_MINUTE: i64 = 600;
 pub const TOKEN_SCAN_CANDIDATES_PER_MINUTE: i64 = 400_000;
 pub const TOKEN_SCAN_CANDIDATES_PER_HOUR: i64 = 2_000_000;
-/// One pusher's share of its token's (calls naming none share one): at most half the token's
-/// candidates, so one pusher, or one push, can't spend everyone else's.
+/// One pusher's calls a minute (calls naming none share one). Its candidates are half its
+/// token's, so one pusher, or one push, can't spend everyone else's; the project's, across every
+/// token, are five times a token's (`Of::caps`).
 pub const SCANS_PER_MINUTE: i64 = 60;
-pub const SCAN_CANDIDATES_PER_MINUTE: i64 = TOKEN_SCAN_CANDIDATES_PER_MINUTE / 2;
-pub const SCAN_CANDIDATES_PER_HOUR: i64 = TOKEN_SCAN_CANDIDATES_PER_HOUR / 2;
-/// The project's, across every token.
-pub const PROJECT_SCAN_CANDIDATES_PER_MINUTE: i64 = 2_000_000;
-pub const PROJECT_SCAN_CANDIDATES_PER_HOUR: i64 = 10_000_000;
 /// The most refs, and the longest pusher and ref, a hook's call names.
 const PUSH_REFS_MAX: usize = 100;
 const PUSHER_MAX: usize = 100;

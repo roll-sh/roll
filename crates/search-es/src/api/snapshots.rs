@@ -1882,6 +1882,14 @@ pub async fn restore(ctx: &Ctx<'_>) -> EsResult<Reply> {
             return Err(EsError::new(500, "snapshot_restore_exception", format!("[{repo}:{snap}] cannot modify setting [{k}] on restore")));
         }
     }
+    // As at creation: no request sets a private setting, or takes one away.
+    let dialect = ctx.state().metadata.dialect;
+    crate::meta::index_settings::reject_private(dialect, &index_settings)?;
+    let mut ignored = Settings::default();
+    for k in &ignore_settings {
+        ignored.set(k.clone(), "");
+    }
+    crate::meta::index_settings::reject_private(dialect, &ignored)?;
     let rename = match (&rename_pattern, &rename_replacement) {
         (Some(p), r) => Some((regex::Regex::new(p).map_err(|e| EsError::illegal_argument(e.to_string()))?, r.clone().unwrap_or_default())),
         _ => None,
@@ -1985,6 +1993,11 @@ pub async fn restore(ctx: &Ctx<'_>) -> EsResult<Reply> {
                         idx.number_of_shards()
                     )));
                 }
+            }
+            // A Workbench store restores as it was snapshotted: no pipeline, block or other
+            // setting of a request's goes on it.
+            if idx.settings.get(crate::opensearch::srw::STORE).is_some() && (index_settings.keys().next().is_some() || !ignore_settings.is_empty()) {
+                return Err(EsError::illegal_argument(format!("[{target}] is a Search Relevance Workbench store: it restores with the settings it was snapshotted with, so [index_settings] and [ignore_index_settings] can't name it")));
             }
             let source_uuid = std::mem::take(&mut idx.uuid);
             let uuid = random_uuid();

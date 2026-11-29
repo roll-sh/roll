@@ -12,6 +12,7 @@ import { SchedulesTab } from "./schedules";
 import { SettingsTab } from "./settings";
 import { TopicsTab } from "./topics";
 import { ActionsProvider, DetailProvider, useActions, type Detail } from "./ui";
+import { Connecting } from "../ui";
 
 const TABS = [
   { id: "overview", label: "Overview" },
@@ -138,9 +139,7 @@ function TasksConsole() {
         ) : conn === "unauthorized" ? (
           <Unauthorized />
         ) : conn === "connecting" ? (
-          <p className="mt-10 text-[13px] text-subtle">
-            <span className="shimmer">Connecting to roll tasks…</span>
-          </p>
+          <Connecting shape="list" />
         ) : (
           <div className="mt-6" key={tab}>
             {tab === "overview" && <OverviewTab go={setTab} />}

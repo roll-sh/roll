@@ -7,7 +7,8 @@ import { requestSignIn } from "@/lib/code-token";
 import { cachedHealth } from "@/lib/secrets-health-cache";
 import { hideAgents } from "@/lib/agents-surface";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
-import { spendOf, useWorkspace } from "@/lib/workspace-store";
+import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
+import { Skeleton } from "../loading";
 import { useMarkState } from "../mark-state";
 import { AccountMenu } from "./account";
 import { SidebarAgents, threadsOf, useAgents } from "./agents";
@@ -62,25 +63,24 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
 
       <Link
         href="/dashboard#usage"
-        className="mt-auto block rounded-[10px] border border-line bg-sheet p-2.5 inset-shadow-highlight transition-colors hover:border-line-2"
+        // Two lines: the month's spend and where it's heading, then how far through the month (the rest is on Home).
+        title={`Day ${month.elapsed} of ${month.days} · on track for ≈ ${usd(projectMonth(total.usd, month))} by ${month.end}`}
+        className="mt-auto block rounded-[10px] border border-line bg-sheet px-2.5 py-2 inset-shadow-highlight transition-colors hover:border-line-2"
       >
-        <div className="flex justify-between text-[11px] text-muted">
+        <div className="flex h-[18px] items-center justify-between gap-2 text-[11px] text-muted">
           <span>{month.label}</span>
-          <span className="font-mono text-subtle">
-            day {month.elapsed}/{month.days}
-          </span>
-        </div>
-        <div className="mt-1 flex items-baseline gap-1.5 font-mono text-[17px] font-semibold tracking-[-0.04em]">
-          {ws.status === "ready" ? usd(total.usd) : "—"}
-          <span className="text-[11px] font-normal tracking-normal text-subtle">so far</span>
+          {ws.status === "ready" ? (
+            <span className="font-mono tabular-nums">
+              <b className="text-[12.5px] font-semibold tracking-[-0.03em] text-fg">{usd(total.usd)}</b>
+              <span className="text-subtle"> · ≈ {usd(projectMonth(total.usd, month))}</span>
+            </span>
+          ) : ws.status === "loading" ? (
+            <Skeleton className="h-2.5 w-20" />
+          ) : (
+            <span className="font-mono text-subtle">—</span>
+          )}
         </div>
         <MonthMeter elapsed={month.elapsed} days={month.days} />
-        <div className="mt-1.5 flex justify-between text-[11px] text-subtle">
-          <span>
-            On track for <b className="font-mono font-medium text-fg">≈ {usd(projectMonth(total.usd, month))}</b>
-          </span>
-          <span>by {month.end}</span>
-        </div>
       </Link>
       <AccountMenu />
     </div>
@@ -90,8 +90,8 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
 /** How far through the month: spent (solid) and the rest of the month at that rate (hatched). */
 function MonthMeter({ elapsed, days }: { elapsed: number; days: number }) {
   return (
-    <div className="relative mt-2 h-1 overflow-hidden rounded-full bg-white/[0.06]">
-      <i className="absolute inset-0 rounded-full bg-[repeating-linear-gradient(135deg,rgb(255_255_255/0.25)_0_1.5px,transparent_1.5px_4px)]" />
+    <div className="relative mt-2 h-1 overflow-hidden rounded-full bg-fg/[0.06]">
+      <i className="absolute inset-0 rounded-full bg-[repeating-linear-gradient(135deg,color-mix(in_srgb,var(--fg)_25%,transparent)_0_1.5px,transparent_1.5px_4px)]" />
       <i
         className="absolute inset-y-0 left-0 rounded-full bg-fg shadow-[2px_0_0_var(--sheet)]"
         style={{ width: `${(elapsed / days) * 100}%` }}
@@ -139,9 +139,16 @@ function Projects({ pathname }: { pathname: string }) {
               Sign in to see your projects
             </button>
           ) : (
-            <p className="px-2 py-1.5 text-[12px] text-subtle">Projects didn't load: {ws.error}</p>
+            // Short here (the page says why in full): what happened, and the way out.
+            <p className="px-2 py-1.5 text-[12px] text-subtle" title={ws.error}>
+              Projects didn&apos;t load.{" "}
+              <button type="button" onClick={() => void loadWorkspace()} className="text-muted underline-offset-2 hover:text-fg hover:underline">
+                Try again
+              </button>
+            </p>
           )
         ) : null}
+        {ws.status === "loading" && <ProjectRowsSkeleton />}
         {ws.projects.map((p) => {
           const base = `/dashboard/projects/${p.id}`;
           const inside = pathname === base || pathname.startsWith(`${base}/`);
@@ -206,6 +213,23 @@ function Projects({ pathname }: { pathname: string }) {
         )}
       </div>
     </>
+  );
+}
+
+/** The project rows' places while the workspace loads: a row's height, icon and two lines. */
+function ProjectRowsSkeleton() {
+  return (
+    <div aria-hidden className="skeleton-in flex flex-col gap-px">
+      {[52, 36].map((w) => (
+        <div key={w} className={`${row} border-transparent`}>
+          <Skeleton className="size-6 shrink-0 rounded-md" />
+          <span className="flex h-[28.75px] flex-1 flex-col justify-center gap-1">
+            <Skeleton className="h-2.5" style={{ width: `${w}%` }} />
+            <Skeleton className="h-2 w-1/4 opacity-70" />
+          </span>
+        </div>
+      ))}
+    </div>
   );
 }
 

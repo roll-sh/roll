@@ -166,9 +166,13 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
     `auto_expand_replicas: 0-1`, no pipeline); a delete makes its store too, as the plugin's
     does. As system indices are under OpenSearch's security plugin, they change only through
     `_plugins/_search_relevance`: any other write (documents, `_bulk`, by-query, `_reindex`
-    into one), mapping or settings change answers 403 `cluster_block_exception`. Deleting a
-    store is allowed (the Workbench makes it again); an index of a store's name made some other
-    way is refused (409), never read or written.
+    into one), mapping, settings or block change answers 403 `cluster_block_exception`, and a
+    store can't be cloned, split or shrunk. Its marker is a private setting: no creation,
+    `_settings`, template or restore (`index_settings`, `ignore_index_settings`) sets or removes
+    one, and a store restores with the settings it was snapshotted with. No ingest or search
+    pipeline runs on a store, a template's included. Deleting a store is allowed (the Workbench
+    makes it again); an index of a store's name made some other way is refused (409), never
+    read or written.
   - **Answers.** A collection's `GET` is the store's own search response, newest first (with a
     special empty answer before the store exists), and `GET …/{id}` its one hit. Also: 404
     `resource_not_found_exception`, the 500 for an id before its store exists, `…/_search`, and
@@ -188,14 +192,16 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
       returned; nDCG's ideal from every judged rating;
     - pairwise: Jaccard, RBO at 0.5 and 0.9 normalized by its depth, and the shared share.
     Each experiment's variant and result documents are stored too, in pages as the run makes
-    them, made searchable before the experiment is marked done; a run that fails, or whose
-    experiment is deleted, deletes them again. A run is a cancellable task (the node keeps the
+    them, and are all searchable before the experiment is marked done; a search of the results
+    store may see some of a running experiment's earlier (another run's refresh makes them
+    visible), and a run that fails, or whose experiment is deleted, deletes them again. A run is a cancellable task (the node keeps the
     cluster loaded for it), taken before its `PUT` reads anything: at most 4 run at once per
     cluster (429 past that, however the `PUT`s race). Its maker's access is checked before each
     search; deleting the experiment cancels it and nothing more is stored. A run is bounded when
     it starts: its query set as stored within `query_set.maximum` (the plugin's 403), at most
-    200,000 hits (queries × configurations × `size`, 400 past that), and what it holds charged
-    to the cluster's request breaker.
+    200,000 hits (queries × configurations × `size`, 400 past that), at most 10 judgment lists,
+    none named twice (400, before any is read), each at most 32 MiB of JSON (an import past that
+    is refused too), and what it holds charged to the cluster's request breaker as it reads it.
   - **Store searches** (`…/_search`) read only the store: a body with a terms lookup, an indexed
     shape, a stored percolated document, `more_like_this` documents or a `wrapper` is refused
     (400), since the plugin's store search runs with the plugin's own authority.
@@ -1795,6 +1801,19 @@ as given), the multimodal `embedding` task type and the new `semantic` field typ
 a `text_similarity_reranker` inside a compound retriever, its `chunk_rescorer`, and the reranker's
 explanation and profile details.
 
+### Chat (`/_roll/chat`, an extension)
+
+Elasticsearch 9.5.5 has no API that retrieves and generates in one call, so conversational
+search is roll's own, under `/_roll/` (no Elasticsearch or OpenSearch API uses it, and no index
+can be named `_roll`), served on both flavors: profiles (`PUT/GET/DELETE /_roll/chat/{name}`),
+answers with citations (`POST /_roll/chat/{name}/_answer`) and OpenAI's chat completions over
+them (`/_roll/openai/v1/chat/completions`, `/_roll/openai/v1/models`). An answer's text is made
+literal for markdown renderers (its markdown characters as numeric entities, U+2060 inside
+link-shaped words). The design and its bounds
+are [rag.md](rag.md). Retrieval runs as the caller, so a role, document and field level security
+and a browser key's filter decide what the model sees; managing profiles needs
+`manage_search_application` and `manage_inference`.
+
 ### A/B tests on search applications (an extension)
 
 Elasticsearch's search applications have no experiments; roll's are an extension of the same
@@ -2267,7 +2286,10 @@ the rest are skipped by the tests' own prerequisites.
   owner with API key based security (README.md, "Cross-cluster search"), or the node itself
   (the YAML suites' loopback); roll speaks no transport protocol, so a seed or proxy address
   outside roll is never connected. A remote's `credentials` are set through roll's API, not a
-  keystore. Searches merge as `ccs_minimize_roundtrips: true` does whatever the parameter says
+  keystore. Exclusions are Elasticsearch's: `-alias:*` leaves a remote out, `-alias:index`
+  excludes `index` there, with its errors for a remote not included before and for excluding
+  everything; an alias holding `:` isn't a setting. On a loopback, `_index` in a query, sort or
+  aggregation is `alias:index`, as on Elasticsearch's remote shards. Searches merge as `ccs_minimize_roundtrips: true` does whatever the parameter says
   (aggregations from each cluster's partially reduced state, so they equal one cluster's; a
   `geo_centroid` may differ in its last digit, as Elasticsearch's does). A scroll over several
   clusters is a set of per-cluster scrolls under one id, paged as one cluster's would be, where
@@ -2313,11 +2335,22 @@ the rest are skipped by the tests' own prerequisites.
   and a remote's `took` is its part's.
 - OpenSearch-flavor clusters' `cluster.remote.*` and `_remote/info` follow OpenSearch 3.9
   (`skip_unavailable` defaults to `false`, a seed or proxy address must be `host:port`, no
-  `cluster_credentials`), but a search naming `alias:index` on them is refused (400), loopback
-  remotes included, where OpenSearch 3.9 searches a loopback. Linking OpenSearch-flavor
-  clusters is left: it needs a credential model of its own, since OpenSearch has no
-  `cross_cluster` API keys (probably an internal user on the remote with a search-only role,
-  issued and sealed as links' keys are).
+  `cluster_credentials`). Linked ones search each other as OpenSearch 3.9's do (checked on a
+  private 3.9.0 pair; architecture.md, "Cross-cluster search"): the remote authorizes the user
+  sent (name, backend roles, security roles, attributes) with its own mappings and roles, and
+  refuses one it doesn't map with its own 403 for the whole request, or skips that cluster with
+  `skip_unavailable: true`. `_clusters` has `total`, `successful` and `skipped` only. A point in
+  time on a remote index is a 400 (`invalid id: [null]`), and SQL and PPL don't reach remotes,
+  as there. What differs: the link authenticates with an internal user roll makes on the remote
+  (OpenSearch's clusters trust each other's node certificates instead), and that user's role
+  bounds what the link reaches, which never includes the remote's dot-prefixed, hidden or system
+  indices or data streams (or aliases over them), and runs no inference there. Loopback remotes
+  are searched as OpenSearch 3.9 searches them, their index part authorized as local indices:
+  `-x:y` is a remote expression of an alias `-x` (OpenSearch has no remote exclusions; an
+  expression whose alias matches no remote is a local one there, and
+  `no_such_remote_cluster_exception` here, as in Elasticsearch), and
+  `_index` in a query, sort or aggregation is `alias:index`. A role's document query sees the
+  real index there.
 - Aggregations and sorting on keyed flattened sub-fields, `_index_mode` aggregations,
   nested sorts inside `top_hits`, and shard-level aggregation failures as partial results.
 - Compound retrievers (`rrf`, `linear`, `pinned`, `rule` and `rescorer` over them) follow

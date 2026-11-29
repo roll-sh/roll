@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use roll_previews::engine::Config;
-use roll_previews::ports::{Apps, Branched, Brancher, ChangeInfo, ServiceSpec, Source, Target, Usage};
+use roll_previews::ports::{Apps, Branched, Brancher, ChangeInfo, PutBack, ServiceSpec, Source, Target, Usage};
 use roll_previews::{Engine, Kind, Mode, Preview, ServiceState, Settings, Store};
 use roll_workspace::Workspace;
 
@@ -33,6 +33,10 @@ pub struct FakeCode {
     pub comments: Mutex<Vec<(String, String, String, bool)>>,
     /// Work items made on changes' repos.
     pub works: Mutex<Vec<MadeWork>>,
+    /// Work items closed by the team, by number: what closed.
+    pub closed: Mutex<HashMap<u64, String>>,
+    /// Comments roll itself said on changes: (change, body).
+    pub said: Mutex<Vec<(String, String)>>,
     /// The `health` path every service says it has.
     pub health: Mutex<Option<String>>,
     /// The page states every service's `roll.toml` names (`[[preview.states]]`).
@@ -103,6 +107,13 @@ impl Source for FakeCode {
         let mut all = self.works.lock();
         all.push((change.into(), title.into(), body.into(), labels.iter().map(|l| l.to_string()).collect(), outside));
         Ok(Some((all.len() as u64, "https://roll.test/acme/web/work".into())))
+    }
+    async fn work_closed(&self, _change: &str, number: u64) -> anyhow::Result<Option<String>> {
+        Ok(self.closed.lock().get(&number).cloned())
+    }
+    async fn say(&self, change: &str, body: &str) -> anyhow::Result<()> {
+        self.said.lock().push((change.into(), body.into()));
+        Ok(())
     }
     async fn paths_between(&self, _repo: &str, from: &str, to: &str) -> anyhow::Result<Option<Vec<String>>> {
         Ok(self.between.lock().get(&format!("{from}..{to}")).cloned())
@@ -268,10 +279,10 @@ impl Brancher for FakeData {
         let live = self.branches.lock().clone();
         Ok(self.from.lock().iter().filter(|(child, of)| *of == branch && live.contains(*child)).count())
     }
-    async fn restore(&self, _parent: &str, branch: &str, _kept: Option<&str>, point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<Branched>> {
+    async fn restore(&self, _parent: &str, branch: &str, _kept: Option<&str>, point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<PutBack>> {
         anyhow::ensure!(self.branches.lock().contains(point), "no restore point {point}");
         self.restored.lock().push((branch.to_string(), point.to_string()));
-        Ok(Some(Branched::plain(branch.to_string())))
+        Ok(Some(PutBack::Done(Branched::plain(branch.to_string()))))
     }
     async fn delete_snapshot(&self, parent: &str, _from: &str, snapshot: &str, _kept: Option<&str>, name: &str) -> anyhow::Result<()> {
         if self.fail_snapshot_deletes.load(Ordering::SeqCst) > 0 {
