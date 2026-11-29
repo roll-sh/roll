@@ -98,7 +98,7 @@
       "name": "a refused review, and what only the comment's record carries",
       "preview": {
         "state": "failed",
-        "visual_review": { "state": "refused", "branch": "main", "percent": 8.04, "by": "ada", "reason": "The Pay button moved" },
+        "visual_review": { "state": "refused", "branch": "main", "percent": 8.04, "by": "ada", "reason": "The Pay button moved", "pages": [{ "path": "", "percent": 8.04, "by": null }] },
         "main_on_change": { "asked": 2, "broke": [["/orders", 500, 200]] },
         "notes": [{ "path": "/pricing", "note": "The heading is cut off", "by": "ada" }]
       },
