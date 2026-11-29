@@ -120,8 +120,8 @@ export interface Preview {
   release?: { head: string; ms: number; before_ms: number | null; locks?: { table: string; mode: string; ms: number }[] } | null;
   /** Its release rehearsed on the parents' data as it is now: asked at `head` (`ok` null while it waits), then how it went. */
   rehearsal?: { head: string; by: string; at: number; ok: boolean | null; ms: number | null; error: string | null } | null;
-  /** Its recent GETs (and, with `replay_writes`, writes on copies of both previews' data) replayed against main's preview (0: no answer; `removed`/`added`: a JSON answer's top-level fields; `copies_error`: why it couldn't run on copies of both previews' data). */
-  replay?: { head: string; by: string; at: number; ok: boolean | null; requests: { service: string; method: string; path: string; status: number; main_status: number; removed: string[]; added: string[] }[]; error: string | null; copies_error?: string | null } | null;
+  /** Its recent GETs (and, with `replay_writes`, writes on copies of both previews' data) replayed against main's preview (0: no answer; `removed`/`added`: a JSON answer's top-level fields; `signed_in`: it carried the replay's sign-in's session; `exercised` false: both sides refused it, 401 or 403; `copies_error`: why it couldn't run on copies of both previews' data; `sign_in`: how `replay_login` went, never its session). */
+  replay?: { head: string; by: string; at: number; ok: boolean | null; requests: { service: string; method: string; path: string; status: number; main_status: number; removed: string[]; added: string[]; signed_in?: boolean; exercised?: boolean }[]; error: string | null; copies_error?: string | null; sign_in?: { signed_in: boolean; why: string | null } | null } | null;
   /** Main's code on a copy of this head's migrated data: each page's status there and on main's (0: no answer). */
   main_on_change?: { head: string; at: number; ms: number; pages: { service: string; path: string; status: number; main_status: number }[]; error: string | null } | null;
   /** Columns its branches were masked with by default: they look like people's data and no rule names them (`keep` leaves one as it is). */
@@ -532,6 +532,8 @@ export interface PreviewSettings {
   release?: PreviewJob | null;
   /** Trusted changes' previews' writes kept with their bodies (sealed, bounded), so `…/replay` replays them on copies of both previews' data (never main's preview's). */
   replay_writes?: boolean;
+  /** The request a replay signs in with first, once on each side's run on its copy (a string in `body` may be `$NAME`, a variable of the preview's); only `service`'s requests carry the session. */
+  replay_login?: { service?: string; method?: "POST" | "PUT" | "PATCH"; path: string; body: Record<string, unknown>; bearer?: string } | null;
   /** When a change is queued to land, its release is rehearsed on today's data (`…/rehearse`, by roll). */
   rehearse_when_queued?: boolean;
   /** check: its release rehearsed on today's data at every head; required: also a landing blocker. */
