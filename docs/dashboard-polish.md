@@ -291,11 +291,17 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **First run, every page.** A new owner with nothing made yet: each page's empty state, its
-   words, and one first action, checked the way the project page's was (desktop and phone, dark
-   and light).
+1. **The deploy reload lands on the page being left.** `lib/stale-build.ts` reloads on
+   `vite:preloadError`, which fires before the navigation commits, so the tab reloads the old page
+   and the person clicks again. Told the deploy thread (2026-11-29); if it stays, reload to the
+   destination's href instead.
 2. **Errors that reach someone.** The page's Copy is the only report today. A client error log
    needs a rolld route and an access catalogue row, so it needs another thread.
+
+Looked at and fixed at first run (a fresh rolld with nothing made, every list page, desktop and
+phone): every product page already has an empty state with a first action. The account page,
+signed out, was one grey line with nothing to press; it now says what it's for and offers Sign in,
+back to the account after (#1396).
 
 Looked at and fixed at tablet width (820 px and 1024 px, every page): the project's header cut off
 Add and the gear. The six project tabs and the header's buttons only fit side by side from 1280
