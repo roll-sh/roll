@@ -27304,4 +27304,76 @@ isolation 1,647 / 1,648; pg_dump_tap 14,609 passed. `disk_full`, `wire` and `wir
 **Left.** After a manifest's directory fsync fails the store carries on with the manifest it
 had, which is safe (above) but not what PostgreSQL does with a failed fsync (PANIC): stopping the
 store there, as at a failed WAL fsync, needs an fsync-failure injection to test. Connection
-start (the open mutex, `shared_lock`) is the next candidate.
+start (the open mutex, `shared_lock`): the next section.
+
+## Connection start waits for its own database only (agent 355, 2026-11-29)
+
+On top of cand/a355 (both append here and touch `engine.rs`; nothing else depends on it).
+Nothing a statement runs changed: `open_db`'s path for an open database is the same lock and
+lookup, `ensure_synced` runs at connection start only. No point-select count was taken.
+
+**What PostgreSQL does.** A backend starts in its own database: InitPostgres reads pg_database
+and pg_authid under its own snapshot and takes locks on its own database only. It waits for no
+other session's commit and for nothing of another database. (Crash recovery is the whole
+cluster's there and ends before any connection; roll's is per database, at its open.)
+
+**1. A database's open held up every connection.** `Engine::open_db` held the open-databases
+mutex through the whole open (the store's files, the WAL replay, unlogged relations reset,
+prepared transactions recovered, the kept models read). Every connection takes that mutex to
+find its database, so one database opening (first use, or after its idle close) stopped the
+connections to all of them. Now the mutex covers the lookup alone. The database is marked as
+being opened (`OpenDbs::opening`), the open runs without the mutex, and those wanting the same
+database wait for that one open on the condition variable the closing ones use. Close, DROP,
+RENAME and a template copy wait for an open in flight as they waited on the mutex; shutdown
+waits for opens in flight and closes them with the rest. `db_stats` reads a database being
+opened from the marker, as its counters leave the kept ones then.
+
+**2. Every connection took `shared_lock`.** `ensure_synced` took it to check that the
+database's copy of the cluster-wide catalogs is current. A commit that changes them (role
+DDL, a database's ACL or settings) holds it through its WAL fsync, the registry's write and one
+catalog commit per open database. What a connection needs: every shared change whose commit
+has returned, and none still committing. The commit brings every open database up to date
+before it returns, so a database that was open through those commits has them all. The engine
+now keeps the newest such version (`shared_acked`, set after `sync_open`), and a connection
+whose database's stamp is at least that takes no lock. A database behind it (opened after
+changes made while it was closed, or one a commit could not update) is brought up to date
+under the lock as before. Agent 350's lock-free check compared with the registry's version,
+which moves before the open databases have it: during the rest of the commit (two of its three
+fsyncs with two databases open) the connection still took the lock, which is why it showed
+no win.
+
+Measured, in process (`Engine::connect` and the session's end, two threads connecting to
+database `b` for 5 s, sync on, verify build, load 57-68; harness
+`~/.cache/a355/scratch/conn_start_measure.rs`, a test file for `tests/`), while a third session
+changes a role in `postgres` as fast as it can:
+
+| | connections in 5 s | p50 | p90 | p99 | role changes |
+|---|---|---|---|---|---|
+| no DDL (before / after) | 307-320k / 310-328k | 11 us | 12 us | 32-33 / 32-40 us | |
+| role-DDL storm, before | 95k, 112k | 11 us | 12 us | 1,659, 1,555 us | 727, 873 |
+| role-DDL storm, after | 220k, 200k | 10-11 us | 12 us | 41, 32 us | 424, 267 |
+
+Before, the two threads spent about nine tenths of the storm waiting for the lock (p50 does not
+show it: a wait is one connection of some hundreds). After, p99 is the no-DDL one. The storm
+still costs a third of the connections; not attributed: the registry's mutex is one candidate
+(below), the machine's load another. The role changes fall because two threads connecting at
+full rate now run through them.
+
+**Test** `backend_lifecycle::a_connection_waits_for_its_own_database_only` (0.2 s): with a
+database's open held where it starts (`engine::hold_for_test("open <name>")`: before its
+store's files and WAL are read, so the hold stands for the whole open, recovery included, not
+for a delay inside the replay), a second connection to it waits for that open and connections
+to `postgres` start and run; with a role change held in its commit under `shared_lock`,
+connections to both databases start and see the role as it was, and after it returns they see
+the change; a database closed through a role change has it at its next connection. It fails
+with one lock held through every open (a connection to `postgres` times out), with every
+connection taking `shared_lock` (`a connection while a role change commits: Err(Timeout)`),
+and with a database that was current once never brought up to date again (the last check: the
+limit reads 3 for 5).
+
+**Left.** `registry` (a mutex) is held through its file's write and two fsyncs by whoever
+changes it (a role change, CREATE / DROP DATABASE), and every connection takes it for its
+database's entry: the same kind of wait, shorter. A published snapshot of the entries would
+end it; every place that changes `databases` has to publish, so it is a change of its own.
+The injected hold is at the open's start; a delay inside WAL replay itself would need a hook in
+`Store::open`.
