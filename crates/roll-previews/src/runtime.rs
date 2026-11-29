@@ -1196,10 +1196,13 @@ impl Runtime {
     /// carry a cookie of each host's own. Cookies are host-only and the preview domain is shared
     /// by every preview, so nothing is set on a parent domain: the browser is sent through
     /// [`PASS_PATH`] on each other service and back, once per way in (a cookie on this host
-    /// remembers it: a new link, session or service starts another round). `None`: nothing to
-    /// hand on.
+    /// remembers it: a new link, session or service starts another round). Only a navigation a
+    /// browser says is one (`Sec-Fetch-Dest: document`, which it sends over HTTPS and on
+    /// localhost): a browser keeps the cookie that ends the round, and a script sending a pasted
+    /// cookie, which may keep none, is never sent round in circles. `None`: nothing to hand on.
     fn hand_on(&self, preview: &str, service: &str, req: &mut Request, came: &Came) -> Option<Response> {
-        if req.method() != axum::http::Method::GET || !is_page_load(req) || req.uri().path().starts_with("/__roll/") {
+        let navigation = req.headers().get("sec-fetch-dest").and_then(|v| v.to_str().ok()).is_some_and(|d| d.eq_ignore_ascii_case("document"));
+        if req.method() != axum::http::Method::GET || !navigation || req.uri().path().starts_with("/__roll/") {
             return None;
         }
         let own = self.own_origins(preview);
@@ -1215,7 +1218,7 @@ impl Runtime {
         let grant = self.grant(preview, came)?;
         let to = req.uri().path_and_query().map_or("/", |p| p.as_str());
         let mut r = passed_on(&format!("{first}{PASS_PATH}?{grant}&from={}&to={}", crate::visit::encode(service), crate::visit::encode(to)))?;
-        r.headers_mut().append(header::SET_COOKIE, self.roll_cookie(&name, &mark, came.life())?);
+        r.headers_mut().append(header::SET_COOKIE, self.roll_cookie(&name, &mark, PASS_REMEMBERED_S)?);
         Some(r)
     }
 
@@ -1255,27 +1258,36 @@ impl Runtime {
         let to = crate::visit::local_path(&param("to").unwrap_or_default());
         let home = format!("{back}{to}");
         let Ok(now) = self.store.now_ms() else { return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response() };
-        // How they're in here now, and this host's cookie for it: its name, value and life.
+        // How they're in here now, and this host's cookie for it: its name, value and life in
+        // seconds, each as it would be had they come in here (a share link's ends with the link).
         let came = if let Some(t) = param("roll_access").filter(|t| access.link_token().is_some_and(|token| same(t, token))) {
-            Some((format!("roll_access_{preview}"), t.clone(), Came::Link(t)))
+            Some((format!("roll_access_{preview}"), t.clone(), Came::Link(t), 2_592_000))
         } else if let Some(t) = param("roll_share")
-            && self.share_live(preview, &t).await.is_some()
+            && let Some(live) = self.share_live(preview, &t).await
         {
-            Some((format!("roll_share_{preview}"), t.clone(), Came::Share(t)))
+            Some((format!("roll_share_{preview}"), t.clone(), Came::Share(t), ((live.ends - now) / 1000).max(1)))
         } else if access.mode == crate::settings::Access::Team
             && let Some(t) = param("ticket")
         {
             let session = format!("rls_{}", crate::store::new_token());
-            let opened = self.store.open_visit_session(&crate::store::bypass_hash(&t), &crate::store::bypass_hash(&session), preview, now + crate::visit::SESSION_S * 1000, now);
-            matches!(opened, Ok(Some(_))).then(|| (crate::visit::cookie(preview), session.clone(), Came::Session(session)))
+            let hash = crate::store::bypass_hash(&session);
+            match self.store.open_visit_session(&crate::store::bypass_hash(&t), &hash, preview, now + crate::visit::SESSION_S * 1000, now) {
+                Ok(Some(s)) => {
+                    // Nobody was asked for this ticket (a dashboard's is given after asking): its
+                    // session's first request asks whether its person still may, not one 5 minutes on.
+                    let _ = self.store.visit_checked(&hash, preview, &s.user, 0);
+                    Some((crate::visit::cookie(preview), session.clone(), Came::Session(session), crate::visit::SESSION_S))
+                }
+                _ => None,
+            }
         } else {
             None
         };
-        let Some((name, value, came)) = came else { return passed_on(&home).unwrap_or_else(|| private_page(None)) };
+        let Some((name, value, came, life)) = came else { return passed_on(&home).unwrap_or_else(|| private_page(None)) };
         // The service after this one, in their order; after the last, back where they were.
         let next = others(&own, &from).skip_while(|(name, _)| name != service).nth(1).and_then(|(_, origin)| Some(format!("{origin}{PASS_PATH}?{}&from={}&to={}", self.grant(preview, &came)?, crate::visit::encode(&from), crate::visit::encode(&to))));
         let Some(mut r) = passed_on(next.as_deref().unwrap_or(&home)) else { return private_page(None) };
-        for c in [self.roll_cookie(&name, &value, came.life()), self.roll_cookie(&pass_cookie(preview), &came.mark(&own), came.life())].into_iter().flatten() {
+        for c in [self.roll_cookie(&name, &value, life), self.roll_cookie(&pass_cookie(preview), &came.mark(&own), PASS_REMEMBERED_S)].into_iter().flatten() {
             r.headers_mut().append(header::SET_COOKIE, c);
         }
         r
@@ -1714,16 +1726,11 @@ impl Came {
         let services: Vec<&str> = own.iter().filter(|(name, _)| !name.contains('@')).map(|(_, origin)| origin.as_str()).collect();
         crate::store::bypass_hash(&format!("pass\0{kind}\0{token}\0{}", services.join(" ")))[..16].to_string()
     }
-
-    /// How long its cookies last on a host it was handed to, in seconds: the link's as the link's
-    /// own does, the others a session's (a share link is asked about at every request anyway).
-    fn life(&self) -> i64 {
-        match self {
-            Came::Link(_) => 2_592_000,
-            Came::Share(_) | Came::Session(_) => crate::visit::SESSION_S,
-        }
-    }
 }
+
+/// How long a host remembers it handed a visitor's access on ([`pass_cookie`]), in seconds: a
+/// signed-in session's life, after which a page load goes round once more.
+const PASS_REMEMBERED_S: i64 = crate::visit::SESSION_S;
 
 /// The most hosts a visitor's access is handed on to (a browser follows about 20 redirects).
 const PASS_HOSTS: usize = 8;
@@ -3949,7 +3956,7 @@ mod tests {
                     let n = s.read(&mut buf).await.unwrap_or(0);
                     let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
                     let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
-                    let roll = ["x-roll-preview-key", "roll_access_", "roll_pass_", "roll_visit_"].iter().any(|own| head.contains(own));
+                    let roll = ["x-roll-preview-key", "roll_access_", "roll_pass_"].iter().any(|own| head.contains(own));
                     let body = format!("service saw {path}{}", if roll { " and what is roll's" } else { "" });
                     let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
                 });
@@ -4019,13 +4026,20 @@ mod tests {
         // API's host and back, which leaves that host a cookie of its own.
         let token = rt.store.access(&row.id).unwrap().unwrap().token;
         let cookie = format!("roll_access_{}={token}", row.id);
-        let page = |cookies: &str| ask("GET", "web-pr1-shop", "/cart?x=1", &format!("Accept: text/html\r\nCookie: {cookies}\r\n"));
+        let page = |cookies: &str| ask("GET", "web-pr1-shop", "/cart?x=1", &format!("Accept: text/html\r\nSec-Fetch-Dest: document\r\nCookie: {cookies}\r\n"));
+        // Only a browser's own navigation: a script sending the cookie (it may keep none of the
+        // round's) gets its page, never a redirect in circles.
+        assert!(raw(ask("GET", "web-pr1-shop", "/cart?x=1", &format!("Accept: text/html\r\nCookie: {cookie}\r\n"))).await.ends_with("service saw /cart?x=1"));
         let sent = raw(page(&cookie)).await;
         let on = format!("location: http://api-pr1-shop.preview.test/__roll/pass?roll_access={token}&from=web&to=%2Fcart%3Fx%3D1");
         assert!(sent.starts_with("HTTP/1.1 302") && sent.contains(&on), "{sent}");
         let mark = sent.split(&format!("roll_pass_{}=", row.id)).nth(1).and_then(|rest| rest.split(';').next()).expect("the round is remembered").to_string();
         let landed = raw(ask("GET", "api-pr1-shop", &format!("/__roll/pass?roll_access={token}&from=web&to=%2Fcart%3Fx%3D1"), "")).await;
         assert!(landed.starts_with("HTTP/1.1 302") && landed.contains("location: http://web-pr1-shop.preview.test/cart?x=1") && landed.contains(&format!("set-cookie: {cookie}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax")), "{landed}");
+        // A share link's guest is handed on the same way, on a cookie that ends with the link.
+        let (_, stoken) = rt.store.create_share(&row.id, rt.store.now_ms().unwrap() + 3_600_000, "ada", None, "", false).unwrap();
+        let guest = raw(ask("GET", "api-pr1-shop", &format!("/__roll/pass?roll_share={stoken}&from=web&to=%2F"), "")).await;
+        assert!(guest.contains(&format!("set-cookie: roll_share_{}={stoken}; Path=/; Max-Age=3", row.id)), "an hour, not a session's twelve: {guest}");
         // Back on the page, once: the round isn't made again, and the app sees none of it.
         let back = raw(page(&format!("{cookie}; roll_pass_{}={mark}", row.id))).await;
         assert!(back.ends_with("service saw /cart?x=1"), "{back}");
@@ -4037,21 +4051,6 @@ mod tests {
         assert!(wrong.starts_with("HTTP/1.1 302") && wrong.contains("location: http://web-pr1-shop.preview.test/evil.example") && !wrong.to_ascii_lowercase().contains("set-cookie"), "{wrong}");
         assert!(raw(ask("GET", "api-pr1-shop", &format!("/__roll/pass?roll_access={token}&from=nope&to=%2F"), "")).await.starts_with("HTTP/1.1 401"));
 
-        // Under team access the same round carries a one-use ticket for the person's session,
-        // which the next host trades for a session of its own.
-        rt.store.put_settings("prj_1", &crate::Settings { access: crate::settings::Access::Team, ..Default::default() }).unwrap();
-        let now = rt.store.now_ms().unwrap();
-        rt.store.put_visit_ticket(&crate::store::bypass_hash("rlv_t"), &row.id, "prj_1", "usr_ada", "ada", "ses_1", now + 60_000).unwrap();
-        let session_of = |out: &str| out.split(&format!("roll_visit_{}=", row.id)).nth(1).and_then(|rest| rest.split(';').next()).map(|v| format!("roll_visit_{}={v}", row.id));
-        let session = session_of(&raw(ask("GET", "web-pr1-shop", "/__roll/visit?ticket=rlv_t&to=%2F", "")).await).expect("signed in");
-        let sent = raw(page(&session)).await;
-        let on = sent.split("location: http://api-pr1-shop.preview.test").nth(1).and_then(|rest| rest.split("\r\n").next()).expect("handed on").to_string();
-        assert!(on.starts_with("/__roll/pass?ticket=rlv_"), "{sent}");
-        let landed = raw(ask("GET", "api-pr1-shop", &on, "")).await;
-        let theirs = session_of(&landed).expect("a session of the API host's own");
-        assert!(theirs != session && landed.contains("location: http://web-pr1-shop.preview.test/cart?x=1"), "{landed}");
-        assert!(raw(ask("GET", "api-pr1-shop", "/hello", &format!("Cookie: {theirs}\r\n"))).await.ends_with("service saw /hello"));
-        assert!(session_of(&raw(ask("GET", "api-pr1-shop", &on, "")).await).is_none(), "a ticket is used once");
     }
 
     /// A service swapped for a laptop's process (`roll preview swap`) gets its requests over the

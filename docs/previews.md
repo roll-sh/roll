@@ -1606,17 +1606,25 @@ thirty-fourth review found them in the clear.
       domain is shared by every preview, so a cookie on the parent domain would be every
       preview's code's to read and set: there is none. A visitor let in on one host by a cookie
       (the link's, a share link's, a signed-in person's session) is instead handed on: their
-      first page load there (a `GET` for a document) is redirected through `/__roll/pass` on
+      first page load there (a `GET` a browser says is a navigation, `Sec-Fetch-Dest: document`)
+      is redirected through `/__roll/pass` on
       each of the preview's other services (at most 8) and back to the page they asked for, and
       each host sets its own cookie on the way, as if they'd come in there: the link's or the
-      share link's token as the links roll hands out carry them, or under team access a one-use
+      share link's token as the links roll hands out carry them (a share link's cookie ends with
+      the link, there too), or under team access a one-use
       ticket (a minute) for the session's person and roll session, traded for a session of that
-      host's own, which is asked about again every 5 minutes like any. Then the page's requests
+      host's own. Nobody was asked for that ticket, so its session's first request asks whether
+      its person still may, then every 5 minutes like any. Then the page's requests
       to its sibling services get in with `credentials: "include"` (a WebSocket, an image and a
       form's post need nothing), and the services never see the cookies. A cookie on the first
       host (`roll_pass_<preview>`: a hash of the way in and the services, never a token)
       remembers the round, so it happens once per link or session, and again when a service is
-      added. The redirects carry `Referrer-Policy: no-referrer` and are never cached;
+      added, or after 12 hours. Browsers send `Sec-Fetch-Dest` over HTTPS and on localhost only: a
+      preview served over plain HTTP on another name hands nothing on, and neither does a
+      request from a script that sends a pasted cookie (it may keep none of the round's, and
+      would be sent round in circles). The gate's cookies are `SameSite=Lax`, which a page's
+      request to a sibling carries because a preview's hosts are one site (the preview domain
+      isn't a public suffix). The redirects carry `Referrer-Policy: no-referrer` and are never cached;
       `/__roll/pass` only ever sends on to one of the preview's own hosts (each looked up again
       by its name, so access never goes to a name another gate answers), a token or ticket that
       doesn't hold sets nothing, and `to` is a path on the first host (no `//`, `/\`).
@@ -1630,7 +1638,8 @@ thirty-fourth review found them in the clear.
       `access.callers` takes roll's OIDC token, neither set for a preview. Until roll apps takes
       the key's hash and the preview's origins on a `pv-` environment's access, a private
       preview's services there don't reach each other.
-    - `runtime.rs::a_private_previews_services_reach_each_other`.
+    - `runtime.rs::a_private_previews_services_reach_each_other`;
+      `visit.rs::a_signed_in_person_gets_into_a_team_preview` (a session handed on).
   - Services on roll apps get the same token (`PUT …/environments/pv-… {access: {token}}`), and
     roll apps' waking proxy checks it the same way: the token once, then a host-only cookie,
     else 401 without waking anything.
