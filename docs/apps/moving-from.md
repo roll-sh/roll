@@ -1,0 +1,446 @@
+# Moving to roll apps from another platform
+
+This guide moves an app to roll apps from Heroku, Railway, Render, Fly.io or Vercel. For each
+platform it says what `roll apps import` reads from the platform's files, how the variables and
+the domains move, which of the platform's own variables to replace, and what has no equivalent
+yet.
+
+The rules behind each step are in the reference, [roll apps](README.md): ["A project in one
+file"](README.md#a-project-in-one-file) for `roll.toml` and
+["From another platform"](README.md#from-another-platform) for the converters.
+
+## Before you start
+
+1. Install the CLI and log in. See [Getting started with roll apps](getting-started.md), "Before
+   you start".
+2. Open a checkout of the app's repository. Every command below runs there.
+3. Sign in to the old platform's own CLI the way you already do. roll never reads the old
+   platform: you export from it on your machine.
+
+Every move has the same four parts:
+
+1. **The services.** `roll apps import` turns the platform's file into `roll.toml` entries, and
+   `roll up --all` makes them. See ["Move the services"](#move-the-services).
+2. **The variables.** You export them to a `.env` file and set them with
+   `roll apps vars --from-file`. See ["Move the variables"](#move-the-variables).
+3. **The domains.** You add each hostname to its roll service and change its DNS records. See
+   ["Move a domain"](#move-a-domain).
+4. **The platform's own variables.** Code that reads `HEROKU_APP_NAME` or `VERCEL_URL` reads a
+   `ROLL_*` variable instead. Each platform's section has the table.
+
+`roll apps import` moves no data. A database that the import declares is a new, empty roll
+database. Move its rows with the database's own tools (for Postgres, `pg_dump` and `pg_restore`)
+before you change the DNS records.
+
+## Move the services
+
+Print what the import makes of the platform's file. Nothing is written:
+
+```sh
+roll apps import
+```
+
+`roll apps import` knows each file by its name: `render.yaml`, `fly.toml`, `railway.json` or
+`railway.toml`, `app.json` (with the `Procfile` beside it), a `Procfile` alone, and a Compose
+file. If two of them are here, name the one to read: `roll apps import fly.toml`. For a file with
+another name, add `--from render`, `fly`, `railway`, `heroku`, `procfile` or `compose`.
+
+The command prints the `roll.toml` text. The lines that start with `#` say what the import did
+not carry over. Read them: each one is a setting to make by hand.
+
+Then write the entries to `./roll.toml`, check the plan, and apply it:
+
+```sh
+roll apps import --write
+roll up --all --dry-run
+roll up --all
+```
+
+`roll up --all` makes the databases, makes the services with their links and variables, uploads
+each service's folder, and deploys. Run it again after a change: it only does what changed, and
+it never deletes anything.
+
+## Move the variables
+
+Export one environment's variables to a `.env` file, then set them on the service:
+
+```sh
+roll apps vars --from-file old.env -s web
+rm old.env
+```
+
+- Take out the old platform's own variables first (`HEROKU_*`, `RAILWAY_*`, `RENDER_*`, `FLY_*`,
+  `VERCEL_*`). They describe the old platform.
+- Take out `PORT`. roll sets it, and your app must listen on `0.0.0.0` at `$PORT`.
+- Take out `DATABASE_URL` and `REDIS_URL` if the service links a roll database: the link sets
+  them.
+- A new variable whose name reads as a secret (`*_KEY`, `*TOKEN*`, `*PASSWORD*`, `*SECRET*`) is
+  sealed. `--plain NAME` keeps one readable.
+- Add `-e staging` to set another environment's variables, and `--deploy` to put them live at
+  once.
+
+Values that several services share belong in the project's roll secrets instead. Every service of
+the project gets them. See [Getting started with roll secrets](../secrets/getting-started.md).
+
+## Move a domain
+
+1. Add the hostname to the roll service:
+
+   ```sh
+   roll domains add www.example.com -s web
+   ```
+
+2. At your DNS provider, add the TXT record that the command prints. Then change the hostname's
+   CNAME from the old platform's target to the target that the command prints.
+3. Check the domain now, without waiting for roll's next check:
+
+   ```sh
+   roll domains verify www.example.com -s web
+   ```
+
+4. When `roll domains list -s web` shows the hostname as `active`, remove the domain from the old
+   platform.
+
+If the hostname still has A or AAAA records for the old host and your DNS is at Cloudflare,
+Route 53, Cloud DNS or DigitalOcean, `roll domains verify` can write roll's records and delete
+the old ones with `--replace`. Run `roll domains verify --help` for each provider's flags.
+
+`roll domains claim` is for a hostname that another roll environment already holds, for example
+one that a teammate added to a trial project. If `roll domains add` answers that the hostname is
+taken, run:
+
+```sh
+roll domains claim www.example.com -s web
+```
+
+The first run prints a TXT record. Add it, then run the same command again: the domain moves to
+this service. A claim never takes a hostname from the old platform. Only the DNS change does
+that.
+
+## What roll sets
+
+roll sets these variables in every instance. The platform tables below point at them.
+
+| Variable | Value |
+| --- | --- |
+| `PORT` | the port to listen on |
+| `WEB_CONCURRENCY` | the number of app server workers for the instance's size |
+| `ROLL_SERVICE`, `ROLL_SERVICE_ID` | the service's name and its id |
+| `ROLL_PROJECT` | the project's id |
+| `ROLL_ENVIRONMENT` | the environment's name: `production`, `staging`, a preview's |
+| `ROLL_DEPLOYMENT` | the deployment's id |
+| `ROLL_INSTANCE` | the instance's name, as log lines give it |
+| `ROLL_PUBLIC_URL` | the environment's roll URL, with its scheme (`https://…`) |
+| `ROLL_PRIVATE_HOST` | the service's name on the project's private network (`<service>.<environment>.internal`) |
+| `ROLL_GIT_COMMIT`, `ROLL_GIT_BRANCH` | a repo or Git URL service only: the deployment's commit, and the branch that the environment follows |
+| `ROLL_GIT_URL` | a Git URL service only: the repository's URL |
+
+`ROLL_PUBLIC_URL` is always the roll URL, never a custom domain. A service that `roll up` uploads
+has no `ROLL_GIT_COMMIT`. See ["Secrets and environments"](README.md#secrets-and-environments).
+
+## Heroku
+
+`roll apps import` reads `app.json` and the `Procfile` beside it. With no `app.json`, it reads the
+`Procfile` alone.
+
+| In Heroku | In roll.toml |
+| --- | --- |
+| each `Procfile` process | a service: `web` is a web service, every other process a worker, each with its command as `start` |
+| the `Procfile`'s `release:` | the web service's `run.pre_deploy`, which runs before each deploy goes live |
+| `app.json`'s `name` | the services' names: `<name>-web`, `<name>-worker`. With one process, or with no `app.json`, a service has its process's name |
+| `formation.<process>.quantity` | `run.min_instances` |
+| `env` | variables. `generator: secret` becomes a value that roll generates, and a required variable with no value is asked for when the service is made |
+| the `heroku-postgresql` add-on | a roll Postgres database, linked from every service |
+| the `heroku-redis` and `rediscloud` add-ons | a roll Redis database, linked from every service |
+
+Not carried over, and said in a note: any other add-on (set its variables yourself),
+`scripts.postdeploy`, and `buildpacks`. roll detects the build. For system packages from an
+`Aptfile`, set `packages` in `roll.toml` `[app]`. See ["Builds"](README.md#builds).
+
+Without `roll.toml`, a first deploy of a folder with a `Procfile` runs one process per service,
+and the plan names the others. See ["A Procfile's other
+processes"](README.md#a-procfiles-other-processes).
+
+Export the variables:
+
+```sh
+heroku config --shell -a <app> > old.env
+```
+
+Replace Heroku's own variables:
+
+| Heroku | roll |
+| --- | --- |
+| `HEROKU_APP_NAME` | `ROLL_SERVICE` |
+| `HEROKU_APP_ID` | `ROLL_SERVICE_ID` |
+| `HEROKU_APP_DEFAULT_DOMAIN_NAME` | `ROLL_PUBLIC_URL` (a URL with its scheme, not a hostname) |
+| `DYNO` | `ROLL_INSTANCE` |
+| `HEROKU_SLUG_COMMIT`, `HEROKU_BUILD_COMMIT` | `ROLL_GIT_COMMIT` |
+| `HEROKU_RELEASE_VERSION` | `ROLL_DEPLOYMENT` (an id, not a counter like `v42`) |
+| `HEROKU_RELEASE_CREATED_AT` | none |
+| `HEROKU_BRANCH` | `ROLL_GIT_BRANCH` |
+| `HEROKU_PR_NUMBER` | none |
+| `PORT`, `WEB_CONCURRENCY` | the same names |
+| `DATABASE_URL`, `REDIS_URL` | the same names, set by the link |
+
+Then switch over:
+
+| Heroku | roll |
+| --- | --- |
+| `git push heroku main` | `roll up`, or a repo service that deploys on each landing |
+| `heroku config:set K=v` | `roll apps vars K=v --deploy` |
+| `heroku ps:scale web=2` | `roll apps set --min 2` |
+| `heroku run <command>`, `heroku run bash` | `roll apps run -- <command>`, `roll apps run -i` |
+| `heroku logs --tail` | `roll logs -f` |
+| `heroku rollback` | `roll apps rollback` |
+| `heroku local` | `roll apps dev -- <command>` |
+| `heroku pipelines:promote` | `roll apps promote --from staging` |
+| `heroku container:push` | `roll deploy --local-image <image>` |
+| Heroku Scheduler | a service of type `cron` with a `schedule` |
+
+No equivalent yet: add-ons other than Postgres and Redis, and buildpacks.
+
+## Railway
+
+`roll apps import` reads `railway.json` or `railway.toml`. Railway's file describes one service,
+so the import makes one service and names it `web`. Rename it in `roll.toml` if the project has
+more than one.
+
+| In `railway.json` | In roll.toml |
+| --- | --- |
+| `deploy.startCommand` | `start` |
+| `deploy.preDeployCommand` | `run.pre_deploy` (several commands joined with `&&`) |
+| `deploy.healthcheckPath` | `run.health_path` |
+| `deploy.numReplicas` | `run.min_instances` |
+| `deploy.sleepApplication: true` | `run.min_instances = 0` |
+| `deploy.cronSchedule` | a service of type `cron` with that `schedule` |
+| `deploy.restartPolicyType` | `run.restart` |
+
+Not carried over, and said in a note: `build.buildCommand`. roll detects the build, and `build`
+in `roll.toml` `[app]` sets one.
+
+Railway keeps a project's other services, its databases and its variables outside the file, so
+the import can't see them. Declare each service and database in `roll.toml` by hand. See ["A
+project in one file"](README.md#a-project-in-one-file).
+
+Export the variables of one service:
+
+```sh
+railway variables --kv > old.env
+```
+
+A reference variable keeps its syntax: `${{ api.PORT }}` reads another service's variable in roll
+too. Replace a reference to a Railway database (`${{ Postgres.DATABASE_URL }}`) with a link to a
+roll database.
+
+Replace Railway's own variables:
+
+| Railway | roll |
+| --- | --- |
+| `RAILWAY_PUBLIC_DOMAIN` | `ROLL_PUBLIC_URL` (a URL with its scheme, not a hostname) |
+| `RAILWAY_PRIVATE_DOMAIN` | `ROLL_PRIVATE_HOST` |
+| `RAILWAY_ENVIRONMENT`, `RAILWAY_ENVIRONMENT_NAME` | `ROLL_ENVIRONMENT` |
+| `RAILWAY_SERVICE_NAME` | `ROLL_SERVICE` |
+| `RAILWAY_SERVICE_ID` | `ROLL_SERVICE_ID` |
+| `RAILWAY_PROJECT_ID` | `ROLL_PROJECT` |
+| `RAILWAY_PROJECT_NAME` | none |
+| `RAILWAY_DEPLOYMENT_ID` | `ROLL_DEPLOYMENT` |
+| `RAILWAY_REPLICA_ID` | `ROLL_INSTANCE` |
+| `RAILWAY_REPLICA_REGION` | none: roll runs in one region |
+| `RAILWAY_GIT_COMMIT_SHA` | `ROLL_GIT_COMMIT` |
+| `RAILWAY_GIT_BRANCH` | `ROLL_GIT_BRANCH` |
+| `RAILWAY_GIT_AUTHOR`, `RAILWAY_GIT_COMMIT_MESSAGE` | none |
+
+Then switch over:
+
+| Railway | roll |
+| --- | --- |
+| `railway up` | `roll up` |
+| `railway link` | `roll apps use <service>` |
+| `railway run <command>` | `roll apps dev -- <command>` |
+| `railway variables` | `roll apps vars` |
+| `railway logs` | `roll logs` |
+
+No equivalent yet: a choice of region.
+
+## Render
+
+`roll apps import` reads `render.yaml`, the Blueprint.
+
+| In `render.yaml` | In roll.toml |
+| --- | --- |
+| a `web` service | a web service |
+| a `pserv` service | a web service with `run.public = false` |
+| a `worker` service | a worker |
+| a `cron` service | a service of type `cron` with its `schedule` |
+| a `redis` or `keyvalue` service | a roll Redis database |
+| each of `databases` | a roll Postgres database |
+| `rootDir` | `root` |
+| `image.url` | `image` |
+| `startCommand`, `dockerCommand` | `start` |
+| `preDeployCommand` | `run.pre_deploy` |
+| `healthCheckPath` | `run.health_path` |
+| `numInstances` | `run.min_instances` |
+| an `envVars` entry with `value` | a variable |
+| `generateValue: true` | a value that roll generates |
+| `sync: false` | a value that roll asks for when the service is made |
+| `fromDatabase`, or `fromService` that names a Redis service | a link to that database, which sets its URL |
+
+Not carried over, and said in a note:
+
+- `buildCommand`. roll detects the build, and `build` in `roll.toml` `[app]` sets one.
+- An environment group (`fromGroup`). Put shared values in the project's roll secrets.
+- `fromService` that names another app. Link the service, and its URL is set.
+- `disk`, `domains`, `scaling`, `autoDeploy` and `buildFilter`. Set each in the service's
+  settings.
+
+To export the variables, copy each service's values from its **Environment** page in Render's
+dashboard into a `.env` file. For a secret file, keep the variable as a file:
+`roll apps vars --as-file NAME=/etc/secrets/key.json`.
+
+Replace Render's own variables:
+
+| Render | roll |
+| --- | --- |
+| `RENDER_EXTERNAL_URL` | `ROLL_PUBLIC_URL` |
+| `RENDER_EXTERNAL_HOSTNAME` | the host in `ROLL_PUBLIC_URL` |
+| `RENDER_SERVICE_NAME` | `ROLL_SERVICE` |
+| `RENDER_SERVICE_ID` | `ROLL_SERVICE_ID` |
+| `RENDER_INSTANCE_ID` | `ROLL_INSTANCE` |
+| `RENDER_GIT_COMMIT` | `ROLL_GIT_COMMIT` |
+| `RENDER_GIT_BRANCH` | `ROLL_GIT_BRANCH` |
+| `RENDER_GIT_REPO_SLUG` | none. A Git URL service has `ROLL_GIT_URL` |
+| `RENDER_SERVICE_TYPE` | none |
+| `IS_PULL_REQUEST` | none. A preview has its own `ROLL_ENVIRONMENT` |
+| `RENDER` | none. `ROLL_SERVICE` is set in every roll instance |
+
+No equivalent yet: a choice of region.
+
+## Fly.io
+
+`roll apps import` reads `fly.toml`.
+
+| In `fly.toml` | In roll.toml |
+| --- | --- |
+| `app` | the service's name |
+| each of `[processes]` | a service named `<app>-<process>`, with its command as `start`. The processes that `[http_service]` names are web services, and the others are workers |
+| `[build] image` | `image` |
+| `[env]` | variables |
+| `[http_service] internal_port` | `port` |
+| `[http_service] min_machines_running` | `run.min_instances` |
+| `[deploy] release_command` | `run.pre_deploy` |
+| `[[vm]] memory`, `cpus` | `run.memory_mb`, `run.cpu` |
+| `[metrics]` | `run.metrics`: roll scrapes that port and path |
+
+Not carried over, and said in a note: `[mounts]` (give the service a volume in its settings),
+`[[statics]]` (a static site is a service of its own) and `[checks]` (set `run.health_path`).
+
+Fly never shows a secret's value again. Take the values from where you keep them, or read them
+from a running machine:
+
+```sh
+fly ssh console -C printenv > old.env
+```
+
+Check the file before you use it: it also holds the machine's own variables.
+
+Replace Fly's own variables:
+
+| Fly.io | roll |
+| --- | --- |
+| `FLY_APP_NAME` | `ROLL_SERVICE` |
+| `FLY_MACHINE_ID`, `FLY_ALLOC_ID` | `ROLL_INSTANCE` |
+| `FLY_PROCESS_GROUP` | none. Each process is a service, so read `ROLL_SERVICE` |
+| `FLY_REGION`, `PRIMARY_REGION` | none: roll runs in one region |
+| `FLY_PUBLIC_IP`, `FLY_PRIVATE_IP` | none. Reach another service at its `ROLL_PRIVATE_HOST` |
+| `FLY_IMAGE_REF` | none. `ROLL_DEPLOYMENT` names what runs |
+| `<app>.internal` | `<service>.<environment>.internal` |
+
+Then switch over:
+
+| Fly.io | roll |
+| --- | --- |
+| `fly launch`, `fly deploy` | `roll up` |
+| `fly deploy --local-only` | `roll deploy --local-image <image>` |
+| `fly secrets set K=v` | `roll apps vars K=v --deploy` |
+| `fly ssh console` | `roll apps ssh` |
+| `fly sftp` | `roll apps cp` |
+| `fly proxy` | `roll apps proxy` |
+| `fly logs` | `roll logs -f` |
+| `fly config save` | `roll apps export -o roll.toml` |
+
+A web service on roll sleeps when it is idle and wakes on the next request, as
+`auto_stop_machines` and `auto_start_machines` do. To keep one instance up, set
+`run.min_instances = 1`.
+
+No equivalent yet: regions. A service runs in one region, so there is nothing to replace
+`fly scale count --region` or `fly-replay`.
+
+## Vercel
+
+`roll apps import` reads no Vercel file: a Vercel project keeps its settings in Vercel, not in
+the repository. Deploy the project's folder instead:
+
+```sh
+roll up
+```
+
+roll detects the framework (Next.js, Astro, SvelteKit, Nuxt, Remix, Vite) and builds it. A
+framework with a server runs as a web service. A build that only writes files is served as a
+static site.
+
+Each build reads these parts of `vercel.json`:
+
+| In `vercel.json` | In roll |
+| --- | --- |
+| `redirects`, `rewrites`, `headers` | a static site's redirect and header rules. A rule that roll can't express is left out and named in the plan |
+| `trailingSlash`, `cleanUrls` | a static site's own settings |
+| `outputDirectory` | the folder that a static site serves |
+| `crons` | schedules that call the same paths |
+
+roll reads no other key of `vercel.json`.
+
+| On Vercel | On roll |
+| --- | --- |
+| functions in `api/` beside a static site | a service of their own: `roll apps functions` makes it and routes `/api/*` to it. See ["Functions in a static site"](README.md#functions-in-a-static-site) |
+| `middleware.ts` | an edge function. A Next.js app's middleware stays Next's. See ["Edge functions"](README.md#edge-functions) |
+| image optimization | `/__roll/image`. See ["Image optimization"](README.md#image-optimization) |
+| a preview deployment | `roll up --no-traffic`: it answers on its own URL and isn't live |
+| Instant Rollback | `roll apps rollback` |
+
+Export the variables of one environment:
+
+```sh
+vercel env pull old.env --environment=production
+```
+
+Vercel doesn't return the value of a sensitive variable. Set those by hand.
+
+Replace Vercel's own variables:
+
+| Vercel | roll |
+| --- | --- |
+| `VERCEL_URL` | `ROLL_PUBLIC_URL`. `VERCEL_URL` is one deployment's hostname with no scheme. `ROLL_PUBLIC_URL` is the environment's URL with its scheme |
+| `VERCEL_PROJECT_PRODUCTION_URL` | production's `ROLL_PUBLIC_URL` |
+| `VERCEL_ENV` | `ROLL_ENVIRONMENT`. It holds the environment's name, so a preview is not the word `preview` |
+| `VERCEL_DEPLOYMENT_ID` | `ROLL_DEPLOYMENT` |
+| `VERCEL_GIT_COMMIT_SHA` | `ROLL_GIT_COMMIT` |
+| `VERCEL_GIT_COMMIT_REF` | `ROLL_GIT_BRANCH` |
+| `VERCEL_GIT_COMMIT_MESSAGE`, `VERCEL_GIT_COMMIT_AUTHOR_LOGIN`, `VERCEL_GIT_PULL_REQUEST_ID` | none |
+| `VERCEL_REGION` | none: roll runs in one region |
+| `VERCEL` | none. `ROLL_SERVICE` is set in every roll instance |
+| `NEXT_PUBLIC_VERCEL_URL` and the other `NEXT_PUBLIC_VERCEL_*` | none. Set a `NEXT_PUBLIC_…` variable of your own |
+
+Then switch over:
+
+| Vercel | roll |
+| --- | --- |
+| `vercel --prod` | `roll up` |
+| `vercel` | `roll up --no-traffic` |
+| `vercel env pull` | `roll apps vars --pull` |
+| `vercel dev` | `roll apps dev -- <command>` |
+| `vercel logs` | `roll logs -f` |
+| `vercel rollback` | `roll apps rollback` |
+
+No equivalent yet: functions that run in several regions, and the per-function settings in
+`vercel.json` (`functions`, `regions`).
