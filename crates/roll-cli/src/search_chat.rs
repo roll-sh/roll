@@ -214,9 +214,41 @@ async fn profiles(api: &Api, as_json: bool, cmd: Profiles) -> anyhow::Result<()>
     Ok(())
 }
 
-/// An answer's text for a terminal: the numeric entities roll writes markdown's characters as
-/// (`&#91;` for `[`, exactly those thirteen) decoded; anything else stays as it came.
+/// An answer's text for a terminal: a kept link (`[label](url)`, with links allowed: the only
+/// raw `[` roll sends, with an invisible U+FEFF after it) as `label <url>` and a space, so a
+/// terminal that links URLs ends it at the source's URL and not in the model's next characters
+/// (linkifyjs takes a `>` into a URL, never a space); and the numeric entities roll writes markdown's
+/// characters as (`&#91;` for `[`, exactly those thirteen) decoded; anything else stays as it
+/// came.
 fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('[') {
+        out.push_str(&decoded(&rest[..i]));
+        let r = &rest[i + 1..];
+        let link = r.find("](").filter(|&l| !r[..l].contains(['[', ']'])).and_then(|l| r[l + 2..].find(')').map(|u| (l, l + 2 + u)));
+        match link {
+            Some((l, u)) => {
+                out.push_str(&decoded(&r[..l]));
+                out.push_str(" <");
+                out.push_str(&r[l + 2..u]);
+                out.push_str("> ");
+                rest = &r[u + 1..];
+                rest = rest.strip_prefix('\u{FEFF}').unwrap_or(rest);
+                rest = rest.strip_prefix(' ').unwrap_or(rest);
+            }
+            None => {
+                out.push('[');
+                rest = r;
+            }
+        }
+    }
+    out.push_str(&decoded(rest));
+    out
+}
+
+/// `text` with roll's thirteen entities decoded.
+fn decoded(text: &str) -> String {
     const LITERAL: [char; 13] = ['&', '\\', '`', '~', '|', '<', '>', '[', ']', '!', '*', '_', '#'];
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -237,4 +269,12 @@ fn plain(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn answers_print_as_text_and_kept_links_end_at_their_url() {
+        assert_eq!(super::plain("[Reset &#42;now&#42;](https://help.acme.test/pw)\u{FEFF}?d=S &#91;1&#93; &#38;#91; &copy;"), "Reset *now* <https://help.acme.test/pw> ?d=S [1] &#91; &copy;");
+    }
 }
