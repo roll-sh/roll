@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import cases from "../../../../crates/roll-secrets/src/dotenv-cases.json";
 import type { Secret } from "./secrets-api";
 import { parseDotenv, previewImport } from "./secrets-dotenv";
 
@@ -54,5 +55,13 @@ describe("the .env bulk paste", () => {
       ["SHARED", "new", "imported from staging/common"],
     ]);
     expect(previewImport(pasted, current, true)[0].action).toBe("replace");
+  });
+
+  it("reads back every writer's quoting (crates/roll-secrets/src/dotenv-cases.json, the server's table)", () => {
+    for (const c of cases) {
+      const { entries, error } = parseDotenv(`A=1\nK=${c.quoted}\nZ=2\n`);
+      expect(error, c.case).toBeNull();
+      expect(entries.map((e) => [e.key, e.value]), c.case).toEqual([["A", "1"], ["K", c.value], ["Z", "2"]]);
+    }
   });
 });

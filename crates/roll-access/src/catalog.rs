@@ -25,6 +25,11 @@ pub enum Act {
     /// A git push: from the ref updates at the start of its body (the evaluator reads them):
     /// `deploy` onto the default branch, `delete` for a ref deleted, else `write`.
     GitPush,
+    /// The action pinned for the tool this path parameter names, on the upstream the row's target
+    /// names (the MCP gateway, docs/mcp.md "Gateway"): `read`, `write` or `delete`, from the tool's
+    /// annotations as the operator last reviewed them (`Access::pinned_action`; the evaluator
+    /// reads it). A tool that isn't pinned has no action, and the call is refused.
+    Pinned(&'static str),
 }
 
 /// What the request is about.
@@ -337,6 +342,8 @@ impl Row {
             Act::Raw(_) => Action::Delete,
             // The strongest it can be; the evaluator reads its commands (`git_push`).
             Act::GitPush => Action::Deploy,
+            // The strongest a pinned tool can be; the evaluator reads the pin.
+            Act::Pinned(_) => Action::Delete,
         }
     }
 }
@@ -491,6 +498,9 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/access/clients/{id}", "a token revokes no machine clients: the operator, or a person signed in, revokes their own"),
     ("/v1/access/clients/{id}/rotate", "a token rotates no machine client's credential: the operator, or a person signed in, rotates their own"),
     ("/v1/access/audit/sinks", "where the audit log is sent is the operator's choice"),
+    ("/v1/mcp/upstreams/{id}/connect", "a token never signs a person in to an upstream MCP server: a person does, signed in to roll"),
+    ("/v1/mcp/upstreams/{id}/connect/callback", "a sign-in to an upstream MCP server ends in the browser session that started it, never with a token"),
+    ("/v1/mcp/upstreams/{id}/connection", "a token never ends a person's connection to an upstream MCP server: the person does, signed in, or the operator drops it"),
     ("/v1/access/audit/sinks/{id}", "where the audit log is sent is the operator's choice"),
     ("/v1/access/audit/sinks/{id}/retry", "where the audit log is sent is the operator's choice"),
     ("/v1/secrets/issuer/rotate", "roll's OIDC issuer key signs for every project: rotating it is the operator's"),
@@ -809,6 +819,7 @@ pub fn view(r: &Row) -> RowView {
         Act::ProductionIf(p) => format!("deploy when {{{p}}} is production, else write{}", r.admin_if.map(|h| format!("; admin with {h}: 1")).unwrap_or_default()),
         Act::Body(_) | Act::Raw(_) => "from the body".into(),
         Act::GitPush => "deploy onto the default branch, delete for a deleted ref, else write".into(),
+        Act::Pinned(p) => format!("read, write or delete, as {{{p}}} was reviewed (its pinned annotations)"),
     };
     let target = match r.target {
         Tgt::Param(..) => "one",
@@ -1101,7 +1112,8 @@ fn apps_git_login_action(b: &Value) -> Action {
 fn apps_notification_action(b: &Value) -> Action {
     match b["kind"].as_str() {
         // Nothing comes back from these (an on-call key was the caller's to begin with).
-        Some("slack" | "discord" | "teams" | "googlechat" | "email" | "pagerduty" | "opsgenie") => Action::Write,
+        // (`chat` is refused here: its own route makes one.)
+        Some("slack" | "discord" | "teams" | "googlechat" | "email" | "pagerduty" | "opsgenie" | "chat") => Action::Write,
         _ => Action::Reveal,
     }
 }
@@ -1258,6 +1270,19 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/access/oauth/step-ups/{id}", "access", R, Tgt::Product),
     // The MCP server: every tool call is its own request through the gate.
     row("*", "/v1/mcp", "access", R, Tgt::AnyGrant),
+    // The MCP gateway (docs/mcp.md, "Gateway"): upstream MCP servers roll fronts. Registering,
+    // removing and reviewing one decides what every agent is offered: admin. A call is the action
+    // its tool was pinned with.
+    row("GET", "/v1/mcp/upstreams", "mcp", R, list("id")),
+    row("POST", "/v1/mcp/upstreams", "mcp", ADMIN, Tgt::Product),
+    row("GET", "/v1/mcp/upstreams/{id}", "mcp", R, one(&["id"], crate::upstreams::KIND)),
+    row("DELETE", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("POST", "/v1/mcp/upstreams/{id}/review", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    // Who is connected to an upstream that takes people's own sign-in, and dropping one of them:
+    // other people's names, so the operator's (never a token of theirs: no row answers one).
+    row("GET", "/v1/mcp/upstreams/{id}/connections", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("DELETE", "/v1/mcp/upstreams/{id}/connections/{user}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("POST", "/v1/mcp/upstreams/{id}/tools/{tool}/call", "mcp", Act::Pinned("tool"), one(&["id"], crate::upstreams::KIND)),
     // rolld's own.
     row("GET", "/v1/info", "access", R, Tgt::AnyGrant),
     // ── workspace projects ──
@@ -1296,6 +1321,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/health", "postgres", R, Tgt::AnyGrant),
     row("GET", "/v1/projects", "postgres", R, list("id")).reveals(PG_SECRETS),
     row("POST", "/v1/projects", "postgres", W, create("postgres", "id")).reveals(PG_SECRETS),
+    // What a project would cost, before it's made: prices only, nothing made or read.
+    row("POST", "/v1/projects/quote", "postgres", R, Tgt::AnyGrant),
     row("GET", "/v1/projects/{id}", "postgres", R, one(PG, "postgres-project")).reveals(PG_SECRETS),
     row("PATCH", "/v1/projects/{id}", "postgres", W, one(PG, "postgres-project")).reveals(PG_SECRETS),
     row("DELETE", "/v1/projects/{id}", "postgres", D, one(PG, "postgres-project")),
@@ -1600,6 +1627,10 @@ static ROWS: &[Row] = &[
     row("*", "/v1/search/clusters/{id}/indices/{index}", "search", M, one(PG, "cluster")).index("index"),
     row("*", "/v1/search/clusters/{id}/indices/{index}/", "search", M, one(PG, "cluster")).index("index"),
     row("POST", "/v1/search/clusters/{id}/indices/{index}/search", "search", R, one(PG, "cluster")).index("index"),
+    // ES|QL, read-only: a query names its own indices, so the engine checks each it reads against
+    // the indices the grant reaches (`IndexScope` on the cluster's route, the path's on an index's).
+    row("POST", "/v1/search/clusters/{id}/esql", "search", R, one(PG, "cluster")).filters_index(),
+    row("POST", "/v1/search/clusters/{id}/indices/{index}/esql", "search", R, one(PG, "cluster")).index("index"),
     // Analyzing text with an index's analyzers reads the index.
     row("POST", "/v1/search/clusters/{id}/indices/{index}/analyze", "search", R, one(PG, "cluster")).index("index"),
     // Scoring search configurations against judgments runs searches of the index, nothing else.
@@ -1933,6 +1964,9 @@ static ROWS: &[Row] = &[
     // An edit can send a webhook more (events, environments, services): reveal, as a drain's edit is.
     row("PATCH", "/v1/apps/projects/{project}/notifications/{nid}", "apps", REVEAL, one(&["project"], "project")),
     row("POST", "/v1/apps/projects/{project}/notifications/{nid}/test", "apps", W, one(&["project"], "project")),
+    // A chat install posting the project's events with buttons people answer as themselves: admin,
+    // and a person's call besides (roll apps refuses a token: who administers the install is asked).
+    row("POST", "/v1/apps/projects/{project}/chat", "apps", ADMIN, one(&["project"], "project")),
     row("GET", "/v1/apps/projects/{project}/notifications/{nid}/deliveries", "apps", R, one(&["project"], "project")),
     row("POST", "/v1/apps/projects/{project}/notifications/{nid}/deliveries/{did}/redeliver", "apps", W, one(&["project"], "project")),
     // A project's open alerts, and acknowledging one (it stops its escalation): read and write.
@@ -2152,7 +2186,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/previews/{id}/pushes/{revision}/start", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     // Its recent GETs, and with `replay_writes` its kept writes, asked of it and main's preview
     // again: the writes only on fresh copies of both previews' data, deleted after, so nothing
-    // the previews serve from changes: write, as a visit's own write is.
+    // the previews serve from changes: write, as a visit's own write is. With `replay_login` it
+    // signs in on those copies' runs with the previews' own variables; the session is never in
+    // an answer.
     row("POST", "/v1/previews/{id}/replay", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     // A share link lets someone outside the team in, its token only in the answer: reveal, as the
     // bypass secret is. Listing (no tokens) is read and revoking one is delete, by the prefix.

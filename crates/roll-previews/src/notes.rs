@@ -183,6 +183,30 @@ pub struct GuestNote {
     /// The picture of their tab they took (`POST /__roll/screen`'s token), kept as the note's.
     #[serde(default)]
     pub screen: String,
+    /// Their own requests through roll before the note (`POST /__roll/requests`'s token).
+    #[serde(default)]
+    pub through: String,
+}
+
+/// The most of its reviewer's own requests through roll a note carries, newest first.
+pub const NOTE_REQUESTS: usize = 50;
+/// How far back they go from when the note's form opened (ms).
+pub const NOTE_REQUESTS_MS: i64 = 120_000;
+
+/// A request line as a note carries it: at most [`NOTE_REQUESTS`], and a method that isn't one
+/// of HTTP's own said as `OTHER` (a method is the client's word, and a note's lines are read
+/// where its words are).
+pub fn note_requests(lines: impl IntoIterator<Item = crate::RequestLine>) -> Vec<crate::RequestLine> {
+    lines
+        .into_iter()
+        .take(NOTE_REQUESTS)
+        .map(|mut l| {
+            if !matches!(l.method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS") {
+                l.method = "OTHER".into();
+            }
+            l
+        })
+        .collect()
 }
 
 /// The largest picture a reviewer may send of their own tab.

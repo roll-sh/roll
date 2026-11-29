@@ -591,6 +591,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         // visit only, and roll apps lets them in.
         a.apps.set_visitor_sign_in(std::sync::Arc::new(apps::AccountsSignIn(accounts.clone())));
         accounts.set_visit_gate(std::sync::Arc::new(apps::AppsVisitGate(a.apps.clone())));
+        // Its waiting deploys and rollouts as cards in Slack or Discord, through roll code's chat
+        // ops; a press there acts as the person who pressed.
+        if let Some(c) = &code {
+            apps::chat(&a.apps, &c.code, &accounts);
+        }
     }
     // roll previews' team access asks the same accounts, and the workspace for who owns what.
     if let Some((_, engine)) = &preview_hosts {
@@ -631,6 +636,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     )?;
     // People's accounts in the audit log (sign-ins, invites, SSO and SCIM changes).
     accounts.set_audit(std::sync::Arc::new(accounts::AccessAudit(access.clone())));
+    // A chat identity linked to an account (roll code's chat ops) takes a session that proved who
+    // it is lately, mails the account, and is in the same audit log.
+    if let Some(c) = &code {
+        c.code.set_chat_accounts(accounts::chat_accounts(sessions.clone(), access.clone()));
+    }
     // SSO connections' SCIM tokens found leaked (`rlp_`) stop working, like tokens.
     {
         let accounts = accounts.clone();
@@ -839,13 +849,23 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         Some(_) => vec![std::sync::Arc::new(access::CodeTools)],
         None => Vec::new(),
     };
-    let mcp_config = roll_mcp::Config { api_url: access::api_url(&args), web_url: args.web_url.clone(), locked: auth.enforcing(), products: mcp_products, access: Some(access.clone()), inspector: access::mcp_inspector() };
+    // The MCP gateway (docs/mcp.md, "Gateway"): its routes are the API's, so the calls `/v1/mcp`
+    // makes for an upstream's tools pass the gate like any other tool's.
+    let gateway = access::mcp_gateway(&access, args.secret_key().as_deref().map(String::as_str), auth.enforcing(), access::api_url(&args), args.web_url.clone());
+    if let Some(g) = &gateway {
+        router = router.merge(roll_mcp::gateway::routes(g.clone()));
+    }
+    let mcp_config = roll_mcp::Config { api_url: access::api_url(&args), web_url: args.web_url.clone(), locked: auth.enforcing(), products: mcp_products, access: Some(access.clone()), inspector: access::mcp_inspector(), gateway };
     let gated = auth.layer(router.clone());
     // roll code's agents relay acts on a caller's behalf through the gate too.
     if let Some(c) = &code {
         c.code.relay_through(gated.clone());
         // Searches across repos keep a scoped grant's repos before cutting a page.
         c.code.set_grant_reach(std::sync::Arc::new(access::CodeReach(access.clone())));
+    }
+    // A press on one of roll apps' cards in chat is a request through the gate as that person.
+    if let Some(a) = &apps {
+        a.apps.set_gated(gated.clone());
     }
     // MCP Events' webhooks: each due subscription's feed read through the gate as its grant.
     roll_mcp::events::spawn_deliveries(gated.clone(), access.clone(), mcp_config.products.clone());

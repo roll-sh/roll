@@ -1,8 +1,8 @@
 import { HorizonMark } from "@roll/brand";
 import { Check, CircleHelp, ExternalLink, Pin, PinOff, Rocket, RotateCcw, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { appsApi, FUNCTION_ROUTES, runFunctions, deploymentUrl, followChanges, followLog, formatMs, isPending, shortSha, stepDurations, TRIGGER_LABEL, type BuildStep, type Deployment, type DeployStatus, type DeployCommits, type Environment, type Explanation, type LogLine, type ScanSummary, type Vulnerability } from "@/lib/apps-api";
-import { btn, Connecting, panel } from "../ui";
+import { appsApi, FUNCTION_ROUTES, runFunctions, deploymentUrl, followChanges, followLog, formatMs, isPending, readProvenance, shortSha, stepDurations, TRIGGER_LABEL, type BuildStep, type Deployment, type DeployStatus, type DeployCommits, type Environment, type Explanation, type LogLine, type Provenance as BuildProvenance, type ProvenanceEnvelope, type ScanSummary, type Vulnerability } from "@/lib/apps-api";
+import { btn, Connecting, CopyButton, panel, useCopy } from "../ui";
 import { PlanDetails } from "./new-service";
 import { usePageVisible } from "./live";
 import { clock, DeployBadge, LogView, since, SureButton, type Runner } from "./shared";
@@ -332,7 +332,7 @@ function Source({ which, service, env, d }: { which: "source" | "output"; servic
       <summary className="cursor-pointer px-3 py-2 text-fg">{which === "source" ? "Source" : "Output"}</summary>
       <div className="border-t border-line px-3 py-2">
         {error && <p className="text-danger">{error}</p>}
-        {!files && !error && <p className="shimmer text-muted">Reading…</p>}
+        {!files && !error && <div className="text-muted"><Connecting shape="lines" rows={2} label="Reading…" /></div>}
         {files && (
           <div className="grid gap-2 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
             <ul className="max-h-64 overflow-auto font-mono">
@@ -436,7 +436,7 @@ function Vulnerabilities({ service, env, d }: { service: string; env: string; d:
         )}
       </summary>
       {items === null ? (
-        <p className="mt-1.5 shimmer text-subtle">Reading…</p>
+        <div className="mt-1.5  text-subtle"><Connecting shape="lines" rows={2} label="Reading…" /></div>
       ) : (
         <ul className="mt-1.5 max-h-72 space-y-1 overflow-y-auto">
           {items.map((v) => (
@@ -454,6 +454,127 @@ function Vulnerabilities({ service, env, d }: { service: string; env: string; d:
           ))}
         </ul>
       )}
+    </details>
+  );
+}
+
+/**
+ * What built its image, from what (`roll apps provenance`): the signed SLSA statement roll made
+ * with the build, read once opened. The envelope downloads as it is, to verify with the
+ * project's roll key (its settings' Signed images).
+ */
+function ProvenanceDetails({ service, env, d }: { service: string; env: string; d: Deployment }) {
+  const [got, setGot] = useState<{ envelope: ProvenanceEnvelope; says: BuildProvenance | null } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const { copied, copy } = useCopy();
+  const load = () => {
+    if (got || error) return;
+    appsApi.provenance(service, env, d.id).then(
+      (envelope) => setGot({ envelope, says: readProvenance(envelope) }),
+      (e: unknown) => setError(e instanceof Error ? e.message : String(e)),
+    );
+  };
+  const download = () => {
+    if (!got) return;
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(got.envelope, null, 2)], { type: "application/json" }));
+    a.download = `${d.id}.provenance.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+  const p = got?.says;
+  const row = "grid gap-x-4 gap-y-0.5 sm:grid-cols-[6.5rem_minmax(0,1fr)]";
+  return (
+    <details className="mb-2 rounded-lg border border-line bg-panel text-[11.5px]" onToggle={(e) => (e.currentTarget as HTMLDetailsElement).open && load()}>
+      <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 text-muted">
+        <span className="text-fg">Provenance</span>
+        <span>what built its image, from what</span>
+      </summary>
+      <div className="border-t border-line px-3 py-2.5">
+        {error && <p className="text-muted">{error}</p>}
+        {!got && !error && <Connecting shape="lines" rows={2} label="Loading its provenance…" />}
+        {got && !p && <p className="text-muted">Its statement isn't one this page reads; the envelope is below.</p>}
+        {p && (
+          <dl className="space-y-1.5">
+            {p.subjects.map((s) => (
+              <div key={s.sha256} className={row}>
+                <dt className="text-subtle">Image</dt>
+                <dd className="flex min-w-0 items-start gap-1">
+                  <span className="min-w-0 font-mono [overflow-wrap:anywhere]">
+                    {s.name}
+                    <span className="text-muted">@sha256:{s.sha256}</span>
+                  </span>
+                  <CopyButton id={`digest:${s.sha256}`} text={`sha256:${s.sha256}`} copied={copied} onCopy={copy} />
+                </dd>
+              </div>
+            ))}
+            <div className={row}>
+              <dt className="text-subtle">Builder</dt>
+              <dd className="min-w-0 truncate font-mono" title={p.buildType}>
+                {p.builder}
+              </dd>
+            </div>
+            {(p.source || p.revision) && (
+              <div className={row}>
+                <dt className="text-subtle">Source</dt>
+                <dd className="min-w-0 truncate font-mono">
+                  {p.source}
+                  {p.revision && <span className="text-muted"> at {p.revision}</span>}
+                </dd>
+              </div>
+            )}
+            {p.from.length > 0 && (
+              <div className={row}>
+                <dt className="text-subtle">Built from</dt>
+                <dd className="min-w-0 space-y-0.5 font-mono">
+                  {p.from.map((f) => (
+                    <span key={f.uri + f.digest} className="block [overflow-wrap:anywhere]">
+                      {f.uri} <span className="text-muted">{f.digest}</span>
+                    </span>
+                  ))}
+                </dd>
+              </div>
+            )}
+            {(p.provider || p.dockerfileSha256) && (
+              <div className={row}>
+                <dt className="text-subtle">Plan</dt>
+                <dd className="min-w-0 font-mono [overflow-wrap:anywhere]">
+                  {[p.provider, p.framework].filter(Boolean).join(" · ")}
+                  {p.dockerfileSha256 && <span className="text-muted"> Dockerfile sha256:{p.dockerfileSha256}</span>}
+                </dd>
+              </div>
+            )}
+            {p.variables.length > 0 && (
+              <div className={row}>
+                <dt className="text-subtle">Build variables</dt>
+                <dd className="min-w-0 font-mono [overflow-wrap:anywhere]" title="Their names; a value is never in it">
+                  {p.variables.join(" ")}
+                </dd>
+              </div>
+            )}
+            {p.finishedOn && (
+              <div className={row}>
+                <dt className="text-subtle">Built</dt>
+                <dd className="font-mono">{p.finishedOn}</dd>
+              </div>
+            )}
+            <div className={row}>
+              <dt className="text-subtle">Signed</dt>
+              <dd>
+                {p.signatures === 1 ? "1 signature" : `${p.signatures} signatures`}, by roll's key for the project
+              </dd>
+            </div>
+          </dl>
+        )}
+        {got && (
+          <p className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-subtle">
+            <button type="button" className="text-accent hover:underline" onClick={download}>
+              Download the envelope
+            </button>
+            <span>DSSE; check it with the project's roll key, in its settings' Signed images.</span>
+          </p>
+        )}
+      </div>
     </details>
   );
 }
@@ -593,6 +714,7 @@ function BuildLog({ service, env, d, explains = false }: { service: string; env:
         </ol>
       )}
       {(full?.build_steps?.length ?? 0) > 0 && <BuildSteps steps={full?.build_steps ?? []} />}
+      {d.plan && d.image && !d.pruned_at && !isPending(d.status) && <ProvenanceDetails key={`p${d.id}`} service={service} env={env} d={d} />}
       {d.trigger === "upload" && !d.pruned_at && <Source key={`s${d.id}`} which="source" service={service} env={env} d={d} />}
       {d.plan?.provider === "static" && d.image && !d.pruned_at && <Source key={`o${d.id}`} which="output" service={service} env={env} d={d} />}
       <LogView

@@ -453,21 +453,26 @@ ReviewAi = {mode: "standard" | "deep" | "max", chosen_by: "auto-heuristic" | "au
             details: {model, effort, requests, files_reviewed, findings,
                       dropped: {invalid, duplicates, unverified, low_confidence}, skipped_files},
             preview: null | {head /* the changeset's hex, as the preview's */, explained: [{page, why}],
-                             unexplained: [{page, why}], unjudged: string[]} /* advice: which of its preview's changed pages the diff explains */}
+                             unexplained: [{page, why}], unjudged: string[]} /* advice: which of its preview's changed pages the diff explains */,
+            preview_read?: {provider, model, key, tokens: {input, output, cache_write, cache_read}, price_usd, list_price_usd,
+                            unanswered: string | null /* why the model gave no answer */, left_out: [{path, reason}]}
+                           /* set when `preview` was read after the review, from the diff's file list and hunk headers:
+                              how, what it cost, and what of the diff it wasn't shown */}
 ReviewerSettings = {enabled, mode: "auto" | "standard" | "deep" | "max",
                     auto: {deep_paths: string[], max_paths: string[], standard_below_lines, classifier: "heuristic" | "model"},
                     speed, auto_review, drafts, required, profile: "chill" | "assertive", ignore: string[],
                     instructions: [{path, text}], rules: string[], prompt: string | null, prompt_file: string | null,
                     model: string | null, secondary_model: string | null,
                     effort: null | "low" | "medium" | "high" | "xhigh" | "max", diagram, max_files}
-Job      = {id /* aij_… */, repo_id, change_id, kind: "review" | "command", mode: string | null, full,
+Job      = {id /* aij_… */, repo_id, change_id, kind: "review" | "command" | "preview_read" /* a late read of the preview's results */,
+            mode: string | null, full,
             state: "queued" | "running" | "done" | "failed" | "skipped", attempts, error: string | null,
             review_id: string | null, requested_by: string | null, created_at, updated_at,
             stage: "queued" | "indexing" | "chunking" | "reviewing" | "verifying" | "posting" | "done" | "failed",
             progress: null | {groups_done, groups_total} /* set once the diff is split into groups */}
 Learning = {id /* lrn_… */, repo_id, path: string | null /* a glob */, text,
             source: "command" | "resolved" | "dismissed" | "api", created_by, thread: string | null, created_at}
-UsageRow = {id, owner_id, repo_id, change_id, review_id, kind: "review" | "chat", mode, chosen_by, reasons, speed, provider,
+UsageRow = {id, owner_id, repo_id, change_id, review_id, kind: "review" | "chat" | "explain" | "preview_read", mode, chosen_by, reasons, speed, provider,
             model, key_source, files_reviewed, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens,
             provider_cost_usd: number | null /* unknown model rates */, list_usd, price_usd, free, capped,
             human_author, author, public, month /* YYYY-MM */, created_at}
@@ -535,6 +540,12 @@ GET   /v1/code/owners/{owner}/usage?month=YYYY-MM → {owner, month,
 - **Other products' questions** run on the same provider choice, cap and prices as a chat reply
   (`Code::ask_model`): roll apps' "Why did it fail?" asks the model of the owner of the service's
   repo and is metered as `kind: "explain"` (counted in `totals.chats`).
+- **A preview's results that come after roll reviewed the head** are read by a job of their own
+  (`Job.kind: "preview_read"`, `requested_by: "roll previews"`, `review_id` the review it wrote
+  onto): it sets that review's `ai.preview` and `ai.preview_read` and adds its lines under the
+  body's header, and the `review` event goes out again with them. No new review, thread or
+  verdict. It's metered as `kind: "preview_read"` (counted in `totals.chats`) at what its tokens
+  cost, a chat reply's price at most (reviews.md, "Preview results").
 - **On GitHub** (connected repos), the same commands work in a pull request's conversation and in
   inline review comments, for people GitHub reports as `admin`, `maintain` or `write` on the repo
   (anyone it can't vouch for is a reader and is ignored). Conversation commands are answered with a
@@ -557,7 +568,7 @@ GET   /v1/code/owners/{owner}/usage?month=YYYY-MM → {owner, month,
 ```
 WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with changes */, title, body, labels: string[],
             priority /* 0 = P0 … 3 */, state: "open" | "claimed" | "review" | "done" | "closed",
-            source: "native" | "github#123", github_url: string | null,
+            source: "native" | "github#123" | "linear#<Linear's issue id>" /* a preview note's issue roll made there */, github_url: string | null,
             outside: bool /* a GitHub issue whose author can't push (anyone could open it); MCP's lockdown withholds its text */,
             claimed_by: string | null, lease_until: number | null, changes: string[], created_at, updated_at}
 
@@ -1080,7 +1091,8 @@ POST   /v1/code/agents/{owner}/automations/{id}/webhook  (no token: the signatur
        Either `X-Roll-Signature-256: sha256=<hex HMAC-SHA256(secret, "{timestamp}.{body}")>` with
        `X-Roll-Timestamp: <unix seconds>` within 5 minutes (roll's own webhook signature), idempotent by
        `X-Roll-Delivery` (else the signature); or GitHub's `X-Hub-Signature-256` over the body with
-       `X-GitHub-Delivery` as the key. The body (JSON, else text; at most 256 KiB) is `event.data.body`,
+       `X-GitHub-Delivery` as the key; or Jira Cloud's `X-Hub-Signature: sha256=<hex>` over the body with
+       `X-Atlassian-Webhook-Identifier` as the key (docs/code/automations.md, "Jira"). The body (JSON, else text; at most 256 KiB) is `event.data.body`,
        the headers `event.data.headers` (signatures left out). 401 a bad or old signature, 404 no such
        automation or not a webhook trigger, 409 disabled, 413 too big.
 ```
@@ -1238,6 +1250,25 @@ POST /v1/code/chat/slack/commands               /roll: 200 {response_type: "ephe
 POST /v1/code/chat/slack/interactions           buttons, selects, modals: 200 (empty)
 POST /v1/code/chat/discord/interactions         200 with the interaction's answer: {type: 1} a ping, 4 an ephemeral
                                                 line, 6 a deferred update, 9 a modal
+```
+
+A person's chat identities (docs/code/chatops.md, "Other products' cards"): a chat user of an
+install linked to their roll account, so a button they press on another product's card acts as
+them. Their session only: 403 for a token (a person's own included) and for nobody.
+
+```
+GET    /v1/code/chat/link-codes/{code}   → {platform, team, user, user_name, linked}: what the link roll gave a member
+                                           in chat would tie to the account (shown before they confirm); `linked`:
+                                           another chat user there the account has already (null: none); 404 once
+                                           used, or after 15 minutes
+POST   /v1/code/chat/links {code}        → 201 ChatLink {id, platform, team, user, linked_at}: that chat user is the
+                                           signed-in person from now on (whoever it was before isn't); the code works
+                                           once. A standing credential, so as a token's: 403 {code: "reauth_required"}
+                                           unless the session proved who it is in the last two hours (the code still
+                                           works after); 409 while the account has another chat user in that install
+                                           (unlink it first); the account is mailed, and the link audited
+GET    /v1/code/chat/links               → ChatLink[]: the person's own
+DELETE /v1/code/chat/links/{id}          → 204: presses from that chat user do nothing again; 404 for another's
 ```
 
 ## MCP

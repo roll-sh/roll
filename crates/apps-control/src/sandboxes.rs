@@ -13,7 +13,7 @@
 //!   for as long as it ran; refused while the service is capped or the environment paused.
 //! - Its container carries the service's and the environment's labels: deleting either takes it.
 
-use crate::{Apps, Error, Result};
+use crate::{Apps, Code, Error, Result};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -48,9 +48,7 @@ impl Apps {
     /// `POST …/environments/{env}/sandboxes`: one made and started.
     pub async fn create_sandbox(self: &Arc<Self>, service: &str, env: &str, body: Value) -> Result<Sandbox> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["image", "ttl_s", "cpu", "memory_mb", "variables", "network"].contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["image", "ttl_s", "cpu", "memory_mb", "variables", "network"])?;
         self.refuse_capped(service)?;
         self.refuse_paused(service, env).await?;
         let ttl = match o.get("ttl_s") {
@@ -83,7 +81,7 @@ impl Apps {
         };
         // The live deployment's instance, as a console is made: its image unless another is named.
         let live = self.load_live(service, env).await?;
-        let tpl = live.template().ok_or_else(|| Error::Conflict(format!("{env} has nothing deployed to make a sandbox of")))?;
+        let tpl = live.template().ok_or_else(|| Error::Refused(Code::NotDeployed, format!("{env} has nothing deployed to make a sandbox of")))?;
         // A closed environment's code reaches nothing but roll: nor does a sandbox of it (its
         // image is the environment's).
         if tpl.spec.closed && network == "none" && o.contains_key("network") {
@@ -133,7 +131,7 @@ impl Apps {
         if !matches!(added, Ok(true)) {
             self.deps.runtime.remove_network(&network_name(&name)).await;
             added?;
-            return Err(Error::Conflict(format!("{env} has {MAX_PER_ENV} sandboxes: delete one first")));
+            return Err(Error::Refused(Code::LimitReached, format!("{env} has {MAX_PER_ENV} sandboxes: delete one first")));
         }
         if let Err(e) = live.start_sandbox(&tpl, name.clone()).await {
             self.deps.runtime.remove_network(&network_name(&name)).await;
@@ -187,7 +185,7 @@ impl Apps {
         };
         let (sb, name) = self.sandbox_row(service, env, id).await?;
         if sb.expires_at <= code_sql::now_ms() {
-            return Err(Error::Conflict(format!("{id} has ended")));
+            return Err(Error::Refused(Code::Stale, format!("{id} has ended")));
         }
         let out = self.deps.runtime.exec_output(&name, command, Duration::from_secs(timeout), MAX_OUTPUT).await.map_err(|e| Error::Conflict(format!("the command didn't run: {e:#}")))?;
         Ok(json!({ "exit_code": out.code, "timed_out": out.code.is_none(), "stdout": String::from_utf8_lossy(&out.stdout), "stderr": String::from_utf8_lossy(&out.stderr), "truncated": out.truncated }))

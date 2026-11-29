@@ -971,6 +971,8 @@ impl Store {
         db.ensure_schema(SCHEMA)?;
         db.ensure_schema(crate::sinks::SCHEMA)?;
         db.ensure_schema(crate::event_subs::SCHEMA)?;
+        db.ensure_schema(crate::upstreams::SCHEMA)?;
+        crate::upstreams::migrate(&db)?;
         // Machine clients (client credentials): a confidential client's secret hash or key.
         // `add_column` checks for itself, so every database gets them, however old.
         db.add_column("oauth_clients", "confidential", "INTEGER NOT NULL DEFAULT 0")?;

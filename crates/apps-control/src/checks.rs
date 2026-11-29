@@ -61,13 +61,18 @@ pub fn passes(c: &Check, status: u16, headers: &axum::http::HeaderMap, body: &[u
 }
 
 impl Apps {
-    /// Checks and heartbeats removed while they were down: their open alerts resolve (and the
-    /// status page's incidents close), as nothing would ever ping or pass to close them.
-    /// `removed`: (the alert's kind, its subject's field, the name).
-    pub(crate) async fn resolve_removed(self: &Arc<Self>, service: &str, env: &str, removed: Vec<(&'static str, &'static str, String)>) {
-        for (alert, field, name) in removed {
+    /// Checks and heartbeats removed while they were down: their alerts resolve (and the status
+    /// page's incidents close), as nothing would ever ping or pass to close them.
+    /// `removed`: (the alert's kind, its subject's field, the name, whether it was down by its own
+    /// state as the setter took it away). Its state decides, not only the alert's row: the
+    /// notifier writes that row later, from the event, so one removed just after it went down has
+    /// no row yet (or still its last incident's, about to close), and its resolve has to be an
+    /// event behind the one that opens it. An open row alone decides too: a check's state is in
+    /// memory, and a restart or a takeover forgets it.
+    pub(crate) async fn resolve_removed(self: &Arc<Self>, service: &str, env: &str, removed: Vec<(&'static str, &'static str, String, bool)>) {
+        for (alert, field, name, down) in removed {
             let key = format!("roll:{service}/{env}/{alert}/{name}");
-            if !matches!(self.db(move |s| s.open_alert(&key)).await, Ok(Some(_))) {
+            if !down && !matches!(self.db(move |s| s.open_alert(&key)).await, Ok(Some(_))) {
                 continue;
             }
             let status = match alert {

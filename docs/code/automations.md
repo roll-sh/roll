@@ -88,7 +88,7 @@ answers it from its receipt instead of running it twice.
 | `manual` | `run` | `{by, input}` |
 | `schedule {cron, timezone}` | `tick` | `{at, scheduled}` |
 | `interval {every_s}` | `tick` | `{at, scheduled}` |
-| `webhook` | `post` | `{body, headers}` |
+| `webhook` | `post` | `{body, headers}` (signed as roll's own webhooks are, or as GitHub's, or as Jira Cloud's: "Jira") |
 | `code {events, repos}` | the webhook events | the webhook payload's `data` (a work item's `number`, `title`, `labels`, …; a check's `{change, check}`), plus `repo` and `repo_id` |
 | `agent {events}` | `thread.created`, `thread.done`, `thread.failed`, `thread.waiting`, `thread.settled`, `request.opened` | `{machine, project, thread, run?, request?}`: `thread` is the thread's brief on every event (`thread.id`, `thread.title`, `thread.status`, `thread.provider`, `thread.change`, …; only `thread.id` if the relay hasn't seen the thread), `run` the run (`run.status`, `run.error`, `run.prompt`) on `thread.done` and `thread.failed` and `{id}` on `request.opened`, `request` the request (`request.body.action`, `request.body.command`) |
 | `integration {source, events, config}` | the integration's | the integration's |
@@ -324,3 +324,49 @@ against a mock of Linear's GraphQL and OAuth endpoints (docs/code/test-coverage.
   change. The owner edits its target (a machine, a sandbox), provider and prompt like any automation.
   Follow-up comments outside the session steer the thread with the "Steer from Linear comments"
   template (`agent.message` to `event.data.thread`).
+- **Preview notes** (`notes.rs`, docs/previews.md "Feedback on the preview page"; no automation
+  needed). A team's note on a preview of a repo a Linear team's issues are in (the connection's
+  team → repo setting names it) is made an issue in that team by roll, as the owner's connection,
+  and is the note's work item (`source: "linear#<the issue's id>"`); roll keeps the issue by
+  Linear's own id (`note_issues`). The create's id is made from the note's words, so asking again
+  makes one issue. An `Issue` delivery (checked like every delivery) about a kept issue in a
+  `completed` or `canceled` state finishes that work item (done, or closed) in the delivery's own
+  write, and its `work` event follows the commit: that is what resolves the note, by roll, once
+  (`Code::works_closed_by_team` answers "Linear issue ENG-12"). An issue roll didn't make for a
+  note moves nothing, whatever its title or identifier. Back in an open state, the work item
+  Linear finished is open again; the note stays resolved. roll doesn't move the Linear issue when
+  the work item is finished in roll.
+
+## Jira
+
+roll holds no Jira connection: an owner's API token is an automation secret, and Jira's webhooks
+are checked with an automation's inbound secret. Two step kinds (`trackers/jira.rs`, integration
+`jira`) carry a preview note there and back (docs/previews.md, "Feedback on the preview page"):
+
+- **`jira.track`** `{issue, note?}` keeps the Jira issue made from a preview note: `issue` is what
+  Jira's REST API answered the create with (`{id, key, self}`, the `webhook` step's `body`), `note`
+  the note's review (default: the event's). It keeps the issue's id and its site (the host of
+  `self`, https only) in `note_issues`, once, and says "Sent to Jira as PROJ-7" as the note's
+  reply, through the API as the automation. Only a note of the team's on a change of one of the
+  owner's repos: not a reply, a dismissed note or someone's outside the team. Output: `key`,
+  `url`, `note`, `kept`.
+- **`jira.note_done`** (no settings) runs on a delivery of Jira's webhook to its automation's
+  `webhook` trigger. It reads the delivery as Jira sent it, never a template: `webhookEvent`
+  `jira:issue_updated` or `jira:issue_created`, the issue's `id` and site, and
+  `issue.fields.status.statusCategory.key`. When that is `done` and the issue is one kept for a
+  note of this owner, it marks it done, and roll previews resolves the note as roll, once
+  (`Code::notes_closed_by_tracker`, told back with `note_closed_told`). Anything else is a step
+  that did nothing (`done: false`, `why`). A run that didn't start from the automation's own
+  webhook (by hand, a retry of one, any other trigger) fails: it would be resolving a note from
+  what someone typed. Output: `done`, `key`, `why`.
+
+**Jira's webhook** is one its admin adds (Settings, System, WebHooks; issue updated, for example
+with the JQL `labels = preview-feedback`) to the automation's webhook URL, with the automation's
+inbound secret as the webhook's secret. Jira Cloud then signs each delivery with
+`X-Hub-Signature: sha256=<hex HMAC-SHA256 of the body>` (WebSub's header; checked against
+Atlassian's documented vector) and names it with `X-Atlassian-Webhook-Identifier`, the same on its
+retries: the inbox key is `webhook:<automation>:jira:<identifier>`, recorded before the 202, so a
+retry runs nothing twice. Jira sends no timestamp header; a replay of a "done" delivery can only
+say again what was true, and a note is never un-resolved. Jira Data Center's webhooks aren't
+signed, and a Jira automation rule's web request can only carry a static header: neither is
+accepted. Asana's webhooks need a handshake roll doesn't answer, so Asana stays one-way.

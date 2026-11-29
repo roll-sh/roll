@@ -55,8 +55,9 @@ pub fn checksum_ok(s: &str) -> bool {
 }
 
 /// Products whose writes people and other agents read, and `published`: what a tool puts on a public
-/// page (roll-mcp's `Tool::published`, a status page's incidents), read by anyone.
-const READ_BY_OTHERS: &[&str] = &["code", "previews", "workspace", "agents", "published"];
+/// page (roll-mcp's `Tool::published`, a status page's incidents), read by anyone. `mcp`: what a
+/// call sends an upstream MCP server (roll's gateway) leaves roll altogether.
+const READ_BY_OTHERS: &[&str] = &["code", "previews", "workspace", "agents", "published", "mcp"];
 
 /// What a call's arguments would leak: the kind of credential, and where (`arguments.body`).
 #[derive(Debug, PartialEq, Eq)]

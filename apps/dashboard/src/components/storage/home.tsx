@@ -71,7 +71,7 @@ export function StorageHome() {
 
   return (
     <AppShell
-      crumb="storage"
+      crumb="Storage"
       actions={
         <button
           onClick={() => {
@@ -102,7 +102,7 @@ export function StorageHome() {
         </div>
       </div>
 
-      {offline ? (
+      {offline && !buckets ? (
         <Offline />
       ) : !info && denied ? (
         <ErrorNote error={denied} />

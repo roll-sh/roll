@@ -26,7 +26,7 @@ export function SearchClusters() {
 
   return (
     <AppShell
-      crumb="search"
+      crumb="Search"
       actions={
         <button onClick={() => setCreating((c) => !c)} disabled={offline || !info} className={primary}>
           <Plus className="size-3.5" /> New cluster
@@ -73,7 +73,7 @@ export function SearchClusters() {
         />
       )}
 
-      {offline ? (
+      {offline && clusters === null ? (
         <Offline />
       ) : clusters === null || info === null ? (
         <Connecting shape="list" />

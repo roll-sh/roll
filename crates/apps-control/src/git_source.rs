@@ -28,7 +28,7 @@ impl crate::Apps {
             let remote = self.git_remote(&svc.id, url).await;
             let sid = svc.id.clone();
             let Ok((envs, pending)) = self.db(move |s| Ok((s.environments(&sid)?, s.pending_deployments(&sid)?))).await else { continue };
-            for env in envs.into_iter().filter(|e| !e.ephemeral && !e.paused && !matches!(crate::deploy::hold_of(&svc, e), crate::deploy::Held::Skip(_))) {
+            for env in envs.into_iter().filter(|e| !e.ephemeral && !e.paused && !matches!(crate::deploy::hold_of(&svc, e), crate::deploy::Held::Skip(..))) {
                 let hold = crate::deploy::hold_of(&svc, &env);
                 // One whose first deploy failed is followed too: the fix pushed next deploys.
                 let Some(branch) = env.branch.clone() else { continue };

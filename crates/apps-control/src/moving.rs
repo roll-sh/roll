@@ -24,7 +24,7 @@
 
 use crate::model::LinkKind;
 use crate::store::{Accept, Offered, ServiceRow, Transfer};
-use crate::{Apps, Error, Result};
+use crate::{Apps, Code, Error, Result};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -102,7 +102,7 @@ impl Apps {
     async fn tokens_naming(self: &Arc<Self>, service: &str) -> Result<Vec<String>> {
         let Some(g) = self.service_grants.get().cloned() else { return Ok(Vec::new()) };
         let sid = service.to_string();
-        tokio::task::spawn_blocking(move || g.naming(&sid)).await.map_err(|e| Error::Internal(e.to_string()))?.map_err(|e| Error::Internal(format!("reading the tokens that name it: {e}")))
+        tokio::task::spawn_blocking(move || g.naming(&sid)).await.map_err(|e| Error::Internal(e.to_string()))?.map_err(|e| Error::Internal(format!("reading the tokens that name it: {}", crate::outward(&e))))
     }
 
     /// The service's project and `target`, as the workspace has them.
@@ -111,7 +111,7 @@ impl Apps {
         match (ws.get(roll_workspace::Scope::All, &svc.project), ws.get(roll_workspace::Scope::All, target)) {
             (Ok(f), Ok(t)) => Ok((ws, f, t)),
             (_, Err(roll_workspace::Error::NotFound(_))) => Err(Error::NotFound(format!("no project {target}"))),
-            (Err(e), _) | (_, Err(e)) => Err(Error::Internal(e.to_string())),
+            (Err(e), _) | (_, Err(e)) => Err(crate::workspace_failed(e)),
         }
     }
 
@@ -199,7 +199,7 @@ impl Apps {
         let holds = self.move_blockers(&svc, Some(&target), false).await?;
         let blockers: Vec<String> = holds.own.into_iter().chain(holds.there).collect();
         if !blockers.is_empty() {
-            return Err(Error::Conflict(format!("{} can't move while it has {}: remove them, move it, then set them up in {}", svc.name, blockers.join("; "), to.name)));
+            return Err(Error::Refused(Code::MoveBlocked, format!("{} can't move while it has {}: remove them, move it, then set them up in {}", svc.name, blockers.join("; "), to.name)));
         }
         // Its environments' secrets are its project's: after the move they're the target's.
         // Named first, and moved only when the caller says so.
@@ -207,7 +207,7 @@ impl Apps {
         let envs = self.db(move |s| s.environments(&sid)).await?;
         let secrets = self.project_secrets(&svc, &envs).await;
         if !secrets.is_empty() && body["secrets"] != "switch" {
-            return Err(Error::Conflict(format!(
+            return Err(Error::Refused(Code::SecretsSwitch, format!(
                 "its environments get {}'s secrets {}: after the move they get {}'s of those names, or none (move with {{\"secrets\": \"switch\"}} to go ahead)",
                 from.name,
                 secrets.into_iter().collect::<Vec<_>>().join(", "),
@@ -242,7 +242,7 @@ impl Apps {
             blockers.push(format!("tokens that name it by its id, which would still reach it there ({}): revoke them, or narrow them to this project", tokens.join(", ")));
         }
         if !blockers.is_empty() {
-            return Err(Error::Conflict(format!("{} can't be offered while it has {}: remove them first", svc.name, blockers.join("; "))));
+            return Err(Error::Refused(Code::MoveBlocked, format!("{} can't be offered while it has {}: remove them first", svc.name, blockers.join("; "))));
         }
         let now = self.db(|s| s.now()).await?;
         let t = Transfer {
@@ -322,15 +322,15 @@ impl Apps {
             return Ok(self.db(move |s| s.transfer_result(&id)).await?.unwrap_or_else(|| json!({ "id": t.service, "project": t.to_project, "transfer": t.id })));
         }
         if t.state != "pending" {
-            return Err(Error::Conflict(format!("that transfer is {}", t.state)));
+            return Err(Error::Refused(Code::Stale, format!("that transfer is {}", t.state)));
         }
         let sid = t.service.clone();
         let svc = match self.db(move |s| s.service(&sid)).await {
-            Err(Error::NotFound(_)) => return Err(Error::Conflict(format!("{} was deleted since it was offered", t.service_name))),
+            Err(Error::NotFound(_)) => return Err(Error::Refused(Code::Stale, format!("{} was deleted since it was offered", t.service_name))),
             r => r?,
         };
         if svc.project != t.from_project {
-            return Err(Error::Conflict(format!("{} moved since it was offered", svc.name)));
+            return Err(Error::Refused(Code::Stale, format!("{} moved since it was offered", svc.name)));
         }
         let (_, from, to) = self.both_projects(&svc, &t.to_project)?;
         if from.owner == to.owner {
@@ -348,7 +348,7 @@ impl Apps {
             blockers.push(format!("{} that name it by its id, which would still reach it here (whoever made them revokes or narrows them)", plural(tokens, "token")));
         }
         if !blockers.is_empty() {
-            return Err(Error::Conflict(format!("{} can't move while it has {}", svc.name, blockers.join("; "))));
+            return Err(Error::Refused(Code::MoveBlocked, format!("{} can't move while it has {}", svc.name, blockers.join("; "))));
         }
         let sid = svc.id.clone();
         let envs = self.db(move |s| s.environments(&sid)).await?;
@@ -393,7 +393,7 @@ impl Apps {
         if !t.revoked {
             if let Some(g) = self.service_grants.get().cloned() {
                 let (sid, why) = (t.service.clone(), format!("named service {} by its id as it went to another owner ({})", t.service, t.id));
-                let n = tokio::task::spawn_blocking(move || g.revoke_naming(&sid, &why)).await.map_err(|e| Error::Internal(e.to_string()))?.map_err(|e| Error::Internal(format!("revoking the tokens that name it: {e}")))?;
+                let n = tokio::task::spawn_blocking(move || g.revoke_naming(&sid, &why)).await.map_err(|e| Error::Internal(e.to_string()))?.map_err(|e| Error::Internal(format!("revoking the tokens that name it: {}", crate::outward(&e))))?;
                 if n > 0 {
                     tracing::warn!(service, transfer = %t.id, revoked = n, "apps: tokens naming a transferred service by its id were made as it was accepted: revoked");
                 }
@@ -409,7 +409,7 @@ impl Apps {
             tokio::task::spawn_blocking(move || Self::move_card(&ws, &sid, &from, &to, true))
                 .await
                 .map_err(|e| Error::Internal(e.to_string()))?
-                .map_err(|e| Error::Internal(format!("moving its canvas card: {e}")))?;
+                .map_err(crate::workspace_failed)?;
         }
         // What this node remembered of it: hostnames, settings, the old project's status page.
         self.hosts_changed();

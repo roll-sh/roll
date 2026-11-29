@@ -161,7 +161,7 @@ export function Streams() {
 
   return (
     <AppShell
-      crumb="streams"
+      crumb="Streams"
       actions={
         <button onClick={() => setCreating((c) => !c)} disabled={offline} className={primary}>
           <Plus className="size-3.5" /> New stream
@@ -204,7 +204,7 @@ export function Streams() {
 
       {secret && <SecretOnce connect={secret} onDone={() => setSecret(null)} />}
 
-      {offline ? (
+      {offline && list === null ? (
         <Offline />
       ) : list === null ? (
         <Connecting shape="list" />
@@ -464,7 +464,7 @@ function Topics({
         }}
       >
         <input value={name} onChange={(e) => setName(e.target.value)} placeholder="new-topic" className={`${input} min-w-0 flex-1 font-mono text-[12px]`} />
-        <select value={partitions} onChange={(e) => setPartitions(Number(e.target.value))} className={`${input} text-[12px]`}>
+        <select aria-label="Partitions" value={partitions} onChange={(e) => setPartitions(Number(e.target.value))} className={`${input} text-[12px]`}>
           {[1, 3, 6, 12, 24, 48].map((n) => (
             <option key={n} value={n}>
               {n} partition{n === 1 ? "" : "s"}

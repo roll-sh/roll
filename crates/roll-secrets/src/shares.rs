@@ -131,11 +131,11 @@ impl Secrets {
             }
             c.execute(
                 "INSERT INTO shares (id, project_id, note, ciphertext, views_left, created_by, created_at, expires_at, opened_at, env_id, path, key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
-                params![id, project, n.note, raw, views, caller.principal, now, now + ttl * 60_000, env_id, from.as_ref().map(|f| f.path.clone()), from.as_ref().map(|f| f.key.clone())],
+                params![id, project, n.note, raw, views, caller.did(), now, now + ttl * 60_000, env_id, from.as_ref().map(|f| f.path.clone()), from.as_ref().map(|f| f.key.clone())],
             )?;
             audit::record(c, self.keys()?, project, caller, "share.create", None, None, &[], &format!("shared a value ({views} open{}, {ttl} min): {}", if views == 1 { "" } else { "s" }, n.note), now)?;
             let link = self.web_url.as_ref().map(|w| format!("{}/share/{id}", w.trim_end_matches('/')));
-            Ok(Share { id: id.clone(), note: n.note.clone(), views_left: views, created_by: caller.principal.clone(), created_at: now, expires_at: now + ttl * 60_000, opened_at: None, open: true, link, from: from.clone() })
+            Ok(Share { id: id.clone(), note: n.note.clone(), views_left: views, created_by: caller.did().to_string(), created_at: now, expires_at: now + ttl * 60_000, opened_at: None, open: true, link, from: from.clone() })
         })
     }
 
@@ -180,7 +180,7 @@ impl Secrets {
         self.db.write(|c| {
             let by: Option<String> = c.query_row("SELECT created_by FROM shares WHERE id = ? AND project_id = ?", [id, project], |r| r.get(0)).optional()?;
             let by = by.ok_or_else(|| Error::NotFound(format!("no share {id}")))?;
-            if by != caller.principal && !admin {
+            if by != caller.did() && !admin {
                 return Err(Error::Forbidden("only whoever made a share, or an admin, revokes it".into()));
             }
             c.execute("UPDATE shares SET ciphertext = NULL, views_left = 0 WHERE id = ? AND project_id = ?", [id, project])?;

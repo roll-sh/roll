@@ -370,7 +370,22 @@ pub(crate) fn verify(secret: &str, headers: &axum::http::HeaderMap, body: &[u8],
         }
         return Ok(format!("gh:{delivery}"));
     }
-    Err("unsigned: send X-Roll-Signature-256 and X-Roll-Timestamp (or GitHub's X-Hub-Signature-256)".into())
+    // Jira Cloud's admin webhooks with a secret (WebSub's header, `method=signature` over the
+    // body); `X-Atlassian-Webhook-Identifier` is the same on its retries.
+    if let Some(sig) = h("x-hub-signature") {
+        let delivery = h("x-atlassian-webhook-identifier").filter(|d| !d.is_empty() && d.len() <= 128).ok_or("X-Atlassian-Webhook-Identifier is missing")?;
+        if !sig.starts_with("sha256=") {
+            return Err("X-Hub-Signature isn't sha256".into());
+        }
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).map_err(|e| e.to_string())?;
+        mac.update(body);
+        let want = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+        if !eq(sig, &want) {
+            return Err("the signature doesn't match".into());
+        }
+        return Ok(format!("jira:{delivery}"));
+    }
+    Err("unsigned: send X-Roll-Signature-256 and X-Roll-Timestamp (or GitHub's X-Hub-Signature-256, or Jira's X-Hub-Signature)".into())
 }
 
 #[cfg(test)]
@@ -403,6 +418,12 @@ mod tests {
         let gh = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
         let ghh = hm(&[("x-hub-signature-256", gh), ("x-github-delivery", "g1".into())]);
         assert_eq!(verify("rlh_s", &ghh, body, 0), Ok("gh:g1".into()));
+        // Jira's (Atlassian's documented vector), keyed by its delivery's identifier.
+        let jira = |sig: &str| hm(&[("x-hub-signature", sig.into()), ("x-atlassian-webhook-identifier", "j1".into())]);
+        let vector = "sha256=a4771c39fbe90f317c7824e83ddef3caae9cb3d976c214ace1f2937e133263c9";
+        assert_eq!(verify("It's a Secret to Everybody", &jira(vector), b"Hello World!", 0), Ok("jira:j1".into()));
+        assert!(verify("another secret", &jira(vector), b"Hello World!", 0).is_err());
+        assert!(verify("It's a Secret to Everybody", &hm(&[("x-hub-signature", vector.into())]), b"Hello World!", 0).is_err(), "no identifier");
         assert!(verify("rlh_s", &HeaderMap::new(), body, 0).is_err());
     }
 

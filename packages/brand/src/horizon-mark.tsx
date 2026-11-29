@@ -17,6 +17,7 @@ export interface HorizonMarkProps {
   accent?: string;
   className?: string;
   style?: CSSProperties;
+  /** What a screen reader hears ("roll"); empty for a mark beside words that already say it. */
   label?: string;
 }
 
@@ -221,8 +222,8 @@ export function HorizonMark({
   return (
     <canvas
       ref={canvasRef}
-      role="img"
-      aria-label={label}
+      // An empty label is a mark beside words that already say "roll": hidden, not an unnamed image.
+      {...(label ? { role: "img", "aria-label": label } : { "aria-hidden": true })}
       data-state={state}
       className={className}
       style={{ width: size, height: size, display: "block", ...(drawn ? null : STATIC), ...style }}

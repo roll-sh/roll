@@ -757,6 +757,14 @@ impl Caller {
         self.maker.as_deref().unwrap_or(&self.principal)
     }
 
+    /// Who to record as having done something that acts later as them (a folder shared with
+    /// another project, a share, a secret request, a gateway): an admin's session as its person,
+    /// since the operator account would pass every later check forever; anyone else as
+    /// themselves, so what a person's token does ends with the token.
+    pub fn did(&self) -> &str {
+        if self.principal == "operator" { self.made_by() } else { &self.principal }
+    }
+
     /// Whether the caller can own personal overrides (people, not tokens or services).
     pub fn personal(&self) -> bool {
         !self.principal.starts_with("token:") && !self.principal.contains(':')

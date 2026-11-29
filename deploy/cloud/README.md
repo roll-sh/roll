@@ -17,6 +17,19 @@
   rolled back (f2da3472e, 2026-11-29 02:17, issue #1362). `task-failures` also counts a
   placement that lost its CPU during such a rebalance (`TaskFailedToStart: RESOURCE:CPU`), which
   isn't a crash. The template fixes both (#1337, #1366). They take effect with the stack update.
+  Until then a deploy waits for those instances to go (#1369), up to 50 minutes. After most
+  rolls ECS also rebalances zones, and on 2026-11-29 an instance it launched stayed without a
+  node from 10:24 to past 11:10. That outlasted the wait and failed 1ecb3cfcb (#1409); the next
+  merge deploys.
+  The canary's own new instance also has no node for about 3 minutes before the canary starts,
+  enough to trip the old alarm in the bake (668f96b07 and b62317055, #1430). So before the bake
+  the canary now settles (#1433): no instance without a node and tcp-resets quiet, any other alarm
+  still failing it. The roll's spare instances can still trip ECS's own alarm check until the stack
+  update.
+- **Open tabs survive deploys** (#1385): each image carries the last 10 builds' dashboard assets,
+  a miss under `/assets/` is a 404 nothing caches (`no-store`, Cloudflare `BYPASS`), and a tab
+  whose chunk still fails to load reloads once. During a roll a node of the older build doesn't
+  have the newer build's chunks yet: such a miss reloads the tab.
 - **The one thing the user owes: the stack update.** Run it with AWS credentials for the stack
   (deploy/cloud/README.md, "Stack updates"), passing `SystemDbConnections=7`. It also turns on
   search (`ROLL_PRODUCTS`) and lets the deploy role read the nodes' logs (`diagnose` prints a
@@ -302,6 +315,8 @@ running tag's `fetch-<tag>`; deploys don't touch them.
 | `roll-cloud-lease-takeovers` | a node took over leases their holder never released (it died or lost DynamoDB), in the last 5 minutes | yes |
 | `roll-cloud-preview-converge-failures` | over half of roll previews' converges failed, with at least 10 in each of three 5-minute periods (one project's broken `roll.toml` fails only its own) | no |
 | `roll-cloud-preview-screenshot-failures` | over half of roll previews' screenshots failed, with at least 4 in each of three 5-minute periods | no |
+| `roll-cloud-dashboard-errors` | browsers reported more than `DashboardErrorsPer5Min` broken dashboard pages in each of two 5-minute periods (the dashboard server's `dashboard_client_error` lines) | no |
+| `roll-cloud-dashboard-stale-chunks` | more than `DashboardStaleErrorsPer5Min` reports in 5 minutes of a replaced build's chunk failing after the tab's reload (`stale`): look at the assets path (apps/dashboard/assets.mjs) | no |
 
 The bake watches every alarm in the `DeployAlarms` output; ECS rolls a deploy back on all but
 `healthy-nodes`. The request and lease metrics come from rolld's JSON logs as Embedded Metric

@@ -2711,7 +2711,8 @@ async fn a_project_over_its_spend_limit_is_paused_until_the_limit_is_raised() {
     let (_, s) = call(&w.api, "GET", &format!("/v1/apps/services/{id}"), None).await;
     assert!(s["environments"][0]["attention"].as_array().is_some_and(|a| a.contains(&json!("capped"))), "{s}");
     assert_eq!(visit(&w, &host, "/").await.0, StatusCode::PAYMENT_REQUIRED);
-    assert_eq!(call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/deploys"), Some(json!({}))).await.0, StatusCode::CONFLICT);
+    let (st, refused) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/deploys"), Some(json!({}))).await;
+    assert!(st == StatusCode::CONFLICT && refused["code"] == "spend_limit", "{st} {refused}");
     // Raised: it answers again.
     call(&w.api, "PUT", &limits, Some(json!({"hard_usd": 50}))).await;
     get_until(&w.api, &limits, |l| l["capped"] == false).await;
@@ -3382,7 +3383,7 @@ async fn a_deploy_freeze_holds_deploys_but_never_a_rollback() {
     let (_, env) = call(&w.api, "PUT", &base, Some(json!({"freeze": {"reason": "the launch"}}))).await;
     assert_eq!((env["frozen"].as_bool(), env["freeze"]["reason"].as_str()), (Some(true), Some("the launch")), "{env}");
     let (st, r) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({"image": "nginx:1.28"}))).await;
-    assert!(st == StatusCode::CONFLICT && r.to_string().contains("deploys are frozen: the launch"), "{st} {r}");
+    assert!(st == StatusCode::CONFLICT && r["code"] == "frozen" && r.to_string().contains("deploys are frozen: the launch"), "{st} {r}");
     assert_eq!(call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await.0, StatusCode::CONFLICT);
     // A hook (automation): built beside the live one, not put live.
     let (_, h) = call(&w.api, "POST", &format!("{base}/hook"), None).await;
@@ -3612,7 +3613,7 @@ async fn a_held_domain_is_claimed_by_proving_its_dns() {
     let domains = |id: &str| format!("/v1/apps/services/{id}/environments/production/domains");
     assert_eq!(call(&w.api, "POST", &domains(&a), Some(json!({"hostname": "shop.acme.dev"}))).await.0, StatusCode::CREATED);
     let (st, v) = call(&w.api, "POST", &domains(&b), Some(json!({"hostname": "shop.acme.dev"}))).await;
-    assert!(st == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains("/claim"), "{v}");
+    assert!(st == StatusCode::CONFLICT && v["code"] == "domain_held" && v["error"].as_str().unwrap().contains("/claim"), "{v}");
     let claim = format!("{}/shop.acme.dev/claim", domains(&b));
     let (st, c) = call(&w.api, "POST", &claim, None).await;
     assert_eq!((st, c["claimed"].as_bool(), c["txt"]["name"].as_str()), (StatusCode::OK, Some(false), Some("_roll-challenge.shop.acme.dev")), "{c}");
@@ -5124,22 +5125,26 @@ async fn heartbeats_ping_and_go_missed() {
     assert_eq!(kinds, ["heartbeat.missed", "alert.resolved"], "missed once, then resolved: {ev}");
     // Missed again and removed while it is: its alert resolves (nothing would ping it now).
     w.apps.cron_pass(code_sql::now_ms() + 7_400_000).await;
+    let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
+    let missed: Vec<i64> = ev["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "heartbeat.missed" && e["data"]["heartbeat"] == "backup").map(|e| e["seq"].as_i64().unwrap()).collect();
+    assert_eq!(missed.len(), 2, "missed again: {ev}");
     let alerts = format!("/v1/apps/projects/{}/alerts", w.project);
     let open = || async { call(&w.api, "GET", &alerts, None).await.1.as_array().unwrap().len() };
-    for _ in 0..400 {
-        if open().await == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(open().await, 1, "the miss opened an alert");
+    // Removed at once, before the notifier has written the miss's alert: the removal still
+    // resolves it (decided from the heartbeat's missed state, not from alert rows).
     assert_eq!(call(&w.api, "PUT", &base, Some(json!({"heartbeats": []}))).await.0, StatusCode::OK);
+    let all = format!("{alerts}?state=all");
+    let mut alert = Value::Null;
     for _ in 0..400 {
-        if open().await == 0 {
+        alert = call(&w.api, "GET", &all, None).await.1.as_array().unwrap().iter().find(|a| a["seq"] == missed[1]).cloned().unwrap_or(Value::Null);
+        if alert["closed_at"].is_i64() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(alert["closed_at"].is_i64(), "the second miss's alert opened and the removal closed it: {alert}");
+    let ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
+    assert!(ev["events"].as_array().unwrap().iter().any(|e| e["kind"] == "alert.resolved" && e["data"]["removed"] == true && e["data"]["heartbeat"] == "backup"), "{ev}");
     assert_eq!(open().await, 0, "the removed heartbeat's alert closed");
 }
 
@@ -5397,6 +5402,17 @@ async fn on_call_targets_open_and_close_incidents() {
     }
     assert_eq!(kinds(&list), ["deploy.failed"], "{list}");
     assert_eq!(call(&w.api, "POST", &format!("{alerts}/{memory}/ack"), None).await.0, StatusCode::CONFLICT, "closed");
+    // What closed is the project's history: read back newest first, a page at a time, with when
+    // it closed and who had acknowledged it; never among the open ones.
+    let ids = |v: &Value| v.as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let (st, closed) = call(&w.api, "GET", &format!("{alerts}?state=closed&limit=1"), None).await;
+    assert_eq!((st, ids(&closed)), (StatusCode::OK, vec![failed.clone()]), "the first failed deploy, closed by the one that went live: {closed}");
+    assert!(closed[0]["closed_at"].as_i64().unwrap() >= closed[0]["opened_at"].as_i64().unwrap() && closed[0]["acked"]["by"].is_string(), "{closed}");
+    let (_, older) = call(&w.api, "GET", &format!("{alerts}?state=closed&limit=1&before={}", closed[0]["seq"]), None).await;
+    assert_eq!(ids(&older), std::slice::from_ref(&memory), "the page before it: {older}");
+    let (_, all) = call(&w.api, "GET", &format!("{alerts}?state=all&limit=3"), None).await;
+    assert_eq!(ids(&all), [early.clone(), failed.clone(), memory.clone()], "open and closed together: {all}");
+    assert_eq!(call(&w.api, "GET", &format!("{alerts}?state=shut"), None).await.0, StatusCode::BAD_REQUEST);
     // Where it escalates gets the alert first-hand too: the escalation is still sent.
     assert_eq!(call(&w.api, "PATCH", &format!("{base}/{esc_id}"), Some(json!({"events": ["check.down", "alert.memory"]}))).await.0, StatusCode::OK);
     event("alert.memory", json!({"value": 99, "limit_mb": 512, "threshold": 90})).await;
@@ -5703,6 +5719,9 @@ async fn a_gradual_rollout_shares_requests_and_rolls_back_a_deployment_that_erro
         let (api, base) = (w.api.clone(), base.clone());
         async move { call(&api, "POST", &format!("{base}/deploys/{dep}/rollout"), Some(json!({ "action": action }))).await.0 }
     };
+    // An answer to another step than the one it's held at (a card in chat left from before)
+    // moves nothing.
+    assert_eq!(call(&w.api, "POST", &format!("{base}/deploys/{d4}/rollout"), Some(json!({ "action": "abort", "share": 10 }))).await.0, StatusCode::CONFLICT, "held at 50, not 10");
     assert_eq!(act(d4.clone(), "advance").await, StatusCode::ACCEPTED);
     assert_eq!(settled(&w, &id, "production", &d4).await["status"], "active");
     assert_eq!(act(d4.clone(), "advance").await, StatusCode::CONFLICT, "not waiting any more");
@@ -6150,9 +6169,15 @@ async fn a_rollback_restores_its_deployments_variables() {
         async move { call(&api, "GET", &format!("{base}/variables/values"), None).await.1 }
     };
     // "Roll back" with no deployment: the one before; then nothing before d1, never forward to d2.
-    let (st, r) = call(&w.api, "POST", &format!("{base}/rollback"), None).await;
+    // Asked from what was seen live (`from`: a crash loop's card in chat), it walks back once:
+    // not from a deployment that isn't live, and not again while the rollback is on its way or
+    // after it went live.
+    assert_eq!(call(&w.api, "POST", &format!("{base}/rollback"), Some(json!({"from": d1["id"]}))).await.0, StatusCode::CONFLICT, "d1 isn't what's live");
+    let (st, r) = call(&w.api, "POST", &format!("{base}/rollback"), Some(json!({"from": d2["id"]}))).await;
     assert_eq!((st, &r["rollback_of"]), (StatusCode::ACCEPTED, &d1["id"]), "{r}");
+    assert_eq!(call(&w.api, "POST", &format!("{base}/rollback"), Some(json!({"from": d2["id"]}))).await.0, StatusCode::CONFLICT, "asked twice, once");
     assert_eq!(settled(&w, &id, "production", r["id"].as_str().unwrap()).await["status"], "active");
+    assert_eq!(call(&w.api, "POST", &format!("{base}/rollback"), Some(json!({"from": d2["id"]}))).await.0, StatusCode::CONFLICT, "d2 isn't live any more");
     assert_eq!(call(&w.api, "POST", &format!("{base}/rollback"), None).await.0, StatusCode::CONFLICT);
     // The volume is the service's as it is now: rolled back past its addition, still mounted.
     let row = w.apps.store.deployment(r["id"].as_str().unwrap()).unwrap();
@@ -6905,6 +6930,194 @@ async fn a_deploy_waits_for_another_persons_approval() {
     assert_eq!(call(&w.api, "GET", &env, None).await.1["active"]["id"], json!(live));
 }
 
+/// Answering from Slack or Discord: a project's `chat` target posts a waiting deployment as a card
+/// with Approve, and a press (verified, and named a person, by roll code's chat ops) is the
+/// approve route called through the gate as that person: the author's is refused as their own,
+/// someone the gate doesn't let call roll apps (or whose company requires a sign-in a press isn't)
+/// changes nothing, and another person's puts it live. A card answers once, for what it showed:
+/// two presses at once make one deployment, and a build's card found after a newer one went live
+/// puts nothing back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_press_in_chat_approves_a_waiting_deploy_as_the_person() {
+    use apps_control::integrations::{ChatBinder, ChatCard, ChatError, ChatInstall, ChatOps, ChatPress};
+    #[derive(Default)]
+    struct FakeChat {
+        posted: Mutex<Vec<(String, String, ChatCard)>>,
+        edited: Mutex<Vec<(String, ChatCard)>>,
+    }
+    #[async_trait]
+    impl ChatOps for FakeChat {
+        async fn install(&self, install: &str, by: &ChatBinder) -> anyhow::Result<Option<ChatInstall>> {
+            Ok((install == "chi_1" && *by == ChatBinder::Operator).then(|| ChatInstall { platform: "slack".into(), team: "Acme".into() }))
+        }
+        async fn post(&self, install: &str, channel: &str, card: &ChatCard) -> Result<String, ChatError> {
+            let mut posted = self.posted.lock();
+            posted.push((install.into(), channel.into(), card.clone()));
+            Ok(format!("msg-{}", posted.len()))
+        }
+        async fn update(&self, _install: &str, _channel: &str, message: &str, card: &ChatCard) -> Result<(), ChatError> {
+            self.edited.lock().push((message.into(), card.clone()));
+            Ok(())
+        }
+    }
+    // The people roll's accounts know: admins (who may use roll apps), someone who may not, and
+    // nobody else.
+    struct People;
+    impl roll_auth::Sessions for People {
+        fn cookie(&self) -> &str {
+            "roll_session"
+        }
+        fn resolve<'a>(&'a self, _: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Session>, String>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
+            let p = |admin| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin, code_owner: None, session: String::new() };
+            Box::pin(async move {
+                Ok(match user {
+                    "usr_ada" | "usr_grace" | "usr_keyed" => Some(p(true)),
+                    "usr_mallory" => Some(p(false)),
+                    _ => None,
+                })
+            })
+        }
+        // Keyed's company requires signing in with a passkey.
+        fn acting_lacks<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Missing>, String>> {
+            Box::pin(async move { Ok((user == "usr_keyed").then_some(roll_auth::Missing::Passkey)) })
+        }
+    }
+    let w = world().await;
+    let chat = Arc::new(FakeChat::default());
+    w.apps.set_chat(chat.clone());
+    // The API behind a gate, as rolld's is: the operator's token, or a person it looks up.
+    let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new("an-operator-token-of-32-characters").unwrap()), Vec::new(), Arc::new(People), roll_auth::Origins::List(Vec::new()), "http://127.0.0.1:1");
+    w.apps.set_gated(w.api.clone().layer(axum::middleware::from_fn_with_state(gate, roll_auth::check)));
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let with = |method: &'static str, path: String, body: Value, ext: Option<roll_auth::SignedIn>| {
+        let mut req = Request::builder().method(method).uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+        match ext {
+            Some(person) => drop(req.extensions_mut().insert(person)),
+            None => drop(req.extensions_mut().insert(roll_auth::Operator)),
+        }
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(req).await.unwrap();
+            let st = resp.status();
+            (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"approvals": 1}))).await.0, StatusCode::OK);
+    // The target is made only by its own route, for an install whoever asks administers.
+    let targets = format!("/v1/apps/projects/{}/notifications", w.project);
+    assert_eq!(call(&w.api, "POST", &targets, Some(json!({"kind": "chat", "url": "https://hooks.slack.com/x"}))).await.0, StatusCode::BAD_REQUEST);
+    let bind = format!("/v1/apps/projects/{}/chat", w.project);
+    assert_eq!(with("POST", bind.clone(), json!({"install": "chi_other", "channel": "C1"}), None).await.0, StatusCode::BAD_REQUEST, "an install that isn't theirs");
+    let (st, t) = with("POST", bind, json!({"install": "chi_1", "channel": "C1"}), None).await;
+    assert_eq!((st, t["kind"].as_str(), t["host"].as_str()), (StatusCode::CREATED, Some("chat"), Some("slack: Acme")), "{t}");
+    // Ada deploys: it waits at ready, and the channel gets its card with Approve.
+    let ada = roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() };
+    let (st, d) = with("POST", format!("{env}/deploys"), json!({}), Some(ada)).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+    let dep = d["id"].as_str().unwrap().to_string();
+    assert_eq!(settled(&w, &id, "production", &dep).await["status"], "ready");
+    let mut card = None;
+    for _ in 0..500 {
+        card = chat.posted.lock().iter().enumerate().find(|(_, (_, _, c))| c.title.contains("waiting to go live")).map(|(i, c)| (format!("msg-{}", i + 1), c.clone()));
+        if card.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (posted_as, (install, channel, card)) = card.expect("the waiting deployment's card");
+    assert_eq!((install.as_str(), channel.as_str()), ("chi_1", "C1"));
+    assert_eq!(card.buttons.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), ["Approve"], "{card:?}");
+    let value = card.buttons[0].value.clone();
+    let press_on = |value: &str, person: &str, install: &str| {
+        let (apps, p) = (w.apps.clone(), ChatPress { value: value.into(), person: person.into(), install: install.into(), platform: "slack".into(), user: format!("U-{person}"), mention: format!("<@{person}>") });
+        async move { apps.chat_press(p).await.expect("not worth another try") }
+    };
+    let press = |person: &str, install: &str| press_on(&value, person, install);
+    let live = || async { call(&w.api, "GET", &env, None).await.1["active"]["id"].clone() };
+    let before = live().await;
+    // Its author's press is their own approval; someone who may not use roll apps signed in may
+    // not from chat; someone who can't sign in any more is nobody; another install's press isn't
+    // this card's. Each is told why, and nothing changes.
+    let told = press("usr_ada", "chi_1").await.expect("told why");
+    assert!(told.contains("someone else approves it"), "{told}");
+    let told = press("usr_mallory", "chi_1").await.expect("told why");
+    assert!(told.contains("roll's admins"), "{told}");
+    let told = press("usr_gone", "chi_1").await.expect("told why");
+    assert!(told.contains("can't sign in"), "{told}");
+    let told = press("usr_keyed", "chi_1").await.expect("told why");
+    assert!(told.contains("passkey"), "a press isn't the sign-in their company requires: {told}");
+    assert!(press("usr_grace", "chi_2").await.expect("told why").contains("wasn't posted from here"));
+    assert_eq!(live().await, before);
+    assert!(chat.edited.lock().is_empty());
+    // Grace's puts it live, approved by her, and the card says so and loses its button.
+    assert_eq!(press("usr_grace", "chi_1").await, None);
+    let (_, one) = call(&w.api, "GET", &format!("{env}/deploys/{dep}"), None).await;
+    assert_eq!(one["approved_by"], json!(["usr_grace"]), "{one}");
+    // The approval that makes the count puts it live as "Put live" does: a deployment of its own.
+    for _ in 0..500 {
+        if live().await != before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_ne!(live().await, before, "it went live");
+    let (message, edited) = chat.edited.lock().last().cloned().expect("the card was edited");
+    assert_eq!(message, posted_as);
+    assert_eq!((edited.buttons.len(), edited.decided), (0, Some(("<@usr_grace>".into(), "approved (1 of 1) and put live".into()))));
+    assert!(press("usr_grace", "chi_1").await.expect("told").contains("already answered"));
+    // Who pressed is in the trail with the chat user and install it came through, refusals too.
+    let (_, trail) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
+    let pressed: Vec<&Value> = trail.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.chat.pressed").collect();
+    assert!(pressed.iter().any(|e| e["data"]["actor"] == "usr_grace" && e["data"]["chat_user"] == "U-usr_grace" && e["data"]["install"] == "chi_1" && e["data"]["status"] == 200), "{trail}");
+    assert!(pressed.iter().any(|e| e["data"]["actor"] == "usr_mallory" && e["data"]["status"] == 403), "{trail}");
+
+    // Without approvals a build held at ready gets "Put live". Two are held, the older's card
+    // left unanswered.
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"approvals": 0}))).await.0, StatusCode::OK);
+    let mut held = Vec::new();
+    for n in 1..=2 {
+        let (st, d) = call(&w.api, "POST", &format!("{env}/deploys"), Some(json!({"no_traffic": true}))).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+        let dep = d["id"].as_str().unwrap().to_string();
+        assert_eq!(settled(&w, &id, "production", &dep).await["status"], "ready");
+        let mut button = None;
+        for _ in 0..500 {
+            button = chat.posted.lock().iter().flat_map(|(_, _, c)| c.buttons.clone()).filter(|b| b.label == "Put live").nth(n - 1).map(|b| b.value);
+            if button.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        held.push((dep, button.expect("its card, with Put live")));
+    }
+    let of = |dep: &str| {
+        let (api, path, dep) = (w.api.clone(), format!("{env}/deploys"), dep.to_string());
+        async move { call(&api, "GET", &path, None).await.1.as_array().unwrap().iter().filter(|d| d["rollback_of"] == dep.as_str()).map(|d| d["id"].as_str().unwrap().to_string()).collect::<Vec<_>>() }
+    };
+    // Two presses at once on the newer one's card: one puts it live, as one deployment; the
+    // other is told, and changes nothing.
+    let (older, newer) = (&held[0], &held[1]);
+    let (a, b) = tokio::join!(press_on(&newer.1, "usr_grace", "chi_1"), press_on(&newer.1, "usr_ada", "chi_1"));
+    assert_eq!([&a, &b].iter().filter(|said| said.is_none()).count(), 1, "one press acts: {a:?} {b:?}");
+    // The other never called: the card was taken (or answered) before it could.
+    let other = a.or(b).unwrap_or_default();
+    assert!(other.contains("Another press") || other.contains("already answered"), "{other}");
+    let put = of(&newer.0).await;
+    assert_eq!(put.len(), 1, "one deployment for two presses: {put:?}");
+    assert_eq!(settled(&w, &id, "production", &put[0]).await["status"], "active");
+    assert!(press_on(&newer.1, "usr_grace", "chi_1").await.expect("told").contains("already answered"));
+    // The older build's card, found now: something newer went live since, so it puts nothing back.
+    let told = press_on(&older.1, "usr_grace", "chi_1").await.expect("told why");
+    assert!(told.contains("newer deployment"), "{told}");
+    assert!(of(&older.0).await.is_empty(), "nothing was deployed for the stale card");
+    assert_eq!(live().await, put[0].as_str());
+}
+
 /// A status badge (Netlify's): off, a 404; on, an SVG saying the environment is live, cached a
 /// minute; the environment says where it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7295,13 +7508,15 @@ async fn secret_values_are_revealed_only_as_roll_secrets_allows() {
 /// `run.cpu_target`, `run.memory_target` and `run.latency_target_ms`: a web service whose
 /// instances stay over the target for the window gets another (one at a time), and goes back
 /// down once they'd be under it.
+///
+/// The reaper's ticks are this test's own, ten seconds apart on a clock it moves by hand, and
+/// the CPU each instance used between two of them is what it says ([`Fake::add_cpu`]): nothing
+/// here is measured against the wall clock. Each clock starts an hour ahead of it, so the
+/// background reaper's ticks (stamped before these) measure nothing in between.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_web_service_scales_on_its_cpu() {
-    let w = world_with(|c| {
-        c.live.cpu_window = Duration::from_millis(100);
-        c.live.scale_down_after = Duration::ZERO;
-    })
-    .await;
+    const TICK: Duration = Duration::from_secs(10);
+    let w = world().await;
     let (svc, d) = image_service(&w, "render", json!({"port": 80, "min_instances": 1, "max_instances": 3, "cpu_target": 50})).await;
     assert_eq!(d["status"], "active", "{d}");
     let id = svc["id"].as_str().unwrap().to_string();
@@ -7312,21 +7527,37 @@ async fn a_web_service_scales_on_its_cpu() {
     fn running(w: &World, id: &str) -> Vec<String> {
         w.fake.instances(id).into_iter().filter(|(_, _, st)| *st == FakeState::Running).map(|(n, _, _)| n).collect()
     }
-    async fn until(w: &World, id: &str, n: usize) {
-        let live = w.apps.live(id, "production");
-        for _ in 0..100 {
-            live.tick().await;
+    /// One tick, ten seconds after the last: each running instance used `share` of its CPU
+    /// (`run.cpu`, half a core) meanwhile.
+    async fn tick(w: &World, id: &str, at: &mut Instant, share: f64) {
+        for n in running(w, id) {
+            w.fake.add_cpu(&n, share * 0.5 * TICK.as_secs_f64());
+        }
+        *at += TICK;
+        w.apps.live(id, "production").tick_at(*at).await;
+    }
+    /// Ticks until `n` run: within three windows and waits, or never.
+    async fn until(w: &World, id: &str, at: &mut Instant, share: f64, n: usize) {
+        for _ in 0..36 {
+            tick(w, id, at, share).await;
             if running(w, id).len() == n {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
         }
         panic!("never {n} running: {:?}", w.fake.instances(id));
     }
-    until(&w, &id, 1).await;
+    let ahead = || Instant::now() + Duration::from_secs(3600);
+    // Its floor, and its first measure: idle.
+    let mut at = ahead();
+    tick(&w, &id, &mut at, 0.0).await;
+    assert_eq!(running(&w, &id).len(), 1, "{:?}", w.fake.instances(&id));
     let busy = running(&w, &id)[0].clone();
-    w.fake.set_busy(&busy, 0.9);
-    until(&w, &id, 2).await;
+    // Over the target for half the window is no reason yet.
+    for _ in 0..3 {
+        tick(&w, &id, &mut at, 0.9).await;
+    }
+    assert_eq!(running(&w, &id).len(), 1, "half a minute at 90% isn't the window's: {:?}", w.fake.instances(&id));
+    until(&w, &id, &mut at, 0.9, 2).await;
     // Each instance's own CPU and memory, its last hour by minute (Railway's per replica).
     let (_, m) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/metrics?minutes=60"), None).await;
     let each = m["by_instance"].as_array().unwrap_or_else(|| panic!("{m}"));
@@ -7335,10 +7566,7 @@ async fn a_web_service_scales_on_its_cpu() {
     assert!(hot["cpu"].as_array().unwrap().last().unwrap().as_f64().unwrap() > 0.1, "{hot}");
     assert_eq!(hot["memory_bytes"].as_array().unwrap().last().unwrap().as_u64(), Some(64 << 20), "{hot}");
     assert_eq!(hot["minutes"].as_array().unwrap().len(), hot["cpu"].as_array().unwrap().len());
-    for n in running(&w, &id) {
-        w.fake.set_busy(&n, 0.05);
-    }
-    until(&w, &id, 1).await;
+    until(&w, &id, &mut at, 0.05, 1).await;
     // As a scraper reads them (Prometheus' text format).
     let req = Request::builder().uri(format!("/v1/apps/services/{id}/environments/production/metrics?format=prometheus")).body(Body::empty()).unwrap();
     let resp = w.api.clone().oneshot(req).await.unwrap();
@@ -7346,13 +7574,15 @@ async fn a_web_service_scales_on_its_cpu() {
     let text = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(text.contains(&format!("# TYPE roll_apps_instances gauge\nroll_apps_instances{{service=\"render\",service_id=\"{id}\",environment=\"production\"}} ")), "{text}");
     // On memory too (Render's target memory): over 70% of its 512 MB, another; under, back.
-    until(&w, &mid, 1).await;
+    let mut at = ahead();
+    tick(&w, &mid, &mut at, 0.0).await;
+    assert_eq!(running(&w, &mid).len(), 1, "{:?}", w.fake.instances(&mid));
     w.fake.set_memory(&running(&w, &mid)[0], 480 << 20);
-    until(&w, &mid, 2).await;
+    until(&w, &mid, &mut at, 0.0, 2).await;
     for n in running(&w, &mid) {
         w.fake.set_memory(&n, 64 << 20);
     }
-    until(&w, &mid, 1).await;
+    until(&w, &mid, &mut at, 0.0, 1).await;
     // On its answers' p95 (`run.latency_target_ms`, Heroku's response-time autoscaling): over the
     // target for the window, another instance, said with from, to and why (Render's scaling events).
     let (st, slow) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "slow", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80, "min_instances": 1, "max_instances": 3, "latency_target_ms": 50}, "variables": {"FAKE_SLOW_MS": "150"} }))).await;
@@ -7361,12 +7591,13 @@ async fn a_web_service_scales_on_its_cpu() {
     settled(&w, &sid, "production", slow["environments"][0]["latest"]["id"].as_str().unwrap()).await;
     assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{sid}"), Some(json!({"run": {"latency_target_ms": 10}}))).await.0, StatusCode::BAD_REQUEST);
     let h = host(&slow["environments"][0]["url"]);
-    let live = w.apps.live(&sid, "production");
+    let mut at = ahead();
     let mut scaled = false;
-    // A window's p95 needs 20 answers.
+    // A window's p95 needs 20 answers: each tick closes the window they came in.
     for _ in 0..60 {
         futures::future::join_all((0..24).map(|_| visit(&w, &h, "/"))).await;
-        live.tick().await;
+        at += Duration::from_secs(60);
+        w.apps.live(&sid, "production").tick_at(at).await;
         if running(&w, &sid).len() >= 2 {
             scaled = true;
             break;
@@ -8191,6 +8422,10 @@ async fn a_deleted_service_is_restored_or_goes_for_good() {
     let net = apps_control::network_name(&w.project, "production");
     assert!(w.fake.networks().contains(&net), "{:?}", w.fake.networks());
     assert_eq!(visit(&w, &url, "/").await.0, StatusCode::OK);
+    // The list a page at a time: after a service come the ones made after it.
+    let (_, first) = call(&w.api, "GET", "/v1/apps/services?limit=1", None).await;
+    let (_, next) = call(&w.api, "GET", &format!("/v1/apps/services?limit=1&after={db}"), None).await;
+    assert_eq!((first[0]["id"].as_str(), first.as_array().unwrap().len(), next[0]["id"].as_str()), (Some(db.as_str()), 1, Some(web.as_str())), "{first} {next}");
     // Deleted: stopped, answering nothing, listed only as deleted; its name is still its own.
     assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{web}"), None).await.0, StatusCode::NO_CONTENT);
     assert!(w.fake.instances(&web).iter().all(|(_, _, st)| *st != FakeState::Running), "{:?}", w.fake.instances(&web));
@@ -9255,7 +9490,8 @@ fn summary(method: &str, path: &str) -> String {
 
 /// docs/apps/openapi.json is the contract's routes (docs/apps/http-api.md, "Routes and actions")
 /// as OpenAPI 3.1, and the contract lists exactly the routes the router serves: a route added
-/// to one and not the others fails here. `ROLL_OPENAPI=write` writes the spec again.
+/// to one and not the others fails here. `ROLL_OPENAPI=write` writes the spec again. Its "Error
+/// codes" table is the codes the crate answers (`Code::ALL`), in that order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_openapi_spec_is_the_contract_and_the_router() {
     let w = world().await;
@@ -9288,6 +9524,10 @@ async fn the_openapi_spec_is_the_contract_and_the_router() {
     let undocumented: Vec<_> = served.difference(&documented).collect();
     let unserved: Vec<_> = documented.difference(&served).collect();
     assert!(undocumented.is_empty() && unserved.is_empty(), "served but not in http-api.md: {undocumented:?}\nin http-api.md but not served: {unserved:?}");
+    let codes: Vec<&str> = apps_control::Code::ALL.iter().map(|c| c.as_str()).collect();
+    let table = contract.split_once("\n## Error codes\n").map_or("", |(_, rest)| rest.split("\n## ").next().unwrap());
+    let listed: Vec<&str> = table.lines().filter_map(|l| l.strip_prefix("| `")?.split_once('`').map(|(code, _)| code)).collect();
+    assert_eq!(listed, codes, "http-api.md's \"Error codes\" lists Code::ALL, one row each");
     // The spec: one operation per row, its parameters from the path, the contract's words as
     // its description, the permission it needs as `x-roll-action`.
     let mut paths = serde_json::Map::new();
@@ -9312,7 +9552,7 @@ async fn the_openapi_spec_is_the_contract_and_the_router() {
         "security": [{ "bearer": [] }],
         "components": {
             "securitySchemes": { "bearer": { "type": "http", "scheme": "bearer", "description": "A roll token (`rlt_…`, `rlo_…`, `usr_…`) or the operator's" } },
-            "responses": { "Error": { "description": "What's wrong: 400 a bad request, 401/403 not allowed, 404 not found, 409 a conflict, 413 too large, 429 too many", "content": { "application/json": { "schema": { "type": "object", "required": ["error"], "properties": { "error": { "type": "string" } } } } } } },
+            "responses": { "Error": { "description": "What's wrong: 400 a bad request, 401/403 not allowed, 404 not found, 409 a conflict, 413 too large, 429 too many", "content": { "application/json": { "schema": { "type": "object", "required": ["error"], "properties": { "error": { "type": "string", "description": "What's wrong, for a person" }, "code": { "anyOf": [{ "enum": codes }, { "type": "string" }], "description": "Why, for a client that acts on it (docs/apps/http-api.md, \"Error codes\"); absent when the status says it all. More may come: one a client doesn't know is its status" } } } } } } },
         },
         "paths": paths,
     });

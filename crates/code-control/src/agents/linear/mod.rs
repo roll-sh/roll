@@ -15,9 +15,12 @@
 //!   an agent activity; and `linear.agent_session` ([`session`]), which shows a roll thread's
 //!   work in Linear as activities, turns its requests into elicitations and answers them from the
 //!   user's reply, and steers the thread with follow-ups.
+//! - **Preview notes** ([`notes`]): a note on a preview made an issue in the repo's team, and the
+//!   note's work item finished when Linear says that issue is completed or cancelled.
 
 pub mod api;
 pub(crate) mod client;
+pub(crate) mod notes;
 pub(crate) mod session;
 pub(crate) mod steps;
 pub(crate) mod store;

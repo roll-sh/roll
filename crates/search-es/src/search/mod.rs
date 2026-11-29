@@ -10,6 +10,11 @@
 //! because term statistics are.
 
 pub mod agg_scripts;
+mod target;
+
+pub use target::Target;
+use target::loopback_targets;
+pub use target::check_loopbacks;
 pub mod aggregate_metric;
 pub mod aggs;
 pub mod computed_sort;
@@ -103,28 +108,6 @@ pub struct SearchRequest {
     pub partial_aggs: bool,
 }
 
-/// One shard to search.
-#[derive(Clone)]
-pub struct Target {
-    pub idx: Arc<IndexMeta>,
-    pub engine: Arc<IndexEngine>,
-    pub shard: Arc<ShardEngine>,
-    /// Its alias filter and the reader's document level security.
-    pub filter: query::DocFilter,
-    pub boost: f32,
-    /// A point-in-time searcher (scrolls, PITs); `None` = the shard's current one.
-    pub searcher: Option<Searcher>,
-    /// The document and field level security of the reader (its documents are in
-    /// `filter` already).
-    pub security: Option<crate::xpack::security::dls::ReadSecurity>,
-    /// The loopback remote a cross-cluster search reads this shard through (`None`: a local
-    /// shard). Display only: `idx` keeps the real index, which security and queries on
-    /// `_index` read, as the remote's own shard would. Set only by [`loopback_targets`], after
-    /// the loopback's expressions are authorized: a shard read through a loopback is never one
-    /// its reader wasn't checked for ([`Target::remote`] reads it).
-    cluster: Option<Arc<str>>,
-}
-
 impl SearchRequest {
     /// The browser key policy the request runs under ([`crate::xpack::security::browser`]).
     pub fn browser(&self) -> Option<crate::xpack::security::browser::Policy> {
@@ -138,19 +121,6 @@ fn denies_scripts(security: Option<&crate::xpack::security::dls::ReadSecurity>) 
 }
 
 impl Target {
-    /// The loopback remote the shard is read through ([`Target::cluster`]).
-    pub fn remote(&self) -> Option<Arc<str>> {
-        self.cluster.clone()
-    }
-
-    /// The index as responses name it: `alias:index` for a loopback remote's shard.
-    pub fn shown(&self) -> String {
-        match &self.cluster {
-            Some(alias) => format!("{alias}:{}", self.idx.name),
-            None => self.idx.name.clone(),
-        }
-    }
-
     /// Whose reads the target's queries make ([`query::Reader`]).
     pub fn reader(&self) -> query::Reader {
         query::Reader::of(self.security.clone())
@@ -472,53 +442,10 @@ pub fn resolve_targets(cluster: &Cluster, st: &ClusterState, req: &SearchRequest
             }
             return Err(EsError::closed_index(&idx.name, &idx.uuid));
         }
-        // Alias filters apply when the index is reached only through filtered aliases.
-        let mut direct = all;
-        let mut filters: Vec<crate::query::Query> = Vec::new();
-        let mut routing: Option<String> = None;
-        let mut via_alias = false;
-        for e in &req.indices {
-            if e == &n || (resolve::is_wildcard(e) && crate::xcontent::filter::glob_match(e, &n)) || st.metadata.data_streams.get(e.as_str()).is_some_and(|d| d.indices.contains(&n)) {
-                direct = true;
-            }
-            // Data stream aliases filter per data stream.
-            for (a, dsa) in &st.metadata.data_stream_aliases {
-                if !(a == e || (resolve::is_wildcard(e) && crate::xcontent::filter::glob_match(e, a))) {
-                    continue;
-                }
-                for ds in &dsa.data_streams {
-                    if !st.metadata.data_streams.get(ds).is_some_and(|d| d.contains(&n)) {
-                        continue;
-                    }
-                    via_alias = true;
-                    match dsa.filters.get(ds) {
-                        Some(f) => filters.push(crate::query::parse_stored(f)?),
-                        None => direct = true,
-                    }
-                }
-            }
-            for (a, members) in aliases.iter() {
-                if !(a == e || (resolve::is_wildcard(e) && crate::xcontent::filter::glob_match(e, a))) {
-                    continue;
-                }
-                if let Some((_, am)) = members.iter().find(|(i, _)| i.name == n) {
-                    via_alias = true;
-                    match &am.filter {
-                        Some(f) => filters.push(crate::query::parse_stored(f)?),
-                        None => direct = true,
-                    }
-                    if let Some(r) = &am.search_routing {
-                        routing = Some(match routing {
-                            Some(prev) => format!("{prev},{r}"),
-                            None => r.clone(),
-                        });
-                    }
-                }
-            }
-        }
-        let alias = if direct || !via_alias || filters.is_empty() {
-            None
-        } else if filters.len() == 1 {
+        // The request's names are its caller's already (security narrowed its wildcards).
+        let (stored, routing) = alias_reach(st, &aliases, &req.indices, all, &n, req.now_ms, &|_| true);
+        let mut filters = stored.unwrap_or_default().iter().map(crate::query::parse_stored).collect::<EsResult<Vec<_>>>()?;
+        let alias = if filters.len() <= 1 {
             filters.pop()
         } else {
             let b = crate::query::compound::Bool { should: filters, ..Default::default() };
@@ -529,6 +456,92 @@ pub fn resolve_targets(cluster: &Cluster, st: &ClusterState, req: &SearchRequest
     }
     out.sort_by(|a, b| a.0.name.cmp(&b.0.name));
     Ok(out)
+}
+
+/// How expressions `exprs` reach index `n` through aliases (`buildAliasFilter`): the stored
+/// filters of the filtered aliases (and data stream aliases) that reach it, `None` when it's
+/// reached unfiltered too (by its name, a wildcard over it, its data stream, an alias without a
+/// filter, or `all`), with the aliases' search routing. Searches and ES|QL alike filter by them.
+///
+/// Each expression is compared by its base name, as resolution reads it (a selector such as
+/// `::data` split off, date math resolved: `"pub-a::data"` is alias `pub-a`). A reach of `n`
+/// itself (its name, a wildcard over it, its data stream, `all`) counts only where `direct_ok(n)`
+/// says the caller may read `n` by name: a wildcard of a caller whose own names don't include
+/// `n` (ES|QL's raw `FROM`) reaches it only through the aliases.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+pub fn alias_reach(
+    st: &ClusterState,
+    aliases: &std::collections::BTreeMap<&str, Vec<(&IndexMeta, &crate::meta::AliasMeta)>>,
+    exprs: &[String],
+    all: bool,
+    n: &str,
+    now_ms: i64,
+    direct_ok: &dyn Fn(&str) -> bool,
+) -> (Option<Vec<Value>>, Option<String>) {
+    let readable = direct_ok(n);
+    let mut direct = all && readable;
+    let mut filters: Vec<Value> = Vec::new();
+    let mut routing: Option<String> = None;
+    let mut via_alias = false;
+    for raw in exprs {
+        // An exclusion reaches nothing.
+        if raw.starts_with('-') {
+            continue;
+        }
+        // The selector stays: `logs::failures` reaches the failure indices of `logs` only, never
+        // its data indices (nor anything through an index alias).
+        let (base, failures) = match resolve::authorization_name(raw, now_ms) {
+            Ok((b, resolve::Selector::Failures)) => (b, true),
+            Ok((b, _)) => (b, false),
+            Err(_) => (raw.clone(), false),
+        };
+        let e = &base;
+        let names = |x: &str| x == e.as_str() || (resolve::is_wildcard(e) && crate::xcontent::filter::glob_match(e, x));
+        // What a data stream's part this expression reads holds `n`.
+        let part_holds = |d: &crate::meta::data_streams::DataStream| if failures { d.failure_indices.iter().any(|i| i == n) } else { d.indices.iter().any(|i| i == n) };
+        // A data stream the expression names, or a wildcard matches, reaches its own part.
+        let reached = (!failures && (e == n || (resolve::is_wildcard(e) && crate::xcontent::filter::glob_match(e, n)))) || st.metadata.data_streams.values().any(|d| names(&d.name) && part_holds(d));
+        if readable && reached {
+            direct = true;
+        }
+        // Data stream aliases filter per data stream.
+        for (a, dsa) in &st.metadata.data_stream_aliases {
+            if !names(a) {
+                continue;
+            }
+            for ds in &dsa.data_streams {
+                if !st.metadata.data_streams.get(ds).is_some_and(|d| part_holds(d)) {
+                    continue;
+                }
+                via_alias = true;
+                match dsa.filters.get(ds) {
+                    Some(f) => filters.push(f.clone()),
+                    None => direct = true,
+                }
+            }
+        }
+        // An index alias reaches no failure store.
+        for (a, members) in aliases.iter().filter(|_| !failures) {
+            if !names(a) {
+                continue;
+            }
+            if let Some((_, am)) = members.iter().find(|(i, _)| i.name == n) {
+                via_alias = true;
+                match &am.filter {
+                    Some(f) => filters.push(f.clone()),
+                    None => direct = true,
+                }
+                if let Some(r) = &am.search_routing {
+                    routing = Some(match routing {
+                        Some(prev) => format!("{prev},{r}"),
+                        None => r.clone(),
+                    });
+                }
+            }
+        }
+    }
+    let filters = (!direct && via_alias && !filters.is_empty()).then_some(filters);
+    (filters, routing)
 }
 
 /// The documents of `index` `req`'s reader may read ([`SearchRequest::security`], the caller's
@@ -604,7 +617,7 @@ pub fn shard_targets(cluster: &Cluster, st: &ClusterState, req: &SearchRequest) 
         }
         let boost = boosts.iter().find(|(names, _)| names.iter().any(|n| *n == idx.name)).map(|(_, b)| *b).unwrap_or(1.0);
         for i in ids {
-            out.push(Target { idx: idx.clone(), engine: engine.clone(), shard: engine.shard(i).clone(), filter: filter.clone(), boost, searcher: None, security: req.security.clone(), cluster: None });
+            out.push(Target::local(idx.clone(), engine.clone(), engine.shard(i).clone(), filter.clone(), boost, None, req.security.clone()));
         }
     }
     Ok(out)
@@ -2011,7 +2024,7 @@ fn request_cache_key(req: &SearchRequest, t: &Target) -> String {
     // (`MappingLookup.cacheKey()`): an update to either busts the entries.
     let fls = t.security.as_ref().and_then(|s| s.fields(crate::xpack::security::dls::READ, &t.idx.name));
     // A loopback's shard names its hits `alias:index` (`top_hits`): keyed apart from the local one.
-    let mut k = format!("{:?}|{:?}|{:?}|{}|{}.{}|{:?}", req.source, t.filter, fls, req.typed_keys, t.idx.mapping_version, t.idx.settings_version, t.cluster);
+    let mut k = format!("{:?}|{:?}|{:?}|{}|{}.{}|{:?}", req.source, t.filter, fls, req.typed_keys, t.idx.mapping_version, t.idx.settings_version, t.alias());
     if reads_other_documents(req, t) {
         // What it read lives in other indices: key on every refresh anywhere.
         k.push_str(&format!("|{}", crate::engine::refresh_epoch()));
@@ -2381,7 +2394,7 @@ impl Collector for ByRef<'_> {
 fn shard_request_indices(targets: &[Target]) -> Vec<usize> {
     // `ShardId.compareTo` (shard number, index name, index uuid), then the cluster alias with
     // the local cluster first (`SearchShardIterator`).
-    let key = |t: &Target| (t.shard.id, t.idx.name.clone(), t.idx.uuid.clone(), t.cluster.as_deref().unwrap_or("").to_string());
+    let key = |t: &Target| (t.shard.id, t.idx.name.clone(), t.idx.uuid.clone(), t.alias().unwrap_or("").to_string());
     let mut order: Vec<usize> = (0..targets.len()).collect();
     order.sort_by_cached_key(|&i| key(&targets[i]));
     let mut out = vec![0; targets.len()];
@@ -4459,7 +4472,7 @@ pub fn run(ctx: &Ctx, mut req: SearchRequest) -> EsResult<SearchOutcome> {
         Some(_) => {
             let mut v: Vec<(Option<String>, usize)> = Vec::new();
             for t in &targets {
-                let c = t.cluster.as_deref().map(str::to_string);
+                let c = t.alias().map(str::to_string);
                 match v.iter_mut().find(|(k, _)| *k == c) {
                     Some(e) => e.1 += 1,
                     None => v.push((c, 1)),
@@ -4502,27 +4515,6 @@ fn ccs_targets(ctx: &Ctx, st: &ClusterState, req: &SearchRequest, plan: &crate::
     }
     for (alias, exprs) in &plan.remote {
         out.extend(loopback_targets(ctx, st, req, alias, exprs)?);
-    }
-    Ok(out)
-}
-
-/// Loopback remote `alias`'s shards for expressions `exprs`: authorized first, as the request's
-/// own action, on the state they are resolved with
-/// ([`crate::xpack::security::authorize_loopback`]). The only place a target gets its
-/// [`Target::cluster`].
-fn loopback_targets(ctx: &Ctx, st: &ClusterState, req: &SearchRequest, alias: &str, exprs: &[String]) -> EsResult<Vec<Target>> {
-    // `_search/template` and `_rank_eval` are authorized as their own actions (as the request's
-    // own check authorizes their local indices); every other search as a search.
-    let action = match ctx.api.name() {
-        api @ ("search_template" | "rank_eval") => crate::xpack::security::privileges::action_of(api).1,
-        _ => "indices:data/read/search".to_string(),
-    };
-    let mut r = req.clone();
-    r.indices = crate::xpack::security::authorize_loopback(ctx, st, alias, &action, exprs.to_vec(), &req.opts)?;
-    let alias: Arc<str> = Arc::from(alias);
-    let mut out = shard_targets(ctx.cluster, st, &r)?;
-    for t in &mut out {
-        t.cluster = Some(alias.clone());
     }
     Ok(out)
 }
@@ -4788,7 +4780,7 @@ pub fn explain(ctx: &Ctx) -> EsResult<Reply> {
         },
     };
     let fls = security.as_ref().and_then(|s| s.fields(crate::xpack::security::dls::READ, &idx.name));
-    let t = Target { idx: idx.clone(), engine: engine.clone(), shard: shard.clone(), filter, boost: 1.0, searcher: Some(searcher.clone()), security, cluster: None };
+    let t = Target::local(idx.clone(), engine.clone(), shard.clone(), filter, 1.0, Some(searcher.clone()), security);
     // The reader's fields only: those its field level security hides are unmapped.
     let table = t.table();
     let qctx = QueryCtx::new(ctx.cluster, &st, &idx, &table, &searcher, ctx.now_ms, t.reader());
