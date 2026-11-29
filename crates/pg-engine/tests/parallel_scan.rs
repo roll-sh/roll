@@ -693,42 +693,62 @@ fn lookups_below_a_hash_join(s: &mut Session) {
     // (The joins in the order written, big2 by its index: TPC-H q05's and q07's shape, where
     // the hash join's other side is the bigger table's.)
     s.query("SET join_collapse_limit = 1; SET random_page_cost = 0; SET cpu_index_tuple_cost = 0").unwrap();
+    let each = turned_away_as_serial(s, AHEAD_QUERIES, "Index Scan using big2_k", pg_engine::exec::lookup::turned_away);
+    // (The first five turn most fetched rows away; the key every row has and the added
+    // column's turn none away.)
+    assert!(each[..5].iter().all(|&n| n > 5000) && each[5] < 2048 && each[6] == 0, "{each:?}");
+    // Index-only scans below a hash join's probe (`parscan::run_ios_ahead`).
+    s.query("SET enable_nestloop = off; SET enable_seqscan = off; SET enable_bitmapscan = off").unwrap();
+    let ios = || pg_engine::exec::parscan::IOS_TURNED_AWAY.load(std::sync::atomic::Ordering::Relaxed);
+    let each = turned_away_as_serial(s, IOS_AHEAD_QUERIES, "Index Only Scan using big2_k", ios);
+    assert!(each[0] > 300_000 && each[1] > 200_000 && each[2] < 100_000 && each[3] > 1000, "{each:?}");
+}
+
+/// Index-only scans of big2's keys below a hash join (TPC-H q16's shape): few keys with a
+/// candidate; under a filter (a kernel's, and a hashed NOT IN); a key most entries have
+/// (given up a chunk); a filter that fails at an entry the probe has no candidate for.
+const IOS_AHEAD_QUERIES: &[&str] = &[
+    "SELECT c.k, d.name FROM big2 c JOIN dsel d ON d.k = c.k",
+    "SELECT c.k, d.name FROM big2 c JOIN dsel d ON d.k = c.k WHERE c.k % 7 <> 3 AND c.k NOT IN (SELECT k FROM dall WHERE k % 5 = 0)",
+    "SELECT c.k, d.k FROM big2 c JOIN dall d ON d.k = c.k WHERE c.k < 9000",
+    "SELECT c.k, d.name FROM big2 c JOIN dsel d ON d.k = c.k WHERE 10 / (c.k - 149000) <> 20",
+];
+
+/// `queries` (each one's serial plan has a hash join and `scan`) with no worker and with two:
+/// the same rows, big2's and dim's index scans counted alike; how many rows each one's
+/// workers turned away before making them (`turned`).
+fn turned_away_as_serial(s: &mut Session, queries: &[&str], scan: &str, turned: fn() -> u64) -> Vec<u64> {
     let workers = |s: &mut Session, n: u32| s.query(&format!("SET max_parallel_workers_per_gather = {n}")).unwrap();
     workers(s, 0);
-    for q in AHEAD_QUERIES {
+    for q in queries {
         let plan = out(s, &format!("EXPLAIN (COSTS OFF) {q}")).join(" ");
-        assert!(plan.contains("Hash") && plan.contains("Index Scan using big2_k"), "{q}: {plan}");
+        assert!(plan.contains("Hash") && plan.contains(scan), "{q}: {plan}");
     }
-    let run = |s: &mut Session| AHEAD_QUERIES.iter().map(|q| out(s, q)).collect::<Vec<_>>();
     let stat0 = index_stats(s);
-    let serial = run(s);
+    let serial: Vec<Vec<String>> = queries.iter().map(|q| out(s, q)).collect();
     let stat_serial = index_stats(s);
     workers(s, 2);
-    let turned = pg_engine::exec::lookup::turned_away();
     let mut each = Vec::new();
-    let parallel: Vec<Vec<String>> = AHEAD_QUERIES
+    let parallel: Vec<Vec<String>> = queries
         .iter()
         .map(|q| {
-            let t = pg_engine::exec::lookup::turned_away();
+            let t = turned();
             let r = out(s, q);
-            each.push(pg_engine::exec::lookup::turned_away() - t);
+            each.push(turned() - t);
             r
         })
         .collect();
     let stat_parallel = index_stats(s);
-    for ((q, a), b) in AHEAD_QUERIES.iter().zip(&serial).zip(&parallel) {
+    for ((q, a), b) in queries.iter().zip(&serial).zip(&parallel) {
         assert_eq!(a, b, "{q}");
+        assert!(a.len() > 100 || a[0].starts_with("[Int8(") || a[0].starts_with("ERROR: division by zero"), "{q}: {} rows, {:?}", a.len(), a.first());
     }
-    assert!(serial[0].len() > 100 && serial[1].len() > 10 && serial[2].len() > 100 && serial[3].len() > 100, "{:?}", serial.iter().map(Vec::len).collect::<Vec<_>>());
-    // (The first five turn most fetched rows away; the key every row has and the added
-    // column's turn none away.)
-    assert!(each[..5].iter().all(|&n| n > 5000) && each[5] < 2048 && each[6] == 0, "{each:?}");
-    assert!(pg_engine::exec::lookup::turned_away() > turned);
     // The index scans and the rows they fetched counted as the serial plan counts them.
     let n = |st: &str| -> Vec<i64> { st.split("Int8(").skip(1).map(|x| x.split(')').next().unwrap().parse().unwrap()).collect() };
     let (z, a, b) = (n(&stat0), n(&stat_serial), n(&stat_parallel));
     assert!(a.iter().zip(&z).any(|(a, z)| a - z > 10_000), "{stat0} {stat_serial}");
     assert_eq!(b.iter().zip(&a).map(|(b, a)| b - a).collect::<Vec<_>>(), a.iter().zip(&z).map(|(a, z)| a - z).collect::<Vec<_>>(), "{stat0} {stat_serial} {stat_parallel}");
+    each
 }
 
 /// A unique index's lookups in the workers (`Lookup::unique`: its one visible entry probed)

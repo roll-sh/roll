@@ -434,6 +434,7 @@ impl Lookup {
                 toast: None,
                 vplan: Default::default(),
                 keyed: None,
+                ahead: None,
             },
             filter,
             cond: cond_k,

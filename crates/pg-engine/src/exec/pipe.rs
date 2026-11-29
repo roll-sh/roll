@@ -383,6 +383,16 @@ pub fn truncate_row(r: &mut Vec<Value>, at: usize) {
     }
 }
 
+/// `vals` emptied, as `truncate_row` empties a row (an index entry's columns: `parscan`).
+pub(super) fn truncate_vals(vals: &mut Vec<(usize, Value)>) {
+    for (_, v) in vals.drain(..) {
+        match v {
+            Value::Null | Value::Bool(_) | Value::Int2(_) | Value::Int4(_) | Value::Int8(_) | Value::Date(_) | Value::Oid(_) => std::mem::forget(v),
+            v => drop(v),
+        }
+    }
+}
+
 /// `drop_row` of each of `rows`, emptied.
 pub fn clear_rows(rows: &mut Vec<Row>) {
     rows.drain(..).for_each(drop_row);
