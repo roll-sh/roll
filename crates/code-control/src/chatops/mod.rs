@@ -21,6 +21,9 @@
 //!   card to the agent's request. Answers and steers act through roll's API as the automation
 //!   that made the binding (`Code::automation_api`), so the agent policy, grants and cluster routing are the
 //!   API's own.
+//! - **Other products' cards** ([`product`]): a product of roll's posts a card with buttons
+//!   through an install, and a press comes back to it as the roll account the member who pressed
+//!   linked their chat identity to.
 //! - **GitHub** ([`github`]): issues, `@roll` comments, review requests and failing checks of
 //!   connected repos come in from the App's durable delivery inbox; steps comment, label, open
 //!   pull requests and set statuses.
@@ -31,6 +34,7 @@ mod cards;
 pub mod discord;
 mod follow;
 pub mod github;
+pub mod product;
 pub mod slack;
 
 use crate::{Code, Result, new_id};
@@ -209,8 +213,10 @@ pub fn enable_from_env(code: &Arc<Code>) -> anyhow::Result<bool> {
 /// Chat ops' tables, whether or not a platform is configured (steps and the GitHub trigger read
 /// them).
 pub(crate) fn ensure_schema(code: &Code) {
-    if let Err(e) = code.db.sql().ensure_schema(SCHEMA) {
-        tracing::warn!(error = %e, "chat ops' tables");
+    for schema in [SCHEMA, product::SCHEMA] {
+        if let Err(e) = code.db.sql().ensure_schema(schema) {
+            tracing::warn!(error = %e, "chat ops' tables");
+        }
     }
 }
 
@@ -431,6 +437,8 @@ pub(crate) fn delete_install(code: &Code, install_id: &str) -> Result<()> {
         c.execute("DELETE FROM chat_requests WHERE binding_id IN (SELECT id FROM chat_threads WHERE install_id = ?)", [install_id])?;
         c.execute("DELETE FROM chat_threads WHERE install_id = ?", [install_id])?;
         c.execute("DELETE FROM chat_notes WHERE install_id = ?", [install_id])?;
+        c.execute("DELETE FROM chat_people WHERE install_id = ?", [install_id])?;
+        c.execute("DELETE FROM chat_link_codes WHERE install_id = ?", [install_id])?;
         c.execute("DELETE FROM chat_actions WHERE install_id = ? AND state = 'pending'", [install_id])?;
         c.execute("DELETE FROM chat_installs WHERE id = ?", [install_id])?;
         Ok(())

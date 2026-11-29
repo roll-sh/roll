@@ -16,6 +16,10 @@ pub fn error_span(minutes: i64) -> i64 {
 
 /// The least time between two rebuilds by one deploy hook (ms).
 pub const HOOK_EVERY: i64 = 60_000;
+/// Why a fork's preview takes no picture of a reviewer's own screen: the capture runs in the
+/// page, so its code could ask for the whole monitor and keep the frames, or send a picture of
+/// its own as the reviewer's.
+const OWN_SCREEN_FORK: &str = "a fork's preview takes no picture of your own screen: its page's code would be taking it";
 
 /// `text` with each of `words` (a preview's own names) as `*`.
 pub fn without_words(text: &str, words: &[String]) -> String {
@@ -529,7 +533,24 @@ impl Engine {
     pub fn revoke_leaked_bypass(&self, secret: &str) -> Option<String> {
         let project = self.store.delete_bypass_by_secret(secret).ok()??;
         tracing::warn!(project = %project, "previews: a leaked bypass secret was revoked");
+        // roll apps checks the secret against its own copy of the hash (`bypass_sha256`): its
+        // previews are deployed again without it, as a rotation's or a delete's are.
+        if let Err(e) = self.reconverge(&project) {
+            tracing::warn!(project = %project, error = %e, "previews: converging a project's previews again after its leaked bypass secret was revoked");
+        }
+        self.kick();
         Some(format!("previews' bypass secret of project {project}"))
+    }
+
+    /// Every live preview of `project` asked to converge again (its rules or its bypass secret
+    /// changed): a settled one converges on nothing by itself. [`Engine::kick`] after it.
+    pub fn reconverge(&self, project: &str) -> Result<()> {
+        for r in self.store.rows(Some(project))? {
+            if r.desired == Desired::Active {
+                self.store.update(&r.id, |row| row.next_at = 0)?;
+            }
+        }
+        Ok(())
     }
 
     /// A link to the preview for someone outside the team, open for `hours` (1–720), on its own
@@ -711,8 +732,9 @@ impl Engine {
         self.store.fill_guest_slot(id, &slot, &review)?;
         self.store.log(id, &format!("{by} left a note through share link {}", share.id))?;
         // The picture of their tab they took, when they did: the note's, as a guest's. The note
-        // stands without it (one gone past its half hour).
+        // stands without it (one gone past its half hour, or a fork's preview's: never taken).
         if !n.screen.is_empty()
+            && r.trusted
             && let Some((image, mime)) = self.store.take_screen(id, &n.screen, &format!("share:{}", share.id))?
         {
             self.store.set_own_crop(id, &review, &image, &mime, "guest")?;
@@ -723,8 +745,11 @@ impl Engine {
     /// `POST /__roll/screen`: a picture a reviewer took of their own tab in their browser, checked
     /// ([`crate::notes::screen_ok`]) and kept until their note claims it (the token it answers):
     /// a share link's guest's within their link's notes an hour, the team's for whoever posts
-    /// the note in roll ([`Engine::attach_screen`]).
+    /// the note in roll ([`Engine::attach_screen`]). Never a fork's preview's ([`OWN_SCREEN_FORK`]).
     pub async fn keep_screen(&self, id: &str, guest: Option<&crate::store::LiveShare>, image: Vec<u8>) -> Result<String> {
+        if !self.store.row(id)?.trusted {
+            return Err(Error::Forbidden(OWN_SCREEN_FORK.into()));
+        }
         if let Some(share) = guest {
             if !share.notes {
                 return Err(Error::Forbidden("this share link doesn't take notes".into()));
@@ -749,6 +774,11 @@ impl Engine {
     /// (`by`: every name the caller goes by; `None` for the operator), and a token is taken once.
     pub async fn attach_screen(&self, id: &str, note: &str, token: &str, by: Option<&[String]>) -> Result<()> {
         let r = self.store.row(id)?;
+        // Whatever token its page handed roll's window: none of a fork's preview's is a picture
+        // its reviewer took.
+        if !r.trusted {
+            return Err(Error::Forbidden(OWN_SCREEN_FORK.into()));
+        }
         let change = r.change_id.as_deref().ok_or_else(|| Error::BadRequest("only a change's preview has notes".into()))?;
         let notes = self.source.feedback(change).await.map_err(|e| Error::Internal(format!("{e:#}")))?;
         let n = notes.iter().find(|n| n.id == note).ok_or_else(|| Error::NotFound(format!("no note {note} on this preview's change")))?;
