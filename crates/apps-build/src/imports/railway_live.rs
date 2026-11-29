@@ -260,7 +260,7 @@ pub fn railway_project_to_toml(r: &RailwayLive<'_>) -> Result<RailwayImport, Pro
             other => {
                 let what = if other == "mysql" { "MySQL" } else { "MongoDB" };
                 known.unmoved.insert(d.name, what);
-                out.notes.push(format!("{shown}: a {what} database on Railway, which roll has none of its own for: not declared, and its data doesn't move (keep it where it is, or run its image as a service of yours, and set the variables that read it)"));
+                out.notes.push(format!("{shown}: a {what} database on Railway. roll has no database of that kind, so it isn't declared and its data doesn't move: keep it where it is, or run its image as a service of yours, and set the variables that read it"));
                 continue;
             }
         };
