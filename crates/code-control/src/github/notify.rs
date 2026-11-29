@@ -1073,9 +1073,7 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
             }
             // What stopped it (a failed seed's or release's output) is what there is to read.
             if let Some(err) = &p.error {
-                out.push_str(&format!("{}
-
-", output_fence(err)));
+                out.push_str(&format!("{}\n\n", output_fence(err)));
             }
             // Each part with whether it waits on someone: said once, above the details or among them.
             let checks = browser_checks_line(&e.browser_checks).map(|l| (l, e.browser_checks.iter().any(|c| c.state == "failed")));
