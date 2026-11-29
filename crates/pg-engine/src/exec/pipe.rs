@@ -940,7 +940,7 @@ fn lookup_batch(stages: &[Arc<Stage>], cp: &[Option<Copies>], from: usize, s: &m
     let mut ls = std::mem::take(&mut s.held[from]);
     let mut got = std::mem::take(&mut s.got[from]);
     let mut rows = std::mem::take(&mut s.rows[from]);
-    lk.batch(&ls, &mut got, &mut rows, &mut s.lookups[from]);
+    lk.batch(&ls, &mut got, &mut rows, &mut s.lookups[from], stages.get(from + 1).map(|s| &**s));
     for (l, g) in ls.drain(..).zip(got.iter()) {
         match *g {
             super::lookup::Got::Left => {
