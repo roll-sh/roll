@@ -1110,7 +1110,9 @@ async fn run(ctx: &Ctx<'_>, stmt: Stmt, filter: Option<Value>, lenient: bool) ->
                 _ => (1, 1),
             };
             let mem = super::esql::memory::Memory::for_query(ctx.cluster);
-            let (mut t, _) = exec::execute(ctx.cluster, q, filter, &mut w, &mem).await.map_err(|e| {
+            // As the client, as ES|QL runs (its checks, and which indices it reads by name).
+            let caller = crate::xpack::security::principal(ctx).clone();
+            let (mut t, _) = super::esql::as_caller(ctx.cluster, caller, exec::execute(ctx.cluster, q, filter, &mut w, &mem)).await.map_err(|e| {
                 if e.kind == "verification_exception" && e.reason().starts_with("Unknown index") {
                     EsError::new(400, "verification_exception", format!("Found 1 problem\nline {}:{}: Unknown index [{table}]", from_at.0, from_at.1))
                 } else {

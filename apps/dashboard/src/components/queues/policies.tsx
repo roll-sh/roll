@@ -95,7 +95,7 @@ export function Policies() {
   return (
     <QueuesShell
       title="Policies"
-      crumb="policies"
+      crumb="Policies"
       description="Apply limits, TTLs and dead-lettering to every queue or exchange whose name matches a pattern."
       loading={poll.loading && !poll.error}
       offline={poll.offline && !poll.data}
