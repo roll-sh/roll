@@ -2051,9 +2051,15 @@ land on the change.
   the note counts, matched by the number previews keeps for it (never by text), and only an issue
   roll's App opened; a close GitHub can't vouch for (a triager, someone without access) leaves
   the note open, and no one's words resolve one. Roll code keeps who closed it with the issue's
-  close (`issue-closed:` marks: a later edit keeps it); previews reads that state every pass
-  (`Engine::tend_fixed_notes`, nudged by roll code's `work` events, so a dropped event costs one
-  interval, never the resolve), resolves each note once and says it once. A reopen leaves the
+  close (`issue-closed:` marks: a later edit keeps it); previews reads that state when roll code
+  says the item finished (`Engine::tend_fixed_notes`: a `work` event of an item done or closed
+  names it, and the next pass, on the node that heard it, reads only the notes of the items
+  named), resolves each note once and says it once. The leader also reads every unresolved
+  note's item every three minutes, and at once when its event feed lagged, so an event nobody
+  heard costs three minutes, never the resolve. Either read is one query for the notes and one
+  batched call for their items (`Source::works_closed`, roll code's `Code::works_closed_by_team`:
+  three queries for each 200 items), and a pass with no such event and no sweep due reads
+  nothing. A reopen leaves the
   note resolved. `a_notes_issue_closed_by_the_team_resolves_it`, `a_note_becomes_a_work_item_once`.
   Jira and Asana are one-way: their notes don't come back resolved yet (`## Next`: through an
   automation trigger).
@@ -3385,6 +3391,9 @@ with it: a leaked bypass secret's revoke converges the project's previews again,
 copy of its hash goes too (#1287's); a replay sends only the change's own kept writes, never what
 main's preview's visitors typed (#1273's); a fork's preview takes no picture of a reviewer's own
 screen (#1264's); and the event feed's wait ends only on an event the caller sees (#1269's).
+Its cheaper fixed-notes pass followed: a note's work item is read when roll code says it
+finished, and all of them in one batched sweep every three minutes, where every 15 s pass made
+about five queries for each unresolved note (#1393, #1279's).
 
 1. **Replays that sign in**: a replayed request carries no cookie or `Authorization`, so it's
    signed out on both sides alike.
@@ -3394,12 +3403,11 @@ screen (#1264's); and the event feed's wait ends only on an event the caller see
 5. **Session replay on a note.**
 6. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
-7. **A cheaper fixed-notes pass.**
-8. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
+7. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
    refuses to delete a bucket that has branches). Search's landed, on roll search's reset from a
    copy (#1149).
-9. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
-10. **Previews for the members thread's next products**: search is a member product (#808).
+8. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
+9. **Previews for the members thread's next products**: search is a member product (#808).
     Checked on 2026-11-27: a member's previews of a project with a cluster keep their role (the
     data sheet is `reveal`, and a search branch answers 409 there; mask suggestions read only
     clusters the project trusts, which every member role reads; the columns are read as the
@@ -3417,7 +3425,7 @@ screen (#1264's); and the event feed's wait ends only on an event the caller see
     That isn't worth it while previews' own routes cover what members need.
 
     roll apps follows once its routes become member routes.
-11. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
+10. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
     through overlay volumes; recovery to a time seconds old (unowned).
 
 Not to build: more lab checks on the first page (each adds noise to every pull request), or a
