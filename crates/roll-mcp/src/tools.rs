@@ -1461,7 +1461,12 @@ static TOOLS: &[Tool] = &[
         breq("candidates", Ty::Arr, "Strings from the diff to check (at most 20,000)"),
     ]),
     // ── apps (roll apps) ──
-    t("apps_list_services", "List services", "App services; with deleted, the ones deleted in the last 48 hours, which apps_restore_service brings back until purge_at.", "apps", "GET", "/v1/apps/services", &[q("project", Ty::Str, "Only this workspace project's"), q("deleted", Ty::Bool, "The deleted services kept for a restore")]),
+    t("apps_list_services", "List services", "App services, oldest first: all of them, or a page with limit and after. With deleted, the ones deleted in the last 48 hours, which apps_restore_service brings back until purge_at.", "apps", "GET", "/v1/apps/services", &[
+        q("project", Ty::Str, "Only this workspace project's"),
+        q("deleted", Ty::Bool, "The deleted services kept for a restore"),
+        q("limit", Ty::Int, "A page of at most this many (1-500); a shorter page is the last"),
+        q("after", Ty::Str, "The page after this service id (the last one of the page before)"),
+    ]),
     t("apps_restore_service", "Restore a deleted service", "Bring back a service deleted in the last 48 hours, as it was: environments, volumes, domains, links, name, and its live deployments running again (a \"deploy\" action).", "apps", "POST", "/v1/apps/services/{service}/restore", &[SERVICE]),
     t(
         "apps_create_service",
@@ -1771,8 +1776,13 @@ static TOOLS: &[Tool] = &[
         &[req("project", "Workspace project"), b("kind", Ty::Choice(&["webhook", "slack", "discord", "teams", "googlechat", "email", "pagerduty", "opsgenie"]), "Where it goes (default webhook; email goes to the project's owner)"), b("url", Ty::Str, "Where to send, for a webhook, Slack or Discord (email, pagerduty and opsgenie take none)"), b("routing_key", Ty::Str, "pagerduty: its integration's routing key"), b("api_key", Ty::Str, "opsgenie: its API key"), b("region", Ty::Choice(&["us", "eu"]), "pagerduty or opsgenie: their region (default us)"), b("events", Ty::Arr, "Which events (default: deploys and crashes)"), b("environments", Ty::Arr, "Only these environments"), b("services", Ty::Arr, "Only these services"), b("previews", Ty::Bool, "Previews' events too"), b("escalate", Ty::Obj, "{after_min (5–1440), to (another target's id)}: an alert it was sent, still open and unacknowledged that long, goes there once")],
     ).open_world(),
     t("apps_update_notification", "Change a notification", "Change which events, environments and services a notification gets, and where its unacknowledged alerts escalate: given ones replace.", "apps", "PATCH", "/v1/apps/projects/{project}/notifications/{nid}", &[req("project", "Workspace project"), req("nid", "Notification id"), b("events", Ty::Arr, "Events"), b("environments", Ty::Arr, "Environments"), b("services", Ty::Arr, "Services"), b("previews", Ty::Bool, "Previews' events too"), bnull("escalate", Ty::Obj, "{after_min (5–1440), to (another target's id)}: an alert it was sent, still open and unacknowledged that long, goes there once (null: no escalation)")]),
-    t("apps_list_alerts", "List open alerts", "A project's open alerts, newest first (at most 100): what each is about, when it opened, who acknowledged it, whether it was escalated.", "apps", "GET", "/v1/apps/projects/{project}/alerts", &[req("project", "Workspace project")]),
-    t("apps_get_alert", "Get an alert", "One of a project's alerts by id (alr_…), open or closed a week at most: what it's about, when it opened and closed, who acknowledged it, whether it was escalated.", "apps", "GET", "/v1/apps/projects/{project}/alerts/{aid}", &[req("project", "Workspace project"), req("aid", "Alert id (alr_…)")]),
+    t("apps_list_alerts", "List alerts", "A project's alerts, newest first, 100 at a time: the open ones, or with state its history (closed ones are kept 30 days). What each is about, when it opened and closed, who acknowledged it, whether it was escalated.", "apps", "GET", "/v1/apps/projects/{project}/alerts", &[
+        req("project", "Workspace project"),
+        q("state", Ty::Choice(&["open", "closed", "all"]), "Which alerts: open (the default), closed (the history) or all"),
+        q("before", Ty::Int, "Older than this alert's seq: the next page"),
+        q("limit", Ty::Int, "At most this many (1-100, default 100)"),
+    ]),
+    t("apps_get_alert", "Get an alert", "One of a project's alerts by id (alr_…), open or closed 30 days at most: what it's about, when it opened and closed, who acknowledged it, whether it was escalated.", "apps", "GET", "/v1/apps/projects/{project}/alerts/{aid}", &[req("project", "Workspace project"), req("aid", "Alert id (alr_…)")]),
     t("apps_ack_alert", "Acknowledge an alert", "Acknowledge an open alert so it isn't escalated (it stays open until it clears; acknowledging again changes nothing, a closed one is a conflict).", "apps", "POST", "/v1/apps/projects/{project}/alerts/{aid}/ack", &[req("project", "Workspace project"), req("aid", "Alert id (alr_…)")]),
     t("apps_delete_notification", "Delete a notification", "Stop sending a project's events there.", "apps", "DELETE", "/v1/apps/projects/{project}/notifications/{nid}", &[req("project", "Workspace project"), req("nid", "Notification id")]),
     t("apps_test_notification", "Test a notification", "Send a test event now (not retried): whether it arrived.", "apps", "POST", "/v1/apps/projects/{project}/notifications/{nid}/test", &[req("project", "Workspace project"), req("nid", "Notification id")]).open_world(),

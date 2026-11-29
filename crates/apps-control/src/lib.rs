@@ -109,6 +109,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// A page of `GET /v1/apps/services` holds at most this many.
+pub const MAX_SERVICES_PAGE: usize = 500;
 /// How long a deleted service is kept, stopped, for a restore (Railway's 48 hours).
 pub const DELETED_KEPT_MS: i64 = 48 * 3600 * 1000;
 use store::{EnvRow, ServiceRow, Store};
@@ -142,6 +144,50 @@ pub enum Error {
 impl From<anyhow::Error> for Error {
     fn from(e: anyhow::Error) -> Self {
         Error::Internal(e.to_string())
+    }
+}
+
+impl Error {
+    /// Its words for someone outside roll: an answer, a deployment's `error`, a commit status. A
+    /// database failure's own are SQL, table names and values, so they go to the log with a
+    /// reference and only `internal error (ref …)` goes out, to find the line by.
+    pub fn outward(&self) -> String {
+        match self {
+            Error::Db(e) => db_failed(e),
+            e => e.to_string(),
+        }
+    }
+}
+
+fn db_failed(e: &code_sql::Error) -> String {
+    let reference = model::random(10);
+    tracing::error!(%reference, error = %e, "apps: a database error");
+    format!("internal error (ref {reference})")
+}
+
+/// [`Error::outward`] for an error on its way through `anyhow` (a deploy's).
+pub(crate) fn outward(e: &anyhow::Error) -> String {
+    match e.chain().find_map(|c| c.downcast_ref::<code_sql::Error>()) {
+        Some(db) => db_failed(db),
+        None => e.to_string(),
+    }
+}
+
+/// Refuse a body's field that isn't one of `accepted`, naming them: a typo's answer says what
+/// the route takes.
+pub(crate) fn only_fields(o: &serde_json::Map<String, Value>, accepted: &[&str]) -> Result<()> {
+    match o.keys().find(|k| !accepted.contains(&k.as_str())) {
+        Some(k) => Err(Error::BadRequest(unknown_field(k, accepted))),
+        None => Ok(()),
+    }
+}
+
+/// "unknown field x: this takes a, b or c".
+pub(crate) fn unknown_field(k: &str, accepted: &[&str]) -> String {
+    match accepted {
+        [] => format!("unknown field {k}: this takes none"),
+        [one] => format!("unknown field {k}: this takes only {one}"),
+        [most @ .., last] => format!("unknown field {k}: this takes {} or {last}", most.join(", ")),
     }
 }
 
@@ -883,11 +929,7 @@ impl Apps {
 
     pub async fn create_service(self: &Arc<Self>, body: Value, actor: Option<String>) -> Result<Service> {
         let o = body.as_object().ok_or_else(|| Error::BadRequest("the body is an object".into()))?;
-        for k in o.keys() {
-            if !["project", "name", "source", "build", "run", "variables", "sealed", "registry", "git_login", "links", "branch", "x", "y"].contains(&k.as_str()) {
-                return Err(Error::BadRequest(format!("unknown field {k}")));
-            }
-        }
+        only_fields(&o, &["project", "name", "source", "build", "run", "variables", "sealed", "registry", "git_login", "links", "branch", "x", "y"])?;
         let project = o.get("project").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("project is a workspace project id".into()))?.to_string();
         let name = o.get("name").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("name is required".into()))?.to_string();
         check_name("a service name", &name)?;
@@ -1081,11 +1123,15 @@ impl Apps {
 
     pub async fn services(self: &Arc<Self>, project: Option<String>) -> Result<Vec<Service>> {
         let rows = self.db(move |s| s.services(project.as_deref())).await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            out.push(self.view(r).await?);
-        }
-        Ok(out)
+        self.views(rows).await
+    }
+
+    /// `GET /v1/apps/services?limit=&after=`: a page of [`Apps::services`] in the same order,
+    /// at most `limit` (1–500) after the service `after`.
+    pub async fn services_page(self: &Arc<Self>, project: Option<String>, after: Option<String>, limit: usize) -> Result<Vec<Service>> {
+        let limit = limit.clamp(1, MAX_SERVICES_PAGE);
+        let rows = self.db(move |s| s.services_page(project.as_deref(), after.as_deref(), limit)).await?;
+        self.views(rows).await
     }
 
     pub async fn service(self: &Arc<Self>, id: &str) -> Result<Service> {
@@ -1095,16 +1141,27 @@ impl Apps {
     }
 
     async fn view(self: &Arc<Self>, r: ServiceRow) -> Result<Service> {
-        let id = r.id.clone();
-        let envs = self.db(move |s| s.environments(&id)).await?;
-        let mut summaries = Vec::new();
-        for e in &envs {
-            summaries.push(self.summary(e).await?);
+        Ok(self.views(vec![r]).await?.pop().expect("a view per row"))
+    }
+
+    /// Services as they're answered: their environments, deployments, logins and links read a
+    /// table at a time for all of them ([`Store::service_parts`]), in one trip to the store.
+    async fn views(self: &Arc<Self>, rows: Vec<ServiceRow>) -> Result<Vec<Service>> {
+        let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        let mut parts = self.db(move |s| s.service_parts(&ids)).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let mut summaries = Vec::new();
+            for e in parts.environments.remove(&r.id).unwrap_or_default() {
+                let latest = parts.latest.remove(&(e.service.clone(), e.name.clone()));
+                let active = e.active.as_ref().and_then(|a| parts.active.remove(a));
+                summaries.push(self.summarize(&e, Some(&r), latest, active).await?);
+            }
+            let (registry, git_login, github) = (parts.registry.remove(&r.id), parts.git_login.remove(&r.id), parts.github.remove(&r.id));
+            let links = parts.links.remove(&r.id).unwrap_or_default();
+            out.push(Service { id: r.id, project: r.project, name: r.name, source: r.source, build: r.build, run: r.run, registry, git_login, github, links, created_at: r.created_at, environments: summaries });
         }
-        let id = r.id.clone();
-        let (registry, git_login, github, links) = self.db(move |s| Ok((s.registry(&id)?, s.git_login(&id)?, s.git_github(&id)?, s.links(&id)?))).await?;
-        let links = links.into_iter().map(|(kind, r#ref, _)| LinkRef { kind, r#ref }).collect();
-        Ok(Service { id: r.id, project: r.project, name: r.name, source: r.source, build: r.build, run: r.run, registry, git_login, github, links, created_at: r.created_at, environments: summaries })
+        Ok(out)
     }
 
     /// `PUT …/registry`: the login a service's image pulls with. `server` defaults to the image's
@@ -1113,9 +1170,7 @@ impl Apps {
         let o = body.as_object().cloned().unwrap_or_default();
         let ecr = o.get("kind").and_then(Value::as_str) == Some("ecr");
         let fields: &[&str] = if ecr { &["kind", "access_key_id", "secret_access_key", "region"] } else { &["kind", "server", "username", "password"] };
-        if let Some(k) = o.keys().find(|k| !fields.contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        only_fields(&o, fields)?;
         if o.get("kind").is_some_and(|k| !matches!(k.as_str(), Some("basic" | "ecr"))) {
             return Err(Error::BadRequest("kind is basic (a username and password) or ecr (an AWS access key)".into()));
         }
@@ -1172,9 +1227,7 @@ impl Apps {
     /// `who`: who sets it (a `roll://` secret is bound to them).
     pub async fn put_git_login(self: &Arc<Self>, service: &str, body: Value, who: Option<crate::integrations::Asker<'_>>) -> Result<Service> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["username", "password", "secret"].contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        only_fields(&o, &["username", "password", "secret"])?;
         let text = |k: &str, max: usize| -> Result<String> {
             match o.get(k) {
                 Some(Value::String(v)) if !v.is_empty() && v.len() <= max && !v.contains(['\0', '\n', '\r']) => Ok(v.clone()),
@@ -1474,21 +1527,23 @@ impl Apps {
         }
     }
 
+    /// One environment's summary, its service and deployments read for it.
     async fn summary(self: &Arc<Self>, e: &EnvRow) -> Result<EnvironmentSummary> {
-        let sid = e.service.clone();
-        let svc_row = self.db(move |s| s.service(&sid)).await.ok();
-        let public = svc_row.as_ref().map(|s| s.run.public).unwrap_or(true);
-        let (svc, env) = (e.service.clone(), e.name.clone());
-        let recent = self.db(move |s| s.deployments(&svc, &env, 1, None)).await?;
-        let active = match &e.active {
-            Some(a) => {
-                let a = a.clone();
-                let d = self.db(move |s| s.deployment(&a)).await.ok();
-                d.map(|d| DeployRef { id: d.id, revision: d.revision, created_at: d.created_at })
-            }
-            None => None,
-        };
-        let latest = recent.first().map(|d| LatestRef { id: d.id.clone(), status: d.status });
+        let (sid, env, active) = (e.service.clone(), e.name.clone(), e.active.clone());
+        let (svc_row, latest, active) = self
+            .db(move |s| {
+                let latest = s.deployments(&sid, &env, 1, None)?.pop().map(|d| LatestRef { id: d.id, status: d.status });
+                let active = active.and_then(|a| s.deployment(&a).ok()).map(|d| DeployRef { id: d.id, revision: d.revision, created_at: d.created_at });
+                Ok((s.service(&sid).ok(), latest, active))
+            })
+            .await?;
+        self.summarize(e, svc_row.as_ref(), latest, active).await
+    }
+
+    /// An environment's summary from what was read of it: its service's row, its newest
+    /// deployment and its live one.
+    async fn summarize(self: &Arc<Self>, e: &EnvRow, svc_row: Option<&ServiceRow>, latest: Option<LatestRef>, active: Option<DeployRef>) -> Result<EnvironmentSummary> {
+        let public = svc_row.map(|s| s.run.public).unwrap_or(true);
         let state = if latest.as_ref().is_some_and(|l| l.status.pending()) {
             InstanceState::Deploying
         } else {
@@ -1521,7 +1576,7 @@ impl Apps {
         }
         // Cached for a minute per environment ([`Apps::needs_deploy`]), so a list stays cheap.
         let needs_deploy = match (&e.active, svc_row) {
-            (Some(a), Some(svc)) => self.needs_deploy(&svc.for_env(e).unwrap_or(svc), e, a).await?,
+            (Some(a), Some(svc)) => self.needs_deploy(&svc.for_env(e).unwrap_or_else(|_| svc.clone()), e, a).await?,
             _ => false,
         };
         Ok(EnvironmentSummary { name: e.name.clone(), state, url: public.then(|| self.url(&e.slug)), active, latest, attention, needs_deploy, ephemeral: e.ephemeral })
@@ -1529,11 +1584,7 @@ impl Apps {
 
     pub async fn patch_service(self: &Arc<Self>, id: &str, body: Value) -> Result<Service> {
         let o = body.as_object().ok_or_else(|| Error::BadRequest("the body is an object".into()))?.clone();
-        for k in o.keys() {
-            if !["name", "source", "build", "run"].contains(&k.as_str()) {
-                return Err(Error::BadRequest(format!("unknown field {k}")));
-            }
-        }
+        only_fields(&o, &["name", "source", "build", "run"])?;
         let sid = id.to_string();
         let mut row = self.db(move |s| s.service(&sid)).await?;
         if let Some(n) = o.get("name") {
@@ -2196,11 +2247,7 @@ impl Apps {
     /// a closed environment's placeholders are made by them).
     pub async fn put_environment_by(self: &Arc<Self>, service: &str, env: &str, body: Value, by: Option<String>) -> Result<Environment> {
         let o = body.as_object().cloned().unwrap_or_default();
-        for k in o.keys() {
-            if !["branch", "ephemeral", "access", "variables_from", "wait_for_ci", "run", "follow_tag", "redeploy_on_secrets", "feedback", "maintenance", "pages", "allow_ips", "rate_limit", "firewall", "headers", "routes", "redirects", "checks", "heartbeats", "split", "mirror", "snippets", "config", "freeze", "pause_schedule", "paused", "held", "hostname", "traces", "egress", "vitals", "report", "preview_host", "log_retention_days", "keep_days", "approvals", "badge", "closed_by", "data", "scheduled", "attack_mode", "challenge_until", "preflight", "deploy_tags", "hsts", "csp_reports"].contains(&k.as_str()) {
-                return Err(Error::BadRequest(format!("unknown field {k}")));
-            }
-        }
+        only_fields(&o, &["branch", "ephemeral", "access", "variables_from", "wait_for_ci", "run", "follow_tag", "redeploy_on_secrets", "feedback", "maintenance", "pages", "allow_ips", "rate_limit", "firewall", "headers", "routes", "redirects", "checks", "heartbeats", "split", "mirror", "snippets", "config", "freeze", "pause_schedule", "paused", "held", "hostname", "traces", "egress", "vitals", "report", "preview_host", "log_retention_days", "keep_days", "approvals", "badge", "closed_by", "data", "scheduled", "attack_mode", "challenge_until", "preflight", "deploy_tags", "hsts", "csp_reports"])?;
         // The new settings are checked before anything is written: a 400 changes nothing.
         let hostname = match o.get("hostname") {
             None | Some(Value::Null) => None,
@@ -4564,9 +4611,7 @@ impl Apps {
     /// next deploy (`null`: the service's own). A field left out stays as it is.
     pub async fn patch_domain(self: &Arc<Self>, service: &str, env: &str, host: &str, body: Value) -> Result<Domain> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "redirect_to" | "port")) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        only_fields(&o, &["redirect_to", "port"])?;
         let h = host.to_ascii_lowercase();
         let all = self.domains(service, env).await?;
         if !all.iter().any(|d| d.kind == DomainKind::Custom && d.hostname == h) {

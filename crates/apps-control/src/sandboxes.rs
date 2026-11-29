@@ -48,9 +48,7 @@ impl Apps {
     /// `POST …/environments/{env}/sandboxes`: one made and started.
     pub async fn create_sandbox(self: &Arc<Self>, service: &str, env: &str, body: Value) -> Result<Sandbox> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["image", "ttl_s", "cpu", "memory_mb", "variables", "network"].contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["image", "ttl_s", "cpu", "memory_mb", "variables", "network"])?;
         self.refuse_capped(service)?;
         self.refuse_paused(service, env).await?;
         let ttl = match o.get("ttl_s") {

@@ -90,7 +90,7 @@ fn wants(events: &[String], kind: &str, data: &Value, oncall: bool) -> bool {
 /// that goes live for a failed one): what's listed, acknowledged and escalated.
 pub const ALERT_KINDS: [&str; 13] = ["check.down", "heartbeat.missed", "deploy.failed", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "alert.slo", "alert.anomaly"];
 
-/// Open alerts listed at most.
+/// Alerts listed at most, a page.
 const MAX_ALERTS: usize = 100;
 
 /// Targets per project.
@@ -103,9 +103,7 @@ impl Apps {
     /// answer this once.
     pub async fn add_target(self: &Arc<Self>, project: &str, body: Value) -> Result<Value> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["kind", "url", "events", "environments", "services", "previews", "routing_key", "api_key", "region", "escalate"].contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["kind", "url", "events", "environments", "services", "previews", "routing_key", "api_key", "region", "escalate"])?;
         let kind = o.get("kind").and_then(Value::as_str).unwrap_or("webhook").to_string();
         // Who administers the install decides that: its own route asks them.
         if kind == "chat" {
@@ -493,14 +491,17 @@ impl Apps {
         }
     }
 
-    /// `GET …/projects/{project}/alerts`: its open alerts, newest first.
-    pub async fn alerts(self: &Arc<Self>, project: &str) -> Result<Vec<Alert>> {
+    /// `GET …/projects/{project}/alerts?state=&before=&limit=`: its alerts in `state` (open
+    /// ones unless asked), newest first, a page of at most `limit` (1–100, 100 unless given)
+    /// opened before the event `before`.
+    pub async fn alerts(self: &Arc<Self>, project: &str, state: crate::store::AlertState, before: Option<i64>, limit: Option<usize>) -> Result<Vec<Alert>> {
         let p = project.to_string();
-        self.db(move |s| s.open_alerts(&p, MAX_ALERTS)).await
+        let limit = limit.unwrap_or(MAX_ALERTS).clamp(1, MAX_ALERTS);
+        self.db(move |s| s.alerts(&p, state, before, limit)).await
     }
 
-    /// `GET …/projects/{project}/alerts/{id}`: one of its alerts, open or closed (a week after it
-    /// closed, a 404, as another project's is).
+    /// `GET …/projects/{project}/alerts/{id}`: one of its alerts, open or closed (30 days after
+    /// it closed, a 404, as another project's is).
     pub async fn alert(self: &Arc<Self>, project: &str, id: &str) -> Result<Alert> {
         let (p, i) = (project.to_string(), id.to_string());
         self.db(move |s| s.alert(&p, &i)).await

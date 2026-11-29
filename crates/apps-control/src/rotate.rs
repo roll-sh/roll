@@ -62,9 +62,7 @@ impl Apps {
     async fn rotate(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, body: Value, actor: Option<String>) -> Result<Rotation> {
         let kind = LinkKind::parse(kind)?;
         let o = body.as_object().ok_or_else(|| Error::BadRequest("the body is an object".into()))?;
-        if let Some(k) = o.keys().find(|k| *k != "environment") {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["environment"])?;
         let named = match o.get("environment") {
             None | Some(Value::Null) => None,
             Some(Value::String(e)) => Some(e.clone()),

@@ -31,9 +31,7 @@ const MAX_RETRIES: u64 = 5;
 impl Apps {
     pub async fn start_job(self: &Arc<Self>, service: &str, env: &str, body: Value) -> Result<Job> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["command", "timeout_s", "tasks", "retries", "parallelism", "cpu", "memory_mb"].contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["command", "timeout_s", "tasks", "retries", "parallelism", "cpu", "memory_mb"])?;
         let command = o.get("command").and_then(Value::as_str).map(str::trim).unwrap_or("");
         if command.is_empty() || command.len() > 2000 || command.contains('\0') {
             return Err(Error::BadRequest("command is a command of 1–2000 characters".into()));

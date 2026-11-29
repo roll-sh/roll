@@ -36,10 +36,11 @@ impl IntoResponse for Error {
             Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        if status == StatusCode::INTERNAL_SERVER_ERROR {
+        if matches!(self, Error::Internal(_)) {
             tracing::warn!(error = %self, "apps: internal error");
         }
-        (status, Json(json!({ "error": self.to_string() }))).into_response()
+        // A database failure's own text stays in the log (`Error::outward`).
+        (status, Json(json!({ "error": self.outward() }))).into_response()
     }
 }
 
@@ -579,11 +580,18 @@ struct ProjectQuery {
     project: Option<String>,
     /// The deleted services instead, kept for a restore.
     deleted: Option<bool>,
+    /// A page: at most this many (1–500; 100 when only `after` is given). Neither: all of them.
+    limit: Option<usize>,
+    /// The page after this service (the last one of the page before).
+    after: Option<String>,
 }
 
 async fn list_services(State(apps): S, Query(q): Query<ProjectQuery>) -> R {
     if q.deleted == Some(true) {
         return ok(apps.deleted_services(q.project).await?);
+    }
+    if q.limit.is_some() || q.after.is_some() {
+        return ok(apps.services_page(q.project, q.after, q.limit.unwrap_or(100)).await?);
     }
     ok(apps.services(q.project).await?)
 }
@@ -801,8 +809,18 @@ async fn redeliver(State(apps): S, Path((project, nid, did)): Path<(String, Stri
     ok(apps.redeliver(&project, &nid, &did).await?)
 }
 
-async fn alerts(State(apps): S, Path(project): Path<String>) -> R {
-    ok(apps.alerts(&project).await?)
+#[derive(Deserialize)]
+struct AlertsQuery {
+    /// `open` (the default), `closed` or `all`.
+    state: Option<String>,
+    /// Older than this alert's `seq`: the next page.
+    before: Option<i64>,
+    limit: Option<usize>,
+}
+
+async fn alerts(State(apps): S, Path(project): Path<String>, Query(q): Query<AlertsQuery>) -> R {
+    let state = crate::store::AlertState::parse(q.state.as_deref())?;
+    ok(apps.alerts(&project, state, q.before, q.limit).await?)
 }
 
 async fn alert(State(apps): S, Path((project, aid)): Path<(String, String)>) -> R {
@@ -1531,8 +1549,8 @@ async fn backup_volume(State(apps): S, Path((id, env)): Path<(String, String)>, 
 async fn restore_volume(State(apps): S, Path((id, env, bid)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
     // `from`: another environment's backup (seeding staging from production).
     let o = body(&b)?;
-    if let Some(k) = o.as_object().into_iter().flatten().map(|(k, _)| k).find(|k| k.as_str() != "from") {
-        return Err(Error::BadRequest(format!("unknown field {k}")));
+    if let Some(o) = o.as_object() {
+        crate::only_fields(o, &["from"])?;
     }
     let from = match o.get("from") {
         None | Some(Value::Null) => None,
