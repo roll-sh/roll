@@ -29,6 +29,7 @@ mod managers;
 mod import_tree;
 mod secrets;
 mod apps;
+mod heroku;
 mod aws_login;
 mod login;
 mod sys;

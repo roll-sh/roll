@@ -59,11 +59,7 @@ impl Apps {
             let over = o.remove("override").is_some_and(|v| v == true);
             self.refuse_frozen(service, env, over, by.actor.clone()).await?;
         }
-        for k in o.keys() {
-            if !["revision", "image", "message", "no_traffic", "no_cache", "image_upload", "closed"].contains(&k.as_str()) {
-                return Err(Error::BadRequest(format!("unknown field {k}")));
-            }
-        }
+        crate::only_fields(&o, &["revision", "image", "message", "no_traffic", "no_cache", "image_upload", "closed"])?;
         self.require_closed(service, env, &o).await?;
         let text = |k: &str| -> Result<Option<String>> {
             match o.get(k) {
@@ -256,9 +252,7 @@ impl Apps {
             }
         }
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "message" | "closed")) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["message", "closed"])?;
         self.require_closed(service, env, &o).await?;
         let message = match o.get("message") {
             None | Some(Value::Null) => None,
@@ -315,9 +309,7 @@ impl Apps {
         let over = o.remove("override").is_some_and(|v| v == true);
         self.refuse_frozen(service, env, over, actor.clone()).await?;
         let waits = self.waits_for_approval(service, env).await?;
-        if let Some(k) = o.keys().find(|k| !["from", "message", "expect"].contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["from", "message", "expect"])?;
         // What the caller looked at (roll previews' sheet, a reviewer): that deployment or nothing.
         let expect = match o.get("expect") {
             None | Some(Value::Null) => None,
@@ -837,7 +829,7 @@ impl Apps {
         if crossed {
             match self.rollback(service, env, dep, Some(who), true, false).await {
                 Ok(live) => out["live"] = json!(live.id),
-                Err(e) => out["waiting"] = json!(e.to_string()),
+                Err(e) => out["waiting"] = json!(e.outward()),
             }
         }
         Ok(out)
@@ -938,9 +930,10 @@ impl Apps {
                 // roll's words go out (the commit status, notifications); what the app or the
                 // build printed stays roll's to show its owner (it can hold anything).
                 let detail = e.downcast_ref::<DeployFailure>().map(|f| f.detail.clone());
-                self.report(&d, "failure", &e.to_string()).await;
+                // (A database failure's own words stay in roll's log.)
+                let msg = crate::outward(&e);
+                self.report(&d, "failure", &msg).await;
                 self.step(&d.service, &d.id, "failed").await;
-                let msg = e.to_string();
                 log.stream(Stream::System).line(format!("failed: {msg}"));
                 if let Some(x) = &detail {
                     log.stream(Stream::System).line(x.clone());

@@ -65,9 +65,7 @@ impl Apps {
     pub async fn bind_chat(self: &Arc<Self>, project: &str, by: Option<ChatBinder>, body: Value) -> Result<NotifyTarget> {
         let by = by.ok_or_else(|| Error::Forbidden("connecting a chat install to a project is a person's call: signed in, or the operator, never a token".into()))?;
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["install", "channel", "events", "environments", "services", "previews", "escalate"].contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["install", "channel", "events", "environments", "services", "previews", "escalate"])?;
         let field = |k: &str| o.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
         let (install, channel) = (field("install"), field("channel"));
         if !id_ok(&install, 64) {
