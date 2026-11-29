@@ -201,6 +201,18 @@ secret request) now loads on the first seal: 402 → 386 KiB before content. Wha
 agents in the shell (`layer`, `agents-store`, `identity`, about 61 KiB) is what the header's counts
 and the sidebar's running agents render.
 
+## Keys (`components/go-keys.tsx`)
+
+Linear's "G then H", in every page's frame:
+- `G` then `H`, `C` or `A` goes to Home, Code, or MCP and access.
+- In a project, `G` then `P`, `S`, `V`, `L` or `M` goes to its canvas, secrets, previews, logs or
+  metrics.
+- `?` lists them, with ⌘K and ⌘J.
+
+Never while typing in a field or a terminal, and never over the agents, which have their own keys.
+The letter after `G` is caught before the page's own handlers (in the capture phase), so it never
+also acts on the page: a change's `A` approves and secrets' `H` opens its history.
+
 ## The project page
 
 - **An empty project** shows one list of what it can run (`workspace/add-list.tsx`, Railway's
@@ -240,13 +252,7 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Keyboard navigation** (Linear's "G then H"): today the dashboard has ⌘K and nothing else
-   between pages.
-   - `G` then a letter goes to Home, Code, MCP and access, or the open project's Canvas, Secrets,
-     Previews, Logs and Metrics.
-   - `?` lists the keys.
-   - Never while typing in a field, and never over the agents, which have their own keys.
-2. **Light mode for what this round added:** the unreachable line, `LoadFailed`, the skeleton
+1. **Light mode for what this round added:** the unreachable line, `LoadFailed`, the skeleton
    shapes. Look at them on a light contact sheet and adjust tokens where they're too faint.
 
 

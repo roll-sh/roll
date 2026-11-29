@@ -5,6 +5,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { WaitingApprovals } from "./access/waiting";
 import { AgentsControl } from "./agents/agents-control";
 import { AskPanel } from "./ask";
+import { GoKeys } from "./go-keys";
 import { NavProgress } from "./loading";
 import { useMarkState } from "./mark-state";
 import { ReauthDialog } from "./reauth-dialog";
@@ -96,6 +97,7 @@ export function AppShell({ crumb, actions, bleed = false, children }: { crumb: R
 
         <NewProjectDialog />
         <ReauthDialog />
+        <GoKeys />
 
         {paletteOpen && (
           <div
