@@ -1305,6 +1305,11 @@ impl roll_auth::Sessions for Resolver {
         Box::pin(async move { tokio::task::spawn_blocking(move || accounts.missing(&user, &session).map_err(|e| e.to_string())).await.map_err(|e| e.to_string())? })
     }
 
+    fn acting_lacks<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Missing>, String>> {
+        let (accounts, user) = (self.0.clone(), user.to_string());
+        Box::pin(async move { tokio::task::spawn_blocking(move || accounts.acting_lacks(&user).map_err(|e| e.to_string())).await.map_err(|e| e.to_string())? })
+    }
+
     fn network_ok<'a>(&'a self, _user: &'a str, ip: Option<std::net::IpAddr>) -> roll_auth::BoxFuture<'a, Result<bool, String>> {
         let accounts = self.0.clone();
         Box::pin(async move {

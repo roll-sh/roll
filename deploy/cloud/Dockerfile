@@ -18,6 +18,9 @@
 # rebuilt when Cargo.lock or pnpm-lock.yaml changes.
 ARG RUST_IMAGE=rust:1-trixie
 ARG NODE_IMAGE=node:24-trixie-slim
+# The dashboard assets of the last builds (`dashboard-assets`, the previous build's image of that
+# target; deploy.sh push passes it). Unset: this build's only.
+ARG DASHBOARD_ASSETS=dashboard-assets-none
 
 # ── rolld ──
 FROM ${RUST_IMAGE} AS chef
@@ -71,6 +74,23 @@ RUN pnpm --filter dashboard build \
  && pnpm --filter dashboard deploy --prod --legacy /out \
  && cp -r apps/dashboard/dist /out/dist
 
+# ── the dashboard's assets: this build's and the last builds' ──
+# A tab keeps loading chunks of the build it started on, after a deploy too (apps/dashboard/assets.mjs).
+FROM ${NODE_IMAGE} AS dashboard-assets-none
+RUN mkdir -p /history/assets /history/builds
+
+FROM ${DASHBOARD_ASSETS} AS dashboard-assets-before
+
+FROM ${NODE_IMAGE} AS dashboard-assets-merge
+COPY --from=dashboard /out /dash
+COPY --from=dashboard-assets-before /history /history
+ARG ROLL_COMMIT=""
+RUN node /dash/assets.mjs keep /dash/dist/client/assets /history "${ROLL_COMMIT:-local}"
+
+# Pushed as the next build's DASHBOARD_ASSETS (deploy.sh push).
+FROM scratch AS dashboard-assets
+COPY --from=dashboard-assets-merge /history /history
+
 # ── the image ──
 FROM ${NODE_IMAGE}
 # Amazon RDS's CA bundle, so an outside Postgres on RDS works with sslmode=verify-full.
@@ -81,6 +101,8 @@ RUN chmod 755 /etc/roll && chmod 644 /etc/roll/rds-global-bundle.pem \
  && useradd --system --home /data --create-home --uid 10001 roll
 COPY --from=rolld /usr/local/bin/rolld /usr/local/bin/rolld
 COPY --from=dashboard /out /opt/roll/dashboard
+COPY --from=dashboard-assets /history/assets /opt/roll/dashboard/dist/client/assets
+COPY --from=dashboard-assets /history/builds /opt/roll/dashboard/builds
 COPY --chmod=755 deploy/cloud/entrypoint.sh /usr/local/bin/roll-cloud-entrypoint
 COPY --chmod=755 deploy/cloud/health.sh /usr/local/bin/roll-health
 USER roll
