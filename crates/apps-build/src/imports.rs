@@ -33,10 +33,16 @@ struct Out {
 }
 
 impl Out {
+    /// A new service named after `name`. Two of a file's that come to one name here (`worker_1`
+    /// and `worker-1`, or names alike in their first 32) are refused: one would be lost in the
+    /// other, without a word.
     fn app(&mut self, name: &str) -> Result<&mut Table, ProjectError> {
         let n = name_of(name);
         if n.is_empty() {
             return Err(err(format!("{name:?} has no name roll can use (a-z, 0-9 and -)")));
+        }
+        if self.apps.contains_key(&n) {
+            return Err(err(format!("{name:?} would be the service {n} here, as another of the file's already is (roll's names are a-z, 0-9 and -, at most 32): rename one of them")));
         }
         Ok(self.apps.entry(n).or_insert_with(|| Value::Table(Table::new())).as_table_mut().expect("a table"))
     }
@@ -377,8 +383,17 @@ pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String,
         dbs.extend(heroku_addon(&mut out, plan));
     }
     let mut procs = crate::procfile_lines(procfile.unwrap_or(""));
+    let unread = crate::procfile_unread(procfile.unwrap_or(""));
+    if !unread.is_empty() {
+        let lines = unread.iter().take(8).map(usize::to_string).collect::<Vec<_>>().join(", ");
+        let more = if unread.len() > 8 { format!(" and {} more", unread.len() - 8) } else { String::new() };
+        out.notes.push(format!("Procfile line {lines}{more} isn't carried over: a process is `name: command`, its name of letters, digits, _ and -"));
+    }
     let release = procs.iter().position(|(k, _)| k == "release").map(|i| procs.remove(i).1);
     if procs.is_empty() {
+        if release.is_some() {
+            out.notes.push("the Procfile names no process but release: a web service is made with no start command (roll runs what the build detects), and release runs before its deploys".into());
+        }
         procs.push(("web".into(), String::new()));
     }
     // Heroku's release phase runs once per app: roll runs it before its web service's deploys.
@@ -726,5 +741,11 @@ mod tests {
         let (t, notes) = procfile_to_toml("worker: node jobs.js\nrelease: node migrate.js\n").unwrap();
         assert!(!t.contains("pre_deploy") && notes.iter().any(|n| n.contains("release (node migrate.js) isn't carried over")), "{t} {notes:?}");
         assert!(procfile_to_toml("# nothing yet\n").is_err());
+        // Nothing goes missing without a word: two processes that would share a name here are
+        // refused, and a line that isn't read or a Procfile with only a release phase is noted.
+        let e = procfile_to_toml("web: node web.js\nworker_1: node a.js\nworker-1: node b.js\n").unwrap_err().to_string();
+        assert!(e.contains("\"worker-1\"") && e.contains("rename one"), "{e}");
+        let (t, notes) = procfile_to_toml("Worker.x: node jobs.js\nrelease: node migrate.js\n").unwrap();
+        assert!(t.contains("pre_deploy = \"node migrate.js\"") && !t.contains("start") && notes.iter().any(|n| n.contains("Procfile line 1 isn't carried over")) && notes.iter().any(|n| n.contains("no process but release")), "{t} {notes:?}");
     }
 }

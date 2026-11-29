@@ -79,7 +79,7 @@ export function Migrate() {
   return (
     <QueuesShell
       title="Migrate from RabbitMQ"
-      crumb="migrate"
+      crumb="Migrate"
       description="Copy topology, users and policies from a running RabbitMQ, then drain its messages with shovels. Clients just change their URL."
       loading={shovels.loading && !shovels.error && !shovels.offline}
       offline={shovels.offline && !shovels.data}

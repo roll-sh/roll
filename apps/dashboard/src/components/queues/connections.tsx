@@ -38,7 +38,7 @@ export function Connections() {
   return (
     <QueuesShell
       title="Connections"
-      crumb="connections"
+      crumb="Connections"
       description="Every client connection across protocols, and the channels open on them."
       loading={conns.loading && !conns.error}
       offline={conns.offline && !conns.data}
