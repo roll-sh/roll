@@ -1080,12 +1080,49 @@ fn power_cut_at_every_point() {
 #[cfg(feature = "powerloss")]
 #[test]
 fn power_cut_after_a_full_disk_at_every_point() {
+    full_disk_at_every_point("power_cut_after_a_full_disk_at_every_point", false);
+}
+
+/// `power_cut_after_a_full_disk_at_every_point` of a store that writes column blocks (storage
+/// format 5), its keys and values a table's rows: the same workload and contract, the files a
+/// compaction, a reclaim and the close write holding column blocks (checked: the run with
+/// space names such files in its manifest), read back after every power cut.
+#[cfg(feature = "powerloss")]
+#[test]
+fn power_cut_after_a_full_disk_at_every_point_with_column_blocks() {
+    full_disk_at_every_point("power_cut_after_a_full_disk_at_every_point_with_column_blocks", true);
+}
+
+/// `power_cut_after_a_full_disk_at_every_point`'s runs (`name`: the test, for its children),
+/// of a store's own keys and values or (`cols`) of table rows in a store writing column blocks.
+#[cfg(feature = "powerloss")]
+fn full_disk_at_every_point(name: &'static str, cols: bool) {
     use pg_engine::storage::{Store, StoreOptions, powerloss};
     const COMMITS: u64 = 60;
-    let opts = || StoreOptions { memtable_bytes: 16 << 10, background: false, target_file_bytes: 4 << 10, ..Default::default() };
+    let opts = || StoreOptions { memtable_bytes: 16 << 10, background: false, target_file_bytes: 4 << 10, colblocks: cols, ..Default::default() };
     // (As `power_cut_at_every_point`'s: commit 50 deletes the first key of each of commits
     // 0..20, marked dead in their L1 files, which are written again after commit 55.)
-    let keys = |i: u64| -> Vec<Vec<u8>> { (0..if i % 25 == 24 { 10 } else { 2 }).map(|k| format!("{i:04}-{k}").into_bytes()).collect() };
+    // (`cols`: a table's row keys, its prefix then a row id; a row of about the same size.)
+    let keys = |i: u64| -> Vec<Vec<u8>> {
+        (0..if i % 25 == 24 { 10 } else { 2 })
+            .map(|k| match cols {
+                true => [&[0u8, 0, 0, 9, 0, 0, 0, 0][..], &(i * 16 + k).to_be_bytes()[..]].concat(),
+                false => format!("{i:04}-{k}").into_bytes(),
+            })
+            .collect()
+    };
+    let value = |i: u64| -> bytes::Bytes {
+        match cols {
+            true => {
+                use pg_engine::types::Value;
+                let mut b = vec![pg_engine::storage::row::ROW_HEADER];
+                pg_engine::storage::sst::put_varint(&mut b, 100 + i);
+                b.extend(pg_engine::storage::row::encode_row(&[Value::Int8(i as i64), Value::Text("x".repeat(980).into()), Value::Int4(7)]));
+                b.into()
+            }
+            false => vec![i as u8; 1000].into(),
+        }
+    };
     let deletes = 50u64;
     // Commit `i` as the data shows it: there whole, not there, or partly (never right).
     // `deleted`: commit `deletes` is there, so the first key of commits before 20 isn't.
@@ -1156,7 +1193,7 @@ fn power_cut_after_a_full_disk_at_every_point() {
             }
         };
         for i in 0..COMMITS {
-            let mut w: Vec<(Vec<u8>, Option<bytes::Bytes>)> = keys(i).into_iter().map(|k| (k, Some(vec![i as u8; 1000].into()))).collect();
+            let mut w: Vec<(Vec<u8>, Option<bytes::Bytes>)> = keys(i).into_iter().map(|k| (k, Some(value(i)))).collect();
             if i == deletes {
                 w.extend((0..20).map(|i| (keys(i).swap_remove(0), None)));
             }
@@ -1193,6 +1230,8 @@ fn power_cut_after_a_full_disk_at_every_point() {
             let db = Path::new(&dir).join("db");
             let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(db.join("MANIFEST")).unwrap()).unwrap();
             let named: Vec<u64> = ["l0", "l1"].iter().flat_map(|l| manifest[l].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap())).collect();
+            // (The table files holding column blocks: the run with space says how many.)
+            println!("cols {}", manifest["l1"].as_array().unwrap().iter().filter(|f| f["cols"].as_bool() == Some(true)).count());
             for e in std::fs::read_dir(&db).unwrap() {
                 let p = e.unwrap().path();
                 let id = p.file_stem().and_then(|n| u64::from_str_radix(&n.to_string_lossy(), 16).ok());
@@ -1221,7 +1260,7 @@ fn power_cut_after_a_full_disk_at_every_point() {
         let tmp = if Path::new("/dev/shm").is_dir() { tempfile::tempdir_in("/dev/shm") } else { tempfile::tempdir() }.unwrap();
         let (data, shadow) = (tmp.path().join("data"), tmp.path().join("shadow"));
         let mut c = std::process::Command::new(std::env::current_exe().unwrap());
-        c.args(["--exact", "power_cut_after_a_full_disk_at_every_point", "--nocapture"])
+        c.args(["--exact", name, "--nocapture"])
             .env("FULL_EVERY_CHILD", &data)
             .env("FULL_EVERY_MODE", mode)
             .env("ROLL_POWERLOSS", format!("{}:{}", data.display(), shadow.display()));
@@ -1246,6 +1285,8 @@ fn power_cut_after_a_full_disk_at_every_point() {
     let out = run("none", None);
     let space: u64 = out.lines().find_map(|l| l.strip_prefix("space ")?.parse().ok()).unwrap();
     assert!(space > 100, "only {space} operations that take space");
+    let with_cols: u64 = out.lines().find_map(|l| l.strip_prefix("cols ")?.parse().ok()).unwrap();
+    assert_eq!(with_cols > 0, cols, "{with_cols} table files hold column blocks");
     // (Each run is a process of its own with its own directory: several at a time. Every
     // point is run, whatever the ones before it showed.)
     let next = std::sync::atomic::AtomicU64::new(1);
@@ -1284,7 +1325,7 @@ fn power_cut_after_a_full_disk_at_every_point() {
     // (The points do fail commits: not every one, a flush's or a compaction's fail no commit.)
     let hit = hit.into_inner();
     assert!(hit > space / 2, "only {hit} of {} runs had a commit fail", 3 * space);
-    eprintln!("power_cut_after_a_full_disk_at_every_point: {space} operations take space; of {} runs {hit} had a commit fail", 3 * space);
+    eprintln!("{name}: {space} operations take space, {with_cols} table files of column blocks; of {} runs {hit} had a commit fail", 3 * space);
 }
 
 /// An L0 merge (`Store::merge_l0`: near the trigger, L0's files merged into one L0 file while
