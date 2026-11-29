@@ -606,13 +606,14 @@ export type GitHubApp = { id: string; name: string; app_id: number; installation
 export type Rotator = { id: string; name: string; host: string; created_at: number; created_by: string };
 /** A vendor roll issues and revokes keys at itself (`saas` links): its account, never the credential. */
 export type SaasVendor = "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito";
-/** `credential_expires_at`: when the registered credential ends at the vendor (ms), if the admin gave it; health warns two weeks before. */
-export type SaasRotator = { id: string; name: string; vendor: SaasVendor; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
+/** `credential_expires_at`: when the registered credential ends at the vendor (ms), if the admin gave it; health warns two weeks before. `retire_original` (Cognito, the maker's opt-in): a rotation that finds the app client's two slots full deletes the secret that isn't roll's current one, once that one's grace period has passed. */
+export type SaasRotator = { id: string; name: string; vendor: SaasVendor; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string; retire_original?: boolean };
 /** `credential` is sealed at once and never answered; `credential_expires_at` (ms, in the future) is when it ends at the vendor. */
 /** `credential`: every vendor's but Cognito's, which acts as the project's AWS role `target.aws_role`. */
-export type NewSaasRotator = { name: string; vendor: SaasVendor; target: Record<string, unknown>; credential?: string; credential_expires_at?: number };
+export type NewSaasRotator = { name: string; vendor: SaasVendor; target: Record<string, unknown>; credential?: string; credential_expires_at?: number; retire_original?: boolean };
 /** `PATCH …/saas/{id}`: a new `credential` is checked with the vendor before it replaces the old one (linked keys keep working); `credential_expires_at: null` clears the date, and a new credential without one has none. */
-export type SaasRotatorChange = { name?: string; credential?: string; credential_expires_at?: number | null };
+/** `retire_original`: only the registration's maker turns it on (403 otherwise). */
+export type SaasRotatorChange = { name?: string; credential?: string; credential_expires_at?: number | null; retire_original?: boolean };
 /** A certificate from a public ACME CA, renewed by roll; keys link to it (`public_cert`, managed). Never a credential, the EAB key or the private key. `status`: `pending` until the first order, `failing` while the last one failed (`last_error`). `renews_at`: when the next renewal is due (0 once one was asked for: it is ordered now). */
 export type PublicCertDns = "cloudflare" | "route53" | "rfc2136";
 /** RFC 2136's server (`host:port`, port 53 unless given: the zone's primary), the zone every name is in, and the TSIG key's name and algorithm (`hmac-sha256` unless given). The key's secret is the `dns_credential`, never answered. */
