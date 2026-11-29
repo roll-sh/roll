@@ -100,7 +100,8 @@ Postgres, streams), roll code's, queues' (`prefetchQueues`), tasks' (`prefetchTa
 (`prefetchStorage`) and secrets' (`prefetchSecrets`). The
 routes that use it are Redis, NoSQL and search (list and database), Postgres (`/databases`), Code,
 streams, the queues overview, tasks, storage, a project's secrets, MCP and access, Approvals, and a
-project's members, logs, metrics and previews. Pages that read once (members, logs, metrics, a
+project's members, logs, metrics and previews, and roll code's repo pages (a repo, a change)
+and owner pages. Pages that read once (members, logs, metrics, a
 project's secrets) start with `prefetchOnce`: a hover's answer, never a remembered one. Storage's and secrets'
 held answers are keyed by who's asking as well as the path (a console session, an account, a
 token), so a sign-in or a switch between a hover and a click never hands one person's answer to
@@ -230,9 +231,7 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Prefetch for a repo's pages** (`/dashboard/code/$owner/$repo`): its first reads through roll
-   code's client, `instant` where they poll.
-2. **Errors after the first read:** find what each open page does when its poll starts failing.
+1. **Errors after the first read:** find what each open page does when its poll starts failing.
    The Redis list swaps to its "rolld isn't running" panel; others may keep old data with no
    word. Settle on one quiet way to say it ("Can't reach rolld, retrying", as Linear shows when
    it goes offline) and keep the data on screen.
