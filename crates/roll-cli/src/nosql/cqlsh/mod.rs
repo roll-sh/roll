@@ -34,7 +34,8 @@ use session::{Conn, Target, py_repr};
 use shell::{Input, Io, Shell, Versions};
 
 /// cqlsh's options.
-#[derive(ClapArgs, Clone, Debug, Default)]
+/// No `Debug`: it holds the password.
+#[derive(ClapArgs, Clone, Default)]
 pub struct Args {
     /// Host to connect to (instead of a roll database).
     #[arg(long, env = "CQLSH_HOST")]
@@ -166,8 +167,9 @@ fn tls_config(server_name: &str) -> Result<TlsConfig, String> {
     TlsConfig::with_roots(roots, server_name).map_err(|e| e.to_string())
 }
 
-/// Where to connect, resolved from a roll database or the flags.
-#[derive(Clone, Debug, Default)]
+/// Where to connect, resolved from a roll database or the flags. No `Debug`: it holds the
+/// password.
+#[derive(Clone, Default)]
 pub struct Endpoint {
     pub host: String,
     pub port: u16,
