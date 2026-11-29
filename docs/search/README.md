@@ -1343,14 +1343,16 @@ while it sleeps and nothing through its Elasticsearch API reads or changes them.
   own, started after each pass and each test send and awaited by neither, claims due rows under a
   token of its own for 2 minutes (well past a send's timeouts), on the database's clock (one
   clock for every node), and records each try only while the row is still its claim. Claims are
-  fair between tenants (a cluster's owner, or an operator's cluster on its own): 8 sends at once
-  on a node, a slot claimed again as each send ends, and at most 2 of a tenant's sends in flight
-  on every node together, the tenants with the fewest in flight first and among them the one
-  served longest ago (round robin), each its oldest first. So one tenant's backlog, or receivers
-  that never answer, holds at most its 2 sends however busy the worker is, and another tenant's
-  alert takes the next free slot (modelled with every rule of 10 tenants flipping each pass at
-  receivers that never answer: one wait of a send's timeout, against an hour before). A change still owed when the
-  rule changes again is `superseded`: no longer owed, so not tried again (it may have been tried
+  fair between tenants (the person a cluster's caps count, its owner or who made it in a
+  project, so one person's clusters are one tenant however they were made; an operator's
+  cluster on its own): 8 sends at once on a node, a slot claimed again as each send ends or as
+  rows are queued, and at most 2 of a tenant's sends in flight on every node together, the
+  tenants with the fewest in flight first and among them the one served longest ago (round
+  robin), each its oldest first. So one tenant's backlog, or receivers that never answer, holds
+  at most its 2 sends however busy the worker is, and another tenant's alert takes a free slot at
+  once (modelled with 50 of one person's project clusters of 20 rules × 5 receivers that never
+  answer, every rule flipping each pass, or 10 such tenants: a victim's firing is claimed with no
+  wait, against up to an hour before). A change still owed when the rule changes again is `superseded`: no longer owed, so not tried again (it may have been tried
   already, or be in flight), and a receiver that was down gets the rule's state, not its
   history. A send whose
   answer was lost (a timeout after the receiver took it, a claim that lapsed mid-send) is tried
@@ -1375,8 +1377,9 @@ while it sleeps and nothing through its Elasticsearch API reads or changes them.
   client the policy no longer allows) and it may still read the cluster, and uses no one's chat
   install. Every pass asks too: a rule whose maker may no longer read the cluster isn't evaluated
   and shows `state: maker_lost` with its `reason` (a rule made with a token that expires stops
-  when it does, saying so), and starts again if they may again; a send it still owed records why
-  and sends nothing.
+  when it does, saying so), and starts again if they may again, saying it fires again if it
+  still does (what it owed while stopped was never sent); a send it still owed records why and
+  sends nothing. A pass asks once per maker and cluster.
 - **Chat** posts one line through roll code's install, as roll secrets' notices do, saying when
     its state began (`firing at 2026-11-29 09:41 UTC`): chat has no `seq`, so a line that arrives
     late reads as the older one. A Discord
