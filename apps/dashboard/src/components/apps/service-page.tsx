@@ -384,7 +384,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
           {project.name}
         </Link>
       ) : (
-        <span className="text-muted">apps</span>
+        <span className="text-muted">Apps</span>
       )}{" "}
       <span className="text-subtle">/</span> {service?.name ?? id}
     </>
