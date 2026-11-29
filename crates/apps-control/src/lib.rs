@@ -163,10 +163,11 @@ impl From<anyhow::Error> for Error {
 /// A database failure's own words into roll's log, and the reference to find them by.
 fn db_failed(whose: &str, e: &code_sql::Error) -> String {
     let reference = model::random(10);
-    // A write that lost a race is run again by code-sql (this is made inside its closure): not an
-    // error unless it's the last try's, and then its line is still here to find.
-    if matches!(e.code(), Some("40001" | "40P01")) {
-        tracing::info!(%reference, error = %e, "{whose}: a database conflict");
+    // A write that lost a race is run again by code-sql (this is made inside its closure), and a
+    // row that isn't there may be all a caller wanted to know: neither is an error by itself, and
+    // when one ends a request its line is still here to find.
+    if matches!(e.code(), Some("40001" | "40P01")) || matches!(e, code_sql::Error::NoRows) {
+        tracing::info!(%reference, error = %e, "{whose}: a database conflict or a missing row");
     } else {
         tracing::error!(%reference, error = %e, "{whose}: a database error");
     }
