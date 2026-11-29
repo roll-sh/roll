@@ -610,6 +610,7 @@ whole. The environment's log
   A folder upload's **source** (Vercel's Source tab) is kept with its deployment once it built,
   and goes when the deployment is pruned or the service deleted: `GET …/deploys/{dep}/source`
   lists its files and `?path=` reads one (UTF-8, at most 1 MiB), the deployment's Source panel,
+  `roll apps deploys --source DEP [--path FILE] [--out FILE]`,
   MCP's `apps_deploy_source`; source can hold credentials, so reading it is `reveal`. It's
   unpacked by roll-fetch's hostile-tree rules (at most 512 MiB, two reads at once a node) into a
   directory of the request's own, and only the tree is read, never the environment a bundle can
@@ -618,7 +619,8 @@ whole. The environment's log
   Each hour its owner meters the kept bundles' bytes as stored data (`stored_gb_hours`, priced as
   stored logs and build caches are). A static build's **output** (Vercel's Output tab) is read the same way
   from its site's own index, no unpacking: `GET …/deploys/{dep}/output` and `?path=`, the
-  deployment's Output panel, MCP's `apps_deploy_output`.
+  deployment's Output panel, `roll apps deploys --build-output DEP [--path FILE] [--out FILE]`,
+  MCP's `apps_deploy_output`.
   The list is narrowed in the database (Vercel's Deployments filters): `?status=` (`failed`,
   `active`…), `?actor=` and `?q=` (in its message, or the start of its commit) on `…/deploys`, and
   `GET /v1/apps/services/{id}/deploys` lists every environment's at once (previews' too); the
@@ -3395,7 +3397,9 @@ skew protection apply, so a form posting to a routed `/api/*` reaches that servi
 keeps the page's screenshot and Playwright's trace (recorded through the run, with its DOM
 snapshots and network) in object storage in place of the last failure's: `GET
 …/checks/{check}/screenshot` (PNG) and `…/trace` (a zip for `npx playwright show-trace` or
-trace.playwright.dev), Settings' links beside the error, the check's `failure_at` saying when
+trace.playwright.dev), Settings' links beside the error, `roll apps checks --screenshot NAME --out
+shot.png` and `--trace NAME --out trace.zip` (binary: to a file or a pipe, never a terminal; `roll
+apps checks` alone lists the checks as they stand), the check's `failure_at` saying when
 (in the owner's memory, so a takeover forgets it; the files stay). They go with the environment.
 
 Each run also measures the page in the same Chromium (Lighthouse's lab metrics, Netlify's
