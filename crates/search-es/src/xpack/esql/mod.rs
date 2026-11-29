@@ -372,6 +372,39 @@ fn names_remote(cmds: &[parser::Cmd]) -> bool {
     })
 }
 
+/// Whether the running query's caller can use a view whose spliced commands are `cmds`, for a
+/// view only a wildcard reached ([`exec`]'s `expand_source` leaves one it can't out, as a
+/// wildcard leaves out an index it can't read; a view named outright fails as it would). Every
+/// name its `FROM`s and `LOOKUP JOIN`s give outright must be one it reads by name (a wildcard
+/// narrows to what it reads, date math is checked where it resolves), and every `ENRICH` must
+/// pass [`enrich_allowed`]'s checks. A superuser, or no caller: yes.
+pub(super) fn caller_can_use(st: &crate::meta::ClusterState, cmds: &[parser::Cmd]) -> bool {
+    let Ok(Some(reads)) = READS.try_with(Option::clone) else { return true };
+    let scoped = CALLER.try_with(|p| p.is_index_scoped()).unwrap_or(false);
+    let by_name = |s: &str| {
+        if crate::remote::split_expression(s).is_some() {
+            return !scoped;
+        }
+        let base = s.split_once("::").map_or(s, |(b, _)| b);
+        base.starts_with('<') || crate::meta::resolve::is_wildcard(base) || reads.allows_index("indices:data/read/esql", base)
+    };
+    cmds.iter().all(|c| match c {
+        parser::Cmd::From { sources, .. } | parser::Cmd::Ts { sources, .. } => sources.iter().filter(|s| !s.starts_with('-')).all(|s| by_name(s)),
+        parser::Cmd::LookupJoin { index, .. } => by_name(index),
+        parser::Cmd::Enrich { .. } if !scoped => reads.allows_cluster(ccs::RESOLVE_POLICY),
+        parser::Cmd::Enrich { policy, .. } => {
+            // The table the policy's alias points at now, and what it was built from, as
+            // `enrich_allowed` reads them once it loads. A policy never run loads no table.
+            let alias = format!(".enrich-{}", parser::split_policy(policy).1);
+            let Some((table, _)) = st.metadata.indices.iter().find(|(_, m)| m.aliases.contains_key(&alias)) else { return true };
+            crate::xpack::enrich::sources_of(st, table).is_some_and(|b| !b.is_empty() && b.iter().all(|i| reads.allows_index("indices:data/read/esql", i)))
+        }
+        parser::Cmd::Fork { branches, .. } => branches.iter().all(|b| caller_can_use(st, b)),
+        parser::Cmd::Union { branches, .. } => branches.iter().all(|b| caller_can_use(st, &b.cmds)),
+        _ => true,
+    })
+}
+
 /// Runs a request: the JSON response and the table (for text formats), both charged to `mem`
 /// until it drops (after the response is rendered). A linked remote's part
 /// ([`ccs::requested`]) runs as one and answers its result for the coordinating cluster.

@@ -529,11 +529,8 @@ pub fn alias_reach(
         let names = |x: &str| x == e.as_str() || (resolve::is_wildcard(e) && crate::xcontent::filter::glob_match(e, x));
         // What a data stream's part this expression reads holds `n`.
         let part_holds = |d: &crate::meta::data_streams::DataStream| if failures { d.failure_indices.iter().any(|i| i == n) } else { d.indices.iter().any(|i| i == n) };
-        let reached = if failures {
-            st.metadata.data_streams.values().any(|d| names(&d.name) && part_holds(d))
-        } else {
-            e == n || (resolve::is_wildcard(e) && crate::xcontent::filter::glob_match(e, n)) || st.metadata.data_streams.get(e.as_str()).is_some_and(|d| part_holds(d))
-        };
+        // A data stream the expression names, or a wildcard matches, reaches its own part.
+        let reached = (!failures && (e == n || (resolve::is_wildcard(e) && crate::xcontent::filter::glob_match(e, n)))) || st.metadata.data_streams.values().any(|d| names(&d.name) && part_holds(d));
         if readable && reached {
             direct = true;
         }

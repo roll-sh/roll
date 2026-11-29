@@ -3863,13 +3863,15 @@ fn expand_source(st: &crate::meta::ClusterState, cmd: &mut Cmd, text: &std::sync
             // first of them.
             enum Part {
                 Indices,
-                View(String),
+                /// A view, and whether a source names it outright (not only a wildcard).
+                View(String, bool),
             }
             let mut parts: Vec<Part> = Vec::new();
             let mut plain: Vec<String> = Vec::new();
             for s in sources.iter() {
                 let mut hit: Vec<String> = Vec::new();
-                if s.contains('*') {
+                let named = !s.contains('*');
+                if !named {
                     hit.extend(views.iter().filter(|v| crate::xcontent::filter::glob_match(s, v)).map(|v| v.to_string()));
                 } else if views.contains(&s) && !is_index_abstraction(st, s) {
                     hit.push(s.clone());
@@ -3882,19 +3884,23 @@ fn expand_source(st: &crate::meta::ClusterState, cmd: &mut Cmd, text: &std::sync
                     plain.push(s.clone());
                 }
                 for v in hit {
-                    if !parts.iter().any(|p| matches!(p, Part::View(x) if *x == v)) {
-                        parts.push(Part::View(v));
+                    match parts.iter_mut().find_map(|p| match p {
+                        Part::View(x, n) if *x == v => Some(n),
+                        _ => None,
+                    }) {
+                        Some(n) => *n |= named,
+                        None => parts.push(Part::View(v, named)),
                     }
                 }
             }
-            if !parts.iter().any(|p| matches!(p, Part::View(_))) {
+            if !parts.iter().any(|p| matches!(p, Part::View(..))) {
                 return Ok(());
             }
             let mut branches = Vec::new();
             for part in parts {
                 match part {
                     Part::Indices => branches.push(super::parser::Branch { cmds: vec![Cmd::From { sources: plain.clone(), metadata: metadata.clone(), at: *at }], spans: Vec::new(), src: text.clone(), view: None, at: *at }),
-                    Part::View(v) => {
+                    Part::View(v, named) => {
                         if chain.contains(&v) {
                             return Err(verification_plain(&format!("circular view reference '{v}': {}", chain.join(" -> "))));
                         }
@@ -3911,6 +3917,11 @@ fn expand_source(st: &crate::meta::ClusterState, cmd: &mut Cmd, text: &std::sync
                             expand_source(st, first, &vtext, chain, depth + 1, spliced)?;
                         }
                         chain.pop();
+                        // A view only a wildcard reached is left out when the caller can't use
+                        // it, as a wildcard leaves out an index it can't read.
+                        if !named && !super::caller_can_use(st, &cmds) {
+                            continue;
+                        }
                         // `METADATA` fields of the outer `FROM` are null over a view.
                         let nulls: Vec<super::parser::Named> = metadata
                             .iter()
@@ -3930,6 +3941,14 @@ fn expand_source(st: &crate::meta::ClusterState, cmd: &mut Cmd, text: &std::sync
                         branches.push(super::parser::Branch { cmds, spans, src: vtext, view: Some(v), at: 0 });
                     }
                 }
+            }
+            // Every view left out: the index patterns alone, or the sources as written when
+            // nothing else matched (a wildcard over nothing the caller reads).
+            if !branches.iter().any(|b| b.view.is_some()) {
+                if !plain.is_empty() {
+                    *cmd = Cmd::From { sources: plain, metadata: metadata.clone(), at: *at };
+                }
+                return Ok(());
             }
             *cmd = Cmd::Union { branches, at: *at };
             Ok(())
