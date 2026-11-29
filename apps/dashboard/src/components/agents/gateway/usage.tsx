@@ -17,6 +17,7 @@ import type { GatewayCommands } from "@/lib/agents-gateway";
 import { cn, Segmented, Select } from "../ui";
 import { useAgents, useAgentsSnapshot } from "../use-agents";
 import { message, Problem } from "./shared";
+import { Connecting } from "../../ui";
 
 const RANGES = [
   { value: "7", label: "7 days" },
@@ -151,9 +152,7 @@ export function UsageCharts({ gw, upstreamName }: { gw: GatewayCommands; upstrea
         </div>
       )}
       {!stack && !problem && (
-        <p className="h-40 text-[12.5px] text-subtle">
-          <span className="shimmer">Loading usage…</span>
-        </p>
+        <div className="h-40 text-[12.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading usage…" /></div>
       )}
       {report?.truncated && <p className="text-[11.5px] text-subtle">Only the newest rows fit: pick a shorter range for every group.</p>}
     </div>

@@ -76,6 +76,12 @@ For a new page:
 Buttons that are working (`Saving…`, `Deploying…`) keep their text: that is an action's state, not
 loading.
 
+The tabs' own "Loading …" lines went the same way in one pass (`loading-codemod.py`, kept with the
+review pack): an element whose whole content was a loading line became
+`<Connecting shape="lines" rows={2} label="Loading rules…" />` inside a `div` with the old classes.
+That was 65 lines in 50 files, and the label keeps the words for screen readers. "Load more" and
+"Older entries" buttons, `<option>`s and lines that mix in an error keep their text.
+
 ### Data before the click (`lib/prefetch.ts`)
 
 A route's `loader` starts the GETs its page makes first: `prefetch(paths)` from `lib/roll-api.ts`,
@@ -147,7 +153,11 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Product detail tabs:** the remaining tab-level "Loading…" lines, page by page as each
-   product's thread touches them.
-2. **The canvas prompt bar and the thread composer:** check that they line up with the
-   launcher's footer control style on real threads.
+1. **Keep it that way:** a check that fails on a new page-level "Loading…" line or spinner in
+   `apps/dashboard/src/components` and names `Connecting`/`Loaded` as the fix. Other threads add
+   pages every day; agree it with them first, since it would fail their CI.
+2. **Instant revisits:** keep each page's last answer for the session and show it at once on the
+   next visit while the fresh one loads (Linear's local cache). Prefetch covers the first visit
+   from a hover; this covers going back.
+3. **The agents surface's first load** ("Connecting…" in the centre of the canvas): the canvas's
+   frame and cards' places, as the dashboard pages now do.

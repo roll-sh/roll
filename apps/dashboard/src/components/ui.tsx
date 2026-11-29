@@ -122,12 +122,21 @@ export function ErrorNote({ error }: { error: string | null }) {
  * `shape`: `rows` a list panel (the default); `list` a product's figures and list (Redis, NoSQL,
  * search); `detail` one database's page; `lines` rows inside a panel or form that's already drawn.
  */
-export function Connecting({ rows = 3, shape = "rows" }: { rows?: number; shape?: "rows" | "list" | "detail" | "lines" }) {
+export function Connecting({
+  rows = 3,
+  shape = "rows",
+  label = "Loading",
+}: {
+  rows?: number;
+  shape?: "rows" | "list" | "detail" | "lines";
+  /** What a screen reader hears ("Loading rules…"). */
+  label?: string;
+}) {
   useMarkBusy(true);
   return (
     <div aria-busy="true" className={`skeleton-in ${shape === "lines" ? "" : shape === "detail" ? "mt-2" : "mt-6"}`}>
       <span className="sr-only" role="status">
-        Loading
+        {label}
       </span>
       {shape === "lines" ? <SkeletonLines rows={rows} /> : shape === "rows" ? <SkeletonList rows={rows} /> : <SkeletonPage shape={shape} />}
     </div>

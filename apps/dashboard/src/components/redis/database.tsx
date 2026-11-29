@@ -840,7 +840,7 @@ function UsageTab({ db, info }: { db: RedisDb; info: RedisInfo }) {
 
 /** Cost breakdown: one neutral series, so bars carry magnitude and text carries identity. */
 function CostRows({ rows, total }: { rows: { label: string; detail: string; usd: number }[]; total: number }) {
-  if (rows.length === 0) return <p className="text-[13px] text-subtle">Loading…</p>;
+  if (rows.length === 0) return <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>;
   const max = Math.max(...rows.map((r) => r.usd), 1e-9);
   return (
     <table className="w-full text-[13px]">

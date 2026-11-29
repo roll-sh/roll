@@ -24,7 +24,7 @@ import { auditLabel, canWrite, queueStripText, summaryFromEvent, summaryFromStat
 import { Picker } from "../agents/ui/picker";
 import { CodeShell } from "./shell";
 import { LiveChart } from "../queues/live-chart";
-import { ago, btn, Confirm, CopyButton, ErrorNote, input, Panel, primary, Stats, useCopy } from "../ui";
+import { ago, btn, Confirm, Connecting, CopyButton, ErrorNote, input, Panel, primary, Stats, useCopy } from "../ui";
 import { CodeBrowser } from "./browser";
 import { CodeSearch } from "./search";
 import { ChangesTab } from "./changes";
@@ -688,9 +688,7 @@ function AuditLog({ repo, tick }: { repo: Repo; tick: number }) {
       {error ? (
         <p className="px-5 py-4 text-[12px] text-danger">{error}</p>
       ) : !entries ? (
-        <p className="px-5 py-4 text-[12px] text-subtle">
-          <span className="shimmer">Loading…</span>
-        </p>
+        <div className="px-5 py-4 text-[12px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       ) : entries.length === 0 ? (
         <p className="px-5 py-4 text-[12px] text-subtle">No bypasses, pauses, approvals or settings changes yet.</p>
       ) : (
