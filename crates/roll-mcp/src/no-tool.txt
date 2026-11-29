@@ -90,6 +90,7 @@ POST /v1/queues/vhosts/{vhost}/credentials                                     a
 POST /v1/redis/databases/{id}/password                                         answers or sets a credential
 POST /v1/redis/databases/{id}/unload                                           the operator's (health, migrations, process control)
 POST /v1/redis/replicas/{id}/unload                                            the operator's (health, migrations, process control)
+POST /v1/search/clusters/{id}/alerts                                           sets a credential (a webhook target's signing secret: the caller's, never answered)
 POST /v1/search/clusters/{id}/browser-keys                                     answers or sets a credential (#358)
 POST /v1/search/clusters/{id}/browser-keys/from-parent                         answers or sets a credential (a branch's own browser keys and signing secrets; roll previews' call)
 POST /v1/search/clusters/{id}/browser-keys/from-parent/prune                   roll previews' upkeep of a preview's search branch (the operator's): revokes copies of revoked parent keys
@@ -244,4 +245,6 @@ POST /v1/mcp/upstreams                                                         a
 GET /v1/mcp/upstreams/{id}                                                     the operator's (an upstream's definitions, read to review them: text from outside roll)
 DELETE /v1/mcp/upstreams/{id}                                                  a person's call (it decides what every agent is offered)
 POST /v1/mcp/upstreams/{id}/review                                             a person's call (pinning what an upstream lists is the review itself)
+GET /v1/mcp/upstreams/{id}/connections                                         the operator's (who signed in to an upstream: other people's names)
+DELETE /v1/mcp/upstreams/{id}/connections/{user}                               a person's call (dropping someone's own sign-in to an upstream is the operator's)
 POST /v1/mcp/upstreams/{id}/tools/{tool}/call                                  each pinned tool is a tool of its own, <upstream>__<tool> (gateway.rs)

@@ -172,6 +172,21 @@ asks for them.
     the route tree rather than the code that didn't arrive.
   - Off `/dashboard` (a repo, a share, sign-in), the error page sits under the public header and
     above its footer, as those pages' 404 does.
+  - Errors reach someone (chosen 2026-11-29; the watchdog: a reversible choice, so pick and
+    write it down). The error page and the agents popup's failure note send one report per
+    error to the dashboard's own server (`POST /dashboard/client-errors`, `lib/client-errors.ts`),
+    which writes one JSON line (`"event":"dashboard_client_error"`: kind, page, error name,
+    message, the first stack lines, whether it was a replaced build) on stderr. On the fleet that
+    is the `NodeLogs` group, stream `dashboard/…`, beside the server's own logs. Chosen over a rolld
+    route: no new permission row, no store, no other thread, and the dashboard is what broke.
+    The endpoint is open, so it takes same-origin requests only, 4 KiB at most, a fixed set of
+    fields each cut to size, query strings dropped wherever they appear (a token in a URL never
+    reaches a log), and 10 reports a minute per address with 300 for everyone. Nothing about who
+    was signed in is sent.
+    The fleet counts them (deploy thread, #1424): metric filters `RollCloud/DashboardErrors` and
+    `DashboardStaleErrors` on `NodeLogs`, with alarms over 20 in each of two 5-minute periods and
+    over 5 stale ones in one, outside the deploy rollback alarms. They need the line to stay one
+    JSON object, `event` exactly `dashboard_client_error`, `stale` a boolean.
   - A dashboard path that leads nowhere says "Nothing rolls here" in the frame too, with Home.
     Public pages keep their 404.
   - The deploy case: TanStack Router already reloads once when a route's code is missing, but its
@@ -195,6 +210,16 @@ rewrites it.
   was #1211's `search/performance.tsx: Loading metrics…`.
 - Why a test and not a lint rule: there's no ESLint in the dashboard, and the dashboard's vitest
   run is part of every gate already.
+- Widened 2026-11-29 to "Reading …" and "Looking …" lines, which pages used as much as "Loading …"
+  (Metrics' "Reading its services…", a run's "Loading the run…", a panel's "Reading rows…"). 28
+  panels and dialogs whose whole content was such a line hold the content's place with
+  `Connecting shape="lines"` now, the words kept as what a screen reader hears: 13 by hand
+  (lines inside a ternary or an early return), 15 by the codemod, which learned the same words.
+  #1211's slow log line joined `ALLOWED`. Inline status words (a select's option, "Load more"
+  turning into "Loading…", "Reading history…" beside a blame) stay words. The last panels holding one shimmering
+  word got the skeleton too (2026-11-29): Queues' six `Empty` panels through `EmptyLoading`
+  (`queues/ui.tsx`), a repo's roll.toml and the agents' share list. Left as words, on purpose: a
+  form field's "Loading owners…", a dropdown's "Loading repos…", the conversation's own placeholder.
 
 ### Who's asking
 
@@ -230,6 +255,10 @@ secret request) now loads on the first seal: 402 → 386 KiB before content. Wha
 agents in the shell (`layer`, `agents-store`, `identity`, about 61 KiB) is what the header's counts
 and the sidebar's running agents render.
 
+Measured again 2026-11-29 after the error page, ⌘K's places and the error reports: 392 KiB of scripts
+before content (+6 KiB). Kept as is. The biggest part, the palette (about 4 KiB compressed), could
+load on the first ⌘K, but that's about 1% of first load against a wait on the first press.
+
 ## On a phone
 
 - **A project's canvas is one column of cards** below 640 px, in reading order (by row, then
@@ -251,6 +280,12 @@ Linear's "G then H", in every page's frame:
 Never while typing in a field or a terminal, and never over the agents, which have their own keys.
 The letter after `G` is caught before the page's own handlers (in the capture phase), so it never
 also acts on the page: a change's `A` approves and secrets' `H` opens its history.
+
+⌘K goes places too (`lib/jump.ts`), as Linear's and Vercel's do: before, its "Search or ask" only
+asked. Typing lists the pages of the products this rolld runs, every project and its secrets, and
+every resource (with its project), each matched by the start of any word ("shop sec", "cache"), from
+the workspace store the sidebar already holds, so nothing is fetched. ↑ ↓ pick, Enter opens, and the
+last row still asks roll. The input is a combobox over a listbox, so a screen reader follows the pick.
 
 ## The project page
 
@@ -332,6 +367,11 @@ Fixed (2026-11-29):
   | root, dark | `#8f8f8f` → `#959595` (5.8 → 6.3:1) | `#5c5c5c` → `#7e7e7e` (2.8 → 4.65:1) |
   | root, light | `#6b6b6b` → `#5a5a5a` (4.9 → 6.3:1) | `#9a9a9a` → `#6e6e6e` (2.6 → 4.64:1) |
 
+  In light mode the accent, ok and danger colours were too light to read as text on white
+  (`#4c8dff` 3.2:1, `#3ddc84` 1.6:1, `#ff3b30` 3.1:1). Light mode takes the same hues a step
+  darker: `#2065df` (4.66:1, and 5.27:1 under white text), `#167b43` (4.71:1), `#d61c11`
+  (4.61:1). Dark mode keeps `#4c8dff`, which passes there.
+
   Ratios are the worst case over the surfaces each sits on. To go back, restore the left-hand
   values in globals.css (four lines a mode) and docs/code/agents-design.md's "Text levels"; the
   review page has before and after.
@@ -344,12 +384,17 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The accent as text in light mode.** `#4c8dff` on white is 3.2:1, so accent text (the
-   primary link, a "Manage" link, a selected state's label) fails AA in light mode only; the dark
-   ladder passes. A text shade of the accent for light mode (about `#2563d9`, 5.2:1), leaving
-   dots, borders and pulses on `#4c8dff`.
-2. **Errors that reach someone.** The page's Copy is the only report today. A client error log
-   needs a rolld route and an access catalogue row, so it needs another thread.
+1. **Weight, measured where the machine is quiet.** The slow-link time to content can't be read
+   on this server while its load average is about 60 (7.0 s, against 4.2 s measured quieter, with
+   only 6 KiB more script: the browser's own work is what slowed). Measure it again when the load
+   is down, or on the laptop.
+
+Looked at and fixed in a review of every page at 1440 px against Linear and Vercel (2026-11-29,
+contact sheets held and loaded): the header's crumb was lowercase on every product page ("redis",
+"storage", "queues / vhosts") and capitalised everywhere else, and each contradicted its own page
+heading; crumbs now say what the heading says. A project's Logs and Metrics with no services were a
+grey line (and, on Metrics, environment pickers and "Add charts" over nothing); both now say what
+will show there and offer Add a service, which opens the canvas's Add menu (`?add=service`).
 
 Looked at and left: where a deploy's reload lands. After G C on a tab whose build was replaced,
 the URL is already the destination when the chunk fails (the router commits it first), so the

@@ -2,6 +2,7 @@ import { HorizonMark } from "@roll/brand";
 import { Check, Copy, X } from "lucide-react";
 import type { ReactNode } from "react";
 import { useCopy } from "./hooks";
+import { Connecting } from "../ui";
 
 export const btn =
   "inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 text-[12px] text-muted transition hover:border-line-2 hover:text-fg disabled:pointer-events-none disabled:opacity-40";
@@ -132,6 +133,15 @@ export function Busy({ size = 14 }: { size?: number }) {
 
 export function Pending({ children }: { children: ReactNode }) {
   return <span className="shimmer">{children}</span>;
+}
+
+/** An `Empty` panel's place while its first answer is on the way: the shared skeleton's rows. */
+export function EmptyLoading({ label }: { label: string }) {
+  return (
+    <div className="px-5 py-4">
+      <Connecting shape="lines" rows={3} label={label} />
+    </div>
+  );
 }
 
 export function Empty({ children }: { children: ReactNode }) {

@@ -55,7 +55,7 @@ export function CodeOwner({ name }: { name: string }) {
   const crumb = (
     <>
       <Link href="/dashboard/code" className="text-muted hover:text-fg">
-        code
+        Code
       </Link>{" "}
       <span className="text-subtle">/</span> {name}
     </>

@@ -5,6 +5,7 @@ import { Dialog } from "../agents/ui/dialog";
 import { Segmented } from "../agents/ui/toggle-group";
 import { useSecrets } from "./secrets-page";
 import { ErrorNote, errorText, field, ghost, label, primary, useLoad } from "./ui";
+import { Connecting } from "@/components/ui";
 
 type Kind = NewDecoy["kind"];
 
@@ -133,7 +134,7 @@ export function DecoyDialog({ open, onClose, env, path, taken, onPlanted }: { op
 function Databases({ dbs, error, value, onChange }: { dbs: LinkTarget[] | null; error: string | null; value: string | null; onChange: (ref: string) => void }) {
   const { project } = useSecrets();
   if (error) return <ErrorNote error={error} />;
-  if (!dbs) return <p className="shimmer text-[12px]">Loading the project's databases…</p>;
+  if (!dbs) return <Connecting shape="lines" rows={2} label="Loading the project's databases…" />;
   if (!dbs.length) return <p className="rounded-lg border border-line-2 px-3 py-2.5 text-[12px] text-muted">{project.name} has no Postgres database on its canvas. Add one there, then plant a Postgres decoy in it.</p>;
   return (
     <label className="block">

@@ -198,7 +198,7 @@ impl Secrets {
             if count >= GATEWAYS_MAX {
                 return Err(Error::TooMany(format!("a project has at most {GATEWAYS_MAX} gateways")));
             }
-            c.execute("INSERT INTO gateways (id, project_id, name, created_at, created_by) VALUES (?, ?, ?, ?, ?)", params![id, project, n.name, now, caller.principal])?;
+            c.execute("INSERT INTO gateways (id, project_id, name, created_at, created_by) VALUES (?, ?, ?, ?, ?)", params![id, project, n.name, now, caller.did()])?;
             audit::record(c, self.keys()?, project, caller, "gateway.add", None, None, &[], &format!("added gateway {} ({id})", n.name), now)
         })?;
         // Issued outside the transaction; a failure takes the record back out.

@@ -95,7 +95,7 @@ function TasksConsole() {
 
   return (
     <DetailProvider value={setDetail}>
-      <AppShell crumb="tasks">
+      <AppShell crumb="Tasks">
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
             <h1 className="text-2xl font-semibold tracking-[-0.04em]">Tasks</h1>

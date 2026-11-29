@@ -16,7 +16,7 @@ import sys
 root = sys.argv[1]
 write = "--write" in sys.argv
 
-TEXT = r"(Loading(?: [A-Za-z ]+)?…)"
+TEXT = r"((?:Loading|Reading|Looking)(?: [A-Za-z' ]+)?…)"
 PATTERNS = [
     # <p className="x"><span className="shimmer">Loading rules…</span></p> (any whitespace)
     re.compile(r'<(p|div) className="([^"]*)">\s*<span className="shimmer">' + TEXT + r"</span>\s*</\1>"),

@@ -134,9 +134,10 @@ impl Engine {
         Ok(crate::notes::NoteWork { number, url: at })
     }
 
-    /// Notes whose work item (or its GitHub issue) someone who speaks for the team closed,
-    /// resolved by roll and said on the change once (Marker.io's and Jam's two-way sync): only
-    /// from that state, never from anyone's words; a reopen leaves the note resolved.
+    /// Notes whose work item (or its GitHub or Linear issue) someone who speaks for the team
+    /// closed, resolved by roll and said on the change once (Marker.io's and Jam's two-way sync):
+    /// only from that state, never from anyone's words; a reopen leaves the note resolved. A
+    /// note sent to Jira by its automation has no work item: [`Engine::tend_tracked_notes`].
     ///
     /// Only the notes of the work items roll code's `work` events named are read, on the node
     /// that heard them (the repo's owner; the write that resolves a note decides who says so).
@@ -156,6 +157,9 @@ impl Engine {
             }
             due
         };
+        if sweep || changed.tracked {
+            self.tend_tracked_notes().await;
+        }
         if !sweep && changed.numbers.is_empty() {
             return;
         }
@@ -192,6 +196,50 @@ impl Engine {
             let said = code_control::review::preview_note::reply_body(&note, &format!("Resolved by roll: {closed} closed."));
             if let Err(e) = self.source.say(&change, &said).await {
                 tracing::warn!(preview = %preview, error = %e, "previews: saying a note was resolved by its fix");
+            }
+        }
+    }
+
+    /// Notes whose own issue in the team's tracker (Jira's, kept by its id when the note was
+    /// sent there) the tracker said is done: resolved by roll and said on the change once, like
+    /// a work item's close. Read on the leader's sweep, and at once on the node the tracker's
+    /// delivery reached; each is told back so it isn't read again.
+    async fn tend_tracked_notes(&self) {
+        let closed = match self.source.tracked_closed().await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "previews: reading the notes' tracker issues");
+                return;
+            }
+        };
+        for t in closed {
+            let preview = match self.store.row_by_change(&t.change) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(change = %t.change, error = %e, "previews: finding a tracked note's preview");
+                    continue;
+                }
+            };
+            // Once: only the write that resolves it says so. A change with no preview left has
+            // no note to resolve.
+            if let Some(preview) = preview {
+                match self.store.resolve_note(&preview.id, &t.note, crate::notes::ROLL) {
+                    Ok(true) => {
+                        let _ = self.store.log(&preview.id, &format!("roll resolved a note: {} done", t.what));
+                        let said = code_control::review::preview_note::reply_body(&t.note, &format!("Resolved by roll: {} done.", t.what));
+                        if let Err(e) = self.source.say(&t.change, &said).await {
+                            tracing::warn!(preview = %preview.id, error = %e, "previews: saying a note was resolved by its tracker");
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(preview = %preview.id, error = %e, "previews: resolving a tracked note");
+                        continue;
+                    }
+                }
+            }
+            if let Err(e) = self.source.tracked_told(&t.id).await {
+                tracing::warn!(error = %e, "previews: telling roll code a tracked note is resolved");
             }
         }
     }
@@ -508,8 +556,10 @@ impl Engine {
     }
 
     /// A deploy hook for `project`'s previews of `branches` (globs; `["*"]`: every one): its path,
-    /// shown once (`/v1/previews/hooks/rlb_…`).
-    pub fn create_hook(&self, project: &str, name: &str, branches: &[String]) -> Result<(crate::store::Hook, String)> {
+    /// shown once (`/v1/previews/hooks/rlb_…`). `by`: who made it, by their handle; `maker`: who
+    /// they are (`usr_…`; none for the operator): it works only while they may still open the
+    /// project's previews, as a share link does.
+    pub fn create_hook(&self, project: &str, name: &str, branches: &[String], by: &str, maker: Option<&str>) -> Result<(crate::store::Hook, String)> {
         self.workspace_project(project)?;
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
@@ -518,7 +568,7 @@ impl Engine {
         if branches.is_empty() || branches.len() > crate::settings::MAX_BRANCH_GLOBS || branches.iter().any(|b| b.is_empty() || b.len() > 200) {
             return Err(Error::BadRequest(format!("branches: 1–{} globs of 1–200 characters", crate::settings::MAX_BRANCH_GLOBS)));
         }
-        let (hook, secret) = self.store.create_hook(project, name, branches)?;
+        let (hook, secret) = self.store.create_hook(project, name, branches, by, maker)?;
         Ok((hook, format!("/v1/previews/hooks/{secret}")))
     }
 
@@ -526,9 +576,16 @@ impl Engine {
     /// of the hook's project whose branch a glob matches is built again at its head, with nothing
     /// cached. At most once a [`HOOK_EVERY`] (a CMS that saves often makes one rebuild, not one a
     /// save: `coalesced`). Anything but a live hook is the same 404. `from`: the caller's address,
-    /// for each preview's activity.
+    /// for each preview's activity. What a person made acts only at their rights now: a hook
+    /// whose maker may no longer open the project's previews is deleted at its next call (the same
+    /// 404), whoever calls it. It reads roll's accounts: call it off the async workers.
     pub fn run_hook(&self, secret: &str, from: Option<&str>) -> Result<(Vec<String>, bool)> {
         let Some(hook) = self.store.hook_by_secret(secret)? else { return Err(Error::NotFound("no such hook".into())) };
+        if hook.maker.as_deref().is_some_and(|maker| !self.maker_reaches(maker, &hook.project)) {
+            self.store.delete_hook(&hook.project, &hook.id)?;
+            tracing::warn!(project = %hook.project, hook = %hook.id, by = %hook.made_by, "previews: a deploy hook ended: its maker may no longer open the project's previews");
+            return Err(Error::NotFound("no such hook".into()));
+        }
         if !self.store.fire_hook(&hook.id, self.store.now_ms()?, HOOK_EVERY)? {
             return Ok((Vec::new(), true));
         }
@@ -1184,8 +1241,12 @@ impl Engine {
             if v.as_ref().is_some_and(|v| v.len() > MAX_VAR_BYTES) {
                 return Err(Error::BadRequest(format!("{k}: at most {MAX_VAR_BYTES} bytes")));
             }
-            // A reference: roll secrets' to read, as whoever set it. A look-alike isn't kept as text.
-            if let Some(v) = v.as_deref().filter(|v| v.trim_start().to_ascii_lowercase().starts_with("roll://")) {
+            // A look-alike of a reference (` roll://…`, `ROLL://…`) isn't kept as text.
+            if let Some(Err(m)) = v.as_deref().map(crate::settings::check_reference) {
+                return Err(Error::BadRequest(format!("{k}: {m}")));
+            }
+            // A reference: roll secrets' to read, as whoever set it.
+            if let Some(v) = v.as_deref().filter(|v| crate::settings::is_reference(v)) {
                 let reveal = self.reveal.get().ok_or_else(|| Error::BadRequest("roll:// references need roll secrets on this node".into()))?;
                 let (env, folder) = reveal.place(v).map_err(|e| Error::BadRequest(format!("{k}: {e}")))?;
                 let base = self.store.settings(&r.project_id)?.secrets.base;

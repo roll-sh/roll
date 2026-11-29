@@ -36,6 +36,7 @@ pub mod ppl;
 pub mod profile;
 pub mod search_pipeline;
 pub mod sm;
+pub mod srw;
 pub mod upgrade;
 pub mod wlm;
 
@@ -69,6 +70,7 @@ pub fn implemented(api: Api) -> bool {
         || notifications::implemented(api)
         || ml::implemented(api)
         || sm::implemented(api)
+        || srw::implemented(api)
         || crate::xpack::security::opensearch::api::implemented(api)
 }
 
@@ -102,6 +104,7 @@ async fn dispatch_api(ctx: &Ctx<'_>) -> EsResult<Reply> {
         api if sm::implemented(api) => sm::dispatch(ctx).await,
         api if alerting::implemented(api) => alerting::dispatch(ctx).await,
         api if notifications::implemented(api) => notifications::dispatch(ctx).await,
+        api if srw::implemented(api) => srw::dispatch(ctx).await,
         api if crate::xpack::security::opensearch::api::implemented(api) => crate::xpack::security::opensearch::api::dispatch(ctx).await,
         other => Err(crate::error::EsError::not_implemented(other.name())),
     }

@@ -13,7 +13,7 @@ import type { AgentsServices } from "@/lib/agents-services";
 import { desktop, useDesktop } from "@/lib/desktop";
 import { useOwnerSettings } from "@/lib/owner-settings";
 import { CenterNote, Trouble } from "./center-note";
-import { Catch } from "../error-page";
+import { Catch, useReported } from "../error-page";
 import { isStaleChunkError } from "@/lib/stale-build";
 import { btn } from "../ui";
 
@@ -276,6 +276,7 @@ export function PopupFrame({ children }: { children: ReactNode }) {
 
 /** The surface's code didn't load: why, in words, and Reload (a module that failed stays failed in this tab). */
 function SurfaceFailed({ error }: { error: unknown }) {
+  useReported("agents", error, isStaleChunkError(error));
   return (
     <CenterNote
       action={

@@ -189,12 +189,13 @@ impl Engine {
 
     /// `github.login` with its `$NAME`s from the preview's own environment, as a start of its
     /// would get them (its secrets without dynamic credentials, then the project's and its own
-    /// variables; a reference never as text), each masked wherever the preview's words are kept.
+    /// variables; a reference never as text), each masked wherever the preview's words are kept,
+    /// as a value its steps type as written is (it may be a password someone pasted).
     pub(super) async fn login_for(&self, r: &Row, rule: &crate::settings::LoginRule) -> anyhow::Result<crate::ports::Login> {
-        let mut steps = rule.steps.clone();
+        let mut steps = rule.steps.steps().to_vec();
+        let mut used = rule.steps.literals();
         if !rule.names().is_empty() {
             let vars = self.login_vars(r).await?;
-            let mut used = Vec::new();
             for st in &mut steps {
                 if let crate::settings::Step::Type(_, text) = st
                     && let Some(name) = crate::settings::var_ref(text)
@@ -204,8 +205,8 @@ impl Engine {
                     *text = v;
                 }
             }
-            self.add_masks(&r.id, used);
         }
+        self.add_masks(&r.id, used);
         Ok(crate::ports::Login { page: rule.page.clone(), steps })
     }
 
@@ -220,14 +221,41 @@ impl Engine {
     }
 
     /// `replay_login`'s body for `r`'s run, its `$NAME`s from `r`'s own environment (never the
-    /// other side's), each masked wherever the preview's words are kept. A fork's preview signs
-    /// in with nothing.
+    /// other side's) and its references read by roll secrets as whoever wrote each, each masked
+    /// wherever the preview's words are kept. A fork's preview signs in with nothing.
     pub(super) async fn replay_login_body(&self, r: &Row, rule: &crate::settings::ReplayLogin) -> anyhow::Result<Vec<u8>> {
         anyhow::ensure!(r.trusted, "a fork's preview signs in with nothing (its code would get what's sent)");
         let vars = self.login_vars(r).await?;
-        let (body, used) = rule.body_with(|name| vars.get(name).cloned()).map_err(|name| anyhow::anyhow!("replay_login's ${name} isn't a variable of the preview's"))?;
+        let read = self.replay_login_refs(r, rule.body.references()).await?;
+        let (body, used) = rule.body_with(|name| vars.get(name).cloned(), |at| read.get(at).cloned()).map_err(|why| anyhow::anyhow!("replay_login's {why}"))?;
         self.add_masks(&r.id, used);
         Ok(body)
+    }
+
+    /// A sign-in's body's references (`(JSON pointer, reference)`), each read now as whoever
+    /// wrote it into the rules may (roll secrets' check and read in one: a writer who can no
+    /// longer sign in, lost the project or its reveal, or a key made sensitive since, fails the
+    /// sign-in with the reason). Held for this request only.
+    async fn replay_login_refs(&self, r: &Row, refs: Vec<(String, String)>) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        if refs.is_empty() {
+            return Ok(Default::default());
+        }
+        let Some(reveal) = self.reveal.get().cloned() else { anyhow::bail!("roll:// references need roll secrets on this node") };
+        let s = self.store.settings(&r.project_id)?;
+        let untrusted = !(s.secrets.allow_production && r.trusted);
+        let writers = self.store.env_ref_writers(&r.project_id)?;
+        let (project, repo) = (r.project_id.clone(), r.repo.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut read = std::collections::HashMap::new();
+            for (at, reference) in refs {
+                let by = writers.iter().find(|(scope, name, kept, _)| scope == crate::settings::REPLAY_LOGIN_SCOPE && *name == at && *kept == reference).map(|(_, _, _, by)| by);
+                let by = by.ok_or_else(|| anyhow::anyhow!("replay_login's reference at {at} has no writer kept: save the rules again"))?;
+                let value = reveal.read(&project, crate::canvas_resource(&repo), untrusted, &reference, by).map_err(|why| anyhow::anyhow!("replay_login's reference at {at}: {why}"))?;
+                read.insert(at, value);
+            }
+            Ok(read)
+        })
+        .await?
     }
 
     /// The runtime saw a service start, stop or fail: keep the preview's state truthful.

@@ -59,7 +59,8 @@ tanstack.com/start before relying on what you remember.
   `Route.useRouteContext()`; keep the check there.
 - Server routes (`server: { handlers }` in a route file) answer the git smart HTTP proxy
   (`lib/git-proxy.ts`, bodies streamed both ways) and the share preview image
-  (`agents/s/$id/opengraph-image.tsx`, satori + resvg). Give every method a route doesn't serve
+  (`agents/s/$id/opengraph-image.tsx`, satori + resvg) and take a broken page's error report
+  (`dashboard/client-errors.ts`, `lib/client-errors.ts`: bounded, one log line). Give every method a route doesn't serve
   an `ANY` handler (405), or it falls through to the page renderer.
 - `src/start.ts` holds the request middleware (CSRF for server functions, the trailing-slash 308).
 

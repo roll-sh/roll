@@ -7,6 +7,7 @@
  * server's (`template.rs`, `filter.rs`), enough for "Test" to show something true-looking.
  */
 
+import builtInCatalog from "./automation-catalog.json";
 import { withChatops } from "./chatops-catalog";
 import type { Command, Machine, MachineId, Reply, StreamEvent, ThreadStatus } from "./agents-api";
 import {
@@ -70,7 +71,8 @@ const agentStart = (over: Record<string, unknown>) => ({
  * (`linear-catalog.json`). */
 const CATALOG: Catalog = withChatops(withBuiltIns({
   triggers: [...BUILT_IN_TRIGGERS, ...LINEAR_CATALOG.triggers],
-  steps: [...LINEAR_CATALOG.steps],
+  // Jira's two step kinds come with the built-in fixture (the server's registry wrote them).
+  steps: [...LINEAR_CATALOG.steps, ...(builtInCatalog as unknown as Catalog).steps.filter((s) => s.integration === "jira")],
 }), (i) => i === "slack" || i === "github");
 
 export class DemoAutomations {

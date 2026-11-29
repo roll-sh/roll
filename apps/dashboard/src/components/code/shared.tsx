@@ -173,7 +173,8 @@ export function SourceBadge({ source, url }: { source: string; url: string | nul
   const body = (
     <>
       {github && <GitHubMark className="size-3" />}
-      {github ? source.replace(/^github/, "") : source}
+      {/* A preview note's Linear issue: its id there isn't for reading (the item's body links it). */}
+      {github ? source.replace(/^github/, "") : source.startsWith("linear#") ? "Linear" : source}
     </>
   );
   const cls = "inline-flex items-center gap-1 rounded border border-line px-1.5 py-px font-mono text-[10px] text-subtle";

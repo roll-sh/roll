@@ -4,6 +4,37 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-11-29 20:30.** The fiftieth review is done. Its three items are fixed. Landed since 15:50, each with main's CI green and after a check of the merged tree:
+- #1439 (6609957b3): item 2. One `.env` reader (`roll_secrets_ref::parse_dotenv`, and `lib/dotenv.ts` on the web side). `roll run --env-file`, rolld's importer, roll apps' readers, the dashboard's paste preview and the VS Code extension now read what `dotenv_value` writes, multi-line values included.
+- #1443 (0d31d67a1): items 1 and 3.
+  - An admin's session's ACME bindings, placeholders and dynamic leases are recorded as the person (`Caller::did`). A demoted, disabled or offboarded admin's binding stops at the next ACME request, and offboarding ends their leases.
+  - A source-scan test (`no_maker_column_is_written_from_a_callers_principal`) fails when a maker column is written from a caller's principal. It has a canary of the three misses, and its reviewed exceptions are in `src/maker-not-did.txt`.
+  - A secret request whose asker can no longer write is a 410 when its page loads, and no longer names the asker. It is closed and audited.
+  - Health's `operator_made` also lists old ACME bindings and placeholders.
+- From the review, in the other threads: roll MCP's gateway ends an offboarded person's sign-ins to upstreams (#1445).
+
+In flight:
+- the fifty-first review.
+
+Left:
+- items 7 and 8 of the 11:30 ranking (the user's call).
+
+**State, 2026-11-29 15:50.** The forty-ninth review is done. It found two live bugs, both older than the round and both fixed. Landed since 11:50, each with main's CI green and after a check of the merged tree:
+- #1421 (f2d719259): items 1, 3 and 4.
+  - An admin account's exports, value requests, shares and gateways are recorded as the person (`Caller::did`), so they stop acting when the admin is demoted, disabled or offboarded. A person's token's still end with the token.
+  - Health flags old `operator` rows.
+  - Approvers resolve to their person through `Secrets::maker`. The operator's tokens stay separate approvers: on a server without sign-in they're the only way to tell people apart.
+  - MCP's `secrets_propose` and `secrets_promote` say another person approves.
+- #1415 (b62317055): item 2. One dotenv quoting (`roll_secrets_ref::dotenv_value`): single quotes first, and backticks and `$` escaped when it must double-quote, checked against dash, bash, Node, dotenv, python-dotenv, direnv and Compose. A backtick in a value no longer runs a command when the file is sourced. roll apps' own writers are fixing the same.
+- From the review, in the other threads: roll previews sealed its replay sign-in bodies and uses `Reference::parse` (#1422).
+
+In flight:
+- the fiftieth review.
+
+Left:
+- items 7 and 8 of the 11:30 ranking (the user's call).
+
+
 **State, 2026-11-29 11:50.** The forty-eighth review is done. It found two live bugs, both fixed. Landed since 06:40, each with main's CI green and after a check of the merged tree wherever main had moved under it:
 - #1394 (2d1fdcba2): item 1, live and pre-existing. Approvals count per person, not per credential.
   - A person's session and their own tokens are one approver, and their own token can't approve their own request.

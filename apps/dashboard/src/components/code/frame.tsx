@@ -51,7 +51,7 @@ export function useRepo(fullName: string) {
 /** Placeholder while the route's params resolve. */
 export function CodeLoading() {
   return (
-    <CodeShell crumb="code">
+    <CodeShell crumb="Code">
       <Connecting />
     </CodeShell>
   );
@@ -111,7 +111,7 @@ export function repoCrumb(fullName: string, rest?: ReactNode) {
   return (
     <>
       <Link href="/dashboard/code" className="text-muted hover:text-fg">
-        code
+        Code
       </Link>{" "}
       <span className="text-subtle">/</span> <OwnerCrumb owner={owner} />
       {rest ? (

@@ -265,7 +265,7 @@ export function VariablesTab({
             />
             <div className="flex items-center justify-between gap-3">
               <span className={`text-[12px] ${parsed.errors.length ? "text-danger" : "text-subtle"}`}>
-                {parsed.errors.length ? `Lines ${parsed.errors.join(", ")} aren't KEY=value.` : `${Object.keys(parsed.vars).length} variables, staged for review before Save.`}
+                {parsed.errors.length ? `Lines ${parsed.errors.join(", ")} aren't KEY=value, or open a quote that never closes.` : `${Object.keys(parsed.vars).length} variables, staged for review before Save.`}
               </span>
               <button
                 className={primary}
@@ -296,7 +296,7 @@ export function VariablesTab({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <span className={`text-[12px] ${rawParsed.errors.length ? "text-danger" : "text-subtle"}`}>
                 {rawParsed.errors.length
-                  ? `Lines ${rawParsed.errors.join(", ")} aren't KEY=value.`
+                  ? `Lines ${rawParsed.errors.join(", ")} aren't KEY=value, or open a quote that never closes.`
                   : `A line removed is unset. Links, secrets and roll's own aren't here${vars.vars.some((v) => v.sealed) ? "; sealed ones aren't either, and stay" : ""}.`}
               </span>
               <div className="flex gap-2">

@@ -625,7 +625,7 @@ pub struct HeldKey {
 impl Preview {
     /// As a list carries it (`GET /v1/previews`): every count a row and its tags read, without
     /// what only its own view shows (each page's accessibility issues, links and comparison, the
-    /// first page's issues' markup and axe-core's words, the words against main). A project of
+    /// first page's issues' markup, selectors and axe-core's words, the words against main). A project of
     /// fifty previews with many violations would otherwise send megabytes per list.
     pub fn light(mut self) -> Preview {
         for p in &mut self.pages {
@@ -633,7 +633,7 @@ impl Preview {
         }
         if let Some(a) = &mut self.page_a11y {
             for i in &mut a.issues {
-                (i.first, i.help) = (None, None);
+                (i.first, i.help, i.selector) = (None, None, None);
             }
         }
         if let Some(b) = &mut self.base_change {
@@ -797,12 +797,20 @@ pub struct A11yIssue {
     /// pull request comment).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub help: Option<String>,
+    /// Where the first one is: a CSS selector roll's own session wrote for it (an id, or tags,
+    /// classes and places), so the toolbar's Review can outline it on the page. Only one that
+    /// passes `settings::selector_ok` is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
 }
 
 impl PageA11y {
     /// Cut to what's shown (an element's markup 120 characters, the help 200), once it's masked.
+    /// A selector is never cut (a shorter one names another element): one that masking changed
+    /// (`***`) names nothing, and goes.
     pub fn cut(&mut self) {
         for i in &mut self.issues {
+            i.selector.take_if(|s| s.contains("***") || !settings::selector_ok(s));
             if let Some(s) = i.first.as_mut() {
                 cut(s, 120);
             }
@@ -830,6 +838,8 @@ impl PageA11y {
         struct Kind {
             count: u32,
             first: Option<String>,
+            #[serde(default)]
+            selector: Option<String>,
         }
         #[derive(serde::Deserialize)]
         struct Rule {
@@ -840,6 +850,8 @@ impl PageA11y {
             impact: Option<String>,
             #[serde(default)]
             help: Option<String>,
+            #[serde(default)]
+            selector: Option<String>,
         }
         // axe-core's violations by rule, else the session's own four kinds.
         #[derive(serde::Deserialize)]
@@ -861,12 +873,13 @@ impl PageA11y {
         let text = |s: Option<String>, n: usize| s.map(|s| s.chars().map(|c| if c.is_control() { ' ' } else { c }).filter(|c| *c != '`').take(n).collect::<String>()).filter(|s| !s.trim().is_empty());
         let rule_id = |k: &str| (!k.is_empty() && k.len() <= 60 && k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')).then(|| k.to_string());
         let impact = |i: Option<String>| i.filter(|i| ["minor", "moderate", "serious", "critical"].contains(&i.as_str()));
+        let selector = |s: Option<String>| s.filter(|s| settings::selector_ok(s));
         match r {
             Raw::Axe { issues, lang, title } => {
                 let issues = issues
                     .into_iter()
                     .filter(|r| r.count > 0)
-                    .filter_map(|r| Some(A11yIssue { kind: rule_id(&r.kind)?, count: r.count.min(10_000), first: text(r.first, PAGE_WORDS_WIDE), impact: impact(r.impact), help: text(r.help, PAGE_WORDS_WIDE) }))
+                    .filter_map(|r| Some(A11yIssue { kind: rule_id(&r.kind)?, count: r.count.min(10_000), first: text(r.first, PAGE_WORDS_WIDE), impact: impact(r.impact), help: text(r.help, PAGE_WORDS_WIDE), selector: selector(r.selector) }))
                     .take(50)
                     .collect();
                 Some(PageA11y { issues, lang, title, seo })
@@ -875,7 +888,7 @@ impl PageA11y {
                 let issues = [("images", images), ("fields", fields), ("buttons", buttons), ("links", links)]
                     .into_iter()
                     .filter(|(_, k)| k.count > 0)
-                    .map(|(kind, k)| A11yIssue { kind: kind.into(), count: k.count.min(10_000), first: text(k.first, PAGE_WORDS_WIDE), impact: None, help: None })
+                    .map(|(kind, k)| A11yIssue { kind: kind.into(), count: k.count.min(10_000), first: text(k.first, PAGE_WORDS_WIDE), impact: None, help: None, selector: selector(k.selector) })
                     .collect();
                 Some(PageA11y { issues, lang, title, seo })
             }
