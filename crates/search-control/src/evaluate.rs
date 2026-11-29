@@ -197,7 +197,8 @@ pub fn parse(body: &[u8]) -> Result<Spec, String> {
             crate::judgments::index_name(name).map_err(bad)?;
             (Vec::new(), Some(name.clone()), None)
         }
-        (None, None, Some(Value::String(id))) if !id.is_empty() && id.len() <= 128 => (Vec::new(), None, Some(id.clone())),
+        // A plain id: it goes into the plugin's route, where `_search` is a route of its own.
+        (None, None, Some(Value::String(id))) if crate::judgments::plain_id(id) => (Vec::new(), None, Some(id.clone())),
         (None, Some(_), None) => return Err(bad("[judgments_list] is a stored judgment list's name")),
         (None, None, Some(_)) => return Err(bad("[judgment_id] is a Search Relevance Workbench judgment list's id")),
         _ => return Err(bad("the judgments come in [judgments], from a stored [judgments_list] or from a Workbench [judgment_id], one of them")),

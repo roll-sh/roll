@@ -169,8 +169,11 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
     into one), mapping, settings or block change answers 403 `cluster_block_exception`, and a
     store can't be cloned, split or shrunk. Its marker is a private setting: no creation,
     `_settings`, template or restore (`index_settings`, `ignore_index_settings`, which refuse
-    roll's private settings) sets or removes one, and a store restores with the settings it was snapshotted with. No ingest or search
-    pipeline runs on a store, a template's included. Deleting a store is allowed (the Workbench
+    roll's private settings) sets or removes one. A store restores as one only under its own
+    name, with the settings it was snapshotted with and its pipelines `_none` whatever the
+    snapshot says; restored under another name it's a plain index. No ingest or search pipeline
+    runs on a store, a template's included. A store's `…/_search` searches the store itself,
+    never an alias or data stream of its name. Deleting a store is allowed (the Workbench
     makes it again); an index of a store's name made some other way is refused (409), never
     read or written.
   - **Answers.** A collection's `GET` is the store's own search response, newest first (with a
@@ -200,8 +203,10 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
     search; deleting the experiment cancels it and nothing more is stored. A run is bounded when
     it starts: its query set as stored within `query_set.maximum` (the plugin's 403), at most
     200,000 hits (queries × configurations × `size`, 400 past that), at most 10 judgment lists,
-    none named twice (400, before any is read), each at most 32 MiB of JSON (an import past that
-    is refused too), and what it holds charged to the cluster's request breaker as it reads it.
+    none named twice (400, before any is read), each at most 32 MiB of JSON, measured before it's
+    parsed (an import or a UBI build past that is refused, and nothing is stored), and what it
+    holds charged to the cluster's request breaker, the most a read can bring before each read.
+    A UBI build charges its events' text as it reads them; at most 2 run at once per cluster.
   - **Store searches** (`…/_search`) read only the store: a body with a terms lookup, an indexed
     shape, a stored percolated document, `more_like_this` documents or a `wrapper` is refused
     (400), since the plugin's store search runs with the plugin's own authority.

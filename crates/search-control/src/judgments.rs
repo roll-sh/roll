@@ -314,6 +314,16 @@ pub fn coec(buckets: &[&search_es::analytics::Bucket], p: &FromClicks) -> Vec<St
     out
 }
 
+/// Whether `id` is a plain document id (letters, digits, `-` and `_`, not starting with `_`), as
+/// the Workbench's ids are.
+pub fn plain_id(id: &str) -> bool {
+    (1..=128).contains(&id.len()) && !id.starts_with('_') && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The most of a Workbench judgment list's answer evaluate reads: the plugin keeps lists of at
+/// most 32 MiB, and refuses larger ones before it reads them.
+const WORKBENCH_MAX_BYTES: usize = 33 << 20;
+
 /// The index the Search Relevance Workbench keeps judgment lists in (OpenSearch's plugin).
 pub const WORKBENCH_INDEX: &str = "search-relevance-judgment";
 
@@ -555,8 +565,12 @@ impl Control {
         // before (`evaluate`).
         let path = format!("/_plugins/_search_relevance/judgments/{}", urlencoding::encode(jid));
         let (status, _, out) = self.es(id, "GET", &path, None, None, bytes::Bytes::new()).await?;
+        if out.len() > WORKBENCH_MAX_BYTES {
+            return Err(ControlError::Invalid(format!("Workbench judgment list [{jid}] is past the [{WORKBENCH_MAX_BYTES}] bytes evaluate reads")));
+        }
         let v: Value = serde_json::from_slice(&out).unwrap_or(Value::Null);
-        let doc = v["hits"]["hits"][0]["_source"].clone();
+        let hit = &v["hits"]["hits"][0];
+        let doc = if hit["_id"] == jid { hit["_source"].clone() } else { Value::Null };
         // A list that isn't there: 404, or the plugin's 500 before its store is made.
         let unmade = status == 500 && v["error"]["caused_by"]["type"] == "index_not_found_exception";
         if status == 404 || unmade || (status == 200 && doc.is_null()) {

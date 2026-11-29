@@ -8180,6 +8180,9 @@ async fn evaluate_reads_a_workbench_judgment_list() {
     assert_eq!((s, &v["configurations"][0]["score"], &v["judgment_id"]), (200, &json!(1.0), &json!(jid)), "{v}");
     let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/indices/goods/evaluate"), Some(json!({"judgment_id": "nope", "configurations": configs}))).await;
     assert_eq!(s, 404, "{v}");
+    // An id is a plain id, never another of the plugin's routes.
+    let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/indices/goods/evaluate"), Some(json!({"judgment_id": "_search", "configurations": configs}))).await;
+    assert_eq!(s, 400, "{v}");
     // An index of the store's name that the Workbench didn't make isn't read.
     assert_eq!(e.es(&u, &p, Method::DELETE, "/search-relevance-judgment", None).await.0, 200);
     let forged = json!({"status": "COMPLETED", "type": "IMPORT_JUDGMENT", "judgmentRatings": []});

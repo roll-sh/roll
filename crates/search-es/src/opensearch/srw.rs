@@ -89,7 +89,11 @@ const MAX_RUN_HITS: usize = 200_000;
 /// Judgment lists one experiment names at most, and the bytes of one list (as JSON) a run reads
 /// or an import stores: what a run holds of them stays bounded before it's read.
 const MAX_LISTS: usize = 10;
-const MAX_LIST_BYTES: usize = 32 << 20;
+const MAX_LIST_BYTES: usize = if cfg!(test) { 8 << 10 } else { 32 << 20 };
+/// UBI judgment lists one cluster builds at once (more answer 429).
+const MAX_UBI_BUILDS: usize = 2;
+/// The task a UBI judgment list's build is registered as.
+const UBI_ACTION: &str = "cluster:admin/opensearch/search_relevance/judgment/ubi";
 /// About how many times its JSON text a parsed JSON tree takes in memory.
 const PARSED: usize = 3;
 /// Results and variants a run writes per bulk, as it goes, and the bytes past which a page is
@@ -272,6 +276,39 @@ async fn write(cluster: &Cluster, s: Option<Store>, index: &str, id: &str, doc: 
     as_store(internal::call_system(cluster, "PUT", &format!("/{index}/_doc/{}?refresh=true", crate::xpack::enc(id)), Some(doc))).await
 }
 
+/// Whether `name` is one of the Workbench's stores' names.
+pub fn is_store_name(name: &str) -> bool {
+    [QUERY_SETS, CONFIGS, JUDGMENTS, EXPERIMENTS, VARIANTS, RESULTS].iter().any(|s| s.index == name)
+}
+
+/// The plugin's answer for a store not made yet: an empty search response.
+fn no_hits() -> Value {
+    let shards = obj! { "total" => 0, "successful" => 0, "skipped" => 0, "failed" => 0 };
+    let hits = obj! { "total" => obj! { "value" => 0, "relation" => "eq" }, "max_score" => 0.0, "hits" => Value::Arr(Vec::new()) };
+    obj! { "took" => 0, "timed_out" => false, "_shards" => shards, "hits" => hits }
+}
+
+/// Document `id`'s stored source in store `s` as its bytes, if it's there: measured before
+/// anything parses it.
+async fn read_bytes(cluster: &Cluster, s: Store, id: &str) -> EsResult<Option<bytes::Bytes>> {
+    if !stored(cluster, s)? {
+        return Ok(None);
+    }
+    let mut req = crate::rest::EsRequest::new("GET", &format!("/{}/_source/{}", s.index, crate::xpack::enc(id)));
+    req.headers.push((internal::SYSTEM_HEADER.into(), "true".into()));
+    let resp = crate::rest::handle(cluster, req).await;
+    match resp.status {
+        200 => Ok(Some(resp.body)),
+        404 => Ok(None),
+        status => Err(internal::error_from_body(status, &crate::json::parse(&resp.body).ok().flatten().unwrap_or(Value::Null))),
+    }
+}
+
+/// A document the Workbench reads whole is refused past [`MAX_LIST_BYTES`].
+fn too_big(what: &str, bytes: usize) -> EsError {
+    iae(format!("{what} is [{bytes}] bytes: the Search Relevance Workbench keeps judgment lists of at most [{MAX_LIST_BYTES}]"))
+}
+
 /// Document `id`'s `_source` in store `s`, if it's there.
 async fn read(cluster: &Cluster, s: Store, id: &str) -> EsResult<Option<Map>> {
     if !stored(cluster, s)? {
@@ -289,10 +326,7 @@ async fn get(ctx: &Ctx<'_>, s: Store, param: &str) -> EsResult<Reply> {
     match ctx.path_param(param) {
         None => {
             if !exists {
-                // The plugin's answer for a store not made yet.
-                let shards = obj! { "total" => 0, "successful" => 0, "skipped" => 0, "failed" => 0 };
-                let hits = obj! { "total" => obj! { "value" => 0, "relation" => "eq" }, "max_score" => 0.0, "hits" => Value::Arr(Vec::new()) };
-                return Reply::ok(obj! { "took" => 0, "timed_out" => false, "_shards" => shards, "hits" => hits });
+                return Reply::ok(no_hits());
             }
             let body = obj! { "query" => obj! { "match_all" => obj! {} }, "sort" => Value::Arr(vec![obj! { "timestamp" => obj! { "order" => "desc" } }]), "size" => LIST_SIZE };
             Reply::ok(internal::call_system(ctx.cluster, "POST", &format!("/{}/_search", s.index), Some(&body)).await?)
@@ -300,6 +334,12 @@ async fn get(ctx: &Ctx<'_>, s: Store, param: &str) -> EsResult<Reply> {
         Some(id) => {
             if !exists {
                 return Err(srw(500, "Failed to get document").caused_by(EsError::index_not_found(s.index)));
+            }
+            // Measured before the search parses it.
+            if let Some(b) = read_bytes(ctx.cluster, s, id).await?
+                && b.len() > MAX_LIST_BYTES
+            {
+                return Err(too_big(&format!("document [{id}]"), b.len()));
             }
             let body = obj! { "query" => obj! { "term" => obj! { "_id" => id } } };
             let v = internal::call_system(ctx.cluster, "POST", &format!("/{}/_search", s.index), Some(&body)).await?;
@@ -346,7 +386,10 @@ async fn search(ctx: &Ctx<'_>, s: Store) -> EsResult<Reply> {
     {
         return Err(iae("a search of the Search Relevance Workbench's store reads only the store: no terms lookup, indexed shape, stored percolated document, more_like_this documents or wrapper"));
     }
-    stored(ctx.cluster, s)?;
+    // Only the store itself, never an alias or data stream of its name.
+    if !stored(ctx.cluster, s)? {
+        return Reply::ok(no_hits());
+    }
     Reply::ok(internal::call_system(ctx.cluster, "POST", &format!("/{}/_search", s.index), body.as_ref()).await?)
 }
 
@@ -499,11 +542,13 @@ async fn put_judgment(ctx: &Ctx<'_>) -> EsResult<Reply> {
     match ty.as_str() {
         "IMPORT_JUDGMENT" => {
             let ratings = m.get("judgmentRatings").cloned().ok_or_else(|| missing("judgmentRatings"))?;
-            let bytes = ratings.to_json().len();
+            let doc = base("COMPLETED", obj! {}, ratings);
+            // The stored document, measured as a run reads it.
+            let bytes = doc.to_json().len();
             if bytes > MAX_LIST_BYTES {
-                return Err(iae(format!("[judgmentRatings] is [{bytes}] bytes: a judgment list holds at most [{MAX_LIST_BYTES}]")));
+                return Err(too_big("the judgment list", bytes));
             }
-            write(ctx.cluster, Some(JUDGMENTS), JUDGMENTS.index, &id, &base("COMPLETED", obj! {}, ratings)).await?;
+            write(ctx.cluster, Some(JUDGMENTS), JUDGMENTS.index, &id, &doc).await?;
             ctx.cluster.srw.count(Stat::ImportJudgments);
         }
         "UBI_JUDGMENT" => {
@@ -524,9 +569,32 @@ async fn put_judgment(ctx: &Ctx<'_>) -> EsResult<Reply> {
                 write(ctx.cluster, Some(JUDGMENTS), JUDGMENTS.index, &id, &doc).await?;
                 return Reply::ok(obj! { "judgment_id" => id });
             }
-            let ratings = ubi_ratings(ctx, &index, max_rank, &start, &end).await?;
-            write(ctx.cluster, Some(JUDGMENTS), JUDGMENTS.index, &id, &base("COMPLETED", metadata, ratings)).await?;
+            // A slot taken before anything awaits; the build holds its events' text, charged.
+            let slot = Ending(
+                ctx.cluster,
+                ctx.cluster.tasks.start_detached(crate::cluster::NewTask {
+                    action: UBI_ACTION.into(),
+                    description: format!("search relevance judgment [{id}]"),
+                    describe: None,
+                    parent: None,
+                    headers: Vec::new(),
+                    cancellable: false,
+                    cancelled: None,
+                }),
+            );
+            if ctx.cluster.tasks.list().iter().filter(|t| t.action == UBI_ACTION).count() > MAX_UBI_BUILDS {
+                return Err(EsError::new(429, "rejected_execution_exception", format!("{MAX_UBI_BUILDS} UBI judgment lists are being built on this cluster: build another when one ends")));
+            }
+            let mut memory = search_aggs::memory::MemTracker::with_label(Some(ctx.cluster.breakers.request_budget().clone()), "<search relevance judgment>");
+            let ratings = ubi_ratings(ctx, &index, max_rank, &start, &end, &mut memory).await?;
+            let doc = base("COMPLETED", metadata, ratings);
+            let bytes = doc.to_json().len();
+            if bytes > MAX_LIST_BYTES {
+                return Err(too_big("the judgment list these events make", bytes));
+            }
+            write(ctx.cluster, Some(JUDGMENTS), JUDGMENTS.index, &id, &doc).await?;
             ctx.cluster.srw.count(Stat::UbiJudgments);
+            drop(slot);
         }
         "LLM_JUDGMENT" => return Err(iae("LLM_JUDGMENT isn't run by roll: it needs an ML Commons model, and it would send documents to a model provider")),
         _ => {
@@ -561,7 +629,7 @@ type EventCells = std::collections::HashMap<(String, u32), (u64, u64)>;
 /// document and position), as the plugin stores them: per query in the order first met,
 /// `{docId, rating}` with the rating a string to three decimals. The events are read as the
 /// caller (the index is theirs to read or not), through a scroll, at most [`MAX_EVENTS`].
-async fn ubi_ratings(ctx: &Ctx<'_>, index: &str, max_rank: u32, start: &str, end: &str) -> EsResult<Value> {
+async fn ubi_ratings(ctx: &Ctx<'_>, index: &str, max_rank: u32, start: &str, end: &str, memory: &mut search_aggs::memory::MemTracker) -> EsResult<Value> {
     let mut filter = vec![obj! { "terms" => obj! { "action_name" => Value::Arr(vec![Value::from("impression"), Value::from("click")]) } }];
     if !start.is_empty() || !end.is_empty() {
         let mut range = Map::new();
@@ -582,6 +650,10 @@ async fn ubi_ratings(ctx: &Ctx<'_>, index: &str, max_rank: u32, start: &str, end
     let mut order: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut queries: Vec<(String, EventCells)> = Vec::new();
     let mut read = 0usize;
+    // The text kept (each query twice, each document once, with their maps' share): charged as
+    // it's kept, and a list past the bound is refused before anything is stored.
+    let mut kept = 0usize;
+    let mut refused: Option<EsError> = None;
     let scroll_id = loop {
         let hits = page.pointer(&["hits", "hits"]).and_then(Value::as_array).cloned().unwrap_or_default();
         for h in &hits {
@@ -598,12 +670,28 @@ async fn ubi_ratings(ctx: &Ctx<'_>, index: &str, max_rank: u32, start: &str, end
             if pos < 1 || pos > i64::from(u32::MAX) {
                 continue;
             }
-            let at = *order.entry(q.to_string()).or_insert_with(|| {
-                queries.push((q.to_string(), std::collections::HashMap::new()));
-                queries.len() - 1
-            });
-            let c = queries[at].1.entry((d, pos as u32)).or_default();
+            let at = match order.get(q) {
+                Some(at) => *at,
+                None => {
+                    kept += 2 * q.len() + 64;
+                    queries.push((q.to_string(), std::collections::HashMap::new()));
+                    order.insert(q.to_string(), queries.len() - 1);
+                    queries.len() - 1
+                }
+            };
+            let c = match queries[at].1.entry((d, pos as u32)) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    kept += e.key().0.len() + 48;
+                    e.insert((0, 0))
+                }
+            };
             if a == "click" { c.1 += 1 } else { c.0 += 1 }
+        }
+        let charged = memory.ensure(kept).map_err(crate::search::aggs::agg_error);
+        if kept > MAX_LIST_BYTES || charged.is_err() {
+            refused = Some(charged.err().unwrap_or_else(|| too_big(&format!("the judgment list the UBI events of [{index}] make (narrow them with startDate and endDate)"), kept)));
+            break page.get("_scroll_id").and_then(Value::as_str).map(str::to_string);
         }
         read += hits.len();
         let id = page.get("_scroll_id").and_then(Value::as_str).map(str::to_string);
@@ -615,6 +703,9 @@ async fn ubi_ratings(ctx: &Ctx<'_>, index: &str, max_rank: u32, start: &str, end
     };
     if let Some(id) = scroll_id {
         let _ = internal::call_as(ctx, ctx.cluster, "DELETE", "/_search/scroll", Some(&obj! { "scroll_id" => id })).await;
+    }
+    if let Some(e) = refused {
+        return Err(e);
     }
     let cells = queries.iter().flat_map(|(q, cs)| cs.iter().map(move |((d, p), (i, c))| (q.as_str(), d.as_str(), *p, *i, *c)));
     let judged = crate::analytics::coec(cells, max_rank, |_| true);
@@ -700,21 +791,25 @@ async fn put_experiment(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let (mut held, mut hashed) = (0usize, <sha2::Sha256 as sha2::Digest>::new());
     sha2::Digest::update(&mut hashed, b"[");
     let mut lists = Vec::new();
+    let pointwise = ty == "POINTWISE_EVALUATION";
     for (i, j) in judgments.iter().enumerate() {
-        let Some(list) = read(ctx.cluster, JUDGMENTS, j).await? else { return Err(srw(400, format!("Judgment [{j}] does not exist"))) };
-        let list = Value::Obj(list);
-        let text = list.to_string();
+        // The most a read can bring is reserved before it, then what it brought.
+        memory.ensure(held + MAX_LIST_BYTES).map_err(crate::search::aggs::agg_error)?;
+        let Some(text) = read_bytes(ctx.cluster, JUDGMENTS, j).await? else { return Err(srw(400, format!("Judgment [{j}] does not exist"))) };
         if text.len() > MAX_LIST_BYTES {
-            return Err(iae(format!("judgment [{j}] is [{}] bytes: an experiment reads lists of at most [{MAX_LIST_BYTES}]", text.len())));
+            return Err(too_big(&format!("judgment [{j}]"), text.len()));
         }
-        held += text.len() * PARSED;
+        held += text.len() * if pointwise { PARSED } else { 1 };
         memory.ensure(held).map_err(crate::search::aggs::agg_error)?;
         if i > 0 {
             sha2::Digest::update(&mut hashed, b",");
         }
-        sha2::Digest::update(&mut hashed, text.as_bytes());
-        if let (Value::Obj(list), "POINTWISE_EVALUATION") = (list, ty.as_str()) {
-            lists.push(list);
+        sha2::Digest::update(&mut hashed, &text);
+        if pointwise {
+            match crate::json::parse(&text) {
+                Ok(Some(Value::Obj(list))) => lists.push(list),
+                _ => return Err(srw(500, format!("judgment [{j}] isn't a JSON object"))),
+            }
         }
     }
     sha2::Digest::update(&mut hashed, b"]");
@@ -757,7 +852,8 @@ async fn put_experiment(ctx: &Ctx<'_>) -> EsResult<Reply> {
         owner: internal::stored_user(crate::xpack::security::principal(ctx)).as_ref().and_then(internal::principal_of),
         cancelled,
         task: slot.hand_over(),
-        _memory: memory,
+        // A pairwise run keeps no lists, so nothing stays charged for them.
+        lists_memory: pointwise.then_some(memory),
     };
     match ctx.cluster.handle() {
         Some(cluster) => {
@@ -786,8 +882,8 @@ struct Run {
     /// Its task's cancellation (a delete, the node going).
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     task: u64,
-    /// What reading its judgment lists charged, held until the run ends.
-    _memory: search_aggs::memory::MemTracker,
+    /// What reading its judgment lists charged, held while the run holds them.
+    lists_memory: Option<search_aggs::memory::MemTracker>,
 }
 
 /// The task description an experiment's run is registered under.
@@ -1072,6 +1168,8 @@ async fn pointwise(cluster: &Cluster, run: &mut Run, out: &mut Output<'_>) -> Es
     // for one query.
     let (lists, k) = (std::mem::take(&mut run.lists), run.size);
     let (rated, bytes) = tokio::task::spawn_blocking(move || index_ratings(&lists, k)).await.map_err(|_| srw(500, "indexing the judgment lists failed"))?;
+    // The lists are gone: their charge goes, the index's comes.
+    run.lists_memory = None;
     out.hold(bytes)?;
     let unrated = Rated::default();
     let mut results = Vec::new();
@@ -1395,11 +1493,13 @@ mod tests {
     /// cluster: `Loaded::pinned`), taken before its PUT awaits anything, so racing PUTs can't
     /// both take the last slot; deleting it cancels it: it stores nothing and stays deleted. A
     /// query set is held to the limit as stored when a run reads it, judgment lists are bounded
-    /// before they're read, and the stores change only through the Workbench (no template or
-    /// restore marks another index as one).
+    /// before they're read (a UBI list past the bound is never stored), and the stores change only
+    /// through the Workbench (no template or restore marks another index as one).
     #[tokio::test(flavor = "current_thread")]
     async fn an_experiment_is_a_bounded_task_a_delete_cancels() {
-        let cfg = crate::ClusterConfig { dialect: crate::cluster::Dialect::OpenSearch, unsealed_secrets: true, ..crate::ClusterConfig::new("t") };
+        let dir = std::env::temp_dir().join(format!("roll-srw-{}", std::process::id()));
+        let mut cfg = crate::ClusterConfig { dialect: crate::cluster::Dialect::OpenSearch, unsealed_secrets: true, ..crate::ClusterConfig::new("t") };
+        cfg.node_settings.push(("path.repo".into(), dir.to_string_lossy().into_owned()));
         let c = std::sync::Arc::new(Cluster::open(cfg, std::sync::Arc::new(crate::MemoryStore::new())).await.unwrap());
         c.enable_background_tasks();
         let call = |m: &str, u: &str, b: &str| {
@@ -1464,6 +1564,27 @@ mod tests {
         let marker = r#"{"index.roll.search_relevance.store":"true"}"#;
         assert_eq!(call("PUT", "/_index_template/t", &format!(r#"{{"index_patterns":["x-*"],"template":{{"settings":{marker}}}}}"#)).await.0, 400);
         assert_eq!(call("POST", "/_snapshot/r/s/_restore", &format!(r#"{{"index_settings":{marker}}}"#)).await.0, 400);
+        // A store's snapshot restored under another name is a plain index.
+        assert_eq!(call("PUT", "/_snapshot/r", r#"{"type":"fs","settings":{"location":"r"}}"#).await.0, 200);
+        assert_eq!(call("PUT", "/_snapshot/r/s?wait_for_completion=true", r#"{"indices":"search-relevance-queryset"}"#).await.0, 200);
+        let (st, v) = call("POST", "/_snapshot/r/s/_restore?wait_for_completion=true", r#"{"indices":"search-relevance-queryset","rename_pattern":"(.+)","rename_replacement":"copy-$1"}"#).await;
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(call("PUT", "/copy-search-relevance-queryset/_doc/x", "{}").await.0, 201);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // UBI events that would make a list past the bound are refused, and nothing is stored.
+        let long = "q".repeat(200);
+        let events: String = (0..60).map(|i| format!("{{\"index\":{{}}}}\n{{\"query_id\":\"{i}\",\"action_name\":\"impression\",\"user_query\":\"{long}{i}\",\"event_attributes\":{{\"object\":{{\"object_id\":\"1\"}},\"position\":{{\"ordinal\":1}}}}}}\n")).collect();
+        let mut bulk = crate::EsRequest::new("POST", "/ev/_bulk?refresh=true");
+        bulk.headers.push(("Content-Type".into(), "application/x-ndjson".into()));
+        bulk.body = bytes::Bytes::from(events);
+        let r = crate::handle(&c, bulk).await;
+        assert_eq!(r.status, 200);
+        let ubi = r#"{"name":"u","type":"UBI_JUDGMENT","clickModel":"coec","ubiEventsIndex":"ev"}"#;
+        let (st, v) = call("PUT", "/_plugins/_search_relevance/judgments", ubi).await;
+        assert!(st == 400 && v.to_string().contains("startDate"), "{st} {v}");
+        let (_, v) = call("GET", "/_plugins/_search_relevance/judgments", "").await;
+        assert_eq!(v.pointer(&["hits", "total", "value"]).and_then(Value::as_i64), Some(0), "{v}");
     }
 
     #[test]

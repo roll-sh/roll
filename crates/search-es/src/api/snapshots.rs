@@ -1993,8 +1993,21 @@ pub async fn restore(ctx: &Ctx<'_>) -> EsResult<Reply> {
                     )));
                 }
             }
-            // A Workbench store restores as it was snapshotted: no pipeline, block or other
-            // setting of a request's goes on it.
+            // A Workbench store is one only restored as itself, under its own name (a snapshot's
+            // settings may come from a bucket anyone with its keys can edit): renamed, it's a
+            // plain index. Restored as itself, no pipeline runs on it, whatever the snapshot
+            // says, and no setting of a request's goes on it.
+            if idx.settings.get(crate::opensearch::srw::STORE).is_some() {
+                if target != *name || !crate::opensearch::srw::is_store_name(&target) {
+                    idx.settings.remove(crate::opensearch::srw::STORE);
+                } else {
+                    idx.settings.set("index.default_pipeline", "_none");
+                    idx.settings.set("index.final_pipeline", "_none");
+                    if st.dialect == crate::cluster::Dialect::OpenSearch {
+                        idx.settings.set("index.search.default_pipeline", "_none");
+                    }
+                }
+            }
             if idx.settings.get(crate::opensearch::srw::STORE).is_some() && (index_settings.keys().next().is_some() || !ignore_settings.is_empty()) {
                 return Err(EsError::illegal_argument(format!("[{target}] is a Search Relevance Workbench store: it restores with the settings it was snapshotted with, so [index_settings] and [ignore_index_settings] can't name it")));
             }
