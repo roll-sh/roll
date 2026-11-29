@@ -206,8 +206,11 @@ pub struct Runtime {
     /// The latest requests to each preview's services through this node (newest last), at most
     /// [`REQUESTS_KEPT`] a preview, gone with its last service. Each with whose it was, where
     /// its visitor has the feedback button ([`OwnVisit`]): never kept anywhere else.
-    requests: Mutex<HashMap<String, std::collections::VecDeque<(crate::RequestLine, Option<OwnVisit>)>>>,
+    requests: Mutex<HashMap<String, RequestLog>>,
 }
+
+/// A preview's latest requests, newest last, each with the visit it was of (if any).
+type RequestLog = std::collections::VecDeque<(crate::RequestLine, Option<OwnVisit>)>;
 
 /// How many of a preview's latest requests are kept.
 pub const REQUESTS_KEPT: usize = 200;
