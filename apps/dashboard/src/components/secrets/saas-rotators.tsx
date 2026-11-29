@@ -167,6 +167,8 @@ export function SaasRotators() {
   const [credential, setCredential] = useState("");
   // The day the registered credential ends at the vendor (optional): health warns two weeks before.
   const [ends, setEnds] = useState("");
+  // Cognito: delete the app client's original secret when both slots are full (the maker's opt-in).
+  const [retire, setRetire] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
@@ -190,12 +192,13 @@ export function SaasRotators() {
       else t[f.name] = f.kind === "number" ? Number(v) : v;
     }
     try {
-      await api.addSaasRotator({ name, vendor, target: t, ...(spec.credential && { credential: credential.trim() }), ...(spec.credential && ends && { credential_expires_at: Date.parse(`${ends}T00:00:00Z`) }) });
+      await api.addSaasRotator({ name, vendor, target: t, ...(spec.credential && { credential: credential.trim() }), ...(spec.credential && ends && { credential_expires_at: Date.parse(`${ends}T00:00:00Z`) }), ...(vendor === "cognito" && retire && { retire_original: true }) });
       setAdding(false);
       setName("");
       setTarget({});
       setCredential("");
       setEnds("");
+      setRetire(false);
       list.reload();
     } catch (e) {
       setError(errorText(e));
@@ -203,6 +206,12 @@ export function SaasRotators() {
       setBusy(false);
     }
   };
+  // Only the registration's maker can turn it on (a 403 otherwise); anyone who may change it turns it off.
+  const toggleRetire = (r: SaasRotator, on: boolean) =>
+    api.updateSaasRotator(r.id, { retire_original: on }).then(
+      () => list.reload(),
+      (e) => setError(errorText(e)),
+    );
   const replace = async (r: SaasRotator) => {
     setBusy(true);
     setError(null);
@@ -288,6 +297,11 @@ export function SaasRotators() {
               </label>
             </>
           )}
+          {vendor === "cognito" && (
+            <label className="flex h-8 items-center gap-1.5 text-[12px] text-muted" title="Without it, roll never deletes a secret it didn't make: a rotation with both slots full fails until someone deletes the original.">
+              <input type="checkbox" checked={retire} onChange={(e) => setRetire(e.target.checked)} /> Retire the client&apos;s original secret
+            </label>
+          )}
           <button type="submit" className={primary} disabled={!ok || busy}>
             {busy ? "Adding…" : "Add"}
           </button>
@@ -308,6 +322,11 @@ export function SaasRotators() {
                 <span className="text-[11.5px] text-muted">{VENDORS[r.vendor]?.label ?? r.vendor}</span>
                 <span className="min-w-0 truncate font-mono text-[11.5px] text-subtle">{targetText(r.target)}</span>
                 {r.credential_expires_at !== undefined && <span className="font-mono text-[11px] text-subtle">credential expires {new Date(r.credential_expires_at).toISOString().slice(0, 10)}</span>}
+                {r.vendor === "cognito" && (
+                  <label className="flex items-center gap-1.5 text-[11px] text-subtle" title="When both of the app client's slots are full, a rotation deletes the secret that isn't roll's current one, once roll's has been in use for its grace period. Only whoever registered it can turn this on.">
+                    <input type="checkbox" checked={r.retire_original === true} onChange={(e) => void toggleRetire(r, e.target.checked)} /> retires the original secret
+                  </label>
+                )}
                 <span className="ml-auto text-[11px] text-subtle">
                   added {ago(r.created_at)} · <ActorMark who={r.created_by} />
                 </span>

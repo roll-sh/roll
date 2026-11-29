@@ -15,8 +15,9 @@ const VIEWS: { view: ProjectView; label: string }[] = [
 
 /**
  * A project's views, the same in every one of them (the canvas's header and the secrets page's).
- * Below `md` they're one select showing the current view (the phone's own picker), so the header's
- * buttons stay in reach.
+ * Below `xl` they're one select showing the current view (the device's own picker): the six tabs
+ * and the header's buttons only fit side by side from 1280 px (at 820 Add and the gear were cut off,
+ * at 1024 the gear).
  */
 export function ProjectTabs({ project, current }: { project: string; current: ProjectView }) {
   const navigate = useNavigate();
@@ -24,7 +25,7 @@ export function ProjectTabs({ project, current }: { project: string; current: Pr
   const href = (view: ProjectView) => (view === "canvas" ? base : `${base}/${view}`);
   return (
     <>
-      <nav aria-label="Project views" className="flex h-7 shrink-0 items-center rounded-md border border-line-2 bg-canvas p-0.5 max-md:hidden">
+      <nav aria-label="Project views" className="flex h-7 shrink-0 items-center rounded-md border border-line-2 bg-canvas p-0.5 max-xl:hidden">
         {VIEWS.map(({ view, label }) => (
           <Link
             key={view}
@@ -36,7 +37,7 @@ export function ProjectTabs({ project, current }: { project: string; current: Pr
           </Link>
         ))}
       </nav>
-      <label className="relative flex h-7 shrink-0 items-center md:hidden">
+      <label className="relative flex h-7 shrink-0 items-center xl:hidden">
         <span className="sr-only">Project view</span>
         <select
           value={current}

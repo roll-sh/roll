@@ -3,6 +3,7 @@
 import { operatorHeaders, requestSignIn, withSession } from "./code-token";
 import { startEarly, viaEarly } from "./prefetch";
 import { withReauth } from "./reauth";
+import { reaching } from "./reach";
 
 /** The API as browsers reach it (`VITE_ROLL_API`, built in), and the server's default. */
 export const ROLL_API = import.meta.env?.VITE_ROLL_API ?? "http://127.0.0.1:7070";
@@ -144,7 +145,7 @@ export class Unreachable extends TypeError {
 async function callOnce<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>, quiet = false): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(
+    res = await reaching(fetch(
       `${ROLL_API}${path}`,
       withSession({
         method,
@@ -152,7 +153,7 @@ async function callOnce<T>(method: string, path: string, body?: unknown, headers
         body: body === undefined ? undefined : JSON.stringify(body),
         cache: "no-store",
       }),
-    );
+    ));
   } catch (e) {
     throw e instanceof TypeError ? new Unreachable() : e;
   }

@@ -65,15 +65,20 @@ async fn a_follower_waiting_on_the_feed_hears_a_preview_made_at_once() {
     let e = env(json!({ "enabled": true }));
     let from = e.engine.store.latest_event().unwrap();
     let store = e.engine.store.clone();
-    let waiting = tokio::spawn(async move { store.wait_events(from, 10, std::time::Duration::from_secs(25)).await });
+    let waiting = tokio::spawn(async move { store.wait_events(from, 10, std::time::Duration::from_secs(25), |_| true).await });
     e.code.open(change("chg_f", 9));
     let started = std::time::Instant::now();
     e.engine.pass().await.unwrap();
-    let heard = waiting.await.unwrap().unwrap();
+    let (heard, _) = waiting.await.unwrap().unwrap();
     assert!(started.elapsed() < std::time::Duration::from_secs(10), "woken by the write, not the end of the wait");
     assert_eq!(heard.first().map(|x| x.kind.as_str()), Some("created"), "{heard:?}");
     let last = e.engine.store.latest_event().unwrap();
-    assert!(e.engine.store.wait_events(last, 10, std::time::Duration::from_millis(200)).await.unwrap().is_empty());
+    assert!(e.engine.store.wait_events(last, 10, std::time::Duration::from_millis(200), |_| true).await.unwrap().0.is_empty());
+    // Someone who can't see this project isn't told its previews changed: the wait runs its
+    // whole time, then says where to ask from again (past what it didn't show).
+    let (started, wait) = (std::time::Instant::now(), std::time::Duration::from_millis(300));
+    let others = e.engine.store.wait_events(from, 10, wait, |project| project != e.project).await.unwrap();
+    assert!(others.0.is_empty() && others.1 >= last && started.elapsed() >= wait, "another project's events don't end the wait: {others:?} after {:?}", started.elapsed());
 }
 
 #[tokio::test]
@@ -322,12 +327,13 @@ async fn writes_are_replayed_on_copies_of_both_previews_data() {
     let done = done.expect("replayed");
     assert_eq!(done.copies_error, None, "{:?}", done.error);
     let got: Vec<(&str, &str, u16, u16)> = done.requests.iter().map(|q| (q.method.as_str(), q.path.as_str(), q.status, q.main_status)).collect();
-    assert_eq!(got, vec![("GET", "/api/orders", 200, 200), ("POST", "/api/orders", 500, 200), ("DELETE", "/api/orders/1", 200, 200)], "its GETs, then both previews' writes, oldest first, compared");
+    assert_eq!(got, vec![("GET", "/api/orders", 200, 200), ("POST", "/api/orders", 500, 200)], "its GETs, then its own writes, oldest first, compared");
     assert!(!e.apps.started.lock().iter().any(|(_, s, _, _)| s == "web"), "nothing asked of the services as they serve");
     // Each preview's own code took them, on a copy of its own data: never a branch it serves from.
     let run = format!("web@replay-{}", p.id.trim_start_matches("pv_"));
     let sent = e.apps.sent.lock().clone();
     assert!(sent.contains(&(p.id.clone(), run.clone(), "POST".into())) && sent.contains(&(main.id.clone(), run.clone(), "POST".into())), "{sent:?}");
+    assert!(!sent.iter().any(|(_, _, method)| method == "DELETE"), "what main's preview's visitors sent never reaches the change's code: {sent:?}");
     for (pv, svc, _, vars) in e.apps.started.lock().iter().filter(|(_, s, _, _)| *s == run) {
         let db = vars.iter().find(|(k, _)| k == "DATABASE_URL").map(|(_, v)| v.clone()).unwrap_or_default();
         let copy = if *pv == p.id { "-w" } else { "-wm" };
@@ -1853,6 +1859,9 @@ async fn a_reviewers_own_screen_is_kept_with_their_note() {
     let guest = roll_previews::notes::GuestNote { name: "Ada".into(), path: "/cart".into(), note: "Here".into(), screen, ..Default::default() };
     let review = e.engine.guest_note(&p.id, &share, &guest).await.unwrap();
     assert_eq!(e.engine.store.note_crop(&p.id, &review).unwrap().and_then(|c| c.own).as_deref(), Some("guest"));
+    // A fork's preview takes none: the page that would take it is the fork's code.
+    e.engine.store.update(&p.id, |r| r.trusted = false).unwrap();
+    assert!(matches!(e.engine.keep_screen(&p.id, None, jpeg.clone()).await, Err(roll_previews::Error::Forbidden(_))), "an untrusted preview refuses the upload");
 }
 
 /// A note made a work item on its change's repo (Marker.io's notes to a tracker; roll code's
@@ -1879,10 +1888,14 @@ async fn a_note_becomes_a_work_item_once() {
     assert!(e.code.comments.lock().iter().any(|(c, b, _, _)| c == "chg_nw" && b.contains(&format!("work item #{}", w.number))), "said on the change");
     assert_eq!(e.engine.open_notes(&p.id).await.unwrap()[0].work.as_ref(), Some(&w), "shown with the note");
     // Its item closed by the team (code-control's `github.rs::a_notes_issue_closed_by_the_team_resolves_it`
-    // decides who counts): resolved by roll, said once, never again.
+    // decides who counts): resolved by roll, said once, never again. On the pass after roll code's
+    // event names the item, not by reading every note's item each pass (that's the sweep, minutes apart).
     e.engine.pass().await.unwrap();
     assert_eq!(e.engine.open_notes(&p.id).await.unwrap().len(), 1, "open until its item closes");
     e.code.closed.lock().insert(w.number, format!("work item #{}", w.number));
+    e.engine.pass().await.unwrap();
+    assert_eq!(e.engine.open_notes(&p.id).await.unwrap().len(), 1, "no event and no sweep due: its item isn't read");
+    e.code.changed.lock().numbers.push(w.number);
     e.engine.pass().await.unwrap();
     e.engine.pass().await.unwrap();
     assert!(e.engine.open_notes(&p.id).await.unwrap().is_empty(), "resolved by its fix");
@@ -2103,16 +2116,25 @@ async fn a_deploy_hook_builds_its_branches_previews_again() {
 #[tokio::test]
 async fn a_leaked_bypass_secret_stops_opening_previews() {
     let e = env(json!({ "enabled": true, "access": "link" }));
+    // roll apps serves `web`: its gate checks the secret against its own copy of the hash.
+    *e.apps.catalog.lock() = Some(vec![roll_previews::ports::CatalogService { name: "web".into(), repo: Some("acme/web".into()), root: String::new(), memory_mb: 512 }]);
     e.code.open(change("chg_b", 1));
     e.engine.pass().await.unwrap();
     let p = e.engine.store.row_by_change("chg_b").unwrap().unwrap();
     let (secret, _) = e.engine.store.rotate_bypass(&e.project).unwrap();
+    e.engine.store.update(&p.id, |r| r.next_at = 0).unwrap();
+    e.engine.pass().await.unwrap();
+    let on_apps = || e.apps.bypass.lock().get(&(p.id.clone(), "web".to_string())).cloned().flatten();
+    let had = on_apps();
     assert!(secret.starts_with("rpb_") && roll_auth::credentials::checksum_ok(&secret), "a roll secret leak scanning finds: {secret}");
     let opens = || e.engine.store.access(&p.id).unwrap().unwrap().bypass == Some(roll_previews::store::bypass_hash(&secret));
     assert!(opens());
     assert!(e.engine.revoke_leaked_bypass("rpb_nope").is_none() && opens(), "only the live secret");
     assert!(e.engine.revoke_leaked_bypass(&secret).is_some());
     assert!(!opens() && e.engine.store.access(&p.id).unwrap().unwrap().bypass.is_none(), "revoked: no bypass opens the preview");
+    // The settled preview converges again by the revoke itself (nothing else asks it to).
+    e.engine.pass().await.unwrap();
+    assert_eq!((had, on_apps()), (Some(roll_previews::store::bypass_hash(&secret)), None), "roll apps is deployed again without its copy of the hash");
 }
 
 /// A project with its own preview domain (roll apps' verified wildcard, `*.preview.acme.dev`)

@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -29,9 +30,12 @@ type saasRotatorModel struct {
 	CredentialWO        types.String `tfsdk:"credential_wo"`
 	CredentialWOVersion types.Int64  `tfsdk:"credential_wo_version"`
 	CredentialExpiresAt types.String `tfsdk:"credential_expires_at"`
+	RetireOriginal      types.Bool   `tfsdk:"retire_original"`
 }
 
-var saasVendors = []string{"sendgrid", "twilio", "okta", "entra", "auth0", "gitlab", "openai", "datadog", "cloudflare", "databricks", "confluent", "cognito"}
+// saasVendors: roll secrets' vendors, as docs/secrets.md's table names them (TestSaasVendorsAreRolls
+// fails when the two differ).
+var saasVendors = []string{"sendgrid", "twilio", "okta", "entra", "auth0", "gitlab", "openai", "datadog", "cloudflare", "databricks", "confluent", "sonarqube", "jenkins", "prismacloud", "paddle", "cognito", "salesforce"}
 
 // roleVendor: a vendor that acts as one of the project's AWS roles (its target's aws_role), with no
 // credential of its own.
@@ -53,7 +57,7 @@ func msOrNil(s types.String) any {
 }
 
 func fillSaasRotator(m *saasRotatorModel, v map[string]any) {
-	m.ID, m.Name, m.Vendor, m.CredentialWO = jStr(v, "id"), jStr(v, "name"), jStr(v, "vendor"), types.StringNull()
+	m.ID, m.Name, m.Vendor, m.CredentialWO, m.RetireOriginal = jStr(v, "id"), jStr(v, "name"), jStr(v, "vendor"), types.StringNull(), jBool(v, "retire_original")
 	target, _ := v["target"].(map[string]any)
 	if target == nil {
 		target = map[string]any{}
@@ -146,10 +150,10 @@ func (keepTarget) PlanModifyString(_ context.Context, req planmodifier.StringReq
 func newSaasRotatorResource() resource.Resource {
 	return &registration[saasRotatorModel]{
 		typeName: "_secrets_saas_rotator", route: "saas", what: "SaaS rotator",
-		description: "A SaaS rotator (docs/secrets.md, \"SaaS rotators\"): a vendor credential roll issues and revokes the vendor's own keys with (SendGrid, Twilio, Okta, Entra, Auth0, GitLab, OpenAI, Datadog, Cloudflare, Databricks, Confluent; Cognito acts as one of the project's AWS roles instead, with no credential). Link keys to it (`kind = \"saas\"`, field `secret` or `id`, `mode = \"managed\"`). The credential is write-only (Terraform 1.11+): checked with the vendor, sealed in roll, never in the plan or the state. A new credential (bump credential_wo_version), the name and credential_expires_at change in place, and the linked keys keep working; another vendor or target replaces it.",
+		description: "A SaaS rotator (docs/secrets.md, \"SaaS rotators\"): a vendor credential roll issues and revokes the vendor's own keys with (SendGrid, Twilio, Okta, Entra, Auth0, GitLab, OpenAI, Datadog, Cloudflare, Databricks, Confluent, SonarQube, Jenkins, Prisma Cloud, Paddle, Salesforce; Cognito acts as one of the project's AWS roles instead, with no credential). Link keys to it (`kind = \"saas\"`, field `secret` or `id`, `mode = \"managed\"`). The credential is write-only (Terraform 1.11+): checked with the vendor, sealed in roll, never in the plan or the state. A new credential (bump credential_wo_version), the name, credential_expires_at and retire_original change in place, and the linked keys keep working; another vendor or target replaces it.",
 		schema: map[string]schema.Attribute{
 			"name": inPlace("Its name: letters, digits, - and _."),
-			"vendor": schema.StringAttribute{Required: true, Description: "sendgrid, twilio, okta, entra, auth0, gitlab, openai, datadog, cloudflare, databricks, confluent or cognito.",
+			"vendor": schema.StringAttribute{Required: true, Description: "sendgrid, twilio, okta, entra, auth0, gitlab, openai, datadog, cloudflare, databricks, confluent, sonarqube, jenkins, prismacloud, paddle, cognito or salesforce.",
 				Validators:    []validator.String{stringvalidator.OneOf(saasVendors...)},
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}},
 			"target": schema.StringAttribute{Optional: true, Computed: true,
@@ -160,6 +164,8 @@ func newSaasRotatorResource() resource.Resource {
 			"credential_wo_version": schema.Int64Attribute{Optional: true, Description: "Bump it to replace the credential with credential_wo (in place: linked keys keep working, and their next rotation uses the new one). Set with credential_wo."},
 			"credential_expires_at": schema.StringAttribute{Optional: true,
 				Description: "When the credential ends at the vendor (RFC 3339, in the future): health warns two weeks before. A new credential without it has no end date."},
+			"retire_original": schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(false),
+				Description: "cognito only: a rotation that finds the app client's two secret slots full deletes the one that isn't roll's current secret (the client's original), once roll's has been in use for its grace period. Off, roll never deletes a secret it didn't make. Only the registration's maker can turn it on."},
 		},
 		keys: func(m *saasRotatorModel) (*types.String, *types.String) { return &m.Project, &m.ID },
 		validate: func(_ context.Context, m *saasRotatorModel, d *diag.Diagnostics) {
@@ -176,6 +182,9 @@ func newSaasRotatorResource() resource.Resource {
 				case !roleVendor(m.Vendor) && (!has || m.CredentialWOVersion.IsNull()):
 					d.AddAttributeError(path.Root("credential_wo"), "credential_wo and credential_wo_version", "this vendor's credential, and a version to bump when it changes.")
 				}
+			}
+			if m.RetireOriginal.ValueBool() && !m.Vendor.IsUnknown() && !roleVendor(m.Vendor) {
+				d.AddAttributeError(path.Root("retire_original"), "retire_original is cognito's", "other vendors keep no secret roll didn't make.")
 			}
 			if !m.CredentialExpiresAt.IsNull() && !m.CredentialExpiresAt.IsUnknown() {
 				if _, ok := rfc3339ms(m.CredentialExpiresAt); !ok {
@@ -195,6 +204,9 @@ func newSaasRotatorResource() resource.Resource {
 			if at := msOrNil(m.CredentialExpiresAt); at != nil {
 				b["credential_expires_at"] = at
 			}
+			if m.RetireOriginal.ValueBool() {
+				b["retire_original"] = true
+			}
 			return b
 		},
 		fill: fillSaasRotator,
@@ -210,6 +222,9 @@ func newSaasRotatorResource() resource.Resource {
 				if pok != wok || pm != was {
 					body["credential_expires_at"] = msOrNil(plan.CredentialExpiresAt)
 				}
+			}
+			if !plan.RetireOriginal.IsUnknown() && !plan.RetireOriginal.Equal(prior.RetireOriginal) {
+				body["retire_original"] = plan.RetireOriginal.ValueBool()
 			}
 			plan.CredentialWO = types.StringNull()
 			patch(ctx, c, at, body, plan, fillSaasRotator, "SaaS rotator", d)

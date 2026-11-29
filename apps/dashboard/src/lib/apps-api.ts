@@ -305,6 +305,39 @@ export interface EnvironmentSummary {
 }
 
 /** A deleted service, kept stopped for a restore until `purge_at` (ms), then deleted for good. */
+/** A service offered to another owner's project (`…/transfer`), accepted there within a week. */
+export interface Transfer {
+  id: string;
+  service: string;
+  service_name: string;
+  from_project: string;
+  to_project: string;
+  by: string | null;
+  created_at: number;
+  expires_at: number;
+  state: "pending" | "accepted" | "cancelled" | "expired";
+  decided_by: string | null;
+  decided_at: number | null;
+  /** A pending one: where the service's code comes from, and the environments that would get the
+   *  receiving project's secrets once resumed there. */
+  offered?: { source: Source; environments: string[] };
+}
+
+/** What accepting a transfer did. Nothing of the old owner's is named: `dropped` and `left_out`
+ *  count their links and secrets; `domains` wait for their new TXT records; every environment
+ *  in `paused` stays stopped until it's resumed (a 503 until the accept has finished); `source`
+ *  is what it deploys from now (a Git URL's branch is no longer followed: `dropped` says so). */
+export interface TransferAccepted {
+  id: string;
+  project: string;
+  transfer: string;
+  dropped: string[];
+  left_out: string[];
+  domains: string[];
+  paused: string[];
+  source: Source;
+}
+
 export interface DeletedService {
   id: string;
   project: string;
@@ -1551,8 +1584,9 @@ export interface Usage {
 export interface NotifyTarget {
   id: string;
   project: string;
-  /** `email`: the project's owner, at their account's address (never an address someone names). */
-  kind: "webhook" | "slack" | "discord" | "teams" | "googlechat" | "email" | "pagerduty" | "opsgenie";
+  /** `email`: the project's owner, at their account's address (never an address someone names).
+   *  `chat`: cards with buttons through one of roll code's chat installs (`bindChat` makes it). */
+  kind: "webhook" | "slack" | "discord" | "teams" | "googlechat" | "email" | "pagerduty" | "opsgenie" | "chat";
   /** The URL's host (the URL itself isn't returned); an email target's says who it reaches. */
   host: string;
   events: NotifyEvent[];
@@ -1863,6 +1897,14 @@ export const appsApi = {
   remove: (id: string) => call<null>("DELETE", svc(id)),
   /** Move it to another project of the same owner (refused, naming them, while it's tied to its own). */
   move: (id: string, project: string) => call<{ id: string; project: string; redeployed: { environment: string; deployment: string }[] }>("POST", `${svc(id)}/move`, { project }),
+  /** Offer it to a project of another owner, whose admin accepts it within 7 days. */
+  offerTransfer: (id: string, project: string) => call<Transfer>("POST", `${svc(id)}/transfer`, { project }),
+  serviceTransfers: (id: string) => call<Transfer[]>("GET", `${svc(id)}/transfers`),
+  /** Offered to the project and from it. */
+  projectTransfers: (project: string) => call<Transfer[]>("GET", `/v1/apps/projects/${enc(project)}/transfers`),
+  acceptTransfer: (id: string) => call<TransferAccepted>("POST", `/v1/apps/transfers/${enc(id)}/accept`),
+  /** Either side: the offerer cancels, the target declines. */
+  cancelTransfer: (id: string) => call<Transfer>("POST", `/v1/apps/transfers/${enc(id)}/cancel`),
   deletedServices: (project?: string) => call<DeletedService[]>("GET", `/v1/apps/services${qs({ project, deleted: "true" })}`),
   restoreService: (id: string) => call<Service>("POST", `${svc(id)}/restore`),
 
@@ -1901,6 +1943,11 @@ export const appsApi = {
   projectUsage: (project: string, month?: string) => call<ProjectUsage>("GET", `/v1/apps/projects/${enc(project)}/usage${qs({ month })}`),
   setLimits: (project: string, body: { alert_usd: number | null; hard_usd: number | null }) => call<SpendLimits>("PUT", `/v1/apps/projects/${enc(project)}/limits`, body),
   /** PagerDuty takes its integration's `routing_key`, Opsgenie its `api_key` (sealed, never returned), each with a `region`. */
+  /** A `chat` target: the project's events as cards in a channel of one of roll code's chat
+   *  installs, with buttons a person presses to act as themselves. A person's call (the caller
+   *  must administer the install; a token is refused). */
+  bindChat: (project: string, body: { install: string; channel: string; events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation }) =>
+    call<NotifyTarget>("POST", `/v1/apps/projects/${enc(project)}/chat`, body),
   addNotifyTarget: (project: string, body: { kind: NotifyTarget["kind"]; url?: string; routing_key?: string; api_key?: string; region?: "us" | "eu"; events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation }) => call<NotifyTarget>("POST", `/v1/apps/projects/${enc(project)}/notifications`, body),
   /** Its events and filters (given ones replace); its URL and secret stay. */
   updateNotifyTarget: (project: string, id: string, body: { events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation | null }) =>
@@ -1953,7 +2000,8 @@ export const appsApi = {
   pin: (id: string, e: string, d: string, on: boolean) => call<Deployment>(on ? "POST" : "DELETE", `${dep(id, e, d)}/pin`),
   rollback: (id: string, e: string, d: string, keepVariables = false) => call<Deployment>("POST", `${dep(id, e, d)}/rollback`, keepVariables ? { keep_variables: true } : undefined),
   /** Back to the one live before what runs (the server walks back through rollbacks). */
-  rollbackPrevious: (id: string, e: string) => call<Deployment>("POST", `${env(id, e)}/rollback`),
+  /** `from`: the deployment the caller saw live; a 409 once another is, or while a rollback is on its way. */
+  rollbackPrevious: (id: string, e: string, from?: string) => call<Deployment>("POST", `${env(id, e)}/rollback`, from ? { from } : undefined),
   /** A person's approval of a deployment waiting at ready; the last one needed puts it live. */
   approve: (id: string, e: string, d: string) => call<{ deployment: string; approved_by: string[]; needed: number; live: string | null; waiting?: string }>("POST", `${dep(id, e, d)}/approve`),
   /** The live image again with the current variables and settings: no build, same revision. */
@@ -1972,7 +2020,8 @@ export const appsApi = {
   restore: (id: string, e: string, b: string, from?: string) => call<Backup>("POST", `${env(id, e)}/volume/backups/${encodeURIComponent(b)}/restore`, from ? { from } : undefined),
   cancel: (id: string, e: string, d: string) => call<Deployment>("POST", `${dep(id, e, d)}/cancel`),
   /** What a person says to a manual rollout waiting for them. */
-  rollout: (id: string, e: string, d: string, action: "advance" | "all" | "abort") => call<{ deployment: string }>("POST", `${dep(id, e, d)}/rollout`, { action }),
+  /** `share`: the step the caller saw it held at; a 409 once it's at another. */
+  rollout: (id: string, e: string, d: string, action: "advance" | "all" | "abort", share?: number) => call<{ deployment: string }>("POST", `${dep(id, e, d)}/rollout`, share === undefined ? { action } : { action, share }),
 
   restart: (id: string, e: string) => call<Environment>("POST", `${env(id, e)}/restart`),
   /** Just this one: a fresh instance answers before it leaves (a web service's), the others stay. */

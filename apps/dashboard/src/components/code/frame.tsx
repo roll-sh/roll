@@ -73,7 +73,8 @@ export function RepoGate({
   ready: boolean;
   children: () => ReactNode;
 }) {
-  if (offline) {
+  // Once it has loaded, the page keeps its data while rolld is away (the shell says so).
+  if (offline && !ready) {
     return (
       <CodeShell crumb={crumb}>
         <Offline />

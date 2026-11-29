@@ -97,7 +97,7 @@ export function RedisDatabases() {
         />
       )}
 
-      {offline ? (
+      {offline && dbs === null ? (
         <Offline />
       ) : dbs === null || info === null ? (
         <Connecting shape="list" />

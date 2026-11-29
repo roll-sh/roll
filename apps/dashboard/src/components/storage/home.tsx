@@ -102,7 +102,7 @@ export function StorageHome() {
         </div>
       </div>
 
-      {offline ? (
+      {offline && !buckets ? (
         <Offline />
       ) : !info && denied ? (
         <ErrorNote error={denied} />

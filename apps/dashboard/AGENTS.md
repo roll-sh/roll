@@ -12,7 +12,9 @@ tanstack.com/start before relying on what you remember.
 - `pnpm --filter dashboard build` then `start` — `vite build` writes `dist/client` and
   `dist/server/server.js`; `server.mjs` serves them on Node with srvx (`-H <host> -p <port>`, or
   `HOST`/`PORT`; all interfaces and 3000 by default). Hashed assets under `/assets/` are cached for
-  good.
+  good; a miss there is a 404 nothing caches. Tabs outlive deploys: the fleet image carries the last
+  10 builds' assets (`assets.mjs`, deploy/cloud/Dockerfile's `dashboard-assets`), and a chunk that
+  still fails to load reloads the tab once (`lib/stale-build.ts`).
 - Env: `VITE_ROLL_API` is the API as browsers reach it, built into the client (default
   `http://127.0.0.1:7070`). `ROLL_API_URL` is how the server reaches rolld, read at runtime
   (`serverApi()` in `lib/roll-api.ts`; read it per request, never at module scope).

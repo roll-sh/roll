@@ -7,7 +7,7 @@ import { GitHubMark, GoogleMark } from "./agents/brand-icons";
 import { SsoSection } from "./account-sso";
 import { AppShell } from "./app-shell";
 import { LoadFailed } from "./loading";
-import { Connecting } from "./ui";
+import { Connecting, EmptyPanel } from "./ui";
 
 const card = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
 const btn = "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
@@ -60,7 +60,18 @@ export function AccountPage() {
           <Connecting shape="rows" rows={4} />
         </div>
       ) : session.status !== "signed_in" ? (
-        <p className="text-[13px] text-muted">Sign in with your account (not an admin token) to manage it.</p>
+        <div className="mx-auto max-w-3xl">
+          <EmptyPanel>
+            <h2 className="text-[15px] font-medium">Your account</h2>
+            <p className="max-w-md text-[13px] leading-relaxed text-muted">
+              Sign in to change your name and email, how you sign in, two-factor and passkeys. An admin token
+              acts as the operator, which has no account of its own.
+            </p>
+            <Link href="/signin?return_to=%2Fdashboard%2Faccount" className={`inline-flex items-center ${primary}`}>
+              Sign in
+            </Link>
+          </EmptyPanel>
+        </div>
       ) : !user ? null : (
         <div className="mx-auto max-w-3xl space-y-10">
           <Profile user={user} onChange={setUser} />

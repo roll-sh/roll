@@ -126,7 +126,7 @@ export function NotificationsPanel({ project, projectName, runner }: { project: 
             <li key={t.id} className="px-5 py-3">
               <div className="flex flex-wrap items-center gap-2 text-[13px]">
                 <BellRing className="size-3.5 text-muted" />
-                <span className="font-medium">{KINDS.find((k) => k.value === t.kind)?.label}</span>
+                <span className="font-medium">{KINDS.find((k) => k.value === t.kind)?.label ?? (t.kind === "chat" ? "Chat" : t.kind)}</span>
                 <span className="font-mono text-[12px] text-muted">{t.host}</span>
                 <span className="text-[12px] text-subtle">{t.events.map((e) => EVENTS.find((x) => x.value === e)?.label ?? e).join(", ")}</span>
                 <span className="text-[12px] text-subtle">

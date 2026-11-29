@@ -14,6 +14,7 @@
 
 pub mod api;
 pub mod challenge;
+pub mod chat;
 pub mod bots;
 pub mod attacks;
 pub mod attack_mode;
@@ -313,6 +314,10 @@ pub struct Apps {
     github: std::sync::OnceLock<Arc<dyn integrations::GitHubApp>>,
     /// Email to projects' owners (`notify`), once rolld has accounts.
     mail: std::sync::OnceLock<Arc<dyn integrations::Mailbox>>,
+    /// roll code's chat ops (`chat` targets), once rolld has roll code.
+    chat: std::sync::OnceLock<Arc<dyn integrations::ChatOps>>,
+    /// rolld's whole API behind its gate: what a press in chat calls, as the person who pressed.
+    gated: std::sync::OnceLock<axum::Router>,
     explainer: std::sync::OnceLock<Arc<dyn integrations::Explainer>>,
     /// ECR logins' tokens by service: (the token, when it expires, unix ms).
     ecr_tokens: Mutex<HashMap<String, (String, i64)>>,
@@ -324,6 +329,8 @@ pub struct Apps {
     pushers: push::Pushers,
     /// Who may still open a project's environments ([`Apps::set_visitors`]).
     pub(crate) visitors: std::sync::OnceLock<Arc<dyn integrations::Visitors>>,
+    /// The tokens that name a service by its id ([`Apps::set_service_grants`]).
+    pub(crate) service_grants: std::sync::OnceLock<Arc<dyn integrations::ServiceGrants>>,
     /// Where visitors a provider vouches for start signing in (`access.sso`); none: not here.
     pub(crate) visitor_sign_in: std::sync::OnceLock<Arc<dyn integrations::VisitorSignIn>>,
     /// Log drains whose batch came back (the drainer sends the next).
@@ -406,7 +413,7 @@ pub struct Apps {
     /// When each environment's log was last looked at for new errors ([`errors`]).
     pub(crate) errors_seen: Mutex<HashMap<String, i64>>,
     /// Manual rollouts waiting for a person, by deployment: what they say, and the wake.
-    pub(crate) rollout_waits: Mutex<HashMap<String, deploy::RolloutGate>>,
+    pub(crate) rollout_waits: Mutex<HashMap<String, deploy::RolloutWait>>,
     /// Path schedules whose call is still out (`sched:<service>/<env>/<name>`): the next due
     /// time is skipped, as a command's is while its job runs.
     pub(crate) calling: Mutex<std::collections::HashSet<String>>,
@@ -487,6 +494,15 @@ pub struct Apps {
     ws_shells: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicUsize>>>,
     /// Open tunnels per environment ([`tunnel::MAX_TUNNELS`]).
     tunnels: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicUsize>>>,
+    /// What ends a service's open streams (log follows, its change events, shells, tunnels) when
+    /// it goes to another owner ([`Apps::streams_of`], [`Apps::end_streams_of`]).
+    streams: Mutex<HashMap<String, CancellationToken>>,
+    /// One at a time per service: a transfer's accept and what follows it, and an environment's
+    /// resume ([`Apps::transfer_lock`]).
+    transfer_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Counted up when a service changes project: the drainer forgets which project each
+    /// service's lines go to ([`drains`]).
+    pub(crate) services_moved: std::sync::atomic::AtomicU64,
     pub(crate) client: hyper_util::client::legacy::Client<hyper_util::client::legacy::connect::HttpConnector, axum::body::Body>,
     /// HTTP/2 without TLS (prior knowledge), for h2c apps ([`model::Run::h2c`]).
     pub(crate) client_h2: hyper_util::client::legacy::Client<hyper_util::client::legacy::connect::HttpConnector, axum::body::Body>,
@@ -512,6 +528,10 @@ impl Default for OncallApis {
         }
     }
 }
+
+/// How long after a service went to another owner none of its streams opens
+/// ([`Apps::open_stream`]): longer than a request waits between rolld's gate and its handler.
+const STREAM_HOLD_MS: i64 = 30_000;
 
 pub(crate) fn env_key(service: &str, env: &str) -> String {
     format!("{service}/{env}")
@@ -736,12 +756,15 @@ impl Apps {
             pushes: std::sync::OnceLock::new(),
             github: std::sync::OnceLock::new(),
             mail: std::sync::OnceLock::new(),
+            chat: std::sync::OnceLock::new(),
+            gated: std::sync::OnceLock::new(),
             explainer: std::sync::OnceLock::new(),
             ecr_tokens: Mutex::new(HashMap::new()),
             oidc_tokens: Mutex::new(HashMap::new()),
             explain_failed: Mutex::new(HashMap::new()),
             pushers: push::Pushers::default(),
             visitors: std::sync::OnceLock::new(),
+            service_grants: std::sync::OnceLock::new(),
             visitor_sign_in: std::sync::OnceLock::new(),
             drain_done: Arc::new(Mutex::new(Vec::new())),
             drains_dirty: Mutex::new(Default::default()),
@@ -803,6 +826,9 @@ impl Apps {
             sessions: Mutex::new(HashMap::new()),
             ws_shells: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
+            transfer_locks: Mutex::new(HashMap::new()),
+            services_moved: Default::default(),
             notify_client: net::client(cfg_allow, Duration::from_secs(10)),
             site_proxy_client: net::client(cfg_allow, Duration::from_secs(30)),
             scrape_client: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().timeout(Duration::from_secs(10)).build().expect("a client"),
@@ -4235,12 +4261,16 @@ impl Apps {
         let (sid, e) = (service.to_string(), env.to_string());
         let row = self.db(move |s| s.environment(&sid, &e)).await?;
         let (sid, e) = (service.to_string(), env.to_string());
-        let mut custom = self.db(move |s| s.domains(&sid, &e)).await?;
+        let (mut custom, proving) = self.db(move |s| Ok((s.domains(&sid, &e)?, s.domains_proving_txt(&sid)?))).await?;
         let target = self.target(&row.slug);
         let issues = self.deps.tls.issues();
         for d in &mut custom {
             d.target = target.clone();
             d.record = self.record(&d.hostname);
+            // Pending since its service came from another owner: its TXT record too.
+            if proving.contains(&d.hostname) && d.record == "cname" {
+                d.record = "both";
+            }
             if !issues {
                 (d.tls, d.tls_error) = (TlsStatus::None, None);
             }
@@ -4331,13 +4361,18 @@ impl Apps {
         let Some((_, _, mut d)) = found.filter(|(s, e, _)| s == service && e == env) else {
             return Err(Error::NotFound(format!("{h} isn't a domain of {service} in {env}")));
         };
+        let svc_id = service.to_string();
         let target = self.target(&row.slug);
         let cnames = self.deps.resolver.cname(&h).await;
         let cname_ok = cnames.contains(&target);
         let challenge = crate::model::challenge_name(&h);
         let txts = self.deps.resolver.txt(&challenge).await;
         let txt_ok = txts.contains(&d.token);
-        let shared = self.cfg.cname_target.is_some();
+        // A domain that came with its service from another owner is proved by its new token's
+        // TXT record alone, as on a shared target: its CNAME still points here from before, and
+        // whoever holds its DNS hasn't said yes to the new owner.
+        let proving = self.db(move |s| s.domains_proving_txt(&svc_id)).await?.contains(&h);
+        let shared = self.cfg.cname_target.is_some() || proving;
         let (status, error) = if txt_ok || (cname_ok && !shared) {
             (DomainStatus::Active, None)
         } else {
@@ -4362,6 +4397,9 @@ impl Apps {
         d.error = error;
         d.target = target;
         d.record = self.record(&d.hostname);
+        if proving && status != DomainStatus::Active && d.record == "cname" {
+            d.record = "both";
+        }
         Ok(d)
     }
 
@@ -4911,6 +4949,12 @@ impl Apps {
         let _ = self.pushes.set(pushes);
     }
 
+    /// The tokens that name a service by its id (roll-access): what holds a transfer to another
+    /// owner, and what's revoked as one lands. Set once.
+    pub fn set_service_grants(&self, g: Arc<dyn integrations::ServiceGrants>) {
+        let _ = self.service_grants.set(g);
+    }
+
     /// Who may still open a project's environments (roll-accounts). Set once.
     pub fn set_visitors(&self, v: Arc<dyn integrations::Visitors>) {
         let _ = self.visitors.set(v);
@@ -4924,6 +4968,25 @@ impl Apps {
     /// How email reaches people (roll-accounts' mailer). Set once.
     pub fn set_mailbox(&self, mail: Arc<dyn integrations::Mailbox>) {
         let _ = self.mail.set(mail);
+    }
+
+    /// roll code's chat ops, for `chat` targets (rolld). Set once.
+    pub fn set_chat(&self, chat: Arc<dyn integrations::ChatOps>) {
+        let _ = self.chat.set(chat);
+    }
+
+    pub(crate) fn chat_ops(&self) -> Option<Arc<dyn integrations::ChatOps>> {
+        self.chat.get().cloned()
+    }
+
+    /// The API behind the host's gate (rolld's, with every product's routes): a press in chat is
+    /// a request through it as the person who pressed, so the gate decides it. Set once.
+    pub fn set_gated(&self, api: axum::Router) {
+        let _ = self.gated.set(api);
+    }
+
+    pub(crate) fn gated(&self) -> Option<axum::Router> {
+        self.gated.get().cloned()
     }
 
     /// The mailbox, when mail goes out.
@@ -5072,18 +5135,92 @@ impl Apps {
         Ok(json!({ "slo": slo, "availability": show(avail), "latency": latency, "burning": burning, "routes": routes }))
     }
 
-    /// Pause or resume an environment (`PUT … {paused}`, its pause schedule): at once on its
-    /// owner, what runs stops; resumed, the next tick starts what it wants again.
+    /// What a stream of `service`'s (a log follow, its change events, a shell, a tunnel) ends on:
+    /// cancelled when it goes to another owner.
+    fn streams_of(&self, service: &str) -> CancellationToken {
+        self.streams.lock().entry(service.to_string()).or_default().clone()
+    }
+
+    /// A stream of `service`'s is about to open: what it ends on ([`Apps::streams_of`]), or a 503
+    /// while the service is going to another owner and for [`STREAM_HOLD_MS`] after. rolld's gate
+    /// decided who may open it before this ran, by the project the service was in then: a request
+    /// let through as its old owner's, arriving just after their streams were ended, opens none.
+    /// (One let through before the accept's write holds a token that the accept then cancels.)
+    pub(crate) async fn open_stream(self: &Arc<Self>, service: &str) -> Result<CancellationToken> {
+        let gone = self.streams_of(service);
+        let sid = service.to_string();
+        if self.db(move |s| s.just_transferred(&sid, STREAM_HOLD_MS)).await? {
+            return Err(Error::Unavailable("the service is moving to another owner; try again in a moment".into()));
+        }
+        Ok(gone)
+    }
+
+    /// Every open stream of `service`'s ends ([`Apps::streams_of`]); ones opened from here on
+    /// are its new owner's.
+    pub(crate) fn end_streams_of(&self, service: &str) {
+        if let Some(t) = self.streams.lock().remove(service) {
+            t.cancel();
+        }
+        self.close_sessions_of(service);
+    }
+
+    /// Held by a transfer's accept from its write until what follows is done, by each later try
+    /// at finishing it, and by an environment's resume: a resume never runs beside the stopping
+    /// of what ran before, and two tries never stop and start the same instances.
+    pub(crate) fn transfer_lock(&self, service: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.transfer_locks.lock().entry(service.to_string()).or_default().clone()
+    }
+
+    /// Pause or resume an environment (`PUT … {paused}`): at once on its owner, what runs stops;
+    /// resumed, the next tick starts what it wants again.
     pub(crate) async fn set_env_paused(self: &Arc<Self>, service: &str, env: &str, on: bool) -> Result<()> {
+        self.pause_env(service, env, on, None).await.map(|_| ())
+    }
+
+    /// [`Apps::set_env_paused`]. `scheduled`: its pause schedule's resume, with the schedule's
+    /// mark (key, value) as it was read; it resumes only while that mark is still there
+    /// ([`store::Store::resume_scheduled`]). Whether it changed.
+    pub(crate) async fn pause_env(self: &Arc<Self>, service: &str, env: &str, on: bool, scheduled: Option<(&str, &str)>) -> Result<bool> {
+        // A resume waits for a transfer's accept to finish, and holds off the next one.
+        let lock = self.transfer_lock(service);
+        let _one = if on { None } else { Some(lock.lock().await) };
+        // Resumed after it came from another owner: what its accept left to do is done first,
+        // and until all of it is (what ran before stopped, the tokens that named it revoked, its
+        // card moved) nothing of it starts.
+        if !on {
+            self.settle_transfers_locked(service).await;
+            let sid = service.to_string();
+            if !self.db(move |s| s.unsettled_transfers(&sid)).await?.is_empty() {
+                return Err(Error::Unavailable("its transfer from another owner is still being finished; try again in a moment".into()));
+            }
+        }
         let (sid, e) = (service.to_string(), env.to_string());
-        self.db(move |s| s.set_paused(&sid, &e, on)).await?;
+        match scheduled.map(|(k, m)| (k.to_string(), m.to_string())) {
+            Some((key, mark)) => {
+                if !self.db(move |s| s.resume_scheduled(&sid, &e, &key, &mark)).await? {
+                    return Ok(false);
+                }
+            }
+            None => self.db(move |s| s.set_paused(&sid, &e, on)).await?,
+        }
         // Resumed: its secrets are watched again (a watch ends itself while it's paused).
         if !on {
             self.watch_secrets_of(service).await;
         }
         // At once on its owner: what runs stops, and the next tick keeps no floor; resumed,
-        // the next tick (or request) starts what it wants again.
-        let live = self.live(service, env);
+        // the next tick (or request) starts what it wants again. Resumed with nothing loaded
+        // (a service that came from another owner lands paused, torn down), its live deployment
+        // is loaded now, with its project's variables as they are.
+        let live = match on {
+            true => self.live(service, env),
+            false => match self.load_live(service, env).await {
+                Ok(l) => l,
+                Err(e) => {
+                    self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System).line(format!("resumed, but its live deployment didn't load ({e}): deploy it again"));
+                    self.live(service, env)
+                }
+            },
+        };
         live.set_paused(on);
         if on {
             live.sleep().await;
@@ -5099,7 +5236,7 @@ impl Apps {
             live.tick().await;
         }
         self.changed(service);
-        Ok(())
+        Ok(true)
     }
 
     /// An environment's metrics over the last `minutes`: a point a minute for up to a week, a
