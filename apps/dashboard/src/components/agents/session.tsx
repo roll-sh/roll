@@ -21,7 +21,7 @@ import { coming, isBusy, machineState, reachable, type Checkpoint, type Diff, ty
 import { checkpointsOf, nodeTree, runsOf } from "@/lib/agents-store";
 import { readyPlan } from "@/lib/agents-plan";
 import { DiffViewer } from "../code/diff";
-import { input } from "../ui";
+import { Connecting, input } from "../ui";
 import { AskToRebase, ChangeChip, PublishForm, publishLabel, TakeWorkForm, WorkChip } from "./change";
 import { useEscapeLayer } from "./escape-layers";
 import { Composer } from "./composer";
@@ -894,9 +894,7 @@ export function DiffPane({
         ) : error ? (
           <p className="text-[12.5px] text-danger">{error}</p>
         ) : !diff ? (
-          <p className="text-[12.5px] text-subtle">
-            <span className="shimmer">Loading the diff…</span>
-          </p>
+          <div className="text-[12.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading the diff…" /></div>
         ) : diff.files.length === 0 ? (
           <p className="py-10 text-center text-[12.5px] text-subtle">No changes yet.</p>
         ) : (

@@ -5660,6 +5660,15 @@ async fn cross_cluster_search_between_linked_clusters() {
         let (s, v) = e.es(&user, "pass-word-1", Method::GET, "/app*,me:*,-me:app/_search", None).await;
         let shown: Vec<&str> = v["hits"]["hits"].as_array().map(|h| h.iter().filter_map(|h| h["_index"].as_str()).collect()).unwrap_or_default();
         assert_eq!((s, shown), (200, vec!["app"]), "{v}");
+        // The APIs that don't plan remotes refuse a loopback, as written, before reading it.
+        for (method, path, body) in [
+            (Method::GET, "/me:secret/_count", None),
+            (Method::GET, "/me:*/_search?scroll=1m", None),
+            (Method::POST, "/me:secret/_delete_by_query", Some(json!({ "query": { "match_all": {} } }))),
+        ] {
+            let (s, v) = e.es(&user, "pass-word-1", method, path, body).await;
+            assert!(!(200..300).contains(&s) && !v.to_string().contains("secret doc"), "{path}: {s} {v}");
+        }
         assert_eq!(e.es(&app, &app_pw, Method::PUT, "/_security/role/me_star", Some(json!({ "indices": [{ "names": ["me*"], "privileges": ["read"] }] }))).await.0, 200);
         assert_eq!(e.es(&app, &app_pw, Method::PUT, "/_security/user/m", Some(json!({ "password": "pass-word-2", "roles": ["me_star"] }))).await.0, 200);
         assert_eq!(e.es(&format!("m@{app}"), "pass-word-2", Method::GET, "/me:secret/_search", None).await.0, 403);

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { appsApi, type AppEvent } from "@/lib/apps-api";
-import { Panel } from "../ui";
+import { Connecting, Panel } from "../ui";
 import { clock } from "./shared";
 
 /** One entry of the audit trail as a sentence: what changed (names, never values). */
@@ -132,9 +132,7 @@ export function ActivityPanel({ service }: { service: string }) {
   return (
     <Panel title="Audit log">
       {events === null ? (
-        <p className="px-5 py-4 text-[13px] text-subtle">
-          <span className="shimmer">Loading…</span>
-        </p>
+        <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       ) : events.length === 0 ? (
         <p className="px-5 py-4 text-[13px] text-muted">Nothing changed yet. Who changed settings, variables, environments, domains and links shows here (90 days); the Events tab has deploys, alerts and the rest.</p>
       ) : (
@@ -187,9 +185,7 @@ export function EventsTab({ service, changed }: { service: string; changed: stri
   return (
     <Panel title="Events">
       {events === null ? (
-        <p className="px-5 py-4 text-[13px] text-subtle">
-          <span className="shimmer">Loading…</span>
-        </p>
+        <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       ) : events.length === 0 ? (
         <p className="px-5 py-4 text-[13px] text-muted">Nothing yet. Deploys, failures, crash loops, alerts, domains and changes people make show here.</p>
       ) : (

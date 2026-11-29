@@ -4,7 +4,7 @@ import { Link } from "@/components/link";
 import { formatCount } from "@/lib/redis-api";
 import { codeApi, shortId, type CodeInfo, type Queue, type QueueEntry, type Repo } from "@/lib/code-api";
 import { batchSegments, canWrite, formatWait, queueBusy, queueHeadline, queueLanes, waitSeconds } from "@/lib/queue";
-import { ago, btn, panel, Panel, Stats } from "../ui";
+import { ago, btn, Connecting, panel, Panel, Stats } from "../ui";
 import { CheckIcon, ChecksSummary, POLL_MS, useNow, type Run } from "./shared";
 
 /**
@@ -46,9 +46,7 @@ export function QueueTab({ repo, info, tick, busy, run }: { repo: Repo; info: Co
     return error ? (
       <p className="text-[13px] text-danger">{error}</p>
     ) : (
-      <p className="text-[13px] text-subtle">
-        <span className="shimmer">Loading the queue…</span>
-      </p>
+      <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading the queue…" /></div>
     );
   }
 

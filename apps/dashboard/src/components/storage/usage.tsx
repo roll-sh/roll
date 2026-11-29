@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { formatCount } from "@/lib/redis-api";
 import { formatBytes } from "@/lib/roll-api";
 import { storageApi, usd, type StorageCost, type StorageInfo, type StorageUsage } from "@/lib/storage-api";
-import { Panel, Stats } from "../ui";
+import { Connecting, Panel, Stats } from "../ui";
 import { Segmented } from "./shared";
 
 type Metric = "usd" | "requests" | "storage" | "egress";
@@ -81,9 +81,7 @@ export function UsageTab({ info }: { info: StorageInfo }) {
       </div>
       <Panel title="By bucket" aside={<span className="font-mono text-[11px] text-subtle">last {days} days</span>}>
         {!u ? (
-          <p className="px-5 py-6 text-[13px] text-subtle">
-            <span className="shimmer">Loading usage…</span>
-          </p>
+          <div className="px-5 py-6 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading usage…" /></div>
         ) : rows.length === 0 ? (
           <p className="px-5 py-6 text-[13px] text-muted">No usage recorded yet.</p>
         ) : (
@@ -302,9 +300,7 @@ function CostPanel({ info, cost, days, className = "" }: { info: StorageInfo; co
     <Panel title="Cost" aside={<span className="font-mono text-[11px] text-subtle">last {days} days</span>} className={className}>
       <div className="px-5 py-4">
         {rows.length === 0 ? (
-          <p className="text-[13px] text-subtle">
-            <span className="shimmer">Loading…</span>
-          </p>
+          <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
         ) : (
           <table className="w-full text-[13px]">
             <tbody>
