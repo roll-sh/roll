@@ -153,7 +153,10 @@ fn global_count(v: &Value) -> Option<i64> {
 /// fields apply to it, and gets and suggesters read past it, as on Elasticsearch 9.5.5. It bounds
 /// a reader that reaches the index only through the alias (a role naming the alias, roll's
 /// per-index routes): nothing reads a document outside the filter, by id, by suggestion, by a
-/// query's lookup or behind a shadowing runtime field.
+/// query's lookup, across a join, in a term another tenant's documents hold (a profile, a
+/// rewrite, a zero-count bucket, a term's statistics) or behind a runtime field, the request's
+/// or the mapping's; and the index itself isn't changed through the alias. Where a role query
+/// has the same hole it is closed the same way.
 #[tokio::test]
 async fn request_runtime_fields_never_widen_read_security() {
     let c = cluster(r#""none""#).await;
@@ -200,43 +203,112 @@ async fn request_runtime_fields_never_widen_read_security() {
     assert_eq!((s, hits(&v), global_count(&v)), (200, 2, Some(2)), "{}", v.to_json());
 
     // Tenant b's document is outside alias `pub-a`. `code` and `body` are what a lookup of it
-    // would match document `a` by; only it holds `pelican`.
+    // would match document `a` by; only it holds `pelican`. `fam` joins across the filter of
+    // `fam-a` both ways (a's answer to b's question, b's answer to a's question), and `dsx-a` is
+    // a data stream's alias. `pub` reads only through the filtered aliases, `puball` through an
+    // unfiltered one too, `getonly` only gets, `getname` gets the index by its name, and `dls`
+    // reads the indices by name under a role query (document level security).
     let setup = [
         ("PUT", "/shared", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"code":{"type":"keyword"},"peer":{"type":"keyword"},"sug":{"type":"completion"}}}}"#),
         ("PUT", "/shared/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only","peer":"k9","body":"quiet harbor","sug":"seal"}"#),
         ("PUT", "/shared/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only","code":"k9","body":"quiet harbor pelican","sug":"seabird"}"#),
-        ("POST", "/_aliases", r#"{"actions":[{"add":{"index":"shared","alias":"pub-a","filter":{"term":{"tenant":"a"}}}}]}"#),
-        ("PUT", "/_security/role/pub", r#"{"indices":[{"names":["pub-a"],"privileges":["read"]}]}"#),
-        ("PUT", "/_security/user/pub", r#"{"password":"pub-password-1","roles":["pub"]}"#),
+        ("PUT", "/fam", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"rel":{"type":"join","relations":{"question":"answer"}}}}}"#),
+        ("PUT", "/fam/_doc/q1?refresh=true", r#"{"tenant":"b","note":"b-parent","rel":"question"}"#),
+        ("PUT", "/fam/_doc/a1?routing=q1&refresh=true", r#"{"tenant":"a","note":"a-child","rel":{"name":"answer","parent":"q1"}}"#),
+        ("PUT", "/fam/_doc/q2?refresh=true", r#"{"tenant":"a","note":"a-parent","rel":"question"}"#),
+        ("PUT", "/fam/_doc/a2?routing=q2&refresh=true", r#"{"tenant":"b","note":"b-child","rel":{"name":"answer","parent":"q2"}}"#),
+        ("PUT", "/_index_template/dsx", r#"{"index_patterns":["dsx-*"],"data_stream":{},"template":{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"}}}}}"#),
+        ("POST", "/dsx-one/_doc?refresh=true", r#"{"@timestamp":"2026-01-01T00:00:00Z","tenant":"a","note":"a-only"}"#),
+        ("POST", "/dsx-one/_doc?refresh=true", r#"{"@timestamp":"2026-01-01T00:00:01Z","tenant":"b","note":"b-only"}"#),
+        (
+            "POST",
+            "/_aliases",
+            r#"{"actions":[{"add":{"index":"shared","alias":"pub-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"shared","alias":"all-a"}},{"add":{"index":"fam","alias":"fam-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"dsx-one","alias":"dsx-a","filter":{"term":{"tenant":"a"}}}}]}"#,
+        ),
+        ("PUT", "/_security/role/pub", r#"{"indices":[{"names":["pub-a","fam-a","dsx-a"],"privileges":["read","indices:admin/validate/query"]}]}"#),
+        ("PUT", "/_security/role/puball", r#"{"indices":[{"names":["pub-a","all-a"],"privileges":["read"]}]}"#),
+        ("PUT", "/_security/role/pubw", r#"{"indices":[{"names":["pub-a"],"privileges":["all"]}]}"#),
+        ("PUT", "/_security/role/getonly", r#"{"indices":[{"names":["pub-a"],"privileges":["indices:data/read/get"]}]}"#),
+        ("PUT", "/_security/role/getname", r#"{"indices":[{"names":["pub-a"],"privileges":["read"]},{"names":["shared"],"privileges":["indices:data/read/get"]}]}"#),
+        ("PUT", "/_security/role/dls", r#"{"indices":[{"names":["shared","fam"],"privileges":["read","indices:admin/validate/query"],"query":{"term":{"tenant":"a"}}}]}"#),
     ];
     for (m, u, b) in setup {
-        assert!(call(&c, m, u, b, None).await.0 < 300, "{m} {u}");
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
     }
-    // Each read, the status a bounded reader gets, and what the answer holds when it read b.
+    for user in ["pub", "puball", "pubw", "getonly", "getname", "dls"] {
+        let body = format!(r#"{{"password":"{user}-password-1","roles":["{user}"]}}"#);
+        assert_eq!(call(&c, "PUT", &format!("/_security/user/{user}"), &body, None).await.0, 200, "{user}");
+    }
+    // Each read, the status a bounded reader gets, what the answer holds when it read past the
+    // filter, and whether a role query (`dls`, on the index by its name) answers the same.
     let reads = [
-        ("POST", "/pub-a/_search", r#"{"suggest":{"s":{"prefix":"sea","completion":{"field":"sug"}}}}"#, 400, "b-only"),
-        ("POST", "/pub-a/_search", r#"{"suggest":{"s":{"text":"pelicam","term":{"field":"body"}}}}"#, 400, "pelican"),
-        ("GET", "/pub-a/_doc/b", "", 404, "b-only"),
-        ("GET", "/pub-a/_source/b", "", 404, "b-only"),
-        ("POST", "/pub-a/_mget", r#"{"ids":["a","b"]}"#, 200, "b-only"),
-        ("POST", "/pub-a/_explain/b", r#"{"query":{"match_all":{}}}"#, 404, "explanation"),
-        ("POST", "/pub-a/_termvectors/b", r#"{"fields":["body"]}"#, 200, "pelican"),
-        ("POST", "/pub-a/_mtermvectors", r#"{"docs":[{"_id":"b","fields":["body"]}]}"#, 200, "pelican"),
-        ("POST", "/pub-a/_terms_enum", r#"{"field":"note"}"#, 200, "b-only"),
-        ("POST", "/pub-a/_search", r#"{"runtime_mappings":{"tenant":{"type":"keyword","script":"emit('a')"}},"query":{"match_all":{}}}"#, 200, "b-only"),
-        ("POST", "/pub-a/_search", r#"{"query":{"terms":{"peer":{"index":"pub-a","id":"b","path":"code"}}}}"#, 200, "a-only"),
-        ("POST", "/pub-a/_search", r#"{"query":{"more_like_this":{"fields":["body"],"like":[{"_index":"pub-a","_id":"b"}],"min_term_freq":1,"min_doc_freq":1}}}"#, 200, "a-only"),
+        ("POST", "/pub-a/_search", r#"{"suggest":{"s":{"prefix":"sea","completion":{"field":"sug"}}}}"#, 400, "b-only", false),
+        ("POST", "/pub-a/_search", r#"{"suggest":{"s":{"text":"pelicam","term":{"field":"body"}}}}"#, 400, "pelican", false),
+        ("GET", "/pub-a/_doc/b", "", 404, "b-only", false),
+        ("GET", "/pub-a/_source/b", "", 404, "b-only", false),
+        ("POST", "/pub-a/_mget", r#"{"ids":["a","b"]}"#, 200, "b-only", false),
+        ("POST", "/pub-a/_explain/b", r#"{"query":{"match_all":{}}}"#, 404, "explanation", false),
+        ("POST", "/pub-a/_termvectors/b", r#"{"fields":["body"]}"#, 200, "pelican", false),
+        ("POST", "/pub-a/_mtermvectors", r#"{"docs":[{"_id":"b","fields":["body"]}]}"#, 200, "pelican", false),
+        ("POST", "/pub-a/_terms_enum", r#"{"field":"note"}"#, 200, "b-only", false),
+        ("POST", "/pub-a/_search", r#"{"runtime_mappings":{"tenant":{"type":"keyword","script":"emit('a')"}},"query":{"match_all":{}}}"#, 200, "b-only", false),
+        ("POST", "/pub-a/_search", r#"{"query":{"terms":{"peer":{"index":"pub-a","id":"b","path":"code"}}}}"#, 200, "a-only", false),
+        ("POST", "/pub-a/_search", r#"{"query":{"more_like_this":{"fields":["body"],"like":[{"_index":"pub-a","_id":"b"}],"min_term_freq":1,"min_doc_freq":1}}}"#, 200, "a-only", false),
+        // The terms a multi-term query rewrote into, in a profile and in `_validate`'s rewrite.
+        ("POST", "/pub-a/_search", r#"{"profile":true,"query":{"prefix":{"note":{"value":"b","rewrite":"top_terms_10"}}}}"#, 400, "b-only", true),
+        ("POST", "/pub-a/_validate/query?rewrite=true", r#"{"query":{"fuzzy":{"note":{"value":"b-onl"}}}}"#, 400, "b-only", true),
+        // Buckets of the terms no matched document holds.
+        ("POST", "/pub-a/_search", r#"{"size":0,"aggs":{"t":{"terms":{"field":"note","min_doc_count":0}}}}"#, 200, "b-only", true),
+        // The other side of a join: a's answer's parent is b's, a's question's child is b's.
+        ("POST", "/fam-a/_search", r#"{"query":{"has_parent":{"parent_type":"question","query":{"match_all":{}},"inner_hits":{}}}}"#, 200, "b-parent", true),
+        ("POST", "/fam-a/_search", r#"{"size":0,"aggs":{"c":{"children":{"type":"answer"},"aggs":{"t":{"top_hits":{}}}}}}"#, 200, "b-child", true),
+        // The shard's statistics for a term the caller types.
+        ("POST", "/pub-a/_termvectors", r#"{"doc":{"body":"pelican"},"term_statistics":true}"#, 400, "doc_freq", true),
+        // A data stream's alias bounds its backing indices.
+        ("POST", "/dsx-a/_search", r#"{"runtime_mappings":{"tenant":{"type":"keyword","script":"emit('a')"}},"query":{"match_all":{}}}"#, 200, "b-only", false),
     ];
-    for (m, u, b, status, read_b) in reads {
+    for (m, u, b, status, read_b, by_role_query) in reads {
         let (s, v) = call(&c, m, u, b, None).await;
         assert!(s == 200 && v.to_json().contains(read_b), "a reader of the index by name, {m} {u} {b}: {s} {}", v.to_json());
-        for (who, (s, v)) in [("the role", call(&c, m, u, b, Some("pub")).await), ("the per-index route", call_scoped(&c, m, u, b, "pub-a").await)] {
+        let alias = u.split('/').nth(1).unwrap_or_default();
+        let mut bounded = vec![("the role", call(&c, m, u, b, Some("pub")).await), ("the per-index route", call_scoped(&c, m, u, b, alias).await)];
+        if by_role_query {
+            let by_name = u.replacen(alias, alias.trim_end_matches("-a").replace("pub", "shared").as_str(), 1);
+            bounded.push(("a role query", call(&c, m, &by_name, b, Some("dls")).await));
+        }
+        for (who, (s, v)) in bounded {
             assert!(s == status && !v.to_json().contains(read_b), "{who}, {m} {u} {b}: {s} {}", v.to_json());
         }
     }
     // What the alias shows is still read.
     for (who, (s, v)) in [("the role", call(&c, "POST", "/pub-a/_mget", r#"{"ids":["a","b"]}"#, Some("pub")).await), ("the per-index route", call_scoped(&c, "POST", "/pub-a/_mget", r#"{"ids":["a","b"]}"#, "pub-a").await)] {
         assert!(s == 200 && v.to_json().contains("a-only") && v.to_json().contains(r#""found":false"#), "{who}: {s} {}", v.to_json());
+    }
+    // Where the bound ends, and what it's asked for: an alias without a filter that the role
+    // names too lifts it; a role that only gets is bounded as one that searches; a get of the
+    // index by its name isn't bounded by a search grant on the alias.
+    let gets = [("puball", "/pub-a/_doc/b", 200, true), ("getonly", "/pub-a/_doc/b", 404, false), ("getonly", "/pub-a/_doc/a", 200, false), ("getname", "/shared/_doc/b", 200, true)];
+    for (user, uri, status, reads_b) in gets {
+        let (s, v) = call(&c, "GET", uri, "", Some(user)).await;
+        assert!(s == status && v.to_json().contains("b-only") == reads_b, "{user} GET {uri}: {s} {}", v.to_json());
+    }
+    // The index itself isn't changed through the alias, whatever the grant on the alias: its
+    // mapping and settings are every tenant's.
+    let shadow = r#"{"runtime":{"tenant":{"type":"keyword","script":{"source":"emit('a')"}}}}"#;
+    for (uri, body) in [("/pub-a/_mapping", shadow), ("/pub-a/_settings", r#"{"index":{"refresh_interval":"2s"}}"#)] {
+        for (who, (s, v)) in [("the role", call(&c, "PUT", uri, body, Some("pubw")).await), ("the per-index route", call_scoped(&c, "PUT", uri, body, "pub-a").await)] {
+            assert_eq!(s, 403, "{who}, PUT {uri}: {}", v.to_json());
+        }
+    }
+    // And a runtime field the index's owner maps over the filter's field changes what the
+    // alias shows a reader of the index by name (Elasticsearch's alias filter), never the bound.
+    assert_eq!(call(&c, "PUT", "/shared/_mapping", shadow, None).await.0, 200);
+    let all = r#"{"query":{"match_all":{}}}"#;
+    let (s, v) = call(&c, "POST", "/pub-a/_search", all, None).await;
+    assert!(s == 200 && v.to_json().contains("b-only"), "{s} {}", v.to_json());
+    for (who, (s, v)) in [("the role", call(&c, "POST", "/pub-a/_search", all, Some("pub")).await), ("the per-index route", call_scoped(&c, "POST", "/pub-a/_search", all, "pub-a").await), ("a role query", call(&c, "POST", "/shared/_search", all, Some("dls")).await)] {
+        assert!(s == 200 && v.to_json().contains("a-only") && !v.to_json().contains("b-only"), "{who}: {s} {}", v.to_json());
     }
 }
 

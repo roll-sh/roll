@@ -291,19 +291,33 @@ impl<'a> QueryCtx<'a> {
     }
 
     /// This context for a security filter (document level security: a role's, an API key's role
-    /// descriptors', OpenSearch Security's `dls`). The request's runtime fields don't exist
-    /// there, so none can shadow a field the filter reads (Elasticsearch applies the filter to
-    /// the shard's reader, before the request); the mapping's own runtime fields still do.
+    /// descriptors', OpenSearch Security's `dls`, the filters of the aliases that bound a
+    /// reader). It reads indexed fields only. The request's runtime fields don't exist there
+    /// (Elasticsearch applies the filter to the shard's reader, before the request), and
+    /// neither do the mapping's, where Elasticsearch's role queries see them: whoever may
+    /// change a mapping could give a field the filter reads a script that answers what the
+    /// filter wants, for every document. A field that is only a runtime field is unmapped here.
     pub fn for_security(&self) -> EsResult<QueryCtx<'a>> {
-        let scope = super::runtime::RuntimeScope::of_mapping(&self.cluster.scripts, self.cluster.state(), self.idx, self.table, self.shard as i32)?;
         // A role query reads no other document (`Reader::Unset`): Elasticsearch's can't fetch.
         let mut c = QueryCtx::new(self.cluster, self.st, self.idx, self.table, self.searcher, self.now_ms, Reader::Unset);
         c.shard = self.shard;
         // The owner's filter: a browser key's policy doesn't hold it (its `filter` is in it).
         c.owner.set(true);
         c.nested.replace(self.nested.borrow().clone());
-        c.runtime_source = super::runtime::RuntimeSource::Fixed(scope);
+        c.runtime_source = super::runtime::RuntimeSource::Fixed(None);
         Ok(c)
+    }
+
+    /// The reader's document restriction on this index as a filter (`None`: it sees every
+    /// document, or this is a security filter's own context): what a query that reaches
+    /// documents other than the one it scores (a join's other side) keeps to, as
+    /// Elasticsearch's document level security hides them from the shard's reader.
+    pub fn visible(&self) -> EsResult<Option<QueryRef>> {
+        let Reader::Restricted(sec) = &self.security else { return Ok(None) };
+        match sec.documents(self.cluster, crate::xpack::security::dls::READ, &self.idx.name)? {
+            Some(q) => Ok(Some(self.for_security()?.owner_filter(&q)?)),
+            None => Ok(None),
+        }
     }
 
     /// The runtime field `name`: the mapping's `runtime` section shadows concrete fields of

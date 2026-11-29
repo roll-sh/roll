@@ -1370,12 +1370,36 @@ Checked against Elasticsearch 9.5.5 (captures in
   opener's, as Elasticsearch's scroll context does).
 - A filtered alias bounds a reader that reaches its index only through filtered aliases (roll's
   per-index routes on an alias, a role or API key naming only the alias), where Elasticsearch
-  applies the filter to searches alone: gets, `_mget`, `_explain`, term vectors and queries'
-  lookups don't read a document outside the filters (not found), a request's runtime fields don't
-  apply to them, `suggest` is refused (400, as under document level security) and `_terms_enum`
-  answers no terms. A reader of the index by name, or through an alias without a filter, gets
-  Elasticsearch's behaviour. A role's query or field security granted on a data stream alias
-  applies to the data stream's backing indices too.
+  applies the filter to searches alone. The bound is asked per action, as document level security
+  is: a grant of gets alone on the alias is bounded, and a get of the index by a grant on its
+  name isn't. A reader of the index by name, or through an alias without a filter, gets
+  Elasticsearch's behaviour. For a bounded reader:
+  - gets, `_mget`, `_explain`, term vectors and queries' lookups don't read a document outside
+    the filters (not found);
+  - `suggest`, `profile` and `_validate` with `explain` or `rewrite` are refused (400), and
+    `_terms_enum` answers no terms;
+  - a change to the index's mapping or settings through the alias is refused (403).
+- Document level security, a role's query or an alias bound alike, differs from Elasticsearch
+  9.5.5 in four places, each checked against it:
+  - **Indexed fields only.** A role query reads no runtime field, where Elasticsearch's reads the
+    mapping's: there a runtime field mapped over the field a role query reads decides what the
+    reader sees. On roll it reads the indexed field, and a field that is only a runtime field is
+    unmapped in a role query (it matches nothing).
+  - **Term vectors' statistics.** `term_statistics`, `field_statistics` and `filter` are refused
+    (400) for a reader some documents are hidden from, and `field_statistics` is off by default
+    for it. Elasticsearch answers the shard's numbers, which say how many hidden documents hold
+    a term the caller types.
+  - **`_validate` with `explain`.** It prints the reader's query without its restriction, as
+    Elasticsearch does; `rewrite` is refused, with Elasticsearch's message.
+  - **Refusals' shape.** `suggest` and `profile` answer Elasticsearch's 400
+    `security_exception` (roll answered a validation exception before).
+  What matches it, and was wrong before: a `terms` or `multi_terms` aggregation with
+  `min_doc_count: 0` lists only the terms of documents the reader sees; `has_child`,
+  `has_parent`, their inner hits and the `children` and `parent` aggregations don't reach a
+  hidden parent or child; a role granting gets alone restricts gets by its query and fields; and
+  a role's query or field security granted on a data stream alias applies to the data stream's
+  backing indices. Scores, `explain` and `significant_terms`' background counts use the shard's
+  statistics, as on Elasticsearch.
 - The shard request cache charges each entry what it holds (its aggregations and key) until it
   goes, and the cluster's entries together hold at most `indices.requests.cache.size` (1% of the
   node's budget), the least recently used going first. Searches on a point in time don't use

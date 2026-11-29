@@ -359,6 +359,14 @@ pub trait FieldLookup: Send + Sync {
         self.root_filter()
     }
 
+    /// The documents the search's reader may see, when something hides some from it (document
+    /// level security; `None`: it sees every document). What reads past the matched documents
+    /// keeps to them: `min_doc_count: 0`'s buckets of terms no match holds come from visible
+    /// documents only, as Elasticsearch 9.5.5 answers under document level security.
+    fn visible(&self) -> Option<QueryRef> {
+        None
+    }
+
     /// The join relation of a type: `children` and `parent` both name the child type
     /// (`child_type`); `parent_type` is for lookups by parent type (unused by them). `None` when
     /// the index has no join field or the type is not a child type.

@@ -531,6 +531,9 @@ pub fn resolve_targets(cluster: &Cluster, st: &ClusterState, req: &SearchRequest
     Ok(out)
 }
 
+/// How a refusal names an alias bound ([`crate::xpack::security::dls`]'s alias rule).
+pub(crate) const THROUGH_ALIAS: &str = "through a filtered alias unless the caller may read its index by name";
+
 /// The documents of `index` `req`'s reader may read ([`SearchRequest::security`], the caller's
 /// current rights): document level security filters what the principal reads, as an alias
 /// filter does, but kept apart, since the request's runtime fields don't apply to it. The
@@ -543,24 +546,21 @@ pub(crate) fn reader_documents(cluster: &Cluster, req: &SearchRequest, index: &s
         Some(sec) => sec.documents(cluster, READ, index)?,
         None => None,
     };
-    // `DlsFlsRequestValidator`: suggesters read the terms of every document, and a profile
-    // shows the restriction's query, so neither runs where documents are restricted. Suggesters
-    // don't run under an alias bound either (they'd read past the alias's filter, a completion
-    // option's `_source` included); a profile does: it shows at most the alias's own filter.
+    // Suggesters read the terms of every document, and a profile shows the restriction's query
+    // and the terms a multi-term query (a `prefix`, a `fuzzy`) rewrote into, whoever's
+    // documents hold them: neither runs where documents are hidden from the reader. Under a
+    // role query as Elasticsearch 9.5.5 refuses them (a 400 `security_exception`, the suggest
+    // first); under an alias bound the same way.
     if let (Some(_), Some(sec)) = (&security, &req.security) {
-        let by_role = sec.role_queries(READ, index);
-        let mut errors = Vec::new();
+        let why = match sec.role_queries(READ, index) {
+            true => "if document level security is enabled",
+            false => THROUGH_ALIAS,
+        };
         if req.source.suggest.is_some() {
-            errors.push(match by_role {
-                true => "Suggest isn't supported if document level security is enabled".to_string(),
-                false => "Suggest isn't supported through a filtered alias unless the caller may read its index by name".to_string(),
-            });
+            return Err(EsError::security(400, format!("Suggest isn't supported {why}")));
         }
-        if req.source.profile && by_role {
-            errors.push("A search request cannot be profiled if document level security is enabled".to_string());
-        }
-        if !errors.is_empty() {
-            return Err(EsError::action_request_validation(&errors));
+        if req.source.profile {
+            return Err(EsError::security(400, format!("A search request cannot be profiled {why}")));
         }
     }
     Ok(security)
@@ -4791,14 +4791,16 @@ pub fn explain(ctx: &Ctx) -> EsResult<Reply> {
     shard.before_search(IndexEngine::refresh_interval(&idx))?;
     let searcher = shard.searcher();
     let security = crate::xpack::security::dls::ReadSecurity::of(ctx);
+    // The restrictions of the explain it was authorized as ([`crate::xpack::security::dls`]).
+    let restricted_as = crate::xpack::security::read_restricted_as(ctx);
     let filter = query::DocFilter {
         alias: None,
         security: match &security {
-            Some(s) => s.documents(ctx.cluster, crate::xpack::security::dls::READ, &idx.name)?,
+            Some(s) => s.documents(ctx.cluster, restricted_as, &idx.name)?,
             None => None,
         },
     };
-    let fls = security.as_ref().and_then(|s| s.fields(crate::xpack::security::dls::READ, &idx.name));
+    let fls = security.as_ref().and_then(|s| s.fields(restricted_as, &idx.name));
     let t = Target { idx: idx.clone(), engine: engine.clone(), shard: shard.clone(), filter, boost: 1.0, searcher: Some(searcher.clone()), security, cluster: None };
     // The reader's fields only: those its field level security hides are unmapped.
     let table = t.table();
