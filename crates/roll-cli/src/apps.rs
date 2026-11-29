@@ -3336,7 +3336,8 @@ fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
 fn git_ignores(path: &std::path::Path) -> bool {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     let name = path.file_name().map(std::path::Path::new).unwrap_or(path);
-    match std::process::Command::new("git").arg("-C").arg(dir).args(["check-ignore", "-q"]).arg(name).status() {
+    // Outside a repository git says so on stderr: not this command's to print.
+    match std::process::Command::new("git").arg("-C").arg(dir).args(["check-ignore", "-q"]).arg(name).stderr(std::process::Stdio::null()).status() {
         // 0: ignored; 1: not ignored; 128: not a repository.
         Ok(s) => s.code() != Some(1),
         Err(_) => true,

@@ -440,7 +440,7 @@ pub fn procfile_to_toml(procfile: &str) -> Result<(String, Vec<String>), Project
 
 /// Heroku's own variables and what a roll instance reads instead (docs/apps/moving-from.md,
 /// "Heroku", lists the same): `""` for one with nothing in its place.
-pub const HEROKU_OWN: [(&str, &str); 11] = [
+pub const HEROKU_OWN: [(&str, &str); 10] = [
     ("HEROKU_APP_NAME", "ROLL_SERVICE"),
     ("HEROKU_APP_ID", "ROLL_SERVICE_ID"),
     ("HEROKU_APP_DEFAULT_DOMAIN_NAME", "ROLL_PUBLIC_URL (a URL with its scheme, not a hostname)"),
@@ -451,12 +451,19 @@ pub const HEROKU_OWN: [(&str, &str); 11] = [
     ("HEROKU_RELEASE_CREATED_AT", ""),
     ("HEROKU_BRANCH", "ROLL_GIT_BRANCH"),
     ("HEROKU_PR_NUMBER", ""),
-    ("PORT", "PORT (roll sets it)"),
 ];
 
-/// Whether `name` is Heroku's own variable: one of [`HEROKU_OWN`], or any other `HEROKU_*`.
-fn heroku_own(name: &str) -> Option<&'static str> {
-    HEROKU_OWN.iter().find(|(k, _)| *k == name).map(|(_, to)| *to).or_else(|| name.starts_with("HEROKU_").then_some(""))
+/// What to say of `name` if it's Heroku's own variable (one of [`HEROKU_OWN`], any other
+/// `HEROKU_*`, or `PORT`), which never goes in the variables.
+fn heroku_own(name: &str) -> Option<String> {
+    if name == "PORT" {
+        return Some("PORT: left out of the variables: roll sets it, as Heroku does".into());
+    }
+    let to = HEROKU_OWN.iter().find(|(k, _)| *k == name).map(|(_, to)| *to).or_else(|| name.starts_with("HEROKU_").then_some(""))?;
+    Some(match to {
+        "" => format!("{name}: Heroku's own, left out of the variables: nothing replaces it"),
+        to => format!("{name}: Heroku's own, left out of the variables: read {to} instead"),
+    })
 }
 
 /// A dyno size as a roll instance's memory (MiB) and vCPU: the Cedar sizes by name, a Fir size
@@ -537,16 +544,19 @@ pub fn heroku_app_to_toml(h: &HerokuApp<'_>) -> Result<HerokuImport, ProjectErro
     for a in h.addons.as_array().into_iter().flatten() {
         let plan = plain(a["plan"]["name"].as_str().or(a["addon_service"]["name"].as_str()).unwrap_or(""));
         let vars: Vec<String> = a["config_vars"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).filter(|v| env_name(v)).map(str::to_string).collect();
-        let kind = if plan.starts_with("heroku-postgresql") { Some("db") } else if plan.starts_with("heroku-redis") || plan.starts_with("rediscloud") { Some("redis") } else { None };
-        if kind.is_some_and(|k| out.databases.contains_key(k)) {
-            out.notes.push(format!("{plan} ({}): a second add-on of its kind, not declared: add a [databases.<name>] for it and link it (its variables take the database's name as a prefix)", plain(a["name"].as_str().unwrap_or("another"))));
+        // The database it becomes and the variable its link sets; a second of a kind isn't declared.
+        let kind = if plan.starts_with("heroku-postgresql") { Some(("db", "DATABASE_URL")) } else if plan.starts_with("heroku-redis") || plan.starts_with("rediscloud") { Some(("redis", "REDIS_URL")) } else { None };
+        let second = kind.is_some_and(|(db, _)| out.databases.contains_key(db));
+        if second {
+            out.notes.push(format!("{plan} ({}): a second add-on of its kind, not declared: add a [databases.<name>] for it and link it (its link's variables take the database's name as a prefix)", plain(a["name"].as_str().unwrap_or("another"))));
         } else {
             dbs.extend(heroku_addon(&mut out, &plan));
         }
         if !vars.is_empty() {
             out.notes.push(match kind {
-                Some(db) => format!("{}: {plan}'s, left out of the variables (the link to {db} sets the database's)", vars.join(", ")),
-                None => format!("{}: {plan}'s, left out of the variables (the add-on's own, gone when it is: set your own from its provider)", vars.join(", ")),
+                Some(_) if second => format!("{}: {plan}'s, left out of the variables: the link to the database you declare for it sets its own", vars.join(", ")),
+                Some((db, sets)) => format!("{}: {plan}'s, left out of the variables: the link to {db} sets {sets}", vars.join(", ")),
+                None => format!("{}: {plan}'s, left out of the variables: they're the add-on's own and stop working when it's removed (set your own from its provider)", vars.join(", ")),
             });
         }
         left_out.extend(vars);
@@ -631,7 +641,9 @@ pub fn heroku_app_to_toml(h: &HerokuApp<'_>) -> Result<HerokuImport, ProjectErro
             continue;
         };
         let to = if web { services[0].as_str() } else { "<service>" };
-        out.notes.push(format!("{host}: not carried over: `roll domains add {host} -s {to}`, then change its DNS records to what that prints"));
+        // Quoted where a shell would read it as a pattern.
+        let arg = if host.contains('*') { format!("'{host}'") } else { host.to_string() };
+        out.notes.push(format!("{host}: not carried over: `roll domains add {arg} -s {to}`, then change its DNS records to what that prints"));
     }
     if let (Some(stack), region) = (h.app["stack"]["name"].as_str(), h.app["region"]["name"].as_str()) {
         out.notes.push(match stack {
@@ -655,11 +667,8 @@ pub fn heroku_app_to_toml(h: &HerokuApp<'_>) -> Result<HerokuImport, ProjectErro
             if !env_name(k) {
                 unreadable += 1;
                 left_out.insert(k.clone());
-            } else if !left_out.contains(k) && let Some(to) = heroku_own(k) {
-                out.notes.push(match to {
-                    "" => format!("{k}: Heroku's own, left out of the variables: nothing replaces it"),
-                    to => format!("{k}: Heroku's own, left out of the variables: read {to} instead"),
-                });
+            } else if !left_out.contains(k) && let Some(note) = heroku_own(k) {
+                out.notes.push(note);
                 left_out.insert(k.clone());
             }
         }
@@ -667,7 +676,7 @@ pub fn heroku_app_to_toml(h: &HerokuApp<'_>) -> Result<HerokuImport, ProjectErro
             out.notes.push(format!("{unreadable} config var(s) with names a .env file can't hold (not A-Z, a-z, 0-9 and _) are left out of the variables"));
         }
     }
-    out.notes.push("Heroku sets DYNO and, with dyno metadata on, HEROKU_APP_NAME, HEROKU_SLUG_COMMIT and HEROKU_RELEASE_VERSION when a dyno starts: code that reads them reads ROLL_INSTANCE, ROLL_SERVICE, ROLL_GIT_COMMIT and ROLL_DEPLOYMENT instead".into());
+    out.notes.push("what Heroku sets when a dyno starts isn't among its config vars: roll sets PORT too, and code that reads DYNO, HEROKU_APP_NAME, HEROKU_SLUG_COMMIT or HEROKU_RELEASE_VERSION reads ROLL_INSTANCE, ROLL_SERVICE, ROLL_GIT_COMMIT or ROLL_DEPLOYMENT instead".into());
     let (toml, notes) = out.finish()?;
     Ok(HerokuImport { toml, notes, services, left_out: left_out.into_iter().collect() })
 }
