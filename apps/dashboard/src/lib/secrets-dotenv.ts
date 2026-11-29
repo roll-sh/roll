@@ -24,8 +24,9 @@ export function parseDotenv(text: string): { entries: DotenvEntry[]; error: stri
   while (i < lines.length) {
     const line = lines[i].replace(/^﻿+/, "");
     const n = ++i;
-    let t = line.trim();
-    if (!t) {
+    // Only the start: a quoted value may end its first line with spaces.
+    let t = line.trimStart();
+    if (!t.trimEnd()) {
       comment = "";
       continue;
     }
@@ -55,9 +56,16 @@ export function parseDotenv(text: string): { entries: DotenvEntry[]; error: stri
       }
       value = unescape(acc);
     } else if (rest.startsWith("'")) {
-      const end = rest.indexOf("'", 1);
-      if (end < 0) return fail(`line ${n}: the single quote isn't closed`);
-      value = rest.slice(1, end);
+      let acc = rest.slice(1);
+      for (;;) {
+        const end = acc.indexOf("'");
+        if (end >= 0) {
+          value = acc.slice(0, end);
+          break;
+        }
+        if (i >= lines.length) return fail(`line ${n}: the single quote isn't closed`);
+        acc += `\n${lines[i++]}`;
+      }
     } else {
       const at = rest.indexOf(" #");
       value = (at < 0 ? rest : rest.slice(0, at)).trim();

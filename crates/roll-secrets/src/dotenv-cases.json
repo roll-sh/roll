@@ -1,0 +1,92 @@
+[
+  {
+    "case": "plain",
+    "value": "postgres://u:p@db.internal:5432/shop",
+    "quoted": "postgres://u:p@db.internal:5432/shop"
+  },
+  {
+    "case": "empty",
+    "value": "",
+    "quoted": "''"
+  },
+  {
+    "case": "a space",
+    "value": "two words",
+    "quoted": "'two words'"
+  },
+  {
+    "case": "command substitution never runs",
+    "value": "x`touch ran`$(touch ran)",
+    "quoted": "'x`touch ran`$(touch ran)'"
+  },
+  {
+    "case": "no expansion",
+    "value": "$HOME ${HOME}",
+    "quoted": "'$HOME ${HOME}'"
+  },
+  {
+    "case": "a double quote",
+    "value": "say \"hi\"",
+    "quoted": "'say \"hi\"'"
+  },
+  {
+    "case": "a comment sign",
+    "value": "a #not a comment",
+    "quoted": "'a #not a comment'"
+  },
+  {
+    "case": "a line break",
+    "value": "-----BEGIN FAKE-----\nabc\n-----END FAKE-----\n",
+    "quoted": "'-----BEGIN FAKE-----\nabc\n-----END FAKE-----\n'"
+  },
+  {
+    "case": "a space before a line break",
+    "value": "trailing \nnext ",
+    "quoted": "'trailing \nnext '"
+  },
+  {
+    "case": "a lone backslash",
+    "value": "C:\\fake\\dir",
+    "quoted": "'C:\\fake\\dir'"
+  },
+  {
+    "case": "a single quote",
+    "value": "it's",
+    "quoted": "\"it's\""
+  },
+  {
+    "case": "a single quote and line breaks",
+    "value": "it's\nsecond line",
+    "quoted": "\"it's\nsecond line\""
+  },
+  {
+    "case": "a single quote and command substitution",
+    "value": "it's `touch ran` $(touch ran) $HOME",
+    "quoted": "\"it's \\`touch ran\\` \\$(touch ran) \\$HOME\""
+  },
+  {
+    "case": "a single quote, a backslash and a double quote",
+    "value": "it's \\ \"q\"",
+    "quoted": "\"it's \\\\ \\\"q\\\"\""
+  },
+  {
+    "case": "two backslashes",
+    "value": "a\\\\b",
+    "quoted": "\"a\\\\\\\\b\""
+  },
+  {
+    "case": "a trailing backslash",
+    "value": "end\\",
+    "quoted": "\"end\\\\\""
+  },
+  {
+    "case": "a carriage return",
+    "value": "a\rb",
+    "quoted": "\"a\\rb\""
+  },
+  {
+    "case": "a tab and a bang",
+    "value": "tab\there !bang",
+    "quoted": "'tab\there !bang'"
+  }
+]
