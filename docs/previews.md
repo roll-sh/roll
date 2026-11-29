@@ -3430,7 +3430,7 @@ about five queries for each unresolved note (#1393, #1279's).
    signed out on both sides alike.
 2. **A note linked to its server-side requests.**
 3. **The toolbar's Review outlining issues on the page.**
-4. **Two-way note sync with Linear and Jira**: in review (#PRNUM). A note's work item is a Linear
+4. **Two-way note sync with Linear and Jira**: in review (#1408). A note's work item is a Linear
    issue where a Linear team's issues are set to the repo, and Linear's signed webhook completing
    or cancelling it resolves the note; Jira's template keeps the issue it made (`jira.track`) and
    Jira Cloud's signed webhook resolves the note through `jira.note_done`. Asana stays one-way.
