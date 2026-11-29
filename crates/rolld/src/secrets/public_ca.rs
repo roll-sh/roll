@@ -219,7 +219,13 @@ impl PublicCa for RollPublicCa {
     fn check(&self, dns: &DnsCredential, names: &[String]) -> Result<(), String> {
         Self::block(async {
             let dns = self.solver(dns, roll_dns_update::CHECK_BUDGET).await?;
-            let records: Vec<String> = names.iter().map(|n| format!("_acme-challenge.{}", n.trim_start_matches("*."))).collect();
+            // A name and its wildcard share one record: each record once.
+            let mut records: Vec<String> = Vec::with_capacity(names.len());
+            for r in names.iter().map(|n| format!("_acme-challenge.{}", n.trim_start_matches("*.").to_ascii_lowercase())) {
+                if !records.contains(&r) {
+                    records.push(r);
+                }
+            }
             if let Dns::Rfc2136(r) = &dns {
                 // The zone's authority, and a probe value written and removed at each name.
                 return r.check(&records).await.map_err(|e| format!("{e:#}"));

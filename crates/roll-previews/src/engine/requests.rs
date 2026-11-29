@@ -767,7 +767,87 @@ impl Engine {
         {
             self.store.set_own_crop(id, &review, &image, &mime, "guest")?;
         }
+        // Their own requests through roll, when the page asked for them (a fork's preview's too:
+        // roll's proxy kept them, not its page).
+        if !n.through.is_empty() {
+            self.store.claim_requests(id, &n.through, &format!("share:{}", share.id), &review)?;
+        }
         Ok(review)
+    }
+
+    /// `POST /__roll/requests`: a visitor's own requests through roll (`lines`, as the proxy that
+    /// answered them kept them, newest first), kept until their note claims them (the token it
+    /// answers), at most [`crate::notes::NOTE_REQUESTS`], their paths masked as the preview's
+    /// request log is. `None` when there are none. A share link's guest's within their link's
+    /// notes an hour, as a picture is.
+    pub async fn keep_requests(&self, id: &str, guest: Option<&crate::store::LiveShare>, lines: Vec<crate::RequestLine>) -> Result<Option<String>> {
+        if self.store.row(id)?.change_id.is_none() {
+            return Err(Error::BadRequest("only a change's preview has notes".into()));
+        }
+        if let Some(share) = guest {
+            if !share.notes {
+                return Err(Error::Forbidden("this share link doesn't take notes".into()));
+            }
+            let since = self.store.now_ms()? - 3_600_000;
+            if self.store.guest_notes_since(id, &share.id, since)? >= crate::notes::GUEST_PER_HOUR {
+                return Err(Error::Conflict(format!("{} notes an hour through one share link: try again later", crate::notes::GUEST_PER_HOUR)));
+            }
+        }
+        let mut lines = crate::notes::note_requests(lines);
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let paths = self.masked(id, lines.iter().map(|l| l.path.clone()).collect()).await?;
+        for (l, p) in lines.iter_mut().zip(paths) {
+            l.path = p;
+        }
+        let owner = guest.map_or_else(|| "team".to_string(), |s| format!("share:{}", s.id));
+        Ok(Some(self.store.keep_requests(id, &owner, &lines)?))
+    }
+
+    /// `POST …/notes/{note}/requests`: its reviewer's own requests through roll (their token, from
+    /// the page's button), kept as the note's. Only its author attaches them (`by`: every name
+    /// the caller goes by; `None` for the operator), a token is taken once, and a note has them
+    /// once. How many lines.
+    pub async fn attach_requests(&self, id: &str, note: &str, token: &str, by: Option<&[String]>) -> Result<usize> {
+        let r = self.store.row(id)?;
+        self.own_note(&r, note, by).await?;
+        if !self.store.claim_requests(id, token, "team", note)? {
+            return Err(Error::NotFound("no such requests waiting (they wait half an hour, and a note takes them once)".into()));
+        }
+        Ok(self.store.note_requests(id)?.remove(note).map_or(0, |l| l.len()))
+    }
+
+    /// Each open note's own requests through roll (`GET …/notes`), by the note's id: their paths
+    /// masked again as the request log's are (a value that became a secret since), and a trace
+    /// named only while the preview keeps it (a request whose service sent no spans links none).
+    pub async fn note_requests(&self, id: &str) -> Result<std::collections::HashMap<String, Vec<crate::RequestLine>>> {
+        let mut by_note = self.store.note_requests(id)?;
+        if by_note.is_empty() {
+            return Ok(by_note);
+        }
+        let kept: std::collections::HashSet<String> = if by_note.values().flatten().any(|l| l.trace.is_some()) { self.trace_rows(id, super::traces::KEEP_MS / 60_000).await?.into_iter().map(|t| t.trace).collect() } else { Default::default() };
+        for lines in by_note.values_mut() {
+            let paths = self.masked(id, lines.iter().map(|l| l.path.clone()).collect()).await?;
+            for (l, p) in lines.iter_mut().zip(paths) {
+                l.path = p;
+                l.trace = l.trace.take().filter(|t| kept.contains(t));
+            }
+        }
+        Ok(by_note)
+    }
+
+    /// `note` is one of the preview's change's notes and `by` its author (every name the caller
+    /// goes by; `None` for the operator): who may attach what its reviewer's page handed roll.
+    async fn own_note(&self, r: &Row, note: &str, by: Option<&[String]>) -> Result<()> {
+        let change = r.change_id.as_deref().ok_or_else(|| Error::BadRequest("only a change's preview has notes".into()))?;
+        let notes = self.source.feedback(change).await.map_err(|e| Error::Internal(format!("{e:#}")))?;
+        let n = notes.iter().find(|n| n.id == note).ok_or_else(|| Error::NotFound(format!("no note {note} on this preview's change")))?;
+        let author = n.by.trim_start_matches('@');
+        if by.is_some_and(|names| !names.iter().any(|b| b.trim_start_matches('@').eq_ignore_ascii_case(author))) {
+            return Err(Error::Forbidden("only the note's own author attaches what their page kept for it".into()));
+        }
+        Ok(())
     }
 
     /// `POST /__roll/screen`: a picture a reviewer took of their own tab in their browser, checked
@@ -807,13 +887,7 @@ impl Engine {
         if !r.trusted {
             return Err(Error::Forbidden(OWN_SCREEN_FORK.into()));
         }
-        let change = r.change_id.as_deref().ok_or_else(|| Error::BadRequest("only a change's preview has notes".into()))?;
-        let notes = self.source.feedback(change).await.map_err(|e| Error::Internal(format!("{e:#}")))?;
-        let n = notes.iter().find(|n| n.id == note).ok_or_else(|| Error::NotFound(format!("no note {note} on this preview's change")))?;
-        let author = n.by.trim_start_matches('@');
-        if by.is_some_and(|names| !names.iter().any(|b| b.trim_start_matches('@').eq_ignore_ascii_case(author))) {
-            return Err(Error::Forbidden("only the note's own author attaches their picture".into()));
-        }
+        self.own_note(&r, note, by).await?;
         let (image, mime) = self.store.take_screen(id, token, "team")?.ok_or_else(|| Error::NotFound("no such picture waiting (they wait half an hour)".into()))?;
         self.store.set_own_crop(id, note, &image, &mime, "team")?;
         Ok(())

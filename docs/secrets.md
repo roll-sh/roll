@@ -1872,9 +1872,11 @@ instead of at the first rotation:
   [`DeleteUserPoolClientSecret`](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_DeleteUserPoolClientSecret.html)),
   and they take turns as an IAM user's access keys do ("AWS"): each rotation lists the client's
   secrets, adds one Cognito generates, and deletes the one it replaces after `grace_minutes` (at
-  once after a leak, with `leaks.rotate`; with both slots full, a leak's rotation, or any with
-  `grace_minutes` 0, deletes roll's current secret first to make room, so the client's original
-  stays and the rotation isn't blocked). The registration stores no credential (one sent is a
+  once after a leak, with `leaks.rotate`; with both slots full, a leak's rotation deletes roll's
+  current, compromised secret first to make room, so the client's original stays and the rotation
+  isn't blocked). Only a leak's: a link configured with `grace_minutes` 0 adds first and deletes
+  the secret it replaces once the new one is stored, so with both slots full it's the 409 below (or
+  `retire_original`) as for any grace, never a deleted secret with no replacement. The registration stores no credential (one sent is a
   400): roll acts as `aws_role`, one of the project's AWS roles (`…/aws-roles`, either trust), and
   only while whoever registered the role may still manage the project, as for the rotator itself.
   Each call takes a session of its own named `roll-cognito-<rotator id>` (a trust policy's
@@ -3310,8 +3312,11 @@ the names with dns-01, renews them, and keys link to the result.
     is the key's secret in base64, as `tsig-keygen` prints it, sealed as Cloudflare's token is. The
     list shows `rfc2136`, never the secret. The server is the tenant's choice, so rolld resolves it
     through its guarded resolver once per check or order and dials that address, public addresses
-    only (`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE` for local development); every exchange is one TCP
-    connection within 10 seconds, and an answer over 16 KiB is refused. Since the server sets how
+    only (`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE` for local development); each exchange takes at most
+    10 seconds, one after another on one TCP connection to a server (opened again if the server
+    closed it while idle), so a check or an order over many names costs one handshake, not one a
+    name, and an answer over 16 KiB is refused. A name and its wildcard share one `_acme-challenge`
+    record, probed and read once. Since the server sets how
     long each exchange takes, all of a check's exchanges share one budget of 60 seconds, and all of
     an order's DNS work (its adds, the waits, its removes) one of 3 minutes, a third of each kept
     for removing values. Past it every step fails at once: a check is a 400, and an order fails as
@@ -3766,6 +3771,25 @@ roll completions bash|zsh|fish|powershell
   `yaml` and `kubernetes` are files a program parses, which start nothing. The values route's own
   `format=shell` and `format=dotenv` still answer every value (a caller other than `roll` picks
   what to set).
+- Quoting. Every `.env` roll writes (`format=dotenv`, the dashboard's `.env` download, `export`,
+  `edit` and `mount`) quotes a value with one function, `roll_secrets_ref::dotenv_value`, so a
+  shell sourcing the file (`set -a; . ./.env`) gets the value back and runs nothing in it:
+  - a plain value (letters, digits and `-_./:@+,=%`) as it is;
+  - otherwise in single quotes, line breaks included, unless it holds a `'`, a carriage return or
+    `\\`, or ends with `\`;
+  - otherwise in double quotes, with `\`, `"`, `$` and `` ` `` escaped by a backslash (a POSIX
+    shell's rules inside double quotes), line breaks as they are and a carriage return as `\r`.
+
+  `format=shell` is `export KEY='…'` with `'` written `'\''`. Single quotes are literal in sh,
+  Node's `--env-file`, dotenv (npm), python-dotenv, direnv's `dotenv` and Compose's `env_file`, so
+  those readers load the same values, with one exception: python-dotenv expands `${NAME}` in every
+  quoting (`interpolate=False` turns that off). The double-quoted form is read exactly by sh,
+  direnv, python-dotenv and roll's own import; Node and dotenv (npm) keep the backslashes, and
+  Compose keeps the one before `` ` ``. A carriage return is read as `\r` by sh and Node. direnv
+  refuses a value ending with `\`. `docker` (`--env-file`) has no quoting at all: lines are taken
+  as written, and a value with a line break is refused. `roll secrets import` and the dashboard's
+  paste read both quotes, over several lines. The cases are
+  `crates/roll-secrets/src/dotenv-cases.json`, read by the server's and the dashboard's tests.
 - `roll run --watch [--interval 5]` keeps the command as a child and restarts it (SIGTERM, then
   SIGKILL after 10 s) when the environment changes. It polls `…/digest`, a hash of the folder's
   effective keys, versions, fingerprints and links, and of what their references reach (in this
@@ -6240,8 +6264,21 @@ in the project then counts. Approvals count as their approvers are **when the re
 applied**, looked up again then: one who left the project, or no longer has `admin` where the gate
 is, doesn't. A token's approval counts while roll-access still has its grant and the grant allows
 `admin` there (a person's own token within their session now): a revoked token's, or a demoted
-person's token's, doesn't. A workload identity's login's counts while its maker reaches `admin`
-there. Only the operator's counts as recorded.
+person's token's, doesn't. A workload identity's login's counts while its own rule and its
+maker both reach `admin` there. An admin account's review is recorded as the person (`usr_…`),
+so it counts while they're still an admin (or their session has `admin` there); only the
+operator's own (`ROLL_ADMIN_TOKEN`, no session) is recorded as `operator` and counts as
+recorded. An approver list names an admin by their `usr_…` (or a role), not as `operator`.
+
+Approvals are counted **per person**, and kept from the request's author by person: a request
+and each review record the person behind their principal (`person`: a session's user, an admin
+account's, a person's own token's owner, a workload identity's maker), else the principal. A
+person's session and their own tokens are one approver, so one admin can't meet `approvals: 2`
+alone, approve their own request with their own token, or approve twice (a second review
+replaces the first); two admin accounts are two approvers, and one can review the other's
+request. Requests and reviews from before this keep no `person` and read as before: reviews an
+admin's session recorded as `operator` stay as they are and still count, and a request recorded
+as `operator` is kept from every admin account's review.
 
 A person's own token reaches only what its rules and their session's grant now both allow
 (`Within`): removing them from the project stops it there at once, and roll-access revokes their
@@ -7631,7 +7668,7 @@ type Cell = { fp: string; version: number; updated_at: number; link: Link | null
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to" | "hidden"; from: number | null; to: number | null }[] };
 type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number }[]; approvals: number; approvals_needed: number; applied_seq: number | null };
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to"; from: number | null; to: number | null }[] };
-type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[] }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
+type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; person?: string /* the person behind by: a session and their own tokens are one approver */ }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
 type FolderPolicy = { path: string; approvals: number; approvers: string[]; created_at: number; created_by: string };
 type LinkTarget = { kind: string; ref: string; name: string; fields: { field: string; label: string; modes: Link["mode"][]; secret: boolean; suggest: string; credential?: string }[] };
 type Lease = { id: string; environment: string; path: string; key: string; kind: "dynamic" | "retired"; link: Link | null; consumer: string; issued_at: number; expires_at: number; revoked_at: number | null };

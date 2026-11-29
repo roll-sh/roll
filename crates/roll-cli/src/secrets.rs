@@ -3320,28 +3320,13 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             crate::sys::without_steering(&mut vars, |(k, _)| Some(k.as_str()), &allow);
             let mut out = zeroize::Zeroizing::new(String::with_capacity(text.len() * 2));
             for (k, v) in &vars {
-                // As rolld writes them (roll-secrets' dotenv.rs): single quotes for a shell, and
-                // dotenv's double quotes only when the value needs them.
+                // As rolld writes them (roll-secrets' dotenv.rs, docs/secrets.md "Quoting").
+                let quoted = zeroize::Zeroizing::new(if shell { roll_secrets_ref::shell_value(v) } else { roll_secrets_ref::dotenv_value(v) });
                 out.push_str(if shell { "export " } else { "" });
                 out.push_str(k);
-                out.push_str(if shell { "='" } else { "=" });
-                let plain = !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@+,=%".contains(c));
-                if !shell && !plain {
-                    out.push('"');
-                }
-                for c in v.chars() {
-                    match c {
-                        '\'' if shell => out.push_str("'\\''"),
-                        '"' | '\\' | '$' if !shell => {
-                            out.push('\\');
-                            out.push(c);
-                        }
-                        '\n' if !shell => out.push_str("\\n"),
-                        '\r' if !shell => out.push_str("\\r"),
-                        o => out.push(o),
-                    }
-                }
-                out.push_str(if shell { "'\n" } else if plain { "\n" } else { "\"\n" });
+                out.push('=');
+                out.push_str(&quoted);
+                out.push('\n');
             }
             print!("{}", out.as_str());
         }
@@ -5837,7 +5822,9 @@ fn read_hidden(prompt: &str) -> anyhow::Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
-fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
+/// `text` into a new file at `path` that only this user can open: 0600, or on Windows an access
+/// list of the user and the Administrators set before its first byte. Never an existing file.
+pub(crate) fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
     use std::io::Write;
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
@@ -5902,7 +5889,7 @@ async fn post_login(api: &Api, proof: Value) -> anyhow::Result<(String, i64)> {
     if !status.is_success() {
         // Kept as a status: a failing server (5xx) is no answer to `--fallback`, a refusal isn't.
         let message = format!("logging in with the workload identity: {}", v["error"].as_str().map(String::from).unwrap_or_else(|| status.to_string()));
-        return Err(anyhow::Error::new(crate::ApiStatus { status, message }));
+        return Err(anyhow::Error::new(crate::ApiStatus { status, message, code: None }));
     }
     let token = v["token"].as_str().map(str::to_string).context("the login answered no token")?;
     // Without it every request would log in again: an answer that isn't roll's.
@@ -6131,33 +6118,12 @@ async fn edit_text(c: &Client<'_>, env: &str) -> anyhow::Result<(i64, String)> {
             text.push_str(&format!("# {}\n", cm.replace('\n', " ")));
         }
         let v = values["values"][key].as_str().unwrap_or_default();
-        text.push_str(&format!("{key}={}\n", dotenv_quote(v)));
+        text.push_str(&format!("{key}={}\n", roll_secrets_ref::dotenv_value(v)));
     }
     if !linked.is_empty() {
         text.push_str(&format!("# Linked, not editable here: {}\n", linked.join(", ")));
     }
     Ok((seq, text))
-}
-
-/// A value as a dotenv line's right-hand side: as is when plain, else double-quoted.
-fn dotenv_quote(v: &str) -> String {
-    let plain = !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@+,=%".contains(c));
-    if plain {
-        return v.to_string();
-    }
-    let mut out = String::from("\"");
-    for ch in v.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '$' => out.push_str("\\$"),
-            o => out.push(o),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// A value encrypted for a share: (base64url(nonce ‖ ciphertext), base64url(key)). AES-256-GCM

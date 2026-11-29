@@ -359,7 +359,7 @@ async fn exchange(api: &Api, identity: &str, step: &str, body: Value, bootstrap:
     let v: Value = res.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
         let message = format!("{} the machine credential of {identity}: {}", if step == "bootstrap" { "exchanging the bootstrap token for" } else { "replacing" }, v["error"].as_str().map(String::from).unwrap_or_else(|| status.to_string()));
-        return Err(anyhow::Error::new(crate::ApiStatus { status, message }));
+        return Err(anyhow::Error::new(crate::ApiStatus { status, message, code: None }));
     }
     let credential = v["secret"].as_str().context("the answer has no machine credential")?.to_string();
     let expires_at = v["expires_at"].as_i64().context("the answer has no expiry")?;

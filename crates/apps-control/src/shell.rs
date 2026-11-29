@@ -6,7 +6,7 @@
 
 use crate::live::Lease;
 use crate::model::RunType;
-use crate::{Apps, Error, Result};
+use crate::{Apps, Code, Error, Result};
 use axum::extract::ws::{Message, WebSocket};
 use futures::{SinkExt, StreamExt};
 use std::sync::Arc;
@@ -65,11 +65,11 @@ impl Apps {
     pub async fn console_target(self: &Arc<Self>, service: &str, env: &str, ask: ConsoleAsk) -> Result<Target> {
         ask.check()?;
         if self.capped(service) {
-            return Err(Error::Conflict("this project reached its spending limit for the month".into()));
+            return Err(Error::Refused(Code::SpendLimit, "this project reached its spending limit for the month".into()));
         }
         let live = self.load_live(service, env).await?;
         if live.paused() {
-            return Err(Error::Conflict("this environment is paused: resume it to open a console".into()));
+            return Err(Error::Refused(Code::Paused, "this environment is paused: resume it to open a console".into()));
         }
         // Another kept deployment's: its image and settings, the environment's variables now.
         let of = match &ask.deployment {
@@ -80,11 +80,11 @@ impl Apps {
                     return Err(Error::NotFound(format!("no deployment {dep} in {env}")));
                 }
                 if d.image.is_none() || d.pruned_at.is_some() || d.status == crate::model::DeployStatus::Removed {
-                    return Err(Error::Conflict(format!("{dep} has no image to open a console in (never built, or cleaned up)")));
+                    return Err(Error::Refused(Code::ImageGone, format!("{dep} has no image to open a console in (never built, or cleaned up)")));
                 }
                 Some(Arc::new(self.template(&svc.for_env(&row)?, &row, &d).await?))
             }
-            None if live.template().is_none() => return Err(Error::Conflict(format!("nothing is deployed in {env} yet"))),
+            None if live.template().is_none() => return Err(Error::Refused(Code::NotDeployed, format!("nothing is deployed in {env} yet"))),
             None => None,
         };
         let c = live.start_console(of, ask.cpu, ask.memory_mb).await.map_err(|e| Error::Conflict(format!("the console didn't start: {e:#}")))?;
@@ -93,7 +93,7 @@ impl Apps {
 
     pub async fn shell_target(self: &Arc<Self>, service: &str, env: &str, instance: Option<&str>) -> Result<Target> {
         let live = self.load_live(service, env).await?;
-        let tpl = live.template().ok_or_else(|| Error::Conflict(format!("nothing is deployed in {env} yet")))?;
+        let tpl = live.template().ok_or_else(|| Error::Refused(Code::NotDeployed, format!("nothing is deployed in {env} yet")))?;
         if tpl.run.kind == RunType::Cron {
             return Err(Error::Conflict("a cron service has no instance between runs: `roll apps run -- <cmd>` runs one".into()));
         }
@@ -102,7 +102,7 @@ impl Apps {
             return if up { Ok(Target { instance: name.to_string(), command: None, _lease: None, console: None }) } else { Err(Error::NotFound(format!("no running instance {name}"))) };
         }
         if tpl.run.kind == RunType::Web {
-            let lease = live.acquire().await.map_err(|e| Error::Conflict(e.to_string()))?;
+            let lease = live.acquire().await.map_err(|e| Error::wake(&e, e.to_string()))?;
             return Ok(Target { instance: lease.inst.name.clone(), command: None, _lease: Some(lease), console: None });
         }
         live.instances()
@@ -120,7 +120,7 @@ impl Apps {
         let n = count.fetch_add(1, Ordering::SeqCst) + 1;
         let slot = Slot(count);
         if open + n > MAX_SESSIONS {
-            return Err(Error::Conflict(format!("{MAX_SESSIONS} shells are open in {env}: close one first")));
+            return Err(Error::Refused(Code::LimitReached, format!("{MAX_SESSIONS} shells are open in {env}: close one first")));
         }
         Ok(slot)
     }
@@ -239,7 +239,7 @@ impl Apps {
         let open = self.sessions.lock().values().filter(|s| s.service == service && s.env == env).count();
         let ws = self.ws_shells.lock().get(&crate::env_key(service, env)).map_or(0, |c| c.load(Ordering::SeqCst));
         if open + ws >= MAX_SESSIONS {
-            return Err(Error::Conflict(format!("{MAX_SESSIONS} shells are open in {env}: close one first")));
+            return Err(Error::Refused(Code::LimitReached, format!("{MAX_SESSIONS} shells are open in {env}: close one first")));
         }
         let target = match console {
             Some(ask) => self.console_target(service, env, ask).await?,
@@ -266,7 +266,7 @@ impl Apps {
             let open = sessions.values().filter(|x| x.service == service && x.env == env).count();
             let ws = self.ws_shells.lock().get(&crate::env_key(service, env)).map_or(0, |c| c.load(Ordering::SeqCst));
             if open + ws >= MAX_SESSIONS {
-                return Err(Error::Conflict(format!("{MAX_SESSIONS} shells are open in {env}: close one first")));
+                return Err(Error::Refused(Code::LimitReached, format!("{MAX_SESSIONS} shells are open in {env}: close one first")));
             }
             sessions.insert(id.clone(), s.clone());
         }

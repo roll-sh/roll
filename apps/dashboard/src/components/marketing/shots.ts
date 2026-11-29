@@ -30,8 +30,8 @@ export const SHOT_SIZE = { width: 1360, height: 850 };
 const size = SHOT_SIZE;
 
 /**
- * The real dashboard, rendered by scripts/marketing-shots at 1360×850 (3×, so the tour can
- * zoom in), in the tour's order.
+ * The real dashboard, rendered by scripts/marketing-shots at 1360×850 (3×, so it stays sharp
+ * where a narrow window moves in), in the tour's order.
  * A beat's `focus` is measured on that render: check it again after rendering a page anew.
  */
 export const SHOTS = {
@@ -56,7 +56,7 @@ export const SHOTS = {
     beats: [
       { title: "Postgres, serverless", body: "Branches of one database, compute that goes to zero, and a SQL editor next to the connection string." },
       { title: "Branches with their own compute", body: "main, a dev branch and one for a pull request. The idle one sits at 0 CU until something connects.", focus: [250, 296, 639, 296] },
-      { title: "Query it right here", body: "A SQL editor on the page, beside the connection string every Postgres driver takes.", focus: [250, 610, 639, 240] },
+      { title: "Query it right here", body: "A SQL editor on the page, beside the connection string every Postgres driver takes.", focus: [250, 610, 1076, 240] },
     ],
     alt: "roll's Postgres page: three branches of a database, compute usage, a SQL editor and a connection string",
   },

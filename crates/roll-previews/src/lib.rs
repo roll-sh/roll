@@ -986,7 +986,8 @@ pub fn parse_docker_stats(line: &str) -> Option<(f64, u64)> {
 
 /// A request to a preview's service through roll (Vercel's request log): when, which service,
 /// the method and path (never the query: it can carry a token), the status, and how long until
-/// the answer's headers.
+/// the answer's headers. Where the project keeps traces and roll's own proxy served it, its trace
+/// (the one its `traceparent` named, or the one roll's proxy started for it).
 #[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
 pub struct RequestLine {
     pub at: i64,
@@ -995,6 +996,8 @@ pub struct RequestLine {
     pub path: String,
     pub status: u16,
     pub ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<String>,
 }
 
 /// The page's speed at the latest screenshot's head, and at the one before (to compare).
@@ -1377,7 +1380,8 @@ pub struct Replay {
     pub head: String,
     pub by: String,
     pub at: i64,
-    /// `None` while it runs; then whether every request answered as main's did.
+    /// `None` while it runs; then whether every request answered as main's did, and at least
+    /// one was exercised (one both sides refused, 401 or 403, says nothing about the change).
     #[serde(default)]
     pub ok: Option<bool>,
     #[serde(default)]
@@ -1390,6 +1394,19 @@ pub struct Replay {
     /// serve and kept writes weren't replayed. `None` when it ran on copies.
     #[serde(default)]
     pub copies_error: Option<String>,
+    /// How its sign-in went, where the project has one (`replay_login`, or `github.login`, which
+    /// a replay can't take). `None`: the project has none.
+    #[serde(default)]
+    pub sign_in: Option<ReplaySignIn>,
+}
+
+/// How a replay's sign-in went: whether both sides' runs signed in, and why not (one line,
+/// masked). Never the session it made: that's gone with the replay.
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
+pub struct ReplaySignIn {
+    pub signed_in: bool,
+    #[serde(default)]
+    pub why: Option<String>,
 }
 
 /// One request asked of both previews: its status on each (0: no answer), and a JSON answer's
@@ -1407,16 +1424,33 @@ pub struct ReplayedRequest {
     pub removed: Vec<String>,
     #[serde(default)]
     pub added: Vec<String>,
+    /// It carried the session the replay's sign-in made, on both sides.
+    #[serde(default)]
+    pub signed_in: bool,
+    /// Both sides ran it: `false` when both refused it (401 or 403), which is "not exercised",
+    /// never "the same".
+    #[serde(default = "yes")]
+    pub exercised: bool,
 }
 
 fn get_method() -> String {
     "GET".into()
 }
 
+fn yes() -> bool {
+    true
+}
+
 impl ReplayedRequest {
     /// It answers differently: another status, or fields main's answer has gone.
     pub fn differs(&self) -> bool {
         self.status != self.main_status || !self.removed.is_empty()
+    }
+
+    /// Whether these two answers ran the request at all: not when both refused it.
+    pub fn exercised_by(status: u16, main_status: u16) -> bool {
+        let refused = |s: u16| s == 401 || s == 403;
+        !(refused(status) && refused(main_status))
     }
 }
 

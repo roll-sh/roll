@@ -2389,9 +2389,11 @@ deterministic (#396).
    `_plugins/_replication`; compatibility.md lists it as none): disaster recovery in another
    region, and read-only copies near readers. roll can make a follower cheap: segments are already
    in object storage and branches share them by key, so a follower in the same object store reads
-   the leader's segments and replays only its WAL tail, with no copy of the data. Design first: the
-   follower's lag and fencing on the fleet, a follower in another region's object store (copies
-   segments once), auto-follow patterns, pause and resume, and promotion when the leader is lost.
+   the leader's segments and replays only its WAL tail, with no copy of the data. The design is
+   [cross-cluster-replication.md](cross-cluster-replication.md): the surface to match (both
+   references, observed), the follower in the same store, another region's store, promotion,
+   security, metering, and the slices to build, starting with a same-store, same-owner follower
+   on Elasticsearch's flavor.
 35. **A point in time for a caller that holds only an alias** (found reviewing #1354). The
    open is authorized on the alias; each search on it is authorized on the concrete indices the
    point in time holds, so a grant on the alias alone gets 403. The context keeps the
