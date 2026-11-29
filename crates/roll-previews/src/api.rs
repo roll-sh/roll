@@ -283,8 +283,9 @@ struct EventsQuery {
 
 /// What happened to previews after `after`, oldest first (`{events, next}`; `next` is where to
 /// ask from again, past the events the caller doesn't see too). `latest=1`: none, and the newest
-/// seq, to follow from now on. `wait`: with none yet, the answer waits up to that many seconds
-/// for one (at most [`crate::store::EVENTS_WAIT_MAX_S`]).
+/// seq, to follow from now on. `wait`: with none the caller sees yet, the answer waits up to that
+/// many seconds for one (at most [`crate::store::EVENTS_WAIT_MAX_S`]); another project's event
+/// doesn't end the wait.
 async fn events(AxState(e): S, axum::Extension(visible): axum::Extension<Visible>, Query(q): Query<EventsQuery>) -> crate::Result<Json<Value>> {
     let latest = matches!(q.latest.as_deref(), Some("1" | "true"));
     if latest && q.after.is_some() {
@@ -298,18 +299,15 @@ async fn events(AxState(e): S, axum::Extension(visible): axum::Extension<Visible
         w => w.map(std::time::Duration::from_secs),
     };
     let after = q.after.unwrap_or(0);
-    let waited = match wait {
-        Some(w) => Some(e.store.wait_events(after, limit, w).await?),
-        None => None,
-    };
+    if let Some(w) = wait {
+        let (seen, next) = e.store.wait_events(after, limit, w, move |project| visible.sees(project)).await?;
+        return Ok(Json(json!({ "events": seen, "next": next })));
+    }
     blocking(e, move |e| {
         if latest {
             return Ok(json!({ "events": [], "next": e.store.latest_event()? }));
         }
-        let got = match waited {
-            Some(got) => got,
-            None => e.store.events(after, limit)?,
-        };
+        let got = e.store.events(after, limit)?;
         let next = got.last().map_or(after, |x| x.seq);
         let seen: Vec<crate::Event> = got.into_iter().filter(|x| visible.sees(&x.project)).collect();
         Ok(json!({ "events": seen, "next": next }))
@@ -1549,7 +1547,7 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
         e.store.set_rules_maker(&project, Some(by.as_str()).filter(|b| *b != "operator"))?;
         // Every preview of the project converges on the new rules (modes, masks, variables,
         // access): nothing waits for its next push.
-        reconverge(e, &project)?;
+        e.reconverge(&project)?;
         Ok(s)
     })
     .await?;
@@ -1574,7 +1572,7 @@ async fn rotate_bypass(AxState(e): S, Path(project): Path<String>) -> crate::Res
         e.workspace_project(&project)?;
         let (secret, at) = e.store.rotate_bypass(&project)?;
         // Services that check access themselves (roll apps) get the new secret's hash.
-        reconverge(e, &project)?;
+        e.reconverge(&project)?;
         Ok(json!({ "enabled": true, "created_at": at, "header": crate::runtime::BYPASS_HEADER, "secret": secret }))
     })
     .await?;
@@ -1588,7 +1586,7 @@ async fn delete_bypass(AxState(e): S, Path(project): Path<String>) -> crate::Res
     blocking(e.clone(), move |e| {
         e.workspace_project(&project)?;
         e.store.delete_bypass(&project)?;
-        reconverge(e, &project)
+        e.reconverge(&project)
     })
     .await?;
     e.kick();
@@ -1641,16 +1639,6 @@ async fn run_hook(AxState(e): S, Path(secret): Path<String>, req: axum::extract:
     let from = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string());
     let (rebuilt, coalesced) = blocking(e, move |e| e.run_hook(&secret, from.as_deref())).await?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "rebuilt": rebuilt, "coalesced": coalesced }))).into_response())
-}
-
-/// Ask every live preview of `project` to converge again.
-fn reconverge(e: &Engine, project: &str) -> crate::Result<()> {
-    for r in e.store.rows(Some(project))? {
-        if r.desired == crate::Desired::Active {
-            e.store.update(&r.id, |row| row.next_at = 0)?;
-        }
-    }
-    Ok(())
 }
 
 async fn usage(AxState(e): S, Path(project): Path<String>) -> crate::Result<Json<Value>> {

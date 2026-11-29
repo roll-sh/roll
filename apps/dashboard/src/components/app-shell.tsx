@@ -5,6 +5,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { WaitingApprovals } from "./access/waiting";
 import { AgentsControl } from "./agents/agents-control";
 import { AskPanel } from "./ask";
+import { GoKeys } from "./go-keys";
 import { NavProgress } from "./loading";
 import { useMarkState } from "./mark-state";
 import { ReauthDialog } from "./reauth-dialog";
@@ -96,6 +97,7 @@ export function AppShell({ crumb, actions, bleed = false, children }: { crumb: R
 
         <NewProjectDialog />
         <ReauthDialog />
+        <GoKeys />
 
         {paletteOpen && (
           <div
@@ -132,7 +134,8 @@ function UnreachableNotice() {
   return (
     <div role="status" className="fade-in flex items-center gap-2 border-b border-line bg-panel-2/60 px-4 py-1.5 text-[12px] text-muted">
       <i className="size-1.5 shrink-0 rounded-full bg-danger" aria-hidden />
-      Can&apos;t reach rolld at {ROLL_API}. Showing what was last loaded; trying again.
+      {/* Only what's true on every page: one that never loaded says so itself (LoadFailed). */}
+      Can&apos;t reach rolld at {ROLL_API}. Trying again.
     </div>
   );
 }

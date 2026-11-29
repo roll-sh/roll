@@ -1,5 +1,5 @@
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { ArrowLeftRight, ChevronRight, FileKey, HeartPulse, KeyRound, Lock, Plug, Radio, RefreshCw, ScrollText, Settings2, ShieldCheck, type LucideIcon } from "lucide-react";
+import { ArrowLeftRight, ChevronDown, ChevronRight, FileKey, HeartPulse, KeyRound, Lock, Plug, Radio, RefreshCw, ScrollText, Settings2, ShieldCheck, type LucideIcon } from "lucide-react";
 import { createContext, useContext, useEffect, useMemo, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { secretsApi, type Environment, type Link as SecretLink, type Required, type SecretsApi } from "@/lib/secrets-api";
@@ -190,7 +190,7 @@ const tab = (on: boolean) =>
 
 /** Overview, one tab per standard environment, then the project-wide views. */
 function ViewsBar({ env, view, loading }: { env: string | null; view: View | null; loading: boolean }) {
-  const { standard, previews, search, project, serious } = useSecrets();
+  const { standard, previews, search, project, serious, go } = useSecrets();
   const path = search.path && search.path !== "/" ? search.path : undefined;
   const side: { view: View; label: string; Icon: LucideIcon }[] = [
     { view: "health", label: "Health", Icon: HeartPulse },
@@ -204,7 +204,43 @@ function ViewsBar({ env, view, loading }: { env: string | null; view: View | nul
     { view: "audit", label: "Audit", Icon: ScrollText },
   ];
   return (
-    <nav className="flex h-11 shrink-0 items-center gap-1 overflow-x-auto border-b border-line px-2 [scrollbar-width:none]" aria-label="Secrets views">
+    <>
+    {/* A phone: one select (Overview, each environment, then the views), as the project's views
+        are; the bar ran off the edge with no sign of the rest. */}
+    <div className="flex h-11 shrink-0 items-center border-b border-line px-2 md:hidden">
+      <label className="relative flex h-8 w-full items-center">
+        <span className="sr-only">Secrets view</span>
+        <select
+          value={env ? `env:${env}` : `view:${view ?? "overview"}`}
+          onChange={(e) => {
+            const [kind, value] = e.target.value.split(/:(.*)/s);
+            go(kind === "env" ? { env: value, path } : value === "overview" ? { path } : { view: value });
+          }}
+          className="h-full w-full appearance-none rounded-md border border-line-2 bg-canvas pr-7 pl-2.5 text-[12.5px] font-medium text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+        >
+          <option value="view:overview">Overview</option>
+          {standard.length > 0 && (
+            <optgroup label="Environments">
+              {standard.map((e) => (
+                <option key={e.slug} value={`env:${e.slug}`}>
+                  {e.name} ({e.secrets})
+                </option>
+              ))}
+            </optgroup>
+          )}
+          <optgroup label="Project">
+            {side.map((s) => (
+              <option key={s.view} value={`view:${s.view}`}>
+                {s.label}
+                {s.view === "health" && serious > 0 ? ` (${serious} to fix)` : ""}
+              </option>
+            ))}
+          </optgroup>
+        </select>
+        <ChevronDown aria-hidden className="pointer-events-none absolute right-2 size-3.5 text-muted" />
+      </label>
+    </div>
+    <nav className="flex h-11 shrink-0 items-center gap-1 overflow-x-auto border-b border-line px-2 [scrollbar-width:none] max-md:hidden" aria-label="Secrets views">
       <Link href={secretsHref(project.id, { path })} className={tab(view === "overview")}>
         Overview
       </Link>
@@ -242,5 +278,6 @@ function ViewsBar({ env, view, loading }: { env: string | null; view: View | nul
         </Link>
       ))}
     </nav>
+    </>
   );
 }

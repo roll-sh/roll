@@ -1,5 +1,5 @@
 import { HorizonMark } from "@roll/brand";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { accessApi, catalogFor, waitsForAdmin, type Me, EXPIRIES, ipProblems, parseRate, presetRules, type Catalog, type Grant, type Rule } from "@/lib/access-api";
 import { Link } from "../link";
 import { btn, Connecting, CopyButton, ErrorNote, input, Panel, primary, useCopy } from "../ui";
@@ -10,6 +10,12 @@ import { AccessShell } from "./shell";
 /** `/dashboard/access/new`: the permission builder, then the token, shown once. */
 export function NewToken() {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
+  // The name takes focus without the page jumping to it: the heading and "What it may do" stay in
+  // view (an `autoFocus` here opened the page scrolled halfway down).
+  const nameField = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (catalog) nameField.current?.focus({ preventScroll: true });
+  }, [catalog]);
   const [me, setMe] = useState<Me | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [name, setName] = useState("");
@@ -106,7 +112,7 @@ export function NewToken() {
               <div className="grid gap-4 p-5 sm:grid-cols-2 lg:grid-cols-4">
                 <label className="block space-y-1.5">
                   <span className="block text-[12px] text-subtle">Name</span>
-                  <input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="ci, cursor on my laptop" maxLength={64} className={`${input} w-full`} />
+                  <input ref={nameField} value={name} onChange={(e) => setName(e.target.value)} placeholder="ci, cursor on my laptop" maxLength={64} className={`${input} w-full`} />
                 </label>
                 <label className="block space-y-1.5">
                   <span className="block text-[12px] text-subtle">Expires after</span>

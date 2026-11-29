@@ -5,7 +5,8 @@
 //! Where both run on roll's runtime, each preview's services run again as `<name>@replay-<change's
 //! preview>` on fresh copies of its branches (deleted after) and are asked there, never on the
 //! branches they serve from (a GET can act too); with the project's `replay_writes`, the writes
-//! both kept (runtime.rs keeps them, sealed) are replayed there as well.
+//! the change's preview kept (runtime.rs keeps them, sealed) are replayed there as well: never
+//! main's preview's, whose visitors' bodies the change's code has never been sent.
 
 use super::*;
 
@@ -147,7 +148,7 @@ impl Engine {
                 out.push(compared(service, "GET".into(), path, a, b));
             }
         }
-        // The writes, one at a time on both (state builds up), only on the copies.
+        // The change's own writes, one at a time on both (state builds up), only on the copies.
         if let Some(tag) = &tag {
             for w in &writes {
                 use base64::Engine as _;
@@ -169,17 +170,20 @@ impl Engine {
         Ok((out, copies_error))
     }
 
-    /// The writes both previews kept (`replay_writes`) of a service both run, each once (by its
-    /// service, method, path and body), the newest [`WRITES_MAX`], oldest first. With
-    /// `replay_writes` off, what either kept goes.
+    /// The writes the change's preview kept (`replay_writes`) of a service both run, each once
+    /// (by its service, method, path and body), the newest [`WRITES_MAX`], oldest first. Only its
+    /// own: a body is what a visitor typed (a sign-in form's password), and the change's code
+    /// has seen its own preview's already, never main's preview's (a pushed branch can log what
+    /// it's sent). Both runs take the same writes in the same order, so each answer has main's
+    /// to compare with. Main's preview keeps none; what it kept before goes here, as everything
+    /// kept does with `replay_writes` off.
     fn writes_to_replay(&self, r: &Row, main: &Row, ours: &[crate::Service], theirs: &[crate::Service]) -> anyhow::Result<Vec<crate::store::KeptWrite>> {
+        self.store.drop_writes(&main.id)?;
         if !self.store.settings(&r.project_id)?.replay_writes {
             self.store.drop_writes(&r.id)?;
-            self.store.drop_writes(&main.id)?;
             return Ok(Vec::new());
         }
         let mut all = self.store.kept_writes(&r.id)?;
-        all.extend(self.store.kept_writes(&main.id)?);
         all.sort_by_key(|w| w.at);
         let mut out: Vec<crate::store::KeptWrite> = Vec::new();
         for w in all.into_iter().rev() {
