@@ -140,8 +140,9 @@ textarea{min-height:72px;resize:vertical}
   // Their own requests through roll in the last two minutes (Jam's backend logs): asked of this
   // preview's host as the note's form opens, so time spent writing doesn't push them out. It
   // keeps them for the note and answers a token and how many, never the lines; the reviewer may
-  // leave them out. Only where roll previews' own proxy serves the page (it keeps the log).
-  const OWN = typeof __ROLL_MAIN__ !== "undefined";
+  // leave them out. Only where roll previews' own proxy serves the page (it keeps the log);
+  // elsewhere (roll apps' hosts) the name is unset, and the app is never asked.
+  const OWN = typeof __ROLL_OWN__ !== "undefined" && __ROLL_OWN__;
   const thru = $(".thru");
   let through = null;
   const ask = () => {
