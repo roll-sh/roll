@@ -65,6 +65,7 @@ describe("Discover's requests", () => {
         status: { long: { type: "long", aggregatable: true }, keyword: { type: "keyword", aggregatable: true } },
       },
     });
+    expect(fields.find((f) => f.name === "status")?.types).toEqual(["long", "keyword"]);
     expect(fields.map((f) => [f.name, f.type, f.conflict])).toEqual([
       ["message", "text", false],
       ["message.keyword", "keyword", false],
@@ -89,6 +90,8 @@ describe("Discover's requests", () => {
     expect(withFilter("dql", "", "my field", 3, false)).toBe('my\\ field: "3"');
     expect(withFilter("esql", "", "status", 500, true)).toBe("WHERE `status` != 500");
     expect(withFilter("esql", "", "message", 'a "b"\n\tc', false)).toBe('WHERE `message` == "a \\"b\\"\\n\\tc"');
+    // PPL takes a tab or a line break raw (only the backslash and the quote are escapes there).
+    expect(withFilter("ppl", "", "m", "a\tb\\", false)).toBe("where `m` = 'a\tb\\\\'");
     expect(withFilter("ppl", "where a > 1", "host", "it's", false)).toBe("where a > 1\n| where `host` = 'it\\'s'");
   });
 });
@@ -107,6 +110,8 @@ describe("Discover's URL", () => {
     const def = initialState("opensearch");
     expect(hashToState("#indices", def, ["dql", "ppl"])).toEqual(def);
     expect(hashToState("#discover?view=x&mode=esql&range=9-3&f=nope&f=%5B%22a%22%2C%7B%7D%2Cfalse%5D", def, ["dql", "ppl"])).toEqual({ ...def, view: "x" });
+    // A piped query takes no pills from a hand-edited URL.
+    expect(hashToState(`#discover?view=x&mode=ppl&f=${encodeURIComponent('["a",1,false]')}`, def, ["dql", "ppl"]).filters).toEqual([]);
   });
 });
 
@@ -141,7 +146,9 @@ describe("Discover's surrounding documents", () => {
     const newer = JSON.parse(surroundingBody({ filters }, "@timestamp", after, "newer", 5).replace(after, "[0,7]"));
     expect(surroundingBody({ filters }, "@timestamp", after, "older", 5)).toContain(`"search_after":${after}`);
     // As in Kibana: the filters, not the query or the range.
-    expect(newer).toMatchObject({ size: 5, query: { bool: { filter: [{ match_phrase: { host: "web-1" } }] } }, sort: [{ "@timestamp": { order: "asc" } }, { _doc: { order: "asc" } }] });
+    expect(newer).toMatchObject({ size: 5, query: { bool: { filter: [{ exists: { field: "@timestamp" } }, { match_phrase: { host: "web-1" } }] } }, sort: [{ "@timestamp": { order: "asc" } }, { _doc: { order: "asc" } }] });
+    // A `$` in the sort text is spliced as written.
+    expect(surroundingBody({ filters: [] }, "t", `["a$'b$&",7]`, "older", 5)).toContain(`"search_after":["a$'b$&",7]`);
     expect(JSON.parse(surroundingBody({ filters: [] }, "ts", "[1,2]", "older", 5, true)).sort[0]).toEqual({ ts: { order: "desc", unmapped_type: "date", numeric_type: "date_nanos" } });
   });
 });

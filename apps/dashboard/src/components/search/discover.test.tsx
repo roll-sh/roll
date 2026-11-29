@@ -144,7 +144,7 @@ it("shows a document among the ones just before and after it in time, with the f
   const after = () => esRaw.mock.calls.map((c) => c[3]).filter((b) => typeof b === "string" && b.includes("search_after"));
   expect(after()).toHaveLength(2);
   expect(after().every((b) => b.startsWith(`{"search_after":[${T},5],`))).toBe(true);
-  expect(after().map((b) => JSON.parse(b).query)).toEqual([0, 1].map(() => ({ bool: { filter: [{ match_phrase: { host: "anchor-host" } }] } })));
+  expect(after().map((b) => JSON.parse(b).query)).toEqual([0, 1].map(() => ({ bool: { filter: [{ exists: { field: "@timestamp" } }, { match_phrase: { host: "anchor-host" } }] } })));
 
   // Five more newer asks that side alone, after the newest shown.
   await user.click(within(around).getByRole("button", { name: "5 more newer" }));

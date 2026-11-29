@@ -222,8 +222,10 @@ function kqlValue(v: string | number | boolean): string {
 export function withFilter(mode: DiscoverMode, query: string, field: string, value: string | number | boolean, exclude: boolean): string {
   const q = query.trim();
   if (mode === "esql" || mode === "ppl") {
-    // Backslash, the quote, and line breaks and tabs (a log line's), which a literal can't hold raw.
-    const esc = (t: string, q: string) => t.replace(/[\\\n\r\t]/g, (c) => ({ "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t" })[c]!).replaceAll(q, `\\${q}`);
+    // The backslash and the quote; ES|QL also reads `\n`, `\r` and `\t` (a log line's breaks and
+    // tabs), where PPL takes them raw and keeps any other backslash as written.
+    const breaks = mode === "esql" ? /[\\\n\r\t]/g : /\\/g;
+    const esc = (t: string, q: string) => t.replace(breaks, (c) => ({ "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t" })[c]!).replaceAll(q, `\\${q}`);
     const v = typeof value === "string" ? `"${esc(value, '"')}"` : String(value);
     const pplV = typeof value === "string" ? `'${esc(value, "'")}'` : String(value);
     const line = mode === "esql" ? `WHERE ${quoted(field)} ${exclude ? "!=" : "=="} ${v}` : `where ${quoted(field)} ${exclude ? "!=" : "="} ${pplV}`;
@@ -238,6 +240,8 @@ export interface ViewField extends MappedField {
   aggregatable: boolean;
   /** The view's indices map it as more than one type. */
   conflict: boolean;
+  /** Every type the view's indices map it as (`type` is the first by name). */
+  types: string[];
 }
 
 /** The view's fields from `_field_caps` (metadata fields left out), sorted by name. A field mapped
@@ -248,7 +252,7 @@ export function viewFields(caps: unknown): ViewField[] {
   for (const [name, byType] of Object.entries(fields)) {
     const types = Object.entries(byType).filter(([t, c]) => !c.metadata_field && t !== "object" && t !== "nested" && t !== "unmapped");
     if (name.startsWith("_") || types.length === 0) continue;
-    out.push({ name, type: types[0][0], aggregatable: types.every(([, c]) => c.aggregatable === true), conflict: types.length > 1 });
+    out.push({ name, type: types[0][0], types: types.map(([t]) => t), aggregatable: types.every(([, c]) => c.aggregatable === true), conflict: types.length > 1 });
   }
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -310,7 +314,8 @@ export function hashToState(hash: string, base: DiscoverState, modes: DiscoverMo
     timeField: tf === null ? base.timeField : tf === "-" ? null : tf,
     mode: mode && modes.includes(mode) ? mode : base.mode,
     query: p.get("q") ?? base.query,
-    filters: p.has("f") ? filters.slice(0, MAX_FILTERS) : base.filters,
+    // A piped query has no pills, whatever a hand-edited URL says.
+    filters: piped(mode && modes.includes(mode) ? mode : base.mode) ? [] : p.has("f") ? filters.slice(0, MAX_FILTERS) : base.filters,
     range,
     columns: p.getAll("col").length ? p.getAll("col") : base.columns,
     sort: sort && sort.length === 3 && (sort[2] === "asc" || sort[2] === "desc") ? { column: sort[0], field: sort[1], order: sort[2] } : base.sort,
@@ -368,8 +373,10 @@ export const edited = (s: DiscoverState, spec: SavedSpec) => canonical(toSpec(s)
 
 /** The order around an anchor: the time field, then `_doc` (Kibana's default tiebreaker), both
  * the same way. Sort values of `_doc` are per shard, so documents of one millisecond on different
- * shards keep a stable but arbitrary order. A `date_nanos` time field sorts as nanoseconds
- * (`numeric_type`, as Kibana's do), so a view mixing `date` and `date_nanos` indices orders as one. */
+ * shards keep a stable but arbitrary order (a "more" that ends between two such documents of one
+ * time and one `_doc` number can skip the second). When any of the view's indices map the time
+ * field as `date_nanos`, it sorts as nanoseconds (`numeric_type`, as Kibana's do), so `date` and
+ * `date_nanos` indices order as one. */
 const contextSort = (tf: string, order: "asc" | "desc", nanos: boolean) => [
   { [tf]: { order, unmapped_type: "date", ...(nanos ? { numeric_type: "date_nanos" } : {}) } },
   { _doc: { order } },
@@ -388,14 +395,16 @@ export function anchorBody(tf: string, id: string, nanos = false): Record<string
  * The body of `POST /<view>/_search` for `size` more documents on one side of an anchor, after
  * `after` (the raw `sort` array of the last document on that side, or the anchor's): `newer`
  * ascending (shown reversed above it), `older` descending. As in Kibana, the query and the range
- * don't apply and the filter pills do. It's text: the sort values go back exactly as the cluster
+ * don't apply and the filter pills do, and documents without a time value are left out (they'd
+ * sort last both ways). It's text: the sort values go back exactly as the cluster
  * sent them (a `date_nanos` value is past 2^53, which a JavaScript number would round).
  */
 export function surroundingBody(s: Pick<DiscoverState, "filters">, tf: string, after: string, side: "newer" | "older", size: number, nanos = false): string {
   // `search_after` goes first, so the first `"search_after":0` in the text is its own (a pill on a
   // field of that name comes later).
-  const body = { search_after: 0, size, query: pills(s.filters, []), sort: contextSort(tf, side === "newer" ? "asc" : "desc", nanos), fields: timeValue(tf), track_total_hits: false };
-  return JSON.stringify(body).replace('"search_after":0', `"search_after":${after}`);
+  const body = { search_after: 0, size, query: pills(s.filters, [{ exists: { field: tf } }]), sort: contextSort(tf, side === "newer" ? "asc" : "desc", nanos), fields: timeValue(tf), track_total_hits: false };
+  // A function, so a `$` in the sort text is never read as a replacement pattern.
+  return JSON.stringify(body).replace('"search_after":0', () => `"search_after":${after}`);
 }
 
 /** How many more surrounding documents a click loads. */

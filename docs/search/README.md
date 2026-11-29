@@ -2320,8 +2320,12 @@ deterministic (#396).
      among the 5 newer and 5 older documents, five more a click on either side (that side alone,
      after its last document). They're found by `search_after` from the anchor's own sort values
      (the time field, then `_doc`) both ways, over every time, and as in Kibana the query is
-     dropped and the filter pills kept. Sort values go back as the cluster's own text, so a
-     `date_nanos` time field (past 2^53) stays exact; it sorts with `numeric_type: date_nanos`.
+     dropped and the filter pills kept; documents without a time value are left out, as Kibana
+     leaves them out. Sort values go back as the cluster's own text, so a `date_nanos` time field
+     (past 2^53) stays exact; when any of the view's indices map it as `date_nanos`, it sorts with
+     `numeric_type: date_nanos`. `_doc` is per shard, so a "more" that ends between two documents
+     of one time and one `_doc` number on different shards can skip the second (Kibana has the
+     same tie at the anchor).
    - A field's chart from the sidebar's Visualize, over the whole query and range in one request
      (`components/search/discover-chart.tsx`): a keyword's top 10 values (+ and −), a number's
      spread (`variable_width_histogram`) or a date over time (a bar narrows the range). Beside it,
@@ -2335,7 +2339,13 @@ deterministic (#396).
      at a time, like the view's.
 
    Left for later: `roll search` commands for saved searches, Kibana's disabled and pinned pills,
-   and Discover on several clusters at once.
+   and Discover on several clusters at once. Smaller items from review round 2:
+   - Saved search names still accept a few invisible characters (soft hyphen, Hangul fillers,
+     U+180E, U+2800, variation selectors, the tag block): widen `saved.rs`'s `invisible`.
+   - The number chart is one tab stop per bar, marked only by its fill. Make it one focusable
+     chart with arrow keys.
+   - `updated_by` is only in `CREATE TABLE`. Nothing deployed has the table, but a dev or preview
+     rolld that ran the round-1 head needs `search_saved_searches` dropped (or an `ALTER TABLE`).
 34. **Cross-cluster replication** (Elastic's follower indices, `_ccr`; OpenSearch's
    `_plugins/_replication`; compatibility.md lists it as none): disaster recovery in another
    region, and read-only copies near readers. roll can make a follower cheap: segments are already

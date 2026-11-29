@@ -1,5 +1,5 @@
 import { ArrowLeft, ArrowLeftRight, Bookmark, ChartColumn, ChevronLeft, ChevronRight, Code2, Columns3, FoldVertical, Globe, Minus, Plus, Search, SquareTerminal, X } from "lucide-react";
-import { Fragment, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   addFilter,
   anchorBody,
@@ -501,7 +501,8 @@ function Surrounding({
   onOpenConsole: (text: string) => void;
 }) {
   type Side = "newer" | "older";
-  const nanos = fields.some((f) => f.name === timeField && f.type === "date_nanos");
+  // `date_nanos` when any of the view's indices map it so (Kibana's test).
+  const nanos = fields.some((f) => f.name === timeField && f.types.includes("date_nanos"));
   const filters = useMemo(() => (piped(state.mode) ? [] : state.filters), [state.mode, state.filters]);
   const [found, setFound] = useState<Hit | null>(null);
   const [around, setAround] = useState<Record<Side, { hits: Hit[]; done: boolean; request: EsRequest | null }>>({
@@ -515,12 +516,17 @@ function Surrounding({
   const [showRequests, setShowRequests] = useState(false);
   const anchorRequest = useMemo(() => viewSearch(anchor._index, anchorBody(timeField, anchor._id, nanos)), [anchor._index, anchor._id, timeField, nanos]);
   const fail = (e: unknown) => setErr(e instanceof Error ? e.message : String(e));
+  // Each start of the view counts up: an answer of an earlier one (its fields changed under it)
+  // never lands in this one's list.
+  const run = useRef(0);
 
   // `CONTEXT_STEP` more on one side, after `from` (the anchor, or the last document there).
   const more = useCallback(
     async (side: Side, from: Hit) => {
+      const mine = run.current;
       const request = viewSearch(state.view, surroundingBody({ filters }, timeField, from.sortText!, side, CONTEXT_STEP, nanos));
       const r = await searchHits(cluster.id, request.path, request.body);
+      if (mine !== run.current) return;
       setAround((a) => ({ ...a, [side]: { hits: [...a[side].hits, ...r.hits], done: r.hits.length < CONTEXT_STEP, request } }));
     },
     [cluster.id, state.view, filters, timeField, nanos],
@@ -529,6 +535,7 @@ function Surrounding({
   // The anchor again, by id on its own index, for its sort values; then five on each side.
   useEffect(() => {
     let live = true;
+    run.current += 1;
     setReady(false);
     setLoading("both");
     searchHits(cluster.id, anchorRequest.path, anchorRequest.body)
@@ -566,8 +573,9 @@ function Surrounding({
         <button type="button" onClick={onBack} className={btn}>
           <ArrowLeft className="size-3.5" strokeWidth={1.5} /> Documents
         </button>
-        <span className="min-w-0 flex-1 truncate text-[12px] text-muted">
-          Around <span className="font-mono text-fg">{anchor._id}</span> by <span className="font-mono">{timeField}</span>, in every time
+        {/* A row of its own on a phone, where it would truncate to its first words. */}
+        <span className="order-last min-w-0 basis-full text-[12px] text-muted sm:order-none sm:flex-1 sm:basis-0 sm:truncate">
+          Around <span className="font-mono break-all text-fg">{anchor._id}</span> by <span className="font-mono">{timeField}</span>, in every time
           {filters.length ? `, with the ${filters.length === 1 ? "filter" : `${filters.length} filters`} (not the query)` : ", without the query"}
         </span>
         <RequestsButton count={requests.length} shown={showRequests} onToggle={() => setShowRequests((v) => !v)} />
@@ -727,7 +735,7 @@ function FieldList({
                 <button
                   type="button"
                   onClick={() => onToggleColumn(x.name)}
-                  className={`rounded p-1 transition hover:text-fg ${state.columns.includes(x.name) ? "text-accent" : "text-subtle opacity-0 group-hover:opacity-100 focus:opacity-100"}`}
+                  className={`rounded p-1 transition hover:text-fg ${state.columns.includes(x.name) ? "text-accent" : "text-subtle opacity-0 group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100"}`}
                   aria-label={state.columns.includes(x.name) ? `Remove column ${x.name}` : `Add column ${x.name}`}
                   title={state.columns.includes(x.name) ? "Remove the column" : "Add a column"}
                 >
