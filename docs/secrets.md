@@ -1341,12 +1341,15 @@ whoever reads the whole project; under a policy that keeps `leaks.rotate` manage
 `credential_expires_at`, listed by its name with `environment` empty, never with the credential),
 `certificate_expiring` (a certificate a project CA signed for a CSR that ends
 within two weeks: links' certificates are replaced by roll, a CSR's only by whoever asked; `key` is
-its names, `path` its CA), `operator_made` (a sync or a workload identity made as the
+its names, `path` its CA), `operator_made` (a sync, a workload identity, a folder shared with
+another project (`key` the project), an open secret request or share link, or a gateway, made as the
 operator account: "made by the operator account: re-save to bind it to a person". Before makers
 were people, an admin's session made them as `operator`, which would act forever after the admin
 was demoted or disabled; nothing is migrated, since nothing tells those from what the deployment's
-own token made. Making the sync again, or the identity (or setting its pinned keys again), from a
-person's session binds it to them. `key` is its id, an identity's environment and folder empty),
+own token made. Making the sync again, or the identity (or setting its pinned keys again), sharing
+the folder again, asking or sharing again, or adding the gateway again, from a person's session
+binds it to them. `key` is its id, an identity's, share's or gateway's environment and folder
+empty),
 `stored_cloud_key` (a recommendation: a sync that signs in to AWS, Google or Azure with a key
 stored in roll where it could sign in without one; `key` is the sync's id, the detail says what to
 use instead; see "Syncing without a cloud key"),
@@ -5480,8 +5483,10 @@ open it.
 - **It opens at its maker's rights now.** Opening checks that whoever made it may still `reveal`
   in the project, and where it came from (`registration_reaches`: a person's token stands for its
   person). One whose maker was removed, demoted or disabled ends unopened (404, a `share.revoke`
-  audit row). A member removed or an account disabled ends their shares at once too
-  (docs/accounts.md, "Offboarding").
+  audit row). An admin account's session is recorded as the person (their `usr_…`, not
+  `operator`); open shares an admin's session made before this are `operator`, which always
+  passes, and health flags them (`operator_made`). A member removed or an account disabled ends
+  their shares at once too (docs/accounts.md, "Offboarding").
 - **Where it came from.** A share of a stored key (the CLI's `share KEY`, a key's "Share once" in
   the dashboard) says so: `from: {environment, path, key}`, checked against the caller's `reveal`
   there. The server can't see that the ciphertext holds that value; it records the claim so an
@@ -5499,7 +5504,11 @@ request` alone lists them, `roll secrets request --cancel ID` cancels one.
 
 - **Asking is a `write`** on the folder (`POST …/environments/{env}/value-requests?path=`): the
   answer is written as whoever asked, as they can write when it arrives (a person who can't sign
-  in any more, or a revoked token, and the link is a 410). 1–20 key names, a note (shown on the
+  in any more, or a revoked token, and the link is a 410). An admin account's session is recorded
+  as the person (`created_by` their `usr_…`, not `operator`), so a demoted admin's link writes
+  only where their roles now let them, and a disabled one's is a 410. Requests an admin's
+  session made before this are recorded as `operator` and answer with the operator's rights until
+  they end: health flags the open ones (`operator_made`). 1–20 key names, a note (shown on the
   page), an expiry from 5 minutes to 30 days (7 days by default), and how many times it may be
   answered (1 to 10, once by default). A project has at most 200 open at once.
 - **The link's token is the capability, not the id.** Asking makes an answer token (`rlq_` and 40
@@ -6253,13 +6262,23 @@ recorded. An approver list names an admin by their `usr_…` (or a role), not as
 
 Approvals are counted **per person**, and kept from the request's author by person: a request
 and each review record the person behind their principal (`person`: a session's user, an admin
-account's, a person's own token's owner, a workload identity's maker), else the principal. A
-person's session and their own tokens are one approver, so one admin can't meet `approvals: 2`
-alone, approve their own request with their own token, or approve twice (a second review
-replaces the first); two admin accounts are two approvers, and one can review the other's
-request. Requests and reviews from before this keep no `person` and read as before: reviews an
-admin's session recorded as `operator` stay as they are and still count, and a request recorded
-as `operator` is kept from every admin account's review.
+account's, a person's own token's owner, a workload identity's maker, the person a value
+request's answer acts as), else the principal (a consumer, a sync); never a token standing in for
+a person. A person's session and their own tokens are one approver, so one admin can't meet
+`approvals: 2` alone, approve their own request with their own token, or approve twice (a second
+review replaces the first); two admin accounts are two approvers, and one can review the other's
+request. A token made without a person (the deployment's own token made it, or a token that one
+made) is its own approver: on a server without sign-in those tokens are how people are told
+apart, so counting them as one would make every approval a bypass there. Whoever holds
+`ROLL_ADMIN_TOKEN` could mint several to meet `approvals: N`, but they can apply with bypass
+anyway. The same goes for agents: a request a person's MCP connection or
+token proposes is theirs, so **another person approves it**; the one who connected the agent can't
+(an admin can apply it with bypass, audited). There's no self-approval setting. Requests and
+reviews from before this keep no `person`: a review is read as who its `by` is now (a person's
+token as its person), and stored so when the request is next reviewed, so one person's old token
+review and new session review count once; reviews an admin's session recorded as `operator` stay
+as they are and still count, and a request recorded as `operator` is kept from every admin
+account's review.
 
 A person's own token reaches only what its rules and their session's grant now both allow
 (`Within`): removing them from the project stops it there at once, and roll-access revokes their
@@ -6280,13 +6299,15 @@ and the operator always pass):
 - a key's host binding swaps placeholders while whoever bound it may still `admin` its folder, and
   a placeholder made for a person's consumer (`maker`) while they may still `reveal` there;
 - what an admin's session makes is the person's (`Caller::maker`, recorded through
-  `Secrets::maker_of`), though the audit log names it `operator`: it acts only while they're still
-  an admin or a member who may;
+  `Secrets::maker_of`, or `Caller::did` for a folder shared with another project, a one-time share,
+  a secret request and a gateway), though the audit log names it `operator`: it acts only while
+  they're still an admin or a member who may. Rows from before that are `operator`, which always
+  passes; health flags them (`operator_made`);
 - what a person **registers** through a token of theirs (a sink, a notify URL, a provider) is
   theirs (`Caller::made_by` stores `usr_…`): it outlives the token, at their rights now. A row from
   before that names the token stands for its person through roll-access (`Grants::owner`). What a
-  token **does** stays the token's: a folder it shared with another project, a one-time share and a
-  lease end with the token or its person, whichever comes first (`dead_exports` on every read,
+  token **does** stays the token's: a folder it shared with another project, a one-time share, a
+  secret request and a lease end with the token or its person, whichever comes first (`dead_exports` on every read,
   `member_changed`). Identities, gateways, backups and ACME bindings stay bound to the token that
   made them, as before members, so revoking a leaked token stops them;
 - a workload identity logs in only while its maker's session allows every action of its rule in

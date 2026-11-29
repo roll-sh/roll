@@ -2385,9 +2385,17 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     assert_eq!((s, r["approvals"].as_i64(), r["state"].as_str()), (StatusCode::OK, Some(1), Some("open")), "{r}");
     let (_, r) = as_root(Method::POST, "/requests".into(), Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "mine" }] }))).await;
     let mine = r["id"].as_str().unwrap().to_string();
-    let (s, r) = api.req(Method::POST, &format!("/environments/production/requests/{mine}/review"), Some(approve), Some(&own)).await;
+    let (s, r) = api.req(Method::POST, &format!("/environments/production/requests/{mine}/review"), Some(approve.clone()), Some(&own)).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{r}");
-    for id in [id, mine] {
+    // Nor does their session approve what a secret request their token made opens: it's theirs.
+    let (_, ask) = api.req(Method::POST, "/environments/production/value-requests?path=/", Some(json!({ "keys": ["ASKED"] })), Some(&own)).await;
+    let token = ask["token"].as_str().unwrap();
+    let public = api.call(Method::GET, &format!("/v1/secrets/value-requests/{token}"), None).await.1["public_key"].as_str().unwrap().to_string();
+    api.call(Method::POST, &format!("/v1/secrets/value-requests/{token}/answer"), Some(answer(ask["id"].as_str().unwrap(), &public, &[("ASKED", "fake-asked")]))).await;
+    let asked = api.ok(Method::GET, "/value-requests", None).await[0]["outcome"]["request"].as_str().unwrap().to_string();
+    let (s, r) = as_root(Method::POST, format!("/requests/{asked}/review"), Some(approve)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{r}");
+    for id in [id, mine, asked] {
         api.ok(Method::POST, &format!("/environments/production/requests/{id}/close"), None).await;
     }
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
@@ -7700,17 +7708,39 @@ async fn a_sync_made_from_an_admins_session_acts_as_them_and_stops_when_theyre_d
     api.set("staging", "A", "1").await;
     api.secrets.sweep().unwrap();
     assert_eq!(api.sync.pushes.lock().unwrap().len(), 1);
+    // So is a folder they share with another project, a secret request they make, and a share.
+    let as_root = |method: Method, rest: &str, body: Value| api.signed_in("root", true, method, &format!("/v1/secrets/projects/{}{rest}", api.project), Some(body));
+    let (_, other) = api.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "platform" }))).await;
+    let platform = other["id"].as_str().unwrap().to_string();
+    let (s, x) = as_root(Method::PUT, "/environments/staging/exports?path=/", json!([{ "project": platform }])).await;
+    assert_eq!((s, x[0]["created_by"].as_str()), (StatusCode::OK, Some("usr_root")), "{x}");
+    let theirs = format!("/v1/secrets/projects/{platform}/environments/staging");
+    api.ok(Method::PUT, &format!("{theirs}/imports?path=/"), Some(json!([{ "project": api.project, "environment": "staging", "path": "/" }]))).await;
+    let shared = || async { api.ok(Method::GET, &format!("{theirs}/values"), None).await["values"]["A"].clone() };
+    assert_eq!(shared().await, "1");
+    let (s, ask) = as_root(Method::POST, "/environments/staging/value-requests?path=/asked", json!({ "keys": ["ASKED"] })).await;
+    assert_eq!((s, ask["created_by"].as_str()), (StatusCode::CREATED, Some("usr_root")), "{ask}");
+    let (s, share) = as_root(Method::POST, "/shares", json!({ "ciphertext": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "note": "fake" })).await;
+    assert_eq!((s, share["created_by"].as_str()), (StatusCode::CREATED, Some("usr_root")), "{share}");
     *api.people.root_demoted.lock().unwrap() = true;
     api.set("staging", "A", "2").await;
     api.secrets.sweep().unwrap();
     assert_eq!(api.sync.pushes.lock().unwrap().len(), 1, "nothing pushed once they're no admin");
+    assert_eq!(shared().await, json!(null), "the other project stops reading their folder");
+    let token = ask["token"].as_str().unwrap();
+    let public = api.call(Method::GET, &format!("/v1/secrets/value-requests/{token}"), None).await.1["public_key"].as_str().unwrap().to_string();
+    let (s, e) = api.call(Method::POST, &format!("/v1/secrets/value-requests/{token}/answer"), Some(answer(ask["id"].as_str().unwrap(), &public, &[("ASKED", "fake-asked")]))).await;
+    assert_eq!(s, StatusCode::GONE, "their link writes nothing: {e}");
+    assert_eq!(api.values("staging", "/asked").await["values"]["ASKED"], json!(null));
+    assert_eq!(api.call(Method::GET, &format!("/v1/secrets/shares/{}", share["id"].as_str().unwrap()), None).await.0, StatusCode::NOT_FOUND, "their share ends unopened");
     // One made as the operator account (the deployment's token, or an admin's session before
     // makers were people) stays as it was, and health says so.
     let old = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "kind": "fake", "target": { "name": "y", "token_key": "PLATFORM_TOKEN" } }))).await;
     assert_eq!(old["created_by"], "operator");
+    let old_share = api.ok(Method::POST, "/shares", Some(json!({ "ciphertext": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "note": "fake" }))).await;
     let found = api.ok(Method::GET, "/health", None).await;
     let flagged: Vec<&str> = found.as_array().unwrap().iter().filter(|f| f["issue"] == "operator_made").map(|f| f["key"].as_str().unwrap()).collect();
-    assert_eq!(flagged, [old["id"].as_str().unwrap()], "{found}");
+    assert_eq!(flagged, [old["id"].as_str().unwrap(), old_share["id"].as_str().unwrap()], "{found}");
 }
 
 /// An answer as the request's page makes it: each value sealed to the request's public key.
