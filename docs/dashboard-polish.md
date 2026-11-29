@@ -255,6 +255,10 @@ secret request) now loads on the first seal: 402 → 386 KiB before content. Wha
 agents in the shell (`layer`, `agents-store`, `identity`, about 61 KiB) is what the header's counts
 and the sidebar's running agents render.
 
+Measured again 2026-11-29 after the error page, ⌘K's places and the error reports: 392 KiB of scripts
+before content (+6 KiB). Kept as is. The biggest part, the palette (about 4 KiB compressed), could
+load on the first ⌘K, but that's about 1% of first load against a wait on the first press.
+
 ## On a phone
 
 - **A project's canvas is one column of cards** below 640 px, in reading order (by row, then
@@ -380,9 +384,10 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Weight after today.** The error page, ⌘K's places and the error reports went into every
-   page's code. Measure first-load scripts and the slow-link time to content again against the
-   numbers under "Weight" (386 KiB, 4.2 s), and cut what grew if it did.
+1. **Weight, measured where the machine is quiet.** The slow-link time to content can't be read
+   on this server while its load average is about 60 (7.0 s, against 4.2 s measured quieter, with
+   only 6 KiB more script: the browser's own work is what slowed). Measure it again when the load
+   is down, or on the laptop.
 
 Looked at and fixed in a review of every page at 1440 px against Linear and Vercel (2026-11-29,
 contact sheets held and loaded): the header's crumb was lowercase on every product page ("redis",
