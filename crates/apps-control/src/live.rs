@@ -387,8 +387,8 @@ impl Served {
 }
 
 /// What an environment's public names let through, kept with its live state on the owner so a
-/// request reads no row for it.
-#[derive(Debug, Default)]
+/// request reads no row for it. No `Debug`: it holds the challenge cookies' key.
+#[derive(Default)]
 pub struct Gate {
     /// In maintenance, with this message (empty: roll's words).
     pub maintenance: Option<String>,

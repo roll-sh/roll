@@ -71,8 +71,9 @@ pub struct RateLimit {
     pub reset: Option<u64>,
 }
 
-/// Credentials for `git fetch` / `git push` over HTTPS as an installation.
-#[derive(Clone, Debug)]
+/// Credentials for `git fetch` / `git push` over HTTPS as an installation. Its `Debug` never
+/// shows the password (an installation token).
+#[derive(Clone)]
 pub struct GitCredentials {
     /// `https://github.com/<owner>/<repo>.git` (no credentials in it).
     pub url: String,
@@ -81,6 +82,17 @@ pub struct GitCredentials {
     pub password: String,
     /// Unix seconds; fetch fresh credentials after this.
     pub expires_at: u64,
+}
+
+impl std::fmt::Debug for GitCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitCredentials")
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for GitHub {
