@@ -2077,6 +2077,11 @@ fn probe_keys(s: &ScanPlan, stages: &[Arc<super::pipe::Stage>], ctx: &ExecCtx) -
     let mut entries: Option<crate::storage::Scan> = None;
     let mut start = Vec::new();
     let mut n = 0usize;
+    // (Where the last level alone holds a key's entries they are read there, `EntryWalk`: no
+    // merging scan sought from key to key.)
+    let mut walk = store.entry_walk(ts);
+    // (A walk's values for a key: the set takes them once the walk has read the range.)
+    let (mut vals, mut spans): (Vec<u8>, Vec<u32>) = (Vec::new(), Vec::new());
     for (i, &x) in ks.iter().enumerate() {
         if i == head && n * ks.len() > cap * head {
             return Ok(None);
@@ -2088,6 +2093,35 @@ fn probe_keys(s: &ScanPlan, stages: &[Arc<super::pipe::Stage>], ctx: &ExecCtx) -
         start.extend_from_slice(&prefix);
         encode_index_value(&mut start, &value(x), c0.desc, c0.nulls_first, None);
         let end = prefix_end(&start);
+        vals.clear();
+        spans.clear();
+        if walk.range(&start, &end, &mut |k| {
+            vals.extend_from_slice(k);
+            spans.push(vals.len() as u32);
+            true
+        })? {
+            let mut at = 0;
+            for &to in &spans {
+                let k = &vals[at..to as usize];
+                at = to as usize;
+                let kept = match &mut set {
+                    Some(s) => s.push(k),
+                    None => KeySet::new(k).is_some_and(|mut s| {
+                        let ok = s.push(k);
+                        set = Some(s);
+                        ok
+                    }),
+                };
+                if !kept {
+                    return Ok(None);
+                }
+                n += 1;
+                if n > cap {
+                    return Ok(None);
+                }
+            }
+            continue;
+        }
         if !entries.as_mut().is_some_and(|e| e.reseek(&start, &end, ts)) {
             entries = Some(store.scan(&start, &end, ts));
         }
