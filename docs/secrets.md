@@ -3771,6 +3771,25 @@ roll completions bash|zsh|fish|powershell
   `yaml` and `kubernetes` are files a program parses, which start nothing. The values route's own
   `format=shell` and `format=dotenv` still answer every value (a caller other than `roll` picks
   what to set).
+- Quoting. Every `.env` roll writes (`format=dotenv`, the dashboard's `.env` download, `export`,
+  `edit` and `mount`) quotes a value with one function, `roll_secrets_ref::dotenv_value`, so a
+  shell sourcing the file (`set -a; . ./.env`) gets the value back and runs nothing in it:
+  - a plain value (letters, digits and `-_./:@+,=%`) as it is;
+  - otherwise in single quotes, line breaks included, unless it holds a `'`, a carriage return or
+    `\\`, or ends with `\`;
+  - otherwise in double quotes, with `\`, `"`, `$` and `` ` `` escaped by a backslash (a POSIX
+    shell's rules inside double quotes), line breaks as they are and a carriage return as `\r`.
+
+  `format=shell` is `export KEY='…'` with `'` written `'\''`. Single quotes are literal in sh,
+  Node's `--env-file`, dotenv (npm), python-dotenv, direnv's `dotenv` and Compose's `env_file`, so
+  those readers load the same values, with one exception: python-dotenv expands `${NAME}` in every
+  quoting (`interpolate=False` turns that off). The double-quoted form is read exactly by sh,
+  direnv, python-dotenv and roll's own import; Node and dotenv (npm) keep the backslashes, and
+  Compose keeps the one before `` ` ``. A carriage return is read as `\r` by sh and Node. direnv
+  refuses a value ending with `\`. `docker` (`--env-file`) has no quoting at all: lines are taken
+  as written, and a value with a line break is refused. `roll secrets import` and the dashboard's
+  paste read both quotes, over several lines. The cases are
+  `crates/roll-secrets/src/dotenv-cases.json`, read by the server's and the dashboard's tests.
 - `roll run --watch [--interval 5]` keeps the command as a child and restarts it (SIGTERM, then
   SIGKILL after 10 s) when the environment changes. It polls `…/digest`, a hash of the folder's
   effective keys, versions, fingerprints and links, and of what their references reach (in this

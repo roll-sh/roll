@@ -491,9 +491,9 @@ export const TEMPLATES: AutomationTemplate[] = [
   {
     id: "preview-note-to-jira",
     title: "Preview notes as Jira issues",
-    description: "A note left on a change's preview becomes an issue in a Jira project (Marker.io's notes to Jira), with the page and element it's about. Set your site, project and a `jira` secret (base64 of email:API token).",
+    description: "A note left on a change's preview becomes an issue in a Jira project (Marker.io's notes to Jira), with the page and element it's about, and roll keeps which issue it is. Set your site, project and a `jira` secret (base64 of email:API token).",
     trigger: "code",
-    steps: ["webhook"],
+    steps: ["webhook", "jira.track"],
     build: (ctx) => {
       const p = ctx.projects.find((x) => x.repo) ?? ctx.projects[0];
       return spec(
@@ -516,6 +516,9 @@ export const TEMPLATES: AutomationTemplate[] = [
             },
             ok_statuses: [201],
           }),
+          // What Jira answered ({id, key, self}), kept with the note: "Resolve preview notes when
+          // Jira says done" matches Jira's deliveries against it.
+          step("keep", "jira.track", { issue: "{{ steps.issue.body }}" }),
         ],
         // A note only (its body says it), not a reply to one or another review.
         {
@@ -529,6 +532,15 @@ export const TEMPLATES: AutomationTemplate[] = [
         },
       );
     },
+  },
+  {
+    id: "preview-note-jira-done",
+    title: "Resolve preview notes when Jira says done",
+    description: "When the Jira issue made from a preview note reaches a done status, roll resolves the note (Marker.io's two-way sync). In Jira, add a webhook for issue updates (Settings, System, WebHooks) to this automation's webhook URL, with this automation's secret as the webhook's secret.",
+    trigger: "webhook",
+    steps: ["jira.note_done"],
+    // It reads Jira's delivery as Jira signed it: nothing to set, and a run by hand resolves nothing.
+    build: () => spec("Jira says a note's issue is done", "Resolves a preview note when the Jira issue made from it is done.", { type: "webhook" }, [step("done", "jira.note_done", {})]),
   },
   {
     id: "preview-note-to-asana",

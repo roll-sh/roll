@@ -172,6 +172,17 @@ asks for them.
     the route tree rather than the code that didn't arrive.
   - Off `/dashboard` (a repo, a share, sign-in), the error page sits under the public header and
     above its footer, as those pages' 404 does.
+  - Errors reach someone (chosen 2026-11-29; the watchdog: a reversible choice, so pick and
+    write it down). The error page and the agents popup's failure note send one report per
+    error to the dashboard's own server (`POST /dashboard/client-errors`, `lib/client-errors.ts`),
+    which writes one JSON line (`"event":"dashboard_client_error"`: kind, page, error name,
+    message, the first stack lines, whether it was a replaced build) on stderr. On the fleet that
+    is the `NodeLogs` group, stream `dashboard/…`, beside the server's own logs. Chosen over a rolld
+    route: no new permission row, no store, no other thread, and the dashboard is what broke.
+    The endpoint is open, so it takes same-origin requests only, 4 KiB at most, a fixed set of
+    fields each cut to size, query strings dropped wherever they appear (a token in a URL never
+    reaches a log), and 10 reports a minute per address with 300 for everyone. Nothing about who
+    was signed in is sent.
   - A dashboard path that leads nowhere says "Nothing rolls here" in the frame too, with Home.
     Public pages keep their 404.
   - The deploy case: TanStack Router already reloads once when a route's code is missing, but its
@@ -319,6 +330,28 @@ Fixed (2026-11-29):
   as busy. What's left are 150 ms colour and opacity fades on hover, which don't move anything.
   Canvas engines and motion's springs aren't CSS animations; they read `useReducedMotion`.
 
+- Text contrast, chosen 2026-11-29 (the watchdog: a reversible choice, so pick and write it
+  down). Nearly every axe failure left was `--subtle`, 2.6 to 3.5:1 against AA's 4.5:1, on the
+  agents ladder (Linear's values) and on the public pages' root tokens alike. The choice: pass AA
+  everywhere, and lift `--muted` with it so the two levels stay a step apart, rather than keep
+  Linear's values (they fail) or raise subtle only for small text (two greys for one meaning).
+
+  | tokens | `--muted` | `--subtle` |
+  | --- | --- | --- |
+  | agents, dark | `#8a8f98` → `#989da6` (5.3 → 6.3:1) | `#62666d` → `#81858c` (3.0 → 4.65:1) |
+  | agents, light | `#63666d` → `#55585f` (5.1 → 6.3:1) | `#8f9299` → `#696c73` (2.8 → 4.66:1) |
+  | root, dark | `#8f8f8f` → `#959595` (5.8 → 6.3:1) | `#5c5c5c` → `#7e7e7e` (2.8 → 4.65:1) |
+  | root, light | `#6b6b6b` → `#5a5a5a` (4.9 → 6.3:1) | `#9a9a9a` → `#6e6e6e` (2.6 → 4.64:1) |
+
+  In light mode the accent, ok and danger colours were too light to read as text on white
+  (`#4c8dff` 3.2:1, `#3ddc84` 1.6:1, `#ff3b30` 3.1:1). Light mode takes the same hues a step
+  darker: `#2065df` (4.66:1, and 5.27:1 under white text), `#167b43` (4.71:1), `#d61c11`
+  (4.61:1). Dark mode keeps `#4c8dff`, which passes there.
+
+  Ratios are the worst case over the surfaces each sits on. To go back, restore the left-hand
+  values in globals.css (four lines a mode) and docs/code/agents-design.md's "Text levels"; the
+  review page has before and after.
+
 Left, in the agents canvas's own design: a view's options button inside the views tab list, and
 draggable cards (`role="button"`) holding buttons of their own. Both work by keyboard; fixing them
 means a different structure, not a label.
@@ -327,15 +360,12 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Your call: `--subtle` text contrast.** Nearly every remaining axe failure is one token:
-   `--subtle` is #62666d in dark (3.0 to 3.45:1 on the ladder's surfaces) and #8f9299 in light
-   (2.8 to 3.1:1). WCAG AA asks 4.5:1 for text this size. The nearest passing values,
-   #7e8289 in dark and #6b6e75 in light, land next to `--muted` (#8a8f98 and #63666d), so the
-   ladder would lose a step. These are Linear's values, written in docs/code/agents-design.md, so
-   this is the user's decision. Options: keep them (Linear does); raise `--subtle` and accept a
-   three-step text ladder (`--fg`, `--muted`, `--faint`); or raise it only for text under 14 px.
-2. **Errors that reach someone.** The page's Copy is the only report today. A client error log
-   needs a rolld route and an access catalogue row, so it needs another thread.
+1. **An alarm on the error reports.** A CloudWatch metric filter on `dashboard_client_error` in
+   `NodeLogs`, with an alarm when a deploy makes them spike, so a broken page pages someone
+   instead of waiting to be read. deploy/cloud is the deploy thread's: ask it, with the line's
+   shape.
+2. **⌘K jumps to things.** The palette asks roll; Linear's and Vercel's also go straight to a
+   project, a resource or a page by name. Check what ours finds before building anything.
 
 Looked at and left: where a deploy's reload lands. After G C on a tab whose build was replaced,
 the URL is already the destination when the chunk fails (the router commits it first), so the

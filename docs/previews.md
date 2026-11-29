@@ -2057,6 +2057,12 @@ land on the change.
   to GitHub Issues), made the repo's work item at once (GitHub's `issues` webhook finds it), by
   roll's own number, as the team's words (an issue roll's App opened is never someone outside
   the team's, whatever GitHub says of its bot);
+  where the owner has Linear connected and a Linear team's issues are set to the repo (the Linear
+  card's team → repo setting), a team member's note opens an issue in that team instead, as the
+  owner's connection, and that issue is the note's work item (`source: "linear#<Linear's issue
+  id>"`; roll code keeps the issue by Linear's id, `note_issues`): a team that names its Linear
+  team for a repo tracks its work there, mirrored to GitHub or not. Asked again, the same issue
+  (its id is made from the note's words);
   elsewhere, and always for a guest's note (its words are never published to GitHub, and stay
   marked as outside the team's), a work item in the change's repo,
   titled by the note's first line, its body the note with its page, element and link, labelled
@@ -2073,12 +2079,17 @@ land on the change.
   trackers): once its work item is done or closed in roll (a change that fixes it landing, or a
   writer closing it), or its GitHub issue is closed by someone GitHub says can push (the `issues`
   webhook's `closed`, its sender's collaborator permission admin, maintain or write: an
-  `OWNER`, `MEMBER` or `COLLABORATOR`), roll resolves the note, says "Resolved by roll: work item
-  #N closed." (or "GitHub issue #N") as the note's reply on the change, by roll itself, never a
+  `OWNER`, `MEMBER` or `COLLABORATOR`), or its Linear issue is completed or cancelled in the
+  owner's workspace (Linear's `Issue` webhook, checked as every Linear delivery is: its
+  `Linear-Signature` and the one-minute window; the delivery's own write finishes the work
+  item), roll resolves the note, says "Resolved by roll: work item
+  #N closed." (or "GitHub issue #N", "Linear issue ENG-12") as the note's reply on the change, by roll itself, never a
   person, and the pull request's comment and the sheet stop listing it. Only the item made from
   the note counts, matched by the number previews keeps for it (never by text), and only an issue
-  roll's App opened; a close GitHub can't vouch for (a triager, someone without access) leaves
-  the note open, and no one's words resolve one. Roll code keeps who closed it with the issue's
+  roll's App opened, or one roll made in Linear for the note (matched by Linear's own id for it:
+  another issue with the note's title or identifier moves nothing); a close GitHub can't vouch for (a triager, someone without access) leaves
+  the note open, and no one's words resolve one: a close only counts when the platform says the
+  issue reached a done state. Roll code keeps who closed it with the issue's
   close (`issue-closed:` marks: a later edit keeps it); previews reads that state when roll code
   says the item finished (`Engine::tend_fixed_notes`: a `work` event of an item done or closed
   names it, and the next pass, on the node that heard it, reads only the notes of the items
@@ -2088,9 +2099,27 @@ land on the change.
   batched call for their items (`Source::works_closed`, roll code's `Code::works_closed_by_team`:
   three queries for each 200 items), and a pass with no such event and no sweep due reads
   nothing. A reopen leaves the
-  note resolved. `a_notes_issue_closed_by_the_team_resolves_it`, `a_note_becomes_a_work_item_once`.
-  Jira and Asana are one-way: their notes don't come back resolved yet (`## Next`: through an
-  automation trigger).
+  note resolved (in Linear too: the work item goes back to open, the note stays as it is).
+  `a_notes_issue_closed_by_the_team_resolves_it`, `a_notes_linear_issue_completed_resolves_it_once`,
+  `a_note_becomes_a_work_item_once`.
+- Jira, both ways, through automations (docs/code/automations.md, "Jira"; roll holds no Jira
+  connection). The gallery's "Preview notes as Jira issues" makes the issue and keeps which one
+  it is: its `jira.track` step takes what Jira answered the create with and keeps the issue's
+  own id and its site with the note, and the note gets the reply "Sent to Jira as PROJ-7". The
+  gallery's "Resolve preview notes when Jira says done" is an automation with a webhook: the
+  team's Jira admin adds a webhook for issue updates to its URL, with the automation's secret as
+  the webhook's. Jira Cloud signs each delivery with that secret (`X-Hub-Signature`, checked
+  before anything is read) and names it (`X-Atlassian-Webhook-Identifier`, recorded before the
+  202, so a retry runs nothing twice). The automation's `jira.note_done` step reads the delivery
+  as Jira sent it: when the issue is one kept for a note and its status is in Jira's done
+  category, roll resolves the note as roll, once, saying "Resolved by roll: Jira issue PROJ-7
+  done." (`Engine::tend_tracked_notes`: on the node the delivery reached at its next pass, else
+  the leader's sweep, three minutes at most). Only an issue kept for a note counts, by Jira's id
+  and site; a status named "Done" in another category, a delivery with a bad signature, and a
+  run of that automation made by hand (someone's words, not Jira's) resolve nothing. A reopen in
+  Jira leaves the note resolved. `a_notes_jira_issue_done_resolves_it`.
+  Asana is one-way: its webhooks need a handshake roll doesn't answer, and Jira Data Center's
+  aren't signed.
 - A note is resolved from the page too (Vercel Comments): its Resolve opens roll
   (`?fb_resolve=<review id>`), where the sheet shows the note and anyone on the project resolves
   it (`POST …/notes/{review}/resolve`, kept by previews: roll code's comment reviews aren't
@@ -2476,7 +2505,9 @@ type Settings = {
   note left on a change's preview (the `review` trigger, a body that's a note's, not a reply's;
   never one someone outside the team wrote, a share link's guest or a stranger's review on a
   public mirror, nor a dismissal)
-  to the team's tracker with automations' `webhook` step: public addresses only, no redirects,
+  to the team's tracker with automations' `webhook` step (Jira's then keeps the issue with
+  `jira.track`, and "Resolve preview notes when Jira says done" brings its close back: "Feedback
+  on the preview page"; Linear takes notes natively, as a note's work item): public addresses only, no redirects,
   the answer read up to 1 MiB, and the credential an automation secret (`{{ secrets.jira }}`,
   base64 of email:API token; `{{ secrets.asana }}`, a personal access token), never in the
   spec. The owner sets their site or project; the issue's summary and description are the note
@@ -3476,7 +3507,10 @@ about five queries for each unresolved note (#1393, #1279's).
    keeps traces), tied to their visit by a random id in the preview's own cookie, never to the
    person ("Feedback on the preview page").
 3. **The toolbar's Review outlining issues on the page.**
-4. **Two-way note sync with Linear and Jira.**
+4. **Two-way note sync with Linear and Jira**: in review (#1408). A note's work item is a Linear
+   issue where a Linear team's issues are set to the repo, and Linear's signed webhook completing
+   or cancelling it resolves the note; Jira's template keeps the issue it made (`jira.track`) and
+   Jira Cloud's signed webhook resolves the note through `jira.note_done`. Asana stays one-way.
 5. **Session replay on a note.**
 6. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.

@@ -202,7 +202,11 @@ const DEMOS: Record<NonNullable<Product["visual"]>, { title: string; lede: strin
   zero: { title: "Scale to zero", lede: "Send it a request, then leave it alone for a few seconds, and watch what it bills against a server that never sleeps.", render: () => <ScaleSim /> },
   stream: { title: "A topic, live", lede: "Choose how many producers to run and watch the consumers keep up. The steps under it point at each part.", render: () => <StreamFlow /> },
   queue: { title: "The merge queue", lede: "Push a change and follow it through its batch's checks onto main, or out of the queue.", render: () => <MergeQueue /> },
-  agents: { title: "Threads, machines, one question", lede: "Drag the threads around, read any of them, and answer the one that's waiting.", render: () => <AgentsCanvas /> },
+  agents: {
+    title: "Machines, threads, one question",
+    lede: "Each machine with its threads under it. Drag them around, and answer the one that's waiting.",
+    render: () => <AgentsCanvas className="bg-bg py-12 sm:py-16" />,
+  },
 };
 
 /** The product's demo, on a band of its own. */

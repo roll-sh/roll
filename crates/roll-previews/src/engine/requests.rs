@@ -134,9 +134,10 @@ impl Engine {
         Ok(crate::notes::NoteWork { number, url: at })
     }
 
-    /// Notes whose work item (or its GitHub issue) someone who speaks for the team closed,
-    /// resolved by roll and said on the change once (Marker.io's and Jam's two-way sync): only
-    /// from that state, never from anyone's words; a reopen leaves the note resolved.
+    /// Notes whose work item (or its GitHub or Linear issue) someone who speaks for the team
+    /// closed, resolved by roll and said on the change once (Marker.io's and Jam's two-way sync):
+    /// only from that state, never from anyone's words; a reopen leaves the note resolved. A
+    /// note sent to Jira by its automation has no work item: [`Engine::tend_tracked_notes`].
     ///
     /// Only the notes of the work items roll code's `work` events named are read, on the node
     /// that heard them (the repo's owner; the write that resolves a note decides who says so).
@@ -156,6 +157,9 @@ impl Engine {
             }
             due
         };
+        if sweep || changed.tracked {
+            self.tend_tracked_notes().await;
+        }
         if !sweep && changed.numbers.is_empty() {
             return;
         }
@@ -192,6 +196,50 @@ impl Engine {
             let said = code_control::review::preview_note::reply_body(&note, &format!("Resolved by roll: {closed} closed."));
             if let Err(e) = self.source.say(&change, &said).await {
                 tracing::warn!(preview = %preview, error = %e, "previews: saying a note was resolved by its fix");
+            }
+        }
+    }
+
+    /// Notes whose own issue in the team's tracker (Jira's, kept by its id when the note was
+    /// sent there) the tracker said is done: resolved by roll and said on the change once, like
+    /// a work item's close. Read on the leader's sweep, and at once on the node the tracker's
+    /// delivery reached; each is told back so it isn't read again.
+    async fn tend_tracked_notes(&self) {
+        let closed = match self.source.tracked_closed().await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "previews: reading the notes' tracker issues");
+                return;
+            }
+        };
+        for t in closed {
+            let preview = match self.store.row_by_change(&t.change) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(change = %t.change, error = %e, "previews: finding a tracked note's preview");
+                    continue;
+                }
+            };
+            // Once: only the write that resolves it says so. A change with no preview left has
+            // no note to resolve.
+            if let Some(preview) = preview {
+                match self.store.resolve_note(&preview.id, &t.note, crate::notes::ROLL) {
+                    Ok(true) => {
+                        let _ = self.store.log(&preview.id, &format!("roll resolved a note: {} done", t.what));
+                        let said = code_control::review::preview_note::reply_body(&t.note, &format!("Resolved by roll: {} done.", t.what));
+                        if let Err(e) = self.source.say(&t.change, &said).await {
+                            tracing::warn!(preview = %preview.id, error = %e, "previews: saying a note was resolved by its tracker");
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(preview = %preview.id, error = %e, "previews: resolving a tracked note");
+                        continue;
+                    }
+                }
+            }
+            if let Err(e) = self.source.tracked_told(&t.id).await {
+                tracing::warn!(error = %e, "previews: telling roll code a tracked note is resolved");
             }
         }
     }
