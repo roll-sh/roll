@@ -1217,6 +1217,11 @@ mod tests {
             assert!(Settings::default().patched(&json!({ "env": { "A": like } })).is_err(), "{like}");
             assert!(Settings::default().patched(&json!({ "replay_login": { "path": "/login", "body": { "password": like } } })).is_err(), "{like}");
         }
+        // A sign-in's body is answered with its own values masked (a `$NAME` and a reference
+        // stay), and a patch that leaves it out keeps it as it was written.
+        let login = Settings::default().patched(&json!({ "replay_login": { "path": "/login", "body": { "user": "$QA_USER", "password": "pw", "otp": "roll://staging/OTP" } } })).unwrap();
+        assert_eq!(serde_json::to_value(&login).unwrap()["replay_login"]["body"], json!({ "user": "$QA_USER", "password": "***", "otp": "roll://staging/OTP" }));
+        assert_eq!(login.patched(&json!({ "enabled": true })).unwrap().replay_login, login.replay_login);
         // Per-branch variables: checked like `env`, and replaced whole (a removed one goes).
         assert!(Settings::default().patched(&json!({ "env_for": { "feat/*": { "ROLL_X": "1" } } })).is_err());
         let two = Settings::default().patched(&json!({ "env_for": { "feat/*": { "A": "1", "B": "2" } } })).unwrap();

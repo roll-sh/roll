@@ -4783,11 +4783,10 @@ mod tests {
         // Read back as written, through the key.
         assert_eq!(store.vars(&a.id).unwrap()["STRIPE_KEY"], "sk_test_51Hx9");
         assert_eq!(store.settings("prj_1").unwrap().env["TOKEN"], "tok_rules_77");
-        // The sign-in's body opens for a replay, and is never answered as written.
+        // The sign-in's body opens for a replay.
         let login = store.settings("prj_1").unwrap().replay_login.unwrap();
         let sent: serde_json::Value = serde_json::from_slice(&login.body_with(|_| Some("qa".into()), |_| None).unwrap().0).unwrap();
         assert_eq!(sent, serde_json::json!({ "user": "qa", "password": "pw_login_88" }));
-        assert_eq!(serde_json::to_value(&login).unwrap()["body"], serde_json::json!({ "user": "$QA_USER", "password": "***" }));
         assert_eq!(store.resources(&a.id).unwrap()[0].kept.as_deref(), Some("sasl_secret_42"));
         // And what a product hands out from now on.
         store.set_resource(&a.id, Kind::Stream, "st_1", |r| r.kept = Some("sasl_secret_43".into())).unwrap();
