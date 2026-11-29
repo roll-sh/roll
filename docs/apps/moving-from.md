@@ -153,6 +153,31 @@ has no `ROLL_GIT_COMMIT`. See ["Secrets and environments"](README.md#secrets-and
 | the `heroku-postgresql` add-on | a roll Postgres database, linked from every service |
 | the `heroku-redis` and `rediscloud` add-ons | a roll Redis database, linked from every service |
 
+For example, `roll apps import` reads this `Procfile`:
+
+```
+web: gunicorn app:app
+worker: celery -A app worker
+release: python manage.py migrate
+```
+
+and prints:
+
+```toml
+[apps.web]
+root = "."
+start = "gunicorn app:app"
+type = "web"
+
+[apps.web.run]
+pre_deploy = "python manage.py migrate"
+
+[apps.worker]
+root = "."
+start = "celery -A app worker"
+type = "worker"
+```
+
 Not carried over, and said in a note: any other add-on (set its variables yourself),
 `scripts.postdeploy`, and `buildpacks`. roll detects the build. For system packages from an
 `Aptfile`, set `packages` in `roll.toml` `[app]`. See ["Builds"](README.md#builds).
