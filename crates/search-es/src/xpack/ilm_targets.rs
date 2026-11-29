@@ -750,6 +750,11 @@ mod tests {
         ok(&c, "GET", "/restored-ss-000001/_searchable_snapshots/stats", "").await;
         assert_eq!(at(&ok(&c, "GET", "/ss/_count", "").await, &["count"]).as_i64(), Some(1));
         assert_eq!(history(&c, "ss-000001").await.last().map(String::as_str), Some("cold/searchable_snapshot/complete"));
+        // What the mount sets, a client's restore or mount can't.
+        let private = r#""index_settings":{"index.store.snapshot.repository_name":"x"}"#;
+        assert_eq!(call(&c, "POST", &format!("/_snapshot/repo/{snapshot}/_restore"), &format!("{{{private}}}")).await.0, 400);
+        let snapped = indices[0].as_str().unwrap_or_default();
+        assert_eq!(call(&c, "POST", &format!("/_snapshot/repo/{snapshot}/_mount"), &format!(r#"{{"index":"{snapped}","renamed_index":"x",{private}}}"#)).await.0, 400);
         settle(&c, now + DAY + 60_000).await;
         assert!(!c.state().metadata.indices.contains_key("restored-ss-000001"));
         assert_eq!(call(&c, "GET", &format!("/_snapshot/repo/{snapshot}"), "").await.0, 404, "the delete phase deletes the snapshot");

@@ -1859,6 +1859,17 @@ pub async fn clone(ctx: &Ctx<'_>) -> EsResult<Reply> {
 }
 
 /// `POST _snapshot/{repository}/{snapshot}/_restore`.
+tokio::task_local! {
+    /// Set around a searchable snapshot mount's own restore ([`as_mount`]).
+    static MOUNTING: ();
+}
+
+/// Runs `f` as a mount's own restore: there, and only there, a restore takes Elasticsearch's
+/// private settings (the mount's `index.store.snapshot.*`). Nothing a client sends sets it.
+pub async fn as_mount<F: Future>(f: F) -> F::Output {
+    MOUNTING.scope((), f).await
+}
+
 pub async fn restore(ctx: &Ctx<'_>) -> EsResult<Reply> {
     ctx.validate_timeouts()?;
     let repo = ctx.path_param("repository").unwrap_or_default().to_string();
@@ -1891,10 +1902,11 @@ pub async fn restore(ctx: &Ctx<'_>) -> EsResult<Reply> {
             return Err(EsError::new(500, "snapshot_restore_exception", format!("[{repo}:{snap}] cannot modify setting [{k}] on restore")));
         }
     }
-    // As at creation: no request sets one of roll's private settings, or takes one away.
-    // Elasticsearch's own (a mount's `index.store.snapshot.*`) come through here as before.
+    // As at creation: no client sets a private setting, or takes one away. A mount's own restore
+    // sets Elasticsearch's (`index.store.snapshot.*`), never roll's.
+    let mounting = MOUNTING.try_with(|_| ()).is_ok();
     let mut named = Settings::default();
-    for k in index_settings.keys().chain(ignore_settings.iter()).filter(|k| k.starts_with("index.roll.")) {
+    for k in index_settings.keys().chain(ignore_settings.iter()).filter(|k| !mounting || k.starts_with("index.roll.")) {
         named.set(k.clone(), "");
     }
     crate::meta::index_settings::reject_private(ctx.state().metadata.dialect, &named)?;

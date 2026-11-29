@@ -78,6 +78,13 @@ pub async fn mount(ctx: &Ctx<'_>) -> EsResult<Reply> {
         Some(Value::Obj(m)) => m.clone(),
         _ => Map::new(),
     };
+    // The client's own settings are a client's: no private one (the mount sets its own below).
+    let mut named = crate::meta::settings::Settings::default();
+    let ignored = body.get("ignore_index_settings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    for k in settings.keys().map(String::as_str).chain(ignored) {
+        named.set(if k.starts_with("index.") { k.to_string() } else { format!("index.{k}") }, "");
+    }
+    crate::meta::index_settings::reject_private(ctx.state().metadata.dialect, &named)?;
     let mut set = |k: &str, v: &str| {
         settings.insert(k.to_string(), Value::from(v));
     };
@@ -117,7 +124,7 @@ pub async fn mount(ctx: &Ctx<'_>) -> EsResult<Reply> {
         m.insert("ignore_index_settings".into(), ignore.clone());
     }
     let uri = format!("/_snapshot/{}/{}/_restore?wait_for_completion={wait}", enc(&repo), enc(&snap));
-    let r = internal::call(ctx.cluster, "POST", &uri, Some(&restore)).await?;
+    let r = crate::api::snapshots::as_mount(internal::call(ctx.cluster, "POST", &uri, Some(&restore))).await?;
     Reply::ok(r)
 }
 
