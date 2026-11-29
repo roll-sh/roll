@@ -8,6 +8,7 @@ import { Segmented } from "../agents/ui/toggle-group";
 import { KIND_ICON } from "../workspace/kind";
 import { useSecrets } from "./secrets-page";
 import { ErrorNote, field, sized, ghost, primary, useLoad } from "./ui";
+import { Connecting } from "@/components/ui";
 
 /** Link kinds that aren't canvas resources: roll secrets' own registries. */
 const OWN_KINDS: Record<string, { icon: LucideIcon; label: string }> = {
@@ -218,7 +219,7 @@ function Form({ env, path, taken, onWrite, onClose }: { env: Environment; path: 
   };
 
   if (targets.error) return <ErrorNote error={targets.error} />;
-  if (!targets.data) return <p className="shimmer py-6 text-center text-[12px]">Loading the project's resources…</p>;
+  if (!targets.data) return <div className="py-3"><Connecting shape="lines" rows={3} label="Loading the project's resources…" /></div>;
   if (!targets.data.length)
     return (
       <div className="py-6 text-center text-[12.5px] text-muted">

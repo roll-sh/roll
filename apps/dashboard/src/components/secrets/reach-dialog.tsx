@@ -4,6 +4,7 @@ import { canRotate, type CutOff, type Environment, type Holder, type Link, type 
 import { Dialog } from "../agents/ui/dialog";
 import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, dangerButton, ErrorNote, errorText, field, ghost, label, until, useLoad } from "./ui";
+import { Connecting } from "@/components/ui";
 
 type Step = { kind: "reach" } | { kind: "confirm" } | { kind: "done"; result: CutOff };
 
@@ -37,7 +38,7 @@ function Body({ env, path, keyName, link, step, setStep, setBusy, onClose }: { e
   const reach = useLoad(() => api.reach(env.slug, path, keyName), [api, env.slug, path, keyName]);
   const r = reach.data;
   if (reach.error) return <ErrorNote error={reach.error} />;
-  if (!r) return <p className="text-[12px] text-subtle">Looking…</p>;
+  if (!r) return <Connecting shape="lines" rows={3} label="Looking at what can reach it…" />;
   if (step.kind === "confirm") return <Confirm env={env} path={path} keyName={keyName} r={r} setBusy={setBusy} onBack={() => setStep({ kind: "reach" })} onDone={(result) => (setStep({ kind: "done", result }), reach.reload())} />;
   if (step.kind === "done") return <Done env={env} path={path} keyName={keyName} link={link} result={step.result} onClose={onClose} />;
   const flows = [

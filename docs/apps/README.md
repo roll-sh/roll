@@ -2544,7 +2544,8 @@ warning if git doesn't ignore it. Config vars are never printed and never in rol
 answer is read up to 4 MiB with a 30 s timeout and no redirects, and its body is never quoted in
 an error: a 401, 403 or 404 says what to check (the token, the token's scope or the account's
 access, the app's name). `ROLL_HEROKU_API` points the CLI at another API for roll's own tests,
-and only takes plain http on a loopback address, so it can't send a token off the machine.
+and only takes plain http on a loopback address, never through a proxy (`HTTP_PROXY`), so it
+can't send a token off the machine.
 `roll-cli/tests/apps.rs::a_running_heroku_app_is_imported_through_its_api` runs the CLI against a
 fake API. Only Heroku is read this way: for Render, `render.yaml` is the way in.
 
@@ -2570,6 +2571,10 @@ To run the other processes:
   knows prints roll.toml with an `[apps.<process>]` per process. `web` is a web service, every
   other process is a worker with its command as `start`, and `release:` is the web service's
   `run.pre_deploy` (with no `web:` it's a note: no service runs it). `roll up --all` makes them.
+  Nothing is left out without a word: two processes whose names come to one name here
+  (`worker_1` and `worker-1`) are refused until one is renamed, a line that isn't
+  `name: command` is noted by its number, and a Procfile with only `release:` is noted as a web
+  service with no start command.
   Beside another platform's file, that file is the import and `roll apps import Procfile` reads
   this one; `--from procfile` reads a Procfile of another name. A Procfile's lines are read by
   one parser for a build and an import (`apps_build::procfile_lines`). The API's import and the
@@ -2975,13 +2980,14 @@ the rest of a public repository's checks is unauthenticated and rate-limited per
 repo or a Git URL, its root and branch, its type, port, start command and size, and a private
 repository's `git_username` and sensitive `git_token`, never read back; importable by id), `roll_app_variable` (sensitive, `sealed` replaces it, never read back) and `roll_app_domain`
 (its `target` to point a CNAME at; importable as `svc_…/<env>/<host>`), `roll_app_environment`
-(another environment: its branch, wait for CI, variables copied from another when it's made;
-`svc_…/<name>`), `roll_app_link` (a resource's connection variables; the prefix changes in place
+(another environment: its branch, wait for CI, variables copied from another when it's made, its
+visitors' password and access token as write-only attributes; `svc_…/<name>`), `roll_app_link` (a resource's connection variables; the prefix changes in place
 and keeps the credential; `svc_…/<kind>/<ref>`), `roll_app_notification` (a webhook, Slack,
 Discord or email target and its filters; the URL is never read back, a webhook's secret is kept from
 when it's made; `prj_…/<id>`), `roll_app_log_drain` (below), and the data source
 `roll_app_service` (by id, or by name in a project: its URLs). `TestAppsAsCode` drives Terraform
-against a fake API: create, change in place, import, destroy.
+against a fake API: create, change in place, import, destroy, with what's write-only checked to
+be in no resource's state.
 
 A whole service fits in one file. `roll_app_service` takes every other run and build setting as
 JSON, under the API's own names (`Run` and `Build` in http-api.md), the way `roll apps set --set
@@ -3005,17 +3011,30 @@ A cron service's `schedule` is an attribute too (`type = "cron"`, `schedule = "0
 a key of `run` beside its `timezone` and `retries`. The JSON is compared by meaning, so key order
 and spacing plan nothing, and only the keys the file names are read back: one of those changed
 elsewhere is put back at the next apply, and roll's defaults for the rest never show as a change.
-A key taken out of the file goes back to its default (the PATCH's `null`).
+A key taken out of the file goes back to its default (the PATCH's `null`). The API leaves three
+run settings out of its answers at defaults that aren't "off" (`public`, `restart`,
+`rollout.overlap`): the provider knows those, so naming one at its default plans nothing.
 
 `roll_app_environment` takes the rest of an environment's PUT the same way, as `settings`
 (`rate_limit`, `firewall`, `allow_ips`, `checks`, its own `run` sizes…), and may name
 `production` for the one the service came with. Settings are sent when the file changes and not
 read back: the API answers some of them in another shape than it takes them, so reading them
-would show changes nobody made. `roll_app_log_drain` is a project's log drain (a URL with its
-format and headers, or a roll storage bucket, or a roll search cluster; its sources and filters
-change in place; `prj_…/<id>`): its URL and headers are sealed by roll and never answered, so
-they're write-only in Terraform, and a change made to them elsewhere isn't detected. The
-provider's README has each resource's rules.
+would show changes nobody made. `wait_for_ci` is sent only when the file sets it, so taking
+production over doesn't turn it off.
+
+Credentials stay out of the plan and the state (write-only attributes, Terraform 1.11+, each
+with a `…_version` to bump when it changes). `settings` refuses `access.password` and
+`access.token`: they're `access_password_wo` and `access_token_wo`, put into the PUT's `access`
+beside whatever `settings` says of it (the API takes `access` whole, so they go with every PUT).
+`roll_app_log_drain` is a project's log drain (a URL with its format and headers, or a roll
+storage bucket, or a roll search cluster; its sources and filters change in place;
+`prj_…/<id>`). roll seals its URL and headers and never answers them, so a change made to them
+elsewhere isn't detected: `headers_wo` is write-only and replaces the drain's headers when
+`headers_wo_version` changes, a URL with a login or a token in it goes in `url_wo`, and `url`
+(kept in the state, sensitive) refuses a login. Its signing secret is the one credential the
+state keeps: roll gives it once, when the drain is made, and the receiver needs it. An imported
+drain's URL is taken as the file states it, unless its host isn't the one roll answers, which
+plans a new drain. The provider's README has each resource's rules.
 
 ## An image built on your machine
 

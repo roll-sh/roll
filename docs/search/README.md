@@ -1891,7 +1891,9 @@ deterministic (#396).
      stream's backing index, rollover), on opening closed indices, and on restore, resize and
      downsample targets, so an `otel` key can't add data streams past it.
    - OTLP over gRPC. Traces landed in #1236 (spans into `traces-*.otel-*`, their events as log
-     lines); metrics are in review (#1265: data points into `metrics-*.otel-*`).
+     lines); metrics are in review (#1265: data points grouped into `metrics-*.otel-*` time series
+     documents as Elasticsearch 9.5.5's own `/_otlp/v1/metrics` writes them, checked
+     against a fixture captured from it).
    - `_plugins/_alerting` on OpenSearch-flavor clusters.
    - Visualizations.
 19. **Vector search's footprint** (docs/benchmarks/search.md, "Vector search": 1M × 384 against

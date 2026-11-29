@@ -3,7 +3,7 @@ import { ChevronLeft, ChevronRight, KeyRound, RefreshCw, X } from "lucide-react"
 import { useCallback, useEffect, useState } from "react";
 import { isCqlError, nosqlApi, type CqlRows, type NosqlDb, type SchemaTable } from "@/lib/nosql-api";
 import { selectAll } from "@/lib/nosql-cql";
-import { btn, CopyButton, EmptyPanel, input, Panel, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, EmptyPanel, input, Panel, useCopy } from "../ui";
 import type { SchemaState } from "./database";
 
 const PAGE_SIZES = [25, 50, 100, 500];
@@ -166,9 +166,7 @@ export function DataBrowser({
         {error ? (
           <p className="px-5 py-4 font-mono text-[12px] text-danger">{error}</p>
         ) : !rows ? (
-          <p className="px-5 py-6 text-[13px] text-subtle">
-            <span className="shimmer">Reading rows…</span>
-          </p>
+          <div className="px-5 py-6 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Reading rows…" /></div>
         ) : rows.rows.length === 0 ? (
           <p className="px-5 py-6 text-[13px] text-muted">No rows.</p>
         ) : (
