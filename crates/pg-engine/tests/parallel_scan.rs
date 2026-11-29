@@ -1226,13 +1226,20 @@ fn bitmap_quals_on_entries_inner() {
         if own_deletes {
             s.query("BEGIN; DELETE FROM big4 WHERE v = 20 OR d = date '2021-01-10'; UPDATE big4 SET v = 150 WHERE id % 13 = 0 AND v > 900").unwrap();
         }
-        let passed = pg_engine::exec::parscan::KEYED_PASSED.load(std::sync::atomic::Ordering::Relaxed);
+        // (Rows passed over by key: read and dropped, or not read at all, the source gone on to
+        // the next wanted key: `KEYED_SKIPS` counts those goes, each a row or more.)
+        let passes = || {
+            use pg_engine::exec::parscan::{KEYED_PASSED, KEYED_SKIPS};
+            (KEYED_PASSED.load(std::sync::atomic::Ordering::Relaxed), KEYED_SKIPS.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        let passed = passes();
         let (a, b) = (run(&mut s, true), run(&mut s, false));
         for ((q, a), b) in queries.iter().zip(&a).zip(&b) {
             assert_eq!(a, b, "{q}");
         }
         assert!(a[0][0].contains("Int8("), "{:?}", a[0]);
-        assert!(pg_engine::exec::parscan::KEYED_PASSED.load(std::sync::atomic::Ordering::Relaxed) > passed + 100_000, "the dense bitmaps passed rows over by key");
+        let now = passes();
+        assert!(now.0 > passed.0 + 100_000 || now.1 > passed.1 + 100, "the dense bitmaps passed rows over by key: {passed:?} -> {now:?}");
     }
     s.query("ROLLBACK").unwrap();
 }

@@ -596,6 +596,9 @@ pub struct KeySet {
     prefix: u64,
     len: usize,
     words: Vec<u128>,
+    /// How far a scan's seeks to these keys went (`WantKeys::learn`; 0: none made yet): the
+    /// chunks of a parallel scan each start from what the ones before found.
+    reach: std::sync::atomic::AtomicU32,
 }
 
 impl KeySet {
@@ -624,7 +627,7 @@ impl KeySet {
 
     /// An empty set for keys of `first`'s form (None: a key too long for a word).
     pub fn new(first: &[u8]) -> Option<KeySet> {
-        (first.len() > 8 && first.len() <= 24).then(|| KeySet { prefix: u64::from_ne_bytes(first[..8].try_into().unwrap()), len: first.len(), words: Vec::new() })
+        (first.len() > 8 && first.len() <= 24).then(|| KeySet { prefix: u64::from_ne_bytes(first[..8].try_into().unwrap()), len: first.len(), words: Vec::new(), reach: std::sync::atomic::AtomicU32::new(0) })
     }
 
     /// `key` added (false: not of the set's form, or past `MAX`: the set can't be used).
@@ -737,6 +740,61 @@ impl KeySet {
 
 /// Rows `KeyedFill` passed over by their keys (tests distinguish this path).
 pub static KEYED_PASSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Times a `KeyedFill`'s source went on to the next wanted key past the row it was at, the rows
+/// between not read (`FillRows::fill_keyed`): each passes a row or more that `KEYED_PASSED`
+/// doesn't count.
+pub static KEYED_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A `KeySet` as the keys a `KeyedFill` wants of its source (`FillRows::fill_keyed`). `a`: the
+/// first of the set's words not below the last key asked from (the source asks in ascending
+/// order).
+struct Want<'a> {
+    set: &'a KeySet,
+    a: usize,
+    skips: u64,
+}
+
+impl crate::storage::batch::WantKeys for Want<'_> {
+    fn next(&mut self, from: &[u8], out: &mut Vec<u8>) -> Option<bool> {
+        let s = self.set;
+        let w = KeySet::word(s.prefix, s.len, from)?;
+        let ws = &s.words[..];
+        let mut a = self.a.min(ws.len());
+        if a > 0 && ws[a - 1] >= w {
+            a = ws.partition_point(|x| *x < w);
+        } else {
+            let mut steps = 0;
+            while a < ws.len() && ws[a] < w {
+                a += 1;
+                steps += 1;
+                if steps == 8 {
+                    a += ws[a..].partition_point(|x| *x < w);
+                    break;
+                }
+            }
+        }
+        self.a = a;
+        let Some(&x) = ws.get(a) else { return Some(false) };
+        self.skips += (x != w) as u64;
+        // (The key of word `x`: the prefix, then the word's first `len - 8` bytes, `word`'s
+        // inverse.)
+        out.clear();
+        out.extend_from_slice(&s.prefix.to_ne_bytes());
+        out.extend_from_slice(&x.to_be_bytes()[..s.len - 8]);
+        Some(true)
+    }
+
+    fn reach(&self) -> Option<u32> {
+        match self.set.reach.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            r => Some(r),
+        }
+    }
+
+    fn learn(&mut self, reach16: u32) {
+        self.set.reach.store(reach16.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// A chunk's rows whose keys are in a `KeySet`, in the chunk's order: a dense bitmap heap
 /// scan's, read as a sequential scan, whose rows the bitmap doesn't select are passed over
@@ -746,6 +804,8 @@ pub struct KeyedFill<F> {
     set: Arc<KeySet>,
     /// The first of the set's words not below the last key read (None: no key read yet).
     at: Option<usize>,
+    /// `Want::a`, from one fill of `batch` to the next.
+    want_at: usize,
     batch: RowBatch,
     done: bool,
     /// `batch`'s rows of column blocks left unmade (storage format 5: `fill_lazy`).
@@ -754,7 +814,7 @@ pub struct KeyedFill<F> {
 
 impl<F> KeyedFill<F> {
     pub fn new(inner: F, set: Arc<KeySet>) -> Self {
-        KeyedFill { inner, set, at: None, batch: RowBatch::default(), done: false, lz: LazyRows::default() }
+        KeyedFill { inner, set, at: None, want_at: 0, batch: RowBatch::default(), done: false, lz: LazyRows::default() }
     }
 }
 
@@ -765,7 +825,7 @@ impl<F: FillRows> KeyedFill<F> {
     #[cold]
     #[inline(never)]
     fn fill_keyed_lazy(&mut self, b: &mut RowBatch, lazy: &mut LazyRows, max: usize) -> Result<()> {
-        let KeyedFill { inner, set, at, batch, done, lz } = self;
+        let KeyedFill { inner, set, at, batch, done, lz, .. } = self;
         let set = &**set;
         let target = b.len() + max;
         let mut passed = 0u64;
@@ -861,7 +921,7 @@ impl<F: FillRows> FillRows for KeyedFill<F> {
     }
 
     fn fill(&mut self, b: &mut RowBatch, max: usize) -> Result<()> {
-        let KeyedFill { inner, set, at, batch, done, .. } = self;
+        let KeyedFill { inner, set, at, want_at, batch, done, .. } = self;
         let set = &**set;
         let target = b.len() + max;
         let mut passed = 0u64;
@@ -871,7 +931,12 @@ impl<F: FillRows> FillRows for KeyedFill<F> {
                     break;
                 }
                 batch.clear();
-                inner.fill(batch, FILL)?;
+                // (The source passes what it can of the rows the set doesn't name without
+                // reading them; the loop below passes the rest.)
+                let mut want = Want { set, a: *want_at, skips: 0 };
+                inner.fill_keyed(batch, FILL, &mut want)?;
+                *want_at = want.a;
+                KEYED_SKIPS.fetch_add(want.skips, std::sync::atomic::Ordering::Relaxed);
                 if batch.is_empty() {
                     *done = true;
                     break;
