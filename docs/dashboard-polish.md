@@ -240,14 +240,17 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Keyboard navigation** (Linear's "G then H"): today the dashboard has ⌘K and nothing else
-   between pages.
-   - `G` then a letter goes to Home, Code, MCP and access, or the open project's Canvas, Secrets,
-     Previews, Logs and Metrics.
-   - `?` lists the keys.
-   - Never while typing in a field, and never over the agents, which have their own keys.
-2. **Light mode for what this round added:** the unreachable line, `LoadFailed`, the skeleton
-   shapes. Look at them on a light contact sheet and adjust tokens where they're too faint.
+1. **The project canvas on a phone:** cards sit at their desktop positions, half off the screen at
+   390 px. Fit the cards to the width on a phone (the canvas's own Fit, as the agents canvas
+   does), or list them in one column there.
+2. **The secrets page's tabs on a phone:** the environment and view tabs run off the right edge
+   with no sign there are more. Show the overflow, as the project tabs do with one select.
+
+Looked at and fixed at phone width (390 px, every page, dark): MCP and access → New token opened
+scrolled to its Name field, its `autoFocus` hid the heading and "What it may do" (at 1280 px too).
+It now focuses with `preventScroll`. The queues overview's hero broke one word a line beside the
+globe, which a `hidden` class couldn't hide (the mark's inline `display: block` won). It's now
+wrapped, with phone-sized type.
 
 
 Looked at and left: the agents surface's first load. "Connecting…" under the thinking mark is
