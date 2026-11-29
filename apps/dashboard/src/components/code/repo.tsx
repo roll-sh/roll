@@ -659,9 +659,7 @@ function QueueSettings({ repo, tick }: { repo: Repo; tick: number }) {
             ))}
           </dl>
         ) : (
-          <p className="text-[12px] text-subtle">
-            <span className="shimmer">Reading roll.toml…</span>
-          </p>
+          <Connecting shape="lines" rows={2} label="Reading roll.toml…" />
         )}
       </div>
     </Panel>

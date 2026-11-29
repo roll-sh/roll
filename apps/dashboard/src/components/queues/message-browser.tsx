@@ -2,7 +2,7 @@ import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, RefreshCw, Skull } f
 import { useCallback, useEffect, useState } from "react";
 import { type BrowsedMessage, errorMessage, exchangeLabel, formatBytes, qapi } from "@/lib/queues-api";
 import { useMarkState } from "../mark-state";
-import { Badge, btn, CopyButton, Empty, ErrorNote, ICON, iconBtn, Pending, Segmented } from "./ui";
+import { Badge, btn, CopyButton, Empty, EmptyLoading, ErrorNote, ICON, iconBtn, Segmented } from "./ui";
 
 const PAGE = 25;
 
@@ -134,7 +134,7 @@ export function MessageBrowser({ vhost, queue, total }: { vhost: string; queue: 
         </div>
       )}
       {messages === null ? (
-        <Empty>{loading ? <Pending>Peeking at messages…</Pending> : "—"}</Empty>
+        loading ? <EmptyLoading label="Peeking at messages…" /> : <Empty>—</Empty>
       ) : messages.length === 0 ? (
         <Empty>No messages{offset > 0 ? " at this offset" : " in this queue"}.</Empty>
       ) : (

@@ -1392,7 +1392,7 @@ impl Secrets {
         let mut placeholders = vec![];
         if !to_issue.is_empty() {
             let env_id = self.db.read(|c| envs::by_slug(c, project, slug))?.id;
-            let how = crate::placeholders::Issue { consumer: &who, issued_by: &caller.principal, resource: None, untrusted: caller.grants.untrusted(), minutes: ph.as_ref().and_then(|a| a.minutes), maker: ph.as_ref().and_then(|a| a.maker) };
+            let how = crate::placeholders::Issue { consumer: &who, issued_by: caller.did(), resource: None, untrusted: caller.grants.untrusted(), minutes: ph.as_ref().and_then(|a| a.minutes), maker: ph.as_ref().and_then(|a| a.maker) };
             for (token, p) in self.issue_placeholders(project, &env_id, &path, &to_issue, &how)? {
                 values.insert(p.key.clone(), token);
                 placeholders.push(p);
@@ -2473,7 +2473,7 @@ impl<'a> Resolver<'a> {
         }
         let now = self.s.db.now_ms()?;
         let consumer = self.consumer.clone();
-        let by = self.caller.principal.clone();
+        let by = self.caller.did().to_string();
         let project = self.project.to_string();
         let ids: Vec<String> = issued.iter().map(|i| i.4.clone()).collect();
         crate::metrics::Counters::add(&self.s.counters.dynamic_issued, ids.len() as u64);
