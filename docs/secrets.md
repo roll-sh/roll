@@ -3648,7 +3648,7 @@ roll secrets scan    --pre-receive [--budget 4s] [--fail-open] [--breakglass-unr
 roll secrets breakglass [off | LOGIN[@token:ID]… | token:ID… | *]  # who may push past the hook with `git push -o breakglass` (default: no one; a login is bound to the hook's token)
 roll secrets render  config.tpl [--out config.yml [--watch --exec CMD]]   # ${KEY} filled in
 roll secrets export  [--format dotenv|json|shell|yaml|docker|kubernetes] [--name N --namespace NS] [--allow NAME]…
-roll secrets mount   .env [--format dotenv|json]               # a named pipe each read of which gets the current values ("A local .env")
+roll secrets mount   .env [--format dotenv|json] [--allow NAME] # a named pipe each read of which gets the current values ("A local .env")
 roll secrets envs    ls | add NAME [--base ENV --ephemeral] | rename OLD NEW | rm NAME [--yes] | recover NAME | order A B C
 roll secrets history [KEY]   roll secrets rollback --to SEQ | --at TIME
 roll secrets diff    --from development --to staging | --file .env   # two environments, or a local copy
@@ -3836,6 +3836,10 @@ npx prisma migrate dev                            # in another: reads .env as us
   so each reader has a pipe of its own: one that reads slowly still gets exactly one copy, never the
   next read's appended to it. Nothing is written anywhere else: no temporary file, no value in a log, an error or
   a command line.
+- **Names that steer this machine's programs** (`NODE_OPTIONS`, `LD_PRELOAD`, `PATH`… the list
+  `roll run` uses) are left out of the dotenv format and named once on stderr: direnv's `dotenv`
+  and Node's `--env-file` load this file into an environment. `--allow NAME` serves one anyway.
+  `--format json` is served whole, since a program parses it.
 - **Several readers.** The mount always has a writer waiting on the pipe at the path, so a reader's
   open never waits, and each reader is served on its own. Readers that open while others are being
   served (two apps `turbo dev` or `concurrently` starts in one directory, Next.js's workers) each
