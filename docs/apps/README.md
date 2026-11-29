@@ -2459,8 +2459,9 @@ from the file stays until removed by hand. The file is checked before anything i
 or `redis`. `roll apps import [file] [--write]` turns another platform's file into these entries
 locally, knowing each by its name (a Compose file, render.yaml, fly.toml, railway.json or
 railway.toml, Heroku's app.json with the Procfile beside it, or a Procfile alone; `--from` when
-the name doesn't say; `--from heroku --app NAME` reads a running Heroku app and `--from render
---service NAME` running Render services, "From another
+the name doesn't say; `--from heroku --app NAME` reads a running Heroku app, `--from render
+--service NAME` running Render services and `--from railway --project NAME` a running Railway
+project, "From another
 platform"; `import-compose` is the same command), with the converters the API's import uses. A Compose file goes in like this
 (Railway's Compose import): image and build services become `[apps]` (the container's port,
 its environment as variables), Postgres and Redis containers become roll databases linked from
@@ -2613,6 +2614,84 @@ tests, and only takes plain http on a loopback address (reached without a proxy)
 send a key off the machine.
 `roll-cli/tests/apps.rs::running_render_services_are_imported_through_its_api` runs the CLI
 against a fake API that pages as Render's does.
+
+**A running Railway project**: `roll apps import --from railway --project NAME_OR_ID [--environment NAME] [--write] [--vars-out FILE [--force]]`
+reads one environment of a project (`production` when none is named) through Railway's public
+GraphQL API (`https://backboard.railway.com/graphql/v2`), from the CLI only
+(`roll-cli/src/railway.rs`, on the shared client's `post`: the same bounds, and no answer quoted).
+The token comes from the environment only, and each kind goes in the header Railway takes it in:
+`RAILWAY_TOKEN`, a project token, as `Project-Access-Token`; else `RAILWAY_API_TOKEN`, an
+account's or a workspace's, as `Authorization: Bearer` (a project token first, as Railway's own
+CLI does). Without one the command names both and where each is made. A project token says
+which project and environment it's for (`projectToken`), so `--project` must name that project
+and `--environment`, when given, that environment. With an account's token a project is found by
+its id (a UUID) or by its name among `projects` and the `projects(workspaceId:)` of each of
+`me.workspaces` (a workspace's token can't ask `me`, and lists its own); a name two projects
+have is refused with each one's id and workspace. Every list is a Relay connection followed by
+`pageInfo` (`hasNextPage`, `endCursor`), 100 nodes a page, up to 2,000. The queries name only
+fields of Railway's published schema (`environment.serviceInstances`, `environment.volumeInstances`,
+`variables(unrendered: true)`); a GraphQL error is told by its kind (not authorized, not found,
+rate limit, a query Railway no longer takes), never by its message.
+`apps_build::imports::railway_project_to_toml` builds what the `railway.json` importer builds, for
+every service, and is given the variables' names and the names their references read, never a
+value:
+
+- Railway has one kind of service. One with a cron schedule is a `cron` service; one with a
+  domain, a health check, or a reference from another service's variable is a web service
+  (`run.public = false` without a domain); any other is a worker, and a note says how to make it
+  a private web service;
+- `root` is the root directory, or `image` the source image; `start` the start command;
+  `build.dockerfile` a Dockerfile path that isn't the root's `Dockerfile`; `run.pre_deploy` the
+  pre-deploy command (a list joined with `&&`); `run.health_path` and `run.health_timeout_s` a
+  web service's health check; `port` its domain's target port; `run.drain_s` a draining time
+  other than 30 s; `run.restart` (and `restart_tries`) a worker's restart policy;
+- the replicas are `run.min_instances` (and `max_instances` past 3), unless the service sleeps
+  when idle or has a volume;
+- a volume is `run.volume` with its mount path and its size in GB rounded up (500 at most), and a
+  note that it's new and empty: the data doesn't move. One instance writes a volume, so no count
+  is set, as for a Render disk;
+- a database is a service whose image is a database's own (`imports::railway_database`: an exact
+  list, so `postgrest` or an exporter isn't one). A Postgres or Redis service that a variable
+  reads is a roll database with its name, linked from each service that reads it; one nothing
+  reads, and a MySQL or MongoDB service, is a note. A database service's own variables are never
+  asked for;
+- each custom domain is a note with its `roll domains add <host> -s <service>`; a `railway.app`
+  domain is a note that the name doesn't move;
+- the build command, watch paths, a config file in the repository, the region and services of
+  more than one repository are notes.
+
+The variables are read unrendered, so a reference (`${{ Postgres.DATABASE_URL }}`) is seen as
+it's written. A shared variable a service references is filled in with its value (three rounds,
+for a shared variable that reads another), and a note names it and the services that share it.
+Each other reference is resolved by name (`RailwayRef`: its namespace only when it's a service
+or database of the environment, its variable only when it's a variable's name, so nothing else
+of a value reaches the mapping):
+
+- a variable that is one reference to the variable a link sets under the same name
+  (`DATABASE_URL=${{ Postgres.DATABASE_URL }}`) is left out: the link sets it;
+- a reference roll has a counterpart for is written as roll's and the variable is kept
+  (`RailwayImported::rewrites`): a database's variable under another name is `${{ DATABASE_URL }}`
+  (or `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `REDIS_URL`), which reads the
+  link's variable; another service's variable or `PORT` keeps its shape with the service's name
+  here, and its `RAILWAY_PRIVATE_DOMAIN` is `ROLL_PRIVATE_HOST`; one of Railway's own with a
+  `ROLL_*` of the same meaning (`imports::RAILWAY_OWN`) is that;
+- a reference roll has nothing for leaves the variable out with a note that says what to set: a
+  database's public URL, a Redis service's parts, a public domain (a hostname where
+  `ROLL_PUBLIC_URL` is a URL), a MySQL or MongoDB service, a service the environment doesn't
+  have, a service that links two databases of a kind (their variables take a prefix), and
+  anything that isn't `name` or `service.name`;
+- a value with no reference that holds a database service's private host
+  (`<name>.railway.internal`) is left out, and the service is linked;
+- `PORT` and Railway's own (`RAILWAY_*`) are notes with each one's `ROLL_*`.
+
+They're written only by `--vars-out FILE`, by the writer Render's import uses
+(`apps.rs::imported_services`): a new 0600 file per service, refused if it exists unless
+`--force`, written last. A sealed variable's value isn't answered by Railway's API, and a note
+says so. `ROLL_RAILWAY_API` points the CLI at another API for roll's own tests, and only takes
+plain http on a loopback address. Nothing here was run against Railway itself: the queries were
+written from Railway's published schema, and
+`roll-cli/tests/apps.rs::a_running_railway_project_is_imported_through_its_api` runs the CLI
+against a fake API that pages as Relay does.
 
 ## A Procfile's other processes
 

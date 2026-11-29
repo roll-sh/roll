@@ -249,7 +249,7 @@ pub fn railway_project_to_toml(r: &RailwayLive<'_>) -> Result<RailwayImport, Pro
     }
     let mut known = Names { dbs: BTreeMap::new(), unmoved: BTreeMap::new(), services: BTreeMap::new() };
     for (s, name) in r.services.iter().zip(&names) {
-        known.services.insert(s.instance["serviceName"].as_str().unwrap_or(""), name);
+        known.services.insert(s.instance["serviceName"].as_str().unwrap_or(""), name.as_str());
     }
     // The databases a service's variables read, by their Railway name: roll's own.
     for d in r.databases {
@@ -449,7 +449,7 @@ pub fn railway_project_to_toml(r: &RailwayLive<'_>) -> Result<RailwayImport, Pro
             for ns in var.connects.into_iter().chain(var.refs.iter().filter_map(|f| f.namespace)) {
                 if let Some((db, kind)) = known.dbs.get(ns) {
                     link(t, db);
-                    linked.insert(db, kind);
+                    linked.insert(db.as_str(), *kind);
                 }
             }
         }
@@ -459,7 +459,6 @@ pub fn railway_project_to_toml(r: &RailwayLive<'_>) -> Result<RailwayImport, Pro
             if !env_name(k) {
                 unreadable += 1;
                 left_out.insert(k.to_string());
-            } else if left_out.contains(k) {
             } else if let Some(note) = railway_own(k) {
                 notes.push(format!("{name}: {note}"));
                 left_out.insert(k.to_string());
