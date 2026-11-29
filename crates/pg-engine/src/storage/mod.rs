@@ -5093,7 +5093,7 @@ impl Scan {
                 let mut l = batch::LazyRows::default();
                 let r = self.fill_batch_in::<true>(batch, max, put_back, Some(&mut l));
                 if !l.is_empty() {
-                    l.make_cols(batch, 0, &|_| true, self.read_mask.as_deref());
+                    l.make_cols_with(batch, 0, |_| true, self.read_mask.as_deref());
                 }
                 r
             }
@@ -5165,6 +5165,11 @@ impl Scan {
                 continue;
             }
             let ulen = k.len().saturating_sub(8);
+            // (Storage format 5: a reader that wants the rows of some keys alone, `LazyRows::
+            // want`. A column block's rows from the head on are passed by its key column.)
+            if C && lazy.as_deref().is_some_and(batch::LazyRows::wants) && self.pass_keys(i, batch, target, lazy.as_deref_mut().expect("lazy rows")) {
+                continue;
+            }
             // (Two sources or more with a head: their blocks may interleave.)
             if self.rdels.is_empty() && self.merge.rank.len() > 1 && self.zip_ok && self.zip(resolve, batch, target - batch.len()) {
                 continue;
@@ -5228,6 +5233,66 @@ impl Scan {
             }
         }
         Ok(())
+    }
+
+    /// With source `i`'s head the scan's next row (`position`) and a reader that wants the rows
+    /// of some keys alone (`lazy`'s `want`): where the head's block is a column block every one
+    /// of whose rows from the head on the scan would hand out next (`Block::wanted_rows`: one
+    /// version a key, none newer than the scan's; the block whole below the scan's end and
+    /// below every other source's head, no range deletion), those of them the reader wants go
+    /// into `batch` unmade, found by the key column, and the cursor past the block: the rows
+    /// between are never walked, only counted (`LazyRows::pass`). False, nothing done: not such
+    /// a block (its rows go the runs' way, all of them: the reader tells them apart), or more
+    /// wanted rows than the batch has room for.
+    #[cold]
+    #[inline(never)]
+    fn pass_keys(&mut self, i: usize, batch: &mut batch::RowBatch, target: usize, lazy: &mut batch::LazyRows) -> bool {
+        if !self.rdels.is_empty() {
+            return false;
+        }
+        let m = &mut self.merge;
+        let bound = m.bounded.then_some(m.bound.as_slice());
+        let Cursor::Level { block: Some(b), pos, end, whole, .. } = &mut m.sources[i] else { return false };
+        if !(*whole || end.is_empty()) {
+            return false;
+        }
+        let Some(last) = b.last_key().filter(|k| k.len() >= 8) else { return false };
+        // (Another source's head at or before the block's last key: its entries come between
+        // the block's rows, or are other versions of them.)
+        if bound.is_some_and(|x| user_key(x) <= user_key(last)) {
+            return false;
+        }
+        let from = pos.index();
+        let mut rows = std::mem::take(&mut lazy.found);
+        rows.clear();
+        let ok = match lazy.want_mut() {
+            Some(w) => b.wanted_rows(from, self.ts, w, target - batch.len(), &mut rows),
+            None => false,
+        };
+        if ok {
+            if !rows.is_empty() {
+                let buf = lazy.buf_of(batch, b);
+                for &r in &rows {
+                    // (The row after the last one taken: a step, not a restart's walk.)
+                    match r as usize - pos.index() {
+                        0 => {}
+                        1 => b.step(pos),
+                        _ => b.at_col(r as usize, pos),
+                    }
+                    b.push_col(pos, user_key(pos.key()), buf, batch, lazy);
+                }
+            }
+            lazy.pass((b.len() - from - rows.len()) as u64);
+            // (As after a run to the block's end: its last key decided, so another version of
+            // it at the next block's head is passed.)
+            let d = self.decided.get_or_insert_with(Vec::new);
+            d.clear();
+            d.extend_from_slice(user_key(last));
+            self.decided_ts = key_ts(last);
+            b.at_col(b.len(), pos);
+        }
+        lazy.found = rows;
+        ok
     }
 
     /// The entries of the sources ranked after `i` from their heads on, read without moving the
@@ -7953,6 +8018,120 @@ mod tests {
         assert_ne!(after[0], before[0]);
         assert_eq!(after[1..], before[1..], "{before:?} -> {after:?}");
         check_at(&s, &model, s.visible_ts(), "compacted");
+    }
+
+    /// A scan whose reader wants the rows of some keys alone (`LazyRows::want`, storage format
+    /// 5) passes over a column block's other rows by its key column (`Scan::pass_keys`): every
+    /// wanted row the scan sees comes out, as a plain scan reads it, in order and once; no row
+    /// the scan doesn't see does; the rows out and the rows passed over are the rows a plain
+    /// scan reads. With the table's column blocks alone, with newer versions and deletions in
+    /// the memtable and in an L0 file over them, at a snapshot before those, and with several
+    /// versions of a key kept in the blocks (a pinned snapshot: those blocks go the runs' way).
+    #[test]
+    fn column_blocks_pass_rows_by_wanted_keys() {
+        use crate::types::Value;
+        struct Keys(u64, Vec<u128>);
+        impl batch::KeyWords for Keys {
+            fn form(&self) -> (u64, usize) {
+                (self.0, 16)
+            }
+            fn words(&self) -> &[u128] {
+                &self.1
+            }
+        }
+        let key = |i: u32| {
+            let mut k = vec![0, 0, 0, 9, 0, 0, 0, 0];
+            k.extend_from_slice(&(i as u64 * 3).to_be_bytes());
+            k
+        };
+        let row = |i: u32, g: u32| {
+            let vals = vec![Value::Int4(i as i32), Value::Text(format!("row {i} {g}").into()), Value::Int8(i as i64 * 7 + g as i64)];
+            let mut b = vec![row::ROW_HEADER];
+            sst::put_varint(&mut b, 100 + g as u64);
+            b.extend(row::encode_row(&vals));
+            Bytes::from(b)
+        };
+        let n = 6000u32;
+        let dir = tempfile::tempdir().unwrap();
+        let o = StoreOptions { memtable_bytes: 256 << 10, sync: false, background: false, target_file_bytes: 1 << 20, colblocks: true, ..Default::default() };
+        let s = Store::open(dir.path(), o).unwrap();
+        for c in (0..n).collect::<Vec<_>>().chunks(500) {
+            s.commit(c.iter().map(|&i| (key(i), Some(row(i, 0)))).collect(), |_| Ok(())).unwrap();
+        }
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        let prefix = u64::from_ne_bytes(key(0)[..8].try_into().unwrap());
+        // (Keys the table has, keys between its rows' and past them, none, and every one.)
+        let sets: Vec<(&str, Vec<u64>)> = vec![
+            ("sparse", (0..n as u64).filter(|i| i % 97 == 5).map(|i| i * 3).collect()),
+            ("one in three", (0..n as u64).filter(|i| i % 3 == 0).map(|i| i * 3).collect()),
+            ("absent among", (0..n as u64 * 3 + 50).filter(|x| x % 41 == 1).collect()),
+            ("none", Vec::new()),
+            ("all", (0..n as u64).map(|i| i * 3).collect()),
+            ("the ends", vec![0, 3, (n as u64 - 1) * 3, n as u64 * 3]),
+        ];
+        // The rows a plain scan reads at `ts`, by key.
+        let plain = |ts: u64| -> Vec<(Vec<u8>, Bytes)> { s.scan(&key(0), &key(n), ts).map(|e| e.unwrap()).collect() };
+        let mut passed_some = false;
+        let mut check = |what: &str, ts: u64| {
+            let all = plain(ts);
+            for (name, want) in &sets {
+                let keys = Arc::new(Keys(prefix, want.iter().map(|&x| (x as u128) << 64).collect()));
+                let mut sc = s.scan(&key(0), &key(n), ts);
+                let (mut b, mut lazy) = (batch::RowBatch::default(), batch::LazyRows::default());
+                lazy.want(keys);
+                let (mut got, mut passed): (Vec<(Vec<u8>, Vec<u8>)>, u64) = (Vec::new(), 0);
+                loop {
+                    b.clear();
+                    lazy.clear();
+                    sc.fill_batch_lazy(&mut b, 300, None, &mut lazy).unwrap();
+                    passed += lazy.take_passed();
+                    if b.is_empty() {
+                        break;
+                    }
+                    lazy.make_all(&mut b);
+                    for i in 0..b.len() {
+                        let (k, v) = b.get(i);
+                        got.push((k.to_vec(), v.to_vec()));
+                    }
+                }
+                let at = |k: &[u8]| all.binary_search_by(|(x, _)| x.as_slice().cmp(k)).ok();
+                assert!(got.windows(2).all(|w| w[0].0 < w[1].0), "{what}, {name}: rows in order, each once");
+                for (k, v) in &got {
+                    let i = at(k).unwrap_or_else(|| panic!("{what}, {name}: a row the scan doesn't see: {k:?}"));
+                    assert_eq!(v.as_slice(), &all[i].1[..], "{what}, {name}: {k:?}");
+                }
+                for &x in want {
+                    let mut k = key(0)[..8].to_vec();
+                    k.extend_from_slice(&x.to_be_bytes());
+                    assert_eq!(at(&k).is_some(), got.binary_search_by(|(g, _)| g.as_slice().cmp(&k)).is_ok(), "{what}, {name}: wanted key {x}");
+                }
+                assert_eq!(got.len() as u64 + passed, all.len() as u64, "{what}, {name}: rows out and rows passed over");
+                passed_some |= passed > 0;
+                if what == "column blocks alone" && *name == "sparse" {
+                    assert_eq!(got.len(), want.len(), "only the wanted rows come out of column blocks");
+                }
+            }
+        };
+        let t0 = s.visible_ts();
+        check("column blocks alone", t0);
+        // Newer versions and deletions over the blocks, in the memtable then in an L0 file.
+        let pin = s.pin(t0);
+        s.commit((0..n).filter(|i| i % 7 == 3).map(|i| (key(i), Some(row(i, 1)))).collect(), |_| Ok(())).unwrap();
+        s.commit((0..n).filter(|i| i % 11 == 5).map(|i| (key(i), None)).collect(), |_| Ok(())).unwrap();
+        check("a memtable over them", s.visible_ts());
+        check("a memtable over them, the snapshot before", t0);
+        s.flush_memtables().unwrap();
+        check("an L0 file over them", s.visible_ts());
+        check("an L0 file over them, the snapshot before", t0);
+        // Compacted with the old snapshot held: both versions of a row in the blocks.
+        s.compact().unwrap();
+        check("several versions in the blocks", s.visible_ts());
+        check("several versions in the blocks, the snapshot before", t0);
+        drop(pin);
+        s.compact().unwrap();
+        check("compacted again", s.visible_ts());
+        assert!(passed_some, "rows were passed over by key columns");
     }
 
     /// A store made with column blocks (format 5) reads every row as a store without them

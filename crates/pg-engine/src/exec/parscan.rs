@@ -596,6 +596,10 @@ pub struct KeySet {
     prefix: u64,
     len: usize,
     words: Vec<u128>,
+    /// Rows of other keys a scan of column blocks passed over for its readers (storage format
+    /// 5, `Scan::pass_keys`): read by the scan all the same, counted at its end
+    /// (`ParScan::trailing`).
+    passed: std::sync::atomic::AtomicU64,
 }
 
 impl KeySet {
@@ -624,7 +628,12 @@ impl KeySet {
 
     /// An empty set for keys of `first`'s form (None: a key too long for a word).
     pub fn new(first: &[u8]) -> Option<KeySet> {
-        (first.len() > 8 && first.len() <= 24).then(|| KeySet { prefix: u64::from_ne_bytes(first[..8].try_into().unwrap()), len: first.len(), words: Vec::new() })
+        (first.len() > 8 && first.len() <= 24).then(|| KeySet {
+            prefix: u64::from_ne_bytes(first[..8].try_into().unwrap()),
+            len: first.len(),
+            words: Vec::new(),
+            passed: std::sync::atomic::AtomicU64::new(0),
+        })
     }
 
     /// `key` added (false: not of the set's form, or past `MAX`: the set can't be used).
@@ -735,6 +744,22 @@ impl KeySet {
     }
 }
 
+/// (Storage format 5: a scan of column blocks passes the rows of other keys over by the
+/// blocks' key columns, `Reader::for_decode`.)
+impl crate::storage::batch::KeyWords for KeySet {
+    fn form(&self) -> (u64, usize) {
+        (self.prefix, self.len)
+    }
+
+    fn words(&self) -> &[u128] {
+        &self.words
+    }
+
+    fn passed(&self, n: u64) {
+        self.passed.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Rows `KeyedFill` passed over by their keys (tests distinguish this path).
 pub static KEYED_PASSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Times a `KeyedFill`'s source went on to the next wanted key past the row it was at, the rows
@@ -808,6 +833,10 @@ impl crate::storage::batch::WantKeys for Want<'_> {
     }
 }
 
+/// Rows a scan of column blocks passed over by their blocks' key columns, never pushed into
+/// a batch (storage format 5, `Scan::pass_keys`; counted in `KEYED_PASSED` too).
+pub static KEYED_BLOCK_PASSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A chunk's rows whose keys are in a `KeySet`, in the chunk's order: a dense bitmap heap
 /// scan's, read as a sequential scan, whose rows the bitmap doesn't select are passed over
 /// before they are decoded (its condition still checks the rest, as the filter).
@@ -838,6 +867,11 @@ impl<F: FillRows> KeyedFill<F> {
     #[inline(never)]
     fn fill_keyed_lazy(&mut self, b: &mut RowBatch, lazy: &mut LazyRows, max: usize) -> Result<()> {
         let KeyedFill { inner, set, at, batch, done, lz, .. } = self;
+        // (A store scan passes a column block's rows of other keys over by its key column,
+        // `Scan::pass_keys`: those never come here.)
+        if !lz.wants() && inner.keyed() {
+            lz.want(set.clone());
+        }
         let set = &**set;
         let target = b.len() + max;
         let mut passed = 0u64;
@@ -852,6 +886,7 @@ impl<F: FillRows> KeyedFill<F> {
                 batch.clear();
                 lz.clear();
                 inner.fill_lazy(batch, lz, FILL)?;
+                passed += lz.take_passed();
                 if batch.is_empty() {
                     *done = true;
                     break;
@@ -1699,6 +1734,13 @@ impl Drop for Reader<'_> {
 fn fill_lazy(f: &mut Box<dyn FillRows>, batch: &mut RowBatch, lazy: &mut LazyRows, mask: Option<&[bool]>) -> Result<()> {
     lazy.clear();
     let r = f.fill_lazy(batch, lazy, FILL);
+    // (Rows of other keys the fill passed over, `fill_wants`: told to the key set now, before
+    // the chunk's end is, so the scan's end finds them all.)
+    if lazy.wants() {
+        let n = lazy.report_passed();
+        KEYED_PASSED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        KEYED_BLOCK_PASSED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
     if !lazy.is_empty() && lazy.rows() != batch.len() {
         lazy.make_cols(batch, 0, &|_| true, mask);
     }
@@ -1715,12 +1757,33 @@ fn fill_reads(src: &mut Source, mask: &Option<Arc<[bool]>>) {
     }
 }
 
+/// A lazy reader of an aggregating scan whose probe's keys were read from an index (`Decode::
+/// keyed`) tells its fill it wants the rows of those keys alone, where the fill can pass the
+/// others over (`FillRows::keyed`: a store scan of column blocks, by their key columns). The
+/// rows it passes over are the ones `Pre::keyed_whole` drops: read all the same, told to the
+/// key set at each fill (`fill_lazy`) and counted at the scan's end (`ParScan::trailing`).
+/// Only where every row of the scan is read whatever is above it (an aggregate's input,
+/// `Decode::spec`): a scan whose rows go on one by one is read as far as its consumer takes
+/// them (a LIMIT), each row counted with those dropped before it, and the rows passed over in
+/// a block aren't told apart by where they lie.
+#[cold]
+#[inline(never)]
+fn fill_wants(scan: &mut Reader<'_>, d: &Decode) {
+    let Some(lazy) = &mut scan.lazy else { return };
+    if !lazy.wants()
+        && let (Source::Fill(f), Some(set), Some(_)) = (&*scan.src, &d.keyed, &d.spec)
+        && f.keyed()
+    {
+        lazy.want(set.clone());
+    }
+}
+
 /// After `Pre::mark` of the rows from `from` on: those it doesn't drop made (all of them
 /// when it turned itself off, `off`: the row path reads every row after).
 #[cold]
 #[inline(never)]
 fn make_marked(lazy: &mut LazyRows, batch: &mut RowBatch, from: usize, skip: &[u8], off: bool, mask: Option<&[bool]>) {
-    lazy.make_cols(batch, from, &|i| off || skip.get(i - from).is_none_or(|f| *f != DROP), mask);
+    lazy.make_cols_with(batch, from, |i| off || skip.get(i - from).is_none_or(|f| *f != DROP), mask);
 }
 
 impl<'c> Reader<'c> {
@@ -1738,9 +1801,11 @@ impl<'c> Reader<'c> {
         if self.lazy.is_some() {
             self.mask = d.need.clone();
             fill_reads(self.src, &self.mask);
+            fill_wants(&mut self, d);
         }
         self
     }
+
 
     /// Whether the rows come a batch at a time (`next_run`).
     fn fills(&self) -> bool {
@@ -2474,6 +2539,9 @@ pub struct ParScan {
     /// An unordered aggregation's workers' parts, sent as they end (`Spec::unordered`):
     /// read once every chunk is done.
     tail: Option<Receiver<Msg>>,
+    /// The scan's probe's keys (`Decode::keyed`), for the rows its fills passed over by them
+    /// (`trailing`).
+    keyed: Option<Arc<KeySet>>,
 }
 
 /// What an inline scan's chunks run with (a worker's own state, `work`).
@@ -2900,7 +2968,16 @@ fn run_ios_ahead(scan: &mut Reader<'_>, out: Sender<Msg>, d: &Decode, a: &IosAhe
 impl ParScan {
     /// Rows dropped after the last row returned (at the scan's end).
     pub fn trailing(&mut self) -> u32 {
-        std::mem::take(&mut self.carry)
+        std::mem::take(&mut self.carry).saturating_add(self.passed())
+    }
+
+    /// The rows the workers' fills passed over by their keys (storage format 5, `fill_wants`):
+    /// read, as the rows a `Pre` drops are; the key set has their count (`KeySet::passed`).
+    #[cold]
+    #[inline(never)]
+    fn passed(&self) -> u32 {
+        let n = self.keyed.as_ref().map_or(0, |k| k.passed.swap(0, std::sync::atomic::Ordering::Relaxed));
+        n.min(u32::MAX as u64) as u32
     }
 }
 
@@ -3282,6 +3359,7 @@ impl ParScan {
         let (tx, rx) = channel::<Job>();
         let rx = Arc::new(Mutex::new(rx));
         let d = Arc::new(d);
+        let keyed = d.keyed.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tail_tx, tail) = match d.spec.as_ref().is_some_and(|s| s.unordered) {
             true => {
@@ -3321,6 +3399,7 @@ impl ParScan {
             stop,
             inline: None,
             tail,
+            keyed,
         };
         let ahead = workers.len() * AHEAD + 1;
         p.workers = workers;
@@ -3336,6 +3415,7 @@ impl ParScan {
     pub fn start_inline(scans: Vec<Source>, d: Decode) -> ParScan {
         INLINE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let lazy = LazyBuf::new(&d);
+        let keyed = d.keyed.clone();
         ParScan {
             pending: scans.into(),
             results: VecDeque::new(),
@@ -3348,6 +3428,7 @@ impl ParScan {
             stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             inline: Some(Box::new(Inline { cur: None, d: Arc::new(d), scratch: Default::default(), lazy, batch: RowBatch::default() })),
             tail: None,
+            keyed,
         }
     }
 
