@@ -2,7 +2,7 @@ import { ArrowUpRight, Plus } from "lucide-react";
 import { Link } from "@/components/link";
 import { loadWorkspace, useWorkspace, type WorkspaceState } from "@/lib/workspace-store";
 import { AppShell } from "../app-shell";
-import { SkeletonCrumb } from "../loading";
+import { LoadFailed, SkeletonCrumb } from "../loading";
 import { useMarkBusy } from "../mark-state";
 import { openNewProject } from "./new-project";
 import { ProjectIcon } from "./project-icon";
@@ -41,13 +41,8 @@ export function NoSuchProject({ ws, to }: { ws: WorkspaceState; to: (id: string)
   if (ws.status === "loading") return null;
   if (ws.status === "error")
     return (
-      <div className="grid h-full place-items-center px-4 text-center text-[13px] text-muted">
-        <div>
-          <p>Projects didn&apos;t load: {ws.error}</p>
-          <button onClick={() => void loadWorkspace()} className={`${btn} mt-3 text-fg`}>
-            Try again
-          </button>
-        </div>
+      <div className="mx-auto w-full max-w-[420px] px-4 py-20">
+        <LoadFailed what="Projects" error={ws.error ?? "unknown error"} onRetry={() => void loadWorkspace()} />
       </div>
     );
   const some = ws.projects.slice(0, PICK);

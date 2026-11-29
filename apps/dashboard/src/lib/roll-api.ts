@@ -127,16 +127,29 @@ export function prefetch(...paths: string[]) {
   for (const path of paths) startEarly(`${ROLL_API}${path}`, () => callOnce("GET", path, undefined, undefined, true));
 }
 
+/** rolld couldn't be reached at all (not running, the network, CORS): the browser's own words
+ *  ("Failed to fetch", "Load failed") said as what they mean. A `TypeError`, as fetch's is. */
+export class Unreachable extends TypeError {
+  constructor() {
+    super(`Can't reach rolld at ${ROLL_API}. Is it running?`);
+  }
+}
+
 async function callOnce<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>, quiet = false): Promise<T> {
-  const res = await fetch(
-    `${ROLL_API}${path}`,
-    withSession({
-      method,
-      headers: headers ? { ...apiHeaders(body), ...headers } : apiHeaders(body),
-      body: body === undefined ? undefined : JSON.stringify(body),
-      cache: "no-store",
-    }),
-  );
+  let res: Response;
+  try {
+    res = await fetch(
+      `${ROLL_API}${path}`,
+      withSession({
+        method,
+        headers: headers ? { ...apiHeaders(body), ...headers } : apiHeaders(body),
+        body: body === undefined ? undefined : JSON.stringify(body),
+        cache: "no-store",
+      }),
+    );
+  } catch (e) {
+    throw e instanceof TypeError ? new Unreachable() : e;
+  }
   if (!quiet) onApiStatus(res.status);
   const text = await res.text();
   let data = null;
