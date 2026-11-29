@@ -186,6 +186,11 @@ Measured on Home with a production build (alternating runs):
 Opening the agents after that warm-up is unchanged. Opening them within the first 3 s waits for the
 canvas's code, a trade made on purpose.
 
+The sealing crypto (`@noble/*` in `lib/agents-seal.ts`, for keys set on a machine, a gateway or a
+secret request) now loads on the first seal: 402 → 386 KiB before content. What's left of the
+agents in the shell (`layer`, `agents-store`, `identity`, about 61 KiB) is what the header's counts
+and the sidebar's running agents render.
+
 ## The project page
 
 - **An empty project** shows one list of what it can run (`workspace/add-list.tsx`, Railway's
@@ -225,13 +230,9 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The shared chunk on every page:** 133 KiB compressed (rollup names it after `add-machine`) is
-   statically imported by `app-shell` and the entry. Find which of its modules the shell really
-   needs (the sidebar's agents, `use-agents`, the agents' `ui`), split the rest off, and measure
-   the first load again.
-2. **Prefetch for a repo's pages** (`/dashboard/code/$owner/$repo`): its first reads through roll
+1. **Prefetch for a repo's pages** (`/dashboard/code/$owner/$repo`): its first reads through roll
    code's client, `instant` where they poll.
-3. **Errors after the first read:** find what each open page does when its poll starts failing.
+2. **Errors after the first read:** find what each open page does when its poll starts failing.
    The Redis list swaps to its "rolld isn't running" panel; others may keep old data with no
    word. Settle on one quiet way to say it ("Can't reach rolld, retrying", as Linear shows when
    it goes offline) and keep the data on screen.
