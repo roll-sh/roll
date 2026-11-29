@@ -201,6 +201,13 @@ secret request) now loads on the first seal: 402 → 386 KiB before content. Wha
 agents in the shell (`layer`, `agents-store`, `identity`, about 61 KiB) is what the header's counts
 and the sidebar's running agents render.
 
+## On a phone
+
+- **A project's canvas is one column of cards** below 640 px, in reading order (by row, then
+  column), full width. Cards are tapped to open, never dragged, so the finger scrolls the list. At
+  their desktop positions they sat half off a 390 px screen, and dragging fought scrolling. The link
+  lines and the previews overlay are canvas-only.
+
 ## The project page
 
 - **An empty project** shows one list of what it can run (`workspace/add-list.tsx`, Railway's
@@ -240,14 +247,8 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Keyboard navigation** (Linear's "G then H"): today the dashboard has ⌘K and nothing else
-   between pages.
-   - `G` then a letter goes to Home, Code, MCP and access, or the open project's Canvas, Secrets,
-     Previews, Logs and Metrics.
-   - `?` lists the keys.
-   - Never while typing in a field, and never over the agents, which have their own keys.
-2. **Light mode for what this round added:** the unreachable line, `LoadFailed`, the skeleton
-   shapes. Look at them on a light contact sheet and adjust tokens where they're too faint.
+1. **The secrets page's tabs on a phone:** the environment and view tabs run off the right edge
+   with no sign there are more. Show the overflow, as the project tabs do with one select.
 
 
 Looked at and left: the agents surface's first load. "Connecting…" under the thinking mark is
