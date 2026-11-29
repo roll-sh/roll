@@ -1116,7 +1116,7 @@ pub fn chat(apps: &Arc<apps_control::Apps>, code: &Arc<code_control::Code>, acco
         Arc::new(move |p: code_control::chatops::product::ProductPress| {
             let apps = apps.clone();
             Box::pin(async move {
-                let press = apps_control::integrations::ChatPress { value: p.value, person: p.person, install: p.install, mention: p.mention };
+                let press = apps_control::integrations::ChatPress { value: p.value, person: p.person, install: p.install, platform: p.platform.to_string(), user: p.user, mention: p.mention };
                 apps.chat_press(press).await.map_err(|e| code_control::chatops::product::PressFailure { transient: e.transient, message: e.message })
             })
         }),

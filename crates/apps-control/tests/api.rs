@@ -6693,7 +6693,9 @@ async fn a_deploy_waits_for_another_persons_approval() {
 /// with Approve, and a press (verified, and named a person, by roll code's chat ops) is the
 /// approve route called through the gate as that person: the author's is refused as their own,
 /// someone the gate doesn't let call roll apps (or whose company requires a sign-in a press isn't)
-/// changes nothing, and another person's puts it live.
+/// changes nothing, and another person's puts it live. A card answers once, for what it showed:
+/// two presses at once make one deployment, and a build's card found after a newer one went live
+/// puts nothing back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_press_in_chat_approves_a_waiting_deploy_as_the_person() {
     use apps_control::integrations::{ChatBinder, ChatCard, ChatError, ChatInstall, ChatOps, ChatPress};
@@ -6790,10 +6792,11 @@ async fn a_press_in_chat_approves_a_waiting_deploy_as_the_person() {
     assert_eq!((install.as_str(), channel.as_str()), ("chi_1", "C1"));
     assert_eq!(card.buttons.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), ["Approve"], "{card:?}");
     let value = card.buttons[0].value.clone();
-    let press = |person: &str, install: &str| {
-        let (apps, p) = (w.apps.clone(), ChatPress { value: value.clone(), person: person.into(), install: install.into(), mention: format!("<@{person}>") });
+    let press_on = |value: &str, person: &str, install: &str| {
+        let (apps, p) = (w.apps.clone(), ChatPress { value: value.into(), person: person.into(), install: install.into(), platform: "slack".into(), user: format!("U-{person}"), mention: format!("<@{person}>") });
         async move { apps.chat_press(p).await.expect("not worth another try") }
     };
+    let press = |person: &str, install: &str| press_on(&value, person, install);
     let live = || async { call(&w.api, "GET", &env, None).await.1["active"]["id"].clone() };
     let before = live().await;
     // Its author's press is their own approval; someone who may not use roll apps signed in may
@@ -6826,6 +6829,49 @@ async fn a_press_in_chat_approves_a_waiting_deploy_as_the_person() {
     assert_eq!(message, posted_as);
     assert_eq!((edited.buttons.len(), edited.decided), (0, Some(("<@usr_grace>".into(), "approved (1 of 1) and put live".into()))));
     assert!(press("usr_grace", "chi_1").await.expect("told").contains("already answered"));
+    // Who pressed is in the trail with the chat user and install it came through, refusals too.
+    let (_, trail) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
+    let pressed: Vec<&Value> = trail.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.chat.pressed").collect();
+    assert!(pressed.iter().any(|e| e["data"]["actor"] == "usr_grace" && e["data"]["chat_user"] == "U-usr_grace" && e["data"]["install"] == "chi_1" && e["data"]["status"] == 200), "{trail}");
+    assert!(pressed.iter().any(|e| e["data"]["actor"] == "usr_mallory" && e["data"]["status"] == 403), "{trail}");
+
+    // Without approvals a build held at ready gets "Put live". Two are held, the older's card
+    // left unanswered.
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"approvals": 0}))).await.0, StatusCode::OK);
+    let mut held = Vec::new();
+    for n in 1..=2 {
+        let (st, d) = call(&w.api, "POST", &format!("{env}/deploys"), Some(json!({"no_traffic": true}))).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+        let dep = d["id"].as_str().unwrap().to_string();
+        assert_eq!(settled(&w, &id, "production", &dep).await["status"], "ready");
+        let mut button = None;
+        for _ in 0..500 {
+            button = chat.posted.lock().iter().flat_map(|(_, _, c)| c.buttons.clone()).filter(|b| b.label == "Put live").nth(n - 1).map(|b| b.value);
+            if button.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        held.push((dep, button.expect("its card, with Put live")));
+    }
+    let of = |dep: &str| {
+        let (api, path, dep) = (w.api.clone(), format!("{env}/deploys"), dep.to_string());
+        async move { call(&api, "GET", &path, None).await.1.as_array().unwrap().iter().filter(|d| d["rollback_of"] == dep.as_str()).map(|d| d["id"].as_str().unwrap().to_string()).collect::<Vec<_>>() }
+    };
+    // Two presses at once on the newer one's card: one puts it live, as one deployment; the
+    // other is told, and changes nothing.
+    let (older, newer) = (&held[0], &held[1]);
+    let (a, b) = tokio::join!(press_on(&newer.1, "usr_grace", "chi_1"), press_on(&newer.1, "usr_ada", "chi_1"));
+    assert_eq!([&a, &b].iter().filter(|said| said.is_none()).count(), 1, "one press acts: {a:?} {b:?}");
+    let put = of(&newer.0).await;
+    assert_eq!(put.len(), 1, "one deployment for two presses: {put:?}");
+    assert_eq!(settled(&w, &id, "production", &put[0]).await["status"], "active");
+    assert!(press_on(&newer.1, "usr_grace", "chi_1").await.expect("told").contains("already answered"));
+    // The older build's card, found now: something newer went live since, so it puts nothing back.
+    let told = press_on(&older.1, "usr_grace", "chi_1").await.expect("told why");
+    assert!(told.contains("newer deployment"), "{told}");
+    assert!(of(&older.0).await.is_empty(), "nothing was deployed for the stale card");
+    assert_eq!(live().await, put[0].as_str());
 }
 
 /// A status badge (Netlify's): off, a 404; on, an SVG saying the environment is live, cached a

@@ -539,6 +539,11 @@ pub struct ChatPress {
     pub person: String,
     /// The install it was pressed in.
     pub install: String,
+    /// `slack` or `discord`.
+    pub platform: String,
+    /// The chat user who pressed: the platform's id (Slack `U…`, a Discord snowflake), for the
+    /// audit trail.
+    pub user: String,
     /// Who pressed, as the platform shows them (`<@U…>`).
     pub mention: String,
 }

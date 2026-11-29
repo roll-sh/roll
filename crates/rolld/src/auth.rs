@@ -334,8 +334,8 @@ pub async fn act_as_from_hop(mut req: axum::extract::Request, next: axum::middle
     if !req.headers().contains_key(axum::http::header::AUTHORIZATION)
         && let Some(acting) = req.extensions().get::<roll_cluster::Forwarded>().and_then(|f| f.acting.clone())
     {
-        match acting.strip_prefix(roll_auth::ActAsPerson::HOP) {
-            Some(person) => drop(req.extensions_mut().insert(roll_auth::ActAsPerson(person.into()))),
+        match roll_auth::ActAsPerson::from_hop(&acting) {
+            Some(person) => drop(req.extensions_mut().insert(person)),
             None => drop(req.extensions_mut().insert(roll_auth::ActAs(acting.into()))),
         }
     }

@@ -73,12 +73,17 @@ export function ChatLink({ code: linked }: { code?: string }) {
           <h2 className="text-[14px] font-medium">Is this you?</h2>
           <p className="text-[13px] text-muted">
             <span className="font-medium text-fg">{what.user_name || what.user}</span> <span className="font-mono text-[12px]">{what.user}</span> in the {PLATFORM[what.platform]} {what.platform === "slack" ? "workspace" : "server"}{" "}
-            <span className="font-medium text-fg">{what.team}</span>. Link it only if you pressed the button yourself: whoever uses that chat user then acts as you in roll.
+            <span className="font-medium text-fg">{what.team}</span>. Link it only if you pressed the button yourself: whoever uses that chat user then acts as you in roll, until you unlink it. You'll get an email saying so.
           </p>
+          {what.linked && (
+            <p className="text-[13px] text-muted">
+              Your account already has a chat user there, <span className="font-mono text-[12px]">{what.linked}</span>. Unlink it below first: one chat user a {what.platform === "slack" ? "workspace" : "server"} acts as you.
+            </p>
+          )}
           <div className="flex gap-2">
             <button
               className={primary}
-              disabled={busy}
+              disabled={busy || !!what.linked}
               onClick={() =>
                 run(async () => {
                   setDone(await chatLinksApi.link(code));
@@ -114,7 +119,17 @@ export function ChatLink({ code: linked }: { code?: string }) {
                   </span>
                   <span className="font-mono text-[12px] text-subtle">{l.user}</span>
                   <span className="font-mono text-[12px] text-subtle">{when(l.linked_at)}</span>
-                  <button className={btn} disabled={busy} onClick={() => run(() => chatLinksApi.unlink(l.id).then(() => undefined))}>
+                  <button
+                    className={btn}
+                    disabled={busy}
+                    onClick={() =>
+                      run(async () => {
+                        await chatLinksApi.unlink(l.id);
+                        // The one that stood in the way of the link being confirmed is gone.
+                        setWhat((w) => (w && w.linked === l.user ? { ...w, linked: null } : w));
+                      })
+                    }
+                  >
                     Unlink
                   </button>
                 </li>

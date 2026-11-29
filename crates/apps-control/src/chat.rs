@@ -13,6 +13,14 @@
 //!   themselves. It's a request through the host's gated API ([`Apps::set_gated`]) with
 //!   [`roll_auth::ActAsPerson`]: the gate decides it as that person's session, now. Nothing here
 //!   checks who may.
+//! - **One press at a time, for what the card showed.** A press takes its card in one write
+//!   before it calls (`chat_cards.state`: `open` → `answering`), so two presses make one call; a
+//!   refusal gives the card back, an answer keeps it. And the call carries what the card showed,
+//!   so the route does nothing when that's no longer so: a build goes live only while it's still
+//!   what's next ([`Apps::rollback`]'s check for one at `ready`), a crash loop rolls back only
+//!   from the deployment that was live then (`from`), a rollout moves only from the step it was
+//!   held at (`share`). A call whose end isn't known (502–504: a hop to the service's owner may
+//!   have run it) is never made again: the card stays taken for [`HOLD_MS`].
 
 use crate::integrations::{ChatBinder, ChatButton, ChatCard, ChatError, ChatPress};
 use crate::model::{Event, NotifyTarget};
@@ -31,6 +39,10 @@ struct Place {
 
 /// The most a press reads of the API's answer.
 const MAX_ANSWER: usize = 64 << 10;
+
+/// How long one press holds its card. A press that never said how it ended (its node died, or a
+/// hop to the service's owner didn't answer) gives the card back only after this.
+const HOLD_MS: i64 = 5 * 60_000;
 
 /// What a button does: its name in a value, its label, and how it's styled.
 const ACTIONS: [(&str, &str, &str, bool); 6] = [
@@ -118,7 +130,9 @@ impl Apps {
             };
         }
         let (tid, seq, kind, sid, en, dep, ti, de) = (t.id.clone(), e.seq, e.kind.clone(), e.service.clone(), e.environment.clone(), e.deployment.clone(), title.to_string(), detail);
-        let row = match self.db(move |s| s.chat_card_for(&tid, seq, &kind, &sid, &en, dep.as_deref(), &ti, &de)).await {
+        // The step a held rollout's card is about: its buttons answer that one only.
+        let share = e.data["share"].as_i64().filter(|_| e.kind == "rollout.waiting");
+        let row = match self.db(move |s| s.chat_card_for(&tid, seq, &kind, &sid, &en, dep.as_deref(), share, &ti, &de)).await {
             Ok(r) => r,
             Err(err) => return (None, Some(format!("keeping the card: {err}"))),
         };
@@ -129,7 +143,7 @@ impl Apps {
         match chat.post(&place.install, &place.channel, &card).await {
             Ok(message) => {
                 let id = row.id.clone();
-                if let Err(err) = self.db(move |s| s.set_chat_card(&id, Some(&message), false)).await {
+                if let Err(err) = self.db(move |s| s.set_chat_card_message(&id, &message)).await {
                     return (None, Some(format!("keeping the card's message: {err}")));
                 }
                 (Some(200), None)
@@ -139,8 +153,9 @@ impl Apps {
     }
 
     /// A press on a card's button (roll code's chat ops verified it and named the person): the
-    /// route it stands for, called through the gated API as that person. `Ok(Some(text))` is told
-    /// to them alone (a refusal changes nothing); an error is tried again only when `transient`.
+    /// route it stands for, called through the gated API as that person, once, for what the card
+    /// showed. `Ok(Some(text))` is told to them alone (a refusal changes nothing); an error is
+    /// tried again only when `transient`, which nothing is once the call was made.
     pub async fn chat_press(self: &Arc<Self>, press: ChatPress) -> std::result::Result<Option<String>, ChatError> {
         let later = |message: String| ChatError { transient: true, message };
         let Some((card, action)) = press.value.rsplit_once('.') else { return Ok(Some("roll doesn't know this button.".into())) };
@@ -162,37 +177,66 @@ impl Apps {
         let Some((_, _, label, _)) = ACTIONS.iter().find(|(kind, a, ..)| *kind == row.kind && *a == action) else { return Ok(Some("roll doesn't know this button.".into())) };
         let env = format!("/v1/apps/services/{}/environments/{}", row.service, row.env);
         let dep = row.deployment.clone().unwrap_or_default();
+        // What the card showed goes with the call: the route does nothing when it's no longer so.
         let (path, body) = match action {
             "approve" => (format!("{env}/deploys/{dep}/approve"), json!({})),
+            // Only while it's still what's next: the route's own check for a build at `ready`.
             "live" => (format!("{env}/deploys/{dep}/rollback"), json!({})),
-            "rollback" => (format!("{env}/rollback"), json!({})),
-            a => (format!("{env}/deploys/{dep}/rollout"), json!({ "action": a })),
+            // Back from the deployment that was crashing, not from whatever is live by now.
+            "rollback" => (format!("{env}/rollback"), json!({ "from": dep })),
+            a => (format!("{env}/deploys/{dep}/rollout"), json!({ "action": a, "share": row.share })),
         };
         let Some(api) = self.gated() else { return Err(later("the API isn't wired on this node".into())) };
-        let mut req = axum::http::Request::builder()
-            .method("POST")
-            .uri(&path)
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(serde_json::to_vec(&body).expect("JSON")))
-            .map_err(|e| ChatError { transient: false, message: e.to_string() })?;
+        // Taken before the call, in one write: of two presses on a card, one calls.
+        let cid = row.id.clone();
+        let Some(claim) = self.db(move |s| s.claim_chat_card(&cid, HOLD_MS)).await.map_err(|e| later(e.to_string()))? else {
+            return Ok(Some("Another press on this card is being answered: look at it again in a moment.".into()));
+        };
+        let release = |done: bool| {
+            let (this, cid, claim) = (self.clone(), row.id.clone(), claim.clone());
+            async move {
+                if let Err(e) = this.db(move |s| s.release_chat_card(&cid, &claim, done)).await {
+                    tracing::warn!(error = %e, "apps: a chat card's state wasn't kept");
+                }
+            }
+        };
+        let mut req = match axum::http::Request::builder().method("POST").uri(&path).header("content-type", "application/json").body(axum::body::Body::from(serde_json::to_vec(&body).expect("JSON"))) {
+            Ok(r) => r,
+            Err(e) => {
+                release(false).await;
+                return Err(ChatError { transient: false, message: e.to_string() });
+            }
+        };
         // Who pressed, for the gate (as their session would be, looked up now) and for the hop to
         // the service's owner on a fleet, which signs it and looks them up again there.
-        req.extensions_mut().insert(roll_auth::ActAsPerson(press.person.as_str().into()));
-        req.extensions_mut().insert(roll_cluster::Acting(format!("{}{}", roll_auth::ActAsPerson::HOP, press.person)));
+        let person = roll_auth::ActAsPerson(press.person.as_str().into());
+        req.extensions_mut().insert(roll_cluster::Acting(person.hop()));
+        req.extensions_mut().insert(person);
         let res = match tower::ServiceExt::oneshot(api, req).await {
             Ok(r) => r,
             Err(e) => match e {},
         };
         let status = res.status().as_u16();
         let answer: Value = axum::body::to_bytes(res.into_body(), MAX_ANSWER).await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // Who pressed, from where: the route's own entry (an approval, a rollback) names the
+        // person; this one ties it to the chat user and install it came through.
+        let pressed = json!({ "card": row.id, "action": action, "deployment": row.deployment, "install": press.install, "platform": press.platform, "chat_user": press.user, "status": status });
+        self.audit("chat.pressed", &row.service, &row.env, Some(press.person.clone()), pressed).await;
+        // A hop that didn't answer may have run it on the service's owner: never called again.
+        // The card stays taken (two calls at once could both pass the route's checks) and takes
+        // a press again after `HOLD_MS`, when the route's checks decide what's left to do.
         if matches!(status, 502..=504) {
-            return Err(later(format!("the API answered {status}")));
+            tracing::warn!(card = %row.id, status, "apps: a chat press's call didn't say how it ended");
+            return Ok(Some(format!("roll can't tell whether \"{label}\" went through (the API answered {status}). Look in roll before pressing again; this card takes another press in five minutes.")));
         }
         if !(200..300).contains(&status) {
+            release(false).await;
             let why = answer["error"].as_str().unwrap_or("it gave no reason");
             return Ok(Some(format!("roll didn't {}: {why}", label.to_lowercase())));
         }
         let (decided, note) = outcome(action, &answer);
+        // Answered for good, or (an approval that isn't the last) open for the next person.
+        release(decided.is_some()).await;
         self.chat_decided(&row, &place, decided.map(|what| (press.mention.clone(), what)), note).await;
         Ok(None)
     }
@@ -200,12 +244,6 @@ impl Apps {
     /// The card after a press that worked: answered (no buttons), or its words with what's still
     /// needed (`note`). A card that can't be edited is only logged: the press did what it did.
     async fn chat_decided(self: &Arc<Self>, row: &ChatCardRow, place: &Place, decided: Option<(String, String)>, note: Option<String>) {
-        if decided.is_some() {
-            let id = row.id.clone();
-            if let Err(e) = self.db(move |s| s.set_chat_card(&id, None, true)).await {
-                tracing::warn!(card = %row.id, error = %e, "apps: a chat card's state wasn't kept");
-            }
-        }
         let Some(chat) = self.chat_ops() else { return };
         let detail = match note {
             Some(n) => format!("{}

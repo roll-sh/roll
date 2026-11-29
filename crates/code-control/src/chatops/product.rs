@@ -9,6 +9,10 @@
 //!   identity is linked to a roll account, by that person: an unlinked member is answered, alone,
 //!   with a link that works once ([`LINK_TTL_MS`]) and that they confirm signed in to roll. Nobody
 //!   links someone else's identity, so nobody presses as someone else.
+//! - **A link is a standing credential**: whoever uses that chat user acts as the account from
+//!   then on. So making one takes what making a token does, a session that proved who it is
+//!   lately ([`ChatAccounts`]: sudo mode), the account is mailed, it's in the audit log with the
+//!   install and the chat user, and an account has one chat user an install until it unlinks it.
 //! - **The product** gets the press ([`ProductPress`]: its value, the person's `usr_…`, the install
 //!   it came from) through the hook the host set ([`Code::on_product_press`]) and does the rest as
 //!   that person. roll code knows nothing of what a button does.
@@ -17,6 +21,7 @@ use super::{Handled, Install, Platform, install_by_id};
 use crate::{Code, Error, Result, new_id};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
 use code_chat::card::{Choice, ChoiceStyle, RequestCard, RequestKind};
@@ -39,6 +44,8 @@ CREATE TABLE IF NOT EXISTS chat_people (
     UNIQUE (install_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS chat_people_account ON chat_people (account);
+-- One chat user an install for an account, until it's unlinked.
+CREATE UNIQUE INDEX IF NOT EXISTS chat_people_one ON chat_people (install_id, account);
 -- A link offered to a chat user: works once, for a few minutes. Only its hash is kept.
 CREATE TABLE IF NOT EXISTS chat_link_codes (
     code_hash TEXT PRIMARY KEY,
@@ -91,6 +98,9 @@ pub struct ProductPress {
     pub install: String,
     /// `slack` or `discord`.
     pub platform: &'static str,
+    /// The chat user who pressed: the platform's id (Slack `U…`, a Discord snowflake), for the
+    /// product's audit trail.
+    pub user: String,
     /// The person as the platform shows them in a message (`<@U…>`).
     pub mention: String,
 }
@@ -104,6 +114,36 @@ pub struct PressFailure {
 
 /// Handles a product's presses; `Ok(Some(text))` is said to the person who pressed, alone.
 pub type ProductPresser = Arc<dyn Fn(ProductPress) -> Pin<Box<dyn Future<Output = std::result::Result<Option<String>, PressFailure>> + Send>> + Send + Sync>;
+
+/// roll's accounts, for linking (rolld: roll-accounts' sessions and roll-access's audit log).
+/// Unset, nothing links: a link is never made without them.
+#[derive(Clone)]
+pub struct ChatAccounts {
+    /// Whether a session proved who it is lately ([`roll_auth::Sessions::fresh`]), and mail to an
+    /// account ([`roll_auth::Sessions::tell`]).
+    pub sessions: Arc<dyn roll_auth::Sessions>,
+    /// Where a link made or removed is recorded: the audit log, and the person's own security log.
+    pub record: Arc<dyn Fn(ChatLinkEvent) + Send + Sync>,
+}
+
+/// A chat identity linked to an account, or unlinked from it: for the audit log.
+#[derive(Clone, Debug)]
+pub struct ChatLinkEvent {
+    /// `chat.link` or `chat.unlink`.
+    pub action: &'static str,
+    /// The roll account (`usr_…`): who did it, and whose link it is.
+    pub account: String,
+    /// The link (`chl_…`).
+    pub link: String,
+    pub install: String,
+    /// `slack` or `discord`.
+    pub platform: &'static str,
+    /// The workspace's or server's name.
+    pub team: String,
+    /// The chat user: the platform's id.
+    pub chat_user: String,
+    pub ip: Option<std::net::IpAddr>,
+}
 
 /// A chat install, for a product binding something to it.
 #[derive(Clone, Debug)]
@@ -156,6 +196,11 @@ fn card(c: &ProductCard) -> RequestCard {
 }
 
 impl Code {
+    /// roll's accounts, for linking chat identities (rolld). Set once.
+    pub fn set_chat_accounts(&self, accounts: ChatAccounts) {
+        let _ = self.chat_accounts.set(accounts);
+    }
+
     /// Where presses on `product`'s cards go (rolld: the product). Set once per product.
     pub fn on_product_press(&self, product: &str, f: ProductPresser) {
         self.product_pressers.write().entry(product.to_string()).or_insert(f);
@@ -245,11 +290,11 @@ fn presser(code: &Code, install: &Install, user: &str, user_name: &str) -> std::
     }
 }
 
-async fn hand_over(code: &Arc<Code>, install: &Install, product: &str, value: &str, person: String, mention: String) -> std::result::Result<Option<String>, PressFailure> {
+async fn hand_over(code: &Arc<Code>, install: &Install, product: &str, value: &str, person: String, user: &str) -> std::result::Result<Option<String>, PressFailure> {
     let Some(f) = code.product_pressers.read().get(product).cloned() else {
         return Err(PressFailure { transient: true, message: format!("{product} isn't wired on this node") });
     };
-    f(ProductPress { product: product.to_string(), value: value.to_string(), person, install: install.id.clone(), platform: install.platform.as_str(), mention }).await
+    f(ProductPress { product: product.to_string(), value: value.to_string(), person, install: install.id.clone(), platform: install.platform.as_str(), user: user.to_string(), mention: format!("<@{user}>") }).await
 }
 
 /// A press on a product's card in Slack.
@@ -265,7 +310,7 @@ pub(super) async fn pressed(code: &Arc<Code>, client: &code_chat::slack::Client,
             return Handled::Done;
         }
     };
-    match hand_over(code, install, product, value, person, format!("<@{user}>")).await {
+    match hand_over(code, install, product, value, person, user).await {
         Ok(None) => Handled::Done,
         Ok(Some(text)) => {
             say(text).await;
@@ -285,21 +330,32 @@ pub(super) fn discord_immediate(code: &Code, install: &Install, user: &str, user
     presser(code, install, user, user_name).err()
 }
 
-/// A press on a product's card in Discord (acknowledged already; the product edits the card).
-pub(super) async fn pressed_in_discord(code: &Arc<Code>, install: &Install, hit: (&str, &str), user: &str) -> Handled {
+/// A press on a product's card in Discord (acknowledged already, so the product edits the card
+/// and what it says to the person goes after it: a follow-up through the interaction's token,
+/// which only they see).
+pub(super) async fn pressed_in_discord(code: &Arc<Code>, install: &Install, hit: (&str, &str), user: &str, token: &str) -> Handled {
     let Ok(Some(person)) = code.chat_person(&install.id, user) else { return Handled::Done };
     if !install.allows(user) {
         return Handled::Done;
     }
-    match hand_over(code, install, hit.0, hit.1, person, format!("<@{user}>")).await {
-        Ok(said) => {
-            if let Some(text) = said {
-                tracing::info!(product = hit.0, said = %text, "a Discord press on a product's card");
-            }
+    let say = |text: String| async move {
+        let Some((config, client)) = code.discord() else { return };
+        if let Err(e) = client.follow_up(&config.application_id, token, &text).await {
+            tracing::warn!(product = hit.0, error = %e, "chat: a Discord press's answer wasn't sent");
+        }
+    };
+    match hand_over(code, install, hit.0, hit.1, person, user).await {
+        Ok(None) => Handled::Done,
+        // A refusal changed nothing: whoever pressed is told why.
+        Ok(Some(text)) => {
+            say(text).await;
             Handled::Done
         }
         Err(f) if f.transient => Handled::Retry(f.message),
-        Err(f) => Handled::Fail(f.message),
+        Err(f) => {
+            say(f.message.clone()).await;
+            Handled::Fail(f.message)
+        }
     }
 }
 
@@ -314,11 +370,13 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/chat/link-codes/{code}", get(link_code))
 }
 
-/// The person a request is: signed in (their session), never a token (a leaked one would tie an
-/// attacker's chat user to the account for good).
-fn signed_in(ext: &axum::http::Extensions) -> Result<String> {
+/// The person a request is: signed in with a session of their own, never a token (a leaked one
+/// would tie an attacker's chat user to the account for good). A session's own grant
+/// (`GrantKind::Session`: the person's memberships) is the person; any other grant is a token.
+fn signed_in(ext: &axum::http::Extensions) -> Result<&roll_auth::SignedIn> {
+    let token = roll_auth::Grant::on(ext).is_some_and(|g| g.kind != roll_auth::GrantKind::Session);
     match ext.get::<roll_auth::SignedIn>() {
-        Some(u) if roll_auth::Grant::on(ext).is_none() => Ok(u.user.clone()),
+        Some(u) if !token && !u.session.is_empty() => Ok(u),
         _ => Err(Error::Forbidden("linking a chat identity is a person's own: sign in to roll (a token can't)".into())),
     }
 }
@@ -347,9 +405,26 @@ fn code_target(code: &Code, link_code: &str) -> Result<(Install, String, String)
 /// `GET /v1/code/chat/link-codes/{code}`: what the link would tie to the person's account, for
 /// them to confirm (a link someone else sent them would tie that someone's chat user to it).
 async fn link_code(State(code): S, Path(link_code): Path<String>, ext: axum::http::Extensions) -> Result<Json<Value>> {
-    signed_in(&ext)?;
+    let me = signed_in(&ext)?;
     let (i, user, name) = code_target(&code, &link_code)?;
-    Ok(Json(json!({ "platform": i.platform.as_str(), "team": i.team_name, "user": user, "user_name": name })))
+    // What confirming would be refused for, said before they try: another chat user of theirs here.
+    let other = linked_here(&code, &i.id, &me.user)?.filter(|u| *u != user);
+    Ok(Json(json!({ "platform": i.platform.as_str(), "team": i.team_name, "user": user, "user_name": name, "linked": other })))
+}
+
+/// The chat user of `install` that `account` linked, if any.
+fn linked_here(code: &Code, install: &str, account: &str) -> Result<Option<String>> {
+    Ok(code.db.sql().query_row("SELECT user_id FROM chat_people WHERE install_id = ? AND account = ?", params![install, account], |r| r.get(0)).optional()?)
+}
+
+/// What a link's write found.
+enum Linked {
+    /// Made: whose the chat user was before, when it was someone else's.
+    Yes(Option<String>),
+    /// The code was used already.
+    Used,
+    /// The account has another chat user of this install.
+    Other(String),
 }
 
 #[derive(serde::Deserialize)]
@@ -359,35 +434,91 @@ struct LinkBody {
 }
 
 /// `POST /v1/code/chat/links {code}`: the code's chat user is the signed-in person from now on
-/// (whoever it was linked to before isn't). The code works once.
-async fn link(State(code): S, ext: axum::http::Extensions, crate::api::Body(b): crate::api::Body) -> Result<(StatusCode, Json<Value>)> {
-    let me = signed_in(&ext)?;
+/// (whoever it was linked to before isn't). The code works once. A link is a standing credential
+/// (that chat user acts as the account until it's unlinked), so it takes a session that proved
+/// who it is lately, as making a token does: 403 `reauth_required` otherwise. One chat user an
+/// install for an account: 409 until the other is unlinked. The account is mailed.
+async fn link(State(code): S, ext: axum::http::Extensions, crate::api::Body(b): crate::api::Body) -> Result<Response> {
+    let me = signed_in(&ext)?.clone();
     let b: LinkBody = serde_json::from_value(b).map_err(|e| Error::Invalid(e.to_string()))?;
-    let (i, user, _) = code_target(&code, &b.code)?;
+    let Some(accounts) = code.chat_accounts.get().cloned() else {
+        return Err(Error::Forbidden("linking a chat identity needs roll's accounts, which this deployment doesn't have".into()));
+    };
+    // Sudo mode (docs/accounts.md): a stolen cookie, or someone at an unlocked browser, can't
+    // make a chat user act as the account for good.
+    if !accounts.sessions.fresh(&me.user, &me.session).await.map_err(|e| Error::Unavailable(format!("sessions are unavailable: {e}")))? {
+        let error = "confirm it's you first (on your account page, or GET /v1/accounts/me/reauth): linking a chat identity needs a sign-in in the last two hours";
+        return Ok((StatusCode::FORBIDDEN, Json(json!({ "error": error, "code": "reauth_required" }))).into_response());
+    }
+    let (i, user, name) = code_target(&code, &b.code)?;
     let (hash, id, now) = (crate::hash_token(&b.code), new_id("chl"), code_sql::now_ms());
     let linked = code.db.write(|c| {
+        // One chat user an install for an account: looked at before the code is taken, so
+        // unlinking the other and confirming again works with the same link.
+        let other: Option<String> = c.query_row("SELECT user_id FROM chat_people WHERE install_id = ? AND account = ?", params![i.id, me.user], |r| r.get(0)).optional()?;
+        if let Some(other) = other.filter(|o| *o != user) {
+            return Ok(Linked::Other(other));
+        }
         // Taken in the same write: two requests with one code link once.
         if c.execute("DELETE FROM chat_link_codes WHERE code_hash = ? AND expires_at > ?", params![hash, now])? == 0 {
-            return Ok(None);
+            return Ok(Linked::Used);
         }
+        let before: Option<String> = c.query_row("SELECT account FROM chat_people WHERE install_id = ? AND user_id = ?", params![i.id, user], |r| r.get(0)).optional()?;
         c.execute(
             "INSERT INTO chat_people (id, install_id, user_id, account, linked_at) VALUES (?, ?, ?, ?, ?) \
              ON CONFLICT (install_id, user_id) DO UPDATE SET id = excluded.id, account = excluded.account, linked_at = excluded.linked_at",
-            params![id, i.id, user, me, now],
+            params![id, i.id, user, me.user, now],
         )?;
-        Ok(Some(()))
+        Ok(Linked::Yes(before.filter(|a| *a != me.user)))
     })?;
-    if linked.is_none() {
-        return Err(Error::NotFound("this link was used already: press the button in chat again for a new one".into()));
+    let before = match linked {
+        Linked::Yes(before) => before,
+        Linked::Used => return Err(Error::NotFound("this link was used already: press the button in chat again for a new one".into())),
+        Linked::Other(other) => {
+            return Err(Error::Conflict(format!("your account already has a chat user in {} ({other}): unlink it first, then confirm this one", i.team_name)));
+        }
+    };
+    // After the write: the audit entry, and mail to the account (and to whoever's it was).
+    let ip = ext.get::<roll_auth::ClientIp>().map(|c| c.0);
+    (accounts.record)(ChatLinkEvent { action: "chat.link", account: me.user.clone(), link: id.clone(), install: i.id.clone(), platform: i.platform.as_str(), team: i.team_name.clone(), chat_user: user.clone(), ip });
+    let (place, who) = (format!("{} {} \"{}\"", platform_name(&i), if i.platform == Platform::Slack { "workspace" } else { "server" }, mail_name(&i.team_name)), format!("{} ({user})", mail_name(&name)));
+    let page = format!("{}/dashboard/chat-link", code.config.web_url.trim_end_matches('/'));
+    let text = format!(
+        "The chat user {who} in the {place} was linked to your roll account. Buttons that chat user presses on roll's cards there (approving a deploy, rolling one back) now act as you, with what you may do signed in.\n\nIf that wasn't you, unlink it and look at your account's sessions: {page}\n"
+    );
+    tokio::spawn({
+        let (accounts, me, place) = (accounts.clone(), me.user.clone(), place.clone());
+        async move {
+            if let Err(e) = accounts.sessions.tell(&me, "A chat identity was linked to your roll account", &text).await {
+                tracing::warn!(error = %e, "chat: the account wasn't told of its new link");
+            }
+            if let Some(before) = before {
+                let text = format!("The chat user {who} in the {place} was linked to another roll account, so it's no longer linked to yours: buttons it presses don't act as you any more.\n");
+                let _ = accounts.sessions.tell(&before, "A chat identity was unlinked from your roll account", &text).await;
+            }
+        }
+    });
+    Ok((StatusCode::CREATED, Json(link_view(&id, &i, &user, now))).into_response())
+}
+
+/// The platform as it's written.
+fn platform_name(i: &Install) -> &'static str {
+    match i.platform {
+        Platform::Slack => "Slack",
+        Platform::Discord => "Discord",
     }
-    Ok((StatusCode::CREATED, Json(link_view(&id, &i, &user, now))))
+}
+
+/// A name a platform gave, fit for a mail's text: no control characters, at most 80.
+fn mail_name(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(80).collect()
 }
 
 /// `GET /v1/code/chat/links`: the chat identities the signed-in person linked.
 async fn links(State(code): S, ext: axum::http::Extensions) -> Result<Json<Value>> {
     let me = signed_in(&ext)?;
     let rows: Vec<(String, String, String, i64)> =
-        code.db.sql().query("SELECT id, install_id, user_id, linked_at FROM chat_people WHERE account = ? ORDER BY linked_at", [me.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        code.db.sql().query("SELECT id, install_id, user_id, linked_at FROM chat_people WHERE account = ? ORDER BY linked_at", [me.user.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
     let mut out = Vec::new();
     for (id, install, user, at) in rows {
         if let Some(i) = install_by_id(&code, &install)? {
@@ -401,10 +532,16 @@ async fn links(State(code): S, ext: axum::http::Extensions) -> Result<Json<Value
 /// do nothing again.
 async fn unlink(State(code): S, Path(id): Path<String>, ext: axum::http::Extensions) -> Result<StatusCode> {
     let me = signed_in(&ext)?;
-    match code.db.sql().execute("DELETE FROM chat_people WHERE id = ? AND account = ?", params![id, me])? {
-        0 => Err(Error::NotFound(format!("chat link {id}"))),
-        _ => Ok(StatusCode::NO_CONTENT),
+    let row: Option<(String, String)> = code.db.sql().query_row("SELECT install_id, user_id FROM chat_people WHERE id = ? AND account = ?", params![id, me.user], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let Some((install, user)) = row else { return Err(Error::NotFound(format!("chat link {id}"))) };
+    if code.db.sql().execute("DELETE FROM chat_people WHERE id = ? AND account = ?", params![id, me.user])? == 0 {
+        return Err(Error::NotFound(format!("chat link {id}")));
     }
+    if let (Some(accounts), Some(i)) = (code.chat_accounts.get(), install_by_id(&code, &install)?) {
+        let ip = ext.get::<roll_auth::ClientIp>().map(|c| c.0);
+        (accounts.record)(ChatLinkEvent { action: "chat.unlink", account: me.user.clone(), link: id, install, platform: i.platform.as_str(), team: i.team_name, chat_user: user, ip });
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]

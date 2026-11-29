@@ -411,7 +411,7 @@ pub struct Apps {
     /// When each environment's log was last looked at for new errors ([`errors`]).
     pub(crate) errors_seen: Mutex<HashMap<String, i64>>,
     /// Manual rollouts waiting for a person, by deployment: what they say, and the wake.
-    pub(crate) rollout_waits: Mutex<HashMap<String, deploy::RolloutGate>>,
+    pub(crate) rollout_waits: Mutex<HashMap<String, deploy::RolloutWait>>,
     /// Path schedules whose call is still out (`sched:<service>/<env>/<name>`): the next due
     /// time is skipped, as a command's is while its job runs.
     pub(crate) calling: Mutex<std::collections::HashSet<String>>,

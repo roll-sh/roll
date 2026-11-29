@@ -170,9 +170,9 @@ pub(super) async fn handle(code: &Arc<Code>, install: &Install, action: &str, _k
                 Err(e) => Handled::Retry(e.to_string()),
             }
         }
-        Interaction::Component { custom_id, user_id, .. } if super::product::parse(&custom_id).is_some() => {
+        Interaction::Component { custom_id, user_id, token, .. } if super::product::parse(&custom_id).is_some() => {
             let hit = super::product::parse(&custom_id).unwrap_or_default();
-            super::product::pressed_in_discord(code, install, hit, &user_id).await
+            super::product::pressed_in_discord(code, install, hit, &user_id, &token).await
         }
         Interaction::Component { custom_id, user_id, .. } if super::access::parse(&custom_id).is_some() => {
             let (approval, approve) = super::access::parse(&custom_id).unwrap_or_default();

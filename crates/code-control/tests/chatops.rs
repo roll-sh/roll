@@ -1030,11 +1030,22 @@ async fn pickers_look_up_discord_in_the_owners_servers() {
 /// Another product's card (docs/code/chatops.md, "Other products' cards": roll apps' waiting
 /// deploys): a press reaches the product only from a member of the install whose chat identity
 /// they linked to their roll account themselves, signed in, with the link roll gave them alone.
+/// A link is a standing credential: it takes a session that proved who it is lately, the account
+/// is mailed, it's recorded with the install and chat user, and an account has one chat user an
+/// install. In Discord, what the product says is a follow-up only the person sees.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_products_card_is_pressed_by_a_linked_member() {
-    use code_control::chatops::product::{ProductButton, ProductCard, ProductPress};
+    use code_control::chatops::product::{ChatAccounts, ChatLinkEvent, ProductButton, ProductCard, ProductPress};
     let w = world().await;
     let install = w.install("T1").await;
+    let (people, recorded) = (Arc::new(common::People::default()), Arc::new(Mutex::new(Vec::<ChatLinkEvent>::new())));
+    w.a.code.set_chat_accounts(ChatAccounts {
+        sessions: people.clone(),
+        record: Arc::new({
+            let recorded = recorded.clone();
+            move |e| recorded.lock().push(e)
+        }),
+    });
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ProductPress>();
     w.a.code.on_product_press(
         "apps",
@@ -1078,26 +1089,75 @@ async fn a_products_card_is_pressed_by_a_linked_member() {
     tokio::time::timeout(Duration::from_millis(300), rx.recv()).await.expect_err("no press before the account is linked");
     let text = told("UADA").remove(0);
     let link_code = text.split("chat-link?code=").nth(1).expect("a link").split_whitespace().next().unwrap().to_string();
-    let person = |user: &str| roll_auth::SignedIn { user: user.into(), handle: "ada".into(), admin: false, code_owner: None, session: "ses_1".into() };
-    let link = |who: Option<roll_auth::SignedIn>| {
-        let mut req = Request::post("/v1/code/chat/links").header("content-type", "application/json").body(Body::from(json!({ "code": link_code }).to_string())).unwrap();
+    let person = |user: &str, session: &str| roll_auth::SignedIn { user: user.into(), handle: "ada".into(), admin: false, code_owner: None, session: session.into() };
+    let link_with = |code: &str, who: Option<roll_auth::SignedIn>| {
+        let mut req = Request::post("/v1/code/chat/links").header("content-type", "application/json").body(Body::from(json!({ "code": code }).to_string())).unwrap();
         if let Some(who) = who {
             req.extensions_mut().insert(who);
         }
         req
     };
+    let link = |who: Option<roll_auth::SignedIn>| link_with(&link_code, who);
     assert_eq!(send(&w.a, link(None)).await.0, StatusCode::FORBIDDEN, "only a signed-in person links");
     let mut look = Request::get(format!("/v1/code/chat/link-codes/{link_code}")).body(Body::empty()).unwrap();
-    look.extensions_mut().insert(person("usr_ada"));
+    look.extensions_mut().insert(person("usr_ada", "ses_1"));
     let (s, v) = send(&w.a, look).await;
     assert_eq!((s, v["team"].as_str(), v["user"].as_str()), (StatusCode::OK, Some("Acme"), Some("UADA")), "what it links is shown first: {v}");
-    assert_eq!(send(&w.a, link(Some(person("usr_ada")))).await.0, StatusCode::CREATED);
-    assert_eq!(send(&w.a, link(Some(person("usr_eve")))).await.0, StatusCode::NOT_FOUND, "a link works once");
+    // A session that didn't prove who it is lately links nothing (a stolen cookie, an unlocked
+    // browser), and the link still works after they confirm it's them.
+    let (s, v) = send(&w.a, link(Some(person("usr_ada", "ses_old")))).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")), "{v}");
+    let (s, made) = send(&w.a, link(Some(person("usr_ada", "ses_1")))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    assert_eq!(send(&w.a, link(Some(person("usr_eve", "ses_1")))).await.0, StatusCode::NOT_FOUND, "a link works once");
+    // The account is mailed, and the link is recorded with the install and the chat user.
+    until("the account's mail", || !people.mailed.lock().is_empty()).await;
+    let (to, _, text) = people.mailed.lock()[0].clone();
+    assert!(to == "usr_ada" && text.contains("UADA") && text.contains("Acme") && !text.contains(&link_code), "{text}");
+    let e = recorded.lock()[0].clone();
+    assert_eq!((e.action, e.account.as_str(), e.install.as_str(), e.chat_user.as_str(), e.link.as_str()), ("chat.link", "usr_ada", install.as_str(), "UADA", made["id"].as_str().unwrap()));
+    // One chat user an install for an account: another member's link isn't hers to confirm until
+    // she unlinks the first.
+    assert_eq!(w.a.req("PATCH", &format!("/v1/code/agents/acme/integrations/slack/{install}"), Some(json!({ "members": ["UADA", "UBOB"] })), Some(&w.owner)).await.0, StatusCode::OK);
+    assert_eq!(send(&w.a, press("UBOB", 1)).await.0, StatusCode::OK);
+    until("the second member's link", || !told("UBOB").is_empty()).await;
+    let second = told("UBOB").remove(0).split("chat-link?code=").nth(1).expect("a link").split_whitespace().next().unwrap().to_string();
+    let (s, v) = send(&w.a, link_with(&second, Some(person("usr_ada", "ses_1")))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
 
     // Linked: the press is the product's, as that person.
     assert_eq!(send(&w.a, press("UADA", 2)).await.0, StatusCode::OK);
     let p = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
     assert_eq!((p.value.as_str(), p.person.as_str(), p.install.as_str(), p.mention.as_str()), ("crd_1.approve", "usr_ada", install.as_str(), "<@UADA>"));
+    assert_eq!(p.user, "UADA", "the chat user, for the product's audit trail");
     until("what the product said", || told("UADA").iter().any(|t| t == "approved")).await;
     tokio::time::timeout(Duration::from_millis(200), rx.recv()).await.expect_err("one press, once");
+
+    // In Discord a press is acknowledged before the product answers, so what it says (a refusal)
+    // goes after it, through the interaction's token, to the person alone.
+    let server = w.install_discord().await;
+    assert_eq!(w.a.req("PATCH", &format!("/v1/code/agents/acme/integrations/discord/{server}"), Some(json!({ "members": ["42"] })), Some(&w.owner)).await.0, StatusCode::OK);
+    let component = |id: &str| {
+        let body = json!({ "type": 3, "id": id, "application_id": "app1", "token": format!("tok-{id}"), "guild_id": "G1", "channel_id": "C9",
+            "member": { "user": { "id": "42", "username": "ada" } }, "message": { "id": "m1", "channel_id": "C9", "content": "" },
+            "data": { "custom_id": "p:apps:crd_1.approve", "component_type": 2 } })
+        .to_string();
+        let ts = now_s().to_string();
+        Request::post("/v1/code/chat/discord/interactions")
+            .header("content-type", "application/json")
+            .header("x-signature-timestamp", &ts)
+            .header("x-signature-ed25519", w.discord.sign(&ts, body.as_bytes()))
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let (_, v) = send(&w.a, component("d1")).await;
+    assert_eq!(v["data"]["flags"], 64, "the link, to them alone: {v}");
+    let code = v["data"]["content"].as_str().unwrap().split("chat-link?code=").nth(1).expect("a link").split_whitespace().next().unwrap().to_string();
+    assert_eq!(send(&w.a, link_with(&code, Some(person("usr_ada", "ses_1")))).await.0, StatusCode::CREATED, "another install's chat user is hers too");
+    send(&w.a, component("d2")).await;
+    let p = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+    assert_eq!((p.person.as_str(), p.platform, p.user.as_str()), ("usr_ada", "discord", "42"));
+    until("the follow-up", || !w.mock.calls_to("/webhooks/app1/tok-d2").is_empty()).await;
+    let said = w.mock.calls_to("/webhooks/app1/tok-d2").remove(0);
+    assert_eq!((said["content"].as_str(), said["flags"].as_u64()), (Some("approved"), Some(64)), "{said}");
 }

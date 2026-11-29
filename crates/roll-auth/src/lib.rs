@@ -136,6 +136,17 @@ impl ActAsPerson {
     /// `roll_cluster::Acting`, on the way to a resource's owner node): `person:usr_…`. No grant's
     /// id starts so.
     pub const HOP: &'static str = "person:";
+
+    /// The person as a signed hop's acting slot carries them.
+    pub fn hop(&self) -> String {
+        format!("{}{}", Self::HOP, self.0)
+    }
+
+    /// The person a signed hop's acting slot names; `None`: a grant's id (the gate acts for the
+    /// grant, [`ActAs`]), or nobody's.
+    pub fn from_hop(acting: &str) -> Option<ActAsPerson> {
+        acting.strip_prefix(Self::HOP).filter(|p| !p.is_empty()).map(|p| ActAsPerson(p.into()))
+    }
 }
 
 impl Operator {
@@ -979,6 +990,18 @@ pub fn cors(origins: &Origins) -> CorsLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A signed hop's acting slot names a grant or a person roll acts for (`person:usr_…`: a
+    /// press in chat sent on to a service's owner): the owner's gate takes each as what it is.
+    #[test]
+    fn a_hop_names_a_person_apart_from_a_grant() {
+        let ada = ActAsPerson("usr_ada".into());
+        assert_eq!(ada.hop(), "person:usr_ada");
+        assert_eq!(ActAsPerson::from_hop(&ada.hop()).map(|p| p.0.to_string()).as_deref(), Some("usr_ada"));
+        // A grant's id is the grant's; nobody is nobody (looked up as a grant, it isn't one).
+        assert!(ActAsPerson::from_hop("tok_0123456789abcdef").is_none());
+        assert!(ActAsPerson::from_hop("person:").is_none());
+    }
 
     /// An open gate answers only loopback names (a rebound name is refused) and takes writes only from
     /// local pages; the loopback default can't be met by a look-alike origin, and the token never prints.

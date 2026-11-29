@@ -608,8 +608,12 @@ CREATE TABLE IF NOT EXISTS chat_cards (
     detail TEXT NOT NULL,
     -- The posted message's id ('' until it's posted).
     message TEXT NOT NULL,
-    -- open | done
+    -- The share a `rollout.waiting` card's rollout was held at: its buttons answer that step only.
+    share INTEGER,
+    -- open | answering (the press `claim` holds it, since `claimed_at`) | done
     state TEXT NOT NULL,
+    claim TEXT,
+    claimed_at INTEGER,
     created_at INTEGER NOT NULL,
     UNIQUE (target, event)
 );
@@ -1901,14 +1905,14 @@ impl Store {
 
     /// The card of `event` at `target`: made (unposted) the first time, the same one after.
     #[allow(clippy::too_many_arguments)]
-    pub fn chat_card_for(&self, target: &str, event: i64, kind: &str, service: &str, env: &str, deployment: Option<&str>, title: &str, detail: &str) -> Result<ChatCardRow> {
+    pub fn chat_card_for(&self, target: &str, event: i64, kind: &str, service: &str, env: &str, deployment: Option<&str>, share: Option<i64>, title: &str, detail: &str) -> Result<ChatCardRow> {
         let (id, now) = (new_id("crd"), self.now()?);
         self.db.execute(
-            "INSERT INTO chat_cards (id, target, event, kind, service, env, deployment, title, detail, message, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'open', ?) ON CONFLICT (target, event) DO NOTHING",
-            params![id, target, event, kind, service, env, deployment, title, detail, now],
+            "INSERT INTO chat_cards (id, target, event, kind, service, env, deployment, share, title, detail, message, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'open', ?) ON CONFLICT (target, event) DO NOTHING",
+            params![id, target, event, kind, service, env, deployment, share, title, detail, now],
         )?;
-        // Cards older than the events they answer (a week) are of no use to a press.
-        self.db.execute("DELETE FROM chat_cards WHERE created_at < ?", [now - 14 * 86_400_000])?;
+        // Cards are kept two weeks: what one could still answer has long gone live or been replaced.
+        self.db.execute("DELETE FROM chat_cards WHERE created_at < ?", [now - CHAT_CARD_KEPT_MS])?;
         self.db.query(&format!("SELECT {CHAT_CARD_COLS} FROM chat_cards WHERE target = ? AND event = ?"), params![target, event], chat_card_row)?.pop().ok_or_else(|| Error::Internal("the card wasn't kept".into()))
     }
 
@@ -1916,9 +1920,29 @@ impl Store {
         Ok(self.db.query(&format!("SELECT {CHAT_CARD_COLS} FROM chat_cards WHERE id = ?"), [id], chat_card_row)?.pop())
     }
 
-    /// A card's posted message (`None`: as it was), and whether it's answered now.
-    pub fn set_chat_card(&self, id: &str, message: Option<&str>, done: bool) -> Result<()> {
-        self.db.execute("UPDATE chat_cards SET message = COALESCE(?, message), state = CASE WHEN ? THEN 'done' ELSE state END WHERE id = ?", params![message, done, id])?;
+    /// A card's posted message.
+    pub fn set_chat_card_message(&self, id: &str, message: &str) -> Result<()> {
+        self.db.execute("UPDATE chat_cards SET message = ? WHERE id = ?", params![message, id])?;
+        Ok(())
+    }
+
+    /// One press takes a card (one statement: of two presses at once, one gets it): an open one,
+    /// or one whose press never said how it ended in `hold_ms`. The claim, for
+    /// [`Store::release_chat_card`]; `None`: answered already, or another press holds it.
+    pub fn claim_chat_card(&self, id: &str, hold_ms: i64) -> Result<Option<String>> {
+        let (claim, now) = (new_id("clm"), self.now()?);
+        // (Its own claim matches too: the statement run again takes nothing from itself.)
+        let taken = self.db.execute(
+            "UPDATE chat_cards SET state = 'answering', claim = ?, claimed_at = ? WHERE id = ? AND (state = 'open' OR (state = 'answering' AND (claimed_at < ? OR claim = ?)))",
+            params![claim, now, id, now - hold_ms, claim],
+        )?;
+        Ok((taken > 0).then_some(claim))
+    }
+
+    /// The press that holds `claim` ended: the card is answered (`done`), or takes presses again.
+    /// Only its own claim: a press that outlived it changes nothing of the next one's.
+    pub fn release_chat_card(&self, id: &str, claim: &str, done: bool) -> Result<()> {
+        self.db.execute("UPDATE chat_cards SET state = ?, claim = NULL, claimed_at = NULL WHERE id = ? AND state = 'answering' AND claim = ?", params![if done { "done" } else { "open" }, id, claim])?;
         Ok(())
     }
 
@@ -5810,16 +5834,21 @@ pub struct ChatCardRow {
     pub service: String,
     pub env: String,
     pub deployment: Option<String>,
+    /// The share its rollout was held at (`rollout.waiting`).
+    pub share: Option<i64>,
     pub title: String,
     pub detail: String,
     pub message: String,
     pub done: bool,
 }
 
-const CHAT_CARD_COLS: &str = "id, target, kind, service, env, deployment, title, detail, message, state";
+/// How long a card is kept (and answers presses).
+const CHAT_CARD_KEPT_MS: i64 = 14 * 86_400_000;
+
+const CHAT_CARD_COLS: &str = "id, target, kind, service, env, deployment, share, title, detail, message, state";
 
 fn chat_card_row(r: &code_sql::Row<'_>) -> code_sql::Result<ChatCardRow> {
-    Ok(ChatCardRow { id: r.get(0)?, target: r.get(1)?, kind: r.get(2)?, service: r.get(3)?, env: r.get(4)?, deployment: r.get(5)?, title: r.get(6)?, detail: r.get(7)?, message: r.get(8)?, done: r.get::<_, String>(9)? == "done" })
+    Ok(ChatCardRow { id: r.get(0)?, target: r.get(1)?, kind: r.get(2)?, service: r.get(3)?, env: r.get(4)?, deployment: r.get(5)?, share: r.get(6)?, title: r.get(7)?, detail: r.get(8)?, message: r.get(9)?, done: r.get::<_, String>(10)? == "done" })
 }
 
 /// What a target follows ([`NotifyTarget::follows`]), and where it escalates.

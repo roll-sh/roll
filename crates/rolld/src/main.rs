@@ -636,6 +636,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     )?;
     // People's accounts in the audit log (sign-ins, invites, SSO and SCIM changes).
     accounts.set_audit(std::sync::Arc::new(accounts::AccessAudit(access.clone())));
+    // A chat identity linked to an account (roll code's chat ops) takes a session that proved who
+    // it is lately, mails the account, and is in the same audit log.
+    if let Some(c) = &code {
+        c.code.set_chat_accounts(accounts::chat_accounts(sessions.clone(), access.clone()));
+    }
     // SSO connections' SCIM tokens found leaked (`rlp_`) stop working, like tokens.
     {
         let accounts = accounts.clone();
