@@ -1888,10 +1888,14 @@ async fn a_note_becomes_a_work_item_once() {
     assert!(e.code.comments.lock().iter().any(|(c, b, _, _)| c == "chg_nw" && b.contains(&format!("work item #{}", w.number))), "said on the change");
     assert_eq!(e.engine.open_notes(&p.id).await.unwrap()[0].work.as_ref(), Some(&w), "shown with the note");
     // Its item closed by the team (code-control's `github.rs::a_notes_issue_closed_by_the_team_resolves_it`
-    // decides who counts): resolved by roll, said once, never again.
+    // decides who counts): resolved by roll, said once, never again. On the pass after roll code's
+    // event names the item, not by reading every note's item each pass (that's the sweep, minutes apart).
     e.engine.pass().await.unwrap();
     assert_eq!(e.engine.open_notes(&p.id).await.unwrap().len(), 1, "open until its item closes");
     e.code.closed.lock().insert(w.number, format!("work item #{}", w.number));
+    e.engine.pass().await.unwrap();
+    assert_eq!(e.engine.open_notes(&p.id).await.unwrap().len(), 1, "no event and no sweep due: its item isn't read");
+    e.code.changed.lock().numbers.push(w.number);
     e.engine.pass().await.unwrap();
     e.engine.pass().await.unwrap();
     assert!(e.engine.open_notes(&p.id).await.unwrap().is_empty(), "resolved by its fix");
