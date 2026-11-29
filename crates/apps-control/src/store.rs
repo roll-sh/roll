@@ -575,8 +575,8 @@ CREATE TABLE IF NOT EXISTS held_alerts (
 );
 CREATE INDEX IF NOT EXISTS events_env ON events (service, env, seq);
 -- Alerts, open from their opening event until one closing their key, written in the notifier
--- cursor's own transaction (so none is missed or opened twice). Closed ones stay a week: an ack
--- after the close is a 409, not a 404.
+-- cursor's own transaction (so none is missed or opened twice). Closed ones stay 30 days, the
+-- project's history (`CLOSED_ALERTS_KEPT_MS`): an ack after the close is a 409, not a 404.
 CREATE TABLE IF NOT EXISTS apps_alerts (
     id TEXT PRIMARY KEY,
     project TEXT NOT NULL,
@@ -618,6 +618,8 @@ CREATE TABLE IF NOT EXISTS chat_cards (
     UNIQUE (target, event)
 );
 CREATE INDEX IF NOT EXISTS apps_alerts_project ON apps_alerts (project, closed_at, seq);
+-- A project's history, newest first whatever its state.
+CREATE INDEX IF NOT EXISTS apps_alerts_history ON apps_alerts (project, seq);
 -- An alert sent to a target that escalates: due at `due_at`, then `sent` (claimed once) or
 -- `dropped` (acknowledged or closed first).
 CREATE TABLE IF NOT EXISTS alert_escalations (
@@ -1691,6 +1693,81 @@ impl Store {
         })
     }
 
+    /// A page of [`Store::services`], in its order: at most `limit`, after the service `after`
+    /// (the last one of the page before).
+    pub fn services_page(&self, project: Option<&str>, after: Option<&str>, limit: usize) -> Result<Vec<ServiceRow>> {
+        let mut sql = format!("SELECT {SERVICE_COLS} FROM services WHERE deleted_at IS NULL");
+        let mut args: Vec<code_sql::Value> = Vec::new();
+        if let Some(p) = project {
+            sql.push_str(" AND project = ?");
+            args.push(code_sql::Value::Text(p.into()));
+        }
+        if let Some(a) = after {
+            // One deleted since still places the page: its row stays until it's purged.
+            let at: i64 = self
+                .db
+                .query_row("SELECT created_at FROM services WHERE id = ?", [a], |r| r.get(0))
+                .optional()?
+                .ok_or_else(|| Error::BadRequest(format!("after names no service ({a}): start from the first page")))?;
+            sql.push_str(" AND (created_at > ? OR (created_at = ? AND id > ?))");
+            args.extend([code_sql::Value::Int(at), code_sql::Value::Int(at), code_sql::Value::Text(a.into())]);
+        }
+        sql.push_str(" ORDER BY created_at, id LIMIT ?");
+        args.push(code_sql::Value::Int(limit as i64));
+        Ok(self.db.query(&sql, args, service_row)?)
+    }
+
+    /// What the services `ids` are answered with, a query per table for all of them (500 ids a
+    /// query), never one per service: a list of a thousand services reads as a list of one does.
+    pub fn service_parts(&self, ids: &[String]) -> Result<ServiceParts> {
+        let mut out = ServiceParts::default();
+        for chunk in ids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let args = || chunk.iter().map(|i| code_sql::Value::Text(i.clone())).collect::<Vec<_>>();
+            for e in self.db.query(&format!("SELECT {ENV_COLS} FROM environments WHERE service IN ({marks}) ORDER BY created_at, name"), args(), env_row)? {
+                out.environments.entry(e.service.clone()).or_default().push(e);
+            }
+            // Each environment's newest deployment, as `deployments(…, 1, None)` orders them.
+            let latest: Vec<(String, String, String, String)> = self.db.query(
+                &format!(
+                    "SELECT e.service, e.name, d.id, d.status FROM environments e
+                     JOIN deployments d ON d.id = (SELECT x.id FROM deployments x WHERE x.service = e.service AND x.env = e.name ORDER BY x.created_at DESC, x.id DESC LIMIT 1)
+                     WHERE e.service IN ({marks})"
+                ),
+                args(),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            for (service, env, id, status) in latest {
+                let status = DeployStatus::parse(&status).ok_or_else(|| code_sql::Error::Conversion(format!("deploy status {status}")))?;
+                out.latest.insert((service, env), LatestRef { id, status });
+            }
+            for d in self.db.query(
+                &format!("SELECT d.id, d.revision, d.created_at FROM environments e JOIN deployments d ON d.id = e.active WHERE e.service IN ({marks})"),
+                args(),
+                |r| Ok(DeployRef { id: r.get(0)?, revision: r.get(1)?, created_at: r.get(2)? }),
+            )? {
+                out.active.insert(d.id.clone(), d);
+            }
+            let registry: Vec<(String, Registry)> = self.db.query(&format!("SELECT service, server, username, kind, region FROM registry_auth WHERE service IN ({marks})"), args(), |r| {
+                Ok((r.get(0)?, Registry { server: r.get(1)?, username: r.get(2)?, kind: r.get(3)?, region: r.get(4)? }))
+            })?;
+            out.registry.extend(registry);
+            let git: Vec<(String, GitLogin)> =
+                self.db.query(&format!("SELECT service, host, username, secret FROM git_auth WHERE service IN ({marks})"), args(), |r| Ok((r.get(0)?, GitLogin { host: r.get(1)?, username: r.get(2)?, secret: r.get(3)? })))?;
+            out.git_login.extend(git);
+            let github: Vec<(String, GitHubLink)> = self.db.query(&format!("SELECT service, installation, repo FROM git_github WHERE service IN ({marks})"), args(), |r| {
+                Ok((r.get(0)?, GitHubLink { installation: r.get::<_, i64>(1)? as u64, repo: r.get(2)? }))
+            })?;
+            out.github.extend(github);
+            // Which resources it's linked to, never the credentials a link made (those stay sealed).
+            let links: Vec<(String, String, String)> = self.db.query(&format!("SELECT service, kind, ref FROM links WHERE service IN ({marks}) ORDER BY kind, ref"), args(), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            for (service, kind, r#ref) in links {
+                out.links.entry(service).or_default().push(LinkRef { kind: LinkKind::parse(&kind)?, r#ref });
+            }
+        }
+        Ok(out)
+    }
+
     /// A service that isn't deleted (a deleted one is no service until it's restored).
     pub fn service(&self, id: &str) -> Result<ServiceRow> {
         self.db
@@ -2558,12 +2635,22 @@ impl Store {
 
     // ── alerts ──
 
-    /// A project's open alerts, newest first, at most `limit`.
-    pub fn open_alerts(&self, project: &str, limit: usize) -> Result<Vec<Alert>> {
-        Ok(self.db.query(&format!("SELECT {ALERT_COLS} FROM apps_alerts WHERE project = ? AND closed_at IS NULL ORDER BY seq DESC LIMIT ?"), params![project, limit as i64], alert_row)?)
+    /// A project's alerts in `state`, newest first by the event that opened them, at most
+    /// `limit`: those opened before the event `before` (the last one's `seq`: the next page).
+    pub fn alerts(&self, project: &str, state: AlertState, before: Option<i64>, limit: usize) -> Result<Vec<Alert>> {
+        let which = match state {
+            AlertState::Open => " AND closed_at IS NULL",
+            AlertState::Closed => " AND closed_at IS NOT NULL",
+            AlertState::All => "",
+        };
+        Ok(self.db.query(
+            &format!("SELECT {ALERT_COLS} FROM apps_alerts WHERE project = ? AND seq < ?{which} ORDER BY seq DESC LIMIT ?"),
+            params![project, before.unwrap_or(i64::MAX), limit as i64],
+            alert_row,
+        )?)
     }
 
-    /// A project's alert by id, open or closed (closed ones are kept a week).
+    /// A project's alert by id, open or closed (closed ones are kept [`CLOSED_ALERTS_KEPT_MS`]).
     pub fn alert(&self, project: &str, id: &str) -> Result<Alert> {
         self.db.query(&format!("SELECT {ALERT_COLS} FROM apps_alerts WHERE id = ? AND project = ?"), [id, project], alert_row)?.pop().ok_or_else(|| Error::NotFound(format!("no alert {id}")))
     }
@@ -2767,17 +2854,30 @@ impl Store {
         )?)
     }
 
-    /// Events older than `before_ms`, but the audit trail's (`audit.*`) only after 90 days.
+    /// Events older than `before_ms`, but the audit trail's (`audit.*`) only after 90 days, and
+    /// closed alerts after [`CLOSED_ALERTS_KEPT_MS`] (a project's newest
+    /// [`CLOSED_ALERTS_KEPT`] at most).
     pub fn prune_events(&self, before_ms: i64) -> Result<()> {
         // An alert still held by a silence keeps its event until it's let go.
         self.db.execute("DELETE FROM events WHERE at < ? AND kind NOT LIKE 'audit.%' AND seq NOT IN (SELECT seq FROM held_alerts)", [before_ms])?;
         self.db.execute("DELETE FROM events WHERE at < ? AND kind LIKE 'audit.%'", [code_sql::now_ms() - 90 * 86_400_000])?;
         self.db.execute("DELETE FROM notify_deliveries WHERE at < ? AND status <> 'pending'", [before_ms])?;
-        // Alerts closed a week ago, and open ones whose environment (or service) is gone: an open
-        // alert stays open however long it lasts, so its ack link keeps working.
+        // Alerts closed past what the history keeps, and open ones whose environment (or service)
+        // is gone: an open alert stays open however long it lasts, so its ack link keeps working.
+        // An alert outlives its opening event (a week): its row says what it was about.
+        let closed_before = code_sql::now_ms() - CLOSED_ALERTS_KEPT_MS;
         const GONE: &str = "SELECT id FROM apps_alerts a WHERE closed_at < ? OR (closed_at IS NULL AND NOT EXISTS (SELECT 1 FROM environments e WHERE e.service = a.service AND e.name = a.env))";
-        self.db.execute(&format!("DELETE FROM alert_escalations WHERE alert IN ({GONE})"), [before_ms])?;
-        self.db.execute(&format!("DELETE FROM apps_alerts WHERE id IN ({GONE})"), [before_ms])?;
+        self.db.execute(&format!("DELETE FROM alert_escalations WHERE alert IN ({GONE})"), [closed_before])?;
+        self.db.execute(&format!("DELETE FROM apps_alerts WHERE id IN ({GONE})"), [closed_before])?;
+        // A flapping alert can't grow a project's history without end: past its newest
+        // `CLOSED_ALERTS_KEPT` closed ones, the older go early.
+        let over: Vec<String> = self.db.query("SELECT project FROM apps_alerts WHERE closed_at IS NOT NULL GROUP BY project HAVING COUNT(*) > ?", [CLOSED_ALERTS_KEPT], |r| r.get(0))?;
+        for project in over {
+            let Some(oldest_kept) = self.db.query_row("SELECT seq FROM apps_alerts WHERE project = ? AND closed_at IS NOT NULL ORDER BY seq DESC LIMIT 1 OFFSET ?", params![project, CLOSED_ALERTS_KEPT - 1], |r| r.get::<_, i64>(0)).optional()? else { continue };
+            const PAST: &str = "SELECT id FROM apps_alerts WHERE project = ? AND closed_at IS NOT NULL AND seq < ?";
+            self.db.execute(&format!("DELETE FROM alert_escalations WHERE alert IN ({PAST})"), params![project, oldest_kept])?;
+            self.db.execute("DELETE FROM apps_alerts WHERE project = ? AND closed_at IS NOT NULL AND seq < ?", params![project, oldest_kept])?;
+        }
         Ok(())
     }
 
@@ -6363,6 +6463,46 @@ pub struct TargetFilters {
     pub services: Vec<String>,
     pub previews: bool,
     pub escalate: Option<Escalation>,
+}
+
+/// What services are answered with beside their own rows ([`Store::service_parts`]), by service.
+#[derive(Default)]
+pub struct ServiceParts {
+    pub environments: HashMap<String, Vec<EnvRow>>,
+    /// An environment's newest deployment, by (service, environment).
+    pub latest: HashMap<(String, String), LatestRef>,
+    /// The live deployments, by id.
+    pub active: HashMap<String, DeployRef>,
+    pub registry: HashMap<String, Registry>,
+    pub git_login: HashMap<String, GitLogin>,
+    pub github: HashMap<String, GitHubLink>,
+    pub links: HashMap<String, Vec<LinkRef>>,
+}
+
+/// How long a closed alert is kept, a project's history (30 days: Railway, Render and Better
+/// Stack keep 30 to 90). An open one is kept however long it's open.
+pub const CLOSED_ALERTS_KEPT_MS: i64 = 30 * 86_400_000;
+/// A project's closed alerts kept at most, the newest: what bounds a flapping alert's history.
+pub const CLOSED_ALERTS_KEPT: i64 = 10_000;
+
+/// Which of a project's alerts a list reads ([`Store::alerts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertState {
+    Open,
+    Closed,
+    All,
+}
+
+impl AlertState {
+    /// `open`, `closed` or `all`; none given: `open`.
+    pub fn parse(s: Option<&str>) -> Result<Self> {
+        match s {
+            None | Some("open") => Ok(Self::Open),
+            Some("closed") => Ok(Self::Closed),
+            Some("all") => Ok(Self::All),
+            Some(_) => Err(Error::BadRequest("state is open, closed or all".into())),
+        }
+    }
 }
 
 /// What a page of events does to alerts ([`Store::queue_deliveries`]).

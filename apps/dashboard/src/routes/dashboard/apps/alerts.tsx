@@ -24,7 +24,7 @@ export const Route = createFileRoute("/dashboard/apps/alerts")({
       }
       let live = true;
       // By id: an alert past the newest 100 open ones is found too. Gone (another project's, or
-      // closed a week ago): as closed.
+      // closed 30 days ago): as closed.
       appsApi.alert(project, alert).then(
         (a) => live && setFound(a.closed_at === undefined ? a : null),
         (e: unknown) => live && (e instanceof ApiError && e.status === 404 ? setFound(null) : setError(e instanceof Error ? e.message : String(e))),

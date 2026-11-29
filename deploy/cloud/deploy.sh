@@ -244,7 +244,7 @@ cmd_deploy() {
   # rather than fail, up to ALARM_WAIT. While the tcp-resets alarm still counts the health checks
   # of instances without a node (a stack from before #1337), also wait until there are none: the
   # last deploy's leftovers would trip it during this one's bake.
-  local current waited=0 hosts=0 unhealthy
+  local current said="" waited=0 hosts=0 unhealthy
   resets_count_health_checks && hosts=1
   while :; do
     current=$(alarming)
@@ -253,8 +253,17 @@ cmd_deploy() {
       [ "$unhealthy" = 0 ] || current="$unhealthy instance(s) without a node behind the load balancer in the last 5 minutes (their health checks count as resets)"
     fi
     [ -n "$current" ] || break
-    (( waited < ALARM_WAIT )) || die "still not clear after ${ALARM_WAIT}s, not deploying: $current"
-    log "waiting before deploying: $current"
+    if (( waited >= ALARM_WAIT )); then
+      # Nothing was deployed: say why it isn't clear (the issue a failure opens carries it).
+      log "deploy failed; what happened:"
+      explain $(( $(date -u +%s) - ALARM_WAIT - 600 )) || log "couldn't read why"
+      die "still not clear after ${ALARM_WAIT}s, not deploying: $current"
+    fi
+    # Once when it changes, then every 10 minutes.
+    if [ "$current" != "$said" ] || (( waited % 600 == 0 )); then
+      log "waiting before deploying (${waited}s so far): $current"
+      said=$current
+    fi
     sleep 60
     waited=$(( waited + 60 ))
   done

@@ -17,6 +17,14 @@
   rolled back (f2da3472e, 2026-11-29 02:17, issue #1362). `task-failures` also counts a
   placement that lost its CPU during such a rebalance (`TaskFailedToStart: RESOURCE:CPU`), which
   isn't a crash. The template fixes both (#1337, #1366). They take effect with the stack update.
+  Until then a deploy waits for those instances to go (#1369), up to 50 minutes. After most
+  rolls ECS also rebalances zones, and on 2026-11-29 an instance it launched stayed without a
+  node from 10:24 to past 11:10. That outlasted the wait and failed 1ecb3cfcb (#1409); the next
+  merge deploys.
+- **Open tabs survive deploys** (#1385): each image carries the last 10 builds' dashboard assets,
+  a miss under `/assets/` is a 404 nothing caches (`no-store`, Cloudflare `BYPASS`), and a tab
+  whose chunk still fails to load reloads once. During a roll a node of the older build doesn't
+  have the newer build's chunks yet: such a miss reloads the tab.
 - **The one thing the user owes: the stack update.** Run it with AWS credentials for the stack
   (deploy/cloud/README.md, "Stack updates"), passing `SystemDbConnections=7`. It also turns on
   search (`ROLL_PRODUCTS`) and lets the deploy role read the nodes' logs (`diagnose` prints a
