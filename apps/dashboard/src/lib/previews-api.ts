@@ -353,6 +353,8 @@ export interface A11yIssue {
   first: string | null;
   impact?: "minor" | "moderate" | "serious" | "critical" | null;
   help?: string | null;
+  /** Where the first one is on the page (roll's own CSS selector for it), for the toolbar's Review to outline. */
+  selector?: string | null;
 }
 
 export function a11yWords(a: { issues: A11yIssue[]; lang: boolean; title: boolean }): string[] {
