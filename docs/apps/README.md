@@ -455,7 +455,10 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   host's process list. Everything but
   listing is admin, as a shell is; a command is audited by its length and exit code, never its
   text. The MCP tools are `apps_create_sandbox`, `apps_sandbox_exec`, `apps_list_sandboxes`,
-  `apps_get_sandbox` and `apps_delete_sandbox`.
+  `apps_get_sandbox` and `apps_delete_sandbox`. In the dashboard they're the service's Jobs tab,
+  under its jobs (`components/apps/sandboxes.tsx`): each with its image, size, network, when it
+  started and when it ends, a form to start one, a command run in one with its exit code and
+  output, and stop-and-remove.
   `api.rs::a_sandbox_runs_commands_apart_from_the_environment_until_its_end`.
 - **Files to and from an instance** (Fly's `sftp`, Render's `scp`): `GET …/files?path=` answers
   what's at an absolute path in an instance as a tar, `PUT …/files?path=` (a tar, at most
@@ -3439,7 +3442,10 @@ is (its login, public addresses only). `required: false` keeps the keys without 
 the rule lets any image deploy. Every image that runs with the app's values meets it: each
 sidecar's (pinned or not), an image service's again on a rollback, redeploy or promotion (the rule
 may be newer than the image), and a sandbox's named image, whose checked digest is what runs (403
-unsigned). Setting it is admin; reading it is read. roll's own builds aren't images from a registry
+unsigned). Setting it is admin; reading it is read. In the dashboard it's Signed images in the
+project's settings (Services; `components/apps/signing.tsx`): its keys, numbered as a deploy's log
+names the one that verified, keys pasted or chosen as files, whether it's required, removing the
+rule (typing the project's name), and roll's own key to copy. roll's own builds aren't images from a registry
 and pass (roll built them from the source), and keyless signatures (Fulcio, Rekor) aren't read
 (`api.rs::a_project_that_requires_signed_images_refuses_unsigned_ones`,
 `registry.rs::a_cosign_signature_verifies_only_for_its_digest_and_key`).
@@ -3455,7 +3461,10 @@ view's `roll_key`, made the first time it's asked for) and kept with the image, 
 that reused an earlier build's image has that build's. `GET …/deploys/{dep}/provenance`
 (`apps_deploy_provenance`) answers it; verify the signature over DSSE's PAE with `roll_key` (any
 DSSE library) and check the subject's digest against what runs. An image service's has none: roll didn't build
-it. `provenance::tests`, `api.rs::a_build_has_signed_provenance`.
+it. In the dashboard it's Provenance on the open deployment (Deployments, beside its build steps;
+`components/apps/deployments.tsx`): the image and its digest, the builder, the source and revision,
+what it was built from, the build variables' names, and the envelope to download.
+`provenance::tests`, `api.rs::a_build_has_signed_provenance`.
 
 ## Vulnerability scanning
 
@@ -4679,6 +4688,12 @@ roll://production/WG --route db.acme.corp=10.0.3.4:5432`, `apps_set_private_netw
   api.acme.corp=api.tail1234.ts.net:443`.
 - **Who may.** Setting or removing it is admin, as a shell is (it reaches into the customer's
   network); its routes and reference are read.
+- **In the dashboard** it's Private network in the service's Settings, with the environment's
+  other panels (`components/apps/private-network.tsx`): its tunnel, reference, routes and status,
+  and a form that takes what the CLI takes (the kind, the `roll://` reference, a control server,
+  routes `NAME=HOST:PORT` a line) and refuses what the API would before sending it. The reference
+  field keeps only a reference: a config or a key pasted there is dropped and said. Removing it
+  takes typing the environment's name (`private-network.test.tsx`).
 
 `api.rs::a_private_network_reaches_the_customers_hosts_through_a_peer`,
 `docker.rs::a_private_network_reaches_a_host_inside_a_wireguard_tunnel` (a WireGuard server whose
