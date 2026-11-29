@@ -24286,7 +24286,7 @@ test: golden's and regress's bitmap heap scans of small tables run through this 
 rows and plans unchanged), and every TPC-H result hash is equal. Again on `c13fd8bca` after
 the rebase onto origin's `26bb79173` (above): green.
 
-### Round 19, third candidate: a btree bitmap's fetched rows kept for the heap scan (on the second)
+### Round 19, third candidate: a btree bitmap's fetched rows kept for the heap scan (cand/a354-4)
 
 What the second candidate left of q08's and q05's customer hash builds (19% / 12% of the
 query, n4's profile): the bitmap index scan's fetch of each entry's row for its check (7.6% /
@@ -24331,7 +24331,12 @@ joined rows; PostgreSQL's parallel plan has no such build.
 in a changed file; 435 tests in 13 binaries (golden's three runs with the new case), and
 again `--profile verify-checked`; regress 51,148 / 51,150, 0 newly differing; isolation 1,647 /
 1,648; pg_dump_tap 14,609 passed. `tools/crash-binary.py` seed 1 against n5's plain binary: 7
-rounds and the clean shutdown ok (211 s).
+rounds and the clean shutdown ok (211 s). Again once cand/a354-3 had landed, rebased onto
+origin's `327d513a5` (`3379bde06`; the same tree a run on `aa33b764c` had passed with the
+whole stack's tests, 435 in 13 binaries): clippy 16 warnings, none new in a changed file; 148
+tests in 9 binaries (what the diff maps to: golden, wire, parallel_scan, big_tables and
+others), and again `--profile verify-checked`; regress 51,148 / 51,150, 0 newly differing;
+isolation 1,647 / 1,648; pg_dump_tap 14,609 passed.
 
 ## Analytic CPU, round 18: numeric sums of computed numbers exact, LIKE's literal patterns on stored bytes (agent 345)
 
