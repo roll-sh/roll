@@ -4,6 +4,11 @@
  * a node of the older build). The import then fails ("Importing a module script failed", "Failed
  * to fetch dynamically imported module"). One reload picks up the live build. Another within a
  * minute doesn't happen, so a real outage shows its error instead of reloading in a loop.
+ *
+ * TanStack Router's `lazyRouteComponent` reloads once on its own, but its guard is a
+ * sessionStorage key per error message that is never cleared. Safari's message names no file, so
+ * after one deploy a Safari tab never reloads again (the blank page of 2026-11-29). This guard is a
+ * time window instead; with both, a route chunk still reloads at most once a minute.
  */
 
 const KEY = "roll:stale-build-reload";
