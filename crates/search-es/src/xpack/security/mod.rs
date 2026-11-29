@@ -566,8 +566,9 @@ impl Effective {
     /// Whether `index` is restricted ([`privileges::is_restricted`]: a role must allow restricted
     /// indices to reach it): on Elasticsearch `.tasks` too, the task results of every principal,
     /// a hidden system index there ([`crate::api::tasks::hide_results_index`]). OpenSearch keeps
-    /// it as an ordinary index, which its roles name (`kibana_server`, `kibana_user`): the plugin
-    /// has no restricted indices.
+    /// it as an ordinary index, which its roles name (`kibana_server`, `kibana_user`); its
+    /// restricted indices are the ones its security plugin keeps as system indices (alerting's
+    /// and notifications', [`privileges::is_restricted`]).
     pub fn restricted(&self, index: &str) -> bool {
         privileges::is_restricted(index)
             || (self.dialect == crate::cluster::Dialect::Elasticsearch && index == crate::api::tasks::RESULTS_INDEX)

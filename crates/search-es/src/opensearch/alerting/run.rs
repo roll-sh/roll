@@ -45,7 +45,7 @@ const MAX_ACTIONABLE: usize = 50;
 const SEND_AT_ONCE: usize = 4;
 /// Active alerts one monitor keeps at most: past it a trigger makes no new ones (its result
 /// says so).
-pub(crate) const MAX_ACTIVE: usize = 10_000;
+pub(crate) const MAX_ACTIVE: usize = if cfg!(test) { 3 } else { 10_000 };
 /// Documents a document-level monitor reads per shard per run.
 const DOC_WINDOW: i64 = 1_000;
 
@@ -59,20 +59,44 @@ fn str_of(e: &EsError) -> String {
 }
 
 /// One run of a monitor.
-struct Run<'a> {
+pub(super) struct Run<'a> {
     cluster: &'a Cluster,
     /// `None` for a monitor given inline (nothing is kept).
     id: Option<String>,
     version: i64,
     monitor: Map,
-    owner: Option<Value>,
-    /// Why this monitor may not run at all ([`super::owner`]).
-    denied: Option<String>,
+    /// Who the run's searches are authorized as, resolved once when the run starts (refused:
+    /// the monitor is refused, [`super::owner`], or its creator can't act).
+    run_as: RunAs,
     /// Alerts are kept and actions sent.
     live: bool,
     now: i64,
     period_start: i64,
     execution_id: String,
+}
+
+/// Who a run's searches are authorized as. A monitor a user made runs as that user, as they were
+/// when the run started; nothing turns such a run into the cluster's own authority (a creator
+/// who can't be resolved refuses the run before it starts).
+enum RunAs {
+    /// A superuser's monitor (recorded as such), or one a superuser runs inline.
+    Cluster,
+    User(Box<crate::xpack::security::Principal>),
+    /// The run may not search at all (why).
+    Refused(String),
+}
+
+impl RunAs {
+    /// The run's authority for `owner` (the stored creator; `None`: a superuser), or why it
+    /// may not run.
+    fn resolve(cluster: &Cluster, owner: Option<&Value>) -> Result<RunAs, String> {
+        let Some(u) = owner else { return Ok(RunAs::Cluster) };
+        let p = internal::principal_now(cluster, u).ok_or_else(|| "the user this monitor runs as no longer exists or can no longer act".to_string())?;
+        match internal::principal_refusal(cluster, Some(&p)) {
+            Some(e) => Err(str_of(&e)),
+            None => Ok(RunAs::User(Box::new(p))),
+        }
+    }
 }
 
 /// An action a trigger runs for one alert: its result now (throttled), or one to send.
@@ -113,22 +137,21 @@ impl Run<'_> {
         m
     }
 
-    /// Runs `f` as the monitor's owner (its searches authorized, and filtered, as that user).
-    async fn as_owner<F: std::future::Future>(&self, f: F) -> F::Output {
-        internal::as_principal(self.owner.as_ref().and_then(|u| internal::principal_now(self.cluster, u)), f).await
+    /// Makes a search as the run's authority (authorized, and filtered, as the creator).
+    async fn as_owner(&self, call: internal::Call<'_>) -> EsResult<Value> {
+        match &self.run_as {
+            RunAs::Cluster => internal::as_principal(None, call).await,
+            RunAs::User(p) => internal::as_principal(Some((**p).clone()), call).await,
+            RunAs::Refused(why) => Err(EsError::security(403, why.clone())),
+        }
     }
 
-    /// Why this run may not search: the monitor is refused, or its creator can't act now.
+    /// Why this run may not search: the monitor is refused, or its creator can't act.
     fn refusal(&self) -> Option<String> {
-        if let Some(d) = &self.denied {
-            return Some(d.clone());
+        match &self.run_as {
+            RunAs::Refused(why) => Some(why.clone()),
+            _ => None,
         }
-        let p = self.owner.as_ref().and_then(internal::principal_of);
-        if let Some(e) = internal::principal_refusal(self.cluster, p.as_ref()) {
-            return Some(str_of(&e));
-        }
-        // A user that is still there, but no longer as one this could run as.
-        (self.owner.is_some() && self.owner.as_ref().and_then(|u| internal::principal_now(self.cluster, u)).is_none()).then(|| "the user this monitor runs as can no longer act".to_string())
     }
 
     fn new_alert<'s>(&'s self, trigger: &'s Map, state: &'s str, error: Option<String>) -> New<'s> {
@@ -152,7 +175,7 @@ impl Run<'_> {
     }
 
     /// Runs the monitor's search inputs: their responses, or the first error.
-    async fn searches(&self) -> (Vec<Value>, Option<String>) {
+    pub(super) async fn searches(&self) -> (Vec<Value>, Option<String>) {
         let mut results = Vec::new();
         for input in self.monitor.get("inputs").and_then(Value::as_array).into_iter().flatten() {
             let Some(s) = input.get("search") else { continue };
@@ -589,6 +612,13 @@ impl Run<'_> {
             docs.retain(|d, _| !seen.contains(d));
         }
         let results = vec![Value::Obj(by_query.into_iter().map(|(k, v)| (k, Value::Arr(v.into_iter().map(Value::from).collect()))).collect())];
+        // Document-level alerts never complete: past the cap, a run makes none and keeps its
+        // position, so nothing it read is skipped once there's room again.
+        let mut active = match &self.id {
+            Some(id) if self.live && error.is_none() => alerts::count(self.cluster, id).await?,
+            _ => 0,
+        };
+        let mut capped = false;
         let mut out = Map::new();
         for (_, t) in self.triggers() {
             let tid = t.get("id").map(Value::to_es_string).unwrap_or_default();
@@ -609,11 +639,17 @@ impl Run<'_> {
                 }
             }
             let mut saves: Vec<(String, Map)> = Vec::new();
-            for doc in &triggered {
-                let mut n = self.new_alert(&t, "ACTIVE", None);
-                n.finding_ids = vec![Value::from(random_uuid())];
-                n.related_doc_ids = vec![Value::from(doc.clone())];
-                saves.push((random_uuid(), alerts::new_alert(n)));
+            if active + triggered.len() > MAX_ACTIVE {
+                capped = true;
+                terror = Some(format!("the monitor keeps {MAX_ACTIVE} alerts already: no new ones until some are removed"));
+            } else {
+                active += triggered.len();
+                for doc in &triggered {
+                    let mut n = self.new_alert(&t, "ACTIVE", None);
+                    n.finding_ids = vec![Value::from(random_uuid())];
+                    n.related_doc_ids = vec![Value::from(doc.clone())];
+                    saves.push((random_uuid(), alerts::new_alert(n)));
+                }
             }
             let base = self.ctx(&t, &results, None, Map::new());
             let mut plans = Vec::new();
@@ -640,7 +676,7 @@ impl Run<'_> {
             );
         }
         // The position moves only after every alert of the window is saved.
-        let context = (error.is_none() && self.live && self.id.is_some()).then(|| context_of(&windows, self.now));
+        let context = (error.is_none() && !capped && self.live && self.id.is_some()).then(|| context_of(&windows, self.now));
         Ok(Outcome { answer: self.answer(input_results(results, error), out), context })
     }
 }
@@ -946,12 +982,23 @@ fn tokens(src: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// A run of `monitor`, its creator `owner` (`None`: a superuser) resolved once, here: the whole
+/// run is authorized as they are now, or refused (`denied`, or a creator who can't act).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn new_run(cluster: &Cluster, id: Option<String>, version: i64, monitor: Map, owner: Option<&Value>, denied: Option<String>, live: bool, now: i64) -> Run<'_> {
+    let schedule = monitor.get("schedule").cloned().unwrap_or(Value::Null);
+    let execution_id = format!("{}_{}_{}", id.clone().unwrap_or_default(), chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.9f"), random_uuid());
+    let run_as = match denied {
+        Some(d) => RunAs::Refused(d),
+        None => RunAs::resolve(cluster, owner).unwrap_or_else(RunAs::Refused),
+    };
+    Run { cluster, id, version, period_start: now.saturating_sub(super::period_ms(&schedule, now)), monitor, run_as, live, now, execution_id }
+}
+
 /// One run of `monitor`.
 #[allow(clippy::too_many_arguments)]
 async fn run_monitor(cluster: &Cluster, id: Option<String>, version: i64, monitor: Map, owner: Option<Value>, denied: Option<String>, live: bool, now: i64) -> EsResult<Outcome> {
-    let schedule = monitor.get("schedule").cloned().unwrap_or(Value::Null);
-    let execution_id = format!("{}_{}_{}", id.clone().unwrap_or_default(), chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.9f"), random_uuid());
-    let run = Run { cluster, id, version, period_start: now - super::period_ms(&schedule, now), monitor, owner, denied, live, now, execution_id };
+    let run = new_run(cluster, id, version, monitor, owner.as_ref(), denied, live, now);
     match run.monitor.get("monitor_type").and_then(Value::as_str).unwrap_or("query_level_monitor") {
         "bucket_level_monitor" => run.bucket_level().await,
         "doc_level_monitor" => run.doc_level().await,
@@ -976,6 +1023,21 @@ pub async fn execute(ctx: &Ctx<'_>) -> EsResult<Reply> {
                 return Err(alerting(404, "org.opensearch.OpenSearchStatusException", format!("Can't find monitor with id: {id}")));
             };
             let (owner, denied) = owner_of(ctx.cluster, &stored);
+            // A live run is one of the cluster's runs: it never reads the same window, or writes
+            // the same alerts, as a scheduled run of the monitor at the same time.
+            let runs = &ctx.cluster.xpack.alerting_runs;
+            if !dryrun && !runs.begin(id) {
+                return Err(EsError::new(409, "status_exception", format!("Monitor [{id}] is running: try again when it's done")));
+            }
+            struct Slot<'a>(&'a super::Runs, &'a str, bool);
+            impl Drop for Slot<'_> {
+                fn drop(&mut self) {
+                    if self.2 {
+                        self.0.end(self.1);
+                    }
+                }
+            }
+            let _slot = Slot(runs, id, !dryrun);
             let out = run_monitor(ctx.cluster, Some(id.to_string()), stored.version, stored.monitor, owner, denied, !dryrun, now).await?;
             if out.context.is_some() {
                 super::finished(ctx.cluster, id, None, out.context.clone(), now).await;

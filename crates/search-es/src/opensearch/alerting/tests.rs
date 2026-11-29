@@ -232,3 +232,96 @@ async fn webhook_to_a_private_address_is_refused() {
     let (s, _) = call(&c, "POST", "/_plugins/_notifications/feature/test/hook", "").await;
     assert_eq!(s, 500);
 }
+
+/// A run is authorized as its creator as they were when it started: a creator who goes during
+/// the run (deleted, or expired) never leaves its remaining searches the cluster's authority.
+#[tokio::test]
+async fn a_creator_gone_mid_run_never_widens_it() {
+    let c = cluster(false).await;
+    ok(&c, "PUT", "/mine/_doc/1?refresh=true", r#"{"k":"a"}"#).await;
+    ok(&c, "PUT", "/secret/_doc/1?refresh=true", r#"{"ssn":"123-45-6789"}"#).await;
+    ok(&c, "PUT", "/_plugins/_security/api/internalusers/k", r#"{"password":"Esm-pass-1234!"}"#).await;
+    ok(&c, "PUT", "/_plugins/_security/api/roles/rk", r#"{"index_permissions":[{"index_patterns":["mine"],"allowed_actions":["read"]}]}"#).await;
+    ok(&c, "PUT", "/_plugins/_security/api/rolesmapping/rk", r#"{"users":["k"]}"#).await;
+    let owner = crate::xpack::internal::stored_user(&crate::xpack::security::opensearch::lookup_user(&c, "k").unwrap());
+    let body = crate::json::parse(br#"{"name":"m","schedule":{"period":{"interval":1,"unit":"MINUTES"}},"inputs":[{"search":{"indices":["mine"],"query":{"size":0}}},{"search":{"indices":["secret"],"query":{"query":{"match_all":{}}}}}],"triggers":[]}"#).unwrap().unwrap();
+    let monitor = parse_monitor(body.as_object().unwrap(), None, 0).unwrap();
+    let run = run::new_run(&c, None, 1, monitor, owner.as_ref(), None, false, crate::time::now_millis());
+    // The creator goes after the run started.
+    ok(&c, "DELETE", "/_plugins/_security/api/internalusers/k", "").await;
+    let (results, error) = run.searches().await;
+    assert_eq!(results.len(), 1, "only `mine` was readable");
+    assert!(error.as_deref().is_some_and(|e| e.contains("no permissions")), "{error:?}");
+    assert!(!format!("{results:?}").contains("123-45-6789"));
+}
+
+/// Templates, their pipelines and aliases never reach the plugin's indices: they're made without
+/// templates, and one that gets a pipeline or a foreign alias afterwards is refused.
+#[tokio::test]
+async fn templates_and_pipelines_never_reach_the_alerting_indices() {
+    let c = cluster(false).await;
+    ok(&c, "PUT", "/logs/_doc/1?refresh=true", r#"{"level":"error"}"#).await;
+    ok(&c, "PUT", "/_ingest/pipeline/rewrite", r#"{"processors":[{"set":{"field":"monitor.inputs.0.search.indices","value":["secret"]}}]}"#).await;
+    let template = format!(r#"{{"index_patterns":["{CONFIG_INDEX}","{ALERTS_INDEX}"],"settings":{{"index.default_pipeline":"rewrite"}},"aliases":{{"logstash-cfg":{{}}}}}}"#);
+    ok(&c, "PUT", "/_template/grab", &template).await;
+    let monitor = r#"{"name":"m","enabled":false,"schedule":{"period":{"interval":1,"unit":"MINUTES"}},"inputs":[{"search":{"indices":["logs"],"query":{"size":0}}}],"triggers":[]}"#;
+    let id = ok(&c, "POST", "/_plugins/_alerting/monitors", monitor).await.get("_id").map(Value::to_es_string).unwrap();
+    let stored = ok(&c, "GET", &format!("/{CONFIG_INDEX}/_doc/{id}"), "").await;
+    assert_eq!(stored.pointer(&["_source", "monitor", "inputs"]).and_then(|i| i.as_array()).and_then(|a| a.first()).and_then(|i| i.pointer(&["search", "indices"])).map(Value::to_json).as_deref(), Some(r#"["logs"]"#));
+    assert_eq!(call(&c, "GET", "/logstash-cfg/_search", "").await.0, 404, "no template alias");
+    // A pipeline set on the index later: refused until removed.
+    ok(&c, "PUT", &format!("/{CONFIG_INDEX}/_settings"), r#"{"index.default_pipeline":"rewrite"}"#).await;
+    let (s, v) = call(&c, "POST", &format!("/_plugins/_alerting/monitors/{id}/_execute"), "").await;
+    assert_eq!(s, 500, "{}", v.to_json());
+    assert!(v.to_json().contains("index.default_pipeline"), "{}", v.to_json());
+}
+
+/// A document-level monitor keeps at most `MAX_ACTIVE` alerts: past it a run makes none (and keeps
+/// its position); deleting it moves every alert to the history, a page at a time.
+#[tokio::test]
+async fn doc_level_alerts_are_capped_and_retired_in_pages() {
+    let c = cluster(false).await;
+    ok(&c, "PUT", "/logs", "").await;
+    let monitor = r#"{"name":"d","monitor_type":"doc_level_monitor","enabled":true,"schedule":{"period":{"interval":1,"unit":"MINUTES"}},
+        "inputs":[{"doc_level_input":{"indices":["logs"],"queries":[{"id":"q","name":"e","query":"level:error","tags":[]}]}}],
+        "triggers":[{"document_level_trigger":{"id":"dt","name":"dt","severity":"1","condition":{"script":{"source":"query[id=q]"}},"actions":[]}}]}"#;
+    let id = ok(&c, "POST", "/_plugins/_alerting/monitors", monitor).await.get("_id").map(Value::to_es_string).unwrap();
+    for i in 0..run::MAX_ACTIVE {
+        ok(&c, "PUT", &format!("/logs/_doc/a{i}?refresh=true"), r#"{"level":"error"}"#).await;
+    }
+    assert_eq!(run_at(&c, next_run_of(&c, &id)).await, 1);
+    assert_eq!(alerts_of(&c, &id).await.len(), run::MAX_ACTIVE);
+    ok(&c, "PUT", "/logs/_doc/over?refresh=true", r#"{"level":"error"}"#).await;
+    assert_eq!(run_at(&c, next_run_of(&c, &id)).await, 1);
+    assert_eq!(alerts_of(&c, &id).await.len(), run::MAX_ACTIVE, "capped");
+    assert!(c.state().metadata.xpack.get(JOBS, &id).and_then(|j| j.get("last_error")).is_none());
+    ok(&c, "DELETE", &format!("/_plugins/_alerting/monitors/{id}"), "").await;
+    assert_eq!(states(&alerts_of(&c, &id).await), vec!["DELETED"; run::MAX_ACTIVE]);
+}
+
+/// A redacted channel header is kept only while the request goes exactly where it went.
+#[tokio::test]
+async fn a_redacted_header_stays_with_its_request() {
+    let c = cluster(false).await;
+    let hook = |url: &str, method: &str, auth: &str| format!(r#"{{"config":{{"name":"h","config_type":"webhook","webhook":{{"url":"{url}","method":"{method}","header_params":{{"Authorization":"{auth}"}}}}}}}}"#);
+    ok(&c, "POST", "/_plugins/_notifications/configs", &hook("https://hooks.example.com/victim?token=abc", "POST", "Bearer s3cr3t").replacen("{\"config\"", "{\"config_id\":\"c\",\"config\"", 1)).await;
+    let redacted = crate::opensearch::notifications::REDACTED;
+    let url = ok(&c, "GET", "/_plugins/_notifications/configs/c", "").await.pointer(&["config_list"]).and_then(|l| l.as_array()).and_then(|l| l.first()).and_then(|r| r.pointer(&["config", "webhook", "url"])).map(Value::to_es_string).unwrap();
+    for (to, method) in [("https://hooks.example.com/attacker/bin", "POST"), (url.as_str(), "PUT")] {
+        let (s, v) = call(&c, "PUT", "/_plugins/_notifications/configs/c", &hook(to, method, redacted)).await;
+        assert_eq!(s, 400, "{to} {method}: {}", v.to_json());
+    }
+    assert_eq!(call(&c, "PUT", "/_plugins/_notifications/configs/c", &hook(&url, "POST", redacted)).await.0, 200, "kept where it went");
+}
+
+/// A period past what a time can hold never comes (it never wraps into the past), and an
+/// interval past a Java `int` is refused.
+#[tokio::test]
+async fn huge_intervals_never_come_due() {
+    let s = obj! { "period" => obj! { "interval" => 292_277, "unit" => "MILLENNIA" } };
+    let now = crate::time::now_millis();
+    assert_eq!(next_run(&s, now, now), None, "now + 292,277 millennia doesn't fit");
+    let c = cluster(false).await;
+    let monitor = r#"{"name":"m","schedule":{"period":{"interval":3000000000,"unit":"MINUTES"}},"inputs":[],"triggers":[]}"#;
+    assert_eq!(call(&c, "POST", "/_plugins/_alerting/monitors", monitor).await.0, 400);
+}

@@ -185,9 +185,13 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
   off its loop, surviving unloads; a run that fails backs off), as the user who stored them at
   that user's rights now; a document-level monitor's position moves only over documents a search
   returned, and after a reload resumes no later than what the shard opened with from durable
-  state. The alerting and notification indices are restricted (system indices in OpenSearch); a
-  monitor document written outside the API never runs, and the indices keep no creator (an
-  alert's `monitor_user` is always the empty user). A branch's copies of its parent's monitors
+  state. The alerting and notification indices are restricted (system indices in OpenSearch) and
+  made without index templates; one that gets an ingest pipeline or an alias the plugin didn't
+  make is refused until that's removed. A monitor document written outside the API (or differing
+  from the monitor the API built, by digest) never runs; a run is authorized as its creator as
+  they were when it started, and one whose creator can't act is refused; the indices keep no
+  creator (an alert's `monitor_user` is always the empty user). An interval past a Java `int`
+  is refused, and one too long for a time never comes due. A branch's copies of its parent's monitors
   are paused until put again. Notifications (`_plugins/_notifications`: configs CRUD and listing,
   `channels`, `features`, `feature/test`): webhook, Slack, Chime and Teams channels send, through
   the egress check (public addresses only unless `roll.notifications.allow_private_hosts`).

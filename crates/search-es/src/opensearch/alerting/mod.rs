@@ -122,15 +122,45 @@ fn create(st: &mut ClusterState, name: &str, mapping_text: &str, alias: Option<&
         req.settings.set(k, v);
     }
     req.mappings = Some(mapping(mapping_text));
+    // Made as the plugin's system index: no template's settings, pipelines or aliases.
+    req.no_templates = true;
     if let Some(a) = alias {
         req.aliases.push((a.to_string(), crate::meta::AliasMeta { is_hidden: Some(true), is_write_index: Some(true), ..Default::default() }));
     }
     crate::api::indices::create_index(st, name, name, req, now).map(|_| ())
 }
 
-/// Creates the config index (and with it the alerts index) if missing.
+/// Whether an index is one of the plugin's own.
+fn is_alerting_index(name: &str) -> bool {
+    name == CONFIG_INDEX || name == ALERTS_INDEX || name.starts_with(HISTORY_PREFIX)
+}
+
+const HISTORY_PREFIX: &str = ".opendistro-alerting-alert-history-";
+
+/// Why the plugin's indices can't be trusted: one runs an ingest pipeline on writes, or has an
+/// alias the plugin didn't make (the history's write alias is its own). roll makes them with
+/// neither; an index restored or changed to have one is refused until that's removed.
+pub(crate) fn tampered(st: &ClusterState) -> Option<EsError> {
+    for idx in st.metadata.indices.values().filter(|i| is_alerting_index(&i.name)) {
+        for key in ["index.default_pipeline", "index.final_pipeline"] {
+            if idx.settings.get(key).is_some_and(|p| !p.is_empty() && p != "_none") {
+                return Some(EsError::illegal_state(format!("the alerting index [{}] has [{key}] set, which the alerting plugin doesn't: remove it to use alerting", idx.name)));
+            }
+        }
+        if let Some(a) = idx.aliases.keys().find(|a| !(a.as_str() == HISTORY_WRITE && idx.name.starts_with(HISTORY_PREFIX))) {
+            return Some(EsError::illegal_state(format!("the alerting index [{}] has the alias [{a}], which the alerting plugin didn't make: remove it to use alerting", idx.name)));
+        }
+    }
+    None
+}
+
+/// Creates the config index (and with it the alerts index) if missing; refuses indices that
+/// were [`tampered`] with.
 pub(crate) async fn ensure_indices(cluster: &Cluster, now: i64) -> EsResult<()> {
     let st = cluster.state();
+    if let Some(e) = tampered(&st) {
+        return Err(e);
+    }
     if st.metadata.indices.contains_key(CONFIG_INDEX) && st.metadata.indices.contains_key(ALERTS_INDEX) {
         return Ok(());
     }
@@ -145,6 +175,9 @@ pub(crate) async fn ensure_indices(cluster: &Cluster, now: i64) -> EsResult<()> 
 
 /// Creates today's history index behind the write alias if no index has it.
 pub(crate) async fn ensure_history(cluster: &Cluster, now: i64) -> EsResult<()> {
+    if let Some(e) = tampered(&cluster.state()) {
+        return Err(e);
+    }
     if cluster.state().metadata.indices.values().any(|i| i.aliases.contains_key(HISTORY_WRITE)) {
         return Ok(());
     }
@@ -168,6 +201,9 @@ pub(crate) struct Stored {
 pub(crate) async fn read(cluster: &Cluster, id: &str) -> EsResult<Option<Stored>> {
     if id.is_empty() || !cluster.state().metadata.indices.contains_key(CONFIG_INDEX) {
         return Ok(None);
+    }
+    if let Some(e) = tampered(&cluster.state()) {
+        return Err(e);
     }
     let r = match internal::call_system(cluster, "GET", &format!("/{CONFIG_INDEX}/_doc/{}", crate::xpack::enc(id)), None).await {
         Ok(r) => r,
@@ -210,6 +246,10 @@ fn schedule(v: Option<&Value>) -> EsResult<Value> {
         if interval <= 0 {
             return Err(iae("Interval must be a positive integer"));
         }
+        // The plugin reads it as a Java `int`.
+        if interval > i64::from(i32::MAX) {
+            return Err(iae(format!("Numeric value ({interval}) out of range of int")));
+        }
         let unit = p.get("unit").map(Value::to_es_string).unwrap_or_else(|| "MINUTES".into());
         if unit_ms(&unit).is_none() {
             return Err(iae(format!("No enum constant java.time.temporal.ChronoUnit.{unit}")));
@@ -230,12 +270,10 @@ fn schedule(v: Option<&Value>) -> EsResult<Value> {
 /// When a schedule next fires after `after` (a period counts from `enabled_time`).
 pub(crate) fn next_run(schedule: &Value, enabled_time: i64, after: i64) -> Option<i64> {
     if let Some(p) = schedule.get("period") {
-        let ms = unit_ms(&p.get("unit")?.to_es_string())?.saturating_mul(p.get("interval")?.as_i64()?).max(MIN_INTERVAL_MS);
-        if ms == i64::MAX {
-            return None;
-        }
-        let k = (after - enabled_time).div_euclid(ms) + 1;
-        return Some(enabled_time + k.max(1) * ms);
+        // Checked throughout: a period past what a time can hold never comes.
+        let ms = unit_ms(&p.get("unit")?.to_es_string())?.checked_mul(p.get("interval")?.as_i64()?)?.max(MIN_INTERVAL_MS);
+        let k = after.checked_sub(enabled_time)?.div_euclid(ms).checked_add(1)?.max(1);
+        return enabled_time.checked_add(k.checked_mul(ms)?);
     }
     let c = schedule.get("cron")?;
     super::cron::next_after(&c.get("expression")?.to_es_string(), &c.get("timezone").map(Value::to_es_string).unwrap_or_else(|| "UTC".into()), after)
@@ -496,7 +534,9 @@ pub(crate) fn owner(st: &ClusterState, stored: &Stored) -> Result<Option<Value>,
     let Some(rec) = st.metadata.xpack.get(JOBS, &stored.id) else {
         return Err(format!("monitor [{}] wasn't stored through the alerting API: put it again", stored.id));
     };
-    let bound = rec.pointer(&["doc", "seq_no"]).and_then(Value::as_i64) == Some(stored.seq_no) && rec.pointer(&["doc", "primary_term"]).and_then(Value::as_i64) == Some(stored.primary_term);
+    let bound = rec.pointer(&["doc", "seq_no"]).and_then(Value::as_i64) == Some(stored.seq_no)
+        && rec.pointer(&["doc", "primary_term"]).and_then(Value::as_i64) == Some(stored.primary_term)
+        && rec.get("digest").and_then(Value::as_str) == Some(digest(&stored.monitor).as_str());
     if !bound {
         return Err(format!("monitor [{}] was changed outside the alerting API: put it again", stored.id));
     }
@@ -505,6 +545,15 @@ pub(crate) fn owner(st: &ClusterState, stored: &Stored) -> Result<Option<Value>,
         Some("user") => rec.get("user").cloned().map(Some).ok_or_else(|| format!("monitor [{}] has no recorded creator", stored.id)),
         _ => Err(format!("monitor [{}] has no recorded creator", stored.id)),
     }
+}
+
+/// A monitor's digest as the API built it: what its job record binds, so a document that differs
+/// from it (rewritten by a pipeline, restored from elsewhere, another lineage's after a branch
+/// reset) never runs.
+fn digest(monitor: &Map) -> String {
+    use sha2::Digest;
+    let h = sha2::Sha256::digest(Value::Obj(monitor.clone()).to_json().as_bytes());
+    h.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// When a monitor described by its job record next runs after `after` (none when disabled).
@@ -546,6 +595,7 @@ async fn put(ctx: &Ctx<'_>, update: Option<String>) -> EsResult<Reply> {
     let job_id = id.clone();
     let schedule = monitor.get("schedule").cloned().unwrap_or(Value::Null);
     let enabled_time = monitor.get("enabled_time").and_then(Value::as_i64);
+    let digest = digest(&monitor);
     ctx.cluster
         .update(move |st| {
             let old = st.metadata.xpack.get(JOBS, &job_id).and_then(Value::as_object).cloned().unwrap_or_default();
@@ -564,6 +614,7 @@ async fn put(ctx: &Ctx<'_>, update: Option<String>) -> EsResult<Reply> {
                 }
             }
             rec.insert("doc".into(), obj! { "seq_no" => seq_no, "primary_term" => term });
+            rec.insert("digest".into(), digest.into());
             rec.insert("schedule".into(), schedule);
             if let Some(t) = enabled_time {
                 rec.insert("enabled_time".into(), t.into());

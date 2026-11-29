@@ -245,9 +245,10 @@ fn shown(cluster: &Cluster, rec: &Value) -> Value {
     Value::Obj(r)
 }
 
-/// An update's redacted values ([`shown`]) given back: the stored ones, while the URL still names
-/// the same scheme, host and port. Elsewhere a redacted value is refused (it would send the
-/// stored secret to another place).
+/// An update's redacted values ([`shown`]) given back: the stored ones. A redacted URL keeps the
+/// stored one while it names the same scheme, host and port; a redacted header only while the
+/// request goes exactly where it went (the URL kept, redacted or unchanged, and the same method).
+/// Elsewhere a redacted value is refused: it would send the stored secret to another place.
 fn keep_redacted(cluster: &Cluster, given: &mut Map, stored: &Map) -> EsResult<()> {
     let ty = given.get("config_type").and_then(Value::as_str).unwrap_or_default().to_string();
     if stored.get("config_type").and_then(Value::as_str) != Some(ty.as_str()) {
@@ -260,6 +261,8 @@ fn keep_redacted(cluster: &Cluster, given: &mut Map, stored: &Map) -> EsResult<(
     let refused = |field: &str| EsError::illegal_argument(format!("found redacted value in field [{field}]: give the secret again for a new host"));
     let given_url = d.get("url").and_then(Value::as_str).unwrap_or_default().to_string();
     let same_place = old_url.as_deref().is_some_and(|o| shown_url(o) == shown_url(&given_url));
+    let method = |m: Option<&Value>| m.map(Value::to_es_string).unwrap_or_else(|| "POST".into()).to_ascii_uppercase();
+    let same_request = method(d.get("method")) == method(old.get("method")) && (given_url.contains(REDACTED) || old_url.as_deref() == Some(given_url.as_str()));
     if given_url.contains(REDACTED) {
         match (&old_url, same_place) {
             (Some(o), true) => {
@@ -274,7 +277,7 @@ fn keep_redacted(cluster: &Cluster, given: &mut Map, stored: &Map) -> EsResult<(
                 continue;
             }
             let kept = old.get("header_params").and_then(|o| o.get(name)).and_then(Value::as_str).and_then(|x| crate::seal::open(cluster, &kind, x).ok());
-            match (kept, same_place) {
+            match (kept, same_place && same_request) {
                 (Some(x), true) => *v = Value::from(x),
                 _ => return Err(refused(&format!("header_params.{name}"))),
             }

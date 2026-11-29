@@ -103,11 +103,12 @@ pub(crate) fn new_alert(n: New<'_>) -> Map {
     m
 }
 
-/// How many alerts one search page reads.
-const PAGE: i64 = 1_000;
+/// How many alerts one search page reads (a few in tests, so paging runs).
+const PAGE: i64 = if cfg!(test) { 2 } else { 1_000 };
 
 /// A monitor's alerts in the active alerts index (every page; a monitor keeps at most
-/// [`super::run::MAX_ACTIVE`] of them, so this is bounded).
+/// [`super::run::MAX_ACTIVE`] of them, so this is bounded). A deleted monitor's are moved a page
+/// at a time ([`retire_monitor`]).
 pub(crate) async fn active(cluster: &Cluster, monitor_id: &str) -> EsResult<Vec<Stored>> {
     if !cluster.state().metadata.indices.contains_key(ALERTS_INDEX) {
         return Ok(Vec::new());
@@ -129,6 +130,26 @@ pub(crate) async fn active(cluster: &Cluster, monitor_id: &str) -> EsResult<Vec<
             _ => return Ok(out),
         }
     }
+}
+
+/// How many alerts a monitor has in the active index.
+pub(crate) async fn count(cluster: &Cluster, monitor_id: &str) -> EsResult<usize> {
+    if !cluster.state().metadata.indices.contains_key(ALERTS_INDEX) {
+        return Ok(0);
+    }
+    let body = obj! { "query" => obj! { "term" => obj! { "monitor_id" => monitor_id } } };
+    let r = internal::call_system(cluster, "POST", &format!("/{ALERTS_INDEX}/_count?routing={}", enc(monitor_id)), Some(&body)).await?;
+    Ok(r.get("count").and_then(Value::as_i64).unwrap_or(0).max(0) as usize)
+}
+
+/// The first page of a monitor's active alerts.
+async fn first_page(cluster: &Cluster, monitor_id: &str) -> EsResult<Vec<Stored>> {
+    if !cluster.state().metadata.indices.contains_key(ALERTS_INDEX) {
+        return Ok(Vec::new());
+    }
+    let body = obj! { "size" => PAGE, "version" => true, "query" => obj! { "term" => obj! { "monitor_id" => monitor_id } }, "sort" => crate::arr![obj! { "start_time" => "asc" }, obj! { "id" => "asc" }] };
+    let r = internal::call_system(cluster, "POST", &format!("/{ALERTS_INDEX}/_search?routing={}", enc(monitor_id)), Some(&body)).await?;
+    Ok(hits(&r))
 }
 
 /// Some of a monitor's active alerts, by id.
@@ -216,19 +237,25 @@ pub(crate) async fn to_history_many(cluster: &Cluster, alerts: Vec<(String, Map)
     if failed { bulk_errors(&r) } else { Ok(()) }
 }
 
-/// A deleted monitor's alerts: moved to the history as `DELETED`.
+/// A deleted monitor's alerts: moved to the history as `DELETED`, a page at a time (each page
+/// leaves the active index before the next is read).
 pub(crate) async fn retire_monitor(cluster: &Cluster, monitor_id: &str, now: i64) -> EsResult<()> {
-    let moved = active(cluster, monitor_id)
-        .await?
-        .into_iter()
-        .map(|a| {
-            let mut alert = a.alert;
-            alert.insert("state".into(), "DELETED".into());
-            alert.insert("version".into(), a.version.into());
-            (a.id, alert)
-        })
-        .collect();
-    to_history_many(cluster, moved, now).await
+    loop {
+        let page = first_page(cluster, monitor_id).await?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        let moved = page
+            .into_iter()
+            .map(|a| {
+                let mut alert = a.alert;
+                alert.insert("state".into(), "DELETED".into());
+                alert.insert("version".into(), a.version.into());
+                (a.id, alert)
+            })
+            .collect();
+        to_history_many(cluster, moved, now).await?;
+    }
 }
 
 /// An alert as the alerts API prints it: its document's version, no `monitor_user`.

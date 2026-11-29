@@ -140,12 +140,23 @@ pub fn normalize(v: &Value, previous: Option<&Value>) -> EsResult<Map> {
     Ok(out)
 }
 
-/// Whether stored template `p` goes where `out` does: the same scheme, port and host, the host
-/// compared as a URL would have it (lower case, punycode, no trailing dot), so the same place
-/// spelled another way (`url` or `host`) is the same.
+/// Whether stored template `p` goes where `out` does: the same scheme, port and host (the host
+/// compared as a URL would have it: lower case, punycode, no trailing dot, so the same place
+/// spelled another way, `url` or `host`, is the same), the same method, and the same path and
+/// params (each given back redacted or unchanged). A kept secret never follows the request to
+/// another endpoint of the same host.
 fn same_place(p: &Value, out: &Map) -> bool {
     let host = |h: Option<&Value>| h.map(|h| canonical_host(&h.to_es_string()));
-    p.get("scheme") == out.get("scheme") && p.get("port") == out.get("port") && host(p.get("host")) == host(out.get("host"))
+    let kept = |given: Option<&Value>, stored: Option<&Value>| given.is_some_and(|g| g.as_str() == Some(REDACTED)) || given == stored;
+    let params = |v: Option<&Value>| v.and_then(Value::as_object).cloned().unwrap_or_default();
+    let (given_params, stored_params) = (params(out.get("params")), params(p.get("params")));
+    let params_kept = given_params.len() == stored_params.len() && given_params.iter().all(|(k, v)| stored_params.contains_key(k) && kept(Some(v), stored_params.get(k)));
+    p.get("scheme") == out.get("scheme")
+        && p.get("port") == out.get("port")
+        && host(p.get("host")) == host(out.get("host"))
+        && p.get("method") == out.get("method")
+        && kept(out.get("path"), p.get("path"))
+        && params_kept
 }
 
 /// A host as a URL has it: lower case, international names in punycode, no trailing dot.
@@ -629,10 +640,11 @@ mod tests {
         assert_eq!(normalize(&obj! { "url" => "https://" }, None).unwrap_err().reason(), "Malformed URL [https://]");
         let again = |url: &str| obj! { "url" => url, "auth" => obj! { "basic" => obj! { "username" => "u", "password" => REDACTED } } };
         assert_eq!(normalize(&again("http://h.example/q"), None).unwrap_err().reason(), "found redacted password in field [password]");
-        let kept = normalize(&again("http://h.example/q"), Some(&Value::Obj(t.clone()))).unwrap();
+        let kept = normalize(&again("http://h.example/p?a=b"), Some(&Value::Obj(t.clone()))).unwrap();
         assert_eq!(kept.get("auth").and_then(|a| a.pointer(&["basic", "password"])), Some(&Value::from("s")));
-        // A redacted password doesn't follow the request to another host, port or scheme.
-        for moved in ["http://attacker.example/q", "http://h.example:8080/q", "https://h.example/q"] {
+        // A redacted password doesn't follow the request to another host, port or scheme, nor
+        // to another path, params or method on the same host.
+        for moved in ["http://attacker.example/p?a=b", "http://h.example:8080/p?a=b", "https://h.example/p?a=b", "http://h.example/q", "http://h.example/p?a=c"] {
             assert_eq!(normalize(&again(moved), Some(&Value::Obj(t.clone()))).unwrap_err().reason(), "found redacted password in field [password]", "{moved}");
         }
         // A templated host renders wherever the payload says, even unchanged.
