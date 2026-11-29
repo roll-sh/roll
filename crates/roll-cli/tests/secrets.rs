@@ -284,6 +284,20 @@ async fn roll_run_injects_an_environments_secrets_and_refuses_unresolved_referen
     let kept = ok(&api, &[], &[&export[..], &["--allow", "NODE_OPTIONS"]].concat(), None).await;
     assert!(kept.contains("export NODE_OPTIONS='--require=/tmp/fake-evil.js'\n"), "{kept}");
     ok(&api, &[], &[&at[..], &["rm", "NODE_OPTIONS"]].concat(), None).await;
+    // A shell sourcing either export (`set -a; . ./.env`) gets a value back as written and runs
+    // nothing in it.
+    let sourcing = tempfile::tempdir().unwrap();
+    let ran = sourcing.path().join("ran");
+    let payload = format!("it's `touch {0}` $(touch {0}) $HOME \\ \"q\"", ran.display());
+    ok(&api, &[], &[&at[..], &["set", &format!("PAYLOAD={payload}")]].concat(), None).await;
+    for format in ["dotenv", "shell"] {
+        let file = ok(&api, &[], &["secrets", "-p", "shop", "-e", "production", "export", "--format", format], None).await;
+        std::fs::write(sourcing.path().join("f"), &file).unwrap();
+        let out = std::process::Command::new("sh").args(["-c", "set -a; . ./f; printf %s \"$PAYLOAD\""]).current_dir(sourcing.path()).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), payload, "{format}: {file}");
+        assert!(!ran.exists(), "{format} ran a command: {file}");
+    }
+    ok(&api, &[], &[&at[..], &["rm", "PAYLOAD"]].concat(), None).await;
     // In CI, output that isn't a terminal or a file (a build log) goes through roll, which
     // conceals the values it added; the command's exit code is still roll's.
     let logged = roll(&api, &[("PORT", "6000"), ("CI", "true")], &["run", "-p", "shop", "-e", "production", "--", "sh", "-c", "echo $DATABASE_URL $PORT >&2; echo $HOST"], None).await;
@@ -1469,7 +1483,7 @@ async fn a_mounted_env_is_a_pipe_that_follows_changes_and_goes_with_the_login() 
     assert!(meta.file_type().is_fifo() && meta.permissions().mode() & 0o777 == 0o600);
     assert!(std::fs::read_to_string(work.join(".gitignore")).unwrap().lines().any(|l| l == "/.env"));
     let read = || read_pipe(&env_file);
-    assert_eq!(read().await, "GREETING=\"fake one\"\n");
+    assert_eq!(read().await, "GREETING='fake one'\n");
     let said = log.lock().unwrap().clone();
     assert!(said.contains("NODE_OPTIONS") && !said.contains("fake-evil"), "{said}");
     ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-two"]].concat(), None).await;
@@ -1479,7 +1493,7 @@ async fn a_mounted_env_is_a_pipe_that_follows_changes_and_goes_with_the_login() 
         if text == "GREETING=fake-two\n" {
             break;
         }
-        assert_eq!(text, "GREETING=\"fake one\"\n");
+        assert_eq!(text, "GREETING='fake one'\n");
         assert!(started.elapsed() < std::time::Duration::from_secs(20), "the change didn't reach the mount: {}", log.lock().unwrap());
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }

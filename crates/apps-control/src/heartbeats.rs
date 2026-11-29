@@ -36,6 +36,12 @@ pub(crate) fn forget(s: &crate::store::Store, service: &str, env: &str, name: &s
     Ok(())
 }
 
+/// A removed heartbeat's missed mark, taken: whether it was missed (one caller gets true, as a
+/// ping's take does, so its alert resolves once).
+pub(crate) fn take_missed(s: &crate::store::Store, service: &str, env: &str, name: &str) -> Result<bool> {
+    s.take_state(&missed_key(service, env, name))
+}
+
 /// A heartbeat's due time: its last ping (or when it was added) and its period, before the grace.
 fn due_at(h: &Heartbeat, last: Option<i64>) -> i64 {
     last.unwrap_or(h.added_at) + h.every_s as i64 * 1000

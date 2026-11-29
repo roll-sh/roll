@@ -9,5 +9,5 @@ export const Route = createFileRoute("/signin")({
 
 function Page() {
   const s = Route.useSearch() as Record<string, string | undefined>;
-  return <SignInPage invite={s.invite} step={s.step} returnTo={s.return_to} error={s.error} />;
+  return <SignInPage invite={s.invite} link={s.link} step={s.step} returnTo={s.return_to} error={s.error} />;
 }

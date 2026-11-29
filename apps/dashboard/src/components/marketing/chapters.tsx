@@ -1,4 +1,5 @@
-import { ArrowRight, ArrowUpRight } from "lucide-react";
+import { DotField } from "@roll/brand";
+import { ArrowRight, ArrowUpRight, Milestone } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { productBySlug, productHref } from "@/lib/marketing";
@@ -239,21 +240,49 @@ export function CodeChapter() {
   );
 }
 
-/** 05: a framed canvas on a band, with its few words beside it. */
+/** What the agents picture shows, said once under it: who runs them, where they're seen, and who answers. */
+const AGENT_NOTES = [
+  { title: "Your machines run them", body: "roll agent up on a laptop or a build box, or a hosted sandbox. Provider logins never leave it." },
+  { title: "roll shows every thread", body: "Claude Code, Codex and ACP agents side by side: what each is doing, and the work one hands another." },
+  { title: "You answer the one that waits", body: "An agent that needs a yes asks on the canvas. Allow it, and it goes on." },
+];
+
+/**
+ * 05: the one chapter with no frame at all. The words centred at the hero's size, then the
+ * picture loose across the whole window on the dot field (which runs only while it's on screen),
+ * and three lines under it saying what it showed.
+ */
 export function AgentsChapter() {
+  const p = product("agents");
+  const ref = useRef<HTMLElement>(null);
+  const live = useInView(ref);
   return (
-    <section id="agents" className="scroll-mt-14 border-t border-line bg-panel">
-      <div className={`${WRAP} grid grid-cols-[minmax(0,1fr)] items-center gap-x-14 gap-y-12 py-24 sm:py-32 xl:grid-cols-[minmax(0,1fr)_15rem]`}>
-        <Reveal className="xl:order-2">
-          <Tag n="05" tag="Agents" />
-          <h2 className="mt-4 text-4xl leading-[1.05] font-semibold tracking-[-0.045em] text-balance xl:text-[2.5rem]">Every agent you run, on one canvas.</h2>
-          <p className="mt-5 max-w-md text-[16px] leading-relaxed text-muted text-pretty">Claude Code, Codex and ACP agents on your own machines. Drag the threads, and answer the one that's waiting.</p>
-          <More href={productHref("agents")} label="roll agents" className="mt-6" />
-        </Reveal>
-        <Reveal delay={100} className="overflow-hidden rounded-2xl border border-line-2 bg-line">
-          <AgentsCanvas />
-        </Reveal>
-      </div>
+    <section ref={ref} id="agents" className="relative isolate scroll-mt-14 overflow-hidden border-t border-line">
+      {live && <DotField spacing={22} radius={150} className="-z-10 text-fg [mask-image:linear-gradient(to_bottom,transparent,black_18%,black_78%,transparent)]" />}
+      <Reveal className={`${WRAP} relative pt-24 text-center sm:pt-36`}>
+        {/* Loose in the margins, the two things a machine sees: the command that joins it, and a checkpoint of its work. */}
+        <p aria-hidden className="absolute top-44 left-12 -rotate-3 rounded-xl border border-line-2 bg-panel px-3.5 py-2 font-mono text-[12px] text-muted max-2xl:hidden">
+          <span className="text-subtle">$</span> roll agent up
+        </p>
+        <p aria-hidden className="absolute top-72 right-12 flex rotate-2 items-center gap-2 rounded-xl border border-line-2 bg-panel px-3.5 py-2 font-mono text-[12px] text-muted max-2xl:hidden">
+          <Milestone className="size-3.5 text-subtle" strokeWidth={1.5} />
+          checkpoint 3
+        </p>
+        <Tag n="05" tag="Agents" />
+        <h2 className="mx-auto mt-5 max-w-5xl text-[2.9rem] leading-[0.96] font-semibold tracking-[-0.06em] text-balance sm:text-[4.75rem] xl:text-[6rem]">{p.tagline}</h2>
+        <p className="mx-auto mt-7 max-w-2xl text-[16px] leading-relaxed text-muted text-balance sm:text-[19px]">{p.blurb}</p>
+        <More href={productHref("agents")} label="roll agents" className="mt-7" />
+      </Reveal>
+      <AgentsCanvas className="mt-16 sm:mt-24" />
+      <Reveal className={`${WRAP} grid grid-cols-[minmax(0,1fr)] gap-x-16 gap-y-10 pt-20 pb-24 sm:pt-28 sm:pb-36 md:grid-cols-3`}>
+        {AGENT_NOTES.map((n, i) => (
+          <div key={n.title}>
+            <p className="font-mono text-[11px] text-subtle tabular-nums">{String(i + 1).padStart(2, "0")}</p>
+            <h3 className="mt-3 text-[19px] font-semibold tracking-[-0.03em] text-fg">{n.title}</h3>
+            <p className="mt-2 text-[14.5px] leading-relaxed text-muted text-pretty">{n.body}</p>
+          </div>
+        ))}
+      </Reveal>
     </section>
   );
 }

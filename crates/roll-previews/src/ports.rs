@@ -623,6 +623,17 @@ pub trait Source: Send + Sync {
     fn work_changed(&self) -> WorkChanged {
         WorkChanged::default()
     }
+    /// The notes whose own issue in the team's tracker (Jira: kept by the tracker's id when the
+    /// note was sent there) the tracker said is done, that this hasn't been told of yet
+    /// ([`Source::tracked_told`]): roll code's `Code::notes_closed_by_tracker`, set only by the
+    /// tracker's signed delivery.
+    async fn tracked_closed(&self) -> anyhow::Result<Vec<TrackedClosed>> {
+        Ok(Vec::new())
+    }
+    /// That note is resolved (or gone): [`Source::tracked_closed`] stops answering it.
+    async fn tracked_told(&self, _id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// A comment on the change said by roll itself (no person): a note resolved by its fix.
     async fn say(&self, _change: &str, _body: &str) -> anyhow::Result<()> {
         Ok(())
@@ -668,6 +679,20 @@ pub struct WorkChanged {
     /// Some may have gone unheard (the feed lagged, or an event named no item): every note's
     /// item is read.
     pub missed: bool,
+    /// A tracker said a note's issue is done on this node: [`Source::tracked_closed`] is read.
+    pub tracked: bool,
+}
+
+/// A note whose tracker issue the tracker said is done ([`Source::tracked_closed`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackedClosed {
+    /// What [`Source::tracked_told`] takes.
+    pub id: String,
+    pub change: String,
+    /// The note's review.
+    pub note: String,
+    /// "Jira issue PROJ-7".
+    pub what: String,
 }
 
 /// What a service should run. (No `Debug`: `vars` holds the branches' passwords.)
@@ -839,6 +864,13 @@ pub trait Reveal: Send + Sync {
     /// never cached; it may read a database (called off the async workers). Why not, if not.
     /// `resource`: what the preview stands as on the project's canvas ([`crate::canvas_resource`]).
     fn still(&self, project: &str, resource: (roll_workspace::Kind, &str), untrusted: bool, reference: &str, maker: &str) -> std::result::Result<(), String>;
+    /// A reference's value for a preview in `project`, read as `maker`, its writer, may now (roll
+    /// secrets' `resolve_as`: what [`Reveal::still`] checks and the read in one, audited there as
+    /// the preview's, naming them). For what roll itself sends (a replay's sign-in), never a
+    /// variable of a service's: those are roll secrets' own references in the preview's
+    /// environment. It may read a database (called off the async workers). Why not, if not: never
+    /// a value.
+    fn read(&self, project: &str, resource: (roll_workspace::Kind, &str), untrusted: bool, reference: &str, maker: &str) -> std::result::Result<String, String>;
 }
 
 /// A preview's interception (docs/previews.md, "Keys a preview never holds"): the hosts its

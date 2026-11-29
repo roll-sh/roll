@@ -1336,6 +1336,32 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   `toEnv` writes what `parseEnv` reads back exactly, quotes and line breaks included; saved as
   the difference, a line removed is unset; links, secrets, roll's own and sealed ones aren't in
   it).
+- Every `.env` roll apps writes (`roll apps vars --reveal` and `--pull`, `roll apps import
+  --vars-out`, the raw editor's text) quotes a value as roll secrets does
+  ([docs/secrets.md](../secrets.md), "Quoting"), because anyone who can write an environment's
+  variables chooses what's in the file, and the file gets sourced (`set -a; . ./.env`, direnv):
+  - a plain value (letters, digits and `-_./:@+,=%`) as it is;
+  - otherwise in single quotes, line breaks included, unless it holds a `'`, a carriage return or
+    `\\`, or ends with `\`;
+  - otherwise in double quotes, with `\`, `"`, `$` and `` ` `` escaped by a backslash, line breaks
+    as they are and a carriage return as `\r`.
+
+  So a shell gets each value back and runs nothing in it: ``it's `touch x` $(touch x)`` is a
+  string. The CLI calls roll secrets' function (`roll_secrets_ref::dotenv_value`); the
+  dashboard's `toEnv` is the same rules in TypeScript; both are checked against roll secrets'
+  table, `crates/roll-secrets/src/dotenv-cases.json`
+  (`roll-cli/src/apps.rs::a_written_dot_env_is_quoted_as_roll_secrets_quotes_and_reads_back`,
+  `apps-api.test.ts`), and `sourcing_a_written_dot_env_runs_nothing` sources a written file in
+  `sh`. (Before this, a value with a `'` or a line break went out in double quotes with `$` and
+  `` ` `` as they were, which a sourcing shell ran.)
+- The readers (`roll apps vars --from-file`'s `parse_env`, the dashboard's `parseEnv` for a pasted
+  `.env` and the raw editor) read that back exactly, and by the same rules as each other: a quoted
+  value goes on to its closing quote, over as many lines as it takes; single quotes are literal;
+  inside double quotes `\\`, `\"`, `\$` and `` \` `` are the character and `\r` a carriage return;
+  `\n` and `\t` are a line break and a tab, which files written before this quoting have (they
+  still read as they did); a backslash before anything else stays, as in a shell. A comment may
+  follow a closing quote. A quote nothing closes, or one followed by more text, is an error on
+  the line it opens on, and the lines after it are still read.
 - A reference is completed as it's typed (Railway's): in a value, `${{` offers this service's
   variables and the project's other services, `${{ db.` that service's variables and roll's own
   (`ROLL_PRIVATE_HOST`, `PORT`…); arrows, Enter or Tab take one (`lib/var-refs.ts`). The names
@@ -2510,7 +2536,8 @@ is given the config vars' names only, so no value can reach roll.toml or a note:
   `imports::HEROKU_OWN` has each one's `ROLL_*`) are notes, and stay out of the variables.
 
 `--vars-out FILE` writes the remaining config vars as a `.env` file `roll apps vars --from-file`
-reads back: a new file only its user can open (0600; on Windows an access list of the user and
+reads back (quoted as every `.env` roll apps writes, "Secrets and environments": sourcing it runs
+nothing a config var holds): a new file only its user can open (0600; on Windows an access list of the user and
 the Administrators before its first byte), refused if the file exists unless `--force` (checked
 before Heroku is asked anything), written last so a refusal leaves no values behind, with a
 warning if git doesn't ignore it. Config vars are never printed and never in roll.toml. Every
@@ -4459,7 +4486,8 @@ down ends the command (Windows has no SIGTERM to pass on).
 
 `roll apps vars --pull [FILE]` (`vercel env pull`, `heroku config -s`) writes the same values to
 a `.env` file here instead (default `.env.local`), for a framework's own dev server: each line as
-`--reveal` prints it, `PORT`, `ROLL_*` and roll's own values (`WEB_CONCURRENCY`, `OTEL_*`, an
+`--reveal` prints it (quoted so that a shell sourcing the file runs nothing in a value, "Secrets
+and environments"; a value with a line break takes several lines), `PORT`, `ROLL_*` and roll's own values (`WEB_CONCURRENCY`, `OTEL_*`, an
 agent's `JAVA_TOOL_OPTIONS`: the instance's, wrong here) left out, links' and secrets' kept (a
 local server needs `DATABASE_URL`; the file says never to read it back with `--from-file`, which
 would freeze them as the service's own), the

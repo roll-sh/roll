@@ -94,7 +94,7 @@ impl Accounts {
             "Someone signed in to your roll account ({}) from somewhere you haven't signed in from before: {from}.\n\nIf it was you, there's nothing to do.\n\nIf it wasn't: end that session and check what changed at {}/dashboard/account#activity, then tell an admin.\n",
             u.email, self.config.web_url
         );
-        let mail = Mail { to: u.email, subject: "A new sign-in to your roll account".into(), text };
+        let mail = Mail { html: None, to: u.email, subject: "A new sign-in to your roll account".into(), text };
         let mailer = self.mailer.clone();
         tokio::spawn(async move {
             match mailer.send(&mail).await {

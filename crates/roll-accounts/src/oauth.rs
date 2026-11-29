@@ -357,7 +357,29 @@ impl Accounts {
         if self.db.read(|c| c.query_row("SELECT 1 FROM users WHERE email = ?", [v.email.as_str()], |_| Ok(())).optional())?.is_some() {
             return Err(Error::BadRequest("an account has this email: sign in another way, then link it in settings".into(), Some("link_required")));
         }
-        Err(Error::BadRequest("no account has this identity, and there was no invite".into(), Some("not_invited")))
+        let policy = self.domain_policy()?;
+        if !policy.allows(&v.email) {
+            return Err(policy.refusal());
+        }
+        let hint = (p == Provider::Github).then_some(v.login.as_str());
+        // An admin added this address: the provider verified it, which is what the invite asks.
+        if let Some(invite) = self.invite_for(&v.email)? {
+            let user = self.create_user(NewUser { invite_id: &invite, email: &v.email, hint, name: v.name.as_deref(), identity: Some((provider, &v.subject, &v.login)) })?;
+            return Ok(Finished::SignIn { user, return_to: st.return_to, new: Some("invite"), sid: None });
+        }
+        // Their domain lets people join. The domain is all that vouches for them, so the address
+        // must be theirs today: Google says so when its Workspace for that domain signed them in
+        // (`hd`). An address GitHub or a personal Google account verified once may be long gone,
+        // so those join with a link by email first.
+        if policy.joins(&v.email) {
+            let domain = v.email.rsplit_once('@').map(|(_, d)| d).unwrap_or_default();
+            if p == Provider::Google && v.hosted_domain.as_deref() == Some(domain) {
+                let user = self.provision_user(&v.email, v.name.as_deref(), Some((provider, &v.subject, &v.login)), "domain")?;
+                return Ok(Finished::SignIn { user, return_to: st.return_to, new: Some("joined"), sid: None });
+            }
+            return Err(Error::BadRequest("the first sign-in is by a link to your email: link this provider in settings afterwards".into(), Some("email_first")));
+        }
+        Err(Error::BadRequest("no account has this identity, and nobody added its address".into(), Some("not_invited")))
     }
 
     async fn verified_identity(&self, p: Provider, code: &str, st: &State) -> Result<Verified> {
