@@ -355,6 +355,10 @@ pub struct Alerts {
     kick: std::sync::atomic::AtomicBool,
     /// Wakes a running worker waiting on its sends: rows were queued, so free slots claim them now.
     wake: tokio::sync::Notify,
+    /// Makers (and their cluster) the last pass found may not read it: a second pass in a row
+    /// that does stops their rules ([`MAKER_LOST`]). One lookup that failed (it reads as "may
+    /// not") only skips a pass, so it neither stops a rule nor makes it say it fires again.
+    doubted: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 impl Alerts {
@@ -363,7 +367,7 @@ impl Alerts {
         if !allow_private {
             b = b.dns_resolver(roll_net::PublicOnly);
         }
-        Alerts { chat: OnceLock::new(), makers: OnceLock::new(), http: b.build().expect("the alerts' HTTP client"), delivering: tokio::sync::Mutex::new(()), kick: std::sync::atomic::AtomicBool::new(false), wake: tokio::sync::Notify::new() }
+        Alerts { chat: OnceLock::new(), makers: OnceLock::new(), http: b.build().expect("the alerts' HTTP client"), delivering: tokio::sync::Mutex::new(()), kick: std::sync::atomic::AtomicBool::new(false), wake: tokio::sync::Notify::new(), doubted: Default::default() }
     }
 }
 
@@ -432,13 +436,6 @@ impl Control {
             // No way to ask: a token's rule doesn't send; a person's, while they own the cluster.
             None => !r.made_by.starts_with(OPERATOR_TOKEN) && matches!(self.store.get(&r.cluster_id).await, Ok(Some(c)) if c.owner.as_deref() == Some(r.made_by.as_str())),
         }
-    }
-
-    /// Whether `r`'s maker may still read its cluster ([`Control::maker_may`]), recorded on the
-    /// rule when that changed (its `maker_lost`, shown as its state).
-    async fn maker_noted(&self, r: &Rule) -> bool {
-        let may = self.maker_may(r).await;
-        self.note_maker(r, may)
     }
 
     /// Records on `r` whether its maker may read its cluster (`may`, asked already), when that
@@ -582,7 +579,7 @@ impl Control {
         let now = self.store.db().now_ms()?;
         let payload = payload(&c, &r, "search.alert.test", r.value, now / 1000, r.seq);
         let ids: Vec<String> = (0..r.targets.len()).map(|_| format!("ald_{}", crate::control::new_id().trim_start_matches("srch_"))).collect();
-        let (rid, cid, rows, tenant) = (r.id.clone(), c.id.clone(), ids.clone(), tenant_of(&c));
+        let (rid, cid, rows, tenant) = (r.id.clone(), c.id.clone(), ids.clone(), tenant_of(&c, &r.made_by));
         let queued = self.store.db().write(move |x| {
             // One test at a time, and not onto a backlog: a test send is a person's click, not a
             // way to post in a loop.
@@ -655,8 +652,6 @@ impl Control {
         // minute and the last may still be missing the owner's: only whole minutes up to the one
         // before the last count there. One node hands its own over before this pass.
         let fleet = self.cluster_leases().is_some();
-        // Asked once a pass per maker and cluster, however many rules they made there.
-        let mut makers: std::collections::HashMap<(String, String), bool> = std::collections::HashMap::new();
         let mut i = 0;
         while i < rules.len() {
             let cid = rules[i].cluster_id.clone();
@@ -668,17 +663,31 @@ impl Control {
             let longest = group.iter().map(|r| r.window_s).max().unwrap_or(0);
             let start = if fleet { minute - 60 - longest } else { minute - longest + 60 };
             let minutes = if longest > 0 { self.store.metrics_since(&c.id, 60, start).await? } else { Vec::new() };
+            // Asked once a pass per maker of this cluster's rules: Some(true) may read it, Some(false)
+            // has lost it (two passes in a row said so), None is in doubt (skipped this pass).
+            let mut makers: std::collections::HashMap<String, Option<bool>> = std::collections::HashMap::new();
             for r in group.iter().filter(|r| r.known) {
                 // A rule whose maker lost the cluster stops (and says so) until they have it back.
-                let key = (r.made_by.clone(), r.cluster_id.clone());
-                let may = match makers.get(&key) {
-                    Some(may) => *may,
+                let verdict = match makers.get(&r.made_by) {
+                    Some(v) => *v,
                     None => {
                         let may = self.maker_may(r).await;
-                        makers.insert(key, may);
-                        may
+                        let mut doubted = self.alerts.doubted.lock().unwrap_or_else(|e| e.into_inner());
+                        let key = (r.made_by.clone(), r.cluster_id.clone());
+                        let v = if may {
+                            doubted.remove(&key);
+                            Some(true)
+                        } else if doubted.contains(&key) {
+                            Some(false)
+                        } else {
+                            doubted.insert(key);
+                            None
+                        };
+                        makers.insert(r.made_by.clone(), v);
+                        v
                     }
                 };
+                let Some(may) = verdict else { continue };
                 let resumed = may && r.maker_lost.is_some();
                 if !self.note_maker(r, may) {
                     continue;
@@ -724,7 +733,7 @@ impl Control {
         let since = if again { r.since } else { now_s };
         let body = payload(c, &Rule { firing: breach, since, value, ..r.clone() }, event, value, now_s, r.seq + 1);
         let ids: Vec<String> = (0..r.targets.len()).map(|_| format!("ald_{}", crate::control::new_id().trim_start_matches("srch_"))).collect();
-        let (rid, cid, seq, state, tenant) = (r.id.clone(), r.cluster_id.clone(), r.seq, if breach { "firing" } else { "ok" }, tenant_of(c));
+        let (rid, cid, seq, state, tenant) = (r.id.clone(), r.cluster_id.clone(), r.seq, if breach { "firing" } else { "ok" }, tenant_of(c, &r.made_by));
         let now = self.store.db().now_ms()?;
         self.store.db().write(move |x| {
             // Another evaluator's change won: nothing more is owed.
@@ -839,8 +848,9 @@ impl Control {
             Ok(None) => return Err((None, RULE_GONE.into())),
             Err(e) => return Err((None, format!("reading the rule failed: {e}"))),
         };
-        // The maker's rights now, not when they made it, whatever the target.
-        if !self.maker_noted(&r).await {
+        // The maker's rights now, not when they made it, whatever the target (a pass records it
+        // on the rule).
+        if !self.maker_may(&r).await {
             return Err((None, MAKER_LOST.into()));
         }
         let event: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
@@ -1000,9 +1010,14 @@ pub(crate) struct Outcome {
     pub error: Option<String>,
 }
 
-/// Whose `c`'s deliveries count as: the person its caps count (its owner, or who made it in a
-/// project: a person's project clusters share their share), else (an operator's cluster) its own.
-fn tenant_of(c: &SearchCluster) -> String {
+/// Whose deliveries of a rule `made_by` made on `c` count as: a person's rule, that person's (a
+/// project co-member's rules on someone's cluster spend their own share, not the cluster's
+/// person's); the operator's or a token's, the person `c`'s caps count (its owner, or who made it
+/// in a project), else (an operator's cluster) the cluster's own.
+fn tenant_of(c: &SearchCluster, made_by: &str) -> String {
+    if made_by != crate::remotes::OPERATOR && !made_by.starts_with(OPERATOR_TOKEN) {
+        return made_by.to_string();
+    }
     c.counted_toward().map_or_else(|| c.id.clone(), str::to_owned)
 }
 
@@ -1086,14 +1101,19 @@ mod tests {
         assert!(!finish_delivery(db, "ald_1", "A", 1, &done).unwrap(), "A's claim lapsed");
         assert!(finish_delivery(db, "ald_1", "B", 1, &done).unwrap());
         assert!(!finish_delivery(db, "ald_1", "B", 2, &done).unwrap(), "recorded once");
-        // A person's clusters are one tenant, owned or made in a project (no owner); an operator's
-        // cluster is its own.
-        let made = |id: &str, owner: Option<&str>, made_by: Option<&str>| {
+        // The operator's and a token's rules count toward the person a cluster's caps count, owned
+        // or made in a project (no owner), else the cluster; a person's rule toward that person, so
+        // a project co-member's rules on usr_a's cluster spend the co-member's share.
+        let made = |id: &str, owner: Option<&str>, made_by: Option<&str>, rule_by: &str| {
             let mut c = crate::store::tests::cluster(id, id);
             (c.owner, c.made_by) = (owner.map(Into::into), made_by.map(Into::into));
-            tenant_of(&c)
+            tenant_of(&c, rule_by)
         };
-        assert_eq!([made("srch_a1", None, Some("usr_a")), made("srch_a2", None, Some("usr_a")), made("srch_a3", Some("usr_a"), None), made("srch_op", None, None)], ["usr_a", "usr_a", "usr_a", "srch_op"]);
+        let token = format!("{OPERATOR_TOKEN}grt_ci");
+        assert_eq!(
+            [made("srch_a1", None, Some("usr_a"), crate::remotes::OPERATOR), made("srch_a2", None, Some("usr_a"), &token), made("srch_a3", Some("usr_a"), None, "usr_a"), made("srch_op", None, None, crate::remotes::OPERATOR), made("srch_a1", None, Some("usr_a"), "usr_b")],
+            ["usr_a", "usr_a", "usr_a", "srch_op", "usr_b"]
+        );
         // Fair between tenants however busy the worker: one tenant's older backlog, over two
         // clusters, holds at most PER_TENANT sends, and another's newer row goes as a slot frees.
         let add = |rows: &[(&str, &str, &str, i64)]| {
