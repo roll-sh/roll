@@ -2127,9 +2127,11 @@ Every other event the target asks for is a card without buttons. The design, dec
   someone else: an admin who could name who a chat user is could approve their own deploys.
 - **As that person, decided now.** A press becomes the route in the table, called through rolld's
   gated API in process with `roll_auth::ActAsPerson(usr_…)`: the gate looks the person up as they
-  are now (disabled or gone: refused) and goes on exactly as their session would (their company's
-  second factor and allowed networks included: a press has no address, so a company that limits
-  its networks takes none from chat), without a cookie, CSRF or a token. So what a press may do is
+  are now (disabled or gone: refused) and goes on exactly as their session would, without a
+  cookie, CSRF or a token. Their company's sign-in policy holds for it (`Sessions::acting_lacks`):
+  where it requires a second factor the person must have one, where it requires signing in with a
+  passkey a press is refused (it isn't one), and where it limits networks a press, which has no
+  address, is refused too. So what a press may do is
   whatever that person may do signed in, today an admin's reach (a member's once apps serves
   members), an approval is theirs (`approved_by` names them, their own deploy's is a 403), and the
   audit entries name them. Nothing in roll apps checks a scope or a token for it. On a fleet the

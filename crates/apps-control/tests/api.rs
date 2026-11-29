@@ -6299,7 +6299,8 @@ async fn a_deploy_waits_for_another_persons_approval() {
 /// Answering from Slack or Discord: a project's `chat` target posts a waiting deployment as a card
 /// with Approve, and a press (verified, and named a person, by roll code's chat ops) is the
 /// approve route called through the gate as that person: the author's is refused as their own,
-/// someone the gate doesn't let call roll apps changes nothing, and another person's puts it live.
+/// someone the gate doesn't let call roll apps (or whose company requires a sign-in a press isn't)
+/// changes nothing, and another person's puts it live.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_press_in_chat_approves_a_waiting_deploy_as_the_person() {
     use apps_control::integrations::{ChatBinder, ChatCard, ChatError, ChatInstall, ChatOps, ChatPress};
@@ -6337,11 +6338,15 @@ async fn a_press_in_chat_approves_a_waiting_deploy_as_the_person() {
             let p = |admin| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin, code_owner: None, session: String::new() };
             Box::pin(async move {
                 Ok(match user {
-                    "usr_ada" | "usr_grace" => Some(p(true)),
+                    "usr_ada" | "usr_grace" | "usr_keyed" => Some(p(true)),
                     "usr_mallory" => Some(p(false)),
                     _ => None,
                 })
             })
+        }
+        // Keyed's company requires signing in with a passkey.
+        fn acting_lacks<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Missing>, String>> {
+            Box::pin(async move { Ok((user == "usr_keyed").then_some(roll_auth::Missing::Passkey)) })
         }
     }
     let w = world().await;
@@ -6407,6 +6412,8 @@ async fn a_press_in_chat_approves_a_waiting_deploy_as_the_person() {
     assert!(told.contains("roll's admins"), "{told}");
     let told = press("usr_gone", "chi_1").await.expect("told why");
     assert!(told.contains("can't sign in"), "{told}");
+    let told = press("usr_keyed", "chi_1").await.expect("told why");
+    assert!(told.contains("passkey"), "a press isn't the sign-in their company requires: {told}");
     assert!(press("usr_grace", "chi_2").await.expect("told why").contains("wasn't posted from here"));
     assert_eq!(live().await, before);
     assert!(chat.edited.lock().is_empty());

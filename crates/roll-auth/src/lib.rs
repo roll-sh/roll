@@ -126,7 +126,8 @@ pub struct ActAs(pub Arc<str>);
 /// request it makes in process, never with an `Authorization` header or a cookie. The gate looks
 /// the person (`usr_…`) up as they are now and goes on exactly as their session would: what they
 /// may do signed in is what the request may do, and a person who can't sign in any more is
-/// refused.
+/// refused. Their company's sign-in policy holds too ([`Sessions::acting_lacks`], and its
+/// allowed networks: such a request has no address, so a company that limits them takes none).
 #[derive(Clone, Debug)]
 pub struct ActAsPerson(pub Arc<str>);
 
@@ -439,6 +440,15 @@ pub trait Sessions: Send + Sync + 'static {
         let _ = (user, session);
         Box::pin(async { Ok(None) })
     }
+    /// What the company's sign-in policy holds against acting for `user` with no session of theirs
+    /// ([`ActAsPerson`]: a button they pressed in chat), where [`Sessions::missing`] has no session
+    /// to ask about: a required second factor they don't have, or a sign-in required to be
+    /// phishing-resistant (a passkey used in the session), which no such action is. Nothing by
+    /// default. Never cached.
+    fn acting_lacks<'a>(&'a self, user: &'a str) -> BoxFuture<'a, Result<Option<Missing>, String>> {
+        let _ = user;
+        Box::pin(async { Ok(None) })
+    }
     /// Whether `user`'s session may be used from `ip` (`None`: not known): a company's allowed
     /// networks (docs/accounts.md). True by default. Never cached.
     fn network_ok<'a>(&'a self, user: &'a str, ip: Option<std::net::IpAddr>) -> BoxFuture<'a, Result<bool, String>> {
@@ -743,7 +753,20 @@ pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) 
                 Session::Full(s) => {
                     // A company that requires a second factor, or a passkey sign-in: until this
                     // person has one, their session reaches only their account (where they get it).
-                    if !req.uri().path().starts_with("/v1/accounts") {
+                    // Acted for without a session ([`ActAsPerson`]), there's no sign-in to hold
+                    // the policy against: what it requires of the person themselves must be met,
+                    // and a sign-in it requires to be phishing-resistant isn't what this is.
+                    if let Some(user) = &acting {
+                        match sessions.acting_lacks(user).await {
+                            Ok(None) => {}
+                            Ok(Some(Missing::SecondFactor)) => return error(StatusCode::FORBIDDEN, "your company requires a second factor: set up an authenticator app or a passkey on your account page first", "second_factor_required"),
+                            Ok(Some(Missing::Passkey)) => return error(StatusCode::FORBIDDEN, "your company requires signing in with a passkey, which this isn't: do it signed in to roll", "passkey_required"),
+                            Err(e) => {
+                                tracing::warn!(error = %e, "sessions: second factor check failed");
+                                return error(StatusCode::SERVICE_UNAVAILABLE, "sessions are unavailable; try again", "unavailable");
+                            }
+                        }
+                    } else if !req.uri().path().starts_with("/v1/accounts") {
                         match sessions.missing(&s.user, &s.session).await {
                             Ok(None) => {}
                             Ok(Some(Missing::SecondFactor)) => return error(StatusCode::FORBIDDEN, "your company requires a second factor: set up an authenticator app or a passkey on your account page first", "second_factor_required"),

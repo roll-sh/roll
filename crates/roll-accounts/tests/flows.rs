@@ -1838,10 +1838,18 @@ async fn a_company_requires_phishing_resistant_sign_in() {
     let o = env.call(&mut signed, Method::POST, "/v1/accounts/signin/passkey/options", None).await.json;
     assert_eq!(env.call(&mut signed, Method::POST, "/v1/accounts/signin/passkey", Some(json!({ "id": o["id"], "credential": key.get(&o, WEB) }))).await.status, StatusCode::OK);
     assert_eq!(env.call(&mut signed, Method::GET, "/v1/workspace/projects", None).await.status, StatusCode::OK, "a passkey sign-in");
+    // Acted for with no session at all (`roll_auth::ActAsPerson`: a button pressed in chat), the
+    // admin's isn't the sign-in the company requires, whatever passkeys they hold; Ada's is fine.
+    let sessions = env.accounts.sessions();
+    let root_id = env.call(&mut root, Method::GET, "/v1/accounts/me", None).await.json["id"].as_str().unwrap().to_string();
+    let ada_id = env.call(&mut ada, Method::GET, "/v1/accounts/me", None).await.json["id"].as_str().unwrap().to_string();
+    assert_eq!(sessions.acting_lacks(&root_id).await.unwrap(), Some(roll_auth::Missing::Passkey));
+    assert_eq!(sessions.acting_lacks(&ada_id).await.unwrap(), None);
 
     // Everyone's (the operator has no session to check): Ada too.
     assert_eq!(env.operator(Method::PUT, "/v1/accounts/policy", json!({ "phishing_resistant": "everyone" })).await.status, StatusCode::OK);
     assert_eq!(env.call(&mut ada, Method::GET, "/v1/workspace/projects", None).await.json["code"], "passkey_required");
+    assert_eq!(sessions.acting_lacks(&ada_id).await.unwrap(), Some(roll_auth::Missing::Passkey));
 }
 
 /// Mails to `to` whose subject has `about`, oldest first: (subject, text).
