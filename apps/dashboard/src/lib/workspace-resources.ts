@@ -160,7 +160,8 @@ function bucket(b: Bucket): ResourceView {
       ["region", b.region],
       ["objects", b.objects.toLocaleString("en-US")],
       ["size", formatBytes(b.bytes)],
-      ["versioning", String(b.versioning)],
+      // S3 reports a bucket that never had versioning as no status at all: that's "off", not "null".
+      ["versioning", b.versioning ? String(b.versioning).toLowerCase() : "off"],
       ["trash", `${b.recover_days} days`],
     ],
   };

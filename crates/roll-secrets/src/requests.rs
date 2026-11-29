@@ -799,8 +799,7 @@ impl Secrets {
     }
 
     /// The project's members' roles now and, for a request being applied, which of its reviewers
-    /// still count for each gate: the operator and tokens as recorded, a person while they're an
-    /// admin account or their session still has admin where the gate is.
+    /// still count for each gate, as they are now ([`Secrets::admin_now`]).
     pub(crate) fn standing(&self, project: &str, slug: &str, applying: Option<(&[crate::folder_policy::Gate], &[Review])>) -> Standing {
         // Their own role or a group's, the highest (a group admin is a `role:admin` approver).
         let roles = self.workspace.roles_in(project).map(|rs| rs.into_iter().collect()).unwrap_or_default();
@@ -822,17 +821,28 @@ impl Secrets {
         Standing { roles, counts }
     }
 
-    /// Whether a reviewer's approval still stands as an admin's of `at`: the operator and tokens
-    /// as recorded (reviewing took admin there), a person while they're an admin account or their
-    /// session still has admin there.
+    /// Whether a reviewer's approval still stands as an admin's of `at`, as they are now (looked
+    /// up on every apply, never cached): the operator always; a person while they're an admin
+    /// account or their session has admin there; a token while roll-access still has its grant and
+    /// it allows admin there (a person's own within their session now); a workload identity's login
+    /// while its maker reaches admin there. A revoked token's approval, or a demoted person's
+    /// token's, counts for nothing.
     fn admin_now(&self, by: &str, at: &Scope<'_>) -> bool {
-        if !crate::access::is_person(by) {
+        if by == "operator" {
             return true;
         }
-        match self.person(by).ok().flatten() {
-            None => false,
-            Some(p) => p.admin || crate::access::Grants::allows(&self.session_grants(by), Action::Admin, at),
+        if let Some(id) = by.strip_prefix("token:") {
+            // Without roll-access no token reaches here but the operator's (as `Secrets::maker`).
+            let Some(grants) = &self.grants else { return true };
+            return grants.grant(id).is_some_and(|g| self.grant_grants(&g).is_ok_and(|g| g.allows(Action::Admin, at)));
         }
+        if crate::access::is_person(by) {
+            return match self.person(by).ok().flatten() {
+                None => false,
+                Some(p) => p.admin || crate::access::Grants::allows(&self.session_grants(by), Action::Admin, at),
+            };
+        }
+        self.maker_reaches(by, &[(Action::Admin, *at)]).unwrap_or(false)
     }
 
     /// For each folder of `items`, an approver of the request who is an admin of it now: an

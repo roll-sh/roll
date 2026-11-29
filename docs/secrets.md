@@ -5309,7 +5309,8 @@ Agent's templates do).
       rollback, an applied change request): a writer's is a 403. A change request carries its
       approvers' authority: reviewing one takes admin of every folder it changes, so once
       approved it opts keys in or out whoever applies it, as long as an approver is still an
-      admin of the key's folder (persons as they are now, as approvals count). The change's audit
+      admin of the key's folder (as they are now, as approvals count: a revoked token's approval
+      is no authority). The change's audit
       row names it (`#12 1 changed; CF_TOKEN opted in for use-apps-dns`), and the approver when
       their authority did (`… (approved by token:tok_…)`).
     - Read only with `to`, for that exact use, and never for an untrusted copy. A person's or a
@@ -6216,7 +6217,11 @@ deployment key's state (`GET /v1/secrets/health`) is the operator's.
 
 Approvers may name roles beside principals (`role:admin`, `role:owner`): a member with that role
 in the project then counts. Approvals count as their approvers are **when the request is
-applied**: one who left the project, or no longer has `admin` where the gate is, doesn't.
+applied**, looked up again then: one who left the project, or no longer has `admin` where the gate
+is, doesn't. A token's approval counts while roll-access still has its grant and the grant allows
+`admin` there (a person's own token within their session now): a revoked token's, or a demoted
+person's token's, doesn't. A workload identity's login's counts while its maker reaches `admin`
+there. Only the operator's counts as recorded.
 
 A person's own token reaches only what its rules and their session's grant now both allow
 (`Within`): removing them from the project stops it there at once, and roll-access revokes their
