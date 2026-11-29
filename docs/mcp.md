@@ -1655,27 +1655,38 @@ From a 2026-11-24 gap review (every tool run as an agent would against a fresh r
 
 From a 2026-11-26 comparison (the spec's anniversary post, Claude's connector docs, Atlassian's, Stripe's and GitHub's changelogs; no core SEP went final since 2026-11-15):
 
-1. **Review every sibling PR's catalogue rows and tools as it opens (standing).** The gate decides
-   what a token may do from those rows, and a product's own tests can't see a gap in them: the
-   2026-11-28 pass found roll apps' link rotate (#1296) redeploying production on `admin` alone,
-   fixed before it merged with `needs_too` (deploy unless a non-production environment). Check
-   routes that deploy production without an environment in the path, credentials in answers
-   (`reveals`), tenant-chosen URLs (`roll_net::PublicOnly` or search-es's `egress`), and that
-   `no-tool.txt` reasons are true. The same pass checked the conformance baseline (fixtures,
-   logging and subscriptions only), a fresh `--report` sweep (1,280 calls, no failures, no
-   credential shown to a reader), and the first `tools/list` (0.5 s on a fresh debug rolld).
-   - **Decided 2026-11-28: `/v1/code/mcp` takes bearer tokens only; a session cookie is
-     ignored** (docs/code/mcp.md, "Connect"). A person signed in to roll reaches roll code's tools
-     through `/v1/mcp?toolsets=code`, where their session decides through roll's gate (its CSRF
-     check on writes included), as on every roll route, so sessions have one way in. Reversible:
-     forwarding the cookie is a change in `code-control/src/mcp.rs`'s call path.
-2. **#1111 reads the forwarded approval (after roll search #1111 lands; #1210 landed the bit).** From roll search's
-   re-check of #1111: its `IndexScope` gives an approved `ask`'s indices when the owner's outcome is
-   `ask`, but on a fleet the owner skips asking for a request another node decided, Allow or an
-   approved ask alike. The forwarder's signed decision (`roll_cluster::Decided`) now ends in
-   `:asked` when it passed on an approval (an older owner in a rolling restart decides again and
-   fails closed); #1111's `approved_ask` becomes `outcome == Ask && (!decided_before ||
-   approved_before)` after both are on main.
+From a 2026-11-29 comparison (Cloudflare's MCP Server Portals, Docker's MCP Gateway, GitHub's and
+Stripe's servers, the 2026-07-28 authorization spec): every per-server feature roll's server
+lacked is built or decided (dynamic toolsets: no, see below; audit streaming: audit sinks; RFC
+9207 `iss` and CIMD: done). The gap is one level up: roll is one MCP server among the several an
+agent connects to, and the others get none of roll's tokens, approvals, lockdown or audit.
+
+**Maintenance (not ranked):** every sibling PR's catalogue rows and tools are reviewed as they
+open (`~/.local/share/roll-mcp/review-open.py`, which also flags a PR deleting far more than it
+adds across many files: search's #1374 on 2026-11-29). The gate decides what a token may do from
+those rows and a product's own tests can't see a gap in them (roll apps' #1296 redeployed
+production on `admin` alone, fixed before it merged). Decided 2026-11-28: `/v1/code/mcp` takes
+bearer tokens only, a session cookie ignored (docs/code/mcp.md, "Connect"); people reach roll
+code's tools through `/v1/mcp?toolsets=code`, where their session decides through roll's gate.
+
+1. **roll as an MCP gateway: the other MCP servers an agent uses, behind roll's tokens (in
+   progress).** As Cloudflare's MCP Server Portals and Docker's MCP Gateway do, and nothing else
+   with approvals and lockdown does: the operator registers an upstream MCP server (Streamable
+   HTTP; GitHub's, Linear's, Sentry's, an internal one), its credential a `roll://` reference to
+   roll secrets (bound with its maker, never shown, never in an argument), and `/v1/mcp` lists
+   its tools beside roll's own (`<upstream>__<tool>`). Each call is one route through roll's gate
+   (`POST /v1/mcp/upstreams/{id}/tools/{tool}/call`, as every tool is), so a token's rules,
+   `ask` approvals, step-up, rate limits and the audit log hold for it; a new product `mcp`
+   whose resources are upstreams. A tool's action comes from its annotations as the operator
+   last reviewed them (read-only → `read`, destructive → `delete`, else `write`): definitions
+   are pinned at review, and one that changes or appears later stays unlisted until the operator
+   reviews it again (an upstream can't rug-pull a tool into a read-only token). Upstream answers
+   are outside text (lockdown withholds them); the URL goes through `roll_net::PublicOnly` with no
+   redirects and bounded reads. Phase 1: operator-registered upstreams with a shared credential;
+   phase 2: each person's own OAuth to an upstream (their GitHub, their Linear).
+2. **#1111's forwarded approval: done in #1111 itself** (its head carries `approved_ask =
+   outcome == Ask && (!decided_before || approved_before)`, reviewed on the PR); this line drops
+   when it lands.
 3. **Watched:** SEP-1913 (`sensitiveHint`, `privateHint` and `maliciousActivityHint` annotations, close to lockdown's marks) and the files extension (Claude says uploads are "rolling out soon").
 
 4. **Paging is the products'.** No list route takes a cursor (approvals take `limit` only). History

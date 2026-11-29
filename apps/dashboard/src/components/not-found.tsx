@@ -1,9 +1,13 @@
 import { HorizonMark } from "@roll/brand";
+import { useLocation } from "@tanstack/react-router";
+import { InFrame } from "@/components/error-page";
 import { Link } from "@/components/link";
 import { PublicShell } from "@/components/repo/public-header";
 
 /** 404 for anything roll.sh doesn't know: unknown owners, repos, paths, changesets and revoked shares. */
 export function NotFound() {
+  const dashboard = useLocation({ select: (l) => l.pathname.startsWith("/dashboard/") });
+  if (dashboard) return <DashboardNotFound />;
   return (
     <PublicShell>
       <main className="mx-auto flex w-full max-w-xl flex-col items-center px-4 py-28 text-center">
@@ -27,5 +31,23 @@ export function NotFound() {
         </div>
       </main>
     </PublicShell>
+  );
+}
+
+/** A dashboard path that leads nowhere: said in the content area, with the sidebar still there. */
+function DashboardNotFound() {
+  return (
+    <InFrame crumb="Not found">
+      <section className="arrive mx-auto flex w-full max-w-md flex-col items-center py-16 text-center">
+        <HorizonMark state="sleep" size={44} />
+        <h1 className="mt-6 text-[20px] font-semibold tracking-[-0.04em] text-fg">Nothing rolls here</h1>
+        <p className="mt-2 text-[13.5px] leading-relaxed text-muted">
+          This page doesn&apos;t exist, or what it showed was deleted. The sidebar has your projects.
+        </p>
+        <Link href="/dashboard" className="mt-6 inline-flex h-8 items-center rounded-lg bg-fg px-3 text-[13px] font-medium text-bg transition hover:opacity-85">
+          Home
+        </Link>
+      </section>
+    </InFrame>
   );
 }

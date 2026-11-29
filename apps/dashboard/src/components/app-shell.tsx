@@ -5,6 +5,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { WaitingApprovals } from "./access/waiting";
 import { AgentsControl } from "./agents/agents-control";
 import { AskPanel } from "./ask";
+import { ContentBoundary } from "./error-page";
 import { GoKeys } from "./go-keys";
 import { NavProgress } from "./loading";
 import { useMarkState } from "./mark-state";
@@ -81,9 +82,13 @@ export function AppShell({ crumb, actions, bleed = false, children }: { crumb: R
             <UnreachableNotice />
 
             {bleed ? (
-              <main className="relative min-h-0 flex-1">{children}</main>
+              <main className="relative min-h-0 flex-1">
+                <ContentBoundary>{children}</ContentBoundary>
+              </main>
             ) : (
-              <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 md:px-6">{children}</main>
+              <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 md:px-6">
+                <ContentBoundary>{children}</ContentBoundary>
+              </main>
             )}
           </div>
         </div>
