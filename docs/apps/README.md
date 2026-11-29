@@ -1350,18 +1350,19 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   string. The CLI calls roll secrets' function (`roll_secrets_ref::dotenv_value`); the
   dashboard's `toEnv` is the same rules in TypeScript; both are checked against roll secrets'
   table, `crates/roll-secrets/src/dotenv-cases.json`
-  (`roll-cli/src/apps.rs::a_written_dot_env_is_quoted_as_roll_secrets_quotes_and_reads_back`,
-  `apps-api.test.ts`), and `sourcing_a_written_dot_env_runs_nothing` sources a written file in
+  (`roll-secrets-ref`'s `dotenv_files_read_back_what_dotenv_value_writes`, `apps-api.test.ts`), and `sourcing_a_written_dot_env_runs_nothing` sources a written file in
   `sh`. (Before this, a value with a `'` or a line break went out in double quotes with `$` and
   `` ` `` as they were, which a sourcing shell ran.)
 - The readers (`roll apps vars --from-file`'s `parse_env`, the dashboard's `parseEnv` for a pasted
-  `.env` and the raw editor) read that back exactly, and by the same rules as each other: a quoted
+  `.env` and the raw editor) are roll secrets' (`roll_secrets_ref::parse_dotenv`, and
+  `lib/dotenv.ts` in the dashboard), so they read that back exactly, by the same rules: a quoted
   value goes on to its closing quote, over as many lines as it takes; single quotes are literal;
   inside double quotes `\\`, `\"`, `\$` and `` \` `` are the character and `\r` a carriage return;
   `\n` and `\t` are a line break and a tab, which files written before this quoting have (they
   still read as they did); a backslash before anything else stays, as in a shell. A comment may
   follow a closing quote. A quote nothing closes, or one followed by more text, is an error on
-  the line it opens on, and the lines after it are still read.
+  the line it opens on, and the lines after it are still read. Any other value is trimmed and
+  ends at ` #`.
 - A reference is completed as it's typed (Railway's): in a value, `${{` offers this service's
   variables and the project's other services, `${{ db.` that service's variables and roll's own
   (`ROLL_PRIVATE_HOST`, `PORT`…); arrows, Enter or Tab take one (`lib/var-refs.ts`). The names
