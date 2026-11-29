@@ -1403,7 +1403,8 @@ project.
   opens a change request instead. The target keeps its own `use-…` opt-ins and `sensitive`: a
   promote moves values, not who may use them, so it never opts a key in or out (it leaves the
   source's `use-…` tags behind) and never takes `sensitive` off (`names::carried_tags`). A key
-  whose only difference is the source's opt-ins is `same`.
+  whose only difference is the source's opt-ins is `same`. Past 16 tags, the source's last tags
+  are the ones left behind, never the target's own.
 
 ## Links
 
@@ -3288,16 +3289,29 @@ the names with dns-01, renews them, and keys link to the result.
     list shows `rfc2136`, never the secret. The server is the tenant's choice, so rolld resolves it
     through its guarded resolver once per check or order and dials that address, public addresses
     only (`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE` for local development); every exchange is one TCP
-    connection within 10 seconds, and an answer over 16 KiB is refused. Every message is signed
+    connection within 10 seconds, and an answer over 16 KiB is refused. Since the server sets how
+    long each exchange takes, all of a check's exchanges share one budget of 60 seconds, and all of
+    an order's DNS work (its adds, the waits, its removes) one of 3 minutes, a third of each kept
+    for removing values. Past it every step fails at once: a check is a 400, and an order fails as
+    the registration's problem (`failing`, `last_error` naming the server as too slow, an hour
+    before it's tried again), so one tenant's slow server never holds a request for long, nor the
+    node's certificate job, which goes on to the next registration. Every message is signed
     and every answer's TSIG is verified (its MAC and its time) before roll believes it; a server
     that refuses the key answers unsigned, which roll only ever takes as the error it says (`BADKEY`,
     `BADSIG`, `BADTIME`). The check reads the zone's SOA (the server must answer it as the
-    zone's authority), then adds a probe TXT value at each name's `_acme-challenge` record and
-    removes it again: only an update shows the key may update, since BIND's and Knot's policies are
-    per name. A key the server refuses is a 400 and nothing is kept. An order adds its value to
+    zone's authority), then adds the probe TXT value `roll-check` at each name's `_acme-challenge`
+    record and removes it again: only an update shows the key may update, since BIND's and Knot's
+    policies are per name. A key the server refuses is a 400 and nothing is kept. A probe whose
+    remove failed (or whose add's answer was lost) may stay, and the 400 says so; the value is
+    always the same, so the next check of that name removes it. An order adds its value to
     each `_acme-challenge` name (other values there stay, another ACME client's included), waits
-    until the server answers with them (a minute at most), and removes only its own values after,
-    by value. The key needs to update each name's `_acme-challenge` TXT record, for BIND (a
+    until the server answers with them, then until each of the zone's nameservers does (its NS set
+    as the server answers it, each resolved through the guarded resolver and asked unsigned, read
+    only for the value), as lego's and cert-manager's propagation checks ask the zone's
+    authoritative servers: in a hidden-primary setup the CA asks the secondaries, and a transfer
+    behind would fail the validation and spend the CA's limit for failed validations. A
+    nameserver that doesn't serve them within the budget fails the order before the CA is asked.
+    It removes only its own values after, by value. The key needs to update each name's `_acme-challenge` TXT record, for BIND (a
     wildcard's is its base name's):
 
     ```

@@ -143,6 +143,54 @@ asks for them.
 - The sidebar keeps it short ("Projects didn't load. Try again"; the full reason is in its
   tooltip and on the page).
 
+### Keeping it that way
+
+Decided 2026-11-29: a ratchet, not a rule for everyone at once. `src/lib/loading-lines.test.ts`
+fails on a page's own loading line in `src/components` and names the fix:
+`python3 apps/dashboard/scripts/loading-codemod.py apps/dashboard/src/components --write`
+rewrites it.
+- The test matches what that script rewrites: a `<p>` or `<div>` whose whole content is a
+  "Loading …" line. Buttons, `<option>`s and lines mixing in an error don't count.
+- It was green on main when it landed. Lines in other threads' open PRs that predate it are in
+  its `ALLOWED` set, so it never turns someone's CI red for work that predates it. At landing that
+  was #1211's `search/performance.tsx: Loading metrics…`.
+- Why a test and not a lint rule: there's no ESLint in the dashboard, and the dashboard's vitest
+  run is part of every gate already.
+
+### Who's asking
+
+Everything `lib/prefetch.ts` holds or remembers is dropped whenever the caller changes: sign-in,
+sign-out, another token, another account, or the storage console's session (`notifyTokenChanged`,
+`setToken`, `setSession`, `clearSession`). Signed-in people use a session cookie, so the keys alone
+can't tell two people apart. Before this, signing in as someone else within a minute could show the
+last person's list for a moment.
+
+### Weight
+
+Every dashboard page used to download the agents canvas, about 336 KiB compressed of its 800 KiB of
+scripts, before its own content showed: the header's `AgentsControl` imported it statically. Now
+it loads the canvas lazily:
+- 3 s after the page loads, once the browser is idle (idle alone came while the page still waited
+  for its data);
+- or when the pointer rests on the agents pill;
+- or when the agents open.
+
+Measured on Home with a production build (alternating runs):
+
+| | main | now |
+| --- | --- | --- |
+| scripts before the projects show | 800 KiB | 402 KiB |
+| to content on a 1.6 Mbit/s, 150 ms link | 6.2 s | 4.2 s |
+| to content on a 9 Mbit/s link | about 1.4 s | about 1.4 s (the API's round trips dominate) |
+
+Opening the agents after that warm-up is unchanged. Opening them within the first 3 s waits for the
+canvas's code, a trade made on purpose.
+
+The sealing crypto (`@noble/*` in `lib/agents-seal.ts`, for keys set on a machine, a gateway or a
+secret request) now loads on the first seal: 402 → 386 KiB before content. What's left of the
+agents in the shell (`layer`, `agents-store`, `identity`, about 61 KiB) is what the header's counts
+and the sidebar's running agents render.
+
 ## The project page
 
 - **An empty project** shows one list of what it can run (`workspace/add-list.tsx`, Railway's
@@ -182,9 +230,12 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Keep it that way:** a check that fails on a new page-level "Loading…" line or spinner in
-   `apps/dashboard/src/components` and names `Connecting`/`Loaded` as the fix. Other threads add
-   pages every day; agree it with them first, since it would fail their CI.
+1. **Prefetch for a repo's pages** (`/dashboard/code/$owner/$repo`): its first reads through roll
+   code's client, `instant` where they poll.
+2. **Errors after the first read:** find what each open page does when its poll starts failing.
+   The Redis list swaps to its "rolld isn't running" panel; others may keep old data with no
+   word. Settle on one quiet way to say it ("Can't reach rolld, retrying", as Linear shows when
+   it goes offline) and keep the data on screen.
 
 Looked at and left: the agents surface's first load. "Connecting…" under the thinking mark is
 its design system's full-window state (docs/code/agents-design.md). It honours the loading rules,
