@@ -1216,6 +1216,11 @@ mod tests {
         assert_eq!(p.secrets.base, "production");
         assert!(Settings::default().patched(&json!({ "nope": 1 })).is_err());
         assert!(Settings::default().patched(&json!({ "env": { "ROLL_X": "1" } })).is_err());
+        // A look-alike of a reference is refused wherever a value is taken, never kept as text.
+        for like in [" roll://x", "ROLL://x"] {
+            assert!(Settings::default().patched(&json!({ "env": { "A": like } })).is_err(), "{like}");
+            assert!(Settings::default().patched(&json!({ "replay_login": { "path": "/login", "body": { "password": like } } })).is_err(), "{like}");
+        }
         // Per-branch variables: checked like `env`, and replaced whole (a removed one goes).
         assert!(Settings::default().patched(&json!({ "env_for": { "feat/*": { "ROLL_X": "1" } } })).is_err());
         let two = Settings::default().patched(&json!({ "env_for": { "feat/*": { "A": "1", "B": "2" } } })).unwrap();

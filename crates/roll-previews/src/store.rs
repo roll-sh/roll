@@ -4757,13 +4757,16 @@ mod tests {
         assert!(matches!(store.put_settings("prj_1", &rules), Err(Error::BadRequest(_))));
         rules.env.insert("TOKEN".into(), "roll://staging/TOKEN".into());
         store.put_settings("prj_1", &rules).unwrap();
-        // An upgraded database: what an older version wrote in the clear.
+        // An upgraded database: what an older version wrote in the clear, a replay's sign-in's
+        // body with a pasted password among it.
         let mut old = Settings::default();
         old.env.insert("TOKEN".into(), "tok_rules_77".into());
+        let mut old = serde_json::to_value(&old).unwrap();
+        old["replay_login"] = serde_json::json!({ "path": "/login", "body": { "user": "$QA_USER", "password": "pw_login_88" } });
         store
             .db
             .write(|c| {
-                c.execute("UPDATE settings SET json = ? WHERE project_id = 'prj_1'", [serde_json::to_string(&old).unwrap()])?;
+                c.execute("UPDATE settings SET json = ? WHERE project_id = 'prj_1'", [old.to_string()])?;
                 c.execute("UPDATE previews SET vars = ? WHERE id = ?", params![r#"{"STRIPE_KEY":"sk_test_51Hx9"}"#, a.id])?;
                 // A stream branch's SASL secret, as its product handed it out once.
                 c.execute(
@@ -4780,6 +4783,11 @@ mod tests {
         // Read back as written, through the key.
         assert_eq!(store.vars(&a.id).unwrap()["STRIPE_KEY"], "sk_test_51Hx9");
         assert_eq!(store.settings("prj_1").unwrap().env["TOKEN"], "tok_rules_77");
+        // The sign-in's body opens for a replay, and is never answered as written.
+        let login = store.settings("prj_1").unwrap().replay_login.unwrap();
+        let sent: serde_json::Value = serde_json::from_slice(&login.body_with(|_| Some("qa".into()), |_| None).unwrap().0).unwrap();
+        assert_eq!(sent, serde_json::json!({ "user": "qa", "password": "pw_login_88" }));
+        assert_eq!(serde_json::to_value(&login).unwrap()["body"], serde_json::json!({ "user": "$QA_USER", "password": "***" }));
         assert_eq!(store.resources(&a.id).unwrap()[0].kept.as_deref(), Some("sasl_secret_42"));
         // And what a product hands out from now on.
         store.set_resource(&a.id, Kind::Stream, "st_1", |r| r.kept = Some("sasl_secret_43".into())).unwrap();
@@ -4787,7 +4795,7 @@ mod tests {
         // Nothing of it in the file, its free pages or its WAL.
         for f in ["p.db", "p.db-wal"] {
             let bytes = std::fs::read(dir.path().join(f)).unwrap_or_default();
-            for v in ["sk_test_51Hx9", "tok_rules_77", "5c4e7f00aa11bb22", "sasl_secret_42", "sasl_secret_43"] {
+            for v in ["sk_test_51Hx9", "tok_rules_77", "pw_login_88", "5c4e7f00aa11bb22", "sasl_secret_42", "sasl_secret_43"] {
                 assert!(!bytes.windows(v.len()).any(|w| w == v.as_bytes()), "{v} in {f}");
             }
         }
