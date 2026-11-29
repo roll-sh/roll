@@ -16,7 +16,7 @@
   deploy waits for it to clear before it starts (#1342), but a roll that starts as it climbs is
   rolled back (f2da3472e, 2026-11-29 02:17, issue #1362). `task-failures` also counts a
   placement that lost its CPU during such a rebalance (`TaskFailedToStart: RESOURCE:CPU`), which
-  isn't a crash. The template fixes both (#1337, #1364). They take effect with the stack update.
+  isn't a crash. The template fixes both (#1337, #1366). They take effect with the stack update.
 - **The one thing the user owes: the stack update.** Run it with AWS credentials for the stack
   (deploy/cloud/README.md, "Stack updates"), passing `SystemDbConnections=7`. It also turns on
   search (`ROLL_PRODUCTS`) and lets the deploy role read the nodes' logs (`diagnose` prints a
