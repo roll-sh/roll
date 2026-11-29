@@ -553,11 +553,9 @@ cmd = "gunicorn app.wsgi"
 runImage = "debian:bookworm-slim"
 "#;
         let files = [NODE, ("requirements.txt", "django\ngunicorn\n"), ("manage.py", ""), ("nixpacks.toml", nixpacks)];
-        // Two providers could build this tree (its package.json is tooling): the file says which.
-        assert_eq!(web(&files[..3], Overrides::default()).provider, Provider::Node);
         let p = web(&files, Overrides::default());
         assert_eq!(p.provider, Provider::Python);
-        says(&p, "provider from nixpacks.toml: python (roll's own detection says node)");
+        assert!(!p.notes.iter().any(|n| n.starts_with("provider from")), "roll's own detection says Python too, so the file decided nothing: {:#?}", p.notes);
         assert_eq!((p.install.as_deref(), p.build.as_deref(), p.start.as_deref()), (Some("pip install -r requirements.txt --no-deps"), Some("python manage.py collectstatic --noinput && python manage.py compress"), Some("gunicorn app.wsgi")));
         for note in ["install from nixpacks.toml: pip install", "build from nixpacks.toml: python manage.py collectstatic", "start from nixpacks.toml: gunicorn app.wsgi", "packages from nixpacks.toml: wget"] {
             says(&p, note);
@@ -572,7 +570,7 @@ runImage = "debian:bookworm-slim"
         // One that doesn't parse is said, and the build is roll's own.
         let broken = web(&[NODE, ("nixpacks.toml", "[phases.build\ncmds = 1")], Overrides::default());
         says(&broken, "nixpacks.toml doesn't parse, so nothing is taken from it");
-        assert_eq!((broken.provider, broken.start.as_deref()), (Provider::Node, Some("npm run start")));
+        assert_eq!((broken.provider, broken.start.as_deref()), (Provider::Node, Some("node index.js")));
     }
 
     #[test]
@@ -601,7 +599,10 @@ runImage = "debian:bookworm-slim"
     "paths": ["/app/bin"],
   },
 }"#;
-        let p = web(&[NODE, ("deno.json", "{}"), ("main.ts", ""), ("railpack.json", railpack)], Overrides::default());
+        // Two providers could build this tree, and roll's order says Deno: the file says which.
+        let files = [NODE, ("deno.json", "{}"), ("main.ts", ""), ("railpack.json", railpack)];
+        assert_eq!(web(&files[..3], Overrides::default()).provider, Provider::Deno);
+        let p = web(&files, Overrides::default());
         assert_eq!(p.provider, Provider::Node);
         says(&p, "provider from railpack.json: node (roll's own detection says deno)");
         assert_eq!((p.install.as_deref(), p.build.as_deref(), p.start.as_deref()), (Some("npm ci --ignore-scripts"), Some("npm run build && ./after-build.sh && ./last.sh"), Some("node dist/index.js")));
@@ -614,11 +615,11 @@ runImage = "debian:bookworm-slim"
         says(&p, "railpack.json's steps.build.variables (API_URL) aren't set");
         says(&p, "railpack.json's deploy.variables (LANG) aren't set");
         says(&p, "railpack.json's migrate commands aren't run");
-        says(&p, "railpack.json's caches, steps.build.inputs, deploy.paths have no equivalent in roll");
+        says(&p, "railpack.json's caches, deploy.paths, steps.build.inputs have no equivalent in roll");
         assert!(!p.dockerfile.contains("example.com") && !p.dockerfile.contains("en_US"), "a variable's value goes nowhere");
         let broken = web(&[NODE, ("railpack.json", "{ \"deploy\": ")], Overrides::default());
         says(&broken, "railpack.json doesn't parse, so nothing is taken from it");
-        assert_eq!(broken.start.as_deref(), Some("npm run start"));
+        assert_eq!(broken.start.as_deref(), Some("node index.js"));
     }
 
     #[test]
