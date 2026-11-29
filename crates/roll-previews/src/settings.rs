@@ -142,6 +142,13 @@ pub struct Settings {
     /// their bodies (sealed, bounded), so `POST …/replay` replays them on fresh copies of both
     /// previews' data (off by default: a body can hold what a visitor typed).
     pub replay_writes: bool,
+    /// The app's sign-in a replay sends first, once to each side's run on its copy (Speedscale's
+    /// token transforms, Signadot's SmartTests run as a test user): one request, its JSON body's
+    /// `$NAME`s from the preview's own environment, as `github.login`'s are. Its requests then
+    /// carry the session that answer made. `github.login` is browser steps, which a replay
+    /// doesn't take: it needs this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_login: Option<ReplayLogin>,
     /// The release checked at each head (PlanetScale's deploy requests, pgroll's expand/contract):
     /// `check` rehearses it on the parents as they are now at every head of a change (not only
     /// when it's queued), beside main's code on its migrated data; `required` also keeps the
@@ -363,6 +370,194 @@ impl LoginRule {
                 _ => None,
             })
             .collect()
+    }
+}
+
+/// `replay_login`: the request that signs a replay in, and where its answer holds the session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayLogin {
+    /// The service signed in to (unset: the first, as `github.login`'s page is). Only its
+    /// replayed requests carry the session: a cookie is its host's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    /// `POST` (unset), `PUT` or `PATCH`.
+    #[serde(default = "post", skip_serializing_if = "is_post")]
+    pub method: String,
+    pub path: String,
+    /// A JSON object, sent as `application/json`. A string in it may be `$NAME`, a variable of the
+    /// preview's own environment, or a `roll://ENV[/folder]/KEY` reference into roll secrets, put
+    /// in by roll at the replay and never kept. Anything else in it may be a password someone
+    /// pasted: see [`LoginBody`].
+    pub body: LoginBody,
+    /// The top-level field of a JSON answer that holds a token, sent as `Authorization: Bearer`
+    /// (unset: the answer's cookies, and its `Authorization` header when it has one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer: Option<String>,
+}
+
+fn post() -> String {
+    "POST".into()
+}
+
+fn is_post(m: &str) -> bool {
+    m == "POST"
+}
+
+/// The longest `replay_login.body`, as JSON.
+pub const MAX_REPLAY_LOGIN_BODY: usize = 4 << 10;
+
+/// How a value of `replay_login.body` that isn't a `$NAME` or a reference is answered.
+pub const MASKED: &str = "***";
+
+/// `replay_login.body`. A value in it that isn't a `$NAME` or a `roll://` reference may be a
+/// password someone pasted, so the body never leaves roll as written: it serializes with each
+/// such value as [`MASKED`] (what `GET …/settings` answers) and prints the same way, and the
+/// store keeps it sealed whole (`v1:…`, a string where the object was), opened only for a replay's
+/// sign-in. Read what's in it through [`ReplayLogin::body_with`].
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct LoginBody(serde_json::Value);
+
+/// What a value in a sign-in's body is.
+enum Leaf<'a> {
+    /// `$NAME`: a variable of the preview's own environment.
+    Var(&'a str),
+    /// `roll://ENV[/folder]/KEY`: a key in roll secrets.
+    Reference(&'a str),
+    /// Anything else: sent as it is, and never said again.
+    Literal,
+}
+
+impl LoginBody {
+    /// As the store keeps it: `sealed` is the sealer's `v1:…` of [`LoginBody::json`].
+    pub fn at_rest(sealed: String) -> LoginBody {
+        LoginBody(serde_json::Value::String(sealed))
+    }
+
+    /// The sealed text, where this is a body as the store keeps it.
+    pub fn sealed(&self) -> Option<&str> {
+        self.0.as_str().filter(|s| s.starts_with("v1:"))
+    }
+
+    /// The body as written, for the sealer: never for an answer, a log or an error.
+    pub fn json(&self) -> String {
+        self.0.to_string()
+    }
+
+    /// What [`LoginBody::json`] made, read back.
+    pub fn from_json(json: &str) -> Option<LoginBody> {
+        serde_json::from_str(json).ok().map(LoginBody)
+    }
+
+    /// Each value in it (not an object or an array) with its JSON pointer (`/user/password`),
+    /// without recursion: a body is at most [`MAX_REPLAY_LOGIN_BODY`] of them.
+    fn leaves(&self) -> Vec<(String, &serde_json::Value)> {
+        let escaped = |k: &str| k.replace('~', "~0").replace('/', "~1");
+        let (mut out, mut todo) = (Vec::new(), vec![(String::new(), &self.0)]);
+        while let Some((at, v)) = todo.pop() {
+            match v {
+                serde_json::Value::Array(a) => todo.extend(a.iter().enumerate().map(|(i, x)| (format!("{at}/{i}"), x))),
+                serde_json::Value::Object(o) => todo.extend(o.iter().map(|(k, x)| (format!("{at}/{}", escaped(k)), x))),
+                leaf => out.push((at, leaf)),
+            }
+        }
+        out
+    }
+
+    fn leaf(v: &serde_json::Value) -> Leaf<'_> {
+        match v.as_str() {
+            Some(t) if is_reference(t) => Leaf::Reference(t),
+            Some(t) => var_ref(t).map_or(Leaf::Literal, Leaf::Var),
+            None => Leaf::Literal,
+        }
+    }
+
+    /// Whether it holds a value of its own (not a `$NAME`, not a reference): what's sealed.
+    pub fn has_literal(&self) -> bool {
+        self.leaves().iter().any(|(_, v)| matches!(Self::leaf(v), Leaf::Literal))
+    }
+
+    /// Its references into roll secrets: `(JSON pointer, reference)`.
+    pub fn references(&self) -> Vec<(String, String)> {
+        let reference = |(at, v)| match Self::leaf(v) {
+            Leaf::Reference(r) => Some((at, r.to_string())),
+            _ => None,
+        };
+        self.leaves().into_iter().filter_map(reference).collect()
+    }
+
+    /// With each value of its own as [`MASKED`]; a `$NAME` and a reference say nothing by
+    /// themselves and stay. A sealed body is the sealed text.
+    fn masked(&self) -> serde_json::Value {
+        let mut shown = self.0.clone();
+        if self.sealed().is_none() {
+            for (at, v) in self.leaves() {
+                if let (Leaf::Literal, Some(slot)) = (Self::leaf(v), shown.pointer_mut(&at)) {
+                    *slot = serde_json::Value::String(MASKED.into());
+                }
+            }
+        }
+        shown
+    }
+
+    /// Why it isn't a body to keep: not a JSON object, too long, a look-alike of a reference
+    /// (` roll://…`, `ROLL://…`), or a masked value sent back as if it were one.
+    fn check(&self) -> std::result::Result<(), String> {
+        if !self.0.is_object() || self.json().len() > MAX_REPLAY_LOGIN_BODY {
+            return Err(format!("a JSON object up to {MAX_REPLAY_LOGIN_BODY} bytes"));
+        }
+        for (at, v) in self.leaves() {
+            let Some(t) = v.as_str() else { continue };
+            check_reference(t).map_err(|m| format!("{at}: {m}"))?;
+            if t == MASKED {
+                return Err(format!("{at}: {MASKED} is how a value is answered, never the value: send the body's values again, or leave replay_login out of the patch to keep it"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for LoginBody {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        self.masked().serialize(s)
+    }
+}
+
+impl std::fmt::Debug for LoginBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.masked())
+    }
+}
+
+impl ReplayLogin {
+    /// Why it isn't a sign-in to keep.
+    pub fn check(&self) -> std::result::Result<(), String> {
+        let name = |n: &str, max: usize| (1..=max).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let shape = ["POST", "PUT", "PATCH"].contains(&self.method.as_str()) && page_path_ok(&self.path) && self.service.as_deref().is_none_or(|s| name(s, 63)) && self.bearer.as_deref().is_none_or(|b| name(b, 64));
+        if !shape {
+            return Err("a path, a method of POST, PUT or PATCH, a service's name and a bearer field's name".into());
+        }
+        self.body.check().map_err(|m| format!("body: {m} (a string in it may be $NAME, a variable of the preview's, or roll://ENV/KEY)"))
+    }
+
+    /// The body with each `$NAME` string replaced by what `var` gives for it and each reference
+    /// by what `read` gives for it at its JSON pointer (`Err`: what one of them has nothing
+    /// for), and the values put in.
+    pub fn body_with(&self, var: impl Fn(&str) -> Option<String>, read: impl Fn(&str) -> Option<String>) -> std::result::Result<(Vec<u8>, Vec<String>), String> {
+        let (mut body, mut used) = (self.body.0.clone(), Vec::new());
+        for (at, v) in self.body.leaves() {
+            let value = match LoginBody::leaf(v) {
+                Leaf::Var(name) => var(name).ok_or_else(|| format!("${name} isn't a variable of the preview's"))?,
+                Leaf::Reference(_) => read(&at).ok_or_else(|| format!("the reference at {at} wasn't read"))?,
+                Leaf::Literal => continue,
+            };
+            used.push(value.clone());
+            if let Some(slot) = body.pointer_mut(&at) {
+                *slot = serde_json::Value::String(value);
+            }
+        }
+        Ok((serde_json::to_vec(&body).map_err(|e| e.to_string())?, used))
     }
 }
 
@@ -637,6 +832,7 @@ impl Default for Settings {
             release: None,
             rehearse_when_queued: false,
             replay_writes: false,
+            replay_login: None,
             release_checks: ReleaseChecksRule::Off,
             teardown: None,
             masking: BTreeMap::new(),
@@ -659,32 +855,38 @@ impl Default for GithubRule {
 /// Whether an environment name is production's.
 /// Whether an environment name looks like production's. Errs on the side of yes: `prod`,
 /// `production-eu`, `prd`, `live`, `main`, `master`.
-/// Whether a variable's value is a reference into roll secrets (`roll://ENV[/folder…]/KEY`).
+/// Whether a value is a reference into roll secrets (`roll://ENV[/folder…]/KEY`), as roll
+/// secrets itself reads one (`roll_secrets::Reference::parse`, the one parser). A look-alike
+/// (` roll://…`, `ROLL://…`) isn't one, and isn't a value to keep either: [`check_reference`]
+/// refuses it wherever a value is taken.
 pub fn is_reference(v: &str) -> bool {
-    v.starts_with("roll://")
+    matches!(roll_secrets_ref::Reference::parse(v), Ok(Some(_)))
 }
 
-/// A reference's shape: `roll://ENV[/folder…]/KEY` in the preview's own project (no `PROJECT@`:
-/// a preview reads its own project's environments). roll secrets checks the rest when it reads it.
+/// Why a value can't be kept: a reference that's malformed, one that only looks like one
+/// (` roll://…`, `ROLL://…`: never plain text), or one that names another project (a preview
+/// reads its own project's environments). Plain text and a reference are both fine; roll secrets
+/// checks the rest of a reference when it reads it.
 pub fn check_reference(v: &str) -> std::result::Result<(), String> {
-    let rest = v.strip_prefix("roll://").unwrap_or(v);
-    if rest.contains('@') {
-        return Err("a preview reads its own project's environments: roll://ENV/KEY, without PROJECT@".into());
+    match roll_secrets_ref::Reference::parse(v) {
+        Ok(Some(r)) if r.project.is_some() => Err("a preview reads its own project's environments: roll://ENV/KEY, without PROJECT@".into()),
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.0),
     }
-    let parts: Vec<&str> = rest.split('/').collect();
-    let ok = |p: &str| !p.is_empty() && p.len() <= 128 && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
-    if parts.len() < 2 || !parts.iter().all(|p| ok(p)) {
-        return Err("a reference is roll://ENV/KEY or roll://ENV/folder/KEY".into());
-    }
-    Ok(())
 }
 
-/// The references a project's rules hold: `(scope, name, reference)`, `scope` `env` or
-/// `env_for <glob>`.
+/// The scope of a sign-in's body's references among a project's (`env_refs`); their names are
+/// JSON pointers into the body.
+pub const REPLAY_LOGIN_SCOPE: &str = "replay_login";
+
+/// The references a project's rules hold: `(scope, name, reference)`, `scope` `env`,
+/// `env_for <glob>` or [`REPLAY_LOGIN_SCOPE`].
 pub fn references(s: &Settings) -> Vec<(String, String, String)> {
+    let login = s.replay_login.iter().flat_map(|l| l.body.references()).map(|(at, reference)| (REPLAY_LOGIN_SCOPE.to_string(), at, reference));
     std::iter::once(("env".to_string(), &s.env))
         .chain(s.env_for.iter().map(|(g, v)| (format!("env_for {g}"), v)))
         .flat_map(|(scope, vars)| vars.iter().filter(|(_, v)| is_reference(v)).map(move |(k, v)| (scope.clone(), k.clone(), v.clone())))
+        .chain(login)
         .collect()
 }
 
@@ -708,7 +910,11 @@ impl Settings {
         }
         let mut v = serde_json::to_value(self).expect("settings serialize");
         merge(&mut v, patch);
-        let s: Settings = serde_json::from_value(v).map_err(|e| Error::BadRequest(format!("settings: {e}")))?;
+        let mut s: Settings = serde_json::from_value(v).map_err(|e| Error::BadRequest(format!("settings: {e}")))?;
+        // A sign-in's body serializes masked: one the patch doesn't name is the one there was.
+        if patch.get("replay_login").is_none() {
+            s.replay_login = self.replay_login.clone();
+        }
         s.check()?;
         Ok(s)
     }
@@ -777,14 +983,10 @@ impl Settings {
         // preview's environment (untrusted: never a protected environment or a sensitive key).
         for (glob, vars) in std::iter::once(("env", &self.env)).chain(self.env_for.iter().map(|(g, v)| (g.as_str(), v))) {
             for (k, v) in vars {
-                if is_reference(v)
-                    && let Err(m) = check_reference(v)
-                {
+                // One that reads as a reference only once trimmed or lowercased is refused, not
+                // kept as text.
+                if let Err(m) = check_reference(v) {
                     return bad(format!("{glob}: {k}: {m}"));
-                }
-                // One that reads as a reference only once trimmed is refused, not kept as text.
-                if !is_reference(v) && v.trim_start().to_ascii_lowercase().starts_with("roll://") {
-                    return bad(format!("{glob}: {k}: a reference starts with roll:// itself (no spaces before it, lowercase)"));
                 }
             }
         }
@@ -901,6 +1103,9 @@ impl Settings {
         {
             return bad(format!("github.login: a page of the first service's and 1 to {MAX_STEPS} steps, as a state's; a type step's text may be $NAME, a variable of the preview's"));
         }
+        if let Some(Err(m)) = self.replay_login.as_ref().map(ReplayLogin::check) {
+            return bad(format!("replay_login: {m}"));
+        }
         let br = &self.github.browsers;
         if br.iter().enumerate().any(|(i, b)| !BROWSERS.contains(&b.as_str()) || br[..i].contains(b)) {
             return bad(format!("github.browsers: some of {}, each once (Chromium always takes the screenshot)", BROWSERS.join(", ")));
@@ -967,8 +1172,9 @@ fn merge(into: &mut Value, patch: &Value) {
             for (k, v) in b {
                 match a.get_mut(k) {
                     // `resources`, `env`, `env_for` and `masking` are maps: a patch replaces them
-                    // whole, so a key can be removed.
-                    Some(slot) if v.is_object() && !matches!(k.as_str(), "resources" | "env" | "env_for" | "masking" | "routes") => merge(slot, v),
+                    // whole, so a key can be removed. `replay_login` is one request: replaced
+                    // whole too, so its body never keeps a field of the one before.
+                    Some(slot) if v.is_object() && !matches!(k.as_str(), "resources" | "env" | "env_for" | "masking" | "routes" | "replay_login") => merge(slot, v),
                     _ => {
                         a.insert(k.clone(), v.clone());
                     }
@@ -1006,6 +1212,16 @@ mod tests {
         assert_eq!(p.secrets.base, "production");
         assert!(Settings::default().patched(&json!({ "nope": 1 })).is_err());
         assert!(Settings::default().patched(&json!({ "env": { "ROLL_X": "1" } })).is_err());
+        // A look-alike of a reference is refused wherever a value is taken, never kept as text.
+        for like in [" roll://x", "ROLL://x"] {
+            assert!(Settings::default().patched(&json!({ "env": { "A": like } })).is_err(), "{like}");
+            assert!(Settings::default().patched(&json!({ "replay_login": { "path": "/login", "body": { "password": like } } })).is_err(), "{like}");
+        }
+        // A sign-in's body is answered with its own values masked (a `$NAME` and a reference
+        // stay), and a patch that leaves it out keeps it as it was written.
+        let login = Settings::default().patched(&json!({ "replay_login": { "path": "/login", "body": { "user": "$QA_USER", "password": "pw", "otp": "roll://staging/OTP" } } })).unwrap();
+        assert_eq!(serde_json::to_value(&login).unwrap()["replay_login"]["body"], json!({ "user": "$QA_USER", "password": "***", "otp": "roll://staging/OTP" }));
+        assert_eq!(login.patched(&json!({ "enabled": true })).unwrap().replay_login, login.replay_login);
         // Per-branch variables: checked like `env`, and replaced whole (a removed one goes).
         assert!(Settings::default().patched(&json!({ "env_for": { "feat/*": { "ROLL_X": "1" } } })).is_err());
         let two = Settings::default().patched(&json!({ "env_for": { "feat/*": { "A": "1", "B": "2" } } })).unwrap();

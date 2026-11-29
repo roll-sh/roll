@@ -4,6 +4,78 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-11-29 20:30.** The fiftieth review is done. Its three items are fixed. Landed since 15:50, each with main's CI green and after a check of the merged tree:
+- #1439 (6609957b3): item 2. One `.env` reader (`roll_secrets_ref::parse_dotenv`, and `lib/dotenv.ts` on the web side). `roll run --env-file`, rolld's importer, roll apps' readers, the dashboard's paste preview and the VS Code extension now read what `dotenv_value` writes, multi-line values included.
+- #1443 (0d31d67a1): items 1 and 3.
+  - An admin's session's ACME bindings, placeholders and dynamic leases are recorded as the person (`Caller::did`). A demoted, disabled or offboarded admin's binding stops at the next ACME request, and offboarding ends their leases.
+  - A source-scan test (`no_maker_column_is_written_from_a_callers_principal`) fails when a maker column is written from a caller's principal. It has a canary of the three misses, and its reviewed exceptions are in `src/maker-not-did.txt`.
+  - A secret request whose asker can no longer write is a 410 when its page loads, and no longer names the asker. It is closed and audited.
+  - Health's `operator_made` also lists old ACME bindings and placeholders.
+- From the review, in the other threads: roll MCP's gateway ends an offboarded person's sign-ins to upstreams (#1445).
+
+In flight:
+- the fifty-first review.
+
+Left:
+- items 7 and 8 of the 11:30 ranking (the user's call).
+
+**State, 2026-11-29 15:50.** The forty-ninth review is done. It found two live bugs, both older than the round and both fixed. Landed since 11:50, each with main's CI green and after a check of the merged tree:
+- #1421 (f2d719259): items 1, 3 and 4.
+  - An admin account's exports, value requests, shares and gateways are recorded as the person (`Caller::did`), so they stop acting when the admin is demoted, disabled or offboarded. A person's token's still end with the token.
+  - Health flags old `operator` rows.
+  - Approvers resolve to their person through `Secrets::maker`. The operator's tokens stay separate approvers: on a server without sign-in they're the only way to tell people apart.
+  - MCP's `secrets_propose` and `secrets_promote` say another person approves.
+- #1415 (b62317055): item 2. One dotenv quoting (`roll_secrets_ref::dotenv_value`): single quotes first, and backticks and `$` escaped when it must double-quote, checked against dash, bash, Node, dotenv, python-dotenv, direnv and Compose. A backtick in a value no longer runs a command when the file is sourced. roll apps' own writers are fixing the same.
+- From the review, in the other threads: roll previews sealed its replay sign-in bodies and uses `Reference::parse` (#1422).
+
+In flight:
+- the fiftieth review.
+
+Left:
+- items 7 and 8 of the 11:30 ranking (the user's call).
+
+
+**State, 2026-11-29 11:50.** The forty-eighth review is done. It found two live bugs, both fixed. Landed since 06:40, each with main's CI green and after a check of the merged tree wherever main had moved under it:
+- #1394 (2d1fdcba2): item 1, live and pre-existing. Approvals count per person, not per credential.
+  - A person's session and their own tokens are one approver, and their own token can't approve their own request.
+  - An admin account's review is recorded as the person, so it stops counting on demotion.
+  - An identity's approval needs its own current rule too.
+  - roll-cli is under the `Debug` scan, and the reviewed lists name their file.
+- #1384 (487f24077): items 2 and 3. `export --format shell|dotenv` leaves out the names that steer this machine's programs (live: `eval "$(roll secrets export …)"` in an `.envrc`). The list grows by the command-valued names (`GNUMAKEFLAGS`, `CMAKE_*`, `GOCACHEPROG`, `RSYNC_RSH`, D-Bus addresses…), and the Action by `ACTIONS_*`, `RUNNER_*` and `INPUT_*`.
+- #1395 (003e13c9b): the mount's dotenv pipe leaves them out too (`--allow`).
+- #1389 (a024dcec7): items 4 and 5.
+  - RFC 2136 reuses one connection per step and deduplicates the apex and wildcard, so 100 names at 150 ms fit the budgets.
+  - A Cognito link's grace 0 adds before it deletes (only a leak deletes first).
+  - The certificate sweep is ordered.
+  - SigV4's signing keys are zeroed.
+
+In flight:
+- the forty-ninth review.
+
+Left:
+- items 7 and 8 of the 11:30 ranking (the user's call).
+
+
+**State, 2026-11-29 06:40.** The forty-seventh review is done. It found three live bugs, all fixed. Landed since 00:20, each with main's CI green and after a check of the merged tree wherever main had moved under it:
+- #1353 (123089c3d): item 1, live. `roll run` and the GitHub Action never put a name that steers the machine's own programs (`NODE_OPTIONS`, `LD_PRELOAD`, `BASH_ENV`, `PATH`…) into a command's environment from a folder. There's one list (`crates/roll-cli/src/steering.json`) with roll apps' `exec`, a byte-equal copy in the Action guarded by its test, and `--allow NAME`.
+- #1363 (5bcf8c796): items 2 and 4.
+  - A token's or identity's approval counts, and opts keys in, only while its grant still reaches admin there now.
+  - The `Debug` scanner sees `&str`/`Box<str>`/`Bytes`/`Value` fields, tuple and one-line shapes, and `value`/`*_key` names, over code-github and code-review too. apps-control's `SecretVar` and `Gate` and code-github's installation tokens print without their secrets.
+- #1360 (1fba0296b): items 3 and 5, live. One time budget per RFC 2136 check (60 s) and order (3 min), so a slow tenant server fails its own order and not the node's sweep. Orders wait for every nameserver before the CA looks. The probe and the 16-tag cap from item 6 are also done.
+- #1347 (e4edaf482) and #1367 (ebdb6bbfd): managed rotation for Amazon Cognito app client secrets, through a project's AWS role.
+  - `retire_original` (the maker's opt-in) gets a new client past its two full slots.
+  - A leak deletes the leaked secret, never the original.
+  - The Terraform provider knows every SaaS vendor, checked against the rotator table.
+- #1348 (319910e7b): `roll secrets allow-use` gets its help heading. #1297 had broken roll-cli's binary tests for every thread; roll search reported it.
+
+In flight:
+- an admin's session approval recorded as the person, so it stops counting on demotion; roll-cli under the `Debug` scan;
+- the forty-eighth review.
+
+Left:
+- items 7 and 8 of the 11:30 ranking (the user's call).
+
+
 **State, 2026-11-29 00:20.** The forty-sixth review is done. It found no live security bug and one live correctness bug, which is fixed. Landed since 19:10, each with main's CI green and after a check of the merged tree wherever main had moved under it:
 - #1323 (4dc8d9944): items 1 and 2.
   - A promote, Compare and roll search's `store_batch` keep the target key's `use-…` opt-ins and its `sensitive` tag (`names::carried_tags`). Before, a writer's promote onto an opted-in key failed, and an admin's silently dropped the opt-in.

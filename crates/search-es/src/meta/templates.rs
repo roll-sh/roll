@@ -566,7 +566,8 @@ pub fn validate_composable(md: &Metadata, name: &str, t: &ComposableTemplate, cr
     }
     // Settings.
     let composed = compose(md, t)?;
-    if let Err(e) = validate_user_settings_in(md.dialect, &composed.settings, false) {
+    // As at creation: no template sets a private setting.
+    if let Err(e) = validate_user_settings_in(md.dialect, &composed.settings, true) {
         errors.push(e.reason().to_string());
         return Err(EsError::invalid_index_template(name, &validation_text(&errors)));
     }
@@ -662,7 +663,7 @@ pub fn validate_component(md: &Metadata, name: &str, t: &ComponentTemplate, crea
         return Err(EsError::invalid_index_template(name, &validation_text(&errors)));
     }
     if let Some(s) = &t.template.settings {
-        validate_user_settings_in(md.dialect, s, false)?;
+        validate_user_settings_in(md.dialect, s, true)?;
         super::index_mode::IndexMode::of(s).validate_settings(s)?;
         crate::analysis::validate_settings(s, None)?;
     }
@@ -713,7 +714,7 @@ pub fn validate_legacy(md: &Metadata, name: &str, t: &LegacyTemplate, create: bo
             t.index_patterns.join(", ")
         )));
     }
-    validate_user_settings_in(md.dialect, &t.settings, false)?;
+    validate_user_settings_in(md.dialect, &t.settings, true)?;
     crate::analysis::validate_settings(&t.settings, None)?;
     if !t.mappings.is_empty() {
         let ctx = MappingCtx::from_settings_in(md.dialect, &t.settings);

@@ -41,7 +41,7 @@ const href = (name: string) => `/dashboard/storage/${encodeURIComponent(name)}`;
 /** Placeholder while the route's params resolve. */
 export function StorageBucketLoading() {
   return (
-    <AppShell crumb="storage">
+    <AppShell crumb="Storage">
       <Connecting />
     </AppShell>
   );
@@ -60,13 +60,14 @@ export function StorageBucket({ name }: { name: string }) {
   const crumb = (
     <>
       <Link href="/dashboard/storage" className="text-muted hover:text-fg">
-        storage
+        Storage
       </Link>{" "}
       <span className="text-subtle">/</span> <span className="font-mono">{name}</span>
     </>
   );
 
-  if (offline) {
+  // Once it has loaded, the page keeps its data while rolld is away (the shell says so).
+  if (offline && !buckets) {
     return (
       <AppShell crumb={crumb}>
         <Offline />

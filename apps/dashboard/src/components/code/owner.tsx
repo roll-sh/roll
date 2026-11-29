@@ -55,13 +55,14 @@ export function CodeOwner({ name }: { name: string }) {
   const crumb = (
     <>
       <Link href="/dashboard/code" className="text-muted hover:text-fg">
-        code
+        Code
       </Link>{" "}
       <span className="text-subtle">/</span> {name}
     </>
   );
 
-  if (offline)
+  // Once it has loaded, the page keeps its data while rolld is away (the shell says so).
+  if (offline && (!owner || !info))
     return (
       <CodeShell crumb={crumb}>
         <Offline />

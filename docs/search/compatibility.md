@@ -160,6 +160,73 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
   deleted as the user who stored the policy. Not run: `time_limit` (stored and returned) and
   notifications (none are sent). OpenSearch's YAML suites have no snapshot management tests
   (the index-management plugin tests it in Kotlin).
+- OpenSearch's Search Relevance Workbench (`_plugins/_search_relevance/*`, `os_srw.json`, 43
+  steps, and `os_srw_stats.json`, 24, from a fresh OpenSearch 3.9.0):
+  - **Stores.** Its six stores, each made on first use with the plugin's mapping (one shard,
+    `auto_expand_replicas: 0-1`, no pipeline); a delete makes its store too, as the plugin's
+    does. As system indices are under OpenSearch's security plugin, they change only through
+    `_plugins/_search_relevance`: any other write (documents, `_bulk`, by-query, `_reindex`
+    into one), mapping, settings or block change answers 403 `cluster_block_exception`, and a
+    store can't be cloned, split or shrunk. Its marker is a private setting: no creation,
+    `_settings`, template or restore (`index_settings`, `ignore_index_settings`, which refuse
+    roll's private settings) sets or removes one. A store restores as one only under its own
+    name, with the settings it was snapshotted with and its pipelines `_none` whatever the
+    snapshot says; restored under another name it's a plain index. No ingest or search pipeline
+    runs on a store, a template's included. A store's `…/_search` searches the store itself,
+    never an alias or data stream of its name. Deleting a store is allowed (the Workbench
+    makes it again); an index of a store's name made some other way is refused (409), never
+    read or written.
+  - **Answers.** A collection's `GET` is the store's own search response, newest first (with a
+    special empty answer before the store exists), and `GET …/{id}` its one hit. Also: 404
+    `resource_not_found_exception`, the 500 for an id before its store exists, `…/_search`, and
+    the plain-text 403 under `plugins.search_relevance.workbench_enabled: false`.
+  - **Query sets.** `PUT` manual sets (other samplings refused); `POST` `topn`, `random` and
+    `pptss` from `ubi_queries` (409 without it, checked before the sampler), read as the caller.
+    Past `plugins.search_relevance.query_set.maximum` (queries, or `querySetSize`), the plugin's
+    plain-text 403 "Query Set Limit Exceeded.".
+  - **Search configurations** with `%SearchText%`, on an index that exists (400 otherwise, as the
+    plugin answers), their `searchPipeline` applied to each search.
+  - **Judgments.** `IMPORT_JUDGMENT`, and `UBI_JUDGMENT` with `clickModel: coec` from UBI's events
+    read as the caller through a scroll (the same COEC as roll's judgments from clicks:
+    OpenSearch's ratings to the digit). An unknown click model is stored `ERROR`.
+  - **Experiments.** `POINTWISE_EVALUATION` (exactly one configuration) and `PAIRWISE_COMPARISON`
+    (exactly two), run as the user who made them, with the plugin's metrics:
+    - pointwise: relevant means the query's highest judged rating; precision over the hits
+      returned; nDCG's ideal from every judged rating;
+    - pairwise: Jaccard, RBO at 0.5 and 0.9 normalized by its depth, and the shared share.
+    Each experiment's variant and result documents are stored too, in pages as the run makes
+    them, and are all searchable before the experiment is marked done; a search of the results
+    store may see some of a running experiment's earlier (another run's refresh makes them
+    visible), and a run that fails, or whose experiment is deleted, deletes them again. A run is a cancellable task (the node keeps the
+    cluster loaded for it), taken before its `PUT` reads anything: at most 4 run at once per
+    cluster (429 past that, however the `PUT`s race). Its maker's access is checked before each
+    search; deleting the experiment cancels it and nothing more is stored. A run is bounded when
+    it starts: its query set as stored within `query_set.maximum` (the plugin's 403), at most
+    200,000 hits (queries × configurations × `size`, 400 past that), at most 10 judgment lists,
+    none named twice (400, before any is read), each at most 32 MiB of JSON, measured before it's
+    parsed (an import or a UBI build past that is refused, and nothing is stored), and what it
+    holds charged to the cluster's request breaker, the most a read can bring before each read.
+    A UBI build charges its events' text as it reads them; at most 2 run at once per cluster.
+  - **Store searches** (`…/_search`) read only the store: a body with a terms lookup, an indexed
+    shape, a stored percolated document, `more_like_this` documents or a `wrapper` is refused
+    (400), since the plugin's store search runs with the plugin's own authority.
+  - **Not copied.** The plugin's run order: it stores results and pairwise snapshots in the order
+    its runs finish, which the fixture masks. Its null-pointer 500s for missing fields: roll
+    answers 400 naming the field. Like the plugin, a search configuration's index and a UBI
+    events index are checked against the cluster's indices, not as the caller: a caller without
+    read on one learns that it exists (and whether it has UBI's fields), nothing of its
+    documents.
+  - **Stats.** The seven counters since the cluster loaded and `cluster_version`, a stat filter
+    (400 for an unknown one), `include_metadata`, `flat_stat_paths`, and the plain-text 403 under
+    `stats_enabled: false`. Only accepted work counts. The node filter is ignored, as OpenSearch
+    ignores it.
+  - **Interrupted runs.** An experiment its node stopped running stays `PROCESSING` on the
+    plugin. roll marks it `ERROR` when the cluster loads again, leaving alone a run registered on
+    the node (started as it loaded), and only as an update of the version it found: a run that
+    ended since, or an experiment deleted since, stays as it is.
+  - **Not run.** `LLM_JUDGMENT` (an ML Commons model, sending documents to a model provider),
+    `HYBRID_OPTIMIZER` (neural-search hybrid pipelines) and scheduled experiments: each answers
+    400.
 - OpenSearch search request extras (`os_search_ext.json`, 21 steps): `phase_took`,
   `cancel_after_time_interval`, the bundled plugins' `ext` sections (`rerank`, `ml_inference`,
   `ubi` with its response `query_id`; other names fail as OpenSearch fails them), the `template`

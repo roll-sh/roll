@@ -49,6 +49,31 @@ pub async fn open(args: &crate::Args, home: &Path, code: Option<Arc<code_control
     Ok(Arc::new(accounts))
 }
 
+/// roll's accounts, for roll code's chat links (docs/code/chatops.md, "Other products' cards"):
+/// the sessions (sudo mode, mail to the account), and a link made or removed as an account event
+/// in roll-access's audit log, where the person's own security log reads it too.
+pub fn chat_accounts(sessions: Arc<dyn roll_auth::Sessions>, access: Arc<roll_access::Access>) -> code_control::chatops::product::ChatAccounts {
+    use roll_accounts::audit::Audit;
+    let audit = AccessAudit(access);
+    code_control::chatops::product::ChatAccounts {
+        sessions,
+        record: Arc::new(move |e| {
+            let (method, status) = if e.action == "chat.unlink" { ("DELETE", 204) } else { ("POST", 201) };
+            audit.record(roll_accounts::audit::AccountEvent {
+                actor: e.account.clone(),
+                action: e.action.into(),
+                method: method.into(),
+                target: Some(e.account),
+                ok: true,
+                status,
+                ip: e.ip,
+                user_agent: None,
+                detail: serde_json::json!({ "link": e.link, "install": e.install, "platform": e.platform, "team": e.team, "chat_user": e.chat_user }),
+            });
+        }),
+    }
+}
+
 /// People's accounts in roll-access's audit log (its page, filters and SIEM sinks): what
 /// roll-accounts says happened (docs/accounts.md, "Audit"), and each request's client address
 /// read as the gate reads it (its trusted proxies).

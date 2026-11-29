@@ -51,7 +51,7 @@ export function useRepo(fullName: string) {
 /** Placeholder while the route's params resolve. */
 export function CodeLoading() {
   return (
-    <CodeShell crumb="code">
+    <CodeShell crumb="Code">
       <Connecting />
     </CodeShell>
   );
@@ -73,7 +73,8 @@ export function RepoGate({
   ready: boolean;
   children: () => ReactNode;
 }) {
-  if (offline) {
+  // Once it has loaded, the page keeps its data while rolld is away (the shell says so).
+  if (offline && !ready) {
     return (
       <CodeShell crumb={crumb}>
         <Offline />
@@ -110,7 +111,7 @@ export function repoCrumb(fullName: string, rest?: ReactNode) {
   return (
     <>
       <Link href="/dashboard/code" className="text-muted hover:text-fg">
-        code
+        Code
       </Link>{" "}
       <span className="text-subtle">/</span> <OwnerCrumb owner={owner} />
       {rest ? (

@@ -65,9 +65,7 @@ impl Apps {
     pub async fn put_board(self: &Arc<Self>, project: &str, body: Value) -> Result<Value> {
         self.project_name(project)?;
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| k.as_str() != "panels") {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["panels"])?;
         let panels: Vec<Panel> = match o.get("panels") {
             None | Some(Value::Null) => Vec::new(),
             Some(v) => serde_json::from_value(v.clone()).map_err(|e| Error::BadRequest(format!("panels: {e}")))?,

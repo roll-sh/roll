@@ -74,7 +74,7 @@ export function NosqlDatabases() {
 
   return (
     <AppShell
-      crumb="nosql"
+      crumb="NoSQL"
       actions={
         <button onClick={() => setCreating((c) => !c)} disabled={offline || !info} className={primary}>
           <Plus className="size-3.5" /> New database
@@ -112,7 +112,7 @@ export function NosqlDatabases() {
         />
       )}
 
-      {offline ? (
+      {offline && dbs === null ? (
         <Offline />
       ) : dbs === null || info === null ? (
         <Connecting shape="list" />

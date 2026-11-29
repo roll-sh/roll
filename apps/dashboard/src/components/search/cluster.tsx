@@ -52,7 +52,7 @@ type Tab = (typeof TABS)[number];
 /** Placeholder while the route's params resolve. */
 export function SearchClusterLoading() {
   return (
-    <AppShell crumb="search">
+    <AppShell crumb="Search">
       <Connecting shape="detail" />
     </AppShell>
   );
@@ -94,13 +94,14 @@ export function SearchClusterPage({ id }: { id: string }) {
   const crumb = (
     <>
       <Link href="/dashboard/search" className="text-muted hover:text-fg">
-        search
+        Search
       </Link>{" "}
       <span className="text-subtle">/</span> {cluster?.name ?? id}
     </>
   );
 
-  if (offline) {
+  // Once it has loaded, the page keeps its data while rolld is away (the shell says so).
+  if (offline && !cluster) {
     return (
       <AppShell crumb={crumb}>
         <Offline />

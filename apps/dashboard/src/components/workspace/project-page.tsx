@@ -52,6 +52,11 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   // `?settings=services` (a service's Settings links here) opens the project's settings there.
   const asked = useLocation({ select: (l) => (l.search as { settings?: string }).settings });
   const [settings, setSettings] = useState(asked === "services");
+  // `?add=service` (a tab with nothing to show yet links here) opens the Add menu.
+  const askedAdd = useLocation({ select: (l) => (l.search as { add?: string }).add === "service" });
+  useEffect(() => {
+    if (askedAdd) setAdding(true);
+  }, [askedAdd]);
   /** Where a new service's card goes while its sheet is open. */
   const [newService, setNewService] = useState<{ x: number; y: number } | null>(null);
   const live = useProjectServices(project.id, ws.kinds.has("service"));
@@ -349,7 +354,10 @@ function AddMenu({
   onAttach: (v: ResourceView) => void;
 }) {
   return (
+    // Closed, it stays mounted to fade out, but out of the Tab order and the screen reader's view.
     <div
+      aria-hidden={!open}
+      inert={!open}
       className={`absolute top-2 right-2 z-30 w-[310px] origin-top-right overflow-hidden rounded-xl border border-line-2 bg-popover shadow-pop inset-shadow-highlight transition-[opacity,transform] duration-150 ease-out-soft motion-reduce:transition-none ${
         open ? "scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"
       }`}

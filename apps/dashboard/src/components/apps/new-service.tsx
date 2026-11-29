@@ -602,7 +602,7 @@ export function NewServiceSheet({
               aria-invalid={parsed.errors.length > 0}
               className={`${field} h-auto resize-y py-1.5 font-mono ${parsed.errors.length ? "border-danger/60" : ""}`}
             />
-            {parsed.errors.length > 0 && <p className="mt-1 text-[11px] text-danger">Line {parsed.errors.join(", ")} isn't KEY=value.</p>}
+            {parsed.errors.length > 0 && <p className="mt-1 text-[11px] text-danger">Line {parsed.errors.join(", ")} isn't KEY=value, or opens a quote that never closes.</p>}
             {unset.length > 0 && (
               <div className="mt-2 flex flex-wrap items-center gap-2 text-[11.5px] text-muted">
                 <span className="min-w-0 flex-1">
@@ -667,9 +667,7 @@ function PlanView({ state }: { state: { plan?: Plan; error?: string } | null }) 
     return (
       <>
         <Label>Build plan</Label>
-        <p className="text-[11.5px] text-subtle">
-          <span className="shimmer">Reading the tree…</span>
-        </p>
+        <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Reading the tree…" /></div>
       </>
     );
   return <PlanDetails plan={state.plan} />;

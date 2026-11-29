@@ -88,7 +88,7 @@ impl Accounts {
                 "{} ({}) can't give their second factor and asks you to reset it:\n\n{}\n\nCheck it's them some other way first (a call, in person): their email code alone got them this far. Then approve or deny it at {}/dashboard/account#recovery.\n",
                 req.handle, req.email, req.reason, self.config.web_url
             );
-            self.send_later(Mail { to, subject: format!("{} asks for a second-factor reset", req.handle), text }, "reset request");
+            self.send_later(Mail { html: None, to, subject: format!("{} asks for a second-factor reset", req.handle), text }, "reset request");
         }
         Ok(req)
     }
@@ -134,7 +134,7 @@ impl Accounts {
         } else {
             "An admin declined to reset your roll account's second factor. Ask them what they need to check it's you.\n".to_string()
         };
-        self.send_later(Mail { to: req.email.clone(), subject: format!("Your second-factor reset was {state}"), text }, "reset decided");
+        self.send_later(Mail { html: None, to: req.email.clone(), subject: format!("Your second-factor reset was {state}"), text }, "reset decided");
         self.reset_request(id)
     }
 }

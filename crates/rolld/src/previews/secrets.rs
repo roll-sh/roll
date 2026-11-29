@@ -60,16 +60,28 @@ impl roll_previews::ports::Reveal for SecretsReveal {
         }
     }
 
-    fn still(&self, project: &str, (kind, r#ref): (roll_workspace::Kind, &str), untrusted: bool, reference: &str, maker: &str) -> Result<(), String> {
-        // Named for this preview's project: its repo may be on other projects' canvases too.
-        let named = reference.strip_prefix("roll://").map(|rest| format!("roll://{project}@{rest}")).ok_or("not a roll:// reference")?;
-        let mut resource = roll_secrets::ResourceRef::new(kind, r#ref);
-        if untrusted {
-            resource = resource.untrusted();
-        }
-        let maker: roll_secrets::Maker = serde_json::from_value(serde_json::Value::String(maker.into())).map_err(|e| e.to_string())?;
+    fn still(&self, project: &str, resource: (roll_workspace::Kind, &str), untrusted: bool, reference: &str, maker: &str) -> Result<(), String> {
+        let (resource, named, maker) = as_maker(project, resource, untrusted, reference, maker)?;
         self.0.digest_as(&resource, &named, &maker).map(|_| ()).map_err(|e| e.to_string())
     }
+
+    fn read(&self, project: &str, resource: (roll_workspace::Kind, &str), untrusted: bool, reference: &str, maker: &str) -> Result<String, String> {
+        let (resource, named, maker) = as_maker(project, resource, untrusted, reference, maker)?;
+        self.0.resolve_as(&resource, &named, &maker).map(|v| v.value.expose().to_string()).map_err(|e| e.to_string())
+    }
+}
+
+/// What roll secrets reads a preview's reference with, as its writer: the resource the preview
+/// stands as, the reference named for the preview's project (its repo may be on other projects'
+/// canvases too), and the writer as roll secrets' maker.
+fn as_maker(project: &str, (kind, r#ref): (roll_workspace::Kind, &str), untrusted: bool, reference: &str, maker: &str) -> Result<(roll_secrets::ResourceRef, String, roll_secrets::Maker), String> {
+    let named = reference.strip_prefix("roll://").map(|rest| format!("roll://{project}@{rest}")).ok_or("not a roll:// reference")?;
+    let mut resource = roll_secrets::ResourceRef::new(kind, r#ref);
+    if untrusted {
+        resource = resource.untrusted();
+    }
+    let maker: roll_secrets::Maker = serde_json::from_value(serde_json::Value::String(maker.into())).map_err(|e| e.to_string())?;
+    Ok((resource, named, maker))
 }
 
 

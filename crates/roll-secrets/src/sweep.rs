@@ -173,7 +173,7 @@ impl Secrets {
         if !caller.allows(Action::Delete, &at) {
             caller.need(Action::Reveal, &at)?;
             let by: Option<String> = self.db.read(|c| c.query_row("SELECT issued_by FROM leases WHERE id = ?", [id], |r| r.get(0)))?;
-            if by.as_deref() != Some(caller.principal.as_str()) {
+            if by.as_deref() != Some(caller.did()) {
                 return Err(Error::Forbidden(format!("{id} wasn't issued to you: renewing another's lease needs delete on {env}")));
             }
         }
@@ -212,7 +212,7 @@ impl Secrets {
         if !caller.allows(Action::Delete, &at) {
             caller.need(Action::Reveal, &at)?;
             let by: Option<String> = self.db.read(|c| c.query_row("SELECT issued_by FROM leases WHERE id = ?", [id], |r| r.get(0)))?;
-            if by.as_deref() != Some(caller.principal.as_str()) {
+            if by.as_deref() != Some(caller.did()) {
                 return Err(Error::Forbidden(format!("{id} wasn't issued to you: ending another's lease needs delete on {env}")));
             }
         }
@@ -446,10 +446,13 @@ impl Secrets {
                 let cred = self.links.credential(&link).unwrap_or("default").to_string();
                 let old = state.as_ref().and_then(|s| s.get("credential")).and_then(Json::as_str).map(String::from);
                 // A leak's rotation is asked with no grace: a vendor that ends the old credential
-                // itself (Paddle's self-rotating keys) ends it at once.
+                // itself (Paddle's self-rotating keys) ends it at once. And it's marked a leak's: a
+                // vendor with no free slot (Cognito's) may delete the leaked one first, which a
+                // configured grace of 0 alone never allows.
                 let mut asked = link.clone();
                 if leak {
                     asked.options.insert("grace_minutes".into(), serde_json::json!(0));
+                    asked.options.insert(crate::links::LEAK.into(), serde_json::json!(true));
                 }
                 let supersedes = provider.supersedes(&link);
                 // Asked before issuing too: a self-rotating vendor's issue already ends the old key.

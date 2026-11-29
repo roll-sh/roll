@@ -8,7 +8,7 @@
 //!   (incremental), minus ignored files; the mode (`auto` scores the change's risk); the
 //!   repository context from the codebase index for `deep` and `max`; the change's preview
 //!   results at its head, when it has some (`preview.rs`; results that come after roll reviewed
-//!   that head get it reviewed once more).
+//!   that head are read by a small job of their own, `preview_read`, not by a second review).
 //! - **With whose key:** the owner's own provider when they set one (bring your own key), else
 //!   the operator's hosted provider. Spending caps apply before a hosted review starts.
 //! - **Result:** a roll review (verdict, body, inline threads with suggestions) with an `ai`
