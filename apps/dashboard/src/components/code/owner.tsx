@@ -61,7 +61,8 @@ export function CodeOwner({ name }: { name: string }) {
     </>
   );
 
-  if (offline)
+  // Once it has loaded, the page keeps its data while rolld is away (the shell says so).
+  if (offline && (!owner || !info))
     return (
       <CodeShell crumb={crumb}>
         <Offline />

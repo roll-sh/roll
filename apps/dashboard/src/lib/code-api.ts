@@ -8,6 +8,7 @@
 
 import { getToken, requestSignIn, withSession } from "./code-token";
 import { startEarly, viaEarly } from "./prefetch";
+import { reaching } from "./reach";
 import { ROLL_API } from "./roll-api";
 import { streamSse } from "./sse";
 
@@ -1361,7 +1362,7 @@ export function createCodeApi(
     await before?.();
     const headers: Record<string, string> = auth();
     if (body !== undefined) headers["content-type"] = "application/json";
-    return fetch(
+    return reaching(fetch(
       `${base}${path}`,
       withSession({
         method,
@@ -1369,7 +1370,7 @@ export function createCodeApi(
         body: body === undefined ? undefined : JSON.stringify(body),
         cache: "no-store",
       }),
-    );
+    ));
   };
 
   // `quiet`: a GET started ahead of the page (`prefetch`), which must never ask for sign-in itself.

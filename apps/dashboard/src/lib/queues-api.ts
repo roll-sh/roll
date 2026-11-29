@@ -2,6 +2,7 @@
 
 import { withSession } from "./code-token";
 import { startEarly, viaEarly } from "./prefetch";
+import { reaching } from "./reach";
 import { apiHeaders, onApiStatus, ROLL_API } from "./roll-api";
 
 export { ROLL_API, formatBytes, formatUsd } from "./roll-api";
@@ -337,7 +338,7 @@ export function prefetchQueues(...paths: string[]) {
 async function send<T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(
+    res = await reaching(fetch(
       `${ROLL_API}${path}`,
       withSession({
         method,
@@ -345,7 +346,7 @@ async function send<T>(method: string, path: string, body?: unknown, quiet = fal
         body: body === undefined ? undefined : JSON.stringify(body),
         cache: "no-store",
       }),
-    );
+    ));
   } catch {
     throw new OfflineError(`Can't reach rolld at ${ROLL_API}`);
   }
