@@ -2035,8 +2035,10 @@ impl Ddl<'_, '_> {
         let mut batch = crate::storage::batch::RowBatch::default();
         // (A scan with column blocks, storage format 5: each such row's tuple length from its
         // block (`ColDir::tuple_len`), and a row sized so made of the indexed columns alone, the
-        // others whole; `lens` by the batch's rows.)
-        let fast = scan.has_cols() && toast_frozen.is_none() && need.is_some();
+        // others whole; `lens` by the batch's rows. With a TOAST table to freeze, only where
+        // every row is sized: a row sized below the threshold is never read whole for it.)
+        let sizing_all = modelled.is_none() && kept_live.is_none() && estimated.is_none();
+        let fast = scan.has_cols() && need.is_some() && (toast_frozen.is_none() || sizing_all);
         let (mut lz, mut lens) = (crate::storage::batch::LazyRows::default(), Vec::<Option<usize>>::new());
         loop {
             if batch.pos() >= batch.len() {
