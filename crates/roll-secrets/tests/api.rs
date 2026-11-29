@@ -9466,7 +9466,7 @@ impl FakeDns {
             let mut resp = Message::response(msg.metadata.id, msg.metadata.op_code);
             resp.add_queries(msg.queries.clone());
             resp.metadata.authoritative = true;
-            let behind = lag.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok();
+            let behind = lag.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok();
             if let Some(q) = msg.queries.first().filter(|_| !behind) {
                 let n = q.name().to_string().trim_end_matches('.').to_ascii_lowercase();
                 for v in self.txt.lock().unwrap().get(&n).into_iter().flatten() {
