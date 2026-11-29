@@ -1,4 +1,4 @@
-//! Running reviewer jobs: reviews and `@roll` replies.
+//! Running reviewer jobs: reviews, `@roll` replies and late reads of a preview's results.
 
 use super::store::{Job, UsageRow};
 use super::{Chosen, human_author, month_of};
@@ -115,6 +115,7 @@ impl Code {
     async fn run_job(&self, j: Job, by: &str) {
         let res = match j.kind.as_str() {
             "review" => self.run_review_job(&j).await,
+            super::preview::PREVIEW_READ => self.run_preview_read_job(&j).await,
             _ => self.run_command_job(&j).await.map(|_| ("done", None)),
         };
         match res {
@@ -136,11 +137,11 @@ impl Code {
                 if !self.db.finish_ai_job_as(&j.id, by, "failed", Some(&msg), None).unwrap_or(false) {
                     return;
                 }
-                if j.kind != "review" {
-                    self.command_gave_up(&j, &msg);
-                }
-                if j.kind == "review" {
-                    self.review_gave_up(&j, &msg).await;
+                match j.kind.as_str() {
+                    "review" => self.review_gave_up(&j, &msg).await,
+                    // Advice nobody waits for: the job's error says why, and the next report asks again.
+                    super::preview::PREVIEW_READ => {}
+                    _ => self.command_gave_up(&j, &msg),
                 }
             }
         }
@@ -196,12 +197,6 @@ impl Code {
         if last.is_some_and(|v| v.head == head_id) && !j.full && forced.is_none() {
             return self.skip(&c);
         }
-        // Asked for the preview's results, which a review of this head read meanwhile.
-        if j.requested_by.as_deref() == Some(super::preview::PREVIEW_TRIGGER)
-            && last.is_some_and(|v| v.head == head_id && v.ai.as_ref().is_some_and(|a| a.get("preview").is_some_and(|p| !p.is_null())))
-        {
-            return self.skip(&c);
-        }
         let mb = self.merge_base(&r, &head)?;
         let Some(mb) = mb else { return self.skip(&c) };
         let all = self.store.compare(&r.id, &mb, &head)?;
@@ -237,11 +232,7 @@ impl Code {
                 skipped.push(Skipped { path, reason: "binary".into() });
                 continue;
             }
-            let status = match d.status {
-                FileStatus::Added => "added",
-                FileStatus::Modified => "modified",
-                FileStatus::Deleted => "deleted",
-            };
+            let status = status_str(d.status);
             let content = if d.status == FileStatus::Deleted {
                 None
             } else {
@@ -414,15 +405,7 @@ impl Code {
                 tracing::debug!(change = %c.id, why, "nothing to review");
                 return self.skip(&c);
             }
-            Err(engine::EngineError::Provider(e)) => {
-                return Err(match e {
-                    // The provider refused the request itself (a bad key, a bad request): asking
-                    // again won't help. Rate limits and overload were already retried.
-                    code_review::ProviderError::Rejected { status, .. } if (400..500).contains(&status) && status != 408 && status != 429 => Error::Unprocessable(e.to_string()),
-                    code_review::ProviderError::Config(_) => Error::Unprocessable(e.to_string()),
-                    _ => Error::Internal(anyhow::anyhow!(e.to_string())),
-                });
-            }
+            Err(engine::EngineError::Provider(e)) => return Err(provider_error(e)),
         };
 
         // The review: findings already streamed are threads already.
@@ -533,7 +516,7 @@ impl Code {
         if result.preview.is_none()
             && let Err(e) = self.preview_read_owed(&c.id).await
         {
-            tracing::warn!(change = %c.id, error = %e, "scheduling roll's review of the preview's results");
+            tracing::warn!(change = %c.id, error = %e, "scheduling roll's read of the preview's results");
         }
         Ok(("done", Some(review.id)))
     }
@@ -816,6 +799,24 @@ impl Code {
         };
         self.meter(&metered, reservation.as_mut())?;
         Ok(())
+    }
+}
+
+/// A provider's failure as a job's: one the provider refused outright (a bad key, a bad request)
+/// isn't asked again; rate limits and overload were already retried, and the job retries too.
+pub(super) fn provider_error(e: code_review::ProviderError) -> Error {
+    match e {
+        code_review::ProviderError::Rejected { status, .. } if (400..500).contains(&status) && status != 408 && status != 429 => Error::Unprocessable(e.to_string()),
+        code_review::ProviderError::Config(_) => Error::Unprocessable(e.to_string()),
+        _ => Error::Internal(anyhow::anyhow!(e.to_string())),
+    }
+}
+
+pub(super) fn status_str(s: FileStatus) -> &'static str {
+    match s {
+        FileStatus::Added => "added",
+        FileStatus::Modified => "modified",
+        FileStatus::Deleted => "deleted",
     }
 }
 
