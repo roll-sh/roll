@@ -1,6 +1,6 @@
 //! Another platform's file as roll.toml text (Render's Heroku migration, Railway's and Koyeb's
 //! imports): Render's `render.yaml` (Blueprint), Fly's `fly.toml`, Railway's `railway.json` or
-//! `railway.toml`, and Heroku's `app.json` with its `Procfile`. What maps onto roll.toml does
+//! `railway.toml`, and Heroku's `app.json` with its `Procfile`, or a `Procfile` alone. What maps onto roll.toml does
 //! (services, their kind, start and pre-deploy commands, ports, health paths, instances, memory,
 //! variables, Postgres and Redis as roll's own databases linked from what uses them); the rest is
 //! a note saying what wasn't carried over. Reads text only, as [`crate::project::compose_to_toml`].
@@ -348,16 +348,14 @@ pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String,
             out.notes.push(format!("{plan}: an add-on roll doesn't have; set its variables yourself"));
         }
     }
-    let mut procs: Vec<(String, String)> = procfile
-        .unwrap_or("")
-        .lines()
-        .filter_map(|l| l.split_once(':'))
-        .map(|(k, c)| (k.trim().to_string(), c.trim().to_string()))
-        .filter(|(k, c)| !k.is_empty() && !c.is_empty() && !k.starts_with('#'))
-        .collect();
+    let mut procs = crate::procfile_lines(procfile.unwrap_or(""));
     let release = procs.iter().position(|(k, _)| k == "release").map(|i| procs.remove(i).1);
     if procs.is_empty() {
         procs.push(("web".into(), String::new()));
+    }
+    // Heroku's release phase runs once per app: roll runs it before its web service's deploys.
+    if let Some(r) = release.as_ref().filter(|_| !procs.iter().any(|(k, _)| k == "web")) {
+        out.notes.push(format!("release ({r}) isn't carried over: the Procfile has no web process to run it before; set run.pre_deploy on the service that should"));
     }
     let base = v["name"].as_str().map(name_of).filter(|n| !n.is_empty());
     let single = procs.len() == 1;
@@ -410,6 +408,16 @@ pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String,
     out.finish()
 }
 
+/// A `Procfile` with no `app.json` beside it (Heroku's, and what Nixpacks, Railpack and Render
+/// read): a service per process, named by its process, `release` the web one's pre-deploy, as
+/// [`heroku_to_toml`] reads the one beside an `app.json`.
+pub fn procfile_to_toml(procfile: &str) -> Result<(String, Vec<String>), ProjectError> {
+    if crate::procfile_lines(procfile).is_empty() {
+        return Err(err("the Procfile names no process (its lines are `name: command`)"));
+    }
+    heroku_to_toml("{}", Some(procfile))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,5 +444,14 @@ mod tests {
         let f = crate::project::parse_project(&t).unwrap();
         assert_eq!((f.apps["blog-web"].links.clone(), f.apps["blog-worker"].start.as_deref()), (vec!["db".to_string()], Some("bundle exec sidekiq")), "{t}");
         assert!(t.contains("pre_deploy = \"rails db:migrate\"") && t.contains("ask = ") && notes.iter().any(|n| n.contains("papertrail")), "{t} {notes:?}");
+        // A Procfile alone: a service per process, named by it, the release phase the web one's.
+        let (t, notes) = procfile_to_toml("# a comment\nweb: gunicorn app:app\nworker: celery -A app worker\nclock: python clock.py\nrelease: python manage.py migrate\n").unwrap();
+        let f = crate::project::parse_project(&t).unwrap();
+        assert_eq!(f.apps.keys().map(String::as_str).collect::<Vec<_>>(), ["clock", "web", "worker"], "{t}");
+        assert_eq!((f.apps["web"].kind.as_deref(), f.apps["web"].start.as_deref(), f.apps["clock"].kind.as_deref(), f.apps["clock"].start.as_deref()), (Some("web"), Some("gunicorn app:app"), Some("worker"), Some("python clock.py")), "{t}");
+        assert!(t.matches("pre_deploy = \"python manage.py migrate\"").count() == 1 && notes.is_empty(), "{t} {notes:?}");
+        let (t, notes) = procfile_to_toml("worker: node jobs.js\nrelease: node migrate.js\n").unwrap();
+        assert!(!t.contains("pre_deploy") && notes.iter().any(|n| n.contains("release (node migrate.js) isn't carried over")), "{t} {notes:?}");
+        assert!(procfile_to_toml("# nothing yet\n").is_err());
     }
 }

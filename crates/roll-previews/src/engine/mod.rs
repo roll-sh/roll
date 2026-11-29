@@ -293,6 +293,9 @@ pub struct Engine {
     passing: tokio::sync::Mutex<()>,
     /// When old masked bases were last looked for (every [`BASES_SWEPT_EVERY`]).
     bases_swept: parking_lot::Mutex<Option<std::time::Instant>>,
+    /// When every unresolved note's work item was last read (every
+    /// [`requests::FIXED_NOTES_SWEPT_EVERY`]).
+    fixed_notes_swept: parking_lot::Mutex<Option<std::time::Instant>>,
 }
 
 /// The variables a branch of `kind` is reached by (the first of a kind takes the plain names).
@@ -368,6 +371,7 @@ impl Engine {
             deploying_since: Mutex::new(HashMap::new()),
             passing: tokio::sync::Mutex::new(()),
             bases_swept: parking_lot::Mutex::new(None),
+            fixed_notes_swept: parking_lot::Mutex::new(None),
             drains: std::sync::OnceLock::new(),
             issuer: std::sync::OnceLock::new(),
             oidc_issued: Mutex::new(HashMap::new()),
@@ -519,9 +523,7 @@ impl Engine {
         self.tend_leases().await;
         self.tend_drains().await;
         self.tend_tells().await;
-        if (self.leader)() {
-            self.tend_fixed_notes().await;
-        }
+        self.tend_fixed_notes().await;
         self.tend_routes();
         self.note_refused_egress().await;
         // Services those converges deployed at a new head, woken so their first visit is warm (a

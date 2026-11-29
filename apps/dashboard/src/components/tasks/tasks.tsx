@@ -134,7 +134,8 @@ function TasksConsole() {
           </p>
         )}
 
-        {conn === "offline" ? (
+        {/* Once it has loaded, the page keeps its data while rolld is away (the shell says so). */}
+        {conn === "offline" && !health ? (
           <Offline />
         ) : conn === "unauthorized" ? (
           <Unauthorized />

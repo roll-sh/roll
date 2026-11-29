@@ -35,6 +35,8 @@ pub struct FakeCode {
     pub works: Mutex<Vec<MadeWork>>,
     /// Work items closed by the team, by number: what closed.
     pub closed: Mutex<HashMap<u64, String>>,
+    /// The work items roll code's events named since the engine last asked.
+    pub changed: Mutex<roll_previews::ports::WorkChanged>,
     /// Comments roll itself said on changes: (change, body).
     pub said: Mutex<Vec<(String, String)>>,
     /// The `health` path every service says it has.
@@ -110,6 +112,9 @@ impl Source for FakeCode {
     }
     async fn work_closed(&self, _change: &str, number: u64) -> anyhow::Result<Option<String>> {
         Ok(self.closed.lock().get(&number).cloned())
+    }
+    fn work_changed(&self) -> roll_previews::ports::WorkChanged {
+        std::mem::take(&mut *self.changed.lock())
     }
     async fn say(&self, change: &str, body: &str) -> anyhow::Result<()> {
         self.said.lock().push((change.into(), body.into()));
@@ -383,6 +388,8 @@ pub struct FakeApps {
     pub views: Mutex<Vec<(String, String, Vars)>>,
     /// The webhook URLs each service was last deployed with: (path, token SHA-256).
     pub hooks: Mutex<HashMap<(String, String), Vars>>,
+    /// The bypass secret's SHA-256 each service was last deployed with (roll apps' own copy).
+    pub bypass: Mutex<HashMap<(String, String), Option<String>>>,
     /// Each preview's request log (newest first), and JSON answers by `<preview> <path>`.
     pub request_log: Mutex<HashMap<String, Vec<roll_previews::RequestLine>>>,
     pub json: Mutex<HashMap<String, String>>,
@@ -500,6 +507,7 @@ impl Apps for FakeApps {
         // What the backend was sent, whatever it answers.
         self.vars.lock().insert((t.preview.clone(), t.service.clone()), t.vars.clone());
         self.hooks.lock().insert((t.preview.clone(), t.service.clone()), t.webhooks.clone());
+        self.bypass.lock().insert((t.preview.clone(), t.service.clone()), t.bypass_sha256.clone());
         if self.still.load(Ordering::SeqCst) > 0 {
             self.still.fetch_sub(1, Ordering::SeqCst);
             return Err(roll_previews::ports::StillDeploying("building".into()).into());

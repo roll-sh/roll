@@ -41,7 +41,9 @@ pub struct Decided(pub String);
 
 /// Set by roll-access's evaluator on roll's own work for a grant (`roll_auth::ActAs`, which has no
 /// token to forward): a forward carries it signed, as [`Forwarded::acting`], so the owner acts for
-/// the same grant (and looks it up again, as it is now).
+/// the same grant (and looks it up again, as it is now). A person roll acts for
+/// (`roll_auth::ActAsPerson`: a press in chat) is carried the same way, as `person:usr_…`, set by
+/// whoever makes the request; a grant's id never starts so.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Acting(pub String);
 

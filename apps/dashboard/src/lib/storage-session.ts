@@ -14,6 +14,7 @@
 
 import { operatorHeaders, requestSignIn, withSession } from "./code-token";
 import { forgetEarly, startEarly, viaEarly } from "./prefetch";
+import { reaching } from "./reach";
 import { ROLL_API } from "./roll-api";
 
 // --- Errors ------------------------------------------------------------------------------------
@@ -259,7 +260,7 @@ async function send<T>(method: string, path: string, body?: unknown, opts: { ano
   const sentSession = Boolean(getSession()) && "authorization" in auth;
   const headers: Record<string, string> = { ...auth };
   if (body !== undefined) headers["content-type"] = "application/json";
-  const res = await fetch(
+  const res = await reaching(fetch(
     `${ROLL_API}${path}`,
     withSession({
       method,
@@ -267,7 +268,7 @@ async function send<T>(method: string, path: string, body?: unknown, opts: { ano
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: "no-store",
     }),
-  );
+  ));
   const text = await res.text();
   let data: { error?: string; code?: string } | null = null;
   try {

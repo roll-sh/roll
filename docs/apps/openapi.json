@@ -355,6 +355,45 @@
         "x-roll-action": "write"
       }
     },
+    "/v1/apps/projects/{project}/chat": {
+      "post": {
+        "description": "Answers 201 `NotifyTarget` (`kind: \"chat\"`, `host` the platform and workspace): the project's events as cards in that channel, with buttons on `deploy.ready` (Approve where the environment asks for approvals, else Put live), `rollout.waiting` (Next step, Put it all live, Roll back) and `crash_loop` (Roll back); a press calls that route as the person who pressed, through the gate (README, \"Answering from Slack or Discord\"). 400 for an install that doesn't exist or that the caller doesn't administer (said the same way), or where chat isn't set up; 403 for a token (a person's call: signed in, or the operator); 409 past 20 targets. Edited, tested, listed and removed as any target.",
+        "operationId": "postProjectsProjectChat",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "`{ install: string /* one of roll code's chat installs: chi_… */, channel: string /* its id there */, events?, environments?, services?, previews?, escalate? }` (the rest as a target's)"
+        },
+        "responses": {
+          "201": {
+            "description": "201 `NotifyTarget` (`kind: \"chat\"`, `host` the platform and workspace): the project's events as cards in that channel, with buttons on `deploy.ready` (Approve where the environment asks for approvals, else Put live), `rollout.waiting` (Next step, Put it all live, Roll back) and `crash_loop` (Roll back); a press calls that route as the person who pressed, through the gate (README, \"Answering from Slack or Discord\"). 400 for an install that doesn't exist or that the caller doesn't administer (said the same way), or where chat isn't set up; 403 for a token (a person's call: signed in, or the operator); 409 past 20 targets. Edited, tested, listed and removed as any target"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Chat project",
+        "tags": [
+          "projects"
+        ],
+        "x-roll-action": "admin"
+      }
+    },
     "/v1/apps/projects/{project}/drains": {
       "get": {
         "description": "Answers `LogDrain[]` (the URL never returned, only its host).",
@@ -1521,6 +1560,35 @@
         "x-roll-action": "write"
       }
     },
+    "/v1/apps/projects/{project}/transfers": {
+      "get": {
+        "description": "Answers `Transfer[]` offered to the project and from it, newest first.",
+        "operationId": "getProjectsProjectTransfers",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`Transfer[]` offered to the project and from it, newest first"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List transfers",
+        "tags": [
+          "projects"
+        ],
+        "x-roll-action": "read"
+      }
+    },
     "/v1/apps/projects/{project}/usage": {
       "get": {
         "description": "Answers `ProjectUsage`: a month's use (`YYYY-MM`, this one by default; 400 for a month to come) by service and environment at roll's prices, each service's previews as one row (`previews: true`), deleted services as one (`deleted: true`), most costly first; this month's projected to its end at the pace so far.",
@@ -2402,7 +2470,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/deploys/{dep}/approve": {
       "post": {
-        "description": "Answers 200 `{deployment, approved_by, needed, live, waiting?}`: a person's approval (signed in or the operator; a token's is 403) of a deployment waiting at `ready` where the environment asks for `approvals`, never its own author's (403); the one that makes the count puts it live (`live`: the new deployment), unless a freeze still stops it (`waiting` says why); 409 when the environment asks for none or it isn't waiting.",
+        "description": "Answers 200 `{deployment, approved_by, needed, live, waiting?}`: a person's approval (signed in or the operator; a token's is 403) of a deployment waiting at `ready` where the environment asks for `approvals`, never its own author's (403); the one that makes the count puts it live (`live`: the new deployment), unless a freeze still stops it (`waiting` says why); 409 when the environment asks for none, it isn't waiting, or a newer deployment went live after it.",
         "operationId": "postServicesIdEnvironmentsEnvDeploysDepApprove",
         "parameters": [
           {
@@ -2432,7 +2500,7 @@
         ],
         "responses": {
           "200": {
-            "description": "200 `{deployment, approved_by, needed, live, waiting?}`: a person's approval (signed in or the operator; a token's is 403) of a deployment waiting at `ready` where the environment asks for `approvals`, never its own author's (403); the one that makes the count puts it live (`live`: the new deployment), unless a freeze still stops it (`waiting` says why); 409 when the environment asks for none or it isn't waiting"
+            "description": "200 `{deployment, approved_by, needed, live, waiting?}`: a person's approval (signed in or the operator; a token's is 403) of a deployment waiting at `ready` where the environment asks for `approvals`, never its own author's (403); the one that makes the count puts it live (`live`: the new deployment), unless a freeze still stops it (`waiting` says why); 409 when the environment asks for none, it isn't waiting, or a newer deployment went live after it"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -2886,7 +2954,7 @@
               }
             }
           },
-          "description": "`{ keep_variables? }` (default false: the variables come back as they were when it was live); `X-Roll-Override: 1` puts a never-live `ready` build live during a freeze, audited; or `{ no_traffic: true, variables: {NAME: value} }`: a view of `dep` at its own URL with some of the environment's variables given values of its own (1–50 of its names, each ≤ 64 KiB; `variables` without `no_traffic`, or `no_traffic` without `variables`, is a 400): sealed, never listed, never put live (no `deploy.ready`), not counted toward what's kept, pruned a day after its URL was last visited"
+          "description": "`{ keep_variables? }` (default false: the variables come back as they were when it was live); a build waiting at `ready` goes live only while it's still what's next (409 once a newer deployment went live after it, or while it's live or on its way there already); `X-Roll-Override: 1` puts a never-live `ready` build live during a freeze, or an older one back over a newer, audited; or `{ no_traffic: true, variables: {NAME: value} }`: a view of `dep` at its own URL with some of the environment's variables given values of its own (1–50 of its names, each ≤ 64 KiB; `variables` without `no_traffic`, or `no_traffic` without `variables`, is a 400): sealed, never listed, never put live (no `deploy.ready`), not counted toward what's kept, pruned a day after its URL was last visited"
         },
         "responses": {
           "202": {
@@ -2905,7 +2973,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/deploys/{dep}/rollout": {
       "post": {
-        "description": "Answers 202 `{deployment}`; 409 when it isn't waiting.",
+        "description": "Answers 202 `{deployment}`; 409 when it isn't waiting, and with `share` when it's held at another step by now.",
         "operationId": "postServicesIdEnvironmentsEnvDeploysDepRollout",
         "parameters": [
           {
@@ -2941,11 +3009,11 @@
               }
             }
           },
-          "description": "`{action: \"advance\" | \"all\" | \"abort\"}`"
+          "description": "`{action: \"advance\" | \"all\" | \"abort\", share?: number /* the step the caller saw it held at */ }`"
         },
         "responses": {
           "202": {
-            "description": "202 `{deployment}`; 409 when it isn't waiting"
+            "description": "202 `{deployment}`; 409 when it isn't waiting, and with `share` when it's held at another step by now"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -4570,7 +4638,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/rollback": {
       "post": {
-        "description": "Answers 202 `Deployment`: back to the deployment live before what runs, walking back through rollbacks (after B → A the next goes before A, never forward to B); 409 when there's none.",
+        "description": "Answers 202 `Deployment`: back to the deployment live before what runs, walking back through rollbacks (after B → A the next goes before A, never forward to B); 409 when there's none, and with `from` when that deployment isn't what's live any more or a rollback is on its way (so asking twice walks back once: a crash loop's card in chat sends it).",
         "operationId": "postServicesIdEnvironmentsEnvRollback",
         "parameters": [
           {
@@ -4598,11 +4666,11 @@
               }
             }
           },
-          "description": "`{ keep_variables? }`"
+          "description": "`{ keep_variables?, from?: string /* the deployment the caller saw live */ }`"
         },
         "responses": {
           "202": {
-            "description": "202 `Deployment`: back to the deployment live before what runs, walking back through rollbacks (after B → A the next goes before A, never forward to B); 409 when there's none"
+            "description": "202 `Deployment`: back to the deployment live before what runs, walking back through rollbacks (after B → A the next goes before A, never forward to B); 409 when there's none, and with `from` when that deployment isn't what's live any more or a rollback is on its way (so asking twice walks back once: a crash loop's card in chat sends it)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -6728,6 +6796,132 @@
           "services"
         ],
         "x-roll-action": "deploy"
+      }
+    },
+    "/v1/apps/services/{id}/transfer": {
+      "post": {
+        "description": "Answers 201 `Transfer { id, service, service_name, from_project, to_project, by, created_at, expires_at, state: \"pending\", decided_by, decided_at, offered? }`, pending for 7 days; 409 for a project of the same owner (move it), one already pending, or naming what holds it on its own side (routes to or from its project's services, a private network, running sandboxes, open preview environments, tokens that name it by its id). Nothing of the target project is checked or said here (README, \"Moving to another owner\").",
+        "operationId": "postServicesIdTransfer",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "`{ project }` (a project of another owner)"
+        },
+        "responses": {
+          "201": {
+            "description": "201 `Transfer { id, service, service_name, from_project, to_project, by, created_at, expires_at, state: \"pending\", decided_by, decided_at, offered? }`, pending for 7 days; 409 for a project of the same owner (move it), one already pending, or naming what holds it on its own side (routes to or from its project's services, a private network, running sandboxes, open preview environments, tokens that name it by its id). Nothing of the target project is checked or said here (README, \"Moving to another owner\")"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Transfer service",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "admin"
+      }
+    },
+    "/v1/apps/services/{id}/transfers": {
+      "get": {
+        "description": "Answers `Transfer[]`, newest first; `state` `pending`, `accepted`, `cancelled` or `expired` (pending past `expires_at`); a pending one's `offered: { source, environments: string[] }` is the service's source and environments.",
+        "operationId": "getServicesIdTransfers",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`Transfer[]`, newest first; `state` `pending`, `accepted`, `cancelled` or `expired` (pending past `expires_at`); a pending one's `offered: { source, environments: string[] }` is the service's source and environments"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List transfers",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "read"
+      }
+    },
+    "/v1/apps/transfers/{tid}/accept": {
+      "post": {
+        "description": "Answers `{ id, project, transfer, dropped: string[], left_out: string[], domains: string[], paused: string[], source }`: the service is the target project's (on the service's owner node), stopped. `paused` is its environments, each paused until its new owner resumes it; `dropped` counts its links either way and names what was its own (logins, deploy hooks, followed tags, a Git URL's followed branch, bypass tokens, visitors' ways in, heartbeats, its instances' address tokens, a roll code repo source), `left_out` its `roll://` variables and a count of the old project's secrets, `domains` its custom domains, pending again until their new tokens' TXT records are in DNS, `source` what it deploys from now (a Git URL's environments follow no branch until given one). Nothing of the old owner's is named. Its open streams (log follows, `…/changes`, shells, tunnels) end, and a rollback restores no variables from before it. 409 when it isn't pending (accepted, cancelled, expired), the service moved or was deleted since, or something holds it (what holds it in the target project named; what holds it on its old owner's side, and tokens that name it by id, counted); 403 for a scoped token or session without admin on apps in the target project; an accept that failed after its write answers 5xx and is finished by accepting again, which answers this (409 once it's finished); until then resuming one of its environments is a 503.",
+        "operationId": "postTransfersTidAccept",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{ id, project, transfer, dropped: string[], left_out: string[], domains: string[], paused: string[], source }`: the service is the target project's (on the service's owner node), stopped. `paused` is its environments, each paused until its new owner resumes it; `dropped` counts its links either way and names what was its own (logins, deploy hooks, followed tags, a Git URL's followed branch, bypass tokens, visitors' ways in, heartbeats, its instances' address tokens, a roll code repo source), `left_out` its `roll://` variables and a count of the old project's secrets, `domains` its custom domains, pending again until their new tokens' TXT records are in DNS, `source` what it deploys from now (a Git URL's environments follow no branch until given one). Nothing of the old owner's is named. Its open streams (log follows, `…/changes`, shells, tunnels) end, and a rollback restores no variables from before it. 409 when it isn't pending (accepted, cancelled, expired), the service moved or was deleted since, or something holds it (what holds it in the target project named; what holds it on its old owner's side, and tokens that name it by id, counted); 403 for a scoped token or session without admin on apps in the target project; an accept that failed after its write answers 5xx and is finished by accepting again, which answers this (409 once it's finished); until then resuming one of its environments is a 503"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Accept transfer",
+        "tags": [
+          "transfers"
+        ],
+        "x-roll-action": "admin on the target project"
+      }
+    },
+    "/v1/apps/transfers/{tid}/cancel": {
+      "post": {
+        "description": "Answers `Transfer` cancelled; 409 when it isn't pending.",
+        "operationId": "postTransfersTidCancel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`Transfer` cancelled; 409 when it isn't pending"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cancel transfer",
+        "tags": [
+          "transfers"
+        ],
+        "x-roll-action": "admin on the service or on either project"
       }
     }
   },

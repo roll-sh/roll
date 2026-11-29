@@ -10,6 +10,11 @@
 //! because term statistics are.
 
 pub mod agg_scripts;
+mod target;
+
+pub use target::Target;
+use target::loopback_targets;
+pub use target::check_loopbacks;
 pub mod aggregate_metric;
 pub mod aggs;
 pub mod computed_sort;
@@ -103,28 +108,6 @@ pub struct SearchRequest {
     pub partial_aggs: bool,
 }
 
-/// One shard to search.
-#[derive(Clone)]
-pub struct Target {
-    pub idx: Arc<IndexMeta>,
-    pub engine: Arc<IndexEngine>,
-    pub shard: Arc<ShardEngine>,
-    /// Its alias filter and the reader's document level security.
-    pub filter: query::DocFilter,
-    pub boost: f32,
-    /// A point-in-time searcher (scrolls, PITs); `None` = the shard's current one.
-    pub searcher: Option<Searcher>,
-    /// The document and field level security of the reader (its documents are in
-    /// `filter` already).
-    pub security: Option<crate::xpack::security::dls::ReadSecurity>,
-    /// The loopback remote a cross-cluster search reads this shard through (`None`: a local
-    /// shard). Display only: `idx` keeps the real index, which security and queries on
-    /// `_index` read, as the remote's own shard would. Set only by [`loopback_targets`], after
-    /// the loopback's expressions are authorized: a shard read through a loopback is never one
-    /// its reader wasn't checked for ([`Target::remote`] reads it).
-    cluster: Option<Arc<str>>,
-}
-
 impl SearchRequest {
     /// The browser key policy the request runs under ([`crate::xpack::security::browser`]).
     pub fn browser(&self) -> Option<crate::xpack::security::browser::Policy> {
@@ -138,19 +121,6 @@ fn denies_scripts(security: Option<&crate::xpack::security::dls::ReadSecurity>) 
 }
 
 impl Target {
-    /// The loopback remote the shard is read through ([`Target::cluster`]).
-    pub fn remote(&self) -> Option<Arc<str>> {
-        self.cluster.clone()
-    }
-
-    /// The index as responses name it: `alias:index` for a loopback remote's shard.
-    pub fn shown(&self) -> String {
-        match &self.cluster {
-            Some(alias) => format!("{alias}:{}", self.idx.name),
-            None => self.idx.name.clone(),
-        }
-    }
-
     /// Whose reads the target's queries make ([`query::Reader`]).
     pub fn reader(&self) -> query::Reader {
         query::Reader::of(self.security.clone())
@@ -614,7 +584,7 @@ pub fn shard_targets(cluster: &Cluster, st: &ClusterState, req: &SearchRequest) 
         }
         let boost = boosts.iter().find(|(names, _)| names.iter().any(|n| *n == idx.name)).map(|(_, b)| *b).unwrap_or(1.0);
         for i in ids {
-            out.push(Target { idx: idx.clone(), engine: engine.clone(), shard: engine.shard(i).clone(), filter: filter.clone(), boost, searcher: None, security: req.security.clone(), cluster: None });
+            out.push(Target::local(idx.clone(), engine.clone(), engine.shard(i).clone(), filter.clone(), boost, None, req.security.clone()));
         }
     }
     Ok(out)
@@ -2022,7 +1992,7 @@ fn request_cache_key(req: &SearchRequest, t: &Target) -> String {
     // (`MappingLookup.cacheKey()`): an update to either busts the entries.
     let fls = t.security.as_ref().and_then(|s| s.fields(crate::xpack::security::dls::READ, &t.idx.name));
     // A loopback's shard names its hits `alias:index` (`top_hits`): keyed apart from the local one.
-    let mut k = format!("{:?}|{:?}|{:?}|{}|{}.{}|{:?}", req.source, t.filter, fls, req.typed_keys, t.idx.mapping_version, t.idx.settings_version, t.cluster);
+    let mut k = format!("{:?}|{:?}|{:?}|{}|{}.{}|{:?}", req.source, t.filter, fls, req.typed_keys, t.idx.mapping_version, t.idx.settings_version, t.alias());
     if reads_other_documents(req, t) {
         // What it read lives in other indices: key on every refresh anywhere.
         k.push_str(&format!("|{}", crate::engine::refresh_epoch()));
@@ -2392,7 +2362,7 @@ impl Collector for ByRef<'_> {
 fn shard_request_indices(targets: &[Target]) -> Vec<usize> {
     // `ShardId.compareTo` (shard number, index name, index uuid), then the cluster alias with
     // the local cluster first (`SearchShardIterator`).
-    let key = |t: &Target| (t.shard.id, t.idx.name.clone(), t.idx.uuid.clone(), t.cluster.as_deref().unwrap_or("").to_string());
+    let key = |t: &Target| (t.shard.id, t.idx.name.clone(), t.idx.uuid.clone(), t.alias().unwrap_or("").to_string());
     let mut order: Vec<usize> = (0..targets.len()).collect();
     order.sort_by_cached_key(|&i| key(&targets[i]));
     let mut out = vec![0; targets.len()];
@@ -4470,7 +4440,7 @@ pub fn run(ctx: &Ctx, mut req: SearchRequest) -> EsResult<SearchOutcome> {
         Some(_) => {
             let mut v: Vec<(Option<String>, usize)> = Vec::new();
             for t in &targets {
-                let c = t.cluster.as_deref().map(str::to_string);
+                let c = t.alias().map(str::to_string);
                 match v.iter_mut().find(|(k, _)| *k == c) {
                     Some(e) => e.1 += 1,
                     None => v.push((c, 1)),
@@ -4513,27 +4483,6 @@ fn ccs_targets(ctx: &Ctx, st: &ClusterState, req: &SearchRequest, plan: &crate::
     }
     for (alias, exprs) in &plan.remote {
         out.extend(loopback_targets(ctx, st, req, alias, exprs)?);
-    }
-    Ok(out)
-}
-
-/// Loopback remote `alias`'s shards for expressions `exprs`: authorized first, as the request's
-/// own action, on the state they are resolved with
-/// ([`crate::xpack::security::authorize_loopback`]). The only place a target gets its
-/// [`Target::cluster`].
-fn loopback_targets(ctx: &Ctx, st: &ClusterState, req: &SearchRequest, alias: &str, exprs: &[String]) -> EsResult<Vec<Target>> {
-    // `_search/template` and `_rank_eval` are authorized as their own actions (as the request's
-    // own check authorizes their local indices); every other search as a search.
-    let action = match ctx.api.name() {
-        api @ ("search_template" | "rank_eval") => crate::xpack::security::privileges::action_of(api).1,
-        _ => "indices:data/read/search".to_string(),
-    };
-    let mut r = req.clone();
-    r.indices = crate::xpack::security::authorize_loopback(ctx, st, alias, &action, exprs.to_vec(), &req.opts)?;
-    let alias: Arc<str> = Arc::from(alias);
-    let mut out = shard_targets(ctx.cluster, st, &r)?;
-    for t in &mut out {
-        t.cluster = Some(alias.clone());
     }
     Ok(out)
 }
@@ -4801,7 +4750,7 @@ pub fn explain(ctx: &Ctx) -> EsResult<Reply> {
         },
     };
     let fls = security.as_ref().and_then(|s| s.fields(restricted_as, &idx.name));
-    let t = Target { idx: idx.clone(), engine: engine.clone(), shard: shard.clone(), filter, boost: 1.0, searcher: Some(searcher.clone()), security, cluster: None };
+    let t = Target::local(idx.clone(), engine.clone(), shard.clone(), filter, 1.0, Some(searcher.clone()), security);
     // The reader's fields only: those its field level security hides are unmapped.
     let table = t.table();
     let qctx = QueryCtx::new(ctx.cluster, &st, &idx, &table, &searcher, ctx.now_ms, t.reader());

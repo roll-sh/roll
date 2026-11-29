@@ -1085,7 +1085,8 @@ previews are listed once those products are on.
 | `workspace_remove_group_role` | Take a group's role on a project away. | `DELETE /v1/workspace/projects/{id}/groups/{group}` |
 | `postgres_list_projects` | Postgres projects with their branches and endpoints. | `GET /v1/projects` |
 | `postgres_get_project` | A Postgres project with its branches and endpoints (connection strings need reveal). | `GET /v1/projects/{project}` |
-| `postgres_create_project` | A new serverless Postgres database (a project with a main branch and endpoint). | `POST /v1/projects` |
+| `postgres_quote` | What a Postgres project would cost a month before making it: its compute range and suspend timeout, and its storage, at this roll's prices (compute only while it runs; an idle project pays its storage). | `POST /v1/projects/quote` |
+| `postgres_create_project` | A new serverless Postgres database (a project with a main branch and endpoint); `postgres_quote` says what it costs first. | `POST /v1/projects` |
 | `postgres_delete_project` | Delete a project with all its branches and data. Irreversible. | `DELETE /v1/projects/{project}` |
 | `postgres_create_branch` | A copy-on-write branch of a project, from its parent now or at a point in time. | `POST /v1/projects/{project}/branches` |
 | `postgres_delete_branch` | Delete a branch and its compute. | `DELETE /v1/projects/{project}/branches/{branch}` |
@@ -1552,6 +1553,9 @@ previews are listed once those products are on.
 | `apps_explain_deploy` | Why a failed deploy failed, from the repo owner's model (kept; `again` asks anew). | `POST /v1/apps/services/{service}/environments/{env}/deploys/{deploy}/explain` |
 | `apps_deploy_sbom` | A deploy's image as a CycloneDX SBOM (every package and version). | `GET /v1/apps/services/{id}/environments/{env}/deploys/{dep}/sbom` |
 | `apps_move_service` | Move a service to another project of the same owner (refused while it's tied to the old one). | `POST /v1/apps/services/{id}/move` |
+| `apps_offer_transfer` | Offer a service to another owner's project, for its admin to accept in roll within 7 days (accepting has no tool: a person's call). | `POST /v1/apps/services/{id}/transfer` |
+| `apps_list_transfers` | A project's service transfers, offered to it and from it. | `GET /v1/apps/projects/{project}/transfers` |
+| `apps_cancel_transfer` | Cancel a pending transfer, or decline one offered to you. | `POST /v1/apps/transfers/{tid}/cancel` |
 | `apps_deploy_provenance` | A deploy's image's signed SLSA provenance (a DSSE envelope), as roll built it. | `GET /v1/apps/services/{id}/environments/{env}/deploys/{dep}/provenance` |
 | `apps_status_page` | A project's public status page: title, URL, what it shows. | `GET /v1/apps/projects/{project}/status-page` |
 | `apps_remove_status_page` | Take a project's public status page down (making or changing one is a person's: admin, no tool). | `DELETE /v1/apps/projects/{project}/status-page` |
@@ -1651,27 +1655,38 @@ From a 2026-11-24 gap review (every tool run as an agent would against a fresh r
 
 From a 2026-11-26 comparison (the spec's anniversary post, Claude's connector docs, Atlassian's, Stripe's and GitHub's changelogs; no core SEP went final since 2026-11-15):
 
-1. **Review every sibling PR's catalogue rows and tools as it opens (standing).** The gate decides
-   what a token may do from those rows, and a product's own tests can't see a gap in them: the
-   2026-11-28 pass found roll apps' link rotate (#1296) redeploying production on `admin` alone,
-   fixed before it merged with `needs_too` (deploy unless a non-production environment). Check
-   routes that deploy production without an environment in the path, credentials in answers
-   (`reveals`), tenant-chosen URLs (`roll_net::PublicOnly` or search-es's `egress`), and that
-   `no-tool.txt` reasons are true. The same pass checked the conformance baseline (fixtures,
-   logging and subscriptions only), a fresh `--report` sweep (1,280 calls, no failures, no
-   credential shown to a reader), and the first `tools/list` (0.5 s on a fresh debug rolld).
-   - **Decided 2026-11-28: `/v1/code/mcp` takes bearer tokens only; a session cookie is
-     ignored** (docs/code/mcp.md, "Connect"). A person signed in to roll reaches roll code's tools
-     through `/v1/mcp?toolsets=code`, where their session decides through roll's gate (its CSRF
-     check on writes included), as on every roll route, so sessions have one way in. Reversible:
-     forwarding the cookie is a change in `code-control/src/mcp.rs`'s call path.
-2. **#1111 reads the forwarded approval (after roll search #1111 lands; #1210 landed the bit).** From roll search's
-   re-check of #1111: its `IndexScope` gives an approved `ask`'s indices when the owner's outcome is
-   `ask`, but on a fleet the owner skips asking for a request another node decided, Allow or an
-   approved ask alike. The forwarder's signed decision (`roll_cluster::Decided`) now ends in
-   `:asked` when it passed on an approval (an older owner in a rolling restart decides again and
-   fails closed); #1111's `approved_ask` becomes `outcome == Ask && (!decided_before ||
-   approved_before)` after both are on main.
+From a 2026-11-29 comparison (Cloudflare's MCP Server Portals, Docker's MCP Gateway, GitHub's and
+Stripe's servers, the 2026-07-28 authorization spec): every per-server feature roll's server
+lacked is built or decided (dynamic toolsets: no, see below; audit streaming: audit sinks; RFC
+9207 `iss` and CIMD: done). The gap is one level up: roll is one MCP server among the several an
+agent connects to, and the others get none of roll's tokens, approvals, lockdown or audit.
+
+**Maintenance (not ranked):** every sibling PR's catalogue rows and tools are reviewed as they
+open (`~/.local/share/roll-mcp/review-open.py`, which also flags a PR deleting far more than it
+adds across many files: search's #1374 on 2026-11-29). The gate decides what a token may do from
+those rows and a product's own tests can't see a gap in them (roll apps' #1296 redeployed
+production on `admin` alone, fixed before it merged). Decided 2026-11-28: `/v1/code/mcp` takes
+bearer tokens only, a session cookie ignored (docs/code/mcp.md, "Connect"); people reach roll
+code's tools through `/v1/mcp?toolsets=code`, where their session decides through roll's gate.
+
+1. **roll as an MCP gateway: the other MCP servers an agent uses, behind roll's tokens (in
+   progress).** As Cloudflare's MCP Server Portals and Docker's MCP Gateway do, and nothing else
+   with approvals and lockdown does: the operator registers an upstream MCP server (Streamable
+   HTTP; GitHub's, Linear's, Sentry's, an internal one), its credential a `roll://` reference to
+   roll secrets (bound with its maker, never shown, never in an argument), and `/v1/mcp` lists
+   its tools beside roll's own (`<upstream>__<tool>`). Each call is one route through roll's gate
+   (`POST /v1/mcp/upstreams/{id}/tools/{tool}/call`, as every tool is), so a token's rules,
+   `ask` approvals, step-up, rate limits and the audit log hold for it; a new product `mcp`
+   whose resources are upstreams. A tool's action comes from its annotations as the operator
+   last reviewed them (read-only → `read`, destructive → `delete`, else `write`): definitions
+   are pinned at review, and one that changes or appears later stays unlisted until the operator
+   reviews it again (an upstream can't rug-pull a tool into a read-only token). Upstream answers
+   are outside text (lockdown withholds them); the URL goes through `roll_net::PublicOnly` with no
+   redirects and bounded reads. Phase 1: operator-registered upstreams with a shared credential;
+   phase 2: each person's own OAuth to an upstream (their GitHub, their Linear).
+2. **#1111's forwarded approval: done in #1111 itself** (its head carries `approved_ask =
+   outcome == Ask && (!decided_before || approved_before)`, reviewed on the PR); this line drops
+   when it lands.
 3. **Watched:** SEP-1913 (`sensitiveHint`, `privateHint` and `maliciousActivityHint` annotations, close to lockdown's marks) and the files extension (Claude says uploads are "rolling out soon").
 
 4. **Paging is the products'.** No list route takes a cursor (approvals take `limit` only). History
@@ -1688,7 +1703,7 @@ From a 2026-11-26 comparison (the spec's anniversary post, Claude's connector do
    and withheld in lockdown (#917, #940, #944). `previews_try`'s steps name #955's `choose`. roll
    secrets' leak rotation rules (#909): `respond_to_leaked_secret` says when a report rotates by
    itself. roll secrets' requests cursor (#927): mapped in #933.
-6. **More quotes before creating something billable** (Supabase's form, PlanetScale's `confirm`): apps' is `apps_quote` (roll apps #835 on this thread's suggestion; `ship_a_service` and `ship_from_chat` ask it first, #840). Next: Postgres projects and search clusters, as their threads add a quote route.
+6. **More quotes before creating something billable** (Supabase's form, PlanetScale's `confirm`): apps' is `apps_quote` (roll apps #835 on this thread's suggestion; `ship_a_service` and `ship_from_chat` ask it first, #840). Postgres projects: `postgres_quote` (`POST /v1/projects/quote`, this PR, Supabase's `get_cost`). Next: search clusters, as its thread adds a quote route.
 7. **MCP Events: more feeds.** All three delivery modes are on main (poll #692, webhook #703,
    push #710) with `apps.event`, `access.approval` (#708), `previews.event` (#719), `code.landed`
    (#739), `secrets.event` (#751) and `workspace.event` (#817: member, group-role and invite changes

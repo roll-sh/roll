@@ -1715,21 +1715,31 @@ impl Store {
         self.events_tick.send_modify(|n| *n = n.wrapping_add(1));
     }
 
-    /// The events after `after`, as [`Store::events`], waiting up to `wait` for one when there's
-    /// none yet: woken at once by a write on this node, and reading again every
-    /// [`EVENTS_RECHECK`] for another node's (a fleet shares one database). Empty after `wait`.
-    pub async fn wait_events(self: &std::sync::Arc<Self>, after: i64, limit: usize, wait: std::time::Duration) -> Result<Vec<crate::Event>> {
+    /// The events after `after` of the projects the caller `sees`, as [`Store::events`], waiting
+    /// up to `wait` for one when there's none yet, and where to ask from again (the newest seq
+    /// read, past the events the caller doesn't see): woken by a write on this node, and reading
+    /// again every [`EVENTS_RECHECK`] for another node's (a fleet shares one database). Another
+    /// project's event never ends the wait: its followers aren't told when others' previews
+    /// change, and don't ask again at once on a busy node. Empty after `wait`.
+    pub async fn wait_events(self: &std::sync::Arc<Self>, after: i64, limit: usize, wait: std::time::Duration, sees: impl Fn(&str) -> bool) -> Result<(Vec<crate::Event>, i64)> {
         let deadline = tokio::time::Instant::now() + wait;
         let mut woken = self.events_tick.subscribe();
+        let mut next = after;
         loop {
             woken.borrow_and_update();
             let me = self.clone();
-            let got = tokio::task::spawn_blocking(move || me.events(after, limit)).await.map_err(|e| Error::Internal(e.to_string()))??;
+            let got = tokio::task::spawn_blocking(move || me.events(next, limit)).await.map_err(|e| Error::Internal(e.to_string()))??;
+            let full = got.len() >= limit;
+            next = got.last().map_or(next, |x| x.seq);
+            let seen: Vec<crate::Event> = got.into_iter().filter(|x| sees(&x.project)).collect();
             let now = tokio::time::Instant::now();
-            if !got.is_empty() || now >= deadline {
-                return Ok(got);
+            if !seen.is_empty() || now >= deadline {
+                return Ok((seen, next));
             }
-            let _ = tokio::time::timeout((deadline - now).min(EVENTS_RECHECK), woken.changed()).await;
+            // A full page of others' events: there may be more to read already.
+            if !full {
+                let _ = tokio::time::timeout((deadline - now).min(EVENTS_RECHECK), woken.changed()).await;
+            }
         }
     }
 
@@ -2937,17 +2947,25 @@ impl Store {
     }
 
     /// The notes made work items that nobody has resolved, on a change's preview: (preview,
-    /// note, change, the item's number).
-    pub fn open_note_work(&self) -> Result<Vec<(String, String, String, u64)>> {
-        let rows: Vec<(String, String, String, i64)> = self.db.read(|c| {
-            c.query(
-                "SELECT w.preview_id, w.review_id, p.change_id, w.number FROM note_work w JOIN previews p ON p.id = w.preview_id \
-                 WHERE w.number > 0 AND p.change_id IS NOT NULL \
-                 AND NOT EXISTS (SELECT 1 FROM resolved_notes r WHERE r.preview_id = w.preview_id AND r.review_id = w.review_id) ORDER BY w.at",
-                params![],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-        })?;
+    /// note, change, the item's number). `numbers`: only those of items with these numbers.
+    pub fn open_note_work(&self, numbers: Option<&[u64]>) -> Result<Vec<(String, String, String, u64)>> {
+        const OPEN: &str = "SELECT w.preview_id, w.review_id, p.change_id, w.number FROM note_work w JOIN previews p ON p.id = w.preview_id \
+             WHERE w.number > 0 AND p.change_id IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM resolved_notes r WHERE r.preview_id = w.preview_id AND r.review_id = w.review_id)";
+        let read = |only: &str, args: Vec<i64>| -> Result<Vec<(String, String, String, i64)>> {
+            Ok(self.db.read(|c| c.query(&format!("{OPEN}{only} ORDER BY w.at"), &args, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))?)
+        };
+        let rows = match numbers {
+            None => read("", Vec::new())?,
+            Some(numbers) => {
+                let mut rows = Vec::new();
+                for chunk in numbers.chunks(200) {
+                    let marks = vec!["?"; chunk.len()].join(", ");
+                    rows.extend(read(&format!(" AND w.number IN ({marks})"), chunk.iter().map(|n| *n as i64).collect())?);
+                }
+                rows
+            }
+        };
         Ok(rows.into_iter().map(|(p, n, c, num)| (p, n, c, num as u64)).collect())
     }
 
@@ -4597,7 +4615,7 @@ pub const GONE_KEPT: usize = 30;
 const EVENTS_KEEP_MS: i64 = 7 * 24 * 3_600_000;
 /// How often a waiting follower reads the events again for another node's (its own node's wake
 /// it at once).
-const EVENTS_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
+const EVENTS_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
 /// The longest a follower waits for an event (`wait`).
 pub const EVENTS_WAIT_MAX_S: u64 = 25;
 

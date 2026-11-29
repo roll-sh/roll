@@ -567,7 +567,9 @@ async fn decide_session(access: Arc<Access>, req: Request, next: Next) -> Respon
         return next.run(req).await;
     }
     let (a, u, ses) = (access.clone(), person.user.clone(), person.session.clone());
-    let grant = match blocking(move || a.session_grant(&u, Some(&ses))).await {
+    // A person roll acts for (`roll_auth::ActAsPerson`) has no session: named for them, as a
+    // token's is.
+    let grant = match blocking(move || a.session_grant(&u, Some(ses.as_str()).filter(|s| !s.is_empty()))).await {
         Ok(g) => g,
         Err(e) => return e.into_response(),
     };

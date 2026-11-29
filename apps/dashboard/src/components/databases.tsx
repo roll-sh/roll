@@ -158,7 +158,7 @@ export function Databases() {
         />
       )}
 
-      {offline ? (
+      {offline && projects === null ? (
         <Offline />
       ) : projects === null ? (
         <Connecting shape="list" />

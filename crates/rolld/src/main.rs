@@ -591,6 +591,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         // visit only, and roll apps lets them in.
         a.apps.set_visitor_sign_in(std::sync::Arc::new(apps::AccountsSignIn(accounts.clone())));
         accounts.set_visit_gate(std::sync::Arc::new(apps::AppsVisitGate(a.apps.clone())));
+        // Its waiting deploys and rollouts as cards in Slack or Discord, through roll code's chat
+        // ops; a press there acts as the person who pressed.
+        if let Some(c) = &code {
+            apps::chat(&a.apps, &c.code, &accounts);
+        }
     }
     // roll previews' team access asks the same accounts, and the workspace for who owns what.
     if let Some((_, engine)) = &preview_hosts {
@@ -631,6 +636,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     )?;
     // People's accounts in the audit log (sign-ins, invites, SSO and SCIM changes).
     accounts.set_audit(std::sync::Arc::new(accounts::AccessAudit(access.clone())));
+    // A chat identity linked to an account (roll code's chat ops) takes a session that proved who
+    // it is lately, mails the account, and is in the same audit log.
+    if let Some(c) = &code {
+        c.code.set_chat_accounts(accounts::chat_accounts(sessions.clone(), access.clone()));
+    }
     // SSO connections' SCIM tokens found leaked (`rlp_`) stop working, like tokens.
     {
         let accounts = accounts.clone();
@@ -809,6 +819,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         access.on_leaked("rlk_", move |secret, _why| apps.revoke_leaked_hook(secret));
         let apps = a.apps.clone();
         access.on_leaked("rlr_", move |secret, _why| apps.revoke_leaked_address(secret));
+        // The tokens that name a service by its id hold its transfer to another owner.
+        a.apps.set_service_grants(std::sync::Arc::new(apps::AccessGrants(access.clone())));
     }
     // …and project invites' (`rlv_`).
     {
@@ -844,6 +856,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         c.code.relay_through(gated.clone());
         // Searches across repos keep a scoped grant's repos before cutting a page.
         c.code.set_grant_reach(std::sync::Arc::new(access::CodeReach(access.clone())));
+    }
+    // A press on one of roll apps' cards in chat is a request through the gate as that person.
+    if let Some(a) = &apps {
+        a.apps.set_gated(gated.clone());
     }
     // MCP Events' webhooks: each due subscription's feed read through the gate as its grant.
     roll_mcp::events::spawn_deliveries(gated.clone(), access.clone(), mcp_config.products.clone());
