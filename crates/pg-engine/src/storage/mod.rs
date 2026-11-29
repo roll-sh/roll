@@ -496,6 +496,16 @@ pub fn set_reclaim(dead_percent: u32, idle: std::time::Duration) {
     RECLAIM_IDLE_SECS.store(idle.as_secs(), Ordering::Relaxed);
 }
 
+/// How long the background thread waits before it writes frozen memtables (`set_flush_delay`).
+static FLUSH_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Hold every store's background flush back by `delay` (`roll-engine --flush-delay-ms`, for
+/// tools/bench/lsm-states.sh: reads measured over frozen memtables that wait for their flush).
+/// A CHECKPOINT and a close write them at once, as ever.
+pub fn set_flush_delay(delay: std::time::Duration) {
+    FLUSH_DELAY_MS.store(delay.as_millis() as u64, Ordering::Relaxed);
+}
+
 impl Default for Reclaim {
     fn default() -> Self {
         let idle = match RECLAIM_IDLE_SECS.load(Ordering::Relaxed) {
@@ -2536,6 +2546,23 @@ impl Store {
         Ok(())
     }
 
+    /// Wait out `set_flush_delay`'s time (none by default); false: the store was closed
+    /// meanwhile (its close wrote the memtables).
+    fn flush_delayed(&self) -> bool {
+        let ms = FLUSH_DELAY_MS.load(Ordering::Relaxed);
+        if ms == 0 {
+            return true;
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < until {
+            if self.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        true
+    }
+
     fn schedule_background(self: &Arc<Self>) {
         if !self.opts.background || self.bg_running.swap(true, Ordering::AcqRel) {
             return;
@@ -2545,6 +2572,10 @@ impl Store {
             .name("roll-flush".into())
             .spawn(move || {
                 loop {
+                    if !this.flush_delayed() {
+                        this.bg_running.store(false, Ordering::Release);
+                        break;
+                    }
                     let r = this
                         .flush_all()
                         .and_then(|_| this.maybe_compact())
