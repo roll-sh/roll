@@ -314,6 +314,7 @@ export function PreviewSheet({
             )}
             {!!p.browser_checks?.length && (
               <>
+                <span data-section="browser" />
                 <Label>Browser checks</Label>
                 <ul className="space-y-1" title="Production's browser checks, run on this head's deployment as it went live (roll apps)">
                   {p.browser_checks.map((c) => (
