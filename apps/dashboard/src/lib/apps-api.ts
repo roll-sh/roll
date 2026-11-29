@@ -305,6 +305,39 @@ export interface EnvironmentSummary {
 }
 
 /** A deleted service, kept stopped for a restore until `purge_at` (ms), then deleted for good. */
+/** A service offered to another owner's project (`…/transfer`), accepted there within a week. */
+export interface Transfer {
+  id: string;
+  service: string;
+  service_name: string;
+  from_project: string;
+  to_project: string;
+  by: string | null;
+  created_at: number;
+  expires_at: number;
+  state: "pending" | "accepted" | "cancelled" | "expired";
+  decided_by: string | null;
+  decided_at: number | null;
+  /** A pending one: where the service's code comes from, and the environments that would get the
+   *  receiving project's secrets once resumed there. */
+  offered?: { source: Source; environments: string[] };
+}
+
+/** What accepting a transfer did. Nothing of the old owner's is named: `dropped` and `left_out`
+ *  count their links and secrets; `domains` wait for their new TXT records; every environment
+ *  in `paused` stays stopped until it's resumed (a 503 until the accept has finished); `source`
+ *  is what it deploys from now (a Git URL's branch is no longer followed: `dropped` says so). */
+export interface TransferAccepted {
+  id: string;
+  project: string;
+  transfer: string;
+  dropped: string[];
+  left_out: string[];
+  domains: string[];
+  paused: string[];
+  source: Source;
+}
+
 export interface DeletedService {
   id: string;
   project: string;
@@ -1863,6 +1896,14 @@ export const appsApi = {
   remove: (id: string) => call<null>("DELETE", svc(id)),
   /** Move it to another project of the same owner (refused, naming them, while it's tied to its own). */
   move: (id: string, project: string) => call<{ id: string; project: string; redeployed: { environment: string; deployment: string }[] }>("POST", `${svc(id)}/move`, { project }),
+  /** Offer it to a project of another owner, whose admin accepts it within 7 days. */
+  offerTransfer: (id: string, project: string) => call<Transfer>("POST", `${svc(id)}/transfer`, { project }),
+  serviceTransfers: (id: string) => call<Transfer[]>("GET", `${svc(id)}/transfers`),
+  /** Offered to the project and from it. */
+  projectTransfers: (project: string) => call<Transfer[]>("GET", `/v1/apps/projects/${enc(project)}/transfers`),
+  acceptTransfer: (id: string) => call<TransferAccepted>("POST", `/v1/apps/transfers/${enc(id)}/accept`),
+  /** Either side: the offerer cancels, the target declines. */
+  cancelTransfer: (id: string) => call<Transfer>("POST", `/v1/apps/transfers/${enc(id)}/cancel`),
   deletedServices: (project?: string) => call<DeletedService[]>("GET", `/v1/apps/services${qs({ project, deleted: "true" })}`),
   restoreService: (id: string) => call<Service>("POST", `${svc(id)}/restore`),
 

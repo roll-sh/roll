@@ -1085,7 +1085,8 @@ previews are listed once those products are on.
 | `workspace_remove_group_role` | Take a group's role on a project away. | `DELETE /v1/workspace/projects/{id}/groups/{group}` |
 | `postgres_list_projects` | Postgres projects with their branches and endpoints. | `GET /v1/projects` |
 | `postgres_get_project` | A Postgres project with its branches and endpoints (connection strings need reveal). | `GET /v1/projects/{project}` |
-| `postgres_create_project` | A new serverless Postgres database (a project with a main branch and endpoint). | `POST /v1/projects` |
+| `postgres_quote` | What a Postgres project would cost a month before making it: its compute range and suspend timeout, and its storage, at this roll's prices (compute only while it runs; an idle project pays its storage). | `POST /v1/projects/quote` |
+| `postgres_create_project` | A new serverless Postgres database (a project with a main branch and endpoint); `postgres_quote` says what it costs first. | `POST /v1/projects` |
 | `postgres_delete_project` | Delete a project with all its branches and data. Irreversible. | `DELETE /v1/projects/{project}` |
 | `postgres_create_branch` | A copy-on-write branch of a project, from its parent now or at a point in time. | `POST /v1/projects/{project}/branches` |
 | `postgres_delete_branch` | Delete a branch and its compute. | `DELETE /v1/projects/{project}/branches/{branch}` |
@@ -1552,6 +1553,9 @@ previews are listed once those products are on.
 | `apps_explain_deploy` | Why a failed deploy failed, from the repo owner's model (kept; `again` asks anew). | `POST /v1/apps/services/{service}/environments/{env}/deploys/{deploy}/explain` |
 | `apps_deploy_sbom` | A deploy's image as a CycloneDX SBOM (every package and version). | `GET /v1/apps/services/{id}/environments/{env}/deploys/{dep}/sbom` |
 | `apps_move_service` | Move a service to another project of the same owner (refused while it's tied to the old one). | `POST /v1/apps/services/{id}/move` |
+| `apps_offer_transfer` | Offer a service to another owner's project, for its admin to accept in roll within 7 days (accepting has no tool: a person's call). | `POST /v1/apps/services/{id}/transfer` |
+| `apps_list_transfers` | A project's service transfers, offered to it and from it. | `GET /v1/apps/projects/{project}/transfers` |
+| `apps_cancel_transfer` | Cancel a pending transfer, or decline one offered to you. | `POST /v1/apps/transfers/{tid}/cancel` |
 | `apps_deploy_provenance` | A deploy's image's signed SLSA provenance (a DSSE envelope), as roll built it. | `GET /v1/apps/services/{id}/environments/{env}/deploys/{dep}/provenance` |
 | `apps_status_page` | A project's public status page: title, URL, what it shows. | `GET /v1/apps/projects/{project}/status-page` |
 | `apps_remove_status_page` | Take a project's public status page down (making or changing one is a person's: admin, no tool). | `DELETE /v1/apps/projects/{project}/status-page` |
@@ -1688,7 +1692,7 @@ From a 2026-11-26 comparison (the spec's anniversary post, Claude's connector do
    and withheld in lockdown (#917, #940, #944). `previews_try`'s steps name #955's `choose`. roll
    secrets' leak rotation rules (#909): `respond_to_leaked_secret` says when a report rotates by
    itself. roll secrets' requests cursor (#927): mapped in #933.
-6. **More quotes before creating something billable** (Supabase's form, PlanetScale's `confirm`): apps' is `apps_quote` (roll apps #835 on this thread's suggestion; `ship_a_service` and `ship_from_chat` ask it first, #840). Next: Postgres projects and search clusters, as their threads add a quote route.
+6. **More quotes before creating something billable** (Supabase's form, PlanetScale's `confirm`): apps' is `apps_quote` (roll apps #835 on this thread's suggestion; `ship_a_service` and `ship_from_chat` ask it first, #840). Postgres projects: `postgres_quote` (`POST /v1/projects/quote`, this PR, Supabase's `get_cost`). Next: search clusters, as its thread adds a quote route.
 7. **MCP Events: more feeds.** All three delivery modes are on main (poll #692, webhook #703,
    push #710) with `apps.event`, `access.approval` (#708), `previews.event` (#719), `code.landed`
    (#739), `secrets.event` (#751) and `workspace.event` (#817: member, group-role and invite changes

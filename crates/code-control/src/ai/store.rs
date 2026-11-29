@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS ai_jobs (
     id TEXT PRIMARY KEY,
     repo_id TEXT NOT NULL,
     change_id TEXT NOT NULL,
-    -- review or command
+    -- review, command or preview_read
     kind TEXT NOT NULL,
     mode TEXT,
     -- Quoted: FULL is a reserved word in Postgres.
@@ -245,7 +245,7 @@ pub struct Billing {
     pub updated_at: Option<i64>,
 }
 
-/// One metered review or reply.
+/// One metered review, reply or late preview read.
 #[derive(Clone, Debug, Serialize)]
 pub struct UsageRow {
     pub id: String,
@@ -350,6 +350,28 @@ impl Db {
             .sql()
             .query_row(&format!("SELECT {JOB_COLS} FROM ai_jobs WHERE change_id = ? AND kind = 'review' AND state = 'queued' ORDER BY rowid LIMIT 1"), [change_id], job_row)
             .optional()?)
+    }
+
+    /// Queue the read of a change's preview results that came after its review, unless one waits
+    /// already or a review does (it reads them itself). One write, so reports arriving together
+    /// queue one read; `false` when nothing was queued.
+    pub fn queue_preview_read(&self, id: &str, repo_id: &str, change_id: &str, by: &str) -> Result<bool> {
+        let t = now();
+        self.write(|c| {
+            let waiting: i64 = c.query_row(
+                "SELECT COUNT(*) FROM ai_jobs WHERE change_id = ? AND state = 'queued' AND kind IN ('review', 'preview_read')",
+                [change_id],
+                |r| r.get(0),
+            )?;
+            if waiting > 0 {
+                return Ok(false);
+            }
+            c.execute(
+                "INSERT INTO ai_jobs (id, repo_id, change_id, kind, state, requested_by, created_at, updated_at) VALUES (?, ?, ?, 'preview_read', 'queued', ?, ?, ?)",
+                params![id, repo_id, change_id, by, t, t],
+            )?;
+            Ok(true)
+        })
     }
 
     pub fn ai_job(&self, id: &str) -> Result<Option<Job>> {
@@ -775,6 +797,12 @@ impl Db {
 
     pub fn set_review_ai(&self, review_id: &str, ai: &Value) -> Result<()> {
         self.sql().execute("UPDATE reviews SET ai = ? WHERE id = ?", params![ai.to_string(), review_id])?;
+        Ok(())
+    }
+
+    /// A late preview read onto a review: its record and its lines in the body, together.
+    pub fn set_review_read(&self, review_id: &str, ai: &Value, body: &str) -> Result<()> {
+        self.sql().execute("UPDATE reviews SET ai = ?, body = ?, updated_at = ? WHERE id = ?", params![ai.to_string(), body, now(), review_id])?;
         Ok(())
     }
 }

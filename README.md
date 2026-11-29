@@ -121,7 +121,9 @@ cargo run -p roll-cli -- db usage shop
 ```
 
 The dashboard at `/dashboard/databases` shows databases, branches, live compute size, a SQL console,
-autoscaling settings, usage and the AWS cost estimate.
+autoscaling settings, usage and the AWS cost estimate. `POST /v1/projects/quote` (`{min_cu?, max_cu?,
+suspend_timeout_s?, storage_gb?}`) says what a project would cost a month before it's made: compute
+per CU-hour only while it runs, storage per GB-month, so an idle project pays its storage alone.
 
 How it works:
 
