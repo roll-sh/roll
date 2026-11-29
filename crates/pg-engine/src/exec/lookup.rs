@@ -17,7 +17,7 @@ use crate::storage::point::Found;
 use super::Row;
 use super::kernel::{K, StoredCmps, compile};
 use super::parscan::Decode;
-use super::pipe::{Joined, truncate_row};
+use super::pipe::{Joined, Norm, Probe, Stage, norm, truncate_row};
 use crate::sql::expr::Expr;
 use crate::sql::plan::{Access, JoinKind, Plan, ScanPlan};
 use crate::storage::Store;
@@ -37,6 +37,15 @@ pub fn started() -> u64 {
 /// A nested loop's inner scans went into a pipeline.
 pub fn note_started() {
     STARTED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Fetched rows not made because the hash join after their lookup had no candidate for them
+/// (`Lookup::take_ahead`; tests check it ran).
+static TURNED_AWAY: AtomicU64 = AtomicU64::new(0);
+
+/// How many fetched rows the probe after their lookup turned away before they were made.
+pub fn turned_away() -> u64 {
+    TURNED_AWAY.load(Ordering::Relaxed)
 }
 
 /// Keys a worker keeps the rows of (a small table's: `Lookup::cache`).
@@ -73,7 +82,41 @@ pub struct LookupScratch {
     /// A lookup's index key and the end of its range (`rows`), reused.
     start: Vec<u8>,
     end: Vec<u8>,
+    /// `Lookup::ahead` of the stage after this one, made at the worker's first batch (the
+    /// outer None: not yet).
+    ahead: Option<Option<Ahead>>,
 }
+
+/// What a lookup stage followed by a hash join's probe reads of a fetched row before making
+/// it (`Lookup::take_ahead`): the probe's keys, each a column of the outer row or of the
+/// stored inner row (its place in the key, how it is normalised), and a worker's count of how
+/// often that turned a row away.
+struct Ahead {
+    outer: Box<[(usize, usize, Norm)]>,
+    /// The stored row's key columns, ascending.
+    inner: Box<[(usize, usize, Norm)]>,
+    /// The stored columns walked: up to the last key column.
+    upto: usize,
+    /// The key is looked up before the inner scan's stored comparisons run (they are the
+    /// whole filter and raise no error, `StoredCmps::exact`: a row the probe turns away
+    /// needn't be compared; TPC-H q07's lineitem rows, 92% turned away by l_suppkey before
+    /// l_shipdate, eight columns on, is read). False: the comparisons first, as the scan's
+    /// filter runs before the join.
+    first: bool,
+    /// The key, reused.
+    key: Vec<Value>,
+    /// Rows whose key was looked up and those without a candidate, since the window began
+    /// (`AHEAD_WINDOW`), and whether the worker has given it up.
+    tried: u32,
+    won: u32,
+    off: bool,
+    /// Rows turned away since the worker's counts were last taken (`TURNED_AWAY`).
+    turned: u64,
+}
+
+/// Fetched rows a worker reads ahead before it counts: under a quarter of them turned away,
+/// it stops (a row not turned away has read its key twice).
+const AHEAD_WINDOW: u32 = 1024;
 
 /// A batch's outer row, as `Lookup::batch` found it: left to the executor's thread, or its
 /// inner rows (a range of the batch's values: `Lookup::width` a row).
@@ -219,6 +262,8 @@ pub struct Lookup {
     /// (`stored`), the columns they read: a block's row is compared over those alone
     /// (`add_found`).
     cols: Option<Arc<[bool]>>,
+    /// The outer rows' width.
+    nleft: usize,
 }
 
 /// `e` with the nested loop's parameters (`Outer(1, k)`: `params[k]`, over the outer
@@ -366,6 +411,7 @@ impl Lookup {
         }
         .filter(|_| store.colblocks());
         Ok(Some(Lookup {
+            nleft,
             cols,
             reads,
             store,
@@ -394,6 +440,7 @@ impl Lookup {
                 toast: None,
                 vplan: Default::default(),
                 keyed: None,
+                ahead: None,
             },
             filter,
             cond: cond_k,
@@ -963,12 +1010,19 @@ impl Lookup {
     /// (Not inlined: with its dispatch to `batch_cols` the pipe's stage inlined it, TPC-H q03 /
     /// q07 / q09 / q19 +0.35-0.45% with the switch off.)
     #[inline(never)]
-    pub fn batch(&self, ls: &[Row], got: &mut Vec<Got>, out: &mut Vec<Value>, sc: &mut LookupScratch) {
+    pub fn batch(&self, ls: &[Row], got: &mut Vec<Got>, out: &mut Vec<Value>, sc: &mut LookupScratch, next: Option<&Stage>) {
         if self.cols.is_some() {
             return self.batch_cols(ls, got, out, sc);
         }
         got.clear();
         truncate_row(out, 0);
+        // (The stage after, when it is a probe a fetched row's stored bytes can be turned away
+        // by: `take_ahead`.)
+        let mut ahead = sc.ahead.take().unwrap_or_else(|| next.and_then(|n| self.ahead(n)));
+        let probe = match next {
+            Some(Stage::Hash(p)) => Some(p),
+            _ => None,
+        };
         let mut b = std::mem::take(&mut sc.batch);
         let BatchBufs { starts, wants, order, ekeys, espans, sorted, slot, words } = &mut b;
         starts.clear();
@@ -1030,7 +1084,11 @@ impl Lookup {
             let n = out.len();
             let mut how = w.how;
             if how == How::Batch {
-                match ok.then(|| self.take(l, &rows, slot, w, out, sc)).flatten() {
+                let took = match (ahead.as_mut().filter(|a| !a.off), probe) {
+                    (Some(a), Some(p)) if ok => self.take_ahead(l, &rows, slot, w, out, sc, a, p),
+                    _ => ok.then(|| self.take(l, &rows, slot, w, out, sc)).flatten(),
+                };
+                match took {
                     Some(true) => got.push(Got::Rows(n as u32, out.len() as u32)),
                     Some(false) => {
                         truncate_row(out, n);
@@ -1062,6 +1120,136 @@ impl Lookup {
             }
         }
         sc.batch = b;
+        sc.ahead = Some(ahead);
+    }
+
+    /// What `take_ahead` reads for `next`, the stage after this one: a hash join's probe that
+    /// gives nothing for an outer row without candidates (an inner, semi or right join), each
+    /// of its keys a column of this join's row that is kept (`keep`: the others are NULL in
+    /// the row the probe would be given). Only where a fetched row is decided by the stored
+    /// comparisons alone (no join condition, a filter they are the whole of: nothing is left
+    /// to a kernel, which may leave the outer row to the executor's thread), an inner join's
+    /// (an outer row without rows gives nothing), in a store that doesn't write column
+    /// blocks (storage format 5 reads its rows from their blocks: `batch_cols`).
+    fn ahead(&self, next: &Stage) -> Option<Ahead> {
+        let Stage::Hash(p) = next else { return None };
+        if self.cols.is_some()
+            || self.kind != JoinKind::Inner
+            || self.cond.is_some()
+            || !matches!(p.kind, JoinKind::Inner | JoinKind::Semi | JoinKind::Right)
+            || !matches!((&self.filter, &self.stored), (None, _) | (Some(_), Some((_, true))))
+        {
+            return None;
+        }
+        let kept = |c: usize| self.keep.as_deref().is_none_or(|k| k.get(c).copied().unwrap_or(false));
+        let (mut outer, mut inner) = (Vec::new(), Vec::new());
+        for (at, (k, nm)) in p.keys.iter().enumerate() {
+            let K::Col(c) = k else { return None };
+            if !kept(*c) {
+                return None;
+            }
+            match c.checked_sub(self.nleft) {
+                None => outer.push((*c, at, *nm)),
+                Some(i) if i < self.width && self.decode.need.as_deref().is_none_or(|n| n[i]) => inner.push((i, at, *nm)),
+                Some(_) => return None,
+            }
+        }
+        inner.sort_by_key(|x| x.0);
+        if inner.windows(2).any(|w| w[0].0 == w[1].0) {
+            return None;
+        }
+        let upto = inner.last()?.0 + 1;
+        let first = self.stored.as_ref().is_some_and(|(c, _)| c.exact());
+        Some(Ahead { outer: outer.into(), inner: inner.into(), upto, first, key: Vec::new(), tried: 0, won: 0, off: false, turned: 0 })
+    }
+
+    /// Whether the probe `p` after this stage has no candidate for stored row `bytes` joined
+    /// to outer row `l`, or the stored comparisons turn the row away (None: not decided here;
+    /// the row is taken as `add` takes it): the probe's key made of the outer row's values
+    /// and the stored row's, read in place, as `Probe::matches` makes it of the joined row.
+    fn unmatched(&self, a: &mut Ahead, p: &Probe, l: &[Value], bytes: &[u8]) -> Option<bool> {
+        use super::pipe::{nulls, put};
+        use crate::storage::{cols::skip, row::decode_value, sst::get_varint};
+        if crate::storage::toast::has_external(bytes) {
+            return None;
+        }
+        let data = super::scan::row_data(bytes).ok()?;
+        if !a.first
+            && let Some((c, _)) = &self.stored
+            && !c.passes_with(data, l)?
+        {
+            return Some(true);
+        }
+        let mut pos = 0;
+        // (A key column added since the row was stored: its value isn't in it.)
+        if (get_varint(data, &mut pos).ok()? as usize) < a.upto {
+            return None;
+        }
+        truncate_row(&mut a.key, 0);
+        nulls(&mut a.key, a.outer.len() + a.inner.len());
+        for &(c, at, nm) in a.outer.iter() {
+            put(&mut a.key, at, norm(l.get(c)?.clone(), nm));
+        }
+        let mut col = 0;
+        for &(c, at, nm) in a.inner.iter() {
+            while col < c {
+                skip(data, &mut pos).ok()?;
+                col += 1;
+            }
+            put(&mut a.key, at, norm(decode_value(data, &mut pos).ok()?, nm));
+            col += 1;
+        }
+        let none = p.built.lookup(&a.key).1 == 0;
+        a.tried += 1;
+        a.won += none as u32;
+        a.turned += none as u64;
+        if a.tried == AHEAD_WINDOW {
+            a.off = a.won * 4 < a.tried;
+            (a.tried, a.won) = (0, 0);
+        }
+        if none || !a.first {
+            return Some(none);
+        }
+        // (A row with a candidate, its comparisons not run yet.)
+        self.stored.as_ref().and_then(|(c, _)| c.passes_with(data, l)).map(|pass| !pass)
+    }
+
+    /// `take` before a hash join's probe (`ahead`): a fetched row the probe has no candidate
+    /// for is counted and not made (the probe would drop the joined row); the others are
+    /// made as `add` makes a row the stored comparisons passed.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn take_ahead(&self, l: &[Value], rows: &[Option<bytes::Bytes>], slot: &[u32], w: &Want, out: &mut Vec<Value>, sc: &mut LookupScratch, a: &mut Ahead, p: &Probe) -> Option<bool> {
+        let ents = w.ents.0 as usize..w.ents.1 as usize;
+        let row_of = |e: usize| rows[slot[e] as usize].as_ref();
+        let mut read = 0u64;
+        for e in ents.clone() {
+            let Some(v) = row_of(e) else {
+                if w.probed {
+                    return None;
+                }
+                continue;
+            };
+            match self.unmatched(a, p, l, v) {
+                Some(true) => read += 1,
+                Some(false) => match self.decode_into(v, out) {
+                    Ok(()) => read += 1,
+                    Err(_) => return Some(false),
+                },
+                None => match self.add(l, v, out) {
+                    Add::Kept | Add::Out => read += 1,
+                    Add::Bad => return Some(false),
+                    Add::Left => {
+                        sc.loops += 1;
+                        sc.fetched += ents.filter(|&e| row_of(e).is_some()).count() as u64;
+                        return Some(false);
+                    }
+                },
+            }
+        }
+        sc.loops += 1;
+        sc.fetched += read;
+        Some(true)
     }
 
     /// `batch` in a store writing column blocks (storage format 5): `batch`'s text with copies of its helpers (`entry_spans_c`, `span_words_c`,
@@ -1327,6 +1515,11 @@ impl Lookup {
     pub fn take_counts(&self, sc: &mut LookupScratch) {
         self.loops.fetch_add(std::mem::take(&mut sc.loops), Ordering::Relaxed);
         self.fetched.fetch_add(std::mem::take(&mut sc.fetched), Ordering::Relaxed);
+        if let Some(Some(a)) = &mut sc.ahead
+            && a.turned > 0
+        {
+            TURNED_AWAY.fetch_add(std::mem::take(&mut a.turned), Ordering::Relaxed);
+        }
     }
 
     /// The join's rows for outer row `l` and its inner `rows` (`width` values a row), in
