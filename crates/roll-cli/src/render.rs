@@ -173,12 +173,14 @@ impl Render {
             let page = match self.get_if_there(path, &q, what).await {
                 Ok(Value::Array(page)) => page,
                 Ok(_) => bail!("Render: {what}: the answer isn't a list"),
-                Err((_, true)) if missing_is_none => return Ok(out),
+                // Only the list itself can be missing: a later page that is, is a failure.
+                Err((_, true)) if missing_is_none && cursor.is_none() => return Ok(out),
                 Err((e, _)) => return Err(e),
             };
-            let next = page.last().and_then(|i| i["cursor"].as_str()).filter(|c| !c.is_empty() && c.len() <= 512).map(str::to_string);
-            // A page as long as was asked for, with nowhere to go on from (a list answered bare):
-            // whether more follow can't be told, so it's said.
+            // Where the next page starts: a cursor that doesn't move would never end.
+            let next = page.last().and_then(|i| i["cursor"].as_str()).filter(|c| !c.is_empty() && c.len() <= 512 && cursor.as_deref() != Some(*c)).map(str::to_string);
+            // A page as long as was asked for, with nowhere to go on from (a list answered bare,
+            // or the same cursor again): whether more follow can't be told, so it's said.
             if next.is_none() && page.len() >= PAGE_ITEMS {
                 self.cut.lock().unwrap_or_else(|e| e.into_inner()).push(format!("{what}: Render answered {} of them with no cursor to read on from, so there may be more that weren't read: check them against Render's dashboard", page.len()));
             }
@@ -191,9 +193,8 @@ impl Render {
             }
             ensure!(out.len() <= LIST_MAX, "Render: {what}: more than {LIST_MAX} of them: name one service with --service");
             match next {
-                // A cursor that doesn't move would never end.
-                Some(c) if cursor.as_deref() != Some(c.as_str()) => cursor = Some(c),
-                _ => return Ok(out),
+                Some(c) => cursor = Some(c),
+                None => return Ok(out),
             }
         }
         bail!("Render: {what}: more than {PAGES_MAX} pages of them: name one service with --service")
