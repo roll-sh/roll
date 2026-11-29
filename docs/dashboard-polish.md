@@ -225,10 +225,12 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The shared chunk on every page:** 133 KiB compressed (rollup names it after `add-machine`) is
-   statically imported by `app-shell` and the entry. Find which of its modules the shell really
-   needs (the sidebar's agents, `use-agents`, the agents' `ui`), split the rest off, and measure
-   the first load again.
+1. **The agents' code left in the shell:** after #1370 a first load fetches 402 KiB of scripts
+   before content. About 79 KiB of that is the agents' `layer`, `agents-store`, `agents-seal`
+   (its crypto: sealing keys to a machine is only needed when you set an endpoint) and `identity`,
+   for the header's counts and the sidebar's running agents. Load the sealing on use, and check
+   the rest is what the counts need. (The 133 KiB shared chunk named after `add-machine` left the
+   first load with the canvas.)
 2. **Prefetch for a repo's pages** (`/dashboard/code/$owner/$repo`): its first reads through roll
    code's client, `instant` where they poll.
 3. **Errors after the first read:** find what each open page does when its poll starts failing.
