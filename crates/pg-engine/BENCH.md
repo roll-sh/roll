@@ -2291,6 +2291,36 @@ server CPUs, is left out (n2 against b1: its instruction counts agree with n2's 
 - The shipped build (both arms from the two trainings merged): the trainings are made, the arms
   not built at hand-in; the pair follows here.
 
+## Analytic CPU, round 20: a dense bitmap's scan goes on to the next wanted key (2026-11-29, agent 352)
+
+HANDOFF "Analytic CPU, round 20" has what it means. Plain dist builds (`tools/dist.sh`): **b8** = `47e2adc88` (the
+read path of round 23 and the L0 merge on `327d513a5`), and on it the keyed fill's three forms: **n8** a seek at
+every row (`3e3c4700f`), **n9** with the seeks' reach measured (`842eaf1f7`), **n10** the last (`369a92f5b`: a
+seek's reach on into the next block, the reach kept for the next chunk).
+
+### TPC-H SF1 (lane C at 1.3-4.8 foreign cores; `~/.cache/a352/tbench`: one loaded data directory, a copy a pass, a warm-up pass of the 22, then each query once in its own window; G user instructions of the server's cgroup)
+
+| | base (four passes' mean) | first form (two) | with the measure (two) | last form (two) | last form against base |
+|---|---|---|---|---|---|
+| q04 | 1.3233 | 1.1029 (-16.65%) | 1.1075 (-16.31%) | 1.1090 | -16.20% |
+| q05 | 2.6484 | 2.8201 (+6.48%) | 2.6706 (+0.84%) | 2.6545 | +0.23% |
+| q06 | 3.3974 | 3.3195 (-2.29%) | 3.2928 (-3.08%) | 3.3026 | -2.79% |
+| q10 | 5.1263 | 4.9190 (-4.04%) | 4.9133 (-4.16%) | 4.9176 | -4.07% |
+| q15 | 2.3164 | 1.2312 (-46.85%) | 1.1741 (-49.31%) | 1.1776 | -49.16% |
+| the 22 | 78.896 | 77.485 (-1.79%) | 77.262 (-2.07%) | 77.226 | -2.12% |
+
+The other 17 queries, last form against base: q01 -0.00%, q02 +0.06%, q03 -0.05%, q07 -0.11%, q08 +0.05%, q09 +0.03%, q11 +0.07%, q12 -0.01%, q13 +0.21%, q14 -0.18%, q16 -0.01%, q17 -0.06%, q18 -0.14%, q19 -0.02%, q20 +0.02%, q21 -0.03%, q22 -0.02%. Every query's hash is equal in all ten passes. The base's four
+passes spread at most 0.04% a query but for q14 0.48%, q11 0.33%, q13 0.26%, q10 0.18%, q05 0.17%, q20 0.15%, q18 0.09%, q21 0.08%, q22 0.08%, q19 0.07%, q08 0.06%, q16 0.05%. Peak anon+shmem
+1,604-1,619 MB (b8), 1,618 MB (n10).
+
+### Range reads and point select (lane B at 3.1 foreign cores; `l0probe.sh`, one pair b8 -> n9; user instructions a read)
+
+| | point select | 100 rows | 1,000 rows |
+|---|---|---|---|
+| none newer | (first cell after the load) | 309,561 -> 309,260 (-0.10%) | 2,072,260 -> 2,072,327 (+0.00%) |
+| 3 / 30 in an L0 file | 36,501 -> 36,515 (+0.04%) | 315,417 -> 315,616 (+0.06%) | 2,111,040 -> 2,110,796 (-0.01%) |
+| and 3 / 30 in the memtable | 36,602 -> 36,621 (+0.05%) | 321,396 -> 321,237 (-0.05%) | 2,155,277 -> 2,155,740 (+0.02%) |
+
 ## Analytic CPU, round 19: a hash join's probe keys read from an index (2026-11-28/29, agent 354)
 
 HANDOFF "Analytic CPU, round 19" has the plans of q05, q16, q08, q17, q10, q04, q07 in roll,
