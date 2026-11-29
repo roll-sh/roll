@@ -7421,6 +7421,7 @@ dependencies = [
  "roll-fetch",
  "roll-gateway",
  "roll-keyshares",
+ "roll-mcp",
  "roll-previews",
  "roll-secrets",
  "roll-secrets-chain",
