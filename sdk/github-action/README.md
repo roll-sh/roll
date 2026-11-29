@@ -16,8 +16,16 @@ steps:
 ```
 
 Inputs: `api-url`, `environment`, `identity` or `token`, and optionally `project`, `path` (a
-folder), `audience` and `export` (`false`: to the step's outputs instead of the environment).
-Output: `keys`, the names it read.
+folder), `audience`, `export` (`false`: to the step's outputs instead of the environment) and
+`allow`. Output: `keys`, the names it exported.
+
+A value whose name steers the runner's own programs (`PATH`, `NODE_OPTIONS`, `LD_PRELOAD`,
+`BASH_ENV`, `GIT_*`, `*_OPTS`…: `roll run`'s list, `steering.json`) isn't exported to later steps,
+since whoever can write the environment would run code with everything the job holds. It's named,
+never shown, and still masked. `allow: NODE_OPTIONS` (comma- or space-separated, any case) exports
+one anyway. GitHub's runner refuses `NODE_OPTIONS` from `GITHUB_ENV` for the same reason
+([changelog](https://github.blog/changelog/2023-10-05-github-actions-node_options-is-now-restricted-from-github_env/),
+[workflow commands](https://docs.github.com/en/actions/reference/workflow-commands-for-github-actions)).
 
 ## Sign the job in to roll
 
