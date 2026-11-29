@@ -69,8 +69,12 @@ type appEnvironmentModel struct {
 	Branch        types.String `tfsdk:"branch"`
 	WaitForCI     types.Bool   `tfsdk:"wait_for_ci"`
 	VariablesFrom types.String `tfsdk:"variables_from"`
+	Settings      types.String `tfsdk:"settings"`
 	URL           types.String `tfsdk:"url"`
 }
+
+// The environment settings with an attribute of their own: `settings` refuses them.
+var appEnvironmentAttributes = map[string]string{"branch": "branch", "wait_for_ci": "wait_for_ci", "variables_from": "variables_from"}
 
 type appEnvironmentAnswer struct {
 	Name      string  `json:"name"`
@@ -88,14 +92,17 @@ func (r *appEnvironmentResource) Metadata(_ context.Context, req resource.Metada
 func (r *appEnvironmentResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	replace := []planmodifier.String{stringplanmodifier.RequiresReplace()}
 	resp.Schema = schema.Schema{
-		Description: "Another environment of a service (staging, say), with its own variables, domains and URL. Production comes with the service.",
+		Description: "An environment of a service: another one (staging, say), with its own variables, domains and URL, or `production`'s settings. Production comes with the service: naming it here takes it over (its branch stays the service's) and destroying it leaves it, with its settings, as they are.",
 		Attributes: map[string]schema.Attribute{
 			"id":             schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"service":        schema.StringAttribute{Required: true, PlanModifiers: replace},
-			"name":           schema.StringAttribute{Required: true, PlanModifiers: replace, Description: "1–32 of a-z, 0-9 and -; not production."},
+			"name":           schema.StringAttribute{Required: true, PlanModifiers: replace, Description: "1–32 of a-z, 0-9 and -; `production` for the one the service came with."},
 			"branch":         schema.StringAttribute{Optional: true, Description: "The branch whose pushes it deploys (a repo or Git URL service). None: it deploys only when asked."},
 			"wait_for_ci":    schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(false), Description: "A roll code repo's push deploys once its checks pass."},
 			"variables_from": schema.StringAttribute{Optional: true, PlanModifiers: replace, Description: "Start with another environment's variables (not its sealed ones). Read when it's made."},
+			"settings": schema.StringAttribute{Optional: true, PlanModifiers: []planmodifier.String{sameJSONText{}}, Description: "Any other setting the environment takes, as JSON (`jsonencode({...})`; docs/apps/http-api.md's `EnvironmentPut`): `rate_limit`, `firewall`, `allow_ips`, `headers`, `checks`, `freeze`, `run` (its own size)… " +
+				"Compared by meaning, so key order and spacing make no change. Sent when it changes and never read back (the API answers some settings in another shape than it takes them), so a change made elsewhere isn't seen. " +
+				"A key taken out is left as it is: set it to null (or false) first to turn it off. Not `branch`, `wait_for_ci` or `variables_from`: those are attributes. An access token or password in it is kept in the state as written."},
 			"url":            schema.StringAttribute{Computed: true, Description: "Its URL on the roll domain."},
 		},
 	}
@@ -105,10 +112,31 @@ func (r *appEnvironmentResource) Configure(_ context.Context, req resource.Confi
 	r.c = configure(req)
 }
 
+// ValidateConfig: `settings` is a JSON object, and production's branch is the service's.
+func (r *appEnvironmentResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var m appEnvironmentModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	checkJSONObject(&resp.Diagnostics, "settings", m.Settings, appEnvironmentAttributes)
+	if m.Name.ValueString() == "production" {
+		for k, v := range map[string]types.String{"branch": m.Branch, "variables_from": m.VariablesFrom} {
+			if !v.IsNull() {
+				resp.Diagnostics.AddAttributeError(path.Root(k), k, "production comes with the service: its branch is roll_app_service's, and it's never made from another environment")
+			}
+		}
+	}
+}
+
 func (m *appEnvironmentModel) fill(e *appEnvironmentAnswer) {
 	m.ID = types.StringValue(m.Service.ValueString() + "/" + e.Name)
 	m.Name = types.StringValue(e.Name)
 	m.Branch = types.StringPointerValue(e.Branch)
+	// Production's branch is the service's: not this resource's to say or to read.
+	if e.Name == "production" {
+		m.Branch = types.StringNull()
+	}
 	m.WaitForCI = types.BoolValue(e.WaitForCI)
 	m.URL = types.StringValue("")
 	if e.URL != nil {
@@ -117,13 +145,14 @@ func (m *appEnvironmentModel) fill(e *appEnvironmentAnswer) {
 }
 
 func (r *appEnvironmentResource) put(ctx context.Context, m *appEnvironmentModel, creating bool) (*appEnvironmentAnswer, error) {
-	if m.Name.ValueString() == "production" {
-		return nil, fmt.Errorf("production comes with the service: change it there")
-	}
-	body := map[string]any{"branch": nil, "wait_for_ci": m.WaitForCI.ValueBool()}
+	body := map[string]any{"wait_for_ci": m.WaitForCI.ValueBool()}
 	if given(m.Branch) {
 		body["branch"] = m.Branch.ValueString()
+	} else if m.Name.ValueString() != "production" {
+		body["branch"] = nil
 	}
+	// `settings` as they are: its keys are the PUT's own.
+	patchJSON(body, m.Settings, types.StringNull())
 	if creating && given(m.VariablesFrom) {
 		body["variables_from"] = m.VariablesFrom.ValueString()
 	}
@@ -183,12 +212,16 @@ func (r *appEnvironmentResource) Update(ctx context.Context, req resource.Update
 func (r *appEnvironmentResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var m appEnvironmentModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &m)...)
+	// Production goes with its service, never on its own.
+	if m.Name.ValueString() == "production" {
+		return
+	}
 	if err := r.c.call(ctx, http.MethodDelete, appEnv(m.Service.ValueString(), m.Name.ValueString()), nil, nil); err != nil && !notFound(err) {
 		resp.Diagnostics.AddError("deleting the environment", err.Error())
 	}
 }
 
-// ImportState takes `svc_…/<name>`.
+// ImportState takes `svc_…/<name>`; `settings` come in unset.
 func (r *appEnvironmentResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	importParts(ctx, req, resp, "svc_…/<name>", "service", "name")
 }
