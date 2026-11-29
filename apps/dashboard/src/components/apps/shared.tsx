@@ -97,6 +97,15 @@ export function since(t: number, now = Date.now()) {
   return `${Math.round(s / 86400)}d ago`;
 }
 
+/** How long something lasted: "45s", "12m", "3h 5m", "2d 4h". */
+export function lasted(ms: number) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
+}
+
 /** How far ahead `t` is: "in 4m", "in 3h", "in 2d". */
 export function until(t: number, now = Date.now()) {
   const s = Math.max(0, Math.floor((t - now) / 1000));

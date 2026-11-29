@@ -54,8 +54,9 @@ impl Apps {
         let mut tokens = Vec::new();
         for item in list {
             let o = item.as_object().ok_or_else(|| Error::BadRequest("heartbeats: each is {name, every_s, grace_s?}".into()))?;
-            if let Some(k) = o.keys().find(|k| !["name", "every_s", "grace_s"].contains(&k.as_str())) {
-                return Err(Error::BadRequest(format!("heartbeats: unknown field {k}")));
+            const TAKES: [&str; 3] = ["name", "every_s", "grace_s"];
+            if let Some(k) = o.keys().find(|k| !TAKES.contains(&k.as_str())) {
+                return Err(Error::BadRequest(format!("heartbeats: {}", crate::unknown_field(k, &TAKES))));
             }
             let name = o.get("name").and_then(Value::as_str).unwrap_or("").to_string();
             let every_s = o.get("every_s").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| Error::BadRequest("heartbeats: every_s is a number of seconds".into()))?;
