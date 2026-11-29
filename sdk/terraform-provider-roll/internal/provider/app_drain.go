@@ -147,7 +147,7 @@ func (r *appLogDrainResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"url": schema.StringAttribute{Optional: true, Sensitive: true, Description: "Where it sends, when the URL carries no credential: `https://…` (a public host), `syslog+tls://host:port` for syslog, `https://<endpoint>/<bucket>[/<prefix>]` for s3. It's kept in the state as written (sensitive), and never read back; a new one is a new drain. " +
 				"A URL with a login (`https://user:password@…`) is refused here, and one with a token in its path or query belongs in url_wo too. One of url, url_wo, bucket and search."},
 			"url_wo":         writeOnly("url_wo", "Where it sends, when the URL carries a credential: write-only, so it's sent to roll (sealed there, only its host shown) and never in the plan or the state. A new URL is a new drain: change url_wo_version to make it again with this one."),
-			"url_wo_version": schema.Int64Attribute{Optional: true, Description: "Bump it to make the drain again with a new url_wo (its id and its signing secret are new too). Set for the first time on a drain that's there already (an imported one, or one moved from url), it makes nothing again: the URL is taken as roll has it, checked only by its host."},
+			"url_wo_version": schema.Int64Attribute{Optional: true, Description: "Bump it to make the drain again with a new url_wo (its id and its signing secret are new too). Set for the first time on an imported drain, it makes nothing again: the URL is taken as roll has it, checked only by its host. On one moved from url, the drain is made again unless url_wo is the URL that url had."},
 			"format":         schema.StringAttribute{Optional: true, Computed: true, PlanModifiers: append([]planmodifier.String{stringplanmodifier.RequiresReplace()}, keep...), Description: "With url or url_wo: ndjson (signed batches of lines, the default), otlp, syslog or s3. A new one is a new drain."},
 			"headers_wo": schema.MapAttribute{Optional: true, Sensitive: true, WriteOnly: true, ElementType: types.StringType,
 				Description: "Headers it's sent with (a vendor's API key; an s3 drain's `aws-access-key-id`, `aws-secret-access-key` and `aws-region`): at most 10. Write-only: sealed by roll, never read back, never in the plan or the state. Change headers_wo_version to send them again: they replace every header the drain has, in place.",
@@ -200,9 +200,10 @@ func (r *appLogDrainResource) ValidateConfig(ctx context.Context, req resource.V
 }
 
 // ModifyPlan decides when a URL is a new drain. One the state knows (url as written,
-// url_wo by its version) that changes is. One stated for the first time on a drain that's
-// there (an imported one, or one moving between url and url_wo) isn't: roll never answers a
-// URL, so the file's is taken as it is, unless its host isn't the one roll answers.
+// url_wo by its version) that changes is, and so is a url_wo that isn't the url the state had (a
+// write-only value is readable here). One stated for the first time on a drain that's there (an
+// imported one, or one moving from url_wo to url) isn't: roll never answers a URL, so the file's
+// is taken as it is, unless its host isn't the one roll answers.
 func (r *appLogDrainResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return
@@ -219,6 +220,16 @@ func (r *appLogDrainResource) ModifyPlan(ctx context.Context, req resource.Modif
 		resp.RequiresReplace = append(resp.RequiresReplace, path.Root("url"))
 	case !state.URLWOVersion.IsNull() && !plan.URLWOVersion.IsNull() && !plan.URLWOVersion.Equal(state.URLWOVersion):
 		resp.RequiresReplace = append(resp.RequiresReplace, path.Root("url_wo_version"))
+	// Moved from url to url_wo: the state has the old URL, so another one (a token added to it,
+	// on the same host) is seen, and the drain made again with it. `url` leaves the state, which
+	// is the change Terraform replaces for.
+	case !state.URL.IsNull() && plan.URL.IsNull() && cfg.URLWO.IsUnknown():
+		resp.Diagnostics.AddAttributeWarning(path.Root("url_wo"), "url_wo isn't known yet", "The drain moves from url to url_wo, whose value isn't known while planning, so it can't be compared with the URL the drain has: the drain keeps that one. If url_wo is another URL, make the drain again (terraform apply -replace=…).")
+	case !state.URL.IsNull() && plan.URL.IsNull() && given(cfg.URLWO) && strings.TrimSpace(cfg.URLWO.ValueString()) != strings.TrimSpace(state.URL.ValueString()):
+		resp.RequiresReplace = append(resp.RequiresReplace, path.Root("url"))
+	// Moved from url_wo to url: the old URL is in no state, so only its host is checked (below).
+	case !state.URLWOVersion.IsNull() && state.URL.IsNull() && !plan.URL.IsNull():
+		resp.Diagnostics.AddAttributeWarning(path.Root("url"), "the drain keeps the URL it has", "The drain moves from url_wo to url. roll never answers a drain's URL and the state never had url_wo, so the two can't be compared (only their hosts are): the drain keeps the URL it has. If url is another one, make the drain again (terraform apply -replace=…).")
 	}
 	stated := cfg.URL
 	if stated.IsNull() {

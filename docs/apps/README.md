@@ -3101,7 +3101,8 @@ elsewhere isn't detected: `headers_wo` is write-only and replaces the drain's he
 (kept in the state, sensitive) refuses a login. Its signing secret is the one credential the
 state keeps: roll gives it once, when the drain is made, and the receiver needs it. An imported
 drain's URL is taken as the file states it, unless its host isn't the one roll answers, which
-plans a new drain. The provider's README has each resource's rules.
+plans a new drain. A drain moved from `url` to `url_wo` is made again unless `url_wo` is the URL
+`url` had (the old one would stay otherwise). The provider's README has each resource's rules.
 
 ## An image built on your machine
 
