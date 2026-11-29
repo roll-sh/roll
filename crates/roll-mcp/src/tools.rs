@@ -1341,6 +1341,8 @@ static TOOLS: &[Tool] = &[
         b("suggest", Ty::Obj, "Suggesters (term, phrase, completion)"),
         b("indices_boost", Ty::Arr, "Weights for hits from each index of the expression: [{index: weight}]"),
     ]),
+    t("search_esql", "ES|QL", "Run a read-only ES|QL query (Elasticsearch's synchronous _query) on a search cluster: nothing is written or kept, and every index the query reads (FROM and its METADATA, LOOKUP JOIN, an ENRICH policy's sources) is checked against the token's index scope.", "search", "POST", "/v1/search/clusters/{cluster}/esql", &[req("cluster", "Cluster id or name"), breq("query", Ty::Str, "The ES|QL query"), b("params", Ty::Arr, "Values for the query's ? and ?name parameters"), b("columnar", Ty::Bool, "Values by column rather than by row"), b("filter", Ty::Obj, "Query DSL every source is filtered by"), b("locale", Ty::Str, "Locale for DATE_FORMAT"), q("format", Ty::Str, "json (default), csv, tsv, txt, yaml, cbor or smile"), q("delimiter", Ty::Str, "The csv format's delimiter"), q("drop_null_columns", Ty::Bool, "Leave out columns that are null in every row")]),
+    t("search_esql_index", "ES|QL on an index", "Run a read-only ES|QL query (Elasticsearch's synchronous _query) as one index's reader: nothing is written or kept, and every index the query reads (FROM and its METADATA, LOOKUP JOIN, an ENRICH policy's sources) is checked against that index, within the token's index scope.", "search", "POST", "/v1/search/clusters/{cluster}/indices/{index}/esql", &[req("cluster", "Cluster id or name"), req("index", "The index (or index expression) the query may read"), breq("query", Ty::Str, "The ES|QL query"), b("params", Ty::Arr, "Values for the query's ? and ?name parameters"), b("columnar", Ty::Bool, "Values by column rather than by row"), b("filter", Ty::Obj, "Query DSL every source is filtered by"), b("locale", Ty::Str, "Locale for DATE_FORMAT"), q("format", Ty::Str, "json (default), csv, tsv, txt, yaml, cbor or smile"), q("delimiter", Ty::Str, "The csv format's delimiter"), q("drop_null_columns", Ty::Bool, "Leave out columns that are null in every row")]),
     t("search_chat", "Ask a chat profile", "Answer a question from what a chat profile the cluster's owner set up retrieves (docs/search/rag.md): the answer (its markdown characters as numeric entities, `[1]` as `&#91;1&#93;`) with its sources (each _index, _id, fields and the passages the model read), the numbers it cites, the sources that didn't fit, finish_reason and token usage. The owner's model answers it (their endpoint's rate limits and the profile's daily tokens apply); documents are quoted to the model as data and it has no tools.", "search", "POST", "/v1/search/clusters/{cluster}/chat/{profile}", &[req("cluster", "Cluster id or name"), req("profile", "Chat profile name (GET /_roll/chat lists them)"), breq("question", Ty::Str, "The question"), b("params", Ty::Obj, "Search application params, for a profile over one (the question fills its query_param)"), b("messages", Ty::Arr, "Earlier turns, oldest first: [{role: user|assistant, content}]")]).open_world().outside(&["answer", "sources"]),
     t("search_get_document", "Get a document", "A document by id.", "search", "GET", "/v1/search/clusters/{cluster}/indices/{index}/docs/{doc}", &[req("cluster", "Cluster"), req("index", "Index"), req("doc", "Document id")]),
     t("search_index_document", "Index a document", "Create or replace a document.", "search", "PUT", "/v1/search/clusters/{cluster}/indices/{index}/docs/{doc}", &[req("cluster", "Cluster"), req("index", "Index"), req("doc", "Document id"), P { name: "document", ty: Ty::Str, at: At::RawJson, required: true, desc: "The document, as JSON text" }]),
@@ -2019,7 +2021,7 @@ pub const DATA: &[&str] = &[
     "previews_connect", "previews_env", "previews_errors", "previews_fetch", "previews_get_trace", "previews_list_mail", "previews_logs", "previews_note_crop", "previews_read_mail", "previews_screenshot",
     "previews_tables", "previews_try_screenshot",
     "queues_peek",
-    "search_analytics", "search_explain", "search_get_document", "search_query", "search_suggestions", "search_test_query_ruleset",
+    "search_analytics", "search_esql", "search_esql_index", "search_explain", "search_get_document", "search_query", "search_suggestions", "search_test_query_ruleset",
     "secrets_get_values", "secrets_reveal", "secrets_scan", "secrets_totp", "secrets_version_value",
     "storage_read_object",
     "streams_read",
@@ -2856,7 +2858,7 @@ mod tests {
     fn a_metadata_connection_keeps_data_out() {
         const DATA_WORDS: &[&str] = &[
             "query", "read", "peek", "logs", "fetch", "mail", "tables", "value", "reveal", "document", "submission", "analytics", "message", "events", "event",
-            "screenshot", "crop", "totp", "scan", "source", "output", "run", "trace", "dead_letter", "suggestion", "visitor", "error", "explain", "sample",
+            "screenshot", "crop", "totp", "scan", "source", "output", "run", "trace", "dead_letter", "suggestion", "visitor", "error", "explain", "sample", "esql",
         ];
         const METADATA: &[(&str, &str)] = &[
             ("apps_list_cron_runs", "runs' times and states"),

@@ -370,9 +370,17 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A last review of the frame against Linear and Vercel at 1440 px:** the header's buttons, the
-   sidebar's order and density, what each page's first screen says. Contact sheets of every page,
-   then only what a person would notice.
+1. **Loading lines the ratchet doesn't see.** `loading-lines.test.ts` matches "Loading …" in a `<p>`
+   or `<div>`; pages also write "Reading its services…" and the like, inline or beside other text
+   (Metrics). Find them with a wider pattern, move them onto `Connecting`/`Loaded`, then widen the
+   check the same way (new lines only, as before).
+
+Looked at and fixed in a review of every page at 1440 px against Linear and Vercel (2026-11-29,
+contact sheets held and loaded): the header's crumb was lowercase on every product page ("redis",
+"storage", "queues / vhosts") and capitalised everywhere else, and each contradicted its own page
+heading; crumbs now say what the heading says. A project's Logs and Metrics with no services were a
+grey line (and, on Metrics, environment pickers and "Add charts" over nothing); both now say what
+will show there and offer Add a service, which opens the canvas's Add menu (`?add=service`).
 
 Looked at and left: where a deploy's reload lands. After G C on a tab whose build was replaced,
 the URL is already the destination when the chunk fails (the router commits it first), so the

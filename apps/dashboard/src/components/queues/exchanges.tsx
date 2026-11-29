@@ -72,7 +72,7 @@ export function Exchanges() {
   return (
     <QueuesShell
       title="Exchanges"
-      crumb="exchanges"
+      crumb="Exchanges"
       description="Exchanges route published messages to queues and other exchanges through bindings."
       loading={vhostsPoll.loading && !vhostsPoll.error}
       offline={vhostsPoll.offline && !names}
