@@ -1,0 +1,286 @@
+//! A note's session replay (docs/previews.md, "Feedback on the preview page"): what its reviewer's
+//! page looked like and what they did on it in about the minute before the note, as the page's
+//! own recorder (`recorder.js`) kept it: one full snapshot of the DOM, then its mutations,
+//! scrolls, pointer moves, clicks and viewport changes.
+//!
+//! The recorder masks what a person typed before anything leaves their browser. This reads what
+//! it sent as untrusted data all the same (a page's code shares the recorder's realm, and a
+//! fork's preview's code is a stranger's): parsed by shape, bounded by the bytes present, masked
+//! again by the same rules, and with everything active left out, before it's kept. The player
+//! (`apps/dashboard/src/lib/preview-recording.ts`) trusts neither.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+
+/// The largest recording a page may send.
+pub const MAX: usize = 2 << 20;
+/// The most events in one, and the most nodes its snapshot and mutations name in all.
+pub const MAX_EVENTS: usize = 20_000;
+pub const MAX_NODES: usize = 100_000;
+/// The longest attribute value kept (an inline image's `data:` URL is longer: dropped).
+const MAX_ATTR: usize = 16 << 10;
+/// The most notes whose recording is kept, per preview: the oldest go.
+pub const KEPT: usize = 20;
+/// The most recordings waiting for their notes, per preview and owner (the team, or one share
+/// link's guests): the oldest go.
+pub const WAITING: usize = 5;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recording {
+    v: u8,
+    /// The page's path when the note was left (never its query).
+    #[serde(default)]
+    path: String,
+    /// The note's moment, on the events' clock (ms).
+    at: u64,
+    events: Vec<Event>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "k", rename_all = "lowercase", deny_unknown_fields)]
+enum Event {
+    /// The whole document: its viewport, where it's scrolled to, and every node in document
+    /// order (a parent before its children).
+    Snap { t: u64, w: u32, h: u32, x: i32, y: i32, nodes: Vec<Node> },
+    /// What changed: nodes gone, nodes added (each before `b`, or last), attributes set or
+    /// removed, text changed.
+    Mut {
+        t: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rm: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        add: Vec<Node>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attr: Vec<(u32, String, Option<String>)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        text: Vec<(u32, String)>,
+    },
+    /// An element scrolled (`id` 0: the window).
+    Scroll { t: u64, id: u32, x: i32, y: i32 },
+    Move { t: u64, x: i32, y: i32 },
+    Click { t: u64, x: i32, y: i32 },
+    Size { t: u64, w: u32, h: u32 },
+}
+
+/// An element (`n`, with its attributes) or a text node (`x`), under `p` (0: the document).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Node {
+    i: u32,
+    p: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    b: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    n: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    a: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    x: Option<String>,
+    /// An SVG element.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    s: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// What's known of a node the recording named, for what comes after it.
+#[derive(Clone, Copy, Default)]
+struct Known {
+    /// A text node.
+    text: bool,
+    /// Text under it is masked: a field's, an editable region's, `[data-roll-mask]`'s.
+    masked: bool,
+    /// CSS (a `<style>`'s text): never masked.
+    css: bool,
+    field: Field,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Field {
+    #[default]
+    None,
+    /// An `<input>` a person types in or chooses with: its value is never kept as it is.
+    Input,
+    /// An `<input type=button|submit|reset>`: its value is the page's own label.
+    Button,
+    /// An `<input type=password>`, now or ever: nothing of its value is kept, not its length.
+    Password,
+    Textarea,
+}
+
+/// A value a person typed, as a recording keeps it: as many dots, 64 at most.
+fn dots(value: &str) -> String {
+    "•".repeat(value.chars().count().min(64))
+}
+
+/// Text a person may have typed (or the page marked `data-roll-mask`): its shape, not its words.
+fn mask(text: &str) -> String {
+    text.chars().map(|c| if c.is_whitespace() { c } else { '•' }).collect()
+}
+
+/// `value` is a URL that runs something (`javascript:`, however it's spaced or cased).
+fn runs(value: &str) -> bool {
+    let v: String = value.chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(16).collect::<String>().to_ascii_lowercase();
+    v.starts_with("javascript:") || v.starts_with("vbscript:") || v.starts_with("data:text/html")
+}
+
+fn name_ok(name: &str, most: usize) -> bool {
+    !name.is_empty() && name.len() <= most && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b)) && !name.as_bytes()[0].is_ascii_digit()
+}
+
+fn field_of(tag: &str, attrs: &BTreeMap<String, String>) -> Field {
+    match tag {
+        "textarea" => Field::Textarea,
+        "input" => match attrs.get("type").map(|t| t.trim().to_ascii_lowercase()).as_deref() {
+            Some("password") => Field::Password,
+            Some("button" | "submit" | "reset") => Field::Button,
+            _ => Field::Input,
+        },
+        _ => Field::None,
+    }
+}
+
+/// An attribute as it's kept: `None` leaves it out (an event handler, a URL that runs something,
+/// a password's value, one too long), a typed value is dots, and what a masked region says of
+/// itself (its `alt`, `title`…) is masked with its text.
+fn attr(name: &str, value: &str, of: &Known) -> Option<String> {
+    let name = name.to_ascii_lowercase();
+    if !name_ok(&name, 64) || name.starts_with("on") || name == "srcdoc" || value.len() > MAX_ATTR || runs(value) {
+        return None;
+    }
+    if name == "value" {
+        return match of.field {
+            Field::Password => None,
+            Field::Input | Field::Textarea => Some(dots(value)), // mask: a typed value
+            Field::Button | Field::None => Some(value.to_string()),
+        };
+    }
+    if of.masked && !of.text {
+        return match name.as_str() {
+            "alt" | "title" | "aria-label" | "placeholder" | "label" => Some(mask(value)),
+            "src" | "srcset" | "poster" | "data" | "href" => None,
+            _ => Some(value.to_string()),
+        };
+    }
+    Some(value.to_string())
+}
+
+/// Reads one node in: what's kept of it (`None`: left out, with everything under it).
+fn node(mut n: Node, known: &mut HashMap<u32, Known>) -> Option<Node> {
+    // The document itself has no state; any other parent must be an element that was kept.
+    let parent = if n.p == 0 { Known::default() } else { known.get(&n.p).copied().filter(|p| !p.text)? };
+    if n.i == 0 {
+        return None;
+    }
+    let Some(tag) = n.n.as_deref().map(str::to_ascii_lowercase) else {
+        // Text: a field's own (a textarea's default value) is its value, kept as the element's.
+        let text = n.x.take()?;
+        if parent.field == Field::Textarea {
+            return None;
+        }
+        known.insert(n.i, Known { text: true, masked: parent.masked, css: parent.css, field: Field::None });
+        return Some(Node { x: Some(if parent.masked && !parent.css { mask(&text) } else { text }), a: BTreeMap::new(), s: 0, ..n });
+    };
+    // Nothing that runs, nor what only shows where nothing runs; never roll's own toolbar.
+    if !name_ok(&tag, 64) || matches!(tag.as_str(), "script" | "noscript") || n.a.contains_key("data-roll-feedback") {
+        return None;
+    }
+    let editable = n.a.get("contenteditable").is_some_and(|v| !v.trim().eq_ignore_ascii_case("false"));
+    let me = Known {
+        text: false,
+        masked: parent.masked || editable || n.a.contains_key("data-roll-mask") || matches!(tag.as_str(), "textarea" | "select"),
+        css: tag == "style",
+        field: field_of(&tag, &n.a),
+    };
+    known.insert(n.i, me);
+    let a = std::mem::take(&mut n.a).into_iter().filter_map(|(k, v)| attr(&k, &v, &me).map(|v| (k.to_ascii_lowercase(), v))).collect();
+    Some(Node { n: Some(tag), a, x: None, ..n })
+}
+
+/// What a page sent as its recording, checked and made safe to keep: its shape and size, masked
+/// by the recorder's own rules whatever the recorder did, and nothing active in it. The JSON
+/// that's kept.
+pub fn clean(bytes: &[u8]) -> Result<String, String> {
+    if bytes.len() > MAX {
+        return Err(format!("a recording is {} MiB at most", MAX >> 20));
+    }
+    let mut rec: Recording = serde_json::from_slice(bytes).map_err(|e| format!("not a recording: {e}"))?;
+    if rec.v != 1 {
+        return Err("a recording is version 1".into());
+    }
+    if rec.events.len() > MAX_EVENTS {
+        return Err(format!("a recording is {MAX_EVENTS} events at most"));
+    }
+    if !matches!(rec.events.first(), Some(Event::Snap { .. })) {
+        return Err("a recording starts with a snapshot".into());
+    }
+    // The page's path only, as a note's is.
+    rec.path = format!("/{}", rec.path.split(['?', '#']).next().unwrap_or("").trim_start_matches('/')).chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(300).collect();
+    let mut known: HashMap<u32, Known> = HashMap::new();
+    let mut seen = 0usize;
+    let mut count = |n: usize| {
+        seen += n;
+        if seen > MAX_NODES { Err(format!("a recording names {MAX_NODES} nodes at most")) } else { Ok(()) }
+    };
+    for e in &mut rec.events {
+        match e {
+            Event::Snap { nodes, .. } => {
+                count(nodes.len())?;
+                known.clear();
+                *nodes = std::mem::take(nodes).into_iter().filter_map(|n| node(n, &mut known)).collect();
+            }
+            Event::Mut { rm, add, attr: attrs, text, .. } => {
+                count(rm.len() + add.len() + attrs.len() + text.len())?;
+                // A node taken out and put back keeps what was known of it until it's added again.
+                *add = std::mem::take(add).into_iter().filter_map(|n| node(n, &mut known)).collect();
+                *attrs = std::mem::take(attrs)
+                    .into_iter()
+                    .filter_map(|(id, name, value)| {
+                        let of = known.get_mut(&id).filter(|k| !k.text)?;
+                        // An input that becomes a password field (or was one) stays one: a
+                        // "show password" switch doesn't make its value a word to keep.
+                        if name.eq_ignore_ascii_case("type") && of.field != Field::None && of.field != Field::Textarea {
+                            let now = field_of("input", &BTreeMap::from([("type".to_string(), value.clone().unwrap_or_default())]));
+                            of.field = if of.field == Field::Password { Field::Password } else { now };
+                        }
+                        let of = *of;
+                        if !name_ok(&name, 64) {
+                            return None;
+                        }
+                        match value {
+                            Some(v) => attr(&name, &v, &of).map(|v| (id, name.to_ascii_lowercase(), Some(v))),
+                            None => Some((id, name.to_ascii_lowercase(), None)),
+                        }
+                    })
+                    .collect();
+                *text = std::mem::take(text).into_iter().filter_map(|(id, value)| known.get(&id).filter(|k| k.text).map(|k| (id, if k.masked && !k.css { mask(&value) } else { value }))).collect();
+            }
+            Event::Scroll { .. } | Event::Move { .. } | Event::Click { .. } | Event::Size { .. } => {}
+        }
+    }
+    serde_json::to_string(&rec).map_err(|e| e.to_string())
+}
+
+/// A cleaned recording packed for its row (gzip, then base64: what's sealed).
+pub fn pack(json: &str) -> String {
+    use base64::Engine as _;
+    use std::io::Write as _;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let _ = gz.write_all(json.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(gz.finish().unwrap_or_default())
+}
+
+/// A packed recording read back: never more than a cleaned one can be (masking makes a
+/// character three bytes at most, so [`MAX`] four times over), whatever the row says.
+pub fn unpack(packed: &str) -> Option<String> {
+    use base64::Engine as _;
+    use std::io::Read as _;
+    const MOST: usize = MAX * 4;
+    let gz = base64::engine::general_purpose::STANDARD.decode(packed).ok()?;
+    let mut json = String::new();
+    flate2::read::GzDecoder::new(gz.as_slice()).take(MOST as u64 + 1).read_to_string(&mut json).ok()?;
+    (json.len() <= MOST).then_some(json)
+}

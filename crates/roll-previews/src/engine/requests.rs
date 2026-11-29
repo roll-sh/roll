@@ -30,6 +30,16 @@ pub fn without_words(text: &str, words: &[String]) -> String {
     words.iter().fold(text.to_string(), |t, w| t.replace(w.as_str(), "*"))
 }
 
+/// A note's session replay as it's read ([`Engine::note_recording`]).
+pub struct NoteRecording {
+    /// The cleaned recording (`recording::clean`'s JSON).
+    pub json: String,
+    /// Where its page was served from: the only origin its player loads anything from.
+    pub origin: String,
+    /// A share link's guest's.
+    pub guest: bool,
+}
+
 impl Engine {
     // ── what the API asks for ──
 
@@ -820,7 +830,75 @@ impl Engine {
         if !n.through.is_empty() {
             self.store.claim_requests(id, &n.through, &format!("share:{}", share.id), &review)?;
         }
+        // Their session replay, when their page sent one.
+        if !n.recording.is_empty() {
+            self.store.claim_recording(id, &n.recording, &format!("share:{}", share.id), &review)?;
+        }
         Ok(review)
+    }
+
+    /// `POST /__roll/recording`: a visitor's session replay as their page sent it with their note
+    /// (`bytes`, through `service`), cleaned ([`crate::recording::clean`]: masked again, nothing
+    /// active kept) and kept sealed until their note claims it (the token it answers). `None`
+    /// where nothing can be kept sealed. A share link's guest's within their link's notes an
+    /// hour, as a picture is. A fork's preview's too: what's kept is read as untrusted data
+    /// wherever it's read.
+    pub async fn keep_recording(&self, id: &str, guest: Option<&crate::store::LiveShare>, service: &str, bytes: Vec<u8>) -> Result<Option<String>> {
+        if self.store.row(id)?.change_id.is_none() {
+            return Err(Error::BadRequest("only a change's preview has notes".into()));
+        }
+        if !self.store.keeps_recordings() {
+            return Ok(None);
+        }
+        if let Some(share) = guest {
+            if !share.notes {
+                return Err(Error::Forbidden("this share link doesn't take notes".into()));
+            }
+            let since = self.store.now_ms()? - 3_600_000;
+            if self.store.guest_notes_since(id, &share.id, since)? >= crate::notes::GUEST_PER_HOUR {
+                return Err(Error::Conflict(format!("{} notes an hour through one share link: try again later", crate::notes::GUEST_PER_HOUR)));
+            }
+        }
+        let owner = guest.map_or_else(|| "team".to_string(), |s| format!("share:{}", s.id));
+        let (store, id, service) = (self.store.clone(), id.to_string(), service.to_string());
+        tokio::task::spawn_blocking(move || {
+            let json = crate::recording::clean(&bytes).map_err(Error::BadRequest)?;
+            store.keep_recording(&id, &owner, &service, &json)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("reading a recording: {e}")))?
+    }
+
+    /// `POST …/notes/{note}/recording`: its reviewer's session replay (their token, from the
+    /// page's button), kept as the note's. Only its author attaches one (`by`: every name the
+    /// caller goes by; `None` for the operator), a token is taken once, and a note has one once.
+    pub async fn attach_recording(&self, id: &str, note: &str, token: &str, by: Option<&[String]>) -> Result<()> {
+        let r = self.store.row(id)?;
+        self.own_note(&r, note, by).await?;
+        if !self.store.claim_recording(id, token, "team", note)? {
+            return Err(Error::NotFound("no such recording waiting (they wait half an hour, and a note takes one once)".into()));
+        }
+        Ok(())
+    }
+
+    /// `GET …/notes/{note}/recording`: a note's session replay, for whoever reads the note: only
+    /// while the note is one of the change's and nobody resolved it (one whose note is gone is
+    /// dropped here). The recording's JSON, the origin of the service whose page sent it (the
+    /// one place its player may load from), and whether it's a guest's.
+    pub async fn note_recording(&self, id: &str, note: &str) -> Result<NoteRecording> {
+        let r = self.store.row(id)?;
+        let none = || Error::NotFound("that note has no session replay".into());
+        let change = r.change_id.as_deref().ok_or_else(none)?;
+        let notes = self.source.feedback(change).await.map_err(|e| Error::Internal(format!("{e:#}")))?;
+        if !notes.iter().any(|n| n.id == note) || self.store.resolved_notes(id)?.contains(note) {
+            self.store.drop_recording(id, note)?;
+            return Err(none());
+        }
+        let (store, id2, note2) = (self.store.clone(), id.to_string(), note.to_string());
+        let (json, service, owner) = tokio::task::spawn_blocking(move || store.note_recording(&id2, &note2)).await.map_err(|e| Error::Internal(format!("opening a recording: {e}")))??.ok_or_else(none)?;
+        let services = self.store.services(id)?;
+        let origin = services.iter().find(|s| s.name == service).or_else(|| services.first()).and_then(|s| crate::runtime::origin_of(&s.url)).unwrap_or_default();
+        Ok(NoteRecording { json, origin, guest: owner != "team" })
     }
 
     /// `POST /__roll/requests`: a visitor's own requests through roll (`lines`, as the proxy that

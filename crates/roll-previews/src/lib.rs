@@ -28,6 +28,7 @@ pub mod engine;
 pub use roll_intercept as intercept;
 pub mod glob;
 pub mod ports;
+pub mod recording;
 pub mod mail;
 pub mod mask;
 pub mod names;

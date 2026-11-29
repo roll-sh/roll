@@ -69,6 +69,13 @@
   host.setAttribute("data-roll-feedback", "");
   host.style.cssText = "all:initial;position:fixed;right:16px;bottom:16px;z-index:2147483647";
   const root = host.attachShadow({ mode: "closed" });
+  // The session replay a note carries (Jam's and Marker.io's recordings): the page's DOM and what
+  // was done on it in about the last minute, kept here in memory by roll's recorder
+  // (`recorder.js`: nothing a person typed, no script, none of this toolbar) and sent only with a
+  // note. Only where roll previews keeps recordings; elsewhere (roll apps' hosts) the name is
+  // unset, and nothing is recorded.
+  let recorder = null;
+  try { recorder = __ROLL_RECORDER__(host); } catch { recorder = null; }
   root.innerHTML = `<style>
 :host{all:initial}
 [hidden]{display:none!important}
@@ -100,8 +107,8 @@ textarea{min-height:72px;resize:vertical}
 .reply{margin:6px 0 0 8px;padding-left:8px;border-left:1px solid rgba(255,255,255,.14)}
 .acts{display:flex;gap:6px;margin-top:6px}
 .shot{display:flex;align-items:center;gap:8px}
-.thru{display:flex;align-items:center;gap:6px}
-.thru input{accent-color:#4c8dff;margin:0}
+.thru,.rec{display:flex;align-items:center;gap:6px}
+.thru input,.rec input{accent-color:#4c8dff;margin:0}
 .shot img{height:40px;max-width:96px;border-radius:4px;border:1px solid rgba(255,255,255,.14);object-fit:cover}
 .review .head{display:flex;align-items:center;gap:8px}
 .review .pct{margin-left:auto;font-variant-numeric:tabular-nums;color:#ededed}
@@ -124,6 +131,7 @@ textarea{min-height:72px;resize:vertical}
   <textarea placeholder="What should change here?" aria-label="Your feedback" required maxlength="4000"></textarea>
   <div class="shot"><button type="button" class="resolve attach">Attach my screen</button><img alt="Your screen" hidden><span class="muted shotsaid"></span></div>
   <label class="muted thru" hidden><input type="checkbox" checked><span></span></label>
+  <label class="muted rec" hidden><input type="checkbox" checked><span></span></label>
   <div class="muted said" hidden></div>
   <div class="row"><button type="button" class="cancel">Cancel</button><button type="submit" class="go">Post in roll</button></div>
 </form>`;
@@ -157,6 +165,26 @@ textarea{min-height:72px;resize:vertical}
       thru.querySelector("span").textContent = `Attach my last ${j.count === 1 ? "request" : `${j.count} requests`} through roll`;
       thru.hidden = false;
     });
+  };
+  // Their session replay, taken as the note's form opens (time spent writing isn't in it) and
+  // kept here: it goes to this preview's host only when the note is sent, and only if they
+  // leave the box ticked. roll keeps it for the note and answers a token, as a picture's.
+  const rec = $(".rec");
+  let taken = null;
+  const take = () => {
+    taken = recorder ? recorder.take(location.pathname) : null;
+    if (!taken) return;
+    rec.querySelector("span").textContent = `Attach a replay of my last ${recorder.seconds()} s here (nothing I typed)`;
+    rec.hidden = false;
+  };
+  const sendRecording = () => {
+    if (!taken || !rec.querySelector("input").checked) return "";
+    const sent = fetch("/__roll/recording", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: taken })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => (j && typeof j.recording === "string" ? j.recording : ""))
+      .catch(() => "");
+    // roll's window opens on this click, so a slow upload doesn't hold the note: it goes without.
+    return Promise.race([sent, new Promise((r) => setTimeout(() => r(""), GUEST ? 10000 : 3000))]);
   };
   const SIDE = 1600, MAX = 1 << 20;
   const frame = async (stream) => {
@@ -400,6 +428,9 @@ textarea{min-height:72px;resize:vertical}
     picked = null;
     screen = null;
     through = null;
+    taken = null;
+    rec.hidden = true;
+    rec.querySelector("input").checked = true;
     thru.hidden = true;
     thru.querySelector("input").checked = true;
     thumb.hidden = true;
@@ -426,6 +457,7 @@ textarea{min-height:72px;resize:vertical}
     btn.hidden = true;
     form.hidden = false;
     ask();
+    take();
     note.focus();
   };
   btn.addEventListener("click", () => {
@@ -442,6 +474,7 @@ textarea{min-height:72px;resize:vertical}
     // Its picture's token (sent when it was taken; waited for only if it's still on its way).
     const shot = screen ? await screen : "";
     const own = through && thru.querySelector("input").checked ? await through : null;
+    const replay = await sendRecording();
     const ctx = {
       steps: steps.map(([t, what]) => `${Math.max(0, Math.round((Date.now() - t) / 1000))}s before · ${what}`),
       errors,
@@ -455,7 +488,7 @@ textarea{min-height:72px;resize:vertical}
         method: "POST",
         credentials: "same-origin",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: name.value.trim(), path: location.pathname, selector: picked.selector, viewport: `${innerWidth}x${innerHeight}`, note: note.value.trim(), screen: shot, through: own ? own.through : "", ...ctx }),
+        body: JSON.stringify({ name: name.value.trim(), path: location.pathname, selector: picked.selector, viewport: `${innerWidth}x${innerHeight}`, note: note.value.trim(), screen: shot, through: own ? own.through : "", recording: replay, ...ctx }),
       })
         .then(async (r) => {
           if (!r.ok) throw new Error((await r.text()).slice(0, 200) || `${r.status}`);
@@ -481,6 +514,7 @@ textarea{min-height:72px;resize:vertical}
     });
     if (shot) q.set("fb_screen", shot);
     if (own) q.set("fb_through", own.through);
+    if (replay) q.set("fb_recording", replay);
     // In a small window of roll's that posts it and closes (its form alone), the page's own list
     // read again when this one has the focus back; the whole dashboard where a popup can't open.
     // `noopener` either way: the page gets no handle on roll's window.
