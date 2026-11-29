@@ -342,6 +342,9 @@ pub struct AppsConfig {
     pub host_ttl: Duration,
     /// How long a drain's short batch waits for more lines before it goes (1 s).
     pub drain_linger: Duration,
+    /// How long a search drain's replaced key still works (60 s): other nodes send with it until
+    /// they read the drain again (every 30 s), and a batch on its way retries with it.
+    pub drain_key_grace: Duration,
     pub live: LiveConfig,
     pub prices: Prices,
     /// The biggest `roll up` upload.
@@ -401,6 +404,7 @@ impl AppsConfig {
             notify_every: Duration::from_secs(2),
             host_ttl: Duration::from_secs(1),
             drain_linger: Duration::from_secs(1),
+            drain_key_grace: Duration::from_secs(60),
             live: LiveConfig::default(),
             prices: Prices::default(),
             upload_max: 512 << 20,

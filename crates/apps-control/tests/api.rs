@@ -296,6 +296,7 @@ async fn world_full(setup: impl FnOnce(&mut AppsConfig), objects: bool, deps_set
     // Long: a change that forgets to drop a host's cached answer fails here, not by luck.
     cfg.host_ttl = Duration::from_secs(30);
     cfg.drain_linger = Duration::from_millis(50);
+    cfg.drain_key_grace = Duration::from_millis(50);
     cfg.otlp_base = Some("http://127.0.0.1:7070".into());
     cfg.allow_private = true;
     setup(&mut cfg);
@@ -4845,6 +4846,13 @@ async fn a_drain_into_the_projects_bucket_has_a_key_of_its_own() {
     assert_eq!(std::mem::take(&mut *fake.seen.lock()), ["stream logs logs-roll.apps-old 30d".to_string(), logs_only]);
     let (st, d) = call(&w.api, "PATCH", &format!("{base}/{}", d["id"].as_str().unwrap()), Some(json!({"metrics": true}))).await;
     assert_eq!((st, &d["metrics"], &d["metrics_stream"]), (StatusCode::OK, &json!(true), &json!("metrics-roll.apps.otel-old")), "{d}");
+    // Its old key goes a moment later: batches on their way, and other nodes, still hold it.
+    for _ in 0..200 {
+        if fake.seen.lock().len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     assert_eq!(std::mem::take(&mut *fake.seen.lock()), ["metrics logs metrics-roll.apps.otel-old 30d".to_string(), both("old"), "revoked key_1".to_string()]);
 }
 

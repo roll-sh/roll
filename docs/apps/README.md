@@ -5333,8 +5333,9 @@ key appends to both.
   has no metrics stream, and its key appends to its logs' stream only: nothing changes for it,
   and nobody is billed for storage they didn't ask for. Turning it on (`PATCH {metrics: true}`)
   makes the stream (30 days; the cluster's owner changes it with the stream's lifecycle) and
-  swaps the drain's key for one that appends to both, the old one revoked once the new one is
-  kept. Off again stops the minutes; the stream stays until its retention ends.
+  swaps the drain's key for one that appends to both; the old one is revoked a minute after the
+  new one is kept (other nodes send with it until they read the drain again). Off again stops
+  the minutes; the stream stays until its retention ends.
 - **What it costs.** roll apps charges nothing for a drain; the cluster meters it as any other
   write (roll search's usage: stored GiB-months, requests, loaded time). One document a minute
   for each environment that ran and one for each instance measured, none while a service

@@ -343,7 +343,8 @@ impl Apps {
 
     /// A search drain made without a metrics data stream (before metrics, or with `metrics:
     /// false`) gets one: the stream (30 days), and a key for both its streams in place of its
-    /// own, which is revoked once the new one is kept.
+    /// own. The old key is revoked `drain_key_grace` after the new one is kept (at once when the
+    /// node stops): until then other nodes, and batches on their way, still send with it.
     async fn give_metrics_stream(self: &Arc<Self>, project: &str, current: &OpenedDrain) -> Result<()> {
         let id = current.drain.id.clone();
         let gone = || Error::Conflict("the drain's cluster isn't known any more: make the drain again".into());
@@ -359,10 +360,17 @@ impl Apps {
         let (p, i, s2, k2) = (project.to_string(), id.clone(), stream.clone(), kept.clone());
         match self.db(move |s| s.rekey_drain_for_metrics(&p, &i, &s2, &headers, &k2)).await {
             Ok(old) => {
-                if let Some(old) = old
-                    && let Err(e) = self.deps.resources.unlink(kind, &cluster, &old).await
-                {
-                    tracing::warn!(drain = %id, resource = %cluster, error = %e, "apps: a drain's old key couldn't be revoked");
+                if let Some(old) = old {
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = tokio::time::sleep(this.cfg.drain_key_grace) => {}
+                            _ = this.stop.cancelled() => {}
+                        }
+                        if let Err(e) = this.deps.resources.unlink(kind, &cluster, &old).await {
+                            tracing::warn!(drain = %id, resource = %cluster, error = %e, "apps: a drain's old key couldn't be revoked");
+                        }
+                    });
                 }
                 Ok(())
             }
