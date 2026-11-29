@@ -282,11 +282,16 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **roll's own error and not-found surfaces** (the user, 2026-11-29: a deploy showed TanStack's
-   bare "Something went wrong!" with a raw red box). A root `defaultErrorComponent`, boundaries
-   that keep the sidebar and header, calm copy with Retry and Reload, the Horizon mark in its
-   `error` state, details behind a disclosure. The fallback after the deploy thread's one
-   automatic reload on `vite:preloadError`.
+1. **Lazy pieces that fail where they are.** The agents surface (`loadSurface` in
+   `agents-control.tsx`) and the sealing crypto (`agents-seal.ts`) load on demand. After a deploy
+   their import can fail like a route's. The surface sits in the header, outside
+   `ContentBoundary`, so its failure reaches the route's error page and takes the whole page down.
+   It should fail in place ("The agents didn't load. Reload"), with the page kept.
+2. **Public pages' error in their own frame.** Off `/dashboard`, `RouteError` stands alone on the
+   base. A repo page should keep the public header (`PublicShell`, already in the entry through
+   `NotFound`), as its 404 does.
+3. **Errors that reach someone.** The page's Copy is the only report today. A client error log
+   needs a rolld route and an access catalogue row, so it needs another thread.
 
 Looked at and fixed at tablet width (820 px and 1024 px, every page): the project's header cut off
 Add and the gear. The six project tabs and the header's buttons only fit side by side from 1280
