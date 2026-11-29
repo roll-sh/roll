@@ -95,9 +95,11 @@ pub fn unliteral(sent: &str) -> String {
                 out.push(c);
                 rest = &rest[len..];
             }
+            // `&` that isn't one of roll's entities, or a U+FEFF the model wrote: as it came.
             None => {
-                out.push('&');
-                rest = &rest[1..];
+                let c = rest.chars().next().unwrap_or('&');
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
             }
         }
     }
