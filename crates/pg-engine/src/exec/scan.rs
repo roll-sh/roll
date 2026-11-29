@@ -4163,8 +4163,12 @@ impl ScanNode {
                     }
                     break;
                 }
-                lz.make_all(&mut self.rb);
+                // (The entries of the next batch that go on the run, and only their rows made:
+                // every row of each batch after a range's first was made here to see whether
+                // the run went on, and so read as format 4's rows are, each made first. A
+                // 1,000-row range read took 23% more than format 4's.)
                 let (n, mut i) = (self.erow.len(), 0);
+                let mut on: Vec<usize> = Vec::new();
                 loop {
                     while i < n && self.erow[i] == NO_ROW {
                         i += 1;
@@ -4172,9 +4176,14 @@ impl ScanNode {
                     if i == n || !(self.one_run || entry_prefix(&self.erb, i) == prefix.as_slice()) {
                         break;
                     }
-                    run.push(owned(self, i));
+                    on.push(i);
                     i += 1;
                 }
+                if !on.is_empty() && !lz.is_empty() {
+                    let at: Vec<usize> = on.iter().map(|&i| self.erow[i] as usize).collect();
+                    lz.make(&mut self.rb, 0, &|x| at.contains(&x));
+                }
+                run.extend(on.into_iter().map(|i| owned(self, i)));
                 self.epos = i;
                 if i < n {
                     break;
