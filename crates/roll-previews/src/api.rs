@@ -43,6 +43,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/{id}/notes/{note}/work", post(note_work))
         .route("/v1/previews/{id}/notes/{note}/crop", get(note_crop))
         .route("/v1/previews/{id}/notes/{note}/screen", post(attach_screen))
+        .route("/v1/previews/{id}/notes/{note}/requests", post(attach_requests))
         .route("/v1/previews/{id}/mail", get(mails))
         .route("/v1/previews/{id}/mail/{mail}", get(mail_raw))
         .route("/v1/previews/{id}/screenshot.png", get(screenshot_link))
@@ -622,9 +623,27 @@ async fn vars(AxState(e): S, Path(id): Path<String>) -> crate::Result<Json<serde
 async fn notes(AxState(e): S, Path(id): Path<String>) -> crate::Result<Json<serde_json::Value>> {
     check_id(&id)?;
     e.store.row(&id)?;
+    let untrusted = !e.store.row(&id)?.trusted;
     let notes = e.open_notes(&id).await.map_err(|err| Error::Internal(format!("{err:#}")))?;
+    let mut requests = e.note_requests(&id).await?;
     let mut v = serde_json::json!({ "notes": notes });
     mark_guests(&mut v);
+    // Each note's reviewer's own requests through roll. A guest's are outside like the rest of
+    // their note, and a fork's preview's whoever left the note: their paths are its code's words.
+    for n in v["notes"].as_array_mut().into_iter().flatten() {
+        let Some(lines) = n["id"].as_str().and_then(|id| requests.remove(id)) else { continue };
+        let outside = untrusted || n["outside"] == true;
+        n["requests"] = lines
+            .into_iter()
+            .map(|l| {
+                let mut line = serde_json::json!(l);
+                if outside {
+                    line["outside"] = serde_json::json!(true);
+                }
+                line
+            })
+            .collect();
+    }
     Ok(Json(v))
 }
 
@@ -669,6 +688,28 @@ async fn attach_screen(AxState(e): S, Path((id, note)): Path<(String, String)>, 
     };
     e.attach_screen(&id, &note, &body.screen, by.as_deref()).await?;
     Ok(Json(serde_json::json!({ "note": note, "crop_own": true })))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachRequests {
+    through: String,
+}
+
+/// A note's reviewer's own requests through roll before it (their `through` token, which the
+/// page's button gave roll's window), kept as the note's: its author's only, once.
+async fn attach_requests(AxState(e): S, Path((id, note)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, Json(body): Json<AttachRequests>) -> crate::Result<Json<serde_json::Value>> {
+    check_id(&id)?;
+    if !crate::store::note_id_ok(&note) || !body.through.starts_with("rrq_") || body.through.len() > 64 {
+        return Err(Error::BadRequest("expected a note id and {through: \"rrq_…\"}".into()));
+    }
+    let by = match (who, grant) {
+        (Some(axum::Extension(u)), None) => Some(aliases_of(&e, Some(&u)).await?),
+        (_, Some(axum::Extension(g))) => Some(vec![format!("token:{}", g.name)]),
+        (None, None) => None,
+    };
+    let requests = e.attach_requests(&id, &note, &body.through, by.as_deref()).await?;
+    Ok(Json(serde_json::json!({ "note": note, "requests": requests })))
 }
 
 /// Resolve a note left on the preview's page (its review's id): the page stops listing it.
@@ -1526,7 +1567,8 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
     }
     for (scope, name, reference) in crate::settings::references(&new).into_iter().filter(|r| !before.contains(r)) {
         let (env, folder) = place(&reference).map_err(|err| Error::BadRequest(format!("{scope}: {name}: {err}")))?;
-        if env == *base {
+        // A sign-in's body's reference is read as its writer at every replay, the base's too.
+        if env == *base && scope != crate::settings::REPLAY_LOGIN_SCOPE {
             continue;
         }
         if !may_reveal(&env, &folder) {

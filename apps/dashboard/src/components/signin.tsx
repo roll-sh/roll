@@ -1,9 +1,10 @@
-import { RollLogo, RollMark } from "@roll/brand";
-import { ArrowLeft, Fingerprint, LoaderCircle, Mail } from "lucide-react";
+import { RollLogo, RollMark, useReducedMotion } from "@roll/brand";
+import { ArrowLeft, Check, Fingerprint, LoaderCircle, Mail } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
-import { acceptSignIn, accountsApi, AccountsError, useSession, type Provider, type Providers, type SignInAnswer } from "@/lib/accounts-api";
+import { acceptSignIn, accountsApi, AccountsError, refreshSession, useSession, type Provider, type Providers, type SignInAnswer } from "@/lib/accounts-api";
+import { AnimatedHeight } from "./agents/animated-height";
 import { GitHubMark, GoogleMark } from "./agents/brand-icons";
 import { TokenButton } from "./code/sign-in";
 import { useMarkState } from "./mark-state";
@@ -13,7 +14,10 @@ const ERRORS: Record<string, string> = {
   state: "That sign-in took too long or came from another browser. Try again.",
   provider: "The provider didn't let the sign-in through. Try again, or use another way.",
   unverified_email: "That account has no verified email address.",
-  not_invited: "roll is invite-only for now. Ask for an invite, then open its link.",
+  not_invited: "roll is invite-only for now, and that address isn't invited yet. Ask for an invite, then sign in again.",
+  domain_not_allowed: "roll is invite-only for now, and that address isn't invited.",
+  email_first: "Your first sign-in is by a link to your email. Enter your address below, then link this provider in your account settings.",
+  bad_link: "That sign-in link was used or ran out. Enter your email for a new one.",
   invite_email: "That account's email isn't the one the invite was sent to.",
   invite_invalid: "This invite was used, revoked or has run out.",
   link_required: "You have an account with that email. Sign in another way, then link it in your account settings.",
@@ -26,20 +30,37 @@ const ERRORS: Record<string, string> = {
 /** Where to go after: a path on this site only (not `//host` or `/\\host`, which browsers take as another host). */
 const safeReturn = (r: string | undefined) => (r && r.startsWith("/") && !/^\/[/\\]/.test(r) ? r : "/dashboard");
 
-type Step = { kind: "start" } | { kind: "code"; email: string; challenge: string } | { kind: "mfa"; recovery: boolean } | { kind: "reset"; sent: boolean };
+type Step =
+  | { kind: "start" }
+  | { kind: "code"; email: string; challenge: string }
+  // A sign-in mail's link: being opened, or (in a browser that didn't ask for the mail) waiting for a yes.
+  | { kind: "link"; confirm?: string }
+  | { kind: "mfa"; recovery: boolean }
+  | { kind: "reset"; sent: boolean }
+  // Signed in: a beat to see it worked, then on to where they were going.
+  | { kind: "done" };
 
-/** `/signin`: GitHub, Google, a company's SSO (by the email's domain) or a code by email, then the
- *  second factor when the account has one. */
-export function SignInPage({ invite, step, returnTo, error }: { invite?: string; step?: string; returnTo?: string; error?: string }) {
+/** How long "You're in" shows before the page moves on (the mark's ripple; none with reduced motion). */
+const ARRIVE_MS = 650;
+
+/** `/signin`: Google, GitHub, a company's SSO (by the email's domain) or a link and a code by
+ *  email, then the second factor when the account has one. */
+export function SignInPage({ invite, link, step, returnTo, error }: { invite?: string; link?: string; step?: string; returnTo?: string; error?: string }) {
   const navigate = useNavigate();
   const session = useSession();
   const { play, state } = useMarkState();
   const [providers, setProviders] = useState<Providers | null>(null);
   const [invited, setInvited] = useState<{ email: string } | "invalid" | null>(null);
-  const [current, setCurrent] = useState<Step>(step === "second_factor" ? { kind: "mfa", recovery: false } : { kind: "start" });
+  const [current, setCurrent] = useState<Step>(link ? { kind: "link" } : step === "second_factor" ? { kind: "mfa", recovery: false } : { kind: "start" });
   const [problem, setProblem] = useState<string | null>(error ? (ERRORS[error] ?? "That didn't work. Try again.") : null);
   const [busy, setBusy] = useState(false);
   const to = safeReturn(returnTo);
+  // Where a sign-in lands: a mail's link remembers where its person was going.
+  const dest = useRef(to);
+  const reduced = useReducedMotion();
+  // A sign-in made on this page moves on by itself, after its beat; one found (already signed in,
+  // or made in another tab) moves on at once.
+  const arriving = useRef(false);
 
   useEffect(() => {
     accountsApi.info().then((i) => setProviders(i.providers), () => setProviders({ email: false, github: false, google: false }));
@@ -48,11 +69,25 @@ export function SignInPage({ invite, step, returnTo, error }: { invite?: string;
     if (invite) accountsApi.peekInvite(invite).then((i) => setInvited({ email: i.email }), () => setInvited("invalid"));
   }, [invite]);
   // Signed in already (or just now): on to where they were going. Owing a second factor: ask for it.
+  // A mail's link is opened first, whoever the browser was signed in as: it moves on itself.
   useEffect(() => {
-    if (session.status === "signed_in") navigate({ href: to });
+    if (session.status === "signed_in" && !arriving.current && current.kind !== "link") navigate({ href: dest.current });
     if (session.status === "mfa_required" && current.kind !== "mfa" && current.kind !== "reset") setCurrent({ kind: "mfa", recovery: false });
   }, [session.status]); // eslint-disable-line react-hooks/exhaustive-deps
+  // While the mail is out, its link may be opened in another tab of this browser: this one follows.
+  const waitingForMail = current.kind === "code";
+  useEffect(() => {
+    if (!waitingForMail) return;
+    const t = setInterval(() => document.visibilityState === "visible" && void refreshSession(), 3000);
+    return () => clearInterval(t);
+  }, [waitingForMail]);
 
+  // What went wrong, in the page's words where it has them (the API's own otherwise).
+  const explain = (e: unknown) => {
+    if (!(e instanceof AccountsError)) return e instanceof Error ? e.message : String(e);
+    if (e.code === "bad_code") return "That code isn't right, or it ran out.";
+    return (e.code && ERRORS[e.code]) || e.message;
+  };
   const run = async (f: () => Promise<void>) => {
     setBusy(true);
     setProblem(null);
@@ -61,16 +96,62 @@ export function SignInPage({ invite, step, returnTo, error }: { invite?: string;
       await f();
     } catch (e) {
       play([["error", 700]], "idle");
-      setProblem(e instanceof AccountsError && e.code === "bad_code" ? "That code isn't right, or it ran out." : e instanceof Error ? e.message : String(e));
+      setProblem(explain(e));
     } finally {
       setBusy(false);
     }
   };
   const done = (a: SignInAnswer) => {
-    if (a.status === "mfa_required") setCurrent({ kind: "mfa", recovery: false });
-    else play([["success", 900]], "idle");
+    if (a.status === "mfa_required") {
+      setCurrent({ kind: "mfa", recovery: false });
+      return acceptSignIn(a);
+    }
+    arriving.current = true;
+    play([["success", 900]], "idle");
+    setCurrent({ kind: "done" });
     acceptSignIn(a);
+    window.setTimeout(() => void navigate({ href: dest.current }), reduced ? 0 : ARRIVE_MS);
   };
+  // A sign-in mail's link. The browser that asked for the mail is signed in at once; any other is
+  // told whose sign-in it is and asked first (a link someone else sent never signs you in unseen).
+  const openLink = (confirm: boolean) => {
+    const token = mailLink.current;
+    if (!token) return;
+    setBusy(true);
+    setProblem(null);
+    play([["thinking", 900]]);
+    accountsApi
+      .emailLink(token, confirm)
+      .then(
+        (a) => {
+          if (a.status === "confirm") return setCurrent({ kind: "link", confirm: a.email });
+          if (a.return_to) dest.current = safeReturn(a.return_to);
+          done(a);
+        },
+        (e) => {
+          play([["error", 700]], "idle");
+          setProblem(explain(e));
+          setCurrent({ kind: "start" });
+        },
+      )
+      .finally(() => setBusy(false));
+  };
+  // Kept here: the token is off the address bar by the time its person says "that's me".
+  const mailLink = useRef(link);
+  const opened = useRef(false);
+  useEffect(() => {
+    // Once: the link works once, and the token leaves the address bar (and the history) at once.
+    // After the session is known: a browser already signed in sends its CSRF token with the link.
+    if (!mailLink.current || opened.current || session.status === "loading") return;
+    opened.current = true;
+    void navigate({ href: "/signin", replace: true });
+    openLink(false);
+  }, [session.status]); // eslint-disable-line react-hooks/exhaustive-deps
+  const sendMail = (email: string) =>
+    run(async () => {
+      const { challenge } = await accountsApi.emailStart(email, invite, to);
+      setCurrent({ kind: "code", email, challenge });
+    });
   // Passkey autofill (GitHub's and Google's): on the start page, the email field offers the
   // passkeys this browser holds for roll; picking one signs in. A browser runs one passkey request
   // at a time, so the button below cancels this one first.
@@ -117,6 +198,8 @@ export function SignInPage({ invite, step, returnTo, error }: { invite?: string;
     });
 
   const inviteBad = invited === "invalid";
+  // What's on the card: a change of it arrives (a short fade up), and the card's height follows.
+  const stepKey = current.kind === "link" ? (current.confirm ? "confirm" : "opening") : current.kind === "mfa" ? `mfa-${current.recovery}` : current.kind === "reset" ? `reset-${current.sent}` : current.kind;
   return (
     <main className="relative grid min-h-svh place-items-center overflow-hidden bg-bg px-4 py-10" data-agents>
       <Link href="/" aria-label="roll home" className="absolute top-5 left-5">
@@ -125,21 +208,49 @@ export function SignInPage({ invite, step, returnTo, error }: { invite?: string;
       <div className="rise w-full max-w-[380px]">
         <div className="mb-6 flex flex-col items-center text-center">
           <RollMark size={88} state={busy ? "thinking" : state} />
-          <h1 className="mt-5 text-[22px] font-semibold tracking-[-0.045em]">{current.kind === "mfa" ? "One more step" : current.kind === "reset" ? "Ask an admin" : "Sign in to roll"}</h1>
-          <p className="mt-1 text-[13px] text-muted">
-            {current.kind === "mfa"
-              ? "Enter the code from your authenticator app."
-              : current.kind === "reset"
-                ? "To reset your second factor."
-              : invited && invited !== "invalid"
-                ? `You're invited as ${invited.email}.`
-                : "Databases, storage, agents: your projects in one place."}
-          </p>
+          <div key={current.kind === "mfa" || current.kind === "reset" ? current.kind : stepKey} className="arrive">
+            <h1 className="mt-5 text-[22px] font-semibold tracking-[-0.045em]">
+              {current.kind === "mfa"
+                ? "One more step"
+                : current.kind === "reset"
+                  ? "Ask an admin"
+                  : current.kind === "code"
+                    ? "Check your email"
+                    : current.kind === "done"
+                      ? "You're in"
+                      : current.kind === "link" && current.confirm
+                        ? "Is this you?"
+                        : "Sign in to roll"}
+            </h1>
+            <p className="mt-1 text-[13px] text-muted">
+              {current.kind === "mfa"
+                ? "Enter the code from your authenticator app."
+                : current.kind === "reset"
+                  ? "To reset your second factor."
+                  : current.kind === "code"
+                    ? "A sign-in link and a code are on their way."
+                    : current.kind === "done"
+                      ? "Taking you to roll…"
+                      : current.kind === "link"
+                        ? current.confirm
+                          ? "This link was asked for in another browser."
+                          : "Signing you in…"
+                        : invited && invited !== "invalid"
+                          ? `You're invited as ${invited.email}.`
+                          : "Databases, storage, agents: your projects in one place."}
+            </p>
+          </div>
         </div>
 
         <div className="rounded-2xl border border-line-2 bg-sheet p-5 shadow-sheet inset-shadow-highlight">
-          {problem && <p className="mb-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12.5px] leading-relaxed text-danger">{problem}</p>}
+          <AnimatedHeight>
+          {problem && (
+            <p key={problem} role="alert" className="arrive mb-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12.5px] leading-relaxed text-danger">
+              {problem}
+            </p>
+          )}
           {inviteBad && !problem && <p className="mb-4 rounded-lg border border-line-2 px-3 py-2 text-[12.5px] text-muted">{ERRORS.invite_invalid}</p>}
+          <div key={stepKey} className="arrive">
 
           {current.kind === "start" && (
             <Start
@@ -150,7 +261,7 @@ export function SignInPage({ invite, step, returnTo, error }: { invite?: string;
               onPasskey={passkey}
               onEmail={(email) =>
                 run(async () => {
-                  // A domain with SSO goes to the company's provider; any other gets a code.
+                  // A domain with SSO goes to the company's provider; any other gets a link and a code.
                   if (providers?.sso) {
                     try {
                       const { url } = await accountsApi.ssoStart(email, { invite, return_to: to });
@@ -160,26 +271,53 @@ export function SignInPage({ invite, step, returnTo, error }: { invite?: string;
                       if (!(e instanceof AccountsError && e.code === "no_sso") || !providers.email) throw e;
                     }
                   }
-                  const { challenge } = await accountsApi.emailStart(email, invite);
+                  const { challenge } = await accountsApi.emailStart(email, invite, to);
                   setCurrent({ kind: "code", email, challenge });
                 })
               }
             />
           )}
           {current.kind === "code" && (
-            <Code
-              key={current.challenge}
-              label={
-                <>
-                  We sent a code to <b className="font-medium text-fg">{current.email}</b> if it has an account or an invite. It works for 10 minutes.
-                </>
-              }
-              busy={busy}
-              length={6}
-              onSubmit={(code) => run(async () => done(await accountsApi.emailVerify(current.challenge, code)))}
-              onBack={() => setCurrent({ kind: "start" })}
-            />
+            <>
+              <Code
+                key={current.challenge}
+                label={
+                  <>
+                    Open the link we sent to <b className="font-medium text-fg">{current.email}</b> and you&apos;re in. Or enter the code from the same mail:
+                  </>
+                }
+                busy={busy}
+                length={6}
+                onSubmit={(code) => run(async () => done(await accountsApi.emailVerify(current.challenge, code)))}
+                onBack={() => setCurrent({ kind: "start" })}
+              />
+              <p className="mt-4 flex items-center gap-2 border-t border-line pt-3 text-[11.5px] text-muted">
+                <span className="pulse-dot size-1.5 shrink-0 rounded-full bg-accent" aria-hidden />
+                Waiting for you. This page moves on by itself when the link is opened in this browser.
+              </p>
+              <p className="mt-2 text-[11.5px] leading-relaxed text-subtle">
+                Both work once, for 10 minutes. Nothing there? Check spam, or <SendAgain key={current.challenge} busy={busy} onSend={() => sendMail(current.email)} />. A mail only goes to an address that&apos;s invited.
+              </p>
+            </>
           )}
+          {current.kind === "link" &&
+            (current.confirm ? (
+              <div className="space-y-2.5">
+                <p className="text-[12.5px] leading-relaxed text-muted">
+                  Continue to sign this browser in as <b className="font-medium text-fg">{current.confirm}</b>. If you didn&apos;t ask for a sign-in link yourself, don&apos;t.
+                </p>
+                <button disabled={busy} onClick={() => openLink(true)} className="flex h-10 w-full items-center justify-center rounded-lg bg-fg text-[13px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">
+                  Continue as {current.confirm}
+                </button>
+                <button disabled={busy} onClick={() => setCurrent({ kind: "start" })} className={button}>
+                  That&apos;s not me
+                </button>
+              </div>
+            ) : (
+              <div className="grid h-24 place-items-center">
+                <LoaderCircle className="size-4 animate-spin text-subtle motion-reduce:animate-none" />
+              </div>
+            ))}
           {current.kind === "mfa" && (
             <>
               <Code
@@ -220,6 +358,15 @@ export function SignInPage({ invite, step, returnTo, error }: { invite?: string;
               </button>
             </>
           )}
+          {current.kind === "done" && (
+            <div className="grid h-24 place-items-center">
+              <span className="grid size-9 place-items-center rounded-full bg-accent/10 text-accent">
+                <Check className="size-4" strokeWidth={1.5} />
+              </span>
+            </div>
+          )}
+          </div>
+          </AnimatedHeight>
         </div>
 
         <div className="mt-5 flex flex-col items-center gap-2 text-center text-[11.5px] text-subtle">
@@ -262,6 +409,20 @@ function ResetAsk({ busy, onSubmit }: { busy: boolean; onSubmit: (reason: string
 const button =
   "flex h-10 w-full items-center justify-center gap-2.5 rounded-lg border border-line-2 bg-raised text-[13px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
 
+/** "Send it again", once the first mail has had a moment to arrive. */
+function SendAgain({ busy, onSend }: { busy: boolean; onSend: () => void }) {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setReady(true), 20_000);
+    return () => clearTimeout(t);
+  }, []);
+  return (
+    <button type="button" disabled={busy || !ready} onClick={onSend} className="text-muted underline decoration-line-3 underline-offset-2 transition-colors hover:text-fg disabled:no-underline disabled:opacity-60">
+      send it again
+    </button>
+  );
+}
+
 function Start({
   providers,
   busy,
@@ -279,6 +440,9 @@ function Start({
 }) {
   const [email, setEmail] = useState(defaultEmail);
   useEffect(() => setEmail((e) => e || defaultEmail), [defaultEmail]);
+  // Which way was pressed: its button turns while the page works.
+  const [via, setVia] = useState<Provider | "passkey" | "email" | null>(null);
+  const turning = <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" />;
   if (!providers)
     return (
       <div className="grid h-32 place-items-center">
@@ -292,19 +456,19 @@ function Start({
   if (!social && !byEmail) return <p className="text-[12.5px] leading-relaxed text-muted">Sign-in isn't set up on this roll yet. An admin can still use their token below.</p>;
   return (
     <div className="space-y-2.5">
-      {withPasskey && (
-        <button disabled={busy} onClick={onPasskey} className={button}>
-          <Fingerprint className="size-4" /> Sign in with a passkey
+      {providers.google && (
+        <button disabled={busy} onClick={() => (setVia("google"), onOauth("google"))} className={button}>
+          {busy && via === "google" ? turning : <GoogleMark className="size-4" />} Continue with Google
         </button>
       )}
       {providers.github && (
-        <button disabled={busy} onClick={() => onOauth("github")} className={button}>
-          <GitHubMark className="size-4" /> Continue with GitHub
+        <button disabled={busy} onClick={() => (setVia("github"), onOauth("github"))} className={button}>
+          {busy && via === "github" ? turning : <GitHubMark className="size-4" />} Continue with GitHub
         </button>
       )}
-      {providers.google && (
-        <button disabled={busy} onClick={() => onOauth("google")} className={button}>
-          <GoogleMark className="size-4" /> Continue with Google
+      {withPasskey && (
+        <button disabled={busy} onClick={() => (setVia("passkey"), onPasskey())} className={button}>
+          {busy && via === "passkey" ? turning : <Fingerprint className="size-4" />} Sign in with a passkey
         </button>
       )}
       {social && byEmail && (
@@ -317,7 +481,9 @@ function Start({
           className="space-y-2.5"
           onSubmit={(e) => {
             e.preventDefault();
-            if (email.includes("@")) onEmail(email.trim());
+            if (!email.includes("@")) return;
+            setVia("email");
+            onEmail(email.trim());
           }}
         >
           <input
@@ -330,7 +496,7 @@ function Start({
             className="h-10 w-full rounded-lg border border-line-2 bg-canvas px-3 text-[13px] outline-none transition-colors focus:border-accent/60"
           />
           <button type="submit" disabled={busy || !email.includes("@")} className="flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-fg text-[13px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">
-            <Mail className="size-4" /> {providers.sso ? "Continue with email" : "Email me a code"}
+            {busy && via === "email" ? turning : <Mail className="size-4" />} Continue with email
           </button>
         </form>
       )}
