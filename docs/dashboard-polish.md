@@ -125,6 +125,22 @@ For a new page whose first GETs are known, add
 `loader: () => prefetch("/v1/…", "/v1/…")` to its route, with the paths exactly as its client
 asks for them.
 
+### Failing
+
+- When rolld can't be reached, `roll-api.ts` says so in words: "Can't reach rolld at ….
+  Is it running?" That's `Unreachable`, a `TypeError` as fetch's own is, so existing checks still
+  hold. Pages no longer show the browser's "Failed to fetch".
+- A page's first read that fails shows `LoadFailed` (`components/loading.tsx`) in the place the
+  skeleton held: what didn't load, why, and Try again. Home, a missing project and the account
+  page use it. The product pages keep their "rolld isn't running" panel, which says how to start
+  it.
+- Nothing pretends to have loaded:
+  - Home shows "—" for the month's figures, not `$0.00`, when the projects didn't load;
+  - MCP and access and Approvals no longer draw "No tokens…" or "Nothing waits for you" under a
+    failed read.
+- The sidebar keeps it short ("Projects didn't load. Try again"; the full reason is in its
+  tooltip and on the page).
+
 ## The project page
 
 - **An empty project** shows one list of what it can run (`workspace/add-list.tsx`, Railway's
@@ -164,13 +180,9 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **One way to fail.** When rolld is down or a read is refused, each page says it differently:
-   `Offline` on the product lists, `ErrorNote`, a red line, or a raw message. Give every page's
-   first read one failure state: what happened, in words, and Try again. Show it in the place the
-   skeleton held, the way the account page now does.
-2. **Prefetch for the remaining pages:** MCP and access, members, logs and metrics, previews, a
+1. **Prefetch for the remaining pages:** MCP and access, members, logs and metrics, previews, a
    repo's pages. Each is a `loader` with the paths its page reads first, `instant` where it polls.
-3. **Keep it that way:** a check that fails on a new page-level "Loading…" line or spinner in
+2. **Keep it that way:** a check that fails on a new page-level "Loading…" line or spinner in
    `apps/dashboard/src/components` and names `Connecting`/`Loaded` as the fix. Other threads add
    pages every day; agree it with them first, since it would fail their CI.
 

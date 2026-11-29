@@ -7,7 +7,7 @@ import { requestSignIn } from "@/lib/code-token";
 import { cachedHealth } from "@/lib/secrets-health-cache";
 import { hideAgents } from "@/lib/agents-surface";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
-import { spendOf, useWorkspace } from "@/lib/workspace-store";
+import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
 import { Skeleton } from "../loading";
 import { useMarkState } from "../mark-state";
 import { AccountMenu } from "./account";
@@ -139,7 +139,13 @@ function Projects({ pathname }: { pathname: string }) {
               Sign in to see your projects
             </button>
           ) : (
-            <p className="px-2 py-1.5 text-[12px] text-subtle">Projects didn't load: {ws.error}</p>
+            // Short here (the page says why in full): what happened, and the way out.
+            <p className="px-2 py-1.5 text-[12px] text-subtle" title={ws.error}>
+              Projects didn&apos;t load.{" "}
+              <button type="button" onClick={() => void loadWorkspace()} className="text-muted underline-offset-2 hover:text-fg hover:underline">
+                Try again
+              </button>
+            </p>
           )
         ) : null}
         {ws.status === "loading" && <ProjectRowsSkeleton />}
