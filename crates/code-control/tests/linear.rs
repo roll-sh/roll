@@ -1167,3 +1167,77 @@ async fn pickers_look_up_linear_through_the_owners_connection() {
     let ids: Vec<&str> = v["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["user-cy"], "{v}");
 }
+
+/// A preview note of the team's goes to Linear as an issue in the repo's team and is the note's
+/// work item; Linear's signed webhook saying that issue is completed finishes it, which is what
+/// resolves the note (roll previews asks `Code::work_closed_by_team`), once. Only the issue roll
+/// made for the note counts, by its id: another issue with the same title, or a delivery nobody
+/// signed, moves nothing. Opened again in Linear the work item is open again (roll previews
+/// never un-resolves a note), and cancelled closes it.
+#[tokio::test]
+async fn a_notes_linear_issue_completed_resolves_it_once() {
+    let w = world().await;
+    repo(&w).await;
+    let row = w.a.code.find_repo("acme", "app").unwrap();
+    let labels = ["preview-feedback".to_string()];
+    let note = ("Preview feedback: cut off", "The total is cut off.\n\nLeft by ada on /checkout of preview pv_1 (change ch_1).");
+    w.install().await;
+    w.drop_automations().await;
+    assert_eq!(w.a.code.open_linear_issue(&row, note.0, note.1, &labels).await.unwrap(), None, "no team's issues are set to this repo");
+    w.req("PUT", "/v1/code/agents/acme/linear/settings", Some(json!({ "repos": { "ENG": "app" } }))).await;
+
+    let (n, url) = w.a.code.open_linear_issue(&row, note.0, note.1, &labels).await.unwrap().unwrap();
+    assert_eq!(url, "https://linear.app/acme/issue/ENG-13");
+    let made = w.mock.ops("RollIssueCreate")[0]["input"].clone();
+    assert_eq!((&made["teamId"], &made["title"], &made["description"]), (&json!("team-1"), &json!(note.0), &json!(note.1)));
+    let issue = made["id"].as_str().unwrap().to_string();
+    // Asked again (a click that didn't hear back): the same issue and the same work item.
+    assert_eq!(w.a.code.open_linear_issue(&row, note.0, note.1, &labels).await.unwrap(), Some((n, url)));
+    assert_eq!(w.mock.ops("RollIssueCreate").len(), 1, "Linear isn't asked again");
+    let items = w.req("GET", "/v1/code/repos/acme/app/work", None).await.1;
+    assert_eq!(items.as_array().unwrap().iter().filter(|i| i["source"] == format!("linear#{issue}")).count(), 1, "{items}");
+
+    let closed = || w.a.code.work_closed_by_team(&row.id, n).unwrap();
+    let wr = &w;
+    let state = || async move { wr.req("GET", &format!("/v1/code/repos/acme/app/work/{n}"), None).await.1["state"].clone() };
+    let moved = |id: &str, kind: &str, at: &str| {
+        let mut p = issue_payload("update", json!({ "stateId": "st-progress" }));
+        p["data"]["id"] = json!(id);
+        p["data"]["title"] = json!(note.0);
+        p["data"]["state"] = json!({ "id": format!("st-{kind}"), "name": kind, "type": kind });
+        p["data"]["updatedAt"] = json!(at);
+        p
+    };
+    let mut events = w.a.code.subscribe();
+    let mut finished = || {
+        let mut n_done = 0;
+        while let Ok(e) = events.try_recv() {
+            n_done += (e.kind == "work" && e.data["number"] == n && (e.data["state"] == "done" || e.data["state"] == "closed")) as usize;
+        }
+        n_done
+    };
+    assert_eq!(closed(), None, "open");
+
+    // Another issue of the workspace with the note's title, completed: not the note's.
+    let (s, v) = w.deliver("/v1/code/linear/webhook", APP_SECRET, moved("issue-1", "completed", "2026-11-29T10:00:00.000Z")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // The note's own, completed, as someone without the signing secret says it.
+    let (s, _) = w.deliver("/v1/code/linear/webhook", "not-the-secret", moved(&issue, "completed", "2026-11-29T10:01:00.000Z")).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!((closed(), state().await, finished()), (None, json!("open"), 0));
+
+    // As Linear says it: done, once, whatever is delivered again.
+    let done = moved(&issue, "completed", "2026-11-29T10:02:00.000Z");
+    let (s, v) = w.deliver("/v1/code/linear/webhook", APP_SECRET, done.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!((closed(), state().await), (Some("Linear issue ENG-13".to_string()), json!("done")));
+    w.deliver("/v1/code/linear/webhook", APP_SECRET, done).await;
+    w.deliver("/v1/code/linear/webhook", APP_SECRET, moved(&issue, "completed", "2026-11-29T10:03:00.000Z")).await;
+    assert_eq!((closed(), finished()), (Some("Linear issue ENG-13".to_string()), 1), "said once");
+
+    // Opened again in Linear: back in roll's queue. Cancelled: closed.
+    w.deliver("/v1/code/linear/webhook", APP_SECRET, moved(&issue, "started", "2026-11-29T10:04:00.000Z")).await;
+    assert_eq!((closed(), state().await), (None, json!("open")));
+    w.deliver("/v1/code/linear/webhook", APP_SECRET, moved(&issue, "canceled", "2026-11-29T10:05:00.000Z")).await;
+    assert_eq!((closed(), state().await, finished()), (Some("Linear issue ENG-13".to_string()), json!("closed"), 1));
+}

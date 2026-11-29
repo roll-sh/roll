@@ -370,7 +370,7 @@ type Selector =
 
 type Product = "workspace" | "postgres" | "redis" | "storage" | "streams" | "nosql" | "queues"
   | "tasks" | "code" | "agents" | "secrets" | "apps" | "previews" | "search" | "observability"
-  | "access";
+  | "access" | "mcp";
 type Action = "read" | "write" | "delete" | "reveal" | "deploy" | "admin" | "scan";
 ```
 
@@ -389,6 +389,12 @@ the usual combinations, so this stays explicit without being tedious.
 | `deploy` | change production | land a change on a default branch, deploy, roll back or promote to production, bypass a merge queue |
 | `admin` | manage access and settings | IAM users and policies, API keys, stream ACLs, owner settings, webhooks, tokens (product `access`) |
 | `scan` | ask whether text holds a stored value, never see one | roll secrets' `POST …/scan` (a git server's pre-receive hook, docs/secrets.md): whole candidates of 16 characters or more only |
+
+A call of an upstream MCP server's tool through roll's gateway
+(`POST /v1/mcp/upstreams/{id}/tools/{tool}/call`) is classified from the tool's pin, never from
+what the request or the upstream says: `read` when its annotations said `readOnlyHint: true` at
+its last review, `delete` when they said `destructiveHint: true`, else `write`
+([mcp.md](mcp.md#what-a-call-is)). A tool that isn't pinned can't be called.
 
 A route whose effect depends on its body is classified from the body. Comments are stripped
 first, so they can't hide what runs, and anything that makes or changes credentials or privileges
@@ -559,7 +565,9 @@ and **environment** where the product says (a secrets environment, an app enviro
   its id, a Postgres endpoint under its project, a Redis replica under its database, and a code
   change, thread or work item under its repo (`owner/name`). tasks' queues, topics, schedules and
   functions are `queue:<name>`, `topic:<name>`, `schedule:<id>` and `function:<id>`, so a rule for
-  a queue never matches a topic of the same name.
+  a queue never matches a topic of the same name. An upstream MCP server (product `mcp`) named by
+  its name is checked under its id (`mcpu_…`): removed and registered again under the same name,
+  it's a new resource that no old rule reaches.
 
 Moving a resource into or out of a workspace project changes which tokens reach it, so the
 workspace's membership routes (`PUT`/`DELETE …/projects/{id}/resources/{kind}/{ref}`) need
@@ -623,6 +631,14 @@ A rule can grant some indices of a search cluster: `{id: "cl_1", index: "logs-*,
   patterns (`logs-*`).
 - The cluster's own routes stay the cluster's: the index list, the console (`request`, any method
   and path as the cluster's owner), keys, branches and settings need a rule for the whole cluster.
+- ES|QL (`POST /v1/search/clusters/{id}/esql`, read) takes a rule limited to some indices too: the
+  row filters by index (`filters_index`), and the gate hands the product the indices its decision
+  reaches (`roll_auth::IndexScope`: `Scope::indices_reaching`; a person's token held within their
+  session keeps the patterns of each the other reaches too, so a narrower one stays; a request a
+  person approved reaches its `ask` rules too, for that request alone; none means the whole
+  cluster). The query runs as a principal scoped to them, and every
+  index it reads (`FROM` and `METADATA`, `LOOKUP JOIN`, an `ENRICH` policy's sources) is checked
+  there; remote clusters are refused. `…/indices/{index}/esql` runs it as `{index}`'s reader.
 - Search checks the rest at query time as the caller: a query's reads of other indices (terms
   lookups, `more_like_this`, lookup runtime fields, `indexed_shape`, templates after rendering, and
   the bodies of reindex, ES|QL, SQL and the other query-bearing APIs) and a body's `_index` values
@@ -785,7 +801,10 @@ token's: the row, the resource, the rules. Making a project is the person's own
   project trusts it (`Workspace::trusts`: its home, or one of the project's owners' own;
   `Access::resource_as`). A resource in none of their projects is a 404 worded as for a missing
   one, with no role hint (that's only for a project they're in). Products that aren't member
-  products yet keep the canvas as it is.
+  products yet keep the canvas as it is, except where the product keeps the project itself
+  (`Resolvers::project_fn`): a preview is in its project, and a roll apps service is in the
+  project apps has it in (`services.project`), whatever canvas its card is on, so a move or an
+  accepted transfer changes who reaches it in the write that moves it.
 - A person's token is held within their session on a create too, whatever its own rules say: it
   never makes anything in a project its person isn't in (404), nor where their role doesn't let
   them (403). A create naming no project is refused the same way (previews'), except where it's
@@ -1016,7 +1035,7 @@ access made from a session or with the operator's token writes one audit row:
 type AuditEvent = {
   id: string; at: number;
   grant_id: string | null; grant_name: string | null; // null: the operator; a change's: the token it's about
-  source: "api" | "mcp" | "access" | "leak" | "workload";
+  source: "api" | "mcp" | "access" | "leak" | "workload" | "accounts" | "gateway";
   tool: string | null;
   method: string; route: string;      // the route pattern, never the path
   product: Product | null; action: Action | null; resource: string | null;
@@ -1045,6 +1064,10 @@ type AuditEvent = {
   refresh token: `roll logout`, an MCP client signing out) has a `revoke` row by `its client`. A
   person reading their tokens' rows sees who else changed one (an admin), not from where. roll's own acts have rows too: a leaked token revoked (`leak`), a
   workload's token revoked (`workload`).
+- **A person's sign-in to an upstream MCP server** (`source: "gateway"`, docs/mcp.md "A person's
+  own sign-in"): `decision` is `connect`, `disconnect` (their own), `drop` (the operator's, or the
+  upstream removed) or `reconnect` (its tokens stopped working), `route` `mcp.connection.<that>`,
+  `resource` the upstream, `args.user` whose connection and `args.by` who did it. Never a token.
 - The resource id is recorded (the user needs to know which database was dropped); paths, query
   strings and headers are not.
 - Arguments are redacted before they're stored: any field named like a password, secret, token,
@@ -1487,6 +1510,26 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `DELETE /v1/access/oauth/devices/{code}` | operator or person | refuse it: its next poll answers `access_denied` |
 
 OAuth's public endpoints (discovery, registration, token, revocation) are in [mcp.md](mcp.md#authorization).
+
+The MCP gateway's routes are product `mcp` (its resources are upstream MCP servers, `mcpu_…`;
+[mcp.md](mcp.md#gateway) has their bodies and answers):
+
+| route | who | what |
+| --- | --- | --- |
+| `GET /v1/mcp/upstreams` | mcp read; a signed-in person | the upstreams the caller's rules reach (never a credential); a person who isn't an admin sees the ones that take their own sign-in |
+| `POST /v1/mcp/upstreams` | mcp admin | register one; its credential is the operator's alone to set, and so is one that takes people's own sign-in |
+| `GET /v1/mcp/upstreams/{id}` | mcp read | one, with its pinned tools and which are held |
+| `POST /v1/mcp/upstreams/{id}/review` | mcp admin | pin what it lists now |
+| `DELETE /v1/mcp/upstreams/{id}` | mcp admin | remove it |
+| `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete; a signed-in person on an upstream that takes their sign-in | one call of a pinned tool, as the action it was pinned with |
+| `GET /v1/mcp/upstreams/{id}/connections` | mcp admin | who signed in to an upstream with their own account (never a token) |
+| `DELETE /v1/mcp/upstreams/{id}/connections/{user}` | mcp admin | drop one person's connection |
+| `POST /v1/mcp/upstreams/{id}/connect`, its `/callback`, `DELETE /v1/mcp/upstreams/{id}/connection` | a person, in their session | sign in to an upstream with their own account, and end it: never a token (no row; the gate refuses one) |
+
+`mcp` is a product a person's own token can name (`USER_REACH`), for the upstreams that take
+their own sign-in: a call there goes out as the person, with their authorization at the
+upstream. An upstream on the operator's shared credential is never a person's: the route refuses
+their token whatever its rules say.
 
 ## Classification
 

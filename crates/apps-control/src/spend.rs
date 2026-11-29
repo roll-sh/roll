@@ -5,7 +5,7 @@
 //! nothing wakes or deploys, and visitors get a 402 page, until the month turns or the limit is
 //! raised. One node (`apps:spend`) decides; every node keeps the capped services in memory.
 
-use crate::{Apps, Error, Result};
+use crate::{Apps, Code, Error, Result};
 use chrono::{Datelike, TimeZone, Utc};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -104,9 +104,7 @@ impl Apps {
     /// and cap: the next pass (within 30 s) decides them again against the new limits.
     pub async fn set_limits(self: &Arc<Self>, project: &str, body: Value) -> Result<Value> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["alert_usd", "hard_usd"].contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["alert_usd", "hard_usd"])?;
         let usd = |k: &str| -> Result<Option<f64>> {
             match o.get(k) {
                 None | Some(Value::Null) => Ok(None),
@@ -135,7 +133,7 @@ impl Apps {
     pub(crate) async fn refuse_paused(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
         let (sid, e) = (service.to_string(), env.to_string());
         if self.db(move |s| Ok(s.environment(&sid, &e).map(|r| r.paused).unwrap_or(false))).await? {
-            return Err(Error::Conflict("this environment is paused: resume it to deploy".into()));
+            return Err(Error::Refused(Code::Paused, "this environment is paused: resume it to deploy".into()));
         }
         Ok(())
     }
@@ -159,11 +157,15 @@ impl Apps {
                         log.line("paused by its schedule");
                     }
                 }
-                // Its window ended: resumed if the schedule paused it (not a person's "held").
-                (false, paused, Some(mark)) => {
-                    if paused && mark != "held" && self.set_env_paused(&e.service, &e.name, false).await.is_ok() {
+                // Its window ended: resumed if the schedule paused it (not a person's "held"),
+                // and only while its mark is still there, in the write that takes it: a transfer
+                // accepted since the mark was read took it, and stays paused.
+                (false, true, Some(mark)) if mark != "held" => {
+                    if self.pause_env(&e.service, &e.name, false, Some((&key, mark))).await.is_ok_and(|resumed| resumed) {
                         log.line("resumed by its schedule");
                     }
+                }
+                (false, _, Some(_)) => {
                     let _ = self.db(move |s| s.take_state(&k2)).await;
                 }
                 _ => {}
@@ -178,7 +180,7 @@ impl Apps {
         let freeze = self.db(move |s| Ok(s.environment(&sid, &e).ok().and_then(|r| r.freeze))).await?;
         let Some(f) = freeze.filter(|f| f.on(code_sql::now_ms())) else { return Ok(()) };
         if !over {
-            return Err(Error::Conflict(format!("{}: deploying anyway takes the header `X-Roll-Override: 1`, an admin's call (rolling back to what was live never is)", f.says())));
+            return Err(Error::Refused(Code::Frozen, format!("{}: deploying anyway takes the header `X-Roll-Override: 1`, an admin's call (rolling back to what was live never is)", f.says())));
         }
         self.audit("freeze.overridden", service, env, actor, serde_json::json!({ "reason": f.reason })).await;
         Ok(())
@@ -186,7 +188,7 @@ impl Apps {
 
     pub(crate) fn refuse_capped(&self, service: &str) -> Result<()> {
         if self.capped(service) {
-            return Err(Error::Conflict("this project reached its spending limit for the month: raise the limit to deploy".into()));
+            return Err(Error::Refused(Code::SpendLimit, "this project reached its spending limit for the month: raise the limit to deploy".into()));
         }
         Ok(())
     }

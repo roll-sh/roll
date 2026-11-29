@@ -536,7 +536,11 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("/_roll/tenants", "hosted tasks tenants: the tasks token"),
         ("/kafka/v3", "Confluent REST: stream API keys"),
         ("/internal", "signed hops between nodes"),
-        ("/v1/code/chat/", "Slack and Discord: signed by the platform"),
+        ("/v1/code/chat/slack/", "Slack: signed by the platform"),
+        ("/v1/code/chat/discord/", "Discord: signed by the platform"),
+        ("/v1/code/chat/links", "a person's chat links (GET, POST): their own session (one that proved who it is lately, to make one), never a token"),
+        ("/v1/code/chat/links/{id}", "unlinking one of a person's chat links: their own session, never a token"),
+        ("/v1/code/chat/link-codes/{code}", "what a chat link would tie to the account: the person's own session, never a token"),
         ("/v1/code/github", "the GitHub App: signed webhooks and the installation flow"),
         ("/v1/code/linear", "Linear: signed webhooks and OAuth"),
         ("/v1/code/agents/connect", "machines' relay link: machine tokens"),
@@ -560,6 +564,7 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("/v1/secrets/acme/{ca}", "ACME on a CA: the account key's JWS and its External Account Binding are the credential"),
         ("/v1/secrets/oidc", "roll's OIDC issuer: public keys and discovery, fetched anonymously by clouds"),
         ("/v1/secrets/audit/jwks", "the audit log's digest keys: public, as an export is checked against them offline"),
+        ("/v1/mcp/upstreams/{id}/connect/client", "the MCP gateway's client metadata document: public, fetched anonymously by an upstream's authorization server"),
     ];
     let unscoped: Vec<_> = scoped
         .lock()
@@ -824,6 +829,138 @@ async fn mcp_search_with_a_project_token() {
     assert!(names(TOKEN).await.iter().any(|n| n == "secrets_list_environments"), "the operator's list");
     let listed = names(&token).await;
     assert!(listed.iter().any(|n| n.starts_with("search_")) && !listed.iter().any(|n| n.starts_with("postgres_") || n == "secrets_list_environments"), "{listed:?}");
+}
+
+/// A service offered to another owner's project (roll apps' transfers), decided by rolld's gate
+/// with apps' real resolvers. Accepting is the target project's admin's alone and cancelling is
+/// either side's (a transfer resolves to its projects), never a stranger's. Once it's accepted the
+/// service is its new project's at the gate, which reads the project apps keeps it in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_transfer_is_decided_by_the_projects_on_each_side() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "apps".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let began = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(began.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let call = |token: &str, method: reqwest::Method, path: String, body: serde_json::Value| {
+        let req = http.request(method, format!("{api}{path}")).bearer_auth(token);
+        let req = if body.is_null() { req } else { req.json(&body) };
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    let made = |answer: (u16, serde_json::Value), field: &str| {
+        assert!(answer.0 < 300, "{answer:?}");
+        answer.1[field].as_str().unwrap_or_else(|| panic!("{answer:?}")).to_string()
+    };
+    // Three people's projects (three owners): the service's, the one it's offered to, a stranger's.
+    // Each has a token with admin on apps in it alone.
+    let mut projects = Vec::new();
+    for (email, name) in [("ada@example.com", "old"), ("bob@example.com", "new"), ("cy@example.com", "other")] {
+        let cookie = sign_in(&http, &api, &home.path().join("outbox"), email).await;
+        let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        let r = http.post(format!("{api}/v1/workspace/projects")).header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", session["csrf"].as_str().unwrap()).json(&serde_json::json!({ "name": name })).send().await.unwrap();
+        let project = made((r.status().as_u16(), r.json().await.unwrap_or_default()), "id");
+        let rules = serde_json::json!([{ "product": "apps", "resources": [{ "project": project }], "actions": { "read": "allow", "admin": "allow" } }]);
+        let token = made(call(TOKEN, reqwest::Method::POST, "/v1/access/tokens".into(), serde_json::json!({ "name": name, "rules": rules })).await, "token");
+        projects.push((project, token));
+    }
+    let [(old, old_token), (new, new_token), (_, stranger)] = &projects[..] else { unreachable!() };
+    let svc = made(call(TOKEN, reqwest::Method::POST, "/v1/apps/services".into(), serde_json::json!({ "project": old, "name": "api", "source": { "kind": "upload" } })).await, "id");
+    let offer = || async { made(call(old_token, reqwest::Method::POST, format!("/v1/apps/services/{svc}/transfer"), serde_json::json!({ "project": new })).await, "id") };
+    let decide = |token: &str, tid: &str, what: &str| {
+        let c = call(token, reqwest::Method::POST, format!("/v1/apps/transfers/{tid}/{what}"), serde_json::json!({}));
+        async move { c.await.0 }
+    };
+    let first = offer().await;
+    assert_eq!(decide(stranger, &first, "accept").await, 403, "a stranger's project accepts nothing");
+    assert_eq!(decide(stranger, &first, "cancel").await, 403, "nor cancels it");
+    assert_eq!(decide(old_token, &first, "accept").await, 403, "its old owner's admin isn't the target's");
+    assert_eq!(decide(old_token, &first, "cancel").await, 200, "the offering side cancels");
+    let second = offer().await;
+    assert_eq!(decide(new_token, &second, "cancel").await, 200, "the receiving side declines");
+    let third = offer().await;
+    assert_eq!(decide(new_token, &third, "accept").await, 200, "the target project's admin accepts");
+    // It's the new project's from the accept's write: its old project's token has lost it.
+    let read = |token: &str| {
+        let c = call(token, reqwest::Method::GET, format!("/v1/apps/services/{svc}"), serde_json::Value::Null);
+        async move { c.await.0 }
+    };
+    assert_eq!((read(old_token).await, read(new_token).await), (403, 200));
+}
+
+/// The services list a page at a time, for a token that reaches one project's (roll apps cuts the
+/// page, then rolld's gate drops the rows the token can't read): a page left empty still says
+/// where the next one starts (`X-Roll-Next-After`), so the token's own service on a later page is
+/// reached, and the last page says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_narrowed_token_pages_past_services_it_cant_read() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "apps".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let began = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(began.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let made = |status: u16, answer: serde_json::Value| {
+        assert!(status < 300, "{status} {answer}");
+        answer["id"].as_str().unwrap_or_else(|| panic!("{answer}")).to_string()
+    };
+    // Two projects, the older service in the one the token doesn't reach.
+    let cookie = sign_in(&http, &api, &home.path().join("outbox"), "ada@example.com").await;
+    let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let mut services = Vec::new();
+    for name in ["theirs", "mine"] {
+        let r = http.post(format!("{api}/v1/workspace/projects")).header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", session["csrf"].as_str().unwrap()).json(&serde_json::json!({ "name": name })).send().await.unwrap();
+        let project = made(r.status().as_u16(), r.json().await.unwrap_or_default());
+        let r = http.post(format!("{api}/v1/apps/services")).bearer_auth(TOKEN).json(&serde_json::json!({ "project": project, "name": "api", "source": { "kind": "upload" } })).send().await.unwrap();
+        services.push((project, made(r.status().as_u16(), r.json().await.unwrap_or_default())));
+        // Oldest first: the two never share a millisecond.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let [(_, theirs), (mine_project, mine)] = &services[..] else { unreachable!() };
+    let rules = serde_json::json!([{ "product": "apps", "resources": [{ "project": mine_project }], "actions": { "read": "allow" } }]);
+    let r = http.post(format!("{api}/v1/access/tokens")).bearer_auth(TOKEN).json(&serde_json::json!({ "name": "mine", "rules": rules })).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let token = r.json::<serde_json::Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let page = |after: Option<String>| {
+        let req = http.get(format!("{api}/v1/apps/services?limit=1{}", after.map(|a| format!("&after={a}")).unwrap_or_default())).bearer_auth(&token);
+        async move {
+            let r = req.send().await.unwrap();
+            assert_eq!(r.status(), 200);
+            let next = r.headers().get("x-roll-next-after").map(|v| v.to_str().unwrap().to_string());
+            let ids: Vec<String> = r.json::<Vec<serde_json::Value>>().await.unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect();
+            (ids, next)
+        }
+    };
+    let (first, next) = page(None).await;
+    assert_eq!((first, next.as_deref()), (vec![], Some(theirs.as_str())), "the page held only the other project's service");
+    assert_eq!(page(next).await, (vec![mine.clone()], None), "its own service, on the last page");
 }
 
 /// A search cluster homed in a project its owner doesn't manage, with no hand-over ever decided for

@@ -8,6 +8,8 @@ use super::{Hub, Link, link_of, mark, set_mark};
 use crate::model::{Change, ChangeState, Check, CheckStatus, Preview, PreviewState, RepoRow, WorkItem, WorkState};
 use crate::{Code, Result};
 use code_github::model::{CheckAction, CheckConclusion, CheckOutput, CheckRunRequest, CheckStatus as GhStatus};
+use code_sql::Value as SqlValue;
+use std::collections::{BTreeSet, HashMap};
 
 fn connected(code: &Code, repo_id: &str) -> Option<(RepoRow, Link)> {
     let r = code.db.repo_by_id(repo_id).ok()??;
@@ -67,21 +69,75 @@ impl Code {
     }
 
     /// What closed work item `number` of the repo, when someone who speaks for the team did:
-    /// done or closed in roll (a fix that landed, a writer), or its GitHub issue (one roll's App
-    /// opened) closed by someone GitHub says can push. `None` while it's open, and for a close
+    /// done or closed in roll (a fix that landed, a writer), its GitHub issue (one roll's App
+    /// opened) closed by someone GitHub says can push, or its Linear issue (one roll made in the
+    /// owner's workspace) completed or cancelled there, as Linear's signed webhook said. `None` while it's open, and for a close
     /// GitHub can't vouch for. roll previews resolves a note made this item by it (docs/previews.md).
     pub fn work_closed_by_team(&self, repo_id: &str, number: u64) -> Result<Option<String>> {
-        let Some(w) = self.db.work_by_number(repo_id, number)? else { return Ok(None) };
-        if !matches!(w.state, WorkState::Done | WorkState::Closed) {
-            return Ok(None);
+        Ok(self.works_closed(&[(repo_id.to_string(), number)])?.pop().flatten())
+    }
+
+    /// [`Code::work_closed_by_team`] for the work items of many changes' repos at once
+    /// (`(change, number)`, answered in that order; a change that's gone is `None`): three reads
+    /// for each 200 of them, whatever repos they're in. roll previews' pass asks for every note's
+    /// item this way.
+    pub fn works_closed_by_team(&self, items: &[(String, u64)]) -> Result<Vec<Option<String>>> {
+        let mut repos: HashMap<String, String> = HashMap::new();
+        for chunk in items.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let ids: Vec<&str> = chunk.iter().map(|(change, _)| change.as_str()).collect();
+            repos.extend(self.db.sql().query(&format!("SELECT id, repo_id FROM changes WHERE id IN ({marks})"), ids, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?);
         }
-        let Some(issue) = w.source.strip_prefix("github#") else { return Ok(Some(format!("work item #{number}"))) };
-        Ok(match mark(self, &format!("issue-closed:{}", w.id))?.as_deref() {
-            Some("github") => None,
-            Some(super::CLOSED_BY_WRITER) => Some(format!("GitHub issue #{issue}")),
-            // Finished in roll (GitHub hears it from roll).
-            _ => Some(format!("work item #{number}")),
-        })
+        let known: Vec<(String, u64)> = items.iter().filter_map(|(change, number)| Some((repos.get(change)?.clone(), *number))).collect();
+        let mut closed = self.works_closed(&known)?.into_iter();
+        Ok(items.iter().map(|(change, _)| repos.get(change).and_then(|_| closed.next().flatten())).collect())
+    }
+
+    /// What closed each `(repo, number)`, in that order ([`Code::work_closed_by_team`]'s rule).
+    /// Only items done or closed are read, so no lease is expired on the way: a claim that ran
+    /// out is open either way.
+    fn works_closed(&self, items: &[(String, u64)]) -> Result<Vec<Option<String>>> {
+        // (repo, number) → the finished item's id and where it came from.
+        let mut finished: HashMap<(String, u64), (String, String)> = HashMap::new();
+        for chunk in items.chunks(200) {
+            let repos: BTreeSet<&str> = chunk.iter().map(|(repo, _)| repo.as_str()).collect();
+            let numbers: BTreeSet<u64> = chunk.iter().map(|(_, number)| *number).collect();
+            let marks = |n: usize| vec!["?"; n].join(", ");
+            let sql = format!("SELECT repo_id, number, id, source FROM work_items WHERE state IN ('done', 'closed') AND repo_id IN ({}) AND number IN ({})", marks(repos.len()), marks(numbers.len()));
+            let args: Vec<SqlValue> = repos.iter().map(|r| SqlValue::Text(r.to_string())).chain(numbers.iter().map(|n| SqlValue::Int(*n as i64))).collect();
+            let rows = self.db.sql().query(&sql, args, |r| Ok(((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64), (r.get::<_, String>(2)?, r.get::<_, String>(3)?))))?;
+            finished.extend(rows);
+        }
+        // Who closed the ones that are GitHub issues.
+        let keys: Vec<String> = finished.values().filter(|(_, source)| source.starts_with("github#")).map(|(id, _)| format!("issue-closed:{id}")).collect();
+        let mut closers: HashMap<String, String> = HashMap::new();
+        for chunk in keys.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            closers.extend(self.db.sql().query(&format!("SELECT key, value FROM github_marks WHERE key IN ({marks})"), chunk, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?);
+        }
+        // Which Linear said were done (a note's issue roll made there, kept by Linear's id).
+        let linear: Vec<&str> = finished.values().filter(|(_, source)| source.starts_with("linear#")).map(|(id, _)| id.as_str()).collect();
+        let mut in_linear: HashMap<String, String> = HashMap::new();
+        for chunk in linear.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            in_linear.extend(self.db.sql().query(&format!("SELECT work_id, key FROM note_issues WHERE tracker = 'linear' AND closed_at IS NOT NULL AND work_id IN ({marks})"), chunk, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?);
+        }
+        Ok(items
+            .iter()
+            .map(|(repo, number)| {
+                let (id, source) = finished.get(&(repo.clone(), *number))?;
+                if let Some(key) = in_linear.get(id) {
+                    return Some(format!("Linear issue {key}"));
+                }
+                let Some(issue) = source.strip_prefix("github#") else { return Some(format!("work item #{number}")) };
+                match closers.get(&format!("issue-closed:{id}")).map(String::as_str) {
+                    Some("github") => None,
+                    Some(super::CLOSED_BY_WRITER) => Some(format!("GitHub issue #{issue}")),
+                    // Finished in roll (GitHub hears it from roll).
+                    _ => Some(format!("work item #{number}")),
+                }
+            })
+            .collect())
     }
 }
 
@@ -790,8 +846,8 @@ fn page_checks(e: &crate::model::PreviewEnvironment) -> Option<String> {
         details.push_str(&new_errors_line(n, &branch));
     }
     if !e.served_secrets.is_empty() {
+        // Which, and where, is said above the details: it can't wait in a fold.
         summary.push(format!("serves {}", plural(e.served_secrets.len() as u64, "secret value", "secret values")));
-        details.push_str(&served_line(&e.served_secrets));
     }
     if let Some(s) = e.skipped.as_ref().filter(|s| !s.pages.is_empty() || s.stories > 0) {
         details.push_str(&skipped_line(s));
@@ -875,7 +931,7 @@ fn page_path(p: &str) -> String {
 }
 
 /// A branch's name as the comment may show it (no markup).
-fn branch_name(b: &str) -> String {
+pub(super) fn branch_name(b: &str) -> String {
     b.chars().filter(|c| c.is_ascii_alphanumeric() || "-_./".contains(*c)).take(60).collect()
 }
 
@@ -991,7 +1047,10 @@ fn preview_comment(c: &Change, teardown: Option<&str>) -> String {
 }
 
 /// The preview's pull request comment, for a change's preview or another one's (a Git URL
-/// service's on roll apps: roll previews posts it there itself), ended by `marker`.
+/// service's on roll apps: roll previews posts it there itself), ended by `marker`. It leads with
+/// what needs a person (`verdict.rs`: the sheet's strip, in one line), says in full what stopped
+/// it or waits on someone, and only then the details: services, data, the picture, the folded
+/// checks, the cost. Each part is said once.
 pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&str>) -> String {
     let Some(p) = p else {
         return match teardown {
@@ -1007,6 +1066,33 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
             // Asleep or awake, it's ready: the comment only changes when something real does.
             let state = if e.state == "sleeping" { "ready" } else { e.state.as_str() };
             out.push_str(&format!("**roll preview** · {}{link}\n\n", word(state)));
+            // What needs a person, in one line (the sheet's strip: `verdict.rs`), then each of
+            // those said in full, most serious first; the details come after.
+            if let Some(line) = super::verdict::line(e) {
+                out.push_str(&line);
+            }
+            // What stopped it (a failed seed's or release's output) is what there is to read.
+            if let Some(err) = &p.error {
+                out.push_str(&format!("{}\n\n", output_fence(err)));
+            }
+            // Each part with whether it waits on someone: said once, above the details or among them.
+            let checks = browser_checks_line(&e.browser_checks).map(|l| (l, e.browser_checks.iter().any(|c| c.state == "failed")));
+            let api = e.base_change.as_ref().and_then(|b| Some((b, b.api.as_ref()?))).map(|(b, api)| (api_line(api, &b.api_breaking, &branch_name(&b.branch)), api.removed_n > 0 || !b.api_breaking.is_empty()));
+            let schema = e.schema_changes.as_ref().filter(|l| !l.is_empty());
+            let on_main = main_on_change_line(e).map(|l| (l, e.main_on_change.as_ref().is_some_and(|m| !m.broke.is_empty())));
+            let review = e.visual_review.as_ref().and_then(|v| Some((review_line(v, e.dashboard_url.as_deref())?, v.state != "accepted")));
+            let part = |out: &mut String, x: &Option<(String, bool)>, waits: bool| out.push_str(x.as_ref().filter(|(_, w)| *w == waits).map_or("", |(l, _)| l.as_str()));
+            part(&mut out, &on_main, true);
+            if !e.served_secrets.is_empty() {
+                out.push_str(&served_line(&e.served_secrets));
+            }
+            part(&mut out, &checks, true);
+            part(&mut out, &api, true);
+            if schema.is_some() {
+                out.push_str(&risks_line(&e.schema_risks));
+            }
+            part(&mut out, &review, true);
+            out.push_str(&notes_block(&e.notes));
             if !e.services.is_empty() {
                 out.push_str("| Service | URL |\n| --- | --- |\n");
                 for s in &e.services {
@@ -1031,37 +1117,27 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
                     out.push_str(&format!("![The preview's first page]({url})\n\n"));
                 }
             }
-            if let Some((b, api)) = e.base_change.as_ref().and_then(|b| Some((b, b.api.as_ref()?))) {
-                out.push_str(&api_line(api, &b.api_breaking, &branch_name(&b.branch)));
-            }
+            part(&mut out, &api, false);
             if let Some(b) = e.base_change.as_ref().filter(|b| b.api_unread) {
                 out.push_str(&format!("**Its API against `{}`:** its OpenAPI document couldn't be read (gone, broken, or too big or slow), so nothing is compared.\n\n", branch_name(&b.branch)));
             }
-            if let Some(lines) = e.schema_changes.as_ref().filter(|l| !l.is_empty()) {
-                out.push_str(&risks_line(&e.schema_risks));
+            if let Some(lines) = schema {
                 out.push_str(&schema_block(lines));
                 out.push_str(&overlaps_line(&e.schema_overlaps));
             }
             if let Some(line) = release_line(e) {
                 out.push_str(&line);
             }
-            if let Some(line) = main_on_change_line(e) {
-                out.push_str(&line);
+            part(&mut out, &on_main, false);
+            part(&mut out, &review, false);
+            part(&mut out, &checks, false);
+            if let Some(block) = page_checks(e) {
+                out.push_str(&block);
             }
-            out.push_str(&notes_block(&e.notes));
             out.push_str(&format!(
                 "Costs about ${:.2} a month asleep and ${:.3} an hour in use. It sleeps when nobody visits; the first request wakes it.\n",
                 e.sleeping_usd_month, e.active_usd_hour
             ));
-            if let Some(line) = e.visual_review.as_ref().and_then(|v| review_line(v, e.dashboard_url.as_deref())) {
-                out.push_str(&line);
-            }
-            if let Some(block) = page_checks(e) {
-                out.push_str(&block);
-            }
-            if let Some(line) = browser_checks_line(&e.browser_checks) {
-                out.push_str(&line);
-            }
             if let Some(line) = earlier_line(&e.earlier) {
                 out.push_str(&line);
             }
@@ -1077,7 +1153,7 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
             out.push('\n');
         }
     }
-    if let Some(err) = &p.error {
+    if let Some(err) = p.error.as_ref().filter(|_| p.environment.is_none()) {
         out.push_str(&format!("\n{}\n", output_fence(err)));
     }
     out.push_str(&format!("\n{marker}"));

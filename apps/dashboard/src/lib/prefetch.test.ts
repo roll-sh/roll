@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { notifyTokenChanged } from "./code-token";
 import { forgetEarly } from "./prefetch";
 import { call, prefetch } from "./roll-api";
 
@@ -58,5 +59,19 @@ describe("data started before the page asks (prefetch on intent)", () => {
     await call("POST", "/v1/redis/databases", {});
     prefetch("/v1/redis");
     await expect(call("GET", "/v1/redis")).resolves.toMatchObject({ n: 4 });
+  });
+
+  it("someone else signing in never sees what was read for the last person", async () => {
+    vi.stubGlobal("window", { dispatchEvent: () => true });
+    const f = vi.fn(async () => json({ n: f.mock.calls.length }));
+    vi.stubGlobal("fetch", f);
+
+    prefetch("/v1/access/tokens");
+    await expect(call("GET", "/v1/access/tokens")).resolves.toMatchObject({ n: 1 });
+    // A hover started for the first person, then a sign-out and someone else's sign-in.
+    prefetch("/v1/access/tokens");
+    notifyTokenChanged();
+    prefetch("/v1/access/tokens");
+    await expect(call("GET", "/v1/access/tokens")).resolves.toMatchObject({ n: 3 });
   });
 });

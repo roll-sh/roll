@@ -27,7 +27,7 @@ impl Accounts {
         }
         Ok(to
             .into_iter()
-            .map(|to| Mail {
+            .map(|to| Mail { html: None,
                 to,
                 subject: format!("roll security: {what}"),
                 text: format!(

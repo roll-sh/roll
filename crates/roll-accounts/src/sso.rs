@@ -49,7 +49,7 @@ const STARTS_PER_CONNECTION: i64 = 600;
 const VISITS_PER_ADDRESS: i64 = 30;
 
 /// Domains anyone can have an address at: never a company's to claim.
-const PUBLIC_MAIL: &[&str] = &[
+pub(crate) const PUBLIC_MAIL: &[&str] = &[
     "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "yahoo.com", "ymail.com", "icloud.com", "me.com", "mac.com", "aol.com",
     "proton.me", "protonmail.com", "pm.me", "gmx.com", "gmx.de", "gmx.net", "web.de", "mail.com", "yandex.com", "yandex.ru", "zoho.com", "fastmail.com", "hey.com",
     "qq.com", "163.com", "126.com", "naver.com", "mail.ru", "tutanota.com", "duck.com",
@@ -283,6 +283,13 @@ impl Accounts {
             Some(conn) if conn.enforce => Err(Error::Forbidden(format!("sign in with {}: your organization requires it", conn.name), "sso_required")),
             _ => Ok(()),
         }
+    }
+
+    /// Whether `user` signs in only through SSO: their email's domain is a connection's that
+    /// enforces it, so every session of theirs is an SSO one.
+    pub(crate) fn sso_only(&self, user: &str) -> Result<bool> {
+        let email = self.db.read(|c| c.query_row("SELECT email FROM users WHERE id = ?", [user], |r| r.get::<_, String>(0)).optional())?;
+        Ok(email.map(|e| self.sso_for(&e)).transpose()?.flatten().is_some_and(|c| c.enforce))
     }
 
     /// The same check for an address (an email code's start): the domain alone decides.
@@ -783,7 +790,7 @@ impl Accounts {
             Next::Create { provision } => {
                 let (user, new) = match &st.invite_id {
                     Some(i) => (self.create_user(NewUser { invite_id: i, email, hint: None, name, identity: Some((&provider, subject, email)) })?, "invite"),
-                    None if provision => (self.provision_user(email, name, Some((&provider, subject)), &provider)?, "provisioned"),
+                    None if provision => (self.provision_user(email, name, Some((&provider, subject, email)), &provider)?, "provisioned"),
                     None => return Err(Error::BadRequest("no account has this email, and there was no invite".into(), Some("not_invited"))),
                 };
                 Ok(Finished::SignIn { user, return_to: st.return_to, new: Some(new), sid: None })

@@ -92,7 +92,7 @@ function useDatabase(id: string) {
 /** Placeholder while the route's params resolve. */
 export function RedisDatabaseLoading() {
   return (
-    <AppShell crumb="redis">
+    <AppShell crumb="Redis">
       <Connecting shape="detail" />
     </AppShell>
   );
@@ -117,13 +117,14 @@ export function RedisDatabase({ id }: { id: string }) {
   const crumb = (
     <>
       <Link href="/dashboard/redis" className="text-muted hover:text-fg">
-        redis
+        Redis
       </Link>{" "}
       <span className="text-subtle">/</span> {db?.name ?? id}
     </>
   );
 
-  if (offline) {
+  // Once it has loaded, the page keeps its data while rolld is away (the shell says so).
+  if (offline && !db) {
     return (
       <AppShell crumb={crumb}>
         <Offline />

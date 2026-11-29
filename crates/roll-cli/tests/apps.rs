@@ -125,13 +125,14 @@ async fn variables_and_an_environment_through_the_cli() {
     t.ok(&["env", "-s", "web", "-p", "acme", "-e", "staging"]).await;
     t.ok(&["vars", "-s", "web", "-p", "acme", "-e", "staging", "--from-file", "back.env"]).await;
     let staging = t.ok(&["vars", "-s", "web", "-p", "acme", "-e", "staging", "--reveal"]).await;
-    let pem_line = staging.lines().find(|l| l.starts_with("PEM=")).unwrap_or_else(|| panic!("{staging}"));
-    assert_eq!(pem_line, revealed.lines().find(|l| l.starts_with("PEM=")).unwrap(), "read back exactly");
+    // In single quotes, its line breaks as they are (docs/secrets.md, "Quoting").
+    let pem_lines = &format!("PEM='{pem}'\n")[..];
+    assert!(revealed.contains(pem_lines) && staging.contains(pem_lines), "read back exactly: {revealed}\n{staging}");
     // Pulled into a file here (`vercel env pull`): only this user's, the sealed ones named.
     let (code, _, err) = t.run(&["vars", "-s", "web", "-p", "acme", "--pull", "pulled.env"]).await;
     assert_eq!(code, Some(0), "{err}");
     let pulled = std::fs::read_to_string(t.work.path().join("pulled.env")).unwrap();
-    assert!(pulled.contains(pem_line) && !pulled.contains("sk-live-123") && pulled.contains("sealed, not here: API_KEY") && err.contains("API_KEY"), "{pulled}");
+    assert!(pulled.contains(pem_lines) && !pulled.contains("sk-live-123") && pulled.contains("sealed, not here: API_KEY") && err.contains("API_KEY"), "{pulled}");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -181,7 +182,7 @@ async fn settings_through_the_cli() {
     let env = t.json(&["env", "-s", "site", "-p", "acme", "--freeze", "the launch", "--set", r#"heartbeats=[{"name":"backup","every_s":86400}]"#]).await;
     assert_eq!((env["frozen"].as_bool(), env["heartbeats"][0]["name"].as_str()), (Some(true), Some("backup")), "{env}");
     let (code, _, err) = t.run(&["redeploy", "-s", "site", "-p", "acme"]).await;
-    assert!(code != Some(0) && err.contains("frozen: the launch"), "{err}");
+    assert!(code != Some(0) && err.contains("frozen: the launch") && err.contains("with `--override`"), "the refusal, and by its code the flag: {err}");
     let dep = t.json(&["redeploy", "-s", "site", "-p", "acme", "--override"]).await;
     assert!(dep["id"].as_str().is_some_and(|d| d.starts_with("dep_")), "{dep}");
     let (code, _, err) = t.run(&["env", "-s", "site", "-p", "acme", "--set", "heartbeats"]).await;
@@ -326,4 +327,264 @@ async fn a_project_is_promoted_whole() {
     for r in out.as_array().unwrap() {
         assert_eq!(r["deployment"]["trigger"], "promote", "{r}");
     }
+}
+
+/// `roll apps import --from heroku --app`: a running Heroku app read through Heroku's API (a
+/// fake one here) with the Heroku CLI's own login, as roll.toml, notes, and a `.env` file of its
+/// config vars that only the user can read. Neither the token nor a value is ever printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_heroku_app_is_imported_through_its_api() {
+    use axum::http::{HeaderMap, StatusCode};
+    const TOKEN: &str = "HRKU-fake-token-1f2e3d";
+    // Heroku's answers, only to its media type and this token.
+    async fn answer(headers: HeaderMap, uri: axum::http::Uri) -> (StatusCode, axum::Json<Value>) {
+        let header = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        if header("authorization") != format!("Bearer {TOKEN}") || header("accept") != "application/vnd.heroku+json; version=3" {
+            return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "id": "unauthorized", "message": format!("Invalid credentials provided: {}", header("authorization")) })));
+        }
+        let body = match uri.path() {
+            "/apps/shop" => serde_json::json!({ "name": "shop", "stack": { "name": "heroku-24" }, "region": { "name": "eu" } }),
+            "/apps/shop/formation" => serde_json::json!([
+                { "type": "worker", "command": "bundle exec sidekiq", "quantity": 1, "size": "Performance-M" },
+                { "type": "web", "command": "bundle exec puma -C config/puma.rb", "quantity": 2, "size": "Standard-2X" },
+                { "type": "release", "command": "rails db:migrate", "quantity": 0, "size": "Standard-1X" },
+            ]),
+            "/apps/shop/addons" => serde_json::json!([
+                { "name": "postgresql-curved-1", "addon_service": { "name": "heroku-postgresql" }, "plan": { "name": "heroku-postgresql:essential-0" }, "config_vars": ["DATABASE_URL"] },
+                { "name": "papertrail-flat-2", "addon_service": { "name": "papertrail" }, "plan": { "name": "papertrail:choklad" }, "config_vars": ["PAPERTRAIL_API_TOKEN"] },
+            ]),
+            "/apps/shop/domains" => serde_json::json!([
+                { "hostname": "shop-1a2b.herokuapp.com", "kind": "heroku" },
+                { "hostname": "www.shop.example", "kind": "custom", "cname": "curved-1.herokudns.com" },
+            ]),
+            "/apps/shop/config-vars" => serde_json::json!({
+                "DATABASE_URL": "postgres://u:dbpass-123@ec2.example/d1",
+                "PAPERTRAIL_API_TOKEN": "pt-456",
+                "HEROKU_APP_NAME": "shop",
+                "SECRET_KEY_BASE": "skb-789",
+                "RAILS_ENV": "production",
+                "MOTD": "it's \"here\"\nnow",
+            }),
+            "/apps/shop/releases" if header("range") == "version ..; order=desc, max=1" => return (StatusCode::PARTIAL_CONTENT, axum::Json(serde_json::json!([{ "version": 42, "slug": { "id": "slug-1" } }]))),
+            "/apps/shop/slugs/slug-1" => serde_json::json!({ "commit": "0123456789abcdef0123456789abcdef01234567" }),
+            _ => return (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({ "id": "not_found" }))),
+        };
+        (StatusCode::OK, axum::Json(body))
+    }
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let heroku = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, axum::Router::new().fallback(answer)).await.unwrap() });
+    // The token is the Heroku CLI's login: its netrc entry, in a home of this test's own.
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join(".netrc"), format!("machine git.heroku.com\n  login me@example.com\n  password not-this-one\nmachine api.heroku.com\n  login me@example.com\n  password {TOKEN}\n")).unwrap();
+    let run = |args: &'static [&'static str], key: Option<&'static str>| {
+        let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll"));
+        c.args(["apps", "import", "--from", "heroku"]).args(args).current_dir(work.path()).env("HOME", work.path()).env("ROLL_HEROKU_API", &heroku).env_remove("ROLL_API_KEY").env_remove("HEROKU_API_KEY").stdin(Stdio::null());
+        if let Some(k) = key {
+            c.env("HEROKU_API_KEY", k);
+        }
+        async move {
+            let out = c.output().await.unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    };
+    let (code, out, err) = run(&["--app", "shop", "--write", "--vars-out", "old.env"], None).await;
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    // roll.toml: a service per process type, its command, size and instances; the release phase
+    // the web one's pre-deploy; Heroku Postgres roll's own, linked.
+    let text = std::fs::read_to_string(work.path().join("roll.toml")).unwrap();
+    let toml: toml::Table = text.parse().unwrap();
+    let (web, worker) = (&toml["apps"]["shop-web"], &toml["apps"]["shop-worker"]);
+    assert_eq!(toml["apps"].as_table().unwrap().keys().collect::<Vec<_>>(), ["shop-web", "shop-worker"], "{text}");
+    assert_eq!((web["type"].as_str(), web["start"].as_str(), web["run"]["pre_deploy"].as_str()), (Some("web"), Some("bundle exec puma -C config/puma.rb"), Some("rails db:migrate")), "{text}");
+    assert_eq!((web["run"]["min_instances"].as_integer(), web["run"]["memory_mb"].as_integer(), web["run"]["cpu"].as_float()), (Some(2), Some(1024), Some(1.0)), "{text}");
+    assert_eq!((worker["type"].as_str(), worker["start"].as_str(), worker["run"]["memory_mb"].as_integer(), worker["run"].get("pre_deploy")), (Some("worker"), Some("bundle exec sidekiq"), Some(2560), None), "{text}");
+    assert_eq!((toml["databases"]["db"]["kind"].as_str(), web["links"][0].as_str(), worker["links"][0].as_str()), (Some("postgres"), Some("db"), Some("db")), "{text}");
+    assert!(!text.contains("variables"), "no variable is in roll.toml: {text}");
+    // The notes: the add-ons, the domain with its command, Heroku's own variables, what runs.
+    let note = |has: &[&str]| err.lines().any(|l| l.starts_with("# ") && has.iter().all(|h| l.contains(h)));
+    assert!(note(&["heroku-postgresql", "a roll Postgres database, db"]) && note(&["DATABASE_URL", "left out of the variables", "the link to db"]), "{err}");
+    assert!(note(&["papertrail:choklad", "an add-on roll doesn't have"]) && note(&["PAPERTRAIL_API_TOKEN", "left out of the variables"]), "{err}");
+    assert!(note(&["HEROKU_APP_NAME", "read ROLL_SERVICE instead"]) && note(&["DYNO", "ROLL_INSTANCE"]), "{err}");
+    assert!(note(&["roll domains add www.shop.example -s shop-web"]) && !err.contains("herokuapp.com") && note(&["v42", "0123456789abcdef0123456789abcdef01234567"]), "{err}");
+    // The variables: in a file only this user can read, without the add-ons' and Heroku's own,
+    // and read back by `--from-file`'s rules (quotes, a line break).
+    let env = std::fs::read_to_string(work.path().join("old.env")).unwrap();
+    let lines: Vec<&str> = env.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(lines, [r#"MOTD="it's \"here\""#, r#"now""#, "RAILS_ENV=production", "SECRET_KEY_BASE=skb-789"], "{env}");
+    assert!(!env.contains("dbpass-123") && !env.contains("pt-456"), "{env}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(work.path().join("old.env")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    // Nothing printed, and nothing in roll.toml or the file, holds the token or a value.
+    for (what, shown) in [("stdout", &out), ("stderr", &err), ("roll.toml", &text)] {
+        assert!(["HRKU-fake", "dbpass-123", "pt-456", "skb-789", "not-this-one"].iter().all(|v| !shown.contains(v)), "{what}: {shown}");
+    }
+    assert!(!env.contains("HRKU-fake"), "{env}");
+    // The file is kept unless `--force` says otherwise, before Heroku is asked anything; without
+    // `--vars-out` the config vars aren't read, and roll.toml is printed.
+    let (code, out, err) = run(&["--app", "shop", "--vars-out", "old.env"], None).await;
+    assert!(code != Some(0) && err.contains("old.env is there already") && err.contains("--force") && out.is_empty(), "{err}");
+    let (code, out, err) = run(&["--app", "shop"], None).await;
+    assert!(code == Some(0) && out.contains("[apps.shop-web]") && err.contains("the config vars weren't read") && !err.contains("HEROKU_APP_NAME:"), "{err}\n{out}");
+    // A token Heroku refuses: what to check, and never the token (Heroku's answer echoes it here).
+    let (code, out, err) = run(&["--app", "shop"], Some("HRKU-wrong-token-9z")).await;
+    assert!(code != Some(0) && err.contains("401") && err.contains("HEROKU_API_KEY") && err.contains("heroku auth:token"), "{err}");
+    assert!(!err.contains("HRKU-") && !out.contains("HRKU-"), "{err}\n{out}");
+    // An app Heroku doesn't have, by its name.
+    let (code, _, err) = run(&["--app", "nope"], None).await;
+    assert!(code != Some(0) && err.contains("404") && err.contains("has no app nope") && err.contains("heroku apps"), "{err}");
+}
+
+/// `roll apps import --from render`: every service of a Render environment read through Render's
+/// API (a fake one here, paging as Render does) with `RENDER_API_KEY`, as roll.toml, notes, and
+/// a `.env` file per service that only the user can read. Neither the key nor a value is ever
+/// printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn running_render_services_are_imported_through_its_api() {
+    use axum::http::{HeaderMap, StatusCode};
+    use serde_json::json;
+    const KEY: &str = "rnd_fake-key-4c5b6a";
+    const OWNER: &str = "tea-d0tttttttttttttttttt";
+    const PROJECT: &str = "prj-d0pppppppppppppppppp";
+    const ENV: &str = "evm-d0eeeeeeeeeeeeeeeeee";
+    const API: &str = "srv-d0aaaaaaaaaaaaaaaaaa";
+    const CRON: &str = "crn-d0cccccccccccccccccc";
+    const GROUP: &str = "evg-d0gggggggggggggggggg";
+    const DB: &str = "dpg-d0dddddddddddddddddd";
+    // Render's answers, only to this key.
+    async fn answer(headers: HeaderMap, uri: axum::http::Uri) -> (StatusCode, axum::Json<Value>) {
+        let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        if auth != format!("Bearer {KEY}") {
+            return (StatusCode::UNAUTHORIZED, axum::Json(json!({ "message": format!("unauthorized: {auth}") })));
+        }
+        let query: std::collections::HashMap<String, String> = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).into_owned().collect();
+        let q = |k: &str| query.get(k).map(String::as_str);
+        // A list as Render pages it: `per` items after the cursor, each under `key` with its own.
+        let page = |key: &str, items: Vec<Value>, per: usize| {
+            assert_eq!(q("limit"), Some("100"), "{uri}");
+            let from = q("cursor").map_or(0, |c| c.trim_start_matches('c').parse::<usize>().unwrap());
+            Value::Array(items.into_iter().enumerate().skip(from).take(per).map(|(i, item)| json!({ key: item, "cursor": format!("c{}", i + 1) })).collect())
+        };
+        let api = json!({ "id": API, "name": "api", "type": "web_service", "ownerId": OWNER, "environmentId": ENV, "rootDir": "", "repo": "https://github.com/acme/shop", "suspended": "not_suspended", "serviceDetails": {
+            "runtime": "node", "plan": "standard", "region": "frankfurt", "numInstances": 1, "healthCheckPath": "/healthz", "url": "https://api-1a2b.onrender.com",
+            "envSpecificDetails": { "buildCommand": "npm ci && npm run build", "startCommand": "node server.js", "preDeployCommand": "npm run migrate" },
+            "disk": { "id": "dsk-d0kkkkkkkkkkkkkkkkkk", "name": "data", "sizeGB": 10, "mountPath": "/var/data" },
+        } });
+        let nightly = json!({ "id": CRON, "name": "nightly", "type": "cron_job", "ownerId": OWNER, "environmentId": ENV, "rootDir": "", "repo": "https://github.com/acme/shop", "suspended": "not_suspended", "serviceDetails": {
+            "runtime": "docker", "plan": "starter", "region": "frankfurt", "schedule": "0 3 * * *",
+            "envSpecificDetails": { "dockerCommand": "bin/nightly", "dockerContext": ".", "dockerfilePath": "./docker/cron.Dockerfile" },
+        } });
+        // Another workspace service with the web one's name, outside the environment.
+        let other = json!({ "id": "srv-d0bbbbbbbbbbbbbbbbbb", "name": "api", "type": "background_worker", "ownerId": OWNER, "rootDir": "", "serviceDetails": { "runtime": "node", "plan": "starter" } });
+        let links = json!([{ "id": API, "name": "api", "type": "web" }, { "id": CRON, "name": "nightly", "type": "cron" }]);
+        let path = uri.path();
+        let of = |id: &str, rest: &str| path == format!("/services/{id}/{rest}");
+        let body = match path {
+            "/projects" if q("name") == Some("shop") => page("project", vec![json!({ "id": PROJECT, "name": "shop", "owner": { "id": OWNER, "name": "acme" } })], 100),
+            "/environments" if q("projectId") == Some(PROJECT) => page("environment", vec![json!({ "id": ENV, "name": "production" }), json!({ "id": "evm-d0ssssssssssssssssss", "name": "staging" })], 100),
+            // The environment's services come a page of one at a time.
+            "/services" if q("environmentId") == Some(ENV) && q("includePreviews") == Some("false") => page("service", vec![api, nightly], 1),
+            "/services" if q("name") == Some("api") => page("service", vec![api, other], 100),
+            _ if path == format!("/services/{API}") => api,
+            "/postgres" if q("ownerId") == Some(OWNER) => page("postgres", vec![json!({ "id": DB, "name": "shop-db", "environmentId": ENV })], 100),
+            "/key-value" if q("ownerId") == Some(OWNER) => page("keyValue", vec![json!({ "id": "red-d0rrrrrrrrrrrrrrrrrr", "name": "cache", "environmentId": ENV })], 100),
+            // As Render's reference has this list: the groups bare, without cursors or variables.
+            "/env-groups" if q("ownerId") == Some(OWNER) => json!([{ "id": GROUP, "name": "shared", "ownerId": OWNER, "serviceLinks": links }]),
+            _ if path == format!("/env-groups/{GROUP}") => json!({ "id": GROUP, "name": "shared", "serviceLinks": links, "secretFiles": [], "envVars": [
+                { "key": "SENTRY_DSN", "value": "sentry-dsn-456" },
+                { "key": "SECRET_KEY_BASE", "value": "group-skb-000" },
+            ] }),
+            _ if of(API, "env-vars") => page("envVar", vec![
+                json!({ "key": "DATABASE_URL", "value": format!("postgresql://shop:dbpass-123@{DB}-a/shop") }),
+                json!({ "key": "SECRET_KEY_BASE", "value": "skb-789" }),
+                json!({ "key": "PORT", "value": "10000" }),
+            ], 100),
+            _ if of(API, "custom-domains") => page("customDomain", vec![json!({ "name": "shop.example", "domainType": "apex", "redirectForName": "" }), json!({ "name": "www.shop.example", "domainType": "subdomain", "redirectForName": "shop.example" })], 100),
+            _ if of(API, "secret-files") => page("secretFile", vec![json!({ "name": "service-account.json", "content": "sa-content-321" })], 100),
+            _ if of(CRON, "env-vars") => page("envVar", vec![json!({ "key": "REPORT_TO", "value": "ops-inbox-654" })], 100),
+            _ if of(CRON, "secret-files") => page("secretFile", vec![], 100),
+            _ => return (StatusCode::NOT_FOUND, axum::Json(json!({ "message": "not found" }))),
+        };
+        (StatusCode::OK, axum::Json(body))
+    }
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let render = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, axum::Router::new().fallback(answer)).await.unwrap() });
+    let work = tempfile::tempdir().unwrap();
+    let run = |args: &'static [&'static str], key: Option<&'static str>| {
+        let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll"));
+        c.args(["apps", "import", "--from", "render"]).args(args).current_dir(work.path()).env("HOME", work.path()).env("ROLL_RENDER_API", &render).env_remove("ROLL_API_KEY").env_remove("RENDER_API_KEY").stdin(Stdio::null());
+        if let Some(k) = key {
+            c.env("RENDER_API_KEY", k);
+        }
+        async move {
+            let out = c.output().await.unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    };
+    let (code, out, err) = run(&["--project", "shop", "--environment", "production", "--write", "--vars-out", "old.env"], Some(KEY)).await;
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    // roll.toml: both pages' services. The web one with its commands, instance type and disk,
+    // linked to the Postgres instance its variable connects to; the cron one with its schedule
+    // and Dockerfile. The Key Value instance nothing connects to isn't declared.
+    let text = std::fs::read_to_string(work.path().join("roll.toml")).unwrap();
+    let toml: toml::Table = text.parse().unwrap();
+    let (api, nightly) = (&toml["apps"]["api"], &toml["apps"]["nightly"]);
+    assert_eq!(toml["apps"].as_table().unwrap().keys().collect::<Vec<_>>(), ["api", "nightly"], "{text}");
+    assert_eq!((api["type"].as_str(), api["root"].as_str(), api["start"].as_str(), api["run"]["pre_deploy"].as_str(), api["run"]["health_path"].as_str()), (Some("web"), Some("."), Some("node server.js"), Some("npm run migrate"), Some("/healthz")), "{text}");
+    assert_eq!((api["run"]["memory_mb"].as_integer(), api["run"]["cpu"].as_float(), api["run"]["volume"]["mount"].as_str(), api["run"]["volume"]["size_gb"].as_integer(), api["run"].get("min_instances")), (Some(2048), Some(1.0), Some("/var/data"), Some(10), None), "{text}");
+    assert_eq!((nightly["type"].as_str(), nightly["schedule"].as_str(), nightly["start"].as_str(), nightly["build"]["dockerfile"].as_str(), nightly["run"]["memory_mb"].as_integer()), (Some("cron"), Some("0 3 * * *"), Some("bin/nightly"), Some("docker/cron.Dockerfile"), Some(512)), "{text}");
+    assert_eq!(toml["databases"].as_table().unwrap().keys().collect::<Vec<_>>(), ["shop-db"], "{text}");
+    assert_eq!((toml["databases"]["shop-db"]["kind"].as_str(), api["links"][0].as_str(), nightly.get("links")), (Some("postgres"), Some("shop-db"), None), "{text}");
+    assert!(!text.contains("variables"), "no variable is in roll.toml: {text}");
+    // The notes: the database and what's left to its link, the disk's data, the domain pair with
+    // its command, the build command, the shared env group, the secret file, Render's own.
+    let note = |has: &[&str]| err.lines().any(|l| l.starts_with("# ") && has.iter().all(|h| l.contains(h)));
+    assert!(note(&["shop-db", "a roll Postgres database"]) && note(&["api: DATABASE_URL left out of the variables", "the link to shop-db"]) && note(&["cache", "Key Value", "not declared"]), "{err}");
+    assert!(note(&["api: its disk (10 GB at /var/data)", "don't move"]) && note(&["roll domains add shop.example --www -s api"]) && !err.contains("add www.shop.example") && !err.contains("onrender.com"), "{err}");
+    assert!(note(&["api: its build command (npm ci && npm run build)"]) && note(&["shared", "api, nightly share"]) && note(&["service-account.json", "--as-file"]), "{err}");
+    assert!(note(&["api: PORT", "roll sets it"]) && note(&["RENDER_EXTERNAL_URL", "ROLL_PUBLIC_URL"]) && note(&["api: SECRET_KEY_BASE is set more than once"]), "{err}");
+    // The variables: a file per service that only this user can read, the service's own and the
+    // env group's, without the database's connection and Render's own.
+    let vars = |file: &str| {
+        let env = std::fs::read_to_string(work.path().join(file)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(work.path().join(file)).unwrap().permissions().mode() & 0o777, 0o600, "{file}");
+        }
+        let lines: Vec<String> = env.lines().filter(|l| !l.starts_with('#')).map(str::to_string).collect();
+        (lines, env)
+    };
+    let (lines, api_env) = vars("old.api.env");
+    assert_eq!(lines, ["SECRET_KEY_BASE=skb-789", "SENTRY_DSN=sentry-dsn-456"], "{api_env}");
+    let (lines, cron_env) = vars("old.nightly.env");
+    assert_eq!(lines, ["REPORT_TO=ops-inbox-654", "SECRET_KEY_BASE=group-skb-000", "SENTRY_DSN=sentry-dsn-456"], "{cron_env}");
+    assert!(!work.path().join("old.env").exists(), "several services: a file each");
+    // Nothing printed, and nothing in roll.toml, holds the key or a value; no file holds the key,
+    // the database's password or a secret file's content.
+    for (what, shown) in [("stdout", &out), ("stderr", &err), ("roll.toml", &text)] {
+        assert!(["rnd_fake", "dbpass-123", "skb-789", "group-skb-000", "sentry-dsn-456", "ops-inbox-654", "sa-content-321"].iter().all(|v| !shown.contains(v)), "{what}: {shown}");
+    }
+    for env in [&api_env, &cron_env] {
+        assert!(["rnd_fake", "dbpass-123", "sa-content-321"].iter().all(|v| !env.contains(v)), "{env}");
+    }
+    // A name two services have is refused with both, each with its id; by its id it's read, and
+    // its file is kept unless `--force` says otherwise, before Render is asked anything.
+    let (code, out, err) = run(&["--service", "api"], Some(KEY)).await;
+    assert!(code != Some(0) && out.is_empty() && err.contains("2 Render services are named api") && err.contains("srv-d0aaaaaaaaaaaaaaaaaa  a web service") && err.contains("srv-d0bbbbbbbbbbbbbbbbbb  a background worker") && err.contains("--service <id>"), "{err}");
+    let (code, out, err) = run(&["--service", "srv-d0aaaaaaaaaaaaaaaaaa"], Some(KEY)).await;
+    assert!(code == Some(0) && out.contains("[apps.api]") && !out.contains("nightly") && err.contains("the variables weren't written") && !err.contains("skb-789"), "{err}\n{out}");
+    let (code, out, err) = run(&["--service", "srv-d0aaaaaaaaaaaaaaaaaa", "--vars-out", "old.api.env"], Some("rnd_not-asked")).await;
+    assert!(code != Some(0) && err.contains("old.api.env is there already") && err.contains("--force") && out.is_empty(), "{err}");
+    // A key Render refuses: what to check, and never the key (Render's answer echoes it here).
+    // Without one, where to make it.
+    let (code, out, err) = run(&["--service", "srv-d0aaaaaaaaaaaaaaaaaa"], Some("rnd_wrong-key-9z")).await;
+    assert!(code != Some(0) && err.contains("401") && err.contains("RENDER_API_KEY") && err.contains("Account Settings → API Keys"), "{err}");
+    assert!(!err.contains("rnd_") && !out.contains("rnd_"), "{err}\n{out}");
+    let (code, _, err) = run(&["--service", "api"], None).await;
+    assert!(code != Some(0) && err.contains("no Render API key") && err.contains("RENDER_API_KEY") && err.contains("Account Settings → API Keys"), "{err}");
 }

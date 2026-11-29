@@ -11,8 +11,11 @@ axum.workspace = true
 base64.workspace = true
 futures.workspace = true
 percent-encoding.workspace = true
+reqwest = { workspace = true, features = ["rustls"] }
 roll-access.workspace = true
 roll-auth.workspace = true
+roll-net.workspace = true
+roll-secrets-ref.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true

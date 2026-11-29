@@ -3,6 +3,7 @@
 import { operatorHeaders, requestSignIn, withSession } from "./code-token";
 import { startEarly, viaEarly } from "./prefetch";
 import { withReauth } from "./reauth";
+import { reaching } from "./reach";
 
 /** The API as browsers reach it (`VITE_ROLL_API`, built in), and the server's default. */
 export const ROLL_API = import.meta.env?.VITE_ROLL_API ?? "http://127.0.0.1:7070";
@@ -141,10 +142,24 @@ export class Unreachable extends TypeError {
   }
 }
 
+/** A page of a list, and where the next one starts (the answer's `X-Roll-Next-After`; null: the
+ *  last page). rolld drops the rows a token or a member can't read after the page is cut, so a
+ *  short page, or an empty one, isn't the end: follow `next`, never count rows. */
+export function callPage<T>(path: string): Promise<{ page: T; next: string | null }> {
+  return withReauth(async () => {
+    const { data, res } = await answerOnce<T>("GET", path);
+    return { page: data, next: res.headers.get("x-roll-next-after") };
+  });
+}
+
 async function callOnce<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>, quiet = false): Promise<T> {
+  return (await answerOnce<T>(method, path, body, headers, quiet)).data;
+}
+
+async function answerOnce<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>, quiet = false): Promise<{ data: T; res: Response }> {
   let res: Response;
   try {
-    res = await fetch(
+    res = await reaching(fetch(
       `${ROLL_API}${path}`,
       withSession({
         method,
@@ -152,7 +167,7 @@ async function callOnce<T>(method: string, path: string, body?: unknown, headers
         body: body === undefined ? undefined : JSON.stringify(body),
         cache: "no-store",
       }),
-    );
+    ));
   } catch (e) {
     throw e instanceof TypeError ? new Unreachable() : e;
   }
@@ -166,7 +181,7 @@ async function callOnce<T>(method: string, path: string, body?: unknown, headers
     if (res.ok) throw new Error(`${method} ${path}: the response isn't JSON`);
   }
   if (!res.ok) throw new ApiError(data?.error ?? `${res.status} ${res.statusText}`.trim(), res.status, typeof data?.code === "string" ? data.code : undefined);
-  return data as T;
+  return { data: data as T, res };
 }
 
 export const api = {

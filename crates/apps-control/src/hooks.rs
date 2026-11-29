@@ -124,8 +124,8 @@ impl Apps {
         // A hook is automation: held, what it would deploy waits for a person (built to `ready`
         // where it can be, else refused).
         let hold = self.hold_for(service, env).await;
-        if let crate::deploy::Held::Skip(why) = &hold {
-            return Err(crate::Error::Conflict(format!("{why}: resume them (or deploy) first")));
+        if let crate::deploy::Held::Skip(code, why) = &hold {
+            return Err(crate::Error::Refused(*code, format!("{why}: resume them (or deploy) first")));
         }
         self.deploy(service, env, hold.body(body), By { trigger: Trigger::Api, actor: Some("deploy hook".into()) }, None, None).await.map(|d| HookOutcome::Deployed(Box::new(d)))
     }
@@ -226,7 +226,7 @@ impl Apps {
                             continue;
                         }
                         let hold = crate::deploy::hold_of(svc, e);
-                        if let crate::deploy::Held::Skip(why) = &hold {
+                        if let crate::deploy::Held::Skip(_, why) = &hold {
                             said.push(format!("{}: {why}", e.name));
                             continue;
                         }
@@ -304,7 +304,7 @@ impl Apps {
                     continue;
                 }
                 let hold = crate::deploy::hold_of(svc, e);
-                if let crate::deploy::Held::Skip(why) = &hold {
+                if let crate::deploy::Held::Skip(_, why) = &hold {
                     said.push(format!("{}: {why}", e.name));
                     continue;
                 }

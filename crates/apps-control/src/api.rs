@@ -1,4 +1,5 @@
-//! `/v1/apps` (docs/apps/http-api.md). JSON in and out, errors as `{"error": …}`.
+//! `/v1/apps` (docs/apps/http-api.md). JSON in and out, errors as `{"error": …}`, with a `code`
+//! where a client acts on why ([`crate::Code`]).
 //!
 //! Every route under `/v1/apps/services/{id}` runs on the service's owner: a node that isn't
 //! forwards it there (`Cluster::dispatch`), so the deploy queue, the instances and the live
@@ -30,16 +31,21 @@ impl IntoResponse for Error {
         let status = match &self {
             Error::BadRequest(_) => StatusCode::BAD_REQUEST,
             Error::NotFound(_) => StatusCode::NOT_FOUND,
-            Error::Conflict(_) => StatusCode::CONFLICT,
+            Error::Conflict(_) | Error::Refused(..) => StatusCode::CONFLICT,
             Error::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Error::Forbidden(_) => StatusCode::FORBIDDEN,
             Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        if status == StatusCode::INTERNAL_SERVER_ERROR {
+        if matches!(self, Error::Internal(_)) {
             tracing::warn!(error = %self, "apps: internal error");
         }
-        (status, Json(json!({ "error": self.to_string() }))).into_response()
+        // (A database failure says only its log reference: `Error::Db`.)
+        let mut body = json!({ "error": self.to_string() });
+        if let Error::Refused(code, _) = &self {
+            body["code"] = json!(code.as_str());
+        }
+        (status, Json(body)).into_response()
     }
 }
 
@@ -49,6 +55,9 @@ fn body(b: &Bytes) -> Result<Value, Error> {
     }
     serde_json::from_slice(b).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))
 }
+
+/// A page's answer header: the `after` of the page that follows it. Absent on the last page.
+pub const NEXT_AFTER: axum::http::HeaderName = axum::http::HeaderName::from_static("x-roll-next-after");
 
 fn ok<T: serde::Serialize>(v: T) -> R {
     Ok(Json(v).into_response())
@@ -85,6 +94,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/projects/{project}/preview-domain/verify", post(verify_preview_domain))
         .route("/v1/apps/projects/{project}/drains/{did}", axum::routing::delete(delete_drain).patch(update_drain))
         .route("/v1/apps/projects/{project}/drains/{did}/test", post(test_drain))
+        .route("/v1/apps/projects/{project}/chat", post(bind_chat))
         .route("/v1/apps/projects/{project}/notifications/{nid}", axum::routing::delete(delete_target).patch(update_target))
         .route("/v1/apps/projects/{project}/notifications/{nid}/test", post(test_target))
         .route("/v1/apps/projects/{project}/notifications/{nid}/deliveries", get(deliveries))
@@ -98,6 +108,9 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/services/{id}/github", put(put_github).delete(delete_github))
         .route("/v1/apps/services/{id}/environments", get(environments))
         .route("/v1/apps/services/{id}/move", post(move_service))
+        .route("/v1/apps/services/{id}/transfer", post(offer_transfer))
+        .route("/v1/apps/services/{id}/transfers", get(service_transfers))
+        .route("/v1/apps/projects/{project}/transfers", get(project_transfers))
         .route(env, get(get_env).put(put_env).delete(delete_env))
         .route(&format!("{env}/deploys"), get(deploys).post(create_deploy).layer(DefaultBodyLimit::max(apps.cfg.upload_max)))
         .route(&format!("{env}/deploys/{{dep}}"), get(get_deploy))
@@ -181,6 +194,10 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/domains/{{host}}/verify"), post(verify_domain))
         .route(&format!("{env}/domains/{{host}}"), axum::routing::delete(delete_domain).patch(patch_domain))
         .route_layer(axum::middleware::from_fn_with_state(apps.clone(), on_owner));
+    let transfer_routes = Router::new()
+        .route("/v1/apps/transfers/{tid}/accept", post(accept_transfer))
+        .route("/v1/apps/transfers/{tid}/cancel", post(cancel_transfer))
+        .route_layer(axum::middleware::from_fn_with_state(apps.clone(), on_transfer_owner));
     Router::new()
         .route("/v1/apps", get(overview))
         .route("/v1/apps/plan", post(plan))
@@ -189,6 +206,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/services", get(list_services).post(create_service))
         .route("/v1/apps/projects/{project}/services", get(project_services).post(create_project_service))
         .merge(service_routes)
+        .merge(transfer_routes)
         .with_state(apps.clone())
         .merge(hooks_router(apps))
 }
@@ -212,6 +230,37 @@ async fn on_owner(State(apps): S, req: Request, next: Next) -> Response {
     }
     let cluster = apps.deps.cluster.clone();
     cluster.dispatch(&lease_key(&id), req, |req, _guard| next.run(req)).await
+}
+
+/// Run a transfer's route on its service's owner (accepting moves the service there). A transfer
+/// that isn't known runs here, to its 404.
+async fn on_transfer_owner(State(apps): S, req: Request, next: Next) -> Response {
+    let Some(tid) = req.uri().path().strip_prefix("/v1/apps/transfers/").and_then(|r| r.split('/').next()).map(|t| percent_encoding::percent_decode_str(t).decode_utf8_lossy().into_owned()) else {
+        return next.run(req).await;
+    };
+    let Ok(t) = apps.db(move |s| s.transfer(&tid)).await else { return next.run(req).await };
+    let cluster = apps.deps.cluster.clone();
+    cluster.dispatch(&lease_key(&t.service), req, |req, _guard| next.run(req)).await
+}
+
+async fn offer_transfer(State(apps): S, Path(id): Path<String>, ext: Extensions, Json(body): Json<Value>) -> R {
+    Ok((StatusCode::CREATED, Json(apps.offer_transfer(&id, body, actor(&ext)).await?)).into_response())
+}
+
+async fn service_transfers(State(apps): S, Path(id): Path<String>) -> R {
+    ok(apps.transfers(Some(&id), None).await?)
+}
+
+async fn project_transfers(State(apps): S, Path(project): Path<String>) -> R {
+    ok(apps.transfers(None, Some(&project)).await?)
+}
+
+async fn accept_transfer(State(apps): S, Path(tid): Path<String>, ext: Extensions) -> R {
+    ok(apps.accept_transfer(&tid, [roll_auth::Grant::on(&ext), roll_auth::SessionGrant::on(&ext)], actor(&ext)).await?)
+}
+
+async fn cancel_transfer(State(apps): S, Path(tid): Path<String>, ext: Extensions) -> R {
+    ok(apps.cancel_transfer(&tid, actor(&ext)).await?)
 }
 
 async fn status_page(State(apps): S, Path(project): Path<String>) -> R {
@@ -539,11 +588,25 @@ struct ProjectQuery {
     project: Option<String>,
     /// The deleted services instead, kept for a restore.
     deleted: Option<bool>,
+    /// A page: at most this many (1–500; 100 when only `after` is given). Neither: all of them.
+    limit: Option<usize>,
+    /// The page after this service (the last one of the page before).
+    after: Option<String>,
 }
 
 async fn list_services(State(apps): S, Query(q): Query<ProjectQuery>) -> R {
     if q.deleted == Some(true) {
         return ok(apps.deleted_services(q.project).await?);
+    }
+    if q.limit.is_some() || q.after.is_some() {
+        let (page, next) = apps.services_page(q.project, q.after, q.limit.unwrap_or(100)).await?;
+        let mut resp = Json(page).into_response();
+        // Where the next page starts, whatever the gate drops from this one (a token that reaches
+        // only some services sees a short page, or an empty one, with more behind it).
+        if let Some(v) = next.and_then(|id| axum::http::HeaderValue::from_str(&id).ok()) {
+            resp.headers_mut().insert(NEXT_AFTER, v);
+        }
+        return Ok(resp);
     }
     ok(apps.services(q.project).await?)
 }
@@ -723,6 +786,23 @@ async fn add_target(State(apps): S, Path(project): Path<String>, b: Bytes) -> R 
     Ok((StatusCode::CREATED, Json(t)).into_response())
 }
 
+/// A `chat` target: one of roll code's chat installs posting a project's events, with buttons a
+/// person presses to act as themselves. A person's call (who administers the install is asked),
+/// never a token's.
+async fn bind_chat(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
+    use crate::integrations::ChatBinder;
+    let operator = roll_auth::Operator::on(&ext);
+    let by = match (token(&ext), ext.get::<roll_auth::SignedIn>()) {
+        (Some(_), _) => None,
+        (None, Some(u)) if !operator => Some(ChatBinder::Person(u.user.clone())),
+        (None, _) if operator || apps.cfg.open => Some(ChatBinder::Operator),
+        _ => None,
+    };
+    let t = apps.bind_chat(&project, by, body(&b)?).await?;
+    apps.audit("chat.bound", "", "", actor(&ext), json!({ "project": project, "target": t.id, "to": t.host })).await;
+    Ok((StatusCode::CREATED, Json(t)).into_response())
+}
+
 async fn update_target(State(apps): S, Path((project, nid)): Path<(String, String)>, b: Bytes) -> R {
     ok(apps.update_target(&project, &nid, body(&b)?).await?)
 }
@@ -744,8 +824,18 @@ async fn redeliver(State(apps): S, Path((project, nid, did)): Path<(String, Stri
     ok(apps.redeliver(&project, &nid, &did).await?)
 }
 
-async fn alerts(State(apps): S, Path(project): Path<String>) -> R {
-    ok(apps.alerts(&project).await?)
+#[derive(Deserialize)]
+struct AlertsQuery {
+    /// `open` (the default), `closed` or `all`.
+    state: Option<String>,
+    /// Older than this alert's `seq`: the next page.
+    before: Option<i64>,
+    limit: Option<usize>,
+}
+
+async fn alerts(State(apps): S, Path(project): Path<String>, Query(q): Query<AlertsQuery>) -> R {
+    let state = crate::store::AlertState::parse(q.state.as_deref())?;
+    ok(apps.alerts(&project, state, q.before, q.limit).await?)
 }
 
 async fn alert(State(apps): S, Path((project, aid)): Path<(String, String)>) -> R {
@@ -797,6 +887,8 @@ async fn events(State(apps): S, Query(q): Query<EventsQuery>) -> R {
 /// reads it again instead of polling. `ready` first; nothing in them but the event.
 async fn changes(State(apps): S, Path(id): Path<String>) -> R {
     apps.service(&id).await?;
+    // It ends when the service goes to another owner (as every stream of it does).
+    let gone = apps.open_stream(&id).await?;
     let (tx, rx) = tokio::sync::mpsc::channel::<&'static str>(4);
     tokio::spawn(async move {
         let mut sub = apps.subscribe_changes();
@@ -819,6 +911,7 @@ async fn changes(State(apps): S, Path(id): Path<String>) -> R {
                     moved
                 }
                 _ = tx.closed() => return,
+                _ = gone.cancelled() => return,
             };
             // A full channel is a viewer behind on ticks it would read as one anyway.
             if changed && let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) = tx.try_send("changed") {
@@ -1050,7 +1143,7 @@ async fn unpin_deploy(State(apps): S, Path((id, env, dep)): Path<(String, String
 /// A deployment waiting at ready approved by a person (never a token: an agent's or a CI's
 /// approval would defeat it); the last approval needed puts it live.
 async fn approve_deploy(State(apps): S, Path((id, env, dep)): Path<(String, String, String)>, ext: Extensions) -> R {
-    let person = roll_auth::Grant::on(&ext).is_none().then(|| person(&ext)).flatten();
+    let person = token(&ext).is_none().then(|| person(&ext)).flatten();
     ok(apps.approve(&id, &env, &dep, person).await?)
 }
 
@@ -1209,7 +1302,10 @@ fn truthy(v: &Option<String>) -> bool {
 /// The lines `keep` lets through (none: all), as read and as they come.
 type Keep = Option<Box<dyn Fn(&LogLine) -> bool + Send + Sync>>;
 
-async fn stream_log(apps: &Arc<Apps>, key: String, q: LogQuery, done: Option<tokio::sync::watch::Receiver<bool>>, keep: Keep) -> R {
+/// A follow is a stream of `service`'s ([`Apps::open_stream`]): it ends when the service goes to
+/// another owner, so nobody who could read it before reads what it prints (or who visits it) at
+/// its new owner's.
+async fn stream_log(apps: &Arc<Apps>, service: &str, key: String, q: LogQuery, done: Option<tokio::sync::watch::Receiver<bool>>, keep: Keep) -> R {
     let tail = q.tail.unwrap_or(500).min(crate::logs::RING);
     let raw = q.q.as_deref().map(str::trim).filter(|t| !t.is_empty());
     if raw.is_some_and(|t| t.len() > 200) {
@@ -1256,6 +1352,7 @@ async fn stream_log(apps: &Arc<Apps>, key: String, q: LogQuery, done: Option<tok
     if !truthy(&q.follow) {
         return ok(apps.logs.tail(&key, tail, q.since).await);
     }
+    let gone = apps.open_stream(service).await?;
     // A finished build's log is read, not followed: nothing more comes, and following would
     // bring a retired log back into memory.
     let (mut first, mut rx) = match &done {
@@ -1270,6 +1367,10 @@ async fn stream_log(apps: &Arc<Apps>, key: String, q: LogQuery, done: Option<tok
     }
     if let Some(k) = &keep {
         first.retain(|l| k(l));
+    }
+    // It went to another owner as this was asked: what's in the log now may be theirs.
+    if gone.is_cancelled() {
+        return Err(Error::Conflict("the service moved to another owner".into()));
     }
     // A log that ends (a build, a job, a cron run) says so last, so a follower stops instead of
     // taking the close for a drop and reading it all again.
@@ -1288,7 +1389,11 @@ async fn stream_log(apps: &Arc<Apps>, key: String, q: LogQuery, done: Option<tok
                     None => Some(rx.recv().await),
                 }
             };
-            match next.await {
+            let next = tokio::select! {
+                n = next => n,
+                _ = gone.cancelled() => None,
+            };
+            match next {
                 Some(Ok(l)) => {
                     if keep.as_ref().is_some_and(|k| !k(&l)) {
                         continue;
@@ -1356,7 +1461,7 @@ async fn deploy_logs(State(apps): S, Path((id, env, dep)): Path<(String, String,
         let (_tx, rx) = tokio::sync::watch::channel(true);
         Some(rx)
     };
-    stream_log(&apps, format!("build:{dep}"), q, done, None).await
+    stream_log(&apps, &id, format!("build:{dep}"), q, done, None).await
 }
 
 async fn env_logs(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<LogQuery>) -> R {
@@ -1364,9 +1469,9 @@ async fn env_logs(State(apps): S, Path((id, env)): Path<(String, String)>, Query
     let r = if truthy(&q.http) {
         // The access log, filtered by status and duration when asked (read and followed).
         let keep: Keep = http_filter(&q)?.map(|f| Box::new(f) as Box<dyn Fn(&LogLine) -> bool + Send + Sync>);
-        stream_log(&apps, format!("http:{id}/{env}"), q, None, keep).await?
+        stream_log(&apps, &id, format!("http:{id}/{env}"), q, None, keep).await?
     } else {
-        stream_log(&apps, format!("env:{id}/{env}"), q, None, None).await?
+        stream_log(&apps, &id, format!("env:{id}/{env}"), q, None, None).await?
     };
     if !outside(&apps, &id, &env).await {
         return Ok(r);
@@ -1395,10 +1500,18 @@ fn asker(ext: &Extensions) -> crate::integrations::Asker<'_> {
     crate::integrations::Asker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>(), grant: roll_auth::Grant::on(ext) }
 }
 
+/// The token a request was made with, if one was. A signed-in person's request carries a grant
+/// too (their memberships' rules, `GrantKind::Session`): that's the person, never a token, so
+/// what's a person's call (an approval, binding a chat install) and who an audit entry names go by
+/// this, not by a grant being there.
+fn token(ext: &Extensions) -> Option<&roll_auth::Grant> {
+    roll_auth::Grant::on(ext).filter(|g| g.kind != roll_auth::GrantKind::Session)
+}
+
 /// The person behind a request: a signed-in user, a user's own token (it acts as them), or the
 /// operator (its token or session). What an approval is checked against.
 fn person(ext: &Extensions) -> Option<String> {
-    if let Some(g) = roll_auth::Grant::on(ext) {
+    if let Some(g) = token(ext) {
         return Some(g.user.as_deref().map(str::to_string).unwrap_or_else(|| "operator".into()));
     }
     if let Some(u) = ext.get::<roll_auth::SignedIn>() {
@@ -1411,14 +1524,14 @@ fn person(ext: &Extensions) -> Option<String> {
 /// the token itself when one asks (`token:<id>`: revoking or narrowing it stops what it made, as
 /// roll secrets' `maker_reaches` checks), else the signed-in person or the operator.
 fn maker(ext: &Extensions) -> Option<String> {
-    if let Some(g) = roll_auth::Grant::on(ext) {
+    if let Some(g) = token(ext) {
         return Some(format!("token:{}", g.id));
     }
     person(ext)
 }
 
 fn actor(ext: &Extensions) -> Option<String> {
-    if let Some(g) = roll_auth::Grant::on(ext) {
+    if let Some(g) = token(ext) {
         return Some(format!("token:{}", g.name));
     }
     if let Some(u) = ext.get::<roll_auth::SignedIn>() {
@@ -1451,8 +1564,8 @@ async fn backup_volume(State(apps): S, Path((id, env)): Path<(String, String)>, 
 async fn restore_volume(State(apps): S, Path((id, env, bid)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
     // `from`: another environment's backup (seeding staging from production).
     let o = body(&b)?;
-    if let Some(k) = o.as_object().into_iter().flatten().map(|(k, _)| k).find(|k| k.as_str() != "from") {
-        return Err(Error::BadRequest(format!("unknown field {k}")));
+    if let Some(o) = o.as_object() {
+        crate::only_fields(o, &["from"])?;
     }
     let from = match o.get("from") {
         None | Some(Value::Null) => None,
@@ -1562,18 +1675,25 @@ async fn rollback(State(apps): S, Path((id, env, dep)): Path<(String, String, St
 #[derive(Deserialize)]
 struct RolloutBody {
     action: crate::model::RolloutAction,
+    /// The step the caller saw it held at: a 409 when it's at another by now.
+    share: Option<u8>,
 }
 
 async fn rollout_action(State(apps): S, Path((id, env, dep)): Path<(String, String, String)>, ext: Extensions, Json(b): Json<RolloutBody>) -> R {
     apps.deployment(&id, &env, &dep).await?;
-    apps.rollout_action(&dep, b.action)?;
+    apps.rollout_action(&dep, b.action, b.share)?;
     apps.audit("rollout.decided", &id, &env, actor(&ext), json!({ "deployment": dep, "action": format!("{:?}", b.action).to_ascii_lowercase() })).await;
     Ok((StatusCode::ACCEPTED, Json(json!({ "deployment": dep }))).into_response())
 }
 
 async fn rollback_previous(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
-    let keep = body(&b)?.get("keep_variables").and_then(Value::as_bool).unwrap_or(false);
-    let d = apps.rollback_previous(&id, &env, actor(&ext), keep).await?;
+    let o = body(&b)?;
+    let keep = o.get("keep_variables").and_then(Value::as_bool).unwrap_or(false);
+    let from = match o.get("from").filter(|f| !f.is_null()) {
+        Some(f) => Some(f.as_str().filter(|f| !f.is_empty() && f.len() <= 80).ok_or_else(|| Error::BadRequest("from is the deployment you saw live (dep_…)".into()))?),
+        None => None,
+    };
+    let d = apps.rollback_previous(&id, &env, actor(&ext), keep, from).await?;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
 }
 
@@ -1864,6 +1984,7 @@ struct ShellQuery {
 
 /// `GET …/shell` (a WebSocket): a shell in a running instance; see `crate::shell`.
 async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<ShellQuery>, ext: Extensions, ws: axum::extract::ws::WebSocketUpgrade) -> R {
+    let gone = apps.open_stream(&id).await?;
     // A shell reads every variable: roll secrets' reveal rule, as for their values.
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
     let slot = apps.shell_slot(&id, &env)?;
@@ -1881,7 +2002,7 @@ async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q)
     let (cols, rows) = (q.cols.unwrap_or(80).clamp(10, 1000), q.rows.unwrap_or(24).clamp(2, 500));
     // Keys and resizes are small: nothing near axum's 64 MiB default is held for a peer.
     let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
-    Ok(ws.on_upgrade(move |socket| apps.bridge_shell(socket, target, slot, cols, rows)).into_response())
+    Ok(ws.on_upgrade(move |socket| apps.bridge_shell(socket, target, slot, (cols, rows), gone)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -1919,11 +2040,12 @@ async fn tunnel(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q
     if q.port == Some(0) {
         return Err(Error::BadRequest("port is 1–65535".into()));
     }
+    let gone = apps.open_stream(&id).await?;
     let slot = apps.tunnel_slot(&id, &env)?;
     let lease = apps.tunnel_target(&id, &env).await?;
     apps.audit("tunnel.opened", &id, &env, actor(&ext), json!({ "port": q.port })).await;
     let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
-    Ok(ws.on_upgrade(move |socket| apps.bridge_tunnel(socket, lease, slot, q.port)).into_response())
+    Ok(ws.on_upgrade(move |socket| apps.bridge_tunnel(socket, lease, slot, q.port, gone)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -1942,6 +2064,8 @@ struct OpenSession {
 
 /// `POST …/shell/sessions`: a shell over HTTP (the dashboard's terminal); see `crate::shell`.
 async fn open_session(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
+    // Closed with the service's other streams when it goes to another owner (`end_streams_of`).
+    apps.open_stream(&id).await?;
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
     let o: OpenSession = if b.is_empty() { OpenSession { instance: None, cols: None, rows: None, console: false, command: None, cpu: None, memory_mb: None, deployment: None } } else { serde_json::from_slice(&b).map_err(|e| Error::BadRequest(e.to_string()))? };
     let console = o.console.then(|| crate::shell::ConsoleAsk { command: o.command.clone(), cpu: o.cpu, memory_mb: o.memory_mb, deployment: o.deployment.clone() });
@@ -2045,7 +2169,7 @@ async fn job_logs(State(apps): S, Path((id, env, job)): Path<(String, String, St
             let _ = tx.send(true);
         });
     }
-    stream_log(&apps, format!("job:{job}"), q, Some(rx), None).await
+    stream_log(&apps, &id, format!("job:{job}"), q, Some(rx), None).await
 }
 
 async fn runs(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
@@ -2085,7 +2209,7 @@ async fn run_logs(State(apps): S, Path((id, env, run)): Path<(String, String, St
             let _ = tx.send(true);
         });
     }
-    stream_log(&apps, format!("env:{id}/{env}"), q, Some(rx), Some(Box::new(move |l: &LogLine| l.instance.as_deref() == Some(instance.as_str())))).await
+    stream_log(&apps, &id, format!("env:{id}/{env}"), q, Some(rx), Some(Box::new(move |l: &LogLine| l.instance.as_deref() == Some(instance.as_str())))).await
 }
 
 async fn run_now(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {

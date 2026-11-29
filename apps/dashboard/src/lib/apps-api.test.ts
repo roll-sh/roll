@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { deployChange, followLog, formatFirewall, formatHeaders, parseEnv, parseFirewall, parseHeaders, toEnv, type DeployStatus, type EnvironmentSummary, type InstanceState, type Service } from "./apps-api";
+import cases from "../../../../crates/roll-secrets/src/dotenv-cases.json";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { APPS_ERROR_CODES, appsApi, deployChange, followLog, formatFirewall, formatHeaders, parseEnv, parseFirewall, parseHeaders, refused, toEnv, type DeployStatus, type EnvironmentSummary, type InstanceState, type Service } from "./apps-api";
 import { service } from "./workspace-resources";
 
 const svc = (env: Partial<EnvironmentSummary>, id = "svc_a"): Service => ({
@@ -70,6 +73,18 @@ describe("pasted .env text", () => {
     expect([Object.keys(odd), odd.__proto__, Object.hasOwn(odd, "constructor")]).toEqual([["__proto__", "toString"], "x", false]);
   });
 
+  it("writes values quoted as roll secrets quotes them (its table, roll-cli's too), and reads them back", () => {
+    expect(cases.length).toBeGreaterThanOrEqual(18);
+    for (const c of cases) {
+      expect(toEnv({ K: c.value }), c.case).toBe(`K=${c.quoted}\n`);
+      expect(parseEnv(`A=1\nK=${c.quoted}\nZ=2\n`), c.case).toEqual({ vars: { A: "1", K: c.value, Z: "2" }, errors: [] });
+    }
+    // What the writer before it left in double quotes still reads: `\n`, `\t`, a bare `$`.
+    expect(parseEnv('PEM="it\'s\\nab\\\\nc\\t\\r\\n \\"q\\" $HOME `x`"\nC=\'a\' # why\nD="\\q"\n')).toEqual({ vars: { PEM: 'it\'s\nab\\nc\t\r\n "q" $HOME `x`', C: "a", D: "\\q" }, errors: [] });
+    // A quote nothing closes is that line's error; the lines after it are still read.
+    expect(parseEnv("A='open\nB=2\nC=\"open too\nD='a'b\nE=5\n")).toEqual({ vars: { B: "2", E: "5" }, errors: [1, 3, 4] });
+  });
+
 });
 
 describe("firewall rules and response headers as typed", () => {
@@ -119,3 +134,15 @@ describe("following a log", () => {
   });
 });
 
+describe("a refusal's code", () => {
+  it("is what a page acts on, and the contract's list is the one it knows", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: "shop.acme.dev is already a domain of a service", code: "domain_held" }, { status: 409 })));
+    const e = await appsApi.addDomain("svc_1", "production", "shop.acme.dev").catch((e: unknown) => e);
+    expect([refused(e, "domain_held"), refused(e, "stale"), refused(new Error("domain_held"), "domain_held")]).toEqual([true, false, false]);
+    vi.unstubAllGlobals();
+    // docs/apps/http-api.md, "Error codes": one row a code.
+    const contract = readFileSync(join(__dirname, "..", "..", "..", "..", "docs", "apps", "http-api.md"), "utf8");
+    const rows = contract.slice(contract.indexOf("## Error codes")).split("\n## ")[0]!;
+    expect([...rows.matchAll(/^\| `([a-z_]+)` \|/gm)].map((m) => m[1])).toEqual([...APPS_ERROR_CODES]);
+  });
+});

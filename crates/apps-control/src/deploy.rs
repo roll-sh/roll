@@ -11,7 +11,7 @@ use crate::logs::{LogSink, Stream};
 use crate::model::*;
 use crate::runtime::{BuildJob, InstanceSpec};
 use crate::store::{EnvRow, NewDeployment, ServiceRow, Switch};
-use crate::{Apps, Error, PENDING_CLAIM_TTL, Result, closed_network_name, fingerprint, lease_key, network_name, volume_name};
+use crate::{Apps, Code, Error, PENDING_CLAIM_TTL, Result, closed_network_name, fingerprint, lease_key, network_name, volume_name};
 use bytes::Bytes;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -59,11 +59,7 @@ impl Apps {
             let over = o.remove("override").is_some_and(|v| v == true);
             self.refuse_frozen(service, env, over, by.actor.clone()).await?;
         }
-        for k in o.keys() {
-            if !["revision", "image", "message", "no_traffic", "no_cache", "image_upload", "closed"].contains(&k.as_str()) {
-                return Err(Error::BadRequest(format!("unknown field {k}")));
-            }
-        }
+        crate::only_fields(&o, &["revision", "image", "message", "no_traffic", "no_cache", "image_upload", "closed"])?;
         self.require_closed(service, env, &o).await?;
         let text = |k: &str| -> Result<Option<String>> {
             match o.get(k) {
@@ -105,7 +101,7 @@ impl Apps {
                 let msg_differs = message.as_ref().is_some_and(|m| m.chars().take(500).collect::<String>() != d.message);
                 let differs = rev_differs || msg_differs;
                 if differs {
-                    return Err(Error::Conflict(format!("Idempotency-Key {k} was used for another deploy ({})", d.id)));
+                    return Err(Error::Refused(Code::IdempotencyKeyReused, format!("Idempotency-Key {k} was used for another deploy ({})", d.id)));
                 }
                 return Ok(d);
             }
@@ -250,15 +246,13 @@ impl Apps {
             let (sid, e, kk) = (service.to_string(), env.to_string(), k.to_string());
             if let Some(d) = self.db(move |s| s.keyed_deployment(&sid, &e, &kk)).await? {
                 if d.trigger != Trigger::Settings {
-                    return Err(Error::Conflict(format!("Idempotency-Key {k} was used for another deploy ({})", d.id)));
+                    return Err(Error::Refused(Code::IdempotencyKeyReused, format!("Idempotency-Key {k} was used for another deploy ({})", d.id)));
                 }
                 return Ok(d);
             }
         }
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "message" | "closed")) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["message", "closed"])?;
         self.require_closed(service, env, &o).await?;
         let message = match o.get("message") {
             None | Some(Value::Null) => None,
@@ -267,9 +261,9 @@ impl Apps {
         };
         let (sid, e) = (service.to_string(), env.to_string());
         let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await?;
-        let active = row.active.clone().ok_or_else(|| Error::Conflict(format!("nothing is deployed in {env} yet")))?;
+        let active = row.active.clone().ok_or_else(|| Error::Refused(Code::NotDeployed, format!("nothing is deployed in {env} yet")))?;
         let old = self.deployment(service, env, &active).await?;
-        let image = old.image.clone().ok_or_else(|| Error::Conflict(format!("{active} has no image")))?;
+        let image = old.image.clone().ok_or_else(|| Error::Refused(Code::ImageGone, format!("{active} has no image")))?;
         let mut run = self.run_for(&svc, &old, env).await;
         if run.port.is_none() {
             run.port = old.run.port;
@@ -315,9 +309,7 @@ impl Apps {
         let over = o.remove("override").is_some_and(|v| v == true);
         self.refuse_frozen(service, env, over, actor.clone()).await?;
         let waits = self.waits_for_approval(service, env).await?;
-        if let Some(k) = o.keys().find(|k| !["from", "message", "expect"].contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["from", "message", "expect"])?;
         // What the caller looked at (roll previews' sheet, a reviewer): that deployment or nothing.
         let expect = match o.get("expect") {
             None | Some(Value::Null) => None,
@@ -331,16 +323,16 @@ impl Apps {
         let message = o.get("message").and_then(Value::as_str).map(|m| m.chars().take(500).collect::<String>());
         let (sid, e, f) = (service.to_string(), env.to_string(), from.to_string());
         let (svc, _, source) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?, s.environment(&sid, &f)?))).await?;
-        let active = source.active.clone().ok_or_else(|| Error::Conflict(format!("nothing is deployed in {from} yet")))?;
+        let active = source.active.clone().ok_or_else(|| Error::Refused(Code::NotDeployed, format!("nothing is deployed in {from} yet")))?;
         // Checked against the read this promotion is made from (its image is `active`'s, whatever
         // `from` runs a moment later): what goes live is what was looked at.
         if let Some(e) = &expect
             && *e != active
         {
-            return Err(Error::Conflict(format!("{from} runs {active} now, not {e}: look at it again before promoting")));
+            return Err(Error::Refused(Code::Stale, format!("{from} runs {active} now, not {e}: look at it again before promoting")));
         }
         let old = self.deployment(service, from, &active).await?;
-        let image = old.image.clone().ok_or_else(|| Error::Conflict(format!("{active} has no image")))?;
+        let image = old.image.clone().ok_or_else(|| Error::Refused(Code::ImageGone, format!("{active} has no image")))?;
         let mut run = self.run_for(&svc, &old, env).await;
         if run.port.is_none() {
             run.port = old.run.port;
@@ -380,6 +372,14 @@ impl Apps {
         let (sid, e) = (service.to_string(), env.to_string());
         let needed = self.db(move |s| s.environment(&sid, &e)).await?.approvals;
         if old.status == DeployStatus::Ready {
+            // Only while it's still what's next: a held build someone finds later (an old card in
+            // chat, a stale page) mustn't put an older build back over what went live since. An
+            // admin's override says they mean it.
+            let (sid, e) = (service.to_string(), env.to_string());
+            let row = self.db(move |s| s.environment(&sid, &e)).await?;
+            if let Some(newer) = self.still_next(&old, &row, over).await? {
+                self.audit("deploy.older_put_live", service, env, actor.clone(), json!({ "deployment": dep, "over": newer })).await;
+            }
             self.refuse_frozen(service, env, over, actor.clone()).await?;
             // A never-live build goes live with its approvals (rolling back to what was live
             // needs none), or an admin's override, said in the audit log.
@@ -387,14 +387,14 @@ impl Apps {
             let counted = old.approved_by.iter().filter(|a| Some(a.as_str()) != author.as_deref()).count() as u32;
             if counted < needed {
                 if !over {
-                    return Err(Error::Conflict(format!("{dep} needs {needed} approval(s) from people other than who started it ({counted} so far): POST …/deploys/{dep}/approve, or an admin's `X-Roll-Override: 1`")));
+                    return Err(Error::Refused(Code::NeedsApproval, format!("{dep} needs {needed} approval(s) from people other than who started it ({counted} so far): POST …/deploys/{dep}/approve, or an admin's `X-Roll-Override: 1`")));
                 }
                 self.audit("approvals.bypassed", service, env, actor.clone(), json!({ "deployment": dep, "approvals": counted, "needed": needed })).await;
             }
         }
-        let Some(image) = old.image.clone() else { return Err(Error::Conflict(format!("{dep} never built an image, so there's nothing to roll back to"))) };
+        let Some(image) = old.image.clone() else { return Err(Error::Refused(Code::ImageGone, format!("{dep} never built an image, so there's nothing to roll back to"))) };
         if old.pruned_at.is_some() {
-            return Err(Error::Conflict(format!("{dep} is older than what's kept to roll back to and its image was cleaned up; deploy its revision again")));
+            return Err(Error::Refused(Code::ImageGone, format!("{dep} is older than what's kept to roll back to and its image was cleaned up; deploy its revision again")));
         }
         let did = old.id.clone();
         if !keep_variables && let Some(then) = self.db(move |s| s.snapshot(&did)).await? {
@@ -461,9 +461,9 @@ impl Apps {
         self.refuse_capped(service)?;
         self.refuse_paused(service, env).await?;
         let old = self.deployment(service, env, dep).await?;
-        let Some(image) = old.image.clone() else { return Err(Error::Conflict(format!("{dep} never built an image"))) };
+        let Some(image) = old.image.clone() else { return Err(Error::Refused(Code::ImageGone, format!("{dep} never built an image"))) };
         if old.pruned_at.is_some() {
-            return Err(Error::Conflict(format!("{dep}'s image was cleaned up; deploy its revision again")));
+            return Err(Error::Refused(Code::ImageGone, format!("{dep}'s image was cleaned up; deploy its revision again")));
         }
         let (sid, e) = (service.to_string(), env.to_string());
         let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await?;
@@ -535,12 +535,34 @@ impl Apps {
 
     /// `POST …/rollback` with no deployment: back to the one live before what runs, walking back
     /// through rollbacks (after B → A, the next goes to what came before A, never forward to B).
-    pub async fn rollback_previous(self: &Arc<Self>, service: &str, env: &str, actor: Option<String>, keep_variables: bool) -> Result<Deployment> {
+    /// `from`: the deployment the caller saw live (a crash loop's card in chat): only while it
+    /// still is, with no rollback on its way, so what was asked once walks back once.
+    pub async fn rollback_previous(self: &Arc<Self>, service: &str, env: &str, actor: Option<String>, keep_variables: bool, from: Option<&str>) -> Result<Deployment> {
         let (sid, e) = (service.to_string(), env.to_string());
         let (row, all) = self.db(move |s| Ok((s.environment(&sid, &e)?, s.deployments(&sid, &e, 100, None)?))).await?;
         let Some(active) = row.active.and_then(|a| all.iter().find(|d| d.id == a).cloned()) else {
-            return Err(Error::Conflict(format!("{env} has nothing live to roll back from")));
+            return Err(Error::Refused(Code::NotDeployed, format!("{env} has nothing live to roll back from")));
         };
+        if let Some(from) = from {
+            if active.id != from {
+                return Err(Error::Refused(Code::Stale, format!("{from} isn't what's live in {env} any more ({} is): nothing was rolled back", active.id)));
+            }
+            let coming: Vec<String> = all.iter().filter(|d| d.status.pending() && d.trigger == Trigger::Rollback).map(|d| d.id.clone()).collect();
+            // (A view of a deployment at its own URL, `no_traffic`, rolls nothing back.)
+            let coming = self
+                .db(move |s| {
+                    for id in coming {
+                        if !s.no_traffic(&id)? {
+                            return Ok(Some(id));
+                        }
+                    }
+                    Ok(None)
+                })
+                .await?;
+            if let Some(p) = coming {
+                return Err(Error::Refused(Code::Stale, format!("a rollback is on its way already ({p})")));
+            }
+        }
         // What the live image is: a rollback's (or promotion's) original, else itself.
         let base = active.rollback_of.as_ref().and_then(|o| all.iter().find(|d| &d.id == o)).unwrap_or(&active);
         let target = all
@@ -557,7 +579,7 @@ impl Apps {
     pub async fn cancel(self: &Arc<Self>, service: &str, env: &str, dep: &str) -> Result<Deployment> {
         let d = self.deployment(service, env, dep).await?;
         if !d.status.pending() {
-            return Err(Error::Conflict(format!("{dep} is {}: only a queued or running deploy can be canceled", d.status.as_str())));
+            return Err(Error::Refused(Code::Stale, format!("{dep} is {}: only a queued or running deploy can be canceled", d.status.as_str())));
         }
         let id = dep.to_string();
         self.db(move |s| s.set_status(&id, &[DeployStatus::Queued, DeployStatus::Building, DeployStatus::Deploying], DeployStatus::Canceled, Some("canceled"))).await?;
@@ -725,7 +747,52 @@ impl Apps {
         let run = svc.for_env(&row).map(|s| s.run).unwrap_or(svc.run);
         match run.kind == RunType::Web && !run.one_writer() {
             true => Ok(true),
-            false => Err(Error::Conflict(format!("{env}'s deploys need {} approval(s) before they go live, and this service's can't wait beside the live one for them", row.approvals))),
+            false => Err(Error::Refused(Code::NeedsApproval, format!("{env}'s deploys need {} approval(s) before they go live, and this service's can't wait beside the live one for them", row.approvals))),
+        }
+    }
+
+    /// The deployment that went live after `d` was made, when one did (what's live now, or what
+    /// it's a rollback to): putting `d` live would put an older build back over it.
+    async fn newer_live(self: &Arc<Self>, d: &Deployment, row: &crate::store::EnvRow) -> Result<Option<String>> {
+        let Some(a) = row.active.clone() else { return Ok(None) };
+        let live = self.db(move |s| s.deployment(&a)).await?;
+        let since = live.rollback_of.clone().unwrap_or(live.id.clone());
+        let (s_id, dc) = (since.clone(), d.created_at);
+        let newer = since != d.id && self.db(move |s| s.deployment(&s_id)).await.is_ok_and(|o| o.created_at > dc);
+        Ok(newer.then_some(since))
+    }
+
+    /// Whether a build waiting at `ready` is still what goes live next, for whoever puts it live
+    /// (a rollback to it: "Put live", the approval that makes the count): not once something newer
+    /// went live after it (`newer_ok`: an admin's override puts the older build back anyway, and
+    /// the newer one it goes over is answered for the audit log), and not while it's live or on
+    /// its way there already (one "Put live" is one deployment).
+    async fn still_next(self: &Arc<Self>, d: &Deployment, row: &crate::store::EnvRow, newer_ok: bool) -> Result<Option<String>> {
+        let dep = &d.id;
+        let (sid, e, id) = (d.service.clone(), row.name.clone(), d.id.clone());
+        // (A view of it at its own URL, `no_traffic`, puts nothing live.)
+        let coming = self
+            .db(move |s| {
+                for p in s.pending_deployments(&sid)?.into_iter().filter(|p| p.environment == e && p.rollback_of.as_deref() == Some(id.as_str())) {
+                    if !s.no_traffic(&p.id)? {
+                        return Ok(Some(p.id));
+                    }
+                }
+                Ok(None)
+            })
+            .await?;
+        if let Some(p) = coming {
+            return Err(Error::Refused(Code::Stale, format!("{dep} is on its way live already ({p})")));
+        }
+        if let Some(a) = row.active.clone() {
+            let live = self.db(move |s| s.deployment(&a)).await?;
+            if live.rollback_of.as_deref() == Some(dep.as_str()) {
+                return Err(Error::Refused(Code::Stale, format!("{dep} is live already ({})", live.id)));
+            }
+        }
+        match self.newer_live(d, row).await? {
+            Some(since) if !newer_ok => Err(Error::Refused(Code::Stale, format!("a newer deployment ({since}) went live after {dep}: deploy again to put live what's next"))),
+            newer => Ok(newer),
         }
     }
 
@@ -741,17 +808,11 @@ impl Apps {
             return Err(Error::Conflict(format!("{env} asks for no approvals")));
         }
         if d.status != DeployStatus::Ready {
-            return Err(Error::Conflict(format!("{dep} isn't waiting at ready to go live")));
+            return Err(Error::Refused(Code::Stale, format!("{dep} isn't waiting at ready to go live")));
         }
         // Something newer went live since: approving this one would put an older build back.
-        if let Some(a) = row.active.clone() {
-            let live = self.db(move |s| s.deployment(&a)).await?;
-            let since = live.rollback_of.clone().unwrap_or(live.id.clone());
-            let (s_id, dc) = (since.clone(), d.created_at);
-            let newer = since != d.id && self.db(move |s| s.deployment(&s_id)).await.is_ok_and(|o| o.created_at > dc);
-            if newer {
-                return Err(Error::Conflict(format!("a newer deployment ({since}) went live after {dep}: deploy again to approve what's next")));
-            }
+        if let Some(since) = self.newer_live(&d, &row).await? {
+            return Err(Error::Refused(Code::Stale, format!("a newer deployment ({since}) went live after {dep}: deploy again to approve what's next")));
         }
         let who = who.ok_or_else(|| Error::Forbidden("an approval is a person's: signed in, or the operator, never a token".into()))?;
         // Its author, as a person: whoever started it however they did (their own token is them).
@@ -869,9 +930,10 @@ impl Apps {
                 // roll's words go out (the commit status, notifications); what the app or the
                 // build printed stays roll's to show its owner (it can hold anything).
                 let detail = e.downcast_ref::<DeployFailure>().map(|f| f.detail.clone());
-                self.report(&d, "failure", &e.to_string()).await;
+                // (A database failure's own words stay in roll's log.)
+                let msg = crate::outward(&e);
+                self.report(&d, "failure", &msg).await;
                 self.step(&d.service, &d.id, "failed").await;
-                let msg = e.to_string();
                 log.stream(Stream::System).line(format!("failed: {msg}"));
                 if let Some(x) = &detail {
                     log.stream(Stream::System).line(x.clone());
@@ -1434,7 +1496,7 @@ impl Apps {
             let data = serde_json::json!({ "share": share });
             let _ = self.db(move |s| s.add_event("rollout.waiting", &sid, &en, Some(&did), &data)).await;
             let gate = Arc::new((parking_lot::Mutex::new(None), tokio::sync::Notify::new()));
-            self.rollout_waits.lock().insert(id.to_string(), gate.clone());
+            self.rollout_waits.lock().insert(id.to_string(), (share, gate.clone()));
             self.changed(service);
             sys.line(format!("canary: held at {share}% until someone advances it, puts it all live or rolls it back"));
             let said = loop {
@@ -1481,8 +1543,13 @@ impl Apps {
 
     /// `POST …/deploys/{dep}/rollout {action}`: what a person says to a rollout held for them.
     /// 409 when it isn't waiting (not a manual rollout, between steps, done).
-    pub fn rollout_action(&self, deployment: &str, action: crate::model::RolloutAction) -> Result<()> {
-        let gate = self.rollout_waits.lock().get(deployment).cloned().ok_or_else(|| Error::Conflict(format!("{deployment} isn't waiting for anyone (a manual rollout waits after each step passes)")))?;
+    /// `share`: the step the caller saw it held at (a card in chat): only while it still is, so an
+    /// answer to one step never moves the next.
+    pub fn rollout_action(&self, deployment: &str, action: crate::model::RolloutAction, share: Option<u8>) -> Result<()> {
+        let (at, gate) = self.rollout_waits.lock().get(deployment).cloned().ok_or_else(|| Error::Refused(Code::Stale, format!("{deployment} isn't waiting for anyone (a manual rollout waits after each step passes)")))?;
+        if share.is_some_and(|s| s != at) {
+            return Err(Error::Refused(Code::Stale, format!("{deployment} isn't held at {}% any more (it's at {at}%): nothing was changed", share.unwrap_or_default())));
+        }
         *gate.0.lock() = Some(action);
         gate.1.notify_one();
         Ok(())
@@ -1501,7 +1568,7 @@ impl Apps {
     pub async fn export_deployment_image(self: &Arc<Self>, service: &str, env: &str, dep: &str) -> Result<(String, Box<dyn tokio::io::AsyncRead + Send + Unpin>)> {
         let d = self.deployment(service, env, dep).await?;
         let (Some(image), None) = (d.image.clone(), d.pruned_at) else {
-            return Err(Error::Conflict(format!("{dep} has no image kept to hand out (never built, or pruned)")));
+            return Err(Error::Refused(Code::ImageGone, format!("{dep} has no image kept to hand out (never built, or pruned)")));
         };
         match self.deps.runtime.export_image(&image).await {
             Ok(Some(r)) => Ok((image, r)),
@@ -2336,6 +2403,9 @@ impl Apps {
         if self.db(move |s| s.service(&sid)).await.is_err() {
             return;
         }
+        // A transfer accepted here whose after-steps a crash left: finished first, so what ran
+        // with its old project's secrets is stopped before anything of it is kept.
+        self.settle_transfers(service).await;
         // The database's now: what started before is a previous owner's (or nobody's).
         let Ok(took) = self.db(|s| s.now()).await else { return };
         let mut known: Vec<String> = self.lives().iter().filter(|l| l.service == service).flat_map(|l| l.instances().into_iter().map(|i| i.name.clone())).collect();
@@ -2532,7 +2602,7 @@ impl Apps {
         let (this, sid, e) = (self.clone(), l.service.clone(), l.env.clone());
         tokio::spawn(async move {
             // The image only: today's variables stay (a credential rotated since isn't undone).
-            if let Err(err) = this.rollback_previous(&sid, &e, Some("crash loop".into()), true).await {
+            if let Err(err) = this.rollback_previous(&sid, &e, Some("crash loop".into()), true, None).await {
                 this.logs.sink(format!("env:{sid}/{e}"), Stream::System).line(format!("couldn't roll back: {err}"));
             }
         });
@@ -3157,7 +3227,7 @@ impl Apps {
                 }
                 Ok(_) => {
                     let hold = self.hold_for(&w.service, &w.env).await;
-                    if let Held::Skip(why) = &hold {
+                    if let Held::Skip(_, why) = &hold {
                         log.line(format!("push {sha} not deployed: its checks passed, and {why}"));
                         let (sid, e, l) = (w.service.clone(), w.env.clone(), w.landing);
                         let _ = self.db(move |s| s.end_ci_wait(&sid, &e, l)).await;
@@ -3258,7 +3328,7 @@ impl Apps {
                     continue;
                 }
                 let hold = hold_of(svc, e);
-                if let Held::Skip(why) = &hold {
+                if let Held::Skip(_, why) = &hold {
                     self.logs.sink(format!("env:{}/{}", svc.id, e.name), Stream::System).line(format!("push {} not deployed: {why}", &l.revision.sha[..l.revision.sha.len().min(12)]));
                     continue;
                 }
@@ -3664,9 +3734,9 @@ impl Apps {
         if svc.run.kind != RunType::Cron {
             return Err(Error::Conflict("only a cron service has runs".into()));
         }
-        let Some(active) = row.active.clone() else { return Err(Error::Conflict("this environment has no deployment yet".into())) };
+        let Some(active) = row.active.clone() else { return Err(Error::Refused(Code::NotDeployed, "this environment has no deployment yet".into())) };
         if row.paused {
-            return Err(Error::Conflict("this environment is paused: resume it to run".into()));
+            return Err(Error::Refused(Code::Paused, "this environment is paused: resume it to run".into()));
         }
         let timeout = Duration::from_secs(svc.run.timeout_s.unwrap_or(3600) as u64);
         let (sid, e, a, t) = (service.to_string(), env.to_string(), active.clone(), timeout.as_millis() as i64 + 60_000);
@@ -3751,7 +3821,7 @@ impl Apps {
     pub async fn cancel_run(self: &Arc<Self>, service: &str, env: &str, id: &str) -> Result<CronRun> {
         let run = self.cron_run(service, env, id).await?;
         if run.status != RunStatus::Running {
-            return Err(Error::Conflict(format!("{id} is {}: only a running run can be canceled", run.status.as_str())));
+            return Err(Error::Refused(Code::Stale, format!("{id} is {}: only a running run can be canceled", run.status.as_str())));
         }
         let token = self.cancels.lock().get(id).cloned();
         match token {
@@ -3951,6 +4021,9 @@ fn egress_vars(proxy: &str, services: &[String], vars: &[(String, String)]) -> V
 /// A manual rollout's wait: what a person said, and its wake.
 pub(crate) type RolloutGate = Arc<(parking_lot::Mutex<Option<crate::model::RolloutAction>>, tokio::sync::Notify)>;
 
+/// The rollout step a manual wait is held at (its share of requests), with its gate.
+pub(crate) type RolloutWait = (u8, RolloutGate);
+
 /// What a person's hold (`PUT … {held: true}`) is kept as, where a rollback keeps its own id.
 pub const MANUAL_HOLD: &str = "manual";
 
@@ -3960,7 +4033,7 @@ pub const MANUAL_HOLD: &str = "manual";
 pub(crate) enum Held {
     No,
     Ready,
-    Skip(String),
+    Skip(Code, String),
 }
 
 pub(crate) fn hold_of(svc: &crate::store::ServiceRow, e: &crate::store::EnvRow) -> Held {
@@ -3968,21 +4041,21 @@ pub(crate) fn hold_of(svc: &crate::store::ServiceRow, e: &crate::store::EnvRow) 
     if let Some(f) = e.freeze.as_ref().filter(|f| f.on(code_sql::now_ms())) {
         return match svc.run.kind == RunType::Web && !svc.run.one_writer() {
             true => Held::Ready,
-            false => Held::Skip(format!("{}, and this service's can't wait beside the live one", f.says())),
+            false => Held::Skip(Code::Frozen, format!("{}, and this service's can't wait beside the live one", f.says())),
         };
     }
     // Approvals: what automation builds waits at ready for them.
     if e.approvals > 0 {
         return match svc.run.kind == RunType::Web && !svc.run.one_writer() {
             true => Held::Ready,
-            false => Held::Skip(format!("deploys need {} approval(s), and this service's can't wait beside the live one for them", e.approvals)),
+            false => Held::Skip(Code::NeedsApproval, format!("deploys need {} approval(s), and this service's can't wait beside the live one for them", e.approvals)),
         };
     }
     match e.held_by.as_deref() {
         None => Held::No,
         Some(MANUAL_HOLD) if svc.run.kind == RunType::Web && !svc.run.one_writer() => Held::Ready,
-        Some(MANUAL_HOLD) => Held::Skip("deploys are held, and this service's can't wait beside the live one: deploy it by hand".into()),
-        Some(r) => Held::Skip(format!("deploys are held after the rollback {r}")),
+        Some(MANUAL_HOLD) => Held::Skip(Code::Held, "deploys are held, and this service's can't wait beside the live one: deploy it by hand".into()),
+        Some(r) => Held::Skip(Code::Held, format!("deploys are held after the rollback {r}")),
     }
 }
 

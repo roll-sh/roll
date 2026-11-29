@@ -254,7 +254,7 @@ async fn catalog_view(State(a): S) -> Json<Value> {
     Json(json!({
         // What this node runs: a rule on a product that's off grants nothing here. Rules may still
         // name any of `PRODUCTS` (another node, a product turned on later).
-        "products": PRODUCTS.iter().filter(|p| a.config.products.is_empty() || matches!(**p, "workspace" | "access") || a.config.products.iter().any(|o| o == **p)).collect::<Vec<_>>(),
+        "products": PRODUCTS.iter().filter(|p| a.config.products.is_empty() || matches!(**p, "workspace" | "access" | "mcp") || a.config.products.iter().any(|o| o == **p)).collect::<Vec<_>>(),
         "actions": Action::ALL,
         "presets": presets(),
         "routes": rows,
@@ -1169,6 +1169,11 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
     // would drop the environments the token is limited to.
     if catalog::find(&found.method, &found.route, &found.path).is_some_and(|f| f.row.filters_itself) {
         return Err(Error::BadRequest("this route spans every environment: approve it once".into()));
+    }
+    // A route whose product reads only the indices the grant reaches names no index of its own:
+    // a rule from it would reach every index of the resource (search's ES|QL).
+    if catalog::find(&found.method, &found.route, &found.path).is_some_and(|f| f.row.filters_index) {
+        return Err(Error::BadRequest("this route reads whatever indices its request names: approve it once".into()));
     }
     // The indices it was about stay part of it (`cl_1/logs-a` is cluster `cl_1`, index `logs-a`);
     // a secrets request names one key, and a name that isn't one would remember as a pattern; a

@@ -344,6 +344,16 @@ pub fn plan(tree: &dyn Tree, overrides: &Overrides) -> Result<Plan, Error> {
         p.release = Some(cmd.clone());
         p.notes.push(format!("pre-deploy: the Procfile's release: {cmd}"));
     }
+    // A service runs one of the Procfile's processes: the others are said, not dropped silently.
+    // A service that names its own start command reads no Procfile, so it says nothing of one.
+    let reads_procfile = overrides.start.as_deref().is_none_or(|s| s.trim().is_empty());
+    if !own_dockerfile
+        && p.provider != Provider::Static
+        && reads_procfile
+        && let Some(process) = overrides.process.as_deref()
+    {
+        p.notes.extend(left_out(&procfile, process));
+    }
     // What its framework's migrations and health route say a new service should set.
     if !own_dockerfile && p.provider != Provider::Static && overrides.process.as_deref().is_none_or(|w| w == "web") {
         p.suggest = suggest(tree, p.provider);
@@ -659,19 +669,53 @@ impl Draft {
     }
 }
 
-/// A Procfile's processes: `name: command` lines (`#` comments; names of letters, digits, `_`
-/// and `-`).
+/// The tree's Procfile, by process.
 fn procfile(tree: &dyn Tree) -> std::collections::BTreeMap<String, String> {
-    let Some(t) = text(tree, "Procfile") else { return Default::default() };
-    t.lines()
-        .filter_map(|l| {
-            let l = l.trim();
-            let (name, cmd) = l.split_once(':')?;
-            let (name, cmd) = (name.trim(), cmd.trim());
-            let ok = !l.starts_with('#') && !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') && !cmd.is_empty();
-            ok.then(|| (name.to_string(), cmd.to_string()))
-        })
-        .collect()
+    text(tree, "Procfile").map(|t| procfile_lines(&t).into_iter().collect()).unwrap_or_default()
+}
+
+/// A Procfile's processes in its own order: `name: command` lines (`#` comments; names of
+/// letters, digits, `_` and `-`).
+pub(crate) fn procfile_lines(text: &str) -> Vec<(String, String)> {
+    text.lines().filter_map(procfile_line).collect()
+}
+
+fn procfile_line(l: &str) -> Option<(String, String)> {
+    let l = l.trim();
+    let (name, cmd) = l.split_once(':')?;
+    let (name, cmd) = (name.trim(), cmd.trim());
+    let ok = !l.starts_with('#') && !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') && !cmd.is_empty();
+    ok.then(|| (name.to_string(), cmd.to_string()))
+}
+
+/// The lines of a Procfile [`procfile_lines`] leaves out that aren't blank or a comment, by
+/// number from 1: a name it can't take, or no command.
+pub(crate) fn procfile_unread(text: &str) -> Vec<usize> {
+    let said = |l: &str| !l.trim().is_empty() && !l.trim().starts_with('#');
+    text.lines().enumerate().filter(|(_, l)| said(l) && procfile_line(l).is_none()).map(|(i, _)| i + 1).collect()
+}
+
+/// What to say of the Procfile's processes that a service running `process` leaves out: the
+/// other processes (each needs a service of its own), and a `release:` that only a web service
+/// runs.
+fn left_out(procfile: &std::collections::BTreeMap<String, String>, process: &str) -> Vec<String> {
+    const SHOWN: usize = 8;
+    let mut notes = Vec::new();
+    let others: Vec<&str> = procfile.keys().map(String::as_str).filter(|k| *k != process && *k != "release").collect();
+    if !others.is_empty() {
+        let mut names = others.iter().take(SHOWN).copied().collect::<Vec<_>>().join(", ");
+        if others.len() > SHOWN {
+            names.push_str(&format!(" and {} more", others.len() - SHOWN));
+        }
+        let verb = if others.len() == 1 { "isn't" } else { "aren't" };
+        notes.push(format!(
+            "the Procfile's {names} {verb} run by this service: make a service for each with its command as the start command, or run `roll apps import` for a roll.toml with a service per process"
+        ));
+    }
+    if process != "web" && procfile.contains_key("release") {
+        notes.push("the Procfile's release isn't run by this service (a web service runs it before its deploys): set a pre-deploy command to run it here".into());
+    }
+    notes
 }
 
 /// A file as text (lossy: providers only look for markers in it).

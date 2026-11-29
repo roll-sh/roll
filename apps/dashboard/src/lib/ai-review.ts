@@ -59,6 +59,13 @@ export function formatTokens(n: number) {
 // ── a roll review ──
 
 export const MODE_LABEL: Record<AiMode, string> = { standard: "Standard", deep: "Deep", max: "Max" };
+
+/** What a metered row was: a review by its depth, anything else by its kind. */
+export function usageKindLabel(r: { kind: string; mode: AiMode | null }): string {
+  if (r.kind === "preview_read") return "preview read";
+  if (r.kind !== "review") return r.kind;
+  return r.mode ? MODE_LABEL[r.mode] : "review";
+}
 export const MODE_HINT: Record<AiModeSetting, string> = {
   auto: "roll picks the depth for each change from its risk",
   standard: "Walkthrough and line comments on the diff",
@@ -207,9 +214,11 @@ export interface JobSteps {
  * the modes that pull in context (deep, max, auto); verifying for max, or whenever the job reaches it
  * (thorough speed verifies at any depth).
  */
-export function jobSteps(job: Pick<AiJob, "state" | "stage" | "mode" | "progress">): JobSteps {
+export function jobSteps(job: Pick<AiJob, "state" | "stage" | "mode" | "progress"> & Partial<Pick<AiJob, "kind">>): JobSteps {
   const stage = jobStage(job);
   if (stage === "queued") return { steps: [STAGE_LABEL.queued], current: 0, fraction: null };
+  // One small request, not a review: none of a review's stages.
+  if (job.kind === "preview_read") return { steps: ["Reading the preview's results"], current: 0, fraction: null };
   const mode = job.mode;
   const order: (keyof typeof STAGE_LABEL)[] = [];
   if (mode === "deep" || mode === "max" || mode === "auto" || mode == null || stage === "indexing") order.push("indexing");

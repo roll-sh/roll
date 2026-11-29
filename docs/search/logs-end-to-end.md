@@ -1,10 +1,11 @@
 # Logs end to end: design
 
 `## Next` item 18 in [README.md](README.md). Status: the OTLP/HTTP logs intake and `otel` keys landed in #1178 and #1213, the shard limit
-in #1224, and Watcher's Alerts tab in #1180. OTLP traces are in review (`feature/search-otlp-traces`:
-`otlp/traces.rs`): spans become `traces-*.otel-*` documents, and their events log documents
-beside them, as Elastic's exporter writes them, on the same budget and limits as logs. Metrics,
-gRPC, health alerts (in progress) and the rest are design.
+in #1224, Watcher's Alerts tab in #1180, and OTLP traces in #1236 (`otlp/traces.rs`): spans
+become `traces-*.otel-*` documents, and their events log documents beside them, as Elastic's
+exporter writes them, on the same budget and limits as logs. OTLP metrics are in review
+(`feature/search-otlp-metrics`: `otlp/metrics.rs`, below). gRPC, health alerts (in progress) and
+the rest are design.
 
 As built, where the design left a choice: protobuf is read by a decoder of its own
 (`otlp/wire.rs`, the wire format OTLP needs, every length checked against the bytes present)
@@ -34,6 +35,51 @@ rather than `prost`, one record at a time, off the reactor.
 - **Retries.** A request refused after part of it was written (a 429 on its second chunk) may be
   written twice when the client retries: OTLP is at least once, and `create` with generated ids
   doesn't recognise a record it already wrote.
+- **Metrics** (`otlp/metrics.rs`) match what Elasticsearch 9.5.5's own `/_otlp/v1/metrics`
+  writes. That was observed from a private 9.5.5, never read from its source.
+  `otlp/fixtures/capture.py` builds one request covering every case and captures 9.5.5's
+  answer, documents and field types. `documents_are_elasticsearch_955s_own` replays it and
+  must match document for document.
+  - **Grouping.** Data points are grouped across the whole request: one document per data
+    stream, resource, scope, timestamp, start, unit, temporality and attributes. Sums carry
+    `temporality` too. A document's identity is an xxh3-128 hash streamed over its parts as
+    they're read, so no key text is built.
+  - **Values and types.** Each `create` line carries `dynamic_templates` and
+    `dynamic_template_params` (the unit) for the built-in `metrics-otel@mappings`. Any monotonic
+    sum is a counter. NaN and infinities are written as `"NaN"`, `"Infinity"` and `"-Infinity"`,
+    which the field ignores. Staleness markers aren't skipped.
+  - **Histograms.** Both kinds are `exponential_histogram` fields, cumulative ones included. An
+    explicit histogram's buckets are centroids at scale 38, a delta histogram's `min` and `max`
+    are split into buckets of their own, and the indices use a `log`-based `computeIndex`. The
+    reviewer recomputed seven cases, and every index matches 9.5.5's.
+  - **Mapping hints.** `aggregate_metric_double` (a summary) and `_doc_count` are read.
+  - **Attributes.** A key-value list stays an object (`flattened`).
+    `data_stream.*`, `elasticsearch.index` and `elasticsearch.mapping.hints` are left out of
+    attributes, a resource's included. Contexts have no `dropped_attributes_count` when it's 0.
+  - **Where roll differs.**
+    - It takes OTLP/JSON. 9.5.5 answers 406.
+    - It rejects and counts what 9.5.5 drops silently: a point with no timestamp, a nameless
+      metric, a key-value list inside an array attribute.
+    - It refuses an exponential histogram's scale outside -11 to 38, which 9.5.5 writes for the
+      field to ignore.
+    - The answer lists at most 10 distinct reasons.
+    - `_metric_names_hash` is 32 bits in unpadded hex like 9.5.5's, but the values differ. Its
+      function wasn't found from the observed values, and they aren't seeded per process.
+    - Whether `elasticsearch.index` on a scope or a resource routes wasn't checked. roll reads
+      a point's, then its scope's.
+  - **Memory.** The limits are logs', per data point. Points are held, charged, until the
+    request's documents are written (`Budget::keep`). Each new document is charged
+    `GROUP_COST` plus its strings, each point its value and both copies of its metric's name. A
+    point that joins a document gives back what else it decoded. A resource's or scope's
+    rendered context goes when its block ends. It's held for the request only once a document
+    uses it, once per identity (its JSON and routing), and then only its JSON, charged
+    `CONTEXT_COST` plus that JSON, so empty or repeated blocks hold nothing. An
+    `elasticsearch.index` past 255 bytes is never copied, on a point, scope or resource. Names and units are cut at 1 KiB. An
+    `elasticsearch.index` over 255 bytes is refused. A refused document counts all of its data
+    points in `rejectedDataPoints`, and the answer's "Ignored N data points" counts them too.
+  - A `_doc_count` hint on a histogram with no count writes no `_doc_count`, which takes a
+    positive count. 9.5.5's behaviour for that case wasn't captured. Nested key-value lists
+    are compared without regard to key order when points are grouped.
 - **Left.**
   - A per-item 429 inside the `_bulk` is reported in `partial_success` rather than retried (roll's
     `_bulk` doesn't make per-item 429s today).

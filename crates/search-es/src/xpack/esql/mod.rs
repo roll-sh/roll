@@ -299,18 +299,110 @@ fn body_time_zone(ctx: &Ctx, m: &Map) -> EsResult<Option<String>> {
 tokio::task_local! {
     /// Whom the running ES|QL query reads as ([`enrich_allowed`]).
     static CALLER: crate::xpack::security::Principal;
+    /// The caller's index permissions, built once per query ([`caller_reads`]); `None` for a
+    /// superuser, who reads every index.
+    static READS: Option<std::sync::Arc<crate::xpack::security::Effective>>;
 }
 
 /// Whether the running query's caller may use `ENRICH` policy `name`, checked where its table is
 /// loaded (after views are spliced in, for every source a policy is read for here): an `ENRICH`
 /// resolves its policy as the caller (`EnrichPolicyResolver`), `monitor_enrich` here, as a
 /// remote's part needs it there ([`ccs::admit_part`]). Outside a query nothing loads one.
-pub(super) fn enrich_allowed(cluster: &crate::Cluster, name: &str) -> EsResult<()> {
-    let _ = name;
-    match CALLER.try_with(|p| crate::xpack::security::check_cluster_action_of(cluster, p, ccs::RESOLVE_POLICY)) {
+///
+/// roll's own index-scoped principal (`/v1/search`'s ES|QL route, as a grant limited to some
+/// indices) holds no cluster privilege: the table is its policy's source indices, read here, so it
+/// needs `read` on every index the table was built from instead. A view's `ENRICH` is checked
+/// so too: views are spliced in before their policies load.
+///
+/// Called twice: before the tables load (`table` `None`: the cluster privilege, as the resolver
+/// checks it first), and with the enrich index about to be read (the sources check).
+pub(super) fn enrich_allowed(cluster: &crate::Cluster, name: &str, table: Option<&str>) -> EsResult<()> {
+    let check = |p: &crate::xpack::security::Principal| {
+        if !p.is_index_scoped() {
+            return crate::xpack::security::check_cluster_action_of(cluster, p, ccs::RESOLVE_POLICY);
+        }
+        let Some(table) = table else { return Ok(()) };
+        // The indices the table about to be read (enrich index `table`) was built from, a
+        // source deleted since included ([`crate::xpack::enrich::sources_of`]).
+        let built = crate::xpack::enrich::sources_of(&cluster.state(), table).unwrap_or_default();
+        if !built.is_empty() && crate::xpack::security::allows_indices_of(cluster, p, "indices:data/read/esql", &built) {
+            Ok(())
+        } else {
+            Err(EsError::security(403, format!("enrich policy [{name}] reads indices this request may not read")))
+        }
+    };
+    match CALLER.try_with(check) {
         Ok(r) => r,
         Err(_) => Err(EsError::illegal_state("an ENRICH policy loaded outside an ES|QL query")),
     }
+}
+
+/// Runs `f` (an [`exec::execute`]) as principal `p`: what [`enrich_allowed`], [`check_sources`] and
+/// [`caller_reads`] check against. The only way in for a caller outside this module (SQL).
+pub(crate) async fn as_caller<F: std::future::Future>(cluster: &crate::Cluster, p: crate::xpack::security::Principal, f: F) -> F::Output {
+    use crate::xpack::security::{effective, file_roles};
+    let reads = (!p.is_superuser()).then(|| std::sync::Arc::new(effective(&file_roles(cluster), &cluster.state(), &p)));
+    READS.scope(reads, CALLER.scope(p, f)).await
+}
+
+/// Whether the running query's caller may read index `index` by its own name (not only through
+/// an alias): what reading its shards directly, or reaching it by a raw wildcard, needs. No
+/// caller set (outside a query): no.
+pub(super) fn caller_reads(index: &str) -> bool {
+    READS.try_with(|r| r.as_ref().is_none_or(|e| e.allows_index("indices:data/read/esql", index))).unwrap_or(false)
+}
+
+/// The checks on a query's sources once its views are spliced in ([`exec`]'s `expand_views`):
+/// roll's index-scoped principal reads no remote cluster (`cluster:index`; `index::selector` and
+/// date math are local, [`crate::remote::split_expression`]), a `FROM` in a view included.
+pub(super) fn check_sources(cmds: &[parser::Cmd]) -> EsResult<()> {
+    if CALLER.try_with(|p| p.is_index_scoped()).unwrap_or(false) && names_remote(cmds) {
+        return Err(EsError::security(403, "this request may not read remote clusters"));
+    }
+    Ok(())
+}
+
+/// Whether `cmds` read a remote cluster's index, in subqueries too.
+fn names_remote(cmds: &[parser::Cmd]) -> bool {
+    cmds.iter().any(|c| match c {
+        parser::Cmd::From { sources, .. } | parser::Cmd::Ts { sources, .. } => sources.iter().any(|s| crate::remote::split_expression(s).is_some()),
+        parser::Cmd::Fork { branches, .. } => branches.iter().any(|b| names_remote(b)),
+        parser::Cmd::Union { branches, .. } => branches.iter().any(|b| names_remote(&b.cmds)),
+        _ => false,
+    })
+}
+
+/// Whether the running query's caller can use a view whose spliced commands are `cmds`, for a
+/// view only a wildcard reached ([`exec`]'s `expand_source` leaves one it can't out, as a
+/// wildcard leaves out an index it can't read; a view named outright fails as it would). Every
+/// name its `FROM`s and `LOOKUP JOIN`s give outright must be one it reads by name (a wildcard
+/// narrows to what it reads, date math is checked where it resolves), and every `ENRICH` must
+/// pass [`enrich_allowed`]'s checks. A superuser, or no caller: yes.
+pub(super) fn caller_can_use(st: &crate::meta::ClusterState, cmds: &[parser::Cmd]) -> bool {
+    let Ok(Some(reads)) = READS.try_with(Option::clone) else { return true };
+    let scoped = CALLER.try_with(|p| p.is_index_scoped()).unwrap_or(false);
+    let by_name = |s: &str| {
+        if crate::remote::split_expression(s).is_some() {
+            return !scoped;
+        }
+        let base = s.split_once("::").map_or(s, |(b, _)| b);
+        base.starts_with('<') || crate::meta::resolve::is_wildcard(base) || reads.allows_index("indices:data/read/esql", base)
+    };
+    cmds.iter().all(|c| match c {
+        parser::Cmd::From { sources, .. } | parser::Cmd::Ts { sources, .. } => sources.iter().filter(|s| !s.starts_with('-')).all(|s| by_name(s)),
+        parser::Cmd::LookupJoin { index, .. } => by_name(index),
+        parser::Cmd::Enrich { .. } if !scoped => reads.allows_cluster(ccs::RESOLVE_POLICY),
+        parser::Cmd::Enrich { policy, .. } => {
+            // The table the policy's alias points at now, and what it was built from, as
+            // `enrich_allowed` reads them once it loads. A policy never run loads no table.
+            let alias = format!(".enrich-{}", parser::split_policy(policy).1);
+            let Some((table, _)) = st.metadata.indices.iter().find(|(_, m)| m.aliases.contains_key(&alias)) else { return true };
+            crate::xpack::enrich::sources_of(st, table).is_some_and(|b| !b.is_empty() && b.iter().all(|i| reads.allows_index("indices:data/read/esql", i)))
+        }
+        parser::Cmd::Fork { branches, .. } => branches.iter().all(|b| caller_can_use(st, b)),
+        parser::Cmd::Union { branches, .. } => branches.iter().all(|b| caller_can_use(st, &b.cmds)),
+        _ => true,
+    })
 }
 
 /// Runs a request: the JSON response and the table (for text formats), both charged to `mem`
@@ -407,7 +499,7 @@ async fn run_query(ctx: &Ctx<'_>, req: &Request, mem: &memory::Memory) -> EsResu
     // Its `ENRICH` policies are loaded as it runs (views spliced in first): each is checked
     // there as this caller ([`enrich_allowed`]).
     let caller = crate::xpack::security::principal(ctx).clone();
-    let result = CALLER.scope(caller, exec::execute(ctx.cluster, q, req.filter.clone(), &mut w, mem)).await;
+    let result = as_caller(ctx.cluster, caller, exec::execute(ctx.cluster, q, req.filter.clone(), &mut w, mem)).await;
     telemetry.record(kibana, Some(&used), result.is_err(), started.elapsed().as_millis() as i64);
     // Warnings recorded before a failure (the implicit limit's, added while analyzing) go out
     // with the error, as Elasticsearch's do.

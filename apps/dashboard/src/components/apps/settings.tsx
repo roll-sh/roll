@@ -6,6 +6,7 @@ import { Field, Segmented } from "../redis/shared";
 import { btn, Confirm, danger, input, Panel, panel, primary } from "../ui";
 import { Link } from "@/components/link";
 import { ActivityPanel } from "./activity";
+import { TransferOffer } from "./transfers";
 import { DuplicatePanel } from "./duplicate";
 import { EnvironmentPanel, InstancesPanel } from "./environment";
 import { resourceKey } from "@/lib/workspace-resources";
@@ -14,6 +15,7 @@ import { CPU, MEMORY, mb, since, type Runner } from "./shared";
 import { SidecarsPanel } from "./sidecars";
 import { ChecksPanel } from "./checks";
 import { HeartbeatsPanel } from "./heartbeats";
+import { PrivateNetworkPanel } from "./private-network";
 import { SplitPanel } from "./split";
 import { Silences } from "./silences";
 
@@ -1135,7 +1137,7 @@ export function SettingsTab({
           </Section>
         )}
 
-        <div className={`sticky bottom-4 z-10 flex items-center justify-end gap-2 transition-opacity duration-150 ${dirty ? "opacity-100" : "pointer-events-none opacity-0"}`}>
+        <div aria-hidden={!dirty} inert={!dirty} className={`sticky bottom-4 z-10 flex items-center justify-end gap-2 transition-opacity duration-150 ${dirty ? "opacity-100" : "pointer-events-none opacity-0"}`}>
           <span className="mr-auto text-[12px] text-muted">{pushIncomplete ? <span className="text-danger">A pushed stream needs its topic, group and a path starting with /.</span> : "Changes apply with the next deploy."}</span>
           <button className={btn} onClick={() => setForm(formOf(service))}>
             Discard
@@ -1176,14 +1178,15 @@ export function SettingsTab({
             <EnvironmentPanel key={env.name} service={service} env={env} runner={runner} onDeleted={onEnvDeleted} />
             {service.run.type === "web" && <ChecksPanel service={service.id} tcp={!!service.run.tcp} env={env} runner={runner} />}
             <HeartbeatsPanel service={service.id} env={env} runner={runner} />
-            {service.run.type === "web" && <SplitPanel key={env.name} service={service.id} env={env} others={service.environments.map((e) => e.name).filter((n) => n !== env.name)} runner={runner} />}
+            <PrivateNetworkPanel key={`net:${env.name}`} service={service.id} env={env.name} changed={`${env.active?.id ?? ""}:${env.state}`} runner={runner} />
+            {service.run.type === "web" && <SplitPanel key={`split:${env.name}`} service={service.id} env={env} others={service.environments.map((e) => e.name).filter((n) => n !== env.name)} runner={runner} />}
           </Anchor>
         )}
 
         {/* The project's, not this service's: said once, where they live. */}
         <Anchor id="project">
           <section className={`${panel} flex flex-wrap items-center justify-between gap-3 px-5 py-4`}>
-            <p className="text-[13px] text-muted">Notifications, log drains and spend limits are {projectName}'s, shared by its services.</p>
+            <p className="text-[13px] text-muted">Notifications, log drains, spend limits and the image signing rule are {projectName}'s, shared by its services.</p>
             <Link href={`/dashboard/projects/${service.project}?settings=services`} className={btn}>
               {projectName}'s settings
             </Link>
@@ -1199,6 +1202,7 @@ export function SettingsTab({
         </Anchor>
 
         <Section id="danger" title="Danger zone">
+          <TransferOffer service={service.id} runner={runner} />
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line p-5">
             <p className="text-[13px] text-muted">Move it to another project: its live environments redeploy there; links, routes and roll:// references hold it here until removed.</p>
             <span className="flex gap-2">
