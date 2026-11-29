@@ -839,6 +839,13 @@ pub trait Reveal: Send + Sync {
     /// never cached; it may read a database (called off the async workers). Why not, if not.
     /// `resource`: what the preview stands as on the project's canvas ([`crate::canvas_resource`]).
     fn still(&self, project: &str, resource: (roll_workspace::Kind, &str), untrusted: bool, reference: &str, maker: &str) -> std::result::Result<(), String>;
+    /// A reference's value for a preview in `project`, read as `maker`, its writer, may now (roll
+    /// secrets' `resolve_as`: what [`Reveal::still`] checks and the read in one, audited there as
+    /// the preview's, naming them). For what roll itself sends (a replay's sign-in), never a
+    /// variable of a service's: those are roll secrets' own references in the preview's
+    /// environment. It may read a database (called off the async workers). Why not, if not: never
+    /// a value.
+    fn read(&self, project: &str, resource: (roll_workspace::Kind, &str), untrusted: bool, reference: &str, maker: &str) -> std::result::Result<String, String>;
 }
 
 /// A preview's interception (docs/previews.md, "Keys a preview never holds"): the hosts its
