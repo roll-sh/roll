@@ -1056,7 +1056,7 @@ impl Runtime {
         }
         // A visitor's access handed on from another of the preview's hosts ([`Runtime::hand_on`]).
         if req.uri().path() == PASS_PATH {
-            return Some(self.pass(preview, service, &access, req).await);
+            return Some(self.pass(preview, service, &access, &query).await);
         }
         if team {
             // A ticket from roll's dashboard, coming back: the session it opens.
@@ -1247,8 +1247,7 @@ impl Runtime {
     /// own cookie, as it would have here, and the browser goes on to the next service, or back to
     /// `from` at the page it asked for. Only ever to one of the preview's own hosts; a grant that
     /// doesn't hold sets nothing and goes straight back. The app never sees any of it.
-    async fn pass(&self, preview: &str, service: &str, access: &crate::store::Access, req: &Request) -> Response {
-        let query = req.uri().query().unwrap_or("");
+    async fn pass(&self, preview: &str, service: &str, access: &crate::store::Access, query: &str) -> Response {
         let param = |k: &str| query.split('&').filter_map(|kv| kv.split_once('=')).find(|(n, _)| *n == k).map(|(_, v)| percent_decode(v));
         let own = self.own_origins(preview);
         let from = param("from").unwrap_or_default();
