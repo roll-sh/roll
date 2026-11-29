@@ -1343,9 +1343,10 @@ while it sleeps and nothing through its Elasticsearch API reads or changes them.
   own, started after each pass and each test send and awaited by neither, claims due rows under a
   token of its own for 2 minutes (well past a send's timeouts), on the database's clock (one
   clock for every node), and records each try only while the row is still its claim. Claims are
-  fair between tenants (the person a cluster's caps count, its owner or who made it in a
-  project, so one person's clusters are one tenant however they were made; an operator's
-  cluster on its own): 8 sends at once on a node, a slot claimed again as each send ends or as
+  fair between tenants (a person's rule counts toward that person, wherever it is, so a project
+  co-member's rules on someone's cluster spend their own share; the operator's and a token's
+  rules toward the person the cluster's caps count, its owner or who made it in a project, else
+  the cluster): 8 sends at once on a node, a slot claimed again as each send ends or as
   rows are queued, and at most 2 of a tenant's sends in flight on every node together, the
   tenants with the fewest in flight first and among them the one served longest ago (round
   robin), each its oldest first. So one tenant's backlog, or receivers that never answer, holds
@@ -1376,7 +1377,9 @@ while it sleeps and nothing through its Elasticsearch API reads or changes them.
   gate's own test, `Access::standing`: not revoked, expired, idle past `max_idle_days` or of a
   client the policy no longer allows) and it may still read the cluster, and uses no one's chat
   install. Every pass asks too: a rule whose maker may no longer read the cluster isn't evaluated
-  and shows `state: maker_lost` with its `reason` (a rule made with a token that expires stops
+  (a pass that finds so only skips it; two in a row, and it stops: a lookup that failed reads as
+  "may not", and stopping on one would announce its rules' states again when they resume) and
+  shows `state: maker_lost` with its `reason` (a rule made with a token that expires stops
   when it does, saying so), and starts again if they may again, saying it fires again if it
   still does (what it owed while stopped was never sent); a send it still owed records why and
   sends nothing. A pass asks once per maker and cluster.
