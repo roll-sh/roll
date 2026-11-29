@@ -985,7 +985,7 @@ fn tokens(src: &str) -> Result<Vec<String>, String> {
 /// A run of `monitor`, its creator `owner` (`None`: a superuser) resolved once, here: the whole
 /// run is authorized as they are now, or refused (`denied`, or a creator who can't act).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn new_run(cluster: &Cluster, id: Option<String>, version: i64, monitor: Map, owner: Option<&Value>, denied: Option<String>, live: bool, now: i64) -> Run<'_> {
+pub(super) fn new_run<'a>(cluster: &'a Cluster, id: Option<String>, version: i64, monitor: Map, owner: Option<&Value>, denied: Option<String>, live: bool, now: i64) -> Run<'a> {
     let schedule = monitor.get("schedule").cloned().unwrap_or(Value::Null);
     let execution_id = format!("{}_{}_{}", id.clone().unwrap_or_default(), chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.9f"), random_uuid());
     let run_as = match denied {
