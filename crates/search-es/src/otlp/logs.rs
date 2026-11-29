@@ -42,6 +42,8 @@ pub const MAX_VALUE_BYTES: usize = 1024 * 1024;
 pub const MAX_DEPTH: usize = 8;
 /// Values (attributes, entries of arrays and key-value lists) one record may hold.
 pub const MAX_VALUES: usize = 10_000;
+/// An index name's longest (Elasticsearch's limit), for `elasticsearch.index`.
+pub(super) const MAX_INDEX_BYTES: usize = 255;
 /// Data streams one request may write.
 pub const MAX_TARGETS: usize = 64;
 /// The most NDJSON one internal `_bulk` carries.
@@ -462,8 +464,10 @@ pub(super) struct Context {
 pub(super) struct Rendered {
     pub(super) dataset: Option<String>,
     pub(super) namespace: Option<String>,
-    /// Its `elasticsearch.index` attribute (metrics' documents go there when it's set).
+    /// Its `elasticsearch.index` attribute (metrics' documents go there when it's set), when
+    /// it's an index name's length at most; `index_too_long` when it's longer (never copied).
     pub(super) index: Option<String>,
+    pub(super) index_too_long: bool,
     pub(super) json: String,
 }
 
@@ -479,14 +483,16 @@ pub(super) fn render_as(mut c: Context, scope: bool, metrics: bool, budget: &mut
     let pick = |k: &str| c.attributes.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
     let dataset = pick("data_stream.dataset").map(dataset_base).filter(|d| !d.is_empty());
     let namespace = pick("data_stream.namespace").map(|n| sanitize(n, 100)).filter(|n| !n.is_empty());
-    let index = if metrics { pick("elasticsearch.index").map(str::to_string) } else { None };
+    let named = if metrics { pick("elasticsearch.index") } else { None };
+    let index_too_long = named.is_some_and(|i| i.len() > MAX_INDEX_BYTES);
+    let index = named.filter(|_| !index_too_long).map(str::to_string);
     if metrics {
         dimensions(&mut c.attributes);
     }
     let json = context_json(c, scope, metrics).to_json();
     budget.ndjson(json.len())?;
     budget.record_done();
-    Ok(Rendered { dataset, namespace, index, json })
+    Ok(Rendered { dataset, namespace, index, index_too_long, json })
 }
 
 /// Attributes as Elasticsearch's own OTLP endpoint writes them on metrics' documents: its

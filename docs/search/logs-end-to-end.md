@@ -72,8 +72,9 @@ rather than `prost`, one record at a time, off the reactor.
     `GROUP_COST` plus its strings, each point its value and both copies of its metric's name. A
     point that joins a document gives back what else it decoded. A resource's or scope's
     rendered context goes when its block ends. It's held for the request only once a document
-    uses it, once per identity (its JSON and routing), charged `CONTEXT_COST` plus its JSON, so
-    empty or repeated blocks hold nothing. Names and units are cut at 1 KiB. An
+    uses it, once per identity (its JSON and routing), and then only its JSON, charged
+    `CONTEXT_COST` plus that JSON, so empty or repeated blocks hold nothing. An
+    `elasticsearch.index` past 255 bytes is never copied, on a point, scope or resource. Names and units are cut at 1 KiB. An
     `elasticsearch.index` over 255 bytes is refused. A refused document counts all of its data
     points in `rejectedDataPoints`, and the answer's "Ignored N data points" counts them too.
   - A `_doc_count` hint on a histogram with no count writes no `_doc_count`, which takes a

@@ -166,8 +166,17 @@ struct Ctx {
 /// that doubles) and its place in the index of held contexts.
 pub const CONTEXT_COST: usize = 2 * std::mem::size_of::<Rendered>() + std::mem::size_of::<(u128, usize)>() + 32;
 
-/// An index name's longest (Elasticsearch's limit), for `elasticsearch.index`.
-const MAX_INDEX_BYTES: usize = 255;
+use super::logs::MAX_INDEX_BYTES;
+
+/// This process's seed for the identities documents and contexts are grouped by, so a
+/// collision can't be worked out ahead of a request.
+fn seed() -> u64 {
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| {
+        use std::hash::BuildHasher;
+        std::collections::hash_map::RandomState::new().hash_one(0x6f746c70u32)
+    })
+}
 
 /// A request's documents, in the order their first points came: one per data stream, resource,
 /// scope, timestamp, start, unit, temporality and attributes, across the whole request (two
@@ -189,8 +198,9 @@ impl Groups {
         if let Some(&i) = self.held.get(&c.id) {
             return Ok(i);
         }
+        // Only its JSON is spliced into documents: only that is held.
         budget.text(CONTEXT_COST + c.rendered.json.len())?;
-        self.contexts.push(Rendered { dataset: c.rendered.dataset.clone(), namespace: c.rendered.namespace.clone(), index: c.rendered.index.clone(), json: c.rendered.json.clone() });
+        self.contexts.push(Rendered { json: c.rendered.json.clone(), ..Rendered::default() });
         self.held.insert(c.id, self.contexts.len() - 1);
         Ok(self.contexts.len() - 1)
     }
@@ -518,12 +528,14 @@ fn add(out: &mut Batch, budget: &mut Budget, groups: &mut Groups, m: &Metric, mu
     let sc = &scope.rendered;
     // The point's own routing attributes, else its scope's (a resource's don't route), else the
     // scope's routing, else `generic`.
-    let named = raw.attributes.get("elasticsearch.index").and_then(Value::as_str).filter(|i| !i.is_empty()).map(str::to_string).or_else(|| sc.index.clone());
+    // Checked before anything is copied (a scope's too-long name was never kept).
+    let own = raw.attributes.get("elasticsearch.index").and_then(Value::as_str).filter(|i| !i.is_empty());
+    if own.map_or(sc.index_too_long, |i| i.len() > MAX_INDEX_BYTES) {
+        out.reject(format!("elasticsearch.index longer than {MAX_INDEX_BYTES} bytes, ignoring {name}"));
+        return Ok(false);
+    }
+    let named = own.map(str::to_string).or_else(|| sc.index.clone());
     let (index, stream) = match named {
-        Some(index) if index.len() > MAX_INDEX_BYTES => {
-            out.reject(format!("elasticsearch.index longer than {MAX_INDEX_BYTES} bytes, ignoring {name}"));
-            return Ok(false);
-        }
         Some(index) => (super::logs::admit_index(out, index), None),
         None => {
             let (mut dataset, namespace) = target_from(&raw.attributes, sc, &Rendered::default());
@@ -537,7 +549,7 @@ fn add(out: &mut Batch, budget: &mut Budget, groups: &mut Groups, m: &Metric, mu
     let Some(index) = index else { return Ok(false) };
     dimensions(&mut raw.attributes);
     let temporality = m.temporality();
-    let mut h = xxhash_rust::xxh3::Xxh3::new();
+    let mut h = xxhash_rust::xxh3::Xxh3::with_seed(seed());
     for part in [index.as_bytes(), m.unit.as_bytes(), temporality.unwrap_or_default().as_bytes()] {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
@@ -637,7 +649,7 @@ fn flush(out: &mut Batch, budget: &mut Budget, groups: Groups) -> Result<(), Fai
         d.insert("attributes".into(), Value::Obj(g.attributes));
         d.insert("metrics".into(), Value::Obj(g.metrics));
         if let Some(n) = g.doc_count {
-            d.insert("_doc_count".into(), Value::from(n));
+            d.insert("_doc_count".into(), Value::from(clamp(n)));
         }
         d.insert("_metric_names_hash".into(), Value::from(hash));
         let (res, sc) = (&groups.contexts[g.resource], &groups.contexts[g.scope]);
@@ -658,7 +670,7 @@ fn finish(ctx: Result<Context, String>, schema: Option<String>, scope: bool, bud
                 c.schema_url = schema;
             }
             let rendered = render_as(c, scope, true, budget)?;
-            let mut h = xxhash_rust::xxh3::Xxh3::new();
+            let mut h = xxhash_rust::xxh3::Xxh3::with_seed(seed());
             for part in [Some(&rendered.json), rendered.dataset.as_ref(), rendered.namespace.as_ref(), rendered.index.as_ref()] {
                 match part {
                     Some(p) => {
@@ -1244,9 +1256,9 @@ mod tests {
         let metric = [field(1, &[b'n'; 4096]), field(5, &points)].concat();
         let mut b = Budget::new(Reservation::new(MemoryBudget::new(256 * 1024)));
         assert!(matches!(from_protobuf(&request("lib", &[metric]), 0, &mut b), Err(Fail::Tripped(_))));
-        // 200,000 empty resource blocks: each block's context goes as the block ends, and none is
-        // held, since no point uses it.
-        let limit = MemoryBudget::new(16 * 1024 * 1024);
+        // 200,000 empty resource blocks (3.4 MB of contexts if each were held): each block's
+        // context goes as the block ends, and none is held, since no point uses it.
+        let limit = MemoryBudget::new(1024 * 1024);
         let mut b = Budget::new(Reservation::new(limit.clone()));
         let out = from_protobuf(&[0x0a, 0x00].repeat(200_000), 0, &mut b).unwrap();
         assert_eq!((out.accepted, out.rejected), (0, 0));
