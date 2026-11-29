@@ -1332,6 +1332,10 @@ pub async fn fail_interrupted_now(cluster: &Cluster) -> EsResult<usize> {
 
 /// Marks experiment `id` `ERROR` if it's still at `seq_no`/`term`: whether it did.
 async fn mark_error(cluster: &Cluster, id: &str, seq_no: i64, term: i64) -> EsResult<bool> {
+    // A store deleted meanwhile took the experiment with it (an update would make the index).
+    if !matches!(stored(cluster, EXPERIMENTS), Ok(true)) {
+        return Ok(false);
+    }
     let uri = format!("/{}/_update/{}?if_seq_no={seq_no}&if_primary_term={term}&refresh=true", EXPERIMENTS.index, crate::xpack::enc(id));
     match as_store(internal::call_system(cluster, "POST", &uri, Some(&obj! { "doc" => obj! { "status" => "ERROR" } }))).await {
         Ok(_) => Ok(true),
