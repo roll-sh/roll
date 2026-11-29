@@ -2881,6 +2881,10 @@ struct Source {
     flattened_in: Vec<(String, Option<Vec<String>>)>,
     /// A remote cluster's part: the alias its `_index` values are named with (`alias:index`).
     index_prefix: Option<String>,
+    /// The filters of the aliases the source reaches its indices through, as one query (`None`:
+    /// every index is reached unfiltered), so no row an alias filters out is read, whatever
+    /// names the scan is given ([`alias_query`]).
+    alias_filter: Option<Value>,
 }
 
 impl Source {
@@ -3110,7 +3114,7 @@ async fn resolve_source(cluster: &Cluster, src: &str, sources: &[String], metada
     if caps.get("indices").and_then(Value::as_array).is_none_or(|a| a.is_empty()) {
         // Patterns that match nothing are an empty result with no columns.
         if sources.iter().all(|s| s.contains('*')) {
-            return Ok(Source { index, cols: vec![Col { name: "<no-fields>".into(), ty: DataType::Null }], fields: Vec::new(), metadata: Vec::new(), needed: None, ft: Vec::new(), load: Vec::new(), source_order: Default::default(), floats: Default::default(), constants: Default::default(), indices: Vec::new(), original_types: Vec::new(), unions: HashMap::new(), unsupported: HashMap::new(), flattened: Vec::new(), flattened_in: Vec::new(), dimensions: Default::default(), ts_meta: TsMeta::default(), index_prefix: None });
+            return Ok(Source { index, cols: vec![Col { name: "<no-fields>".into(), ty: DataType::Null }], fields: Vec::new(), metadata: Vec::new(), needed: None, ft: Vec::new(), load: Vec::new(), source_order: Default::default(), floats: Default::default(), constants: Default::default(), indices: Vec::new(), original_types: Vec::new(), unions: HashMap::new(), unsupported: HashMap::new(), flattened: Vec::new(), flattened_in: Vec::new(), dimensions: Default::default(), ts_meta: TsMeta::default(), index_prefix: None, alias_filter: None });
         }
         return Err(verification_plain(&format!("Unknown index [{}]", sources.iter().map(|s| part_named(s)).collect::<Vec<_>>().join(","))));
     }
@@ -3268,8 +3272,38 @@ async fn resolve_source(cluster: &Cluster, src: &str, sources: &[String], metada
     let ts_meta = TsMeta { metrics, data_streams };
     // A client that may read only some indices reads the ones its field caps resolved to (its
     // wildcards expanded to authorized indices only), never the expression again.
-    let index = if internal::caller().is_some() { indices.join(",") } else { index };
-    Ok(Source { index, cols, fields, metadata: metadata.to_vec(), needed: None, ft: Vec::new(), load: Vec::new(), source_order, floats, constants, indices, original_types, unions, unsupported, flattened, flattened_in, dimensions, ts_meta, index_prefix: None })
+    // Unless an alias filters one: then the names it was given, the authority the grant decided
+    // on (its alias), and the alias query bounds the scan to these indices anyway.
+    let alias_filter = alias_query(&st, sources, &indices);
+    let index = if internal::caller().is_some() && alias_filter.is_none() && indices.iter().all(|i| super::caller_reads(i)) { indices.join(",") } else { index };
+    Ok(Source { index, cols, fields, metadata: metadata.to_vec(), needed: None, ft: Vec::new(), load: Vec::new(), source_order, floats, constants, indices, original_types, unions, unsupported, flattened, flattened_in, dimensions, ts_meta, index_prefix: None, alias_filter })
+}
+
+/// What the aliases `sources` names filter (`search::alias_reach`, as a search filters them):
+/// for each index reached only through filtered aliases, its rows matching one of their filters;
+/// the other indices whole. `None` when no index is filtered.
+fn alias_query(st: &crate::meta::ClusterState, sources: &[String], indices: &[String]) -> Option<Value> {
+    let aliases = st.aliases();
+    let all = crate::meta::resolve::is_all(sources);
+    let now = crate::time::now_millis();
+    let mut filtered = Vec::new();
+    let mut whole = Vec::new();
+    // The raw `FROM` names: an index counts as reached directly only where the caller may read it
+    // by name (a wildcard of theirs that matches it was narrowed away).
+    let readable = |n: &str| super::caller_reads(n);
+    for i in indices {
+        match crate::search::alias_reach(st, &aliases, sources, all, i, now, &readable).0 {
+            Some(fs) => filtered.push(obj! { "bool" => obj! { "filter" => crate::arr![obj! { "term" => obj! { "_index" => i.as_str() } }], "should" => Value::Arr(fs), "minimum_should_match" => 1 } }),
+            None => whole.push(Value::from(i.as_str())),
+        }
+    }
+    if filtered.is_empty() {
+        return None;
+    }
+    if !whole.is_empty() {
+        filtered.push(obj! { "terms" => obj! { "_index" => Value::Arr(whole) } });
+    }
+    Some(obj! { "bool" => obj! { "should" => Value::Arr(filtered), "minimum_should_match" => 1 } })
 }
 
 /// An index as a remote part's coordinating cluster names it (`alias:index`).
@@ -3283,7 +3317,9 @@ fn part_named(s: &str) -> String {
 /// Whether `s` may be read straight from the shards ([`super::columnar`]): not when the client
 /// has document or field level security on one of its indices (searches apply those).
 fn direct_read(s: &Source) -> bool {
-    internal::caller().and_then(|c| c.security).is_none_or(|sec| !s.indices.iter().any(|i| sec.restricts(crate::xpack::security::dls::READ, i)))
+    // Alias filters run through the search API.
+    s.alias_filter.is_none()
+        && internal::caller().and_then(|c| c.security).is_none_or(|sec| !s.indices.iter().any(|i| sec.restricts(crate::xpack::security::dls::READ, i)))
 }
 
 fn verification_plain(msg: &str) -> EsError {
@@ -3589,6 +3625,11 @@ fn needed_columns(cmds: &[Cmd], cols: &[Col]) -> Option<std::collections::HashSe
 /// Scans the source in batches, calling `sink` with each batch of rows; `sink` returns `false`
 /// to stop.
 async fn scan(cluster: &Cluster, s: &Source, query: Option<Value>, limit: Option<usize>, stats: &mut Stats, mut sink: impl FnMut(Vec<Vec<V>>) -> EsResult<bool>) -> EsResult<()> {
+    // The aliases' filters narrow every read, scores unchanged.
+    let query = match (&s.alias_filter, query) {
+        (None, q) => q,
+        (Some(f), q) => Some(obj! { "bool" => obj! { "must" => crate::arr![q.unwrap_or_else(|| obj! { "match_all" => obj! {} })], "filter" => crate::arr![f.clone()] } }),
+    };
     // Doc values straight from the shards when every needed column has them.
     if s.load.is_empty() && (!s.fields.is_empty() || !s.metadata.is_empty()) {
         let now = crate::time::now_millis();
@@ -3822,13 +3863,15 @@ fn expand_source(st: &crate::meta::ClusterState, cmd: &mut Cmd, text: &std::sync
             // first of them.
             enum Part {
                 Indices,
-                View(String),
+                /// A view, and whether a source names it outright (not only a wildcard).
+                View(String, bool),
             }
             let mut parts: Vec<Part> = Vec::new();
             let mut plain: Vec<String> = Vec::new();
             for s in sources.iter() {
                 let mut hit: Vec<String> = Vec::new();
-                if s.contains('*') {
+                let named = !s.contains('*');
+                if !named {
                     hit.extend(views.iter().filter(|v| crate::xcontent::filter::glob_match(s, v)).map(|v| v.to_string()));
                 } else if views.contains(&s) && !is_index_abstraction(st, s) {
                     hit.push(s.clone());
@@ -3841,19 +3884,23 @@ fn expand_source(st: &crate::meta::ClusterState, cmd: &mut Cmd, text: &std::sync
                     plain.push(s.clone());
                 }
                 for v in hit {
-                    if !parts.iter().any(|p| matches!(p, Part::View(x) if *x == v)) {
-                        parts.push(Part::View(v));
+                    match parts.iter_mut().find_map(|p| match p {
+                        Part::View(x, n) if *x == v => Some(n),
+                        _ => None,
+                    }) {
+                        Some(n) => *n |= named,
+                        None => parts.push(Part::View(v, named)),
                     }
                 }
             }
-            if !parts.iter().any(|p| matches!(p, Part::View(_))) {
+            if !parts.iter().any(|p| matches!(p, Part::View(..))) {
                 return Ok(());
             }
             let mut branches = Vec::new();
             for part in parts {
                 match part {
                     Part::Indices => branches.push(super::parser::Branch { cmds: vec![Cmd::From { sources: plain.clone(), metadata: metadata.clone(), at: *at }], spans: Vec::new(), src: text.clone(), view: None, at: *at }),
-                    Part::View(v) => {
+                    Part::View(v, named) => {
                         if chain.contains(&v) {
                             return Err(verification_plain(&format!("circular view reference '{v}': {}", chain.join(" -> "))));
                         }
@@ -3870,6 +3917,11 @@ fn expand_source(st: &crate::meta::ClusterState, cmd: &mut Cmd, text: &std::sync
                             expand_source(st, first, &vtext, chain, depth + 1, spliced)?;
                         }
                         chain.pop();
+                        // A view only a wildcard reached is left out when the caller can't use
+                        // it, as a wildcard leaves out an index it can't read.
+                        if !named && !super::caller_can_use(st, &cmds) {
+                            continue;
+                        }
                         // `METADATA` fields of the outer `FROM` are null over a view.
                         let nulls: Vec<super::parser::Named> = metadata
                             .iter()
@@ -3889,6 +3941,14 @@ fn expand_source(st: &crate::meta::ClusterState, cmd: &mut Cmd, text: &std::sync
                         branches.push(super::parser::Branch { cmds, spans, src: vtext, view: Some(v), at: 0 });
                     }
                 }
+            }
+            // Every view left out: the index patterns alone, or the sources as written when
+            // nothing else matched (a wildcard over nothing the caller reads).
+            if !branches.iter().any(|b| b.view.is_some()) {
+                if !plain.is_empty() {
+                    *cmd = Cmd::From { sources: plain, metadata: metadata.clone(), at: *at };
+                }
+                return Ok(());
             }
             *cmd = Cmd::Union { branches, at: *at };
             Ok(())
@@ -4125,6 +4185,7 @@ async fn execute_inner(cluster: &Cluster, q: Query, filter: Option<Value>, w: &m
         super::ccs::check_remote_views(&cluster.state(), alias, sources)?;
     }
     let q = expand_views(&cluster.state(), q)?;
+    super::check_sources(&q.cmds)?;
     // An implicit `LIMIT 1000` ends every query without a limit; Elasticsearch doesn't warn of
     // it after a time series aggregation (`TS ... | STATS`, `PROMQL`).
     let ts_stats = matches!(q.cmds.first(), Some(Cmd::Ts { .. })) && q.cmds.iter().any(|c| matches!(c, Cmd::Stats { .. }));
@@ -4804,14 +4865,16 @@ pub(super) async fn load_resources(cluster: &Cluster, text: &str, cmds: &[Cmd], 
                     continue;
                 }
                 let Some(fields_in_order) = policy_fields(&cluster.state(), &name) else { continue };
-                // Its table is read here, as the system: the caller must be allowed it first.
-                super::enrich_allowed(cluster, &name)?;
+                // Its table is read here, as the system: the caller must be allowed the policy,
+                // and then this table (what it was built from).
+                super::enrich_allowed(cluster, &name, None)?;
                 if !warmed {
                     crate::xpack::enrich::warm(cluster).await;
                     warmed = true;
                 }
                 let table = cluster.xpack.enrich.tables.read().get(&name).cloned();
                 let Some(table) = table else { continue };
+                super::enrich_allowed(cluster, &name, Some(&table.index))?;
                 // The policy's own index: read by the system, as Elasticsearch's enrich lookups are.
                 let caps = internal::call_system(cluster, "GET", &format!("/{}/_field_caps?fields=*", encode(&table.index)), None).await.unwrap_or(Value::Null);
                 if table.kind == "range"
