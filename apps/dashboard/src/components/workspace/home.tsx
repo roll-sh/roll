@@ -5,7 +5,7 @@ import { allFindings, deletedProjects, recoverEnvironment, recoverProject, type 
 import { KIND_LABEL, monthOf, projectMonth, resourceKey, usd } from "@/lib/workspace-resources";
 import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
 import { AppShell } from "../app-shell";
-import { Loaded, Skeleton, SkeletonCards } from "../loading";
+import { Loaded, LoadFailed, Skeleton, SkeletonCards } from "../loading";
 import { KindTile } from "./kind";
 import { openNewProject } from "./new-project";
 import { ProjectIcon } from "./project-icon";
@@ -18,12 +18,17 @@ export function Home() {
   const placed = new Set(ws.projects.flatMap((p) => p.resources.map(resourceKey)));
   const loose = [...ws.inventory.values()].filter((v) => !placed.has(resourceKey(v)));
   const ready = ws.status !== "loading";
+  // Figures only from projects that loaded: nothing is "$0.00" when the read failed.
+  const known = ws.status === "ready";
 
   return (
     <AppShell crumb="Home">
       <section>
         <h1 className="text-[20px] font-semibold tracking-[-0.045em]">Projects</h1>
         <p className="mt-0.5 text-[12.5px] text-muted">Each project groups its services, databases, caches, streams and buckets on one canvas.</p>
+        {ws.status === "error" ? (
+          <LoadFailed what="Projects" error={ws.error ?? "unknown error"} onRetry={() => void loadWorkspace()} className="mt-4" />
+        ) : (
         <Loaded ready={ready} skeleton={<SkeletonCards count={3} />} className="mt-4">
           <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
             {ws.projects.map((p) => {
@@ -85,14 +90,15 @@ export function Home() {
             )}
           </div>
         </Loaded>
+        )}
       </section>
 
       <section id="usage" className="mt-10 scroll-mt-16">
         <h2 className="text-[15px] font-semibold tracking-[-0.03em]">{month.label}</h2>
         <div className="mt-3 grid grid-cols-3 gap-2.5">
-          <Stat label="So far" value={ready && usd(total.usd)} note={`day ${month.elapsed} of ${month.days}`} />
-          <Stat label="Projected" value={ready && `≈ ${usd(projectMonth(total.usd, month))}`} note={`by ${month.end}, at this rate`} />
-          <Stat label="Projects" value={ready && String(ws.projects.length)} note={ready ? `${placed.size} resources` : "\u00a0"} />
+          <Stat label="So far" value={known ? usd(total.usd) : ready ? "—" : false} note={`day ${month.elapsed} of ${month.days}`} />
+          <Stat label="Projected" value={known ? `≈ ${usd(projectMonth(total.usd, month))}` : ready ? "—" : false} note={`by ${month.end}, at this rate`} />
+          <Stat label="Projects" value={known ? String(ws.projects.length) : ready ? "—" : false} note={known ? `${placed.size} resources` : "\u00a0"} />
         </div>
         {ws.projects.length > 0 && (
           <div className="mt-3 rounded-xl border border-line-2 bg-sheet inset-shadow-highlight">

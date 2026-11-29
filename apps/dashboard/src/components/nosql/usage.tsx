@@ -3,7 +3,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { formatBytes, formatUsd } from "@/lib/roll-api";
 import { formatCount } from "@/lib/redis-api";
 import { formatSeconds, nosqlApi, type NosqlActivity, type NosqlDb, type NosqlInfo, type NosqlUsage } from "@/lib/nosql-api";
-import { Panel, Stats } from "../ui";
+import { Connecting, Panel, Stats } from "../ui";
 import { POLL_MS, Segmented } from "./shared";
 
 /** Dollars, keeping fractions of a cent visible: scale-to-zero bills are often tiny. */
@@ -145,7 +145,7 @@ export function UsageTab({ db, info }: { db: NosqlDb; info: NosqlInfo }) {
                   ]}
                 />
               ) : (
-                <p className="text-[13px] text-subtle">Loading…</p>
+                <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
               )}
               <p className="text-[11px] text-subtle">
                 Each request counted as one request unit (rows up to 1 KB written, 4 KB read), with the same storage and
@@ -174,7 +174,7 @@ function Tip({ children }: { children: ReactNode }) {
 
 /** Cost breakdown: one neutral series; bars carry magnitude, text carries identity and value. */
 function CostRows({ rows, total }: { rows: { label: string; detail: string; usd: number }[]; total: number }) {
-  if (rows.length === 0) return <p className="text-[13px] text-subtle">Loading…</p>;
+  if (rows.length === 0) return <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>;
   const max = Math.max(...rows.map((r) => r.usd), 1e-12);
   return (
     <table className="w-full text-[13px]">
@@ -285,9 +285,7 @@ export function ActivityTab({ db }: { db: NosqlDb }) {
   if (err && !a) return <p className="text-[13px] text-danger">{err}</p>;
   if (!a) {
     return (
-      <p className="text-[13px] text-subtle">
-        <span className="shimmer">Loading…</span>
-      </p>
+      <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
     );
   }
   const m = a.metrics;

@@ -19,7 +19,7 @@ import {
 } from "@/lib/search-relevance";
 import { rulePrefill, synonymPrefill } from "@/lib/search-analytics";
 import { Segmented } from "../redis/shared";
-import { btn, Confirm, CopyButton, ErrorNote, input, Panel, primary, useCopy } from "../ui";
+import { btn, Confirm, Connecting, CopyButton, ErrorNote, input, Panel, primary, useCopy } from "../ui";
 import { SearchAnalyticsPanel } from "./analytics";
 import { AutocompletePanel } from "./autocomplete";
 import { EvaluatePanel } from "./evaluate";
@@ -149,9 +149,7 @@ function SynonymFor({ cluster, query, onBack, onSaved }: { cluster: SearchCluste
         {error ? (
           <p className="px-5 py-4 text-[13px] text-danger">{error}</p>
         ) : !sets ? (
-          <p className="px-5 py-4 text-[13px] text-subtle">
-            <span className="shimmer">Loading synonym sets…</span>
-          </p>
+          <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading synonym sets…" /></div>
         ) : (
           <form
             className="space-y-4 px-5 py-4"
@@ -232,9 +230,7 @@ function RuleFor({ cluster, query, onBack, onSaved }: { cluster: SearchCluster; 
         {error ? (
           <p className="px-5 py-4 text-[13px] text-danger">{error}</p>
         ) : !sets ? (
-          <p className="px-5 py-4 text-[13px] text-subtle">
-            <span className="shimmer">Loading rulesets…</span>
-          </p>
+          <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading rulesets…" /></div>
         ) : (
           <div className="space-y-4 px-5 py-4">
             <Target label="Ruleset" names={sets} value={chosen} onChange={setTarget} newName={name} onNewName={setName} placeholder="promotions" />
@@ -280,9 +276,7 @@ function SynonymSets({ cluster, onOpen }: { cluster: SearchCluster; onOpen: (id:
       {error ? (
         <LoadError error={error} onRetry={reload} />
       ) : !sets ? (
-        <p className="px-5 py-4 text-[13px] text-subtle">
-          <span className="shimmer">Loading synonym sets…</span>
-        </p>
+        <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading synonym sets…" /></div>
       ) : sets.length === 0 ? (
         !creating && (
           <Empty title="No synonym sets yet" action={newButton}>
@@ -498,9 +492,7 @@ function SynonymSetView({ cluster, id, onBack, onOpenConsole }: { cluster: Searc
         {error ? (
           <LoadError error={error} onRetry={reload} />
         ) : !value ? (
-          <p className="px-5 py-4 text-[13px] text-subtle">
-            <span className="shimmer">Loading rules…</span>
-          </p>
+          <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading rules…" /></div>
         ) : (
           <>
             {deleting && (

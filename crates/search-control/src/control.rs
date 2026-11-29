@@ -504,7 +504,7 @@ fn former_node_key(home: &std::path::Path) -> anyhow::Result<Option<Arc<search_e
     Ok(Some(sealer))
 }
 
-fn random_string(n: usize) -> String {
+pub(crate) fn random_string(n: usize) -> String {
     let mut bytes = vec![0u8; n];
     getrandom::fill(&mut bytes).expect("os randomness");
     bytes.iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect()
@@ -3024,7 +3024,11 @@ impl Control {
         for (id, (input, output)) in self.node.take_tokens() {
             self.meter.count_tokens(&id, input, output);
         }
+        let mut cleared = std::collections::HashMap::new();
         for (id, o) in self.node.take_observations() {
+            if !o.analytics.cleared.is_empty() {
+                cleared.insert(id.clone(), o.analytics.cleared.clone());
+            }
             // Lost if the catalog can't take them now: they are a picture, not a bill.
             if let Err(e) = self.meter.observe(&id, o).await {
                 tracing::warn!(cluster = id, error = %e, "storing search metrics failed");
@@ -3044,7 +3048,7 @@ impl Control {
         // After the analytics above are in the catalog.
         Box::pin(self.run_suggestions()).await;
         // Lists built from clicks go with their source's analytics, and after their days.
-        Box::pin(self.run_judgment_lists()).await;
+        Box::pin(self.run_judgment_lists(&cleared)).await;
         Ok(())
     }
 

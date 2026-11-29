@@ -83,6 +83,57 @@ pub fn is_roll_credential(name: &str, value: &str) -> bool {
     named || (url && (!ADDRESSES.contains(&name) || userinfo))
 }
 
+/// The names that steer this machine's programs: `steering.json`, which the GitHub Action keeps a
+/// copy of (its test checks they're equal).
+struct Steering {
+    inert: Vec<String>,
+    prefixes: Vec<String>,
+    suffixes: Vec<String>,
+    names: Vec<String>,
+}
+
+fn steering() -> &'static Steering {
+    static LIST: std::sync::OnceLock<Steering> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let v: serde_json::Value = serde_json::from_str(include_str!("steering.json")).expect("steering.json is JSON");
+        let list = |k: &str| v[k].as_array().expect("steering.json lists it").iter().map(|n| n.as_str().expect("a name").to_string()).collect();
+        Steering { inert: list("inert"), prefixes: list("prefixes"), suffixes: list("suffixes"), names: list("names") }
+    })
+}
+
+/// Whether a variable's name steers this machine's own programs rather than the app: a loader,
+/// a shell, a runtime's or a tool's flags and config, or a program one runs (`npm run dev` reads
+/// `npm_config_node_options`, git `GIT_CONFIG_*`, Python `PYTHONWARNINGS` with `BROWSER`). Any
+/// case: variable names may be lowercase, npm and Windows read them in any case. Whole families,
+/// by prefix and suffix, so a new knob of one is covered; a few inert names of them aren't.
+pub fn steers_here(name: &str) -> bool {
+    let (l, n) = (steering(), name.to_ascii_uppercase());
+    !l.inert.contains(&n) && (l.names.contains(&n) || l.prefixes.iter().any(|p| n.starts_with(p.as_str())) || l.suffixes.iter().any(|x| n.ends_with(x.as_str())))
+}
+
+/// The values roll read that a command it starts here gets (`roll run`, `roll apps dev`): an
+/// environment's variables are anyone-who-can-write-them's, often narrower than whoever runs the
+/// command (an agent's token, a CI job, a folder rule), so a name that steers this machine's
+/// programs is left out unless `allow` names it (any case). Both are named on stderr, never a
+/// value. `name` is a variable's name, or `None` for one roll didn't read (an env file's own
+/// value), which stays.
+pub fn without_steering<T>(vars: &mut Vec<T>, name: impl Fn(&T) -> Option<&str>, allow: &[String]) {
+    let (mut left_out, mut allowed) = (Vec::new(), Vec::new());
+    vars.retain(|v| {
+        let Some(k) = name(v).filter(|k| steers_here(k)) else { return true };
+        let allow = allow.iter().any(|a| a.eq_ignore_ascii_case(k));
+        let list = if allow { &mut allowed } else { &mut left_out };
+        list.push(k.to_string());
+        allow
+    });
+    if !left_out.is_empty() {
+        eprintln!("not set here (they'd steer this machine's programs; --allow NAME sets one anyway): {}", left_out.join(", "));
+    }
+    if !allowed.is_empty() {
+        eprintln!("set though they steer this machine's programs (--allow): {}", allowed.join(", "));
+    }
+}
+
 /// A command line for the shell: `sh -c` on Linux and macOS, `cmd /C` on Windows (the line as
 /// written, unquoted).
 #[cfg(windows)]

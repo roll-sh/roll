@@ -13,6 +13,7 @@ import { KindTile } from "../workspace/kind";
 import { FolderDeploy } from "./folder-deploy";
 import { TemplateList } from "./deploy-repo";
 import { useInstallLine } from "@/lib/install-line";
+import { Connecting } from "../ui";
 
 type From = "repo" | "image" | "upload" | "file";
 
@@ -345,9 +346,7 @@ export function NewServiceSheet({
             {reposError ? (
               <p className="text-[11.5px] text-danger">roll code didn't answer: {reposError}</p>
             ) : repos === null ? (
-              <p className="text-[11.5px] text-subtle">
-                <span className="shimmer">Loading repositories…</span>
-              </p>
+              <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading repositories…" /></div>
             ) : repos.length === 0 ? (
               <p className="text-[11.5px] leading-relaxed text-muted">There are no repositories in roll code yet: push one, or bring one from GitHub below.</p>
             ) : (

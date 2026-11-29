@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { esJson, searchApi, type BranchRef, type InferenceBinding, type InferenceSecrets, type SearchCluster } from "@/lib/search-api";
 import { secretsApi, type Environment, type Secret } from "@/lib/secrets-api";
 import { Field, Segmented } from "../redis/shared";
-import { btn, ErrorNote, input, Panel, primary } from "../ui";
+import { btn, Connecting, ErrorNote, input, Panel, primary } from "../ui";
 
 /** An inference endpoint as the cluster lists it (`GET _inference/_all`; never its API key). */
 interface Endpoint {
@@ -355,9 +355,7 @@ export function InferenceTab({ cluster, onOpenConsole }: { cluster: SearchCluste
             from the cluster to the provider; keys stay sealed in the cluster.
           </p>
           {!endpoints ? (
-            <p className="text-[13px] text-subtle">
-              <span className="shimmer">Loading…</span>
-            </p>
+            <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
           ) : (
             <div className="overflow-x-auto rounded-lg border border-line">
               <table className="w-full text-[13px]">

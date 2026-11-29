@@ -301,6 +301,8 @@ pub struct Refused {
     pub error: String,
     /// The API's machine-readable reason (`{"code": "mismatch"}`), when it gave one.
     pub code: Option<String>,
+    /// What roll search's reset did (`{"reset": "dropped"}`), when it says.
+    pub reset: Option<String>,
 }
 
 impl std::fmt::Display for Refused {
@@ -359,8 +361,8 @@ impl Api {
         let v: Value = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::String(text)) };
         if !status.is_success() {
             let error = v["error"].as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
-            let code = v["code"].as_str().map(str::to_string);
-            return Err(Refused { status, error, code }.into());
+            let (code, reset) = (v["code"].as_str().map(str::to_string), v["reset"].as_str().map(str::to_string));
+            return Err(Refused { status, error, code, reset }.into());
         }
         Ok(v)
     }

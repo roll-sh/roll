@@ -254,7 +254,8 @@ pub trait SecretSource: Send + Sync {
     /// `reference`'s value for one request of `who`'s on `service` in `env` (a domain's
     /// Cloudflare token), read as them that once and kept by nothing: refused unless they may
     /// reveal it now (an approval of an `ask` there is enough), and a sensitive key only when its
-    /// folder's admin opted it in for `use_id` (a fixed id: [`DNS_USE`]) and `to` is set. Audited
+    /// folder's admin opted it in for `use_id` (a fixed id, one for each host a token goes to:
+    /// [`DNS_USE`], [`DNS_USE_DIGITALOCEAN`]) and `to` is set. Audited
     /// as their use, for `purpose`, sent only to `to`.
     #[allow(clippy::too_many_arguments)]
     async fn use_once(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _reference: &str, _use_id: &'static str, _purpose: &str, _to: Option<&'static str>) -> anyhow::Result<String> {
@@ -285,18 +286,26 @@ pub trait PreviewSnapshots: Send + Sync {
     async fn snapshot(&self, service: &str, env: &str, name: &str, head: Option<&str>, png: bytes::Bytes) -> crate::Result<serde_json::Value>;
 }
 
-/// roll apps' use of a customer's DNS token (`SecretSource::use_once`): a sensitive token is read
-/// for it only when its folder's admin opted it in (roll secrets' tag `use-apps-dns`).
+/// roll apps' use of a customer's Cloudflare DNS token (`SecretSource::use_once`): a sensitive
+/// token is read for it only when its folder's admin opted it in (roll secrets' tag
+/// `use-apps-dns`), and it goes to Cloudflare's API alone.
 pub const DNS_USE: &str = "apps.dns";
+/// The same for a DigitalOcean API token (the tag `use-apps-dnsdigitalocean`), sent to
+/// DigitalOcean's API alone. A use of its own, since a use is one fixed host: a key opted in for
+/// Cloudflare's is never sent to DigitalOcean, nor the other way.
+pub const DNS_USE_DIGITALOCEAN: &str = "apps.dnsdigitalocean";
 
-/// Writes a custom domain's records at the customer's DNS provider with a token of theirs (rolld:
-/// Cloudflare, through roll-edge's client). The token is used for one call and never kept.
+/// Writes a custom domain's records at the customer's DNS provider (rolld: Cloudflare, through
+/// roll-edge's client; Route 53, Cloud DNS and DigitalOcean: [`crate::dns`]) with a token used for
+/// one call and never kept: the customer's own (Cloudflare, DigitalOcean), or roll's issuer token
+/// for the service, which a keyless provider swaps for a session of the customer's.
 #[async_trait]
 pub trait DnsWriter: Send + Sync {
     /// Make `name`'s `kind` record (`CNAME` or `TXT`) say `content`. A CNAME beside the name's A or
     /// AAAA records: with `replace` they're deleted, else nothing is written and they're answered.
     async fn put_record(&self, token: &str, kind: &str, name: &str, content: &str, replace: bool) -> anyhow::Result<Vec<String>>;
-    /// The one API it sends the token to (rolld: `roll_edge::acme::Cloudflare::API`), fixed in code.
+    /// The one API it sends a customer's token to (rolld: `roll_edge::acme::Cloudflare::API`),
+    /// fixed in code.
     fn api(&self) -> &'static str;
 }
 

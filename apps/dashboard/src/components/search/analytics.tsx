@@ -39,7 +39,7 @@ import {
 } from "@/lib/search-analytics";
 import { esJson, searchApi, type SearchCluster } from "@/lib/search-api";
 import { Segmented } from "../redis/shared";
-import { btn, Confirm, input, Panel, primary } from "../ui";
+import { btn, Confirm, Connecting, input, Panel, primary } from "../ui";
 import { errText } from "./relevance-shared";
 
 const enc = encodeURIComponent;
@@ -435,9 +435,7 @@ export function SearchAnalyticsPanel({ cluster, onAct }: { cluster: SearchCluste
   if (!data || !indices)
     return (
       <Panel title="Search analytics">
-        <p className="px-5 py-4 text-[13px] text-subtle">
-          <span className="shimmer">Loading search analytics…</span>
-        </p>
+        <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading search analytics…" /></div>
       </Panel>
     );
   if (enabled.length === 0 && data.totals.searches === 0)

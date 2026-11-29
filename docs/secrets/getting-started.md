@@ -211,6 +211,8 @@ roll run -- npm run dev
 ```
 
 `roll run` adds the environment's values to the command's environment. Nothing is written to disk.
+A value whose name would steer your machine's own programs (`PATH`, `NODE_OPTIONS`, `LD_PRELOAD`,
+`GIT_*`, `*_OPTS` and the like) is left out and named; `--allow NAME` sets one for that run.
 To restart the command when a value changes, add `--watch`:
 
 ```sh

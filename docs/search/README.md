@@ -250,6 +250,9 @@ are then paused too (put them again to resume them).
   stay, since a branch usually serves the same pages, but none of its browser keys work there (a
   key works only on its own cluster, below): a page pointed at a branch, roll previews' included,
   needs a browser key of the branch's own.
+- Discover's saved searches don't come along: they are roll's catalogue's, not the cluster's
+  data, and a branch (a roll preview's too) starts with none. A view the branch needs is saved
+  there again (its URL opens the same view on either cluster).
 
 `a_branch_acts_as_none_of_its_parents` in the same file covers it.
 
@@ -963,6 +966,8 @@ origins (browser search), once they're on main.
 | POST | `/v1/search/clusters/{id}/unload` | sleep now (`{"unloaded": false}` while requests run) |
 | GET | `/v1/search/clusters/{id}/indices` | `_cat/indices` as JSON numbers: health, status, shards, docs, sizes; docs and sizes of open indices come from the engine (as `_stats` reports them: Lucene documents, nested ones included, unflushed writes included). Wakes the cluster |
 | POST | `/v1/search/clusters/{id}/request` | console: `{method, path, body?}` (a JSON body, sent byte for byte so `_source` keeps its key order, or a string such as NDJSON, sent as is) → `{status, headers, body, took_ms, truncated}`; an answer the cluster streams (`_inference/…/_stream`) is passed through as it comes instead, with its status and `Content-Type: text/event-stream`. Accepts bodies up to the cluster's `max_body_mb` (the request may be up to twice that plus 1 MiB, for JSON escapes) |
+| GET, POST | `/v1/search/clusters/{id}/saved-searches` | Discover's saved searches, by name: `{saved_searches: [{id, name, view, mode, made_by, updated_by, created_at, updated_at}]}` (not the whole view: that's one search's own GET); save `{name, search}` → 201 with the saved search. `search` is the view: `{view, time_field?, mode, query?, filters?, range?, columns?, sort?}`, `mode` `kql`/`esql` on Elasticsearch-flavor clusters and `dql`/`ppl` on OpenSearch ones, `filters` at most 50 `{field, value, negate}` (a string of at most 4 KiB, a number or a boolean; `kql` and `dql` only, a 400 with `esql` or `ppl`), `range` `{last: "15m"\|null}` or `{gte, lt}` (epoch ms), `sort` `{column, field, order}` or null; a name is 1 to 128 characters (no control, bidi or zero-width characters), a query at most 16 KiB, the whole view at most 32 KiB as JSON. Unknown keys are 400, a name the cluster has already (trimmed) 409, at most 200 a cluster (409 past it). Read for listing, write for saving; MCP: `search_list_saved_searches`, `search_save_search` |
+| GET, PUT, DELETE | `/v1/search/clusters/{id}/saved-searches/{search}` | one, with its whole view (`search`); `PUT {name?, search?}` renames it, replaces its view, or both, recording `updated_by`; `DELETE` → 204. MCP: `search_get_saved_search`, `search_update_saved_search`, `search_delete_saved_search` |
 | GET | `/v1/search/clusters/{id}/usage?days=30` | loaded seconds, GiB-hours, requests, stored GiB-months, provider tokens (`input_tokens`, `output_tokens`; not priced), cost, and the same workload on Elastic Cloud Hosted, an Amazon OpenSearch Service domain and OpenSearch Serverless |
 | GET | `/v1/search/clusters/{id}/metrics?range=1h\|24h\|14d` | request metrics (architecture.md, "Observability"): `{range, step_s, from, to, points, totals}`; each point (`at`, the start of its step: a minute for `1h`, 15 minutes for `24h`, 2 hours for `14d`; only steps with requests) and `totals` hold `all`, `search`, `index` and `other`, each `{requests, rate, 2xx, 4xx, 5xx, rejected, p50_ms, p95_ms, p99_ms}` (`rate` per second; `rejected`: 429s; percentiles `null` when nothing ran). Includes what the cluster's node recorded since the last metering pass |
 | GET | `/v1/search/clusters/{id}/slowlog` | the search and indexing slow logs, newest first, at most 500: `{entries, max_entries}`, each entry Elasticsearch's JSON slow log line (`@timestamp`, `log.level`, `log.logger`, `elasticsearch.index.name`, `elasticsearch.shard.id`, `elasticsearch.slowlog.{message,took,took_millis,source,total_hits,stats,search_type,total_shards,id,routing}`) |
@@ -993,7 +998,7 @@ origins (browser search), once they're on main.
 | POST | `/v1/search/clusters/{id}/indices/{index}/refresh` | `POST /<index>/_refresh` |
 | POST | `/v1/search/clusters/{id}/indices/{index}/analyze` | `POST /<index>/_analyze` (a read) |
 | POST | `/v1/search/clusters/{id}/indices/{index}/evaluate` | Offline relevance evaluation ([relevance-experiments.md](relevance-experiments.md), section 1): `{judgments: [{query, ratings: [{_id, rating, _index?}]}] | judgments_list, configurations: [{name, request | template, query_param?}], metric?}`, one or two configurations, each a search body with `{{query}}` where each judged query goes (`request`), a search template (`template`: `{id}` or `{source}`, with `params`; the query goes in `query_param`, by default `query`), or a search application's own (`application`, evaluated on the application's name: each query rendered by its `_render_query` with `query_param` `query_string` unless said, and `variant: {experiment, variant}` puts that variant's params over it, so an A/B variant is scored before it takes traffic; a variant with a template of its own is a `template` configuration), up to 500 queries of 200 ratings (a rating's `_index` defaults to `{index}`; for a pattern or list each names its own, and for an alias each names its concrete index), `metric` one of `_rank_eval`'s (nDCG@10 by default). `judgments_list` names a stored list (below), read from its index, so the caller's grant must read `roll-judgments-<name>` too. Each configuration is one `_rank_eval` on the index, run as the index's routes run. Answers `{metric, queries, configurations: [{name, score, failed, queries: [{query, score, unrated, failure?}]}], comparison?}`, with two the second against the first: `{baseline, candidate, difference, better, worse, unchanged, better_queries, worse_queries}` (50 each, the largest change first). A configuration the cluster refuses answers the cluster's error. A read |
-| GET | `/v1/search/clusters/{id}/judgments` | The cluster's judgment lists ([relevance-experiments.md](relevance-experiments.md), section 1): `{lists: [{name, index, source, queries, ratings, built_at}]}`. A list is an ordinary index, `roll-judgments-<name>` (one shard; a document per rating `{key, query, index?, doc_id, rating, source}`, `_id` a hash of query, index and document; its mapping's `_meta.roll_judgments` marks it and says how it was built), so it branches, snapshots, restores and exports with the cluster. The list routes name no index: they're for a grant on the whole cluster. A read |
+| GET | `/v1/search/clusters/{id}/judgments` | The cluster's judgment lists ([relevance-experiments.md](relevance-experiments.md), section 1): `{lists: [{name, index, source, queries, ratings, built_at, clicks?, expired?}]}` (`expired`: a list built from clicks past its days, which reads refuse until the metering pass deletes it). A list is an ordinary index, `roll-judgments-<name>` (one shard; a document per rating `{key, query, index?, doc_id, rating, source}`, `_id` a hash of query, index and document; its mapping's `_meta.roll_judgments` marks it and says how it was built), so it branches, snapshots, restores and exports with the cluster. The list routes name no index: they're for a grant on the whole cluster. A read |
 | GET | `/v1/search/clusters/{id}/judgments/{name}` | One list: `{name, index, meta, judgments}`, `judgments` in `evaluate`'s shape (sorted by query, then document). A document that isn't a rating (the index is the owner's, so anything may be written into it) answers 400 naming it, and a list holding a different number of ratings than it was written with (`_meta.roll_judgments.ratings`: being replaced right now, or a write that stopped partway) answers 409. A read |
 | PUT | `/v1/search/clusters/{id}/judgments/{name}` | Makes or replaces list `name` (1 to 64 of `a-z0-9_-`): `{judgments, source?}` (`manual`, the default, or `import`), up to 500 queries of 200 ratings; a repeated rating keeps the last. An existing list's index is deleted and made again, so replacing a list needs only write, as replacing a synonyms set does (deleting one needs delete); an index of that name that isn't a list is refused (409). Answers `{name, index, source, queries, ratings}`. A write |
 | DELETE | `/v1/search/clusters/{id}/judgments/{name}` | Deletes the list's index (404 for no such list, 409 for an index that isn't one). A delete |
@@ -1246,9 +1251,11 @@ from clicks (`…/judgments/{name}/_from_clicks`) holds counts per query and doc
 queries with at least `min_searches` searches (10 by default), and nothing that names a person.
 The cells follow the rest exactly (the same opt-in, the same 30 days, deleted with it), and so do
 the lists built from them: the metering pass that deletes an index's analytics deletes the lists
-built from that index (its name and uuid are in the list's `_meta`), and a list built from clicks
-expires 30 days after its window ends unless the owner saves it again as `manual` or `import`
-(then it's theirs, like any list). `min_searches` is at least 5. This keeps one person's unusual
+built from that index (its name and uuid are in the list's `_meta`), even when analytics are on
+again by then, and a list built from clicks expires 30 days after its window ends unless the owner
+saves it again as `manual` or `import` (then it's theirs, like any list). The pass deletes an
+expired list only where its cluster is loaded; until then every read refuses it (404) and the list
+of lists marks it `expired`. `min_searches` is at least 5. This keeps one person's unusual
 searches out of a list; it is not an anonymity guarantee (a query searched by five people is still
 their text, and a small site's visitors may be few). Query
 text is kept only aggregated as above, only while the index has analytics on, and for at most 30
@@ -2294,11 +2301,53 @@ deterministic (#396).
    table. The table shows the chosen columns (or the document) newest first, or by a column; a row
    opens the document's JSON. The view, time field, mode, query, range, columns and sort are the
    URL's hash (`#discover?view=…`), to bookmark or share; every request it sends can be shown and
-   opened in the console. Slice 2 in progress (`feature/search-discover-2`): saved searches (roll's
-   control plane per cluster is the first choice, so they outlive an index and agents see them), a document's surrounding
-   documents (`search_after` both ways on the time field), a field's chart (top values, or a
-   histogram over the query and range) with whole-range statistics where they're cheap, and
-   timestamps in the viewer's zone.
+   opened in the console.
+
+   Slice 2 in review (`feature/search-discover-2`):
+   - Saved searches (Kibana's saved searches, OpenSearch Dashboards' saved queries): the view,
+     time field, mode, query, filters, range, columns and sort under a name. They're opened, saved
+     as new or over the one opened (a dot on the button while it differs), renamed and deleted
+     from the bar's Saved panel (`components/search/discover-saved.tsx`), and `#discover?saved=<id>`
+     opens one (the hash keeps `saved` beside the view, so an edited one reloads edited). They
+     live in roll's catalogue per cluster (`search_saved_searches`,
+     `crates/search-control/src/saved.rs`; at most 200 a cluster, every part bounded), not in
+     the cluster. So they outlive the indices they read, don't show in the tenant's own indices,
+     and agents reach them through roll MCP (`search_*_saved_search*`). A branch or preview starts
+     with none.
+   - Filter pills (Kibana's): + and − in KQL and DQL add a `match_phrase` filter (`must_not` when
+     left out) instead of editing the query; a pill inverts or goes. A text field's pill filters
+     its keyword multi-field, where the values shown come from. ES|QL and PPL keep the `WHERE`
+     line (line breaks and tabs in a value escaped), and a saved ES|QL or PPL search has no pills.
+   - Surrounding documents (Kibana's context view): from an opened row, the anchor (highlighted)
+     among the 5 newer and 5 older documents, five more a click on either side (that side alone,
+     after its last document). They're found by `search_after` from the anchor's own sort values
+     (the time field, then `_doc`) both ways, over every time, and as in Kibana the query is
+     dropped and the filter pills kept; documents without a time value are left out, as Kibana
+     leaves them out. Sort values go back as the cluster's own text, so a `date_nanos` time field
+     (past 2^53) stays exact; when any of the view's indices map it as `date_nanos`, it sorts with
+     `numeric_type: date_nanos`. `_doc` is per shard, so a "more" that ends between two documents
+     of one time and one `_doc` number on different shards can skip the second (Kibana has the
+     same tie at the anchor).
+   - A field's chart from the sidebar's Visualize, over the whole query and range in one request
+     (`components/search/discover-chart.tsx`): a keyword's top 10 values (+ and −), a number's
+     spread (`variable_width_histogram`) or a date over time (a bar narrows the range). Beside it,
+     the range's documents, the share with a value (`missing`), distinct values (`cardinality`,
+     an estimate past 3,000), `min`/`max`, and numbers' `avg`.
+   - Times in the table, the histogram, the sidebar and the chart are in the viewer's zone, to the
+     millisecond, with the zone shown and a switch to UTC (kept in the browser). Date histograms
+     get `time_zone`, so days start at the zone's midnight. The table reads the time field as
+     epoch milliseconds from `fields`, so a custom date format in `_source` shows right.
+   - The chart's and the surrounding documents' requests are shown and open in the console, one
+     at a time, like the view's.
+
+   Left for later: `roll search` commands for saved searches, Kibana's disabled and pinned pills,
+   and Discover on several clusters at once. Smaller items from review round 2:
+   - Saved search names still accept a few invisible characters (soft hyphen, Hangul fillers,
+     U+180E, U+2800, variation selectors, the tag block): widen `saved.rs`'s `invisible`.
+   - The number chart is one tab stop per bar, marked only by its fill. Make it one focusable
+     chart with arrow keys.
+   - `updated_by` is only in `CREATE TABLE`. Nothing deployed has the table, but a dev or preview
+     rolld that ran the round-1 head needs `search_saved_searches` dropped (or an `ALTER TABLE`).
 34. **Cross-cluster replication** (Elastic's follower indices, `_ccr`; OpenSearch's
    `_plugins/_replication`; compatibility.md lists it as none): disaster recovery in another
    region, and read-only copies near readers. roll can make a follower cheap: segments are already

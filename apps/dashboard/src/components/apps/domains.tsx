@@ -1,6 +1,6 @@
 import { ExternalLink, Globe, Lock, Pencil, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { appsApi, type Domain, type Environment } from "@/lib/apps-api";
+import { appsApi, type DnsAt, type DnsProvider, type Domain, type Environment } from "@/lib/apps-api";
 import { btn, CopyButton, input, panel, primary, useCopy } from "../ui";
 import { SureButton, type Runner } from "./shared";
 
@@ -266,7 +266,7 @@ export function DomainsTab({ service, env, runner }: { service: string; env: Env
                       : "Add the CNAME with your DNS provider, then Verify. At a zone's apex, where a CNAME isn't allowed, use your provider's ALIAS or flattening and add the TXT record. The certificate is issued once it resolves."}
                   </p>
                 )}
-                {d.kind === "custom" && d.status !== "active" && !d.hostname.startsWith("*.") && <OnCloudflare service={service} env={env.name} host={d.hostname} runner={runner} />}
+                {d.kind === "custom" && d.status !== "active" && !d.hostname.startsWith("*.") && <AtProvider service={service} env={env.name} host={d.hostname} runner={runner} />}
               </li>
             );
           })}
@@ -324,36 +324,104 @@ function ClaimDomain({ service, env, host, runner, copied, copy, onDone }: { ser
   );
 }
 
-/** The records written at the customer's own Cloudflare with their token (Vercel's own DNS):
- *  a `roll://` reference to it, read as the person for this one call, never kept. */
-function OnCloudflare({ service, env, host, runner }: { service: string; env: string; host: string; runner: Runner }) {
+/** What each provider asks for: its fields (a `roll://` reference to a token, or the ids of
+ *  what trusts roll's issuer), and what to tell the person about them. */
+const PROVIDERS: { id: DnsProvider; label: string; fields: { key: string; label: string; placeholder: string; optional?: boolean }[]; hint: string }[] = [
+  {
+    id: "cloudflare",
+    label: "Cloudflare",
+    fields: [{ key: "cloudflare_token", label: "Cloudflare token's roll:// reference", placeholder: "roll://production/CLOUDFLARE_TOKEN" }],
+    hint: "A roll secret holding a Cloudflare API token with Zone:DNS:Edit on this domain's zone, read as you for this once and never kept.",
+  },
+  {
+    id: "route53",
+    label: "Route 53",
+    fields: [
+      { key: "role_arn", label: "Role ARN", placeholder: "arn:aws:iam::123456789012:role/roll-dns" },
+      { key: "hosted_zone_id", label: "Hosted zone id", placeholder: "Z0123456789ABC" },
+    ],
+    hint: "No key: the role trusts roll's issuer for this environment alone (audience roll-apps-dns and its exact subject) and may list and change the zone's records. Its session lasts this one call.",
+  },
+  {
+    id: "clouddns",
+    label: "Cloud DNS",
+    fields: [
+      { key: "workload_identity_provider", label: "Workload identity provider", placeholder: "projects/123456789/locations/global/workloadIdentityPools/roll/providers/roll-apps" },
+      { key: "project", label: "Google Cloud project", placeholder: "acme-prod" },
+      { key: "managed_zone", label: "Managed zone", placeholder: "acme-dev" },
+      { key: "service_account", label: "Service account to act as", placeholder: "dns@acme-prod.iam.gserviceaccount.com (optional)", optional: true },
+    ],
+    hint: "No key: the pool's provider trusts roll's issuer for this environment alone (allowed audience roll-apps-dns, a condition on its subject), and that subject's principal (or the service account) may change the zone's records.",
+  },
+  {
+    id: "digitalocean",
+    label: "DigitalOcean",
+    fields: [{ key: "digitalocean_token", label: "DigitalOcean token's roll:// reference", placeholder: "roll://production/DIGITALOCEAN_TOKEN" }],
+    hint: "A roll secret holding a DigitalOcean API token with the domain scope, read as you for this once and never kept.",
+  },
+];
+
+/** `…/configure`'s body for a provider's filled fields; none while one it needs is missing. */
+function dnsAt(provider: DnsProvider, values: Record<string, string>): DnsAt | null {
+  const p = PROVIDERS.find((p) => p.id === provider);
+  if (!p) return null;
+  const at: Record<string, string> = { provider };
+  for (const f of p.fields) {
+    const v = (values[f.key] ?? "").trim();
+    // A token is only ever named by its reference.
+    if (v ? f.key.endsWith("_token") && !v.startsWith("roll://") : !f.optional) return null;
+    if (v) at[f.key] = v;
+  }
+  return at as DnsAt;
+}
+
+/** The records written at the customer's own DNS provider (Vercel's own DNS): with their token
+ *  at Cloudflare and DigitalOcean (a `roll://` reference to it, read as the person for this one
+ *  call, never kept), with no key at Route 53 and Cloud DNS (roll's issuer). */
+function AtProvider({ service, env, host, runner }: { service: string; env: string; host: string; runner: Runner }) {
   const [open, setOpen] = useState(false);
-  const [ref, setRef] = useState("");
+  const [provider, setProvider] = useState<DnsProvider>("cloudflare");
+  const [values, setValues] = useState<Record<string, string>>({});
   // Its name's A and AAAA records (the old host's) deleted for roll's CNAME.
   const [replace, setReplace] = useState(false);
   if (!open)
     return (
       <button type="button" className="text-[12px] text-accent hover:underline" onClick={() => setOpen(true)}>
-        Its DNS is on Cloudflare? Write the records there
+        Its DNS is on Cloudflare, Route 53, Cloud DNS or DigitalOcean? Write the records there
       </button>
     );
+  const p = PROVIDERS.find((p) => p.id === provider);
+  if (!p) return null;
+  const at = dnsAt(provider, values);
   return (
     <form
       className="flex flex-wrap items-center gap-2"
       onSubmit={(e) => {
         e.preventDefault();
-        void runner.run(`cloudflare:${host}`, () => appsApi.configureDomain(service, env, host, ref.trim(), replace));
+        if (at) void runner.run(`dns:${host}`, () => appsApi.configureDomain(service, env, host, at, replace));
       }}
     >
-      <input value={ref} onChange={(e) => setRef(e.target.value)} placeholder="roll://production/CLOUDFLARE_TOKEN" aria-label="Cloudflare token's roll:// reference" spellCheck={false} className={`${input} min-w-64 flex-1 font-mono text-[12px]`} />
-      <button type="submit" className={btn} disabled={runner.busy !== null || !ref.trim().startsWith("roll://")}>
-        {runner.busy === `cloudflare:${host}` ? <span className="shimmer">Writing…</span> : "Write and verify"}
+      <select value={provider} onChange={(e) => setProvider(e.target.value as DnsProvider)} aria-label="DNS provider" className={`${input} w-36 text-[12px]`}>
+        {PROVIDERS.map((p) => (
+          <option key={p.id} value={p.id}>
+            {p.label}
+          </option>
+        ))}
+      </select>
+      {p.fields.map((f) => (
+        <input key={f.key} value={values[f.key] ?? ""} onChange={(e) => setValues({ ...values, [f.key]: e.target.value })} placeholder={f.placeholder} aria-label={f.label} spellCheck={false} className={`${input} min-w-64 flex-1 font-mono text-[12px]`} />
+      ))}
+      <button type="submit" className={btn} disabled={runner.busy !== null || !at}>
+        {runner.busy === `dns:${host}` ? <span className="shimmer">Writing…</span> : "Write and verify"}
       </button>
       <label className="flex items-center gap-1.5 text-[12px] text-muted">
         <input type="checkbox" checked={replace} onChange={(e) => setReplace(e.target.checked)} />
         Replace its A and AAAA records
       </label>
-      <span className="w-full text-[12px] text-subtle">A roll secret holding a Cloudflare API token with Zone:DNS:Edit on this domain's zone, read as you for this once and never kept. A name still pointing at another host keeps its records unless you replace them.</span>
+      <span className="w-full text-[12px] text-subtle">
+        {p.hint} A name still pointing at another host keeps its records unless you replace them.
+        {provider !== "cloudflare" && " A zone's apex takes no CNAME there: use a name under it."}
+      </span>
     </form>
   );
 }

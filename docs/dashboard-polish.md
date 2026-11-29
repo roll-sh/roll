@@ -76,6 +76,12 @@ For a new page:
 Buttons that are working (`Saving…`, `Deploying…`) keep their text: that is an action's state, not
 loading.
 
+The tabs' own "Loading …" lines went the same way in one pass (`loading-codemod.py`, kept with the
+review pack): an element whose whole content was a loading line became
+`<Connecting shape="lines" rows={2} label="Loading rules…" />` inside a `div` with the old classes.
+That was 65 lines in 50 files, and the label keeps the words for screen readers. "Load more" and
+"Older entries" buttons, `<option>`s and lines that mix in an error keep their text.
+
 ### Data before the click (`lib/prefetch.ts`)
 
 A route's `loader` starts the GETs its page makes first: `prefetch(paths)` from `lib/roll-api.ts`,
@@ -89,8 +95,16 @@ GET of the same path takes that answer instead of asking again.
 - An early answer never asks for sign-in. If it failed, the page's own call goes to the network as
   usual.
 
-The routes that use it are Redis, NoSQL and search (list and database), Postgres (`/databases`)
-and Code.
+Every client goes through one wrapper, `viaEarly`: `roll-api.ts`'s `call` (Redis, NoSQL, search,
+Postgres, streams), roll code's, queues' (`prefetchQueues`), tasks' (`prefetchTasks`), storage's
+(`prefetchStorage`) and secrets' (`prefetchSecrets`). The
+routes that use it are Redis, NoSQL and search (list and database), Postgres (`/databases`), Code,
+streams, the queues overview, tasks, storage, a project's secrets, MCP and access, Approvals, and a
+project's members, logs, metrics and previews. Pages that read once (members, logs, metrics, a
+project's secrets) start with `prefetchOnce`: a hover's answer, never a remembered one. Storage's and secrets'
+held answers are keyed by who's asking as well as the path (a console session, an account, a
+token), so a sign-in or a switch between a hover and a click never hands one person's answer to
+another. A storage prefetch never ends an expired console session or asks for sign-in.
 
 Measured on a production build with every API call delayed 400 ms (Redis database page, two runs
 each):
@@ -98,9 +112,36 @@ each):
   about 175 ms with this.
 - A direct click: about 500 ms either way. The loader starts at the same moment the page would.
 
+**Going back to a page** (Linear's instant revisits): when a route's path was answered within the
+last 60 s, the page's first GET takes that last answer at once, and the request started on the
+way in is held for its next round. A page that polls shows the fresh data a moment later.
+- Only paths a route prefetches with `instant` on are remembered. That's a fixed set of list
+  reads, never a reveal.
+- The secrets page doesn't poll, so it starts with `instant` off.
+- A write forgets every remembered answer.
+
+Measured: a Redis database page opened a second time with a direct click, every API call
+delayed 400 ms. Content appears in about 478 ms on main, and 66–101 ms with no skeleton with this.
+
 For a new page whose first GETs are known, add
 `loader: () => prefetch("/v1/…", "/v1/…")` to its route, with the paths exactly as its client
 asks for them.
+
+### Failing
+
+- When rolld can't be reached, `roll-api.ts` says so in words: "Can't reach rolld at ….
+  Is it running?" That's `Unreachable`, a `TypeError` as fetch's own is, so existing checks still
+  hold. Pages no longer show the browser's "Failed to fetch".
+- A page's first read that fails shows `LoadFailed` (`components/loading.tsx`) in the place the
+  skeleton held: what didn't load, why, and Try again. Home, a missing project and the account
+  page use it. The product pages keep their "rolld isn't running" panel, which says how to start
+  it.
+- Nothing pretends to have loaded:
+  - Home shows "—" for the month's figures, not `$0.00`, when the projects didn't load;
+  - MCP and access and Approvals no longer draw "No tokens…" or "Nothing waits for you" under a
+    failed read.
+- The sidebar keeps it short ("Projects didn't load. Try again"; the full reason is in its
+  tooltip and on the page).
 
 ## The project page
 
@@ -141,9 +182,10 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Prefetch for the rest:** streams, queues, tasks (#1338's follow-up), then storage (key the
-   held answers by its console session too) and the secrets page's first reads.
-2. **Product detail tabs:** the remaining tab-level "Loading…" lines, page by page as each
-   product's thread touches them.
-3. **The canvas prompt bar and the thread composer:** check that they line up with the
-   launcher's footer control style on real threads.
+1. **Keep it that way:** a check that fails on a new page-level "Loading…" line or spinner in
+   `apps/dashboard/src/components` and names `Connecting`/`Loaded` as the fix. Other threads add
+   pages every day; agree it with them first, since it would fail their CI.
+
+Looked at and left: the agents surface's first load. "Connecting…" under the thinking mark is
+its design system's full-window state (docs/code/agents-design.md). It honours the loading rules,
+and the canvas's layout isn't known until its data arrives, so a skeleton would only guess.

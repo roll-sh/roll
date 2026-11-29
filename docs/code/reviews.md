@@ -190,7 +190,8 @@ A crate with no HTTP routes of its own. code-control drives it (`src/ai/`), and 
    listed in "Not reviewed". When nothing is left, the job is `skipped` and nothing is posted.
 4. It chooses the mode, the key and the price.
 5. It builds the prompt: roll's system prompt, then the repo block. For `deep` and `max` it adds
-   repository context from the index.
+   repository context from the index. When the change's preview has results at the head being
+   reviewed, they go beside the diff ("Preview results" below).
 6. It runs the engine and posts a roll review with its inline threads. With `fast`, threads are
    posted as each file group finishes.
 7. It attaches the `ai` record and writes a metered usage row.
@@ -347,6 +348,23 @@ A crate with no HTTP routes of its own. code-control drives it (`src/ai/`), and 
     - related tests (by symbol or by file name)
     - similar code to the largest added block
   - Fan-out for `auto` is the number of files that use a changed symbol.
+- **Preview results** (`code-review/src/preview.rs`, `code-control/src/ai/preview.rs`; Percy's
+  Visual Review Agent): when roll previews reported the change's preview at the head being
+  reviewed (`Change.preview`), the user message gets its facts: each changed page (how much
+  changed, `waiting` or `accepted`, whether it moves by itself), the first page's words against
+  main, the API's breaking changes and the migration risks. Text facts only, never pictures. They
+  came from the preview's own code, so they're bounded (40 pages, 20 lines of each kind, 200 bytes
+  a string), written as JSON with `<`, `>` and backticks escaped inside one
+  `<preview_results>` block, and never put in the cached system prompt (whose rules cover them as
+  untrusted data). The answer's `preview` field (null without results) says which pages the diff
+  explains and which it doesn't, one `why` each. Each file group answers for itself: a page is
+  explained when any group explains it. Pages the answer names that weren't shown are dropped,
+  and pages past the 40 or never judged are listed as `unjudged`. The read is the review's
+  `ai.preview` (`{head, explained, unexplained, unjudged}`) and the first line of its body under
+  the header, and the preview's verdict strip leads with it (docs/previews.md, "The verdict").
+  It's advice: it never accepts, refuses or resolves a visual review, and it doesn't change the
+  review's verdict. When the pictures come after roll reviewed that head, roll queues one more
+  `full` review there (requested by `roll previews`, priced as a review), once per head.
 - **Large changes are never silently truncated.** Files are chunked by token count. Anything
   skipped (ignored, binary, too large) is listed in the walkthrough.
 
