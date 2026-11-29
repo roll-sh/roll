@@ -701,17 +701,24 @@ fn lookups_below_a_hash_join(s: &mut Session) {
     s.query("SET enable_nestloop = off; SET enable_seqscan = off; SET enable_bitmapscan = off").unwrap();
     let ios = || pg_engine::exec::parscan::IOS_TURNED_AWAY.load(std::sync::atomic::Ordering::Relaxed);
     let each = turned_away_as_serial(s, IOS_AHEAD_QUERIES, "Index Only Scan using big2_k", ios);
-    assert!(each[0] > 300_000 && each[1] > 200_000 && each[2] < 100_000 && each[3] > 1000, "{each:?}");
+    assert!(each[0] > 300_000 && each[1] > 200_000 && each[2] < 100_000, "{each:?}");
+    // (A filter failing at an entry the probe has no candidate for: the error stays. Apart:
+    // what the workers read past a failing row isn't what the serial scan counts.)
+    let failing = "SELECT c.k, d.name FROM big2 c JOIN dsel d ON d.k = c.k WHERE 10 / (c.k - 149000) <> 20";
+    let was = ios();
+    let parallel = out(s, failing);
+    assert!(ios() > was + 1000 && parallel[0].starts_with("ERROR: division by zero"), "{parallel:?}");
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    assert_eq!(out(s, failing), parallel);
 }
 
 /// Index-only scans of big2's keys below a hash join (TPC-H q16's shape): few keys with a
 /// candidate; under a filter (a kernel's, and a hashed NOT IN); a key most entries have
-/// (given up a chunk); a filter that fails at an entry the probe has no candidate for.
+/// (given up a chunk).
 const IOS_AHEAD_QUERIES: &[&str] = &[
     "SELECT c.k, d.name FROM big2 c JOIN dsel d ON d.k = c.k",
     "SELECT c.k, d.name FROM big2 c JOIN dsel d ON d.k = c.k WHERE c.k % 7 <> 3 AND c.k NOT IN (SELECT k FROM dall WHERE k % 5 = 0)",
     "SELECT c.k, d.k FROM big2 c JOIN dall d ON d.k = c.k WHERE c.k < 9000",
-    "SELECT c.k, d.name FROM big2 c JOIN dsel d ON d.k = c.k WHERE 10 / (c.k - 149000) <> 20",
 ];
 
 /// `queries` (each one's serial plan has a hash join and `scan`) with no worker and with two:
@@ -741,7 +748,7 @@ fn turned_away_as_serial(s: &mut Session, queries: &[&str], scan: &str, turned: 
     let stat_parallel = index_stats(s);
     for ((q, a), b) in queries.iter().zip(&serial).zip(&parallel) {
         assert_eq!(a, b, "{q}");
-        assert!(a.len() > 100 || a[0].starts_with("[Int8(") || a[0].starts_with("ERROR: division by zero"), "{q}: {} rows, {:?}", a.len(), a.first());
+        assert!(a.len() > 100 || a[0].starts_with("[Int8("), "{q}: {} rows, {:?}", a.len(), a.first());
     }
     // The index scans and the rows they fetched counted as the serial plan counts them.
     let n = |st: &str| -> Vec<i64> { st.split("Int8(").skip(1).map(|x| x.split(')').next().unwrap().parse().unwrap()).collect() };
