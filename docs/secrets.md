@@ -6240,8 +6240,21 @@ in the project then counts. Approvals count as their approvers are **when the re
 applied**, looked up again then: one who left the project, or no longer has `admin` where the gate
 is, doesn't. A token's approval counts while roll-access still has its grant and the grant allows
 `admin` there (a person's own token within their session now): a revoked token's, or a demoted
-person's token's, doesn't. A workload identity's login's counts while its maker reaches `admin`
-there. Only the operator's counts as recorded.
+person's token's, doesn't. A workload identity's login's counts while its own rule and its
+maker both reach `admin` there. An admin account's review is recorded as the person (`usr_…`),
+so it counts while they're still an admin (or their session has `admin` there); only the
+operator's own (`ROLL_ADMIN_TOKEN`, no session) is recorded as `operator` and counts as
+recorded. An approver list names an admin by their `usr_…` (or a role), not as `operator`.
+
+Approvals are counted **per person**, and kept from the request's author by person: a request
+and each review record the person behind their principal (`person`: a session's user, an admin
+account's, a person's own token's owner, a workload identity's maker), else the principal. A
+person's session and their own tokens are one approver, so one admin can't meet `approvals: 2`
+alone, approve their own request with their own token, or approve twice (a second review
+replaces the first); two admin accounts are two approvers, and one can review the other's
+request. Requests and reviews from before this keep no `person` and read as before: reviews an
+admin's session recorded as `operator` stay as they are and still count, and a request recorded
+as `operator` is kept from every admin account's review.
 
 A person's own token reaches only what its rules and their session's grant now both allow
 (`Within`): removing them from the project stops it there at once, and roll-access revokes their
@@ -7631,7 +7644,7 @@ type Cell = { fp: string; version: number; updated_at: number; link: Link | null
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to" | "hidden"; from: number | null; to: number | null }[] };
 type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number }[]; approvals: number; approvals_needed: number; applied_seq: number | null };
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to"; from: number | null; to: number | null }[] };
-type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[] }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
+type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; person?: string /* the person behind by: a session and their own tokens are one approver */ }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
 type FolderPolicy = { path: string; approvals: number; approvers: string[]; created_at: number; created_by: string };
 type LinkTarget = { kind: string; ref: string; name: string; fields: { field: string; label: string; modes: Link["mode"][]; secret: boolean; suggest: string; credential?: string }[] };
 type Lease = { id: string; environment: string; path: string; key: string; kind: "dynamic" | "retired"; link: Link | null; consumer: string; issued_at: number; expires_at: number; revoked_at: number | null };
