@@ -67,6 +67,13 @@ pub fn block_setting(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Fails as [`check`] does for any of `indices` that is a Search Relevance Workbench store
+/// changed from outside it: where only blocks change too (`_settings`, `_block`).
+pub fn check_stores<'a>(indices: impl IntoIterator<Item = &'a IndexMeta>) -> Result<(), EsError> {
+    let msg: String = indices.into_iter().filter(|i| crate::opensearch::srw::outside_write(i)).map(|i| format!("index [{}] blocked by: [{}];", i.name, crate::opensearch::srw::STORE_BLOCK)).collect();
+    if msg.is_empty() { Ok(()) } else { Err(EsError::new(403, "cluster_block_exception", msg)) }
+}
+
 /// Fails with `cluster_block_exception` if any of `indices` is blocked at `level`.
 pub fn check<'a>(indices: impl IntoIterator<Item = &'a IndexMeta>, level: Level) -> Result<(), EsError> {
     let mut msg = String::new();
@@ -83,6 +90,11 @@ pub fn check<'a>(indices: impl IntoIterator<Item = &'a IndexMeta>, level: Level)
                 // Elasticsearch reports 429 only when every block is retryable (429).
                 status = if status == 0 || status == b.code { b.code } else { 403 };
             }
+        }
+        // The Workbench's stores change only through its APIs, as system indices do.
+        if matches!(level, Level::Write | Level::MetadataWrite) && crate::opensearch::srw::outside_write(idx) {
+            descs.push(crate::opensearch::srw::STORE_BLOCK.to_string());
+            status = status.max(403);
         }
         if !descs.is_empty() {
             msg.push_str(&format!("index [{}] blocked by: [{}];", idx.name, descs.join(", ")));
