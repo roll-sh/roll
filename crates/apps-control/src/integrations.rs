@@ -498,8 +498,8 @@ pub struct Intercept {
     pub interception: std::sync::Arc<dyn roll_intercept::Interception>,
 }
 
-/// One of a project's secrets as a variable.
-#[derive(Clone, Debug, PartialEq)]
+/// One of a project's secrets as a variable. Its `Debug` never shows the value.
+#[derive(Clone, PartialEq)]
 pub struct SecretVar {
     pub name: String,
     pub value: String,
@@ -518,6 +518,19 @@ pub struct SecretVar {
     /// A closed environment's placeholder: the hosts it's bound to (sorted, `,` between). What
     /// decides whether a deployment is stale, never the placeholder's text (a new one each time).
     pub binding: Option<String>,
+}
+
+impl std::fmt::Debug for SecretVar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretVar")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .field("link", &self.link)
+            .field("sensitive", &self.sensitive)
+            .field("plain", &self.plain)
+            .field("binding", &self.binding)
+            .finish()
+    }
 }
 
 /// A link's options, as roll secrets' links take them (`roll_secrets::links::Link::options`).
