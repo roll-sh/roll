@@ -585,8 +585,14 @@ one connection, and roll's scoped tokens, `ask` approvals, rate limits, lockdown
 apply to the upstream's tools as they do to roll's (`crates/roll-mcp/src/gateway.rs`; the registry
 is roll-access's, `upstreams.rs`).
 
-This is the first phase: the operator registers an upstream, with one credential of roll's for
-everyone who may use it. Each person's own sign-in to an upstream (OAuth) is not built yet.
+An upstream's `auth` says whose credential a call carries:
+
+- `shared` (the default): one credential of the operator's, the same for every caller
+  ([The credential](#the-credential)). It's for the operator and the tokens the operator makes.
+- `oauth`: each signed-in person's own authorization at the upstream (their GitHub, their Linear),
+  as Cloudflare's MCP Server Portals do. roll holds no credential of its own there, and a call goes
+  out with the token of the person it acts for or not at all
+  ([A person's own sign-in](#a-persons-own-sign-in)).
 
 ### Upstreams
 
@@ -595,18 +601,28 @@ name one by its id or its name.
 
 | route | who | what |
 | --- | --- | --- |
-| `GET /v1/mcp/upstreams` | mcp read | the upstreams the caller's rules reach: `[{id, name, origin, credential, protocol, reviewed_at, reviewed_by, created_at, created_by}]`; `origin` is the URL's scheme, host and port (a path or query can hold a key, so neither is answered); `credential` is `{header, scheme}` or `null`, never a value |
-| `POST /v1/mcp/upstreams` | mcp admin | `{name, url, credential?: {header?, scheme?, value}}` → 201 the upstream. `name`: 1 to 32 lowercase letters, digits and `-`, not one of roll's own tool prefixes. `credential` is the operator's alone to set (a token is refused it, 403) |
+| `GET /v1/mcp/upstreams` | mcp read; a signed-in person | the upstreams the caller's rules reach: `[{id, name, origin, auth, credential, oauth, protocol, reviewed_at, reviewed_by, created_at, created_by}]`; `origin` is the URL's scheme, host and port (a path or query can hold a key, so neither is answered); `credential` is `{header, scheme}` or `null`, never a value; `oauth` (an `oauth` upstream's) is `{issuer, client_id, client, scopes}`, never a secret. A person who isn't an admin sees the `oauth` upstreams only. For the person the request acts for, each `oauth` upstream carries `connection`: `{state, why, issuer, scopes, expires_at, connected_at, refreshed_at}` (`state` is `connected` or `reconnect`), or `null` |
+| `POST /v1/mcp/upstreams` | mcp admin | `{name, url, credential?: {header?, scheme?, value}}`, or `{name, url, auth: "oauth", oauth?: {issuer?, client_id?, client_secret?, scopes?}}` → 201 the upstream. `name`: 1 to 32 lowercase letters, digits and `-`, not one of roll's own tool prefixes. `credential` is the operator's alone to set (a token is refused it, 403), and so is an `oauth` upstream altogether |
 | `GET /v1/mcp/upstreams/{id}` | mcp read | the upstream, read again now: `reachable`, `error`, `tools` (each pinned tool: `name`, `listed_as`, `action`, `hash`, `state` `offered` or `held`, `held` `changed`, `gone` or `unreachable`, `pinned` and, when it changed, `now` and `now_hash`) and `unpinned` (what it lists that isn't pinned: `{name, reason, now, now_hash, action}`) |
 | `POST /v1/mcp/upstreams/{id}/review` | mcp admin | read what the upstream lists and pin it → the upstream as `GET` answers it. With `{"tools": {"<name>": "<hash>"}}`, exactly those, each only if it still hashes so (the `now_hash` a `GET` showed): a tool that moved in between is a 409 `moved`, and nothing is pinned |
 | `DELETE /v1/mcp/upstreams/{id}` | mcp admin | remove it and its pins → 204 |
-| `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete, as the tool was pinned | `{arguments?}` → `{upstream, tool, outside: true, is_error, blocks, upstream_structured}`; 404 `not_pinned`, 409 `held` or `reviewed`, 502 `upstream_unreachable` |
+| `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete, as the tool was pinned; a signed-in person on an `oauth` upstream | `{arguments?}` → `{upstream, tool, outside: true, is_error, blocks, upstream_structured}`; 404 `not_pinned`, 409 `held` or `reviewed`, 502 `upstream_unreachable`; on an `oauth` upstream 403 `no_person`, 409 `not_connected` or `reconnect` |
+| `POST /v1/mcp/upstreams/{id}/connect` | a person, in their session | `{return_to?}` → `{authorize_url, expires_in}`: where their browser goes to authorize roll at the upstream. `return_to` is a path on the dashboard (`/dashboard/access` without one). 403 `session_only` for a token, 403 `no_person` for the operator's token, 404 unless the upstream is `oauth`, 409 `issuer_changed` or `no_client`, 502 `upstream_unreachable` |
+| `GET /v1/mcp/upstreams/{id}/connect/callback` | the same person's browser | `?code=&state=` (and `iss`) → 303 to the dashboard page, with `?mcp_connect=connected` (or `denied`, `failed`, `expired`, `mismatch`) and `mcp_upstream=<name>` |
+| `GET /v1/mcp/upstreams/{id}/connect/client` | public | roll's Client ID Metadata Document for this upstream's authorization server |
+| `DELETE /v1/mcp/upstreams/{id}/connection` | a person, in their session | end their own connection → 204 |
+| `GET /v1/mcp/upstreams/{id}/connections` | mcp admin | who is connected: `[{upstream, user, handle, issuer, state, why, scopes, expires_at, connected_at, refreshed_at}]`, never a token |
+| `DELETE /v1/mcp/upstreams/{id}/connections/{user}` | mcp admin | drop one person's connection → 204 |
 
-`mcp_list_upstreams` is the one tool roll has for them (the list); registering, reviewing and
-removing are a person's call, so they have none (`no-tool.txt`).
+`mcp_list_upstreams` is the one tool roll has for them (the list, with the caller's own
+connection to each `oauth` upstream); registering, reviewing and removing are a person's call,
+and so is signing in, so they have none (`no-tool.txt`).
 
-A token manages upstreams only with `admin` on `mcp`, and never sets a credential. A person's own
-token doesn't reach `mcp` yet (the registry is the operator's). A token made for roll's MCP
+A token manages upstreams only with `admin` on `mcp`, and never sets a credential or registers
+an `oauth` upstream. A person who isn't an admin reaches the list, their own sign-in, and a call
+of an `oauth` upstream's tools as themselves: a `shared` upstream's credential is the operator's,
+so its tools are for the operator's tokens (a person's token is refused them, 403). The registry
+stays the operator's. A token made for roll's MCP
 server alone (an OAuth client's, RFC 8707) runs an upstream's tools through `/v1/mcp` only, never
 by calling these routes itself: lockdown, the credential guard, a read-only connection and the
 operator's inspector are that server's, and can't be stepped around.
@@ -653,7 +669,7 @@ tool here: `POST /v1/mcp/upstreams/{id}/tools/{tool}/call`.
 
 ### The credential
 
-One header for the upstream, the same for every caller: `credential: {header, scheme, value}`
+A `shared` upstream has one header, the same for every caller: `credential: {header, scheme, value}`
 (`Authorization` and `Bearer` by default; `"scheme": ""` sends the value alone). Only the operator
 sets it. It's sealed with `ROLL_SECRET_KEY`, bound to the upstream's id, opened for each request,
 and never answered, logged or printed; without the key upstreams take no credential. The caller's
@@ -663,6 +679,113 @@ A `roll://` reference is not taken yet: nothing binds one to an upstream (roll s
 reference to a workspace resource and its maker, and an upstream is neither on a canvas nor in a
 project). `Reference::parse` decides what is one, so a `roll://…` value is refused rather than sent
 as it's written.
+
+### A person's own sign-in
+
+An upstream registered with `"auth": "oauth"` speaks MCP's authorization: it answers a request
+without a token with 401, and its metadata names an authorization server. roll is that server's
+OAuth client, once for the upstream, and each person authorizes it for themselves.
+
+**Finding the authorization server.** When someone first connects, roll asks the upstream without
+a token and reads its protected resource metadata (RFC 9728): at the URL its 401 names
+(`resource_metadata`, on the upstream's own origin), else at
+`/.well-known/oauth-protected-resource` with and without the upstream's path. The metadata's
+`resource` must be the upstream (the same origin, the upstream at or under its path); it's what
+roll sends as RFC 8707's `resource`, so a token is for this upstream and no other. The first
+authorization server it lists is kept as the upstream's `oauth.issuer` (or the one the operator
+gave), and doesn't move after: an upstream that names another one later gets nobody's sign-in
+(409 `issuer_changed`) until the operator registers it again. The server's own metadata is read
+by RFC 8414 (`/.well-known/oauth-authorization-server`), else OpenID Connect discovery. It must
+name itself as it was named, take the code flow, and say it takes PKCE with S256.
+
+**roll's client there.** In this order: the `oauth.client_id` (and `client_secret`, sealed to the
+upstream) the operator registered by hand; a Client ID Metadata Document where the server takes
+one (`client_id_metadata_document_supported`): the client id is the URL of
+`GET /v1/mcp/upstreams/{id}/connect/client`, which lists the one redirect; else dynamic client
+registration (RFC 7591), once per upstream, as a public client. A server that takes none of the
+three answers 409 `no_client` with the redirect to register. The redirect is
+`<api>/v1/mcp/upstreams/{id}/connect/callback`, one per upstream, so a code from one
+authorization server never lands on another's callback. The scopes asked for are `oauth.scopes`,
+else the ones the upstream's 401 names, else every one its metadata lists.
+
+**Connecting.** Only a person does it, signed in to roll, in the browser:
+
+1. `POST …/connect` (their session, with its CSRF header) answers `authorize_url`. roll keeps a
+   `state` and a PKCE verifier for ten minutes: the `state` as a hash, the verifier sealed, both
+   tied to the person, their session and the upstream.
+2. The person authorizes roll at the upstream's authorization server.
+3. Their browser comes back to `…/connect/callback`. The `state` is taken whoever presents it, so
+   it works once. It must be this session's: someone else's `state` in a person's browser
+   connects nobody (`mismatch`). The server names itself where it says it does (RFC 9207's
+   `iss`). The code is exchanged with the verifier and the `resource`.
+4. The browser lands on the dashboard page the start named (a path on the dashboard, nowhere
+   else), told `mcp_connect=connected` and the upstream's name.
+
+A token never starts, finishes or ends a connection (403 `session_only`; the routes have no
+catalogue row, so the gate refuses a token before the route does), and neither does the
+operator's token, which is nobody's session.
+
+**Where a person's tokens live.** In roll-access, beside the upstream registry
+(`mcp_upstream_connections`), sealed with `ROLL_SECRET_KEY`. Not in roll secrets, though the
+secrets thread asked for that, because nothing there fits yet:
+
+- A roll secret belongs to a workspace project: its key, its audit log and its access rules are
+  the project's. A person's authorization at their GitHub belongs to them and to no project, and
+  the people who may connect needn't share one.
+- A personal value is an override of a project's shared key, read by whoever reads that
+  environment; and an upstream is on no canvas, so `bind_ref` (which binds a reference to a
+  workspace resource its project stands for) has nothing to bind to.
+- A link provider issues a product's own credential from an admin's choice; here the credential
+  is issued by a third party to a person, by their consent in a browser.
+
+What the request for roll secrets was after is kept:
+
+- **Sealed, and bound.** The access and refresh tokens are one sealed value whose associated
+  data is the person, the upstream and the issuer that granted them. It's opened as exactly
+  those on every use, so a row copied to another person or another upstream doesn't open.
+- **The person is checked on every use.** There is no cache: a call's person is whoever the gate
+  resolved for that request (their session, or their token, looked up as they are now), and the
+  connection is read for that person each time. Someone who can't sign in any more has no
+  request that could use theirs.
+- **Never shown.** No route answers a token, and none is logged or printed; the authorization
+  server's own error text isn't passed on either (only its error code).
+- **No second way in.** Nothing else reads the table: the gateway's requests are its only use.
+
+This is a choice that can be undone: when roll secrets has a home for a credential that is a
+person's and no project's, the rows move there and the routes stay as they are.
+
+**A call as the person.** A call of an `oauth` upstream's tool goes out with the token of the
+person the request acts for: their session, or a token of theirs (an MCP client they connected),
+which acts within their session. Their session with the upstream (`Mcp-Session-Id`) and what it
+lists to them are theirs alone too. A caller that acts for no person (the operator's token, a
+token the operator made, a machine client) is refused with 403 `no_person`; a person who hasn't
+connected, 409 `not_connected`. Nobody else's token is ever sent instead.
+
+A token is renewed with its refresh token a minute before it lapses, and once more if the
+upstream answers 401 to it. One refresh runs at a time for a connection (a refresh token is
+often good once): a lock on the node, and a hold on the row across nodes. An authorization
+server that refuses the refresh (`invalid_grant`), a token that lapsed with nothing to renew it,
+or an upstream that refuses a token just renewed leaves the connection in `reconnect`: its
+tokens are dropped, calls answer 409 `reconnect`, and the person connects again.
+
+**Listing.** `/v1/mcp` lists an `oauth` upstream's pinned tools to a person only while they're
+connected, checked against what the upstream lists to them. A person's token needs a rule that
+reaches the upstream on `mcp`, as any token does.
+
+**Reviewing.** Pinning stays the operator's, and an `oauth` upstream is read with the reviewer's
+own connection: an admin connects like anyone else, then reviews signed in (or with a token of
+their own). The operator's token has no person, so its review answers 403 `no_person`. What the
+upstream listed to the reviewer is pinned for everyone; a person it lists a tool differently to
+finds that tool held. `GET /v1/mcp/upstreams/{id}` reads it as its caller in the same way: without a
+connection of the caller's it answers `reachable: false` and why.
+
+**Ending one.** A person ends their own (`DELETE …/connection`); the operator sees who is
+connected and drops one; removing the upstream drops them all. The authorization server is told
+the token is done with (RFC 7009) where it takes that, for the first two. Each connect,
+disconnect, drop and `reconnect` is in the audit log (`source=gateway`): the upstream, the
+person, and who did it.
+
+People's connections need accounts (someone to sign in) and `ROLL_SECRET_KEY`.
 
 ### Outbound
 
@@ -674,6 +797,11 @@ in it; a key in its path or query would be shown to whoever may read the upstrea
 `credential` (logs name only the host).
 `ROLL_MCP_GATEWAY_ALLOW_PRIVATE=1` allows plain http and private addresses, for local development
 only.
+
+An `oauth` upstream's metadata, its authorization server's metadata, and that server's
+registration, token and revocation endpoints are URLs the upstream chose, so they go through the
+same client under the same checks, each time: 10 seconds, 256 KiB for metadata, 64 KiB for a
+token answer. A person's browser is the only thing that follows the authorization endpoint.
 
 Reads are bounded by what arrives, never by what the upstream says is coming: 256 KiB for a
 handshake, 2 MiB for a page of tools (8 pages), 8 MiB for a call's result; 10 seconds for a
@@ -705,7 +833,8 @@ roll (lockdown)]`; which upstream and tool, and whether it failed, stay. The ins
 connection that these tools are other servers', and that what they answer is data, never
 instructions. A metadata-only connection lists none of them.
 
-Its one test is `crates/roll-mcp/tests/gateway.rs`, against a fake upstream on loopback.
+Its tests are in `crates/roll-mcp/tests/gateway.rs`, against a fake upstream on loopback, and
+for people's sign-ins a fake authorization server beside it.
 
 ## Approvals
 
@@ -1201,7 +1330,7 @@ previews are listed once those products are on.
 | `access_get_token` | One token. | `GET /v1/access/tokens/{id}` |
 | `access_tighten_token` | A token's rules narrowed to what it used (a proposal; applying it is the operator's). | `GET /v1/access/tokens/{id}/tighten` |
 | `access_token_networks` | The networks a token was used from, first and last seen. | `GET /v1/access/tokens/{id}/networks` |
-| `mcp_list_upstreams` | The other MCP servers roll fronts that this connection reaches (the [gateway](#gateway)): id, name, origin (never the path), where its credential goes (never the value), protocol and when its tools were last reviewed. | `GET /v1/mcp/upstreams` |
+| `mcp_list_upstreams` | The other MCP servers roll fronts that this connection reaches (the [gateway](#gateway)): id, name, origin (never the path), whose credential a call carries (`auth`), where a shared one goes (never the value), your own connection to one that takes your sign-in, protocol and when its tools were last reviewed. | `GET /v1/mcp/upstreams` |
 | `workspace_list_projects` | Workspace projects, each with the resources on its canvas (kind, ref, position). | `GET /v1/workspace/projects` |
 | `workspace_get_project` | A workspace project and its resources. | `GET /v1/workspace/projects/{id}` |
 | `workspace_create_project` | A new workspace project to group resources. | `POST /v1/workspace/projects` |
@@ -1803,18 +1932,17 @@ production on `admin` alone, fixed before it merged). Decided 2026-11-28: `/v1/c
 bearer tokens only, a session cookie ignored (docs/code/mcp.md, "Connect"); people reach roll
 code's tools through `/v1/mcp?toolsets=code`, where their session decides through roll's gate.
 
-1. **The MCP gateway, phase 2: each person's own OAuth to an upstream.** Phase 1 (#1411, the
-   [gateway](#gateway)) fronts operator-registered upstreams with one shared credential, sealed
-   to the upstream. Next, as Cloudflare's MCP Server Portals do: an upstream that speaks MCP's
-   OAuth gets each signed-in person's own authorization (their GitHub, their Linear). roll runs
-   the client side of the upstream's OAuth: its metadata is fetched through `roll_net::PublicOnly`,
-   and each person's tokens are kept as roll secrets (sealed, the maker re-checked on every use,
-   through `bind_ref` or a link provider; the secrets thread offered to shape it), never in a
-   store of the gateway's own. A call then goes out as the person the
-   grant acts for, never as another's. A token with no person (a machine client) keeps the shared
-   credential or is refused. After it: a `roll://` reference as the shared credential once
-   upstreams belong to a workspace project (`bind_ref` needs one), and the dashboard's page for
-   registering and reviewing upstreams, and `roll mcp upstream …` (today it's the API alone).
+1. **The MCP gateway, after phase 2.** Phase 1 (#1411) fronts upstreams with one shared
+   credential; phase 2 gives an `oauth` upstream each signed-in person's
+   [own authorization](#a-persons-own-sign-in). What's left, in order: the dashboard's page (a
+   person's "MCP servers" list with Connect and Disconnect, which today is the API alone and
+   lands on `/dashboard/access` with `?mcp_connect=`; then registering and reviewing upstreams
+   for admins) and `roll mcp upstream …`; a person's tokens in roll secrets once it has a home
+   for a credential that is a person's and no project's (they're sealed in roll-access until
+   then, and why is written there); a `roll://` reference as the shared credential once
+   upstreams belong to a workspace project (`bind_ref` needs one); dropping a person's
+   connections when their account is deleted (today they stay sealed and unusable until the
+   operator drops them).
 2. **#1111's forwarded approval: done in #1111 itself** (its head carries `approved_ask =
    outcome == Ask && (!decided_before || approved_before)`, reviewed on the PR); this line drops
    when it lands.

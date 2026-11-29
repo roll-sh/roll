@@ -184,7 +184,9 @@ The gate (`roll_auth::check`) resolves the cookie, then:
 
 A person's own tokens, and the MCP clients they connect, reach the same products
 (`roll_access::USER_REACH`, held to the gate's rules by rolld's `auth::tests`): `/v1/mcp` lists
-only those products' tools for them.
+only those products' tools for them. `mcp` is among them for the upstream MCP servers that take a
+person's own sign-in (docs/mcp.md, "A person's own sign-in"): they sign in to one, and its tools
+run as them.
 
 The 403 is:
 

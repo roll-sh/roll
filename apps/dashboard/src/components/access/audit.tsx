@@ -78,6 +78,7 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
             <option value="api">API requests</option>
             <option value="access">Changes to tokens and access</option>
             <option value="accounts">Sign-ins and accounts</option>
+            <option value="gateway">Sign-ins to MCP servers</option>
           </select>
           <button onClick={() => void download("csv")} className={`${btn} ml-auto`} title="The newest 1,000 matching events, a row each, for a spreadsheet">
             Export CSV
