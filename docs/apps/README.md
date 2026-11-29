@@ -2517,7 +2517,8 @@ warning if git doesn't ignore it. Config vars are never printed and never in rol
 answer is read up to 4 MiB with a 30 s timeout and no redirects, and its body is never quoted in
 an error: a 401, 403 or 404 says what to check (the token, the token's scope or the account's
 access, the app's name). `ROLL_HEROKU_API` points the CLI at another API for roll's own tests,
-and only takes plain http on a loopback address, so it can't send a token off the machine.
+and only takes plain http on a loopback address, never through a proxy (`HTTP_PROXY`), so it
+can't send a token off the machine.
 `roll-cli/tests/apps.rs::a_running_heroku_app_is_imported_through_its_api` runs the CLI against a
 fake API. Only Heroku is read this way: for Render, `render.yaml` is the way in.
 
@@ -2543,6 +2544,10 @@ To run the other processes:
   knows prints roll.toml with an `[apps.<process>]` per process. `web` is a web service, every
   other process is a worker with its command as `start`, and `release:` is the web service's
   `run.pre_deploy` (with no `web:` it's a note: no service runs it). `roll up --all` makes them.
+  Nothing is left out without a word: two processes whose names come to one name here
+  (`worker_1` and `worker-1`) are refused until one is renamed, a line that isn't
+  `name: command` is noted by its number, and a Procfile with only `release:` is noted as a web
+  service with no start command.
   Beside another platform's file, that file is the import and `roll apps import Procfile` reads
   this one; `--from procfile` reads a Procfile of another name. A Procfile's lines are read by
   one parser for a build and an import (`apps_build::procfile_lines`). The API's import and the
