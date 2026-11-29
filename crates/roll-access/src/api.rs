@@ -254,7 +254,7 @@ async fn catalog_view(State(a): S) -> Json<Value> {
     Json(json!({
         // What this node runs: a rule on a product that's off grants nothing here. Rules may still
         // name any of `PRODUCTS` (another node, a product turned on later).
-        "products": PRODUCTS.iter().filter(|p| a.config.products.is_empty() || matches!(**p, "workspace" | "access") || a.config.products.iter().any(|o| o == **p)).collect::<Vec<_>>(),
+        "products": PRODUCTS.iter().filter(|p| a.config.products.is_empty() || matches!(**p, "workspace" | "access" | "mcp") || a.config.products.iter().any(|o| o == **p)).collect::<Vec<_>>(),
         "actions": Action::ALL,
         "presets": presets(),
         "routes": rows,

@@ -18,6 +18,7 @@ DELETE /v1/access/tokens/{id}/temporary/{approval}                             a
 POST /v1/access/tokens/{id}/tighten                                            a person's call (approving, accepting, cutting off)
 GET /v1/access/tokens/{id}/tools                                               the dashboard's (what a token's connection lists)
 PUT /v1/apps/projects/{project}/status-page                                    a person's call (it makes the project's service names public)
+POST /v1/apps/projects/{project}/chat                                          a person's call (it binds a chat install to the project: whoever administers both, never a token)
 POST /v1/apps/services                                                         covered by apps_create_service (POST /v1/apps/projects/{project}/services)
 POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/approve           a person's call (a second person's approval; a token's never counts)
 POST /v1/apps/transfers/{tid}/accept                                           a person's call (approving, accepting, cutting off): taking another owner's service in gives it this project's secrets of its names, its network and its bill
@@ -72,6 +73,7 @@ GET /v1/previews/{id}/shell/sessions/{sh}/screen                               i
 POST /v1/previews/{id}/visual/accept                                           a person's call (approving, accepting, cutting off)
 POST /v1/previews/{id}/visual/refuse                                           a person's call (approving, accepting, cutting off)
 POST /v1/previews/{id}/notes/{note}/screen                                     a person's call (the picture their own browser took of their tab, attached to their own note by roll's window)
+POST /v1/previews/{id}/notes/{note}/requests                                   a person's call (their own requests through roll, attached to their own note by roll's window)
 POST /v1/projects/{id}/branches/{branch}/app-role                              answers or sets a credential
 POST /v1/projects/{id}/branches/{branch}/evict                                 the operator's (health, migrations, process control)
 POST /v1/projects/{id}/decoy-roles                                             a person's call: decoys are planted by a person (#432)
@@ -238,3 +240,8 @@ GET /v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}/files            r
 GET /v1/apps/services/{id}/environments/{env}/checks/{check}/trace             a Playwright trace archive, not JSON: for `npx playwright show-trace`
 PUT /v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}/files            raw bytes, not JSON: apps_sandbox_exec reads and writes files (cat, a heredoc)
 GET /v1/apps/services/{id}/environments/{env}/deploys/{dep}/image              an image archive, not JSON: for `docker load` on a person's own machine
+POST /v1/mcp/upstreams                                                         a person's call (it decides what every agent is offered), and it sets a credential (the upstream's)
+GET /v1/mcp/upstreams/{id}                                                     the operator's (an upstream's definitions, read to review them: text from outside roll)
+DELETE /v1/mcp/upstreams/{id}                                                  a person's call (it decides what every agent is offered)
+POST /v1/mcp/upstreams/{id}/review                                             a person's call (pinning what an upstream lists is the review itself)
+POST /v1/mcp/upstreams/{id}/tools/{tool}/call                                  each pinned tool is a tool of its own, <upstream>__<tool> (gateway.rs)

@@ -344,8 +344,11 @@ tabs, 590 titles.
 | meta | 11–11.5 / 400 | 0 |
 | micro and counts | 10–10.5 mono, tabular | 0 |
 
-Text levels: `--fg` `#f7f8f8`, `--soft` `#d0d6e0` (secondary body), `--muted` `#8a8f98`, `--subtle`
-`#62666d`, `--faint` `#45474d`. These are Linear's four, plus a faint step for disabled text.
+Text levels: `--fg` `#f7f8f8`, `--soft` `#d0d6e0` (secondary body), `--muted` `#989da6`, `--subtle`
+`#81858c`, `--faint` `#45474d` (light: `--muted` `#55585f`, `--subtle` `#696c73`). Linear's four,
+plus a faint step for disabled text, with muted and subtle raised from Linear's `#8a8f98` and
+`#62666d` so every level passes WCAG AA (subtle ≥ 4.6:1, muted ≥ 6.3:1 on every surface;
+docs/dashboard-polish.md, "Accessibility"). Faint is for disabled text only, which AA exempts.
 
 ## Spacing, radii, icons
 

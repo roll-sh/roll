@@ -153,6 +153,50 @@ asks for them.
   - The panel now shows only when nothing has loaded yet (`offline && <nothing>`, as the queues
     pages already did).
 
+- A page that breaks is roll's own page, not TanStack's "Something went wrong!" with a raw red box
+  (seen on roll.sh/dashboard/code during a deploy, 2026-11-29; `components/error-page.tsx`):
+  - The sidebar and the header stay; only the content area says "This page didn't load", with
+    Try again (`router.invalidate()`) and Reload. Every Horizon mark shows `error` while it's up
+    (`MarkStateProvider`). What the error said, the page and the first lines of its stack are
+    folded under Details, with Copy for a bug report.
+  - Two places catch: `ContentBoundary` around the content inside `AppShell` (a page's own render),
+    and `RouteError`, the router's `defaultErrorComponent` (a loader that threw, or a route's code
+    that didn't arrive). The route one draws the frame itself (`InFrame`), loaded lazily so it
+    costs public pages nothing; if even that code won't load, the page stands alone.
+  - The agents surface loads on demand, from the header, outside `ContentBoundary`. If its code
+    doesn't arrive, the popup says so in its own place ("The agents didn't load…", Reload) and the
+    page under it stays. Before, the failure reached the route's error page. The sealing crypto
+    (`agents-seal.ts`) loads on demand too, but it fails as a rejected promise that its callers
+    already show as an error, so it needs nothing more.
+  - The crumb names the page that broke ("Code", "Project"), from the route's own head, which is in
+    the route tree rather than the code that didn't arrive.
+  - Off `/dashboard` (a repo, a share, sign-in), the error page sits under the public header and
+    above its footer, as those pages' 404 does.
+  - Errors reach someone (chosen 2026-11-29; the watchdog: a reversible choice, so pick and
+    write it down). The error page and the agents popup's failure note send one report per
+    error to the dashboard's own server (`POST /dashboard/client-errors`, `lib/client-errors.ts`),
+    which writes one JSON line (`"event":"dashboard_client_error"`: kind, page, error name,
+    message, the first stack lines, whether it was a replaced build) on stderr. On the fleet that
+    is the `NodeLogs` group, stream `dashboard/…`, beside the server's own logs. Chosen over a rolld
+    route: no new permission row, no store, no other thread, and the dashboard is what broke.
+    The endpoint is open, so it takes same-origin requests only, 4 KiB at most, a fixed set of
+    fields each cut to size, query strings dropped wherever they appear (a token in a URL never
+    reaches a log), and 10 reports a minute per address with 300 for everyone. Nothing about who
+    was signed in is sent.
+    The fleet counts them (deploy thread, #1424): metric filters `RollCloud/DashboardErrors` and
+    `DashboardStaleErrors` on `NodeLogs`, with alarms over 20 in each of two 5-minute periods and
+    over 5 stale ones in one, outside the deploy rollback alarms. They need the line to stay one
+    JSON object, `event` exactly `dashboard_client_error`, `stale` a boolean.
+  - A dashboard path that leads nowhere says "Nothing rolls here" in the frame too, with Home.
+    Public pages keep their 404.
+  - The deploy case: TanStack Router already reloads once when a route's code is missing, but its
+    guard is per error message for the whole tab session, and Safari's message ("Importing a
+    module script failed.") names no file, so after one deploy Safari never reloads again. The
+    deploy thread's `lib/stale-build.ts` (#1385) reloads once a minute at most. This page is what
+    shows when that reload didn't help: it says roll was probably updated since the tab opened, or
+    the connection dropped, and offers only Reload (the browser remembers a module that failed, so
+    Try again in the same tab can't work).
+
 ### Keeping it that way
 
 Decided 2026-11-29: a ratchet, not a rule for everyone at once. `src/lib/loading-lines.test.ts`
@@ -207,6 +251,9 @@ and the sidebar's running agents render.
   column), full width. Cards are tapped to open, never dragged, so the finger scrolls the list. At
   their desktop positions they sat half off a 390 px screen, and dragging fought scrolling. The link
   lines and the previews overlay are canvas-only.
+- **The secrets page's views are one select** below `md`: Overview, each environment (with its
+  count), then the project's views (Health with what's to fix). The bar ran off the right edge
+  with no sign of the rest.
 
 ## Keys (`components/go-keys.tsx`)
 
@@ -219,6 +266,12 @@ Linear's "G then H", in every page's frame:
 Never while typing in a field or a terminal, and never over the agents, which have their own keys.
 The letter after `G` is caught before the page's own handlers (in the capture phase), so it never
 also acts on the page: a change's `A` approves and secrets' `H` opens its history.
+
+⌘K goes places too (`lib/jump.ts`), as Linear's and Vercel's do: before, its "Search or ask" only
+asked. Typing lists the pages of the products this rolld runs, every project and its secrets, and
+every resource (with its project), each matched by the start of any word ("shop sec", "cache"), from
+the workspace store the sidebar already holds, so nothing is fetched. ↑ ↓ pick, Enter opens, and the
+last row still asks roll. The input is a combobox over a listbox, so a screen reader follows the pick.
 
 ## The project page
 
@@ -255,12 +308,86 @@ also acts on the page: a change's `A` approves and secrets' `H` opens its histor
 `HorizonMark` shows the static mark (its text colour masked by `horizonSvg()`) until its canvas
 draws the first frame, so the logo is there in the server's HTML.
 
+## Accessibility (axe-core, WCAG 2.1 A and AA, every page, dark and light)
+
+Fixed (2026-11-29):
+
+- A Horizon mark or globe passed `label=""` (beside words that already say roll) was an image with
+  no name on every page; an empty label now hides it (`aria-hidden`), a label still names it.
+- The project page's closed agents drawer was hidden from screen readers but still took focus;
+  it's `inert` while closed.
+- An accent link inside a sentence differed from the text by colour alone (1.8:1). Links in a
+  `<p>`, or a div marked `data-prose`, get a faint accent underline, full on hover.
+- Streams' partitions select had no name; the queues overview's figures were links inside a `<dl>`
+  (not allowed there); two status dots in the agents canvas had a label on a plain span.
+
+- Dialogs (axe and a Tab walk with each one open): the ⌘K palette and the keys list (`?`) weren't
+  dialogs to a screen reader and Tab walked out of them onto the page behind. Both are the shared
+  `DialogSheet` now (agents/ui/dialog.tsx): named, focus kept inside and given back, Escape and a
+  press outside close them. The agents popup isn't modal on purpose (the sidebar stays in reach),
+  so it dropped `aria-modal`; opening it from a link left focus on the page, and now it takes the
+  keyboard (unless a field inside already did) and gives it back on close.
+
+- Focus you can't see (a Tab walk over the main pages, checking each focused control shows a ring
+  or a border): every control does, but three closed panels faded to nothing while their controls
+  stayed in the Tab order. The project's Add menu, the header's "waiting for approval" popover and
+  an app's Save bar are `inert` while closed now, as the account menu and secrets' history already
+  were. The canvas's cards show focus with their accent border, inputs in a box with the box's.
+
+- Reduced motion (every page with "reduce" on and the API slowed, sampling
+  `document.getAnimations()`): everything holds still except a busy card's border on the agents
+  canvas, which kept breathing (1.6 s, forever). It now holds at its peak, so the card still reads
+  as busy. What's left are 150 ms colour and opacity fades on hover, which don't move anything.
+  Canvas engines and motion's springs aren't CSS animations; they read `useReducedMotion`.
+
+- Text contrast, chosen 2026-11-29 (the watchdog: a reversible choice, so pick and write it
+  down). Nearly every axe failure left was `--subtle`, 2.6 to 3.5:1 against AA's 4.5:1, on the
+  agents ladder (Linear's values) and on the public pages' root tokens alike. The choice: pass AA
+  everywhere, and lift `--muted` with it so the two levels stay a step apart, rather than keep
+  Linear's values (they fail) or raise subtle only for small text (two greys for one meaning).
+
+  | tokens | `--muted` | `--subtle` |
+  | --- | --- | --- |
+  | agents, dark | `#8a8f98` → `#989da6` (5.3 → 6.3:1) | `#62666d` → `#81858c` (3.0 → 4.65:1) |
+  | agents, light | `#63666d` → `#55585f` (5.1 → 6.3:1) | `#8f9299` → `#696c73` (2.8 → 4.66:1) |
+  | root, dark | `#8f8f8f` → `#959595` (5.8 → 6.3:1) | `#5c5c5c` → `#7e7e7e` (2.8 → 4.65:1) |
+  | root, light | `#6b6b6b` → `#5a5a5a` (4.9 → 6.3:1) | `#9a9a9a` → `#6e6e6e` (2.6 → 4.64:1) |
+
+  In light mode the accent, ok and danger colours were too light to read as text on white
+  (`#4c8dff` 3.2:1, `#3ddc84` 1.6:1, `#ff3b30` 3.1:1). Light mode takes the same hues a step
+  darker: `#2065df` (4.66:1, and 5.27:1 under white text), `#167b43` (4.71:1), `#d61c11`
+  (4.61:1). Dark mode keeps `#4c8dff`, which passes there.
+
+  Ratios are the worst case over the surfaces each sits on. To go back, restore the left-hand
+  values in globals.css (four lines a mode) and docs/code/agents-design.md's "Text levels"; the
+  review page has before and after.
+
+Left, in the agents canvas's own design: a view's options button inside the views tab list, and
+draggable cards (`role="button"`) holding buttons of their own. Both work by keyboard; fixing them
+means a different structure, not a label.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The secrets page's tabs on a phone:** the environment and view tabs run off the right edge
-   with no sign there are more. Show the overflow, as the project tabs do with one select.
+1. **A last review of the frame against Linear and Vercel at 1440 px:** the header's buttons, the
+   sidebar's order and density, what each page's first screen says. Contact sheets of every page,
+   then only what a person would notice.
+
+Looked at and left: where a deploy's reload lands. After G C on a tab whose build was replaced,
+the URL is already the destination when the chunk fails (the router commits it first), so the
+reload opens Code, a second reload (TanStack's own) opens it again, then the error page shows.
+Logged per load, 2026-11-29.
+
+Looked at and fixed at first run (a fresh rolld with nothing made, every list page, desktop and
+phone): every product page already has an empty state with a first action. The account page,
+signed out, was one grey line with nothing to press; it now says what it's for and offers Sign in,
+back to the account after (#1396).
+
+Looked at and fixed at tablet width (820 px and 1024 px, every page): the project's header cut off
+Add and the gear. The six project tabs and the header's buttons only fit side by side from 1280
+px, so the tabs are one select below `xl` (it was `md`). "Find a key" wrapped onto two lines; it's
+an icon below `xl` now, kept on one line.
 
 Looked at and fixed at phone width (390 px, every page, dark): MCP and access → New token opened
 scrolled to its Name field, its `autoFocus` hid the heading and "What it may do" (at 1280 px too).

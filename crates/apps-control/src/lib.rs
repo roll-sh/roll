@@ -14,6 +14,7 @@
 
 pub mod api;
 pub mod challenge;
+pub mod chat;
 pub mod bots;
 pub mod attacks;
 pub mod attack_mode;
@@ -108,6 +109,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// A page of `GET /v1/apps/services` holds at most this many.
+pub const MAX_SERVICES_PAGE: usize = 500;
 /// How long a deleted service is kept, stopped, for a restore (Railway's 48 hours).
 pub const DELETED_KEPT_MS: i64 = 48 * 3600 * 1000;
 use store::{EnvRow, ServiceRow, Store};
@@ -124,6 +127,9 @@ pub enum Error {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    /// A 409 a client acts on: why, as the answer's `code`, beside what it says.
+    #[error("{1}")]
+    Refused(Code, String),
     #[error("{0}")]
     TooLarge(String),
     /// Allowed into the route, but not to what it would show (another product's rule).
@@ -141,6 +147,147 @@ pub enum Error {
 impl From<anyhow::Error> for Error {
     fn from(e: anyhow::Error) -> Self {
         Error::Internal(e.to_string())
+    }
+}
+
+impl Error {
+    /// Its words for someone outside roll: an answer, a deployment's `error`, a commit status. A
+    /// database failure's own are SQL, table names and values, so they go to the log with a
+    /// reference and only `internal error (ref …)` goes out, to find the line by.
+    pub fn outward(&self) -> String {
+        match self {
+            Error::Db(e) => db_failed(e),
+            e => e.to_string(),
+        }
+    }
+}
+
+fn db_failed(e: &code_sql::Error) -> String {
+    let reference = model::random(10);
+    tracing::error!(%reference, error = %e, "apps: a database error");
+    format!("internal error (ref {reference})")
+}
+
+/// [`Error::outward`] for an error on its way through `anyhow` (a deploy's).
+pub(crate) fn outward(e: &anyhow::Error) -> String {
+    match e.chain().find_map(|c| c.downcast_ref::<code_sql::Error>()) {
+        Some(db) => db_failed(db),
+        None => e.to_string(),
+    }
+}
+
+/// Refuse a body's field that isn't one of `accepted`, naming them: a typo's answer says what
+/// the route takes.
+pub(crate) fn only_fields(o: &serde_json::Map<String, Value>, accepted: &[&str]) -> Result<()> {
+    match o.keys().find(|k| !accepted.contains(&k.as_str())) {
+        Some(k) => Err(Error::BadRequest(unknown_field(k, accepted))),
+        None => Ok(()),
+    }
+}
+
+/// "unknown field x: this takes a, b or c".
+pub(crate) fn unknown_field(k: &str, accepted: &[&str]) -> String {
+    match accepted {
+        [] => format!("unknown field {k}: this takes none"),
+        [one] => format!("unknown field {k}: this takes only {one}"),
+        [most @ .., last] => format!("unknown field {k}: this takes {} or {last}", most.join(", ")),
+    }
+}
+
+/// Why a refusal was refused, for a client to act on without reading its words: the `code`
+/// beside `error` (docs/apps/http-api.md, "Error codes", which lists these and what to do about
+/// each). Only where the status doesn't already say what to do: a 404, a 400 and a 503 carry
+/// none. Each is a 409.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code {
+    /// A deploy freeze is on: wait for it, or an admin's `X-Roll-Override: 1`.
+    Frozen,
+    /// Deploys are held (a person's hold, or the hold after a rollback) and automation's can't
+    /// wait beside the live one.
+    Held,
+    /// The deployment waits for its environment's approvals.
+    NeedsApproval,
+    /// The environment is paused.
+    Paused,
+    /// The project is at its spending limit for the month.
+    SpendLimit,
+    /// Nothing is deployed in the environment yet.
+    NotDeployed,
+    /// The deployment's image is gone (never built, or pruned).
+    ImageGone,
+    /// What the request acts on moved on since it was read.
+    Stale,
+    /// The name (a service's, a hostname) is taken.
+    NameTaken,
+    /// The domain is another service's: `…/claim` takes it.
+    DomainHeld,
+    /// The domain's records point elsewhere: `replace: true` swaps them.
+    DnsConflict,
+    /// What ties the service to its project keeps it there.
+    MoveBlocked,
+    /// The move changes which project's secrets its environments get: `secrets: "switch"`.
+    SecretsSwitch,
+    /// The service is offered to another project already.
+    AlreadyOffered,
+    /// A fixed cap is reached (drains, targets, domains, silences, shells, tunnels, sandboxes,
+    /// jobs at once).
+    LimitReached,
+    /// The `Idempotency-Key` was used for another deploy.
+    IdempotencyKeyReused,
+}
+
+impl Code {
+    pub const ALL: [Code; 16] = [
+        Code::Frozen,
+        Code::Held,
+        Code::NeedsApproval,
+        Code::Paused,
+        Code::SpendLimit,
+        Code::NotDeployed,
+        Code::ImageGone,
+        Code::Stale,
+        Code::NameTaken,
+        Code::DomainHeld,
+        Code::DnsConflict,
+        Code::MoveBlocked,
+        Code::SecretsSwitch,
+        Code::AlreadyOffered,
+        Code::LimitReached,
+        Code::IdempotencyKeyReused,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Code::Frozen => "frozen",
+            Code::Held => "held",
+            Code::NeedsApproval => "needs_approval",
+            Code::Paused => "paused",
+            Code::SpendLimit => "spend_limit",
+            Code::NotDeployed => "not_deployed",
+            Code::ImageGone => "image_gone",
+            Code::Stale => "stale",
+            Code::NameTaken => "name_taken",
+            Code::DomainHeld => "domain_held",
+            Code::DnsConflict => "dns_conflict",
+            Code::MoveBlocked => "move_blocked",
+            Code::SecretsSwitch => "secrets_switch",
+            Code::AlreadyOffered => "already_offered",
+            Code::LimitReached => "limit_reached",
+            Code::IdempotencyKeyReused => "idempotency_key_reused",
+        }
+    }
+}
+
+impl Error {
+    /// A service that didn't wake, as a 409 saying `text`, with the code of why when it's one a
+    /// client acts on (capped, paused, nothing deployed).
+    pub(crate) fn wake(e: &live::WakeError, text: String) -> Error {
+        match e {
+            live::WakeError::NoDeployment => Error::Refused(Code::NotDeployed, text),
+            live::WakeError::Capped => Error::Refused(Code::SpendLimit, text),
+            live::WakeError::Paused => Error::Refused(Code::Paused, text),
+            _ => Error::Conflict(text),
+        }
     }
 }
 
@@ -313,6 +460,10 @@ pub struct Apps {
     github: std::sync::OnceLock<Arc<dyn integrations::GitHubApp>>,
     /// Email to projects' owners (`notify`), once rolld has accounts.
     mail: std::sync::OnceLock<Arc<dyn integrations::Mailbox>>,
+    /// roll code's chat ops (`chat` targets), once rolld has roll code.
+    chat: std::sync::OnceLock<Arc<dyn integrations::ChatOps>>,
+    /// rolld's whole API behind its gate: what a press in chat calls, as the person who pressed.
+    gated: std::sync::OnceLock<axum::Router>,
     explainer: std::sync::OnceLock<Arc<dyn integrations::Explainer>>,
     /// ECR logins' tokens by service: (the token, when it expires, unix ms).
     ecr_tokens: Mutex<HashMap<String, (String, i64)>>,
@@ -408,7 +559,7 @@ pub struct Apps {
     /// When each environment's log was last looked at for new errors ([`errors`]).
     pub(crate) errors_seen: Mutex<HashMap<String, i64>>,
     /// Manual rollouts waiting for a person, by deployment: what they say, and the wake.
-    pub(crate) rollout_waits: Mutex<HashMap<String, deploy::RolloutGate>>,
+    pub(crate) rollout_waits: Mutex<HashMap<String, deploy::RolloutWait>>,
     /// Path schedules whose call is still out (`sched:<service>/<env>/<name>`): the next due
     /// time is skipped, as a command's is while its job runs.
     pub(crate) calling: Mutex<std::collections::HashSet<String>>,
@@ -751,6 +902,8 @@ impl Apps {
             pushes: std::sync::OnceLock::new(),
             github: std::sync::OnceLock::new(),
             mail: std::sync::OnceLock::new(),
+            chat: std::sync::OnceLock::new(),
+            gated: std::sync::OnceLock::new(),
             explainer: std::sync::OnceLock::new(),
             ecr_tokens: Mutex::new(HashMap::new()),
             oidc_tokens: Mutex::new(HashMap::new()),
@@ -876,11 +1029,7 @@ impl Apps {
 
     pub async fn create_service(self: &Arc<Self>, body: Value, actor: Option<String>) -> Result<Service> {
         let o = body.as_object().ok_or_else(|| Error::BadRequest("the body is an object".into()))?;
-        for k in o.keys() {
-            if !["project", "name", "source", "build", "run", "variables", "sealed", "registry", "git_login", "links", "branch", "x", "y"].contains(&k.as_str()) {
-                return Err(Error::BadRequest(format!("unknown field {k}")));
-            }
-        }
+        only_fields(o, &["project", "name", "source", "build", "run", "variables", "sealed", "registry", "git_login", "links", "branch", "x", "y"])?;
         let project = o.get("project").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("project is a workspace project id".into()))?.to_string();
         let name = o.get("name").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("name is required".into()))?.to_string();
         check_name("a service name", &name)?;
@@ -950,7 +1099,7 @@ impl Apps {
         // A paused project makes nothing new (its first deploy would be refused anyway).
         let (p, month) = (project.clone(), crate::spend::month_of(code_sql::now_ms()).0);
         if self.db(move |s| s.project_capped(&p, month)).await? {
-            return Err(Error::Conflict("this project reached its spending limit for the month: raise the limit to add services".into()));
+            return Err(Error::Refused(Code::SpendLimit, "this project reached its spending limit for the month: raise the limit to add services".into()));
         }
         let this = self.clone();
         let pname = {
@@ -1074,11 +1223,15 @@ impl Apps {
 
     pub async fn services(self: &Arc<Self>, project: Option<String>) -> Result<Vec<Service>> {
         let rows = self.db(move |s| s.services(project.as_deref())).await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            out.push(self.view(r).await?);
-        }
-        Ok(out)
+        self.views(rows).await
+    }
+
+    /// `GET /v1/apps/services?limit=&after=`: a page of [`Apps::services`] in the same order,
+    /// at most `limit` (1–500) after the service `after`.
+    pub async fn services_page(self: &Arc<Self>, project: Option<String>, after: Option<String>, limit: usize) -> Result<Vec<Service>> {
+        let limit = limit.clamp(1, MAX_SERVICES_PAGE);
+        let rows = self.db(move |s| s.services_page(project.as_deref(), after.as_deref(), limit)).await?;
+        self.views(rows).await
     }
 
     pub async fn service(self: &Arc<Self>, id: &str) -> Result<Service> {
@@ -1088,16 +1241,27 @@ impl Apps {
     }
 
     async fn view(self: &Arc<Self>, r: ServiceRow) -> Result<Service> {
-        let id = r.id.clone();
-        let envs = self.db(move |s| s.environments(&id)).await?;
-        let mut summaries = Vec::new();
-        for e in &envs {
-            summaries.push(self.summary(e).await?);
+        Ok(self.views(vec![r]).await?.pop().expect("a view per row"))
+    }
+
+    /// Services as they're answered: their environments, deployments, logins and links read a
+    /// table at a time for all of them ([`Store::service_parts`]), in one trip to the store.
+    async fn views(self: &Arc<Self>, rows: Vec<ServiceRow>) -> Result<Vec<Service>> {
+        let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        let mut parts = self.db(move |s| s.service_parts(&ids)).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let mut summaries = Vec::new();
+            for e in parts.environments.remove(&r.id).unwrap_or_default() {
+                let latest = parts.latest.remove(&(e.service.clone(), e.name.clone()));
+                let active = e.active.as_ref().and_then(|a| parts.active.remove(a));
+                summaries.push(self.summarize(&e, Some(&r), latest, active).await?);
+            }
+            let (registry, git_login, github) = (parts.registry.remove(&r.id), parts.git_login.remove(&r.id), parts.github.remove(&r.id));
+            let links = parts.links.remove(&r.id).unwrap_or_default();
+            out.push(Service { id: r.id, project: r.project, name: r.name, source: r.source, build: r.build, run: r.run, registry, git_login, github, links, created_at: r.created_at, environments: summaries });
         }
-        let id = r.id.clone();
-        let (registry, git_login, github, links) = self.db(move |s| Ok((s.registry(&id)?, s.git_login(&id)?, s.git_github(&id)?, s.links(&id)?))).await?;
-        let links = links.into_iter().map(|(kind, r#ref, _)| LinkRef { kind, r#ref }).collect();
-        Ok(Service { id: r.id, project: r.project, name: r.name, source: r.source, build: r.build, run: r.run, registry, git_login, github, links, created_at: r.created_at, environments: summaries })
+        Ok(out)
     }
 
     /// `PUT …/registry`: the login a service's image pulls with. `server` defaults to the image's
@@ -1106,9 +1270,7 @@ impl Apps {
         let o = body.as_object().cloned().unwrap_or_default();
         let ecr = o.get("kind").and_then(Value::as_str) == Some("ecr");
         let fields: &[&str] = if ecr { &["kind", "access_key_id", "secret_access_key", "region"] } else { &["kind", "server", "username", "password"] };
-        if let Some(k) = o.keys().find(|k| !fields.contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        only_fields(&o, fields)?;
         if o.get("kind").is_some_and(|k| !matches!(k.as_str(), Some("basic" | "ecr"))) {
             return Err(Error::BadRequest("kind is basic (a username and password) or ecr (an AWS access key)".into()));
         }
@@ -1165,9 +1327,7 @@ impl Apps {
     /// `who`: who sets it (a `roll://` secret is bound to them).
     pub async fn put_git_login(self: &Arc<Self>, service: &str, body: Value, who: Option<crate::integrations::Asker<'_>>) -> Result<Service> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["username", "password", "secret"].contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        only_fields(&o, &["username", "password", "secret"])?;
         let text = |k: &str, max: usize| -> Result<String> {
             match o.get(k) {
                 Some(Value::String(v)) if !v.is_empty() && v.len() <= max && !v.contains(['\0', '\n', '\r']) => Ok(v.clone()),
@@ -1467,21 +1627,23 @@ impl Apps {
         }
     }
 
+    /// One environment's summary, its service and deployments read for it.
     async fn summary(self: &Arc<Self>, e: &EnvRow) -> Result<EnvironmentSummary> {
-        let sid = e.service.clone();
-        let svc_row = self.db(move |s| s.service(&sid)).await.ok();
-        let public = svc_row.as_ref().map(|s| s.run.public).unwrap_or(true);
-        let (svc, env) = (e.service.clone(), e.name.clone());
-        let recent = self.db(move |s| s.deployments(&svc, &env, 1, None)).await?;
-        let active = match &e.active {
-            Some(a) => {
-                let a = a.clone();
-                let d = self.db(move |s| s.deployment(&a)).await.ok();
-                d.map(|d| DeployRef { id: d.id, revision: d.revision, created_at: d.created_at })
-            }
-            None => None,
-        };
-        let latest = recent.first().map(|d| LatestRef { id: d.id.clone(), status: d.status });
+        let (sid, env, active) = (e.service.clone(), e.name.clone(), e.active.clone());
+        let (svc_row, latest, active) = self
+            .db(move |s| {
+                let latest = s.deployments(&sid, &env, 1, None)?.pop().map(|d| LatestRef { id: d.id, status: d.status });
+                let active = active.and_then(|a| s.deployment(&a).ok()).map(|d| DeployRef { id: d.id, revision: d.revision, created_at: d.created_at });
+                Ok((s.service(&sid).ok(), latest, active))
+            })
+            .await?;
+        self.summarize(e, svc_row.as_ref(), latest, active).await
+    }
+
+    /// An environment's summary from what was read of it: its service's row, its newest
+    /// deployment and its live one.
+    async fn summarize(self: &Arc<Self>, e: &EnvRow, svc_row: Option<&ServiceRow>, latest: Option<LatestRef>, active: Option<DeployRef>) -> Result<EnvironmentSummary> {
+        let public = svc_row.map(|s| s.run.public).unwrap_or(true);
         let state = if latest.as_ref().is_some_and(|l| l.status.pending()) {
             InstanceState::Deploying
         } else {
@@ -1514,7 +1676,7 @@ impl Apps {
         }
         // Cached for a minute per environment ([`Apps::needs_deploy`]), so a list stays cheap.
         let needs_deploy = match (&e.active, svc_row) {
-            (Some(a), Some(svc)) => self.needs_deploy(&svc.for_env(e).unwrap_or(svc), e, a).await?,
+            (Some(a), Some(svc)) => self.needs_deploy(&svc.for_env(e).unwrap_or_else(|_| svc.clone()), e, a).await?,
             _ => false,
         };
         Ok(EnvironmentSummary { name: e.name.clone(), state, url: public.then(|| self.url(&e.slug)), active, latest, attention, needs_deploy, ephemeral: e.ephemeral })
@@ -1522,11 +1684,7 @@ impl Apps {
 
     pub async fn patch_service(self: &Arc<Self>, id: &str, body: Value) -> Result<Service> {
         let o = body.as_object().ok_or_else(|| Error::BadRequest("the body is an object".into()))?.clone();
-        for k in o.keys() {
-            if !["name", "source", "build", "run"].contains(&k.as_str()) {
-                return Err(Error::BadRequest(format!("unknown field {k}")));
-            }
-        }
+        only_fields(&o, &["name", "source", "build", "run"])?;
         let sid = id.to_string();
         let mut row = self.db(move |s| s.service(&sid)).await?;
         if let Some(n) = o.get("name") {
@@ -1635,11 +1793,11 @@ impl Apps {
         let sid = id.to_string();
         let (row, deleted) = self.db(move |s| s.service_any(&sid)).await?;
         if deleted.is_none() {
-            return Err(Error::Conflict(format!("{} isn't deleted", row.name)));
+            return Err(Error::Refused(Code::Stale, format!("{} isn't deleted", row.name)));
         }
         let sid = id.to_string();
         if !self.db(move |s| s.set_deleted(&sid, None)).await? {
-            return Err(Error::Conflict(format!("{} isn't deleted", row.name)));
+            return Err(Error::Refused(Code::Stale, format!("{} isn't deleted", row.name)));
         }
         self.hosts_changed();
         self.settings_changed();
@@ -2189,11 +2347,7 @@ impl Apps {
     /// a closed environment's placeholders are made by them).
     pub async fn put_environment_by(self: &Arc<Self>, service: &str, env: &str, body: Value, by: Option<String>) -> Result<Environment> {
         let o = body.as_object().cloned().unwrap_or_default();
-        for k in o.keys() {
-            if !["branch", "ephemeral", "access", "variables_from", "wait_for_ci", "run", "follow_tag", "redeploy_on_secrets", "feedback", "maintenance", "pages", "allow_ips", "rate_limit", "firewall", "headers", "routes", "redirects", "checks", "heartbeats", "split", "mirror", "snippets", "config", "freeze", "pause_schedule", "paused", "held", "hostname", "traces", "egress", "vitals", "report", "preview_host", "log_retention_days", "keep_days", "approvals", "badge", "closed_by", "data", "scheduled", "attack_mode", "challenge_until", "preflight", "deploy_tags", "hsts", "csp_reports"].contains(&k.as_str()) {
-                return Err(Error::BadRequest(format!("unknown field {k}")));
-            }
-        }
+        only_fields(&o, &["branch", "ephemeral", "access", "variables_from", "wait_for_ci", "run", "follow_tag", "redeploy_on_secrets", "feedback", "maintenance", "pages", "allow_ips", "rate_limit", "firewall", "headers", "routes", "redirects", "checks", "heartbeats", "split", "mirror", "snippets", "config", "freeze", "pause_schedule", "paused", "held", "hostname", "traces", "egress", "vitals", "report", "preview_host", "log_retention_days", "keep_days", "approvals", "badge", "closed_by", "data", "scheduled", "attack_mode", "challenge_until", "preflight", "deploy_tags", "hsts", "csp_reports"])?;
         // The new settings are checked before anything is written: a 400 changes nothing.
         let hostname = match o.get("hostname") {
             None | Some(Value::Null) => None,
@@ -2727,7 +2881,7 @@ impl Apps {
         if let Some(h) = hostname.clone() {
             let (sid, e) = (service.to_string(), env.to_string());
             if self.db(move |s| s.environment_by_slug(&h)).await?.is_some_and(|r| r.service != sid || r.name != e) {
-                return Err(Error::Conflict(format!("{} is taken", hostname.as_deref().unwrap_or(""))));
+                return Err(Error::Refused(Code::NameTaken, format!("{} is taken", hostname.as_deref().unwrap_or(""))));
             }
         }
         self.ensure_environment(&svc, env, branch.as_ref().map(|b| b.as_deref()), ephemeral, &pname).await?;
@@ -2891,10 +3045,20 @@ impl Apps {
                     Ok(before.into_iter().map(|c| c.name).filter(|n| !kept.contains(n)).collect::<Vec<_>>())
                 })
                 .await?;
-            // A removed check's state goes with it.
+            // A removed check's state goes with it: down or slow as it went, its alert resolves.
             let prefix = format!("{}/", crate::env_key(service, env));
-            self.check_states.lock().retain(|k, _| !k.strip_prefix(&prefix).is_some_and(|n| !names.iter().any(|x| x == n)));
-            let removed = gone.into_iter().flat_map(|n| [("check.down", "check", n.clone()), ("check.slow", "check", n)]).collect();
+            let removed = {
+                let mut runs = self.check_states.lock();
+                let removed = gone
+                    .into_iter()
+                    .flat_map(|n| {
+                        let (down, slow) = runs.get(&format!("{prefix}{n}")).map_or((false, false), |r| (r.down_since.is_some(), r.slow));
+                        [("check.down", "check", n.clone(), down), ("check.slow", "check", n, slow)]
+                    })
+                    .collect();
+                runs.retain(|k, _| !k.strip_prefix(&prefix).is_some_and(|n| !names.iter().any(|x| x == n)));
+                removed
+            };
             self.resolve_removed(service, env, removed).await;
             self.changed(service);
         }
@@ -3034,11 +3198,13 @@ impl Apps {
                     for name in &fresh {
                         crate::heartbeats::forget(s, &sid, &e, name)?;
                     }
-                    let gone: Vec<String> = before.into_iter().map(|b| b.name).filter(|n| !beats.iter().any(|b| &b.name == n)).collect();
+                    // A removed one's missed mark goes with it: missed as it went, its alert resolves.
+                    let gone = before.into_iter().map(|b| b.name).filter(|n| !beats.iter().any(|b| &b.name == n));
+                    let gone = gone.map(|n| crate::heartbeats::take_missed(s, &sid, &e, &n).map(|missed| (n, missed))).collect::<Result<Vec<(String, bool)>>>()?;
                     Ok((s.environment(&sid, &e)?.slug, gone))
                 })
                 .await?;
-            self.resolve_removed(service, env, gone.into_iter().map(|n| ("heartbeat.missed", "heartbeat", n)).collect()).await;
+            self.resolve_removed(service, env, gone.into_iter().map(|(n, missed)| ("heartbeat.missed", "heartbeat", n, missed)).collect()).await;
             // Where each new heartbeat pings: shown this once (only its token's hash is kept).
             new_urls = tokens.into_iter().map(|(name, token)| (name, format!("{}{}{token}", self.url(&slug), crate::heartbeats::PATH))).collect();
             self.changed(service);
@@ -3276,7 +3442,7 @@ impl Apps {
         self.environment(service, env).await?;
         self.load_live(service, env).await?;
         let live = self.live(service, env);
-        live.acquire().await.map_err(|e| Error::Conflict(e.to_string()))?;
+        live.acquire().await.map_err(|e| Error::wake(&e, e.to_string()))?;
         self.environment(service, env).await
     }
 
@@ -4126,7 +4292,7 @@ impl Apps {
             let (sid, r, was, n, o) = (service.to_string(), r#ref.to_string(), old.kept.clone(), new.clone(), opts_text.clone());
             if !self.db(move |s| s.swap_link_minted(&sid, kind, &r, &was, &n, &o)).await? {
                 let _ = self.deps.resources.unlink(kind, r#ref, &new.kept).await;
-                return Err(Error::Conflict("the link changed meanwhile: try again".into()));
+                return Err(Error::Refused(Code::Stale, "the link changed meanwhile: try again".into()));
             }
             self.revoke_link(service, kind, r#ref, &old.kept).await;
         }
@@ -4420,7 +4586,7 @@ impl Apps {
         let tls = if self.deps.tls.issues() { TlsStatus::Pending } else { TlsStatus::None };
         let (sid, e, hh, t) = (service.to_string(), env.to_string(), h.clone(), token.clone());
         let Some((from_svc, from_env)) = self.db(move |s| s.take_domain(&hh, &sid, &e, &t, tls)).await? else {
-            return Err(Error::Conflict(format!("{h} moved meanwhile: ask again")));
+            return Err(Error::Refused(Code::Stale, format!("{h} moved meanwhile: ask again")));
         };
         self.hosts_changed();
         tracing::info!(host = %h, from_service = %from_svc, from_env = %from_env, service, env, "apps: a domain was claimed by proving it");
@@ -4557,9 +4723,7 @@ impl Apps {
     /// next deploy (`null`: the service's own). A field left out stays as it is.
     pub async fn patch_domain(self: &Arc<Self>, service: &str, env: &str, host: &str, body: Value) -> Result<Domain> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "redirect_to" | "port")) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        only_fields(&o, &["redirect_to", "port"])?;
         let h = host.to_ascii_lowercase();
         let all = self.domains(service, env).await?;
         if !all.iter().any(|d| d.kind == DomainKind::Custom && d.hostname == h) {
@@ -4895,7 +5059,7 @@ impl Apps {
         self.audit("domain.configured", service, env, actor, entry).await;
         let blocking = wrote.map_err(|e| Error::BadRequest(format!("{e:#}")))?;
         if !blocking.is_empty() {
-            return Err(Error::Conflict(format!("{} still points elsewhere ({}): send replace: true to swap those records for roll's CNAME", d.hostname, blocking.join(", "))));
+            return Err(Error::Refused(Code::DnsConflict, format!("{} still points elsewhere ({}): send replace: true to swap those records for roll's CNAME", d.hostname, blocking.join(", "))));
         }
         self.verify_domain(service, env, &h).await
     }
@@ -4963,6 +5127,25 @@ impl Apps {
         let _ = self.mail.set(mail);
     }
 
+    /// roll code's chat ops, for `chat` targets (rolld). Set once.
+    pub fn set_chat(&self, chat: Arc<dyn integrations::ChatOps>) {
+        let _ = self.chat.set(chat);
+    }
+
+    pub(crate) fn chat_ops(&self) -> Option<Arc<dyn integrations::ChatOps>> {
+        self.chat.get().cloned()
+    }
+
+    /// The API behind the host's gate (rolld's, with every product's routes): a press in chat is
+    /// a request through it as the person who pressed, so the gate decides it. Set once.
+    pub fn set_gated(&self, api: axum::Router) {
+        let _ = self.gated.set(api);
+    }
+
+    pub(crate) fn gated(&self) -> Option<axum::Router> {
+        self.gated.get().cloned()
+    }
+
     /// The mailbox, when mail goes out.
     pub(crate) fn mailbox(&self) -> Option<Arc<dyn integrations::Mailbox>> {
         self.mail.get().filter(|m| m.on()).cloned()
@@ -5002,7 +5185,7 @@ impl Apps {
         }
         // Waiting for its approvals: nothing of it runs (with the environment's values) before.
         if row.approvals > 0 && d.status == DeployStatus::Ready {
-            return Err(Error::Conflict(format!("{dep} waits for {} approval(s): it runs once approved", row.approvals)));
+            return Err(Error::Refused(Code::NeedsApproval, format!("{dep} waits for {} approval(s): it runs once approved", row.approvals)));
         }
         // A view with values of its own is kept while its URL is visited (once an hour is enough).
         let touch = { let mut seen = self.viewed_touched.lock(); let stale = seen.get(dep).is_none_or(|at| at.elapsed() > Duration::from_secs(3600)); if stale { if seen.len() > 4096 { seen.retain(|_, at| at.elapsed() < Duration::from_secs(3600)); } seen.insert(dep.to_string(), std::time::Instant::now()); } stale };

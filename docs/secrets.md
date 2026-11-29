@@ -331,8 +331,10 @@ id-token: write`. A job using it: [GitHub Actions](secrets/platforms.md#github-a
 - A value whose name steers the runner's own programs (`roll run`'s list: `PATH`, `NODE_OPTIONS`,
   `LD_PRELOAD`, `BASH_ENV`, `GIT_*`, `*_OPTS`…) isn't written to `GITHUB_ENV`, where it would reach
   every later step: it's named (`not set for later steps …: NODE_OPTIONS`), still masked, and left
-  out of `keys`. `allow: NODE_OPTIONS` (comma- or space-separated, any case) exports one anyway.
-  GitHub's runner refuses `NODE_OPTIONS` from `GITHUB_ENV` itself since 2.309.0
+  out of `keys`. So is one that's the runner's own (`ACTIONS_*`: the job's OIDC request; `INPUT_*`:
+  later actions' inputs; `RUNNER_*`), in the Action only (`action_prefixes`: a folder's
+  `RUNNER_`-named value is normal under `roll run`). `allow: NODE_OPTIONS` (comma- or
+  space-separated, any case) exports one anyway. GitHub's runner refuses `NODE_OPTIONS` from `GITHUB_ENV` itself since 2.309.0
   ([changelog](https://github.blog/changelog/2023-10-05-github-actions-node_options-is-now-restricted-from-github_env/)).
   The step's outputs (`export: false`) steer nothing and get every value.
 - No dependencies: Node's own `fetch`, nothing to bundle or audit.
@@ -1339,12 +1341,15 @@ whoever reads the whole project; under a policy that keeps `leaks.rotate` manage
 `credential_expires_at`, listed by its name with `environment` empty, never with the credential),
 `certificate_expiring` (a certificate a project CA signed for a CSR that ends
 within two weeks: links' certificates are replaced by roll, a CSR's only by whoever asked; `key` is
-its names, `path` its CA), `operator_made` (a sync or a workload identity made as the
+its names, `path` its CA), `operator_made` (a sync, a workload identity, a folder shared with
+another project (`key` the project), an open secret request or share link, or a gateway, made as the
 operator account: "made by the operator account: re-save to bind it to a person". Before makers
 were people, an admin's session made them as `operator`, which would act forever after the admin
 was demoted or disabled; nothing is migrated, since nothing tells those from what the deployment's
-own token made. Making the sync again, or the identity (or setting its pinned keys again), from a
-person's session binds it to them. `key` is its id, an identity's environment and folder empty),
+own token made. Making the sync again, or the identity (or setting its pinned keys again), sharing
+the folder again, asking or sharing again, or adding the gateway again, from a person's session
+binds it to them. `key` is its id, an identity's, share's or gateway's environment and folder
+empty),
 `stored_cloud_key` (a recommendation: a sync that signs in to AWS, Google or Azure with a key
 stored in roll where it could sign in without one; `key` is the sync's id, the detail says what to
 use instead; see "Syncing without a cloud key"),
@@ -1870,9 +1875,11 @@ instead of at the first rotation:
   [`DeleteUserPoolClientSecret`](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_DeleteUserPoolClientSecret.html)),
   and they take turns as an IAM user's access keys do ("AWS"): each rotation lists the client's
   secrets, adds one Cognito generates, and deletes the one it replaces after `grace_minutes` (at
-  once after a leak, with `leaks.rotate`; with both slots full, a leak's rotation, or any with
-  `grace_minutes` 0, deletes roll's current secret first to make room, so the client's original
-  stays and the rotation isn't blocked). The registration stores no credential (one sent is a
+  once after a leak, with `leaks.rotate`; with both slots full, a leak's rotation deletes roll's
+  current, compromised secret first to make room, so the client's original stays and the rotation
+  isn't blocked). Only a leak's: a link configured with `grace_minutes` 0 adds first and deletes
+  the secret it replaces once the new one is stored, so with both slots full it's the 409 below (or
+  `retire_original`) as for any grace, never a deleted secret with no replacement. The registration stores no credential (one sent is a
   400): roll acts as `aws_role`, one of the project's AWS roles (`…/aws-roles`, either trust), and
   only while whoever registered the role may still manage the project, as for the rotator itself.
   Each call takes a session of its own named `roll-cognito-<rotator id>` (a trust policy's
@@ -3308,8 +3315,11 @@ the names with dns-01, renews them, and keys link to the result.
     is the key's secret in base64, as `tsig-keygen` prints it, sealed as Cloudflare's token is. The
     list shows `rfc2136`, never the secret. The server is the tenant's choice, so rolld resolves it
     through its guarded resolver once per check or order and dials that address, public addresses
-    only (`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE` for local development); every exchange is one TCP
-    connection within 10 seconds, and an answer over 16 KiB is refused. Since the server sets how
+    only (`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE` for local development); each exchange takes at most
+    10 seconds, one after another on one TCP connection to a server (opened again if the server
+    closed it while idle), so a check or an order over many names costs one handshake, not one a
+    name, and an answer over 16 KiB is refused. A name and its wildcard share one `_acme-challenge`
+    record, probed and read once. Since the server sets how
     long each exchange takes, all of a check's exchanges share one budget of 60 seconds, and all of
     an order's DNS work (its adds, the waits, its removes) one of 3 minutes, a third of each kept
     for removing values. Past it every step fails at once: a check is a 400, and an order fails as
@@ -3645,8 +3655,8 @@ roll secrets scan    --store [KEY=]FILE:LINE                   # move one such c
 roll secrets scan    --pre-receive [--budget 4s] [--fail-open] [--breakglass-unrecorded]  # a git server's hook: refuse a push that adds a value (a scan-only token is enough)
 roll secrets breakglass [off | LOGIN[@token:ID]… | token:ID… | *]  # who may push past the hook with `git push -o breakglass` (default: no one; a login is bound to the hook's token)
 roll secrets render  config.tpl [--out config.yml [--watch --exec CMD]]   # ${KEY} filled in
-roll secrets export  [--format dotenv|json|shell|yaml|docker|kubernetes] [--name N --namespace NS]
-roll secrets mount   .env [--format dotenv|json]               # a named pipe each read of which gets the current values ("A local .env")
+roll secrets export  [--format dotenv|json|shell|yaml|docker|kubernetes] [--name N --namespace NS] [--allow NAME]…
+roll secrets mount   .env [--format dotenv|json] [--allow NAME] # a named pipe each read of which gets the current values ("A local .env")
 roll secrets envs    ls | add NAME [--base ENV --ephemeral] | rename OLD NEW | rm NAME [--yes] | recover NAME | order A B C
 roll secrets history [KEY]   roll secrets rollback --to SEQ | --at TIME
 roll secrets diff    --from development --to staging | --file .env   # two environments, or a local copy
@@ -3745,7 +3755,8 @@ roll completions bash|zsh|fish|powershell
   machine holds. So a value from roll (the environment's, or an env file's `roll://` reference)
   whose name is a loader's, a shell's, a runtime's or a tool's (`PATH`, `HOME`, `LD_*`, `DYLD_*`,
   `NODE_*`, `npm_config_*`, `GIT_*`, `PYTHON*`, `JAVA_*`, `SSH_*`, `*_OPTS`, `*_OPTIONS`,
-  `*_PROXY`, `CC`, `MAKEFLAGS`…, in any case; a few inert ones such as `NODE_ENV` and `RUST_LOG`
+  `*_PROXY`, `CC`, `MAKEFLAGS`, and names whose value is itself a command: `CMAKE_*`, `CCACHE_*`,
+  `GOCACHEPROG`, `VIMINIT`, `MANOPT`, `RSYNC_RSH`, `DBUS_*_BUS_ADDRESS`…, in any case; a few inert ones such as `NODE_ENV` and `RUST_LOG`
   are set) is left out and named on stderr (`not set here (they'd steer this machine's programs;
   --allow NAME sets one anyway): NODE_OPTIONS`), never its value. `--allow NAME` (repeatable, any
   case) sets one for that run. The shell's own variables and an env file's plain values are this
@@ -3753,6 +3764,35 @@ roll completions bash|zsh|fish|powershell
   and the GitHub Action; GitHub's runner refuses `NODE_OPTIONS` from `GITHUB_ENV` for the same
   reason. `roll secrets render --exec` puts no value in its command's environment (they go to the
   file), and `roll secrets agent` starts no command.
+- `roll secrets export --format shell` and `--format dotenv` (the default) leave out the same
+  names, named on stderr, with the same `--allow NAME`: both are loaded as this machine's
+  environment (`eval` in a direnv `.envrc`, direnv's `dotenv`, `set -a; . ./.env`, Node's
+  `--env-file`, which applies `NODE_OPTIONS` from the file), where one `PROMPT_COMMAND` or `PATH`
+  reaches every program the person runs in that shell. The CLI reads the values as JSON and writes
+  those two formats itself, quoted as rolld quotes them. The other formats keep every value:
+  `docker` is a container's environment (the image's programs, not this machine's), and `json`,
+  `yaml` and `kubernetes` are files a program parses, which start nothing. The values route's own
+  `format=shell` and `format=dotenv` still answer every value (a caller other than `roll` picks
+  what to set).
+- Quoting. Every `.env` roll writes (`format=dotenv`, the dashboard's `.env` download, `export`,
+  `edit` and `mount`) quotes a value with one function, `roll_secrets_ref::dotenv_value`, so a
+  shell sourcing the file (`set -a; . ./.env`) gets the value back and runs nothing in it:
+  - a plain value (letters, digits and `-_./:@+,=%`) as it is;
+  - otherwise in single quotes, line breaks included, unless it holds a `'`, a carriage return or
+    `\\`, or ends with `\`;
+  - otherwise in double quotes, with `\`, `"`, `$` and `` ` `` escaped by a backslash (a POSIX
+    shell's rules inside double quotes), line breaks as they are and a carriage return as `\r`.
+
+  `format=shell` is `export KEY='…'` with `'` written `'\''`. Single quotes are literal in sh,
+  Node's `--env-file`, dotenv (npm), python-dotenv, direnv's `dotenv` and Compose's `env_file`, so
+  those readers load the same values, with one exception: python-dotenv expands `${NAME}` in every
+  quoting (`interpolate=False` turns that off). The double-quoted form is read exactly by sh,
+  direnv, python-dotenv and roll's own import; Node and dotenv (npm) keep the backslashes, and
+  Compose keeps the one before `` ` ``. A carriage return is read as `\r` by sh and Node. direnv
+  refuses a value ending with `\`. `docker` (`--env-file`) has no quoting at all: lines are taken
+  as written, and a value with a line break is refused. `roll secrets import` and the dashboard's
+  paste read both quotes, over several lines. The cases are
+  `crates/roll-secrets/src/dotenv-cases.json`, read by the server's and the dashboard's tests.
 - `roll run --watch [--interval 5]` keeps the command as a child and restarts it (SIGTERM, then
   SIGKILL after 10 s) when the environment changes. It polls `…/digest`, a hash of the folder's
   effective keys, versions, fingerprints and links, and of what their references reach (in this
@@ -3823,6 +3863,10 @@ npx prisma migrate dev                            # in another: reads .env as us
   so each reader has a pipe of its own: one that reads slowly still gets exactly one copy, never the
   next read's appended to it. Nothing is written anywhere else: no temporary file, no value in a log, an error or
   a command line.
+- **Names that steer this machine's programs** (`NODE_OPTIONS`, `LD_PRELOAD`, `PATH`… the list
+  `roll run` uses) are left out of the dotenv format and named once on stderr: direnv's `dotenv`
+  and Node's `--env-file` load this file into an environment. `--allow NAME` serves one anyway.
+  `--format json` is served whole, since a program parses it.
 - **Several readers.** The mount always has a writer waiting on the pipe at the path, so a reader's
   open never waits, and each reader is served on its own. Readers that open while others are being
   served (two apps `turbo dev` or `concurrently` starts in one directory, Next.js's workers) each
@@ -3936,7 +3980,10 @@ exist) never falls back, and neither does a file older than `--fallback-max-age`
 
   `direnv allow` once. Every process the shell starts then sees the values, and they change only
   on `direnv reload`: for a server, `roll run [--watch]` keeps them to the one command and follows
-  changes. Each load is one audited read.
+  changes. Each load is one audited read. A value whose name steers the shell or its programs
+  (`PATH`, `PROMPT_COMMAND`, `LD_PRELOAD`, `NODE_OPTIONS`…, `roll run`'s list) isn't exported:
+  direnv shows the `not set here (…)` line naming it, never its value, and
+  `roll secrets export --format shell --allow PATH` exports one anyway.
 
 ### Runtime resolve for services (roll apps)
 
@@ -5455,8 +5502,10 @@ open it.
 - **It opens at its maker's rights now.** Opening checks that whoever made it may still `reveal`
   in the project, and where it came from (`registration_reaches`: a person's token stands for its
   person). One whose maker was removed, demoted or disabled ends unopened (404, a `share.revoke`
-  audit row). A member removed or an account disabled ends their shares at once too
-  (docs/accounts.md, "Offboarding").
+  audit row). An admin account's session is recorded as the person (their `usr_…`, not
+  `operator`); open shares an admin's session made before this are `operator`, which always
+  passes, and health flags them (`operator_made`). A member removed or an account disabled ends
+  their shares at once too (docs/accounts.md, "Offboarding").
 - **Where it came from.** A share of a stored key (the CLI's `share KEY`, a key's "Share once" in
   the dashboard) says so: `from: {environment, path, key}`, checked against the caller's `reveal`
   there. The server can't see that the ciphertext holds that value; it records the claim so an
@@ -5474,7 +5523,11 @@ request` alone lists them, `roll secrets request --cancel ID` cancels one.
 
 - **Asking is a `write`** on the folder (`POST …/environments/{env}/value-requests?path=`): the
   answer is written as whoever asked, as they can write when it arrives (a person who can't sign
-  in any more, or a revoked token, and the link is a 410). 1–20 key names, a note (shown on the
+  in any more, or a revoked token, and the link is a 410). An admin account's session is recorded
+  as the person (`created_by` their `usr_…`, not `operator`), so a demoted admin's link writes
+  only where their roles now let them, and a disabled one's is a 410. Requests an admin's
+  session made before this are recorded as `operator` and answer with the operator's rights until
+  they end: health flags the open ones (`operator_made`). 1–20 key names, a note (shown on the
   page), an expiry from 5 minutes to 30 days (7 days by default), and how many times it may be
   answered (1 to 10, once by default). A project has at most 200 open at once.
 - **The link's token is the capability, not the id.** Asking makes an answer token (`rlq_` and 40
@@ -6220,8 +6273,31 @@ in the project then counts. Approvals count as their approvers are **when the re
 applied**, looked up again then: one who left the project, or no longer has `admin` where the gate
 is, doesn't. A token's approval counts while roll-access still has its grant and the grant allows
 `admin` there (a person's own token within their session now): a revoked token's, or a demoted
-person's token's, doesn't. A workload identity's login's counts while its maker reaches `admin`
-there. Only the operator's counts as recorded.
+person's token's, doesn't. A workload identity's login's counts while its own rule and its
+maker both reach `admin` there. An admin account's review is recorded as the person (`usr_…`),
+so it counts while they're still an admin (or their session has `admin` there); only the
+operator's own (`ROLL_ADMIN_TOKEN`, no session) is recorded as `operator` and counts as
+recorded. An approver list names an admin by their `usr_…` (or a role), not as `operator`.
+
+Approvals are counted **per person**, and kept from the request's author by person: a request
+and each review record the person behind their principal (`person`: a session's user, an admin
+account's, a person's own token's owner, a workload identity's maker, the person a value
+request's answer acts as), else the principal (a consumer, a sync); never a token standing in for
+a person. A person's session and their own tokens are one approver, so one admin can't meet
+`approvals: 2` alone, approve their own request with their own token, or approve twice (a second
+review replaces the first); two admin accounts are two approvers, and one can review the other's
+request. A token made without a person (the deployment's own token made it, or a token that one
+made) is its own approver: on a server without sign-in those tokens are how people are told
+apart, so counting them as one would make every approval a bypass there. Whoever holds
+`ROLL_ADMIN_TOKEN` could mint several to meet `approvals: N`, but they can apply with bypass
+anyway. The same goes for agents: a request a person's MCP connection or
+token proposes is theirs, so **another person approves it**; the one who connected the agent can't
+(an admin can apply it with bypass, audited). There's no self-approval setting. Requests and
+reviews from before this keep no `person`: a review is read as who its `by` is now (a person's
+token as its person), and stored so when the request is next reviewed, so one person's old token
+review and new session review count once; reviews an admin's session recorded as `operator` stay
+as they are and still count, and a request recorded as `operator` is kept from every admin
+account's review.
 
 A person's own token reaches only what its rules and their session's grant now both allow
 (`Within`): removing them from the project stops it there at once, and roll-access revokes their
@@ -6242,13 +6318,15 @@ and the operator always pass):
 - a key's host binding swaps placeholders while whoever bound it may still `admin` its folder, and
   a placeholder made for a person's consumer (`maker`) while they may still `reveal` there;
 - what an admin's session makes is the person's (`Caller::maker`, recorded through
-  `Secrets::maker_of`), though the audit log names it `operator`: it acts only while they're still
-  an admin or a member who may;
+  `Secrets::maker_of`, or `Caller::did` for a folder shared with another project, a one-time share,
+  a secret request and a gateway), though the audit log names it `operator`: it acts only while
+  they're still an admin or a member who may. Rows from before that are `operator`, which always
+  passes; health flags them (`operator_made`);
 - what a person **registers** through a token of theirs (a sink, a notify URL, a provider) is
   theirs (`Caller::made_by` stores `usr_…`): it outlives the token, at their rights now. A row from
   before that names the token stands for its person through roll-access (`Grants::owner`). What a
-  token **does** stays the token's: a folder it shared with another project, a one-time share and a
-  lease end with the token or its person, whichever comes first (`dead_exports` on every read,
+  token **does** stays the token's: a folder it shared with another project, a one-time share, a
+  secret request and a lease end with the token or its person, whichever comes first (`dead_exports` on every read,
   `member_changed`). Identities, gateways, backups and ACME bindings stay bound to the token that
   made them, as before members, so revoking a leaked token stops them;
 - a workload identity logs in only while its maker's session allows every action of its rule in
@@ -7611,7 +7689,7 @@ type Cell = { fp: string; version: number; updated_at: number; link: Link | null
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to" | "hidden"; from: number | null; to: number | null }[] };
 type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number }[]; approvals: number; approvals_needed: number; applied_seq: number | null };
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to"; from: number | null; to: number | null }[] };
-type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[] }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
+type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; person?: string /* the person behind by: a session and their own tokens are one approver */ }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
 type FolderPolicy = { path: string; approvals: number; approvers: string[]; created_at: number; created_by: string };
 type LinkTarget = { kind: string; ref: string; name: string; fields: { field: string; label: string; modes: Link["mode"][]; secret: boolean; suggest: string; credential?: string }[] };
 type Lease = { id: string; environment: string; path: string; key: string; kind: "dynamic" | "retired"; link: Link | null; consumer: string; issued_at: number; expires_at: number; revoked_at: number | null };

@@ -121,6 +121,34 @@ pub struct Operator;
 #[derive(Clone, Debug)]
 pub struct ActAs(pub Arc<str>);
 
+/// Something a person did where roll knows it was them without a session (a button they pressed
+/// in chat, their chat identity linked to their account by them): set only by roll's own code on a
+/// request it makes in process, never with an `Authorization` header or a cookie. The gate looks
+/// the person (`usr_…`) up as they are now and goes on exactly as their session would: what they
+/// may do signed in is what the request may do, and a person who can't sign in any more is
+/// refused. Their company's sign-in policy holds too ([`Sessions::acting_lacks`], and its
+/// allowed networks: such a request has no address, so a company that limits them takes none).
+#[derive(Clone, Debug)]
+pub struct ActAsPerson(pub Arc<str>);
+
+impl ActAsPerson {
+    /// How the person is named where a grant's id goes otherwise (a signed hop's acting slot,
+    /// `roll_cluster::Acting`, on the way to a resource's owner node): `person:usr_…`. No grant's
+    /// id starts so.
+    pub const HOP: &'static str = "person:";
+
+    /// The person as a signed hop's acting slot carries them.
+    pub fn hop(&self) -> String {
+        format!("{}{}", Self::HOP, self.0)
+    }
+
+    /// The person a signed hop's acting slot names; `None`: a grant's id (the gate acts for the
+    /// grant, [`ActAs`]), or nobody's.
+    pub fn from_hop(acting: &str) -> Option<ActAsPerson> {
+        acting.strip_prefix(Self::HOP).filter(|p| !p.is_empty()).map(|p| ActAsPerson(p.into()))
+    }
+}
+
 impl Operator {
     pub fn on(extensions: &axum::http::Extensions) -> bool {
         extensions.get::<Operator>().is_some()
@@ -437,6 +465,15 @@ pub trait Sessions: Send + Sync + 'static {
         let _ = (user, session);
         Box::pin(async { Ok(None) })
     }
+    /// What the company's sign-in policy holds against acting for `user` with no session of theirs
+    /// ([`ActAsPerson`]: a button they pressed in chat), where [`Sessions::missing`] has no session
+    /// to ask about: a required second factor they don't have, or a sign-in required to be
+    /// phishing-resistant (a passkey used in the session), which no such action is. Nothing by
+    /// default. Never cached.
+    fn acting_lacks<'a>(&'a self, user: &'a str) -> BoxFuture<'a, Result<Option<Missing>, String>> {
+        let _ = user;
+        Box::pin(async { Ok(None) })
+    }
     /// Whether `user`'s session may be used from `ip` (`None`: not known): a company's allowed
     /// networks (docs/accounts.md). True by default. Never cached.
     fn network_ok<'a>(&'a self, user: &'a str, ip: Option<std::net::IpAddr>) -> BoxFuture<'a, Result<bool, String>> {
@@ -678,29 +715,50 @@ pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) 
     // A request with an `Authorization` header is judged by it alone: the cookie is ignored.
     let authorization = req.headers().contains_key(header::AUTHORIZATION);
     let mut signed_in = None;
+    // A person roll acts for (in process only: [`ActAsPerson`]) is who the request is, whatever
+    // cookie it carries; without accounts there's nobody to look up, and it's refused.
+    let acting = req.extensions().get::<ActAsPerson>().map(|a| a.0.clone()).filter(|_| !authorization);
+    if acting.is_some() && gate.sessions.is_none() {
+        return error(StatusCode::FORBIDDEN, "roll has no accounts here to act for a person with", "no_accounts");
+    }
     if !authorization
         && let Some(sessions) = &gate.sessions
-        && let Some(token) = cookie(req.headers(), sessions.cookie())
     {
-        let session = match sessions.resolve(token).await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "sessions: lookup failed");
-                return error(StatusCode::SERVICE_UNAVAILABLE, "sessions are unavailable; try again", "unavailable");
-            }
+        let session = match &acting {
+            Some(user) => match sessions.person(user).await {
+                Ok(Some(p)) => Some(Session::Full(p)),
+                Ok(None) => return error(StatusCode::FORBIDDEN, "this person can't sign in to roll any more", "person_gone"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "sessions: lookup failed");
+                    return error(StatusCode::SERVICE_UNAVAILABLE, "sessions are unavailable; try again", "unavailable");
+                }
+            },
+            None => match cookie(req.headers(), sessions.cookie()) {
+                Some(token) => {
+                    let session = match sessions.resolve(token).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "sessions: lookup failed");
+                            return error(StatusCode::SERVICE_UNAVAILABLE, "sessions are unavailable; try again", "unavailable");
+                        }
+                    };
+                    // A WebSocket upgrade is a GET, so the CSRF check below lets it by, and a session
+                    // cookie rides along from any page on the API's own site (`SameSite=Lax`): a preview
+                    // or an app served under the same domain could open a shell or a tunnel as the person.
+                    // A browser always sends its Origin on one, and a session's opens only from the
+                    // dashboard's (or the API's own); a token's (the CLIs') is judged by its token alone.
+                    if session.is_some() && is_upgrade(req.headers()) && !gate.origin_ok(req.headers(), true) {
+                        return error(StatusCode::FORBIDDEN, "a WebSocket with a roll session opens only from roll's dashboard", "origin");
+                    }
+                    if session.is_some() && !safe(req.method()) && !gate.csrf_ok(req.headers(), token) {
+                        return error(StatusCode::FORBIDDEN, "this request needs the X-Roll-CSRF header from GET /v1/accounts/session", "csrf");
+                    }
+                    session
+                }
+                None => None,
+            },
         };
         if let Some(session) = session {
-            // A WebSocket upgrade is a GET, so the CSRF check below lets it by, and a session
-            // cookie rides along from any page on the API's own site (`SameSite=Lax`): a preview
-            // or an app served under the same domain could open a shell or a tunnel as the person.
-            // A browser always sends its Origin on one, and a session's opens only from the
-            // dashboard's (or the API's own); a token's (the CLIs') is judged by its token alone.
-            if is_upgrade(req.headers()) && !gate.origin_ok(req.headers(), true) {
-                return error(StatusCode::FORBIDDEN, "a WebSocket with a roll session opens only from roll's dashboard", "origin");
-            }
-            if !safe(req.method()) && !gate.csrf_ok(req.headers(), token) {
-                return error(StatusCode::FORBIDDEN, "this request needs the X-Roll-CSRF header from GET /v1/accounts/session", "csrf");
-            }
             // A company's allowed networks (docs/accounts.md, "Allowed networks"): a session is
             // used only from them, whatever it reaches.
             let user = match &session {
@@ -720,7 +778,20 @@ pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) 
                 Session::Full(s) => {
                     // A company that requires a second factor, or a passkey sign-in: until this
                     // person has one, their session reaches only their account (where they get it).
-                    if !req.uri().path().starts_with("/v1/accounts") {
+                    // Acted for without a session ([`ActAsPerson`]), there's no sign-in to hold
+                    // the policy against: what it requires of the person themselves must be met,
+                    // and a sign-in it requires to be phishing-resistant isn't what this is.
+                    if let Some(user) = &acting {
+                        match sessions.acting_lacks(user).await {
+                            Ok(None) => {}
+                            Ok(Some(Missing::SecondFactor)) => return error(StatusCode::FORBIDDEN, "your company requires a second factor: set up an authenticator app or a passkey on your account page first", "second_factor_required"),
+                            Ok(Some(Missing::Passkey)) => return error(StatusCode::FORBIDDEN, "your company requires signing in with a passkey, which this isn't: do it signed in to roll", "passkey_required"),
+                            Err(e) => {
+                                tracing::warn!(error = %e, "sessions: second factor check failed");
+                                return error(StatusCode::SERVICE_UNAVAILABLE, "sessions are unavailable; try again", "unavailable");
+                            }
+                        }
+                    } else if !req.uri().path().starts_with("/v1/accounts") {
                         match sessions.missing(&s.user, &s.session).await {
                             Ok(None) => {}
                             Ok(Some(Missing::SecondFactor)) => return error(StatusCode::FORBIDDEN, "your company requires a second factor: set up an authenticator app or a passkey on your account page first", "second_factor_required"),
@@ -933,6 +1004,18 @@ pub fn cors(origins: &Origins) -> CorsLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A signed hop's acting slot names a grant or a person roll acts for (`person:usr_…`: a
+    /// press in chat sent on to a service's owner): the owner's gate takes each as what it is.
+    #[test]
+    fn a_hop_names_a_person_apart_from_a_grant() {
+        let ada = ActAsPerson("usr_ada".into());
+        assert_eq!(ada.hop(), "person:usr_ada");
+        assert_eq!(ActAsPerson::from_hop(&ada.hop()).map(|p| p.0.to_string()).as_deref(), Some("usr_ada"));
+        // A grant's id is the grant's; nobody is nobody (looked up as a grant, it isn't one).
+        assert!(ActAsPerson::from_hop("tok_0123456789abcdef").is_none());
+        assert!(ActAsPerson::from_hop("person:").is_none());
+    }
 
     /// An open gate answers only loopback names (a rebound name is refused) and takes writes only from
     /// local pages; the loopback default can't be met by a look-alike origin, and the token never prints.

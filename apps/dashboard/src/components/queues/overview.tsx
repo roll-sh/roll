@@ -89,7 +89,7 @@ export function QueuesOverview() {
               <LiveChart points={points} series={RATE_SERIES} height={196} />
             </Panel>
             <Panel title="Topology" className="lg:col-span-2">
-              <dl className="grid flex-1 grid-cols-2 gap-px bg-line">
+              <div className="grid flex-1 grid-cols-2 gap-px bg-line">
                 {[
                   ["Vhosts", o.totals.vhosts, "/dashboard/queues/vhosts"],
                   ["Queues", o.totals.queues, "/dashboard/queues/queues"],
@@ -99,14 +99,14 @@ export function QueuesOverview() {
                   ["Channels", o.totals.channels, "/dashboard/queues/connections"],
                 ].map(([label, n, href]) => (
                   <Link key={label as string} href={href as string} className="group bg-panel px-5 py-4 transition hover:bg-panel-2">
-                    <dt className="flex items-center justify-between text-[12px] text-subtle">
+                    <span className="flex items-center justify-between text-[12px] text-subtle">
                       {label}
                       <ArrowRight {...ICON} className="size-3 opacity-0 transition group-hover:opacity-100" />
-                    </dt>
-                    <dd className="mt-1 font-mono text-xl font-semibold tracking-[-0.03em] tabular-nums">{count(n as number)}</dd>
+                    </span>
+                    <span className="mt-1 block font-mono text-xl font-semibold tracking-[-0.03em] tabular-nums">{count(n as number)}</span>
                   </Link>
                 ))}
-              </dl>
+              </div>
             </Panel>
           </div>
 

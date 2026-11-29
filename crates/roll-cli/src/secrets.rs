@@ -566,6 +566,7 @@ pub enum Secrets {
         unfreeze: bool,
     },
     /// Print the resolved values: dotenv, json, shell, yaml, docker (`--env-file`) or kubernetes (a Secret manifest).
+    /// shell and dotenv leave out a name that steers this machine's programs, as `roll run` does.
     Export {
         #[arg(long, default_value = "dotenv")]
         format: String,
@@ -581,6 +582,10 @@ pub enum Secrets {
         /// ...or at this time (RFC 3339, unix seconds, or how long ago: 2h).
         #[arg(long, value_name = "TIME")]
         at: Option<String>,
+        /// shell and dotenv: print this value although its name steers this machine's programs
+        /// (`PATH`, `NODE_OPTIONS`…, as `roll run --allow`); repeat it.
+        #[arg(long = "allow", value_name = "NAME", num_args = 1)]
+        allow: Vec<String>,
     },
     /// Environments: list, add, rename, delete, order, protect.
     #[command(subcommand, alias = "env")]
@@ -3277,9 +3282,19 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             eprintln!("Not counted: {}.", s(&v["uncounted"]));
         }
-        Secrets::Export { format, name, namespace, change, at } => {
+        Secrets::Export { format, name, namespace, change, at, allow } => {
             let at = at.as_deref().map(when).transpose()?;
-            let mut url = format!("{}{env}/values?{}&format={}", c.api.base, c.q(), enc(&format));
+            // shell and dotenv are loaded as this machine's environment (`eval` in a direnv
+            // `.envrc`, direnv's `dotenv`, `set -a; .`, Node's `--env-file`), so they leave out
+            // what steers its programs, as `roll run` does: rendered here from the JSON. docker is
+            // a container's environment, and json, yaml and kubernetes start nothing.
+            let sourced = match format.as_str() {
+                "shell" | "sh" => Some(true),
+                "dotenv" | "env" => Some(false),
+                _ => None,
+            };
+            let asked = if sourced.is_some() { "json" } else { format.as_str() };
+            let mut url = format!("{}{env}/values?{}&format={}", c.api.base, c.q(), enc(asked));
             for (k, v) in [("name", name), ("namespace", namespace), ("seq", change.map(|c| c.to_string())), ("at", at.map(|t| t.to_string()))] {
                 if let Some(v) = v {
                     url.push_str(&format!("&{k}={}", enc(&v)));
@@ -3291,12 +3306,29 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             let res = req.send().await?;
             let status = res.status();
-            let text = res.text().await?;
+            let text = zeroize::Zeroizing::new(res.text().await?);
             if !status.is_success() {
                 let e: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
                 bail!("{}", e["error"].as_str().unwrap_or(status.as_str()));
             }
-            print!("{text}");
+            let Some(shell) = sourced else {
+                print!("{}", text.as_str());
+                return Ok(());
+            };
+            let values: std::collections::BTreeMap<String, String> = serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("rolld's values aren't a JSON object of strings"))?;
+            let mut vars: Vec<_> = values.into_iter().map(|(k, v)| (k, zeroize::Zeroizing::new(v))).collect();
+            crate::sys::without_steering(&mut vars, |(k, _)| Some(k.as_str()), &allow);
+            let mut out = zeroize::Zeroizing::new(String::with_capacity(text.len() * 2));
+            for (k, v) in &vars {
+                // As rolld writes them (roll-secrets' dotenv.rs, docs/secrets.md "Quoting").
+                let quoted = zeroize::Zeroizing::new(if shell { roll_secrets_ref::shell_value(v) } else { roll_secrets_ref::dotenv_value(v) });
+                out.push_str(if shell { "export " } else { "" });
+                out.push_str(k);
+                out.push('=');
+                out.push_str(&quoted);
+                out.push('\n');
+            }
+            print!("{}", out.as_str());
         }
         Secrets::Envs(e) => envs(&c, e, json_out).await?,
         Secrets::History { key } => {
@@ -5790,7 +5822,9 @@ fn read_hidden(prompt: &str) -> anyhow::Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
-fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
+/// `text` into a new file at `path` that only this user can open: 0600, or on Windows an access
+/// list of the user and the Administrators set before its first byte. Never an existing file.
+pub(crate) fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
     use std::io::Write;
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
@@ -5855,7 +5889,7 @@ async fn post_login(api: &Api, proof: Value) -> anyhow::Result<(String, i64)> {
     if !status.is_success() {
         // Kept as a status: a failing server (5xx) is no answer to `--fallback`, a refusal isn't.
         let message = format!("logging in with the workload identity: {}", v["error"].as_str().map(String::from).unwrap_or_else(|| status.to_string()));
-        return Err(anyhow::Error::new(crate::ApiStatus { status, message }));
+        return Err(anyhow::Error::new(crate::ApiStatus { status, message, code: None }));
     }
     let token = v["token"].as_str().map(str::to_string).context("the login answered no token")?;
     // Without it every request would log in again: an answer that isn't roll's.
@@ -6084,33 +6118,12 @@ async fn edit_text(c: &Client<'_>, env: &str) -> anyhow::Result<(i64, String)> {
             text.push_str(&format!("# {}\n", cm.replace('\n', " ")));
         }
         let v = values["values"][key].as_str().unwrap_or_default();
-        text.push_str(&format!("{key}={}\n", dotenv_quote(v)));
+        text.push_str(&format!("{key}={}\n", roll_secrets_ref::dotenv_value(v)));
     }
     if !linked.is_empty() {
         text.push_str(&format!("# Linked, not editable here: {}\n", linked.join(", ")));
     }
     Ok((seq, text))
-}
-
-/// A value as a dotenv line's right-hand side: as is when plain, else double-quoted.
-fn dotenv_quote(v: &str) -> String {
-    let plain = !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@+,=%".contains(c));
-    if plain {
-        return v.to_string();
-    }
-    let mut out = String::from("\"");
-    for ch in v.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '$' => out.push_str("\\$"),
-            o => out.push(o),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// A value encrypted for a share: (base64url(nonce ‖ ciphertext), base64url(key)). AES-256-GCM

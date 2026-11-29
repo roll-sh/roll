@@ -568,7 +568,7 @@ GET   /v1/code/owners/{owner}/usage?month=YYYY-MM → {owner, month,
 ```
 WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with changes */, title, body, labels: string[],
             priority /* 0 = P0 … 3 */, state: "open" | "claimed" | "review" | "done" | "closed",
-            source: "native" | "github#123", github_url: string | null,
+            source: "native" | "github#123" | "linear#<Linear's issue id>" /* a preview note's issue roll made there */, github_url: string | null,
             outside: bool /* a GitHub issue whose author can't push (anyone could open it); MCP's lockdown withholds its text */,
             claimed_by: string | null, lease_until: number | null, changes: string[], created_at, updated_at}
 
@@ -1091,7 +1091,8 @@ POST   /v1/code/agents/{owner}/automations/{id}/webhook  (no token: the signatur
        Either `X-Roll-Signature-256: sha256=<hex HMAC-SHA256(secret, "{timestamp}.{body}")>` with
        `X-Roll-Timestamp: <unix seconds>` within 5 minutes (roll's own webhook signature), idempotent by
        `X-Roll-Delivery` (else the signature); or GitHub's `X-Hub-Signature-256` over the body with
-       `X-GitHub-Delivery` as the key. The body (JSON, else text; at most 256 KiB) is `event.data.body`,
+       `X-GitHub-Delivery` as the key; or Jira Cloud's `X-Hub-Signature: sha256=<hex>` over the body with
+       `X-Atlassian-Webhook-Identifier` as the key (docs/code/automations.md, "Jira"). The body (JSON, else text; at most 256 KiB) is `event.data.body`,
        the headers `event.data.headers` (signatures left out). 401 a bad or old signature, 404 no such
        automation or not a webhook trigger, 409 disabled, 413 too big.
 ```
@@ -1249,6 +1250,25 @@ POST /v1/code/chat/slack/commands               /roll: 200 {response_type: "ephe
 POST /v1/code/chat/slack/interactions           buttons, selects, modals: 200 (empty)
 POST /v1/code/chat/discord/interactions         200 with the interaction's answer: {type: 1} a ping, 4 an ephemeral
                                                 line, 6 a deferred update, 9 a modal
+```
+
+A person's chat identities (docs/code/chatops.md, "Other products' cards"): a chat user of an
+install linked to their roll account, so a button they press on another product's card acts as
+them. Their session only: 403 for a token (a person's own included) and for nobody.
+
+```
+GET    /v1/code/chat/link-codes/{code}   → {platform, team, user, user_name, linked}: what the link roll gave a member
+                                           in chat would tie to the account (shown before they confirm); `linked`:
+                                           another chat user there the account has already (null: none); 404 once
+                                           used, or after 15 minutes
+POST   /v1/code/chat/links {code}        → 201 ChatLink {id, platform, team, user, linked_at}: that chat user is the
+                                           signed-in person from now on (whoever it was before isn't); the code works
+                                           once. A standing credential, so as a token's: 403 {code: "reauth_required"}
+                                           unless the session proved who it is in the last two hours (the code still
+                                           works after); 409 while the account has another chat user in that install
+                                           (unlink it first); the account is mailed, and the link audited
+GET    /v1/code/chat/links               → ChatLink[]: the person's own
+DELETE /v1/code/chat/links/{id}          → 204: presses from that chat user do nothing again; 404 for another's
 ```
 
 ## MCP

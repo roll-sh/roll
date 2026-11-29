@@ -96,6 +96,21 @@ pub(crate) struct Standing {
     pub(crate) roles: std::collections::HashMap<String, roll_auth::roles::Role>,
     /// `(reviewer, gate path)` pairs that count now; `None`: every review as recorded.
     pub(crate) counts: Option<std::collections::HashSet<(String, Option<String>)>>,
+    /// Who a principal recorded before `person` was (an old review's `by`, an old request's
+    /// author) counts as: `Secrets::approver`, looked up where a request is reviewed or applied.
+    pub(crate) people: std::collections::HashMap<String, String>,
+}
+
+impl Standing {
+    /// Who a review or a request counts as, for one approval per person and none of the
+    /// author's: its `person`, else who its `by` is now (a request from before `person`).
+    pub(crate) fn person<'a>(&'a self, person: Option<&'a str>, by: &'a str) -> &'a str {
+        person.or_else(|| self.people.get(by).map(String::as_str)).unwrap_or(by)
+    }
+
+    pub(crate) fn who<'a>(&'a self, r: &'a crate::requests::Review) -> &'a str {
+        self.person(r.person.as_deref(), &r.by)
+    }
 }
 
 /// Whether `who` is one of `gate`'s approvers: named, by role in the project, or anyone at all.
@@ -107,15 +122,16 @@ fn approver(gate: &Gate, who: &str, st: &Standing) -> bool {
         })
 }
 
-/// Approvals from `reviews` that count for `gate`: distinct approvers other than the author, among
+/// Approvals from `reviews` that count for `gate`: distinct approvers (one per person: a person's
+/// session and their tokens are one) other than the author, among
 /// the gate's approvers when it names them, whose review counts for this gate (they were admin of
 /// its scope, and still are when `st` says who counts now).
 pub(crate) fn counted(gate: &Gate, reviews: &[crate::requests::Review], author: &str, st: &Standing) -> i64 {
     let mut by: Vec<&str> = reviews
         .iter()
-        .filter(|r| r.verdict == "approve" && r.by != author && approver(gate, &r.by, st) && r.gates.as_ref().is_none_or(|g| g.contains(&gate.path)))
+        .filter(|r| r.verdict == "approve" && st.who(r) != author && approver(gate, &r.by, st) && r.gates.as_ref().is_none_or(|g| g.contains(&gate.path)))
         .filter(|r| st.counts.as_ref().is_none_or(|c| c.contains(&(r.by.clone(), gate.path.clone()))))
-        .map(|r| r.by.as_str())
+        .map(|r| st.who(r))
         .collect();
     by.sort();
     by.dedup();

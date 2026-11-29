@@ -18,6 +18,7 @@ import {
   type Service,
 } from "@/lib/apps-api";
 import { titled } from "@/lib/head";
+import { ApiError } from "@/lib/roll-api";
 import { workspace, useWorkspace } from "@/lib/workspace-store";
 import { AppShell } from "../app-shell";
 import { btn, Connecting, EmptyPanel, input, Offline, primary } from "../ui";
@@ -81,9 +82,8 @@ function useService(id: string, envName: string | undefined) {
       setState("ready");
       return next;
     } catch (e) {
-      const text = e instanceof Error ? e.message : String(e);
-      // rolld answers a missing service with a JSON error; fetch failing means it's not there at all.
-      setState(e instanceof TypeError ? "offline" : /^no service |not found|^404/i.test(text) ? "missing" : "offline");
+      // rolld answers a missing service with a 404; fetch failing means rolld isn't there at all.
+      setState(e instanceof ApiError && e.status === 404 ? "missing" : "offline");
       return null;
     }
   }, [id, envName]);
@@ -657,10 +657,10 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
           </span>
           {env.canary.waiting && (
             <>
-              <button type="button" className={btn} disabled={busy} onClick={() => runner.run("advance", () => appsApi.rollout(service.id, envName, env.canary!.deployment, "advance"))}>
+              <button type="button" className={btn} disabled={busy} onClick={() => runner.run("advance", () => appsApi.rollout(service.id, envName, env.canary!.deployment, "advance", env.canary!.share))}>
                 Next step
               </button>
-              <button type="button" className={btn} disabled={busy} onClick={() => runner.run("all", () => appsApi.rollout(service.id, envName, env.canary!.deployment, "all"))}>
+              <button type="button" className={btn} disabled={busy} onClick={() => runner.run("all", () => appsApi.rollout(service.id, envName, env.canary!.deployment, "all", env.canary!.share))}>
                 Put it all live
               </button>
             </>

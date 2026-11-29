@@ -26,9 +26,7 @@ impl Apps {
     /// `PUT /v1/apps/projects/{project}/signing`: `{ keys, required? }` (required by default).
     pub async fn set_signing(self: &Arc<Self>, project: &str, body: Value) -> Result<Value> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["keys", "required"].contains(&k.as_str())) {
-            return Err(Error::BadRequest(format!("unknown field {k}")));
-        }
+        crate::only_fields(&o, &["keys", "required"])?;
         let keys: Vec<String> = o.get("keys").and_then(Value::as_array).filter(|k| !k.is_empty() && k.len() <= MAX_KEYS).ok_or_else(|| Error::BadRequest(format!("keys is 1–{MAX_KEYS} public keys in PEM (cosign.pub)")))?.iter().map(|k| k.as_str().unwrap_or_default().trim().to_string()).collect();
         for k in &keys {
             use p256::pkcs8::DecodePublicKey;

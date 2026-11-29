@@ -84,8 +84,16 @@ cmd_push() {
   # What's deployed, for GET /v1/info (and the footer): the commit and when it was made.
   local made
   made=$(git -C "$root" show -s --format=%cI "$tag" 2>/dev/null || true)
+  # The dashboard assets of the last builds, which open tabs still load (apps/dashboard/assets.mjs):
+  # the previous build's, carried forward in one image in the cache repository.
+  local history=()
+  if aws ecr describe-images --repository-name "${CACHE#*/}" --image-ids imageTag=dashboard-assets >/dev/null 2>&1; then
+    history=(--build-arg "DASHBOARD_ASSETS=$CACHE:dashboard-assets")
+  else
+    log "no dashboard-assets image yet: this build carries its own assets only"
+  fi
   log "building $REPO:$tag (linux/arm64)"
-  docker buildx build "${builder[@]}" "${jobs[@]}" --platform linux/arm64 \
+  docker buildx build "${builder[@]}" "${jobs[@]}" "${history[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" \
     --build-arg "ROLL_COMMIT=$tag" --build-arg "ROLL_COMMITTED_AT=$made" \
     --cache-from "type=registry,ref=$CACHE:main" \
@@ -101,6 +109,14 @@ cmd_push() {
     --label "org.opencontainers.image.revision=$tag" \
     -t "$REPO:fetch-$tag" --push "$root"
   log "pushed $REPO:fetch-$tag"
+  # The assets this image carries, for the next build to carry forward. Only after the image is
+  # pushed: a build that failed never drops the last builds' assets.
+  docker buildx build "${builder[@]}" "${jobs[@]}" "${history[@]}" --platform linux/arm64 \
+    -f "$root/deploy/cloud/Dockerfile" --target dashboard-assets \
+    --cache-from "type=registry,ref=$CACHE:main" \
+    --build-arg "ROLL_COMMIT=$tag" \
+    -t "$CACHE:dashboard-assets" --push "$root"
+  log "pushed $CACHE:dashboard-assets"
 }
 
 # ── waiting ──
@@ -228,7 +244,7 @@ cmd_deploy() {
   # rather than fail, up to ALARM_WAIT. While the tcp-resets alarm still counts the health checks
   # of instances without a node (a stack from before #1337), also wait until there are none: the
   # last deploy's leftovers would trip it during this one's bake.
-  local current waited=0 hosts=0 unhealthy
+  local current said="" waited=0 hosts=0 unhealthy
   resets_count_health_checks && hosts=1
   while :; do
     current=$(alarming)
@@ -237,8 +253,17 @@ cmd_deploy() {
       [ "$unhealthy" = 0 ] || current="$unhealthy instance(s) without a node behind the load balancer in the last 5 minutes (their health checks count as resets)"
     fi
     [ -n "$current" ] || break
-    (( waited < ALARM_WAIT )) || die "still not clear after ${ALARM_WAIT}s, not deploying: $current"
-    log "waiting before deploying: $current"
+    if (( waited >= ALARM_WAIT )); then
+      # Nothing was deployed: say why it isn't clear (the issue a failure opens carries it).
+      log "deploy failed; what happened:"
+      explain $(( $(date -u +%s) - ALARM_WAIT - 600 )) || log "couldn't read why"
+      die "still not clear after ${ALARM_WAIT}s, not deploying: $current"
+    fi
+    # Once when it changes, then every 10 minutes.
+    if [ "$current" != "$said" ] || (( waited % 600 == 0 )); then
+      log "waiting before deploying (${waited}s so far): $current"
+      said=$current
+    fi
     sleep 60
     waited=$(( waited + 60 ))
   done

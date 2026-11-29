@@ -45,6 +45,8 @@ struct Seen {
     nonce: HashMap<String, String>,
     /// The fake GitHub's login for its user (`Ada-L` when not set): renamed by a test.
     github_login: Option<String>,
+    /// The Workspace domain the fake Google says signed its person in (`hd`; none: a personal account).
+    google_hd: Option<String>,
 }
 
 struct Env {
@@ -90,10 +92,13 @@ async fn fake_providers(seen: Arc<Mutex<Seen>>) -> String {
             return Json(json!({ "error": "bad_verification_code" }));
         }
         let nonce = s.seen.lock().unwrap().nonce.get(&state).cloned().unwrap_or_default();
-        let claims = json!({
+        let mut claims = json!({
             "iss": format!("{}/google", s.base.lock().unwrap()), "aud": "google-client", "exp": 4_000_000_000i64, "nonce": nonce,
             "sub": "g-7", "email": "grace@example.com", "email_verified": true, "name": "Grace",
         });
+        if let Some(hd) = &s.seen.lock().unwrap().google_hd {
+            claims["hd"] = json!(hd);
+        }
         let b64 = |v: &Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
         Json(json!({ "access_token": "gho_fake", "id_token": format!("{}.{}.sig", b64(&json!({ "alg": "RS256" })), b64(&claims)) }))
     }
@@ -264,6 +269,110 @@ fn newest_code(outbox: &std::path::Path, to: &str) -> String {
 
 fn location(a: &Answer) -> &str {
     a.headers.get(header::LOCATION).unwrap().to_str().unwrap()
+}
+
+/// The sign-in link's token in the newest sign-in mail to `to`.
+fn newest_link(outbox: &std::path::Path, to: &str) -> String {
+    let (name, _) = read_codes(outbox, to).pop().unwrap();
+    let mail: Value = serde_json::from_slice(&std::fs::read(outbox.join(name)).unwrap()).unwrap();
+    let text = mail["text"].as_str().unwrap();
+    let at = text.find(&format!("{WEB}/signin?link=rll_")).expect("the mail's link") + format!("{WEB}/signin?link=").len();
+    text[at..].split_whitespace().next().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_mailed_link_signs_in_the_browser_that_asked_and_asks_any_other() {
+    let env = Env::new().await;
+    let invite = env.invite("ada@example.com").await;
+    assert_eq!(env.email_sign_in(&mut Browser::default(), "ada@example.com", Some(&invite)).await.status, StatusCode::OK);
+    let mail = async |b: &mut Browser| {
+        let sent = count_codes(&env.outbox, "ada@example.com");
+        let a = env.call(b, Method::POST, "/v1/accounts/email/start", Some(json!({ "email": "ada@example.com", "return_to": "/dashboard/code" }))).await;
+        assert_eq!(a.status, StatusCode::ACCEPTED, "{}", a.json);
+        let code = env.code_for("ada@example.com", sent).await;
+        (newest_link(&env.outbox, "ada@example.com"), a.json["challenge"].as_str().unwrap().to_string(), code)
+    };
+    let open = async |b: &mut Browser, link: &str, confirm: bool| env.call(b, Method::POST, "/v1/accounts/email/link", Some(json!({ "link": link, "confirm": confirm }))).await;
+
+    let mut home = Browser::default();
+    let (link, challenge, code) = mail(&mut home).await;
+    // Another browser (the person's phone, or someone the link was sent on to): told whose
+    // sign-in it is, signed in to nothing, and the link isn't spent.
+    let mut other = Browser::default();
+    let a = open(&mut other, &link, false).await;
+    assert_eq!((a.status, a.json["status"].as_str(), a.json["email"].as_str()), (StatusCode::OK, Some("confirm"), Some("ada@example.com")), "{}", a.json);
+    assert!(!other.cookies.contains_key("roll_session"));
+    // The browser that asked for the mail: signed in at once, and told where it was going.
+    let a = open(&mut home, &link, false).await;
+    assert_eq!((a.status, a.json["status"].as_str(), a.json["return_to"].as_str()), (StatusCode::OK, Some("signed_in"), Some("/dashboard/code")), "{}", a.json);
+    assert_eq!(env.call(&mut home, Method::GET, "/v1/accounts/session", None).await.json["user"]["email"], "ada@example.com");
+    // Once: the link is spent, and the code that came with it.
+    let a = open(&mut other, &link, true).await;
+    assert_eq!((a.status, a.json["code"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_link")), "{}", a.json);
+    let a = env.call(&mut Browser::default(), Method::POST, "/v1/accounts/email/verify", Some(json!({ "challenge": challenge, "code": code }))).await;
+    assert_eq!(a.json["code"], "bad_code", "{}", a.json);
+    // Another browser whose person says yes signs in; the code spends the link the same way.
+    let (link, ..) = mail(&mut Browser::default()).await;
+    let a = open(&mut other, &link, true).await;
+    assert_eq!((a.status, a.json["status"].as_str()), (StatusCode::OK, Some("signed_in")), "{}", a.json);
+    let (link, challenge, code) = mail(&mut Browser::default()).await;
+    assert_eq!(env.call(&mut Browser::default(), Method::POST, "/v1/accounts/email/verify", Some(json!({ "challenge": challenge, "code": code }))).await.status, StatusCode::OK);
+    assert_eq!(open(&mut Browser::default(), &link, true).await.json["code"], "bad_link");
+}
+
+#[tokio::test]
+async fn allowed_domains_decide_who_signs_in() {
+    let env = Env::new().await;
+    let policy = async |body: Value| env.operator(Method::PUT, "/v1/accounts/domain-policy", body).await;
+    let add = async |email: &str, admin: bool| env.operator(Method::POST, "/v1/accounts/invites", json!({ "email": email, "admin": admin })).await;
+    // Someone an admin added signs in with their address alone: GitHub verified it, no invite link.
+    assert_eq!(add("ada@example.com", false).await.status, StatusCode::CREATED);
+    let mut ada = Browser::default();
+    assert_eq!(location(&env.oauth(&mut ada, "github", json!({})).await), "https://roll.test/dashboard");
+    assert_eq!(env.call(&mut ada, Method::GET, "/v1/accounts/me", None).await.json["email"], "ada@example.com");
+    assert_eq!(add("boss@roll.sh", true).await.status, StatusCode::CREATED);
+    let mut boss = Browser::default();
+    assert_eq!(env.email_sign_in(&mut boss, "boss@roll.sh", None).await.json["user"]["admin"], true);
+
+    // An admin can't save a list that leaves out their own address.
+    let a = env.call(&mut boss, Method::PUT, "/v1/accounts/domain-policy", Some(json!({ "domains": ["example.org"] }))).await;
+    assert_eq!((a.status, a.json["code"].as_str()), (StatusCode::BAD_REQUEST, Some("lockout")), "{}", a.json);
+    let a = env.call(&mut boss, Method::PUT, "/v1/accounts/domain-policy", Some(json!({ "domains": ["@Roll.sh"] }))).await;
+    assert_eq!((a.status, &a.json), (StatusCode::OK, &json!({ "domains": ["roll.sh"], "open": false })));
+    // Which domains are let in is the admins' to know: the public answer doesn't say.
+    assert!(env.call(&mut Browser::default(), Method::GET, "/v1/accounts", None).await.json.get("domains").is_none());
+
+    // An account elsewhere stops at once; its address gets no mail and no invite, by its domain alone.
+    assert_eq!(env.call(&mut ada, Method::GET, "/v1/accounts/me", None).await.status, StatusCode::UNAUTHORIZED);
+    for email in ["ada@example.com", "nobody@example.com"] {
+        let a = env.call(&mut Browser::default(), Method::POST, "/v1/accounts/email/start", Some(json!({ "email": email }))).await;
+        assert_eq!((a.status, a.json["code"].as_str()), (StatusCode::FORBIDDEN, Some("domain_not_allowed")), "{}", a.json);
+        assert!(!a.json["error"].as_str().unwrap().contains("roll.sh"), "a stranger is told only that roll is invite-only: {}", a.json);
+    }
+    assert_eq!(location(&env.oauth(&mut Browser::default(), "github", json!({})).await), "https://roll.test/signin?error=domain_not_allowed");
+    let a = add("eve@example.com", false).await;
+    assert!(a.json["code"] == "domain_not_allowed" && a.json["error"].as_str().unwrap().contains("@roll.sh"), "an admin is told which: {}", a.json);
+
+    // At an allowed domain, still only the people an admin added…
+    assert!(env.accounts.email_start("chl_nobody", "new@roll.sh", None, None, None).unwrap().is_none());
+    assert_eq!(add("grace@roll.sh", false).await.status, StatusCode::CREATED);
+    assert_eq!(env.email_sign_in(&mut Browser::default(), "grace@roll.sh", None).await.json["user"]["admin"], false);
+    // …until the list is open: then anyone there joins by proving their address, never as an admin.
+    assert_eq!(policy(json!({ "domains": ["gmail.com"], "open": true })).await.json["code"], "domains", "a public mail domain is nobody's to open");
+    assert_eq!(policy(json!({ "domains": ["roll.sh", "example.com"], "open": true })).await.status, StatusCode::OK);
+    let a = env.email_sign_in(&mut Browser::default(), "new@roll.sh", None).await;
+    assert_eq!((a.status, a.json["user"]["email"].as_str(), a.json["user"]["admin"].as_bool()), (StatusCode::OK, Some("new@roll.sh"), Some(false)), "{}", a.json);
+    // Google joins them only when its Workspace for that domain signed them in: a personal
+    // account that verified the address once says nothing about today.
+    assert_eq!(location(&env.oauth(&mut Browser::default(), "google", json!({})).await), "https://roll.test/signin?error=email_first");
+    env.seen.lock().unwrap().google_hd = Some("example.com".into());
+    let mut grace = Browser::default();
+    assert_eq!(location(&env.oauth(&mut grace, "google", json!({})).await), "https://roll.test/dashboard");
+    assert_eq!(env.call(&mut grace, Method::GET, "/v1/accounts/me", None).await.json["email"], "grace@example.com");
+
+    // The list taken away: the account it stopped works again.
+    assert_eq!(policy(json!({ "domains": [] })).await.status, StatusCode::OK);
+    assert_eq!(env.call(&mut ada, Method::GET, "/v1/accounts/me", None).await.status, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -686,6 +795,13 @@ async fn sso_signs_people_in_by_their_domain() {
     assert_eq!(env.operator(Method::PATCH, &format!("/v1/accounts/sso/{id}"), json!({ "enforce": true })).await.status, StatusCode::OK);
     assert_eq!(env.call(&mut ada, Method::GET, "/v1/accounts/me", None).await.status, StatusCode::UNAUTHORIZED, "the email-code session ended");
     assert_eq!(env.call(&mut b, Method::GET, "/v1/accounts/me", None).await.status, StatusCode::OK, "the SSO session stays");
+    // Acted for with no session (`roll_auth::ActAsPerson`: a button pressed in chat), she's her
+    // provider's to check, as her SSO sessions are: a second factor the company requires isn't
+    // asked of someone who has none at roll to set up.
+    assert_eq!(env.operator(Method::PUT, "/v1/accounts/policy", json!({ "require_second_factor": true })).await.status, StatusCode::OK);
+    let ada_id = env.call(&mut b, Method::GET, "/v1/accounts/me", None).await.json["id"].as_str().unwrap().to_string();
+    assert_eq!(env.accounts.sessions().acting_lacks(&ada_id).await.unwrap(), None);
+    assert_eq!(env.operator(Method::PUT, "/v1/accounts/policy", json!({ "require_second_factor": false })).await.status, StatusCode::OK);
     // Her company's sign-in decides who she is: she can't move her address off the domain or
     // delete her account (her admin removes her).
     // (The session answer carries the CSRF token, as the dashboard reads it after a redirect.)
@@ -1838,10 +1954,18 @@ async fn a_company_requires_phishing_resistant_sign_in() {
     let o = env.call(&mut signed, Method::POST, "/v1/accounts/signin/passkey/options", None).await.json;
     assert_eq!(env.call(&mut signed, Method::POST, "/v1/accounts/signin/passkey", Some(json!({ "id": o["id"], "credential": key.get(&o, WEB) }))).await.status, StatusCode::OK);
     assert_eq!(env.call(&mut signed, Method::GET, "/v1/workspace/projects", None).await.status, StatusCode::OK, "a passkey sign-in");
+    // Acted for with no session at all (`roll_auth::ActAsPerson`: a button pressed in chat), the
+    // admin's isn't the sign-in the company requires, whatever passkeys they hold; Ada's is fine.
+    let sessions = env.accounts.sessions();
+    let root_id = env.call(&mut root, Method::GET, "/v1/accounts/me", None).await.json["id"].as_str().unwrap().to_string();
+    let ada_id = env.call(&mut ada, Method::GET, "/v1/accounts/me", None).await.json["id"].as_str().unwrap().to_string();
+    assert_eq!(sessions.acting_lacks(&root_id).await.unwrap(), Some(roll_auth::Missing::Passkey));
+    assert_eq!(sessions.acting_lacks(&ada_id).await.unwrap(), None);
 
     // Everyone's (the operator has no session to check): Ada too.
     assert_eq!(env.operator(Method::PUT, "/v1/accounts/policy", json!({ "phishing_resistant": "everyone" })).await.status, StatusCode::OK);
     assert_eq!(env.call(&mut ada, Method::GET, "/v1/workspace/projects", None).await.json["code"], "passkey_required");
+    assert_eq!(sessions.acting_lacks(&ada_id).await.unwrap(), Some(roll_auth::Missing::Passkey));
 }
 
 /// Mails to `to` whose subject has `about`, oldest first: (subject, text).

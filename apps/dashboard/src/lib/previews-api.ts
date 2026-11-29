@@ -120,8 +120,8 @@ export interface Preview {
   release?: { head: string; ms: number; before_ms: number | null; locks?: { table: string; mode: string; ms: number }[] } | null;
   /** Its release rehearsed on the parents' data as it is now: asked at `head` (`ok` null while it waits), then how it went. */
   rehearsal?: { head: string; by: string; at: number; ok: boolean | null; ms: number | null; error: string | null } | null;
-  /** Its recent GETs (and, with `replay_writes`, writes on copies of both previews' data) replayed against main's preview (0: no answer; `removed`/`added`: a JSON answer's top-level fields; `copies_error`: why it couldn't run on copies of both previews' data). */
-  replay?: { head: string; by: string; at: number; ok: boolean | null; requests: { service: string; method: string; path: string; status: number; main_status: number; removed: string[]; added: string[] }[]; error: string | null; copies_error?: string | null } | null;
+  /** Its recent GETs (and, with `replay_writes`, writes on copies of both previews' data) replayed against main's preview (0: no answer; `removed`/`added`: a JSON answer's top-level fields; `signed_in`: it carried the replay's sign-in's session; `exercised` false: both sides refused it, 401 or 403; `copies_error`: why it couldn't run on copies of both previews' data; `sign_in`: how `replay_login` went, never its session). */
+  replay?: { head: string; by: string; at: number; ok: boolean | null; requests: { service: string; method: string; path: string; status: number; main_status: number; removed: string[]; added: string[]; signed_in?: boolean; exercised?: boolean }[]; error: string | null; copies_error?: string | null; sign_in?: { signed_in: boolean; why: string | null } | null } | null;
   /** Main's code on a copy of this head's migrated data: each page's status there and on main's (0: no answer). */
   main_on_change?: { head: string; at: number; ms: number; pages: { service: string; path: string; status: number; main_status: number }[]; error: string | null } | null;
   /** Columns its branches were masked with by default: they look like people's data and no rule names them (`keep` leaves one as it is). */
@@ -532,6 +532,8 @@ export interface PreviewSettings {
   release?: PreviewJob | null;
   /** Trusted changes' previews' writes kept with their bodies (sealed, bounded), so `…/replay` replays them on copies of both previews' data (never main's preview's). */
   replay_writes?: boolean;
+  /** The request a replay signs in with first, once on each side's run on its copy (a string in `body` may be `$NAME`, a variable of the preview's, or `roll://ENV[/folder]/KEY`, a key in roll secrets read as whoever wrote it; every other value in it is answered as `"***"`, never as written, and sending `"***"` back is a 400: leave `replay_login` out of a patch to keep it); only `service`'s requests carry the session. */
+  replay_login?: { service?: string; method?: "POST" | "PUT" | "PATCH"; path: string; body: Record<string, unknown>; bearer?: string } | null;
   /** When a change is queued to land, its release is rehearsed on today's data (`…/rehearse`, by roll). */
   rehearse_when_queued?: boolean;
   /** check: its release rehearsed on today's data at every head; required: also a landing blocker. */
@@ -676,8 +678,13 @@ export const previewsApi = {
   resolveNote: (id: string, note: string) => call<{ resolved: string }>("POST", `${one(id)}/notes/${encodeURIComponent(note)}/resolve`, {}),
   /** Its recent GETs (and kept writes, on copies) replayed against main's preview, in the background (`replay` has it at its head). */
   replay: (id: string) => call<NonNullable<Preview["replay"]>>("POST", `${one(id)}/replay`, {}),
-  /** The open notes on its pages (the page's own list), each with the work item made of it. */
-  notes: (id: string) => call<{ notes: { id: string; path: string; note: string; by: string; work?: { number: number; url: string } }[] }>("GET", `${one(id)}/notes`),
+  /** The open notes on its pages (the page's own list), each with the work item made of it and
+   * its reviewer's own requests through roll before it (`requests`: at most 50, newest first,
+   * the last two minutes before its form opened; a guest's and a fork's preview's marked `outside`). */
+  notes: (id: string) => call<{ notes: { id: string; path: string; note: string; by: string; work?: { number: number; url: string }; requests?: RequestLine[] }[] }>("GET", `${one(id)}/notes`),
+  /** Its reviewer's own requests through roll (`fb_through`, a token the page's button got),
+   * kept as the note's: its author's only, once. How many lines. */
+  attachRequests: (id: string, note: string, through: string) => call<{ note: string; requests: number }>("POST", `${one(id)}/notes/${encodeURIComponent(note)}/requests`, { through }),
   /** The picture its reviewer took of their own tab on the page (`fb_screen`, a token the page's
    * button got), kept as the note's: its author's only, once. */
   attachScreen: (id: string, note: string, screen: string) => call<{ note: string; crop_own: true }>("POST", `${one(id)}/notes/${encodeURIComponent(note)}/screen`, { screen }),
@@ -794,8 +801,9 @@ export type RouteTime = { name: string; count: number; p50_ms: number; p95_ms: n
 /** A span of a trace (times in Unix nanoseconds), its attributes as name/value pairs. */
 export type TraceSpan = { trace: string; span: string; parent?: string; name: string; service?: string; start: number; end: number; error?: boolean; attrs?: [string, string][] };
 
-/** A request to a preview's service through roll: when (ms), the method, the path (never the query), the status, ms until the answer's headers. */
-export type RequestLine = { at: number; service: string; method: string; path: string; status: number; ms: number };
+/** A request to a preview's service through roll: when (ms), the method, the path (never the query), the status, ms until the answer's headers,
+ * and its trace where the project keeps traces (on a note: only one the preview still keeps). `outside`: its path is a fork's code's or a guest's words. */
+export type RequestLine = { at: number; service: string; method: string; path: string; status: number; ms: number; trace?: string; outside?: boolean };
 
 /** A service's last `lines`, then its output as it comes (`…/logs?follow=1`, read with the
  * operator's headers, which EventSource can't send). Resolves when the stream ends or `signal`

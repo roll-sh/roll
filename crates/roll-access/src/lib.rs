@@ -27,6 +27,7 @@ mod clients_api;
 pub mod redact;
 pub mod store;
 pub mod tighten;
+pub mod upstreams;
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -734,6 +735,12 @@ impl Access {
         // (`queue:emails`), so a rule for a queue never matches a topic of the same name.
         if let Some(what) = kind.strip_prefix("tasks-") {
             return Resource { product: product.into(), id: Some(format!("{what}:{id}")), ..Default::default() };
+        }
+        // An MCP upstream by its id or its name: the registry is this store's own (upstreams.rs),
+        // so no product resolves it. One that isn't there keeps the name the path gave it.
+        if kind == upstreams::KIND {
+            let id = self.upstream_id(id).ok().flatten().unwrap_or_else(|| id.to_string());
+            return Resource { product: product.into(), id: Some(id), ..Default::default() };
         }
         let resolved = self.resolvers.resolve(kind, id);
         let id = resolved.as_ref().map_or_else(|| id.to_string(), |r| r.id.clone());

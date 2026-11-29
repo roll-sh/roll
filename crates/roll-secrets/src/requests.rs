@@ -57,6 +57,10 @@ pub struct Review {
     /// reviews from before folder policies, which needed admin on the whole environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gates: Option<Vec<Option<String>>>,
+    /// The person behind `by` (`Secrets::approver_of`): one approval per person, never the
+    /// author's. Absent on reviews from before it: `by` as `Secrets::approver` reads it now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -165,9 +169,18 @@ struct RequestRow {
     applied_seq: Option<i64>,
     action: Option<String>,
     outcome: Option<String>,
+    person: Option<String>,
 }
 
-const COLUMNS: &str = "id, env_id, path, message, by, at, base_seq, state, ops, items, reviews, applied_seq, action, outcome";
+impl RequestRow {
+    /// Who the author is, for keeping their own approvals out: their person, else `by` as
+    /// `st` reads it (a row from before `person`).
+    fn author<'a>(&'a self, st: &'a Standing) -> &'a str {
+        st.person(self.person.as_deref(), &self.by)
+    }
+}
+
+const COLUMNS: &str = "id, env_id, path, message, by, at, base_seq, state, ops, items, reviews, applied_seq, action, outcome, person";
 
 fn request_row(r: &code_sql::Row<'_>) -> code_sql::Result<RequestRow> {
     Ok(RequestRow {
@@ -184,11 +197,12 @@ fn request_row(r: &code_sql::Row<'_>) -> code_sql::Result<RequestRow> {
         applied_seq: r.get(11)?,
         action: r.get(12)?,
         outcome: r.get(13)?,
+        person: r.get(14)?,
     })
 }
 
-fn approvals(reviews: &[Review], author: &str) -> i64 {
-    let mut by: Vec<&str> = reviews.iter().filter(|r| r.verdict == "approve" && r.by != author).map(|r| r.by.as_str()).collect();
+fn approvals(reviews: &[Review], author: &str, st: &Standing) -> i64 {
+    let mut by: Vec<&str> = reviews.iter().filter(|r| r.verdict == "approve" && st.who(r) != author).map(|r| st.who(r)).collect();
     by.sort();
     by.dedup();
     by.len() as i64
@@ -198,9 +212,9 @@ fn view(c: &Conn<'_>, env: &EnvRow, r: RequestRow, st: &Standing) -> Result<Requ
     let reviews: Vec<Review> = from_json(&r.reviews);
     let gates = request_gates(c, env, &r)?;
     let needed = gates.iter().map(|g| g.approvals).max().unwrap_or(1);
-    let views: Vec<GateView> = gates.into_iter().map(|g| GateView { approved: crate::folder_policy::counted(&g, &reviews, &r.by, st), gate: g }).collect();
+    let views: Vec<GateView> = gates.into_iter().map(|g| GateView { approved: crate::folder_policy::counted(&g, &reviews, r.author(st), st), gate: g }).collect();
     Ok(Request {
-        approvals: approvals(&reviews, &r.by),
+        approvals: approvals(&reviews, r.author(st), st),
         approvals_needed: needed,
         gates: views,
         id: r.id,
@@ -464,6 +478,7 @@ impl Secrets {
             })
             .collect();
         let now = self.db.now_ms()?;
+        let author = self.approver_of(caller);
         self.db.write(|c| {
             let env = envs::by_slug(c, project, slug)?;
             crate::write::check_versions(c, &env.id, &items, expect)?;
@@ -473,8 +488,8 @@ impl Secrets {
             }
             let base_seq: i64 = c.query_row("SELECT seq FROM projects WHERE project_id = ?", [project], |r| r.get(0))?;
             c.execute(
-                &format!("INSERT INTO requests ({COLUMNS}, project_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, '[]', NULL, NULL, NULL, ?)"),
-                params![id, env.id, path, message, caller.principal, now, base_seq, json(&ops).into_bytes(), json(&diff), project],
+                &format!("INSERT INTO requests ({COLUMNS}, project_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, '[]', NULL, NULL, NULL, ?, ?)"),
+                params![id, env.id, path, message, caller.principal, now, base_seq, json(&ops).into_bytes(), json(&diff), author, project],
             )?;
             let keys: Vec<String> = diff.iter().map(|d| d.key.clone()).collect();
             let event = crate::events::Event::new(crate::events::Kind::RequestPending, serde_json::json!({ "request": id, "type": "change" }));
@@ -491,7 +506,12 @@ impl Secrets {
     }
 
     pub fn review_request(&self, project: &str, slug: &str, id: &str, v: Verdict, caller: &Caller) -> Result<Request> {
-        let st = self.standing(project, slug, None);
+        let mut st = self.standing(project, slug, None);
+        // Reviews from before `person` are read as their reviewer's person now, and stored so.
+        // Nothing is told from this read: the write below decides.
+        if let Ok(r) = self.db.read(|c| load(c, &envs::by_slug(c, project, slug)?, id)) {
+            st.people = self.people(&r);
+        }
         // Admin where the request changes things (checked per folder below, before anything about
         // the request is told): a folder's own admin reviews its folder's requests, without a read
         // of the whole environment.
@@ -501,6 +521,7 @@ impl Secrets {
         names::comment(&v.comment)?;
         self.project(project)?;
         let now = self.db.now_ms()?;
+        let me = self.approver_of(caller);
         self.db.write(|c| {
             let env = envs::by_slug(c, project, slug)?;
             let r = load(c, &env, id)?;
@@ -514,7 +535,13 @@ impl Secrets {
             if !["open", "approved"].contains(&r.state.as_str()) {
                 return Err(Error::Conflict("conflict", format!("{id} is {}", r.state)));
             }
-            if r.by == caller.principal {
+            // Who the review is recorded as: an admin's session as its person (`usr_…`), so their
+            // approval counts only while they're an admin (`admin_now`); the operator itself as
+            // `operator`, a token as itself. It counts as `me`, the person behind it: never the
+            // author's own (by session or by token), once per person. A request from before
+            // `person` is its `by`'s, recorded either way.
+            let who = caller.did();
+            if r.author(&st) == me || (r.person.is_none() && (r.by == who || r.by == caller.principal)) {
                 return Err(Error::Forbidden("the author of a request can't review it (an admin can apply it with bypass)".into()));
             }
             let gates = request_gates(c, &env, &r)?;
@@ -526,19 +553,22 @@ impl Secrets {
                         Some(p) => Scope::at(project, slug, p),
                         None => Scope::env(project, slug),
                     };
-                    caller.allows(Action::Admin, &scope) && crate::folder_policy::may_review(std::slice::from_ref(g), &caller.principal, &st)
+                    caller.allows(Action::Admin, &scope) && crate::folder_policy::may_review(std::slice::from_ref(g), who, &st)
                 })
                 .map(|g| g.path.clone())
                 .collect();
             if may.is_empty() {
-                return Err(Error::Forbidden(format!("{} isn't an approver of what {id} changes", caller.principal)));
+                return Err(Error::Forbidden(format!("{who} isn't an approver of what {id} changes")));
             }
             let mut reviews: Vec<Review> = from_json(&r.reviews);
-            reviews.retain(|x| x.by != caller.principal);
-            reviews.push(Review { by: caller.principal.clone(), verdict: v.verdict.clone(), comment: v.comment.clone(), at: now, gates: Some(may) });
+            for x in reviews.iter_mut().filter(|x| x.person.is_none()) {
+                x.person = st.people.get(&x.by).cloned();
+            }
+            reviews.retain(|x| st.who(x) != me);
+            reviews.push(Review { by: who.to_string(), verdict: v.verdict.clone(), comment: v.comment.clone(), at: now, gates: Some(may), person: Some(me.clone()) });
             let state = if reviews.iter().any(|x| x.verdict == "reject") {
                 "rejected"
-            } else if crate::folder_policy::satisfied(&gates, &reviews, &r.by, &st) {
+            } else if crate::folder_policy::satisfied(&gates, &reviews, r.author(&st), &st) {
                 "approved"
             } else {
                 "open"
@@ -573,12 +603,13 @@ impl Secrets {
         })?;
         // Approvals count as their approvers are now: one removed from the project, or no longer
         // its admin there, doesn't.
-        let st = self.standing(project, slug, Some((&gates, &from_json::<Vec<Review>>(&r.reviews))));
-        let met = crate::folder_policy::satisfied(&gates, &from_json::<Vec<Review>>(&r.reviews), &r.by, &st);
+        let mut st = self.standing(project, slug, Some((&gates, &from_json::<Vec<Review>>(&r.reviews))));
+        st.people = self.people(&r);
+        let met = crate::folder_policy::satisfied(&gates, &from_json::<Vec<Review>>(&r.reviews), r.author(&st), &st);
         match r.state.as_str() {
             "approved" if met || bypass => {}
             "open" if bypass => {}
-            "approved" | "open" => return Err(Error::Conflict("approval_required", format!("{id} doesn't have the approvals what it changes needs ({} so far)", approvals(&from_json::<Vec<Review>>(&r.reviews), &r.by)))),
+            "approved" | "open" => return Err(Error::Conflict("approval_required", format!("{id} doesn't have the approvals what it changes needs ({} so far)", approvals(&from_json::<Vec<Review>>(&r.reviews), r.author(&st), &st)))),
             s => return Err(Error::Conflict("conflict", format!("{id} is {s}"))),
         }
         if r.action.as_deref() == Some(DELETE_ENVIRONMENT) {
@@ -615,7 +646,7 @@ impl Secrets {
                 return Err(Error::Conflict("conflict", format!("{id} is {} now", current.state)));
             }
             // The gates as they are in this transaction: a policy added since the read counts.
-            let met = crate::folder_policy::satisfied(&request_gates(c, &env, &current)?, &from_json::<Vec<Review>>(&current.reviews), &current.by, &st);
+            let met = crate::folder_policy::satisfied(&request_gates(c, &env, &current)?, &from_json::<Vec<Review>>(&current.reviews), current.author(&st), &st);
             if !met && !bypass {
                 return Err(Error::Conflict("approval_required", format!("{id} doesn't have the approvals what it changes needs")));
             }
@@ -653,10 +684,11 @@ impl Secrets {
         caller.need(Action::Write, &Scope::env(project, slug))?;
         self.project(project)?;
         let now = self.db.now_ms()?;
+        let me = self.approver_of(caller);
         self.db.write(|c| {
             let env = envs::by_slug(c, project, slug)?;
             let r = load(c, &env, id)?;
-            if r.by != caller.principal && !caller.allows(Action::Admin, &Scope::env(project, slug)) {
+            if r.by != caller.principal && r.author(&st) != me && !caller.allows(Action::Admin, &Scope::env(project, slug)) {
                 return Err(Error::Forbidden("only the author or an admin closes a request".into()));
             }
             if ["applied", "closed"].contains(&r.state.as_str()) {
@@ -678,6 +710,7 @@ impl Secrets {
         let id = names::new_id("req", 12);
         let message = format!("delete the environment {}", env.slug);
         let now = self.db.now_ms()?;
+        let author = self.approver_of(caller);
         self.db.write(|c| {
             let env = envs::by_slug(c, project, &env.slug)?;
             let open: Option<String> = c.query_row("SELECT id FROM requests WHERE env_id = ? AND action = ? AND state IN ('open', 'approved')", params![env.id, DELETE_ENVIRONMENT], |r| r.get(0)).optional()?;
@@ -686,8 +719,8 @@ impl Secrets {
             }
             let base_seq: i64 = c.query_row("SELECT seq FROM projects WHERE project_id = ?", [project], |r| r.get(0))?;
             c.execute(
-                &format!("INSERT INTO requests ({COLUMNS}, project_id) VALUES (?, ?, '/', ?, ?, ?, ?, 'open', ?, '[]', '[]', NULL, ?, NULL, ?)"),
-                params![id, env.id, message, caller.principal, now, base_seq, "[]".as_bytes().to_vec(), DELETE_ENVIRONMENT, project],
+                &format!("INSERT INTO requests ({COLUMNS}, project_id) VALUES (?, ?, '/', ?, ?, ?, ?, 'open', ?, '[]', '[]', NULL, ?, NULL, ?, ?)"),
+                params![id, env.id, message, caller.principal, now, base_seq, "[]".as_bytes().to_vec(), DELETE_ENVIRONMENT, author, project],
             )?;
             audit::record(c, self.keys()?, project, caller, "request.open", Some(&env.slug), Some("/"), &[], &format!("opened {id}: delete the environment {}", env.slug), now)?;
             let notify: Option<i64> = c.query_row("SELECT 1 FROM environments WHERE id = ? AND notify_url IS NOT NULL", [&env.id], |r| r.get(0)).optional()?;
@@ -710,8 +743,8 @@ impl Secrets {
         let item = ItemDiff { key: key.to_string(), path: path.to_string(), kind: SecretType::Shared, what: vec!["rotated".into()], from_fp: None, to_fp: None };
         let base_seq: i64 = c.query_row("SELECT seq FROM projects WHERE project_id = ?", [project], |r| r.get(0))?;
         c.execute(
-            &format!("INSERT INTO requests ({COLUMNS}, project_id, credential) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, '[]', NULL, ?, NULL, ?, ?)"),
-            params![id, env.id, path, message, by.principal, now, base_seq, "[]".as_bytes().to_vec(), json(&[item]), ROTATE, project, credential],
+            &format!("INSERT INTO requests ({COLUMNS}, project_id, credential) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, '[]', NULL, ?, NULL, ?, ?, ?)"),
+            params![id, env.id, path, message, by.principal, now, base_seq, "[]".as_bytes().to_vec(), json(&[item]), ROTATE, by.made_by(), project, credential],
         )?;
         let keys = [key.to_string()];
         let event = crate::events::Event::new(crate::events::Kind::RequestPending, serde_json::json!({ "request": id, "type": "change" }));
@@ -738,7 +771,7 @@ impl Secrets {
             if current.state != r.state {
                 return Err(Error::Conflict("conflict", format!("{id} is {} now", current.state)));
             }
-            let met = crate::folder_policy::satisfied(&request_gates(c, &env, &current)?, &from_json::<Vec<Review>>(&current.reviews), &current.by, st);
+            let met = crate::folder_policy::satisfied(&request_gates(c, &env, &current)?, &from_json::<Vec<Review>>(&current.reviews), current.author(st), st);
             if !met && !bypass {
                 return Err(Error::Conflict("approval_required", format!("{id} doesn't have the approvals what it changes needs")));
             }
@@ -784,7 +817,7 @@ impl Secrets {
             if current.state != r.state {
                 return Err(Error::Conflict("conflict", format!("{id} is {} now", current.state)));
             }
-            let met_now = crate::folder_policy::satisfied(&request_gates(c, &env, &current)?, &from_json::<Vec<Review>>(&current.reviews), &current.by, st);
+            let met_now = crate::folder_policy::satisfied(&request_gates(c, &env, &current)?, &from_json::<Vec<Review>>(&current.reviews), current.author(st), st);
             if !met_now && !bypass {
                 return Err(Error::Conflict("approval_required", format!("{id} doesn't have the approvals deleting {slug} needs")));
             }
@@ -818,15 +851,16 @@ impl Secrets {
             }
             out
         });
-        Standing { roles, counts }
+        Standing { roles, counts, people: Default::default() }
     }
 
     /// Whether a reviewer's approval still stands as an admin's of `at`, as they are now (looked
-    /// up on every apply, never cached): the operator always; a person while they're an admin
-    /// account or their session has admin there; a token while roll-access still has its grant and
-    /// it allows admin there (a person's own within their session now); a workload identity's login
-    /// while its maker reaches admin there. A revoked token's approval, or a demoted person's
-    /// token's, counts for nothing.
+    /// up on every apply, never cached): the operator always (an admin's session reviews as its
+    /// person; an `operator` review recorded before that still counts); a person while they're an
+    /// admin account or their session has admin there; a token while roll-access still has its
+    /// grant and it allows admin there (a person's own within their session now); a workload
+    /// identity's login while its own rule and its maker both reach admin there. A revoked token's
+    /// approval, a demoted admin's, or a demoted person's token's, counts for nothing.
     fn admin_now(&self, by: &str, at: &Scope<'_>) -> bool {
         if by == "operator" {
             return true;
@@ -842,7 +876,38 @@ impl Secrets {
                 Some(p) => p.admin || crate::access::Grants::allows(&self.session_grants(by), Action::Admin, at),
             };
         }
+        if let Some(id) = by.strip_prefix("identity:")
+            && !self.identity_allows(id, Action::Admin, at)
+        {
+            return false;
+        }
         self.maker_reaches(by, &[(Action::Admin, *at)]).unwrap_or(false)
+    }
+
+    /// Who `caller` counts as on a change request, as its author or a reviewer: who made it
+    /// ([`Caller::made_by`]: the person behind an admin's session or their own token, the maker a
+    /// value request's answer acts as) as [`Secrets::approver`] reads it.
+    pub(crate) fn approver_of(&self, caller: &Caller) -> String {
+        self.approver(caller.made_by())
+    }
+
+    /// Who `by` counts as on a change request: the person at the end of its chain (a person's
+    /// token, a workload identity's login: its maker's person), else itself (the operator, a
+    /// consumer, a sync, a token that's gone). A token made without a person (the deployment's own
+    /// token minted it) is its own approver: without sign-in those tokens are how people are told
+    /// apart, and whoever holds the deployment's token can apply with bypass anyway (audited).
+    pub(crate) fn approver(&self, by: &str) -> String {
+        match self.maker(by) {
+            Ok(crate::caller::Origin::Person(p)) => p,
+            _ => by.to_string(),
+        }
+    }
+
+    /// [`Standing::people`] for `r`: its reviews and author recorded before `person`.
+    fn people(&self, r: &RequestRow) -> std::collections::HashMap<String, String> {
+        let reviews: Vec<Review> = from_json(&r.reviews);
+        let old = reviews.iter().filter(|x| x.person.is_none()).map(|x| x.by.as_str()).chain(r.person.is_none().then_some(r.by.as_str()));
+        old.map(|by| (by.to_string(), self.approver(by))).collect()
     }
 
     /// For each folder of `items`, an approver of the request who is an admin of it now: an

@@ -7,10 +7,16 @@ import { SHOT_SIZE, SHOTS, type Focus, type ShotName } from "./shots";
 const DWELL = { whole: 4.5, part: 6.5 };
 /** The camera's move, in ms. */
 const MOVE = 1000;
-/** Room kept clear at the bottom of the picture for the callout laid over it. */
-const CALLOUT = 148;
 /** The frame's inner width from which the callout lies over the picture (below it: under the picture). */
 const OVERLAY_FROM = 560;
+/** The callout laid over the picture: its width (`CALLOUT_W` in px), and its height until it's measured. */
+const CALLOUT = { w: 320, h: 150 };
+const CALLOUT_W = "sm:w-[20rem]";
+/** The callout's distance from the part it's pinned to, and from the window's edge. */
+const GAP = 12;
+const EDGE = 16;
+/** The least of its own size the dashboard is shown at: a window too narrow for that moves in on the part. */
+const LEAST = 0.5;
 
 /**
  * The hairline frame around a picture of the product. The picture is always the dashboard itself:
@@ -30,33 +36,58 @@ type Camera = { x: number; y: number; s: number; ring: Rect | null };
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
 /**
- * Where the picture sits in a `vw`×`vh` window to look at `focus`: scaled so the part fits (never
- * past twice the dashboard's own size, where the render goes soft, and never so small its text
- * can't be read: then the window shows the part's top left), centred in what `reserve` leaves
- * free, and never showing past the picture's edge. No focus is the whole page, fitted to the width.
+ * Where the picture sits in a `vw`×`vh` window to point at `focus`. The page stays whole, fitted to
+ * the width, so the part is always seen where it belongs: the picture only moves up or down to
+ * bring the part in (the window is shorter than the page). A window too narrow to show the
+ * dashboard at half its own size moves in that far and no further: then a part wider than the
+ * window shows its top left. Never past the picture's edge. No focus is the top of the page.
  */
-export function camera(focus: Focus | undefined, vw: number, vh: number, reserve = 0): Camera {
+export function camera(focus: Focus | undefined, vw: number, vh: number): Camera {
   if (!focus || !vw || !vh) return { x: 0, y: 0, s: 1, ring: null };
   const k = vw / SHOT_SIZE.width;
   const [fx, fy, fw, fh] = focus;
-  const free = vh - reserve;
-  const fit = Math.min(vw / (fw * k), free / (fh * k)) * 0.88;
-  const most = clamp(vw / 600, 1, 2) / k;
-  const s = Math.max(1, clamp(fit, 0.8 / k, most));
+  const s = Math.max(1, LEAST / k);
   const w = fw * k * s;
   const h = fh * k * s;
   const pad = vw * 0.04;
   const x = clamp(w > vw - 2 * pad ? pad - fx * k * s : vw / 2 - (fx * k * s + w / 2), vw - vw * s, 0);
   const tall = SHOT_SIZE.height * k * s;
-  const y = clamp(h > free - 2 * pad ? pad - fy * k * s : free / 2 - (fy * k * s + h / 2), Math.min(0, vh - tall), 0);
+  const y = clamp(h > vh - 2 * pad ? pad - fy * k * s : vh / 2 - (fy * k * s + h / 2), Math.min(0, vh - tall), 0);
   return { x, y, s, ring: { left: x + fx * k * s, top: y + fy * k * s, width: w, height: h } };
+}
+
+/**
+ * Where a `w`×`h` callout goes in the window: beside the part it's about (right of it, left of it,
+ * above, below: the first with room), and where there's no room, the place that covers the least
+ * of the part. With no part, the bottom left corner.
+ */
+export function pin(ring: Rect | null, vw: number, vh: number, w: number, h: number): { left: number; top: number } {
+  const right = Math.max(EDGE, vw - w - EDGE);
+  const bottom = Math.max(EDGE, vh - h - EDGE);
+  if (!ring) return { left: EDGE, top: bottom };
+  const beside = clamp(ring.top + ring.height / 2 - h / 2, EDGE, bottom);
+  const along = clamp(ring.left, EDGE, right);
+  const spots = [
+    { left: clamp(ring.left + ring.width + GAP, EDGE, right), top: beside },
+    { left: clamp(ring.left - GAP - w, EDGE, right), top: beside },
+    { left: along, top: clamp(ring.top - GAP - h, EDGE, bottom) },
+    { left: along, top: clamp(ring.top + ring.height + GAP, EDGE, bottom) },
+    { left: EDGE, top: bottom },
+    { left: right, top: bottom },
+    { left: EDGE, top: EDGE },
+    { left: right, top: EDGE },
+  ];
+  const span = (a: number, al: number, b: number, bl: number) => Math.max(0, Math.min(a + al, b + bl) - Math.max(a, b));
+  const covered = (p: { left: number; top: number }) => span(p.left, w, ring.left, ring.width) * span(p.top, h, ring.top, ring.height);
+  return spots.reduce((best, p) => (covered(p) < covered(best) ? p : best));
 }
 
 const TOUR: ShotName[] = ["canvas", "postgres", "streams", "service", "code", "agents", "secrets", "search"];
 
 /**
- * The dashboard, shown the way you'd show it to someone: a page at a time, and on each page a
- * camera that moves in on the parts worth a closer look, each with a line saying what it is. It
+ * The dashboard, shown the way you'd show it to someone: a page at a time, and on each page the
+ * parts worth a look pointed at one by one: the part lit with a ring around it, the rest of the
+ * page dimmed but still there, and a line pinned beside the part saying what it is. It
  * goes on by itself while it's on screen and the callout isn't being read; the tabs pick a page
  * and the callout's bars pick a stop. Under reduced motion nothing moves by itself and the camera
  * cuts. With one page (a product's own) there are no tabs.
@@ -68,8 +99,10 @@ export function Tour({ pages = TOUR, className }: { pages?: ShotName[]; classNam
   // Pages opened so far: a page's picture is fetched when it's next, and kept once seen.
   const [seen, setSeen] = useState<ReadonlySet<number>>(() => new Set([0]));
   const [view, setView] = useState({ w: 0, h: 0 });
+  const [calloutH, setCalloutH] = useState(CALLOUT.h);
   const box = useRef<HTMLDivElement>(null);
   const win = useRef<HTMLDivElement>(null);
+  const callout = useRef<HTMLDivElement>(null);
   const tabs = useRef<HTMLDivElement>(null);
   const inView = useInView(box);
   const reduced = useReducedMotion();
@@ -79,18 +112,21 @@ export function Tour({ pages = TOUR, className }: { pages?: ShotName[]; classNam
   const beats = shot.beats;
   const beat = beats[stop];
   const overlay = view.w >= OVERLAY_FROM;
-  const cam = camera(beat.focus, view.w, view.h, overlay ? CALLOUT : 0);
+  const cam = camera(beat.focus, view.w, view.h);
   const ring = cam.ring ?? { left: 0, top: 0, width: view.w, height: view.h };
-  // The callout sits bottom left, unless what's in focus is there: then bottom right, or above it.
-  const under = overlay && !!cam.ring && cam.ring.top + cam.ring.height > view.h - CALLOUT - 8;
-  const place = !under || cam.ring!.left > 420 ? "sm:bottom-4 sm:left-4" : cam.ring!.left + cam.ring!.width < view.w - 420 ? "sm:right-4 sm:bottom-4" : "sm:top-4 sm:left-4";
+  const pinned = overlay ? pin(cam.ring, view.w, view.h, CALLOUT.w, calloutH) : null;
 
   useEffect(() => {
     const el = win.current;
-    if (!el) return;
-    const measure = () => setView({ w: el.clientWidth, h: el.clientHeight });
+    const text = callout.current;
+    if (!el || !text) return;
+    const measure = () => {
+      setView({ w: el.clientWidth, h: el.clientHeight });
+      setCalloutH(text.offsetHeight);
+    };
     const ro = new ResizeObserver(measure);
     ro.observe(el);
+    ro.observe(text);
     measure();
     return () => ro.disconnect();
   }, []);
@@ -127,6 +163,7 @@ export function Tour({ pages = TOUR, className }: { pages?: ShotName[]; classNam
   const follow = reduced
     ? "none"
     : `left ${MOVE}ms var(--shot-ease), top ${MOVE}ms var(--shot-ease), width ${MOVE}ms var(--shot-ease), height ${MOVE}ms var(--shot-ease), opacity 400ms ease-out`;
+  const settle = reduced ? "none" : `left ${MOVE}ms var(--shot-ease), top ${MOVE}ms var(--shot-ease)`;
 
   return (
     <div ref={box} className={className}>
@@ -202,11 +239,13 @@ export function Tour({ pages = TOUR, className }: { pages?: ShotName[]; classNam
             />
           </div>
           <div
+            ref={callout}
             onPointerEnter={(e) => e.pointerType === "mouse" && setHeld(true)}
             onPointerLeave={() => setHeld(false)}
             onFocus={() => setHeld(true)}
             onBlur={() => setHeld(false)}
-            className={`border-t border-line bg-panel p-4 sm:absolute sm:w-[25rem] sm:rounded-xl sm:border sm:border-line-2 sm:bg-panel/85 sm:p-5 sm:backdrop-blur-md ${place}`}
+            className={`border-t border-line bg-panel p-4 sm:absolute sm:rounded-xl sm:border sm:border-line-2 sm:bg-panel/85 sm:backdrop-blur-md ${CALLOUT_W} ${pinned ? "" : "sm:bottom-4 sm:left-4"}`}
+            style={pinned ? { ...pinned, transition: settle } : undefined}
           >
             <p className="flex items-center gap-2 font-mono text-[11px] text-subtle">
               <shot.icon className="size-3.5 text-muted" strokeWidth={1.5} />

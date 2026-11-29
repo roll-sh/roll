@@ -138,6 +138,7 @@ fn postgres() -> Router {
         .route("/v1/endpoints/{id}/query", post(|body: String| async move { axum::Json(json!({ "ran": body })) }))
         .route("/v1/queues/overview", get(|| async { "{}" }))
         .route("/v1/unclassified", get(|| async { "{}" }))
+        .route("/v1/mcp/upstreams", get(|| async { "[]" }))
         .route("/v1/previews/{id}", get(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/previews/{id}/connect", get(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/previews/{id}/shell/sessions", post(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
@@ -2953,6 +2954,8 @@ async fn an_enterprise_idp_signs_a_person_in_to_an_app() {
     let mcp_token = mcp_only["access_token"].as_str().unwrap_or_else(|| panic!("{mcp_only}")).to_string();
     assert_eq!(d.via_mcp(&mcp_token, Method::GET, "/v1/workspace/projects").await, StatusCode::OK);
     assert_eq!(d.call(&mcp_token, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::UNAUTHORIZED, "the MCP server's only");
+    // The gateway's routes sit under the server's path, and are the API's all the same.
+    assert_eq!(d.call(&mcp_token, Method::GET, "/v1/mcp/upstreams", None).await.0, StatusCode::UNAUTHORIZED, "an upstream called directly would skip lockdown and the guard");
     // Refusals: a replay, the wrong secret, no client authentication, another client's assertion,
     // another audience, someone with no account.
     assert_eq!(sign_in(idjag(claims("j1", "alice@acme.test", &api, &client_id)), secret.clone()).await.1["error"], "invalid_grant");

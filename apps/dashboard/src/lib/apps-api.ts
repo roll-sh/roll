@@ -4,7 +4,7 @@
  */
 
 import { operatorHeaders, withSession } from "./code-token";
-import { apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
+import { ApiError, apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
 import { followScreen, streamSse, type ScreenHandlers } from "./sse";
 
 // ── shapes (docs/apps/http-api.md) ──
@@ -417,43 +417,83 @@ export interface NewService {
 }
 
 /**
- * `.env` text as variables: `KEY=value` lines (`export` allowed, `#` comments and blank lines
- * skipped, a value in single quotes as is, in double quotes with `\n`, `\r`, `\t`, `\"` and `\\`
- * as Compose's env files read them). Lines it can't read are named in `errors` (1-based).
+ * `.env` text as variables, the way `roll apps vars --from-file` reads it (roll-cli's
+ * `parse_env`): `KEY=value` lines, `export` allowed, `#` comments and blank lines skipped, a value
+ * in quotes read by {@link quoted} (it may go on over the next lines), any other as written.
+ * `errors` names the lines it can't read (1-based): one that isn't `KEY=value`, or the line a quote
+ * opens on when nothing closes it. The lines after such a quote are still read.
  */
 export function parseEnv(text: string): { vars: Record<string, string>; errors: number[] } {
   // No prototype: `__proto__` and `toString` are names like any other.
   const vars: Record<string, string> = Object.create(null);
   const errors: number[] = [];
-  text.split(/\r?\n/).forEach((raw, i) => {
-    const line = raw.trim().replace(/^export\s+/, "");
-    if (!line || line.startsWith("#")) return;
+  const lines = text.split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length) {
+    // Only the start: a quoted value may end its first line with spaces.
+    const line = lines[i++].trimStart().replace(/^export\s+/, "");
+    if (!line.trimEnd() || line.startsWith("#")) continue;
     const eq = line.indexOf("=");
     const key = eq > 0 ? line.slice(0, eq).trim() : "";
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
-      errors.push(i + 1);
-      return;
+      errors.push(i);
+      continue;
     }
-    let value = line.slice(eq + 1).trim();
-    const q = value[0];
-    if ((q === '"' || q === "'") && value.length >= 2 && value.endsWith(q)) {
-      value = value.slice(1, -1);
-      if (q === '"') value = value.replace(/\\([nrt"\\])/g, (_, c: string) => ({ n: "\n", r: "\r", t: "\t" })[c] ?? c);
+    const rest = line.slice(eq + 1).trimStart();
+    if (rest[0] !== '"' && rest[0] !== "'") {
+      vars[key] = rest.trimEnd();
+      continue;
     }
-    vars[key] = value;
-  });
+    const read = quoted(rest[0], rest.slice(1), lines, i);
+    if (!read) {
+      errors.push(i);
+      continue;
+    }
+    vars[key] = read.value;
+    i = read.next;
+  }
   return { vars, errors };
 }
 
-/** Variables as `.env` text that {@link parseEnv} reads back as they are: plain when safe, else quoted. */
+/**
+ * A quoted `.env` value, from just after its opening quote `q` to its closing one, going on from
+ * `lines[next]` for as many lines as it takes: the value and the line after it. Single quotes are
+ * literal. Inside double quotes `\\`, `\"`, `\$` and `` \` `` are the character and `\r` a
+ * carriage return, as {@link envValue} writes them; `\n` and `\t` are a line break and a tab,
+ * which files written before it have; a backslash before anything else stays, as in a shell.
+ * Nothing when the quote never closes, or something other than a comment follows it.
+ */
+function quoted(q: string, first: string, lines: string[], next: number): { value: string; next: number } | undefined {
+  const escapes: Record<string, string> = { "\\": "\\", '"': '"', $: "$", "`": "`", n: "\n", r: "\r", t: "\t" };
+  let value = "";
+  for (let line = first; ; line = lines[next++], value += "\n") {
+    for (let at = 0; at < line.length; at++) {
+      const c = line[at];
+      if (c === q) return /^\s*$|^\s+#/.test(line.slice(at + 1)) ? { value, next } : undefined;
+      if (c !== "\\" || q === "'" || at + 1 === line.length) value += c;
+      else value += escapes[line[++at]] ?? `\\${line[at]}`;
+    }
+    if (next >= lines.length) return undefined;
+  }
+}
+
+/**
+ * A value as a `.env` line's right-hand side, exactly as `roll_secrets_ref::dotenv_value` writes
+ * it (docs/secrets.md, "Quoting"; the same table checks both), so a shell sourcing the text gets
+ * the value back and runs nothing in it: plain as it is; else in single quotes, line breaks
+ * included, unless it holds a `'`, a carriage return or `\\`, or ends with `\`; else in double
+ * quotes with `\`, `"`, `$` and `` ` `` escaped and a carriage return written `\r`.
+ */
+function envValue(v: string): string {
+  if (/^[A-Za-z0-9\-_./:@+,=%]+$/.test(v)) return v;
+  if (!/['\r]/.test(v) && !v.includes("\\\\") && !v.endsWith("\\")) return `'${v}'`;
+  return `"${v.replace(/[\\"$`]/g, "\\$&").replace(/\r/g, "\\r")}"`;
+}
+
+/** Variables as `.env` text that {@link parseEnv} reads back as they are, each value quoted by {@link envValue}. */
 export function toEnv(vars: Record<string, string>): string {
-  const quote = (v: string) => {
-    if (/^[A-Za-z0-9_\-./:@,+=%?&~]*$/.test(v)) return v;
-    if (!/['\r\n]/.test(v)) return `'${v}'`;
-    return `"${v.replace(/[\\"\n\r\t]/g, (c) => ({ "\n": "\\n", "\r": "\\r", "\t": "\\t" })[c] ?? `\\${c}`)}"`;
-  };
   return Object.entries(vars)
-    .map(([k, v]) => `${k}=${quote(v)}\n`)
+    .map(([k, v]) => `${k}=${envValue(v)}\n`)
     .join("");
 }
 
@@ -1584,8 +1624,9 @@ export interface Usage {
 export interface NotifyTarget {
   id: string;
   project: string;
-  /** `email`: the project's owner, at their account's address (never an address someone names). */
-  kind: "webhook" | "slack" | "discord" | "teams" | "googlechat" | "email" | "pagerduty" | "opsgenie";
+  /** `email`: the project's owner, at their account's address (never an address someone names).
+   *  `chat`: cards with buttons through one of roll code's chat installs (`bindChat` makes it). */
+  kind: "webhook" | "slack" | "discord" | "teams" | "googlechat" | "email" | "pagerduty" | "opsgenie" | "chat";
   /** The URL's host (the URL itself isn't returned); an email target's says who it reaches. */
   host: string;
   events: NotifyEvent[];
@@ -1609,17 +1650,20 @@ export interface NotifyEscalation {
   to: string;
 }
 
-/** An open alert: from its opening event until one closing it (its resolve, a deploy that works). */
+/** An alert: open from its opening event until one closing it (its resolve, a deploy that
+ *  works), then the project's history for 30 days. */
 export interface OpenAlert {
   /** `alr_…`, the same for the whole incident. */
   id: string;
+  /** Its opening event's: what a list's next page is `before`. */
+  seq: number;
   kind: string;
   service: string;
   environment: string;
   /** The opening message's title. */
   about: string;
   opened_at: number;
-  /** Closed (only on one read by id: the list is of open ones). */
+  /** A closed one's: read by id, or listed with `state: "closed" | "all"`. */
   closed_at?: number;
   acked: { by: string; at: number } | null;
   escalated_at: number | null;
@@ -1845,6 +1889,41 @@ const svc = (id: string) => `/v1/apps/services/${enc(id)}`;
 const env = (id: string, e: string) => `${svc(id)}/environments/${enc(e)}`;
 const dep = (id: string, e: string, d: string) => `${env(id, e)}/deploys/${enc(d)}`;
 
+/** Services read in one answer (`GET /v1/apps/services?limit=`). */
+const SERVICES_PAGE = 200;
+
+/** Why roll apps refused, where a page acts on it (docs/apps/http-api.md, "Error codes": the
+ *  same list, and apps-control's `Code`). A refusal with none says all it has in its status. */
+export const APPS_ERROR_CODES = [
+  "frozen",
+  "held",
+  "needs_approval",
+  "paused",
+  "spend_limit",
+  "not_deployed",
+  "image_gone",
+  "stale",
+  "name_taken",
+  "domain_held",
+  "dns_conflict",
+  "move_blocked",
+  "secrets_switch",
+  "already_offered",
+  "limit_reached",
+  "idempotency_key_reused",
+] as const;
+export type AppsErrorCode = (typeof APPS_ERROR_CODES)[number];
+
+/** Whether `e` is roll apps' refusal for that reason: its `code`, never its words. */
+export function refused(e: unknown, code: AppsErrorCode): boolean {
+  return e instanceof ApiError && e.code === code;
+}
+
+/** A call made with `fetch` here (a body that isn't JSON) refuses as `call` does. */
+function refusal(res: Response, data: { error?: string; code?: unknown } | null): ApiError {
+  return new ApiError(data?.error ?? `${res.status} ${res.statusText}`.trim(), res.status, typeof data?.code === "string" ? data.code : undefined);
+}
+
 function qs(q: Record<string, string | number | boolean | undefined>) {
   const p = Object.entries(q).filter(([, v]) => v !== undefined && v !== false);
   return p.length ? `?${p.map(([k, v]) => `${k}=${enc(v === true ? "1" : String(v))}`).join("&")}` : "";
@@ -1887,7 +1966,17 @@ export const appsApi = {
   /** A roll.toml or Compose file read as a project (nothing made). */
   importProject: (file: ImportFile | { repo: string; revision?: string } | { git: string; branch?: string }) => call<ProjectImport>("POST", "/v1/apps/import", file),
 
-  services: (project?: string) => call<Service[]>("GET", `/v1/apps/services${qs({ project })}`),
+  /** Every service (a project's, or all of them), read a page at a time: no one answer holds
+   *  them all. */
+  services: async (project?: string) => {
+    const all: Service[] = [];
+    for (let after: string | undefined; ; ) {
+      const page = await call<Service[]>("GET", `/v1/apps/services${qs({ project, limit: SERVICES_PAGE, after })}`);
+      all.push(...page);
+      if (page.length < SERVICES_PAGE) return all;
+      after = page[page.length - 1].id;
+    }
+  },
   /** Makes the service and places its card; a repo or an image source deploys to production at once. */
   create: (body: NewService) => call<Service>("POST", "/v1/apps/services", body),
   service: (id: string) => call<Service>("GET", svc(id)),
@@ -1942,11 +2031,18 @@ export const appsApi = {
   projectUsage: (project: string, month?: string) => call<ProjectUsage>("GET", `/v1/apps/projects/${enc(project)}/usage${qs({ month })}`),
   setLimits: (project: string, body: { alert_usd: number | null; hard_usd: number | null }) => call<SpendLimits>("PUT", `/v1/apps/projects/${enc(project)}/limits`, body),
   /** PagerDuty takes its integration's `routing_key`, Opsgenie its `api_key` (sealed, never returned), each with a `region`. */
+  /** A `chat` target: the project's events as cards in a channel of one of roll code's chat
+   *  installs, with buttons a person presses to act as themselves. A person's call (the caller
+   *  must administer the install; a token is refused). */
+  bindChat: (project: string, body: { install: string; channel: string; events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation }) =>
+    call<NotifyTarget>("POST", `/v1/apps/projects/${enc(project)}/chat`, body),
   addNotifyTarget: (project: string, body: { kind: NotifyTarget["kind"]; url?: string; routing_key?: string; api_key?: string; region?: "us" | "eu"; events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation }) => call<NotifyTarget>("POST", `/v1/apps/projects/${enc(project)}/notifications`, body),
   /** Its events and filters (given ones replace); its URL and secret stay. */
   updateNotifyTarget: (project: string, id: string, body: { events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation | null }) =>
     call<NotifyTarget>("PATCH", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`, body),
-  alerts: (project: string) => call<OpenAlert[]>("GET", `/v1/apps/projects/${enc(project)}/alerts`),
+  /** A project's alerts, newest first: the open ones, or with `state` its history, a page of at
+   *  most `limit` (100) opened before the alert whose `seq` is `before`. */
+  alerts: (project: string, q: { state?: "open" | "closed" | "all"; before?: number; limit?: number } = {}) => call<OpenAlert[]>("GET", `/v1/apps/projects/${enc(project)}/alerts${qs(q)}`),
   alert: (project: string, id: string) => call<OpenAlert>("GET", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}`),
   ackAlert: (project: string, id: string) => call<OpenAlert>("POST", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}/ack`),
   removeNotifyTarget: (project: string, id: string) => call<null>("DELETE", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`),
@@ -1978,7 +2074,7 @@ export const appsApi = {
   slo: (id: string, e: string) => call<SloReport>("GET", `${env(id, e)}/slo`),
   sbom: (id: string, e: string, d: string) => call<unknown>("GET", `${dep(id, e, d)}/sbom`),
   /** Its image's signed SLSA provenance (a DSSE envelope), when roll built it. */
-  provenance: (id: string, e: string, d: string) => call<{ payloadType: string; payload: string; signatures: { keyid: string; sig: string }[] }>("GET", `${dep(id, e, d)}/provenance`),
+  provenance: (id: string, e: string, d: string) => call<ProvenanceEnvelope>("GET", `${dep(id, e, d)}/provenance`),
   /** A failed deployment explained by its repo owner's model: kept, unless `again` asks anew (charged again). */
   explain: (id: string, e: string, d: string, again = false) => call<Explanation>("POST", `${dep(id, e, d)}/explain${qs({ again })}`),
   vulnerabilities: (id: string, e: string, d: string) => call<{ scan: ScanSummary | null; vulnerabilities: Vulnerability[] }>("GET", `${dep(id, e, d)}/vulnerabilities`),
@@ -1994,7 +2090,8 @@ export const appsApi = {
   pin: (id: string, e: string, d: string, on: boolean) => call<Deployment>(on ? "POST" : "DELETE", `${dep(id, e, d)}/pin`),
   rollback: (id: string, e: string, d: string, keepVariables = false) => call<Deployment>("POST", `${dep(id, e, d)}/rollback`, keepVariables ? { keep_variables: true } : undefined),
   /** Back to the one live before what runs (the server walks back through rollbacks). */
-  rollbackPrevious: (id: string, e: string) => call<Deployment>("POST", `${env(id, e)}/rollback`),
+  /** `from`: the deployment the caller saw live; a 409 once another is, or while a rollback is on its way. */
+  rollbackPrevious: (id: string, e: string, from?: string) => call<Deployment>("POST", `${env(id, e)}/rollback`, from ? { from } : undefined),
   /** A person's approval of a deployment waiting at ready; the last one needed puts it live. */
   approve: (id: string, e: string, d: string) => call<{ deployment: string; approved_by: string[]; needed: number; live: string | null; waiting?: string }>("POST", `${dep(id, e, d)}/approve`),
   /** The live image again with the current variables and settings: no build, same revision. */
@@ -2013,7 +2110,8 @@ export const appsApi = {
   restore: (id: string, e: string, b: string, from?: string) => call<Backup>("POST", `${env(id, e)}/volume/backups/${encodeURIComponent(b)}/restore`, from ? { from } : undefined),
   cancel: (id: string, e: string, d: string) => call<Deployment>("POST", `${dep(id, e, d)}/cancel`),
   /** What a person says to a manual rollout waiting for them. */
-  rollout: (id: string, e: string, d: string, action: "advance" | "all" | "abort") => call<{ deployment: string }>("POST", `${dep(id, e, d)}/rollout`, { action }),
+  /** `share`: the step the caller saw it held at; a 409 once it's at another. */
+  rollout: (id: string, e: string, d: string, action: "advance" | "all" | "abort", share?: number) => call<{ deployment: string }>("POST", `${dep(id, e, d)}/rollout`, share === undefined ? { action } : { action, share }),
 
   restart: (id: string, e: string) => call<Environment>("POST", `${env(id, e)}/restart`),
   /** Just this one: a fresh instance answers before it leaves (a web service's), the others stay. */
@@ -2051,7 +2149,7 @@ export const appsApi = {
     const res = await fetch(`${ROLL_API}${env(id, e)}/logs${qs({ ...q, http: q.http || undefined, tail: q.tail ?? 500 })}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
     onApiStatus(res.status);
     const data = await res.json().catch(() => null);
-    if (!res.ok) throw new Error(data?.error ?? `${res.status} ${res.statusText}`.trim());
+    if (!res.ok) throw refusal(res, data);
     return { lines: data as LogLine[], truncated: res.headers.get("x-roll-search-truncated") === "1" };
   },
   /** What's at `path` (absolute) in a running instance, as a tar (`GET …/files`, admin); the instance answering is `X-Roll-Instance`. */
@@ -2060,7 +2158,7 @@ export const appsApi = {
     onApiStatus(res.status);
     if (!res.ok) {
       const data = await res.json().catch(() => null);
-      throw new Error(data?.error ?? `${res.status} ${res.statusText}`.trim());
+      throw refusal(res, data);
     }
     return { tar: await res.blob(), instance: res.headers.get("x-roll-instance") };
   },
@@ -2070,7 +2168,7 @@ export const appsApi = {
     onApiStatus(res.status);
     if (!res.ok) {
       const data = await res.json().catch(() => null);
-      throw new Error(data?.error ?? `${res.status} ${res.statusText}`.trim());
+      throw refusal(res, data);
     }
     return res.blob();
   },
@@ -2079,7 +2177,7 @@ export const appsApi = {
     const res = await fetch(`${ROLL_API}${env(id, e)}/files${qs({ path, instance })}`, withSession({ method: "PUT", headers: { ...apiHeaders(), "content-type": "application/x-tar" }, body: tar }));
     onApiStatus(res.status);
     const data = await res.json().catch(() => null);
-    if (!res.ok) throw new Error(data?.error ?? `${res.status} ${res.statusText}`.trim());
+    if (!res.ok) throw refusal(res, data);
     return data as { instance: string; path: string };
   },
   /** Drops kept answers (`POST …/cache/purge`): some paths (a trailing `*` a prefix), some tags, or (neither) all of them. */
@@ -2091,7 +2189,7 @@ export const appsApi = {
     const res = await fetch(`${ROLL_API}${env(id, e)}/deploys`, withSession({ method: "POST", headers, body }));
     onApiStatus(res.status);
     const data = await res.json().catch(() => null);
-    if (!res.ok) throw new Error(data?.error ?? `${res.status} ${res.statusText}`.trim());
+    if (!res.ok) throw refusal(res, data);
     return data as Deployment;
   },
   metrics: (id: string, e: string, minutes = 60) => call<Metrics>("GET", `${env(id, e)}/metrics${qs({ minutes })}`),
@@ -2372,6 +2470,75 @@ export const hostOf = (url: string | null | undefined) => {
 };
 
 export const shortSha = (sha: string | null | undefined) => (sha ? sha.slice(0, 7) : "");
+
+/** A build's signed provenance as the API answers it: a DSSE envelope, its in-toto statement base64 in `payload`. */
+export interface ProvenanceEnvelope {
+  payloadType: string;
+  payload: string;
+  signatures: { keyid: string; sig: string }[];
+}
+
+/** What a provenance statement says, as a person reads it (`roll apps provenance` prints the same). */
+export interface Provenance {
+  /** The image it's about: its name and digest. */
+  subjects: { name: string; sha256: string }[];
+  builder: string;
+  buildType: string;
+  /** Where the source came from (a repo, a Git URL, `roll up`), and the revision built. */
+  source: string | null;
+  revision: string | null;
+  /** What the build resolved: the commit, each base image by digest. */
+  from: { uri: string; digest: string }[];
+  provider: string | null;
+  framework: string | null;
+  dockerfileSha256: string | null;
+  /** The build variables' names, never their values. */
+  variables: string[];
+  startedOn: string | null;
+  finishedOn: string | null;
+  signatures: number;
+}
+
+/** The statement inside an envelope (SLSA v1, as `apps-control/src/provenance.rs` writes it); null when it isn't one. */
+export function readProvenance(envelope: ProvenanceEnvelope): Provenance | null {
+  let st: unknown;
+  try {
+    st = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(envelope.payload), (c) => c.charCodeAt(0))));
+  } catch {
+    return null;
+  }
+  const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+  const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+  const text = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+  const predicate = obj(obj(st).predicate);
+  const def = obj(predicate.buildDefinition);
+  const run = obj(predicate.runDetails);
+  const external = obj(def.externalParameters);
+  const internal = obj(def.internalParameters);
+  const src = obj(external.source);
+  const builder = text(obj(run.builder).id);
+  if (!builder) return null;
+  const digestOf = (v: unknown) => {
+    const [algo, hex] = Object.entries(obj(v))[0] ?? [];
+    return algo && typeof hex === "string" ? `${algo}:${hex}` : "";
+  };
+  const where = [text(src.repo) ?? text(src.url) ?? (src.kind === "upload" ? "roll up" : null), text(src.root)].filter(Boolean).join(" · ");
+  return {
+    subjects: list(obj(st).subject).map((s) => ({ name: text(obj(s).name) ?? "", sha256: text(obj(obj(s).digest).sha256) ?? "" })),
+    builder,
+    buildType: text(def.buildType) ?? "",
+    source: where || null,
+    revision: text(external.revision),
+    from: list(def.resolvedDependencies).map((d) => ({ uri: text(obj(d).uri) ?? "", digest: digestOf(obj(d).digest) })),
+    provider: text(internal.provider),
+    framework: text(internal.framework),
+    dockerfileSha256: text(internal.dockerfile_sha256),
+    variables: list(internal.variables).filter((v): v is string => typeof v === "string"),
+    startedOn: text(obj(run.metadata).startedOn),
+    finishedOn: text(obj(run.metadata).finishedOn),
+    signatures: envelope.signatures?.length ?? 0,
+  };
+}
 
 export function sourceLabel(s: Source) {
   switch (s.kind) {

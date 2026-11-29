@@ -4,6 +4,8 @@
 //! dependencies, so the agents' wire (`agent-proto`) can check a reference without linking roll
 //! secrets. The name rules it holds references to (`is_slug`, `is_key`, `is_segment`) are roll
 //! secrets' own (`roll_secrets::names` uses them).
+//!
+//! [`dotenv_value`] is here for the same reason: roll-cli writes `.env` files exactly as rolld does.
 
 /// An environment slug's longest.
 pub const SLUG_MAX: usize = 32;
@@ -97,6 +99,45 @@ impl Reference {
         let path = if parts.len() == 2 { "/".to_string() } else { format!("/{}", parts[1..parts.len() - 1].join("/")) };
         Ok(Some(Reference { project, env: parts[0].to_string(), path, key: parts[parts.len() - 1].to_string() }))
     }
+}
+
+/// A value as a dotenv line's right-hand side, the one quoting every writer of `.env` files uses
+/// (rolld's `format=dotenv`, `roll secrets export`, `edit` and `mount`; docs/secrets.md,
+/// "Quoting"). A sourcing shell (`set -a; . ./.env`) and the dotenv readers get the value back
+/// and run nothing:
+/// - as is when it's plain;
+/// - in single quotes, which every reader takes literally, line breaks included, when it holds no
+///   `'`, `\r` or `\\` and doesn't end with `\` (python-dotenv reads `\\` inside them, and a
+///   trailing `\` breaks direnv, Compose and python-dotenv);
+/// - else in double quotes with `\`, `"`, `$` and `` ` `` escaped, as a POSIX shell reads them, line
+///   breaks as they are, and `\r` written `\r`. A shell never expands `!` in a file it sources.
+pub fn dotenv_value(v: &str) -> String {
+    let plain = !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@+,=%".contains(c));
+    if plain {
+        return v.to_string();
+    }
+    if !v.contains(['\'', '\r']) && !v.contains("\\\\") && !v.ends_with('\\') {
+        return format!("'{v}'");
+    }
+    let mut s = String::with_capacity(v.len() + 8);
+    s.push('"');
+    for c in v.chars() {
+        match c {
+            '\\' | '"' | '$' | '`' => {
+                s.push('\\');
+                s.push(c);
+            }
+            '\r' => s.push_str("\\r"),
+            o => s.push(o),
+        }
+    }
+    s.push('"');
+    s
+}
+
+/// A value as a shell word (`--format shell`): single quotes, `'` written `'\''`.
+pub fn shell_value(v: &str) -> String {
+    format!("'{}'", v.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]

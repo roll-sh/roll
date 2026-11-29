@@ -269,7 +269,7 @@ async fn recent_requests_are_replayed_against_mains_preview() {
     e.engine.pass().await.unwrap();
     let p = e.engine.store.row_by_change("chg_rp").unwrap().unwrap();
     let main = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
-    let line = |method: &str, path: &str| roll_previews::RequestLine { at: 1, service: "web".into(), method: method.into(), path: path.into(), status: 200, ms: 3 };
+    let line = |method: &str, path: &str| roll_previews::RequestLine { at: 1, service: "web".into(), method: method.into(), path: path.into(), status: 200, ms: 3, trace: None };
     e.apps.request_log.lock().insert(p.id.clone(), vec![line("GET", "/api/cart"), line("GET", "/__roll/feedback.js"), line("POST", "/api/pay"), line("GET", "/account/logout")]);
     e.apps.request_log.lock().insert(main.id.clone(), vec![line("GET", "/api/items"), line("GET", "/api/cart")]);
     let url = e.engine.store.services(&p.id).unwrap().into_iter().find(|s| s.name == "web").unwrap().url;
@@ -298,7 +298,9 @@ async fn recent_requests_are_replayed_against_mains_preview() {
 #[tokio::test]
 async fn writes_are_replayed_on_copies_of_both_previews_data() {
     use base64::Engine as _;
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "replay_writes": true }));
+    // The project signs its replays in: one request, its password a variable of the preview's.
+    let login = json!({ "service": "web", "path": "/api/login", "body": { "email": "qa@example.com", "password": "$QA_PASSWORD" } });
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "replay_writes": true, "replay_login": login, "env": { "QA_PASSWORD": "hunter2" } }));
     e.code.open(change("chg_rw", 1));
     e.engine.pass().await.unwrap();
     e.engine.pass().await.unwrap();
@@ -312,7 +314,14 @@ async fn writes_are_replayed_on_copies_of_both_previews_data() {
     e.engine.store.keep_write(&p.id, &kept("POST", "/api/orders", r#"{"qty":1}"#)).unwrap();
     e.engine.store.keep_write(&main.id, &kept("DELETE", "/api/orders/1", "")).unwrap();
     e.apps.sent_status.lock().insert(format!("{} POST /api/orders", p.id), 500);
-    e.apps.request_log.lock().insert(p.id.clone(), vec![roll_previews::RequestLine { at: 1, service: "web".into(), method: "GET".into(), path: "/api/orders".into(), status: 200, ms: 3 }]);
+    let get = |path: &str| roll_previews::RequestLine { at: 1, service: "web".into(), method: "GET".into(), path: path.into(), status: 200, ms: 3, trace: None };
+    e.apps.request_log.lock().insert(p.id.clone(), vec![get("/api/orders"), get("/api/admin")]);
+    // The orders are signed-in routes (401 without the run's own session); the admin refuses
+    // the test user on both sides.
+    *e.apps.private.lock() = vec!["/api/orders".into()];
+    for id in [&p.id, &main.id] {
+        e.apps.sent_status.lock().insert(format!("{id} GET /api/admin"), 403);
+    }
     let serving = |id: &str| e.engine.store.resources(id).unwrap().into_iter().filter_map(|r| r.r#ref).collect::<Vec<_>>();
     let before: Vec<String> = serving(&p.id).into_iter().chain(serving(&main.id)).collect();
     e.engine.replay(&p.id, "ada").await.unwrap();
@@ -326,11 +335,28 @@ async fn writes_are_replayed_on_copies_of_both_previews_data() {
     }
     let done = done.expect("replayed");
     assert_eq!(done.copies_error, None, "{:?}", done.error);
-    let got: Vec<(&str, &str, u16, u16)> = done.requests.iter().map(|q| (q.method.as_str(), q.path.as_str(), q.status, q.main_status)).collect();
-    assert_eq!(got, vec![("GET", "/api/orders", 200, 200), ("POST", "/api/orders", 500, 200)], "its GETs, then its own writes, oldest first, compared");
+    let got: Vec<(&str, &str, u16, u16, bool)> = done.requests.iter().map(|q| (q.method.as_str(), q.path.as_str(), q.status, q.main_status, q.exercised)).collect();
+    assert_eq!(
+        got,
+        vec![("GET", "/api/orders", 200, 200, true), ("GET", "/api/admin", 403, 403, false), ("POST", "/api/orders", 500, 200, true)],
+        "its GETs, then its own writes, oldest first, compared signed in; one both sides refuse is not exercised, never the same ({:?})",
+        done.sign_in
+    );
+    // Each side's run signed in once, with its own preview's variable, and its requests carried
+    // that run's own session (the fake answers 401 to any other); the record only says so.
+    let run = format!("web@replay-{}", p.id.trim_start_matches("pv_"));
+    let body = r#"{"email":"qa@example.com","password":"hunter2"}"#.to_string();
+    let mut sign_ins = e.apps.sign_ins.lock().clone();
+    sign_ins.sort();
+    let mut both = vec![(p.id.clone(), run.clone(), body.clone()), (main.id.clone(), run.clone(), body)];
+    both.sort();
+    assert_eq!(sign_ins, both);
+    assert_eq!(done.sign_in, Some(roll_previews::ReplaySignIn { signed_in: true, why: None }));
+    assert!(done.requests.iter().all(|q| q.signed_in));
+    let said = format!("{} {:?}", serde_json::to_string(&done).unwrap(), e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).collect::<Vec<_>>());
+    assert!(!said.contains("session-of-") && !said.contains("hunter2"), "neither the session nor what made it is kept: {said}");
     assert!(!e.apps.started.lock().iter().any(|(_, s, _, _)| s == "web"), "nothing asked of the services as they serve");
     // Each preview's own code took them, on a copy of its own data: never a branch it serves from.
-    let run = format!("web@replay-{}", p.id.trim_start_matches("pv_"));
     let sent = e.apps.sent.lock().clone();
     assert!(sent.contains(&(p.id.clone(), run.clone(), "POST".into())) && sent.contains(&(main.id.clone(), run.clone(), "POST".into())), "{sent:?}");
     assert!(!sent.iter().any(|(_, _, method)| method == "DELETE"), "what main's preview's visitors sent never reaches the change's code: {sent:?}");
@@ -1408,6 +1434,9 @@ async fn a_rules_reference_to_another_environment_needs_its_writers_reveal_there
             self.0.lock().push((kind, untrusted));
             if maker == "usr_b" { Ok(()) } else { Err(format!("{maker} may not reveal staging:/payments")) }
         }
+        fn read(&self, _: &str, _: (roll_workspace::Kind, &str), _: bool, _: &str, maker: &str) -> Result<String, String> {
+            Err(format!("{maker} reads nothing here"))
+        }
     }
     let e = env(json!({ "enabled": true }));
     let reveal = Arc::new(StagingOnly::default());
@@ -1888,14 +1917,32 @@ async fn a_note_becomes_a_work_item_once() {
     assert!(e.code.comments.lock().iter().any(|(c, b, _, _)| c == "chg_nw" && b.contains(&format!("work item #{}", w.number))), "said on the change");
     assert_eq!(e.engine.open_notes(&p.id).await.unwrap()[0].work.as_ref(), Some(&w), "shown with the note");
     // Its item closed by the team (code-control's `github.rs::a_notes_issue_closed_by_the_team_resolves_it`
-    // decides who counts): resolved by roll, said once, never again.
+    // decides who counts): resolved by roll, said once, never again. On the pass after roll code's
+    // event names the item, not by reading every note's item each pass (that's the sweep, minutes apart).
     e.engine.pass().await.unwrap();
     assert_eq!(e.engine.open_notes(&p.id).await.unwrap().len(), 1, "open until its item closes");
     e.code.closed.lock().insert(w.number, format!("work item #{}", w.number));
     e.engine.pass().await.unwrap();
+    assert_eq!(e.engine.open_notes(&p.id).await.unwrap().len(), 1, "no event and no sweep due: its item isn't read");
+    e.code.changed.lock().numbers.push(w.number);
+    e.engine.pass().await.unwrap();
     e.engine.pass().await.unwrap();
     assert!(e.engine.open_notes(&p.id).await.unwrap().is_empty(), "resolved by its fix");
     assert_eq!(*e.code.said.lock(), [("chg_nw".to_string(), format!("**Reply on the preview** · `rv_n1`\n\nResolved by roll: work item #{} closed.", w.number))], "said once, by roll");
+    // A note its automation sent to Jira has no work item: Jira's own word that its issue is done
+    // (code-control's `automations.rs::a_notes_jira_issue_done_resolves_it` decides what counts)
+    // resolves it the same way, once, and is told back so it isn't read again.
+    let sent = roll_previews::notes::Note { id: "rv_n2".into(), path: "/cart".into(), selector: String::new(), note: "The total is wrong".into(), by: "ada".into(), at: 2, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None };
+    e.code.feedback.lock().get_mut("chg_nw").unwrap().push(sent);
+    let done = roll_previews::ports::TrackedClosed { id: "nis_1".into(), change: "chg_nw".into(), note: "rv_n2".into(), what: "Jira issue PROJ-7".into() };
+    for _ in 0..2 {
+        *e.code.tracked.lock() = vec![done.clone()];
+        e.code.changed.lock().tracked = true;
+        e.engine.pass().await.unwrap();
+        assert!(e.code.tracked.lock().is_empty(), "told back");
+    }
+    assert!(e.engine.open_notes(&p.id).await.unwrap().is_empty(), "resolved by Jira's word");
+    assert_eq!(e.code.said.lock()[1..], [("chg_nw".to_string(), "**Reply on the preview** · `rv_n2`\n\nResolved by roll: Jira issue PROJ-7 done.".to_string())], "said once, by roll");
     // A token that may write previews but not the repo's code makes none: it's roll code's.
     use tower::ServiceExt;
     let mut req = axum::http::Request::post(format!("/v1/previews/{}/notes/rv_n1/work", p.id)).body(axum::body::Body::empty()).unwrap();

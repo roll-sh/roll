@@ -22,6 +22,30 @@ pub fn app(admin_token: Option<&str>) -> App {
     app_with(|c| c.admin_token = admin_token.map(str::to_string))
 }
 
+/// roll's accounts as linking asks them: a session that proved who it is lately (every one but
+/// `ses_old`), and what the accounts were mailed.
+#[derive(Default)]
+pub struct People {
+    /// (the account, the subject, the text)
+    pub mailed: parking_lot::Mutex<Vec<(String, String, String)>>,
+}
+
+impl roll_auth::Sessions for People {
+    fn cookie(&self) -> &str {
+        "roll_session"
+    }
+    fn resolve<'a>(&'a self, _: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Session>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn fresh<'a>(&'a self, _: &'a str, session: &'a str) -> roll_auth::BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move { Ok(session != "ses_old") })
+    }
+    fn tell<'a>(&'a self, user: &'a str, subject: &'a str, text: &'a str) -> roll_auth::BoxFuture<'a, Result<(), String>> {
+        self.mailed.lock().push((user.into(), subject.into(), text.into()));
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// An app whose config `f` adjusts.
 pub fn app_with(f: impl FnOnce(&mut Config)) -> App {
     let dir = tempfile::tempdir().unwrap();
