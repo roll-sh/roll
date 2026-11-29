@@ -211,9 +211,9 @@ rewrites it.
 - Why a test and not a lint rule: there's no ESLint in the dashboard, and the dashboard's vitest
   run is part of every gate already.
 - Widened 2026-11-29 to "Reading …" and "Looking …" lines, which pages used as much as "Loading …"
-  (Metrics' "Reading its services…", a run's "Loading the run…", a panel's "Reading rows…"). 27
+  (Metrics' "Reading its services…", a run's "Loading the run…", a panel's "Reading rows…"). 28
   panels and dialogs whose whole content was such a line hold the content's place with
-  `Connecting shape="lines"` now, the words kept as what a screen reader hears: 12 by hand
+  `Connecting shape="lines"` now, the words kept as what a screen reader hears: 13 by hand
   (lines inside a ternary or an early return), 15 by the codemod, which learned the same words.
   #1211's slow log line joined `ALLOWED`. Inline status words (a select's option, "Load more"
   turning into "Loading…", "Reading history…" beside a blame) stay words.
