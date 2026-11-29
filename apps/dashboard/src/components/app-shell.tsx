@@ -10,6 +10,8 @@ import { useMarkState } from "./mark-state";
 import { ReauthDialog } from "./reauth-dialog";
 import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-api";
+import { useUnreachableSince } from "@/lib/reach";
+import { ROLL_API } from "@/lib/roll-api";
 import { NewProjectDialog } from "./workspace/new-project";
 import { Sidebar } from "./workspace/sidebar";
 
@@ -75,6 +77,7 @@ export function AppShell({ crumb, actions, bleed = false, children }: { crumb: R
               <NavProgress />
             </header>
             <SecondFactorNotice />
+            <UnreachableNotice />
 
             {bleed ? (
               <main className="relative min-h-0 flex-1">{children}</main>
@@ -109,6 +112,28 @@ export function AppShell({ crumb, actions, bleed = false, children }: { crumb: R
         )}
       </div>
     </LucideProvider>
+  );
+}
+
+/**
+ * rolld stopped answering while a page is open: the page keeps what it last loaded, and this says
+ * so once, quietly, under the header (Linear's "offline" line). Only after 2 s, so a blip never
+ * flashes; gone with the next answer.
+ */
+function UnreachableNotice() {
+  const since = useUnreachableSince();
+  const [shown, setShown] = useState(false);
+  useEffect(() => {
+    if (since === null) return setShown(false);
+    const t = setTimeout(() => setShown(true), Math.max(0, since + 2000 - Date.now()));
+    return () => clearTimeout(t);
+  }, [since]);
+  if (!shown) return null;
+  return (
+    <div role="status" className="fade-in flex items-center gap-2 border-b border-line bg-panel-2/60 px-4 py-1.5 text-[12px] text-muted">
+      <i className="size-1.5 shrink-0 rounded-full bg-danger" aria-hidden />
+      Can&apos;t reach rolld at {ROLL_API}. Showing what was last loaded; trying again.
+    </div>
   );
 }
 

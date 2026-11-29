@@ -13,6 +13,7 @@ import { withSession } from "./code-token";
 import { grantFor, tokenOf } from "./secrets-tokens";
 import { apiHeaders, onApiStatus, ROLL_API } from "./roll-api";
 import { startEarly, viaEarly } from "./prefetch";
+import { reaching } from "./reach";
 
 /** The API's shapes live in the `@roll/secrets` package, shared with services. */
 export type * from "@roll/secrets/types";
@@ -52,7 +53,7 @@ export function prefetchSecrets(project: string) {
 
 // `quiet`: started early, so it never asks for sign-in itself.
 async function send<T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> {
-  const res = await fetch(
+  const res = await reaching(fetch(
     `${ROLL_API}${path}`,
     withSession({
       method,
@@ -60,7 +61,7 @@ async function send<T>(method: string, path: string, body?: unknown, quiet = fal
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: "no-store",
     }),
-  );
+  ));
   if (!quiet) onApiStatus(res.status);
   const text = await res.text();
   let data: unknown = null;

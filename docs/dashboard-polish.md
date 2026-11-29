@@ -100,7 +100,8 @@ Postgres, streams), roll code's, queues' (`prefetchQueues`), tasks' (`prefetchTa
 (`prefetchStorage`) and secrets' (`prefetchSecrets`). The
 routes that use it are Redis, NoSQL and search (list and database), Postgres (`/databases`), Code,
 streams, the queues overview, tasks, storage, a project's secrets, MCP and access, Approvals, and a
-project's members, logs, metrics and previews. Pages that read once (members, logs, metrics, a
+project's members, logs, metrics and previews, and roll code's repo pages (a repo, a change)
+and owner pages. Pages that read once (members, logs, metrics, a
 project's secrets) start with `prefetchOnce`: a hover's answer, never a remembered one. Storage's and secrets'
 held answers are keyed by who's asking as well as the path (a console session, an account, a
 token), so a sign-in or a switch between a hover and a click never hands one person's answer to
@@ -142,6 +143,15 @@ asks for them.
     failed read.
 - The sidebar keeps it short ("Projects didn't load. Try again"; the full reason is in its
   tooltip and on the page).
+- When rolld goes away while a page is open, the page keeps what it last loaded, and the shell says
+  so once under the header: "Can't reach rolld at …. Showing what was last loaded; trying again."
+  That's Linear's offline line. `lib/reach.ts` is fed by every API client's requests (`reaching`):
+  `roll-api`, roll code, queues, tasks, storage and secrets. A failed connection marks rolld
+  unreachable and any answer clears it. The line waits 2 s, so a blip never flashes.
+  - Before, the product pages swapped everything for their "rolld isn't running" panel, and the
+    others kept old data with no word.
+  - The panel now shows only when nothing has loaded yet (`offline && <nothing>`, as the queues
+    pages already did).
 
 ### Keeping it that way
 
@@ -230,12 +240,15 @@ draws the first frame, so the logo is there in the server's HTML.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Prefetch for a repo's pages** (`/dashboard/code/$owner/$repo`): its first reads through roll
-   code's client, `instant` where they poll.
-2. **Errors after the first read:** find what each open page does when its poll starts failing.
-   The Redis list swaps to its "rolld isn't running" panel; others may keep old data with no
-   word. Settle on one quiet way to say it ("Can't reach rolld, retrying", as Linear shows when
-   it goes offline) and keep the data on screen.
+1. **Keyboard navigation** (Linear's "G then H"): today the dashboard has ⌘K and nothing else
+   between pages.
+   - `G` then a letter goes to Home, Code, MCP and access, or the open project's Canvas, Secrets,
+     Previews, Logs and Metrics.
+   - `?` lists the keys.
+   - Never while typing in a field, and never over the agents, which have their own keys.
+2. **Light mode for what this round added:** the unreachable line, `LoadFailed`, the skeleton
+   shapes. Look at them on a light contact sheet and adjust tokens where they're too faint.
+
 
 Looked at and left: the agents surface's first load. "Connecting…" under the thinking mark is
 its design system's full-window state (docs/code/agents-design.md). It honours the loading rules,

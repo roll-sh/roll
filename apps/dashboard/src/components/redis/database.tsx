@@ -123,7 +123,8 @@ export function RedisDatabase({ id }: { id: string }) {
     </>
   );
 
-  if (offline) {
+  // Once it has loaded, the page keeps its data while rolld is away (the shell says so).
+  if (offline && !db) {
     return (
       <AppShell crumb={crumb}>
         <Offline />

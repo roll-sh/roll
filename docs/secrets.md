@@ -235,9 +235,12 @@ do. It speaks the same HTTP API as the CLI and the clients, with a roll token or
     except a user's IAM user name.
   - **`roll_secrets_cloud_account`**: `cloud = "gcp"` or `"azure"`, with that cloud's fields.
   - **`roll_secrets_saas_rotator`**: `vendor`, `target` (JSON, `jsonencode({…})`; roll's defaults
-    and lowercased hosts aren't a change), `credential_wo` and `credential_expires_at` (RFC 3339).
-    Bumping `credential_wo_version` replaces the credential in place (`PATCH …/saas/{id}`), as do a
-    new name and a new date; another vendor or target replaces the registration.
+    and lowercased hosts aren't a change), `credential_wo` and `credential_expires_at` (RFC 3339),
+    and for Cognito `retire_original` (below). Bumping `credential_wo_version` replaces the
+    credential in place (`PATCH …/saas/{id}`), as do a new name, a new date and `retire_original`;
+    another vendor or target replaces the registration. `vendor` takes the names in "SaaS
+    rotators"' table: the provider's `TestSaasVendorsAreRolls` reads that table, and roll-secrets'
+    `the_vendor_table_is_every_vendor` checks it against its own vendors.
 
   Sinks, Apps and accounts have no `PATCH`, so every attribute replaces them.
 - **Project settings**, imported by `prj_…`:
@@ -1675,7 +1678,7 @@ two weeks before (`its gitlab credential expires 2026-12-03: after that roll can
 its keys`) and `expired` after, by name: never the credential. The list answers the date.
 
 **Replacing the credential in place.** Before it ends, give the registration a new one: `PATCH
-…/saas/{id} {credential?, credential_expires_at?, name?}` (`admin`; `roll secrets saas update
+…/saas/{id} {credential?, credential_expires_at?, name?, retire_original?}` (`admin`; `roll secrets saas update
 sas_… --credential-stdin --credential-expires 2027-12-31`, the credential on stdin; the key button,
 "Replace credential", in the dashboard). A new credential is checked with the vendor exactly as
 registering checks one (below), outside any transaction, then sealed bound to the registration's
@@ -1685,7 +1688,7 @@ revocation from then on (a retired key's, after its grace period, included) uses
 vendor and target never change in place: another account is another registration. A new credential
 without `credential_expires_at` has no end date (the old date was the old credential's); `null`
 clears the date. Each change is one `saas.update` row in the audit log naming what changed (name,
-credential, credential expiry), never the value. It's not an event on the feed: `access.changed` is
+credential, credential expiry, retire_original), never the value. It's not an event on the feed: `access.changed` is
 about who may change what (an environment's protection, a folder's policy), and nothing else fits.
 
 Registering checks the credential with the vendor first, read only, so a credential the vendor
@@ -1867,7 +1870,9 @@ instead of at the first rotation:
   [`DeleteUserPoolClientSecret`](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_DeleteUserPoolClientSecret.html)),
   and they take turns as an IAM user's access keys do ("AWS"): each rotation lists the client's
   secrets, adds one Cognito generates, and deletes the one it replaces after `grace_minutes` (at
-  once after a leak, with `leaks.rotate`). The registration stores no credential (one sent is a
+  once after a leak, with `leaks.rotate`; with both slots full, a leak's rotation, or any with
+  `grace_minutes` 0, deletes roll's current secret first to make room, so the client's original
+  stays and the rotation isn't blocked). The registration stores no credential (one sent is a
   400): roll acts as `aws_role`, one of the project's AWS roles (`…/aws-roles`, either trust), and
   only while whoever registered the role may still manage the project, as for the rotator itself.
   Each call takes a session of its own named `roll-cognito-<rotator id>` (a trust policy's
@@ -1877,11 +1882,26 @@ instead of at the first rotation:
   so the role's own policy needs those three on the pool and nothing it allows besides reaches
   roll's sessions. Requests go to Cognito's regional host, `cognito-idp.{region}.amazonaws.com`,
   never a URL the registration names; `region` is a commercial AWS region and `user_pool_id` must be
-  in it. A client with two secrets already is refused (409 `in_use`), never pruned: a client
-  starts with the secret Cognito made with it, so linking adds roll's beside it, and the next
-  rotation fails until that first one is deleted once your apps use roll's (`aws cognito-idp
+  in it. Otherwise a client with two secrets already is refused (409 `in_use`, naming
+  `--retire-original`), never pruned, unless the registration has `retire_original`: a client starts with the secret
+  Cognito made with it, so linking adds roll's beside it, and the next rotation fails until that
+  first one is deleted once your apps use roll's (`aws cognito-idp
   delete-user-pool-client-secret`), as it does inside the last grace period. One environment per
-  registration. Link `COGNITO_CLIENT_SECRET` to `secret` and `COGNITO_CLIENT_ID` to `id` (the
+  registration.
+  - **`retire_original`, the opt-in to delete the original.** Off by default: roll never deletes a
+    secret it didn't make. With it (`POST …/saas {…, retire_original: true}`, `roll secrets saas
+    add … --retire-original`, `PATCH …/saas/{id} {retire_original}`, `roll secrets saas update
+    sas_… --retire-original` / `--no-retire-original`, the Terraform attribute, the dashboard's
+    checkbox), a rotation that finds both slots full deletes the one secret that isn't roll's
+    current one, and only when the stored current value is roll's own (its `secret_id` is one of
+    the two Cognito lists) and its grace period has passed since roll issued it; earlier, it's the
+    409, saying how long to wait. A leak's rotation never deletes the original (above). This is
+    the only way roll deletes a secret it didn't make. Then it adds the new secret, and
+    roll's previous one is deleted after the grace period as usual. Only the registration's maker
+    (`created_by`) turns it on, while they may still manage the project, as every rotation checks
+    (403 for anyone else; any admin turns it off). Turning it on or off is in the registration's
+    `saas.add` or `saas.update` audit row, and each deletion is a `saas.retire_original` row naming
+    the secret's id, the client and the maker. A restored backup's registration has it off. Link `COGNITO_CLIENT_SECRET` to `secret` and `COGNITO_CLIENT_ID` to `id` (the
   client's id, which doesn't change). The role can't be deleted while a Cognito rotator uses it,
   and the registration's credential can't be replaced (another role is another registration).
 
@@ -7399,9 +7419,9 @@ isn't in the workspace is 404.
 | `PATCH /rotators/{id}` | `{name?, url?}` | `Rotator` (`admin`; a new URL is checked first, and makes the caller the rotator's `created_by` (the audit row names both; a workload identity's login is a 400); a name change keeps the maker) |
 | `POST /rotators/{id}/rotate-secret` | | `Rotator & {secret}` (`admin`; the new signing secret, shown once) |
 | `GET /saas` | | `SaasRotator[]` (`read` on the project; never the credential) |
-| `POST /saas` | `{name, vendor, target, credential?, credential_expires_at?}` (`credential` for every vendor but `cognito`, which takes none) (`credential_expires_at`: when the credential ends at the vendor, ms, in the future) | 201 `SaasRotator` (`admin`; never the credential; `credential_expires_at` when given) |
+| `POST /saas` | `{name, vendor, target, credential?, credential_expires_at?, retire_original?}` (`credential` for every vendor but `cognito`, which takes none) (`credential_expires_at`: when the credential ends at the vendor, ms, in the future; `retire_original`: `cognito` only, "SaaS rotators") | 201 `SaasRotator` (`admin`; never the credential; `credential_expires_at` when given) |
 | `DELETE /saas/{id}` | | 204; 409 while a key links to it or a retired key waits (`admin`) |
-| `PATCH /saas/{id}` | `SaasRotatorChange` | `SaasRotator` (`admin`; a new `credential` is checked with the vendor first, read only, and a refused one is a 400 that changes nothing; a new `credential` makes the caller the registration's `created_by`, so its links act at the replacer's rights from then on, and the audit row names both (a workload identity's login is a 400); a name or date change keeps the maker; never the credential) |
+| `PATCH /saas/{id}` | `SaasRotatorChange` | `SaasRotator` (`admin`; a new `credential` is checked with the vendor first, read only, and a refused one is a 400 that changes nothing; a new `credential` makes the caller the registration's `created_by`, so its links act at the replacer's rights from then on, and the audit row names both (a workload identity's login is a 400); a name or date change keeps the maker; `retire_original: true` only from the maker (403), `cognito` only; never the credential) |
 | `GET /public-certs` | | `PublicCert[]` (`read` on the project; never a credential, the EAB key or the private key; `aws_role`, `rfc2136`, `renewals_asked` and `renew_after`, the caps' state) |
 | `POST /public-certs` | `NewPublicCert` | 201 `PublicCert`, `status: "pending"` (`admin`; `dns_provider` `cloudflare`, `route53` or `rfc2136`, with `dns_credential`, or for Route 53 `aws_role` instead; RFC 2136 also takes `rfc2136`; the DNS credential is checked first: each name's zone, read only, or for RFC 2136 a probe value written and removed at each name; the order is the background job's) |
 | `PATCH /public-certs/{id}` | `PublicCertChange` | `PublicCert` (`admin`; new `domains`, `dns_credential`, `aws_role` or `rfc2136`, checked as adding one checks it, order a new certificate at once; `rotate_days` over the current certificate's lifetime less 14 days is a 400; a new `dns_credential` makes the caller the registration's `created_by`, as for `PATCH /saas/{id}`) |
