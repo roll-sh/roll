@@ -184,6 +184,20 @@ impl Client {
         })
     }
 
+    /// `POST /webhooks/{application}/{token}`: a message after an interaction that was already
+    /// acknowledged, shown only to whoever made it (`flags: 64`). The interaction's token is what
+    /// lets it be sent (for fifteen minutes): it goes in the path and nowhere else.
+    pub async fn follow_up(&self, application_id: &str, token: &str, text: &str) -> Result<(), Error> {
+        let path = format!(
+            "/webhooks/{}/{}",
+            percent_encode(application_id),
+            percent_encode(token)
+        );
+        let body = json!({ "content": text, "flags": 64 });
+        let _: MessageAnswer = self.call(Method::POST, &path, Some(&body)).await?;
+        Ok(())
+    }
+
     /// The DM channel with `user` (`POST /users/@me/channels`). Fails when the user shares no
     /// guild with the bot or has DMs closed.
     pub async fn dm_channel(&self, user: &str) -> Result<String, Error> {

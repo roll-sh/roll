@@ -331,8 +331,10 @@ id-token: write`. A job using it: [GitHub Actions](secrets/platforms.md#github-a
 - A value whose name steers the runner's own programs (`roll run`'s list: `PATH`, `NODE_OPTIONS`,
   `LD_PRELOAD`, `BASH_ENV`, `GIT_*`, `*_OPTS`…) isn't written to `GITHUB_ENV`, where it would reach
   every later step: it's named (`not set for later steps …: NODE_OPTIONS`), still masked, and left
-  out of `keys`. `allow: NODE_OPTIONS` (comma- or space-separated, any case) exports one anyway.
-  GitHub's runner refuses `NODE_OPTIONS` from `GITHUB_ENV` itself since 2.309.0
+  out of `keys`. So is one that's the runner's own (`ACTIONS_*`: the job's OIDC request; `INPUT_*`:
+  later actions' inputs; `RUNNER_*`), in the Action only (`action_prefixes`: a folder's
+  `RUNNER_`-named value is normal under `roll run`). `allow: NODE_OPTIONS` (comma- or
+  space-separated, any case) exports one anyway. GitHub's runner refuses `NODE_OPTIONS` from `GITHUB_ENV` itself since 2.309.0
   ([changelog](https://github.blog/changelog/2023-10-05-github-actions-node_options-is-now-restricted-from-github_env/)).
   The step's outputs (`export: false`) steer nothing and get every value.
 - No dependencies: Node's own `fetch`, nothing to bundle or audit.
@@ -3645,8 +3647,8 @@ roll secrets scan    --store [KEY=]FILE:LINE                   # move one such c
 roll secrets scan    --pre-receive [--budget 4s] [--fail-open] [--breakglass-unrecorded]  # a git server's hook: refuse a push that adds a value (a scan-only token is enough)
 roll secrets breakglass [off | LOGIN[@token:ID]… | token:ID… | *]  # who may push past the hook with `git push -o breakglass` (default: no one; a login is bound to the hook's token)
 roll secrets render  config.tpl [--out config.yml [--watch --exec CMD]]   # ${KEY} filled in
-roll secrets export  [--format dotenv|json|shell|yaml|docker|kubernetes] [--name N --namespace NS]
-roll secrets mount   .env [--format dotenv|json]               # a named pipe each read of which gets the current values ("A local .env")
+roll secrets export  [--format dotenv|json|shell|yaml|docker|kubernetes] [--name N --namespace NS] [--allow NAME]…
+roll secrets mount   .env [--format dotenv|json] [--allow NAME] # a named pipe each read of which gets the current values ("A local .env")
 roll secrets envs    ls | add NAME [--base ENV --ephemeral] | rename OLD NEW | rm NAME [--yes] | recover NAME | order A B C
 roll secrets history [KEY]   roll secrets rollback --to SEQ | --at TIME
 roll secrets diff    --from development --to staging | --file .env   # two environments, or a local copy
@@ -3745,7 +3747,8 @@ roll completions bash|zsh|fish|powershell
   machine holds. So a value from roll (the environment's, or an env file's `roll://` reference)
   whose name is a loader's, a shell's, a runtime's or a tool's (`PATH`, `HOME`, `LD_*`, `DYLD_*`,
   `NODE_*`, `npm_config_*`, `GIT_*`, `PYTHON*`, `JAVA_*`, `SSH_*`, `*_OPTS`, `*_OPTIONS`,
-  `*_PROXY`, `CC`, `MAKEFLAGS`…, in any case; a few inert ones such as `NODE_ENV` and `RUST_LOG`
+  `*_PROXY`, `CC`, `MAKEFLAGS`, and names whose value is itself a command: `CMAKE_*`, `CCACHE_*`,
+  `GOCACHEPROG`, `VIMINIT`, `MANOPT`, `RSYNC_RSH`, `DBUS_*_BUS_ADDRESS`…, in any case; a few inert ones such as `NODE_ENV` and `RUST_LOG`
   are set) is left out and named on stderr (`not set here (they'd steer this machine's programs;
   --allow NAME sets one anyway): NODE_OPTIONS`), never its value. `--allow NAME` (repeatable, any
   case) sets one for that run. The shell's own variables and an env file's plain values are this
@@ -3753,6 +3756,16 @@ roll completions bash|zsh|fish|powershell
   and the GitHub Action; GitHub's runner refuses `NODE_OPTIONS` from `GITHUB_ENV` for the same
   reason. `roll secrets render --exec` puts no value in its command's environment (they go to the
   file), and `roll secrets agent` starts no command.
+- `roll secrets export --format shell` and `--format dotenv` (the default) leave out the same
+  names, named on stderr, with the same `--allow NAME`: both are loaded as this machine's
+  environment (`eval` in a direnv `.envrc`, direnv's `dotenv`, `set -a; . ./.env`, Node's
+  `--env-file`, which applies `NODE_OPTIONS` from the file), where one `PROMPT_COMMAND` or `PATH`
+  reaches every program the person runs in that shell. The CLI reads the values as JSON and writes
+  those two formats itself, quoted as rolld quotes them. The other formats keep every value:
+  `docker` is a container's environment (the image's programs, not this machine's), and `json`,
+  `yaml` and `kubernetes` are files a program parses, which start nothing. The values route's own
+  `format=shell` and `format=dotenv` still answer every value (a caller other than `roll` picks
+  what to set).
 - `roll run --watch [--interval 5]` keeps the command as a child and restarts it (SIGTERM, then
   SIGKILL after 10 s) when the environment changes. It polls `…/digest`, a hash of the folder's
   effective keys, versions, fingerprints and links, and of what their references reach (in this
@@ -3823,6 +3836,10 @@ npx prisma migrate dev                            # in another: reads .env as us
   so each reader has a pipe of its own: one that reads slowly still gets exactly one copy, never the
   next read's appended to it. Nothing is written anywhere else: no temporary file, no value in a log, an error or
   a command line.
+- **Names that steer this machine's programs** (`NODE_OPTIONS`, `LD_PRELOAD`, `PATH`… the list
+  `roll run` uses) are left out of the dotenv format and named once on stderr: direnv's `dotenv`
+  and Node's `--env-file` load this file into an environment. `--allow NAME` serves one anyway.
+  `--format json` is served whole, since a program parses it.
 - **Several readers.** The mount always has a writer waiting on the pipe at the path, so a reader's
   open never waits, and each reader is served on its own. Readers that open while others are being
   served (two apps `turbo dev` or `concurrently` starts in one directory, Next.js's workers) each
@@ -3936,7 +3953,10 @@ exist) never falls back, and neither does a file older than `--fallback-max-age`
 
   `direnv allow` once. Every process the shell starts then sees the values, and they change only
   on `direnv reload`: for a server, `roll run [--watch]` keeps them to the one command and follows
-  changes. Each load is one audited read.
+  changes. Each load is one audited read. A value whose name steers the shell or its programs
+  (`PATH`, `PROMPT_COMMAND`, `LD_PRELOAD`, `NODE_OPTIONS`…, `roll run`'s list) isn't exported:
+  direnv shows the `not set here (…)` line naming it, never its value, and
+  `roll secrets export --format shell --allow PATH` exports one anyway.
 
 ### Runtime resolve for services (roll apps)
 

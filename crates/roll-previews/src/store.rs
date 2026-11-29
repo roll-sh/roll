@@ -2962,17 +2962,25 @@ impl Store {
     }
 
     /// The notes made work items that nobody has resolved, on a change's preview: (preview,
-    /// note, change, the item's number).
-    pub fn open_note_work(&self) -> Result<Vec<(String, String, String, u64)>> {
-        let rows: Vec<(String, String, String, i64)> = self.db.read(|c| {
-            c.query(
-                "SELECT w.preview_id, w.review_id, p.change_id, w.number FROM note_work w JOIN previews p ON p.id = w.preview_id \
-                 WHERE w.number > 0 AND p.change_id IS NOT NULL \
-                 AND NOT EXISTS (SELECT 1 FROM resolved_notes r WHERE r.preview_id = w.preview_id AND r.review_id = w.review_id) ORDER BY w.at",
-                params![],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-        })?;
+    /// note, change, the item's number). `numbers`: only those of items with these numbers.
+    pub fn open_note_work(&self, numbers: Option<&[u64]>) -> Result<Vec<(String, String, String, u64)>> {
+        const OPEN: &str = "SELECT w.preview_id, w.review_id, p.change_id, w.number FROM note_work w JOIN previews p ON p.id = w.preview_id \
+             WHERE w.number > 0 AND p.change_id IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM resolved_notes r WHERE r.preview_id = w.preview_id AND r.review_id = w.review_id)";
+        let read = |only: &str, args: Vec<i64>| -> Result<Vec<(String, String, String, i64)>> {
+            Ok(self.db.read(|c| c.query(&format!("{OPEN}{only} ORDER BY w.at"), &args, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))?)
+        };
+        let rows = match numbers {
+            None => read("", Vec::new())?,
+            Some(numbers) => {
+                let mut rows = Vec::new();
+                for chunk in numbers.chunks(200) {
+                    let marks = vec!["?"; chunk.len()].join(", ");
+                    rows.extend(read(&format!(" AND w.number IN ({marks})"), chunk.iter().map(|n| *n as i64).collect())?);
+                }
+                rows
+            }
+        };
         Ok(rows.into_iter().map(|(p, n, c, num)| (p, n, c, num as u64)).collect())
     }
 

@@ -21,9 +21,11 @@ folder), `audience`, `export` (`false`: to the step's outputs instead of the env
 
 A value whose name steers the runner's own programs (`PATH`, `NODE_OPTIONS`, `LD_PRELOAD`,
 `BASH_ENV`, `GIT_*`, `*_OPTS`…: `roll run`'s list, `steering.json`) isn't exported to later steps,
-since whoever can write the environment would run code with everything the job holds. It's named,
-never shown, and still masked. `allow: NODE_OPTIONS` (comma- or space-separated, any case) exports
-one anyway. GitHub's runner refuses `NODE_OPTIONS` from `GITHUB_ENV` for the same reason
+since whoever can write the environment would run code with everything the job holds. Nor is one
+that's the runner's own (`ACTIONS_*`, which holds the job's OIDC request, `INPUT_*`, later actions'
+inputs, and `RUNNER_*`), which only the Action leaves out (`action_prefixes` in `steering.json`). It's
+named, never shown, and still masked. `allow: NODE_OPTIONS` (comma- or space-separated, any case)
+exports one anyway. GitHub's runner refuses `NODE_OPTIONS` from `GITHUB_ENV` for the same reason
 ([changelog](https://github.blog/changelog/2023-10-05-github-actions-node_options-is-now-restricted-from-github_env/),
 [workflow commands](https://docs.github.com/en/actions/reference/workflow-commands-for-github-actions)).
 

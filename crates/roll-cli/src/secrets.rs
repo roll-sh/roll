@@ -566,6 +566,7 @@ pub enum Secrets {
         unfreeze: bool,
     },
     /// Print the resolved values: dotenv, json, shell, yaml, docker (`--env-file`) or kubernetes (a Secret manifest).
+    /// shell and dotenv leave out a name that steers this machine's programs, as `roll run` does.
     Export {
         #[arg(long, default_value = "dotenv")]
         format: String,
@@ -581,6 +582,10 @@ pub enum Secrets {
         /// ...or at this time (RFC 3339, unix seconds, or how long ago: 2h).
         #[arg(long, value_name = "TIME")]
         at: Option<String>,
+        /// shell and dotenv: print this value although its name steers this machine's programs
+        /// (`PATH`, `NODE_OPTIONS`…, as `roll run --allow`); repeat it.
+        #[arg(long = "allow", value_name = "NAME", num_args = 1)]
+        allow: Vec<String>,
     },
     /// Environments: list, add, rename, delete, order, protect.
     #[command(subcommand, alias = "env")]
@@ -3277,9 +3282,19 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             eprintln!("Not counted: {}.", s(&v["uncounted"]));
         }
-        Secrets::Export { format, name, namespace, change, at } => {
+        Secrets::Export { format, name, namespace, change, at, allow } => {
             let at = at.as_deref().map(when).transpose()?;
-            let mut url = format!("{}{env}/values?{}&format={}", c.api.base, c.q(), enc(&format));
+            // shell and dotenv are loaded as this machine's environment (`eval` in a direnv
+            // `.envrc`, direnv's `dotenv`, `set -a; .`, Node's `--env-file`), so they leave out
+            // what steers its programs, as `roll run` does: rendered here from the JSON. docker is
+            // a container's environment, and json, yaml and kubernetes start nothing.
+            let sourced = match format.as_str() {
+                "shell" | "sh" => Some(true),
+                "dotenv" | "env" => Some(false),
+                _ => None,
+            };
+            let asked = if sourced.is_some() { "json" } else { format.as_str() };
+            let mut url = format!("{}{env}/values?{}&format={}", c.api.base, c.q(), enc(asked));
             for (k, v) in [("name", name), ("namespace", namespace), ("seq", change.map(|c| c.to_string())), ("at", at.map(|t| t.to_string()))] {
                 if let Some(v) = v {
                     url.push_str(&format!("&{k}={}", enc(&v)));
@@ -3291,12 +3306,44 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             let res = req.send().await?;
             let status = res.status();
-            let text = res.text().await?;
+            let text = zeroize::Zeroizing::new(res.text().await?);
             if !status.is_success() {
                 let e: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
                 bail!("{}", e["error"].as_str().unwrap_or(status.as_str()));
             }
-            print!("{text}");
+            let Some(shell) = sourced else {
+                print!("{}", text.as_str());
+                return Ok(());
+            };
+            let values: std::collections::BTreeMap<String, String> = serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("rolld's values aren't a JSON object of strings"))?;
+            let mut vars: Vec<_> = values.into_iter().map(|(k, v)| (k, zeroize::Zeroizing::new(v))).collect();
+            crate::sys::without_steering(&mut vars, |(k, _)| Some(k.as_str()), &allow);
+            let mut out = zeroize::Zeroizing::new(String::with_capacity(text.len() * 2));
+            for (k, v) in &vars {
+                // As rolld writes them (roll-secrets' dotenv.rs): single quotes for a shell, and
+                // dotenv's double quotes only when the value needs them.
+                out.push_str(if shell { "export " } else { "" });
+                out.push_str(k);
+                out.push_str(if shell { "='" } else { "=" });
+                let plain = !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@+,=%".contains(c));
+                if !shell && !plain {
+                    out.push('"');
+                }
+                for c in v.chars() {
+                    match c {
+                        '\'' if shell => out.push_str("'\\''"),
+                        '"' | '\\' | '$' if !shell => {
+                            out.push('\\');
+                            out.push(c);
+                        }
+                        '\n' if !shell => out.push_str("\\n"),
+                        '\r' if !shell => out.push_str("\\r"),
+                        o => out.push(o),
+                    }
+                }
+                out.push_str(if shell { "'\n" } else if plain { "\n" } else { "\"\n" });
+            }
+            print!("{}", out.as_str());
         }
         Secrets::Envs(e) => envs(&c, e, json_out).await?,
         Secrets::History { key } => {

@@ -115,6 +115,35 @@ impl Accounts {
         Ok(())
     }
 
+    /// What the policy holds against acting for `user` with no session of theirs
+    /// (`roll_auth::ActAsPerson`: a button pressed in chat): where sign-in must be
+    /// phishing-resistant for them, that it isn't one; else a second factor they don't have.
+    /// Nothing for a person who signs in only through their company's SSO: every session of
+    /// theirs is their provider's to check ([`Accounts::missing`] asks nothing of one), and they
+    /// have no authenticator app or passkey at roll to be asked for.
+    pub(crate) fn acting_lacks(&self, user: &str) -> Result<Option<roll_auth::Missing>> {
+        let p = self.account_policy()?;
+        if !p.require_second_factor && p.phishing_resistant.is_none() {
+            return Ok(None);
+        }
+        if self.sso_only(user)? {
+            return Ok(None);
+        }
+        let admin = self.db.read(|c| c.query_row("SELECT admin FROM users WHERE id = ?", [user], |r| r.get::<_, bool>(0)).optional())?.unwrap_or(false);
+        let covered = match p.phishing_resistant {
+            Some(Whom::Everyone) => true,
+            Some(Whom::Admins) => admin,
+            None => false,
+        };
+        if covered {
+            return Ok(Some(roll_auth::Missing::Passkey));
+        }
+        if p.require_second_factor && !self.has_second_factor(user)? {
+            return Ok(Some(roll_auth::Missing::SecondFactor));
+        }
+        Ok(None)
+    }
+
     /// What `user`'s session `session` lacks that the policy requires: a passkey used in it, then
     /// a second factor. SSO sessions are their provider's to check.
     pub(crate) fn missing(&self, user: &str, session: &str) -> Result<Option<roll_auth::Missing>> {

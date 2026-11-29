@@ -1,16 +1,18 @@
 {
-  "about": "Variable names that steer a machine's own programs (a loader, a shell, a runtime's or a tool's flags and config, a program one runs) rather than the app, matched in any case. roll run, roll apps dev and the GitHub Action leave a value roll read under one of these out unless --allow (the Action's allow input) names it. One list: crates/roll-cli/src/sys.rs reads this file, and sdk/github-action/steering.json is a copy its test.js keeps equal.",
+  "about": "Variable names that steer a machine's own programs (a loader, a shell, a runtime's or a tool's flags and config, a program one runs, a value that is itself a command line) rather than the app, matched in any case. roll run, roll apps dev, roll secrets export --format shell or dotenv and the GitHub Action leave a value roll read under one of these out unless --allow (the Action's allow input) names it. The Action also leaves out action_prefixes, the runner's own (its OIDC request, later steps' inputs); roll run doesn't, since a folder's GITHUB_TOKEN or RUNNER_ name is normal there. Names that steer only through a file the writer would also have to control (KUBECONFIG, AWS_CONFIG_FILE, SSL_CERT_FILE, HOSTALIASES, LOCPATH) aren't listed: no roll path writes a value to a known file and points a variable at it. One list: crates/roll-cli/src/sys.rs reads this file, and sdk/github-action/steering.json is a copy its test.js keeps equal.",
   "inert": ["NODE_ENV", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE", "PYTHONIOENCODING", "RUST_LOG", "RUST_BACKTRACE", "UV_THREADPOOL_SIZE"],
   "prefixes": [
     "LD_", "DYLD_", "GCONV_", "BASH_FUNC_", "GIT_", "NPM_CONFIG_", "YARN_", "PNPM_", "BUN_", "DENO_", "COREPACK_", "NODE_", "ELECTRON_", "PYTHON", "PIP_", "UV_", "PERL",
     "RUBY", "GEM_", "BUNDLE_", "JAVA_", "_JAVA_", "JDK_", "GRADLE_", "MAVEN_", "CARGO_", "RUST", "CGO_", "DOTNET_", "COMPLUS_", "CORECLR_", "XDG_", "OPENSSL_", "SSH_", "LESS",
-    "PKG_CONFIG", "DOCKER_", "COMPOSE_", "ERL_", "LUA_", "ANT_"
+    "PKG_CONFIG", "DOCKER_", "COMPOSE_", "ERL_", "LUA_", "ANT_", "CMAKE_", "CCACHE_"
   ],
-  "suffixes": ["_OPTS", "_OPTIONS", "_ASKPASS", "_WRAPPER", "_PAGER", "_EDITOR", "_PROXY"],
+  "suffixes": ["_OPTS", "_OPTIONS", "_ASKPASS", "_WRAPPER", "_PAGER", "_EDITOR", "_PROXY", "_BUS_ADDRESS"],
   "names": [
     "PATH", "HOME", "SHELL", "ENV", "BASH_ENV", "ZDOTDIR", "IFS", "CDPATH", "SHELLOPTS", "BASHOPTS", "PS1", "PS2", "PS3", "PS4", "PROMPT_COMMAND", "EDITOR", "VISUAL", "PAGER",
     "MANPAGER", "BROWSER", "TERMINAL", "CLASSPATH", "PHPRC", "PHP_INI_SCAN_DIR", "CC", "CXX", "CPP", "LD", "AR", "AS", "NM", "RANLIB", "MAKE", "MAKEFLAGS", "MFLAGS", "CFLAGS",
     "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "GOFLAGS", "GOPROXY", "GOTOOLCHAIN", "GOENV", "GOROOT", "GOPATH", "GOBIN", "GOEXPERIMENT", "COMSPEC", "PATHEXT", "PSMODULEPATH",
-    "USERPROFILE", "APPDATA", "LOCALAPPDATA"
-  ]
+    "USERPROFILE", "APPDATA", "LOCALAPPDATA", "GNUMAKEFLAGS", "GOCACHEPROG", "GOSUMDB", "GONOSUMDB", "GONOSUMCHECK", "GOINSECURE", "GOPRIVATE", "GONOPROXY", "GOWORK",
+    "GOPACKAGESDRIVER", "VIMINIT", "EXINIT", "GVIMINIT", "MANOPT", "RSYNC_RSH", "RSYNC_CONNECT_PROG", "CVS_RSH", "DBUS_STARTER_ADDRESS", "GH_BROWSER", "HGEDITOR"
+  ],
+  "action_prefixes": ["ACTIONS_", "RUNNER_", "INPUT_"]
 }

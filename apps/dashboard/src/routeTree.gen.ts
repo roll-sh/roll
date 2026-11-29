@@ -16,6 +16,7 @@ import { Route as OwnerIndexRouteImport } from './routes/$owner/index'
 import { Route as OwnerRepoRouteRouteImport } from './routes/$owner/$repo/route'
 import { Route as DashboardIndexRouteImport } from './routes/dashboard/index'
 import { Route as DashboardAccountRouteImport } from './routes/dashboard/account'
+import { Route as DashboardChatLinkRouteImport } from './routes/dashboard/chat-link'
 import { Route as DashboardDatabasesRouteImport } from './routes/dashboard/databases'
 import { Route as DashboardDeployRouteImport } from './routes/dashboard/deploy'
 import { Route as DashboardInvitesRouteImport } from './routes/dashboard/invites'
@@ -121,6 +122,11 @@ const DashboardIndexRoute = DashboardIndexRouteImport.update({
 const DashboardAccountRoute = DashboardAccountRouteImport.update({
   id: '/dashboard/account',
   path: '/dashboard/account',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DashboardChatLinkRoute = DashboardChatLinkRouteImport.update({
+  id: '/dashboard/chat-link',
+  path: '/dashboard/chat-link',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardDatabasesRoute = DashboardDatabasesRouteImport.update({
@@ -501,6 +507,7 @@ export interface FileRoutesByFullPath {
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
   '/dashboard/account': typeof DashboardAccountRoute
+  '/dashboard/chat-link': typeof DashboardChatLinkRoute
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
@@ -580,6 +587,7 @@ export interface FileRoutesByTo {
   '/brand': typeof BrandRoute
   '/signin': typeof SigninRoute
   '/dashboard/account': typeof DashboardAccountRoute
+  '/dashboard/chat-link': typeof DashboardChatLinkRoute
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
@@ -661,6 +669,7 @@ export interface FileRoutesById {
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
   '/dashboard/account': typeof DashboardAccountRoute
+  '/dashboard/chat-link': typeof DashboardChatLinkRoute
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
@@ -743,6 +752,7 @@ export interface FileRouteTypes {
     | '/signin'
     | '/$owner/$repo'
     | '/dashboard/account'
+    | '/dashboard/chat-link'
     | '/dashboard/databases'
     | '/dashboard/deploy'
     | '/dashboard/invites'
@@ -822,6 +832,7 @@ export interface FileRouteTypes {
     | '/brand'
     | '/signin'
     | '/dashboard/account'
+    | '/dashboard/chat-link'
     | '/dashboard/databases'
     | '/dashboard/deploy'
     | '/dashboard/invites'
@@ -902,6 +913,7 @@ export interface FileRouteTypes {
     | '/signin'
     | '/$owner/$repo'
     | '/dashboard/account'
+    | '/dashboard/chat-link'
     | '/dashboard/databases'
     | '/dashboard/deploy'
     | '/dashboard/invites'
@@ -983,6 +995,7 @@ export interface RootRouteChildren {
   SigninRoute: typeof SigninRoute
   OwnerRepoRouteRoute: typeof OwnerRepoRouteRouteWithChildren
   DashboardAccountRoute: typeof DashboardAccountRoute
+  DashboardChatLinkRoute: typeof DashboardChatLinkRoute
   DashboardDatabasesRoute: typeof DashboardDatabasesRoute
   DashboardDeployRoute: typeof DashboardDeployRoute
   DashboardInvitesRoute: typeof DashboardInvitesRoute
@@ -1091,6 +1104,13 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/account'
       fullPath: '/dashboard/account'
       preLoaderRoute: typeof DashboardAccountRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard/chat-link': {
+      id: '/dashboard/chat-link'
+      path: '/dashboard/chat-link'
+      fullPath: '/dashboard/chat-link'
+      preLoaderRoute: typeof DashboardChatLinkRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/databases': {
@@ -1650,6 +1670,7 @@ const rootRouteChildren: RootRouteChildren = {
   SigninRoute: SigninRoute,
   OwnerRepoRouteRoute: OwnerRepoRouteRouteWithChildren,
   DashboardAccountRoute: DashboardAccountRoute,
+  DashboardChatLinkRoute: DashboardChatLinkRoute,
   DashboardDatabasesRoute: DashboardDatabasesRoute,
   DashboardDeployRoute: DashboardDeployRoute,
   DashboardInvitesRoute: DashboardInvitesRoute,

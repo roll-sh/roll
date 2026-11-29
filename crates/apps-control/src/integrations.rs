@@ -493,6 +493,80 @@ pub trait Explainer: Send + Sync {
     async fn ask(&self, repo: &str, system: &str, user: &str, schema: &serde_json::Value) -> crate::Result<Option<(serde_json::Value, String)>>;
 }
 
+/// roll code's chat ops, for a project's `chat` targets (docs/apps/README.md, "Answering from
+/// Slack or Discord"): rolld fills it with roll code's installs. Unset: no chat targets.
+#[async_trait]
+pub trait ChatOps: Send + Sync {
+    /// The install, when `by` administers it (the operator, or a person whose roll code owner
+    /// connected it). `None`: there's none, or it isn't theirs (said the same way).
+    async fn install(&self, install: &str, by: &ChatBinder) -> anyhow::Result<Option<ChatInstall>>;
+    /// Post a card to a channel of the install; the message's id there.
+    async fn post(&self, install: &str, channel: &str, card: &ChatCard) -> std::result::Result<String, ChatError>;
+    /// Edit a posted card.
+    async fn update(&self, install: &str, channel: &str, message: &str, card: &ChatCard) -> std::result::Result<(), ChatError>;
+}
+
+/// Who binds a chat install to a project: never a token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatBinder {
+    /// The operator's token, an admin's session, or an open daemon.
+    Operator,
+    /// A signed-in person (`usr_…`).
+    Person(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatInstall {
+    /// `slack` or `discord`.
+    pub platform: String,
+    /// The workspace's or server's name.
+    pub team: String,
+}
+
+/// An event as a card in chat: its words, and what a person can do about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatCard {
+    pub title: String,
+    pub detail: String,
+    pub buttons: Vec<ChatButton>,
+    /// Decided: who (as the platform names them) and what. No buttons then.
+    pub decided: Option<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatButton {
+    pub label: String,
+    /// `<card>.<action>`: what comes back in a [`ChatPress`].
+    pub value: String,
+    pub primary: bool,
+    pub danger: bool,
+}
+
+/// A press on a card's button, from roll code's chat ops: verified, from a member of the install,
+/// whose chat identity they linked to `person` themselves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatPress {
+    pub value: String,
+    /// The roll account (`usr_…`) of who pressed.
+    pub person: String,
+    /// The install it was pressed in.
+    pub install: String,
+    /// `slack` or `discord`.
+    pub platform: String,
+    /// The chat user who pressed: the platform's id (Slack `U…`, a Discord snowflake), for the
+    /// audit trail.
+    pub user: String,
+    /// Who pressed, as the platform shows them (`<@U…>`).
+    pub mention: String,
+}
+
+/// Why a card wasn't posted or a press did nothing; `transient`: worth another try.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatError {
+    pub transient: bool,
+    pub message: String,
+}
+
 /// Email to a person through their account (rolld fills it with roll-accounts' mailer). Unset or
 /// off: no email targets.
 #[async_trait]
