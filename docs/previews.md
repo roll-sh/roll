@@ -3393,7 +3393,7 @@ main's preview's visitors typed (#1273's); a fork's preview takes no picture of 
 screen (#1264's); and the event feed's wait ends only on an event the caller sees (#1269's).
 Its cheaper fixed-notes pass followed: a note's work item is read when roll code says it
 finished, and all of them in one batched sweep every three minutes, where every 15 s pass made
-about five queries for each unresolved note (#1279's).
+about five queries for each unresolved note (#1393, #1279's).
 
 1. **Replays that sign in**: a replayed request carries no cookie or `Authorization`, so it's
    signed out on both sides alike.
