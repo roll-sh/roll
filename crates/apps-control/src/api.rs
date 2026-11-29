@@ -40,8 +40,8 @@ impl IntoResponse for Error {
         if matches!(self, Error::Internal(_)) {
             tracing::warn!(error = %self, "apps: internal error");
         }
-        // A database failure's own text stays in the log (`Error::outward`).
-        let mut body = json!({ "error": self.outward() });
+        // (A database failure says only its log reference: `Error::Db`.)
+        let mut body = json!({ "error": self.to_string() });
         if let Error::Refused(code, _) = &self {
             body["code"] = json!(code.as_str());
         }

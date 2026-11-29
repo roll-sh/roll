@@ -7,9 +7,10 @@ feature/roll-mcp. Change them together.
 - Bodies are JSON unless a route says otherwise. Every error is `{"error": string, "code"?: string}`
   with the status below: `error` says it to a person, `code` (one of "Error codes") says why to a
   client that acts on it. A body field a route doesn't take is a 400 naming the ones it does
-  (`unknown field nmae: this takes name, source, build or run`). A 500 from roll's own database
+  (`unknown field nmae: this takes name, source, build or run`). A failure of roll's own database
   says only `internal error (ref <id>)`: the cause is in rolld's log, on the line with that
-  `reference`, never in an answer, a deployment's `error` or a commit status. Times are unix
+  `reference`, never in an answer, a deployment's `error`, an event, a service's log or a commit
+  status. Times are unix
   milliseconds. Ids: `svc_…`, `dep_…`, `run_…` (12 lowercase base32
   characters after the prefix).
 - The routes sit behind rolld's gate (the operator token, or roll MCP's scoped tokens). roll
