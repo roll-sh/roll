@@ -2098,6 +2098,7 @@ fn probe_keys(s: &ScanPlan, stages: &[Arc<super::pipe::Stage>], ctx: &ExecCtx) -
         if walk.range(&start, &end, &mut |k| {
             vals.extend_from_slice(k);
             spans.push(vals.len() as u32);
+            true
         })? {
             let mut at = 0;
             for &to in &spans {
