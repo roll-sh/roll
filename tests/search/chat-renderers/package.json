@@ -1,0 +1,18 @@
+{
+  "name": "roll-chat-renderers",
+  "private": true,
+  "type": "module",
+  "description": "The chat sanitizer's outputs through real renderers (run.sh; not part of pnpm test:search)",
+  "dependencies": {
+    "autolinker": "4.1.5",
+    "hast-util-to-html": "9.0.6",
+    "linkifyjs": "4.4.0",
+    "markdown-it": "15.0.3",
+    "markdown-it-linkify-images": "4.0.0",
+    "marked": "18.2.0",
+    "mdast-util-from-markdown": "2.1.0",
+    "mdast-util-gfm": "3.1.0",
+    "mdast-util-to-hast": "13.2.2",
+    "micromark-extension-gfm": "3.0.0"
+  }
+}

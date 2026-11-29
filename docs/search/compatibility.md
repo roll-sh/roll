@@ -1814,7 +1814,7 @@ can be named `_roll`), served on both flavors: profiles (`PUT/GET/DELETE /_roll/
 answers with citations (`POST /_roll/chat/{name}/_answer`) and OpenAI's chat completions over
 them (`/_roll/openai/v1/chat/completions`, `/_roll/openai/v1/models`). An answer's text is made
 literal for markdown renderers (its markdown characters as numeric entities, U+2060 inside
-link-shaped words). The design and its bounds
+link-shaped words, U+FEFF after a kept link). The design and its bounds
 are [rag.md](rag.md). Retrieval runs as the caller, so a role, document and field level security
 and a browser key's filter decide what the model sees; managing profiles needs
 `manage_search_application` and `manage_inference`.

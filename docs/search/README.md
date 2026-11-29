@@ -1798,7 +1798,9 @@ deterministic (#396).
    tokens in and out and concurrency per key and per derived key's user; #358's keys still can't
    call `_inference`), `roll search chat`, `search_chat`, and the Playground's "Save as profile".
    Left: chat tokens in the cluster's usage totals (rag.md, "Metering"), the `openai` client in Docker, the
-   retrieval fixture, and phase 3 (memory, query rewriting, OpenSearch's processor).
+   retrieval fixture, phase 3 (memory, query rewriting, OpenSearch's processor), and `roll search
+   chat` on a TTY: a visible break instead of the joiner, if a terminal deletes it (iTerm2
+   appears to: rag.md, "Left to the renderer").
 12. **The first query in a minute** (the guides landed in #604; sample data and a guided first
    query landed (#658): one click loads 1,000 generated products or 2,000 ECS log lines on the
    Overview of a cluster with no indices or from the Indices tab, then three queries run in place
