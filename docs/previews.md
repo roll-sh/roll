@@ -469,15 +469,19 @@ previews there are:
 - **Every project is discovered on the sweep**, every 60 s (`Config::discover_every`), and at
   once when roll code's feed lagged. Only the sweep finds what nothing says: a TTL running out,
   a repo put on or taken off a canvas, a settled preview's usage. The broadcast is only a nudge,
-  so a dropped event costs one sweep at most.
+  so a dropped event costs one sweep at most. A sweep that's wanted stays wanted until it has
+  read the projects: a read that fails leaves it for the next pass.
 - **The housekeeping that reads every preview** (dynamic credentials' leases, log drains,
   refused egress) runs on the timer pass only, however many passes events wake in between. A
   burst of events is one pass.
 
 In a cluster, discovering previews is one node's job (`singleton("previews")`). roll code's
-events are heard on their repo's owner, which may be another node: it writes the projects they
-name to `discover_wanted`, and the discovering node takes them on its next pass (one read when
-there are none; `*` in a project's place asks for the sweep, when that node's feed lagged). Each
+events are heard on their repo's owner, and a preview is converged on its lease's holder: either
+may be another node. That node writes the projects it wants discovered to `discover_wanted`, as
+its pass starts and again once its converges end, and the discovering node takes them on its
+next pass (one read when there are none; `*` in a project's place asks for the sweep, when that
+node's feed lagged). A node that discovering passes to sweeps on its first pass, since what the
+node before it still held in memory is gone. Each
 preview has a lease of its own (`preview:<id>`), placed by rendezvous so previews spread over
 the nodes, and the lease's holder converges it, runs its services and serves its hosts: every
 node reads the previews that are due, and converges only the ones it holds. The other nodes

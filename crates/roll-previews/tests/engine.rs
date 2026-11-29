@@ -61,11 +61,14 @@ async fn a_change_gets_a_full_preview_that_follows_pushes_and_goes_when_it_lands
 /// A roll code event wakes only the previews of the projects whose repo it names: another
 /// project's change, pushed to at the same moment with no event heard of it, waits for the sweep
 /// (or for a feed that lagged, which discovers every project). A preview that's due converges on
-/// any pass, whatever woke it.
+/// the timer's pass, with no event and nothing asked.
 #[tokio::test]
 async fn a_roll_code_event_wakes_only_its_repos_previews() {
     // The sweep is far off: only what an event names is discovered.
-    let e = env_with_config(json!({ "enabled": true }), |c| c.discover_every = std::time::Duration::from_secs(3600));
+    let e = env_with_config(json!({ "enabled": true }), |c| {
+        c.discover_every = std::time::Duration::from_secs(3600);
+        c.interval = std::time::Duration::from_millis(20);
+    });
     let blog = e.ws.create("", "blog", "", None).unwrap();
     e.ws.place(roll_workspace::Scope::All, &blog.id, roll_workspace::Kind::Repo, "acme/blog", 0.0, 0.0).unwrap();
     e.engine.store.put_settings(&blog.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true })).unwrap()).unwrap();
@@ -76,6 +79,9 @@ async fn a_roll_code_event_wakes_only_its_repos_previews() {
     let (web, blog_pv) = (e.code.last_report("chg_web"), e.code.last_report("chg_blog"));
     assert_eq!((web.state, blog_pv.state), (State::Ready, State::Ready));
     let deployed = |id: &str, svc: &str| e.apps.deployed.lock()[&(id.to_string(), svc.to_string())].clone();
+    // A converge asks for its project's next discovery (a slot it freed, its head's checks):
+    // those happen here, and nothing is wanted after.
+    e.engine.tick().await.unwrap();
 
     // Both changes are pushed to; roll code's event names acme/web only.
     e.code.edit("chg_web", |c| c.head = "cs_1b".into());
@@ -91,11 +97,20 @@ async fn a_roll_code_event_wakes_only_its_repos_previews() {
     e.engine.tick().await.unwrap();
     assert_eq!(deployed(&blog_pv.id, "blog"), "cs_2b");
 
-    // A preview that's due converges on the next pass, whatever woke it and with no event.
-    let converged = e.engine.stats().converges;
-    e.engine.store.update(&blog_pv.id, |row| row.next_at = 0).unwrap();
-    e.engine.tick().await.unwrap();
-    assert_eq!(e.engine.stats().converges, converged + 1, "a due preview converges whoever woke the pass");
+    // A preview that's due converges on the timer: the engine's own loop, with no event, nothing
+    // asked and no sweep. Twice, so the second is a pass the loop made an interval later.
+    let timer = e.engine.start();
+    for _ in 0..2 {
+        let converged = e.engine.stats().converges;
+        e.engine.store.update(&blog_pv.id, |row| row.next_at = 0).unwrap();
+        let waited = std::time::Instant::now();
+        while e.engine.stats().converges == converged {
+            assert!(waited.elapsed() < std::time::Duration::from_secs(20), "a due preview converges on the timer's pass");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+    timer.abort();
+    assert_eq!(e.engine.store.row(&web.id).unwrap().head, "cs_1b");
 }
 
 /// A follower of the event feed (the dashboard, roll MCP's feeds) waiting for what comes next
