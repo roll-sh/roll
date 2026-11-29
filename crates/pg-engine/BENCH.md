@@ -2851,6 +2851,110 @@ not run again. With two PGO builds' ~0.9% spread, p1's total is 75.1-76.5 G: 0.8
 | q22 | 0.54 | **0.54** | 0.62 | 0.59 | 1.13 | 0.92x |
 | the 22 | 86.17 | **75.83** | 83.25 | 86.56 | 160.37 | 0.88x pgrust |
 
+## Storage format 5 against format 4, step 2 fifth piece (2026-11-29, agent 311)
+
+HANDOFF "Storage format 5: column blocks, step 2, fifth piece". Plain dist builds (`tools/dist.sh`)
+on `23080970a` (348's block writer in): **h18** that commit, **r30** the candidate on it; unpadded
+builds of the same two: **h18u**, **r30u**. TPC-H SF1 loaded by r30 in each form; lane C, 3 runs a
+query in one perf window after a warm-up of the 22; point and range reads on lanes A and B; every
+result hash equal across forms and builds.
+
+**Format 5 against format 4** (r30, one binary, the two data sets):
+
+| | format 4 | format 5 | |
+|---|---|---|---|
+| TPC-H q01 (G) | 7.392 | 5.223 | -29.3% |
+| TPC-H q02 (G) | 2.187 | 2.152 | -1.6% |
+| TPC-H q03 (G) | 4.019 | 4.126 | +2.7% |
+| TPC-H q04 (G) | 1.323 | 1.413 | +6.8% |
+| TPC-H q05 (G) | 2.709 | 2.964 | +9.4% |
+| TPC-H q06 (G) | 3.400 | 3.464 | +1.9% |
+| TPC-H q07 (G) | 3.392 | 3.327 | -1.9% |
+| TPC-H q08 (G) | 1.369 | 1.316 | -3.9% |
+| TPC-H q09 (G) | 7.506 | 7.170 | -4.5% |
+| TPC-H q10 (G) | 5.500 | 5.546 | +0.8% |
+| TPC-H q11 (G) | 0.737 | 0.730 | -0.9% |
+| TPC-H q12 (G) | 5.924 | 3.923 | -33.8% |
+| TPC-H q13 (G) | 3.876 | 3.783 | -2.4% |
+| TPC-H q14 (G) | 1.333 | 1.466 | +10.0% |
+| TPC-H q15 (G) | 2.308 | 2.382 | +3.2% |
+| TPC-H q16 (G) | 2.769 | 2.769 | +0.0% |
+| TPC-H q17 (G) | 2.866 | 2.784 | -2.8% |
+| TPC-H q18 (G) | 15.332 | 15.847 | +3.4% |
+| TPC-H q19 (G) | 0.468 | 0.417 | -10.9% |
+| TPC-H q20 (G) | 0.837 | 0.856 | +2.2% |
+| TPC-H q21 (G) | 5.181 | 5.037 | -2.8% |
+| TPC-H q22 (G) | 0.618 | 0.602 | -2.6% |
+| TPC-H, the 22 (G) | 81.04 | 77.30 | -4.6% |
+| VmHWM over the 22 (MB) | 1,640 | 1,417 | -13.6% |
+| TPC-H SF1 load (user G) | 681.7 | 738.4 | +8.3% |
+| load VmHWM (MB) | 1,361 | 1,360 | -0.1% |
+| store on disk (MB) | 583.0 | 551.8 | -5.4% |
+| bulk copy_in (G) | 6.324 | 6.324 | +0.0% |
+| bulk create_index (G) | 3.580 | 3.580 | -0.0% |
+| bulk create_unique_index (G) | 2.528 | 2.527 | -0.0% |
+| bulk copy_out (G) | 2.267 | 2.267 | +0.0% |
+| bulk insert_select (G) | 4.416 | 4.439 | +0.5% |
+| bulk update_half (G) | 12.339 | 12.355 | +0.1% |
+| bulk delete_quarter (G) | 6.680 | 7.877 | +17.9% |
+| bulk vacuum (G) | 1.703 | 1.864 | +9.5% |
+| bulk analyze (G) | 0.455 | 0.663 | +45.7% |
+| bulk count_after (G) | 0.363 | 0.295 | -18.8% |
+| bulk seq_count (G) | 0.174 | 0.176 | +1.2% |
+| bulk seq_sum (G) | 0.326 | 0.274 | -15.9% |
+| bulk count_star (G) | 0.174 | 0.176 | +1.1% |
+| bulk sum_a (G) | 0.326 | 0.274 | -15.9% |
+| range read, 100 rows (instructions / read; 4 pairs) | 541,469 | 461,110 | -14.8% |
+| point select (instructions / select; 4 pairs; one format 5 run of 44,789 left out) | 55,225 | 53,339 | -3.4% |
+| keyed fetch, q02's form (instructions / key) | 2,413 | 2,179 | -9.7% |
+
+Range reads: format 4's four runs 539,228 / 541,126 / 544,053 / 541,470, format 5's 459,654 /
+459,931 / 464,069 / 460,784; point selects: format 4's 54,454 / 56,708 / 54,792 / 54,947, format
+5's 44,789 / 53,641 / 53,309 / 53,067.
+
+The merged-profile PGO pair asked for this candidate was not built (HANDOFF).
+
+**Switch off** (h18 -> r30, format 4 data, two alternating pairs):
+
+| query | h18 / r30 pair 1 (G) | r30 / h18 pair 2 (G) | % per pair |
+|---|---|---|---|
+| q01 | 7.3927 / 7.3928 | 7.3928 / 7.3928 | +0.00, +0.00 |
+| q02 | 2.1880 / 2.1880 | 2.1868 / 2.1866 | -0.00, +0.01 |
+| q03 | 4.0177 / 4.0176 | 4.0175 / 4.0178 | -0.00, -0.01 |
+| q04 | 1.3238 / 1.3229 | 1.3227 / 1.3229 | -0.07, -0.01 |
+| q05 | 2.7057 / 2.7097 | 2.7069 / 2.7094 | +0.15, -0.09 |
+| q06 | 3.3997 / 3.3996 | 3.3996 / 3.3998 | -0.00, -0.01 |
+| q07 | 3.3924 / 3.3924 | 3.3929 / 3.3925 | +0.00, +0.01 |
+| q08 | 1.3690 / 1.3695 | 1.3691 / 1.3688 | +0.04, +0.03 |
+| q09 | 7.5013 / 7.5021 | 7.5012 / 7.4986 | +0.01, +0.04 |
+| q10 | 5.5000 / 5.5040 | 5.4996 / 5.5004 | +0.07, -0.01 |
+| q11 | 0.7382 / 0.7372 | 0.7366 / 0.7363 | -0.14, +0.05 |
+| q12 | 5.9208 / 5.9208 | 5.9209 / 5.9209 | -0.00, +0.00 |
+| q13 | 3.8643 / 3.8860 | 3.8633 / 3.8572 | +0.56, +0.16 |
+| q14 | 1.3348 / 1.3369 | 1.3342 / 1.3342 | +0.16, +0.00 |
+| q15 | 2.3079 / 2.3080 | 2.3078 / 2.3078 | +0.01, +0.00 |
+| q16 | 2.7694 / 2.7691 | 2.7690 / 2.7701 | -0.01, -0.04 |
+| q17 | 2.8651 / 2.8648 | 2.8648 / 2.8669 | -0.01, -0.07 |
+| q18 | 15.3341 / 15.3335 | 15.3279 / 15.3296 | -0.00, -0.01 |
+| q19 | 0.4681 / 0.4679 | 0.4681 / 0.4692 | -0.03, -0.24 |
+| q20 | 0.8370 / 0.8369 | 0.8371 / 0.8370 | -0.02, +0.01 |
+| q21 | 5.1848 / 5.1852 | 5.1812 / 5.1817 | +0.01, -0.01 |
+| q22 | 0.6180 / 0.6180 | 0.6180 / 0.6181 | -0.00, -0.02 |
+
+Bulk steps (pair 1, pair 2, %): copy_in +0.00 / +0.00, create_index +0.13 / -0.02, create_unique_index -0.56 / -0.16, copy_out +0.00 / +0.00, insert_select -0.00 / +0.00, update_half +0.15 / +0.29, delete_quarter -0.01 / +0.03, vacuum +0.00 / -0.00, analyze -0.00 / -0.00, count_after -0.01 / -0.00, seq_count -0.01 / -0.03, seq_sum -0.01 / +0.01, count_star +0.01 / -0.02, sum_a +0.01 / -0.01, truncate +1.84 / +16.75, drop_table +114.88 / -2.25 (TRUNCATE and DROP TABLE: 2.4 to 5.2 M instructions, bimodal on every build). Range read (instructions / read)
+541,253 -> 538,582 (-0.49%), 541,010 -> 541,025 (0.00%); point select 55,197 -> 54,347 (-1.54%).
+On `724d778db` (h17 -> r28, the candidate before its last two rebases): every query within +-0.19%
+but q13 +0.64 / -0.24% and q11 -0.41 / -0.32%; UPDATE -0.02 / +0.10%, CREATE UNIQUE INDEX -0.10 /
++0.36%, the other steps within +-0.13%; range reads +0.04 / +0.01%, point selects -1.22 / +0.23%.
+
+**No-padding control** (h18u -> r30u, two pairs, %): q01 +0.00 / -0.00, q02 -0.04 / -0.05, q03 -0.02 / +0.02, q04 -0.01 / +0.01, q05 +0.15 / -0.10, q07 -0.02 / +0.12, q08 -0.02 / +0.03, q09 -0.01 / +0.02, q11 +0.01 / +0.33, q13 +0.08 / -0.06, q14 -0.09 / +0.03, q18 -0.00 / +0.02, q21 +0.10 / +0.07; bulk: copy_in +0.00 / +0.00, create_index -0.01 / -0.03, create_unique_index +0.42 / -0.04, copy_out -0.00 / +0.00, insert_select +0.00 / +0.00, update_half +0.01 / -0.01, delete_quarter +0.00 / +0.00, vacuum -0.10 / -0.02, analyze -0.95 / -0.00, count_after -0.01 / +0.02, seq_count -0.01 / -0.04, seq_sum -0.00 / +0.02, count_star +0.05 / +0.07, sum_a +0.00 / +0.00, truncate +3.11 / -0.38, drop_table -8.91 / -0.46.
+
+Interim builds (format 5 alone, against `r23`, four pairs each): **r24** (a declined row made whole,
+then decoded) range reads 618k -> 710k (+14.6%); **r25** (decoded from the block) 618,293 -> 469,574
+(-24.1%), point selects +0.2% (each point select's one row written as stored values first, then
+declined: its numeric); **r26** (`cols_unsent`) range 619,906 -> 469,486 (-24.3%), point 58,095 ->
+54,259 (-6.6%).
+
 ## Storage format 5 against format 4, step 2 fourth piece (2026-11-28, agent 311)
 
 HANDOFF "Storage format 5: column blocks, step 2, fourth piece". Plain dist builds (`tools/dist.sh`)
