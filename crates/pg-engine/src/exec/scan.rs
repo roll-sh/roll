@@ -1994,12 +1994,6 @@ const PROBE_KEYS_ROWS_A_KEY: f64 = 64.0;
 /// lineitem entries, 0.38 G), a row dropped by its key saves 110 to 200: at 1/20 the read
 /// costs at most two thirds of what it saves.
 const PROBE_KEYS_SHARE: f64 = 1.0 / 20.0;
-/// The share where the store writes column blocks (storage format 5): a probe's column is copied
-/// from its block there, so a row dropped by its key saves about 33 instructions, not 110 to 200
-/// (TPC-H q10's 245,000 entries, 4.1% of lineitem's rows: 0.37 G read, 0.19 G saved, the query
-/// +3.2%; q17's 6,000 entries, 0.1%: -18%). At 1/64 the read costs at most two thirds of what it
-/// saves.
-const PROBE_KEYS_SHARE_COLS: f64 = 1.0 / 64.0;
 const PROBE_KEYS_SAMPLE: usize = 64;
 
 /// How many scans read their probe's keys through an index (tests check they did).
@@ -2073,11 +2067,7 @@ fn probe_keys(s: &ScanPlan, stages: &[Arc<super::pipe::Stage>], ctx: &ExecCtx) -
     // has. The rest ascending: each range's read goes on from the last one's place.)
     let head = ks.len().min(PROBE_KEYS_SAMPLE);
     ks[head..].sort_unstable();
-    let share = match ctx.sess.db.store.colblocks() {
-        true => PROBE_KEYS_SHARE_COLS,
-        false => PROBE_KEYS_SHARE,
-    };
-    let cap = (tuples * share) as usize;
+    let cap = (tuples * PROBE_KEYS_SHARE) as usize;
     let c0 = &ix.columns[0];
     let prefix = index_prefix(t.oid, ix.id);
     let mut set: Option<KeySet> = None;
