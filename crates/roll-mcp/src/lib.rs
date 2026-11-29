@@ -863,7 +863,7 @@ impl Ctx {
         }
         if self.metadata {
             // What an upstream's tool answers is its own data, whatever it's named.
-            out.retain(|t| !t["name"].as_str().is_some_and(tools::reads_data) && t["_meta"]["roll/product"] != "mcp");
+            out.retain(|t| !t["name"].as_str().is_some_and(tools::reads_data) && t["_meta"].get("roll/upstream").is_none());
         }
         out
     }

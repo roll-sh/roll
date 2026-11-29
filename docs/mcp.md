@@ -602,6 +602,9 @@ name one by its id or its name.
 | `DELETE /v1/mcp/upstreams/{id}` | mcp admin | remove it and its pins → 204 |
 | `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete, as the tool was pinned | `{arguments?}` → `{upstream, tool, outside: true, is_error, blocks, upstream_structured}`; 404 `not_pinned`, 409 `held` or `reviewed`, 502 `upstream_unreachable` |
 
+`mcp_list_upstreams` is the one tool roll has for them (the list); registering, reviewing and
+removing are a person's call, so they have none (`no-tool.txt`).
+
 A token manages upstreams only with `admin` on `mcp`, and never sets a credential. A person's own
 token doesn't reach `mcp` yet (the registry is the operator's). A token made for roll's MCP
 server alone (an OAuth client's, RFC 8707) runs an upstream's tools through `/v1/mcp` only, never
@@ -1198,6 +1201,7 @@ previews are listed once those products are on.
 | `access_get_token` | One token. | `GET /v1/access/tokens/{id}` |
 | `access_tighten_token` | A token's rules narrowed to what it used (a proposal; applying it is the operator's). | `GET /v1/access/tokens/{id}/tighten` |
 | `access_token_networks` | The networks a token was used from, first and last seen. | `GET /v1/access/tokens/{id}/networks` |
+| `mcp_list_upstreams` | The other MCP servers roll fronts that this connection reaches (the [gateway](#gateway)): id, name, address, where its credential goes (never the value), protocol and when its tools were last reviewed. | `GET /v1/mcp/upstreams` |
 | `workspace_list_projects` | Workspace projects, each with the resources on its canvas (kind, ref, position). | `GET /v1/workspace/projects` |
 | `workspace_get_project` | A workspace project and its resources. | `GET /v1/workspace/projects/{id}` |
 | `workspace_create_project` | A new workspace project to group resources. | `POST /v1/workspace/projects` |
