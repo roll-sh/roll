@@ -482,6 +482,26 @@ fn probe_keys_read_from_an_index_inner() {
     assert_eq!((b[0] - a[0], b[1] - a[1]), (a[0] - z[0], a[1] - z[1]), "{stat_before} {stat_serial} {stat_parallel}");
     assert!(a[1] - z[1] > 6 * 420_000, "{stat_before} {stat_serial}");
     assert_eq!((a[2], a[3], b[2], b[3]), (0, 0, 0, 0), "{stat_serial} {stat_parallel}");
+    // The table's files written again (VACUUM: in a store writing column blocks, storage
+    // format 5, as column blocks, whose rows of other keys a scan passes over by their key
+    // columns, `Scan::pass_keys`): the same rows, and every row counted as read still.
+    s.query("VACUUM bigk").unwrap();
+    let blocks = || pg_engine::exec::parscan::KEYED_BLOCK_PASSED.load(Relaxed);
+    let (b0, st0) = (blocks(), keyed_stats(&mut s));
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    let serial2 = run(&mut s);
+    let st1 = keyed_stats(&mut s);
+    s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+    let parallel2 = run(&mut s);
+    let st2 = keyed_stats(&mut s);
+    for ((q, a), b) in KEYED_QUERIES.iter().zip(&serial2).zip(&parallel2) {
+        assert_eq!(a.0, b.0, "{q}: after VACUUM");
+    }
+    let (z, a, b) = (n(&st0), n(&st1), n(&st2));
+    assert_eq!((b[0] - a[0], b[1] - a[1]), (a[0] - z[0], a[1] - z[1]), "after VACUUM: {st0} {st1} {st2}");
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        assert!(blocks() > b0 + 3 * 300_000, "rows passed over by key columns: {}", blocks() - b0);
+    }
     // Rows changed since: moved to a key of the table's and away from one, deleted, added.
     s.query(
         "UPDATE bigk SET k = 3 WHERE id IN (17, 250017); UPDATE bigk SET k = 7 WHERE k = 502 AND id < 100000; \
