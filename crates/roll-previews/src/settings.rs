@@ -430,11 +430,6 @@ enum Leaf<'a> {
 }
 
 impl LoginBody {
-    /// A body as a caller wrote it.
-    pub fn new(body: serde_json::Value) -> LoginBody {
-        LoginBody(body)
-    }
-
     /// As the store keeps it: `sealed` is the sealer's `v1:…` of [`LoginBody::json`].
     pub fn at_rest(sealed: String) -> LoginBody {
         LoginBody(serde_json::Value::String(sealed))
@@ -472,11 +467,8 @@ impl LoginBody {
 
     fn leaf(v: &serde_json::Value) -> Leaf<'_> {
         match v.as_str() {
-            Some(t) => match (var_ref(t), is_reference(t)) {
-                (Some(name), _) => Leaf::Var(name),
-                (None, true) => Leaf::Reference(t),
-                (None, false) => Leaf::Literal,
-            },
+            Some(t) if is_reference(t) => Leaf::Reference(t),
+            Some(t) => var_ref(t).map_or(Leaf::Literal, Leaf::Var),
             None => Leaf::Literal,
         }
     }
@@ -488,7 +480,11 @@ impl LoginBody {
 
     /// Its references into roll secrets: `(JSON pointer, reference)`.
     pub fn references(&self) -> Vec<(String, String)> {
-        self.leaves().into_iter().filter_map(|(at, v)| matches!(Self::leaf(v), Leaf::Reference(_)).then(|| (at, v.as_str().unwrap_or_default().to_string()))).collect()
+        let reference = |(at, v)| match Self::leaf(v) {
+            Leaf::Reference(r) => Some((at, r.to_string())),
+            _ => None,
+        };
+        self.leaves().into_iter().filter_map(reference).collect()
     }
 
     /// With each value of its own as [`MASKED`]; a `$NAME` and a reference say nothing by
