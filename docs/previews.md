@@ -1521,11 +1521,14 @@ thirty-fourth review found them in the clear.
     person behind a token; nobody for the operator), and each use asks whether they may still
     open the project's previews (`Visitors::maker_reaches`: an account that still signs in, with
     a role that reveals a preview), at most once every 5 minutes: the header at previews' own
-    gate, a test's snapshot, and each converge that hands the hash to roll apps (a preview
-    converges at least every few minutes, so its gate's copy goes within that). Once they may
-    not, the secret is deleted, the preview's activity says whose it was, every preview of the
-    project converges again, and CI gets 401s until someone who may rotates it: a member taken
-    off the project doesn't keep a header that opens every private preview. **A secret made
+    gate, a test's snapshot, and each converge that hands the hash to roll apps. roll apps' gate
+    checks the header against its own copy of the hash and asks nobody, and a settled preview
+    isn't converged by itself, so every pass of the engine asks about each person-made secret
+    that's due too (`Engine::tend_bypasses`): the previews roll apps serves lose it within the
+    same 5 minutes and a pass. Once they may not, the secret is deleted (unless someone else
+    rotated in a new one meanwhile), the activity of each of the project's previews says whose it
+    was, they all converge again, and CI gets 401s until someone who may rotates it: a member
+    taken off the project doesn't keep a header that opens every private preview. **A secret made
     before 2026-11-29 has no maker and keeps working as the operator's** (`made_by: "operator"`)
     until it's rotated or deleted: rotate it once to tie it to a person
     (`a_signed_in_person_gets_into_a_team_preview`). A fork's preview (`trusted: false`) never opens to

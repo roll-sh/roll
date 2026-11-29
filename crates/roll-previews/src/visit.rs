@@ -97,18 +97,17 @@ async fn maker_still_reaches(store: &crate::store::Store, engine: Option<&std::s
     None
 }
 
-/// Whether `project`'s bypass secret still opens its previews: what a person made acts only at
-/// their rights now, as a share link does, so its maker is asked about again at most once a
-/// `recheck`, and once they may no longer open the project's previews the secret ends (said in
-/// `preview`'s activity, and every preview of the project converges again: roll apps holds a copy
-/// of its hash). The operator's (no maker, and every secret from before makers were kept) always
-/// does. Asked at every use: the gate's header, a test's snapshot, and each converge that hands
-/// the hash to roll apps.
-pub(crate) async fn bypass_visit(store: &crate::store::Store, engine: Option<&Engine>, project: &str, preview: &str, recheck: std::time::Duration) -> bool {
-    let Ok(Some(made)) = store.bypass_made(project) else { return false };
-    let Some(maker) = made.maker else { return true };
+/// Whether `project`'s bypass secret, made by `maker` and last asked about at `checked`, still
+/// opens its previews: what a person made acts only at their rights now, as a share link does,
+/// so its maker is asked about again at most once a `recheck`, and once they may no longer open
+/// the project's previews the secret ends ([`Engine::end_bypass`]). The operator's (no maker,
+/// and every secret from before makers were kept) always does. Asked at every use: the gate's
+/// header, a test's snapshot, each converge that hands the hash to roll apps, and every pass for
+/// the previews roll apps' own gate serves ([`Engine::tend_bypasses`]).
+pub(crate) async fn bypass_visit(store: &crate::store::Store, engine: Option<&Engine>, project: &str, maker: Option<&str>, checked: i64, recheck: std::time::Duration) -> bool {
+    let Some(maker) = maker else { return true };
     let Ok(now) = store.now_ms() else { return false };
-    if made.maker_checked > now - recheck.as_millis() as i64 {
+    if checked > now - recheck.as_millis() as i64 {
         return true;
     }
     let Some(e) = engine else { return false };
@@ -116,7 +115,7 @@ pub(crate) async fn bypass_visit(store: &crate::store::Store, engine: Option<&En
     let reaches = match e.visitors.get().cloned() {
         None => true,
         Some(v) => {
-            let about = (maker.clone(), project.to_string());
+            let about = (maker.to_string(), project.to_string());
             tokio::task::spawn_blocking(move || v.maker_reaches(&about.0, &about.1)).await.unwrap_or(false)
         }
     };
@@ -124,11 +123,7 @@ pub(crate) async fn bypass_visit(store: &crate::store::Store, engine: Option<&En
         let _ = store.bypass_maker_checked(project, now);
         return true;
     }
-    if store.end_bypass(project, &maker).unwrap_or(false) {
-        let _ = store.log(preview, &format!("{}'s bypass secret ended: they may no longer open the project's previews", made.made_by));
-        let _ = e.reconverge(project);
-        e.kick();
-    }
+    e.end_bypass(project, maker);
     false
 }
 
@@ -153,6 +148,34 @@ impl Engine {
     /// operator makes links). It reads roll's accounts: call it off the async workers.
     pub fn maker_reaches(&self, user: &str, project: &str) -> bool {
         self.visitors.get().is_none_or(|v| v.maker_reaches(user, project))
+    }
+
+    /// `project`'s bypass secret ends: `maker`, who made it, may no longer open its previews. Said
+    /// in the activity of each preview it opened, which all converge again (roll apps holds a copy
+    /// of its hash). One someone else rotated in since stays.
+    fn end_bypass(&self, project: &str, maker: &str) {
+        let Ok(Some(by)) = self.store.end_bypass(project, maker) else { return };
+        for r in self.store.rows(Some(project)).unwrap_or_default() {
+            if r.desired == crate::Desired::Active {
+                let _ = self.store.log(&r.id, &format!("{by}'s bypass secret ended: they may no longer open the project's previews"));
+            }
+        }
+        if let Err(e) = self.reconverge(project) {
+            tracing::warn!(project = %project, error = %e, "previews: converging a project's previews again after its bypass secret ended");
+        }
+        self.kick();
+    }
+
+    /// Every bypass secret a person made, its maker asked about again once a `recheck`
+    /// ([`bypass_visit`]): roll apps' gate checks the header against its own copy of the hash and
+    /// asks nobody, and a settled preview isn't converged by itself, so without this a maker
+    /// taken off the project would keep their way into the previews roll apps serves.
+    pub(crate) async fn tend_bypasses(&self) {
+        let recheck = crate::runtime::RuntimeConfig::default().visitor_recheck;
+        let Ok(now) = self.store.now_ms() else { return };
+        for (project, maker, checked) in self.store.bypass_makers_due(now - recheck.as_millis() as i64).unwrap_or_default() {
+            bypass_visit(&self.store, Some(self), &project, Some(&maker), checked, recheck).await;
+        }
     }
 
     /// Share link `token` of `preview`, if it's live: not revoked or past, and its maker may still
@@ -536,7 +559,7 @@ mod tests {
         let (secret, _) = store.rotate_bypass(&project, "ada", Some("usr_ada")).unwrap();
         let (_, hook) = engine.create_hook(&project, "CMS", &["*".into()], "ada", Some("usr_ada")).unwrap();
         let hook = hook.strip_prefix("/v1/previews/hooks/").unwrap();
-        assert_eq!(engine.run_hook(hook, None).unwrap().1, false, "hers, while she may");
+        assert!(!engine.run_hook(hook, None).unwrap().1, "hers, while she may");
         let bypass = |path: &str| Request::get(path).header(header::HOST, host).header(crate::runtime::BYPASS_HEADER, &secret).body(axum::body::Body::empty()).unwrap();
         let before = store.activity(&id).unwrap().len();
         assert_eq!(send(bypass("/hello")).await.0, 200);

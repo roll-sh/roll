@@ -573,6 +573,11 @@ pub struct Access {
     pub bypass: Option<String>,
     /// The preview's project (whose bypass secret and rule these are).
     pub project: String,
+    /// Who made the bypass secret (`usr_…`), whose rights it works at; none for the operator's
+    /// (and one from before makers were kept).
+    pub bypass_maker: Option<String>,
+    /// When its maker was last asked whether they still may.
+    pub bypass_checked: i64,
 }
 
 impl Access {
@@ -628,10 +633,6 @@ pub struct BypassMade {
     /// Who made it, by their handle ([`OPERATOR`]: the operator, and one from before makers
     /// were kept).
     pub made_by: String,
-    /// The person (`usr_…`) it works at the rights of; none for the operator's.
-    pub maker: Option<String>,
-    /// When its maker was last asked whether they still may.
-    pub maker_checked: i64,
 }
 
 /// How many people [`Store::visitors`] names.
@@ -3341,19 +3342,20 @@ impl Store {
 
     /// A preview's access token, and whether its project requires it.
     pub fn access(&self, id: &str) -> Result<Option<Access>> {
-        let row: Option<(Option<String>, String, Option<String>, bool)> = self.db.read(|c| {
+        type Raw = (Option<String>, String, Option<String>, bool, Option<String>, Option<i64>);
+        let row: Option<Raw> = self.db.read(|c| {
             c.query_row(
-                "SELECT p.token, p.project_id, b.hash, p.trusted FROM previews p LEFT JOIN bypass b ON b.project_id = p.project_id WHERE p.id = ?",
+                "SELECT p.token, p.project_id, b.hash, p.trusted, b.maker, b.maker_checked FROM previews p LEFT JOIN bypass b ON b.project_id = p.project_id WHERE p.id = ?",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()
         })?;
-        let Some((token, project, bypass, trusted)) = row else { return Ok(None) };
+        let Some((token, project, bypass, trusted, bypass_maker, bypass_checked)) = row else { return Ok(None) };
         let mode = self.settings(&project)?.access;
         // A fork's preview never opens to the project's secret: CI that visits it would hand the
         // secret to the fork's code.
-        Ok(Some(Access { token: token.unwrap_or_default(), mode, bypass: bypass.filter(|_| trusted), project }))
+        Ok(Some(Access { token: token.unwrap_or_default(), mode, bypass: bypass.filter(|_| trusted), project, bypass_maker, bypass_checked: bypass_checked.unwrap_or(0) }))
     }
 
     /// A new bypass secret for `project`'s private previews (replacing any): returned once,
@@ -3466,8 +3468,8 @@ impl Store {
     /// When `project`'s bypass secret was made and by whom, if it has one.
     pub fn bypass_made(&self, project: &str) -> Result<Option<BypassMade>> {
         Ok(self.db.read(|c| {
-            c.query_row("SELECT created_at, created_by, maker, maker_checked FROM bypass WHERE project_id = ?", [project], |r| {
-                Ok(BypassMade { created_at: r.get(0)?, made_by: r.get::<_, Option<String>>(1)?.unwrap_or_else(|| OPERATOR.into()), maker: r.get(2)?, maker_checked: r.get(3)? })
+            c.query_row("SELECT created_at, created_by FROM bypass WHERE project_id = ?", [project], |r| {
+                Ok(BypassMade { created_at: r.get(0)?, made_by: r.get::<_, Option<String>>(1)?.unwrap_or_else(|| OPERATOR.into()) })
             })
             .optional()
         })?)
@@ -3479,10 +3481,37 @@ impl Store {
         Ok(())
     }
 
+    /// The bypass secrets a person made whose maker was last asked about at `before` or
+    /// earlier: `(project, maker, when asked)`.
+    pub fn bypass_makers_due(&self, before: i64) -> Result<Vec<(String, String, i64)>> {
+        Ok(self.db.read(|c| c.query("SELECT project_id, maker, maker_checked FROM bypass WHERE maker IS NOT NULL AND maker_checked <= ? ORDER BY project_id", [before], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?)
+    }
+
     /// Deletes `project`'s bypass secret if it's still `maker`'s (they may no longer: one
-    /// someone else rotated in since stays). Whether it went.
-    pub fn end_bypass(&self, project: &str, maker: &str) -> Result<bool> {
-        Ok(self.db.write(|c| Ok::<_, Error>(c.execute("DELETE FROM bypass WHERE project_id = ? AND maker = ?", params![project, maker])?))? > 0)
+    /// someone else rotated in since stays). Who made it, by their handle, when it went.
+    pub fn end_bypass(&self, project: &str, maker: &str) -> Result<Option<String>> {
+        self.db.write(|c| {
+            let by: Option<Option<String>> = c.query_row("SELECT created_by FROM bypass WHERE project_id = ? AND maker = ?", params![project, maker], |r| r.get(0)).optional()?;
+            let Some(by) = by else { return Ok::<_, Error>(None) };
+            c.execute("DELETE FROM bypass WHERE project_id = ? AND maker = ?", params![project, maker])?;
+            Ok(Some(by.unwrap_or_else(|| OPERATOR.into())))
+        })
+    }
+
+    /// Notes `asked` as preview `id`'s replay, unless one asked after `since` is still running
+    /// (no outcome yet), whatever its head: that one, and nothing is written. One write, so two
+    /// asks at once (on two nodes too) are one replay.
+    pub fn start_replay(&self, id: &str, asked: &crate::Replay, since: i64) -> Result<Option<crate::Replay>> {
+        let json = serde_json::to_string(asked).map_err(|e| Error::Internal(e.to_string()))?;
+        self.db.write(|c| {
+            let was: Option<String> = c.query_row("SELECT json FROM runtime_facts WHERE preview_id = ? AND kind = 'replay'", [id], |r| r.get(0)).optional()?;
+            let going = was.and_then(|j| serde_json::from_str::<crate::Replay>(&j).ok()).filter(|x| x.ok.is_none() && x.at > since);
+            if going.is_some() {
+                return Ok::<_, Error>(going);
+            }
+            c.execute("INSERT INTO runtime_facts (preview_id, kind, json) VALUES (?1, 'replay', ?2) ON CONFLICT (preview_id, kind) DO UPDATE SET json = excluded.json", params![id, json])?;
+            Ok(None)
+        })
     }
 
     /// Whether any preview but `except` has a service from `repo`.

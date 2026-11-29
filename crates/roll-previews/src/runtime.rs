@@ -970,7 +970,7 @@ impl Runtime {
             Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response(),
         };
         let given = req.headers().get(BYPASS_HEADER).and_then(|v| v.to_str().ok());
-        if !self.bypassed(preview, access.as_ref(), given).await {
+        if !self.bypassed(access.as_ref(), given).await {
             return (StatusCode::UNAUTHORIZED, "send the project's bypass secret in x-roll-preview-bypass").into_response();
         }
         let query = req.uri().query().unwrap_or("").to_string();
@@ -1001,12 +1001,12 @@ impl Runtime {
 
     /// Whether `given` is the project's bypass secret (never a fork's preview's: `access` has
     /// none) and its maker may still open the project's previews ([`crate::visit::bypass_visit`]).
-    async fn bypassed(&self, preview: &str, access: Option<&crate::store::Access>, given: Option<&str>) -> bool {
+    async fn bypassed(&self, access: Option<&crate::store::Access>, given: Option<&str>) -> bool {
         let (Some(access), Some(given)) = (access, given) else { return false };
         if !access.bypass.as_ref().is_some_and(|want| same(&crate::store::bypass_hash(given), want)) {
             return false;
         }
-        crate::visit::bypass_visit(&self.store, self.engine().ok().as_deref(), &access.project, preview, self.cfg.visitor_recheck).await
+        crate::visit::bypass_visit(&self.store, self.engine().ok().as_deref(), &access.project, access.bypass_maker.as_deref(), access.bypass_checked, self.cfg.visitor_recheck).await
     }
 
     /// Link access: a request carries the preview's token in its query (it gets a cookie and is
@@ -1026,7 +1026,7 @@ impl Runtime {
         // Automation (end-to-end tests in CI): the project's bypass secret in a header, for every
         // request (no cookie, no redirect).
         let given = req.headers().get(BYPASS_HEADER).and_then(|v| v.to_str().ok());
-        if self.bypassed(preview, Some(&access), given).await {
+        if self.bypassed(Some(&access), given).await {
             return None;
         }
         let team = access.mode == crate::settings::Access::Team;

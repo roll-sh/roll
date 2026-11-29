@@ -65,20 +65,16 @@ impl Engine {
         // One replay a preview, whatever its head: its copies and runs are named by the preview
         // (`replay-<preview>`), so a second one's would be the first one's, deleted under it. One
         // asked before a push is still running after it, though the record shows only at its own
-        // head. Asked and noted under one lock: two asks at once are one replay too.
-        static ASKING: Mutex<()> = Mutex::new(());
-        let asking = ASKING.lock();
+        // head.
         let now = self.store.now_ms()?;
-        if let Some(going) = self.store.runtime_fact::<crate::Replay>(id, "replay")?.filter(|x| x.ok.is_none() && now - x.at < REPLAY_FOR.as_millis() as i64 + 60_000) {
-            return Err(Error::Conflict(if going.head == r.build() {
+        let asked = crate::Replay { head: r.build().to_string(), by: by.to_string(), at: now, ok: None, requests: Vec::new(), error: None, copies_error: None, sign_in: None };
+        if let Some(going) = self.store.start_replay(id, &asked, now - (REPLAY_FOR.as_millis() as i64 + 60_000))? {
+            return Err(Error::Conflict(if going.head == asked.head {
                 "it's being replayed".into()
             } else {
                 format!("a replay asked for before its last push is still running (at most {} s): ask again once it's done", REPLAY_FOR.as_secs())
             }));
         }
-        let asked = crate::Replay { head: r.build().to_string(), by: by.to_string(), at: now, ok: None, requests: Vec::new(), error: None, copies_error: None, sign_in: None };
-        self.store.set_runtime_fact(id, "replay", Some(&asked))?;
-        drop(asking);
         self.store.log(id, &format!("{by} asked for its recent requests to be replayed against main's preview"))?;
         let (me, pid, base) = (self.clone(), id.to_string(), asked.clone());
         tokio::spawn(async move {
