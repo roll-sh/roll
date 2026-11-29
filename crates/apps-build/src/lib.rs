@@ -677,15 +677,22 @@ fn procfile(tree: &dyn Tree) -> std::collections::BTreeMap<String, String> {
 /// A Procfile's processes in its own order: `name: command` lines (`#` comments; names of
 /// letters, digits, `_` and `-`).
 pub(crate) fn procfile_lines(text: &str) -> Vec<(String, String)> {
-    text.lines()
-        .filter_map(|l| {
-            let l = l.trim();
-            let (name, cmd) = l.split_once(':')?;
-            let (name, cmd) = (name.trim(), cmd.trim());
-            let ok = !l.starts_with('#') && !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') && !cmd.is_empty();
-            ok.then(|| (name.to_string(), cmd.to_string()))
-        })
-        .collect()
+    text.lines().filter_map(procfile_line).collect()
+}
+
+fn procfile_line(l: &str) -> Option<(String, String)> {
+    let l = l.trim();
+    let (name, cmd) = l.split_once(':')?;
+    let (name, cmd) = (name.trim(), cmd.trim());
+    let ok = !l.starts_with('#') && !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') && !cmd.is_empty();
+    ok.then(|| (name.to_string(), cmd.to_string()))
+}
+
+/// The lines of a Procfile [`procfile_lines`] leaves out that aren't blank or a comment, by
+/// number from 1: a name it can't take, or no command.
+pub(crate) fn procfile_unread(text: &str) -> Vec<usize> {
+    let said = |l: &str| !l.trim().is_empty() && !l.trim().starts_with('#');
+    text.lines().enumerate().filter(|(_, l)| said(l) && procfile_line(l).is_none()).map(|(i, _)| i + 1).collect()
 }
 
 /// What to say of the Procfile's processes that a service running `process` leaves out: the
