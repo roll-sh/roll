@@ -102,7 +102,7 @@ impl Accounts {
         {
             owners.suspend(&owner).map_err(|e| Error::Internal(format!("the account is deleted, but cutting off its roll code owner failed: {e}")))?;
         }
-        Ok(Mail {
+        Ok(Mail { html: None,
             to: me.email,
             subject: "Your roll account was deleted".into(),
             text: format!(

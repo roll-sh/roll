@@ -49,7 +49,7 @@ const STARTS_PER_CONNECTION: i64 = 600;
 const VISITS_PER_ADDRESS: i64 = 30;
 
 /// Domains anyone can have an address at: never a company's to claim.
-const PUBLIC_MAIL: &[&str] = &[
+pub(crate) const PUBLIC_MAIL: &[&str] = &[
     "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "yahoo.com", "ymail.com", "icloud.com", "me.com", "mac.com", "aol.com",
     "proton.me", "protonmail.com", "pm.me", "gmx.com", "gmx.de", "gmx.net", "web.de", "mail.com", "yandex.com", "yandex.ru", "zoho.com", "fastmail.com", "hey.com",
     "qq.com", "163.com", "126.com", "naver.com", "mail.ru", "tutanota.com", "duck.com",
@@ -790,7 +790,7 @@ impl Accounts {
             Next::Create { provision } => {
                 let (user, new) = match &st.invite_id {
                     Some(i) => (self.create_user(NewUser { invite_id: i, email, hint: None, name, identity: Some((&provider, subject, email)) })?, "invite"),
-                    None if provision => (self.provision_user(email, name, Some((&provider, subject)), &provider)?, "provisioned"),
+                    None if provision => (self.provision_user(email, name, Some((&provider, subject, email)), &provider)?, "provisioned"),
                     None => return Err(Error::BadRequest("no account has this email, and there was no invite".into(), Some("not_invited"))),
                 };
                 Ok(Finished::SignIn { user, return_to: st.return_to, new: Some(new), sid: None })
