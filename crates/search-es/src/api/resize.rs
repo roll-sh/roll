@@ -185,6 +185,10 @@ fn resize(st: &mut ClusterState, kind: ResizeType, source: &str, target: &str, r
     {
         return Err(EsError::illegal_argument(format!("cannot resize the write index [{source}] for data stream [{}]", ds.name)));
     }
+    // A store is the Workbench's alone: a copy would be a store under a name of the caller's.
+    if src.settings.get(crate::opensearch::srw::STORE).is_some() {
+        return Err(EsError::illegal_argument(format!("[{source}] is a Search Relevance Workbench store: it can't be resized")));
+    }
     if blocks::check([src.as_ref()], Level::Write).is_ok() {
         return Err(EsError::illegal_state(format!("index {source} must be read-only to resize index. use \"index.blocks.write=true\"")));
     }
