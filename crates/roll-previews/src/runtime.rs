@@ -204,8 +204,9 @@ pub struct Runtime {
     /// Each preview's interception socket being served here: what it covers, and its listener.
     intercepting: Mutex<HashMap<String, (String, tokio::task::AbortHandle)>>,
     /// The latest requests to each preview's services through this node (newest last), at most
-    /// [`REQUESTS_KEPT`] a preview, gone with its last service.
-    requests: Mutex<HashMap<String, std::collections::VecDeque<crate::RequestLine>>>,
+    /// [`REQUESTS_KEPT`] a preview, gone with its last service. Each with whose it was, where
+    /// its visitor has the feedback button ([`OwnVisit`]): never kept anywhere else.
+    requests: Mutex<HashMap<String, std::collections::VecDeque<(crate::RequestLine, Option<OwnVisit>)>>>,
 }
 
 /// How many of a preview's latest requests are kept.
@@ -1184,6 +1185,8 @@ impl Runtime {
     async fn proxy(self: &Arc<Self>, preview: &str, service: &str, mut req: Request, feedback: bool) -> Response {
         let started = std::time::Instant::now();
         let (method, path) = (req.method().to_string(), req.uri().path().chars().take(300).collect::<String>());
+        let visitor = req.extensions().get::<OwnVisit>().cloned();
+        let trace = self.trace_of(preview, &mut req);
         let write = match self.write_to_keep(preview, service, &mut req).await {
             Ok(w) => w,
             Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
@@ -1198,14 +1201,62 @@ impl Runtime {
         {
             warn!(preview, error = %e, "previews: keeping a write to replay");
         }
-        let line = crate::RequestLine { at: self.store.now_ms().unwrap_or(0), service: service.into(), method, path, status: resp.status().as_u16(), ms: started.elapsed().as_millis() as u64 };
+        let line = crate::RequestLine { at: self.store.now_ms().unwrap_or(0), service: service.into(), method, path, status: resp.status().as_u16(), ms: started.elapsed().as_millis() as u64, trace };
         let mut all = self.requests.lock();
         let kept = all.entry(preview.to_string()).or_default();
-        kept.push_back(line);
+        kept.push_back((line, visitor));
         if kept.len() > REQUESTS_KEPT {
             kept.pop_front();
         }
         resp
+    }
+
+    /// The request's trace, where the project keeps traces (`traces`): the one its own
+    /// `traceparent` names, or one started here, said to the service in a `traceparent` whose
+    /// parent is roll's proxy ([`crate::engine::traces::PROXY_SPAN`]: the intake takes it off, so
+    /// the service's span stays the trace's root). Its request line names it.
+    fn trace_of(&self, preview: &str, req: &mut Request) -> Option<String> {
+        const TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
+        if !self.store.row(preview).ok().and_then(|r| self.store.settings(&r.project_id).ok()).is_some_and(|s| s.traces) {
+            return None;
+        }
+        if let Some(named) = req.headers().get(TRACEPARENT).and_then(|v| v.to_str().ok()).and_then(crate::engine::traces::traceparent_trace) {
+            return Some(named);
+        }
+        let mut id = [0u8; 16];
+        getrandom::fill(&mut id).ok()?;
+        let trace = hex::encode(id);
+        let header = HeaderValue::from_str(&format!("00-{trace}-{}-01", crate::engine::traces::PROXY_SPAN)).ok()?;
+        req.headers_mut().insert(TRACEPARENT, header);
+        Some(trace)
+    }
+
+    /// `POST /__roll/requests` from the page's button, as its note's form opens: this visitor's
+    /// own requests through roll in the last [`crate::notes::NOTE_REQUESTS_MS`] (the lines this
+    /// node kept under their visit's id, newest first, at most [`crate::notes::NOTE_REQUESTS`]),
+    /// kept for their note under a token ([`crate::Engine::keep_requests`]). From this page only
+    /// (its own origin); the lines themselves never go back to the page.
+    async fn own_requests(&self, preview: &str, guest: Option<&crate::store::LiveShare>, visitor: Option<&OwnVisit>, req: &Request) -> Response {
+        let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+        let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
+        if origin.split_once("://").map(|(_, h)| h) != Some(host) {
+            return (StatusCode::FORBIDDEN, "asked from the preview's own pages").into_response();
+        }
+        let Ok(now) = self.store.now_ms() else { return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response() };
+        let since = now - crate::notes::NOTE_REQUESTS_MS;
+        let lines: Vec<crate::RequestLine> = match visitor {
+            Some(me) => self.requests.lock().get(preview).map(|k| k.iter().rev().filter(|(l, who)| who.as_ref() == Some(me) && l.at >= since).take(crate::notes::NOTE_REQUESTS).map(|(l, _)| l.clone()).collect()).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let count = lines.len();
+        let Ok(engine) = self.engine() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+        let headers = [(header::CACHE_CONTROL, "no-store")];
+        match engine.keep_requests(preview, guest, lines).await {
+            Ok(Some(token)) => (StatusCode::CREATED, headers, axum::Json(serde_json::json!({ "through": token, "count": count }))).into_response(),
+            Ok(None) => (headers, axum::Json(serde_json::json!({ "count": 0 }))).into_response(),
+            Err(crate::Error::Conflict(m)) => (StatusCode::TOO_MANY_REQUESTS, m).into_response(),
+            Err(e) => e.into_response(),
+        }
     }
 
     /// A write to keep for replays on copies of the data (`replay_writes`): to a trusted change's
@@ -1425,6 +1476,35 @@ impl Runtime {
 #[derive(Clone, Copy)]
 struct ThroughRoll;
 
+/// Whose a request is, for a note they may leave: the hash of a random id of this visit, which
+/// roll's proxy gives a visitor with the feedback button in a cookie of the preview's own host
+/// ([`own_cookie`]: HttpOnly, for the browser's session, never sent on to the app). Nothing of
+/// the person: not their address, their browser or their sign-in. Kept only in memory, with
+/// their lines of the request log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OwnVisit(String);
+
+/// The cookie a visit's id is in, on a preview's hosts.
+fn own_cookie(preview: &str) -> String {
+    format!("roll_own_{preview}")
+}
+
+impl OwnVisit {
+    /// The visit a request's cookie names (taken off the request), if it's one roll's proxy
+    /// could have given: a sibling preview's host can set junk under the name on the parent
+    /// domain, and the browser sends both.
+    fn of(preview: &str, req: &mut Request) -> Option<OwnVisit> {
+        take_cookies(req, &own_cookie(preview)).into_iter().find(|v| v.len() == 24 && v.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())).map(|v| OwnVisit(crate::store::bypass_hash(&v)))
+    }
+
+    /// A new visit: its id for the cookie, and what's kept of it.
+    fn new() -> (String, OwnVisit) {
+        let id = crate::store::new_token();
+        let kept = OwnVisit(crate::store::bypass_hash(&id));
+        (id, kept)
+    }
+}
+
 /// A share link's visitor (its link live at this request).
 #[derive(Clone)]
 struct ShareVisit(crate::store::LiveShare);
@@ -1444,6 +1524,8 @@ pub const FEEDBACK_PATH: &str = "/__roll/feedback.js";
 pub const FEEDBACK_NOTES_PATH: &str = "/__roll/feedback.json";
 /// Where a share link's guest posts a note from the button.
 pub const GUEST_NOTE_PATH: &str = "/__roll/notes";
+/// The visitor's own requests through roll, kept for the note they're writing (the page's button).
+pub const OWN_REQUESTS_PATH: &str = "/__roll/requests";
 /// Where the button sends the picture a reviewer took of their own tab (`POST`, the image): kept
 /// for their note, its token answered.
 pub const SCREEN_PATH: &str = "/__roll/screen";
@@ -2051,7 +2133,7 @@ impl Apps for Runtime {
     }
 
     fn requests(&self, preview: &str) -> Vec<crate::RequestLine> {
-        self.requests.lock().get(preview).map(|k| k.iter().rev().cloned().collect()).unwrap_or_default()
+        self.requests.lock().get(preview).map(|k| k.iter().rev().map(|(l, _)| l.clone()).collect()).unwrap_or_default()
     }
 
     async fn remove(&self, preview: &str, service: &str) -> anyhow::Result<()> {
@@ -3149,6 +3231,14 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
     take_cookies(&mut req, &format!("roll_access_{preview}"));
     // Nor a share link's: the preview's code (a fork's too) never holds a working outside link.
     take_cookies(&mut req, &format!("roll_share_{preview}"));
+    // Whose requests these are, for a note they may leave (a visitor with the button only): the
+    // id of their visit, which the app never sees either. A page load without one starts one.
+    let known = OwnVisit::of(&preview, &mut req).filter(|_| target.is_some());
+    let started = (known.is_none() && target.is_some() && req.method() == axum::http::Method::GET && is_page_load(&req)).then(OwnVisit::new);
+    let own = known.or_else(|| started.as_ref().map(|(_, kept)| kept.clone()));
+    if let Some(own) = &own {
+        req.extensions_mut().insert(own.clone());
+    }
     // A reviewer's own flags (the toolbar's cookie): what the project's rule names, as a header,
     // and only that (a header a visitor sent is dropped).
     let chosen = take_cookies(&mut req, FLAGS_COOKIE).pop();
@@ -3202,6 +3292,16 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
         };
         return rt.own_screen(&preview, guest.as_ref(), req).await;
     }
+    if req.uri().path() == OWN_REQUESTS_PATH
+        && req.method() == axum::http::Method::POST
+        && let Some(t) = &target
+    {
+        let guest = match t {
+            Feedback::Guest(share) => Some(share.clone()),
+            Feedback::Team(_) => None,
+        };
+        return rt.own_requests(&preview, guest.as_ref(), own.as_ref(), &req).await;
+    }
     if req.uri().path() == GUEST_NOTE_PATH
         && req.method() == axum::http::Method::POST
         && let Some(Feedback::Guest(share)) = &target
@@ -3224,7 +3324,14 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
         }
         None => rt.proxy(&preview, &service, req, feedback).await,
     };
-    with_skew_cookie(resp, skew_cookie, rt.cfg.scheme == "https")
+    let mut resp = with_skew_cookie(resp, skew_cookie, rt.cfg.scheme == "https");
+    // A visit that started with this page: its id, for the browser's session, on this host only.
+    if let Some((id, _)) = started
+        && let Ok(v) = HeaderValue::from_str(&format!("{}={id}; Path=/; HttpOnly; SameSite=Lax{}", own_cookie(&preview), if rt.cfg.scheme == "https" { "; Secure" } else { "" }))
+    {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    resp
 }
 
 /// The app's sign-in a screenshot run's browsers take first (`github.login`, a trusted preview's,
