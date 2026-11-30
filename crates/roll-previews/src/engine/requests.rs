@@ -118,7 +118,8 @@ impl Engine {
                 all.push(crate::notes::ProjectNote { note, unanswered: waits, preview: r.id.clone(), title: r.title.clone(), change: change.clone(), repo: r.repo.clone(), number: r.number, github_pr: r.github_pr });
             }
         }
-        // Newest first; two at one millisecond by id, so a cursor names one place.
+        // Newest first; two at one time (a review's is kept to the second) by id, so a cursor
+        // names one place.
         all.sort_by(|a, b| (b.note.at, &b.note.id).cmp(&(a.note.at, &a.note.id)));
         if let Some((at, id)) = &after {
             all.retain(|n| (n.note.at, &n.note.id) < (*at, id));

@@ -333,6 +333,13 @@ pub fn service_of(repo: &str, p: &PreviewSpec) -> ServiceSpec {
     }
 }
 
+/// A review as a note's or a reply's comment. roll code keeps a review's time in seconds; a
+/// note's `at` is milliseconds, as every time of a preview is (the page's button, the dashboard
+/// and the CLI read it so).
+fn comment(r: code_control::review::Review) -> crate::notes::Comment {
+    crate::notes::Comment { id: r.id, body: r.body, by: r.reviewer.name, at: r.created_at * 1000, outside: r.outside }
+}
+
 #[async_trait]
 impl Source for CodeSource {
     async fn open_changes(&self, repo: &str) -> anyhow::Result<Vec<ChangeInfo>> {
@@ -424,14 +431,14 @@ impl Source for CodeSource {
             .reviews(change)?
             .into_iter()
             .filter(|r| !r.dismissed && r.verdict == code_control::review::Verdict::Comment)
-            .map(|r| crate::notes::Comment { id: r.id, body: r.body, by: r.reviewer.name, at: r.created_at, outside: r.outside });
+            .map(comment);
         Ok(crate::notes::thread(comments))
     }
 
     async fn feedback_of(&self, changes: &[String]) -> anyhow::Result<std::collections::HashMap<String, Vec<crate::notes::Note>>> {
         let mut by: std::collections::HashMap<String, Vec<crate::notes::Comment>> = std::collections::HashMap::new();
         for r in self.code.db.preview_note_reviews(changes)? {
-            by.entry(r.change).or_default().push(crate::notes::Comment { id: r.id, body: r.body, by: r.reviewer.name, at: r.created_at, outside: r.outside });
+            by.entry(r.change.clone()).or_default().push(comment(r));
         }
         Ok(by.into_iter().map(|(change, comments)| (change, crate::notes::thread(comments))).collect())
     }

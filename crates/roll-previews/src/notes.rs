@@ -17,6 +17,7 @@ pub struct Note {
     pub note: String,
     /// Who left it (their handle).
     pub by: String,
+    /// When, in milliseconds (a reply's too).
     pub at: i64,
     /// The replies to it, oldest first (the latest [`MAX_REPLIES`]).
     pub replies: Vec<Reply>,

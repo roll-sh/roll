@@ -1982,13 +1982,23 @@ async fn a_projects_open_notes_across_its_previews() {
     e.code.feedback.lock().insert("chg_pb".into(), vec![note("rv_p3", "guest:Eve", 20, None), note("rv_p4", "ada", 40, None)]);
     e.engine.resolve_note(&b.id, "rv_p4", "bob").await.unwrap();
 
-    // `only`: the one preview the caller's grant reaches, as rolld's gate hands a product its decision.
-    let get = |path: String, only: Option<String>| {
+    // The one preview the caller reaches, as rolld's gate hands a product its decision: a person's
+    // as their `Reach`, a token's as its `Grant` (its rule names that preview).
+    enum Only {
+        Person(String),
+        Token(String),
+    }
+    let get = |path: String, only: Option<Only>| {
         let router = roll_previews::api::router(e.engine.clone());
         async move {
             let mut req = axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap();
-            if let Some(only) = only {
-                req.extensions_mut().insert(roll_auth::Reach(std::sync::Arc::new(move |id: &str, _| id == only)));
+            match only {
+                Some(Only::Person(only)) => drop(req.extensions_mut().insert(roll_auth::Reach(std::sync::Arc::new(move |id: &str, _| id == only)))),
+                Some(Only::Token(only)) => {
+                    let scope = serde_json::from_value(json!([{ "product": "previews", "resources": [{ "id": only }], "actions": { "read": "allow" } }])).unwrap();
+                    req.extensions_mut().insert(roll_auth::Grant { id: "tok_p".into(), name: "one preview".into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(scope), user: None, ask_otherwise: false });
+                }
+                None => {}
             }
             let resp = router.oneshot(req).await.unwrap();
             let status = resp.status().as_u16();
@@ -2022,8 +2032,10 @@ async fn a_projects_open_notes_across_its_previews() {
     assert_eq!(counted(&list, &b.id), Some(json!({ "open": 1, "unanswered": 1 })));
     assert_eq!(get("/v1/previews?notes=open".into(), None).await.as_array().unwrap().len(), 2, "the one with no notes left out");
 
-    // A caller who reads only one of the previews: its notes, never the other's.
-    assert_eq!(ids(&get(notes.clone(), Some(a.id.clone())).await), ["rv_p2", "rv_p1"]);
+    // A caller who reads only one of the previews: its notes, never the other's. A person's
+    // reach and a token's grant both decide it.
+    assert_eq!(ids(&get(notes.clone(), Some(Only::Person(a.id.clone()))).await), ["rv_p2", "rv_p1"]);
+    assert_eq!(ids(&get(notes.clone(), Some(Only::Token(b.id.clone()))).await), ["rv_p3"]);
 
     // A fork's preview's notes are its page's words (the path, the selector), whoever left them:
     // outside, their replies too, so MCP's lockdown withholds them.

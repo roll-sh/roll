@@ -257,6 +257,7 @@ export interface ProjectNote {
   selector: string;
   note: string;
   by: string;
+  /** When it was left, in milliseconds (a reply's too). */
   at: number;
   replies: { id: string; note: string; by: string; at: number; outside?: boolean }[];
   crop: boolean;
