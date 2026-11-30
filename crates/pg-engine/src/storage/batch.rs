@@ -14,15 +14,11 @@ pub trait WantKeys {
     /// keys' form): the scan reads on row by row.
     fn next(&mut self, from: &[u8], out: &mut Vec<u8>) -> Option<bool>;
 
-    /// How far a scan's seeks over these keys went, as earlier scans of them learned it
-    /// (`learn`: the entries a seek passed, their mean times 16); None: not known. A scan
-    /// starts from it (a parallel scan's chunks each begin a scan of the same keys).
-    fn reach(&self) -> Option<u32> {
+    /// `next` of the keys past `key`: the smallest wanted key greater than it. (None: it can't
+    /// say; the scan then reads on from where it is.)
+    fn after(&mut self, key: &[u8], out: &mut Vec<u8>) -> Option<bool> {
+        let _ = (key, out);
         None
-    }
-
-    fn learn(&mut self, reach16: u32) {
-        let _ = reach16;
     }
 }
 
