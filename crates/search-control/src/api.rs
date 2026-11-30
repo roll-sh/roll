@@ -333,17 +333,17 @@ async fn audited(c: &Control, d: &SearchCluster, req: Request, next: Next) -> Re
     resp
 }
 
-/// A new cluster's first entry in its own log, and for a branch one in its parent's: who made
-/// it, from where. `POST /v1/search/clusters` names no cluster in its path, so no
-/// [`audited`] call sees it.
-async fn made(c: &Control, ext: &Extensions, route: &'static str, d: &SearchCluster, parent: Option<&SearchCluster>) {
+/// A new cluster's first entry in its own log (naming the `parent` it is a branch of): who
+/// made it, from where. With `in_parent`, the branch is an entry in its parent's log too:
+/// `POST /v1/search/clusters` names no cluster in its path, so no [`audited`] call sees it.
+async fn made(c: &Control, ext: &Extensions, route: &'static str, d: &SearchCluster, parent: Option<&SearchCluster>, in_parent: bool) {
     use crate::audit::{Finished, Kept, Via};
     use search_es::xpack::security::audit::Outcome;
     let finished = |action| Finished { method: "POST", route, path: route, action: Some(action), outcome: Outcome::Success, status: 200 };
     let via = Via::of(ext, false);
     via.note(crate::audit::CREATE, parent.map(|p| json!({ "parent": p.id })));
     crate::audit::record(c, &via, Kept::Live(d), finished(crate::audit::CREATE)).await;
-    if let Some(p) = parent {
+    if let Some(p) = parent.filter(|_| in_parent) {
         let via = Via::of(ext, false);
         via.note(BRANCHED, Some(json!({ "branch": d.id, "branch_name": d.name })));
         crate::audit::record(c, &via, Kept::Live(p), finished(BRANCHED)).await;
@@ -580,13 +580,13 @@ async fn create(State(c): State<AppState>, caller: Caller, method: Method, heade
             if !caller.is_all() {
                 c.branched(&parent, &d).await?;
             }
-            made(&c, &ext, "/v1/search/clusters", &d, Some(&parent)).await;
+            made(&c, &ext, "/v1/search/clusters", &d, Some(&parent), true).await;
             d
         }
         None if r.at.is_some() => return Err(ControlError::Invalid("at needs a parent".into())),
         None => {
             let d = c.create(&r.name, r.opts, caller.user(), caller.caps(&c)).await?;
-            made(&c, &ext, "/v1/search/clusters", &d, None).await;
+            made(&c, &ext, "/v1/search/clusters", &d, None, false).await;
             d
         }
     };
@@ -653,7 +653,7 @@ async fn branch(State(c): State<AppState>, caller: Caller, Path(id): Path<String
     }
     // The parent's entry is the route's (`audited`); the branch's own log starts with who made it.
     crate::audit::note(BRANCHED, Some(json!({ "branch": d.id, "branch_name": d.name })));
-    made(&c, &ext, "/v1/search/clusters/{id}/branches", &d, None).await;
+    made(&c, &ext, "/v1/search/clusters/{id}/branches", &d, Some(&parent), false).await;
     Ok(Json(view(&c, &caller, d, true).await?).into_response())
 }
 

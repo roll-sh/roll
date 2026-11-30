@@ -1192,7 +1192,8 @@ through roll.
   string or request body. A failed login names the user only when Basic credentials gave one.
   Changes are built field by field (a user's `has_password`, a grant's `has_password`), never by
   copying the body. OpenSearch's `log_request_body`, `write_log_diffs` and headers are accepted
-  and never acted on. `control.rs` `the_audit_log_records_what_matters_for_security` looks for every credential and
+  and never acted on. `the_audit_log_names_who_did_what_through_roll` does the same for a console request's
+  query string and body and a new key's secret. `control.rs` `the_audit_log_records_what_matters_for_security` looks for every credential and
   marker of its requests in the answered and the stored entries.
 - **Storage:** object storage next to the cluster's data
   (`search/c/<cluster>/audit/<first ms>-<last ms>-<token>.ndjson.zst`). A node batches a
@@ -2596,3 +2597,14 @@ deterministic (#396).
    expressions it was opened by, so a search could be authorized on those and take the alias
    bound (`xpack/security/dls.rs`). Then roll's scoped tokens on an alias can page with
    `search_after` on a point in time.
+36. **Audit entries on roll-access's sinks** (the 2026-11-30 product review's gap 2, the part
+   left). What people do to a cluster through roll is in the cluster's own audit log ("Audit
+   log", "What people do through roll") and in rolld's log, not yet in roll-access's audit log
+   or its SIEM sinks: roll-access has no hook for a product's events. Each entry is already
+   shaped as one (product `search`, its action, the cluster's id, the route's pattern, the
+   outcome, the detail), so wiring it is one call in `search-control` `audit::record` once the
+   hook lands. Also left: the cluster's log keeps 7 days and 32 MiB by operator flags with no
+   export of its own; `POST /v1/search/clusters/{id}/inference/secrets` (rolld's secrets glue,
+   outside search's router) writes no entry of its own, only those of the search routes it
+   calls; and a migration's copies run later as roll's own work (its start is the person's
+   entry).

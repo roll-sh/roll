@@ -45,6 +45,7 @@ async fn node_with(id: &str, leases: &MemoryStore, objects: &search_store::Objec
     control.join(cluster.clone()).unwrap();
     let router = search_control::api::router(control.clone())
         .merge(search_control::cluster::internal_router(control.clone(), cluster.clone()))
+        .layer(axum::middleware::from_fn(gate_address))
         .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded));
     tokio::spawn(async move { axum::serve(api_listener, router).await });
     // As rolld serves a fleet node's REST port; `x-test-client` from loopback (this test's
@@ -53,6 +54,20 @@ async fn node_with(id: &str, leases: &MemoryStore, objects: &search_store::Objec
     let front = control.clone();
     tokio::spawn(async move { search_control::cluster::serve_front(rest_listener, front, &opts, std::future::pending()).await });
     Node { control, cluster, api, rest, _home: home }
+}
+
+/// The client address as rolld's gate decides it (`roll_auth::ClientIp`): the one a signed
+/// forward carries, else `x-test-from` (this test's stand-in for the connection's peer). A
+/// request with neither is one roll makes itself.
+async fn gate_address(mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let ip = match req.extensions().get::<roll_cluster::Forwarded>() {
+        Some(f) => f.client.as_deref().and_then(|c| c.parse().ok()),
+        None => req.headers().get("x-test-from").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()),
+    };
+    if let Some(ip) = ip {
+        req.extensions_mut().insert(roll_auth::ClientIp(ip));
+    }
+    next.run(req).await
 }
 
 async fn call(http: &reqwest::Client, method: reqwest::Method, url: String, auth: Option<(&str, &str)>, body: Option<Value>) -> (u16, Value) {
@@ -285,6 +300,16 @@ async fn a_forward_carries_the_clients_address_to_the_owner() {
     assert!(other.control.node.loaded().is_empty(), "checked on the owner");
     // roll's own request through the other node (a link's key, made on the owner) isn't filtered.
     other.control.mint_link("vault", "svc_1").await.unwrap();
+    // A console request through the other node is somebody's: the owner decides it by the
+    // address that node's gate decided, and its audit log names that address.
+    let console = |from: &'static str| http.post(format!("{}/v1/search/clusters/vault/request", other.api)).header("x-test-from", from).json(&json!({"method": "GET", "path": "/"})).send();
+    assert_eq!(console("198.51.100.1").await.unwrap().status(), 403);
+    assert_eq!(console("203.0.113.5").await.unwrap().status(), 200);
+    let (s, log) = call(&http, reqwest::Method::GET, format!("{}/v1/search/clusters/vault/audit?event=roll_control&actor=operator", other.api), None, None).await;
+    assert_eq!(s, 200, "{log}");
+    let mut seen: Vec<(&str, &str)> = log["entries"].as_array().unwrap().iter().map(|x| (x["entry"]["event.outcome"].as_str().unwrap(), x["entry"]["origin.address"].as_str().unwrap())).collect();
+    seen.sort_unstable();
+    assert_eq!(seen, [("refused", "198.51.100.1"), ("success", "203.0.113.5")], "{log}");
 
     // The internal route takes only signed forwards: a client can't name its own address there,
     // nor reach an open cluster unsigned.

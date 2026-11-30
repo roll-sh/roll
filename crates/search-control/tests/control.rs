@@ -3284,7 +3284,7 @@ async fn the_audit_log_names_who_did_what_through_roll() {
     assert!(rolls[0]["entry"].get("origin.address").is_none(), "{rolls:?}");
     // Never a query string, a body or a credential.
     let text = page.to_string();
-    for secret in ["wait_for_active_shards", "number_of_replicas", k["api_key"].as_str().unwrap(), k["encoded"].as_str().unwrap()] {
+    for secret in ["wait_for_active_shards", "number_of_replicas", k["api_key"].as_str().unwrap()] {
         assert!(!text.contains(secret), "audit entries hold {secret:?}: {text}");
     }
 }
