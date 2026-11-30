@@ -6367,7 +6367,8 @@ mod tests {
         // a key after it.
         s.commit(vec![(rdel::marker_key(&key(7, 1500)), Some(Bytes::from(key(7, 1600)))), (key(7, 1601), Some(val("rd-", 1601)))], |_| Ok(())).unwrap();
         s.flush_memtables().unwrap();
-        assert_eq!(s.view().l0.len(), 2);
+        // (The frozen memtable and the active one written: three L0 files.)
+        assert_eq!(s.view().l0.len(), 3);
         check(&s, old, "before the range deletion");
         check(&s, s.visible_ts(), "after the range deletion");
         // Writes flushed and compacted while readers read (each over the view it was made with).
