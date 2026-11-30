@@ -1491,7 +1491,10 @@ Checked against Elasticsearch 9.5.5 (captures in
   counts it there, and field caps and `_terms_enum` never leave out an index some documents of
   are hidden from the reader (Elasticsearch's can-match reads no terms; roll's rewrite would).
   `_cat/count` counts as a search, so an alias's filter and document level security apply to it
-  (it summed the shards' documents before). `significant_terms`' background stays inside an
+  (it summed the shards' documents before), and it counts a query as Elasticsearch's does: `q`
+  with `df`, `analyzer`, `analyze_wildcard`, `lenient` and `default_operator`, or a body's
+  `query` (the `source` parameter isn't read). An alias request from a user under document or
+  field level security answers Elasticsearch's 400 (it was a 403). `significant_terms`' background stays inside an
   alias's filter and the reader's restriction. Scores and `explain` use the shard's statistics,
   as on Elasticsearch.
 - The shard request cache charges each entry what it holds (its aggregations and key) until it

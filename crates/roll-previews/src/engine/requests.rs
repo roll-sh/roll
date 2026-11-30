@@ -57,11 +57,7 @@ impl Engine {
     /// 500, oldest first): `GET …/notes`, and the page's button by path.
     pub async fn open_notes(&self, preview: &str) -> anyhow::Result<Vec<crate::notes::Note>> {
         let Ok(row) = self.store.row(preview) else { return Ok(Vec::new()) };
-        let Some(change) = &row.change_id else { return Ok(Vec::new()) };
-        let resolved = self.store.resolved_notes(preview)?;
-        let mut here: Vec<crate::notes::Note> = self.source.feedback(change).await?.into_iter().filter(|n| !resolved.contains(&n.id)).collect();
-        let skip = here.len().saturating_sub(500);
-        here.drain(..skip);
+        let mut here = self.open_notes_in([&row]).await?.remove(preview).unwrap_or_default();
         let cropped = self.store.cropped_notes(preview)?;
         let work = self.store.note_work(preview)?;
         for n in &mut here {
@@ -72,6 +68,85 @@ impl Engine {
             n.crop_own = own.flatten().is_some();
         }
         Ok(here)
+    }
+
+    /// Which notes are open on each of `rows`' previews, by preview (one with none is left out):
+    /// its change's notes nobody has resolved, the latest 500, oldest first. Read for all of them
+    /// at once, however many: one batched read of their changes' notes
+    /// ([`Source::feedback_of`]) and one of what's resolved, so a list counts its rows' notes
+    /// without a read per row. A branch's preview has no change to hold notes.
+    ///
+    /// [`Source::feedback_of`]: crate::ports::Source::feedback_of
+    pub async fn open_notes_in<'a>(&self, rows: impl IntoIterator<Item = &'a crate::store::Row>) -> anyhow::Result<std::collections::HashMap<String, Vec<crate::notes::Note>>> {
+        let with: Vec<(&str, &str)> = rows.into_iter().filter_map(|r| Some((r.id.as_str(), r.change_id.as_deref()?))).collect();
+        if with.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let mut feedback = self.source.feedback_of(&with.iter().map(|(_, change)| change.to_string()).collect::<Vec<_>>()).await?;
+        let resolved = self.store.resolved_notes_of(&with.iter().map(|(id, _)| id.to_string()).collect::<Vec<_>>())?;
+        let mut open = std::collections::HashMap::new();
+        for (id, change) in with {
+            let mut here: Vec<crate::notes::Note> = feedback.remove(change).unwrap_or_default().into_iter().filter(|n| !resolved.contains(&(id.to_string(), n.id.clone()))).collect();
+            let skip = here.len().saturating_sub(500);
+            here.drain(..skip);
+            if !here.is_empty() {
+                open.insert(id.to_string(), here);
+            }
+        }
+        Ok(open)
+    }
+
+    /// The open notes across `rows` (a project's previews the caller reads), newest first, each
+    /// naming its preview and change: `GET /v1/previews/projects/{project}/notes`. `unanswered`:
+    /// only those nobody but their author has said anything under. One page of at most `limit`,
+    /// from after the cursor `after` ([`crate::notes::cursor`]), and where the next starts
+    /// (`None`: that was the last). Read as [`Engine::open_notes_in`] reads them, plus two reads
+    /// for the page's work items and pictures.
+    ///
+    /// A fork's preview's notes are outside text whoever left them (its page's code chose the
+    /// path and the element's selector, and its title is its author's), as a guest's are
+    /// anywhere: marked `outside`, replies too, so roll MCP's lockdown withholds them and the
+    /// dashboard says so.
+    pub async fn project_notes(&self, rows: &[crate::store::Row], unanswered: bool, after: Option<(i64, String)>, limit: usize) -> anyhow::Result<(Vec<crate::notes::ProjectNote>, Option<String>)> {
+        // One being deleted has none: its pages are going.
+        let live = || rows.iter().filter(|r| r.desired != crate::Desired::Deleted);
+        let mut open = self.open_notes_in(live()).await?;
+        let mut all: Vec<crate::notes::ProjectNote> = Vec::new();
+        for r in live() {
+            let Some(change) = &r.change_id else { continue };
+            for mut note in open.remove(&r.id).unwrap_or_default() {
+                let waits = note.unanswered();
+                if unanswered && !waits {
+                    continue;
+                }
+                if !r.trusted {
+                    note.outside = true;
+                    for reply in &mut note.replies {
+                        reply.outside = true;
+                    }
+                }
+                all.push(crate::notes::ProjectNote { note, unanswered: waits, preview: r.id.clone(), title: r.title.clone(), change: change.clone(), repo: r.repo.clone(), number: r.number, github_pr: r.github_pr });
+            }
+        }
+        // Newest first; two at one time (a review's is kept to the second) by id, so a cursor
+        // names one place.
+        all.sort_by(|a, b| (b.note.at, &b.note.id).cmp(&(a.note.at, &a.note.id)));
+        if let Some((at, id)) = &after {
+            all.retain(|n| (n.note.at, &n.note.id) < (*at, id));
+        }
+        let more = all.len() > limit;
+        all.truncate(limit);
+        let next = more.then(|| all.last().map(|n| crate::notes::cursor(n.note.at, &n.note.id))).flatten();
+        let (work, cropped) = self.store.note_extras_of(&all.iter().map(|n| n.preview.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>())?;
+        for n in &mut all {
+            let key = (n.preview.clone(), n.note.id.clone());
+            n.note.work = work.get(&key).map(|(number, url)| crate::notes::NoteWork { number: *number, url: url.clone() });
+            let (seen, own) = cropped.get(&key).cloned().unzip();
+            n.note.crop = seen.is_some();
+            n.note.crop_as = seen.flatten();
+            n.note.crop_own = own.flatten().is_some();
+        }
+        Ok((all, next))
     }
 
     /// `by` resolves a note on a change's preview page (Vercel Comments): it must be one of the
@@ -908,6 +983,40 @@ impl Engine {
         let services = self.store.services(id)?;
         let origin = services.iter().find(|s| s.name == service).or_else(|| services.first()).and_then(|s| crate::runtime::origin_of(&s.url)).unwrap_or_default();
         Ok(NoteRecording { json, origin, guest: owner != "team" })
+    }
+
+    /// `POST /__roll/draft`: a note as a team reviewer's page sent it (`bytes`), bounded
+    /// ([`crate::notes::Draft::read`]) and kept sealed for roll's window (the token it answers),
+    /// so the note itself never rides in that window's address. `None` where nothing can be
+    /// kept sealed. A fork's preview's too: a draft is read as untrusted data wherever it's read,
+    /// and posts nothing by itself.
+    pub fn keep_draft(&self, id: &str, bytes: &[u8]) -> Result<Option<String>> {
+        if self.store.row(id)?.change_id.is_none() {
+            return Err(Error::BadRequest("only a change's preview has notes".into()));
+        }
+        if !self.store.keeps_drafts() {
+            return Ok(None);
+        }
+        let draft = crate::notes::Draft::read(bytes).map_err(Error::BadRequest)?;
+        self.store.keep_draft(id, &draft)
+    }
+
+    /// `GET …/drafts/{draft}`: a waiting draft, for roll's window to show and post.
+    pub fn note_draft(&self, id: &str, token: &str) -> Result<crate::notes::Draft> {
+        self.store.row(id)?;
+        self.store.draft(id, token)?.ok_or_else(|| Error::NotFound("no such draft waiting (they wait half an hour, and a note takes one once)".into()))
+    }
+
+    /// `POST …/notes/{note}/draft`: the draft became this note (posted by roll's window), so the
+    /// page that sent it stops keeping the reviewer's text. Only the note's author says so
+    /// (`by`: every name the caller goes by; `None` for the operator), and a token is taken once.
+    pub async fn attach_draft(&self, id: &str, note: &str, token: &str, by: Option<&[String]>) -> Result<()> {
+        let r = self.store.row(id)?;
+        self.own_note(&r, note, by).await?;
+        if !self.store.claim_draft(id, token, note)? {
+            return Err(Error::NotFound("no such draft waiting (they wait half an hour, and a note takes one once)".into()));
+        }
+        Ok(())
     }
 
     /// `POST /__roll/requests`: a visitor's own requests through roll (`lines`, as the proxy that

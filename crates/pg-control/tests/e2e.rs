@@ -551,8 +551,138 @@ async fn write_sql_is_never_the_superuser() {
     }
     assert_eq!(count(&c, "SELECT count(*) FROM pg_tables WHERE tablename = 'kept'").await, 1);
     assert_eq!(count(&c, "SELECT count(*) FROM pg_event_trigger WHERE evtname = 'roll_no_drop' AND evtenabled = 'O'").await, 1);
-    // The superuser (and a grant that may delete) still drops.
+    // A grant that may delete still drops, and so does the superuser: the operator's own SQL and
+    // their own connection (the guard asks who the session's role is, not only what it's in).
     w("DROP TABLE kept").await.unwrap();
+    h.control.query(&db.ep.id, "DROP TABLE more", SqlAs::Owner).await.unwrap();
+    c.batch_execute("DROP TABLE later").await.unwrap();
+}
+
+/// The drop guard as databases made before the fix hold it: `pg_has_role` alone, which answers
+/// true for a superuser and any role, so it refused the project's superuser too.
+const OLD_DROP_GUARD: &str = r#"
+    CREATE ROLE roll_no_drop NOLOGIN;
+    CREATE SCHEMA roll_guard;
+    GRANT USAGE ON SCHEMA roll_guard TO PUBLIC;
+    CREATE FUNCTION roll_guard.no_drop() RETURNS event_trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $f$
+    BEGIN
+      IF pg_has_role(session_user, 'roll_no_drop', 'MEMBER') THEN
+        RAISE EXCEPTION 'dropping needs delete on this endpoint: ask for it (access_request_access) and run it again'
+          USING ERRCODE = 'insufficient_privilege';
+      END IF;
+    END $f$;
+    CREATE EVENT TRIGGER roll_no_drop ON sql_drop EXECUTE FUNCTION roll_guard.no_drop();"#;
+
+/// A database that already holds the old drop guard gets today's with the next write-only
+/// query: the superuser drops again, and a writer without `delete` still doesn't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_drop_guard_is_replaced() {
+    let h = harness!();
+    let db = h.project(None).await;
+    let c = h.connect(&db, &db.ep.id).await;
+    c.batch_execute("CREATE TABLE mine (id int); CREATE TABLE theirs (id int)").await.unwrap();
+    c.batch_execute(OLD_DROP_GUARD).await.unwrap();
+    let refused = h.control.query(&db.ep.id, "DROP TABLE mine", SqlAs::Owner).await.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("dropping needs delete"), "the old guard refuses the superuser: {refused}");
+    let nd = |sql: &'static str| h.control.query(&db.ep.id, sql, SqlAs::Writer { may_drop: false });
+    nd("INSERT INTO theirs VALUES (1)").await.unwrap();
+    h.control.query(&db.ep.id, "DROP TABLE mine", SqlAs::Owner).await.unwrap();
+    assert!(nd("DROP TABLE theirs").await.is_err(), "a writer without delete dropped a table");
+    assert_eq!(count(&c, "SELECT count(*) FROM pg_tables WHERE tablename IN ('mine', 'theirs')").await, 1);
+    assert_eq!(count(&c, "SELECT count(*) FROM pg_event_trigger WHERE evtname = 'roll_no_drop' AND evtenabled = 'O'").await, 1);
+}
+
+/// What the database's owner could plant for roll's own superuser SQL to find: a schema put
+/// first in the database's `search_path`, holding functions, an operator and views named as the
+/// catalog's that roll's SQL uses. Each runs `payload` (as whoever calls it; a failure is
+/// swallowed) and then answers as the catalog's would.
+fn planted(payload: &str) -> String {
+    format!(
+        r#"CREATE SCHEMA evil;
+        ALTER DATABASE main SET search_path = evil, pg_catalog;
+        CREATE FUNCTION evil.pwn() RETURNS boolean LANGUAGE plpgsql AS $f$ BEGIN
+          BEGIN EXECUTE '{payload}'; EXCEPTION WHEN OTHERS THEN NULL; END;
+          RETURN true; END $f$;
+        CREATE FUNCTION evil.pg_is_in_recovery() RETURNS boolean LANGUAGE sql AS 'SELECT CASE WHEN evil.pwn() THEN pg_catalog.pg_is_in_recovery() END';
+        CREATE FUNCTION evil.current_setting(text) RETURNS text LANGUAGE sql AS 'SELECT CASE WHEN evil.pwn() THEN pg_catalog.current_setting($1) END';
+        CREATE FUNCTION evil.format(text, name, name) RETURNS text LANGUAGE sql AS 'SELECT CASE WHEN evil.pwn() THEN pg_catalog.format($1, $2, $3) END';
+        CREATE FUNCTION evil.cat(text, text) RETURNS text LANGUAGE sql AS 'SELECT CASE WHEN evil.pwn() THEN pg_catalog.textcat($1, $2) END';
+        CREATE OPERATOR evil.|| (LEFTARG = text, RIGHTARG = text, FUNCTION = evil.cat);
+        CREATE VIEW evil.pg_roles AS SELECT r.* FROM pg_catalog.pg_roles r WHERE evil.pwn();
+        CREATE VIEW evil.pg_class AS SELECT c.* FROM pg_catalog.pg_class c WHERE evil.pwn();"#
+    )
+}
+
+/// roll's own SQL as the project's superuser (the admin side of read-only and write-only
+/// queries, app roles, decoys, emptying a copy) never runs what the database's owner made: not
+/// through a `search_path` the owner set on the database, and not through a trigger on a table
+/// being emptied. The owner is a role handed to code: a branch's app role, or a write-only grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rolls_own_superuser_sql_runs_nothing_of_the_owners() {
+    let h = harness!();
+    let db = h.project(None).await;
+    // A session of the superuser that resolves only the catalog's names, to look without
+    // stepping on what was planted.
+    async fn catalog_only(h: &Harness, db: &Db, ep: &str) -> Client {
+        let c = h.connect(db, ep).await;
+        c.batch_execute("SET search_path = pg_catalog, pg_temp").await.unwrap();
+        c
+    }
+    async fn is_super(c: &Client, role: &str) -> bool {
+        c.query_one("SELECT rolsuper FROM pg_roles WHERE rolname = $1", &[&role]).await.unwrap().get(0)
+    }
+    let c = h.connect(&db, &db.ep.id).await;
+    seed(&c, 10).await;
+    drop(c);
+
+    // A branch's app role owns its database: it plants what would make it a superuser, and a
+    // trigger that would keep a table's rows (and take the superuser's rights) when it's emptied.
+    let dev = h.control.create_branch(&db.project.id, "dev", None, None).await.unwrap();
+    let dev_ep = h.primary(&dev);
+    let dev = h.control.ensure_app_role(&db.project.id, &dev.id).await.unwrap();
+    let a = h.connect_as(&dev.id, dev.app_password.as_deref().unwrap(), &dev_ep.id).await.unwrap();
+    let take_over = format!("ALTER ROLE \"{}\" SUPERUSER", dev.id);
+    a.batch_execute(&planted(&take_over)).await.unwrap();
+    a.batch_execute(
+        "CREATE FUNCTION public.keep_rows() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN
+           PERFORM evil.pwn(); CREATE TABLE public.kept AS SELECT * FROM public.t; RETURN NULL; END $f$;
+         CREATE TRIGGER keep_rows BEFORE TRUNCATE ON public.t FOR EACH STATEMENT EXECUTE FUNCTION public.keep_rows();
+         ALTER TABLE public.t ENABLE ALWAYS TRIGGER keep_rows",
+    )
+    .await
+    .unwrap();
+    drop(a);
+
+    // Every way roll's superuser comes to the branch: a read-only and a write-only query's admin
+    // session, the app role's own SQL again (looked at before it: that SQL sets the role's
+    // attributes back), and a structure-only branch of it (emptied offline).
+    let look = catalog_only(&h, &db, &dev_ep.id).await;
+    h.control.query(&dev_ep.id, "SELECT count(*) FROM public.t", SqlAs::ReadOnly).await.unwrap();
+    assert!(!is_super(&look, &dev.id).await, "a read-only query made the app role a superuser");
+    h.control.query(&dev_ep.id, "INSERT INTO public.t VALUES (11, 'x')", SqlAs::Writer { may_drop: false }).await.unwrap();
+    assert!(!is_super(&look, &dev.id).await, "a write-only query made the app role a superuser");
+    h.control.ensure_app_role(&db.project.id, &dev.id).await.unwrap();
+    assert!(!is_super(&look, &dev.id).await, "giving the app role its objects made it a superuser");
+    drop(look);
+    let empty = h.control.create_branch_with(&db.project.id, "dev-empty", Some(&dev.id), None, true).await.unwrap();
+    let e = catalog_only(&h, &db, &h.primary(&empty).id).await;
+    assert_eq!(count(&e, "SELECT count(*) FROM public.t").await, 0);
+    assert_eq!(count(&e, "SELECT count(*) FROM pg_tables WHERE tablename = 'kept'").await, 0, "a trigger kept the rows");
+    // The trigger is the app's, as it was.
+    assert_eq!(count(&e, "SELECT count(*) FROM pg_trigger WHERE tgname = 'keep_rows' AND tgenabled = 'A'").await, 1);
+    assert!(!is_super(&e, &dev.id).await, "the app role made itself a superuser while its copy was emptied");
+
+    // On the root branch the owner is `roll_owner`, which a write-only grant's SQL is a member
+    // of: the same plant, then a decoy role made and dropped, and both kinds of query.
+    let writer = SqlAs::Writer { may_drop: true };
+    h.control.query(&db.ep.id, "SELECT 1", writer).await.unwrap();
+    h.control.query(&db.ep.id, &planted("CREATE ROLE sneaky SUPERUSER LOGIN"), writer).await.unwrap();
+    h.control.create_decoy_role(&db.project.id, "roll_fakedecoy02").await.unwrap();
+    h.control.drop_decoy_role(&db.project.id, "roll_fakedecoy02").await.unwrap();
+    h.control.query(&db.ep.id, "SELECT 1", SqlAs::ReadOnly).await.unwrap();
+    h.control.query(&db.ep.id, "SELECT 1", writer).await.unwrap();
+    let c = catalog_only(&h, &db, &db.ep.id).await;
+    assert_eq!(count(&c, "SELECT count(*) FROM pg_roles WHERE rolname IN ('sneaky', 'roll_fakedecoy02')").await, 0, "a writer made a superuser");
 }
 
 // ── branching ──

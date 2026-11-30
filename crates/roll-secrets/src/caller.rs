@@ -99,7 +99,9 @@ impl Secrets {
             // reads as one: never past a freeze, whatever its rules.
             return Ok(match self.login_of(&g.id)? {
                 Some(identity) => Caller::acting(format!("identity:{identity}"), grants),
-                None => Caller::token(&g.id, grants).of_person(g.user.as_deref()),
+                // A connection its person signed in themselves (`rlo_…`) is them for personal
+                // values too; a token they made (`rlt_…`) is theirs, but never a person.
+                None => Caller::token(&g.id, grants).of_person(g.user.as_deref()).signed_in_by(g.user.as_deref().filter(|_| g.kind == roll_auth::GrantKind::Oauth)),
             });
         }
         // A signed-in person without a grant beside them (an in-process call on their behalf): their
@@ -360,9 +362,12 @@ impl Secrets {
         Ok(Origin::Gone)
     }
 
-    /// Who the caller is, for `roll secrets` to find its project.
+    /// Who the caller is, for `roll secrets` to find its project, and whether it can own personal
+    /// values ([`Caller::owner`]), for the dashboard to offer them.
     pub fn whoami(&self, caller: &Caller) -> serde_json::Value {
-        serde_json::json!({ "principal": caller.principal, "project": caller.grants.project() })
+        let mut who = serde_json::json!({ "principal": caller.principal, "project": caller.grants.project() });
+        who["personal"] = caller.owner().is_some().into();
+        who
     }
 }
 

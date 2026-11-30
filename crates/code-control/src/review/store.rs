@@ -384,6 +384,28 @@ impl Db {
         Ok(self.sql().query(&format!("SELECT {REVIEW_COLS} FROM reviews WHERE change_id = ? ORDER BY rowid"), [change_id], review_row)?)
     }
 
+    /// The comment reviews of `change_ids` that start as a preview note or a reply to one
+    /// ([`super::preview_note`]'s shapes) and aren't dismissed, in insertion order: one read for
+    /// each 200 changes, so a list of previews counts its notes without a read per preview.
+    pub fn preview_note_reviews(&self, change_ids: &[String]) -> Result<Vec<Review>> {
+        use super::preview_note::{HEAD, REPLY};
+        let mut out = Vec::new();
+        for chunk in change_ids.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            out.extend(self.sql().query(
+                &format!(
+                    "SELECT {REVIEW_COLS} FROM reviews WHERE change_id IN ({marks}) AND dismissed_at IS NULL AND verdict = 'comment' \
+                     AND (substr(body, 1, {}) = '{HEAD}' OR substr(body, 1, {}) = '{REPLY}') ORDER BY rowid",
+                    HEAD.chars().count(),
+                    REPLY.chars().count()
+                ),
+                chunk,
+                review_row,
+            )?);
+        }
+        Ok(out)
+    }
+
     pub fn update_review(&self, id: &str, verdict: Option<Verdict>, body: Option<&str>) -> Result<()> {
         self.write(|c| {
             if let Some(v) = verdict {
