@@ -339,7 +339,7 @@ impl Control {
             };
             let port = self.driver.run(&spec, if slow { RECOVERY_TIMEOUT } else { READY_TIMEOUT }).await?;
             if recover {
-                self.finish_recovery(port, &project.password).await?;
+                self.finish_recovery(port, &project.password, project.pg_version).await?;
                 self.store.set_pending_recovery(&branch.id, false)?;
             }
             if ep.is_primary() {
@@ -698,8 +698,8 @@ impl Control {
         // Detached: the role made for a read-only query is dropped even if this request isn't
         // awaited to the end.
         let app: String = app.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ')).take(63).collect();
-        let (sql, password) = (sql.to_string(), project.password.clone());
-        let out = tokio::spawn(async move { run_sql(addr, &password, &sql, as_, &app).await }).await;
+        let (sql, password, pg_version) = (sql.to_string(), project.password.clone(), project.pg_version);
+        let out = tokio::spawn(async move { run_sql(addr, &password, pg_version, &sql, as_, &app).await }).await;
         self.connection_closed(endpoint_id);
         let out = out.map_err(|e| ControlError::Internal(anyhow::anyhow!("the query task failed: {e}")))?;
         let messages = out?;
@@ -975,22 +975,34 @@ pub enum SqlAs {
     /// resolve to that role's function and run as the superuser (docs/permissions.md).
     Owner,
     /// The project's superuser for roll's own work (app roles, decoys): only the catalog's names
-    /// resolve ([`crate::roles::CATALOG_ONLY`]), whatever the database's owner set.
+    /// resolve, and from Postgres 17 no event trigger fires ([`crate::roles::catalog_only`]),
+    /// whatever the database's owner set.
     Internal,
 }
 
-async fn run_sql(addr: SocketAddr, password: &str, sql: &str, as_: SqlAs, app: &str) -> Result<Vec<tokio_postgres::SimpleQueryMessage>> {
+async fn run_sql(addr: SocketAddr, password: &str, pg_version: u32, sql: &str, as_: SqlAs, app: &str) -> Result<Vec<tokio_postgres::SimpleQueryMessage>> {
     let conn = |user: &str, password: &str| {
         format!("host={} port={} user={user} password={password} dbname=main connect_timeout=10 application_name='{app}'", addr.ip(), addr.port())
     };
-    // Everything roll itself runs as the superuser resolves only the catalog's names. The
-    // operator's SQL is theirs: it keeps the database's path, as their own connection would.
-    let pinned = if as_ == SqlAs::Owner { String::new() } else { format!(" options='{}'", crate::roles::CATALOG_ONLY) };
+    // Everything roll itself runs as the superuser resolves only the catalog's names and fires no
+    // event trigger. The operator's SQL is theirs: it keeps the database's path and triggers, as
+    // their own connection would.
+    let pinned = if as_ == SqlAs::Owner { String::new() } else { format!(" options='{}'", crate::roles::catalog_only(pg_version)) };
     let connect = |info: String| async move {
         let (client, connection) = tokio_postgres::connect(&info, tokio_postgres::NoTls).await.map_err(|e| ControlError::Internal(e.into()))?;
         Ok::<_, ControlError>((client, tokio::spawn(connection)))
     };
     let (admin, admin_conn) = connect(conn("roll", password) + &pinned).await?;
+    // Before 17 a connection can't turn event triggers off: roll's DDL here (a query role's
+    // `DROP OWNED`, a decoy's) runs as a replica's, where no trigger fires but one a superuser
+    // set `ENABLE ALWAYS`.
+    if as_ != SqlAs::Owner
+        && let Err(e) = admin.batch_execute(crate::roles::NO_TRIGGERS).await
+    {
+        drop(admin);
+        let _ = admin_conn.await;
+        return Err(ControlError::Internal(anyhow::anyhow!("pinning roll's session: {}", pg_error_text(&e))));
+    }
     if matches!(as_, SqlAs::Owner | SqlAs::Internal) {
         let messages = admin.simple_query(sql).await;
         drop(admin);

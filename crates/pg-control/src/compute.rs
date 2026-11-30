@@ -19,10 +19,10 @@ pub const NETWORK: &str = "roll";
 /// Same on every compute: standbys require these to be >= the primary's.
 const MAX_CONNECTIONS: u32 = 200;
 
-/// The environment of every `psql` roll runs as the superuser: only the catalog's names resolve
-/// ([`crate::roles::CATALOG_ONLY`]).
-fn pgoptions() -> String {
-    format!("PGOPTIONS={}", crate::roles::CATALOG_ONLY)
+/// The environment of every `psql` roll runs as the superuser: only the catalog's names resolve,
+/// and from Postgres 17 no event trigger fires ([`crate::roles::catalog_only`]).
+fn pgoptions(pg_version: u32) -> String {
+    format!("PGOPTIONS={}", crate::roles::catalog_only(pg_version))
 }
 
 pub fn container_name(endpoint_id: &str) -> String {
@@ -342,7 +342,7 @@ impl DockerDriver {
         let pw = format!("PGPASSWORD={password}");
         let name = container_name(source_endpoint);
         // One session holds the backup from start to stop.
-        let pgoptions = pgoptions();
+        let pgoptions = pgoptions(pg_version);
         let mut psql = Command::new("docker")
             .args(["exec", "-i", "-e", &pw, "-e", &pgoptions, &name, "psql", "-h", "127.0.0.1", "-U", "roll", "-d", "postgres", "-qAtX", "-v", "ON_ERROR_STOP=1"])
             .stdin(Stdio::piped())
@@ -431,11 +431,13 @@ impl DockerDriver {
     /// superuser that empties it: only the catalog's names resolve ([`pgoptions`]), and no trigger
     /// of the owner's fires on a `TRUNCATE` (it could keep the rows, or take the superuser's
     /// rights). Each trigger is disabled first and gets its own setting back in the same
-    /// transaction. Rules don't apply to `TRUNCATE`, a materialized view emptied `WITH NO DATA`
-    /// runs no query, and event triggers are a superuser's to make. A statement the database's
+    /// transaction. Rules don't apply to `TRUNCATE`, and a materialized view emptied `WITH NO DATA`
+    /// runs no query. Event triggers are a superuser's to make, but one's function may be the
+    /// owner's to rewrite: from Postgres 17 none fires ([`pgoptions`]), and before it the session
+    /// is a replica's, where only one a superuser set `ENABLE ALWAYS` does. A statement the database's
     /// settings make fail (`default_transaction_read_only`) fails the whole step.
     pub async fn empty_offline(&self, dir: &Path, pg_version: u32, image: &str) -> anyhow::Result<()> {
-        const SQL: &str = "DO $$ DECLARE r record; s text; restore text[]; BEGIN \
+        const SQL: &str = "SET session_replication_role = replica; DO $$ DECLARE r record; s text; restore text[]; BEGIN \
             restore := ARRAY(SELECT format('ALTER TABLE ONLY %I.%I %s TRIGGER %I', n.nspname, c.relname, \
                 CASE g.tgenabled WHEN 'O' THEN 'ENABLE' WHEN 'R' THEN 'ENABLE REPLICA' WHEN 'A' THEN 'ENABLE ALWAYS' ELSE 'DISABLE' END, g.tgname) \
               FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -475,7 +477,7 @@ pg_archivecleanup "$PGDATA/pg_wal" "$REDO"
         let env_pgdata = format!("PGDATA={pgdata}");
         let out = docker(&[
             "run", "--rm", "--name", &name, "--user", &self.user, "--network", "none", "--label", &self.home_label, "-v", &volume,
-            "-e", &env_pgdata, "-e", &env_sql, "-e", &pgoptions(), "--entrypoint", "sh", image, "-c", SCRIPT,
+            "-e", &env_pgdata, "-e", &env_sql, "-e", &pgoptions(pg_version), "--entrypoint", "sh", image, "-c", SCRIPT,
         ])
         .await;
         if out.is_err() {
@@ -490,6 +492,7 @@ pg_archivecleanup "$PGDATA/pg_wal" "$REDO"
         &self,
         endpoint_id: &str,
         password: &str,
+        pg_version: u32,
         objects: &Objects,
         key: &str,
     ) -> anyhow::Result<BackupInfo> {
@@ -530,7 +533,7 @@ pg_archivecleanup "$PGDATA/pg_wal" "$REDO"
             .context("no backup_label in base backup")?;
         let timeline = after(&label, "START TIMELINE:").context("no timeline in backup_label")?;
         // The backup is consistent no later than the WAL position right after it finished.
-        let end = docker(&["exec", "-e", &pgoptions(), &name, "psql", "-U", "roll", "-d", "main", "-Atc", "select pg_current_wal_lsn()"])
+        let end = docker(&["exec", "-e", &pgoptions(pg_version), &name, "psql", "-U", "roll", "-d", "main", "-Atc", "select pg_current_wal_lsn()"])
             .await
             .unwrap_or_default();
         let start: Lsn = start.parse()?;

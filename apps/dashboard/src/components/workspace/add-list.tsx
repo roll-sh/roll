@@ -129,8 +129,8 @@ function Option({ icon, title, sub, right, onClick, href }: { icon: ReactNode; t
     <>
       {icon}
       <span className="min-w-0 flex-1 leading-tight">
-        <span className="block truncate text-[12.5px] font-medium">{title}</span>
-        <span className="block truncate text-[11px] text-subtle">{sub}</span>
+        <span title={title} className="block truncate text-[12.5px] font-medium">{title}</span>
+        <span title={sub} className="block truncate text-[11px] text-subtle">{sub}</span>
       </span>
       {right && <span className="font-mono text-[10.5px] text-subtle">{right}</span>}
       {href && <ChevronRight className="size-3.5 text-subtle" />}

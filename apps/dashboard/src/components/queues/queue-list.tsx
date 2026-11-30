@@ -132,7 +132,7 @@ export function QueueList() {
                   <tr key={`${x.vhost}\u0000${x.name}`} className="transition hover:bg-panel-2/60">
                     <td className={`${td} max-w-0 w-full`}>
                       <div className="flex min-w-0 items-center gap-2">
-                        <Link href={queueHref(x.vhost, x.name)} className="truncate font-mono text-[12px] hover:underline">
+                        <Link title={x.name} href={queueHref(x.vhost, x.name)} className="truncate font-mono text-[12px] hover:underline">
                           {x.name}
                         </Link>
                         <QueueBadges q={x} />

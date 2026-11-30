@@ -160,6 +160,64 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
   deleted as the user who stored the policy. Not run: `time_limit` (stored and returned) and
   notifications (none are sent). OpenSearch's YAML suites have no snapshot management tests
   (the index-management plugin tests it in Kotlin).
+- Alerting (`_plugins/_alerting`, with the `_opendistro/_alerting` aliases): monitors
+  (create, update with `if_seq_no`/`if_primary_term`, get, delete, `_search` over the monitors
+  only, `_execute` by id or inline, with `dryrun`), stored as the plugin stores them (the
+  `{"monitor": …}` document of the hidden `.opendistro-alerting-config`, its query printed in
+  OpenSearch's form, composite defaults, trigger and action ids kept or made, `schema_version`
+  0 on create and 9 on update), and their validation messages. Query-level monitors (painless
+  conditions over `ctx.results`), bucket-level monitors (`buckets_path` values as `params` per
+  bucket of `parent_bucket_path`, the trigger's `bucket_indices` in the response, one alert per
+  bucket) and document-level monitors (query strings over the documents written since the last
+  run, by `_seq_no` per shard; `query[id|name|tag=…]` expressions with `&&`, `||`, `!`; one alert
+  per document). Alerts are `.opendistro-alerting-alerts` documents routed by monitor: `ACTIVE`,
+  `ACKNOWLEDGED` (`_acknowledge/alerts`, with the plugin's per-id failures), `ERROR`, and
+  `COMPLETED` or `DELETED` moved to `.opendistro-alerting-alert-history-<date>-1` behind its
+  write alias; `GET …/monitors/alerts` reads both with `monitorId`, `alertState`,
+  `severityLevel`, `searchString`, sorting and paging. Actions render their mustache subject and
+  message, send through a notification channel, and are throttled per alert
+  (`action_execution_results`, saved with the alert before anything sends); at most 50 alerts
+  per trigger and run get actions (`plugins.alerting.max_actionable_alert_count`'s default), a
+  monitor keeps at most 10,000 unacknowledged alerts (a document-level run that would pass it, over
+  all its triggers, makes none, keeps its position and records why on the monitor), and a
+  document-level run reads at most 1,000 documents per shard (the rest next run). A monitor takes
+  one input and at most 10 triggers, as 3.9.0 does (`plugins.alerting.monitor.max_triggers` isn't
+  read, and an inline `_execute` is held to 10 too, where 3.9.0 runs more); a trigger takes at most
+  10 actions (roll's bound: 3.9.0 takes any number), and one run renders at most 8 MiB of
+  subjects and messages, charged to the request breaker (past it, an action answers an error and
+  doesn't send; nothing more is rendered). Putting a document-level monitor again keeps its
+  position, as 3.9.0 does; only after a capped run does a put start it over at what's searchable
+  then (the skipped window is recorded on the monitor). An acknowledged document-level alert moves
+  to the history at once, as in 3.9.0. Interval schedules take any `ChronoUnit` as the
+  plugin does, but roll runs a monitor at most once a minute (a 30-second interval runs every
+  minute). Monitors run on the cluster's job scheduler (owner only,
+  off its loop, surviving unloads; a run that fails backs off), as the user who stored them at
+  that user's rights now; a document-level monitor's position moves only over documents a search
+  returned, and after a reload resumes no later than what the shard opened with from durable
+  state. The alerting and notification indices are restricted (system indices in OpenSearch) and
+  made without index templates; one that gets an ingest pipeline or an alias the plugin didn't
+  make is refused until that's removed. A monitor document written outside the API (or differing
+  from the monitor the API built, by digest) never runs; a run is authorized as its creator as
+  they were when it started, and one whose creator can't act is refused; the indices keep no
+  creator (an alert's `monitor_user` is always the empty user). An interval past a Java `int`
+  is refused, and one too long for a time never comes due. A branch's copies of its parent's monitors
+  are paused until put again. Notifications (`_plugins/_notifications`: configs CRUD and listing,
+  `channels`, `features`, `feature/test`): webhook, Slack, Chime and Teams channels send, through
+  the egress check (public addresses only unless `roll.notifications.allow_private_hosts`).
+  **Difference:** a channel's URL and headers are sealed at rest and never answered in the clear:
+  `GET` prints the URL as `<scheme>://<host>[:<port>]/::es_redacted::` and header values as
+  `::es_redacted::` (the plugin prints them), and an update that sends them back keeps the
+  stored URL for the same scheme, host and port, and a stored header only when the URL, the
+  method and the header names are all unchanged. A redacted URL is kept only with the same method and header names too. A channel can't set
+  `Host` (OpenSearch takes one), a header name that isn't an HTTP token or a value with a line
+  break; neither can a watch's
+  `headers`. Pinned by `os_alerting.json` (63 steps
+  from a fresh OpenSearch 3.9.0; the configs' `url` and `header_params` masked where roll
+  redacts them). Not yet: workflows, cluster-metrics and PPL monitors, findings and comments,
+  email/SNS/SES channels, the legacy destinations API, bucket-level `action_execution_policy`
+  scopes other than per alert, the alert history's rollover and retention (one dated index,
+  kept), and the aggregation printer beyond composite defaults (other aggregations are stored as
+  given).
 - OpenSearch's Search Relevance Workbench (`_plugins/_search_relevance/*`, `os_srw.json`, 43
   steps, and `os_srw_stats.json`, 24, from a fresh OpenSearch 3.9.0):
   - **Stores.** Its six stores, each made on first use with the plugin's mapping (one shard,

@@ -179,7 +179,7 @@ export function SnowflakeAccounts() {
               <div key={a.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
                 <Snowflake className="size-3.5 text-muted" />
                 <span className="font-mono text-[12px]">{a.name}</span>
-                <span className="min-w-0 truncate font-mono text-[11.5px] text-subtle">{a.host}</span>
+                <span title={a.host} className="min-w-0 truncate font-mono text-[11.5px] text-subtle">{a.host}</span>
                 <span className="rounded border border-line-2 px-1 text-[10px] text-subtle">{a.auth === "password" ? "Password" : "Key pair"}</span>
                 {a.managed_user && <span className="min-w-0 truncate font-mono text-[11px] text-muted">{a.managed_user}</span>}
                 {a.roles.length > 0 && <span className="min-w-0 truncate font-mono text-[11px] text-muted">dynamic as {a.roles.join(", ")}</span>}

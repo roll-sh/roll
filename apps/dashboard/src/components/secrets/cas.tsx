@@ -485,12 +485,12 @@ function NewKey({ made, ca, onDone }: { made: NewAcmeKey; ca: Ca; onDone: () => 
       <p className="text-muted">Copy the HMAC key now: it isn&apos;t shown again.</p>
       <div className="flex items-center gap-2">
         <span className="w-16 text-subtle">Key id</span>
-        <span className="min-w-0 truncate font-mono text-fg">{made.key_id}</span>
+        <span title={made.key_id} className="min-w-0 truncate font-mono text-fg">{made.key_id}</span>
         <CopyButton text={made.key_id} label="Copy the key id" />
       </div>
       <div className="flex items-center gap-2">
         <span className="w-16 text-subtle">HMAC key</span>
-        <span className="min-w-0 truncate font-mono text-fg">{made.hmac_key}</span>
+        <span title={made.hmac_key} className="min-w-0 truncate font-mono text-fg">{made.hmac_key}</span>
         <CopyButton text={made.hmac_key} label="Copy the HMAC key" />
       </div>
       <p className="text-subtle">

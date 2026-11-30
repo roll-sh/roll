@@ -13,7 +13,7 @@ import { KindTile } from "../workspace/kind";
 import { FolderDeploy } from "./folder-deploy";
 import { TemplateList } from "./deploy-repo";
 import { useInstallLine } from "@/lib/install-line";
-import { Connecting } from "../ui";
+import { Connecting, enterSubmits } from "../ui";
 
 type From = "repo" | "image" | "upload" | "file";
 
@@ -321,7 +321,8 @@ export function NewServiceSheet({
   };
 
   return (
-    <>
+    // Enter in one of its fields deploys, as the button does once everything is filled in.
+    <div className="contents" onKeyDown={enterSubmits(ready && from !== "upload" && from !== "file", () => void create())}>
       <Head tile={<KindTile kind="service" size={30} />} title="New service" sub="Your code, scales to zero" onClose={onClose} />
       <div className="flex gap-1 border-b border-line px-3 pb-2" role="radiogroup" aria-label="Source">
         {FROM.map(({ value, label, Icon }) => (
@@ -643,7 +644,7 @@ export function NewServiceSheet({
           </button>
         )}
       </div>
-    </>
+    </div>
   );
 }
 

@@ -59,7 +59,7 @@ async fn create_token(axum::extract::State(tokens): axum::extract::State<Tokens>
     let mut t = tokens.lock().unwrap();
     let (secret, id) = (format!("rlt_cli{}", t.len()), format!("tok_{}", t.len()));
     let name = b["name"].as_str().unwrap().to_string();
-    t.insert(secret.clone(), roll_auth::Grant { ask_otherwise: false, user: None, id: id.clone().into(), name: name.clone().into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(rules)) });
+    t.insert(secret.clone(), roll_auth::Grant { ask_otherwise: false, consented: false, user: None, id: id.clone().into(), name: name.clone().into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(rules)) });
     axum::Json(serde_json::json!({ "grant": { "id": id, "name": name, "rules": b["rules"], "expires_at": b["expires_at"] }, "token": secret }))
 }
 
@@ -133,7 +133,7 @@ impl roll_secrets::Workloads for Logins {
     fn mint(&self, name: &str, rule: roll_auth::scope::Rule, _: Option<Vec<String>>, minutes: u32, _: Option<&str>) -> roll_secrets::Result<roll_secrets::Minted> {
         let mut t = self.tokens.lock().unwrap();
         let (secret, id) = (format!("rlt_login{}", t.len()), format!("tok_login{}", t.len()));
-        t.insert(secret.clone(), roll_auth::Grant { ask_otherwise: false, user: None, id: id.clone().into(), name: name.to_string().into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) });
+        t.insert(secret.clone(), roll_auth::Grant { ask_otherwise: false, consented: false, user: None, id: id.clone().into(), name: name.to_string().into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) });
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
         Ok(roll_secrets::Minted { id, secret, expires_at: now + i64::from(minutes) * 60_000 })
     }

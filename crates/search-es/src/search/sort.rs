@@ -152,6 +152,18 @@ pub fn build(ctx: &QueryCtx, sorts: &[Sort]) -> EsResult<BuiltSort> {
                 }
                 if field == "_seq_no" {
                     ctx.check_seq_no_queryable()?;
+                    // `SeqNoFieldMapper`'s doc values (no mapped field holds them): every
+                    // document has one.
+                    out.keys.push(SortKey::Field(FieldSort {
+                        field: search_index::schema::SEQ_NO_FIELD,
+                        kind: SortType::Long,
+                        reverse,
+                        missing: Missing::Last,
+                        mode: SortMode::Min,
+                        nested: None,
+                    }));
+                    out.formats.push(ValueFormat::Long);
+                    continue;
                 }
                 // `_index` (`ConstantIndexFieldData`) and `constant_keyword` fields hold one value
                 // per shard: no doc has doc values, and every doc sorts as that value.

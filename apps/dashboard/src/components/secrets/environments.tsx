@@ -486,7 +486,7 @@ function CustomerKey({ onError }: { onError: (e: string) => void }) {
       {key ? (
         <div className={`${card} flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 text-[12.5px]`}>
           <Lock className="size-3.5 text-accent" />
-          <code className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{key}</code>
+          <code title={key} className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{key}</code>
           <button type="button" className={ghost} disabled={busy} onClick={() => act(() => api.removeKms())}>
             {busy ? "Removing…" : "Remove"}
           </button>

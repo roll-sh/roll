@@ -208,7 +208,7 @@ function KeyBrowser({ api, active, openInConsole }: { api: Api; active: boolean;
                       }`}
                     >
                       <TypeBadge type={k.type} />
-                      <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{k.key}</span>
+                      <span title={k.key} className="min-w-0 flex-1 truncate font-mono text-[12px]">{k.key}</span>
                       <span className="shrink-0 font-mono text-[10px] text-subtle">
                         {k.ttl >= 0 ? formatTtl(k.ttl) : ""}
                         {k.ttl >= 0 && k.size != null ? " · " : ""}
