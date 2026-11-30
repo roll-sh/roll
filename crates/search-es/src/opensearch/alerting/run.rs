@@ -270,21 +270,23 @@ impl Run<'_> {
 
     /// Sends planned actions, [`SEND_AT_ONCE`] at a time: every alert's results in order, by key.
     async fn deliver(&self, base: &Value, plans: Vec<Delivery>) -> Vec<(String, Map)> {
-        let mut jobs = Vec::new();
+        // Each queued send owns its action and its alert's part (small); the trigger's model is
+        // copied only while that send runs.
+        let mut jobs: Vec<(String, String, Map, Map)> = Vec::new();
         for (key, plan, extra) in &plans {
             for (aid, p) in plan {
                 if let Planned::Send(a) = p {
-                    jobs.push((key.clone(), aid.clone(), a, extra));
+                    jobs.push((key.clone(), aid.clone(), a.clone(), extra.clone()));
                 }
             }
         }
         let sent: Vec<((String, String), Value)> = futures::stream::iter(jobs)
-            .map(|(key, aid, a, extra)| async move {
+            .map(|(key, aid, a, extra): (String, String, Map, Map)| async move {
                 let mut model = base.clone();
                 if let Value::Obj(m) = &mut model {
-                    m.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    m.extend(extra);
                 }
-                ((key, aid), self.send(a, &model).await)
+                ((key, aid), self.send(&a, &model).await)
             })
             .buffered(SEND_AT_ONCE)
             .collect()
