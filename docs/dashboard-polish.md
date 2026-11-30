@@ -407,10 +407,31 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **At phone width, the stat figures' sub-lines clip** ("scaled to zero", "wakes on the first
-   connection", a database's id): the figures grid keeps two columns at 390 px. Then empty states'
-   wording and first action, compared side by side across products. Tables passed: numbers are
-   mono through their table's class everywhere; an app's metrics were the one left-aligned table.
+1. **A review against Linear and Vercel, 2026-11-30 evening** (a fresh reviewer; shots in
+   `~/.cache/roll-polish/review-1130b/`), ranked:
+   1. Light mode: the sidebar's current page and every hover were white on white (`bg-white/[…]`,
+      71 uses in 23 files). Fixed: they're `bg-fg/[…]`, the foreground colour, so they show in
+      both themes and dark mode reads as before.
+   2. The repo's "Connect an agent": "Claude Code" wraps inside its segmented pill, and the
+      `claude mcp add …` and curl lines clip under the copy button (`redis/shared.tsx:176`,
+      `code/connect-agent.tsx:65`).
+   3. Two-column panels stretched to one height leave 200–430 px of blank (the repo's Landing,
+      the queues' Vhosts, Redis' Quickstart, NoSQL's Drivers).
+   4. MCP and access's token policy is a run-on sentence of nine controls with no heading, and it
+      saves with no sign that it did.
+   5. Page titles differ between pages of a kind: Home's is 20 px, products' 24 px; access and
+      Account have none; a bucket's name is mono where Redis's is sans; the queues hero line is
+      bigger than its title.
+   6. Home shows the month's spend four times.
+   7. "View on roll.sh" and "on roll.sh" in roll code (`code/repo.tsx:104`, `owner.tsx:94`): the
+      brand never uses roll.sh as a name.
+   8. Canvas cards' state words differ from their pages' ("Idle" vs "scaled to zero"), and a
+      bucket's "Private" wears the green health dot.
+   9. Internal details where people read first: "async durability" under Clients, a server path
+      in queues' Stored, `file:///…` on the list pages, "no ROLL_ADMIN_TOKEN", a vhost named "/".
+   10. Word values in the figures ("scaled to zero") are 20 px semibold mono, the loudest text.
+   11. A project icon's letters show uppercase but save as typed.
+   12. 122 lucide icons outside the agents surface are 12 px (`size-3`).
 
 Looked at and fixed in the 2026-11-30 review (the pages the earlier sweeps skipped: Deploy,
 Invites, Testers, agents' Connect and Shares, a token's page, queues' tabs, code's owner and repo

@@ -510,7 +510,7 @@ export function NewServiceSheet({
                   role="radio"
                   aria-checked={kind === k}
                   onClick={() => setKind(k)}
-                  className={`rounded-md px-2 py-1 text-[11.5px] transition-colors duration-150 ${kind === k ? "bg-white/[0.08] text-fg" : "text-muted hover:text-fg"}`}
+                  className={`rounded-md px-2 py-1 text-[11.5px] transition-colors duration-150 ${kind === k ? "bg-fg/[0.08] text-fg" : "text-muted hover:text-fg"}`}
                 >
                   {k === "web" ? "Web" : k === "worker" ? "Worker" : "Cron"}
                 </button>
@@ -610,7 +610,7 @@ export function NewServiceSheet({
                   Its example file expects <span className="font-mono text-fg">{unset.slice(0, 8).join(", ")}</span>
                   {unset.length > 8 ? ` and ${unset.length - 8} more` : ""}: set them now, or the first deploy may crash without them.
                 </span>
-                <button type="button" className="rounded-md px-2 py-1 text-[11.5px] text-accent hover:bg-white/[0.05]" onClick={() => setEnv((e) => [e.trimEnd(), ...unset.map((n) => `${n}=`)].filter(Boolean).join("\n"))}>
+                <button type="button" className="rounded-md px-2 py-1 text-[11.5px] text-accent hover:bg-fg/[0.05]" onClick={() => setEnv((e) => [e.trimEnd(), ...unset.map((n) => `${n}=`)].filter(Boolean).join("\n"))}>
                   Add them
                 </button>
               </div>
@@ -630,7 +630,7 @@ export function NewServiceSheet({
             </span>
           )}
         </span>
-        <button onClick={onClose} className="rounded-md px-2 py-1 text-[11.5px] text-muted hover:bg-white/[0.05] hover:text-fg">
+        <button onClick={onClose} className="rounded-md px-2 py-1 text-[11.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
           {from === "upload" ? "Done" : "Cancel"}
         </button>
         {from !== "upload" && from !== "file" && (
