@@ -46,6 +46,8 @@ pub fn on_any_port(cmd: &mut Command, listeners: &[&str], dir: &Path) -> Started
     for name in listeners {
         cmd.arg(format!("--{name}")).arg("127.0.0.1:0");
     }
+    // No metadata probe container a start (apps' own Docker tests cover it).
+    cmd.env("ROLL_APPS_METADATA_CHECK", "0");
     let addr_file = dir.join("rolld-addrs.json");
     let _ = std::fs::remove_file(&addr_file);
     let stderr = dir.join("rolld.stderr");
