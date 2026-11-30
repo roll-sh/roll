@@ -25598,8 +25598,8 @@ planned for it (`cand/a356-3`: q14, q10; the encoder for the load, DELETE, VACUU
 
 Measured on origin's `4764eb3cbf` (`cand/a356`, `cand/a357` and `cand/a352-4` landed); handed in
 rebased onto `46c0593219` (357's second candidate: a key range's entries read from the last level
-alone, `EntryWalk`, which reads nothing where the store writes column blocks; no conflict), the
-quick-checks after that rebase. Format 5 only;
+alone, `EntryWalk`; no conflict), with one change more for it (the walk below), the quick-checks
+after that. Format 5 only;
 format 4's paths as they were (switch off below). The table above ("where the default flip
 stands") has format 5 against format 4 after it, measured again on this candidate's build. BENCH
 "Storage format 5, cand/a356-2" has every cell. Builds, plain dist: **h2** origin's `4764eb3cbf`
@@ -25652,6 +25652,14 @@ q05, q07, q04 and q15 had moved for format 4 alone.
   `unmatched` keep their text: `r11` called 357's `unmatched` from the copy, a second caller,
   and `take_ahead` lost it inlined (567 -> 246 instructions; q07 +0.37 / +0.38% switch off);
   `r12` has the copy and q07 reads +0.02 / +0.03%.
+- **357's entry walk in a store writing column blocks too** (added after the measurements, with
+  the rebase onto `46c0593219`; not measured): `EntryWalk::range` read nothing where the store
+  writes column blocks, and `parallel_scan::probe_keys_read_from_an_index`'s count of walked ranges
+  failed with the switch on. An index's entries are never column blocks (the encoder takes table
+  rows only), and a table's row in one is read through `Block::value` (357's `odd`), so the walk
+  holds as it is: its `cols` field is gone (format 4's `range` loses that one test at its top), and
+  format 5's lookups read a key's entries through it as format 4's do (`entry_spans_c`,
+  `first_row_scanned_cols`). Its numbers come with the flip table.
 - **An index scan's rows of the next batch of entries made only where they go on a run of one
   key** (`ScanNode::next_secondary_cols`): every row of each batch after a range's first was made
   there to see whether a run of equal keys went on, so a range read longer than one batch of
