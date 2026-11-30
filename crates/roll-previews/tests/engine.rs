@@ -134,8 +134,10 @@ async fn a_preview_goes_when_its_ttl_ends_not_at_the_next_sweep() {
     e.engine.tick().await.unwrap();
     let p = e.engine.store.row_by_change("chg_ttl").unwrap().unwrap();
     assert_eq!(p.state, State::Ready);
-    // Due when its warning starts: a quarter of its 8 hours before it goes.
-    assert_eq!(p.discover_at, Some(p.last_active_at + 8 * HOUR - 2 * HOUR));
+    // Due when its warning starts: a quarter of its 8 hours before it goes (from when it was
+    // made; a use since leaves it due that little earlier).
+    let due = p.discover_at.expect("a due time");
+    assert!((0..60_000).contains(&(p.last_active_at + 8 * HOUR - 2 * HOUR - due)), "due at its warning's start: {due} for {}", p.last_active_at);
     // Time passing, as its row keeps it: when it was last used, and when it's due.
     let later = |by: i64| {
         e.engine.store.update(&p.id, |row| {
@@ -152,7 +154,9 @@ async fn a_preview_goes_when_its_ttl_ends_not_at_the_next_sweep() {
     e.engine.tick().await.unwrap();
     let warned = e.engine.store.row(&p.id).unwrap();
     assert!(said().iter().any(|m| m.starts_with("it goes in ")), "warned on the pass its warning started: {:?}", said());
-    assert_eq!((warned.desired, warned.discover_at), (Desired::Active, Some(warned.last_active_at + 8 * HOUR)));
+    assert_eq!(warned.desired, Desired::Active);
+    let due = warned.discover_at.expect("a due time");
+    assert!((0..60_000).contains(&(warned.last_active_at + 8 * HOUR - due)), "due next when it goes: {due} for {}", warned.last_active_at);
     // That warning's converge asks for its project once more; then nothing is wanted again.
     e.engine.tick().await.unwrap();
 

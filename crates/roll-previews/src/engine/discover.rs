@@ -382,9 +382,16 @@ impl Engine {
             }
             // When this is next due whatever is heard of the project: its warning's start, then
             // its end, read by the pass at that time (`Store::discover_due`), not at the sweep.
-            // One a baseline's changes hold has none: their going is heard.
+            // One a baseline's changes hold has none: their going is heard. One used since is
+            // left due early (its project is discovered then, and this moves on): only a time
+            // that's missing, has come, or is later than it should be is written, so using a
+            // preview costs no write here.
             let due = (!held).then(|| discover_at(r.last_active_at, r.expires_at, kept_until, s.ttl_hours, now));
-            if due != r.discover_at {
+            let keeps = match (r.discover_at, due) {
+                (Some(had), Some(due)) => had > now && had <= due,
+                (had, due) => had == due,
+            };
+            if !keeps {
                 self.store.update(&r.id, |row| row.discover_at = due)?;
             }
             // Unused for a while, nothing running: let the branches drop what they keep warm.

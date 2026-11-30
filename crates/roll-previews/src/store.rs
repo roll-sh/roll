@@ -1840,16 +1840,19 @@ impl Store {
             let Some(old) = old else { return Err(Error::NotFound(format!("no preview {id}"))) };
             let mut new = old.clone();
             f(&mut new);
-            if new == old {
-                return Ok(old);
-            }
-            new.updated_at = now;
-            if new.next_at == 0 {
-                new.generation = old.generation + 1;
-            }
             // One that's going has no TTL left to end.
             if new.desired == Desired::Deleted {
                 new.discover_at = None;
+            }
+            if new == old {
+                return Ok(old);
+            }
+            // When it's next due alone is the engine's bookkeeping, not a change to the preview.
+            if (Row { discover_at: old.discover_at, ..new.clone() }) != old {
+                new.updated_at = now;
+            }
+            if new.next_at == 0 {
+                new.generation = old.generation + 1;
             }
             c.execute(
                 "UPDATE previews SET title = ?, head = ?, trusted = ?, github_pr = ?, desired = ?, state = ?, error = ?, attempts = ?, next_at = ?, \
