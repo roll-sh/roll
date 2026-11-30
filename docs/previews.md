@@ -1187,16 +1187,109 @@ thirty-fourth review found them in the clear.
 - **Masked columns.** `masking` masks columns of a preview's branches each time one is made or
   reset, before anything serves it; the parent is untouched.
   - Postgres (`"postgres:<ref>": {"schema.table.column": rule}`): the columns are rewritten in
-    the branch's `main` database. Rules: `null`, `redact` (`***`), `hash` (`md5` of a random
-    per-run salt and the value), `email` (`user-<12 hex>@example.invalid`, from the same salted
-    hash, so within a branch the same input gives the same output and joins on it still match),
-    `fixed:<value>`. One transaction rewrites every masked column, with names and values quoted
+    the branch's `main` database. Rules: `null`, `redact` (`***`), `hash` (`md5` of the
+    project's salt and the value), `email` (`user-<12 hex>@example.invalid`, from the same salted
+    hash), `fixed:<value>`, and the rules that read like the data (below): `name`, `first_name`,
+    `last_name`, `phone`, `address`, `street`, `city`, `postcode` and `format`. Within a project
+    the same input gives the same output, in every branch and every table, so joins on a masked
+    value still match. One transaction rewrites every masked column, with names and values quoted
     whatever they hold, `search_path` pinned to `pg_catalog, pg_temp`, `standard_conforming_strings`
     on, and the masked tables' user triggers switched off and then put back exactly as they were
     (`ALWAYS` and `REPLICA` ones included), so no audit trigger copies the old values into
     another table and nothing fires outward. Then each masked table's `VACUUM (FULL, ANALYZE)`
     (maintenance runs as the table's owner with a safe `search_path`), every materialized view
     refreshed (as its owner), and a checkpoint.
+    - **Rules that read like the data** (Tonic's and Neosync's transformers; `mask.sql`), so a
+      reviewer reads a list of people, not `***` and md5 hex:
+
+      | Rule | Writes | The parent reads | The branch reads (measured) |
+      | --- | --- | --- | --- |
+      | `name` | a first and a last name | `Grace Hopper` | `Dara Roberts` |
+      | `first_name`, `last_name` | one of them | `Grace`, `Hopper` | `Boris`, `Cruz` |
+      | `address` | a number, a street and a town | `1600 Amphitheatre Pkwy, Mountain View` | `118 Maple Court, Woodside` |
+      | `street`, `city` | one part of it | `221B Baker Street`, `London` | `695 Queens Place`, `Cedarville` |
+      | `phone` | the number's own shape, its country code kept | `+1 (415) 555-0134` | `+1 (431) 332-1307` |
+      | `postcode` | the code's own shape | `SW1A 1AA`, `94043` | `DW1Q 5XJ`, `26208` |
+      | `format` | the value's own shape | `AB-1234-xy`, `Иван Петров` | `ZP-6433-tm`, `Жозн ІеяыаР` |
+      | `hash` (before) | md5 hex | `Grace Hopper` | `eaba94c80ccdac60f204366478fb327f` |
+
+      - `name`, `first_name`, `last_name`, `city`, `street` and `address` pick from word lists
+        (128 first names, 128 last names, 128 towns, 64 streets of 8 kinds, numbered 1 to 998) by
+        SHA-256 over the salt and the value. Many values share a pick, so a pick says nothing of
+        the value it came from, and two different people can read the same.
+      - `phone`, `postcode` and `format` keep the value's length, its separators and every
+        character's class: a digit becomes a digit, an ASCII letter a letter of its case, a
+        character past ASCII another of its own block of 32 (an accented or Cyrillic capital
+        stays one), and everything else stays where it is. `phone` also keeps the country code
+        of a number written `+<code>` and a separator; `postcode` is `format` under the name its
+        column has. The characters that change are read 16 at a time as one number and put
+        through a keyed permutation of that number's range (a Feistel network, 8 rounds of
+        SHA-256 over the salt), each 16 keyed by the ones before it. It's one-to-one: different
+        values never come out the same. What it keeps is what it shows: a value's length and
+        shape are the real one's, values that start with the same 16 letters and digits start
+        with the same 16 in the branch, and a value with few possibilities (a 2-digit code) has
+        few outputs, so use `redact` or `null` where the shape itself says too much.
+      - **The salt** is the project's: derived (HMAC-SHA-256 over the project's id) from the
+        store's key, which is kept sealed with `ROLL_SECRET_KEY`, so every node derives the same
+        one, no project's says anything of another's, and nothing more is stored. It's in no
+        answer, log line, error or `Debug`: it goes to the branch once, inside the masking
+        statement, as a setting of that transaction (`roll.mask_salt`), and the statement turns
+        off the server's logging of itself on failure and of its duration. Without the salt an
+        output can't be turned back: `hash` and the word-list picks are keyed hashes, the
+        shape-keeping rules a keyed permutation. With no `ROLL_SECRET_KEY` (local development)
+        the store's key is the process's own, so a restart changes the outputs.
+      - **Unique columns.** Where a unique index or an exclusion constraint covers the column
+        (read on the branch as the rewrite runs: its key, its expressions or its predicate, on
+        the table or a partition), a word-list rule would give two rows one pick, so there it
+        writes what `format` does, one-to-one. A one-to-one rewrite can still write a value that
+        a row not yet rewritten holds (every 2-digit code taken: each new one is somebody's old
+        one), which the index refuses row by row, so such a column is rewritten in two passes:
+        to its new values set aside (their first character moved to a private-use plane no
+        value or output starts with, the length unchanged), then to the values themselves.
+        Measured: a `char(2) UNIQUE` column holding all 100 codes masks to the same 100 codes,
+        and fails on `duplicate key` in one pass. So masking never leaves a branch that a copy or
+        a restore of it would refuse: the constraints hold on what's written, or the mask fails
+        and nothing serves the branch.
+      - **Inside JSON**: `"schema.table.column.profile.email": rule` masks that path inside a
+        `json` or `jsonb` column, named by its keys as a search mask names a nested field. Every
+        element of an array on the way is masked, so `contacts.phone` is every contact's phone
+        (`contacts[].phone` is refused, with that said); a key that itself holds dots is found
+        too. Everything under the path is masked (an object's or an array's every value), a
+        JSON null stays a null, a number stays a number under `phone`, `postcode` and `format`
+        and becomes a string under the others, a path a row doesn't have changes nothing, and
+        the rest of the document stays as it was. At most 8 keys deep. `keep` is a column's
+        rule, not a path's, and a column with a rule of its own takes none for a path inside it
+        (a 400: the column's rule masks all of it). A `json` column is read as `jsonb` and
+        written back, so its key order, spacing and repeated keys go. A column of another type
+        (JSON kept in `text`) fails the mask with the column named: nothing reads a row's text
+        as JSON to find out.
+      - **Against the preview's own queries** these hold as the other rules do: the values are
+        rewritten in the branch's rows, the old ones leave its files (`VACUUM FULL`), and the
+        preview's role can't read the WAL or other sessions' statements. Where they don't:
+        - a column that isn't text (a `bigint` phone) takes none of them, as it takes no `hash`:
+          the mask fails, use `null` or `fixed:`;
+        - a word-list rule's output may not fit a `varchar(n)` (up to 31 characters
+          for `address`); the shape-keeping rules always fit, and suggestions only offer what
+          fits;
+        - a unique index over an expression of a JSON path is kept one-to-one in what's
+          written, but not rewritten in two passes: on values that dense the mask fails;
+        - a foreign key's two sides only stay equal when both get the same shape-keeping rule
+          (or `hash`); suggestions leave such columns alone;
+        - the salt is in the statement's text while it runs. Postgres shows the first 1,024
+          bytes of a running statement (`track_activity_query_size`) to roles holding
+          `pg_read_all_stats`, and the salt comes after them; a server its admin set to log
+          every statement as it arrives (`log_statement`) logs this one too. Both readers hold
+          the parent's real data already; the preview's role is neither.
+      - **What it costs** (measured on `postgres:18-alpine`, 100,000 rows, one column, the
+        rewrite's transaction alone): `hash` 1.9 to 2.5 s; `name` 1.9 s and
+        `address` 1.9 s (what `hash` costs); `postcode` on 5 digits 5.0 s; `phone` 8.8 s and
+        `format` on a 20-character name 9.9 s (4 to 4.5 times `hash`: each row's characters
+        are walked in PL/pgSQL); `format` on a unique 12-character code 10.9 s, both passes
+        (`hash` there 2.5 s); a JSON path under `email` 3.6 s, under `phone` 13.2 s. Best of
+        three, with the server's load at 30 to 80 from other work, so read the ratios, not the
+        seconds. A mask request has the adapter's 600 s (below): a shape-keeping rule reaches
+        it at about a quarter of the rows `hash` does. Masked bases pay it once a day, not
+        once a preview.
     - **Safe by default** (Tonic flags new sensitive columns, Neosync needs a rule for each): where
       a parent has rules, every column of it that looks like people's data (the suggestions'
       reading, `mask::suggest`: emails, names, phones, addresses, dates of birth, IPs, national
@@ -1223,8 +1316,9 @@ thirty-fourth review found them in the clear.
       from its parent's masked base, a branch of the parent masked once by the rules (the rewrite
       and `VACUUM (FULL)` above, once; with no role of its own, which would take the tables, so
       each branch's role gets them as from the parent), which each preview's branch then branches copy-on-write,
-      masked as it is. One masked copy per parent and rules, not one per preview and reset, and
-      the data step skips the rewrite. The base serves new branches for a day
+      masked as it is. One masked copy per parent, project and rules (two projects on one parent
+      mask with their own salts), not one per preview and reset, and the data step skips the
+      rewrite. The base serves new branches for a day
       (`ROLL_PREVIEWS_MASK_BASE_HOURS`, 24, a week at most; 0 masks each branch's own copy),
       then the next one is made from the parent as it is then, so a preview's data is at most
       that old. New rules make a new base. One is made by one converge at a time (a claim, its
@@ -1234,8 +1328,8 @@ thirty-fourth review found them in the clear.
       the same name. An old base (other rules, past its day, or one
       no project's rules want) is deleted once no branch comes from it (after a branch's
       deletion, and every 10 minutes on the leader); the base for the rules now stays a day for
-      the next preview. Within one base the same input masks to the same output across its
-      previews. Data as of a time (`data_at`) and structure-only branches don't use it. A
+      the next preview. The same input masks to the same output across a base's previews, and
+      across bases too: the salt is the project's. Data as of a time (`data_at`) and structure-only branches don't use it. A
       branch's schema changes are still read against the parent, past its base
       (live: the preview's activity says
       it branched from it, still masked, and no older base outlives its branches).
@@ -1332,15 +1426,23 @@ thirty-fourth review found them in the clear.
       (`.ds-…`, which a mask can name) but not system indices.
     - Names are split into words (`snake_case`, `camelCase`, `IPAddress`, dots, and a strong word
       glued to others in one lowercase word, as Postgres folds `EmailAddress`: `emailaddress`,
-      `homephone`, `useremail`) and matched case-insensitively: an email (`email`); a name,
-      phone, postal address, date of birth (`born_on` too), IP address, bank account or card
-      number (`redact`, or `hash` where a unique index covers the column, since one value for
-      every row would fail it); a national id, tax id or passport number (`hash`: unique, and
-      joined on; a `*_id` only when it holds text, since a number is another row's reference); a
-      secret, token or API key (`null`, or `redact` on a `NOT NULL` column).
-    - A rule the column's type can take: `redact`, `hash` and `email` write text (3, 32 and 33
-      characters), so in a `varchar(n)` or `char(n)` the first that fits (`email`, then `redact`
-      or `hash`), else `null` on a nullable column, else nothing; a Postgres column of another
+      `homephone`, `useremail`) and matched case-insensitively: an email (`email`); a date of
+      birth (`born_on` too) or an IP address (`redact`); a secret, token or API key (`null`, or
+      `redact` on a `NOT NULL` column). A Postgres column gets the rule that reads like its
+      data: a name `name` (`first_name` or `last_name` where its words say which: `given`,
+      `surname`…), a phone `phone`, a postal address `address` (`street`, `city` or `postcode`
+      by its words; a house number `format`), and a national id, tax id, passport, bank account
+      or card number `format`, which keeps its shape and stays one value per person (a `*_id`
+      only when it holds text, since a number is another row's reference). Where a unique index
+      covers the column it's `hash` as before (`email` for an email): one value for every row
+      would fail it, and md5 hex differs under any collation. NoSQL and search columns get
+      their products' rules as before.
+    - A rule the column's type can take: `redact`, `hash`, `email` and the word-list rules write
+      text of their own length (3, 32 and 33 characters; a name up to 16, an address up to
+      31), so in a `varchar(n)` or `char(n)` the first that fits (the rule that reads like
+      the data, then `format`, which always fits since it writes the value's own length; for
+      an email `email`, then `redact` or `hash`), else `null` on a nullable column, else
+      nothing; a Postgres column of another
       type gets `null`, or, `NOT NULL`, a `fixed:` value of its type (`1970-01-01`, `0.0.0.0`,
       `0`), or nothing. Types are matched by their whole name. A search field that isn't text-like
       is `remove`d (`redact` and `email` write strings), and a search secret is `remove`d; NoSQL
@@ -2067,9 +2169,9 @@ land on the change.
   `script-src 'self'` policy allows it.
 - The script (no dependencies, in a shadow root) shows a small button; it picks an element,
   takes a note, and opens a small window of roll's (480 × 640, Vercel's comments posting in
-  place) with the page's path (never its query, which can hold a token):
-  `/dashboard/previews/note?preview={id}&fb_path=…&fb_selector=…&fb_note=…`, the note's form
-  alone. Posted, it closes, and the page reads its list of notes again when it has the focus
+  place): `/dashboard/previews/note?preview={id}&fb_draft=rdr_…`, the note's form alone. The
+  address carries the note's token and nothing of the note ("A note is kept until roll has it",
+  below). Posted, it closes, and the page reads its list of notes again when it has the focus
   back. The Reply and Resolve of a note it lists open the same window with that note's thread
   alone (`fb_reply`/`fb_resolve`; Vercel's threads answer in place), which closes once the note
   is resolved. On a phone's width it opens the preview's sheet in roll's dashboard in a tab instead
@@ -2080,6 +2182,54 @@ land on the change.
 - roll posts it as a `comment` review on the change ("**Feedback on the preview** · `/checkout`
   linked to the preview · `button.pay`", then the note), which reaches the pull request like any
   review. The page's own names are kept to one inert line each.
+- A note is kept until roll has it. The page used to put the whole note in the address of
+  roll's window and clear its form at once. A note of 4,000 characters with what happened on
+  the page is about 13 KB there in an accented script and past 16 KB in Chinese or Japanese
+  from about 1,800 characters, which is the dashboard's server's whole header limit: the window
+  showed an error, and the reviewer's text was already gone. The note was also in the browser's
+  history and in any proxy's log of addresses.
+  - **Kept on the preview's host.** On Send the page posts the draft to its own host (`POST
+    /__roll/draft`, JSON, from the page's own origin, the visitor's cookie the credential, as
+    `/__roll/screen`; a team visitor's only, since a guest posts from the page): the page's
+    path (never its query), the element's selector and place, the viewport, the note, the
+    errors, failed requests and steps, and the user agent. roll answers a token (`rdr_…`), and
+    roll's window opens with `fb_draft=<token>` (beside `fb_screen`, `fb_through` and
+    `fb_recording`, tokens too).
+  - **Bounded.** The body is read no further than 64 KiB (413 past it). A note is 1 to 4,000
+    characters as the form counts them (UTF-16 units), and one past that is a 400, never cut.
+    The page's own names and lines are cut to what roll's window shows of them: a path of 2,000
+    characters, a selector of 300, 5 errors and 5 failed requests, 20 steps, 200 characters
+    each. Anything that isn't that shape is a 400.
+  - **Sealed, and for half an hour.** With the deployment key, bound to its preview and its
+    row. At most 20 wait per preview (the oldest go), each for half an hour. With no key
+    nothing is kept, the page's script is told so, and the note rides in the address as it did
+    (`fb_path`, `fb_selector`, `fb_note`…).
+  - **Read in roll.** roll's window reads the draft by its token (`GET …/drafts/{draft}`), as a
+    person signed in who may open the preview, as often as it asks: a reload or a sign-in on
+    the way loses nothing. The preview's own host never answers a draft's words.
+  - **Claimed once, by its note.** The person reads the note in roll's window and posts it
+    with their own click and their own session, as before. The window then says which note the
+    draft became (`POST …/notes/{note}/draft`, the note's own author only). A token is taken
+    once: the draft's words are deleted (the note has them), and what stays until its half hour
+    ends is that it was posted.
+  - **The form clears only then.** With `noopener` the page has no handle on roll's window, so
+    it asks its own host (`GET /__roll/draft?draft=`, `{posted}`; every 2 s while the form is
+    open, and when the page has the focus back). Until roll says the note was posted, the form
+    keeps the text and says "Post it in roll's window. Your note stays here until roll has it."
+    A window the browser blocked, a sign-in that failed and a window closed too soon lose
+    nothing: Send becomes "Open roll again", which opens the same draft on that click (an
+    edited note is kept as a new draft). A draft roll didn't post in half an hour says so, and
+    the text is still there to send again.
+  - **A fork's preview** keeps drafts too. A draft is what the page's code says (it shares the
+    button's realm), so roll's window reads it as it read the address: text to show and cut to
+    one inert line each, marked outside (`outside`, `X-Roll-Outside`), never anything to
+    follow. The page's code still posts nothing as the reviewer: a draft is only words waiting,
+    and the note is posted from roll's window by the person's click, with a credential the
+    preview's origin never holds.
+  - **Not on roll apps' hosts.** Their proxy keeps no drafts, so a note from a page it serves
+    still rides in the address.
+  - No MCP tool: a draft is a person's unposted words for roll's own window.
+  `a_note_waits_on_the_previews_host_until_roll_has_it`, `preview-note.test.tsx`.
 - A note carries what went wrong on the page (Netlify's drawer, Jam): the script sends the page's
   uncaught errors and rejected promises since it loaded, and the requests answered 400 or more,
   as the browser's own resource timings tell them (earlier ones too, before it loaded; roll's own
@@ -2413,6 +2563,44 @@ land on the change.
   anything), and a public preview's signed link to its crop (`screenshot.png?note=<id>`, a
   signature of its own per note, as the screenshot's). Resolved ones drop out on the comment's
   next update. `the_pages_notes_are_listed_as_plain_words`.
+- Open notes across a project (Vercel's comments inbox, and its count on each deployment): a
+  team with ten open previews sees which ones hold feedback nobody has answered, without opening
+  each.
+  - **The count.** Each row of `GET /v1/previews` says `notes: {open, unanswered}` when its
+    preview has any: the notes nobody has resolved, and how many of those nobody but their author
+    has said anything under. `?notes=open` keeps the previews with any, `?notes=unanswered` those
+    with one that waits. A preview being deleted counts none (its pages are going).
+  - **One read, not one per preview.** The list reads its rows' notes together: one query of roll
+    code's reviews for all their changes (`Db::preview_note_reviews`: comment reviews that start
+    as a note or a reply, not dismissed; 200 changes a query) and one of what previews keeps as
+    resolved (`Engine::open_notes_in`). A preview's own `GET …/notes` reads through the same two.
+  - **The project's notes.** `GET /v1/previews/projects/{project}/notes` lists them across the
+    project's previews, newest first, a page at a time (50, at most 100; `next` is the `after` of
+    the page that follows). Each note names its preview, that preview's title, its change, repo
+    and number, and says `unanswered`. `?state=unanswered` keeps those. A preview being deleted
+    has none, and neither has a branch's (no change to hold them).
+  - **Who reads what.** A note is its preview's. A signed-in person gets the notes of the
+    projects they're a member of (another's project is a 404, as every project route is), and
+    within one only the previews their role reads. A token gets the notes of the previews its
+    grant reads: one that names two of a project's previews sees those two's notes and no
+    others. The handler narrows by the gate's own decision before it pages (`roll_auth::Reach`
+    for a person, the token's `Grant` otherwise), and the catalogue filters the answer by each
+    note's `preview` too.
+  - **Outside words.** A guest's note is `outside`, as in `GET …/notes`. So is every note on a
+    fork's preview, replies too, whoever left it: its page's code chose the path and the
+    element's selector, and its title is its author's. roll MCP's lockdown withholds them
+    (`previews_project_notes`), and the dashboard shows them as text with an "outside the team"
+    tag.
+  - **Where.** The Previews tab's rows say `2 notes`, in the accent only while one has no answer
+    yet; "Has notes" filters the list, and a note nobody answered counts for "Needs you". The
+    tab's **Notes** button (with the project's count) shows the project's open notes in the
+    list's place (`?view=notes`), All open or Unanswered. Pressing one opens its preview's sheet
+    with that note's thread, to reply or resolve; a resolve there reads the notes and the counts
+    again. `roll preview ls --notes [unanswered]` and `roll preview notes --project <project>
+    [--unanswered]` from a terminal; `previews_list` (`notes`) and `previews_project_notes` in
+    roll MCP.
+
+  `a_projects_open_notes_across_its_previews`.
 - A note is a thread (Vercel Comments' replies): its Reply opens roll (`?fb_reply=<review id>`)
   on the same view, the note with its replies, a reply box and Resolve. A reply is a `comment`
   review on the change starting "**Reply on the preview** · `<the note's id>`"
@@ -2513,7 +2701,7 @@ previews in it), the operator and admins see every project.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/previews?project=&state=` | | `Preview[]`, newest first, light (`Preview::light`): every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
+| `GET /v1/previews?project=&state=&notes=` | | `Preview[]`, newest first, light (`Preview::light`): each with `notes: {open, unanswered}` when it has open notes (counted for all rows in one read; `notes=open`: only those with any, `notes=unanswered`: only those with one nobody answered; 400 for another word), and every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
 | `POST /v1/previews` | `{project, repo, branch? , change?}` | 201 `Preview` (or 200 with the project's existing one). 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
 | `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head. Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
 | `GET /v1/previews/{id}` | | `Preview` |
@@ -2538,12 +2726,14 @@ previews in it), the operator and admins see every project.
 | `POST /v1/previews/{id}/approve` | `{head}` (the head looked at) | `Preview`: that head of a fork's pull request on a Git URL service runs (`pull.approved_head`); the next push waits again. 409 when the preview moved on to another head or isn't a fork's pull request. Admin in the permissions catalogue, and no MCP tool: letting outside code run with the project's data is a person's call |
 | `POST /v1/previews/{id}/visit` | `{to}` (a URL at one of the preview's service hosts, under roll's preview domain or its project's own) | `{url}`: a one-use way into a team-access preview (`access: "team"`) at `to`'s host, good for a minute, for a person signed in to roll (a session; a token is a 403). 400 when the project's previews aren't `team` or `to` isn't the preview's; 403 for a person who may not open the project. Operator-only in the permissions catalogue: no grant ever gives one |
 | `POST /v1/previews/{id}/keep` | `{hours}` (0–720; 0 releases) | `Preview`: kept past its TTL until then (`kept_until`); a landed or closed change still ends it |
-| `GET /v1/previews/{id}/notes` | | `{notes: [{id, path, selector, note, by, at, replies: [{id, note, by, at}], crop, crop_as?, crop_own?, work?: {number, url}, requests?: [{at, service, method, path, status, ms, trace?, outside?}], recording?}]}`: the notes left on its pages that nobody has resolved, every page's (the latest 500); `crop`: a picture of it is kept, `crop_own` when its reviewer took it of their own tab; `requests`: its reviewer's own requests through roll in the 2 minutes before its form opened (at most 50, newest first, paths masked; `trace` only one the preview still keeps; `outside` on a guest's note's and on a fork's preview's); `recording`: it keeps a session replay |
+| `GET /v1/previews/{id}/notes` | | `{notes: [{id, path, selector, note, by, at, replies: [{id, note, by, at}], crop, crop_as?, crop_own?, work?: {number, url}, requests?: [{at, service, method, path, status, ms, trace?, outside?}], recording?}]}`: the notes left on its pages that nobody has resolved, every page's (the latest 500); `at`: when it was left, in milliseconds (a reply's too); `crop`: a picture of it is kept, `crop_own` when its reviewer took it of their own tab; `requests`: its reviewer's own requests through roll in the 2 minutes before its form opened (at most 50, newest first, paths masked; `trace` only one the preview still keeps; `outside` on a guest's note's and on a fork's preview's); `recording`: it keeps a session replay |
 | `GET /v1/previews/{id}/notes/{note}/crop` | | `image/png`: the note's element as a screenshot run cropped it from its page (`X-Roll-Crop-As`: how, when as its reviewer saw it), or the picture its reviewer took of their own tab (`X-Roll-Crop-Own: true`; `image/png`, `image/jpeg` or `image/webp`; a guest's marked outside); 404 until there's one |
 | `POST /v1/previews/{id}/notes/{note}/screen` | `{screen}` (the `rsc_…` token `POST /__roll/screen` answered the page) | `{note, crop_own: true}`: the picture the note's reviewer took of their own tab kept as its picture. 403 for anyone but the note's author (the operator excepted), and for a fork's preview (it takes no picture of a reviewer's own screen); 404 for a note that isn't the change's or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `POST /v1/previews/{id}/notes/{note}/requests` | `{through}` (the `rrq_…` token `POST /__roll/requests` answered the page) | `{note, requests}` (how many lines): the note's reviewer's own requests through roll kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the change's, one that has its requests already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `GET /v1/previews/{id}/notes/{note}/recording` | | `{note, origin, outside?, recording: {v: 1, path, at, events}}`: the note's session replay, for the dashboard's player. `origin`: the service its page was served from, the one origin the player loads from; `outside` (and `X-Roll-Outside`) on a fork's preview's and a guest's. `events` start with `{k: "snap", t, w, h, x, y, nodes}`, then `{k: "mut", t, rm?, add?, attr?, text?}`, `{k: "scroll", t, id, x, y}`, `{k: "move" \| "click", t, x, y}` and `{k: "size", t, w, h}` (`t` and `at` in ms on one clock; a node is `{i, p, b?, n, a?, s?}` or `{i, p, b?, x}`). A page's own words, cleaned when kept: never to run or follow. `Cache-Control: private, no-store`. 404 for a note without one, a note that isn't the change's, and a resolved one. No MCP tool: a page's DOM for a player |
 | `POST /v1/previews/{id}/notes/{note}/recording` | `{recording}` (the `rrc_…` token `POST /__roll/recording` answered the page) | `{note, recording: true}`: the note's reviewer's session replay kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the change's, one that has a recording already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
+| `GET /v1/previews/{id}/drafts/{draft}` | | `{draft, outside?, path, selector, box, viewport, note, errors, steps, requests, ua}`: a note waiting for roll's window, as its reviewer's page sent it to `POST /__roll/draft` (`draft`: its `rdr_…` token, all that window's address carries). The page's own words (`outside` and `X-Roll-Outside` on a fork's preview's): text to show and cut, never to follow. Read as often as asked while it waits. `Cache-Control: private, no-store`. 404 for a token that isn't this preview's, one whose note was posted, and one past its half hour. No MCP tool: a person's unposted words for roll's window |
+| `POST /v1/previews/{id}/notes/{note}/draft` | `{draft}` (the `rdr_…` token `POST /__roll/draft` answered the page) | `{note, draft: true}`: the draft became this note, so its words are deleted and the page that kept the reviewer's text lets go of it (`GET /__roll/draft?draft=` on the preview's host then answers `{posted: true}`). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the change's, or a token that's used or gone (half an hour). No MCP tool: a person's own step from roll's window |
 | `POST /v1/previews/{id}/notes/{note}/resolve` | | `{resolved}`: a note on the preview's page (its review's id) resolved, so the page stops listing it, and its session replay is deleted; 404 for a note that isn't the change's |
 | `POST /v1/previews/{id}/notes/{note}/work` | | `{number, url}`: the note made a work item on its change's repo by roll (a GitHub issue on a repo mirrored there, a guest's note excepted; labelled `preview-feedback`, a guest's words marked as outside the team's), said on the change; once a note (asked again, the same one; two callers at once make one, the second a 409 while it's made); 403 when the caller's grant (or a person's token's session) doesn't write the change's repo's code; 404 for a note that isn't the change's |
 | `GET /v1/previews/{id}/mail` | | `{mail: [{id, at, from, to, subject, size}]}`: what its services sent, caught (newest first, the last 50) |
@@ -2581,6 +2771,7 @@ previews in it), the operator and admins see every project.
 | `GET /v1/previews/projects/{project}/settings` | | `Settings`; `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, and `github.login.steps` with every typed text that isn't a `$NAME` as `"***"`, for every caller |
 | `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial) | `Settings`, `replay_login.body` and `github.login.steps` masked as the GET's. A `"***"` typed by a step of `github.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `github.login.steps` on a selector that typed no value before, and for a pasted value with no `ROLL_SECRET_KEY`; 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too) |
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
+| `GET /v1/previews/projects/{project}/notes?state=&limit=&after=` | | `{notes: ProjectNote[], next}`: the open notes across the project's previews, newest first: `state` `open` (the default) or `unanswered` (nobody but its author has said anything under it); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectNote = {id, path, selector, note, by, at, replies: [{id, note, by, at, outside?}], crop, crop_as?, crop_own?, work?: {number, url}, outside?, unanswered, preview, title, change, repo, number, github_pr}`: a note as `GET …/{id}/notes` lists it (without `requests` and `recording`; `at` in milliseconds), with its preview's id and title and what it previews. `outside` on a guest's note, and on every note and reply of a fork's preview. Only the previews the caller reads: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each note its `preview`'s). A preview being deleted has none |
 | `GET /v1/previews/projects/{project}/usage` | | `{previews, sleeping_usd_month, active_usd_hour, month_to_date_usd, bytes, spent_usd_month, max_usd_month}` |
 | `GET /v1/previews/projects/{project}/bypass` | | `{enabled, created_at, made_by, header}` (never the secret); `made_by`: its maker's handle, `"operator"` for the operator's and for one made before makers were kept, null with none |
 | `POST /v1/previews/projects/{project}/bypass` | | 201 `{enabled, created_at, made_by, header, secret}`: a new secret, shown only here; the old one stops working. It's the caller's (the person signed in, or behind the token): it opens previews only while they still may |
@@ -2652,6 +2843,7 @@ type Preview = {
   regressions_compared?: boolean;     // compared with main's preview at its head (errors; routes too with traces)
   timeline?: { head: string; started_at: number; steps: { step: "data" | "copies" | "setup" | "deploy" | "checks" | "ready"; at: number }[] };
                                       // how its head came up: each step once, when it first finished
+  notes?: { open: number; unanswered: number }; // its open notes, counted: only on a list's rows (GET /v1/previews), and only with any; unanswered: nobody but the note's author has said anything under it
   intercepted?: { keys: { key: string; hosts: string[] }[]; swapped: number; refused: number;
                   on_apps?: { requests: number; swapped: number; refused?: string[] } };
                                       // keys it holds as placeholders, and what egress proxies swapped or refused
@@ -2707,7 +2899,7 @@ type Settings = {
   rehearse_when_queued?: boolean;      // when a change is queued to land, its release rehearsed on today's data by roll (false)
   release_checks?: "off" | "check" | "required"; // check: its release rehearsed on today's data at every head; required: also keeps it from landing until, at its head, that passed and main's code didn't break on its migrated data (needs release; "off")
   teardown: Job | null;               // once when the preview goes, before its services and branches
-  masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "email"}, "nosql:<ref>" → {"ks.table.column": "mask_default()"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email"} (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
+  masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "null" | "redact" | "hash" | "email" | "fixed:<value>" | "name" | "first_name" | "last_name" | "phone" | "address" | "street" | "city" | "postcode" | "format" | "keep", "schema.table.column.profile.email": a rule for that path inside a json or jsonb column (keys only, 8 deep at most; arrays on the way are walked)}, "nosql:<ref>" → {"ks.table.column": "mask_default()"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email"} (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
 };
 ```
 
@@ -3374,10 +3566,12 @@ type Settings = {
     so a project that turns private takes its old comments' images down at once.
     It wakes the service once per push, so it's off by default.
 - **Dashboard**: a Previews tab on each project, with the list (a filter once there are four or
-  more: every word against title, branch, slug, repo or `#number`, and All, Needs you, Failed,
-  Awake, Asleep with their counts; `lib/preview-filter.ts`), status, cost, how many errors
-  its services wrote in the last hour, logs, and open, sleep, wake, reset and delete
-  actions. A preview's sheet has its Overview, Activity, Logs (live while a service runs; a filter
+  more: every word against title, branch, slug, repo or `#number`, and All, Needs you, Has notes,
+  Failed, Awake, Asleep with their counts; `lib/preview-filter.ts`), status, cost, how many errors
+  its services wrote in the last hour, how many notes are open on its pages (in the accent while
+  one has no answer), logs, and open, sleep, wake, reset and delete actions. Its Notes button
+  shows the project's open notes in the list's place (`components/workspace/preview-notes.tsx`),
+  each opening its preview's sheet at that note's thread. A preview's sheet has its Overview, Activity, Logs (live while a service runs; a filter
   box, text or `/regex/`, and "Problems only", warnings and worse read as roll apps reads a line's
   level, `lib/preview-logs.ts`; "stderr" while it follows, the lines the service wrote there; errors
   in red; all in the browser on the masked lines), Shell

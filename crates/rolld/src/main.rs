@@ -864,6 +864,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let gateway = access::mcp_gateway(&access, args.secret_key().as_deref().map(String::as_str), auth.enforcing(), access::api_url(&args), args.web_url.clone());
     if let Some(g) = &gateway {
         router = router.merge(roll_mcp::gateway::routes(g.clone()));
+        logs::GatewayMetrics::start(g);
         // Someone who can't sign in any more (disabled or deleted): their own sign-ins to upstream
         // MCP servers end, and the authorization servers are told (docs/mcp.md, "A person's own
         // sign-in"). A demoted admin keeps theirs: it never rested on being an admin.

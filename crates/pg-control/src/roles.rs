@@ -63,13 +63,26 @@ BEGIN
 /// database and the objects the project's superuser owns in the app's schemas, so SQL from a
 /// token that may only write runs as a member of it, never as the superuser (docs/mcp.md,
 /// decision 6). Idempotent and cheap after the first run; run before each such query, it also
-/// takes what was made since through the superuser's own connection string.
+/// takes what was made since through the superuser's own connection string, and replaces the
+/// drop guard's function when its body isn't today's. Two at once are fine.
 pub const OWNER_SQL: &str = concat!(
     r#"SET search_path = pg_catalog, pg_temp; DO $roll$
 DECLARE
   r record;
   me oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
   role text := 'roll_owner';
+  -- The event trigger's body. pg_has_role answers true for a superuser and any role, so the
+  -- session's own role is looked at first: the project's superuser (the operator's SQL, a grant
+  -- that may admin, roll's own work) drops; any other member, direct or through another role,
+  -- doesn't. A role that can't be found counts as no superuser.
+  guard text := $f$
+    BEGIN
+      IF pg_catalog.pg_has_role(session_user, 'roll_no_drop', 'MEMBER')
+         AND NOT COALESCE((SELECT r.rolsuper FROM pg_catalog.pg_roles r WHERE r.rolname = session_user), false) THEN
+        RAISE EXCEPTION 'dropping needs delete on this endpoint: ask for it (access_request_access) and run it again'
+          USING ERRCODE = 'insufficient_privilege';
+      END IF;
+    END $f$;
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role) THEN
     BEGIN
@@ -91,22 +104,23 @@ BEGIN
       NULL;
     END;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtname = 'roll_no_drop') THEN
-    CREATE SCHEMA IF NOT EXISTS roll_guard;
-    EXECUTE format('ALTER SCHEMA roll_guard OWNER TO %I', current_user);
-    REVOKE ALL ON SCHEMA roll_guard FROM PUBLIC;
-    GRANT USAGE ON SCHEMA roll_guard TO PUBLIC;
-    CREATE OR REPLACE FUNCTION roll_guard.no_drop() RETURNS event_trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $f$
+  -- Made once, and made again when its body isn't this one (a database from before a fix).
+  IF NOT EXISTS (SELECT 1 FROM pg_event_trigger t JOIN pg_proc p ON p.oid = t.evtfoid WHERE t.evtname = 'roll_no_drop' AND p.prosrc = guard) THEN
     BEGIN
-      IF pg_has_role(session_user, 'roll_no_drop', 'MEMBER') THEN
-        RAISE EXCEPTION 'dropping needs delete on this endpoint: ask for it (access_request_access) and run it again'
-          USING ERRCODE = 'insufficient_privilege';
+      CREATE SCHEMA IF NOT EXISTS roll_guard;
+      EXECUTE format('ALTER SCHEMA roll_guard OWNER TO %I', current_user);
+      REVOKE ALL ON SCHEMA roll_guard FROM PUBLIC;
+      GRANT USAGE ON SCHEMA roll_guard TO PUBLIC;
+      EXECUTE format('CREATE OR REPLACE FUNCTION roll_guard.no_drop() RETURNS event_trigger LANGUAGE plpgsql SET search_path = pg_catalog AS %L', guard);
+      IF NOT EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtname = 'roll_no_drop') THEN
+        CREATE EVENT TRIGGER roll_no_drop ON sql_drop EXECUTE FUNCTION roll_guard.no_drop();
       END IF;
-    END $f$;
-    BEGIN
-      CREATE EVENT TRIGGER roll_no_drop ON sql_drop EXECUTE FUNCTION roll_guard.no_drop();
-    EXCEPTION WHEN duplicate_object THEN
-      NULL;
+    EXCEPTION WHEN duplicate_object OR duplicate_schema OR duplicate_function OR unique_violation OR internal_error THEN
+      -- A query beside this one was making it ("tuple concurrently updated" is an internal
+      -- error): it committed before this failed, so it's there now, or this is another failure.
+      IF NOT EXISTS (SELECT 1 FROM pg_event_trigger t JOIN pg_proc p ON p.oid = t.evtfoid WHERE t.evtname = 'roll_no_drop' AND p.prosrc = guard) THEN
+        RAISE;
+      END IF;
     END;
   END IF;
 "#,
@@ -133,6 +147,14 @@ WHERE NOT (o.rolsuper OR o.rolcreaterole OR o.rolcreatedb OR o.rolreplication OR
   AND o.rolname NOT LIKE 'pg\_%'
   AND NOT EXISTS (SELECT 1 FROM pg_roles s WHERE (s.rolsuper OR s.rolname IN ('pg_execute_server_program', 'pg_read_server_files', 'pg_write_server_files'))
                   AND s.oid <> o.oid AND pg_has_role(o.oid, s.oid, 'MEMBER'))"#;
+
+/// Startup options of every session roll opens for its own SQL as the project's superuser: only
+/// the catalog's names resolve. The database's owner is a role handed to customer code (a
+/// branch's app role, a writer through `roll_owner`), and an owner can `ALTER DATABASE … SET
+/// search_path` to a schema of its own, where a function named as one roll calls would run as
+/// the superuser. A setting sent at connect outranks the database's and the role's, and is what
+/// `RESET` goes back to. The operator's own SQL keeps the database's path ([`crate::SqlAs::Owner`]).
+pub const CATALOG_ONLY: &str = "-c search_path=pg_catalog,pg_temp";
 
 /// `ROLE_SQL` for `role` with `password`.
 pub fn role_sql(role: &str, password: &str) -> String {

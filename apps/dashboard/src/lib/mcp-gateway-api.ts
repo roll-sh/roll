@@ -52,6 +52,40 @@ export interface CuratedTool extends OfferedTool {
   curation: Curation;
 }
 
+/** How many calls of an upstream's tools the operator lets through a minute; `null` is no limit. */
+export interface Limits {
+  /** Across every caller. */
+  calls_per_minute: number | null;
+  /** For each caller: a token, or the person on an `oauth` upstream. */
+  per_caller_per_minute: number | null;
+}
+
+export const NO_LIMITS: Limits = { calls_per_minute: null, per_caller_per_minute: null };
+
+/** Why a call last failed. The upstream's own words are `upstream_text` (text from outside roll); roll's are `text`. */
+export type LastError = { kind: "tool_error"; upstream_text: string; outside: true } | { kind: "unreachable" | "limited"; text: string };
+
+/**
+ * How an upstream's calls went lately on the node that answered (kept in memory there: another
+ * node has its own, and a restart starts from nothing).
+ */
+export interface UpstreamStats {
+  window_minutes: number;
+  /** Every call that got as far as the limits, however it went. */
+  calls: number;
+  /** The upstream's own errors. */
+  tool_errors: number;
+  /** It couldn't be reached, timed out, or didn't answer as an MCP server. */
+  unreachable: number;
+  /** Refused by a limit of the operator's, or because the upstream answered 429. */
+  limited: number;
+  /** Of the calls it answered; `null` when it answered none. */
+  p50_ms: number | null;
+  p95_ms: number | null;
+  last_error_at: number | null;
+  last_error: LastError | null;
+}
+
 export interface Upstream {
   id: string;
   name: string;
@@ -66,6 +100,8 @@ export interface Upstream {
   reviewed_by: string | null;
   created_at: number;
   created_by: string;
+  /** Absent from a rolld that didn't limit yet (a tab open across a deploy). */
+  limits?: Limits;
   /** An `oauth` upstream's, for the person the request acts for. Absent: it acts for no person (the operator's token). */
   connection?: OwnConnection | null;
   /** What was pinned for it, by name and action alone. */
@@ -103,6 +139,8 @@ export interface UpstreamDetail extends Omit<Upstream, "tools" | "connection"> {
   error: string | null;
   tools: PinnedTool[];
   unpinned: UnpinnedTool[];
+  /** For whoever manages the upstream. */
+  stats?: UpstreamStats;
 }
 
 /** Who is connected to an `oauth` upstream (the operator's view), never a token. */
@@ -133,6 +171,8 @@ export const gatewayApi = {
   review: (id: string, tools: Record<string, string>) => call<UpstreamDetail>("POST", `${at(id)}/review`, { tools }),
   /** Curates one pinned tool, by its own name: only the fields given change, and `null` clears one. Nothing is asked of the upstream. */
   curate: (id: string, tool: string, change: Partial<Curation>) => call<CuratedTool>("PUT", `${at(id)}/tools/${encodeURIComponent(tool)}/curation`, change),
+  /** Sets an upstream's limits: only the ones given change, and `null` clears one. Nothing is asked of the upstream. */
+  limit: (id: string, limits: Partial<Limits>) => call<Upstream>("PATCH", at(id), { limits }),
   remove: (id: string) => call<null>("DELETE", at(id)),
   /** Where the person's browser goes to authorize roll at the upstream. */
   connect: (id: string, returnTo: string) => call<{ authorize_url: string; expires_in: number }>("POST", `${at(id)}/connect`, { return_to: returnTo }),
@@ -266,6 +306,31 @@ export function curationChange(was: Curation, form: { alias: string; description
   if (form.hidden !== was.hidden) change.hidden = form.hidden;
   return Object.keys(change).length ? change : null;
 }
+
+/** A limit as its field holds it: empty is none. `undefined`: not a whole number of calls from 1 to 100,000. */
+export function limitField(text: string): number | null | undefined {
+  const t = text.trim();
+  if (!t) return null;
+  const n = Number(t);
+  return /^\d+$/.test(t) && n >= 1 && n <= 100_000 ? n : undefined;
+}
+
+/**
+ * What a limits form changes, as the body the route takes: only the limits that moved, an empty
+ * field as `null` (no limit). `null`: nothing moved, or a field isn't a limit.
+ */
+export function limitsChange(was: Limits, form: { all: string; each: string }): Partial<Limits> | null {
+  const all = limitField(form.all);
+  const each = limitField(form.each);
+  if (all === undefined || each === undefined) return null;
+  const change: Partial<Limits> = {};
+  if (all !== was.calls_per_minute) change.calls_per_minute = all;
+  if (each !== was.per_caller_per_minute) change.per_caller_per_minute = each;
+  return Object.keys(change).length ? change : null;
+}
+
+/** Why a call last failed, as text: the upstream's own words with nothing unseen in them. */
+export const lastErrorText = (e: LastError): string => ("upstream_text" in e ? seen(e.upstream_text) : e.text);
 
 /** A review opens with what's offered now ticked: pinning it again changes nothing. */
 export const offeredNames = (rows: ReviewRow[]): string[] => rows.filter((r) => r.state === "offered").map((r) => r.name);
