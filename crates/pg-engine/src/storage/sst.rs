@@ -1773,6 +1773,36 @@ impl Block {
         }
     }
 
+    /// `step` for a reader of keys alone (a compaction marking entries dead, `Store::
+    /// mark_runs`): the entry's key and whether it has a value (`has_value`), the value an
+    /// index entry's key derives not made for each (`value` of such a `pos` isn't asked).
+    pub fn step_key(&self, pos: &mut BlockPos) {
+        pos.i += 1;
+        if pos.i < self.len {
+            let b = &self.data[..];
+            let mut p = pos.next as usize;
+            let (shared, us, vf) = head(b, &mut p);
+            let unshared = us >> 2;
+            pos.shared = shared as u32;
+            pos.key.truncate(shared);
+            extend_short(&mut pos.key, &b[p..p + unshared]);
+            p += unshared;
+            if us & F_TS != 0 {
+                pos.key.extend_from_slice(&self.ts);
+            }
+            if us & F_DERIVED != 0 {
+                pos.val_len = DERIVED;
+            } else if vf == 0 {
+                pos.val_len = TOMBSTONE;
+            } else {
+                pos.val_off = pos.vnext;
+                pos.val_len = (vf - 1) as u32;
+                pos.vnext += pos.val_len;
+            }
+            pos.next = p as u32;
+        }
+    }
+
     /// The whole key of restart `r` compared with `key` (inlined, as `first_restart`).
     #[inline(always)]
     fn restart_cmp(&self, r: usize, key: &[u8]) -> std::cmp::Ordering {
