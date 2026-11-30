@@ -579,6 +579,17 @@ pub trait Source: Send + Sync {
     async fn feedback(&self, _change: &str) -> anyhow::Result<Vec<crate::notes::Note>> {
         Ok(Vec::new())
     }
+    /// [`Source::feedback`] for many changes at once, by change (one without notes may be left
+    /// out): one batched read where the source has one (roll code's
+    /// `Db::preview_note_reviews`), for a list's note counts and a project's notes. Otherwise one
+    /// by one, as here.
+    async fn feedback_of(&self, changes: &[String]) -> anyhow::Result<std::collections::HashMap<String, Vec<crate::notes::Note>>> {
+        let mut by = std::collections::HashMap::new();
+        for change in changes {
+            by.insert(change.clone(), self.feedback(change).await?);
+        }
+        Ok(by)
+    }
     /// A comment on the change (a `comment` review) with `body`, made as `by`: a resolve said as
     /// the note's reply, a guest's note. `outside`: its words are someone's outside the team (a
     /// guest's), marked so on the review (MCP's lockdown withholds them). Its review's id; `None`

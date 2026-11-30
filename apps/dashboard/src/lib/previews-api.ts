@@ -187,6 +187,10 @@ export interface Preview {
   /** How its head came up: when converging it started, and when each step first finished
    * (`data`, `setup`, `deploy`, `checks`, `ready`, in order). */
   timeline?: { head: string; started_at: number; steps: { step: string; at: number }[] } | null;
+  /** Its open notes, counted: how many nobody has resolved, and how many of those nobody but
+   * their author has said anything under. Only on a list's rows (`GET /v1/previews`), and only on
+   * one with any. */
+  notes?: { open: number; unanswered: number };
   intercepted?: {
     keys: { key: string; hosts: string[] }[];
     swapped: number;
@@ -242,6 +246,33 @@ export interface PreviewJob {
   run: string;
   timeout_s?: number;
   memory_mb?: number;
+}
+
+/** An open note among a project's (`GET /v1/previews/projects/{project}/notes`): the note, and
+ * the preview and change it's on. `outside`: its words are someone's outside the team (a share
+ * link's guest, a reader who can't push, or any note on a fork's preview, whose page's code chose
+ * its path and selector): shown as plain text, said to be so, never a link or markup. */
+export interface ProjectNote {
+  id: string;
+  path: string;
+  selector: string;
+  note: string;
+  by: string;
+  /** When it was left, in milliseconds (a reply's too). */
+  at: number;
+  replies: { id: string; note: string; by: string; at: number; outside?: boolean }[];
+  crop: boolean;
+  outside?: boolean;
+  work?: { number: number; url: string };
+  /** Nobody but its author has said anything under it. */
+  unanswered: boolean;
+  preview: string;
+  /** Its preview's title. */
+  title: string;
+  change: string;
+  repo: string;
+  number: number | null;
+  github_pr: number | null;
 }
 
 /** A link that opens a preview until it ends, for someone outside the team. */
@@ -663,7 +694,12 @@ export const previewsApi = {
   browse: (id: string, resource: string, table?: string) =>
     call<Browse>("GET", `${one(id)}/data/${encodeURIComponent(resource)}${table ? `?table=${encodeURIComponent(table)}` : ""}`),
   /** Newest first. */
-  list: (filter: { project?: string; state?: PreviewState } = {}) => call<Preview[]>("GET", `/v1/previews${query(filter)}`),
+  list: (filter: { project?: string; state?: PreviewState; /** Only those with open notes, or with notes nobody answered. */ notes?: "open" | "unanswered" } = {}) =>
+    call<Preview[]>("GET", `/v1/previews${query(filter)}`),
+  /** A project's open notes across its previews (those the caller reads), newest first, a page
+   * at a time: `next` is the `after` of the page that follows (`null`: the last). */
+  projectNotes: (id: string, page: { state?: "open" | "unanswered"; after?: string; limit?: number } = {}) =>
+    call<{ notes: ProjectNote[]; next: string | null }>("GET", `${project(id)}/notes${query(page)}`),
   get: (id: string) => call<Preview>("GET", one(id)),
   /** A preview of a branch (no change) or of a change; the existing one if there is one. Made in the
    * project `X-Roll-Project` names, which roll-access decides a member's create by. */

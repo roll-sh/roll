@@ -3170,6 +3170,33 @@ impl Store {
         })
     }
 
+    /// [`Store::resolved_notes`] for many previews in one read (200 at a time): `(preview, note)`.
+    pub fn resolved_notes_of(&self, previews: &[String]) -> Result<std::collections::HashSet<(String, String)>> {
+        let mut out = std::collections::HashSet::new();
+        for chunk in previews.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            out.extend(self.db.read(|c| c.query(&format!("SELECT preview_id, review_id FROM resolved_notes WHERE preview_id IN ({marks})"), chunk, |r| Ok((r.get(0)?, r.get(1)?))))?);
+        }
+        Ok(out)
+    }
+
+    /// [`Store::note_work`] and [`Store::cropped_notes`] for many previews in two reads (200 at a
+    /// time), by `(preview, note)`: the item made of a note, and how its picture was taken.
+    #[allow(clippy::type_complexity)]
+    pub fn note_extras_of(&self, previews: &[String]) -> Result<(std::collections::HashMap<(String, String), (u64, String)>, std::collections::HashMap<(String, String), Cropped>)> {
+        let (mut work, mut crops) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+        for chunk in previews.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let made: Vec<(String, String, i64, String)> =
+                self.db.read(|c| c.query(&format!("SELECT preview_id, review_id, number, url FROM note_work WHERE number > 0 AND preview_id IN ({marks})"), chunk, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))?;
+            work.extend(made.into_iter().map(|(p, n, number, url)| ((p, n), (number as u64, url))));
+            let taken: Vec<(String, String, Cropped)> =
+                self.db.read(|c| c.query(&format!("SELECT preview_id, note_id, seen, own FROM note_crops WHERE preview_id IN ({marks})"), chunk, |r| Ok((r.get(0)?, r.get(1)?, (r.get(2)?, r.get(3)?)))))?;
+            crops.extend(taken.into_iter().map(|(p, n, c)| ((p, n), c)));
+        }
+        Ok((work, crops))
+    }
+
     pub fn resolved_notes(&self, preview: &str) -> Result<std::collections::HashSet<String>> {
         let ids: Vec<String> = self.db.read(|c| c.query("SELECT review_id FROM resolved_notes WHERE preview_id = ?", [preview], |r| r.get(0)))?;
         Ok(ids.into_iter().collect())
@@ -4834,13 +4861,14 @@ impl Store {
             regressions_accepted,
             regressions_compared,
             intercepted,
+            notes: None,
             timeline,
             page_speed,
             page_health,
             page_a11y,
             screenshot_link,
             diff_link,
-            notes: Vec::new(),
+            note_links: Vec::new(),
             last_reset_at: r.last_reset_at,
             last_active_at: r.last_active_at,
             expires_at: r.expires_at,

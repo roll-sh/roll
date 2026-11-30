@@ -108,7 +108,8 @@ export function usePreviews(projectId: string) {
 
   const put = useCallback(
     (p: Preview) => {
-      setList((l) => (l ? (l.some((x) => x.id === p.id) ? l.map((x) => (x.id === p.id ? p : x)) : [p, ...l]) : [p]));
+      // A preview's own view carries no note count (only a list's rows do): the row keeps its own.
+      setList((l) => (l ? (l.some((x) => x.id === p.id) ? l.map((x) => (x.id === p.id ? { ...p, notes: p.notes ?? x.notes } : x)) : [p, ...l]) : [p]));
       if (BUSY.has(p.state)) {
         clearTimeout(timer.current);
         timer.current = setTimeout(load, POLL_BUSY_MS);
