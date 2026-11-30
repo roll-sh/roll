@@ -348,7 +348,7 @@ function Part({ title, empty, note, children }: { title: string; empty: string; 
 function HolderRow({ h }: { h: Holder }) {
   return (
     <li className="flex items-center justify-between gap-3 px-3 py-2">
-      <span className={`min-w-0 truncate ${h.disabled_at ? "text-subtle line-through" : "text-fg"}`}>{h.name}</span>
+      <span title={h.name} className={`min-w-0 truncate ${h.disabled_at ? "text-subtle line-through" : "text-fg"}`}>{h.name}</span>
       <span className="flex shrink-0 items-center gap-1.5 text-[11px] text-subtle">
         {h.disabled_at ? (
           <span>disabled {ago(h.disabled_at)}</span>

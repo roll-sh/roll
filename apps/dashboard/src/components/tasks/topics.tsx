@@ -96,7 +96,7 @@ function TopicRow({ topic: t, act }: { topic: Topic; act: (key: string, fn: () =
       <ul className="ml-12 mr-5 border-l border-line">
         {t.endpoints.map((e) => (
           <li key={e.url} className="group flex items-center gap-2 py-1 pl-3">
-            <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{e.url}</code>
+            <code title={e.url} className="min-w-0 flex-1 truncate font-mono text-[12px]">{e.url}</code>
             {e.name && <span className="text-[11px] text-subtle">{e.name}</span>}
             <span className="opacity-0 transition group-hover:opacity-100">
               <CopyButton text={e.url} />

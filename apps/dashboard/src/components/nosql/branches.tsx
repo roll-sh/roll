@@ -101,7 +101,7 @@ function BranchList({ db, all }: { db: NosqlDb; all: NosqlDb[] }) {
                   {depth > 1 && <GitBranch className="size-3.5 shrink-0 text-subtle" />}
                   <div className="min-w-0">
                     <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px]">
-                      <span className="truncate">{b.name}</span>
+                      <span title={b.name} className="truncate">{b.name}</span>
                       {b.read_only && <ReadOnlyBadge />}
                       {b.schema_only && <span className="text-[11px] text-subtle">schema only</span>}
                       {b.expires_at != null && <Expiry at={b.expires_at} />}

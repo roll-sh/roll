@@ -254,7 +254,7 @@ export function PrivateNetworkPanel({ service, env, changed, runner }: { service
             <ul className="divide-y divide-line rounded-lg border border-line" aria-label="Routes">
               {net.routes.map((r) => (
                 <li key={r.name} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-3 py-2 font-mono text-[12px]">
-                  <span className="min-w-0 truncate">{r.name}</span>
+                  <span title={r.name} className="min-w-0 truncate">{r.name}</span>
                   <span className="text-subtle">→</span>
                   <span className="min-w-0 truncate text-muted">{r.target}</span>
                 </li>

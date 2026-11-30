@@ -55,7 +55,7 @@ export function HeartbeatsPanel({ service, env, runner }: { service: string; env
                 {url && (
                   <div className="flex w-full flex-wrap items-center gap-2 text-[12px]">
                     <span className="text-muted">Ping (GET or POST) this; it isn't shown again:</span>
-                    <code className="min-w-0 truncate font-mono text-fg">{url}</code>
+                    <code title={url} className="min-w-0 truncate font-mono text-fg">{url}</code>
                     <CopyButton id={`hb:${b.name}`} text={url} copied={copied} onCopy={copy} />
                   </div>
                 )}

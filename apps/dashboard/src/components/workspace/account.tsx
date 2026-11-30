@@ -113,7 +113,7 @@ export function AccountMenu() {
                   className={item}
                 >
                   <Avatar name={o.name} size={18} />
-                  <span className="min-w-0 flex-1 truncate">{o.name}</span>
+                  <span title={o.name} className="min-w-0 flex-1 truncate">{o.name}</span>
                   {o.kind === "org" && <span className="text-[10.5px] text-subtle">team</span>}
                   {o.name === owner && <Check className="size-3.5 text-accent" />}
                 </button>

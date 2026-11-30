@@ -45,11 +45,11 @@ export function FileTable({ repo, rev, tree, now, header }: { repo: string; rev:
                   <span className="flex min-w-0 items-center gap-2.5">
                     <EntryIcon e={e} />
                     {href ? (
-                      <Link href={href} className="truncate hover:text-accent hover:underline">
+                      <Link title={e.name} href={href} className="truncate hover:text-accent hover:underline">
                         {e.name}
                       </Link>
                     ) : (
-                      <span className="truncate text-muted">{e.name}</span>
+                      <span title={e.name} className="truncate text-muted">{e.name}</span>
                     )}
                   </span>
                 </td>

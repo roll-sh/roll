@@ -107,7 +107,7 @@ export function ChangesTab({ repo, tick }: { repo: Repo; tick: number }) {
                 <ChangeStateIcon state={c.state} />
                 <div className="min-w-0">
                   <p className="flex items-center gap-2 truncate text-[13px]">
-                    <span className="truncate">{c.title}</span>
+                    <span title={c.title} className="truncate">{c.title}</span>
                     {c.github_pr != null && <SourceBadge source={`github#${c.github_pr}`} url={null} />}
                   </p>
                   <p className="truncate font-mono text-[11px] text-subtle">
