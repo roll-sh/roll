@@ -47,14 +47,61 @@ async fn get(public: &axum::Router, host: &str) -> (StatusCode, Duration) {
 /// `postgres/main`'s `DATABASE_URL` is whatever [`LOOPBACK_DB`] says, when a test sets it.
 struct LoopbackDb;
 static LOOPBACK_DB: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// `postgres/copied`'s, for the data copy's test: a real Postgres on this host's loopback, and
+/// its container (the product's own way in: roles and extensions are made as its superuser).
+static COPIED_DB: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static COPIED_SERVER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// The copy's own role there, and the role what it made is left to.
+const COPY_ROLE: &str = "roll_copytest";
+const COPY_OWNER: &str = "copied_owner";
+
+/// SQL on `postgres/copied` as its superuser: its output, or the error's.
+fn copied_sql(sql: &str) -> anyhow::Result<String> {
+    let server = COPIED_SERVER.lock().unwrap().clone().ok_or_else(|| anyhow::anyhow!("no postgres copied"))?;
+    let o = std::process::Command::new("docker").args(["exec", &server, "psql", "-U", "postgres", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-c", sql]).output()?;
+    anyhow::ensure!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr).trim());
+    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
 
 #[async_trait::async_trait]
 impl apps_control::integrations::Resources for LoopbackDb {
     async fn link_vars(&self, kind: apps_control::model::LinkKind, r#ref: &str) -> anyhow::Result<Vec<(String, String)>> {
         match (kind.as_str(), r#ref, LOOPBACK_DB.lock().unwrap().clone()) {
             ("postgres", "main", Some(url)) => Ok(vec![("DATABASE_URL".into(), url)]),
+            ("postgres", "copied", _) => COPIED_DB.lock().unwrap().clone().map(|url| vec![("DATABASE_URL".into(), url)]).ok_or_else(|| anyhow::anyhow!("no postgres copied")),
             _ => anyhow::bail!("no {} {ref}", kind.as_str()),
         }
+    }
+
+    /// A copy into `postgres/copied` signs in as a role of its own, as roll Postgres' does: write
+    /// on the data, create in `public` and in the database, no superuser.
+    async fn copy_login_reserve(&self, kind: apps_control::model::LinkKind, r#ref: &str, _app_roles: &[String]) -> anyhow::Result<Option<String>> {
+        Ok(((kind.as_str(), r#ref) == ("postgres", "copied") && COPIED_DB.lock().unwrap().is_some()).then(|| COPY_ROLE.to_string()))
+    }
+
+    async fn copy_login(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str, _ttl_minutes: u64) -> anyhow::Result<apps_control::integrations::CopyLogin> {
+        let url = COPIED_DB.lock().unwrap().clone().ok_or_else(|| anyhow::anyhow!("no postgres copied"))?;
+        copied_sql(&format!("create role {kept} login password 'copy-role-pw'; grant pg_read_all_data, pg_write_all_data to {kept}; grant all on schema public to {kept}; grant create on database postgres to {kept}"))?;
+        let mut url = url::Url::parse(&url)?;
+        let _ = url.set_username(kept);
+        let _ = url.set_password(Some("copy-role-pw"));
+        Ok(apps_control::integrations::CopyLogin { url: url.to_string(), kept: kept.to_string(), image: None })
+    }
+
+    /// The source's extensions, made by the superuser (one of them isn't trusted).
+    async fn copy_extensions(&self, _kind: apps_control::model::LinkKind, _ref: &str, _kept: &str, extensions: &[(String, String)]) -> anyhow::Result<Option<Vec<(String, String)>>> {
+        for (name, schema) in extensions {
+            copied_sql(&format!("create schema if not exists \"{schema}\"; create extension if not exists \"{name}\" with schema \"{schema}\" cascade"))?;
+        }
+        Ok(Some(Vec::new()))
+    }
+
+    async fn end_copy_login(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
+        copied_sql(&format!(
+            "do $$ begin if not exists (select 1 from pg_roles where rolname = '{COPY_OWNER}') then create role {COPY_OWNER} nologin; end if; \
+             if exists (select 1 from pg_roles where rolname = '{kept}') then reassign owned by {kept} to {COPY_OWNER}; drop owned by {kept}; drop role {kept}; end if; end $$"
+        ))
+        .map(|_| ())
     }
 }
 
@@ -957,6 +1004,100 @@ async fn a_sandbox_runs_commands_and_files_on_docker() {
     assert!(inspect("network") && inspect("container"));
     assert_eq!(call(&w.api, "DELETE", &format!("{base}/{sid}"), None, "application/json", None).await.0, StatusCode::NO_CONTENT);
     assert!(!inspect("network") && !inspect("container"));
+    delete_for_good(&w.api, &id).await;
+}
+
+/// A data copy on real Docker: two Postgres servers on this host's loopback (as roll's own proxy
+/// is), the old one's rows copied into the linked one by the official image's tools (the pinned
+/// image) on the service's network, each table's rows and the totals in the job's log. It
+/// restores as a role of the copy's own, no superuser: the source's extensions (one that isn't
+/// trusted, one in a schema of its own) are made first by the product, and what the copy made
+/// is left to a role that is no superuser. A second copy finds the target with tables and
+/// changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_copy_moves_rows_between_two_postgres_servers_on_docker() {
+    let Some(w) = docker_world_with(None, |c| c.allow_private = true).await else { return };
+    let docker = |args: &[&str]| {
+        let o = std::process::Command::new("docker").args(args).output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    // Removed by their exact names, a failing run's too.
+    struct Gone([String; 2]);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            for name in &self.0 {
+                let _ = std::process::Command::new("docker").args(["rm", "-f", "-v", name]).output();
+            }
+        }
+    }
+    let tag = w.project.trim_start_matches("prj_").to_lowercase();
+    let servers = Gone([format!("roll-apps-test-copy-src-{tag}"), format!("roll-apps-test-copy-dst-{tag}")]);
+    let mut urls = Vec::new();
+    for name in &servers.0 {
+        assert!(docker(&["run", "-d", "--name", name, "--memory", "512m", "-p", "127.0.0.1::5432", "-e", "POSTGRES_PASSWORD=copy-pw", "postgres:18-alpine"]).0, "{name} didn't start");
+        let port = docker(&["port", name, "5432/tcp"]).1.rsplit(':').next().unwrap().to_string();
+        urls.push(format!("postgres://postgres:copy-pw@127.0.0.1:{port}/postgres"));
+    }
+    for name in &servers.0 {
+        // Over TCP: the image's first start answers on its socket alone while it sets up.
+        let ready = || docker(&["exec", name, "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"]).0;
+        let began = Instant::now();
+        while !ready() {
+            assert!(began.elapsed() < Duration::from_secs(90), "{name} never came up");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    let sql = "create extension pgcrypto; create extension pg_stat_statements; create schema ext; create extension citext schema ext; \
+               create function whoami() returns text language sql security definer as $f$ select current_user::text $f$; \
+               create table mail (address ext.citext primary key, digest text default encode(digest('x', 'sha256'), 'hex')); insert into mail values ('A@roll.test'); \
+               create table users (id int primary key, name text); insert into users select g, 'user ' || g from generate_series(1, 300) g; create schema shop; create table shop.orders (id serial primary key, user_id int references users (id)); insert into shop.orders (user_id) select (g % 300) + 1 from generate_series(1, 1200) g";
+    assert!(docker(&["exec", &servers.0[0], "psql", "-U", "postgres", "-q", "-v", "ON_ERROR_STOP=1", "-c", sql]).0);
+    *COPIED_DB.lock().unwrap() = Some(urls[1].clone());
+    *COPIED_SERVER.lock().unwrap() = Some(servers.0[1].clone());
+
+    let (id, _) = deploy_container(&w, "copy").await;
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/copied"), Some(json!({})), "application/json", None).await.0, StatusCode::OK);
+    assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(json!({"set": {"OLD_DATABASE_URL": urls[0]}, "seal": ["OLD_DATABASE_URL"]})), "application/json", None).await.0, StatusCode::OK);
+    let copy = || async {
+        let (st, job) = call(&w.api, "POST", &format!("{env}/data/copy"), Some(json!({"from_var": "OLD_DATABASE_URL"})), "application/json", None).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{job}");
+        let job = job["id"].as_str().unwrap().to_string();
+        let began = Instant::now();
+        loop {
+            let (_, j) = call(&w.api, "GET", &format!("{env}/jobs/{job}"), None, "application/json", None).await;
+            if j["status"] != "running" {
+                let (_, log) = call(&w.api, "GET", &format!("{env}/jobs/{job}/logs"), None, "application/json", None).await;
+                return (j, log.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\n"));
+            }
+            assert!(began.elapsed() < Duration::from_secs(240), "the copy never ended");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let (job, log) = copy().await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("succeeded"), Some(0)), "{job}\n{log}");
+    assert!(log.contains("public.users: 300 rows") && log.contains("shop.orders: 1200 rows") && log.contains("copied 3 tables, 1501 rows in "), "{log}");
+    assert!(log.contains("the source's extensions, made first: citext, pg_stat_statements, pgcrypto"), "{log}");
+    assert!(!log.contains("copy-pw") && !log.contains("copy-role-pw"), "no password in the log: {log}");
+    let counts = docker(&["exec", &servers.0[1], "psql", "-U", "postgres", "-At", "-c", "select (select count(*) from users), (select count(*) from shop.orders), (select count(*) from mail where address operator(ext.=) 'a@ROLL.test'::ext.citext)"]).1;
+    assert_eq!(counts, "300|1200|1", "the rows are in the linked database, a column of an extension's type too");
+    // What the copy made is a role's that is no superuser (a function that runs as its owner
+    // too), the extensions are the superuser's own, and the copy's role is gone.
+    let owners = copied_sql(&format!(
+        "select (select bool_and(r.rolname = '{COPY_OWNER}' and not r.rolsuper) from pg_class c join pg_roles r on r.oid = c.relowner where c.relname in ('users', 'orders', 'mail')), \
+                (select r.rolname from pg_proc p join pg_roles r on r.oid = p.proowner where p.proname = 'whoami' and p.prosecdef), \
+                (select string_agg(extname, ',' order by extname) from pg_extension where extname <> 'plpgsql'), \
+                (select count(*) from pg_roles where rolname = '{COPY_ROLE}')"
+    ))
+    .unwrap();
+    assert_eq!(owners, format!("t|{COPY_OWNER}|citext,pg_stat_statements,pgcrypto|0"));
+    // Again: it has tables now.
+    let (job, log) = copy().await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("failed"), Some(64)), "{job}\n{log}");
+    assert!(log.contains("refused: postgres copied isn't empty (it has 3 tables"), "{log}");
+    assert_eq!(copied_sql(&format!("select count(*) from pg_roles where rolname = '{COPY_ROLE}'")).unwrap(), "0", "a refused copy's role is gone too");
+    *COPIED_DB.lock().unwrap() = None;
+    *COPIED_SERVER.lock().unwrap() = None;
     delete_for_good(&w.api, &id).await;
 }
 
