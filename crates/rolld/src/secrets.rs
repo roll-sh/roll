@@ -795,7 +795,8 @@ fn copy_handle(handle: &Json) -> roll_secrets::Result<(&str, &str)> {
 /// endpoint before the restore, as the project's owner: the copy's own role may only make
 /// trusted ones, and a dump's `CREATE EXTENSION` fails on one that's there already (its
 /// `COMMENT ON EXTENSION` is the owner's). Only extensions the compute has
-/// (`pg_available_extensions`), each in its source's schema, made when it isn't `public`. The
+/// (`pg_available_extensions`), each in its source's schema, made when it isn't `public`. An
+/// extension's own objects stay the project's `roll`'s, as any extension's are. The
 /// names come from the source's server: they're only ever compared with the compute's own list
 /// or written as quoted identifiers of plain characters. What couldn't be made, each with why;
 /// when any is missing nothing is made.
@@ -817,13 +818,15 @@ pub fn postgres_copy_extensions(api: &Api, handle: &Json, extensions: &[(String,
         return Ok(unmade);
     }
     for (name, schema) in extensions {
-        // An extension that sets its own schema (`pg_catalog` there) takes none here.
+        // Only the catalog's names resolve (this session is the superuser's). An extension in
+        // `pg_catalog` there sets its own schema, or was put there: no other is named here. A
+        // schema made for one is the owner role's, as what the copy makes will be.
         let sql = match schema.as_str() {
             "pg_catalog" => format!("CREATE EXTENSION IF NOT EXISTS \"{name}\" CASCADE"),
             "public" => format!("CREATE EXTENSION IF NOT EXISTS \"{name}\" WITH SCHEMA public CASCADE"),
-            s => format!("CREATE SCHEMA IF NOT EXISTS \"{s}\"; CREATE EXTENSION IF NOT EXISTS \"{name}\" WITH SCHEMA \"{s}\" CASCADE"),
+            s => format!("DO $roll$ BEGIN {COPY_OWNER_ROLE} END $roll$; CREATE SCHEMA IF NOT EXISTS \"{s}\" AUTHORIZATION roll_owner; CREATE EXTENSION IF NOT EXISTS \"{name}\" WITH SCHEMA \"{s}\" CASCADE"),
         };
-        if let Err(e) = query(sql) {
+        if let Err(e) = query(format!("SET search_path = pg_catalog, pg_temp; {sql}")) {
             unmade.push((name.clone(), e.to_string()));
         }
     }
@@ -833,18 +836,24 @@ pub fn postgres_copy_extensions(api: &Api, handle: &Json, extensions: &[(String,
 /// End a role [`postgres_copy_role`] made, in one transaction: its sessions ended, what it made
 /// (a dump's tables, functions, schemas) given to the database's owner role, then dropped.
 ///
-/// Never to the project's superuser, as a lease's `revoke` gives a migration's tables: a dump
-/// holds whatever its source's server said, and a `SECURITY DEFINER` function owned by a
-/// superuser is the superuser's rights for whoever may call it. `roll_owner`
-/// (`pg_control::roles::OWNER_SQL`) is no superuser and has no login; SQL that may write runs as
-/// a member of it. The handle's `app_roles` join it too, those that are logins of the database
-/// with write on all its data already and no attribute above that, so the app can change the
-/// tables it moved in (a link's own URL is the project's `roll`, which needs no membership).
+/// Never to the project's superuser this runs as: a dump holds whatever its source's server
+/// said, and a `SECURITY DEFINER` function owned by a superuser is the superuser's rights for
+/// whoever may call it. `roll_owner` is no superuser and has no login; SQL that may write runs
+/// as a member of it. Only the role is made here ([`COPY_OWNER_ROLE`]), never all of
+/// `pg_control::roles::OWNER_SQL`: that takes the database and the superuser's own objects and
+/// sets the drop guard, which is a writer's query's to ask for, not a copy's. Only the
+/// catalog's names resolve (the database's owner may set its `search_path`, and this session is
+/// the superuser's). The handle's `app_roles` join `roll_owner` too, those that are logins of
+/// the database with write on all its data already and no attribute above that, so the app can
+/// change the tables it moved in (a link's own URL is the project's `roll`, which needs no
+/// membership).
 pub fn postgres_end_copy_role(api: &Api, handle: &Json) -> roll_secrets::Result<()> {
     let (role, endpoint) = copy_handle(handle)?;
     let apps: Vec<&str> = handle["app_roles"].as_array().into_iter().flatten().filter_map(Json::as_str).filter(|r| plain_role(r) && *r != role).collect();
     let sql = format!(
-        "{owner} DO $roll$ DECLARE r record; BEGIN \
+        "SET search_path = pg_catalog, pg_temp; \
+         DO $roll$ DECLARE r record; BEGIN \
+           {COPY_OWNER_ROLE} \
            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN \
              PERFORM pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = '{role}'; \
              EXECUTE 'REASSIGN OWNED BY {role} TO roll_owner'; EXECUTE 'DROP OWNED BY {role}'; EXECUTE 'DROP ROLE {role}'; \
@@ -855,11 +864,16 @@ pub fn postgres_end_copy_role(api: &Api, handle: &Json) -> roll_secrets::Result<
              EXECUTE format('GRANT roll_owner TO %I' || CASE WHEN current_setting('server_version_num')::int >= 160000 THEN ' WITH INHERIT TRUE, SET FALSE' ELSE '' END, r.rolname); \
            END LOOP; \
          END $roll$;",
-        owner = pg_control::roles::OWNER_SQL,
         apps = apps.join(","),
     );
     api.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": sql }))).map(|_| ())
 }
+
+/// Makes the database's owner role where nothing has yet (inside a `DO` block): the role
+/// `pg_control::roles::OWNER_SQL` makes, with its attributes, and nothing else of it.
+const COPY_OWNER_ROLE: &str = "IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_owner') THEN \
+     BEGIN CREATE ROLE roll_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS; \
+     EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END; END IF;";
 
 impl LinkProvider for Postgres {
     fn kind(&self) -> &str {

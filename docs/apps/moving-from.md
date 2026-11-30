@@ -123,6 +123,11 @@ database's data in"](README.md#moving-a-databases-data-in).
    ```
 
 - The URL must be one that the internet can reach. Each platform's section says where it is.
+- Extensions are not copied from the dump. roll makes the ones the old database uses before the
+  copy, and refuses the copy by name if roll Postgres does not have one (exit code 69): drop that
+  extension on the old database, or the columns that use it, and copy again.
+- The copied tables and functions are owned by the database's owner role (`roll_owner`), not by a
+  superuser. The service's `DATABASE_URL` can change them.
 - Use the database's direct URL. `pg_dump` does not work through a pooler in transaction mode
   (PgBouncer, a `-pooler` host).
 - The roll database must be empty. `--into-existing` copies into one that has tables. If the dump

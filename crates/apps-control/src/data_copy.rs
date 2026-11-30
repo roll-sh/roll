@@ -382,12 +382,15 @@ impl Apps {
             true => None,
             false => {
                 // Who the app signs in to this database as (a role roll secrets manages, in a
-                // variable of its own): the copy's end lets them change what it made.
+                // variable of its own): the copy's end lets them change what it made. A variable
+                // points at this database when it names the place the link's own URL does, both
+                // read as the container reaches them.
+                let at = |u: &str| url::Url::parse(&self.deps.runtime.reach(u.trim())).ok().and_then(|u| Conn::parse(&u, "a variable").ok());
+                let link = self.link_values(&svc, LinkKind::Postgres, &target_ref, env, minted.clone()).await.ok().and_then(|v| v.into_iter().find(|(k, _)| k == "DATABASE_URL")).and_then(|(_, u)| at(&u));
                 let mut app_roles: Vec<String> = Vec::new();
-                for (_, v) in vars.iter().flatten() {
-                    let Ok(u) = url::Url::parse(v.trim()) else { continue };
-                    if matches!(u.scheme(), "postgres" | "postgresql") && !u.username().is_empty() && !app_roles.iter().any(|r| r == u.username()) && self.deps.resources.roll_database(&u).await.as_deref() == Some(target_ref.as_str()) {
-                        app_roles.push(u.username().to_string());
+                for c in vars.iter().flatten().filter_map(|(_, v)| at(v)) {
+                    if link.as_ref().is_some_and(|l| (&l.host, l.port, &l.database, &l.options) == (&c.host, c.port, &c.database, &c.options)) && !app_roles.contains(&c.user) {
+                        app_roles.push(c.user);
                     }
                 }
                 let made = self.deps.resources.copy_login(LinkKind::Postgres, &target_ref, TIMEOUT.as_secs() / 60 + 30, &app_roles).await.map_err(|e| Error::Conflict(format!("postgres {target_ref}: a login for the copy couldn't be made: {e:#}")))?;

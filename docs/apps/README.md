@@ -2978,12 +2978,16 @@ Heroku's `pg:copy`, Fly's `fly pg import` and Render's restore from a dump, for 
 `roll apps data copy -s api --from-var OLD_DATABASE_URL` (`POST …/environments/{env}/data/copy`)
 copies a Postgres database somewhere else into the database the service is linked to.
 
-- **Where it runs.** A one-off container of the official `postgres` image (its client tools, at
+- **Where it runs.** One-off containers of the official `postgres` image (its client tools, at
   the linked database's major version; 18 when the product doesn't say) on the environment's
-  network, 1 vCPU and 1 GiB, metered to the service as a job is. `pg_dump --no-owner --no-acl
-  --no-subscriptions` is piped into `psql` there: the rows never touch a fleet node's disk. It is
+  network, 1 vCPU and 1 GiB, metered to the service as a job is. The image is pinned by digest,
+  the one roll Postgres' computes run (`pg_control::config::IMAGES`), never a tag that moves:
+  what a source's dump is run through is the tools roll checked. The first container looks (the
+  target's tables, the source's extensions); the second pipes `pg_dump --no-owner --no-acl
+  --no-subscriptions` into `psql`: the rows never touch a fleet node's disk. It is
   a job (`job_…`): `roll apps jobs` lists it, its output is the job's log (and the Jobs tab's),
-  and canceling the job cancels it. One runs at a time in an environment, for 12 hours at most.
+  and canceling the job cancels it. One runs at a time in an environment, for 12 hours at most;
+  a second is refused before anything is made for it.
 - **The source's URL** is never an argument. `--from-var NAME` names a variable of the
   environment that holds it (one `roll apps vars --from-file` set, sealed by its name),
   `--from-secret roll://production/OLD_DATABASE_URL` a key in roll secrets,
@@ -2998,13 +3002,65 @@ copies a Postgres database somewhere else into the database the service is linke
   `hostaddr`, a file) is refused by its name.
 - **The target** is the linked database, signed in to as a role made for this copy (roll secrets'
   Postgres provider: `CREATE ROLE … VALID UNTIL`, write on the data, create in `public` and in
-  the database), never the database's own password. The role is dropped when the copy ends, and
-  what it made is given to the database's own role first, so the tables stay; should nothing end
-  it, it expires. An environment with data of its own (`data: "branch"`) takes its branch, with
-  the branch's role. With several Postgres links, `--link <database>` says which.
+  the database), never the database's own password.
+  - **Who owns what it made.** The role is dropped when the copy ends, and what it made (tables,
+    functions, schemas) is given first to the database's owner role, `roll_owner`: no superuser,
+    no login, the role SQL that may write runs as a member of. Never to the project's superuser
+    `roll`: a dump holds whatever its source's server said, and a `SECURITY DEFINER` function
+    owned by a superuser would be a superuser's rights for every role that may call it. A
+    function the source had still runs as its owner, which is now `roll_owner`: it reads and
+    changes what the owner of the copied tables may, as it did for its owner on the source.
+    Only the role is made for this: the database's own owner and a writer's drop guard are left
+    as they were.
+  - **Who can change it afterwards.** The link's own `DATABASE_URL` signs in as the project's
+    `roll`, which changes anything. An app that signs in as a role of its own instead (roll
+    secrets' managed `role_url`, in a variable of the environment that points at this database)
+    is made a member of `roll_owner` when the copy ends, if that role already writes all the
+    database's data and is nothing more (no superuser, no `CREATEROLE`…): its migrations then
+    `ALTER TABLE` and `CREATE INDEX` on what was moved in. A role that only reads is never made
+    one. A managed role made later (a rotation's) isn't a member until roll secrets grants it.
+  - **A copy that doesn't end normally.** The role is recorded (`copy_logins`: the database and
+    the role's name, never its password) as soon as it's made and forgotten once it's dropped.
+    A rolld that restarts or stops mid-copy leaves the record: whoever has the service next (the
+    same node again, or the one that takes it over) fails the job and drops the role, and a
+    drop that fails is tried again each minute. `VALID UNTIL` only stops the role's logins (a
+    little after the copy's 12 hours); it's the record that gets the role dropped.
+  - An environment with data of its own (`data: "branch"`) takes its branch, with the branch's
+    own role (it owns that database, and is no superuser). With several Postgres links,
+    `--link <database>` says which.
+- **Extensions** aren't restored from the dump: `CREATE EXTENSION` needs the database's owner for
+  one that isn't trusted (`pg_stat_statements`), and fails on one that's already there (its
+  `COMMENT ON EXTENSION` isn't the copy's role's to write). The dump is taken without them
+  (`--exclude-extension '*'`; with the tools of a Postgres 16, `--extension plpgsql`, which
+  writes none either). Instead the look reads the source's `pg_extension`, and before the
+  restore roll Postgres makes each one the source uses as the project's owner, in the schema it
+  has on the source, if the compute has it (`pg_available_extensions`); the job's log names
+  them (`the source's extensions, made first: citext, pgcrypto`). They stay if the copy then
+  fails.
+  - One the compute doesn't have (PostGIS or pgvector on the stock image) refuses the copy by
+    its name before anything is copied, exit code 69: drop it on the source, or copy without it.
+  - One in a schema of its own (Supabase's `extensions`, Heroku's `heroku_ext`) is made with
+    that schema, and the dump leaves the schema out (`--exclude-schema`). One in a schema it
+    shares with the source's own tables or functions (other than `public`) refuses the copy:
+    the dump would make that schema only after the extension needs it. `ALTER EXTENSION … SET
+    SCHEMA public` on the source first.
+  - A branch's copy (`data: "branch"`) has no owner to ask: the branch's role makes them itself,
+    which works for trusted ones.
+  - The names are the source server's words: one that isn't letters, digits, `_` or `-` refuses
+    the copy, and none is ever shown or run unchecked.
 - **One transaction.** The restore is `BEGIN` … `COMMIT`, and `COMMIT` is only sent once `pg_dump`
   ended well. A copy that fails (a statement the target refuses, a source that goes away, a
-  cancel) leaves the target as it was, so it can be run again.
+  cancel) leaves the target's tables as they were, so it can be run again.
+  - That guarantee covers failures, not a source server that lies. `pg_dump` writes the
+    definitions the server gives it (a view's, a function's, a default's) as they come, so a
+    hostile server can put a `COMMIT;` into one and end the transaction early, or any other SQL
+    the copy's role may run. Copy from a database you trust. What a hostile one can do is bounded
+    by the copy's role (the linked database's data and schema, nothing of the server's), and
+    what it leaves behind is `roll_owner`'s, never a superuser's.
+  - It can't run `psql` meta-commands (`\!`, `\copy … program`): `pg_dump --restrict-key` wraps the
+    dump in `\restrict <key>` … `\unrestrict <key>` with a key made in the container, and `psql`
+    refuses every other backslash command in between. The pinned images have it (16.10, 17.6 and
+    18 on); a tools image without it refuses the copy (exit code 70).
 - **Refused.**
   - A target that isn't empty, unless `--into-existing` (`into_existing`). The check runs in the
     container with the copy's own login and counts tables (ordinary and partitioned) in every
@@ -3012,8 +3068,12 @@ copies a Postgres database somewhere else into the database the service is linke
     extension's tables not counted. The job fails with exit code 64 and says how many it found.
     With `--into-existing`, a name the dump also makes fails the copy, and nothing is changed.
   - A source that is a roll database of another project, unless the caller may read it (`read` on
-    that database; the operator always may). One of the same project is fine, and is reached as
-    a link reaches it. The source can't be the database it would copy into.
+    that database; the operator always may). A person's token acts within their session, so both
+    are asked: the token's rules and the session's it acts within. One of the same project is
+    fine, and is reached as a link reaches it. Which roll database a URL means is read as roll
+    Postgres' proxy reads it (the last endpoint `options` names, `--endpoint=` and `-c
+    endpoint=` too, before the host's), so the check and the connection never differ. The
+    source can't be the database it would copy into.
   - A source at a private address (a 400 with none of the URL in it), as for any URL a tenant
     chose: an address written out is checked as written, a name is
     resolved by rolld, and the tools then dial the address rolld checked (`PGHOSTADDR`), so the
@@ -3026,14 +3086,15 @@ copies a Postgres database somewhere else into the database the service is linke
   `COPY` answered), then the totals from rolld: `copied 12 tables, 913004 rows in 41.7 s`. The
   CLI exits as the copy did: 0, 64 for a target that isn't empty, 65 and 66 when the target or
   the source couldn't be reached, 67 when the target refused a statement, 68 when reading the
-  source stopped.
+  source stopped, 69 for an extension of the source's that can't be made in the target, 70 for
+  tools without `--restrict-key`.
 - **Permissions.** `deploy` on production, `write` on another environment, as a deploy there is;
   reading the job's log is `reveal`, as any job's. Starting one is `audit.data.copy_started`
   (the variable's or the reference's name, never a URL). There is no MCP tool: which source to
   copy into which database, and when, is a person's call.
 - **What it doesn't do.** `pg_dump` reads servers as old as 9.2, but not one newer than the
-  tools' image. An extension the dump creates must be one roll Postgres has, or the copy fails
-  naming it. Subscriptions aren't copied (they would start replicating from the old database's
+  tools' image. An extension the source uses must be one roll Postgres has, or the copy is
+  refused naming it (above). Subscriptions aren't copied (they would start replicating from the old database's
   publisher). A transaction pooler in front of the source (PgBouncer in transaction mode) breaks
   `pg_dump`: use the database's direct URL. Redis and volume copies come later.
 
