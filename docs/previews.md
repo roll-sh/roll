@@ -506,9 +506,11 @@ previews there are:
     rules a node on an older version stored.
 
   Each still asks the cluster whether this node holds the preview before it acts on it.
-  With 40 projects and 400 settled previews an idle timer pass makes 5 store calls and reads
-  no preview (it was 45 calls and all 400 rows); with ten services running on the node it's
-  the same, and a project whose rules list egress hosts adds its own previews' rows.
+  With 40 projects and 400 settled previews an idle timer pass makes 6 store calls on the
+  discovering node and 4 on any other, and reads no preview (it was 45 and 44 calls, and all 400
+  rows, on every node every 15 s). Ten services running on the node change nothing once each
+  preview's project has been read; a project whose rules list egress hosts adds its own
+  previews' rows and one read of its rules.
 
 In a cluster, discovering previews is one node's job (`singleton("previews")`). roll code's
 events are heard on their repo's owner, and a preview is converged on its lease's holder: either

@@ -129,42 +129,45 @@ async fn a_preview_goes_when_its_ttl_ends_not_at_the_next_sweep() {
     // The sweep is far off: only a project something named, or one that's due, is discovered.
     let e = env_with_config(json!({ "enabled": true, "ttl_hours": 8 }), |c| c.discover_every = std::time::Duration::from_secs(3600));
     e.code.open(change("chg_ttl", 1));
+    e.code.open(change("chg_warn", 2));
     e.engine.pass().await.unwrap();
-    // What its converge left wanted is discovered here; nothing is wanted after.
+    // What their converges left wanted is discovered here; nothing is wanted after.
     e.engine.tick().await.unwrap();
-    let p = e.engine.store.row_by_change("chg_ttl").unwrap().unwrap();
-    assert_eq!(p.state, State::Ready);
-    // Due when its warning starts: a quarter of its 8 hours before it goes (from when it was
-    // made; a use since leaves it due that little earlier).
-    let due = p.discover_at.expect("a due time");
-    assert!((0..60_000).contains(&(p.last_active_at + 8 * HOUR - 2 * HOUR - due)), "due at its warning's start: {due} for {}", p.last_active_at);
-    // Time passing, as its row keeps it: when it was last used, and when it's due.
-    let later = |by: i64| {
-        e.engine.store.update(&p.id, |row| {
+    let (ended, warned) = (e.engine.store.row_by_change("chg_ttl").unwrap().unwrap(), e.engine.store.row_by_change("chg_warn").unwrap().unwrap());
+    assert_eq!((ended.state, warned.state), (State::Ready, State::Ready));
+    // Each is due when its warning starts: a quarter of its 8 hours before it goes (from when it
+    // was made; a use since leaves it due that little earlier).
+    for p in [&ended, &warned] {
+        let due = p.discover_at.expect("a due time");
+        assert!((0..60_000).contains(&(p.last_active_at + 8 * HOUR - 2 * HOUR - due)), "due at its warning's start: {due} for {}", p.last_active_at);
+    }
+    // Time passing for one preview, as its row keeps it: when it was last used, and when it's due.
+    let later = |id: &str, by: i64| {
+        e.engine.store.update(id, |row| {
             row.last_active_at -= by;
             row.discover_at = row.discover_at.map(|at| at - by);
         })
         .unwrap()
     };
-    let said = || e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).collect::<Vec<_>>();
 
-    // Seven hours on, with no event and nothing asked: the pass says when it goes, and it's due
-    // next at its end.
-    later(7 * HOUR);
-    e.engine.tick().await.unwrap();
-    let warned = e.engine.store.row(&p.id).unwrap();
-    assert!(said().iter().any(|m| m.starts_with("it goes in ")), "warned on the pass its warning started: {:?}", said());
-    assert_eq!(warned.desired, Desired::Active);
-    let due = warned.discover_at.expect("a due time");
-    assert!((0..60_000).contains(&(warned.last_active_at + 8 * HOUR - due)), "due next when it goes: {due} for {}", warned.last_active_at);
-    // That warning's converge asks for its project once more; then nothing is wanted again.
-    e.engine.tick().await.unwrap();
-
-    // Past its end: it goes on that pass.
-    later(HOUR + 1);
+    // One past its end, with no event and nothing asked: it goes on that pass. The other stays.
+    later(&ended.id, 8 * HOUR + 1);
     e.engine.tick().await.unwrap();
     assert!(e.engine.store.row_by_change("chg_ttl").unwrap().is_none_or(|r| r.desired == Desired::Deleted), "a preview whose TTL ended goes on the pass at its due time, without the sweep");
-    assert!(e.engine.store.discover_due(i64::MAX).unwrap().is_empty(), "one that's going is due no more");
+    assert_eq!(e.engine.store.row(&warned.id).unwrap().desired, Desired::Active);
+    // Its deletion's converge asks for the project once more; then nothing is wanted again.
+    e.engine.tick().await.unwrap();
+
+    // The other seven hours on: the pass at that time says when it goes, and it's due next at
+    // its end.
+    later(&warned.id, 7 * HOUR);
+    e.engine.tick().await.unwrap();
+    let said: Vec<String> = e.engine.store.activity(&warned.id).unwrap().into_iter().map(|a| a.message).collect();
+    assert!(said.iter().any(|m| m.starts_with("it goes in ")), "warned on the pass its warning started: {said:?}");
+    let now = e.engine.store.row(&warned.id).unwrap();
+    let due = now.discover_at.expect("a due time");
+    assert!(now.desired == Desired::Active && (0..60_000).contains(&(now.last_active_at + 8 * HOUR - due)), "due next when it goes: {due} for {}", now.last_active_at);
+    assert_eq!(e.engine.store.discover_due(i64::MAX).unwrap(), vec![e.project.clone()], "only what still stands is due");
 }
 
 /// A follower of the event feed (the dashboard, roll MCP's feeds) waiting for what comes next
