@@ -1214,6 +1214,59 @@ impl Lookup {
         self.stored.as_ref().and_then(|(c, _)| c.passes_with(data, l)).map(|pass| !pass)
     }
 
+    /// `unmatched` for `take_found_ahead` (storage format 5): a row of bytes (a memtable's, an
+    /// L0 file's). (A copy: `unmatched` keeps its one caller and stays inlined in `take_ahead`.)
+    /// Whether the probe `p` after this stage has no candidate for stored row `bytes` joined
+    /// to outer row `l`, or the stored comparisons turn the row away (None: not decided here;
+    /// the row is taken as `add` takes it): the probe's key made of the outer row's values
+    /// and the stored row's, read in place, as `Probe::matches` makes it of the joined row.
+    fn unmatched_bytes(&self, a: &mut Ahead, p: &Probe, l: &[Value], bytes: &[u8]) -> Option<bool> {
+        use super::pipe::{nulls, put};
+        use crate::storage::{cols::skip, row::decode_value, sst::get_varint};
+        if crate::storage::toast::has_external(bytes) {
+            return None;
+        }
+        let data = super::scan::row_data(bytes).ok()?;
+        if !a.first
+            && let Some((c, _)) = &self.stored
+            && !c.passes_with(data, l)?
+        {
+            return Some(true);
+        }
+        let mut pos = 0;
+        // (A key column added since the row was stored: its value isn't in it.)
+        if (get_varint(data, &mut pos).ok()? as usize) < a.upto {
+            return None;
+        }
+        truncate_row(&mut a.key, 0);
+        nulls(&mut a.key, a.outer.len() + a.inner.len());
+        for &(c, at, nm) in a.outer.iter() {
+            put(&mut a.key, at, norm(l.get(c)?.clone(), nm));
+        }
+        let mut col = 0;
+        for &(c, at, nm) in a.inner.iter() {
+            while col < c {
+                skip(data, &mut pos).ok()?;
+                col += 1;
+            }
+            put(&mut a.key, at, norm(decode_value(data, &mut pos).ok()?, nm));
+            col += 1;
+        }
+        let none = p.built.lookup(&a.key).1 == 0;
+        a.tried += 1;
+        a.won += none as u32;
+        a.turned += none as u64;
+        if a.tried == AHEAD_WINDOW {
+            a.off = a.won * 4 < a.tried;
+            (a.tried, a.won) = (0, 0);
+        }
+        if none || !a.first {
+            return Some(none);
+        }
+        // (A row with a candidate, its comparisons not run yet.)
+        self.stored.as_ref().and_then(|(c, _)| c.passes_with(data, l)).map(|pass| !pass)
+    }
+
     /// `take` before a hash join's probe (`ahead`): a fetched row the probe has no candidate
     /// for is counted and not made (the probe would drop the joined row); the others are
     /// made as `add` makes a row the stored comparisons passed.
@@ -1470,7 +1523,7 @@ impl Lookup {
             };
             let decided = match v {
                 Found::Col(blk, row) => self.unmatched_col(a, p, l, blk, *row, buf),
-                Found::Bytes(b) => self.unmatched(a, p, l, b),
+                Found::Bytes(b) => self.unmatched_bytes(a, p, l, b),
             };
             match decided {
                 Some(true) => read += 1,
