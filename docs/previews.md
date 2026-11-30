@@ -4142,31 +4142,29 @@ Ranked again on 2026-11-30, afternoon, from a seventeenth review done in this th
 delegated reviews stopped on the API's rate limit), against Vercel's toolbar and comments,
 Netlify's previews, Railway and Render, and the gaps the landings above left written down.
 
-1. **A preview's words never reach a terminal as escapes** (security), in review in its own pull
-   request: everything `roll preview` prints of a preview's words is printable only, and its logs
-   keep their colours only.
-2. **Another preview's page reading this one's answers as a script** (security): a `GET` without
-   `Origin` (`<script src>`) from another preview on the same preview domain still carries the
-   visitor's cookie ("Not covered", in the gate). Turned away when its `Referer` names a host
-   outside the preview, and for good once the preview domain is a public suffix, as
-   `vercel.app` and `netlify.app` are (a request to the Public Suffix List is the operator's).
-3. **A preview's end on time, not on the next sweep**: since #1472 a TTL running out, a repo taken
-   off a canvas or no longer trusted, and a mirrored branch that moved wait for the 60 s sweep. The
-   TTL as the preview's due time, and the workspace's changes as nudges.
-4. **The idle timer pass reading only what's due**: each node still reads every preview every
-   15 s for drains and refused egress; which previews a node holds kept where a pass reads it.
-5. **A unique index over a `jsonb` path's expression**: masking rewrites a plain unique column in
-   two passes, an expression index over a path in one, so a dense one can refuse the rewrite.
+Landed from it: a preview's words reaching a terminal without their escapes (#1500); another
+preview's page turned away from this one's scripts and styles (#1502: a foreign `Referer`, or none
+for a script-like destination; the Public Suffix List stays the operator's call); a preview's TTL
+as its due time and the workspace's changes as nudges, with an idle pass reading only what's due
+or runs on the node (#1516; a mirrored branch that moved with no change on it still waits for the
+sweep); and, found by roll secrets' 53rd review, masking that fires no event trigger as the
+superuser (#1521).
 
+1. **A unique index over a `jsonb` path's expression**, in review in its own pull request:
+   masking rewrites a plain unique column in two passes, an expression index over a path in one,
+   so a dense one can refuse the rewrite.
+2. **A mirrored branch that moved with no change on it** waking its preview, not the sweep: roll
+   code publishes no event for it (a `push` event from the mirror is a change to its contract).
 
 Blocked on other threads or unowned:
 
 1. **The masks' salt kept out of a server that logs every statement** (pg-control): with
    `log_statement = all` the masking statement is logged with its salt; pg-control's internal
    session for it would turn that logging off.
-2. **A private preview's services reaching each other on roll apps** (roll apps' gate,
-   `apps-control/src/public.rs`): the service key, own-origin preflights and the hand-off
-   between `pv-` hosts that #1451 gave roll's runtime (its pull request says what it needs).
+2. **A private preview's services reaching each other on roll apps**: roll apps is building its
+   `pv-` gate's half (`roll-apps/pv-gate`: the key, own-origin preflights, the hand-off and the
+   hardening of #1451 and #1502); previews' half (the key's hash and the fork flag in the deploy,
+   `ROLL_PREVIEW_KEY` in its variables) follows it onto main.
 3. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
 4. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
