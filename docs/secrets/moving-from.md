@@ -202,13 +202,17 @@ After every app reads from roll, delete the old Secrets.
 
 ## SOPS files
 
-Decrypt with your own key (age, PGP, KMS) and pipe it into the import:
+Decrypt with your own key (age, PGP, KMS) to JSON and pipe it into the import:
 
 ```sh
-sops -d --output-type dotenv secrets.enc.yaml | roll secrets import - -e production
+sops -d --output-type json secrets.enc.yaml | roll secrets import - -e production
 ```
 
-A file with nested keys has no dotenv form. Decrypt it to JSON, and pick one level of it with `jq`:
+Don't use `--output-type dotenv`: sops writes those values unquoted, with a line break as the two
+characters `\n`, so a multi-line value (a PEM key) or one holding ` #` wouldn't come in as it is.
+See "Quoting" in ["`roll secrets` and `roll run`"](../secrets.md#roll-secrets-and-roll-run).
+
+For a file with nested keys, pick one level of it with `jq`:
 
 ```sh
 sops -d --output-type json secrets.enc.yaml | jq '.production' | roll secrets import - -e production
@@ -240,7 +244,7 @@ value. Choose one way:
       runs-on: ubuntu-latest
       steps:
         - run: curl -fsSL https://roll.sh/install.sh | sh
-        - run: printf 'STRIPE_KEY=%s\nSENDGRID_KEY=%s\n' "$STRIPE_KEY" "$SENDGRID_KEY" | ~/.local/bin/roll secrets import - -p prj_… -e staging
+        - run: jq -n '{STRIPE_KEY: env.STRIPE_KEY, SENDGRID_KEY: env.SENDGRID_KEY}' | ~/.local/bin/roll secrets import - -e staging
           env:
             ROLL_API_URL: https://roll.example.com
             ROLL_TOKEN: ${{ secrets.ROLL_IMPORT_TOKEN }}
@@ -248,9 +252,10 @@ value. Choose one way:
             SENDGRID_KEY: ${{ secrets.SENDGRID_KEY }}
   ```
 
-  A token names the project by its id (`prj_…`), since it can't look a name up: `roll secrets
-  setup` prints it, and keeps it in `~/.config/roll/secrets.json`. GitLab is the same: a manual job
-  whose script pipes its variables into `roll secrets import -`.
+  The token's own project is the one it writes, so the job names none. `jq` writes the values as
+  JSON, which the import reads exactly; a `KEY=value` line wouldn't keep a value with a line
+  break, a quote at its start or ` #` in it. GitLab is the same: a manual job whose script pipes
+  its variables into `roll secrets import -`.
   The values go from the runner to roll and are never printed. Revoke the token after the job:
   `roll secrets tokens ls` lists its id, and `roll secrets tokens revoke <id>` ends it.
 
