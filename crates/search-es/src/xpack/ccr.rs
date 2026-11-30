@@ -201,10 +201,17 @@ pub fn drop_orphans(st: &mut ClusterState) {
 
 // ------------------------------------------------------------------ read-only
 
-/// A write to a follower index (index, delete, update, bulk items, by-query requests).
+/// Elasticsearch's refusal of a client's operation on a follower index.
+pub fn read_only() -> EsError {
+    EsError::new(403, "status_exception", "a following engine does not accept operations without an assigned sequence number")
+}
+
+/// A write to a follower index (index, create, update, bulk items), refused before the document
+/// is parsed. Deletes and by-query requests are refused per document at the shard's write
+/// entry (`crate::engine::ShardEngine::check_write`), where every path passes.
 pub fn refuse_write(st: &ClusterState, idx: &IndexMeta) -> EsResult<()> {
     if is_follower(st, idx) {
-        return Err(EsError::new(403, "status_exception", "a following engine does not accept operations without an assigned sequence number"));
+        return Err(read_only());
     }
     Ok(())
 }

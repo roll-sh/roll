@@ -117,6 +117,7 @@ impl Engine {
                 last_search: AtomicI64::new(epoch_ms()),
                 request_cache: crate::engine::request_cache::ShardCache::new(cluster.request_cache.clone()),
                 log: self.storage.log(&idx.uuid, i),
+                follower: std::sync::atomic::AtomicBool::new(crate::xpack::ccr::is_follower(st, idx)),
             }));
         }
         crate::engine::apply_shard_settings(idx, &shards);
@@ -152,6 +153,7 @@ impl Engine {
                 last_search: AtomicI64::new(epoch_ms()),
                 request_cache: crate::engine::request_cache::ShardCache::new(cluster.request_cache.clone()),
                 log: self.storage.log(&idx.uuid, i),
+                follower: std::sync::atomic::AtomicBool::new(crate::xpack::ccr::is_follower(st, idx)),
             }));
         }
         crate::engine::apply_shard_settings(idx, &shards);

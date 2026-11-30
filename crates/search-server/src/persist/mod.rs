@@ -1272,6 +1272,12 @@ impl ClusterData {
             // A request still running on an unloaded instance: nothing it writes is kept.
             return Err(EsError::new(503, "cluster_block_exception", format!("cluster [{}] was unloaded before the write was made durable", self.cluster)));
         }
+        if Self::is_following(st) || st.follow_stopping.load(Ordering::SeqCst) {
+            // A follower shard has no log of its own: an operation kept for a later append
+            // would fail every later write of the cluster at its attach. Whatever applied this
+            // one fails alone ([`OpLog::check`] refuses it before it is applied).
+            return Err(search_es::xpack::ccr::read_only());
+        }
         let seq_no = op.seq_no();
         let framed = record::header(op);
         let whole: Vec<u8>;
@@ -1778,6 +1784,11 @@ impl ShardLog for OpLog {
         let d = self.data()?;
         if d.closed.load(Ordering::SeqCst) {
             return Err(EsError::new(503, "cluster_block_exception", format!("cluster [{}] was unloaded from this node", d.cluster)));
+        }
+        // A shard that follows (or hasn't finished stopping) takes its leader's operations only,
+        // whatever the caller checked: the storage's own word, beside the follow record's.
+        if ClusterData::is_following(&self.st) || self.st.follow_stopping.load(Ordering::SeqCst) {
+            return Err(search_es::xpack::ccr::read_only());
         }
         d.store.wal().check_room().map_err(|e| PersistError::from_anyhow(e).to_es(&d.cluster))
     }

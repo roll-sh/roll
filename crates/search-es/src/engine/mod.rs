@@ -321,6 +321,9 @@ pub struct ShardEngine {
     pub request_cache: request_cache::ShardCache,
     /// Where applied operations are logged (search-server's WAL; `None` in memory).
     pub log: Option<Arc<dyn ShardLog>>,
+    /// Its index is a follower index (`crate::xpack::ccr`): read-only to clients. Kept current
+    /// by [`Engine::index`], which every request takes its engine from with the state it runs on.
+    follower: std::sync::atomic::AtomicBool,
 }
 
 /// Off-heap sizes of one vector field (`DenseVectorStats` per field), by Lucene file
@@ -490,6 +493,20 @@ impl ShardEngine {
         sub(&c.translog_ops, mark.0);
         sub(&c.translog_bytes, mark.1);
         c.translog_modified_ms.store(self.now(), Ordering::Relaxed);
+    }
+
+    /// The shard's write entry: every client operation (an index, a delete, a copy that keeps
+    /// its seq_no) asks here before it is applied, whatever API it came through. A follower
+    /// index takes only its leader's operations, which don't pass here ([`Engine::replay`]);
+    /// then the operation log says whether there is room ([`ShardLog::check`]).
+    pub fn check_write(&self) -> EsResult<()> {
+        if self.follower.load(Ordering::Relaxed) {
+            return Err(crate::xpack::ccr::read_only());
+        }
+        if let Some(log) = &self.log {
+            log.check()?;
+        }
+        Ok(())
     }
 
     /// Called after every write.
@@ -1057,6 +1074,7 @@ impl Engine {
                             last_search: AtomicI64::new(epoch_ms()),
                             request_cache: request_cache::ShardCache::new(cluster.request_cache.clone()),
                             log: self.storage.log(&idx.uuid, i),
+                            follower: std::sync::atomic::AtomicBool::new(crate::xpack::ccr::is_follower(st, idx)),
                         }));
                     }
                     apply_shard_settings(idx, &shards);
@@ -1066,6 +1084,14 @@ impl Engine {
                 }
             }
         };
+        // Whether the index is a follower as the request's state has it (a pause keeps it one;
+        // only unfollow ends it).
+        let follower = crate::xpack::ccr::is_follower(st, idx);
+        if ie.shards.first().is_some_and(|s| s.follower.load(Ordering::Relaxed) != follower) {
+            for s in &ie.shards {
+                s.follower.store(follower, Ordering::Relaxed);
+            }
+        }
         self.sync_table(cluster, st, idx, &ie)?;
         Ok(ie)
     }
