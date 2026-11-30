@@ -4,6 +4,7 @@
  */
 
 import { withSession } from "./code-token";
+import type { NoteRecording } from "./preview-recording";
 import { followScreen, type ScreenHandlers } from "./sse";
 import { apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
 
@@ -186,6 +187,10 @@ export interface Preview {
   /** How its head came up: when converging it started, and when each step first finished
    * (`data`, `setup`, `deploy`, `checks`, `ready`, in order). */
   timeline?: { head: string; started_at: number; steps: { step: string; at: number }[] } | null;
+  /** Its open notes, counted: how many nobody has resolved, and how many of those nobody but
+   * their author has said anything under. Only on a list's rows (`GET /v1/previews`), and only on
+   * one with any. */
+  notes?: { open: number; unanswered: number };
   intercepted?: {
     keys: { key: string; hosts: string[] }[];
     swapped: number;
@@ -241,6 +246,33 @@ export interface PreviewJob {
   run: string;
   timeout_s?: number;
   memory_mb?: number;
+}
+
+/** An open note among a project's (`GET /v1/previews/projects/{project}/notes`): the note, and
+ * the preview and change it's on. `outside`: its words are someone's outside the team (a share
+ * link's guest, a reader who can't push, or any note on a fork's preview, whose page's code chose
+ * its path and selector): shown as plain text, said to be so, never a link or markup. */
+export interface ProjectNote {
+  id: string;
+  path: string;
+  selector: string;
+  note: string;
+  by: string;
+  /** When it was left, in milliseconds (a reply's too). */
+  at: number;
+  replies: { id: string; note: string; by: string; at: number; outside?: boolean }[];
+  crop: boolean;
+  outside?: boolean;
+  work?: { number: number; url: string };
+  /** Nobody but its author has said anything under it. */
+  unanswered: boolean;
+  preview: string;
+  /** Its preview's title. */
+  title: string;
+  change: string;
+  repo: string;
+  number: number | null;
+  github_pr: number | null;
 }
 
 /** A link that opens a preview until it ends, for someone outside the team. */
@@ -542,7 +574,14 @@ export interface PreviewSettings {
   release_checks?: "off" | "check" | "required";
   /** Run once when the preview is deleted, before its services and branches go (cleanup outside roll). */
   teardown?: PreviewJob | null;
-  /** NoSQL column masks: `"nosql:<ref>"` → `{"keyspace.table.column": "mask_default()"}`. */
+  /**
+   * Masks by resource. Postgres: `"postgres:<ref>"` → `{"schema.table.column": rule}`, the rule `null`, `redact`, `hash`,
+   * `email`, `fixed:<value>`, `name`, `first_name`, `last_name`, `phone`, `address`, `street`, `city`, `postcode` or `format`
+   * (`keep` leaves a column that would be masked by default), and
+   * `"schema.table.column.profile.email"` → a rule for that path inside a `json` or `jsonb` column (keys only; every element
+   * of an array on the way is masked). NoSQL: `"nosql:<ref>"` → `{"keyspace.table.column": "mask_default()"}`. Search:
+   * `"search:<ref>"` → `{"index.field": "redact" | "remove" | "email"}`.
+   */
   masking: Record<string, Record<string, string>>;
 }
 
@@ -568,6 +607,8 @@ export interface PreviewUsage {
 export interface PreviewBypass {
   enabled: boolean;
   created_at: number | null;
+  /** Who made it, by their handle (`operator`: the operator, and one made before makers were kept). It opens previews only while they still may. */
+  made_by?: string | null;
   header: string;
   /** Only in the answer that made it. */
   secret?: string;
@@ -580,6 +621,8 @@ export interface PreviewHook {
   branches: string[];
   created_at: number;
   fired_at: number | null;
+  /** Who made it, by their handle (`operator`: the operator, and one made before makers were kept). It works only while they may still open the project's previews. */
+  made_by?: string;
 }
 
 export type PreviewSource = { branch: string; change?: never } | { change: string; branch?: never };
@@ -628,6 +671,43 @@ export async function noteCropUrl(id: string, note: string): Promise<{ url: stri
   return { url: URL.createObjectURL(await res.blob()), as: res.headers.get("x-roll-crop-as"), own: res.headers.get("x-roll-crop-own") === "true" };
 }
 
+/** A note's session replay (`GET …/notes/{note}/recording`), or `null` when it has none (a
+ * resolved note keeps none). What a page's recorder kept: untrusted, for the sandboxed player
+ * only (`lib/preview-recording.ts`). */
+export async function noteRecording(id: string, note: string): Promise<NoteRecording | null> {
+  const res = await fetch(`${ROLL_API}${one(id)}/notes/${encodeURIComponent(note)}/recording`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  onApiStatus(res.status);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
+  return (await res.json()) as NoteRecording;
+}
+
+/** A note waiting on roll for its window (`GET …/drafts/{draft}`), as its reviewer's page sent
+ * it. The page's own words (a fork's preview's marked `outside`): text to show, never to follow. */
+export interface NoteDraft {
+  draft: string;
+  outside?: boolean;
+  path: string;
+  selector: string;
+  box: string;
+  viewport: string;
+  note: string;
+  errors: string[];
+  steps: string[];
+  requests: string[];
+  ua: string;
+}
+
+/** The draft a preview page's button kept for roll's window (`fb_draft`, its token), or `null`
+ * when none waits: its note was posted already, or its half hour ended. */
+export async function noteDraft(id: string, draft: string): Promise<NoteDraft | null> {
+  const res = await fetch(`${ROLL_API}${one(id)}/drafts/${encodeURIComponent(draft)}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  onApiStatus(res.status);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
+  return (await res.json()) as NoteDraft;
+}
+
 export async function screenshotUrl(id: string, previous = false, phone = false, base = false, page?: string, diff?: "base" | "previous"): Promise<string> {
   const q = [previous ? "previous=1" : "", phone ? "view=phone" : "", base ? "base=1" : "", page ? `page=${encodeURIComponent(page)}` : "", diff ? `diff=${diff}` : ""].filter(Boolean).join("&");
   const res = await fetch(`${ROLL_API}${one(id)}/screenshot${q ? `?${q}` : ""}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
@@ -640,7 +720,12 @@ export const previewsApi = {
   browse: (id: string, resource: string, table?: string) =>
     call<Browse>("GET", `${one(id)}/data/${encodeURIComponent(resource)}${table ? `?table=${encodeURIComponent(table)}` : ""}`),
   /** Newest first. */
-  list: (filter: { project?: string; state?: PreviewState } = {}) => call<Preview[]>("GET", `/v1/previews${query(filter)}`),
+  list: (filter: { project?: string; state?: PreviewState; /** Only those with open notes, or with notes nobody answered. */ notes?: "open" | "unanswered" } = {}) =>
+    call<Preview[]>("GET", `/v1/previews${query(filter)}`),
+  /** A project's open notes across its previews (those the caller reads), newest first, a page
+   * at a time: `next` is the `after` of the page that follows (`null`: the last). */
+  projectNotes: (id: string, page: { state?: "open" | "unanswered"; after?: string; limit?: number } = {}) =>
+    call<{ notes: ProjectNote[]; next: string | null }>("GET", `${project(id)}/notes${query(page)}`),
   get: (id: string) => call<Preview>("GET", one(id)),
   /** A preview of a branch (no change) or of a change; the existing one if there is one. Made in the
    * project `X-Roll-Project` names, which roll-access decides a member's create by. */
@@ -682,8 +767,15 @@ export const previewsApi = {
   replay: (id: string) => call<NonNullable<Preview["replay"]>>("POST", `${one(id)}/replay`, {}),
   /** The open notes on its pages (the page's own list), each with the work item made of it and
    * its reviewer's own requests through roll before it (`requests`: at most 50, newest first,
-   * the last two minutes before its form opened; a guest's and a fork's preview's marked `outside`). */
-  notes: (id: string) => call<{ notes: { id: string; path: string; note: string; by: string; work?: { number: number; url: string }; requests?: RequestLine[] }[] }>("GET", `${one(id)}/notes`),
+   * the last two minutes before its form opened; a guest's and a fork's preview's marked `outside`),
+   * and whether it keeps a session replay (`recording`: `noteRecording` reads it). */
+  notes: (id: string) => call<{ notes: { id: string; path: string; note: string; by: string; work?: { number: number; url: string }; requests?: RequestLine[]; recording?: boolean }[] }>("GET", `${one(id)}/notes`),
+  /** The draft this note was posted from (`fb_draft`, the token the page's button got for it):
+   * its author's only, once. The page that kept the reviewer's text then lets go of it. */
+  claimDraft: (id: string, note: string, draft: string) => call<{ note: string; draft: true }>("POST", `${one(id)}/notes/${encodeURIComponent(note)}/draft`, { draft }),
+  /** Its reviewer's session replay (`fb_recording`, a token the page's button got when the note
+   * was sent), kept as the note's: its author's only, once. */
+  attachRecording: (id: string, note: string, recording: string) => call<{ note: string; recording: true }>("POST", `${one(id)}/notes/${encodeURIComponent(note)}/recording`, { recording }),
   /** Its reviewer's own requests through roll (`fb_through`, a token the page's button got),
    * kept as the note's: its author's only, once. How many lines. */
   attachRequests: (id: string, note: string, through: string) => call<{ note: string; requests: number }>("POST", `${one(id)}/notes/${encodeURIComponent(note)}/requests`, { through }),

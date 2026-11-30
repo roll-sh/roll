@@ -2,6 +2,7 @@ import { HorizonMark } from "@roll/brand";
 import { Check, Copy, X } from "lucide-react";
 import type { ReactNode } from "react";
 import { useCopy } from "./hooks";
+import { Connecting } from "../ui";
 
 export const btn =
   "inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 text-[12px] text-muted transition hover:border-line-2 hover:text-fg disabled:pointer-events-none disabled:opacity-40";
@@ -58,7 +59,7 @@ export function StatGrid({ stats, cols = 4 }: { stats: StatItem[]; cols?: 3 | 4 
     <div className={`grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-line bg-line ${lg}`}>
       {stats.map((s) => (
         <div key={s.label} className="min-w-0 bg-panel p-5">
-          <p className="truncate text-[12px] text-subtle">{s.label}</p>
+          <p title={s.label} className="truncate text-[12px] text-subtle">{s.label}</p>
           <p className="mt-2 truncate font-mono text-2xl font-semibold tracking-[-0.04em] tabular-nums">{s.value}</p>
           {s.hint !== undefined && <p className="mt-1 truncate text-[12px] text-muted">{s.hint}</p>}
         </div>
@@ -119,7 +120,7 @@ export function CopyButton({ text, label = "Copy" }: { text: string; label?: str
 export function CopyField({ value, className = "" }: { value: string; className?: string }) {
   return (
     <div className={`flex min-w-0 items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-1.5 ${className}`}>
-      <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{value}</code>
+      <code title={value} className="min-w-0 flex-1 truncate font-mono text-[12px]">{value}</code>
       <CopyButton text={value} />
     </div>
   );
@@ -132,6 +133,15 @@ export function Busy({ size = 14 }: { size?: number }) {
 
 export function Pending({ children }: { children: ReactNode }) {
   return <span className="shimmer">{children}</span>;
+}
+
+/** An `Empty` panel's place while its first answer is on the way: the shared skeleton's rows. */
+export function EmptyLoading({ label }: { label: string }) {
+  return (
+    <div className="px-5 py-4">
+      <Connecting shape="lines" rows={3} label={label} />
+    </div>
+  );
 }
 
 export function Empty({ children }: { children: ReactNode }) {

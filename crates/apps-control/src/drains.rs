@@ -19,6 +19,13 @@
 //! preview's `pv-` environment as its roll apps services' would; its jobs' output (`release`,
 //! `seed`, `teardown`) is the `build` source, the job's name its `service_name`. Such a line
 //! has no service id, instance or deployment, so a drain narrowed to services never gets one.
+//!
+//! A search drain's metrics: each environment's finished minutes (the meters', as they're
+//! written) and each instance's, as gauges, and the app's own data points when the drain takes
+//! the `metrics` source, go to the cluster's OTLP intake (`/_otlp/v1/metrics`) as OTLP/HTTP JSON
+//! with the drain's key, routed by the scope's `data_stream.*` attributes into the drain's own
+//! `metrics-roll.apps.otel-<namespace>`. The intake writes the documents: nothing here knows
+//! their shape.
 
 use crate::model::{DRAIN_FORMATS, DRAIN_SOURCES, LogDrain};
 use crate::store::{DrainSettings, OpenedDrain};
@@ -47,6 +54,49 @@ const OWN: &str = "x-roll-own";
 const REFRESH: Duration = Duration::from_secs(30);
 /// Previews' batches waiting for the drainer; past it, a batch is dropped (counted).
 pub(crate) const PREVIEW_BATCHES: usize = 256;
+/// Environments' finished minutes waiting for the drainer; past it, they're dropped (counted).
+pub(crate) const MINUTE_BATCHES: usize = 1024;
+/// A search drain's streams: `logs-roll.apps-<namespace>` and `metrics-roll.apps.otel-<namespace>`
+/// (what the OTLP intake makes of the dataset `roll.apps` in that namespace).
+const LOGS_STREAM: &str = "logs-roll.apps-";
+const METRICS_STREAM: &str = "metrics-roll.apps.otel-";
+const METRICS_DATASET: &str = "roll.apps";
+/// How long a metrics data stream made for a drain that had none keeps its points (a new drain's
+/// follows its `retention_days`).
+const DEFAULT_RETENTION_DAYS: u32 = 30;
+
+/// The drainer's services: each one's project and name (None: no such service), and when read.
+type Services = HashMap<String, (Instant, Option<(String, String)>)>;
+
+/// An environment's finished minutes, and what each instance used in them, on their way to the
+/// search drains that take metrics.
+pub(crate) struct MinuteBatch {
+    pub service: String,
+    pub environment: String,
+    pub rows: Vec<crate::store::MinuteRow>,
+    pub instances: Vec<InstanceMinute>,
+}
+
+/// An instance's minute: the cores it used on average and its peak memory.
+pub(crate) struct InstanceMinute {
+    pub minute: i64,
+    pub name: String,
+    pub deployment: String,
+    pub cores: f64,
+    pub memory: u64,
+}
+
+impl MinuteBatch {
+    /// Its lines for a drain's queue: one per minute and one per instance's minute, each with
+    /// its points (`points`, where an app's own data point is a line's `text`).
+    fn lines(&self, service_name: &str) -> Vec<Value> {
+        let point = |minute: i64, name: &str, value: f64| crate::otlp::Point { name: name.into(), kind: "gauge".into(), unit: String::new(), time: minute as u64 * 60_000_000_000, value, count: None, counter: false, attrs: Vec::new() };
+        let line = |minute: i64, instance: Option<&InstanceMinute>, points: Vec<crate::otlp::Point>| json!({ "t": minute * 60_000, "source": "metrics", "service": self.service, "service_name": service_name, "environment": self.environment, "instance": instance.map(|i| &i.name), "deployment": instance.map(|i| &i.deployment), "points": points });
+        let rows = self.rows.iter().map(|r| line(r.minute, None, crate::metrics::gauges(r).into_iter().map(|(n, v)| point(r.minute, n, v)).collect()));
+        let instances = self.instances.iter().map(|i| line(i.minute, Some(i), vec![point(i.minute, "roll_apps_instance_cpu_cores", i.cores), point(i.minute, "roll_apps_instance_memory_bytes", i.memory as f64)]));
+        rows.chain(instances).collect()
+    }
+}
 
 /// A line a preview's service on roll's runtime wrote: when (ms), on stderr or not, what (masked).
 #[derive(Clone, Debug)]
@@ -75,12 +125,15 @@ impl Apps {
     /// this once.
     pub async fn add_drain(self: &Arc<Self>, project: &str, body: Value) -> Result<Value> {
         let o = body.as_object().cloned().unwrap_or_default();
-        crate::only_fields(&o, &["url", "sources", "environments", "services", "previews", "headers", "format", "bucket", "prefix", "search", "namespace", "retention_days"])?;
+        crate::only_fields(&o, &["url", "sources", "environments", "services", "previews", "headers", "format", "bucket", "prefix", "search", "namespace", "retention_days", "metrics"])?;
         // A roll search cluster of the project's: its own data stream, appended to with a key
         // minted for the drain.
         if let Some(cluster) = o.get("search").filter(|v| !v.is_null()) {
             let cluster = cluster.as_str().filter(|c| !c.is_empty() && o.get("url").is_none() && o.get("headers").is_none() && o.get("format").is_none() && o.get("bucket").is_none()).ok_or_else(|| Error::BadRequest("search is a roll search cluster of the project's, without url, headers, format or bucket (its key is minted for the drain)".into()))?.to_string();
             return self.add_search_drain(project, &cluster, &o).await;
+        }
+        if o.get("metrics").is_some_and(|v| !v.is_null()) {
+            return Err(Error::BadRequest("metrics is a search drain's (its minutes into the cluster's metrics data stream); any other drain takes the metrics source".into()));
         }
         // A roll storage bucket of the project's: an `s3` drain with a key minted for it.
         let bucket = match o.get("bucket") {
@@ -110,7 +163,7 @@ impl Apps {
             let secret = format!("whsec_{}", crate::model::random(32));
             let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
             let (p, s2, u2, b2, k2) = (project.to_string(), secret.clone(), url.clone(), b.clone(), kept.clone());
-            let made = self.db(move |s| s.add_drain_linked(&p, &host, &u2, &s2, "s3", &settings, Some(("bucket", &b2, &k2)))).await;
+            let made = self.db(move |s| s.add_drain_linked(&p, &host, &u2, &s2, "s3", &settings, Some(("bucket", &b2, &k2)), None)).await;
             let d = match made {
                 Ok(d) => d,
                 Err(e) => {
@@ -202,7 +255,7 @@ impl Apps {
                 Some(_) => Err(Error::BadRequest(format!("{field} is a list of at most {max} names"))),
             }
         };
-        let sources = match list("sources", 3)? {
+        let sources = match list("sources", DRAIN_SOURCES.len())? {
             Some(v) if v.is_empty() || v.iter().any(|s| !DRAIN_SOURCES.contains(&s.as_str())) => return Err(Error::BadRequest(format!("sources are some of {}", DRAIN_SOURCES.join(", ")))),
             Some(v) => v,
             None => current.map_or_else(|| vec!["runtime".to_string()], |c| c.drain.sources.clone()),
@@ -252,12 +305,21 @@ impl Apps {
     /// stay; `headers` replaces them all). Its URL and secret stay: a new URL is a new drain.
     pub async fn update_drain(self: &Arc<Self>, project: &str, id: &str, body: Value) -> Result<LogDrain> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["sources", "environments", "services", "previews", "headers"].contains(&k.as_str())) {
+        if let Some(k) = o.keys().find(|k| !["sources", "environments", "services", "previews", "headers", "metrics"].contains(&k.as_str())) {
             return Err(Error::BadRequest(format!("{k} can't be changed (a new URL or format is a new drain)")));
         }
         let p = project.to_string();
         let current = self.db(move |s| s.drain_secrets(&p)).await?.into_iter().find(|d| d.drain.id == id).ok_or_else(|| Error::NotFound(format!("no log drain {id}")))?;
         let settings = self.drain_settings(project, &o, Some(&current)).await?;
+        let metrics = match o.get("metrics") {
+            None => None,
+            Some(Value::Bool(b)) if current.drain.format == "search" => Some(*b),
+            Some(Value::Bool(_)) => return Err(Error::BadRequest("metrics is a search drain's; any other drain takes the metrics source".into())),
+            Some(_) => return Err(Error::BadRequest("metrics is true or false".into())),
+        };
+        if current.drain.format == "search" && o.contains_key("headers") {
+            return Err(Error::BadRequest("headers: a search drain's key is roll's".into()));
+        }
         if current.drain.format == "s3" {
             if current.headers.iter().any(|(k, _)| k == OWN) && o.contains_key("headers") {
                 return Err(Error::BadRequest("headers: a bucket drain's key is roll's".into()));
@@ -267,10 +329,76 @@ impl Apps {
         if current.drain.format == "syslog" && !settings.headers.is_empty() {
             return Err(Error::BadRequest("headers: a syslog drain is sent none".into()));
         }
+        // Its metrics first: a stream or a key that can't be made changes nothing.
+        match metrics {
+            Some(true) if current.drain.metrics_stream.is_none() => self.give_metrics_stream(project, &current).await?,
+            Some(on) if current.drain.metrics_stream.is_some() => {
+                let (p, i) = (project.to_string(), id.to_string());
+                self.db(move |s| s.set_drain_metrics(&p, &i, on)).await?;
+            }
+            _ => {}
+        }
         let (p, i, headers) = (project.to_string(), id.to_string(), o.contains_key("headers"));
         let d = self.db(move |s| s.update_drain(&p, &i, &settings, headers)).await?;
         self.drains_changed(project).await;
         Ok(d)
+    }
+
+    /// A search drain made without a metrics data stream (before metrics, or with `metrics:
+    /// false`) gets one: the stream (30 days), and a key for both its streams in place of its
+    /// own. The old key is revoked `drain_key_grace` after the new one is kept (at once when the
+    /// node stops): until then other nodes, and batches on their way, still send with it.
+    async fn give_metrics_stream(self: &Arc<Self>, project: &str, current: &OpenedDrain) -> Result<()> {
+        let id = current.drain.id.clone();
+        let gone = || Error::Conflict("the drain's cluster isn't known any more: make the drain again".into());
+        let (_, logs) = search_target(&current.url).ok_or_else(gone)?;
+        let namespace = logs.strip_prefix(LOGS_STREAM).ok_or_else(gone)?;
+        let stream = format!("{METRICS_STREAM}{namespace}");
+        let i = id.clone();
+        let cluster = self.db(move |s| s.drain_link(&i)).await?.filter(|(kind, _)| kind == "search").ok_or_else(gone)?.1;
+        let kind = crate::model::LinkKind::Search;
+        self.deps.resources.metric_stream(&cluster, &stream, DEFAULT_RETENTION_DAYS).await.map_err(|e| Error::Conflict(format!("the drain's data stream {stream}: {e:#}")))?;
+        let (key, kept) = self.mint_search_key(project, &cluster, &[logs, &stream]).await?;
+        let headers = vec![("authorization".to_string(), format!("ApiKey {key}")), (OWN.to_string(), "1".to_string())];
+        let (p, i, s2, k2) = (project.to_string(), id.clone(), stream.clone(), kept.clone());
+        match self.db(move |s| s.rekey_drain_for_metrics(&p, &i, &s2, &headers, &k2)).await {
+            Ok(old) => {
+                if let Some(old) = old {
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = tokio::time::sleep(this.cfg.drain_key_grace) => {}
+                            _ = this.stop.cancelled() => {}
+                        }
+                        if let Err(e) = this.deps.resources.unlink(kind, &cluster, &old).await {
+                            tracing::warn!(drain = %id, resource = %cluster, error = %e, "apps: a drain's old key couldn't be revoked");
+                        }
+                    });
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.deps.resources.unlink(kind, &cluster, &kept).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// A key that only appends to exactly `streams` on `cluster`, for a drain of `project`: the
+    /// key, and what revokes it.
+    async fn mint_search_key(self: &Arc<Self>, project: &str, cluster: &str, streams: &[&str]) -> Result<(String, String)> {
+        let kind = crate::model::LinkKind::Search;
+        let mut options = crate::integrations::LinkOptions::new();
+        options.insert("names".into(), json!(streams));
+        options.insert("permission".into(), json!("append"));
+        let m = self.deps.resources.link(kind, cluster, &format!("drain:{project}"), &options).await.map_err(|e| Error::Conflict(format!("a key for {}: {e:#}", streams.join(" and "))))?.ok_or_else(|| Error::Conflict("roll search made no key for the drain".into()))?;
+        match m.vars.iter().find(|(n, _)| n == "ELASTICSEARCH_API_KEY") {
+            Some((_, key)) => Ok((key.clone(), m.kept)),
+            None => {
+                let _ = self.deps.resources.unlink(kind, cluster, &m.kept).await;
+                Err(Error::Conflict("roll search's key for the drain had no API key".into()))
+            }
+        }
     }
 
     /// A drain made, changed or deleted here takes effect at once on this node for its project
@@ -278,18 +406,47 @@ impl Apps {
     async fn drains_changed(self: &Arc<Self>, project: &str) {
         self.drains_dirty.lock().insert(project.to_string());
         // The tap's gate before the answer: a new drain of requests gets the next one.
-        if let Ok((http, build, traces, metrics)) = self.db(|s| s.drain_sources_wanted()).await {
+        self.drains_wanted().await;
+    }
+
+    /// What the drains ask for, read again: the tap's gate (requests, builds, traces and data
+    /// points reach it only while some drain takes them) and whether finished minutes are handed
+    /// to the drainer.
+    async fn drains_wanted(self: &Arc<Self>) {
+        if let Ok(((http, build, traces, metrics), minutes)) = self.db(|s| Ok((s.drain_sources_wanted()?, s.drains_take_minutes()?))).await {
             self.logs.set_tapped(http, build, traces, metrics);
+            self.drain_minutes_wanted.store(minutes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// An environment's finished minutes to the search drains that take metrics. Never waits:
+    /// past [`MINUTE_BATCHES`] waiting they're dropped, as a drain that can't keep up loses lines.
+    pub(crate) fn drain_minutes(&self, b: MinuteBatch) {
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(b)) = self.drain_minutes.try_send(b) {
+            tracing::warn!(service = %b.service, environment = %b.environment, minutes = b.rows.len(), "apps: search drains fell behind on metrics; an environment's minutes were dropped");
         }
     }
 
     /// `POST …/drains/{did}/test`: one line sent now, as a batch is (signed, with its headers),
-    /// tried once: how it answered.
+    /// tried once: how it answered. A search drain with a metrics data stream gets one data
+    /// point too (`roll_apps_drain_test`), so the answer is both streams'.
     pub async fn test_drain(self: &Arc<Self>, project: &str, id: &str) -> Result<Value> {
         let p = project.to_string();
         let d = self.db(move |s| s.drain_secrets(&p)).await?.into_iter().find(|d| d.drain.id == id).ok_or_else(|| Error::NotFound(format!("no log drain {id}")))?;
-        let line = json!({ "t": code_sql::now_ms(), "source": "test", "text": "a test line from roll apps" });
-        Ok(match self.post_batch(&d, &[line], &format!("lgb_{}", crate::model::random(12)), Signal::Logs).await {
+        let now = code_sql::now_ms();
+        let line = json!({ "t": now, "source": "test", "text": "a test line from roll apps" });
+        let sent = match self.post_batch(&d, &[line], &format!("lgb_{}", crate::model::random(12)), Signal::Logs).await {
+            Ok(code) if code.is_none_or(|c| (200..300).contains(&c)) && d.drain.format == "search" && d.drain.metrics_stream.is_some() => {
+                let point = crate::otlp::Point { name: "roll_apps_drain_test".into(), kind: "gauge".into(), unit: String::new(), time: now.max(0) as u64 * 1_000_000, value: 1.0, count: None, counter: false, attrs: Vec::new() };
+                match self.post_points(&d, &[json!({ "t": now, "source": "metrics", "points": [point] })]).await {
+                    Ok((code, 0, _)) => Ok(Some(code)),
+                    Ok((_, _, why)) => Err(format!("its metrics data stream refused the point: {why}")),
+                    Err(e) => Err(e),
+                }
+            }
+            sent => sent,
+        };
+        Ok(match sent {
             Ok(code) => json!({ "ok": code.is_none_or(|c| (200..300).contains(&c)), "code": code, "error": Value::Null }),
             Err(e) => json!({ "ok": false, "code": Value::Null, "error": e }),
         })
@@ -314,6 +471,8 @@ impl Apps {
     /// (`create` actions only) with a key minted for the drain that may only append to that exact
     /// data stream (a leaked one never reads, overwrites or deletes), revoked with the drain. The
     /// stream, roll apps' template for it and its retention are made first, as the operator.
+    /// With `metrics` (the default): `metrics-roll.apps.otel-<namespace>` beside it, with the
+    /// same retention, and the key appends to both.
     async fn add_search_drain(self: &Arc<Self>, project: &str, cluster: &str, o: &serde_json::Map<String, Value>) -> Result<Value> {
         let namespace = match o.get("namespace") {
             None | Some(Value::Null) => format!("d{}", crate::model::random(10)),
@@ -324,7 +483,13 @@ impl Apps {
             None | Some(Value::Null) => 30,
             Some(v) => v.as_u64().filter(|d| (1..=3650).contains(d)).ok_or_else(|| Error::BadRequest("retention_days is 1–3650".into()))? as u32,
         };
-        let stream = format!("logs-roll.apps-{namespace}");
+        let metrics = match o.get("metrics") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(Error::BadRequest("metrics is true or false".into())),
+        };
+        let stream = format!("{LOGS_STREAM}{namespace}");
+        let metrics_stream = metrics.then(|| format!("{METRICS_STREAM}{namespace}"));
         let mut settings = self.drain_settings(project, o, None).await?;
         let p = self.deps.workspace.as_ref().and_then(|ws| ws.get(roll_workspace::Scope::All, project).ok());
         if !p.as_ref().is_some_and(|p| p.resources.iter().any(|r| r.kind == roll_workspace::Kind::Search && r.r#ref == cluster)) {
@@ -343,23 +508,20 @@ impl Apps {
             return Err(Error::Conflict("an OpenSearch-flavor cluster has no append-only key: a drain needs an Elasticsearch-flavor cluster".into()));
         };
         self.deps.resources.log_stream(cluster, &stream, retention).await.map_err(|e| Error::Conflict(format!("the drain's data stream {stream}: {e:#}")))?;
-        let mut options = crate::integrations::LinkOptions::new();
-        options.insert("names".into(), json!([stream]));
-        options.insert("permission".into(), json!("append"));
-        let m = self.deps.resources.link(kind, cluster, &format!("drain:{project}"), &options).await.map_err(|e| Error::Conflict(format!("a key for {stream}: {e:#}")))?.ok_or_else(|| Error::Conflict("roll search made no key for the drain".into()))?;
-        let Some(key) = m.vars.iter().find(|(n, _)| n == "ELASTICSEARCH_API_KEY").map(|(_, v)| v.clone()) else {
-            let _ = self.deps.resources.unlink(kind, cluster, &m.kept).await;
-            return Err(Error::Conflict("roll search's key for the drain had no API key".into()));
-        };
+        if let Some(ms) = &metrics_stream {
+            self.deps.resources.metric_stream(cluster, ms, retention).await.map_err(|e| Error::Conflict(format!("the drain's data stream {ms}: {e:#}")))?;
+        }
+        let streams: Vec<&str> = std::iter::once(stream.as_str()).chain(metrics_stream.as_deref()).collect();
+        let (key, kept) = self.mint_search_key(project, cluster, &streams).await?;
         settings.headers = vec![("authorization".into(), format!("ApiKey {key}")), (OWN.into(), "1".into())];
         let url = format!("{}/{stream}/_bulk", endpoint.trim_end_matches('/'));
         let secret = format!("whsec_{}", crate::model::random(32));
         let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
-        let (pr, s2, u2, c2, k2) = (project.to_string(), secret.clone(), url.clone(), cluster.to_string(), m.kept.clone());
-        let d = match self.db(move |s| s.add_drain_linked(&pr, &host, &u2, &s2, "search", &settings, Some(("search", &c2, &k2)))).await {
+        let (pr, s2, u2, c2, k2, ms) = (project.to_string(), secret.clone(), url.clone(), cluster.to_string(), kept.clone(), metrics_stream.clone());
+        let d = match self.db(move |s| s.add_drain_linked(&pr, &host, &u2, &s2, "search", &settings, Some(("search", &c2, &k2)), ms.as_deref())).await {
             Ok(d) => d,
             Err(e) => {
-                let _ = self.deps.resources.unlink(kind, cluster, &m.kept).await;
+                let _ = self.deps.resources.unlink(kind, cluster, &kept).await;
                 return Err(e);
             }
         };
@@ -401,7 +563,7 @@ impl Apps {
     pub(crate) async fn drainer(self: Arc<Self>) {
         let mut tap = self.logs.tap(BUFFER);
         // service → (project, name), and project → its drains, each read again after REFRESH.
-        let mut services: HashMap<String, (Instant, Option<(String, String)>)> = HashMap::new();
+        let mut services: Services = HashMap::new();
         let mut drains: HashMap<String, (Instant, Vec<OpenedDrain>)> = HashMap::new();
         // A build's deployment → its service and environment; an environment → a preview's.
         let mut builds: HashMap<String, Option<(String, String)>> = HashMap::new();
@@ -412,6 +574,7 @@ impl Apps {
         let mut queues: HashMap<String, Queue> = HashMap::new();
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let mut preview_rx = self.preview_lines_rx.lock().take();
+        let mut minute_rx = self.drain_minutes_rx.lock().take();
         // A service that changed project (a move, a transfer's accept) is read again at once:
         // its lines never go to its old project's drains for what's left of REFRESH.
         let moved = || self.services_moved.load(std::sync::atomic::Ordering::SeqCst);
@@ -428,6 +591,27 @@ impl Apps {
                         for l in &b.lines {
                             let stream = if l.stderr { "stderr" } else { "stdout" };
                             enqueue(&mut queues, &o.drain.id, &b.project, json!({ "t": l.t, "source": b.source, "service": null, "service_name": b.service, "environment": b.environment, "instance": null, "deployment": null, "stream": stream, "text": l.text }));
+                        }
+                    }
+                }
+                got = async { match minute_rx.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
+                    let Some(b) = got else { minute_rx = None; continue };
+                    let Some((project, name)) = self.drain_service(&mut services, &b.service).await else { continue };
+                    if self.drains_fresh(&mut drains, &project).await {
+                        wanted_at = Instant::now() - REFRESH;
+                    }
+                    let wanted: Vec<&OpenedDrain> = drains[&project].1.iter().filter(|o| {
+                        let d = &o.drain;
+                        d.metrics == Some(true) && (d.environments.is_empty() || d.environments.contains(&b.environment)) && (d.services.is_empty() || d.services.contains(&b.service))
+                    }).collect();
+                    if wanted.is_empty() {
+                        continue;
+                    }
+                    let preview = self.drain_preview(&mut previews, &b.service, &b.environment).await;
+                    let lines = b.lines(&name);
+                    for o in wanted.into_iter().filter(|o| !preview || o.drain.previews) {
+                        for l in &lines {
+                            enqueue(&mut queues, &o.drain.id, &project, l.clone());
                         }
                     }
                 }
@@ -467,20 +651,7 @@ impl Apps {
                     } else {
                         continue;
                     };
-                    let fresh = |at: &Instant| at.elapsed() < REFRESH;
-                    // Bounded, as `builds` is: read again rather than kept forever.
-                    if services.len() > 5000 {
-                        services.clear();
-                    }
-                    if previews.len() > 5000 {
-                        previews.clear();
-                    }
-                    if !services.get(&service).is_some_and(|(at, _)| fresh(at)) {
-                        let sid = service.clone();
-                        let found = self.db(move |s| s.service(&sid)).await.ok().map(|s| (s.project, s.name));
-                        services.insert(service.clone(), (Instant::now(), found));
-                    }
-                    let Some((project, name)) = services[&service].1.clone() else { continue };
+                    let Some((project, name)) = self.drain_service(&mut services, &service).await else { continue };
                     if self.drains_fresh(&mut drains, &project).await {
                         wanted_at = Instant::now() - REFRESH;
                     }
@@ -492,13 +663,7 @@ impl Apps {
                         continue;
                     }
                     // A preview's output goes only to drains that ask for previews' (read once a while).
-                    let k = (service.clone(), env.clone());
-                    if !previews.get(&k).is_some_and(|(at, _)| fresh(at)) {
-                        let (sid, e) = k.clone();
-                        let ephemeral = self.db(move |s| s.environment(&sid, &e)).await.map(|r| r.ephemeral).unwrap_or(false);
-                        previews.insert(k.clone(), (Instant::now(), ephemeral));
-                    }
-                    let preview = previews[&k].1;
+                    let preview = self.drain_preview(&mut previews, &service, &env).await;
                     for o in wanted.into_iter().filter(|o| !preview || o.drain.previews) {
                         enqueue(&mut queues, &o.drain.id, &project, json!({ "t": line.t, "source": source, "service": service, "service_name": name, "environment": env, "instance": line.instance, "deployment": line.deployment, "stream": line.stream, "text": line.text }));
                     }
@@ -506,9 +671,7 @@ impl Apps {
                 _ = tick.tick() => {
                     if wanted_at.elapsed() >= REFRESH {
                         wanted_at = Instant::now();
-                        if let Ok((http, build, traces, metrics)) = self.db(|s| s.drain_sources_wanted()).await {
-                            self.logs.set_tapped(http, build, traces, metrics);
-                        }
+                        self.drains_wanted().await;
                     }
                     for (_, list) in drains.values() {
                         for o in list {
@@ -547,6 +710,34 @@ impl Apps {
         }
     }
 
+    /// A service's project and name as the drainer keeps them: read again after [`REFRESH`], and
+    /// bounded (cleared rather than kept forever). None: there's no such service.
+    async fn drain_service(self: &Arc<Self>, services: &mut Services, service: &str) -> Option<(String, String)> {
+        if services.len() > 5000 {
+            services.clear();
+        }
+        if !services.get(service).is_some_and(|(at, _)| at.elapsed() < REFRESH) {
+            let sid = service.to_string();
+            let found = self.db(move |s| s.service(&sid)).await.ok().map(|s| (s.project, s.name));
+            services.insert(service.to_string(), (Instant::now(), found));
+        }
+        services[service].1.clone()
+    }
+
+    /// Whether an environment is a preview's, as the drainer keeps it (read once a while, bounded).
+    async fn drain_preview(self: &Arc<Self>, previews: &mut HashMap<(String, String), (Instant, bool)>, service: &str, env: &str) -> bool {
+        if previews.len() > 5000 {
+            previews.clear();
+        }
+        let k = (service.to_string(), env.to_string());
+        if !previews.get(&k).is_some_and(|(at, _)| at.elapsed() < REFRESH) {
+            let (sid, e) = k.clone();
+            let ephemeral = self.db(move |s| s.environment(&sid, &e)).await.map(|r| r.ephemeral).unwrap_or(false);
+            previews.insert(k.clone(), (Instant::now(), ephemeral));
+        }
+        previews[&k].1
+    }
+
     /// `project`'s drains in `drains`, read again when older than [`REFRESH`] or changed on this
     /// node. True when some project's drains had changed (what the tap is asked for is read again).
     async fn drains_fresh(self: &Arc<Self>, drains: &mut HashMap<String, (Instant, Vec<OpenedDrain>)>, project: &str) -> bool {
@@ -565,18 +756,24 @@ impl Apps {
     /// One batch, tried three times (1 s, then 5 s apart), then dropped.
     async fn send_batch(&self, o: &OpenedDrain, batch: &[Value]) {
         // OTLP's signals go apart: logs to the drain's URL, spans and points to its `/v1/traces`
-        // and `/v1/metrics`, each in its own shape.
-        if o.drain.format == "otlp" {
-            let of = |src: &str| batch.iter().filter(|l| l["source"] == src).cloned().collect::<Vec<_>>();
-            let logs: Vec<Value> = batch.iter().filter(|l| !matches!(l["source"].as_str(), Some("traces" | "metrics"))).cloned().collect();
-            for (part, signal) in [(logs, Signal::Logs), (of("traces"), Signal::Traces), (of("metrics"), Signal::Metrics)] {
-                if !part.is_empty() {
-                    self.send_part(o, &part, signal).await;
-                }
-            }
-            return;
+        // and `/v1/metrics`, each in its own shape. A search drain with a metrics data stream
+        // sends its points apart too, to the cluster's OTLP intake (a retry of one part never
+        // sends the other again).
+        let apart: &[(&str, Signal)] = match o.drain.format.as_str() {
+            "otlp" => &[("traces", Signal::Traces), ("metrics", Signal::Metrics)],
+            "search" if o.drain.metrics_stream.is_some() => &[("metrics", Signal::Metrics)],
+            _ => &[],
+        };
+        if apart.is_empty() {
+            return self.send_part(o, batch, Signal::Logs).await;
         }
-        self.send_part(o, batch, Signal::Logs).await;
+        let of = |src: &str| batch.iter().filter(|l| l["source"] == src).cloned().collect::<Vec<_>>();
+        let logs: Vec<Value> = batch.iter().filter(|l| !apart.iter().any(|(src, _)| l["source"] == *src)).cloned().collect();
+        for (part, signal) in std::iter::once((logs, Signal::Logs)).chain(apart.iter().map(|(src, signal)| (of(src), *signal))) {
+            if !part.is_empty() {
+                self.send_part(o, &part, signal).await;
+            }
+        }
     }
 
     async fn send_part(&self, o: &OpenedDrain, batch: &[Value], signal: Signal) {
@@ -603,6 +800,13 @@ impl Apps {
         let (body, content_type) = match o.drain.format.as_str() {
             "syslog" => return self.send_syslog(&o.url, batch).await.map(|()| None),
             "s3" => return self.put_s3(o, batch, delivery).await.map(Some),
+            "search" if signal == Signal::Metrics => {
+                let (status, refused, why) = self.post_points(o, batch).await?;
+                if refused > 0 {
+                    tracing::warn!(drain = %o.drain.id, refused, why, "apps: a search drain's cluster refused data points");
+                }
+                return Ok(Some(status));
+            }
             "search" => return self.post_bulk(o, batch).await.map(Some),
             "otlp" => {
                 url = signal_url(&o.url, signal);
@@ -668,6 +872,25 @@ impl Apps {
             tracing::warn!(drain = %o.drain.id, refused, "apps: a search drain's cluster refused documents");
         }
         Ok(status)
+    }
+
+    /// A search drain's points: one OTLP/HTTP JSON request to its cluster's intake
+    /// (`/_otlp/v1/metrics`, beside the `_bulk` its lines go to) with its key, which appends to
+    /// its metrics data stream and nowhere else. Its status, and how many points the intake
+    /// refused and why (they're counted in the log, never retried alone).
+    async fn post_points(&self, o: &OpenedDrain, batch: &[Value]) -> std::result::Result<(u16, u64, String), String> {
+        let (Some((endpoint, _)), Some(namespace)) = (search_target(&o.url), o.drain.metrics_stream.as_deref().and_then(|s| s.strip_prefix(METRICS_STREAM))) else { return Err("the drain has no metrics data stream".into()) };
+        let mut req = self.scrape_client.post(format!("{endpoint}/_otlp/v1/metrics")).header("content-type", "application/json");
+        for (k, v) in o.headers.iter().filter(|(k, _)| k != OWN) {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let r = req.body(serde_json::to_vec(&search_metrics(batch, namespace)).expect("JSON")).send().await.map_err(|e| e.without_url().to_string())?;
+        let status = r.status().as_u16();
+        let Some(v) = (if status == 200 { r.json::<Value>().await.ok() } else { None }) else { return Ok((status, 0, String::new())) };
+        let part = &v["partialSuccess"];
+        // A count as OTLP/JSON writes it: a number, or an int64 as text.
+        let refused = part["rejectedDataPoints"].as_u64().or_else(|| part["rejectedDataPoints"].as_str().and_then(|n| n.parse().ok())).unwrap_or(0);
+        Ok((status, refused, part["errorMessage"].as_str().unwrap_or_default().chars().take(300).collect()))
     }
 
     /// An `s3` drain's batch: one NDJSON object, `<prefix>/YYYY/MM/DD/HH/<time>-<delivery>.ndjson`,
@@ -894,6 +1117,68 @@ fn otlp_attrs(attrs: &[(String, String)]) -> Vec<Value> {
     attrs.iter().map(|(k, v)| json!({ "key": k, "value": { "stringValue": v } })).collect()
 }
 
+/// A search drain's cluster endpoint and logs data stream, from its URL (`<endpoint>/<stream>/_bulk`).
+fn search_target(url: &str) -> Option<(&str, &str)> {
+    url.strip_suffix("/_bulk")?.rsplit_once('/')
+}
+
+/// A data point as an OTLP/HTTP JSON metric: a gauge, a sum (cumulative and monotonic when it
+/// counts up) or a histogram's sum and count.
+fn otlp_metric(p: &crate::otlp::Point, attributes: Vec<Value>) -> Value {
+    let time = p.time.to_string();
+    let mut m = json!({ "name": p.name, "unit": p.unit });
+    match p.kind.as_str() {
+        "sum" => m["sum"] = json!({ "dataPoints": [{ "timeUnixNano": time, "asDouble": p.value, "attributes": attributes }], "aggregationTemporality": 2, "isMonotonic": p.counter }),
+        "histogram" => m["histogram"] = json!({ "dataPoints": [{ "timeUnixNano": time, "sum": p.value, "count": p.count.unwrap_or(0).to_string(), "attributes": attributes }], "aggregationTemporality": 2 }),
+        _ => m["gauge"] = json!({ "dataPoints": [{ "timeUnixNano": time, "asDouble": p.value, "attributes": attributes }] }),
+    }
+    m
+}
+
+/// A search drain's metric lines as one OTLP/HTTP JSON request for its cluster's intake: a
+/// resource per service, environment, deployment and instance (`service.name`,
+/// `deployment.environment.name`, `roll.service.id`, and `roll.deployment` and `roll.instance`
+/// on an instance's own points, as an OTLP drain names them), and the scope's `data_stream.*`
+/// attributes routing every point to the drain's `metrics-roll.apps.otel-<namespace>`. An app's
+/// own point never routes itself (its `data_stream.*` and `elasticsearch.*` attributes are left
+/// out: the drain's key appends to its own stream only), and a histogram, kept as its sum and
+/// count, says so (`aggregate_metric_double`, the intake's hint).
+fn search_metrics(batch: &[Value], namespace: &str) -> Value {
+    let text = |k: &str, v: &str| json!({ "key": k, "value": { "stringValue": v } });
+    let mut groups: Vec<([String; 4], String, Vec<Value>)> = Vec::new();
+    for l in batch {
+        let points: Vec<crate::otlp::Point> = match l.get("points") {
+            Some(p) => serde_json::from_value(p.clone()).unwrap_or_default(),
+            None => l["text"].as_str().and_then(|t| serde_json::from_str(t).ok()).into_iter().collect(),
+        };
+        if points.is_empty() {
+            continue;
+        }
+        let metrics = points.iter().map(|p| {
+            let mut attributes: Vec<Value> = p.attrs.iter().filter(|(k, _)| !k.starts_with("data_stream.") && !k.starts_with("elasticsearch.")).map(|(k, v)| text(k, v)).collect();
+            if p.kind == "histogram" {
+                attributes.push(json!({ "key": "elasticsearch.mapping.hints", "value": { "arrayValue": { "values": [{ "stringValue": "aggregate_metric_double" }] } } }));
+            }
+            otlp_metric(p, attributes)
+        });
+        let field = |k: &str| l[k].as_str().unwrap_or("").to_string();
+        let key = [field("service"), field("environment"), field("deployment"), field("instance")];
+        match groups.iter_mut().find(|(k, ..)| *k == key) {
+            Some((.., items)) => items.extend(metrics),
+            None => groups.push((key, field("service_name"), metrics.collect())),
+        }
+    }
+    let scope = json!({ "name": "roll-apps", "attributes": [text("data_stream.dataset", METRICS_DATASET), text("data_stream.namespace", namespace)] });
+    let resource_metrics: Vec<Value> = groups
+        .into_iter()
+        .map(|([service, env, deployment, instance], name, metrics)| {
+            let attributes: Vec<Value> = [("service.name", &name), ("deployment.environment.name", &env), ("roll.service.id", &service), ("roll.deployment", &deployment), ("roll.instance", &instance)].into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| text(k, v)).collect();
+            json!({ "resource": { "attributes": attributes }, "scopeMetrics": [{ "scope": scope, "metrics": metrics }] })
+        })
+        .collect();
+    json!({ "resourceMetrics": resource_metrics })
+}
+
 /// Spans (the `trace:` log's) as OTLP/HTTP JSON traces.
 fn otlp_traces(batch: &[Value]) -> Value {
     let resource_spans: Vec<Value> = by_resource::<crate::otlp::Span>(batch)
@@ -924,19 +1209,7 @@ fn otlp_metrics(batch: &[Value]) -> Value {
     let resource_metrics: Vec<Value> = by_resource::<crate::otlp::Point>(batch)
         .into_iter()
         .map(|((service, env), points)| {
-            let metrics: Vec<Value> = points
-                .iter()
-                .map(|p| {
-                    let point = json!({ "timeUnixNano": p.time.to_string(), "asDouble": p.value, "attributes": otlp_attrs(&p.attrs) });
-                    let mut m = json!({ "name": p.name, "unit": p.unit });
-                    match p.kind.as_str() {
-                        "sum" => m["sum"] = json!({ "dataPoints": [point], "aggregationTemporality": 2, "isMonotonic": p.counter }),
-                        "histogram" => m["histogram"] = json!({ "dataPoints": [{ "timeUnixNano": p.time.to_string(), "sum": p.value, "count": p.count.unwrap_or(0).to_string(), "attributes": otlp_attrs(&p.attrs) }], "aggregationTemporality": 2 }),
-                        _ => m["gauge"] = json!({ "dataPoints": [point] }),
-                    }
-                    m
-                })
-                .collect();
+            let metrics: Vec<Value> = points.iter().map(|p| otlp_metric(p, otlp_attrs(&p.attrs))).collect();
             json!({ "resource": otlp_resource(batch, &service, &env), "scopeMetrics": [{ "scope": { "name": "roll-apps" }, "metrics": metrics }] })
         })
         .collect();

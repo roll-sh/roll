@@ -47,6 +47,8 @@ export function DrainsPanel({ project, projectName, runner }: { project: string;
   const [envs, setEnvs] = useState("");
   const [only, setOnly] = useState<string[]>([]);
   const [previews, setPreviews] = useState(false);
+  /** A search drain's: its environments' minutes into the cluster's metrics data stream too. */
+  const [metrics, setMetrics] = useState(false);
   const [headerText, setHeaderText] = useState("");
   const [secret, setSecret] = useState<string | null>(null);
   const [tested, setTested] = useState<Record<string, string>>({});
@@ -81,6 +83,7 @@ export function DrainsPanel({ project, projectName, runner }: { project: string;
     setEnvs("");
     setOnly([]);
     setPreviews(false);
+    setMetrics(false);
     setHeaderText("");
   };
   const edit = (d: LogDrain) => {
@@ -90,6 +93,7 @@ export function DrainsPanel({ project, projectName, runner }: { project: string;
     setEnvs(d.environments.join(", "));
     setOnly(d.services);
     setPreviews(d.previews);
+    setMetrics(d.metrics ?? false);
     setHeaderText("");
   };
   const label = (d: LogDrain) => {
@@ -97,7 +101,7 @@ export function DrainsPanel({ project, projectName, runner }: { project: string;
     const who = d.services.length ? d.services.map((id) => all.find((s) => s.id === id)?.name ?? id).join(", ") : "every service";
     const where = d.environments.length ? d.environments.join(", ") : "every environment";
     const as = d.format && d.format !== "ndjson" ? `${FORMATS.find((f) => f.value === d.format)?.label ?? d.format} · ` : "";
-    return `${as}${what} · ${who} · ${where}${d.previews ? ", previews too" : ""}${d.headers.length ? ` · headers ${d.headers.join(", ")}` : ""}`;
+    return `${as}${what} · ${who} · ${where}${d.previews ? ", previews too" : ""}${d.metrics ? " · each minute's metrics" : ""}${d.headers.length ? ` · headers ${d.headers.join(", ")}` : ""}`;
   };
 
   return (
@@ -113,7 +117,7 @@ export function DrainsPanel({ project, projectName, runner }: { project: string;
           <ul className="divide-y divide-line rounded-lg border border-line">
             {drains.map((d) => (
               <li key={d.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
-                <span className="min-w-0 truncate font-mono text-[12px]">{d.host}</span>
+                <span title={d.host} className="min-w-0 truncate font-mono text-[12px]">{d.host}</span>
                 <span className="min-w-0 flex-1 text-[11.5px] text-subtle">{label(d)}</span>
                 {tested[d.id] && <span className="text-[11.5px] text-muted">{tested[d.id]}</span>}
                 <span className="text-[11.5px] text-subtle">added {since(d.created_at, Date.now())}</span>
@@ -171,7 +175,9 @@ export function DrainsPanel({ project, projectName, runner }: { project: string;
                 // deleted (it would be refused, and can't be unticked); headers only when typed (they replace them all).
                 const same = only.length === editing.services.length && only.every((id) => editing.services.includes(id));
                 const services = same ? {} : { services: only.filter((id) => all.some((s) => s.id === id)) };
-                await appsApi.updateDrain(project, editing.id, { sources, environments, previews, ...services, ...headers });
+                // A search drain's metrics only when changed (on, for one made without, makes its stream and a new key).
+                const minutes = editing.format === "search" && metrics !== (editing.metrics ?? false) ? { metrics } : {};
+                await appsApi.updateDrain(project, editing.id, { sources, environments, previews, ...services, ...headers, ...minutes });
               } else {
                 const d = await appsApi.addDrain(project, {
                   url: url.trim(),
@@ -234,6 +240,12 @@ export function DrainsPanel({ project, projectName, runner }: { project: string;
               <input type="checkbox" checked={previews} onChange={(x) => setPreviews(x.target.checked)} />
               Include previews
             </label>
+            {editing?.format === "search" && (
+              <label className="inline-flex items-center gap-1" title="Each minute's requests, latency, CPU, memory and instances, into the cluster's metrics data stream: about a document a minute for each running environment and each instance, kept in the cluster's storage">
+                <input type="checkbox" checked={metrics} onChange={(x) => setMetrics(x.target.checked)} />
+                Metrics
+              </label>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <input value={envs} onChange={(e) => setEnvs(e.target.value)} placeholder="every environment" aria-label="Only these environments (comma-separated)" spellCheck={false} className={`${input} w-44 font-mono text-[12px]`} />

@@ -14,7 +14,7 @@ import {
   type Resp,
 } from "@/lib/redis-api";
 import { useMarkState } from "../mark-state";
-import { btn, Connecting, CopyButton, input, Panel, primary, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, input, Panel, pressable, primary, useCopy } from "../ui";
 
 type Api = ReturnType<typeof dataApi>;
 
@@ -208,7 +208,7 @@ function KeyBrowser({ api, active, openInConsole }: { api: Api; active: boolean;
                       }`}
                     >
                       <TypeBadge type={k.type} />
-                      <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{k.key}</span>
+                      <span title={k.key} className="min-w-0 flex-1 truncate font-mono text-[12px]">{k.key}</span>
                       <span className="shrink-0 font-mono text-[10px] text-subtle">
                         {k.ttl >= 0 ? formatTtl(k.ttl) : ""}
                         {k.ttl >= 0 && k.size != null ? " · " : ""}
@@ -555,7 +555,7 @@ function Cell({ value, narrow }: { value: string; narrow?: boolean }) {
   const long = value.length > 160 || value.includes("\n");
   return (
     <td
-      onClick={() => long && setOpen((o) => !o)}
+      {...(long ? pressable(() => setOpen((o) => !o)) : {})}
       className={`px-5 py-1.5 ${narrow ? "w-16 text-subtle" : ""} ${long ? "cursor-pointer" : ""}`}
       title={long && !open ? "Click to expand" : undefined}
     >

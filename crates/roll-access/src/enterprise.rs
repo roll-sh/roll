@@ -287,7 +287,7 @@ impl Access {
             let out = app.clone();
             write_enterprise(c, &e)?;
             if let Some(r) = &encoded {
-                let ids: Vec<String> = c.query("SELECT id FROM grants WHERE client_id = ? AND kind = 'oauth' AND revoked_at IS NULL", [client_id], |r| r.get(0))?;
+                let ids: Vec<String> = c.query(&format!("SELECT id FROM grants WHERE client_id = ? AND kind = 'oauth' AND revoked_at IS NULL{MADE_HERE}"), [client_id], |r| r.get(0))?;
                 ids.iter().try_for_each(|id| crate::store::set_rules(c, id, r))?;
             }
             Ok::<_, Error>(out)
@@ -708,6 +708,11 @@ fn jwt_claim(jwt: &str, name: &str) -> Option<String> {
     serde_json::from_slice::<Value>(&bytes).ok()?[name].as_str().map(str::to_string)
 }
 
+/// In a query of an app's connections by `client_id`: only those its sign-ins made. An app named
+/// by its documents has the `client_id` a person may have signed in themselves, on the consent
+/// screen: that connection stays theirs, so its rules and its `consented` never become the app's.
+const MADE_HERE: &str = " AND COALESCE(consented, 0) = 0";
+
 /// The person's connection to the app (made the first time; its rules kept as the app's), and an
 /// hour's access token on it (`read_only`: narrowed to reads, as the assertion asked). One waiting
 /// for an admin is `access_denied` until approved; one revoked or denied stays so (the provider
@@ -718,14 +723,22 @@ fn connect(a: &Access, app: &App, idp: &Idp, user: &str, read_only: bool, mcp_on
     if !a.enterprise()?.apps.iter().any(|x| x.client_id == app.client_id) {
         return Err(Error::OAuth("invalid_client", "the client's credentials didn't check out".into()));
     }
-    let latest: Option<String> = a.store.db.read(|c| {
-        c.query_row("SELECT id FROM grants WHERE client_id = ? AND user_id = ? AND kind = 'oauth' ORDER BY created_at DESC LIMIT 1", params![app.client_id, user], |r| r.get(0)).optional()
-    })?;
+    // The person's newest connection to this client, and the newest the app's sign-ins made
+    // ([`MADE_HERE`]): a sign-in nobody was asked about never gets a token on a connection the
+    // person consented to.
+    let newest = |made_here: &str| -> Result<Option<Grant>, Error> {
+        let id: Option<String> = a.store.db.read(|c| {
+            c.query_row(&format!("SELECT id FROM grants WHERE client_id = ? AND user_id = ? AND kind = 'oauth'{made_here} ORDER BY created_at DESC LIMIT 1"), params![app.client_id, user], |r| r.get(0)).optional()
+        })?;
+        id.map(|id| a.store.get(&id)).transpose()
+    };
+    let revoked = || Error::OAuth("access_denied", "this person's connection to the app was revoked or denied in roll".into());
+    if newest("")?.is_some_and(|g| g.revoked_at.is_some()) {
+        return Err(revoked());
+    }
     let now = code_sql::now_ms();
-    let found = match latest.map(|id| a.store.get(&id)).transpose()? {
-        Some(g) if g.revoked_at.is_some() => {
-            return Err(Error::OAuth("access_denied", "this person's connection to the app was revoked or denied in roll".into()));
-        }
+    let found = match newest(MADE_HERE)? {
+        Some(g) if g.revoked_at.is_some() => return Err(revoked()),
         // Or one that no longer meets the policy with the app's rules now (made before a cap).
         Some(g) if !g.live(now) || a.policy_now().idle(&g, now) || a.meets_policy(&app.rules, g.expires_at).is_err() => {
             a.store.revoke(&g.id)?;
@@ -1024,7 +1037,7 @@ impl Access {
             // An existing app's people's connections take the rules at once, as `update_app`'s do.
             if let Some(id) = changed {
                 let encoded = serde_json::to_string(&s.rules).map_err(|e| Error::Internal(e.to_string()))?;
-                let ids: Vec<String> = c.query("SELECT id FROM grants WHERE client_id = ? AND kind = 'oauth' AND revoked_at IS NULL", [id.as_str()], |r| r.get(0))?;
+                let ids: Vec<String> = c.query(&format!("SELECT id FROM grants WHERE client_id = ? AND kind = 'oauth' AND revoked_at IS NULL{MADE_HERE}"), [id.as_str()], |r| r.get(0))?;
                 ids.iter().try_for_each(|g| crate::store::set_rules(c, g, &encoded))?;
             }
             Ok::<_, Error>(Some(s))

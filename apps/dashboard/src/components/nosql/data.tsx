@@ -3,7 +3,7 @@ import { ChevronLeft, ChevronRight, KeyRound, RefreshCw, X } from "lucide-react"
 import { useCallback, useEffect, useState } from "react";
 import { isCqlError, nosqlApi, type CqlRows, type NosqlDb, type SchemaTable } from "@/lib/nosql-api";
 import { selectAll } from "@/lib/nosql-cql";
-import { btn, CopyButton, EmptyPanel, input, Panel, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, EmptyPanel, input, Panel, pressable, useCopy } from "../ui";
 import type { SchemaState } from "./database";
 
 const PAGE_SIZES = [25, 50, 100, 500];
@@ -166,9 +166,7 @@ export function DataBrowser({
         {error ? (
           <p className="px-5 py-4 font-mono text-[12px] text-danger">{error}</p>
         ) : !rows ? (
-          <p className="px-5 py-6 text-[13px] text-subtle">
-            <span className="shimmer">Reading rows…</span>
-          </p>
+          <div className="px-5 py-6 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Reading rows…" /></div>
         ) : rows.rows.length === 0 ? (
           <p className="px-5 py-6 text-[13px] text-muted">No rows.</p>
         ) : (
@@ -194,7 +192,7 @@ export function DataBrowser({
                 {rows.rows.map((r, i) => (
                   <tr
                     key={i}
-                    onClick={() => setOpen(open === i ? null : i)}
+                    {...pressable(() => setOpen(open === i ? null : i))}
                     className={`cursor-pointer border-b border-line last:border-0 ${open === i ? "bg-panel-2" : "hover:bg-panel-2/60"}`}
                   >
                     {r.map((v, j) => (
@@ -289,7 +287,7 @@ function RowDetail({
           return (
             <div key={c.name} className="grid grid-cols-[minmax(0,12rem)_minmax(0,1fr)_auto] items-start gap-3 px-5 py-2">
               <dt className="min-w-0">
-                <p className="truncate font-mono text-[12px]">{c.name}</p>
+                <p title={c.name} className="truncate font-mono text-[12px]">{c.name}</p>
                 <p className="truncate font-mono text-[10px] text-subtle">
                   {c.type}
                   {key && ` · ${key}`}

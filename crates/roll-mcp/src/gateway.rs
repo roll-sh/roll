@@ -4,28 +4,45 @@
 //! - **A call is a route.** `POST /v1/mcp/upstreams/{id}/tools/{tool}/call`, reached through the
 //!   gated router like every other tool's route, so a scoped token's rules, `ask` approvals, rate
 //!   limits and the audit log apply to an upstream's tools as to roll's own. Its action is the one
-//!   pinned for the tool (`catalog::Act::Pinned`).
+//!   pinned for the tool, or the stricter one the operator holds it at (`catalog::Act::Pinned`).
 //! - **Pinned definitions.** A review stores what the upstream lists for each tool and its hash
 //!   (`roll_access::upstreams`). A tool is listed and callable only while what the upstream lists
 //!   now hashes the same; one that changed, or is new, is held until the operator reviews again.
 //!   What a model is shown is always the pinned copy.
+//! - **Curation.** The operator may list a pinned tool under another name, describe it in their
+//!   own words, hide it, or hold it at a stricter action than its annotations gave it
+//!   ([`curate`]). That's kept beside the pin, so the hash and the check above don't move; the
+//!   call still names the tool as the upstream does, and so do rules. The action read anywhere
+//!   here is [`Pinned::action`]: the stricter of the two.
 //! - **Outbound.** The URL is someone's choice, so every request goes through a client that
 //!   resolves public addresses only (`roll_net::PublicOnly`), follows no redirect, and has
 //!   timeouts; an address written out is checked too (`literal_private_host`). Answers are read up
 //!   to a fixed size, never one the upstream names.
-//! - **The credential.** One header value for the upstream, set by the operator, sealed with
-//!   rolld's key and bound to the upstream's id. It's opened for each request and never answered,
-//!   logged or shown.
+//! - **The credential.** A `shared` upstream has one header value, set by the operator, sealed
+//!   with rolld's key and bound to the upstream's id. It's opened for each request and never
+//!   answered, logged or shown. An `oauth` upstream has none: each signed-in person authorizes
+//!   roll there themselves ([`connect`], [`oauth`]), and a call goes out with the token of the
+//!   person it acts for, in a session with the upstream that is theirs alone ([`Lane`]).
+//! - **Limits and health.** The operator may cap an upstream's calls a minute, across callers and
+//!   for each one; an upstream's own 429 is honoured, and calls, failures and latency are counted,
+//!   all in memory on this node ([`health`]).
 //! - **Untrusted answers.** What an upstream answers is text from outside roll: it comes back in
 //!   an envelope marked `outside`, so lockdown withholds it ([`result`]), and never as roll's own
 //!   answer (an upstream can't pose as an approval or a refusal of roll's).
 
+mod connect;
+mod health;
+mod oauth;
+
+pub use health::Counts;
+
 use axum::extract::{Path, State};
 use axum::http::{Extensions, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
+use health::Outcome;
 use axum::{Json, Router};
-use roll_access::upstreams::{self, CredentialView, Pinned, Upstream};
+use roll_access::upstreams::{self, Auth, CredentialView, Pinned, Upstream};
 use roll_access::{Access, Error};
 use roll_auth::lockdown;
 use roll_auth::mcp::{CAPABILITIES, CLIENT_INFO, MODERN, VERSION};
@@ -53,12 +70,27 @@ const PAGES_MAX: usize = 8;
 /// Content blocks of a result passed on.
 const BLOCKS_MAX: usize = 64;
 const CREDENTIAL_MAX: usize = 4 << 10;
+
+/// How much of an answer is read, and how long it's waited for.
+#[derive(Clone, Copy)]
+struct Bounds {
+    limit: usize,
+    timeout: Duration,
+}
+
+const LIST: Bounds = Bounds { limit: PAGE_MAX, timeout: LIST_TIMEOUT };
+const CALL: Bounds = Bounds { limit: CALL_MAX, timeout: CALL_TIMEOUT };
 const URL_MAX: usize = 2048;
 
-/// Seals an upstream's credential (rolld: `ROLL_SECRET_KEY`), bound to the upstream's id.
+/// How many people's sessions with upstreams, and what they list, this node keeps at once.
+const LANES_MAX: usize = 4096;
+
+/// Seals what the gateway keeps (rolld: `ROLL_SECRET_KEY`), bound to what it's for: an upstream's
+/// credential to the upstream's id, a person's tokens to the person, the upstream and their
+/// issuer (`connect.rs`). What's sealed for one opens as no other.
 pub trait Seal: Send + Sync + 'static {
-    fn seal(&self, upstream: &str, value: &str) -> Result<String, String>;
-    fn open(&self, upstream: &str, sealed: &str) -> Result<String, String>;
+    fn seal(&self, bound: &str, value: &str) -> Result<String, String>;
+    fn open(&self, bound: &str, sealed: &str) -> Result<String, String>;
 }
 
 pub struct Settings {
@@ -72,17 +104,47 @@ pub struct Settings {
     /// How long what an upstream lists is believed before it's asked again ([`LIVE_FOR`]; tests
     /// shorten it).
     pub live_for: Duration,
+    /// This API's own address: where an authorization server sends a person's browser back.
+    pub api_url: String,
+    /// The dashboard's: where a person lands after signing in to an upstream.
+    pub web_url: String,
 }
 
 pub struct Gateway {
     access: Arc<Access>,
     client: reqwest::Client,
     settings: Settings,
-    /// What each upstream lists now (hashes by tool name), on this node, briefly.
+    /// What each upstream lists now (hashes by tool name), on this node, briefly: by [`Lane`],
+    /// since an `oauth` upstream lists to each person what it lists to them.
     live: Mutex<HashMap<String, Live>>,
-    /// Each upstream's session on this node.
+    /// Each lane's session with its upstream on this node.
     sessions: Mutex<HashMap<String, Session>>,
+    /// Authorization servers' metadata, briefly (`oauth.rs`).
+    servers: Mutex<HashMap<String, (Instant, Arc<oauth::Server>)>>,
+    /// One refresh of a person's tokens at a time on this node, by lane.
+    refreshing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Each upstream's limits, holds and counts on this node.
+    health: health::Health,
     ids: std::sync::atomic::AtomicU64,
+}
+
+/// Whose requests to an upstream these are: everyone's (a `shared` upstream, with the operator's
+/// credential or none), or one person's own (an `oauth` upstream, with their token). Sessions and
+/// what an upstream lists are kept per lane, so nothing of one person's is another's.
+#[derive(Clone)]
+struct Lane {
+    key: String,
+    person: Option<String>,
+}
+
+impl Lane {
+    fn shared(up: &Upstream) -> Lane {
+        Lane { key: up.id.clone(), person: None }
+    }
+
+    fn of(up: &Upstream, user: &str) -> Lane {
+        Lane { key: format!("{}\n{user}", up.id), person: Some(user.to_string()) }
+    }
 }
 
 struct Live {
@@ -105,6 +167,13 @@ enum Failure {
     Unreachable(String),
     /// It answered a JSON-RPC error: its own words (text from outside roll).
     Rpc { code: i64, message: String },
+    /// It answered 401 to the credential it was sent.
+    Refused,
+    /// The caller has no authorization of their own to use there (an `oauth` upstream): roll's
+    /// words, and the `code` the refusal carries.
+    Person { code: &'static str, message: String },
+    /// It answered 429, or roll is leaving it alone since it did: for how long, when that's known.
+    Busy(Option<Duration>),
 }
 
 impl Failure {
@@ -112,6 +181,19 @@ impl Failure {
         match self {
             Failure::Unreachable(w) => w.clone(),
             Failure::Rpc { code, message } => format!("the upstream answered JSON-RPC error {code}: {message}"),
+            Failure::Refused => "it refused roll's credential (HTTP 401)".to_string(),
+            Failure::Person { message, .. } => message.clone(),
+            Failure::Busy(Some(wait)) => format!("it asked roll to wait (HTTP 429): nothing more is sent to it for {} s", seconds(*wait)),
+            Failure::Busy(None) => "it asked roll to wait (HTTP 429), without saying how long".to_string(),
+        }
+    }
+
+    /// The refusal a caller with no authorization of their own gets, if that's what this is.
+    fn person_refusal(&self) -> Option<Response> {
+        match self {
+            Failure::Person { code: code @ "no_person", message } => Some(refuse(StatusCode::FORBIDDEN, code, message.clone())),
+            Failure::Person { code, message } => Some(refuse(StatusCode::CONFLICT, code, message.clone())),
+            _ => None,
         }
     }
 }
@@ -119,9 +201,10 @@ impl Failure {
 /// One of an upstream's tools as `/v1/mcp` offers it: pinned, and listed the same by the upstream now.
 #[derive(Clone)]
 pub struct Offered {
-    /// `<upstream's name>__<tool>`.
+    /// `<upstream's name>__<tool>`: the tool's alias when the operator gave it one, else its own name.
     pub name: String,
-    /// The upstream's id (what rules name) and the tool's own name there.
+    /// The upstream's id (what rules name) and the tool's own name there (what rules and the
+    /// call's route name, whatever it's listed as).
     pub upstream: String,
     pub tool: String,
     pub action: Action,
@@ -129,6 +212,8 @@ pub struct Offered {
     pub definition: Value,
     /// roll's `approval` argument was added to its schema (the tool has none of its own).
     pub roll_approval: bool,
+    /// Its upstream takes each person's own sign-in: it's offered to the person it's listed for.
+    pub oauth: bool,
 }
 
 /// What an upstream lists now.
@@ -141,7 +226,35 @@ struct Listed {
 struct Posted {
     status: u16,
     session: Option<String>,
+    /// Its `Retry-After`, in seconds.
+    retry_after: Option<Duration>,
     answer: Option<Value>,
+}
+
+/// A wait as an answer says it: whole seconds, at least one.
+fn seconds(wait: Duration) -> u64 {
+    (wait.as_secs_f64().ceil() as u64).max(1)
+}
+
+/// A call roll didn't send: 429, with when to come back (`Retry-After`) and, when a limit of the
+/// operator's refused it, that limit (`RateLimit-*`, as a grant's own limit answers).
+fn too_many(code: &str, message: String, wait: Option<Duration>, limit: Option<(u32, &str)>) -> Response {
+    let mut body = json!({ "error": message, "code": code, "retry_after": wait.map(seconds) });
+    if let Some((rate, per)) = limit {
+        body["limit"] = json!(rate);
+        body["per"] = json!(per);
+    }
+    let mut r = (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+    let h = r.headers_mut();
+    if let Some(wait) = wait {
+        h.insert(axum::http::header::RETRY_AFTER, seconds(wait).into());
+    }
+    if let Some((rate, _)) = limit {
+        h.insert("ratelimit-limit", rate.into());
+        h.insert("ratelimit-remaining", 0u32.into());
+        h.insert("ratelimit-reset", wait.map_or(1, seconds).into());
+    }
+    r
 }
 
 /// One line of an upstream's own text, cut: for an operator to read, never to act on.
@@ -165,50 +278,123 @@ fn by(ext: &Extensions) -> String {
     }
 }
 
+/// Whether a grant might call one pinned tool of an upstream: some rule of its reaches that tool
+/// (the upstream as a whole, or its name: `{"id": "mcpu_…", "index": "search,get_*"}`) at the
+/// action a call of it is ([`Pinned::action`]), allowed or asked, or it asks for anything else. What `/v1/mcp`
+/// lists and what the upstreams' list answers; the gate decides each call the same way.
+pub fn reaches_tool(grant: &roll_auth::Grant, upstream: &str, tool: &str, action: Action) -> bool {
+    let tool = roll_auth::scope::Resource { index: Some(tool.to_string()), ..roll_auth::scope::Resource::new("mcp", upstream) };
+    grant.ask_otherwise || grant.allows(&tool, action) != roll_auth::scope::Outcome::Deny
+}
+
+/// A pinned tool's name in what `/v1/mcp` lists: under its upstream's, by its alias or its own.
+fn listed_as(up: &Upstream, p: &Pinned) -> String {
+    format!("{}{}{}", up.name, upstreams::SEPARATOR, p.listed())
+}
+
 /// The routes, for rolld's API router (behind its gate): `/v1/mcp` calls them through it.
 pub fn routes(gateway: Arc<Gateway>) -> Router {
     Router::new()
         .route("/v1/mcp/upstreams", get(list).post(create))
-        .route("/v1/mcp/upstreams/{id}", get(one).delete(remove))
+        .route("/v1/mcp/upstreams/{id}", get(one).patch(limit).delete(remove))
         .route("/v1/mcp/upstreams/{id}/review", post(review))
         .route("/v1/mcp/upstreams/{id}/tools/{tool}/call", post(call))
+        .route("/v1/mcp/upstreams/{id}/tools/{tool}/curation", put(curate))
+        .merge(connect::routes())
         .with_state(gateway)
 }
 
 type G = State<Arc<Gateway>>;
 
-async fn list(State(g): G) -> Result<Json<Value>, Error> {
-    let a = g.access.clone();
-    Ok(Json(json!(blocking(move || a.upstreams()).await?)))
+/// `GET /v1/mcp/upstreams`. The operator (and a token of its) sees every upstream; a person who
+/// isn't an admin sees the ones that take their own sign-in. For whoever the request acts for,
+/// each of those carries `connection`: theirs, or `null`. Each carries `tools`: what was pinned
+/// for it, by name and action alone (a definition is text from outside roll, read by whoever
+/// reviews it: `GET /v1/mcp/upstreams/{id}`). `name` is the tool's own (what a rule names),
+/// `listed_as` what an agent lists it as; a tool the operator hid is in nobody's. A token is
+/// answered only the tools it reaches ([`reaches_tool`]): the gate keeps the upstreams its rules
+/// read, whole or in some tools.
+async fn list(State(g): G, ext: Extensions) -> Result<Json<Value>, Error> {
+    let (a, operator) = (g.access.clone(), g.operator(&ext));
+    let grant = roll_auth::Grant::on(&ext).cloned();
+    let who = connect::person(&ext).map(|p| p.user.clone());
+    let rows = blocking(move || {
+        let mine = match &who {
+            Some(user) => a.connections_of(user)?,
+            None => Vec::new(),
+        };
+        let mut out = Vec::new();
+        for up in a.upstreams()?.into_iter().filter(|u| operator || u.auth == Auth::Oauth) {
+            let mut v = json!(up);
+            if up.auth == Auth::Oauth && who.is_some() {
+                v["connection"] = mine.iter().find(|c| c.upstream == up.id).map_or(Value::Null, connect::own_view);
+            }
+            let pins = a.pinned(&up.id)?;
+            let reached = pins.iter().filter(|p| !p.curation.hidden && grant.as_ref().is_none_or(|g| reaches_tool(g, &up.id, &p.name, p.action())));
+            v["tools"] = reached.map(|p| json!({ "name": p.name, "listed_as": listed_as(&up, p), "action": p.action() })).collect();
+            out.push(v);
+        }
+        Ok(out)
+    })
+    .await?;
+    Ok(Json(json!(rows)))
 }
 
-/// `POST /v1/mcp/upstreams {name, url, credential?: {header?, scheme?, value}}`.
+/// `POST /v1/mcp/upstreams {name, url, credential?: {header?, scheme?, value}}`, or, for one that
+/// takes each person's own sign-in, `{name, url, auth: "oauth", oauth?: {issuer?, client_id?,
+/// client_secret?, scopes?}}`. Either takes `limits?: {calls_per_minute?, per_caller_per_minute?}`.
 async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+    // The registry is the operator's (and a token's it gave `admin` on mcp): a person who isn't
+    // an admin reaches this route for the list alone.
+    if !g.operator(&ext) {
+        return Err(Error::Forbidden("registering an upstream is the operator's".into()));
+    }
     let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
     let fields = body.as_object().ok_or_else(|| Error::BadRequest("the body is a JSON object".into()))?;
-    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "name" | "url" | "credential")) {
-        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream is name, url and credential")));
+    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "name" | "url" | "credential" | "auth" | "oauth" | "limits")) {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream is name, url, auth, credential, oauth and limits")));
     }
+    let limits = upstreams::Limits::default().with(&limits_change(fields.get("limits").unwrap_or(&Value::Null))?);
     let name = body["name"].as_str().unwrap_or_default().to_string();
     let url = body["url"].as_str().unwrap_or_default().trim().to_string();
     g.check_url(&url).map_err(Error::BadRequest)?;
+    let auth = match fields.get("auth") {
+        None | Some(Value::Null) => Auth::Shared,
+        Some(a) => a.as_str().and_then(Auth::parse).ok_or_else(|| Error::BadRequest("auth is \"shared\" (one credential of the operator's) or \"oauth\" (each person's own sign-in)".into()))?,
+    };
     let credential = match fields.get("credential") {
         None | Some(Value::Null) => None,
+        Some(_) if auth == Auth::Oauth => return Err(Error::BadRequest("an oauth upstream takes each person's own authorization: it has no credential of the operator's".into())),
         Some(c) => Some(g.new_credential(c, &ext)?),
+    };
+    let oauth = match (auth, fields.get("oauth")) {
+        (Auth::Oauth, o) => Some(g.new_oauth(o.unwrap_or(&Value::Null), &ext)?),
+        (Auth::Shared, None | Some(Value::Null)) => None,
+        (Auth::Shared, Some(_)) => return Err(Error::BadRequest("oauth goes with \"auth\": \"oauth\"".into())),
     };
     let (a, who) = (g.access.clone(), by(&ext));
     let seal = g.settings.seal.clone();
     let up = blocking(move || {
-        let sealing = credential.as_ref().map(|(view, value)| {
+        let sealer = |bound: fn(&str) -> String, value: String| {
             let seal = seal.clone();
-            let f = move |id: &str| seal.as_ref().ok_or_else(|| "no key to seal with".to_string())?.seal(id, &value.0);
-            (view.clone(), f)
-        });
-        a.create_upstream(&name, &url, sealing.as_ref().map(|(v, f)| (v.clone(), f as upstreams::SealFn<'_>)), &who)
+            move |id: &str| seal.as_ref().ok_or_else(|| "no key to seal with".to_string())?.seal(&bound(id), &value)
+        };
+        let sealing = credential.map(|(view, value)| (view, sealer(str::to_string, value.0)));
+        let secret = oauth.as_ref().and_then(|o| o.secret.as_ref()).map(|s| sealer(connect::client_bound, s.0.clone()));
+        let oauth = oauth.as_ref().map(|o| upstreams::NewOauth { issuer: o.issuer.clone(), client_id: o.client_id.clone(), secret: secret.as_ref().map(|f| f as upstreams::SealFn<'_>), scopes: o.scopes.clone() });
+        a.create_upstream(&name, &url, sealing.as_ref().map(|(v, f)| (v.clone(), f as upstreams::SealFn<'_>)), oauth, limits, &who)
     })
     .await?;
-    tracing::info!(upstream = %up.id, name = %up.name, host = %host(&up.url), "an upstream MCP server was registered");
+    tracing::info!(upstream = %up.id, name = %up.name, host = %host(&up.url), auth = ?up.auth, "an upstream MCP server was registered");
     Ok((StatusCode::CREATED, Json(json!(up))).into_response())
+}
+
+/// A new `oauth` upstream's settings as its body gave them.
+struct NewOauth {
+    issuer: Option<String>,
+    client_id: Option<String>,
+    secret: Option<Secret>,
+    scopes: Option<String>,
 }
 
 /// A header value that never prints.
@@ -226,19 +412,91 @@ fn host(url: &str) -> String {
 }
 
 /// `GET /v1/mcp/upstreams/{id}`: the upstream, its pinned tools, and which are held: what it
-/// lists now, read again, against what was reviewed.
-async fn one(State(g): G, Path(id): Path<String>) -> Result<Json<Value>, Error> {
+/// lists now, read again, against what was reviewed. For whoever manages it, `stats`: how its
+/// calls went on this node lately ([`health`]).
+async fn one(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<Json<Value>, Error> {
     let (up, pins) = g.read(&id).await?;
-    let listed = g.list_live(&up).await;
-    Ok(Json(g.view(&up, &pins, listed)))
+    // An `oauth` upstream is read as whoever asks: it lists to each person what it lists to them.
+    let listed = match g.lane(&up, &ext).await {
+        Ok(lane) => g.list_live(&up, &lane).await,
+        Err(f) => Err(f),
+    };
+    let mut v = g.view(&up, &pins, listed);
+    // A failure's reason can be about anyone's call: the operator's to read, and a token's only
+    // with `admin` on this upstream (the rule that reviews it), never one that just reads it.
+    let upstream = roll_auth::scope::Resource::new("mcp", &up.id);
+    if g.operator(&ext) && roll_auth::Grant::on(&ext).is_none_or(|grant| grant.allows(&upstream, Action::Admin) == roll_auth::scope::Outcome::Allow) {
+        v["stats"] = g.health.stats(&up.id);
+    }
+    Ok(Json(v))
 }
 
-async fn remove(State(g): G, Path(id): Path<String>) -> Result<StatusCode, Error> {
+/// An upstream's limits from a body's `limits`: a field left out stays as it is and `null` clears
+/// it; `limits: null` is no change at registration and clears both in a `PATCH`.
+fn limits_change(limits: &Value) -> Result<upstreams::LimitsChange, Error> {
+    let fields = match limits {
+        Value::Null => return Ok(upstreams::LimitsChange::default()),
+        Value::Object(f) => f,
+        _ => return Err(Error::BadRequest("limits is an object: {calls_per_minute?, per_caller_per_minute?}".into())),
+    };
+    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "calls_per_minute" | "per_caller_per_minute")) {
+        return Err(Error::BadRequest(format!("unknown limit {k:?}: calls_per_minute and per_caller_per_minute")));
+    }
+    let limit = |name: &str| match fields.get(name) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(n) => match n.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(n) => Ok(Some(Some(n))),
+            None => Err(Error::BadRequest(format!("{name} is a whole number of calls a minute, or null for none"))),
+        },
+    };
+    Ok(upstreams::LimitsChange { calls_per_minute: limit("calls_per_minute")?, per_caller_per_minute: limit("per_caller_per_minute")? })
+}
+
+/// `PATCH /v1/mcp/upstreams/{id} {limits: {calls_per_minute?, per_caller_per_minute?} | null}`:
+/// how many calls of its tools roll lets through a minute, across every caller and for each one
+/// (a grant, or the person on an `oauth` upstream). A limit left out stays as it is, `null`
+/// clears it, and `limits: null` clears both. Nothing is asked of the upstream.
+async fn limit(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum::body::Bytes) -> Result<Json<Value>, Error> {
+    // How much of an upstream every caller gets is the operator's to say.
+    if !g.operator(&ext) {
+        return Err(Error::Forbidden("an upstream's limits are the operator's".into()));
+    }
+    let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
+    let fields = body.as_object().ok_or_else(|| Error::BadRequest("the body is a JSON object: {limits}".into()))?;
+    if let Some(k) = fields.keys().find(|k| k.as_str() != "limits") {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream's limits are what changes after it's registered")));
+    }
+    let change = match fields.get("limits") {
+        None => return Err(Error::BadRequest("the body is {limits: {calls_per_minute?, per_caller_per_minute?}}, or {limits: null} for none".into())),
+        Some(Value::Null) => upstreams::LimitsChange { calls_per_minute: Some(None), per_caller_per_minute: Some(None) },
+        Some(l) => limits_change(l)?,
+    };
+    let a = g.access.clone();
+    let up = blocking(move || {
+        let up = a.upstream(&id)?.ok_or_else(|| Error::NotFound(format!("no upstream {id}")))?;
+        a.limit_upstream(&up.id, &change)
+    })
+    .await?;
+    tracing::info!(upstream = %up.id, name = %up.name, calls_per_minute = ?up.limits.calls_per_minute, per_caller_per_minute = ?up.limits.per_caller_per_minute, by = %by(&ext), "an upstream MCP server's limits were set");
+    Ok(Json(json!(up)))
+}
+
+/// `DELETE /v1/mcp/upstreams/{id}`: the upstream, its pins and every person's connection to it.
+async fn remove(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<StatusCode, Error> {
     let (up, _) = g.read(&id).await?;
-    let (a, uid) = (g.access.clone(), up.id.clone());
-    blocking(move || a.delete_upstream(&uid)).await?;
+    let (a, uid, who) = (g.access.clone(), up.id.clone(), by(&ext));
+    let dropped = blocking(move || {
+        let dropped = a.delete_upstream(&uid)?;
+        for user in &dropped {
+            a.connection_event("drop", &uid, user, &who, json!({ "with": "the upstream was removed" }));
+        }
+        Ok(dropped)
+    })
+    .await?;
     g.forget(&up.id);
-    tracing::info!(upstream = %up.id, name = %up.name, "an upstream MCP server was removed");
+    g.health.forget(&up.id);
+    tracing::info!(upstream = %up.id, name = %up.name, connections = dropped.len(), "an upstream MCP server was removed");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -248,12 +506,18 @@ async fn remove(State(g): G, Path(id): Path<String>) -> Result<StatusCode, Error
 async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
     let wanted: Option<Value> = if body.iter().all(u8::is_ascii_whitespace) { None } else { Some(serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?) };
     let (up, _) = g.read(&id).await?;
+    // An `oauth` upstream is reviewed by a person, with their own connection: what it lists to
+    // them is what's pinned for everyone.
+    let lane = match g.lane(&up, &ext).await {
+        Ok(l) => l,
+        Err(f) => return Ok(f.person_refusal().unwrap_or_else(|| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} couldn't be reviewed: {}", up.name, f.words())))),
+    };
     // Its protocol is read again too: a review starts from nothing.
     g.forget(&up.id);
     let fresh = Upstream { protocol: None, ..up.clone() };
-    let listed = match g.list_live(&fresh).await {
+    let listed = match g.list_live(&fresh, &lane).await {
         Ok(l) => l,
-        Err(f) => return Ok(refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} couldn't be reviewed: {}", up.name, f.words()))),
+        Err(f) => return Ok(f.person_refusal().unwrap_or_else(|| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} couldn't be reviewed: {}", up.name, f.words())))),
     };
     let chosen: Vec<Value> = match wanted.as_ref().map(|w| &w["tools"]) {
         None => listed.tools.clone(),
@@ -273,18 +537,18 @@ async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum
         }
         Some(_) => return Err(Error::BadRequest("tools is an object of each tool's name and the hash it was read with".into())),
     };
-    let protocol = g.session(&up.id).map_or_else(|| LEGACY[0].to_string(), |s| s.protocol);
+    let protocol = g.session(&lane.key).map_or_else(|| LEGACY[0].to_string(), |s| s.protocol);
     let (a, uid, who) = (g.access.clone(), up.id.clone(), by(&ext));
     let pins = blocking(move || a.pin(&uid, &protocol, &chosen, &who)).await?;
-    g.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&up.id);
+    g.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&lane.key);
     tracing::info!(upstream = %up.id, name = %up.name, tools = pins.len(), "an upstream MCP server's tools were reviewed");
     let (up, pins) = g.read(&up.id).await?;
     Ok(Json(g.view(&up, &pins, Ok(listed))).into_response())
 }
 
 /// `POST /v1/mcp/upstreams/{id}/tools/{tool}/call {arguments}`: one call of a pinned tool. The
-/// gate decided it as the pinned action; here the pin is read again and must be the one decided,
-/// and what the upstream lists now must still hash to it.
+/// gate decided it as the pin's action; here the pin is read again and must be the one decided
+/// (its hash, and its action as curated now), and what the upstream lists now must still hash to it.
 async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
     let body: Value = if body.iter().all(u8::is_ascii_whitespace) { json!({}) } else { serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))? };
     let arguments = match body.get("arguments") {
@@ -296,14 +560,42 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
     let Some(pin) = pins.into_iter().find(|p| p.name == tool) else {
         return Ok(refuse(StatusCode::NOT_FOUND, "not_pinned", format!("{} has no pinned tool of that name: an operator reviews its tools first", up.name)));
     };
-    // A review between the gate's decision and here: never run at an action nobody decided.
-    if let Some(d) = ext.get::<roll_access::evaluate::DecidedPin>()
-        && (d.action != pin.action || d.hash != pin.hash)
-    {
-        return Ok(refuse(StatusCode::CONFLICT, "reviewed", "this tool was reviewed again while the call was being decided: call it again"));
+    // Hidden is the operator's word that nobody runs it, whoever asks (the gate says so to a
+    // token before anyone is asked to approve; this is for every other caller).
+    if pin.curation.hidden {
+        return Ok(refuse(StatusCode::NOT_FOUND, "hidden", format!("an operator hid {}'s {}: it's pinned, and neither listed nor callable until they show it again", up.name, pin.name)));
     }
-    match g.hashes(&up).await {
-        Err(why) => return Ok(refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} can't be checked against its review: {why}", up.name))),
+    // A review, or the operator holding it at another action, between the gate's decision and
+    // here: never run at an action nobody decided.
+    if let Some(d) = ext.get::<roll_access::evaluate::DecidedPin>()
+        && (d.action != pin.action() || d.hash != pin.hash)
+    {
+        return Ok(refuse(StatusCode::CONFLICT, "reviewed", "this tool was reviewed or curated again while the call was being decided: call it again"));
+    }
+    // Whose call it is there: an `oauth` upstream is called as the person the request acts for,
+    // with their own token, or not at all.
+    let lane = match g.lane(&up, &ext).await {
+        Ok(l) => l,
+        Err(f) => return Ok(f.person_refusal().unwrap_or_else(|| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", f.words()))),
+    };
+    // From here the call counts ([`health`]). Before anything goes out: an upstream that asked
+    // roll to wait is left alone, and the operator's limits hold.
+    if let Some(r) = g.too_many(&up, &lane, &ext) {
+        return Ok(r);
+    }
+    match g.hashes(&up, &lane).await {
+        Err(why) => {
+            // A connection that stopped working while it was read says so, as itself.
+            if let Some(r) = g.lane(&up, &ext).await.err().and_then(|f| f.person_refusal()) {
+                return Ok(r);
+            }
+            // It answered 429 to being read: that's the hold this call now waits out.
+            if let Some(r) = g.busy(&up, &lane) {
+                return Ok(r);
+            }
+            g.health.record(&up.id, Outcome::Unreachable(&why));
+            return Ok(refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} can't be checked against its review: {why}", up.name)));
+        }
         Ok(now) => match now.get(&pin.name) {
             Some(h) if *h == pin.hash => {}
             Some(_) => return Ok(refuse(StatusCode::CONFLICT, "held", format!("{}'s {} changed since it was reviewed: it's held until an operator reviews it again", up.name, pin.name))),
@@ -312,19 +604,95 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
     }
     let params = json!({ "name": pin.name, "arguments": arguments });
     let extra = param_headers(&pin.definition, &arguments);
-    let (is_error, blocks, structured) = match g.request(&up, "tools/call", params, extra, CALL_MAX, CALL_TIMEOUT).await {
+    let sent = Instant::now();
+    let (is_error, blocks, structured) = match g.request(&up, &lane, "tools/call", params, extra, CALL).await {
         Ok(r) => {
             let blocks: Vec<Value> = r["content"].as_array().into_iter().flatten().take(BLOCKS_MAX).map(block).collect();
             (r["isError"] == true, blocks, if r["structuredContent"].is_object() { r["structuredContent"].clone() } else { Value::Null })
         }
         // Its own error is its answer (its words, marked as any of its text is).
         Err(f @ Failure::Rpc { .. }) => (true, vec![json!({ "type": "text", "upstream_text": f.words(), "outside": true })], Value::Null),
-        Err(Failure::Unreachable(why)) => {
+        // Its 429 is roll's to pass on as one: the caller waits as roll now does.
+        Err(Failure::Busy(wait)) => {
+            let when = match wait {
+                Some(w) => format!("nothing more is sent to it for now: try again in {} s", seconds(w)),
+                None => "it didn't say for how long: try again later".to_string(),
+            };
+            let why = format!("{} asked roll to wait (it answered HTTP 429), {when}", up.name);
+            g.health.record(&up.id, Outcome::Limited(&why));
+            return Ok(too_many("upstream_busy", why, wait, None));
+        }
+        Err(f) => {
+            if let Some(r) = f.person_refusal() {
+                return Ok(r);
+            }
+            let why = f.words();
             tracing::warn!(upstream = %up.id, host = %host(&up.url), "an upstream MCP call failed: {why}");
+            g.health.record(&up.id, Outcome::Unreachable(&why));
             return Ok(refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} didn't answer the call: {why}", up.name)));
         }
     };
+    let took = sent.elapsed();
+    if is_error {
+        let said = blocks.iter().find_map(|b| b["upstream_text"].as_str()).unwrap_or("the tool answered an error with no text");
+        g.health.record(&up.id, Outcome::ToolError(took, said));
+    } else {
+        g.health.record(&up.id, Outcome::Answered(took));
+    }
     Ok(Json(json!({ "upstream": up.id, "tool": pin.name, "outside": true, "is_error": is_error, "blocks": blocks, "upstream_structured": structured })).into_response())
+}
+
+/// `PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation {alias?, description?, hidden?, action?}`:
+/// how one pinned tool is offered. `alias` lists it under another name, `description` replaces
+/// what a model is told it does, `hidden` keeps it pinned and neither listed nor callable, and
+/// `action` holds it at a stricter action than its annotations gave it (one looser than the pin's
+/// own is a 400). A field left out stays as it is, and `null` clears it. Nothing is asked of
+/// the upstream, and the pin (its definition, hash and the action its annotations gave it)
+/// doesn't move: `tool` is always the upstream's own name for it.
+async fn curate(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Json<Value>, Error> {
+    // What every agent is offered, and in whose words, is the operator's to say.
+    if !g.operator(&ext) {
+        return Err(Error::Forbidden("curating an upstream's tools is the operator's".into()));
+    }
+    let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
+    let fields = body.as_object().filter(|f| !f.is_empty()).ok_or_else(|| Error::BadRequest("the body is a JSON object with what to change: alias, description, hidden or action".into()))?;
+    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "alias" | "description" | "hidden" | "action")) {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: a curation is alias, description, hidden and action")));
+    }
+    let text = |name: &str| match fields.get(name) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(s)) => Ok(Some(Some(s.clone()))),
+        Some(_) => Err(Error::BadRequest(format!("{name} is a string, or null to clear it"))),
+    };
+    let change = upstreams::Curate {
+        alias: text("alias")?,
+        description: text("description")?,
+        hidden: match fields.get("hidden") {
+            None => None,
+            Some(Value::Null) => Some(false),
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err(Error::BadRequest("hidden is true or false".into())),
+        },
+        action: match fields.get("action") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(held) => match held.as_str().and_then(upstreams::curated_action) {
+                Some(a) => Some(Some(a)),
+                None => return Err(Error::BadRequest("action is \"read\", \"write\" or \"delete\" (never looser than the tool was pinned), or null for the pinned one".into())),
+            },
+        },
+    };
+    let a = g.access.clone();
+    let (up, pin) = blocking(move || {
+        let up = a.upstream(&id)?.ok_or_else(|| Error::NotFound(format!("no upstream {id}")))?;
+        let pin = a.curate(&up.id, &tool, &change)?;
+        Ok((up, pin))
+    })
+    .await?;
+    // The description is the operator's own words: its length, never the words.
+    tracing::info!(upstream = %up.id, name = %up.name, tool = %pin.name, alias = ?pin.curation.alias, described = pin.curation.description.is_some(), hidden = pin.curation.hidden, pinned_action = %pin.pinned_action, action = %pin.action(), by = %by(&ext), "an upstream MCP server's pinned tool was curated");
+    Ok(Json(json!({ "name": pin.name, "listed_as": listed_as(&up, &pin), "action": pin.action(), "pinned_action": pin.pinned_action, "hash": pin.hash, "curation": pin.curation })))
 }
 
 /// One content block of an upstream's result, as the envelope carries it: marked `outside`, its
@@ -401,7 +769,79 @@ impl Gateway {
             b = b.dns_resolver(roll_net::PublicOnly);
         }
         let client = b.build().map_err(|e| e.to_string())?;
-        Ok(Arc::new(Gateway { access, client, settings, live: Default::default(), sessions: Default::default(), ids: Default::default() }))
+        Ok(Arc::new(Gateway { access, client, settings, live: Default::default(), sessions: Default::default(), servers: Default::default(), refreshing: Default::default(), health: Default::default(), ids: Default::default() }))
+    }
+
+    /// Every upstream's calls on this node since it started, by upstream id: what rolld's metrics
+    /// publish the change of.
+    pub fn counts(&self) -> Vec<(String, Counts)> {
+        self.health.totals()
+    }
+
+    /// The 429 a call gets while its lane's upstream asked roll to wait, if it did.
+    fn busy(&self, up: &Upstream, lane: &Lane) -> Option<Response> {
+        let left = self.health.held(&lane.key)?;
+        let why = format!("{} asked roll to wait (it answered HTTP 429), so nothing is sent to it for now: try again in {} s", up.name, seconds(left));
+        self.health.record(&up.id, Outcome::Limited(&why));
+        Some(too_many("upstream_busy", why, Some(left), None))
+    }
+
+    /// The 429 a call gets instead of going out: its upstream asked roll to wait, or it's over a
+    /// limit of the operator's. A caller's own limit is taken first, so one caller over theirs
+    /// spends none of everyone's. Each node allows its share of a limit, as it does of a grant's
+    /// rate (`Access::rate_share`).
+    fn too_many(&self, up: &Upstream, lane: &Lane, ext: &Extensions) -> Option<Response> {
+        if let Some(r) = self.busy(up, lane) {
+            return Some(r);
+        }
+        // Who a caller is: the person on an `oauth` upstream (whichever token of theirs), else
+        // the grant, else the operator's own token.
+        let caller = match (&lane.person, roll_auth::Grant::on(ext)) {
+            (Some(user), _) => format!("person:{user}"),
+            (None, Some(grant)) => grant.id.to_string(),
+            (None, None) => "operator".to_string(),
+        };
+        let limits = [(up.limits.per_caller_per_minute, format!("{}\n{caller}", up.id), "caller"), (up.limits.calls_per_minute, up.id.clone(), "upstream")];
+        for (rate, key, per) in limits {
+            let Some(rate) = rate else { continue };
+            // What this node enforces, and so what its answer says (as a grant's `RateLimit-*` do).
+            let share = self.access.rate_share(rate);
+            let Err(wait) = self.health.take(&key, share) else { continue };
+            let whose = if per == "caller" { "from each caller" } else { "in all" };
+            let why = format!("{} takes {rate} calls a minute {whose} (its operator's limit): try again in {} s", up.name, seconds(wait));
+            self.health.record(&up.id, Outcome::Limited(&why));
+            return Some(too_many("upstream_rate_limited", why, Some(wait), Some((share, per))));
+        }
+        None
+    }
+
+    /// Whether a request is the operator's: its token, an admin's session, or a token the
+    /// operator made (the gate sends those on as the operator's); anyone on an open daemon.
+    fn operator(&self, ext: &Extensions) -> bool {
+        roll_auth::Operator::on(ext) || !self.settings.locked
+    }
+
+    /// Whose requests to `up` a request's are. A `shared` upstream's credential is the
+    /// operator's, for the operator and its tokens. An `oauth` upstream is used only as the
+    /// person the request acts for, once they've connected: nobody else's token is ever sent.
+    async fn lane(&self, up: &Upstream, ext: &Extensions) -> Result<Lane, Failure> {
+        match up.auth {
+            Auth::Shared if self.operator(ext) => Ok(Lane::shared(up)),
+            Auth::Shared => Err(Failure::Person { code: "no_person", message: format!("{} runs on one credential of the operator's: it's for the operator's own tokens", up.name) }),
+            Auth::Oauth => {
+                let Some(who) = connect::person(ext) else {
+                    return Err(Failure::Person {
+                        code: "no_person",
+                        message: format!("{} takes each person's own sign-in, and this caller acts for no person (the operator's token, or a machine client's): nobody else's authorization is sent for it", up.name),
+                    });
+                };
+                let conn = self.connection(up, &who.user).await?;
+                match self.unusable(up, conn.as_ref()) {
+                    Some(f) => Err(f),
+                    None => Ok(Lane::of(up, &who.user)),
+                }
+            }
+        }
     }
 
     /// Whether `url` may be an upstream: https on a public address, with no credentials in it.
@@ -421,6 +861,58 @@ impl Gateway {
             return Err("an upstream is on a public address".into());
         }
         Ok(())
+    }
+
+    /// A new `oauth` upstream's settings: an issuer to hold it to, roll's client there when the
+    /// operator registered one, and the scopes to ask for. All of it is the operator's to say: an
+    /// upstream that takes people's sign-ins is offered to everyone who can sign in to roll.
+    fn new_oauth(&self, o: &Value, ext: &Extensions) -> Result<NewOauth, Error> {
+        if roll_auth::Grant::on(ext).is_some() {
+            return Err(Error::Forbidden("an upstream that takes people's own sign-in is the operator's to register: a token registers shared ones".into()));
+        }
+        if self.settings.seal.is_none() {
+            return Err(Error::BadRequest("oauth upstreams aren't on this server (people's tokens need ROLL_SECRET_KEY)".into()));
+        }
+        let empty = serde_json::Map::new();
+        let fields = match o {
+            Value::Null => &empty,
+            Value::Object(f) => f,
+            _ => return Err(Error::BadRequest("oauth is an object: {issuer?, client_id?, client_secret?, scopes?}".into())),
+        };
+        if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "issuer" | "client_id" | "client_secret" | "scopes")) {
+            return Err(Error::BadRequest(format!("unknown oauth field {k:?}: issuer, client_id, client_secret and scopes")));
+        }
+        let text = |name: &str, max: usize| -> Result<Option<String>, Error> {
+            match fields.get(name) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) if !s.is_empty() && s.len() <= max && s.bytes().all(|b| (0x20..0x7f).contains(&b)) => Ok(Some(s.clone())),
+                Some(_) => Err(Error::BadRequest(format!("oauth.{name} is one line of at most {max} characters"))),
+            }
+        };
+        let issuer = text("issuer", URL_MAX)?;
+        if let Some(i) = &issuer {
+            let shaped = !i.contains(' ') && url::Url::parse(i).is_ok_and(|u| u.query().is_none() && u.fragment().is_none());
+            if !shaped || self.check_url(i).is_err() {
+                return Err(Error::BadRequest("oauth.issuer is an authorization server's issuer: an https URL on a public address".into()));
+            }
+        }
+        let (client_id, secret) = (text("client_id", 512)?, text("client_secret", CREDENTIAL_MAX)?.map(Secret));
+        if let Some(s) = &secret {
+            if client_id.is_none() {
+                return Err(Error::BadRequest("oauth.client_secret goes with oauth.client_id".into()));
+            }
+            // Whether something is a reference is roll secrets' parser's to say, exactly.
+            match Reference::parse(&s.0) {
+                Ok(None) => {}
+                Ok(Some(_)) => return Err(Error::BadRequest("a roll:// reference isn't a client secret's value (it would be sent as it's written)".into())),
+                Err(e) => return Err(Error::BadRequest(e.0)),
+            }
+        }
+        let scopes = match text("scopes", oauth::SCOPES_MAX)? {
+            None => None,
+            Some(s) => Some(oauth::scopes(&s).filter(|kept| *kept == s).ok_or_else(|| Error::BadRequest("oauth.scopes is scopes separated by single spaces".into()))?),
+        };
+        Ok(NewOauth { issuer, client_id, secret, scopes })
     }
 
     /// A new upstream's credential from its body: where it goes, and the value to seal. The
@@ -497,7 +989,10 @@ impl Gateway {
                     (Ok(_), Some(t)) if upstreams::definition_hash(t) != p.hash => Some("changed"),
                     _ => None,
                 };
-                let mut t = json!({ "name": p.name, "listed_as": format!("{}{}{}", up.name, upstreams::SEPARATOR, p.name), "action": p.action, "hash": p.hash, "state": if held.is_some() { "held" } else { "offered" }, "pinned": p.definition });
+                // `state` is the pin against what the upstream lists now; `curation` is the
+                // operator's own (a hidden tool is offered to nobody, whatever its state).
+                // `action` is what a call is decided as, `pinned_action` what its annotations said.
+                let mut t = json!({ "name": p.name, "listed_as": listed_as(up, p), "action": p.action(), "pinned_action": p.pinned_action, "hash": p.hash, "state": if held.is_some() { "held" } else { "offered" }, "pinned": p.definition, "curation": p.curation });
                 if let Some(why) = held {
                     t["held"] = json!(why);
                 }
@@ -529,13 +1024,34 @@ impl Gateway {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
     }
 
+    /// Forget an upstream's sessions and what it lists, in every lane.
     fn forget(&self, id: &str) {
-        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
-        self.live.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        let (of, own) = (format!("{id}\n"), id);
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| k != own && !k.starts_with(&of));
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| k != own && !k.starts_with(&of));
+        self.refreshing.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, lock| !k.starts_with(&of) || Arc::strong_count(lock) > 1);
     }
 
-    /// The header an upstream's credential goes in, opened for this request.
-    async fn credential(&self, up: &Upstream) -> Result<Option<(String, reqwest::header::HeaderValue)>, Failure> {
+    /// Forget one lane's session and what its upstream lists to it.
+    fn forget_lane(&self, lane: &Lane) {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&lane.key);
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&lane.key);
+        self.refreshing.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+
+    /// The header a request's credential goes in, opened for this request: a person's own token
+    /// in their lane (refreshed first when it's due, or when `renew`: the upstream refused it),
+    /// else the upstream's shared one.
+    async fn credential(&self, up: &Upstream, lane: &Lane, renew: bool) -> Result<Option<(String, reqwest::header::HeaderValue)>, Failure> {
+        if let Some(user) = &lane.person {
+            let token = self.person_token(up, user, renew).await?;
+            let mut header = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token.0)).map_err(|_| Failure::Unreachable("this person's token isn't a header value".into()))?;
+            header.set_sensitive(true);
+            return Ok(Some(("Authorization".to_string(), header)));
+        }
+        if up.auth == Auth::Oauth {
+            return Err(Failure::Person { code: "no_person", message: format!("{} takes each person's own sign-in", up.name) });
+        }
         let (a, id) = (self.access.clone(), up.id.clone());
         let Some(c) = blocking(move || a.upstream_credential(&id)).await.map_err(|_| Failure::Unreachable("its credential couldn't be read".into()))? else { return Ok(None) };
         let opened = self.settings.seal.as_ref().and_then(|s| s.open(&up.id, &c.sealed).ok()).map(Secret);
@@ -565,9 +1081,10 @@ impl Gateway {
         let mut resp = req.send().await.map_err(|e| category(&e))?;
         let status = resp.status().as_u16();
         let session = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()).filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_string);
+        let retry_after = health::retry_after(resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()));
         let sse = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("text/event-stream"));
         // A notification has no answer to read.
-        let Some(id) = msg.get("id") else { return Ok(Posted { status, session, answer: None }) };
+        let Some(id) = msg.get("id") else { return Ok(Posted { status, session, retry_after, answer: None }) };
         let mut buf: Vec<u8> = Vec::new();
         let mut from = 0;
         loop {
@@ -578,7 +1095,7 @@ impl Gateway {
                     }
                     buf.extend_from_slice(&c);
                     if sse && let Some(answer) = sse_answer(&buf, &mut from, id, false) {
-                        return Ok(Posted { status, session, answer: Some(answer) });
+                        return Ok(Posted { status, session, retry_after, answer: Some(answer) });
                     }
                 }
                 Ok(None) => break,
@@ -586,7 +1103,7 @@ impl Gateway {
             }
         }
         let answer = if sse { sse_answer(&buf, &mut from, id, true) } else { serde_json::from_slice::<Value>(&buf).ok().filter(Value::is_object) };
-        Ok(Posted { status, session, answer })
+        Ok(Posted { status, session, retry_after, answer })
     }
 
     fn next_id(&self) -> u64 {
@@ -600,8 +1117,14 @@ impl Gateway {
         if up.protocol.as_deref() != Some(MODERN) {
             let init = json!({ "jsonrpc": "2.0", "id": self.next_id(), "method": "initialize", "params": { "protocolVersion": LEGACY[0], "capabilities": {}, "clientInfo": client } });
             let p = self.post(&up.url, credential, Vec::new(), &init, HANDSHAKE_MAX, HANDSHAKE_TIMEOUT).await?;
-            if matches!(p.status, 401 | 403) {
-                return Err(Failure::Unreachable(format!("it refused roll's credential (HTTP {})", p.status)));
+            if p.status == 429 {
+                return Err(Failure::Busy(p.retry_after));
+            }
+            if p.status == 401 {
+                return Err(Failure::Refused);
+            }
+            if p.status == 403 {
+                return Err(Failure::Unreachable("it refused roll's credential (HTTP 403)".into()));
             }
             if (200..300).contains(&p.status)
                 && let Some(v) = p.answer.as_ref().and_then(|a| a["result"]["protocolVersion"].as_str())
@@ -618,8 +1141,14 @@ impl Gateway {
         let s = Session { protocol: MODERN.to_string(), id: None };
         let discover = s.message(self.next_id(), "server/discover", json!({}));
         let p = self.post(&up.url, credential, s.headers("server/discover", &Value::Null), &discover, HANDSHAKE_MAX, HANDSHAKE_TIMEOUT).await?;
-        if matches!(p.status, 401 | 403) {
-            return Err(Failure::Unreachable(format!("it refused roll's credential (HTTP {})", p.status)));
+        if p.status == 429 {
+            return Err(Failure::Busy(p.retry_after));
+        }
+        if p.status == 401 {
+            return Err(Failure::Refused);
+        }
+        if p.status == 403 {
+            return Err(Failure::Unreachable("it refused roll's credential (HTTP 403)".into()));
         }
         let speaks = (200..300).contains(&p.status) && p.answer.as_ref().and_then(|a| a["result"]["supportedVersions"].as_array()).is_some_and(|v| v.iter().any(|x| x == MODERN));
         if speaks {
@@ -631,46 +1160,84 @@ impl Gateway {
         }
     }
 
-    /// One request to the upstream in its session (opened if there's none; opened again, once, if
-    /// the upstream no longer knows it): the result.
-    async fn request(&self, up: &Upstream, method: &str, params: Value, extra: Vec<(String, String)>, limit: usize, timeout: Duration) -> Result<Value, Failure> {
-        let credential = self.credential(up).await?;
+    /// One request to the upstream in a lane: the result. A person's token the upstream refuses
+    /// is renewed once and the request sent again; refused again, their connection waits for
+    /// them to connect again.
+    ///
+    /// An upstream that answers 429 with `Retry-After` is left alone in this lane for that long
+    /// (at most [`health::HOLD_MAX`]): nothing is sent meanwhile, whatever asks.
+    async fn request(&self, up: &Upstream, lane: &Lane, method: &str, params: Value, extra: Vec<(String, String)>, bounds: Bounds) -> Result<Value, Failure> {
+        if let Some(left) = self.health.held(&lane.key) {
+            return Err(Failure::Busy(Some(left)));
+        }
+        let mut renew = false;
+        loop {
+            let credential = self.credential(up, lane, renew).await?;
+            match (self.exchange(up, lane, &credential, (method, &params, extra.as_slice()), bounds).await, &lane.person) {
+                (Err(Failure::Busy(asked)), _) => {
+                    let held = asked.map(|a| self.health.hold(&lane.key, a)).filter(|h| !h.is_zero());
+                    tracing::info!(upstream = %up.id, host = %host(&up.url), held_s = held.map(|h| h.as_secs()), "an upstream MCP server answered 429");
+                    return Err(Failure::Busy(held));
+                }
+                (Err(Failure::Refused), Some(_)) if !renew => renew = true,
+                (Err(Failure::Refused), Some(user)) => {
+                    let why = "the upstream refused the token its authorization server issued";
+                    return Err(match self.connection(up, user).await? {
+                        Some(conn) => self.lapsed(up, &conn, why).await,
+                        None => Failure::Unreachable(why.into()),
+                    });
+                }
+                (other, _) => return other,
+            }
+        }
+    }
+
+    /// One request to the upstream in its lane's session (opened if there's none; opened again,
+    /// once, if the upstream no longer knows it), with the credential given: the result.
+    async fn exchange(&self, up: &Upstream, lane: &Lane, credential: &Option<(String, reqwest::header::HeaderValue)>, (method, params, extra): (&str, &Value, &[(String, String)]), bounds: Bounds) -> Result<Value, Failure> {
         for attempt in 0..2 {
-            let session = match self.session(&up.id) {
+            let session = match self.session(&lane.key) {
                 Some(s) => s,
                 None => {
-                    let s = self.establish(up, &credential).await?;
-                    self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(up.id.clone(), s.clone());
+                    let s = self.establish(up, credential).await?;
+                    let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    if sessions.len() >= LANES_MAX {
+                        sessions.clear();
+                    }
+                    sessions.insert(lane.key.clone(), s.clone());
                     s
                 }
             };
             let msg = session.message(self.next_id(), method, params.clone());
-            let mut headers = session.headers(method, &params);
+            let mut headers = session.headers(method, params);
             if session.protocol == MODERN {
                 headers.extend(extra.iter().cloned());
             }
-            let mut p = self.post(&up.url, &credential, headers, &msg, limit, timeout).await?;
+            let mut p = self.post(&up.url, credential, headers, &msg, bounds.limit, bounds.timeout).await?;
             if p.status == 404 && session.id.is_some() && attempt == 0 {
-                self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&up.id);
+                self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&lane.key);
                 continue;
             }
             return match p.answer.as_mut() {
+                // Its 429 is about roll's requests, whatever body came with it.
+                _ if p.status == 429 => Err(Failure::Busy(p.retry_after)),
                 Some(a) if (200..300).contains(&p.status) && a["result"].is_object() => Ok(a["result"].take()),
                 Some(a) if a["error"].is_object() => Err(Failure::Rpc { code: a["error"]["code"].as_i64().unwrap_or(0), message: clip(a["error"]["message"].as_str().unwrap_or(""), 2000) }),
-                _ if matches!(p.status, 401 | 403) => Err(Failure::Unreachable(format!("it refused roll's credential (HTTP {})", p.status))),
+                _ if p.status == 401 => Err(Failure::Refused),
+                _ if p.status == 403 => Err(Failure::Unreachable("it refused roll's credential (HTTP 403)".into())),
                 _ => Err(Failure::Unreachable(format!("it answered HTTP {} without a JSON-RPC answer", p.status))),
             };
         }
         Err(Failure::Unreachable("its session couldn't be opened again".into()))
     }
 
-    /// What the upstream lists now, read from it: the tools that can be pinned, and the rest.
-    async fn list_live(&self, up: &Upstream) -> Result<Listed, Failure> {
+    /// What the upstream lists now in a lane, read from it: the tools that can be pinned, and the rest.
+    async fn list_live(&self, up: &Upstream, lane: &Lane) -> Result<Listed, Failure> {
         let mut listed = Listed { tools: Vec::new(), skipped: Vec::new() };
         let mut cursor: Option<String> = None;
         for _ in 0..PAGES_MAX {
             let params = cursor.as_ref().map_or_else(|| json!({}), |c| json!({ "cursor": c }));
-            let mut page = self.request(up, "tools/list", params, Vec::new(), PAGE_MAX, LIST_TIMEOUT).await?;
+            let mut page = self.request(up, lane, "tools/list", params, Vec::new(), LIST).await?;
             let Some(tools) = page["tools"].as_array_mut() else { return Err(Failure::Unreachable("its tools/list answered no tools".into())) };
             for t in tools.drain(..) {
                 let name = t["name"].as_str().unwrap_or_default().to_string();
@@ -697,25 +1264,48 @@ impl Gateway {
             }
         }
         let hashes: HashMap<String, String> = listed.tools.iter().map(|t| (t["name"].as_str().unwrap_or_default().to_string(), upstreams::definition_hash(t))).collect();
-        self.live.lock().unwrap_or_else(|e| e.into_inner()).insert(up.id.clone(), Live { at: Instant::now(), stamp: (up.url.clone(), up.reviewed_at), hashes: Ok(Arc::new(hashes)) });
+        self.believe(lane, Live { at: Instant::now(), stamp: (up.url.clone(), up.reviewed_at), hashes: Ok(Arc::new(hashes)) });
         Ok(listed)
     }
 
-    /// Each tool the upstream lists now, by name, as its hash: read at most every `live_for`.
-    async fn hashes(&self, up: &Upstream) -> Result<Arc<HashMap<String, String>>, String> {
+    /// Keep what a lane's upstream lists, for a while: what's gone stale goes first when there
+    /// are too many, then all of it (it's read again).
+    fn believe(&self, lane: &Lane, live: Live) {
+        let mut all = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if all.len() >= LANES_MAX {
+            let keep = self.settings.live_for;
+            all.retain(|_, l| l.at.elapsed() < keep);
+            if all.len() >= LANES_MAX {
+                all.clear();
+            }
+        }
+        all.insert(lane.key.clone(), live);
+    }
+
+    /// Each tool the upstream lists now in a lane, by name, as its hash: read at most every `live_for`.
+    async fn hashes(&self, up: &Upstream, lane: &Lane) -> Result<Arc<HashMap<String, String>>, String> {
         let stamp = (up.url.clone(), up.reviewed_at);
-        if let Some(l) = self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&up.id)
+        if let Some(l) = self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&lane.key)
             && l.stamp == stamp
             && l.at.elapsed() < if l.hashes.is_ok() { self.settings.live_for } else { DOWN_FOR.min(self.settings.live_for) }
         {
             return l.hashes.clone();
         }
-        match self.list_live(up).await {
-            Ok(_) => self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&up.id).map(|l| l.hashes.clone()).unwrap_or_else(|| Err("it was removed".into())),
+        // While it asked roll to wait, it isn't asked: what it last listed stands (a call isn't
+        // sent meanwhile either, so nothing runs on a listing that wasn't checked).
+        if self.health.held(&lane.key).is_some()
+            && let Some(l) = self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&lane.key)
+            && l.stamp == stamp
+            && l.hashes.is_ok()
+        {
+            return l.hashes.clone();
+        }
+        match self.list_live(up, lane).await {
+            Ok(_) => self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&lane.key).map(|l| l.hashes.clone()).unwrap_or_else(|| Err("it was removed".into())),
             Err(f) => {
                 let why = clip(&f.words(), 300);
                 tracing::info!(upstream = %up.id, host = %host(&up.url), "an upstream MCP server's tools couldn't be read: {why}");
-                self.live.lock().unwrap_or_else(|e| e.into_inner()).insert(up.id.clone(), Live { at: Instant::now(), stamp, hashes: Err(why.clone()) });
+                self.believe(lane, Live { at: Instant::now(), stamp, hashes: Err(why.clone()) });
                 Err(why)
             }
         }
@@ -727,16 +1317,27 @@ impl Gateway {
         blocking(move || Ok(a.upstreams()?.iter().any(|u| u.reviewed_at.is_some()))).await.unwrap_or(false)
     }
 
-    /// Every upstream's tools that are offered now: pinned, and listed by the upstream as they
-    /// were reviewed. An upstream that can't be read offers none (nothing unverified is listed).
-    pub async fn offered(self: &Arc<Self>) -> Vec<Offered> {
-        let a = self.access.clone();
+    /// Every upstream's tools that are offered now to whoever a request acts for (`person`):
+    /// pinned, not hidden, and listed by the upstream as they were reviewed. An upstream that can't be read
+    /// offers none (nothing unverified is listed), and one that takes people's own sign-in offers
+    /// its tools only to a person who is connected, read as that person.
+    pub async fn offered(self: &Arc<Self>, person: Option<&str>) -> Vec<Offered> {
+        let (a, who) = (self.access.clone(), person.map(str::to_string));
         let read = blocking(move || {
+            let mine = match &who {
+                Some(user) => a.connections_of(user)?,
+                None => Vec::new(),
+            };
             let mut out = Vec::new();
             for up in a.upstreams()? {
+                let lane = match (up.auth, &who) {
+                    (Auth::Shared, _) => Lane::shared(&up),
+                    (Auth::Oauth, Some(user)) if mine.iter().any(|c| c.upstream == up.id && c.connected()) => Lane::of(&up, user),
+                    (Auth::Oauth, _) => continue,
+                };
                 let pins = a.pinned(&up.id)?;
                 if !pins.is_empty() {
-                    out.push((up, pins));
+                    out.push((up, pins, lane));
                 }
             }
             Ok(out)
@@ -749,13 +1350,13 @@ impl Gateway {
                 return Vec::new();
             }
         };
-        let live = futures::future::join_all(all.iter().map(|(up, _)| self.hashes(up))).await;
+        let live = futures::future::join_all(all.iter().map(|(up, _, lane)| self.hashes(up, lane))).await;
         let mut out = Vec::new();
-        for ((up, pins), now) in all.iter().zip(live) {
+        for ((up, pins, _), now) in all.iter().zip(live) {
             let Ok(now) = now else { continue };
-            for p in pins.iter().filter(|p| now.get(&p.name) == Some(&p.hash)) {
+            for p in pins.iter().filter(|p| !p.curation.hidden && now.get(&p.name) == Some(&p.hash)) {
                 let (definition, roll_approval) = definition(up, p);
-                out.push(Offered { name: format!("{}{}{}", up.name, upstreams::SEPARATOR, p.name), upstream: up.id.clone(), tool: p.name.clone(), action: p.action, definition, roll_approval });
+                out.push(Offered { name: listed_as(up, p), upstream: up.id.clone(), tool: p.name.clone(), action: p.action(), definition, roll_approval, oauth: up.auth == Auth::Oauth });
             }
         }
         out
@@ -763,8 +1364,10 @@ impl Gateway {
 }
 
 /// A pinned tool as `/v1/mcp` lists it: the reviewed description and schema under the gateway's
-/// name, with the annotations its pinned action gives it (what the gate enforces, so a client's
-/// read-only mode and roll's agree).
+/// name, with the annotations its action gives it (what the gate enforces, so a client's
+/// read-only mode and roll's agree): the pinned one, or the stricter one the operator holds it
+/// at. The operator's curation changes that, the name it's listed under and the description
+/// alone: the schema and the title stay the pin's.
 fn definition(up: &Upstream, p: &Pinned) -> (Value, bool) {
     let d = &p.definition;
     let mut schema = if d["inputSchema"].is_object() { d["inputSchema"].clone() } else { json!({ "type": "object" }) };
@@ -775,13 +1378,15 @@ fn definition(up: &Upstream, p: &Pinned) -> (Value, bool) {
     if roll_approval {
         schema["properties"]["approval"] = json!({ "type": "string", "description": "apr_… from an approval_pending answer: waits, then runs" });
     }
-    let said = d["description"].as_str().unwrap_or_default();
-    let mut annotations = json!({ "readOnlyHint": p.action == Action::Read, "destructiveHint": p.action == Action::Delete, "openWorldHint": true });
+    // The operator's own words when there are some, else the upstream's as reviewed.
+    let said = p.curation.description.as_deref().unwrap_or_else(|| d["description"].as_str().unwrap_or_default());
+    let action = p.action();
+    let mut annotations = json!({ "readOnlyHint": action == Action::Read, "destructiveHint": action == Action::Delete, "openWorldHint": true });
     if let Some(i) = d["annotations"]["idempotentHint"].as_bool() {
         annotations["idempotentHint"] = json!(i);
     }
     let mut def = json!({
-        "name": format!("{}{}{}", up.name, upstreams::SEPARATOR, p.name),
+        "name": listed_as(up, p),
         "description": lockdown::visible(&format!("{} (an MCP server roll fronts): {said}", up.name)),
         "inputSchema": schema,
         "annotations": annotations,

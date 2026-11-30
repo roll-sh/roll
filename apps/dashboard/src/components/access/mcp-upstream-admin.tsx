@@ -1,0 +1,690 @@
+import { ChevronRight, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import {
+  curationChange,
+  definitionText,
+  diffLines,
+  gatewayApi,
+  lastErrorText,
+  limitField,
+  limitsChange,
+  newUpstream,
+  NO_CURATION,
+  NO_LIMITS,
+  offeredNames,
+  reviewBody,
+  reviewChanges,
+  reviewRows,
+  seen,
+  stricterThan,
+  type CuratedTool,
+  type Limits,
+  type ReviewRow,
+  type ToolAction,
+  type Upstream,
+  type UpstreamAuth,
+  type UpstreamConnection,
+  type UpstreamDetail,
+  type UpstreamStats,
+} from "@/lib/mcp-gateway-api";
+import { ApiError } from "@/lib/roll-api";
+import { btn, Confirm, Connecting, ErrorNote, input, primary } from "../ui";
+import { relative } from "./shell";
+
+const ACTION_TONE: Record<ToolAction, string> = { read: "text-muted", write: "text-fg", delete: "text-danger" };
+
+/** A tool's action as the gate decides it: read, write or delete. */
+export function ActionChip({ action }: { action: ToolAction }) {
+  return <span className={`shrink-0 rounded border border-line px-1.5 font-mono text-[11px] ${ACTION_TONE[action]}`}>{action}</span>;
+}
+
+const said = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
+  return (
+    <label className="block min-w-0 space-y-1">
+      <span className="block text-[11px] text-subtle">{label}</span>
+      {children}
+      {hint && <span className="block text-[11px] text-subtle">{hint}</span>}
+    </label>
+  );
+}
+
+/**
+ * Registering an upstream (the operator's): its name, its URL, and whose credential a call
+ * carries. A shared credential's value is write-only: it's sent once, kept sealed, and never
+ * answered again, so the form forgets it as soon as it's sent.
+ */
+export function RegisterUpstream({ onMade, onCancel }: { onMade: (u: Upstream) => Promise<void>; onCancel: () => void }) {
+  const [name, setName] = useState("");
+  const [url, setUrl] = useState("");
+  const [auth, setAuth] = useState<UpstreamAuth>("shared");
+  const [header, setHeader] = useState("Authorization");
+  const [scheme, setScheme] = useState("Bearer");
+  const [value, setValue] = useState("");
+  const [issuer, setIssuer] = useState("");
+  const [clientId, setClientId] = useState("");
+  const [clientSecret, setClientSecret] = useState("");
+  const [scopes, setScopes] = useState("");
+  const [own, setOwn] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const nameOk = /^[a-z0-9-]{1,32}$/.test(name.trim());
+  const submit = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const made = await gatewayApi.register(newUpstream({ name, url, auth, header, scheme, value, issuer, clientId, clientSecret, scopes }));
+      setValue("");
+      setClientSecret("");
+      await onMade(made);
+    } catch (e) {
+      setError(said(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const mono = `${input} w-full font-mono text-[12px]`;
+  return (
+    <form
+      className="rise space-y-4 border-b border-line bg-panel-2 px-5 py-4 text-[12px]"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submit();
+      }}
+    >
+      <div className="grid gap-3 sm:grid-cols-[minmax(0,14rem)_minmax(0,1fr)]">
+        <Field label="Name" hint="Its tools are listed as name__tool. Lowercase letters, digits and -.">
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="github" className={mono} spellCheck={false} autoComplete="off" autoFocus />
+        </Field>
+        <Field label="URL" hint="Its Streamable HTTP endpoint. A key never goes in the URL: only its origin is shown after this.">
+          <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://mcp.example.com/mcp" className={mono} spellCheck={false} autoComplete="off" inputMode="url" />
+        </Field>
+      </div>
+      <fieldset className="space-y-2">
+        <legend className="text-[11px] text-subtle">Whose credential a call carries</legend>
+        <div className="flex flex-wrap gap-2">
+          {(
+            [
+              ["shared", "One shared credential", "Yours, the same for every caller. Its tools are for the operator's tokens."],
+              ["oauth", "Each person's own sign-in", "Everyone connects their own account there. roll holds no credential of its own."],
+            ] as const
+          ).map(([id, label, what]) => (
+            <label key={id} className={`flex min-w-56 flex-1 cursor-pointer gap-2 rounded-lg border px-3 py-2 transition-colors duration-150 ${auth === id ? "border-line-2 bg-panel" : "border-line"}`}>
+              <input type="radio" name="upstream-auth" checked={auth === id} onChange={() => setAuth(id)} className="mt-0.5" />
+              <span>
+                <span className="block text-[13px] text-fg">{label}</span>
+                <span className="block text-muted">{what}</span>
+              </span>
+            </label>
+          ))}
+        </div>
+      </fieldset>
+      {auth === "shared" ? (
+        <div className="grid gap-3 sm:grid-cols-[minmax(0,12rem)_minmax(0,8rem)_minmax(0,1fr)]">
+          <Field label="Header">
+            <input value={header} onChange={(e) => setHeader(e.target.value)} className={mono} spellCheck={false} autoComplete="off" />
+          </Field>
+          <Field label="Scheme" hint="Empty sends the value alone.">
+            <input value={scheme} onChange={(e) => setScheme(e.target.value)} className={mono} spellCheck={false} autoComplete="off" />
+          </Field>
+          <Field label="Value" hint="Kept sealed and never shown again. Leave it empty for a server that takes none.">
+            <input type="password" value={value} onChange={(e) => setValue(e.target.value)} className={mono} spellCheck={false} autoComplete="new-password" />
+          </Field>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          <button type="button" onClick={() => setOwn((o) => !o)} aria-expanded={own} className="flex items-center gap-1.5 text-subtle hover:text-fg">
+            <ChevronRight className={`size-3.5 transition-transform duration-150 motion-reduce:transition-none ${own ? "rotate-90" : ""}`} strokeWidth={1.5} />
+            roll&apos;s client there (only when its authorization server needs one registered by hand)
+          </button>
+          {own && (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="Issuer" hint="Holds the server to this authorization server.">
+                <input value={issuer} onChange={(e) => setIssuer(e.target.value)} placeholder="https://auth.example.com" className={mono} spellCheck={false} autoComplete="off" />
+              </Field>
+              <Field label="Scopes" hint="Separated by single spaces.">
+                <input value={scopes} onChange={(e) => setScopes(e.target.value)} className={mono} spellCheck={false} autoComplete="off" />
+              </Field>
+              <Field label="Client ID">
+                <input value={clientId} onChange={(e) => setClientId(e.target.value)} className={mono} spellCheck={false} autoComplete="off" />
+              </Field>
+              <Field label="Client secret" hint="Kept sealed and never shown again.">
+                <input type="password" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)} className={mono} spellCheck={false} autoComplete="new-password" />
+              </Field>
+            </div>
+          )}
+        </div>
+      )}
+      <div className="flex items-center gap-2">
+        <button type="submit" disabled={busy || !nameOk || !url.trim()} className={primary}>
+          {busy ? <span className="shimmer">Adding…</span> : "Add server"}
+        </button>
+        <button type="button" onClick={onCancel} className={btn}>
+          Cancel
+        </button>
+        <span className="text-subtle">Nothing is offered to agents until you review its tools.</span>
+      </div>
+      <ErrorNote error={error} />
+    </form>
+  );
+}
+
+const STATE_LABEL: Record<ReviewRow["state"], string> = {
+  offered: "offered",
+  changed: "held: changed since its review",
+  gone: "held: no longer listed",
+  unreachable: "held: the server can't be read",
+  new: "new: not pinned",
+  skipped: "can't be pinned",
+};
+
+/**
+ * One upstream's review (the operator's): what it lists now against what was pinned. What's
+ * ticked is what agents are offered once it's pinned, each with the hash it was read with here,
+ * so a tool that changes while it's being read is refused (409) and read again.
+ */
+export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstream; refresh: () => Promise<void>; onGone: () => void }) {
+  const [detail, setDetail] = useState<UpstreamDetail | null>(null);
+  const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
+  const [shown, setShown] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [removing, setRemoving] = useState(false);
+
+  const take = (d: UpstreamDetail) => {
+    setDetail(d);
+    setPicked(new Set(offeredNames(reviewRows(d))));
+  };
+  const read = useCallback(async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      take(await gatewayApi.upstream(upstream.id));
+    } catch (e) {
+      setError(said(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [upstream.id]);
+  useEffect(() => {
+    void read();
+  }, [read]);
+
+  if (!detail) {
+    return (
+      <div className="border-t border-line bg-panel-2 px-5 py-3">
+        {error ? <ErrorNote error={error} /> : <Connecting shape="lines" rows={3} label={`Reading what ${upstream.name} lists`} />}
+      </div>
+    );
+  }
+  const rows = reviewRows(detail);
+  const pinnable = rows.filter((r) => r.hash);
+  const toggle = (name: string) =>
+    setPicked((p) => {
+      const next = new Set(p);
+      if (!next.delete(name)) next.add(name);
+      return next;
+    });
+  const pin = async () => {
+    setBusy(true);
+    setError(null);
+    setNote(null);
+    try {
+      take(await gatewayApi.review(upstream.id, reviewBody(rows, picked)));
+      setNote("Pinned. Agents are offered exactly what's ticked.");
+      await refresh();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && e.code === "moved") {
+        // It changed between reading and pinning: nothing was pinned. Read it again, and start
+        // from what's offered (nothing that moved stays ticked unread).
+        await read();
+        setNote(`${upstream.name} changed what it lists while you were reading, so nothing was pinned. This is what it lists now: read it again.`);
+      } else {
+        setError(said(e));
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+  // A curation changes how one pin is offered, and nothing else that was read here.
+  const curated = (t: CuratedTool) => {
+    setDetail((d) => d && { ...d, tools: d.tools.map((x) => (x.name === t.name ? { ...x, listed_as: t.listed_as, action: t.action, curation: t.curation } : x)) });
+    void refresh();
+  };
+  const count = pinnable.filter((r) => picked.has(r.name)).length;
+  return (
+    <div className="space-y-4 border-t border-line bg-panel-2 px-5 py-4 text-[12px]">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-subtle">
+        <span>{detail.auth === "oauth" ? "each person's own sign-in" : detail.credential ? `shared credential in ${detail.credential.header}${detail.credential.scheme ? ` (${detail.credential.scheme})` : ""}` : "no credential"}</span>
+        {detail.oauth?.issuer && <span className="min-w-0 truncate font-mono">{detail.oauth.issuer}</span>}
+        {detail.protocol && <span className="font-mono">MCP {detail.protocol}</span>}
+        <span>
+          {detail.reviewed_at ? (
+            <>
+              reviewed {relative(detail.reviewed_at)} by <span className="font-mono">{detail.reviewed_by ?? "someone"}</span>
+            </>
+          ) : (
+            "never reviewed"
+          )}
+        </span>
+        <button
+          onClick={() => {
+            // What the last pin said is about what was read then.
+            setNote(null);
+            void read();
+          }}
+          disabled={busy}
+          className={`${btn} ml-auto`}
+        >
+          <RefreshCw className="size-3.5" strokeWidth={1.5} /> Read again
+        </button>
+      </div>
+      {!detail.reachable && (
+        <p className="rounded-lg border border-line bg-panel px-3 py-2 text-muted">
+          {upstream.name} couldn&apos;t be read just now, so nothing of it is offered: {detail.error ?? "it didn't answer"}
+        </p>
+      )}
+      {note && (
+        <p role="status" className="rise text-muted">
+          {note}
+        </p>
+      )}
+      <Health upstream={upstream} limits={detail.limits ?? NO_LIMITS} stats={detail.stats} onLimited={(limits) => setDetail((d) => d && { ...d, limits })} />
+      {rows.length === 0 ? (
+        detail.reachable && <p className="text-subtle">It lists no tools.</p>
+      ) : (
+        <div className="overflow-hidden rounded-lg border border-line bg-panel">
+          <p className="border-b border-line px-3 py-2 text-muted">
+            What&apos;s ticked is what agents are offered after you pin. Read a definition before you tick it: a model reads it as written, and it&apos;s
+            text from outside roll.
+          </p>
+          <ul className="divide-y divide-line">
+            {rows.map((r) => (
+              <ToolRow
+                key={r.name}
+                upstream={upstream}
+                r={r}
+                picked={picked.has(r.name)}
+                onPick={() => toggle(r.name)}
+                open={shown === r.name}
+                onOpen={() => setShown((s) => (s === r.name ? null : r.name))}
+                onCurated={curated}
+              />
+            ))}
+          </ul>
+        </div>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        <button onClick={() => void pin()} disabled={busy || !detail.reachable || !reviewChanges(rows, picked)} className={primary}>
+          {busy ? <span className="shimmer">Working…</span> : count === 1 ? "Pin 1 tool" : `Pin ${count} tools`}
+        </button>
+        {pinnable.length > 1 && (
+          <button onClick={() => setPicked(new Set(count === pinnable.length ? [] : pinnable.map((r) => r.name)))} disabled={busy} className={btn}>
+            {count === pinnable.length ? "Untick all" : "Tick all"}
+          </button>
+        )}
+        {!removing && (
+          <button onClick={() => setRemoving(true)} className={`${btn} ml-auto`}>
+            Remove server
+          </button>
+        )}
+      </div>
+      <ErrorNote error={error} />
+      {detail.auth === "oauth" && <Connected upstream={upstream} />}
+      {removing && (
+        <Confirm
+          word={upstream.name}
+          action="Remove server"
+          busy={busy}
+          onCancel={() => setRemoving(false)}
+          onConfirm={() => {
+            setBusy(true);
+            setError(null);
+            gatewayApi
+              .remove(upstream.id)
+              .then(async () => {
+                onGone();
+                await refresh();
+              })
+              .catch((e) => {
+                setError(said(e));
+                setBusy(false);
+              });
+          }}
+        >
+          Removes <span className="font-mono text-fg">{upstream.name}</span>, its pinned tools and everyone&apos;s sign-in to it. Agents stop being offered its tools at
+          once.
+        </Confirm>
+      )}
+    </div>
+  );
+}
+
+const count = (n: number) => n.toLocaleString("en-US");
+const took = (ms: number | null) => (ms === null ? "–" : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
+
+const FAILED: Record<NonNullable<UpstreamStats["last_error"]>["kind"], string> = {
+  tool_error: "the server's own error",
+  unreachable: "it couldn't be reached",
+  limited: "held back by a limit",
+};
+
+/**
+ * One upstream's limits and how its calls went lately (the operator's). The limits are how many
+ * calls roll lets through a minute, in all and for each caller; the counts are the node's that
+ * answered, since each node keeps its own. A last error may be the server's own words: text.
+ */
+function Health({ upstream, limits, stats, onLimited }: { upstream: Upstream; limits: Limits; stats?: UpstreamStats; onLimited: (l: Limits) => void }) {
+  const [all, setAll] = useState(limits.calls_per_minute?.toString() ?? "");
+  const [each, setEach] = useState(limits.per_caller_per_minute?.toString() ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const change = limitsChange(limits, { all, each });
+  const off = limitField(all) === undefined || limitField(each) === undefined;
+  const save = async () => {
+    if (!change) return;
+    setBusy(true);
+    setError(null);
+    try {
+      onLimited((await gatewayApi.limit(upstream.id, change)).limits ?? NO_LIMITS);
+    } catch (e) {
+      setError(said(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const tiles: [label: string, value: string][] = stats
+    ? [
+        ["Calls", count(stats.calls)],
+        ["Tool errors", count(stats.tool_errors)],
+        ["Unreachable", count(stats.unreachable)],
+        ["Limited", count(stats.limited)],
+        ["p50", took(stats.p50_ms)],
+        ["p95", took(stats.p95_ms)],
+      ]
+    : [];
+  const number = `${input} w-24 font-mono text-[12px] tabular-nums`;
+  return (
+    <section aria-label={`${upstream.name}'s limits and health`} className="space-y-3">
+      {stats && (
+        <div className="space-y-1.5">
+          <dl className="grid grid-cols-3 gap-px overflow-hidden rounded-lg border border-line bg-line sm:grid-cols-6">
+            {tiles.map(([label, value]) => (
+              <div key={label} className="min-w-0 bg-panel px-3 py-2">
+                <dt title={label} className="truncate text-[11px] text-subtle">{label}</dt>
+                <dd title={value} className="mt-0.5 truncate font-mono text-[13px] text-fg tabular-nums">{value}</dd>
+              </div>
+            ))}
+          </dl>
+          <p className="text-subtle">
+            The last {stats.window_minutes} minutes, on the node that answered: each node counts its own.
+            {stats.last_error && stats.last_error_at !== null && (
+              <>
+                {" "}
+                Last failed {relative(stats.last_error_at)} ({FAILED[stats.last_error.kind]}): <span className="break-words text-muted">{lastErrorText(stats.last_error)}</span>
+              </>
+            )}
+          </p>
+        </div>
+      )}
+      <form
+        className="flex flex-wrap items-end gap-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save();
+        }}
+      >
+        <Field label="Calls a minute, in all">
+          <input value={all} onChange={(e) => setAll(e.target.value)} placeholder="no limit" inputMode="numeric" aria-label={`Calls a minute to ${upstream.name}, in all`} className={number} autoComplete="off" />
+        </Field>
+        <Field label="Calls a minute, for each caller">
+          <input value={each} onChange={(e) => setEach(e.target.value)} placeholder="no limit" inputMode="numeric" aria-label={`Calls a minute to ${upstream.name}, for each caller`} className={number} autoComplete="off" />
+        </Field>
+        <button type="submit" disabled={busy || !change} className={btn}>
+          {busy ? <span className="shimmer">Saving…</span> : "Save limits"}
+        </button>
+        <span className="min-w-0 basis-full text-subtle sm:basis-auto">
+          {off ? "A limit is a whole number from 1 to 100,000, or empty for none." : "Past a limit a call is told when to come back (429) and never reaches the server. Each node allows its share."}
+        </span>
+        <ErrorNote error={error} />
+      </form>
+    </section>
+  );
+}
+
+function ToolRow({
+  upstream,
+  r,
+  picked,
+  onPick,
+  open,
+  onOpen,
+  onCurated,
+}: {
+  upstream: Upstream;
+  r: ReviewRow;
+  picked: boolean;
+  onPick: () => void;
+  open: boolean;
+  onOpen: () => void;
+  onCurated: (t: CuratedTool) => void;
+}) {
+  const held = r.state === "changed" || r.state === "gone" || r.state === "unreachable";
+  const listedAs = r.listedAs ?? `${upstream.name}__${r.name}`;
+  return (
+    <li>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
+        <input type="checkbox" checked={picked && Boolean(r.hash)} disabled={!r.hash} onChange={onPick} aria-label={`Offer ${listedAs}`} />
+        <button onClick={onOpen} aria-expanded={open} className="flex min-w-0 items-center gap-1.5 text-left">
+          <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-150 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} strokeWidth={1.5} />
+          <span className="min-w-0 truncate font-mono text-fg">{listedAs}</span>
+        </button>
+        {r.action && <ActionChip action={r.action} />}
+        {r.curation?.alias && (
+          <span className="text-subtle">
+            the server&apos;s <span className="font-mono">{r.name}</span>
+          </span>
+        )}
+        {r.action && r.pinnedAction && r.pinnedAction !== r.action && (
+          <span className="text-subtle">
+            its annotations say <span className="font-mono">{r.pinnedAction}</span>
+          </span>
+        )}
+        {r.curation?.hidden && <span className="text-fg">hidden</span>}
+        <span className={`ml-auto ${held ? "text-fg" : r.state === "offered" ? "text-muted" : "text-subtle"}`}>
+          {STATE_LABEL[r.state]}
+          {r.state === "skipped" && r.reason ? `: ${r.reason}` : ""}
+        </span>
+      </div>
+      {open && r.pinned && <Curate upstream={upstream} r={r} onCurated={onCurated} />}
+      {open && <Definition r={r} />}
+    </li>
+  );
+}
+
+/**
+ * How a pinned tool is offered (the operator's): under another name, with a description in their
+ * own words beside the server's, hidden, or decided as a stricter action than its annotations
+ * gave it (never a looser one: only stricter ones are offered). It's kept beside the pin, so
+ * saving it neither unpins the tool nor reads the server again, and rules and calls still name
+ * the tool by its own name.
+ */
+function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; onCurated: (t: CuratedTool) => void }) {
+  const was = r.curation ?? NO_CURATION;
+  const [alias, setAlias] = useState(was.alias ?? "");
+  const [description, setDescription] = useState(was.description ?? "");
+  const [hidden, setHidden] = useState(was.hidden);
+  const [action, setAction] = useState<ToolAction | null>(was.action ?? null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const change = curationChange(was, { alias, description, hidden, action });
+  const pinnedAs = r.pinnedAction ?? r.action ?? "write";
+  // Only stricter ones, and the one it's held at now if a later review's annotations overtook it.
+  const stricter = stricterThan(pinnedAs);
+  const held = was.action && !stricter.includes(was.action) ? [was.action, ...stricter] : stricter;
+  const own = typeof r.pinned?.description === "string" ? r.pinned.description : "";
+  const save = async () => {
+    if (!change) return;
+    setBusy(true);
+    setError(null);
+    try {
+      onCurated(await gatewayApi.curate(upstream.id, r.name, change));
+    } catch (e) {
+      setError(said(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const mono = `${input} w-full font-mono text-[12px]`;
+  return (
+    <form
+      className="space-y-3 border-t border-line px-3 py-3"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void save();
+      }}
+    >
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field label="Listed as" hint={`Empty lists it as ${r.name}. Rules and calls name it ${r.name} either way.`}>
+          <span className="flex items-center gap-1.5">
+            <span className="shrink-0 font-mono text-[12px] text-subtle">{upstream.name}__</span>
+            <input value={alias} onChange={(e) => setAlias(e.target.value)} placeholder={r.name} aria-label={`Alias for ${r.name}`} className={mono} spellCheck={false} autoComplete="off" />
+          </span>
+        </Field>
+        <label className="flex items-center gap-2 self-center text-muted">
+          <input type="checkbox" checked={hidden} onChange={(e) => setHidden(e.target.checked)} aria-label={`Hide ${r.name}`} />
+          Hidden: it stays pinned, and is neither listed nor callable
+        </label>
+        {held.length > 0 && (
+          <Field label="Decided as" hint={`Its annotations say ${pinnedAs}. A token needs the action you choose to call it; a tool is only ever made stricter.`}>
+            <select value={action ?? ""} onChange={(e) => setAction((e.target.value || null) as ToolAction | null)} aria-label={`Action for ${r.name}`} className={`${input} font-mono text-[12px]`}>
+              <option value="">{pinnedAs} (as pinned)</option>
+              {held.map((a) => (
+                <option key={a} value={a}>
+                  {a}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field label="Your description" hint="What a model reads instead of the server's. Empty uses the server's own.">
+          <textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={4} maxLength={2048} aria-label={`Description for ${r.name}`} className={`${input} w-full resize-y text-[12px] leading-5`} />
+        </Field>
+        <div className="min-w-0 space-y-1">
+          <span className="block text-[11px] text-subtle">The server&apos;s own description</span>
+          <pre aria-label={`The server's description of ${r.name}`} className="max-h-40 overflow-auto rounded-md border border-line bg-bg px-2 py-1.5 font-mono text-[11px] leading-5 whitespace-pre-wrap break-words text-muted">
+            {own ? seen(own) : "It has none."}
+          </pre>
+        </div>
+      </div>
+      <div className="flex items-center gap-2">
+        <button type="submit" disabled={busy || !change} className={btn}>
+          {busy ? <span className="shimmer">Saving…</span> : "Save how it's offered"}
+        </button>
+        <ErrorNote error={error} />
+      </div>
+    </form>
+  );
+}
+
+/**
+ * A tool's definition, as text and nothing else: never HTML, never a link (it's the upstream's
+ * own words, and a model's instructions if it's pinned). A changed one shows what was pinned
+ * against what it lists now, line by line.
+ */
+function Definition({ r }: { r: ReviewRow }) {
+  const pre = "max-h-96 overflow-auto border-t border-line bg-bg px-3 py-2 font-mono text-[11px] leading-5 whitespace-pre-wrap break-words";
+  if (r.state === "skipped") return <p className="border-t border-line px-3 py-2 text-subtle">roll can&apos;t pin it as it&apos;s listed, so it&apos;s never offered.</p>;
+  if (r.state === "changed") {
+    const lines = diffLines(definitionText(r.pinned), definitionText(r.now));
+    return (
+      <div className="border-t border-line">
+        <p className="px-3 py-2 text-muted">
+          Since its review: <span className="text-danger">− what was pinned</span>, <span className="text-ok">+ what it lists now</span>. Ticking it pins what it lists now.
+        </p>
+        <pre className={pre} aria-label="What changed">
+          {lines.map((l, i) => (
+            <span key={i} className={`block ${l.kind === "was" ? "text-danger" : l.kind === "now" ? "text-ok" : "text-muted"}`}>
+              {l.kind === "was" ? "− " : l.kind === "now" ? "+ " : "  "}
+              {l.text}
+            </span>
+          ))}
+        </pre>
+      </div>
+    );
+  }
+  const text = definitionText(r.now ?? r.pinned);
+  return (
+    <pre className={pre} aria-label={r.state === "new" ? "What it lists" : "What was pinned"}>
+      {text || "It has a name and nothing else."}
+    </pre>
+  );
+}
+
+/** Who signed in to an `oauth` upstream, and dropping one of them (never a token). */
+function Connected({ upstream }: { upstream: Upstream }) {
+  const [list, setList] = useState<UpstreamConnection[] | null>(null);
+  const [asking, setAsking] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const load = useCallback(async () => {
+    try {
+      setList(await gatewayApi.connections(upstream.id));
+    } catch (e) {
+      setError(said(e));
+    }
+  }, [upstream.id]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  const drop = async (user: string) => {
+    setError(null);
+    try {
+      await gatewayApi.drop(upstream.id, user);
+      setAsking(null);
+      await load();
+    } catch (e) {
+      setError(said(e));
+    }
+  };
+  if (!list) return <ErrorNote error={error} />;
+  return (
+    <div className="space-y-2">
+      <h3 className="text-[11px] text-subtle">Who is connected</h3>
+      {list.length === 0 ? (
+        <p className="text-subtle">Nobody yet.</p>
+      ) : (
+        <ul className="divide-y divide-line rounded-lg border border-line bg-panel">
+          {list.map((c) => (
+            <li key={c.user} className="flex flex-wrap items-center gap-3 px-3 py-2">
+              <span className="font-mono text-fg">{c.handle}</span>
+              <span className={c.state === "connected" ? "text-muted" : "text-fg"}>{c.state === "connected" ? `connected ${relative(c.connected_at)}` : "needs to connect again"}</span>
+              {c.state === "reconnect" && c.why && <span className="min-w-0 truncate text-subtle">{c.why}</span>}
+              <span className="ml-auto flex items-center gap-2">
+                {asking === c.user ? (
+                  <>
+                    <span className="text-muted">Drop {c.handle}&apos;s sign-in?</span>
+                    <button onClick={() => void drop(c.user)} className={btn}>
+                      Drop
+                    </button>
+                    <button onClick={() => setAsking(null)} className={btn}>
+                      Keep
+                    </button>
+                  </>
+                ) : (
+                  <button onClick={() => setAsking(c.user)} className={btn} aria-label={`Drop ${c.handle}`}>
+                    Drop
+                  </button>
+                )}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <ErrorNote error={error} />
+    </div>
+  );
+}

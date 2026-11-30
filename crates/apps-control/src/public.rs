@@ -1166,6 +1166,8 @@ async fn snapshot(apps: &Arc<Apps>, service: &str, env: &str, req: Request) -> R
     match hook.snapshot(service, env, &name, head.as_deref(), body).await {
         Ok(v) => (StatusCode::CREATED, axum::Json(v)).into_response(),
         Err(crate::Error::Conflict(m)) => (StatusCode::CONFLICT, axum::Json(serde_json::json!({ "error": m }))).into_response(),
+        // roll's own failure isn't the request's fault (a database's says only its log reference).
+        Err(e @ (crate::Error::Db(_) | crate::Error::Internal(_))) => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
 }

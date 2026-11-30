@@ -346,6 +346,7 @@ pub struct GithubRule {
     /// Chromatic's saved logins): a page of the first service's and its steps, as a state's,
     /// where a `type` step's text may be `$NAME`, a variable of the preview's own environment (its
     /// secrets, the project's and its own variables), resolved by roll at the run and never kept.
+    /// Any other typed text may be a password someone pasted: see [`LoginSteps`].
     /// The run's pages, states, crops and timings are then the signed-in ones. A fork's preview
     /// signs in with nothing: its code would get what's typed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -357,19 +358,159 @@ pub struct GithubRule {
 #[serde(deny_unknown_fields)]
 pub struct LoginRule {
     pub page: String,
-    pub steps: Vec<Step>,
+    pub steps: LoginSteps,
 }
 
 impl LoginRule {
     /// The variables its `type` steps take from the preview's environment (`$NAME`).
     pub fn names(&self) -> Vec<&str> {
-        self.steps
+        self.steps.typed().filter_map(var_ref).collect()
+    }
+}
+
+/// `github.login.steps`. A `type` step's text that isn't a `$NAME` may be a password someone
+/// pasted, so the steps never leave roll as written: they serialize with each such text as
+/// [`MASKED`] (what `GET …/settings` answers) and print the same way, and the store keeps steps
+/// that hold one sealed whole (`v1:…`, a string where the list was), opened only for a run's
+/// sign-in. Steps are one list, replaced whole, so a write that sends [`MASKED`] back keeps what
+/// was typed on that selector ([`LoginSteps::keep`]): changing a wait doesn't ask for the
+/// password again. Read what's in them through [`LoginSteps::steps`].
+#[derive(Clone, PartialEq)]
+pub struct LoginSteps(KeptSteps);
+
+#[derive(Clone, PartialEq)]
+enum KeptSteps {
+    Open(Vec<Step>),
+    /// As the store keeps steps that type a value of their own: the sealer's `v1:…`.
+    Sealed(String),
+}
+
+/// Whether a `type` step's text is a value of its own: not a `$NAME`, and something.
+fn typed_literal(t: &str) -> bool {
+    !t.is_empty() && var_ref(t).is_none()
+}
+
+impl LoginSteps {
+    /// As the store keeps them: `sealed` is the sealer's `v1:…` of [`LoginSteps::json`].
+    pub fn at_rest(sealed: String) -> LoginSteps {
+        LoginSteps(KeptSteps::Sealed(sealed))
+    }
+
+    /// The sealed text, where these are steps as the store keeps them.
+    pub fn sealed(&self) -> Option<&str> {
+        match &self.0 {
+            KeptSteps::Sealed(s) => Some(s),
+            KeptSteps::Open(_) => None,
+        }
+    }
+
+    /// The steps as written (none while sealed), for a run's sign-in: never for an answer, a log
+    /// or an error.
+    pub fn steps(&self) -> &[Step] {
+        match &self.0 {
+            KeptSteps::Open(steps) => steps,
+            KeptSteps::Sealed(_) => &[],
+        }
+    }
+
+    /// The steps as written, for the sealer: never for an answer, a log or an error.
+    pub fn json(&self) -> String {
+        serde_json::to_string(self.steps()).expect("steps serialize")
+    }
+
+    /// What [`LoginSteps::json`] made, read back.
+    pub fn from_json(json: &str) -> Option<LoginSteps> {
+        serde_json::from_str::<Vec<Step>>(json).ok().map(LoginSteps::from)
+    }
+
+    /// What its `type` steps type, as written.
+    fn typed(&self) -> impl Iterator<Item = &str> {
+        self.steps().iter().filter_map(|s| match s {
+            Step::Type(_, t) => Some(t.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The values of their own its `type` steps type (not a `$NAME`): what's sealed, answered as
+    /// [`MASKED`] and masked wherever the preview's words are kept.
+    pub fn literals(&self) -> Vec<String> {
+        self.typed().filter(|t| typed_literal(t)).map(str::to_string).collect()
+    }
+
+    /// With each typed value of its own as [`MASKED`]; a `$NAME` says nothing by itself and stays.
+    fn masked(&self) -> Vec<Step> {
+        let shown = |s: &Step| match s {
+            Step::Type(sel, t) if typed_literal(t) => Step::Type(sel.clone(), MASKED.into()),
+            s => s.clone(),
+        };
+        self.steps().iter().map(shown).collect()
+    }
+
+    /// Each `type` step sent back as [`MASKED`] types what `old` typed on that selector (the nth
+    /// such step, the nth such value), so steps read from `GET …/settings` and written back keep
+    /// their values. One with nothing to keep stays [`MASKED`], which [`Settings::check`] refuses.
+    fn keep(&mut self, old: &LoginSteps) {
+        let KeptSteps::Open(steps) = &mut self.0 else { return };
+        let mut was: Vec<(&str, &str)> = old
+            .steps()
             .iter()
             .filter_map(|s| match s {
-                Step::Type(_, t) => var_ref(t),
+                Step::Type(sel, t) if typed_literal(t) => Some((sel.as_str(), t.as_str())),
                 _ => None,
             })
-            .collect()
+            .collect();
+        for s in steps {
+            if let Step::Type(sel, t) = s
+                && t == MASKED
+                && let Some(i) = was.iter().position(|(o, _)| o == sel)
+            {
+                *t = was.remove(i).1.to_string();
+            }
+        }
+    }
+}
+
+impl From<Vec<Step>> for LoginSteps {
+    fn from(steps: Vec<Step>) -> LoginSteps {
+        LoginSteps(KeptSteps::Open(steps))
+    }
+}
+
+impl Serialize for LoginSteps {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match &self.0 {
+            KeptSteps::Sealed(sealed) => sealed.serialize(s),
+            KeptSteps::Open(_) => self.masked().serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LoginSteps {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Read;
+        impl<'de> serde::de::Visitor<'de> for Read {
+            type Value = LoginSteps;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a list of steps")
+            }
+            // Only what the store wrote: [`Settings::check`] refuses it from anyone else.
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<LoginSteps, E> {
+                Ok(LoginSteps::at_rest(v.to_string()))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> std::result::Result<LoginSteps, A::Error> {
+                Vec::<Step>::deserialize(serde::de::value::SeqAccessDeserializer::new(seq)).map(LoginSteps::from)
+            }
+        }
+        d.deserialize_any(Read)
+    }
+}
+
+impl std::fmt::Debug for LoginSteps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            KeptSteps::Sealed(_) => f.write_str("sealed"),
+            KeptSteps::Open(_) => write!(f, "{:?}", self.masked()),
+        }
     }
 }
 
@@ -407,7 +548,8 @@ fn is_post(m: &str) -> bool {
 /// The longest `replay_login.body`, as JSON.
 pub const MAX_REPLAY_LOGIN_BODY: usize = 4 << 10;
 
-/// How a value of `replay_login.body` that isn't a `$NAME` or a reference is answered.
+/// How a value of `replay_login.body` that isn't a `$NAME` or a reference, and a value
+/// `github.login`'s steps type that isn't a `$NAME`, is answered.
 pub const MASKED: &str = "***";
 
 /// `replay_login.body`. A value in it that isn't a `$NAME` or a `roll://` reference may be a
@@ -879,6 +1021,9 @@ pub fn check_reference(v: &str) -> std::result::Result<(), String> {
 /// JSON pointers into the body.
 pub const REPLAY_LOGIN_SCOPE: &str = "replay_login";
 
+/// What `github.login`'s sealed steps are bound to, as a rule's variable is to its scope.
+pub const GITHUB_LOGIN_SCOPE: &str = "github.login";
+
 /// The references a project's rules hold: `(scope, name, reference)`, `scope` `env`,
 /// `env_for <glob>` or [`REPLAY_LOGIN_SCOPE`].
 pub fn references(s: &Settings) -> Vec<(String, String, String)> {
@@ -914,6 +1059,11 @@ impl Settings {
         // A sign-in's body serializes masked: one the patch doesn't name is the one there was.
         if patch.get("replay_login").is_none() {
             s.replay_login = self.replay_login.clone();
+        }
+        // A sign-in's typed values serialize masked too: one that comes back that way (a patch
+        // that leaves `github.login` out, or sends what it read) is the one there was.
+        if let (Some(new), Some(old)) = (&mut s.github.login, &self.github.login) {
+            new.steps.keep(&old.steps);
         }
         s.check()?;
         Ok(s)
@@ -1030,11 +1180,23 @@ impl Settings {
                 continue;
             }
             for (col, f) in cols {
-                if col.split('.').count() != 3 || col.split('.').any(str::is_empty) || col.len() > 200 || f.trim().is_empty() || f.len() > 200 {
-                    return bad(format!("masking: {key}: {col:?} → {f:?} isn't \"schema.table.column\" → a rule"));
+                // A Postgres mask may go on into the column's JSON (`schema.table.column.profile.email`,
+                // as a search mask names a nested field); arrays on the way are walked, so no `[]`.
+                let parts = col.split('.').count();
+                let inside = postgres && (4..=3 + crate::mask::MAX_JSON_PATH).contains(&parts);
+                if !(parts == 3 || inside) || col.split('.').any(str::is_empty) || col.len() > 200 || f.trim().is_empty() || f.len() > 200 {
+                    return bad(format!("masking: {key}: {col:?} → {f:?} isn't \"schema.table.column\" → a rule{}", if postgres { " (or \"schema.table.column.path.in.its.json\", 8 keys deep at most)" } else { "" }));
                 }
-                if postgres && f.trim() != crate::mask::KEEP && !crate::mask::is_rule(f) {
-                    return bad(format!("masking: {key}: {col}: {f:?} isn't a rule ({}, or keep)", crate::mask::RULES));
+                if inside && col.contains(['[', ']']) {
+                    return bad(format!("masking: {key}: {col:?}: a path inside a column's JSON names keys only, and every element of an array on the way is masked: write contacts.phone, not contacts[].phone"));
+                }
+                if postgres && !crate::mask::is_rule(f) && (inside || f.trim() != crate::mask::KEEP) {
+                    return bad(format!("masking: {key}: {col}: {f:?} isn't a rule ({}{})", crate::mask::RULES, if inside { "" } else { ", or keep" }));
+                }
+                // A rule for the column masks all of it: one for a path inside it would never run.
+                let column = col.splitn(4, '.').take(3).collect::<Vec<_>>().join(".");
+                if inside && cols.get(&column).is_some_and(|r| r.trim() != crate::mask::KEEP) {
+                    return bad(format!("masking: {key}: {col}: {column} has a rule of its own, which masks all of it: keep one of the two"));
                 }
             }
         }
@@ -1098,10 +1260,14 @@ impl Settings {
                 STEP_KEYS.join(", ")
             ));
         }
-        if let Some(l) = &self.github.login
-            && (!page_path_ok(&l.page) || l.steps.is_empty() || l.steps.len() > MAX_STEPS || !l.steps.iter().all(step_ok))
-        {
-            return bad(format!("github.login: a page of the first service's and 1 to {MAX_STEPS} steps, as a state's; a type step's text may be $NAME, a variable of the preview's"));
+        if let Some(l) = &self.github.login {
+            let steps = l.steps.steps();
+            if !page_path_ok(&l.page) || steps.is_empty() || steps.len() > MAX_STEPS || !steps.iter().all(step_ok) {
+                return bad(format!("github.login: a page of the first service's and 1 to {MAX_STEPS} steps, as a state's; a type step's text may be $NAME, a variable of the preview's"));
+            }
+            if l.steps.typed().any(|t| t == MASKED) {
+                return bad(format!("github.login: {MASKED} is how a typed value is answered, never the value: type it again (or $NAME, a variable of the preview's); it's kept only for a step that still types on the selector it had"));
+            }
         }
         if let Some(Err(m)) = self.replay_login.as_ref().map(ReplayLogin::check) {
             return bad(format!("replay_login: {m}"));
@@ -1222,6 +1388,13 @@ mod tests {
         let login = Settings::default().patched(&json!({ "replay_login": { "path": "/login", "body": { "user": "$QA_USER", "password": "pw", "otp": "roll://staging/OTP" } } })).unwrap();
         assert_eq!(serde_json::to_value(&login).unwrap()["replay_login"]["body"], json!({ "user": "$QA_USER", "password": "***", "otp": "roll://staging/OTP" }));
         assert_eq!(login.patched(&json!({ "enabled": true })).unwrap().replay_login, login.replay_login);
+        // `github.login`'s steps are one list, read and written back whole: a typed value sent
+        // back masked is the one its selector had, and one with nothing to keep is refused.
+        let typed = |s: &Settings| s.github.login.as_ref().unwrap().steps.literals();
+        let steps = Settings::default().patched(&json!({ "github": { "login": { "page": "/login", "steps": [{ "type": ["#user", "qa"] }, { "type": ["#pw", "$PW"] }] } } })).unwrap();
+        let again = steps.patched(&json!({ "github": { "login": { "page": "/login", "steps": [{ "wait": 100 }, { "type": ["#user", "***"] }] } } })).unwrap();
+        assert_eq!((typed(&steps), typed(&again), typed(&again.patched(&json!({ "github": { "comment": false } })).unwrap())), (vec!["qa".to_string()], vec!["qa".to_string()], vec!["qa".to_string()]));
+        assert!(steps.patched(&json!({ "github": { "login": { "page": "/login", "steps": [{ "type": ["#other", "***"] }] } } })).is_err(), "nothing was typed on #other");
         // Per-branch variables: checked like `env`, and replaced whole (a removed one goes).
         assert!(Settings::default().patched(&json!({ "env_for": { "feat/*": { "ROLL_X": "1" } } })).is_err());
         let two = Settings::default().patched(&json!({ "env_for": { "feat/*": { "A": "1", "B": "2" } } })).unwrap();
@@ -1256,6 +1429,17 @@ mod tests {
         assert!(Settings::default().patched(&json!({ "masking": { "nosql:n1": { "app.users.email": "mask_default()" } } })).is_ok());
         assert!(Settings::default().patched(&json!({ "masking": { "postgres:p1": { "a.b.c": "mask_null()" } } })).is_err(), "Postgres takes rules, not functions");
         assert!(Settings::default().patched(&json!({ "masking": { "postgres:p1": { "public.users.email": "email" } } })).is_ok());
+        // A path inside a Postgres column's JSON, by its keys; the column itself may be kept.
+        assert!(Settings::default().patched(&json!({ "masking": { "postgres:p1": { "public.users.profile.contacts.phone": "phone", "public.users.profile": "keep" } } })).is_ok());
+        for (bad, why) in [
+            (json!({ "public.users.profile.contacts[].phone": "phone" }), "arrays are walked, not written"),
+            (json!({ "public.users.profile.email": "keep" }), "keep is a column's"),
+            (json!({ "public.users.profile.email": "email", "public.users.profile": "redact" }), "the column's rule masks all of it"),
+            (json!({ "public.users.profile.a.b.c.d.e.f.g.h.i": "redact" }), "too deep"),
+        ] {
+            assert!(Settings::default().patched(&json!({ "masking": { "postgres:p1": bad } })).is_err(), "{why}");
+        }
+        assert!(Settings::default().patched(&json!({ "masking": { "nosql:n1": { "app.users.profile.email": "mask_default()" } } })).is_err(), "only Postgres goes inside a column");
         assert!(Settings::default().patched(&json!({ "masking": { "redis:r1": { "a.b.c": "null" } } })).is_err(), "Redis can't mask");
     }
 }

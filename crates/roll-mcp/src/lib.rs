@@ -204,7 +204,7 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
         }
         _ => None,
     };
-    let upstream = offered(&m, true).await;
+    let upstream = offered(&m, true, grant.user.as_deref()).await;
     let ctx = Ctx {
         m,
         upstream,
@@ -256,7 +256,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
     if !caller {
         return unauthorized(&m.config);
     }
-    let upstream = offered(&m, true).await;
+    let upstream = offered(&m, true, ext.get::<roll_auth::SignedIn>().map(|p| p.user.as_str())).await;
     let ctx = Ctx { m, upstream, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: false, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, ui: false, client: None, as_user: false, names: Default::default() };
     let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     for t in ctx.tools() {
@@ -534,7 +534,9 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
         Some("tools/call") => m["params"]["name"].as_str().is_some_and(|n| n.contains(roll_access::upstreams::SEPARATOR) || [search::FIND, search::RUN, search::RUN_READ].contains(&n)),
         _ => false,
     });
-    let upstream = offered(&m, wants_tools).await;
+    // An upstream that takes each person's own sign-in lists to the person this request acts
+    // for (the gate signed them in: their token's person), once they've connected.
+    let upstream = offered(&m, wants_tools, ext.get::<roll_auth::SignedIn>().map(|p| p.user.as_str())).await;
     // Whether to tell the model about them: asked of the registry alone as a connection opens.
     let opens = messages.iter().any(|m| matches!(m["method"].as_str(), Some("initialize" | "server/discover")));
     let fronts = match &m.config.gateway {
@@ -684,10 +686,11 @@ fn progress_stream(work: Work, token: Option<Value>, every: std::time::Duration)
     })
 }
 
-/// The gateway's tools offered now (none without a gateway, or for a request that needs none).
-async fn offered(m: &Mcp, wanted: bool) -> Arc<Vec<gateway::Offered>> {
+/// The gateway's tools offered now to `person` (none without a gateway, or for a request that
+/// needs none).
+async fn offered(m: &Mcp, wanted: bool, person: Option<&str>) -> Arc<Vec<gateway::Offered>> {
     match &m.config.gateway {
-        Some(g) if wanted => Arc::new(g.offered().await),
+        Some(g) if wanted => Arc::new(g.offered(person).await),
         _ => Default::default(),
     }
 }
@@ -859,7 +862,8 @@ impl Ctx {
             }
         }
         // An upstream's tools, each by the action it was pinned with on that upstream: listed for
-        // a grant only where a rule of its reaches it (or it asks for anything else).
+        // a grant only where a rule of its reaches that tool (the upstream as a whole, or the
+        // tool by name), or it asks for anything else.
         for o in self.upstream.iter().filter(|o| self.reaches_upstream(o)) {
             out.push(std::borrow::Cow::Owned(o.definition.clone()));
         }
@@ -875,9 +879,10 @@ impl Ctx {
 
     /// Whether the caller might use this upstream tool at all, and asked for the gateway's toolset.
     fn reaches_upstream(&self, o: &gateway::Offered) -> bool {
-        self.on("mcp") && self.reaches("mcp") && self.pick.keeps(&o.name) && match &self.principal {
+        // A person who isn't an admin has no use of the operator's shared credential.
+        self.on("mcp") && self.reaches("mcp") && (o.oauth || !self.as_user) && self.pick.keeps(&o.name) && match &self.principal {
             Principal::Operator => true,
-            Principal::Grant(g) => g.ask_otherwise || g.allows(&roll_auth::scope::Resource::new("mcp", &o.upstream), o.action) != roll_auth::scope::Outcome::Deny,
+            Principal::Grant(g) => gateway::reaches_tool(g, &o.upstream, &o.tool, o.action),
         }
     }
 
@@ -1991,6 +1996,9 @@ async fn outcome(tool: &str, narrowing: Option<&[&str]>, resp: Response) -> Valu
     let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     // A picture of an outside record (a fork's page): lockdown withholds it as it does text.
     let outside = resp.headers().contains_key(lockdown::OUTSIDE_HEADER);
+    // A page of a list says where the next one starts in a header: the gate drops the rows a
+    // token can't read after the page is cut, so the rows left don't say whether more follow.
+    let next_after = resp.headers().get("x-roll-next-after").and_then(|v| v.to_str().ok()).filter(|v| v.len() <= 256).map(str::to_string);
     let bytes = axum::body::to_bytes(resp.into_body(), MAX_ANSWER).await.unwrap_or_default();
     let json: Option<Value> = if ct.starts_with("application/json") || ct.is_empty() { serde_json::from_slice(&bytes).ok() } else { None };
     if !status.is_success() {
@@ -2063,6 +2071,14 @@ async fn outcome(tool: &str, narrowing: Option<&[&str]>, resp: Response) -> Valu
                 (format!("{} bytes of {ct} (base64 in structuredContent.content_b64)", bytes.len()), structured)
             }
         },
+    };
+    let (text, structured) = match next_after {
+        Some(next) if structured.is_object() => {
+            let mut structured = structured;
+            structured["next_after"] = json!(next);
+            (format!("{text}\n\nMore follow (even if this page is short or empty): call {tool} again with \"after\": \"{next}\"."), structured)
+        }
+        _ => (text, structured),
     };
     // An access request approved: say what changed, for a client that won't hear list_changed.
     let text = if structured["method"] == "GRANT" && structured["state"] == "approved" {

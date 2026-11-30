@@ -28,6 +28,7 @@ impl Engine {
             max_usd_month: s.max_usd_month,
         };
         if let Err(e) = self.source.budget(repos, &alert).await {
+            self.want(&project.id);
             return warn!(project = %project.id, error = %e, "previews: sending a budget alert (tried again next pass)");
         }
         let msg = format!("the project's previews passed {level}% of the month's budget (${:.2} of ${:.2})", alert.spent_usd_month, s.max_usd_month);
@@ -69,6 +70,7 @@ impl Engine {
         }
         let notice = crate::ports::MaskingNotice { project: project.id.clone(), project_name: project.name.clone(), resources, columns };
         if let Err(e) = self.source.masking(repos, &notice).await {
+            self.want(&project.id);
             return warn!(project = %project.id, error = %e, "previews: telling the project of columns masked by default (tried again next pass)");
         }
         if let Err(e) = self.store.set_noticed_masks(&project.id, &notice.columns) {
@@ -105,7 +107,8 @@ impl Engine {
     /// Production's browser checks on `r`'s head (roll apps runs them once on a preview's
     /// deployment as it goes live): read each pass from when the head is up until each has run, or
     /// [`BROWSER_CHECKS_FOR_MS`] after; kept with the head, and reported when they change. They
-    /// never hold `ready` up. A preview without any reads once.
+    /// never hold `ready` up. A preview without any reads once. While it still reads them, the
+    /// project is discovered again on the next pass ([`Engine::want`]).
     async fn read_browser_checks(&self, r: &Row, now: i64) {
         let Ok(Some(t)) = self.store.runtime_fact::<crate::Timeline>(&r.id, "timeline") else { return };
         let Some(up) = t.steps.iter().find(|s| s.step == "ready").map(|s| s.at).filter(|_| t.head == r.head) else { return };
@@ -129,6 +132,9 @@ impl Engine {
             }
         }
         let fact = crate::BrowserChecks { head: r.head.clone(), checks };
+        if fact.checks.iter().any(|c| c.state == crate::CheckState::Pending) {
+            self.want(&r.project_id);
+        }
         if had.as_ref() != Some(&fact) {
             let _ = self.store.set_runtime_fact(&r.id, "browser_checks", Some(&fact));
             // Once they've all run: an event for followers (roll MCP's Events), once a head.
@@ -536,6 +542,7 @@ impl Engine {
             row.attempts = 0;
         })?;
         self.store.log(id, &format!("deleting: {why}"))?;
+        self.want(&r.project_id);
         self.kick();
         Ok(r)
     }

@@ -1,0 +1,13 @@
+# Maker columns written from a caller's `principal` (access.rs,
+# `no_maker_column_is_written_from_a_callers_principal`), reviewed: each is shown or audited,
+# never checked again, so an admin's session recorded as `operator` gives nothing later.
+# `file.rs: table.column: why`. `secrets.owner` is a line that reads a principal where it says
+# `personal` or `owner`: a personal value's owner is `Caller::owner` (a person), never a principal.
+#
+# The scan follows no call: a principal handed to a function that does the write isn't seen, nor
+# a closure's or a function's result, a read, or a column outside its list. Those known today,
+# read by hand: `leases.consumer` through `write::retire` (write.rs, sweep.rs) and `Resolver::new`
+# (read.rs, syncs.rs) is who the lease is for, shown, and offboarding finds the lease by
+# `issued_by` (`Caller::did`); `ca_certs.revoked_by` and `forgotten_by` say who and are never
+# checked; `requests.by` is checked only where the row has no `person`.
+deleted.rs: secrets.owner: the workspace project's owner (a personal namespace's person), not a value's

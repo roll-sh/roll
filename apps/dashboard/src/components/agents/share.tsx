@@ -8,7 +8,7 @@ import { ExternalLink, Link2, Share2, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { agentsApi, type ShareSummary, type Thread } from "@/lib/agents-api";
 import { codeApi } from "@/lib/code-api";
-import { btn, CopyButton, ErrorNote, Panel, primary, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, ErrorNote, Panel, primary, useCopy } from "../ui";
 import { formatBytes } from "@/lib/roll-api";
 import { openSettings } from "./provider-setup";
 import { useAgents } from "./use-agents";
@@ -249,9 +249,9 @@ export function ShareLinks({ owner, flush = false }: { owner: string; /** In a s
   return (
     <div>
         {shares === null ? (
-          <p className={`${pad} py-4 text-[13px] text-subtle`}>
-            <span className="shimmer">Loading…</span>
-          </p>
+          <div className={`${pad} py-4`}>
+            <Connecting shape="lines" rows={3} label="Loading shares…" />
+          </div>
         ) : shares.length === 0 ? (
           <p className={`${pad} py-4 text-[13px] text-muted`}>
             Nothing shared yet. Open a conversation and use <Share2 className="inline size-3.5" aria-label="Share" /> in its header.

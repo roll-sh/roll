@@ -200,6 +200,33 @@ pub struct ItemDiff {
     pub what: Vec<String>,
     pub from_fp: Option<String>,
     pub to_fp: Option<String>,
+    /// Whose value it is ('' for a shared one), where the diff was just made or read with its
+    /// rows: never answered, and not kept with a request's stored items (its ops name owners).
+    #[serde(skip)]
+    pub(crate) owner: String,
+}
+
+impl ItemDiff {
+    /// This item without its fingerprints: what a caller who may not reveal its key gets
+    /// ([`Caller::sees_key`]), since a fingerprint tests a guess against the value.
+    pub(crate) fn veiled(self) -> ItemDiff {
+        ItemDiff { from_fp: None, to_fp: None, ..self }
+    }
+
+    /// The item as `caller` sees it in `env`: with its fingerprints only where it may reveal the
+    /// key. `sensitive`: the key is one now (a sensitive key's are never written into a diff:
+    /// `apply` and a request's plan leave them out, so this only covers what was stored earlier).
+    pub(crate) fn seen_by(self, caller: &Caller, project: &str, env: &str, sensitive: bool) -> ItemDiff {
+        if caller.sees_key(project, env, &self.path, &self.key, sensitive) { self } else { self.veiled() }
+    }
+}
+
+/// The keys of an environment that are sensitive now, as (folder, key): none of their
+/// fingerprints shows to a person or a token, in an old version or change either (tagging a key
+/// keeps its value, so an older version holds the same one).
+pub(crate) fn sensitive_now(c: &Conn<'_>, env_id: &str) -> Result<BTreeSet<(String, String)>> {
+    let rows: Vec<(String, String, String)> = c.query("SELECT path, key, tags FROM secrets WHERE env_id = ? AND tags LIKE '%sensitive%'", [env_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(rows.into_iter().filter(|(_, _, tags)| names::sensitive(&from_json::<Vec<String>>(tags))).map(|(path, key, _)| (path, key)).collect())
 }
 
 /// A managed credential's parts and its link state.
@@ -231,11 +258,13 @@ pub(crate) fn items(path: &str, ops: &[Op], caller: &Caller) -> Result<Vec<Item>
     if ops.len() > OPS_MAX {
         return Err(Error::BadRequest(format!("at most {OPS_MAX} operations per change")));
     }
-    let owner = |t: &Option<SecretType>| -> Result<String> {
-        match t.unwrap_or_default() {
-            SecretType::Shared => Ok(String::new()),
-            SecretType::Personal if caller.personal() => Ok(caller.principal.clone()),
-            SecretType::Personal => Err(Error::BadRequest(format!("{} can't own personal values", caller.principal))),
+    // A personal value is its person's ([`Caller::owner`]). The operator's own token has none: it
+    // only deletes the ones the operator account was given before that (`access::UNOWNED`).
+    let owner = |t: &Option<SecretType>, delete: bool| -> Result<String> {
+        match (t.unwrap_or_default(), caller.owner()) {
+            (SecretType::Shared, _) => Ok(String::new()),
+            (SecretType::Personal, None) if delete && caller.did() == crate::access::UNOWNED => Ok(crate::access::UNOWNED.to_string()),
+            (SecretType::Personal, _) => caller.need_owner().map(str::to_string),
         }
     };
     let mut seen = BTreeSet::new();
@@ -258,7 +287,7 @@ pub(crate) fn items(path: &str, ops: &[Op], caller: &Caller) -> Result<Vec<Item>
                 if let Some(t) = tags {
                     names::tags(t)?;
                 }
-                let owner = owner(kind)?;
+                let owner = owner(kind, false)?;
                 if !owner.is_empty() && matches!(link, Some(Some(_))) {
                     return Err(Error::BadRequest("a personal value can't be linked".into()));
                 }
@@ -271,7 +300,7 @@ pub(crate) fn items(path: &str, ops: &[Op], caller: &Caller) -> Result<Vec<Item>
             }
             Op::Delete { key, kind, path: p, .. } => {
                 names::key(key)?;
-                Item { path: names::path(p.as_deref().unwrap_or(path))?, key: key.clone(), owner: owner(kind)?, action: ItemAction::Delete }
+                Item { path: names::path(p.as_deref().unwrap_or(path))?, key: key.clone(), owner: owner(kind, true)?, action: ItemAction::Delete }
             }
         };
         if !seen.insert((item.path.clone(), item.key.clone(), item.owner.clone())) {
@@ -552,8 +581,10 @@ impl Via {
 /// deleted keys. None when it only edited comments, tags or expiry. Names and versions only.
 /// A change across folders is recorded at `/`: its event names its keys by folder (`folders`,
 /// names only), so a reader of one folder sees it with that folder's keys (events.rs, `readable`).
+/// A personal value's write is no event: the feed, a webhook and a channel are everyone's, and
+/// nothing anyone else reads moved (its owner has the change itself).
 fn change_event(writes: &[Write<'_>], via: Via, seq: i64, row_keys: &[String], across: bool) -> Option<Event> {
-    let moved = |w: &&Write<'_>| !w.set || w.what.split(',').any(|x| matches!(x, "added" | "changed" | "link" | "rotated"));
+    let moved = |w: &&Write<'_>| w.item.owner.is_empty() && (!w.set || w.what.split(',').any(|x| matches!(x, "added" | "changed" | "link" | "rotated")));
     let (set, deleted): (Vec<&Write<'_>>, Vec<&Write<'_>>) = writes.iter().filter(moved).partition(|w| w.set);
     let (kind, named) = match (set.is_empty(), deleted.is_empty()) {
         (true, true) => return None,
@@ -607,7 +638,7 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
     // What the change writes, run together after the loop: the keys are distinct, so no row
     // depends on another's write.
     let (mut ended, mut gone, mut folders, mut writes): (Vec<String>, Vec<String>, BTreeSet<String>, Vec<Write<'_>>) = (vec![], vec![], BTreeSet::new(), vec![]);
-    let mut diffs = vec![];
+    let mut diffs: Vec<ItemDiff> = vec![];
     let mut dropped_credentials: BTreeMap<String, (Link, Json)> = BTreeMap::new();
     // Keys opted in for one of roll's uses, or no longer: named in the audit row.
     let mut opted: Vec<String> = vec![];
@@ -640,7 +671,9 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                 if let (Some(l), Some(id)) = (&cur.link, credential_id(&cur.link_state)) {
                     dropped_credentials.insert(id, (l.clone(), cur.link_state.clone().unwrap_or_default()));
                 }
-                diffs.push(ItemDiff { key: item.key.clone(), path: item.path.clone(), kind: kind_of, what: vec!["deleted".into()], from_fp: Some(cur.fp), to_fp: None });
+                // A sensitive key's fingerprint is in no diff: nothing tests a guess against it.
+                let from_fp = (!names::sensitive(&cur.tags)).then_some(cur.fp);
+                diffs.push(ItemDiff { key: item.key.clone(), path: item.path.clone(), kind: kind_of, what: vec!["deleted".into()], from_fp, to_fp: None, owner: item.owner.clone() });
             }
             ItemAction::Set { value, comment, tags, link, link_state, expires_at } => {
                 let link_now: Option<Link> = match link {
@@ -751,7 +784,8 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                     weak,
                     public,
                 });
-                diffs.push(ItemDiff { key: item.key.clone(), path: item.path.clone(), kind: kind_of, what, from_fp: cur.map(|c| c.fp), to_fp: Some(fp) });
+                let open = !names::sensitive(&tags_now) && !cur.as_ref().is_some_and(|c| names::sensitive(&c.tags));
+                diffs.push(ItemDiff { key: item.key.clone(), path: item.path.clone(), kind: kind_of, what, from_fp: cur.map(|c| c.fp).filter(|_| open), to_fp: open.then_some(fp), owner: item.owner.clone() });
             }
         }
     }
@@ -815,13 +849,28 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
         "INSERT INTO changes (project_id, seq, env_id, path, kind, message, by, at, keys) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![project, seq, env.id, change.path, kind, message, caller.principal, now, change.keys],
     )?;
-    let keys: Vec<String> = diffs.iter().map(|d| d.key.clone()).collect();
-    let summary = summarize(&diffs);
-    let (action, summary) = (format!("secrets.{kind}"), format!("#{seq} {summary}{}", opted.iter().map(|o| format!("; {o}")).collect::<String>()));
-    match change_event(&writes, via, seq, &keys, across) {
-        Some(event) => audit::record_event(c, mac, project, caller, &action, Some(&env.slug), Some(&change.path), &keys, &summary, now, event)?,
-        None => audit::record(c, mac, project, caller, &action, Some(&env.slug), Some(&change.path), &keys, &summary, now)?,
+    // One audit row for the shared keys, and one for each person whose personal values it wrote:
+    // a row can't be answered in part (the chain covers its every field), and a personal write's
+    // row is its person's alone (`audit::Row::personal_of`). A change of shared keys only, or of
+    // none, is one row, as ever.
+    let mut groups: BTreeMap<&str, Vec<&ItemDiff>> = BTreeMap::new();
+    for d in &diffs {
+        groups.entry(d.owner.as_str()).or_default().push(d);
     }
+    if !groups.keys().any(|owner| !owner.is_empty()) {
+        groups.entry("").or_default();
+    }
+    let action = format!("secrets.{kind}");
+    let opted = opted.iter().map(|o| format!("; {o}")).collect::<String>();
+    let mut rows = vec![];
+    // The shared keys' row first ('' sorts first): it carries the event and what was opted in.
+    for (n, (owner, group)) in groups.into_iter().enumerate() {
+        let keys: Vec<String> = group.iter().map(|d| d.key.clone()).collect();
+        let summary = format!("#{seq} {}{}", summarize(&group), if n == 0 { opted.as_str() } else { "" });
+        let event = if owner.is_empty() { change_event(&writes, via, seq, &keys, across) } else { None };
+        rows.push(audit::Row { keys, summary, event, personal_of: (!owner.is_empty()).then(|| owner.to_string()) });
+    }
+    audit::record_rows(c, mac, project, caller, &action, Some(&env.slug), Some(&change.path), rows, now)?;
     Ok((change, diffs))
 }
 
@@ -857,7 +906,8 @@ pub(crate) fn retire(c: &Conn<'_>, env: &EnvRow, link: &Link, handle: &Json, by:
     Ok(())
 }
 
-pub(crate) fn summarize(diffs: &[ItemDiff]) -> String {
+pub(crate) fn summarize<D: std::borrow::Borrow<ItemDiff>>(diffs: &[D]) -> String {
+    let diffs: Vec<&ItemDiff> = diffs.iter().map(std::borrow::Borrow::borrow).collect();
     let count = |w: &str| diffs.iter().filter(|d| d.what.first().map(String::as_str) == Some(w)).count();
     let (added, deleted) = (count("added"), count("deleted"));
     let changed = diffs.len() - added - deleted;
@@ -1145,6 +1195,7 @@ impl Secrets {
             // Stale before protected: a writer whose read is out of date learns that, rather than
             // opening a request for it.
             check_versions(c, &env.id, &items, expect)?;
+            let force = force || own_alone(&items, caller);
             if env.needs_request() && !force {
                 return Err(Error::Conflict("approval_required", format!("{} is protected: open a change request", env.slug)));
             }
@@ -1172,7 +1223,15 @@ impl Secrets {
                 {
                     tracing::warn!(project, "ending decoys after a change failed (the sweeper retries): {e}");
                 }
-                Ok(Applied { change: (!items.is_empty()).then_some(change), items, warnings, request: None })
+                // The answer's fingerprints as any other's: only where the writer may reveal the
+                // key (a sensitive key's are in no diff at all).
+                // Nor anyone else's personal value: none is written here today (a rollback
+                // leaves them alone), and one that were would be its person's to see, as in the
+                // change view.
+                let all = items.len() as i64;
+                let items: Vec<ItemDiff> = items.into_iter().filter(|d| d.owner.is_empty() || Some(d.owner.as_str()) == caller.owner()).map(|d| d.seen_by(caller, project, env_slug, false)).collect();
+                let change = if all == 0 { None } else { without_theirs(change, all - items.len() as i64) };
+                Ok(Applied { change, items, warnings, request: None })
             }
             Err(e) => {
                 self.discard(&prepared);
@@ -1264,11 +1323,12 @@ impl Secrets {
         self.db.read(|c| {
             let e = envs::by_slug(c, project, env)?;
             check_versions(c, &e.id, &items, &expect)?;
-            if e.needs_request() {
+            let own = own_alone(&items, caller);
+            if e.needs_request() && !own {
                 return Err(Error::Conflict("approval_required", format!("{} is protected: open a change request", e.slug)));
             }
             let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
-            if let Some(p) = crate::folder_policy::covering(c, &e.id, &paths)?.first() {
+            if !own && let Some(p) = crate::folder_policy::covering(c, &e.id, &paths)?.first() {
                 return Err(Error::Conflict("approval_required", format!("changes to {} in {} need approval: open a change request", p.path, e.slug)));
             }
             let now_at = currents(c, &e.id, items.iter())?;
@@ -1390,7 +1450,13 @@ impl Secrets {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
             )?;
             let mut items = vec![];
-            for v in &state {
+            // The shared keys and the caller's own personal values, nobody else's: a personal
+            // value is its person's, so another's rollback neither removes an override they set
+            // since nor brings back one they deleted (and its answer never names their keys).
+            // They roll their own back with their own rollback. One nobody owns
+            // (`access::unowned`) is left as it is too: no caller is its person.
+            let theirs = |owner: &str| !owner.is_empty() && Some(owner) != caller.owner();
+            for v in state.iter().filter(|v| !theirs(&v.owner)) {
                 let same = now.iter().any(|n| n.0 == v.path && n.1 == v.key && n.2 == v.owner && n.3 == v.fp && n.4 == v.comment && n.5 == v.tags && n.6 == v.link && n.7 == v.expires_at);
                 if same {
                     continue;
@@ -1416,7 +1482,7 @@ impl Secrets {
                     action: ItemAction::Set { value, comment: Some(v.comment.clone()), tags: Some(from_json(&v.tags)), link: Some(link), link_state: None, expires_at: Some(v.expires_at) },
                 });
             }
-            for n in &now {
+            for n in now.iter().filter(|n| !theirs(&n.2)) {
                 if !state.iter().any(|v| v.path == n.0 && v.key == n.1 && v.owner == n.2) {
                     items.push(Item { path: n.0.clone(), key: n.1.clone(), owner: n.2.clone(), action: ItemAction::Delete });
                 }
@@ -1516,13 +1582,17 @@ impl Secrets {
         let limit = limit.unwrap_or(50).clamp(1, 500);
         self.db.read(|c| {
             let env = envs::by_slug(c, project, slug)?;
+            // With each change, how many of its keys are someone else's personal values.
             let rows = c.query(
-                &format!("SELECT {CHANGE_COLUMNS} FROM changes c JOIN environments e ON e.id = c.env_id WHERE c.env_id = ? AND c.seq < ? ORDER BY c.seq DESC LIMIT ?"),
-                params![env.id, before.unwrap_or(i64::MAX), limit],
-                change_row,
+                &format!(
+                    "SELECT {CHANGE_COLUMNS}, (SELECT COUNT(*) FROM versions v WHERE v.env_id = c.env_id AND v.seq = c.seq AND v.owner <> '' AND v.owner <> ?)
+                     FROM changes c JOIN environments e ON e.id = c.env_id WHERE c.env_id = ? AND c.seq < ? ORDER BY c.seq DESC LIMIT ?"
+                ),
+                params![caller.owner().unwrap_or_default(), env.id, before.unwrap_or(i64::MAX), limit],
+                |r| Ok((change_row(r)?, r.get::<_, i64>(8)?)),
             )?;
             // A caller limited to some folders sees only the changes in them.
-            Ok(rows.into_iter().filter(|ch| caller.allows(Action::Read, &Scope::at(project, slug, &ch.path))).collect())
+            Ok(rows.into_iter().filter_map(|(ch, theirs)| without_theirs(ch, theirs)).filter(|ch| caller.allows(Action::Read, &Scope::at(project, slug, &ch.path))).collect())
         })
     }
 
@@ -1536,23 +1606,45 @@ impl Secrets {
                 .query_row(&format!("SELECT {CHANGE_COLUMNS} FROM changes c JOIN environments e ON e.id = c.env_id WHERE c.env_id = ? AND c.seq = ?"), params![env.id, seq], change_row)
                 .optional()?
                 .ok_or_else(|| Error::NotFound(format!("no change #{seq} in {slug}")))?;
-            let items = c.query(
-                "SELECT v.key, v.path, v.owner, v.what, v.fp, (SELECT p.fp FROM versions p WHERE p.secret_id = v.secret_id AND p.version = v.version - 1)
-                 FROM versions v WHERE v.env_id = ? AND v.seq = ? ORDER BY v.path, v.key",
+            // Each item with whether its key was sensitive then (this version or the one before).
+            let rows = c.query(
+                "SELECT v.key, v.path, v.owner, v.what, v.fp, p.fp, v.tags, p.tags
+                 FROM versions v LEFT JOIN versions p ON p.secret_id = v.secret_id AND p.version = v.version - 1
+                 WHERE v.env_id = ? AND v.seq = ? ORDER BY v.path, v.key",
                 params![env.id, seq],
                 |r| {
                     let owner: String = r.get(2)?;
                     let what: String = r.get(3)?;
-                    Ok(ItemDiff {
+                    let item = ItemDiff {
                         key: r.get(0)?,
                         path: r.get(1)?,
                         kind: if owner.is_empty() { SecretType::Shared } else { SecretType::Personal },
                         what: what.split(',').map(Into::into).collect(),
                         to_fp: r.get(4)?,
                         from_fp: r.get(5)?,
-                    })
+                        owner: owner.clone(),
+                    };
+                    let was = |tags: Option<String>| tags.is_some_and(|t| names::sensitive(&from_json::<Vec<String>>(&t)));
+                    Ok((owner, item, was(r.get(6)?) || was(r.get(7)?)))
                 },
             )?;
+            // A fingerprint only where the caller may reveal the key, as the folder's list shows
+            // one (`Caller::sees`): a reader, or a writer, could otherwise test guesses against
+            // values it can't read.
+            let sensitive = sensitive_now(c, &env.id)?;
+            let hidden = |path: &str, key: &str, was: bool| was || sensitive.contains(&(path.to_string(), key.to_string()));
+            // A personal value's change is its owner's alone, as the value is: nobody else learns
+            // its key or its fingerprints, and a change that was only that isn't there for them.
+            let all = rows.len() as i64;
+            let items: Vec<ItemDiff> = rows
+                .into_iter()
+                .filter(|(owner, ..)| owner.is_empty() || Some(owner.as_str()) == caller.owner())
+                .map(|(_, i, was)| {
+                    let sensitive = hidden(&i.path, &i.key, was);
+                    i.seen_by(caller, project, slug, sensitive)
+                })
+                .collect();
+            let change = without_theirs(change, all - items.len() as i64).ok_or_else(|| Error::NotFound(format!("no change #{seq} in {slug}")))?;
             let mut out = serde_json::to_value(&change).expect("JSON");
             let items: Vec<ItemDiff> = items.into_iter().filter(|i| caller.allows(Action::Read, &Scope::at(project, slug, &i.path))).collect();
             out["items"] = serde_json::to_value(&items).expect("JSON");
@@ -1560,13 +1652,35 @@ impl Secrets {
                 let state: Vec<Json> = state_at(c, &env.id, seq)?
                     .into_iter()
                     .filter(|v| v.owner.is_empty() && caller.allows(Action::Read, &Scope::at(project, slug, &v.path)))
-                    .map(|v| serde_json::json!({ "key": v.key, "path": v.path, "version": v.version, "fp": v.fp, "comment": v.comment, "tags": from_json::<Vec<String>>(&v.tags), "link": v.link.as_deref().and_then(|l| serde_json::from_str::<Json>(l).ok()), "at": v.at, "expires_at": v.expires_at }))
+                    .map(|v| {
+                        let shown = caller.sees_key(project, slug, &v.path, &v.key, hidden(&v.path, &v.key, names::sensitive(&from_json::<Vec<String>>(&v.tags))));
+                        (if shown { v.fp.clone() } else { String::new() }, v)
+                    })
+                    .map(|(fp, v)| serde_json::json!({ "key": v.key, "path": v.path, "version": v.version, "fp": fp, "comment": v.comment, "tags": from_json::<Vec<String>>(&v.tags), "link": v.link.as_deref().and_then(|l| serde_json::from_str::<Json>(l).ok()), "at": v.at, "expires_at": v.expires_at }))
                     .collect();
                 out["state"] = Json::Array(state);
             }
             Ok(out)
         })
     }
+}
+
+/// Whether `items` are all the caller's own personal values (and there are some): a write that
+/// changes nothing anyone else reads, so no approval covers it. A protected environment and a
+/// folder's change policy guard what the environment's readers and runtimes get, and a personal
+/// value never reaches them. It couldn't be reviewed either: a change request shows its
+/// reviewers what they approve, and a personal value's key is its person's alone
+/// (`Secrets::open_request_hooked` refuses one). Someone else's personal value is never "own": a
+/// rollback that rewrites other people's still needs its approval.
+pub(crate) fn own_alone(items: &[Item], caller: &Caller) -> bool {
+    !items.is_empty() && items.iter().all(|i| !i.owner.is_empty() && Some(i.owner.as_str()) == caller.owner())
+}
+
+/// `change` as someone sees it who isn't the owner of `theirs` of its keys (other people's
+/// personal values): without them in its count, and not at all when it changed nothing else.
+fn without_theirs(mut change: Change, theirs: i64) -> Option<Change> {
+    change.keys -= theirs;
+    (theirs == 0 || change.keys > 0).then_some(change)
 }
 
 pub(crate) struct StateRow {

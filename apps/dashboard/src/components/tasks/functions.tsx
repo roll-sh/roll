@@ -40,6 +40,8 @@ import {
   useOpenDetail,
   usePoll,
 } from "./ui";
+import { pressable } from "@/components/ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 const FINAL: RunStatus[] = ["completed", "failed", "canceled"];
 
@@ -91,7 +93,7 @@ function Apps() {
             <li key={a.id} className="flex items-center gap-3 border-b border-line px-5 py-3 last:border-0">
               <Boxes className="size-4 shrink-0 text-subtle" strokeWidth={1.5} />
               <div className="min-w-0 flex-1">
-                <p className="truncate font-mono text-[13px]">{a.id}</p>
+                <p title={a.id} className="truncate font-mono text-[13px]">{a.id}</p>
                 <p className="truncate font-mono text-[11px] text-subtle" title={a.url}>
                   {a.url}
                 </p>
@@ -106,8 +108,8 @@ function Apps() {
               <button
                 title="Remove app"
                 disabled={busy !== null}
-                onClick={() => {
-                  if (confirm(`Remove ${a.id}? Its runs in progress are canceled.`)) act(`del-${a.id}`, () => tasks.deleteApp(a.id));
+                onClick={async () => {
+                  if ((await confirmAction(`Remove ${a.id}? Its runs in progress are canceled.`))) act(`del-${a.id}`, () => tasks.deleteApp(a.id));
                 }}
                 className={`${iconBtn} hover:text-danger`}
               >
@@ -195,7 +197,7 @@ function Functions({ onRuns }: { onRuns: (id: string) => void }) {
                 <div className="min-w-0 flex-1">
                   <p className="flex items-center gap-2 text-[13px]">
                     <span className="font-mono">{f.id}</span>
-                    {f.name && f.name !== f.id && <span className="truncate text-muted">{f.name}</span>}
+                    {f.name && f.name !== f.id && <span title={f.name} className="truncate text-muted">{f.name}</span>}
                     {f.paused && <Chip>paused</Chip>}
                   </p>
                   <FunctionChips f={f} />
@@ -282,7 +284,7 @@ function Runs({ fn, setFn }: { fn: string; setFn: (f: string) => void }) {
           {items.map((r) => (
             <li
               key={r.id}
-              onClick={() => open({ kind: "run", id: r.id })}
+              {...pressable(() => open({ kind: "run", id: r.id }))}
               className="flex cursor-pointer items-center gap-3 border-b border-line px-5 py-2.5 transition last:border-0 hover:bg-panel-2/60"
             >
               <StateDot state={r.status} />
@@ -291,7 +293,7 @@ function Runs({ fn, setFn }: { fn: string; setFn: (f: string) => void }) {
                   <span className="font-mono">{r.function_id}</span>
                   <span className="ml-2 text-[11px] text-subtle">{r.events[0]?.name}</span>
                 </p>
-                <p className="truncate font-mono text-[11px] text-subtle">{r.id}</p>
+                <p title={r.id} className="truncate font-mono text-[11px] text-subtle">{r.id}</p>
               </div>
               <RunStatusLabel r={r} now={now} />
               <span className="w-16 text-right font-mono text-[11px] text-subtle tabular-nums">{runDuration(r, now)}</span>
@@ -357,7 +359,7 @@ export function RunDrawer({ id, onClose }: { id: string; onClose: () => void }) 
               <button
                 disabled={busy !== null}
                 onClick={async () => {
-                  if (confirm("Cancel this run?") && (await run("run-cancel", () => tasks.cancelRun(id))) !== undefined) r.reload();
+                  if ((await confirmAction("Cancel this run?")) && (await run("run-cancel", () => tasks.cancelRun(id))) !== undefined) r.reload();
                 }}
                 className={btn}
               >

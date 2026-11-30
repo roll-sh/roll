@@ -493,6 +493,30 @@ body {
     opacity: 0;
   }
 }
+/* A click in a note's session replay (components/workspace/preview-replay.tsx): one ring, out and
+   gone, while it plays. Paused or with reduced motion it's a still ring. */
+@keyframes replay-click {
+  from {
+    opacity: 0.9;
+    transform: scale(0.4);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1);
+  }
+}
+
+.replay-click {
+  animation: replay-click 0.3s ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .replay-click {
+    animation: none;
+    opacity: 0.7;
+  }
+}
+
 /* Detail drawers slide in from the right. */
 @keyframes drawer-in {
   from {
@@ -1010,6 +1034,12 @@ body {
   [data-card] [data-drag][data-tone="busy"]::after {
     animation: none;
   }
+}
+
+/* A row a click opens or selects (`pressable` in components/ui.tsx): its focus ring inside it. */
+[data-press]:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
 }
 
 /* The card whose conversation or settings are open beside the canvas: one outline, its own frame a

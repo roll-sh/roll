@@ -2,6 +2,7 @@ import { Pause, Pencil, Play, Plus, Trash2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { formatDuration, formatRate, rel, tasks, TasksApiError, type Queue, type QueueUpdate } from "@/lib/tasks-api";
 import { btn, Chip, Empty, ICON, iconBtn, InlineError, input, Loading, Panel, primary, Spinner, StateDot, useActions, useNow, usePoll } from "./ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 export function QueuesTab() {
   const { run, busy } = useActions();
@@ -18,14 +19,14 @@ export function QueuesTab() {
     return out;
   };
 
-  const remove = (q: Queue) => {
-    if (!confirm(`Delete queue ${q.name}?`)) return;
+  const remove = async (q: Queue) => {
+    if (!(await confirmAction(`Delete queue ${q.name}?`))) return;
     act(`del-${q.name}`, async () => {
       try {
         return await tasks.deleteQueue(q.name);
       } catch (e) {
         if (!(e instanceof TasksApiError && e.status === 409)) throw e;
-        if (!confirm(`${q.name} still has unfinished messages. Cancel them and delete the queue anyway?`))
+        if (!(await confirmAction(`Delete queue ${q.name} anyway? It still has unfinished messages; they're canceled.`)))
           throw new Error(`Kept ${q.name}: it still has unfinished messages.`);
         return tasks.deleteQueue(q.name, true);
       }
@@ -41,7 +42,7 @@ export function QueuesTab() {
           <StateDot state={q.paused ? "paused" : (s?.active ?? 0) > 0 ? "live" : (s?.ready ?? 0) > 0 ? "pending" : "delivered"} title={q.paused ? "paused" : "running"} />
           <div className="min-w-0 flex-1">
             <p className="flex items-center gap-2 truncate text-[13px]">
-              <span className="truncate font-mono">{q.name}</span>
+              <span title={q.name} className="truncate font-mono">{q.name}</span>
               {q.paused && <Chip>paused</Chip>}
             </p>
             <p className="mt-0.5 flex flex-wrap gap-x-2 font-mono text-[11px] text-subtle">

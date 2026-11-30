@@ -206,7 +206,7 @@ impl Link {
         let (grants, grant, s, id, caller) = (self.grants.clone(), self.grant.clone(), self.secrets.clone(), self.gateway.clone(), self.caller.clone());
         let checked = tokio::task::spawn_blocking(move || {
             let current = match grant {
-                Some(g) => match grants.grant(&g) {
+                Some(g) => match grants.try_grant(&g)? {
                     Some(now) => Some(now),
                     None => return Ok(Some("its token was revoked or has ended".to_string())),
                 },
@@ -600,7 +600,7 @@ mod tests {
             static N: AtomicUsize = AtomicUsize::new(0);
             let n = N.fetch_add(1, Ordering::Relaxed);
             let (secret, id) = (format!("rlt_{prefix}test{n}"), format!("{prefix}_{n}"));
-            let g = roll_auth::Grant { ask_otherwise: false, user: None, id: id.clone().into(), name: name.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
+            let g = roll_auth::Grant { ask_otherwise: false, consented: false, user: None, id: id.clone().into(), name: name.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
             self.0.lock().unwrap().insert(secret.clone(), g);
             (secret, id)
         }

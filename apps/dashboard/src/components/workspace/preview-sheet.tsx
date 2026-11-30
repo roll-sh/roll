@@ -12,6 +12,7 @@ import { isProblem, logFilter, logLevel } from "@/lib/preview-logs";
 import { formatBytes } from "@/lib/roll-api";
 import { Head, Label, Rows, Stat, Tabs } from "./inspector";
 import { FeedbackForm, replyBody, replyOf, type PreviewFeedback } from "./preview-feedback";
+import { NoteReplay } from "./preview-replay";
 import { errorText, host, money, previewOf, since, STATE_LABEL, StateDot } from "./previews-common";
 import { Connecting } from "../ui";
 
@@ -184,7 +185,7 @@ export function PreviewSheet({
             )}
             {resolve && p.change && (
               <div className="mb-3">
-                <NoteThread previewId={p.id} change={p.change} review={resolve} where={p} onDone={onFeedbackPosted} />
+                <NoteThread key={resolve} previewId={p.id} change={p.change} review={resolve} where={p} onDone={onFeedbackPosted} />
               </div>
             )}
             {reviewPage !== undefined && <PageFromReview p={p} page={reviewPage} busy={busy} gone={gone} run={run} />}
@@ -314,13 +315,14 @@ export function PreviewSheet({
             )}
             {!!p.browser_checks?.length && (
               <>
+                <span data-section="browser" />
                 <Label>Browser checks</Label>
                 <ul className="space-y-1" title="Production's browser checks, run on this head's deployment as it went live (roll apps)">
                   {p.browser_checks.map((c) => (
                     <li key={`${c.service}/${c.name}`} className="text-[12px]">
                       <div className="flex items-center gap-2">
                         <span className={`size-1.5 shrink-0 rounded-full ${c.state === "passed" ? "bg-ok" : c.state === "failed" ? "bg-danger" : "bg-accent motion-safe:animate-pulse"}`} />
-                        <span className="min-w-0 truncate">{c.name}</span>
+                        <span title={c.name} className="min-w-0 truncate">{c.name}</span>
                         <span className="shrink-0 text-subtle">{c.service}</span>
                         <span className={`ml-auto shrink-0 font-mono text-[11px] ${c.state === "failed" ? "text-danger" : "text-subtle"}`}>{c.state === "pending" ? "running" : c.state}</span>
                       </div>
@@ -976,7 +978,7 @@ function Webhooks({ id }: { id: string }) {
         <ul className="space-y-1">
           {open.map((x) => (
             <li key={x.id} className="flex items-center gap-2 text-[11.5px]">
-              <span className="min-w-0 truncate font-mono text-subtle">{x.path}</span>
+              <span title={x.path} className="min-w-0 truncate font-mono text-subtle">{x.path}</span>
               <span className="min-w-0 flex-1 truncate text-muted">
                 {x.label ? `${x.label} · ` : ""}
                 {x.hits} {x.hits === 1 ? "request" : "requests"}
@@ -1642,6 +1644,8 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
   const [made, setMade] = useState<number | null>(null);
   // Its reviewer's own requests through roll before it, when they kept them.
   const [requests, setRequests] = useState<RequestLine[]>([]);
+  // Whether it keeps a session replay (read only when it's opened).
+  const [recorded, setRecorded] = useState(false);
   const [replies, setReplies] = useState<{ id: string; by: string; text: string }[]>([]);
   const [reply, setReply] = useState("");
   const [state, setState] = useState<"idle" | "busy" | "done">("idle");
@@ -1676,6 +1680,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
             const mine = n.notes.find((x) => x.id === review);
             setMade(mine?.work?.number ?? null);
             setRequests(mine?.requests ?? []);
+            setRecorded(mine?.recording === true);
           },
           () => {},
         );
@@ -1710,6 +1715,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
         </figure>
       )}
       {requests.length > 0 && <NoteRequests previewId={previewId} requests={requests} />}
+      {recorded && <NoteReplay previewId={previewId} note={review} />}
       {replies.map((r) => (
         <div key={r.id} className="mt-1.5 border-l border-line-2 pl-2">
           <p className="text-subtle">{r.by}</p>
@@ -2141,7 +2147,7 @@ function Waterfall({ spans }: { spans: TraceSpan[] }) {
       {spans.map((s) => (
         <div key={s.span} className="font-mono text-[10px]" title={(s.attrs ?? []).map(([k, v]) => `${k}=${v}`).join("\n")}>
           <div className="flex items-baseline gap-2">
-            <span className={`min-w-0 flex-1 truncate ${s.error ? "text-danger" : "text-muted"}`}>{s.name}</span>
+            <span title={s.name} className={`min-w-0 flex-1 truncate ${s.error ? "text-danger" : "text-muted"}`}>{s.name}</span>
             <span className="text-subtle">{Math.round((s.end - s.start) / 1e6)} ms</span>
           </div>
           <div className="relative h-1 rounded-full bg-line">
@@ -2385,7 +2391,7 @@ function DataBrowser({ previewId, resource }: { previewId: string; resource: str
     };
   }, [previewId, resource, table]);
   if (error) return <p className="mt-1.5 text-[11.5px] text-danger">{error}</p>;
-  if (!tables) return <p className="mt-1.5 text-[11.5px] text-subtle">Reading its tables…</p>;
+  if (!tables) return <div className="mt-1.5"><Connecting shape="lines" rows={2} label="Reading its tables…" /></div>;
   return (
     <div className="mt-1.5 rounded-lg border border-line-2 bg-canvas p-2 text-[11.5px]">
       {!tables.length ? (

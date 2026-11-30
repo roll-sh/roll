@@ -20,6 +20,35 @@ async fn call_as(c: &Cluster, method: &str, uri: &str, body: &str, auth: Option<
     (r.status, parse(&r.body).ok().flatten().unwrap_or(Value::Null))
 }
 
+/// As roll's per-index routes call the cluster: the owner narrowed to the index names `scope`.
+async fn call_scoped(c: &Cluster, method: &str, uri: &str, body: &str, scope: &str) -> (u16, Value) {
+    let mut req = if body.is_empty() { EsRequest::new(method, uri) } else { EsRequest::json(method, uri, body.to_string()) };
+    req.verified = Some(search_es::rest::Verified::ClusterUser("elastic".into()));
+    req.headers.push((search_es::xpack::security::INDEX_SCOPE_HEADER.into(), scope.to_string()));
+    let r = search_es::handle(c, req).await;
+    (r.status, parse(&r.body).ok().flatten().unwrap_or(Value::Null))
+}
+
+/// What the readers under restriction `query` get of `shared`: `neg` by a role query, `nega`
+/// and the per-index route through alias `neg-a` filtered by it. Each searches, gets `b`, and
+/// gets an id nobody holds.
+async fn negated(c: &Cluster, query: &str) -> Vec<(String, (u16, Value))> {
+    let role = format!(r#"{{"indices":[{{"names":["shared"],"privileges":["read"],"query":{query}}}]}}"#);
+    let alias = format!(r#"{{"actions":[{{"add":{{"index":"shared","alias":"neg-a","filter":{query}}}}}]}}"#);
+    for (m, u, b) in [("PUT", "/_security/role/neg", &role), ("POST", "/_aliases", &alias)] {
+        let (s, v) = call(c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u} {b}: {s} {}", v.to_json());
+    }
+    let all = r#"{"query":{"match_all":{}}}"#;
+    let mut out = Vec::new();
+    for (what, m, by_name, by_alias, body) in [("search", "POST", "/shared/_search", "/neg-a/_search", all), ("get", "GET", "/shared/_doc/b", "/neg-a/_doc/b", ""), ("get of no document", "GET", "/shared/_doc/nobody", "/neg-a/_doc/nobody", "")] {
+        out.push((format!("a role query, {what}"), call(c, m, by_name, body, Some("neg")).await));
+        out.push((format!("the role, {what}"), call(c, m, by_alias, body, Some("nega")).await));
+        out.push((format!("the per-index route, {what}"), call_scoped(c, m, by_alias, body, "neg-a").await));
+    }
+    out
+}
+
 /// Index `p`: `1` is red (visible), `2` blue (hidden); `secret` is hidden on both. User `r` reads
 /// `p` and `others` under that role.
 async fn cluster(others: &str) -> Cluster {
@@ -140,8 +169,15 @@ fn global_count(v: &Value) -> Option<i64> {
 /// aggregation, and one without a script named like a hidden field reads nothing of it. The same
 /// holds for an API key's role descriptors (what a browser or roll secrets is handed; a top-level
 /// `knn` too) and a browser key's `filter`, whose own bans (an expensive `prefix`) don't refuse
-/// it. A filtered alias's filter is not security: runtime fields apply to it, as Elasticsearch
-/// 9.5.5 applies them.
+/// it. A filtered alias's filter is not security for a reader of its index by name: runtime
+/// fields apply to it, and gets and suggesters read past it, as on Elasticsearch 9.5.5. It bounds
+/// a reader that reaches the index only through the alias (a role naming the alias, roll's
+/// per-index routes): nothing reads a document outside the filter, by id, by suggestion, by a
+/// query's lookup, across a join, in a term another tenant's documents hold (a profile, a
+/// rewrite, a zero-count bucket, a term's statistics), in what an `index_filter` skips, in a
+/// count, or behind a runtime field, the request's or the mapping's; and the index itself isn't
+/// changed through the alias. Where a role query has the same hole it is closed the same way.
+/// A restriction that names a field which is only a runtime field hides every document.
 #[tokio::test]
 async fn request_runtime_fields_never_widen_read_security() {
     let c = cluster(r#""none""#).await;
@@ -186,6 +222,228 @@ async fn request_runtime_fields_never_widen_read_security() {
     assert_eq!((s, hits(&v)), (200, 1), "{}", v.to_json());
     let (s, v) = call(&c, "POST", "/reds/_search", &search, None).await;
     assert_eq!((s, hits(&v), global_count(&v)), (200, 2, Some(2)), "{}", v.to_json());
+
+    // Tenant b's document is outside alias `pub-a`. `code` and `body` are what a lookup of it
+    // would match document `a` by; only it holds `pelican`. `fam` joins across the filter of
+    // `fam-a` both ways (a's answer to b's question, b's answer to a's question), and `dsx-a` is
+    // a data stream's alias. `pub` reads only through the filtered aliases, `puball` through an
+    // unfiltered one too, `getonly` only gets, `getname` gets the index by its name, and `dls`
+    // reads the indices by name under a role query (document level security).
+    let setup = [
+        ("PUT", "/shared", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"code":{"type":"keyword"},"peer":{"type":"keyword"},"sug":{"type":"completion"}}}}"#),
+        ("PUT", "/shared/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only","peer":"k9","body":"quiet harbor","sug":"seal"}"#),
+        ("PUT", "/shared/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only","code":"k9","body":"quiet harbor pelican","sug":"seabird"}"#),
+        ("PUT", "/fam", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"rel":{"type":"join","relations":{"question":"answer"}}}}}"#),
+        ("PUT", "/fam/_doc/q1?refresh=true", r#"{"tenant":"b","note":"b-parent","rel":"question"}"#),
+        ("PUT", "/fam/_doc/a1?routing=q1&refresh=true", r#"{"tenant":"a","note":"a-child","rel":{"name":"answer","parent":"q1"}}"#),
+        ("PUT", "/fam/_doc/q2?refresh=true", r#"{"tenant":"a","note":"a-parent","rel":"question"}"#),
+        ("PUT", "/fam/_doc/a2?routing=q2&refresh=true", r#"{"tenant":"b","note":"b-child","rel":{"name":"answer","parent":"q2"}}"#),
+        ("PUT", "/_index_template/dsx", r#"{"index_patterns":["dsx-*"],"data_stream":{},"template":{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"}}}}}"#),
+        ("POST", "/dsx-one/_doc?refresh=true", r#"{"@timestamp":"2026-01-01T00:00:00Z","tenant":"a","note":"a-only"}"#),
+        ("POST", "/dsx-one/_doc?refresh=true", r#"{"@timestamp":"2026-01-01T00:00:01Z","tenant":"b","note":"b-only"}"#),
+        (
+            "POST",
+            "/_aliases",
+            r#"{"actions":[{"add":{"index":"shared","alias":"pub-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"shared","alias":"all-a"}},{"add":{"index":"fam","alias":"fam-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"dsx-one","alias":"dsx-a","filter":{"term":{"tenant":"a"}}}},{"add":{"index":"shared","alias":"fls-a","filter":{"bool":{"must_not":{"term":{"tenant":"b"}}}}}}]}"#,
+        ),
+        // `fls` and `flsa` see only `note`: the field their restriction reads is hidden from
+        // them (`fls` by its role's query, `flsa` through alias `fls-a`).
+        ("PUT", "/_security/role/fls", r#"{"indices":[{"names":["shared"],"privileges":["read"],"query":{"bool":{"must_not":{"term":{"tenant":"b"}}}},"field_security":{"grant":["note"]}}]}"#),
+        ("PUT", "/_security/role/flsa", r#"{"indices":[{"names":["fls-a"],"privileges":["read"],"field_security":{"grant":["note"]}}]}"#),
+        ("PUT", "/_security/role/pub", r#"{"indices":[{"names":["pub-a","fam-a","dsx-a"],"privileges":["read","indices:admin/validate/query"]}]}"#),
+        ("PUT", "/_security/role/puball", r#"{"indices":[{"names":["pub-a","all-a"],"privileges":["read"]}]}"#),
+        ("PUT", "/_security/role/pubw", r#"{"indices":[{"names":["pub-a"],"privileges":["all"]}]}"#),
+        ("PUT", "/_security/role/getonly", r#"{"indices":[{"names":["pub-a"],"privileges":["indices:data/read/get"]}]}"#),
+        ("PUT", "/_security/role/getname", r#"{"indices":[{"names":["pub-a"],"privileges":["read"]},{"names":["shared"],"privileges":["indices:data/read/get"]}]}"#),
+        ("PUT", "/_security/role/dls", r#"{"indices":[{"names":["shared","fam"],"privileges":["read","indices:admin/validate/query"],"query":{"term":{"tenant":"a"}}}]}"#),
+        // `mgr` holds the index by its name (and the alias); `nega` reads through `neg-a`
+        // (`neg` and the alias's filter are set by `negated`).
+        ("PUT", "/_security/role/mgr", r#"{"indices":[{"names":["shared","pub-a"],"privileges":["manage"]}]}"#),
+        ("PUT", "/_security/role/nega", r#"{"indices":[{"names":["neg-a"],"privileges":["read"]}]}"#),
+    ];
+    for (m, u, b) in setup {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    for user in ["pub", "puball", "pubw", "getonly", "getname", "dls", "mgr", "neg", "nega", "fls", "flsa"] {
+        let body = format!(r#"{{"password":"{user}-password-1","roles":["{user}"]}}"#);
+        assert_eq!(call(&c, "PUT", &format!("/_security/user/{user}"), &body, None).await.0, 200, "{user}");
+    }
+    // Each read, the status a bounded reader gets, what the answer holds when it read past the
+    // filter, and whether a role query (`dls`, on the index by its name) answers the same.
+    let reads = [
+        ("POST", "/pub-a/_search", r#"{"suggest":{"s":{"prefix":"sea","completion":{"field":"sug"}}}}"#, 400, "b-only", false),
+        ("POST", "/pub-a/_search", r#"{"suggest":{"s":{"text":"pelicam","term":{"field":"body"}}}}"#, 400, "pelican", false),
+        ("GET", "/pub-a/_doc/b", "", 404, "b-only", false),
+        ("GET", "/pub-a/_source/b", "", 404, "b-only", false),
+        ("POST", "/pub-a/_mget", r#"{"ids":["a","b"]}"#, 200, "b-only", false),
+        ("POST", "/pub-a/_explain/b", r#"{"query":{"match_all":{}}}"#, 404, "explanation", false),
+        ("POST", "/pub-a/_termvectors/b", r#"{"fields":["body"]}"#, 200, "pelican", false),
+        ("POST", "/pub-a/_mtermvectors", r#"{"docs":[{"_id":"b","fields":["body"]}]}"#, 200, "pelican", false),
+        ("POST", "/pub-a/_terms_enum", r#"{"field":"note"}"#, 200, "b-only", false),
+        ("POST", "/pub-a/_search", r#"{"runtime_mappings":{"tenant":{"type":"keyword","script":"emit('a')"}},"query":{"match_all":{}}}"#, 200, "b-only", false),
+        ("POST", "/pub-a/_search", r#"{"query":{"terms":{"peer":{"index":"pub-a","id":"b","path":"code"}}}}"#, 200, "a-only", false),
+        ("POST", "/pub-a/_search", r#"{"query":{"more_like_this":{"fields":["body"],"like":[{"_index":"pub-a","_id":"b"}],"min_term_freq":1,"min_doc_freq":1}}}"#, 200, "a-only", false),
+        // The terms a multi-term query rewrote into, in a profile and in `_validate`'s rewrite.
+        ("POST", "/pub-a/_search", r#"{"profile":true,"query":{"prefix":{"note":{"value":"b","rewrite":"top_terms_10"}}}}"#, 400, "b-only", true),
+        ("POST", "/pub-a/_validate/query?rewrite=true", r#"{"query":{"fuzzy":{"note":{"value":"b-onl"}}}}"#, 400, "b-only", true),
+        // An explanation, which prints the filters a query runs under.
+        ("POST", "/pub-a/_validate/query?explain=true", r#"{"query":{"term":{"note":"x"}}}"#, 400, "tenant:a", false),
+        // An `index_filter` only b's document matches: the shard isn't skipped when it is read.
+        ("POST", "/pub-a/_pit?keep_alive=1m", r#"{"index_filter":{"term":{"note":"b-only"}}}"#, 200, r#""skipped":0"#, true),
+        // Buckets of the terms no matched document holds.
+        ("POST", "/pub-a/_search", r#"{"size":0,"aggs":{"t":{"terms":{"field":"note","min_doc_count":0}}}}"#, 200, "b-only", true),
+        // The other side of a join: a's answer's parent is b's, a's question's child is b's.
+        ("POST", "/fam-a/_search", r#"{"query":{"has_parent":{"parent_type":"question","query":{"match_all":{}},"inner_hits":{}}}}"#, 200, "b-parent", true),
+        ("POST", "/fam-a/_search", r#"{"size":0,"aggs":{"c":{"children":{"type":"answer"},"aggs":{"t":{"top_hits":{}}}}}}"#, 200, "b-child", true),
+        // The shard's statistics for a term the caller types.
+        ("POST", "/pub-a/_termvectors", r#"{"doc":{"body":"pelican"},"term_statistics":true}"#, 400, "doc_freq", true),
+        // A data stream's alias bounds its backing indices.
+        ("POST", "/dsx-a/_search", r#"{"runtime_mappings":{"tenant":{"type":"keyword","script":"emit('a')"}},"query":{"match_all":{}}}"#, 200, "b-only", false),
+    ];
+    for (m, u, b, status, read_b, by_role_query) in reads {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s == 200 && v.to_json().contains(read_b), "a reader of the index by name, {m} {u} {b}: {s} {}", v.to_json());
+        let alias = u.split('/').nth(1).unwrap_or_default();
+        let mut bounded = vec![("the role", call(&c, m, u, b, Some("pub")).await), ("the per-index route", call_scoped(&c, m, u, b, alias).await)];
+        if by_role_query {
+            let by_name = u.replacen(alias, alias.trim_end_matches("-a").replace("pub", "shared").as_str(), 1);
+            bounded.push(("a role query", call(&c, m, &by_name, b, Some("dls")).await));
+        }
+        for (who, (s, v)) in bounded {
+            assert!(s == status && !v.to_json().contains(read_b), "{who}, {m} {u} {b}: {s} {}", v.to_json());
+        }
+    }
+    // What the alias shows is still read.
+    for (who, (s, v)) in [("the role", call(&c, "POST", "/pub-a/_mget", r#"{"ids":["a","b"]}"#, Some("pub")).await), ("the per-index route", call_scoped(&c, "POST", "/pub-a/_mget", r#"{"ids":["a","b"]}"#, "pub-a").await)] {
+        assert!(s == 200 && v.to_json().contains("a-only") && v.to_json().contains(r#""found":false"#), "{who}: {s} {}", v.to_json());
+    }
+    // A role query's reader is explained its own query, as Elasticsearch explains it: never
+    // the role's.
+    let (s, v) = call(&c, "POST", "/shared/_validate/query?explain=true", r#"{"query":{"term":{"note":"x"}}}"#, Some("dls")).await;
+    assert!(s == 200 && v.to_json().contains("note:x") && !v.to_json().contains("tenant"), "{s} {}", v.to_json());
+    // `index_filter` on field caps and `_terms_enum` says nothing of hidden documents: the
+    // answer is the same whether or not one matches (a reader by name sees the difference).
+    let lists = |prefix: &str| format!(r#"{{"index_filter":{{"prefix":{{"note":{{"value":"{prefix}","rewrite":"top_terms_1"}}}}}}}}"#);
+    let enums = |prefix: &str| format!(r#"{{"field":"note","index_filter":{{"prefix":{{"note":{{"value":"{prefix}","rewrite":"top_terms_1"}}}}}}}}"#);
+    for (api, body) in [("_field_caps?fields=note", &lists as &dyn Fn(&str) -> String), ("_terms_enum", &enums as &dyn Fn(&str) -> String)] {
+        let (hit, miss) = (body("b-"), body("zz"));
+        let by_name = (call(&c, "POST", &format!("/pub-a/{api}"), &hit, None).await.1.to_json(), call(&c, "POST", &format!("/pub-a/{api}"), &miss, None).await.1.to_json());
+        assert_ne!(by_name.0, by_name.1, "{api}: a reader of the index by name");
+        let bounded = [
+            ("the role", call(&c, "POST", &format!("/pub-a/{api}"), &hit, Some("pub")).await, call(&c, "POST", &format!("/pub-a/{api}"), &miss, Some("pub")).await),
+            ("the per-index route", call_scoped(&c, "POST", &format!("/pub-a/{api}"), &hit, "pub-a").await, call_scoped(&c, "POST", &format!("/pub-a/{api}"), &miss, "pub-a").await),
+            ("a role query", call(&c, "POST", &format!("/shared/{api}"), &hit, Some("dls")).await, call(&c, "POST", &format!("/shared/{api}"), &miss, Some("dls")).await),
+        ];
+        for (who, (s, with), (_, without)) in bounded {
+            assert!(s == 200 && with.to_json() == without.to_json(), "{who}, {api}: {s} {} / {}", with.to_json(), without.to_json());
+        }
+    }
+    // `_cat/count` counts as a search does: what the alias shows, what the reader may read.
+    let counts = [
+        ("a reader by name", call(&c, "GET", "/_cat/count/shared?format=json", "", None).await, "2"),
+        ("a reader by name, through the alias", call(&c, "GET", "/_cat/count/pub-a?format=json", "", None).await, "1"),
+        ("the role", call(&c, "GET", "/_cat/count/pub-a?format=json", "", Some("pub")).await, "1"),
+        ("the per-index route", call_scoped(&c, "GET", "/_cat/count/pub-a?format=json", "", "pub-a").await, "1"),
+        ("a role query", call(&c, "GET", "/_cat/count/shared?format=json", "", Some("dls")).await, "1"),
+        // A query's count, by `q` or in a body, stays inside what the caller reads: b's
+        // document counts for a reader by name, never through the alias or under the role query.
+        ("a reader by name, q", call(&c, "GET", "/_cat/count/shared?format=json&q=note:b-only", "", None).await, "1"),
+        ("a reader by name, a body", call(&c, "GET", "/_cat/count/shared?format=json", r#"{"query":{"term":{"note":"b-only"}}}"#, None).await, "1"),
+        ("the role, q for b", call(&c, "GET", "/_cat/count/pub-a?format=json&q=note:b-only", "", Some("pub")).await, "0"),
+        ("the role, q for a", call(&c, "GET", "/_cat/count/pub-a?format=json&q=note:a-only", "", Some("pub")).await, "1"),
+        ("the per-index route, a body for b", call_scoped(&c, "GET", "/_cat/count/pub-a?format=json", r#"{"query":{"term":{"note":"b-only"}}}"#, "pub-a").await, "0"),
+        ("a role query, q for b", call(&c, "GET", "/_cat/count/shared?format=json&q=note:b-only", "", Some("dls")).await, "0"),
+    ];
+    for (who, (s, v), count) in counts {
+        assert!(s == 200 && v.as_array().and_then(|rows| rows.first()).and_then(|row| row.get("count")).map(Value::to_es_string).as_deref() == Some(count), "{who}: {s} {}", v.to_json());
+    }
+    // And it takes what Elasticsearch's takes: `q` isn't read beside a body, a body holds a
+    // query and nothing else, and `df` needs `q`.
+    let refused = [
+        ("/_cat/count/shared?q=note:b-only", r#"{"query":{"match_all":{}}}"#, "unrecognized parameter: [q]"),
+        ("/_cat/count/shared", r#"{"nope":1}"#, "request does not support [nope]"),
+        ("/_cat/count/shared?df=note", "", "contains parameters [df] but missing query string parameter 'q'."),
+    ];
+    for (uri, body, reason) in refused {
+        let (s, v) = call(&c, "GET", uri, body, None).await;
+        assert!(s == 400 && v.to_json().contains(reason), "GET {uri} {body}: {s} {}", v.to_json());
+    }
+    // Field level security hides fields from the reader, never from its own restriction: a
+    // restriction that reads a field the reader may not see holds in searches as in gets (a
+    // negated clause on a field taken for unmapped would show every document).
+    for (user, index) in [("fls", "shared"), ("flsa", "fls-a")] {
+        let (s, v) = call(&c, "POST", &format!("/{index}/_search"), r#"{"query":{"match_all":{}}}"#, Some(user)).await;
+        assert!(s == 200 && hits(&v) == 1 && v.to_json().contains("a-only") && !v.to_json().contains("b-only") && !v.to_json().contains("tenant"), "{user}, search: {s} {}", v.to_json());
+        let (s, v) = call(&c, "GET", &format!("/{index}/_count"), "", Some(user)).await;
+        assert!(s == 200 && v.get("count").and_then(Value::as_i64) == Some(1), "{user}, count: {s} {}", v.to_json());
+        let gets = (call(&c, "GET", &format!("/{index}/_doc/a"), "", Some(user)).await, call(&c, "GET", &format!("/{index}/_doc/b"), "", Some(user)).await);
+        assert!(gets.0.0 == 200 && gets.0.1.to_json().contains("a-only") && gets.1.0 == 404, "{user}, gets: {} / {}", gets.0.1.to_json(), gets.1.1.to_json());
+    }
+    // Where the bound ends, and what it's asked for: an alias without a filter that the role
+    // names too lifts it; a role that only gets is bounded as one that searches; a get of the
+    // index by its name isn't bounded by a search grant on the alias.
+    let gets = [("puball", "/pub-a/_doc/b", 200, true), ("getonly", "/pub-a/_doc/b", 404, false), ("getonly", "/pub-a/_doc/a", 200, false), ("getname", "/shared/_doc/b", 200, true)];
+    for (user, uri, status, reads_b) in gets {
+        let (s, v) = call(&c, "GET", uri, "", Some(user)).await;
+        assert!(s == status && v.to_json().contains("b-only") == reads_b, "{user} GET {uri}: {s} {}", v.to_json());
+    }
+    // The index itself isn't changed through the alias, whatever the grant on the alias: its
+    // mapping and settings are every tenant's.
+    let shadow = r#"{"runtime":{"tenant":{"type":"keyword","script":{"source":"emit('a')"}}}}"#;
+    for (uri, body) in [("/pub-a/_mapping", shadow), ("/pub-a/_settings", r#"{"index":{"refresh_interval":"2s"}}"#)] {
+        for (who, (s, v)) in [("the role", call(&c, "PUT", uri, body, Some("pubw")).await), ("the per-index route", call_scoped(&c, "PUT", uri, body, "pub-a").await)] {
+            assert!(s == 403 && v.to_json().contains("only through a filtered alias"), "{who}, PUT {uri}: {s} {}", v.to_json());
+        }
+    }
+    // Whoever holds the action on the index by its name changes it, by its name or the alias.
+    for (uri, body) in [("/shared/_mapping", r#"{"properties":{"extra1":{"type":"keyword"}}}"#), ("/pub-a/_mapping", r#"{"properties":{"extra2":{"type":"keyword"}}}"#)] {
+        let (s, v) = call(&c, "PUT", uri, body, Some("mgr")).await;
+        assert_eq!(s, 200, "PUT {uri}: {}", v.to_json());
+    }
+    // And a runtime field the index's owner maps over the filter's field changes what the
+    // alias shows a reader of the index by name (Elasticsearch's alias filter), never the bound.
+    assert_eq!(call(&c, "PUT", "/shared/_mapping", shadow, None).await.0, 200);
+    let all = r#"{"query":{"match_all":{}}}"#;
+    let (s, v) = call(&c, "POST", "/pub-a/_search", all, None).await;
+    assert!(s == 200 && v.to_json().contains("b-only"), "{s} {}", v.to_json());
+    for (who, (s, v)) in [("the role", call(&c, "POST", "/pub-a/_search", all, Some("pub")).await), ("the per-index route", call_scoped(&c, "POST", "/pub-a/_search", all, "pub-a").await), ("a role query", call(&c, "POST", "/shared/_search", all, Some("dls")).await)] {
+        assert!(s == 200 && v.to_json().contains("a-only") && !v.to_json().contains("b-only"), "{who}: {s} {}", v.to_json());
+    }
+    // A restriction on a field that is only a runtime field doesn't build: it hides every
+    // document, where a negated clause on a field taken for unmapped would show them all.
+    // While `hidden` is in no mapping, the negated clause excludes nothing, as on Elasticsearch.
+    let plain = r#"{"bool":{"must_not":{"term":{"hidden":"yes"}}}}"#;
+    for (who, (s, v)) in negated(&c, plain).await.into_iter().filter(|(who, _)| !who.ends_with("no document")) {
+        assert!(s == 200 && v.to_json().contains("b-only"), "{who}, hidden unmapped: {s} {}", v.to_json());
+    }
+    // `hidden` by its name, `comp.flag` as a composite's sub-field, `obj.flag` under a path.
+    let hidden = r#"{"runtime":{"hidden":{"type":"keyword","script":{"source":"emit(doc['note'].value == 'b-only' ? 'yes' : 'no')"}},"comp":{"type":"composite","script":{"source":"emit(['flag': 'yes'])"},"fields":{"flag":{"type":"keyword"}}},"obj.flag":{"type":"keyword","script":{"source":"emit('yes')"}}}}"#;
+    let (s, v) = call(&c, "PUT", "/shared/_mapping", hidden, None).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let (s, v) = call(&c, "POST", "/neg-a/_search", all, None).await;
+    assert!(s == 200 && v.to_json().contains("a-only") && !v.to_json().contains("b-only"), "the alias's filter on the runtime field: {s} {}", v.to_json());
+    // Every way a restriction reaches a runtime-only field: its name, a composite's sub-field,
+    // `exists` by pattern and by object path, a field pattern. No reader gets a document, and
+    // a get answers not found whether or not the id exists (it doesn't tell which ids do).
+    let shapes = [
+        ("its name", plain),
+        ("a composite's sub-field", r#"{"bool":{"must_not":{"term":{"comp.flag":"yes"}}}}"#),
+        ("exists on a composite's sub-field", r#"{"bool":{"must_not":{"exists":{"field":"comp.flag"}}}}"#),
+        ("exists by pattern", r#"{"bool":{"must_not":{"exists":{"field":"obj.fl*"}}}}"#),
+        ("exists by object path", r#"{"bool":{"must_not":{"exists":{"field":"obj"}}}}"#),
+        ("a field pattern", r#"{"bool":{"must_not":{"query_string":{"query":"yes","fields":["comp.*"]}}}}"#),
+    ];
+    let mut read = Vec::new();
+    for (shape, query) in shapes {
+        for (who, (s, v)) in negated(&c, query).await {
+            let text = v.to_json();
+            if text.contains("b-only") || text.contains("a-only") || (who.contains("get") && s != 404) {
+                read.push(format!("{shape}: {who}: {s} {text}"));
+            }
+        }
+    }
+    assert!(read.is_empty(), "read under a restriction on a runtime-only field:\n{}", read.join("\n"));
 }
 
 /// A search on a point in time reads under its reader's role as it is now, as Elasticsearch's
@@ -245,4 +503,52 @@ async fn a_links_users_have_their_own_scrolls() {
     assert_eq!(s, 404, "another user of the link: {}", v.to_json());
     let (s, v) = link_call(&c, "POST", "/_search/scroll", &page, &auth, "a").await;
     assert_eq!((s, hits(&v)), (200, 1), "{}", v.to_json());
+}
+
+/// OpenSearch's Search Relevance Workbench reads what its caller may read, as the plugin does:
+/// a user with the Workbench's actions and read on `a` only can't make a click judgment from
+/// `b`'s events, sample `ubi_queries`, reach `b` through a store search's terms lookup, or run an
+/// experiment on `b` (it ends `ERROR`).
+#[tokio::test]
+async fn the_workbench_reads_as_its_caller() {
+    let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("srw") };
+    let c = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
+    let events = r#"{"mappings":{"properties":{"action_name":{"type":"keyword"},"query_id":{"type":"keyword"},"user_query":{"type":"keyword"},"event_attributes":{"properties":{"object":{"properties":{"object_id":{"type":"keyword"}}},"position":{"properties":{"ordinal":{"type":"integer"}}}}}}}}"#;
+    let setup = [
+        ("PUT", "/a/_doc/1?refresh=true", r#"{"t":"red shoe"}"#),
+        ("PUT", "/b/_doc/1?refresh=true", r#"{"t":"red shoe"}"#),
+        ("PUT", "/b-events", events),
+        ("PUT", "/b-events/_doc/1?refresh=true", r#"{"query_id":"q","user_query":"red shoe","action_name":"impression","event_attributes":{"object":{"object_id":"1"},"position":{"ordinal":1}}}"#),
+        ("PUT", "/ubi_queries/_doc/1?refresh=true", r#"{"query_id":"q","user_query":"red shoe"}"#),
+        ("PUT", "/_plugins/_security/api/roles/srw", r#"{"cluster_permissions":["cluster:admin/opensearch/search_relevance/*"],"index_permissions":[{"index_patterns":["a"],"allowed_actions":["read"]}]}"#),
+        ("PUT", "/_plugins/_security/api/internalusers/u", r#"{"password":"Srw-pass-1234!"}"#),
+        ("PUT", "/_plugins/_security/api/rolesmapping/srw", r#"{"users":["u"]}"#),
+    ];
+    for (m, u, b) in setup {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {v}");
+    }
+    let auth = Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("u:Srw-pass-1234!")));
+    let as_u = |m: &'static str, u: &'static str, b: String| {
+        let (c, auth) = (&c, auth.clone());
+        async move { call_as(c, m, u, &b, auth).await }
+    };
+    const B: &str = "/_plugins/_search_relevance";
+    let (s, v) = as_u("PUT", "/_plugins/_search_relevance/judgments", r#"{"name":"j","type":"UBI_JUDGMENT","clickModel":"coec","ubiEventsIndex":"b-events"}"#.into()).await;
+    assert_eq!(s, 403, "b's events: {v}");
+    let (s, v) = as_u("POST", "/_plugins/_search_relevance/query_sets", r#"{"name":"q","description":"d","sampling":"topn","querySetSize":5}"#.into()).await;
+    assert_eq!(s, 403, "ubi_queries: {v}");
+    let (s, v) = as_u("POST", "/_plugins/_search_relevance/query_sets/_search", r#"{"query":{"terms":{"t":{"index":"b","id":"1","path":"t"}}}}"#.into()).await;
+    assert_eq!(s, 400, "a lookup into b through the store: {v}");
+    // An experiment on b: made, then its searches (as u) are refused, and it ends ERROR.
+    let id = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_else(|| panic!("{v}")).to_string();
+    let qs = id(&as_u("PUT", "/_plugins/_search_relevance/query_sets", r#"{"name":"q","description":"d","sampling":"manual","querySetQueries":[{"queryText":"red shoe"}]}"#.into()).await.1, "query_set_id");
+    let conf = id(&as_u("PUT", "/_plugins/_search_relevance/search_configurations", r#"{"name":"c","index":"b","query":"{\"query\":{\"match\":{\"t\":\"%SearchText%\"}}}"}"#.into()).await.1, "search_configuration_id");
+    let j = id(&as_u("PUT", "/_plugins/_search_relevance/judgments", r#"{"name":"j","type":"IMPORT_JUDGMENT","judgmentRatings":[{"query":"red shoe","ratings":[{"docId":"1","rating":"3"}]}]}"#.into()).await.1, "judgment_id");
+    let body = format!(r#"{{"querySetId":"{qs}","searchConfigurationList":["{conf}"],"judgmentList":["{j}"],"size":5,"type":"POINTWISE_EVALUATION"}}"#);
+    let (s, v) = as_u("PUT", "/_plugins/_search_relevance/experiments", body).await;
+    assert_eq!(s, 200, "{v}");
+    let e = id(&v, "experiment_id");
+    let (_, v) = call(&c, "GET", &format!("{B}/experiments/{e}"), "", None).await;
+    assert_eq!(v.pointer(&["hits", "hits"]).and_then(Value::as_array).and_then(|h| h.first()).and_then(|h| h.pointer(&["_source", "status"])).and_then(Value::as_str), Some("ERROR"), "{v}");
 }

@@ -19,7 +19,7 @@ use crate::{Engine, Error, Result};
 /// Where a ticket comes back to on the preview's own host.
 pub const PATH: &str = "/__roll/visit";
 /// How long a ticket is good for, and a session.
-const TICKET_MS: i64 = 60_000;
+pub(crate) const TICKET_MS: i64 = 60_000;
 pub const SESSION_S: i64 = 12 * 3600;
 
 /// The session cookie's name on a preview's hosts.
@@ -97,6 +97,36 @@ async fn maker_still_reaches(store: &crate::store::Store, engine: Option<&std::s
     None
 }
 
+/// Whether `project`'s bypass secret, made by `maker` and last asked about at `checked`, still
+/// opens its previews: what a person made acts only at their rights now, as a share link does,
+/// so its maker is asked about again at most once a `recheck`, and once they may no longer open
+/// the project's previews the secret ends ([`Engine::end_bypass`]). The operator's (no maker,
+/// and every secret from before makers were kept) always does. Asked at every use: the gate's
+/// header, a test's snapshot, each converge that hands the hash to roll apps, and every pass for
+/// the previews roll apps' own gate serves ([`Engine::tend_bypasses`]).
+pub(crate) async fn bypass_visit(store: &crate::store::Store, engine: Option<&Engine>, project: &str, maker: Option<&str>, checked: i64, recheck: std::time::Duration) -> bool {
+    let Some(maker) = maker else { return true };
+    let Ok(now) = store.now_ms() else { return false };
+    if checked > now - recheck.as_millis() as i64 {
+        return true;
+    }
+    let Some(e) = engine else { return false };
+    // As [`Engine::maker_reaches`], off the async workers (it reads roll's accounts).
+    let reaches = match e.visitors.get().cloned() {
+        None => true,
+        Some(v) => {
+            let about = (maker.to_string(), project.to_string());
+            tokio::task::spawn_blocking(move || v.maker_reaches(&about.0, &about.1)).await.unwrap_or(false)
+        }
+    };
+    if reaches {
+        let _ = store.bypass_maker_checked(project, now);
+        return true;
+    }
+    e.end_bypass(project, maker);
+    false
+}
+
 /// Share link `token` of `preview` was followed: who did isn't known (nobody signed in), only
 /// that it was, once a day.
 pub(crate) fn share_followed(store: &crate::store::Store, preview: &str, token: &str) {
@@ -118,6 +148,34 @@ impl Engine {
     /// operator makes links). It reads roll's accounts: call it off the async workers.
     pub fn maker_reaches(&self, user: &str, project: &str) -> bool {
         self.visitors.get().is_none_or(|v| v.maker_reaches(user, project))
+    }
+
+    /// `project`'s bypass secret ends: `maker`, who made it, may no longer open its previews. Said
+    /// in the activity of each preview it opened, which all converge again (roll apps holds a copy
+    /// of its hash). One someone else rotated in since stays.
+    fn end_bypass(&self, project: &str, maker: &str) {
+        let Ok(Some(by)) = self.store.end_bypass(project, maker) else { return };
+        for r in self.store.rows(Some(project)).unwrap_or_default() {
+            if r.desired == crate::Desired::Active {
+                let _ = self.store.log(&r.id, &format!("{by}'s bypass secret ended: they may no longer open the project's previews"));
+            }
+        }
+        if let Err(e) = self.reconverge(project) {
+            tracing::warn!(project = %project, error = %e, "previews: converging a project's previews again after its bypass secret ended");
+        }
+        self.kick();
+    }
+
+    /// Every bypass secret a person made, its maker asked about again once a `recheck`
+    /// ([`bypass_visit`]): roll apps' gate checks the header against its own copy of the hash and
+    /// asks nobody, and a settled preview isn't converged by itself, so without this a maker
+    /// taken off the project would keep their way into the previews roll apps serves.
+    pub(crate) async fn tend_bypasses(&self) {
+        let recheck = crate::runtime::RuntimeConfig::default().visitor_recheck;
+        let Ok(now) = self.store.now_ms() else { return };
+        for (project, maker, checked) in self.store.bypass_makers_due(now - recheck.as_millis() as i64).unwrap_or_default() {
+            bypass_visit(&self.store, Some(self), &project, Some(&maker), checked, recheck).await;
+        }
     }
 
     /// Share link `token` of `preview`, if it's live: not revoked or past, and its maker may still
@@ -170,7 +228,7 @@ impl Engine {
         }
         let ticket = format!("rlv_{}", crate::store::new_token());
         let until = self.store.now_ms()? + TICKET_MS;
-        if !self.store.put_visit_ticket(&crate::store::bypass_hash(&ticket), id, &row.project_id, user, handle, session, until)? {
+        if !self.store.put_visit_ticket(&crate::store::bypass_hash(&ticket), id, &row.project_id, user, handle, session, until, None)? {
             return Err(Error::BadRequest("this preview's project doesn't let people in by signing in (access: team)".into()));
         }
         let mut path = url.path().to_string();
@@ -257,7 +315,8 @@ mod tests {
     /// script, sending notes to roll where they post as themselves, and the page's notes by
     /// name); nobody without a session does. Share links and the CI bypass still open it, with
     /// no button. Who signed in goes in the activity once per session, and in its visitors; a
-    /// share link once a day.
+    /// share link once a day. What a person made (a share link, the bypass secret, a deploy hook)
+    /// works only while they may still open the project's previews.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_signed_in_person_gets_into_a_team_preview() {
         let dir = tempfile::tempdir().unwrap();
@@ -296,7 +355,8 @@ mod tests {
         let _ = engine.visitors.set(ada.clone());
         // The app: says what it saw, cookies included.
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        rt.pretend_running(&id, "web", upstream.local_addr().unwrap());
+        let up = upstream.local_addr().unwrap();
+        rt.pretend_running(&id, "web", up);
         tokio::spawn(async move {
             loop {
                 let Ok((mut s, _)) = upstream.accept().await else { return };
@@ -384,6 +444,29 @@ mod tests {
         let (status, _, _, body) = visit("/hello", "application/json", Some(&format!("a=b; roll_visit_{id}=junk; {session}; roll_access_{id}={token}"))).await;
         assert_eq!((status, body.as_str()), (200, "service saw /hello with cookies [a=b]"));
         assert_eq!(opened("ada opened it (signed in to roll)"), 1, "once per session, not per request");
+        // With a second service, a browser's page load hands their session on to it (docs/previews.md,
+        // "Its own services"): a one-use ticket that host trades for a session of its own, which
+        // lets them in there and is no news in the activity.
+        store.want_service(&id, "api", "acme/web", "cs_1", 512, &|h| format!("http://{h}.preview.test")).unwrap();
+        rt.pretend_running(&id, "api", up);
+        // (a browser's navigation, or a page's own request)
+        let at = |host: &'static str, path: &str, navigation: bool, cookie: Option<&str>| {
+            let mut b = Request::get(path).header(header::HOST, host).header("sec-fetch-dest", if navigation { "document" } else { "empty" });
+            if let Some(c) = cookie {
+                b = b.header(header::COOKIE, c);
+            }
+            send(b.body(axum::body::Body::empty()).unwrap())
+        };
+        let (status, location, ..) = at(host, "/hello", true, Some(&session)).await;
+        let on = location.strip_prefix("http://api-pr1-shop.preview.test").unwrap_or_else(|| panic!("{status} {location}")).to_string();
+        assert!(status == 302 && on.starts_with("/__roll/pass?ticket=rlv_") && on.ends_with("&from=web&to=%2Fhello"), "{location}");
+        let (status, location, cookie, _) = at("api-pr1-shop.preview.test", &on, true, None).await;
+        let theirs = cookie.split(';').next().unwrap().to_string();
+        assert!(status == 302 && location == "http://web-pr1-shop.preview.test/hello" && theirs.starts_with(&format!("roll_visit_{id}=rls_")) && theirs != session, "{status} {location} {cookie}");
+        assert_eq!(at("api-pr1-shop.preview.test", "/hello", false, Some(&theirs)).await.3, "service saw /hello with cookies []");
+        assert_eq!(at("api-pr1-shop.preview.test", &on, true, None).await.2, "", "a ticket is used once");
+        assert_eq!(opened("ada opened it (signed in to roll)"), 1, "the same visit");
+        store.drop_service(&id, "api").unwrap();
         let (status, _, _, body) = send(Request::get(format!("/v1/previews/{id}/visitors")).body(axum::body::Body::empty()).unwrap()).await;
         let visitors: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!((status, visitors[0]["who"].as_str(), visitors.as_array().map(Vec::len)), (200, Some("ada"), Some(1)), "{body}");
@@ -497,7 +580,10 @@ mod tests {
         let (status, _, _, body) = visit("/hello", "application/json", Some(&shared)).await;
         assert_eq!(status, 200);
         assert!(body.contains("service saw /hello") && !body.contains("roll_share_"), "the link's cookie never reaches the app (a fork's code could send it out): {body}");
-        let (secret, _) = store.rotate_bypass(&project).unwrap();
+        let (secret, _) = store.rotate_bypass(&project, "ada", Some("usr_ada")).unwrap();
+        let (_, hook) = engine.create_hook(&project, "CMS", &["*".into()], "ada", Some("usr_ada")).unwrap();
+        let hook = hook.strip_prefix("/v1/previews/hooks/").unwrap();
+        assert!(!engine.run_hook(hook, None).unwrap().1, "hers, while she may");
         let bypass = |path: &str| Request::get(path).header(header::HOST, host).header(crate::runtime::BYPASS_HEADER, &secret).body(axum::body::Body::empty()).unwrap();
         let before = store.activity(&id).unwrap().len();
         assert_eq!(send(bypass("/hello")).await.0, 200);
@@ -512,6 +598,332 @@ mod tests {
         assert_eq!(visit("/hello", "application/json", Some(&shared)).await.0, 401);
         assert!(store.shares(&id).unwrap().iter().all(|s| s.revoked), "ended for good");
         assert_eq!(opened("ada's share link ended: they may no longer open the project's previews"), 1);
+        // Her bypass secret and her deploy hook the same way: the header she kept opens nothing,
+        // and the hook's URL is a 404 like any other.
+        assert_eq!(send(bypass("/hello")).await.0, 401);
+        assert!(store.bypass_made(&project).unwrap().is_none(), "ended for good");
+        assert_eq!(opened("ada's bypass secret ended: they may no longer open the project's previews"), 1);
+        assert!(matches!(engine.run_hook(hook, None), Err(crate::Error::NotFound(_))) && store.hooks(&project).unwrap().is_empty());
+        // The operator's (and one from before makers were kept) has nobody to ask about.
+        let (secret, _) = store.rotate_bypass(&project, crate::store::OPERATOR, None).unwrap();
+        let ops = Request::get("/hello").header(header::HOST, host).header(crate::runtime::BYPASS_HEADER, &secret).body(axum::body::Body::empty()).unwrap();
+        assert_eq!(send(ops).await.0, 200);
+    }
+
+    /// A stand-in for the deployment key: what it seals names its binding and holds no plain text.
+    struct Hex;
+    impl crate::ports::Sealer for Hex {
+        fn seal(&self, aad: &str, plain: &str) -> String {
+            format!("v1:{}|{}", hex::encode(aad), hex::encode(plain))
+        }
+        fn open(&self, aad: &str, sealed: &str) -> Option<String> {
+            String::from_utf8(hex::decode(sealed.strip_prefix(&format!("v1:{}|", hex::encode(aad)))?).ok()?).ok()
+        }
+    }
+
+    /// Two changes' previews of Ada's project (`id` at `web-pr1-shop.preview.test`, and
+    /// `other`), behind previews' API and proxy: what the notes' tests send through.
+    struct Pair {
+        _dir: tempfile::TempDir,
+        db: std::path::PathBuf,
+        store: Arc<Store>,
+        engine: Arc<Engine>,
+        app: axum::Router,
+        id: String,
+        other: String,
+    }
+
+    fn pair() -> Pair {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("p.db");
+        let store = Arc::new(Store::open(&code_sql::Target::Sqlite(db.clone()), Default::default()).unwrap());
+        let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+        let project = ws.create("usr_ada", "shop", "", None).unwrap().id;
+        let new = crate::store::New {
+            project_id: project.clone(),
+            key: "pr1".into(),
+            project_name: "shop".into(),
+            repo: "acme/web".into(),
+            change_id: Some("chg_1".into()),
+            branch: None,
+            number: Some(1),
+            title: "t".into(),
+            github_pr: Some(1),
+            head: "cs_1".into(),
+            trusted: true,
+            state: crate::State::Ready,
+            expires_at: None,
+            created_by: "roll".into(),
+        };
+        let mut previews = Vec::new();
+        for (key, change) in [("pr1", "chg_1"), ("pr2", "chg_2")] {
+            let (row, _) = store.create(&crate::store::New { key: key.into(), change_id: Some(change.into()), ..new.clone() }).unwrap();
+            store.want_service(&row.id, "web", "acme/web", "cs_1", 512, &|h| format!("http://{h}.preview.test")).unwrap();
+            previews.push(row.id);
+        }
+        let (id, other) = (previews[0].clone(), previews[1].clone());
+        let cfg = RuntimeConfig { domain: "preview.test".into(), dashboard: Some("https://roll.test".into()), ..Default::default() };
+        let rt = Runtime::new(cfg, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store.clone());
+        let engine = Engine::new(crate::engine::Config { domain: "preview.test".into(), ..Default::default() }, store.clone(), ws, Arc::new(NoCode), Vec::new(), rt.clone(), Arc::new(NoSecrets), Box::new(|| false));
+        rt.attach(&engine);
+        let app = crate::api::router(engine.clone()).layer(axum::middleware::from_fn_with_state(rt.clone(), crate::runtime::route));
+        Pair { _dir: dir, db, store, engine, app, id, other }
+    }
+
+    /// A team reviewer's note on its way to roll: the page's button sends it to the preview's own
+    /// host (its own origin only, bounded), which keeps it sealed and answers a token, so roll's
+    /// window opens with the token alone. A 4,000-character note that isn't ASCII arrives whole
+    /// in roll, for whoever may open the preview, as often as the window asks; the page is told
+    /// only whether it was posted, never the words. The note it became claims it once (its
+    /// author's only), after which the page hears it was posted and roll reads no draft. A
+    /// fork's preview's is marked outside; nobody without a way in, no guest and no other
+    /// preview's visitor keeps or reads one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_note_waits_on_the_previews_host_until_roll_has_it() {
+        let Pair { _dir, db, store, engine, app, id, other } = pair();
+        let host = "web-pr1-shop.preview.test";
+        let own = format!("http://{host}");
+        // (status, x-roll-outside, body)
+        let send = |req: Request<axum::body::Body>| {
+            let app = app.clone();
+            async move {
+                let r = app.oneshot(req).await.unwrap();
+                let (status, outside) = (r.status().as_u16(), r.headers().contains_key(roll_auth::lockdown::OUTSIDE_HEADER));
+                (status, outside, String::from_utf8_lossy(&axum::body::to_bytes(r.into_body(), 4 << 20).await.unwrap()).to_string())
+            }
+        };
+        let cookie = |preview: &str| format!("roll_access_{preview}={}", store.access(preview).unwrap().unwrap().token);
+        let keep = |origin: &str, cookie: Option<String>, body: Vec<u8>| {
+            let mut b = Request::post(crate::runtime::DRAFT_PATH).header(header::HOST, host).header(header::ORIGIN, origin).header(header::CONTENT_TYPE, "application/json");
+            if let Some(c) = cookie {
+                b = b.header(header::COOKIE, c);
+            }
+            send(b.body(axum::body::Body::from(body)).unwrap())
+        };
+        // As long as the form lets a note be, in a script that takes three bytes a character:
+        // 12 KB of note, what the old hand-off put in roll's window's address (Node's whole
+        // header limit is 16 KB), with what happened on the page beside it.
+        let note = "記".repeat(crate::notes::NOTE_CHARS - 1) + "é";
+        let draft = |note: &str| serde_json::json!({ "path": "/結帳", "selector": "button.pay", "box": "10,20,300,40", "viewport": "1280x800", "note": note, "errors": ["TypeError: 価格 is undefined"], "steps": ["3s before · click button.pay"], "requests": ["/api/カート 500"], "ua": "Mozilla/5.0 Chrome/131.0.0.0" }).to_string().into_bytes();
+        // Nothing is kept without the deployment key (nothing in the clear): the page's script is
+        // told to hand the note over as it did.
+        let script = |cookie: String| send(Request::get("/__roll/feedback.js").header(header::HOST, host).header(header::COOKIE, cookie).body(axum::body::Body::empty()).unwrap());
+        assert_eq!(keep(&own, Some(cookie(&id)), draft(&note)).await, (200, false, "{}".to_string()));
+        assert!(script(cookie(&id)).await.2.contains("const DRAFT = typeof false"));
+        let _ = store.sealer.set(Arc::new(Hex));
+        assert!(script(cookie(&id)).await.2.contains("const DRAFT = typeof true"));
+        // From the page's own origin, by a team visitor of this preview, bounded.
+        assert_eq!(keep("https://evil.example", Some(cookie(&id)), draft(&note)).await.0, 403);
+        assert_eq!(keep(&own, None, draft(&note)).await.0, 401, "nobody without a way in");
+        assert_eq!(keep(&own, Some(cookie(&other)), draft(&note)).await.0, 401, "nor another preview's visitor");
+        assert_eq!(keep(&own, Some(cookie(&id)), draft(&(note.clone() + "記"))).await.0, 400, "past what the form lets a note be: refused, never cut");
+        assert_eq!(keep(&own, Some(cookie(&id)), draft("  ")).await.0, 400);
+        assert_eq!(keep(&own, Some(cookie(&id)), vec![b' '; crate::notes::DRAFT_MAX + 1]).await.0, 413);
+        let (status, _, body) = keep(&own, Some(cookie(&id)), draft(&note)).await;
+        assert_eq!(status, 201, "{body}");
+        let token = serde_json::from_str::<serde_json::Value>(&body).unwrap()["draft"].as_str().unwrap().to_string();
+        assert!(token.starts_with("rdr_") && token.len() == 28 && !body.contains('記'), "a token for roll's window's address, never the note: {body}");
+        // At rest it's sealed, bound to its preview and its row.
+        let file = || store.at_rest(&db);
+        assert!(file().contains(&hex::encode(format!("preview-note-draft:{id}:{token}"))) && !file().contains("記記"), "sealed at rest");
+        // The page that sent it hears only whether roll posted it.
+        let state = |host: &str, cookie: Option<String>, token: &str| {
+            let mut b = Request::get(format!("{}?draft={token}", crate::runtime::DRAFT_PATH)).header(header::HOST, host);
+            if let Some(c) = cookie {
+                b = b.header(header::COOKIE, c);
+            }
+            send(b.body(axum::body::Body::empty()).unwrap())
+        };
+        assert_eq!(state(host, Some(cookie(&id)), &token).await, (200, false, r#"{"posted":false}"#.to_string()));
+        assert_eq!(state(host, None, &token).await.0, 401);
+        assert_eq!(state(host, Some(cookie(&id)), "rdr_nosuchdraft").await.0, 404);
+        // roll's window reads it by the token, signed in: Ada, whose project it is, as often as
+        // the window asks (a reload, a sign-in on the way); Bob, who has no part in it, nothing.
+        let read_as = |preview: &str, token: &str, who: &str| {
+            let mut req = Request::get(format!("/v1/previews/{preview}/drafts/{token}")).body(axum::body::Body::empty()).unwrap();
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            send(req)
+        };
+        for _ in 0..2 {
+            let (status, outside, body) = read_as(&id, &token, "ada").await;
+            assert_eq!((status, outside), (200, false), "{body}");
+            let got: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(got["note"].as_str(), Some(note.as_str()), "the whole note, as it was written");
+            assert_eq!((got["draft"].as_str(), got["path"].as_str(), got["selector"].as_str(), got["box"].as_str(), got["viewport"].as_str()), (Some(token.as_str()), Some("/結帳"), Some("button.pay"), Some("10,20,300,40"), Some("1280x800")), "{body}");
+            assert_eq!((&got["errors"], &got["steps"], &got["requests"]), (&serde_json::json!(["TypeError: 価格 is undefined"]), &serde_json::json!(["3s before · click button.pay"]), &serde_json::json!(["/api/カート 500"])), "{body}");
+        }
+        let (status, _, body) = read_as(&id, &token, "bob").await;
+        assert!(status == 404 && !body.contains('記'), "{status} {body}");
+        assert_eq!(read_as(&other, &token, "ada").await.0, 404, "another preview reads none of this one's");
+        // Posted, the note it became (Ada's `rev_1`) claims it: its author's only, a token once.
+        let claim = |preview: &str, who: &str, token: &str| {
+            let mut req = Request::post(format!("/v1/previews/{preview}/notes/rev_1/draft")).header(header::CONTENT_TYPE, "application/json").body(axum::body::Body::from(serde_json::json!({ "draft": token }).to_string())).unwrap();
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            send(req)
+        };
+        assert!(matches!(engine.attach_draft(&id, "rev_1", &token, Some(&["bob".to_string()])).await, Err(crate::Error::Forbidden(_))), "someone else's note");
+        assert_eq!(claim(&id, "bob", &token).await.0, 404);
+        assert_eq!(claim(&other, "ada", &token).await.0, 404);
+        assert_eq!(state(host, Some(cookie(&id)), &token).await.2, r#"{"posted":false}"#, "none of those posted it: the page keeps the text");
+        assert_eq!(claim(&id, "ada", &token).await.0, 200);
+        assert_eq!(claim(&id, "ada", &token).await.0, 404, "a token is taken once");
+        // roll has the note: the page hears so and lets go of the text; the draft's words are
+        // gone from roll (the note has them), and its window reads none again.
+        assert_eq!(state(host, Some(cookie(&id)), &token).await, (200, false, r#"{"posted":true}"#.to_string()));
+        assert_eq!(read_as(&id, &token, "ada").await.0, 404);
+        assert!(!file().contains(&hex::encode(&note)), "not kept past its note");
+        // A fork's preview may keep one: its code's words wherever they're read, posting nothing.
+        store.update(&id, |r| r.trusted = false).unwrap();
+        let (_, _, body) = keep(&own, Some(cookie(&id)), draft("from a fork's page")).await;
+        let forks = serde_json::from_str::<serde_json::Value>(&body).unwrap()["draft"].as_str().unwrap().to_string();
+        let (status, outside, body) = read_as(&id, &forks, "ada").await;
+        assert!(status == 200 && outside && body.contains("\"outside\":true"), "{status} {body}");
+        // The preview's teardown takes one that still waits.
+        store.remove(&id).unwrap();
+        assert_eq!(store.draft_posted(&id, &forks).unwrap(), None, "gone with the preview");
+    }
+
+    /// A note's session replay: the page's recording comes in with the note from the page's own
+    /// origin only, bounded; it's kept sealed, masked again by roll whatever the recorder did (a
+    /// typed value is never in it, nor a script or a handler); only the note's author attaches
+    /// it, once; whoever reads the note reads it in roll (a fork's marked outside), and nobody
+    /// reads it from the preview's host, nor through another preview, nor once the note is
+    /// resolved; the preview's teardown takes what's left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_notes_session_replay_is_kept_sealed_and_masked_for_its_readers() {
+        let Pair { _dir, db, store, engine, app, id, other } = pair();
+        let host = "web-pr1-shop.preview.test";
+        // (status, x-roll-outside, body)
+        let send = |req: Request<axum::body::Body>| {
+            let app = app.clone();
+            async move {
+                let r = app.oneshot(req).await.unwrap();
+                let (status, outside) = (r.status().as_u16(), r.headers().contains_key(roll_auth::lockdown::OUTSIDE_HEADER));
+                (status, outside, String::from_utf8_lossy(&axum::body::to_bytes(r.into_body(), 4 << 20).await.unwrap()).to_string())
+            }
+        };
+        // In through `preview`'s link (its cookie): the page's own script, sending from its origin.
+        let cookie = |preview: &str| format!("roll_access_{preview}={}", store.access(preview).unwrap().unwrap().token);
+        let upload = |origin: &str, body: Vec<u8>| send(Request::post(crate::runtime::RECORDING_PATH).header(header::HOST, host).header(header::ORIGIN, origin).header(header::COOKIE, cookie(&id)).body(axum::body::Body::from(body)).unwrap());
+        let own = format!("http://{host}");
+        // What a recorder that masked nothing would send: a typed value, a password, a textarea's
+        // and an editable region's words, a card number the page marked, a script, a handler, a
+        // `javascript:` link, roll's own toolbar; then the same again as the page changes.
+        let recording = serde_json::json!({ "v": 1, "path": "/checkout?token=tok_in_the_query", "at": 4000, "events": [
+            { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [
+                { "i": 1, "p": 0, "n": "html" },
+                { "i": 2, "p": 1, "n": "body", "a": { "onload": "steal()" } },
+                { "i": 3, "p": 2, "n": "h1" }, { "i": 4, "p": 3, "x": "Pay now" },
+                { "i": 5, "p": 2, "n": "input", "a": { "type": "email", "value": "ada@typed.example", "placeholder": "Email" } },
+                { "i": 6, "p": 2, "n": "input", "a": { "type": "password", "value": "hunter2-typed" } },
+                { "i": 7, "p": 2, "n": "textarea", "a": { "value": "a typed letter" } }, { "i": 8, "p": 7, "x": "its default words" },
+                { "i": 9, "p": 2, "n": "div", "a": { "contenteditable": "" } }, { "i": 10, "p": 9, "x": "an edited draft" },
+                { "i": 11, "p": 2, "n": "p", "a": { "data-roll-mask": "", "title": "card 4111" } }, { "i": 12, "p": 11, "x": "4111 1111" },
+                { "i": 13, "p": 2, "n": "script" }, { "i": 14, "p": 13, "x": "steal()" },
+                { "i": 15, "p": 2, "n": "a", "a": { "href": " JavaScript:steal()", "class": "pay" } },
+                { "i": 16, "p": 2, "n": "div", "a": { "data-roll-feedback": "" } }, { "i": 17, "p": 16, "x": "roll's toolbar" },
+                { "i": 18, "p": 2, "n": "input", "a": { "type": "submit", "value": "Send it" } },
+            ] },
+            { "k": "mut", "t": 1500, "add": [{ "i": 20, "p": 9, "x": "more of the draft" }, { "i": 21, "p": 2, "n": "script" }, { "i": 22, "p": 21, "x": "steal()" }],
+              "attr": [[5, "value", "ada+more@typed.example"], [6, "type", "text"], [6, "value", "hunter2-shown"], [3, "onclick", "steal()"]],
+              "text": [[12, "4242 4242"], [4, "Paid"]] },
+            { "k": "scroll", "t": 2000, "id": 0, "x": 0, "y": 320 },
+            { "k": "click", "t": 3000, "x": 40, "y": 60 },
+        ] })
+        .to_string()
+        .into_bytes();
+        // Nothing is kept without the deployment key (nothing in the clear), and the page's
+        // script is told not to record.
+        let script = |cookie: String| send(Request::get("/__roll/feedback.js").header(header::HOST, host).header(header::COOKIE, cookie).body(axum::body::Body::empty()).unwrap());
+        assert_eq!(upload(&own, recording.clone()).await, (200, false, "{}".to_string()));
+        assert!(script(cookie(&id)).await.2.contains("recorder = null(host)"));
+        let _ = store.sealer.set(Arc::new(Hex));
+        assert!(script(cookie(&id)).await.2.contains("new MutationObserver"));
+        // From the page's own origin only, read no further than its cap, and only a recording.
+        assert_eq!(upload("https://evil.example", recording.clone()).await.0, 403);
+        assert_eq!(upload(&own, vec![b' '; crate::recording::MAX + 1]).await.0, 413);
+        assert_eq!(upload(&own, br#"{"v":1,"at":0,"events":[{"k":"click","t":0,"x":1,"y":1}]}"#.to_vec()).await.0, 400, "no snapshot");
+        assert_eq!(upload(&own, br#"{"v":1,"at":0,"events":[],"html":"<script>"}"#.to_vec()).await.0, 400, "not its shape");
+        let (status, _, body) = upload(&own, recording.clone()).await;
+        assert_eq!(status, 201, "{body}");
+        let token = serde_json::from_str::<serde_json::Value>(&body).unwrap()["recording"].as_str().unwrap().to_string();
+        assert!(token.starts_with("rrc_") && !body.contains("Pay now"), "a token, never the recording: {body}");
+        // At rest it's sealed, bound to its preview and its row: nothing of the page in the file.
+        let file = store.at_rest(&db);
+        assert!(file.contains(&hex::encode(format!("preview-note-recording:{id}:{token}"))) && !file.contains("Pay now"), "sealed at rest");
+        // Ada's note (`rev_1`) takes it: its author only, a token once.
+        let attach = |preview: &str, who: &str, token: &str| {
+            let mut req = Request::post(format!("/v1/previews/{preview}/notes/rev_1/recording")).header(header::CONTENT_TYPE, "application/json").body(axum::body::Body::from(serde_json::json!({ "recording": token }).to_string())).unwrap();
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            send(req)
+        };
+        // As a person signed in to roll: Ada, whose project it is, or Bob, who has no part in it.
+        let read_as = |preview: &str, note: &str, who: &str| {
+            let mut req = Request::get(format!("/v1/previews/{preview}/notes/{note}/recording")).body(axum::body::Body::empty()).unwrap();
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            send(req)
+        };
+        let read = |preview: &str, note: &str| read_as(preview, note, "ada");
+        assert_eq!(read(&id, "rev_1").await.0, 404, "none until its note takes it");
+        assert!(matches!(engine.attach_recording(&id, "rev_1", &token, Some(&["bob".to_string()])).await, Err(crate::Error::Forbidden(_))), "someone else's note");
+        assert_eq!(attach(&other, "ada", &token).await.0, 404, "another preview's note takes none of this one's");
+        assert_eq!(attach(&id, "ada", &token).await.0, 200);
+        assert_eq!(attach(&id, "ada", &token).await.0, 404, "a token is taken once");
+        let (_, _, notes) = send(Request::get(format!("/v1/previews/{id}/notes")).body(axum::body::Body::empty()).unwrap()).await;
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&notes).unwrap()["notes"][0]["recording"], true, "{notes}");
+        // Whoever reads the note reads its replay in roll: what the page looked like and what was
+        // done, from the service's own origin, and nothing a person typed or that runs.
+        let (status, outside, body) = read(&id, "rev_1").await;
+        assert_eq!((status, outside), (200, false), "{body}");
+        let got: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((got["origin"].as_str(), got["recording"]["path"].as_str(), got["recording"]["at"].as_u64()), (Some("http://web-pr1-shop.preview.test"), Some("/checkout"), Some(4000)), "{body}");
+        for kept in ["Pay now", "Paid", "Email", "Send it", "\"class\":\"pay\"", "\"k\":\"scroll\"", "\"k\":\"click\""] {
+            assert!(body.contains(kept), "{kept} is the page's: {body}");
+        }
+        for typed in ["typed.example", "hunter2", "a typed letter", "its default words", "an edited draft", "more of the draft", "4111", "4242", "tok_in_the_query"] {
+            assert!(!body.contains(typed), "{typed} was typed, or marked: {body}");
+        }
+        for active in ["steal()", "script", "onload", "onclick", "JavaScript:", "roll's toolbar"] {
+            assert!(!body.contains(active), "{active} runs, or is roll's own: {body}");
+        }
+        let nodes = got["recording"]["events"][0]["nodes"].as_array().unwrap();
+        let attrs = |i: u64| nodes.iter().find(|n| n["i"] == i).map(|n| n["a"].clone()).unwrap_or_default();
+        assert_eq!(attrs(5)["value"], "•".repeat("ada@typed.example".len()), "a typed value is as many dots");
+        assert!(attrs(6).get("value").is_none(), "a password's value isn't kept, not its length: {}", attrs(6));
+        assert!(!got["recording"]["events"][1]["attr"].as_array().unwrap().iter().any(|a| a[0] == 6 && a[1] == "value"), "nor once the field shows it as text");
+        // Someone who can't read the note (the project's previews aren't theirs to open) reads
+        // nothing of it: not that the preview is there, and not its replay.
+        let (status, _, body) = read_as(&id, "rev_1", "bob").await;
+        assert!(status == 404 && !body.contains("Pay now") && !body.contains("recording"), "{status} {body}");
+        assert_eq!(attach(&id, "bob", &token).await.0, 404);
+        // A fork's preview may record; what it sent is its code's words wherever it's read.
+        store.update(&id, |r| r.trusted = false).unwrap();
+        let (status, outside, body) = read(&id, "rev_1").await;
+        assert!(status == 200 && outside && body.contains("\"outside\":true"), "{status} {body}");
+        store.update(&id, |r| r.trusted = true).unwrap();
+        // Nobody reads one from the preview's host (its page's code would be the one reading),
+        // whoever they came in as, and the app never answers for it; nor through another preview.
+        let from_host = |host: &str, cookie: Option<String>| {
+            let mut b = Request::get(format!("{}?note=rev_1", crate::runtime::RECORDING_PATH)).header(header::HOST, host);
+            if let Some(c) = cookie {
+                b = b.header(header::COOKIE, c);
+            }
+            send(b.body(axum::body::Body::empty()).unwrap())
+        };
+        let (status, _, body) = from_host(host, Some(cookie(&id))).await;
+        assert!(status == 404 && !body.contains("Pay now"), "{status} {body}");
+        assert_eq!(from_host(host, None).await.0, 401, "nor a visitor with no way in");
+        assert_eq!(from_host(host, Some(cookie(&other))).await.0, 401, "nor another preview's visitor");
+        assert_eq!(read(&other, "rev_1").await.0, 404);
+        assert_eq!(read(&id, "rev_2").await.0, 404, "a note that isn't the change's");
+        // Resolved, the note keeps none; the preview's teardown takes one that still waits.
+        engine.resolve_note(&id, "rev_1", "ada").await.unwrap();
+        assert_eq!(read(&id, "rev_1").await.0, 404);
+        assert!(store.recorded_notes(&id).unwrap().is_empty());
+        let (_, _, body) = upload(&own, recording).await;
+        let waiting = serde_json::from_str::<serde_json::Value>(&body).unwrap()["recording"].as_str().unwrap().to_string();
+        store.remove(&id).unwrap();
+        assert!(!store.claim_recording(&id, &waiting, "team", "rev_1").unwrap(), "gone with the preview");
     }
 
     /// The toolbar's Review: someone in through roll (here the link's cookie) gets the page's own

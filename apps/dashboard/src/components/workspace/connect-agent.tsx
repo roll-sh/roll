@@ -207,7 +207,7 @@ export function ConnectAgent({ prominent }: { prominent: boolean }) {
                   className="group mt-3 flex items-center gap-2 rounded-lg border border-line px-2.5 py-2 text-[11.5px] text-muted transition-colors duration-150 hover:border-line-2"
                 >
                   <KeyRound className="size-3.5 shrink-0 text-subtle" />
-                  <span className="min-w-0 truncate text-fg">{made.grant.name}</span>
+                  <span title={made.grant.name} className="min-w-0 truncate text-fg">{made.grant.name}</span>
                   {made.grant.hint && <span className="shrink-0 font-mono text-[11px] text-subtle">{made.grant.hint}</span>}
                   <span className="ml-auto shrink-0">{made.grant.pending ? "waits for an admin" : made.grant.expires_at ? `until ${until(made.grant.expires_at)}` : "no expiry"}</span>
                   <ArrowUpRight className="size-3.5 shrink-0 text-subtle transition-colors group-hover:text-fg" />

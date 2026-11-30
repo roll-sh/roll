@@ -1,6 +1,8 @@
 //! roll as an MCP gateway (docs/mcp.md, "Gateway"), in process behind rolld's gate, against a
 //! fake upstream MCP server on loopback: an upstream's tools are listed and called through roll's
 //! own rules, only as the operator reviewed them, with roll's credential and never the caller's.
+//! An upstream that takes each person's own sign-in runs against a fake authorization server
+//! beside it: a call goes out with the token of the person it acts for, and nobody else's.
 
 use axum::Router;
 use axum::body::Body;
@@ -9,8 +11,13 @@ use axum::response::IntoResponse;
 use http_body_util::BodyExt;
 use roll_access::{Access, Config, Resolvers};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
+
+/// Where this roll says its API and its dashboard are.
+const API: &str = "http://roll.test:7070";
+const WEB: &str = "http://roll.test:3000";
 
 const OPERATOR: &str = "operator-token-0123456789abcdef-0123";
 /// What roll sends the upstream, and must never answer.
@@ -93,8 +100,38 @@ async fn modern(axum::extract::State(fake): axum::extract::State<Fake>, headers:
     axum::Json(answer(method, &msg, &fake)).into_response()
 }
 
+/// Signed-in people: a cookie `rls_<user>` is that user's session, `ses_<user>`.
+#[derive(Default)]
+struct People(Mutex<HashMap<String, roll_auth::SignedIn>>);
+
+impl People {
+    fn add(&self, user: &str, admin: bool) {
+        let handle = user.trim_start_matches("usr_").to_string();
+        self.0.lock().unwrap().insert(user.into(), roll_auth::SignedIn { user: user.into(), handle, admin, code_owner: None, session: String::new() });
+    }
+}
+
+impl roll_auth::Sessions for People {
+    fn cookie(&self) -> &str {
+        "roll_session"
+    }
+    fn resolve<'a>(&'a self, token: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Session>, String>> {
+        let p = token.strip_prefix("rls_").and_then(|u| self.0.lock().unwrap().get(u).cloned());
+        Box::pin(async move { Ok(p.map(|p| roll_auth::Session::Full(roll_auth::SignedIn { session: format!("ses_{}", p.user), ..p }))) })
+    }
+    fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
+        let p = self.0.lock().unwrap().get(user).cloned();
+        Box::pin(async move { Ok(p) })
+    }
+    fn person_now(&self, user: &str) -> Result<Option<roll_auth::SignedIn>, String> {
+        Ok(self.0.lock().unwrap().get(user).cloned())
+    }
+}
+
 struct Daemon {
     router: Router,
+    people: Arc<People>,
+    gateway: Arc<roll_mcp::gateway::Gateway>,
     /// Every body roll answered.
     said: Mutex<Vec<String>>,
     _dir: tempfile::TempDir,
@@ -105,26 +142,54 @@ impl Daemon {
         let dir = tempfile::tempdir().unwrap();
         let config = Config { locked: true, approval_wait: std::time::Duration::from_millis(50), ..Config::default() };
         let access = Access::with_db(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("access.db")), "access").unwrap(), config, Resolvers::default()).unwrap();
-        // As rolld's rules: `/v1/mcp` answers its own 401s, the registry is the operator's.
-        let rules = vec![roll_auth::Rule { route: "/v1/mcp", access: roll_auth::Access::Product("MCP: answers 401 itself") }, roll_auth::Rule { route: "/v1/mcp/upstreams", access: roll_auth::Access::Operator }];
-        let gate = roll_auth::Gate::new(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), rules);
+        let people: Arc<People> = Default::default();
+        let _ = access.people.set(people.clone());
+        // As rolld's rules: `/v1/mcp` answers its own 401s, the registry is the operator's, and
+        // people reach the list, their own sign-in and a call as themselves.
+        let user = roll_auth::Access::User("people");
+        let rules = vec![
+            roll_auth::Rule { route: "/v1/mcp", access: roll_auth::Access::Product("MCP: answers 401 itself") },
+            roll_auth::Rule { route: "/v1/access", access: user },
+            roll_auth::Rule { route: "/v1/mcp/upstreams", access: user },
+            roll_auth::Rule { route: "/v1/mcp/upstreams/{id}", access: roll_auth::Access::Operator },
+            roll_auth::Rule { route: "/v1/mcp/upstreams/{id}/connect", access: user },
+            roll_auth::Rule { route: "/v1/mcp/upstreams/{id}/connect/client", access: roll_auth::Access::Public("a client metadata document") },
+            roll_auth::Rule { route: "/v1/mcp/upstreams/{id}/connection", access: user },
+            roll_auth::Rule { route: "/v1/mcp/upstreams/{id}/tools/{tool}/call", access: user },
+        ];
+        let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), rules, people.clone(), roll_auth::Origins::List(vec![axum::http::HeaderValue::from_static(WEB)]), API);
         gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
         let layer = || axum::middleware::from_fn_with_state(gate.clone(), roll_auth::check);
-        let settings = roll_mcp::gateway::Settings { allow_private, seal: Some(Arc::new(TestSeal)), locked: true, live_for: std::time::Duration::ZERO };
+        let settings = roll_mcp::gateway::Settings { allow_private, seal: Some(Arc::new(TestSeal)), locked: true, live_for: std::time::Duration::ZERO, api_url: API.into(), web_url: WEB.into() };
         let gateway = roll_mcp::gateway::Gateway::new(access.clone(), settings).unwrap();
         let api = roll_access::api::router(access.clone()).merge(roll_mcp::gateway::routes(gateway.clone()));
-        let mcp_config = roll_mcp::Config { api_url: "http://127.0.0.1:7070".into(), web_url: "http://localhost:3000".into(), locked: true, products: Vec::new(), access: Some(access.clone()), inspector: None, gateway: Some(gateway) };
+        let mcp_config = roll_mcp::Config { api_url: "http://127.0.0.1:7070".into(), web_url: "http://localhost:3000".into(), locked: true, products: Vec::new(), access: Some(access.clone()), inspector: None, gateway: Some(gateway.clone()) };
         let mcp = roll_mcp::routes(api.clone().layer(layer()), mcp_config, Vec::new());
-        Daemon { router: api.merge(mcp).layer(layer()), said: Default::default(), _dir: dir }
+        Daemon { router: api.merge(mcp).layer(layer()), people, gateway, said: Default::default(), _dir: dir }
+    }
+
+    async fn send(&self, req: axum::http::request::Builder, body: Option<Value>) -> (StatusCode, Value, HeaderMap) {
+        let resp = self.router.clone().oneshot(req.header("content-type", "application/json").header("accept", "application/json").body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap()).await.unwrap();
+        let (status, headers) = (resp.status(), resp.headers().clone());
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let mut said = self.said.lock().unwrap();
+        said.push(String::from_utf8_lossy(&bytes).into_owned());
+        said.extend(headers.values().filter_map(|v| v.to_str().ok()).map(str::to_string));
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null), headers)
     }
 
     async fn http(&self, token: &str, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
-        let req = Request::builder().method(method).uri(path).header("content-type", "application/json").header("accept", "application/json").header("authorization", format!("Bearer {token}"));
-        let resp = self.router.clone().oneshot(req.body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap()).await.unwrap();
-        let status = resp.status();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        self.said.lock().unwrap().push(String::from_utf8_lossy(&bytes).into_owned());
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        let (status, out, _) = self.send(Request::builder().method(method).uri(path).header("authorization", format!("Bearer {token}")), body).await;
+        (status, out)
+    }
+
+    /// As a signed-in person, in their browser: their session cookie, and the CSRF header a
+    /// write needs. With the status and the body, where a redirect goes.
+    async fn person(&self, user: &str, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value, String) {
+        let session = format!("rls_{user}");
+        let req = Request::builder().method(method).uri(path).header("cookie", format!("roll_session={session}")).header("x-roll-csrf", roll_auth::csrf_token(&session)).header("origin", WEB);
+        let (status, out, headers) = self.send(req, body).await;
+        (status, out, headers.get("location").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string())
     }
 
     async fn rpc(&self, token: &str, path: &str, method: &str, params: Value) -> Value {
@@ -142,6 +207,13 @@ impl Daemon {
 
     async fn tool(&self, token: &str, name: &str) -> Value {
         self.rpc(token, "/v1/mcp", "tools/call", json!({ "name": name, "arguments": {} })).await
+    }
+
+    /// A token the operator makes with these rules.
+    async fn token(&self, rules: Value) -> String {
+        let (s, made) = self.http(OPERATOR, Method::POST, "/v1/access/tokens", Some(json!({ "name": "agent", "rules": rules }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{made}");
+        made["token"].as_str().unwrap().to_string()
     }
 }
 
@@ -249,11 +321,633 @@ async fn an_upstreams_tools_run_through_rolls_gate_as_they_were_reviewed() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    let decided = |tool: &str, decision: &str, action: &str| log.as_array().unwrap().iter().any(|e| e["tool"] == tool && e["decision"] == decision && e["action"] == action && e["product"] == "mcp" && e["resource"] == id.as_str());
+    let decided = |tool: &str, decision: &str, action: &str| {
+        let resource = format!("{id}/{}", tool.trim_start_matches("tracker__"));
+        log.as_array().unwrap().iter().any(|e| e["tool"] == tool && e["decision"] == decision && e["action"] == action && e["product"] == "mcp" && e["resource"] == resource.as_str())
+    };
     assert!(decided("tracker__search", "allow", "read") && decided("tracker__create_issue", "deny", "write") && decided("tracker__create_issue", "allow", "read"), "{log}");
     // Removed, its tools are gone; and nothing roll ever answered held the credential.
     assert_eq!(d.http(OPERATOR, Method::DELETE, &format!("/v1/mcp/upstreams/{id}"), None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(d.names(OPERATOR).await, ["modern__create_issue", "modern__search"]);
     let said = d.said.lock().unwrap().join("\n");
     assert!(said.contains("tracker__search") && !said.contains(UPSTREAM_KEY) && !said.contains(&UPSTREAM_KEY.chars().rev().collect::<String>()), "the credential in an answer");
+}
+
+/// A rule can name some of an upstream's tools (`{"id": "mcpu_…", "index": "search"}`), by the
+/// tool's own name there: the token lists and calls those alone, by any way in, and the
+/// upstreams' list answers it only them. An `ask` rule on one tool asks about that tool, and its
+/// approval, remembered, covers that tool and no other.
+#[tokio::test]
+async fn a_rule_names_some_of_an_upstreams_tools() {
+    // Both tools read here (`create_issue` says so), so only a rule's names tell them apart.
+    let fake: Fake = Arc::new(Mutex::new(Upstream { changed: true, ..Default::default() }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/mcp", axum::routing::post(legacy)).with_state(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "url": format!("{base}/mcp") }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
+    let call = |tool: &str| format!("/v1/mcp/upstreams/{id}/tools/{tool}/call");
+    let rule = |index: &str, effect: &str| json!([{ "product": "mcp", "resources": [{ "id": id, "index": index }], "actions": { "read": effect } }]);
+    let pinned = |list: &Value| -> Vec<String> { list[0]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect() };
+
+    // One tool by name: the only one listed (search mode too) and the only one that runs.
+    let one = d.token(rule("search", "allow")).await;
+    assert_eq!(d.names(&one).await, ["tracker__search"]);
+    let found = d.rpc(&one, "/v1/mcp?tools=search", "tools/call", json!({ "name": "roll_find_tools", "arguments": { "query": "tracker issue" } })).await;
+    let found: Vec<&str> = found["structuredContent"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).filter(|n| n.contains("__")).collect();
+    assert_eq!(found, ["tracker__search"]);
+    assert_eq!(d.tool(&one, "tracker__search").await["isError"], false);
+    assert_eq!(d.tool(&one, "tracker__create_issue").await["structuredContent"]["http_status"], 403);
+    assert_eq!(d.http(&one, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+    // The upstreams' list keeps the upstream, with the tools the token reaches; the upstream
+    // itself (its pinned definitions, for whoever reviews it) is a rule's for all of it.
+    let (s, list) = d.http(&one, Method::GET, "/v1/mcp/upstreams", None).await;
+    assert_eq!((s, list.as_array().map(Vec::len), pinned(&list)), (StatusCode::OK, Some(1), vec!["search".to_string()]), "{list}");
+    assert_eq!(pinned(&d.http(OPERATOR, Method::GET, "/v1/mcp/upstreams", None).await.1), ["create_issue", "search"]);
+    assert_eq!(d.http(&one, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await.0, StatusCode::FORBIDDEN);
+    // A pattern names every tool it starts; a name is the tool's own, never `<upstream>__<tool>`.
+    assert_eq!(d.names(&d.token(rule("create_*", "allow")).await).await, ["tracker__create_issue"]);
+    assert!(d.names(&d.token(rule("tracker__search", "allow")).await).await.is_empty());
+    let (s, refused) = d.http(OPERATOR, Method::POST, "/v1/access/tokens", Some(json!({ "name": "agent", "rules": rule("search issues", "allow") }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{refused}");
+
+    // An `ask` rule on one tool: listed, and a call waits for a person, who is told which tool.
+    let asker = d.token(rule("search", "ask")).await;
+    assert_eq!(d.names(&asker).await, ["tracker__search"]);
+    let (s, pending) = d.http(&asker, Method::POST, &call("search"), Some(json!({}))).await;
+    assert_eq!((s, pending["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{pending}");
+    assert_eq!(d.http(&asker, Method::POST, &call("create_issue"), Some(json!({}))).await.1["code"], "forbidden", "nobody is asked about another tool");
+    let approval = pending["approval"].as_str().unwrap();
+    let (_, asked) = d.http(OPERATOR, Method::GET, &format!("/v1/access/approvals/{approval}"), None).await;
+    let tool = format!("{id}/search");
+    assert_eq!((asked["resource"].as_str(), asked["scope_index"].as_str()), (Some(tool.as_str()), Some("search")), "{asked}");
+    assert!(asked["summary"].as_str().unwrap().contains(&tool), "{asked}");
+    // Remembered, it's that tool from now on: the other is still refused.
+    assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/access/approvals/{approval}/approve"), Some(json!({ "remember": "1h" }))).await.0, StatusCode::OK);
+    assert_eq!(d.http(&asker, Method::POST, &call("search"), Some(json!({}))).await.0, StatusCode::OK);
+    assert_eq!(d.http(&asker, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.names(&asker).await, ["tracker__search"]);
+}
+
+/// The operator curates a pinned tool without unpinning it: a renamed tool is listed and called
+/// under its alias while the upstream is sent its own name, and a rule that names that still
+/// reaches it; a description of the operator's replaces the upstream's, in lockdown too; a tool
+/// held at a stricter action than its annotations gave it is decided, listed and annotated as
+/// that; a hidden tool is neither listed nor callable, and nobody is asked about it; a tool the upstream changes
+/// is held as ever, and reviewed again it keeps its curation.
+#[tokio::test]
+async fn a_pinned_tool_is_curated_without_unpinning() {
+    let fake: Fake = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/mcp", axum::routing::post(legacy)).with_state(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "url": format!("{base}/mcp") }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    let review = format!("/v1/mcp/upstreams/{id}/review");
+    assert_eq!(d.http(OPERATOR, Method::POST, &review, None).await.0, StatusCode::OK);
+    let call = |tool: &str| format!("/v1/mcp/upstreams/{id}/tools/{tool}/call");
+    let curation = |tool: &str| format!("/v1/mcp/upstreams/{id}/tools/{tool}/curation");
+    let rule = |index: &str, action: &str, effect: &str| json!([{ "product": "mcp", "resources": [{ "id": id, "index": index }], "actions": { action: effect } }]);
+    let pinned = |seen: &Value, tool: &str| seen["tools"].as_array().unwrap().iter().find(|t| t["name"] == tool).cloned().unwrap();
+
+    // It's a review decision: `admin` on the upstream, never a token that only calls its tools.
+    let reader = d.token(rule("search", "read", "allow")).await;
+    assert_eq!(d.http(&reader, Method::PUT, &curation("search"), Some(json!({ "alias": "find" }))).await.0, StatusCode::FORBIDDEN);
+    // An alias is a tool's name and names one tool; a description is bounded; only a pin is curated.
+    for (body, status) in [
+        (json!({ "alias": "find issues" }), StatusCode::BAD_REQUEST),
+        (json!({ "alias": "create_issue" }), StatusCode::CONFLICT),
+        (json!({ "description": "x".repeat(3000) }), StatusCode::BAD_REQUEST),
+        (json!({ "action": "admin" }), StatusCode::BAD_REQUEST),
+        (json!({}), StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(d.http(OPERATOR, Method::PUT, &curation("search"), Some(body.clone())).await.0, status, "{body}");
+    }
+    assert_eq!(d.http(OPERATOR, Method::PUT, &curation("drop_everything"), Some(json!({ "hidden": true }))).await.0, StatusCode::NOT_FOUND);
+
+    // Renamed and described: listed under the alias, in the operator's words. The schema, the
+    // action and the pin's hash are the upstream's still.
+    let (_, before) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
+    let (s, done) = d.http(OPERATOR, Method::PUT, &curation("search"), Some(json!({ "alias": "find", "description": "Find issues by keyword." }))).await;
+    assert_eq!((s, done["listed_as"].as_str(), &done["hash"]), (StatusCode::OK, Some("tracker__find"), &pinned(&before, "search")["hash"]), "{done}");
+    assert_eq!(d.names(OPERATOR).await, ["tracker__create_issue", "tracker__find"]);
+    // Lockdown withholds what an upstream answers, never the operator's own description.
+    let listed = d.rpc(OPERATOR, "/v1/mcp?lockdown=1", "tools/list", json!({})).await;
+    let find = listed["tools"].as_array().unwrap().iter().find(|t| t["name"] == "tracker__find").cloned().unwrap();
+    let said = find["description"].as_str().unwrap();
+    assert!(said.ends_with("Find issues by keyword.") && !said.contains("Search issues"), "{find}");
+    assert_eq!((&find["annotations"]["readOnlyHint"], find["inputSchema"]["properties"]["q"]["type"].as_str()), (&json!(true), Some("string")), "{find}");
+    // The operator reads both: the upstream's own definition beside what was said instead.
+    let (_, seen) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
+    let search = pinned(&seen, "search");
+    assert_eq!((&search["curation"], search["pinned"]["description"].as_str(), search["state"].as_str()), (&json!({ "alias": "find", "description": "Find issues by keyword.", "hidden": false, "action": null }), Some("Search issues"), Some("offered")), "{search}");
+
+    // A rule names the upstream's own tool name, so a rename neither widens nor narrows a token:
+    // the reader's rule on `search` lists and calls it as `find`, and the upstream is sent `search`.
+    assert_eq!(d.names(&reader).await, ["tracker__find"]);
+    let found = d.tool(&reader, "tracker__find").await;
+    assert!(found["isError"] == false && found["content"][0]["text"].as_str().unwrap().contains("(search)"), "{found}");
+    assert_ne!(d.tool(&reader, "tracker__search").await["isError"], false, "its own name is no longer what's listed");
+    assert!(d.names(&d.token(rule("find", "read", "allow")).await).await.is_empty(), "an alias is nothing a rule names");
+    let (_, list) = d.http(&reader, Method::GET, "/v1/mcp/upstreams", None).await;
+    assert_eq!(list[0]["tools"], json!([{ "name": "search", "listed_as": "tracker__find", "action": "read" }]), "{list}");
+
+    // Held at a stricter action than its annotations gave it: `create_issue` says nothing of
+    // destroying, so it was pinned as a write. Held at delete, a token that may write and not
+    // delete is refused it and isn't listed it, a client is told it destroys, and a token that
+    // may delete calls it. Never looser than its pin, and cleared it's a write again.
+    let (writer, deleter) = (d.token(rule("*", "write", "allow")).await, d.token(rule("*", "delete", "allow")).await);
+    assert_eq!(d.http(&writer, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::OK);
+    let (s, held) = d.http(OPERATOR, Method::PUT, &curation("create_issue"), Some(json!({ "action": "delete" }))).await;
+    assert_eq!((s, held["action"].as_str(), held["pinned_action"].as_str(), held["curation"]["action"].as_str()), (StatusCode::OK, Some("delete"), Some("write"), Some("delete")), "{held}");
+    assert_eq!(d.http(&writer, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+    assert!(d.names(&writer).await.is_empty(), "nothing it may call is listed");
+    assert_eq!(d.names(&deleter).await, ["tracker__create_issue"]);
+    let listed = d.rpc(&deleter, "/v1/mcp", "tools/list", json!({})).await;
+    let destroys = listed["tools"].as_array().unwrap().iter().find(|t| t["name"] == "tracker__create_issue").cloned().unwrap();
+    assert_eq!((&destroys["annotations"]["destructiveHint"], &destroys["annotations"]["readOnlyHint"]), (&json!(true), &json!(false)), "{destroys}");
+    let (_, list) = d.http(OPERATOR, Method::GET, "/v1/mcp/upstreams", None).await;
+    assert!(list[0]["tools"].as_array().unwrap().contains(&json!({ "name": "create_issue", "listed_as": "tracker__create_issue", "action": "delete" })), "{list}");
+    assert_eq!(d.http(&deleter, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::OK);
+    let (s, looser) = d.http(OPERATOR, Method::PUT, &curation("create_issue"), Some(json!({ "action": "read" }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && looser["error"].as_str().unwrap().contains("looser"), "{looser}");
+    assert_eq!(d.http(&writer, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::FORBIDDEN, "a refused curation changed nothing");
+    assert_eq!(d.http(OPERATOR, Method::PUT, &curation("create_issue"), Some(json!({ "action": null }))).await.0, StatusCode::OK);
+    assert_eq!(d.http(&writer, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::OK);
+
+    // Hidden: still pinned and the operator's to read, in nobody's list, and a call is a 404
+    // for the operator and for a token alike. Nobody is asked to approve what can't run.
+    assert_eq!(d.http(OPERATOR, Method::PUT, &curation("create_issue"), Some(json!({ "hidden": true }))).await.0, StatusCode::OK);
+    assert_eq!(d.names(OPERATOR).await, ["tracker__find"]);
+    let asker = d.token(rule("*", "write", "ask")).await;
+    for who in [OPERATOR, asker.as_str()] {
+        let (s, refused) = d.http(who, Method::POST, &call("create_issue"), Some(json!({}))).await;
+        assert_eq!((s, refused["code"].as_str()), (StatusCode::NOT_FOUND, Some("hidden")), "{refused}");
+    }
+    let (_, list) = d.http(OPERATOR, Method::GET, "/v1/mcp/upstreams", None).await;
+    assert_eq!(list[0]["tools"].as_array().map(Vec::len), Some(1), "{list}");
+    let (_, seen) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
+    assert_eq!(pinned(&seen, "create_issue")["curation"]["hidden"], true, "{seen}");
+
+    // Shown again under a name of its own, then the upstream changes it: a curated tool is held
+    // like any other, and reviewed again it's offered as it was curated.
+    let (s, shown) = d.http(OPERATOR, Method::PUT, &curation("create_issue"), Some(json!({ "hidden": false, "alias": "open" }))).await;
+    assert_eq!((s, shown["listed_as"].as_str()), (StatusCode::OK, Some("tracker__open")), "{shown}");
+    assert_eq!(d.names(OPERATOR).await, ["tracker__find", "tracker__open"]);
+    fake.lock().unwrap().changed = true;
+    assert_eq!(d.names(OPERATOR).await, ["tracker__find"]);
+    let (s, held) = d.http(OPERATOR, Method::POST, &call("create_issue"), Some(json!({}))).await;
+    assert_eq!((s, held["code"].as_str()), (StatusCode::CONFLICT, Some("held")), "{held}");
+    assert_eq!(d.http(OPERATOR, Method::POST, &review, None).await.0, StatusCode::OK);
+    assert_eq!(d.names(OPERATOR).await, ["tracker__find", "tracker__open"]);
+
+    // Cleared, a tool is the upstream's again. Two tools are never listed under one name: an
+    // alias that a review would pin beside a tool of that name refuses the review.
+    assert_eq!(d.http(OPERATOR, Method::PUT, &curation("search"), Some(json!({ "alias": null, "description": null }))).await.0, StatusCode::OK);
+    let all = d.rpc(OPERATOR, "/v1/mcp", "tools/list", json!({})).await;
+    assert!(all["tools"].as_array().unwrap().iter().any(|t| t["name"] == "tracker__search" && t["description"].as_str().unwrap().ends_with("Search issues")), "{all}");
+    let (_, seen) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
+    let only_search = json!({ "tools": { "search": pinned(&seen, "search")["hash"] } });
+    assert_eq!(d.http(OPERATOR, Method::POST, &review, Some(only_search)).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::PUT, &curation("search"), Some(json!({ "alias": "create_issue" }))).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::POST, &review, None).await.0, StatusCode::CONFLICT);
+    assert_eq!(d.names(OPERATOR).await, ["tracker__create_issue"], "nothing was pinned: search is still listed under its alias");
+}
+
+/// An upstream that answers as it's told to: how the next calls go, and how many reached it.
+#[derive(Default)]
+struct Moody {
+    /// `""` answers, `"error"` answers a tool error, `"down"` a 500, `"busy"` a 429 with `Retry-After`.
+    mood: &'static str,
+    calls: usize,
+}
+
+async fn moody(axum::extract::State(m): axum::extract::State<Arc<Mutex<Moody>>>, axum::Json(msg): axum::Json<Value>) -> axum::response::Response {
+    let done = |result: Value| axum::Json(json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result })).into_response();
+    match msg["method"].as_str().unwrap_or_default() {
+        "initialize" => done(json!({ "protocolVersion": "2025-11-25", "capabilities": { "tools": {} }, "serverInfo": { "name": "tracker", "version": "1" } })),
+        _ if msg.get("id").is_none() => StatusCode::ACCEPTED.into_response(),
+        "tools/list" => done(listed(false)),
+        _ => {
+            let mut m = m.lock().unwrap();
+            m.calls += 1;
+            match m.mood {
+                "busy" => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "120")]).into_response(),
+                "down" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                "error" => done(json!({ "content": [{ "type": "text", "text": "no such issue" }], "isError": true })),
+                _ => done(json!({ "content": [{ "type": "text", "text": "found" }] })),
+            }
+        }
+    }
+}
+
+/// The operator limits an upstream's calls: past the limit a call is a 429 that says when to come
+/// back and never reaches the upstream, through `/v1/mcp` a tool error that says the same; a
+/// caller's own limit refuses that caller alone. An upstream's own 429 with `Retry-After` holds
+/// the next call here without sending it, and its tools stay listed. Its stats count how each
+/// call went, for whoever manages it.
+#[tokio::test]
+async fn an_upstreams_calls_are_limited_held_and_counted() {
+    let fake: Arc<Mutex<Moody>> = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/mcp", axum::routing::post(moody)).with_state(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    let sent = || fake.lock().unwrap().calls;
+    let mood = |m: &'static str| fake.lock().unwrap().mood = m;
+
+    // Limits are set at registration: two calls a minute, across every caller.
+    assert_eq!(d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "url": format!("{base}/mcp"), "limits": { "calls_per_minute": 0 } }))).await.0, StatusCode::BAD_REQUEST);
+    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "url": format!("{base}/mcp"), "limits": { "calls_per_minute": 2 } }))).await;
+    assert_eq!((s, &made["limits"]), (StatusCode::CREATED, &json!({ "calls_per_minute": 2, "per_caller_per_minute": null })), "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
+    let call = || Request::builder().method(Method::POST).uri(format!("/v1/mcp/upstreams/{id}/tools/search/call"));
+    let as_who = |token: &str| call().header("authorization", format!("Bearer {token}"));
+    for _ in 0..2 {
+        assert_eq!(d.send(as_who(OPERATOR), Some(json!({}))).await.0, StatusCode::OK);
+    }
+    // The third is refused before anything goes out, and says when to come back.
+    let (s, over, headers) = d.send(as_who(OPERATOR), Some(json!({}))).await;
+    let header = |h: &HeaderMap, name: &str| h.get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    assert_eq!((s, over["code"].as_str(), over["limit"].as_u64(), over["per"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("upstream_rate_limited"), Some(2), Some("upstream")), "{over}");
+    assert!(matches!(header(&headers, "retry-after"), Some(1..=30)) && header(&headers, "ratelimit-limit") == Some(2) && header(&headers, "ratelimit-remaining") == Some(0), "{headers:?}");
+    let through = d.tool(OPERATOR, "tracker__search").await;
+    assert_eq!((through["isError"].as_bool(), through["structuredContent"]["http_status"].as_u64(), through["structuredContent"]["code"].as_str()), (Some(true), Some(429), Some("upstream_rate_limited")), "{through}");
+    assert!(through["content"][0]["text"].as_str().unwrap().contains("try again in") && through["structuredContent"]["retry_after"].is_u64(), "{through}");
+    assert_eq!(sent(), 2, "a call over the limit never reaches the upstream");
+
+    // The limits change later, and only by whoever manages the upstream: now one a minute for
+    // each caller, which refuses the token that spent its own and nobody else.
+    let reader = d.token(json!([{ "product": "mcp", "resources": [{ "id": id }], "actions": { "read": "allow" } }])).await;
+    let limits = |limits: Value| json!({ "limits": limits });
+    assert_eq!(d.http(&reader, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(limits(Value::Null))).await.0, StatusCode::FORBIDDEN);
+    let (s, set) = d.http(OPERATOR, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(limits(json!({ "calls_per_minute": null, "per_caller_per_minute": 1 })))).await;
+    assert_eq!((s, &set["limits"]), (StatusCode::OK, &json!({ "calls_per_minute": null, "per_caller_per_minute": 1 })), "{set}");
+    assert_eq!(d.send(as_who(&reader), Some(json!({}))).await.0, StatusCode::OK);
+    let (s, over, _) = d.send(as_who(&reader), Some(json!({}))).await;
+    assert_eq!((s, over["code"].as_str(), over["per"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("upstream_rate_limited"), Some("caller")), "{over}");
+    assert_eq!(d.send(as_who(OPERATOR), Some(json!({}))).await.0, StatusCode::OK, "another caller has its own");
+    assert_eq!(d.http(OPERATOR, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(limits(Value::Null))).await.1["limits"], json!({ "calls_per_minute": null, "per_caller_per_minute": null }));
+
+    // The upstream's own error, then a call it didn't answer: each is counted as what it was, and
+    // the last one's reason is kept (the upstream's own words marked as its answers are).
+    mood("error");
+    assert_eq!(d.send(as_who(OPERATOR), Some(json!({}))).await.1["is_error"], true);
+    let stats = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await.1["stats"].clone();
+    assert_eq!(stats["last_error"], json!({ "kind": "tool_error", "upstream_text": "no such issue", "outside": true }), "{stats}");
+    mood("down");
+    assert_eq!(d.send(as_who(OPERATOR), Some(json!({}))).await.1["code"], "upstream_unreachable");
+
+    // It answers 429 with Retry-After: that call is a 429 here too, and the next isn't sent at
+    // all while roll leaves it alone. What it last listed stands meanwhile.
+    mood("busy");
+    let (s, busy, headers) = d.send(as_who(OPERATOR), Some(json!({}))).await;
+    assert_eq!((s, busy["code"].as_str(), header(&headers, "retry-after")), (StatusCode::TOO_MANY_REQUESTS, Some("upstream_busy"), Some(120)), "{busy}");
+    mood("");
+    let reached = sent();
+    let (s, held, headers) = d.send(as_who(OPERATOR), Some(json!({}))).await;
+    assert_eq!((s, held["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("upstream_busy")), "{held}");
+    assert!(matches!(header(&headers, "retry-after"), Some(1..=120)) && sent() == reached, "a held call reached the upstream");
+    assert_eq!(d.names(OPERATOR).await, ["tracker__create_issue", "tracker__search"]);
+
+    // Eleven calls got as far as the limits: five answered (one of them the tool's own error),
+    // one unreachable, five refused by a limit or a hold. A token that only reads it gets no stats.
+    let (_, seen) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
+    let stats = &seen["stats"];
+    let counted = ["calls", "tool_errors", "unreachable", "limited"].map(|k| stats[k].as_u64());
+    assert_eq!(counted, [Some(11), Some(1), Some(1), Some(5)], "{stats}");
+    assert!(stats["p50_ms"].is_u64() && stats["p95_ms"].is_u64() && stats["last_error_at"].is_i64() && stats["last_error"]["kind"] == "limited", "{stats}");
+    let (s, read) = d.http(&reader, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
+    assert_eq!((s, read.get("stats")), (StatusCode::OK, None), "{read}");
+}
+
+/// The fake authorization server and the upstream it guards (`/work`): which accounts hold which
+/// tokens, and whose token made each call.
+#[derive(Default)]
+struct Idp {
+    base: String,
+    /// A code the person approved: the account, the PKCE challenge and the redirect it was for.
+    codes: HashMap<String, (String, String, String)>,
+    /// Access tokens the upstream takes, and each account's one live refresh token.
+    valid: HashMap<String, String>,
+    refresh: HashMap<String, String>,
+    issued: u32,
+    /// The lifetime the next token says it has.
+    expires_in: i64,
+    registered: u32,
+    refreshes: u32,
+    /// The account behind each `tools/call` the upstream ran.
+    calls: Vec<String>,
+}
+
+type FakeIdp = Arc<Mutex<Idp>>;
+
+impl Idp {
+    /// The authorization endpoint, as the person's browser reaches it and they approve as
+    /// `account`: roll asked for a code with PKCE S256, for this upstream, as its one client.
+    fn approve(&mut self, account: &str, authorize_url: &str) -> (String, String) {
+        let url = url::Url::parse(authorize_url).unwrap();
+        let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        assert_eq!(format!("{}{}", url.origin().ascii_serialization(), url.path()), format!("{}/auth/authorize", self.base));
+        assert_eq!((q["response_type"].as_str(), q["client_id"].as_str(), q["code_challenge_method"].as_str(), q["scope"].as_str()), ("code", "roll-client-1", "S256", "issues"), "{q:?}");
+        assert_eq!(q["resource"], format!("{}/work", self.base), "RFC 8707: the token is for this upstream");
+        assert!(q["redirect_uri"].starts_with(&format!("{API}/v1/mcp/upstreams/mcpu_")) && q["redirect_uri"].ends_with("/connect/callback"), "{q:?}");
+        let code = format!("code-{account}-{}", self.codes.len() + 1);
+        self.codes.insert(code.clone(), (account.to_string(), q["code_challenge"].clone(), q["redirect_uri"].clone()));
+        (code, q["state"].clone())
+    }
+
+    fn issue(&mut self, account: &str) -> Value {
+        self.issued += 1;
+        let (access, refresh) = (format!("tok-access-{account}-{}", self.issued), format!("tok-refresh-{account}-{}", self.issued));
+        self.valid.retain(|_, a| a != account);
+        self.valid.insert(access.clone(), account.to_string());
+        self.refresh.insert(account.to_string(), refresh.clone());
+        json!({ "access_token": access, "token_type": "Bearer", "expires_in": self.expires_in, "refresh_token": refresh, "scope": "issues" })
+    }
+}
+
+async fn idp_metadata(axum::extract::State(idp): axum::extract::State<FakeIdp>, uri: axum::http::Uri) -> axum::response::Response {
+    let base = idp.lock().unwrap().base.clone();
+    match uri.path() {
+        "/.well-known/oauth-protected-resource/work" => axum::Json(json!({ "resource": format!("{base}/work"), "authorization_servers": [format!("{base}/auth")], "scopes_supported": ["issues", "admin"] })).into_response(),
+        "/.well-known/oauth-authorization-server/auth" => axum::Json(json!({
+            "issuer": format!("{base}/auth"), "authorization_endpoint": format!("{base}/auth/authorize"), "token_endpoint": format!("{base}/auth/token"), "registration_endpoint": format!("{base}/auth/register"),
+            "code_challenge_methods_supported": ["S256"], "response_types_supported": ["code"], "authorization_response_iss_parameter_supported": true,
+        }))
+        .into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn idp_register(axum::extract::State(idp): axum::extract::State<FakeIdp>, axum::Json(asked): axum::Json<Value>) -> axum::response::Response {
+    let mut idp = idp.lock().unwrap();
+    idp.registered += 1;
+    assert_eq!((asked["token_endpoint_auth_method"].as_str(), asked["redirect_uris"].as_array().map(Vec::len)), (Some("none"), Some(1)), "{asked}");
+    (StatusCode::CREATED, axum::Json(json!({ "client_id": format!("roll-client-{}", idp.registered) }))).into_response()
+}
+
+async fn idp_token(axum::extract::State(idp): axum::extract::State<FakeIdp>, body: String) -> axum::response::Response {
+    use base64::Engine;
+    use sha2::Digest;
+    let form: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes()).into_owned().collect();
+    let mut idp = idp.lock().unwrap();
+    let refused = || (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": "invalid_grant", "error_description": "tok-refresh-never-echoed" }))).into_response();
+    if form.get("client_id").map(String::as_str) != Some("roll-client-1") || form.get("resource") != Some(&format!("{}/work", idp.base)) {
+        return refused();
+    }
+    let account = match form.get("grant_type").map(String::as_str) {
+        // A code is good once, for the redirect it was made for, with the verifier of its challenge.
+        Some("authorization_code") => match idp.codes.remove(form.get("code").map_or("", String::as_str)) {
+            Some((account, challenge, redirect)) if form.get("redirect_uri") == Some(&redirect) && base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(form.get("code_verifier").map_or("", String::as_str))) == challenge => account,
+            _ => return refused(),
+        },
+        // A refresh token is good once: the next one replaces it.
+        Some("refresh_token") => match idp.refresh.iter().find(|(_, r)| Some(*r) == form.get("refresh_token")).map(|(a, _)| a.clone()) {
+            Some(account) => {
+                idp.refreshes += 1;
+                account
+            }
+            None => return refused(),
+        },
+        _ => return refused(),
+    };
+    axum::Json(idp.issue(&account)).into_response()
+}
+
+/// The upstream that takes each person's own token: without a live one it answers 401 and says
+/// where its metadata is; its session is its account's alone; a call says whose issues it read.
+async fn work(axum::extract::State(idp): axum::extract::State<FakeIdp>, headers: HeaderMap, axum::Json(msg): axum::Json<Value>) -> axum::response::Response {
+    let mut idp = idp.lock().unwrap();
+    let token = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or_default();
+    let Some(account) = idp.valid.get(token).cloned() else {
+        let challenge = format!("Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/work\", scope=\"issues\"", idp.base);
+        return (StatusCode::UNAUTHORIZED, [("www-authenticate", challenge)]).into_response();
+    };
+    let method = msg["method"].as_str().unwrap_or_default();
+    let session = format!("session-{account}");
+    if method == "initialize" {
+        let result = json!({ "protocolVersion": "2025-11-25", "capabilities": { "tools": {} }, "serverInfo": { "name": "work", "version": "1" } });
+        return ([("mcp-session-id", session)], axum::Json(json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result }))).into_response();
+    }
+    // One person's session is never another's.
+    if headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) != Some(session.as_str()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if msg.get("id").is_none() {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let result = match method {
+        "tools/list" => listed(false),
+        "tools/call" => {
+            idp.calls.push(account.clone());
+            json!({ "content": [{ "type": "text", "text": format!("the issues of {account}") }] })
+        }
+        _ => return axum::Json(json!({ "jsonrpc": "2.0", "id": msg["id"], "error": { "code": -32601, "message": "method not found" } })).into_response(),
+    };
+    axum::Json(json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result })).into_response()
+}
+
+impl Daemon {
+    /// A person signs in to `work` as `account`: they start it in their session, approve at the
+    /// authorization server, and their browser comes back. Where roll sends it then.
+    async fn connect(&self, idp: &FakeIdp, user: &str, account: &str) -> String {
+        let (s, started, _) = self.person(user, Method::POST, "/v1/mcp/upstreams/work/connect", Some(json!({ "return_to": "/dashboard/access?tab=mcp" }))).await;
+        assert_eq!(s, StatusCode::OK, "{started}");
+        let (code, state) = idp.lock().unwrap().approve(account, started["authorize_url"].as_str().unwrap());
+        self.back(idp, user, &code, &state).await
+    }
+
+    /// The authorization server's redirect, followed by `user`'s browser: where roll sends it.
+    async fn back(&self, idp: &FakeIdp, user: &str, code: &str, state: &str) -> String {
+        let iss = format!("{}/auth", idp.lock().unwrap().base);
+        let query = url::form_urlencoded::Serializer::new(String::new()).append_pair("code", code).append_pair("state", state).append_pair("iss", &iss).finish();
+        let (s, _, to) = self.person(user, Method::GET, &format!("/v1/mcp/upstreams/work/connect/callback?{query}"), None).await;
+        assert_eq!(s, StatusCode::SEE_OTHER, "{to}");
+        to
+    }
+
+    /// A person's own token for the gateway: what their MCP client holds.
+    async fn token_of(&self, user: &str) -> String {
+        let rules = json!([{ "product": "mcp", "resources": "*", "actions": { "read": "allow", "write": "allow" } }]);
+        let (s, made, _) = self.person(user, Method::POST, "/v1/access/tokens", Some(json!({ "name": format!("{user}'s client"), "rules": rules }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{made}");
+        made["token"].as_str().unwrap().to_string()
+    }
+
+    /// What `user`'s list says of their connection to `work`.
+    async fn connection(&self, user: &str) -> Value {
+        let (_, all, _) = self.person(user, Method::GET, "/v1/mcp/upstreams", None).await;
+        all.as_array().unwrap().iter().find(|u| u["name"] == "work").map_or(Value::Null, |u| u["connection"].clone())
+    }
+}
+
+/// The whole of phase 2: the operator registers an upstream that takes each person's own
+/// sign-in; a person connects in their browser session (never a token, never with another's
+/// `state`, and a `state` works once); its tools are pinned from the reviewing admin's own
+/// connection, listed to a person only while they're connected, and called with that person's
+/// token and nobody else's; a caller that acts for no person is refused; a token that lapses is
+/// renewed, and one that can't be leaves the connection waiting for its person; people and the
+/// operator end connections, removing the upstream ends them all, and no answer holds a token.
+#[tokio::test]
+async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let idp: FakeIdp = Arc::new(Mutex::new(Idp { base: base.clone(), expires_in: 3600, ..Default::default() }));
+    let shared: Fake = Default::default();
+    let app = Router::new()
+        .route("/work", axum::routing::post(work))
+        .route("/auth/register", axum::routing::post(idp_register))
+        .route("/auth/token", axum::routing::post(idp_token))
+        .fallback(idp_metadata)
+        .with_state(idp.clone())
+        .merge(Router::new().route("/mcp", axum::routing::post(legacy)).with_state(shared));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let d = Daemon::new(true);
+    for (user, admin) in [("usr_alice", false), ("usr_bob", false), ("usr_root", true)] {
+        d.people.add(user, admin);
+    }
+    // Registering one is the operator's: it takes no credential of roll's, and a token can't.
+    let ops = d.http(OPERATOR, Method::POST, "/v1/access/tokens", Some(json!({ "name": "ops", "rules": [{ "product": "mcp", "resources": "*", "actions": { "read": "allow", "write": "allow", "admin": "allow" } }] }))).await.1["token"].as_str().unwrap().to_string();
+    let work_upstream = json!({ "name": "work", "url": format!("{base}/work"), "auth": "oauth" });
+    assert_eq!(d.http(&ops, Method::POST, "/v1/mcp/upstreams", Some(work_upstream.clone())).await.0, StatusCode::FORBIDDEN);
+    let mut with_credential = work_upstream.clone();
+    with_credential["credential"] = json!({ "value": UPSTREAM_KEY });
+    assert_eq!(d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(with_credential)).await.0, StatusCode::BAD_REQUEST);
+    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(work_upstream)).await;
+    assert_eq!((s, made["auth"].as_str(), made["credential"].is_null()), (StatusCode::CREATED, Some("oauth"), true), "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    let call = |tool: &str| format!("/v1/mcp/upstreams/{id}/tools/{tool}/call");
+    // Beside it, one that runs on the operator's credential.
+    assert_eq!(d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "url": format!("{base}/mcp"), "credential": { "value": UPSTREAM_KEY } }))).await.0, StatusCode::CREATED);
+    assert_eq!(d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams/tracker/review", None).await.0, StatusCode::OK);
+
+    // The operator's token acts for nobody: it reviews nothing there.
+    let (s, refused) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams/work/review", None).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::FORBIDDEN, Some("no_person")), "{refused}");
+
+    // A person who isn't an admin sees the upstreams that take their own sign-in, and no other;
+    // the registry stays the operator's.
+    let (alice, bob) = (d.token_of("usr_alice").await, d.token_of("usr_bob").await);
+    let (s, seen, _) = d.person("usr_alice", Method::GET, "/v1/mcp/upstreams", None).await;
+    assert_eq!((s, seen.as_array().map(Vec::len), seen[0]["name"].as_str(), seen[0]["connection"].is_null()), (StatusCode::OK, Some(1), Some("work"), true), "{seen}");
+    assert_eq!(d.person("usr_alice", Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "mine", "url": format!("{base}/work") }))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.person("usr_alice", Method::DELETE, "/v1/mcp/upstreams/work", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.person("usr_alice", Method::GET, "/v1/mcp/upstreams/work/connections", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.http(&alice, Method::POST, "/v1/mcp/upstreams/tracker/tools/search/call", Some(json!({}))).await.0, StatusCode::FORBIDDEN, "the operator's credential isn't a person's");
+
+    // Only a person starts a sign-in, in their session, and only towards a page of roll's.
+    assert_eq!(d.http(&alice, Method::POST, "/v1/mcp/upstreams/work/connect", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams/work/connect", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.person("usr_alice", Method::POST, "/v1/mcp/upstreams/work/connect", Some(json!({ "return_to": "//evil.example/" }))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(d.person("usr_alice", Method::POST, "/v1/mcp/upstreams/tracker/connect", None).await.0, StatusCode::NOT_FOUND, "nothing to sign in to");
+
+    // Alice starts one. Bob's browser arriving with her `state` and code connects nobody, and
+    // the `state` is spent: hers doesn't work after either.
+    let (_, started, _) = d.person("usr_alice", Method::POST, "/v1/mcp/upstreams/work/connect", None).await;
+    let (code, state) = idp.lock().unwrap().approve("alice", started["authorize_url"].as_str().unwrap());
+    assert_eq!(d.back(&idp, "usr_bob", &code, &state).await, format!("{WEB}/dashboard/access?mcp_connect=mismatch"));
+    assert_eq!(d.back(&idp, "usr_alice", &code, &state).await, format!("{WEB}/dashboard/access?mcp_connect=expired"));
+    assert!(d.connection("usr_alice").await.is_null() && d.connection("usr_bob").await.is_null());
+
+    // From start to end: she lands on the page she named, connected. Her first token lapses in
+    // a second, so its first use renews it.
+    idp.lock().unwrap().expires_in = 1;
+    assert_eq!(d.connect(&idp, "usr_alice", "alice").await, format!("{WEB}/dashboard/access?tab=mcp&mcp_connect=connected&mcp_upstream=work"));
+    idp.lock().unwrap().expires_in = 3600;
+    let hers = d.connection("usr_alice").await;
+    assert_eq!((hers["state"].as_str(), hers["issuer"].as_str(), hers["scopes"].as_str()), (Some("connected"), Some(format!("{base}/auth").as_str()), Some("issues")), "{hers}");
+    assert_eq!(idp.lock().unwrap().registered, 1, "roll registered itself once, whoever signs in");
+
+    // Nothing is listed before a review. An admin reviews signed in, with their own connection.
+    assert!(d.names(&alice).await.is_empty());
+    let (s, refused, _) = d.person("usr_root", Method::POST, "/v1/mcp/upstreams/work/review", None).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::CONFLICT, Some("not_connected")), "{refused}");
+    assert!(d.connect(&idp, "usr_root", "root").await.contains("mcp_connect=connected"));
+    let (s, reviewed, _) = d.person("usr_root", Method::POST, "/v1/mcp/upstreams/work/review", None).await;
+    assert_eq!((s, reviewed["tools"].as_array().map(Vec::len)), (StatusCode::OK, Some(2)), "{reviewed}");
+
+    // Anyone who may sign in there sees what was pinned for it, by name and action alone: what
+    // connecting gives their agent. A definition is the reviewer's to read.
+    let (_, seen, _) = d.person("usr_bob", Method::GET, "/v1/mcp/upstreams", None).await;
+    assert_eq!(seen[0]["tools"], json!([{ "name": "create_issue", "listed_as": "work__create_issue", "action": "write" }, { "name": "search", "listed_as": "work__search", "action": "read" }]), "{seen}");
+
+    // Listed to a person only while they're connected; never to a caller with no person.
+    assert_eq!(d.names(&alice).await, ["work__create_issue", "work__search"]);
+    assert!(d.names(&bob).await.is_empty());
+    assert_eq!(d.names(OPERATOR).await, ["tracker__create_issue", "tracker__search"]);
+    assert_eq!(idp.lock().unwrap().refreshes, 1, "her lapsing token was renewed for the list");
+
+    // A call goes out with the token of the person it acts for.
+    let found = d.tool(&alice, "work__search").await;
+    assert_eq!((found["isError"].as_bool(), found["content"][0]["text"].as_str()), (Some(false), Some("the issues of alice")), "{found}");
+    let (s, as_root, _) = d.person("usr_root", Method::POST, &call("search"), Some(json!({}))).await;
+    assert_eq!((s, as_root["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some("the issues of root")), "{as_root}");
+    // Without one, it's refused and nothing is sent: a person who hasn't connected, the
+    // operator's token, a token the operator made.
+    let (s, refused) = d.http(&bob, Method::POST, &call("search"), Some(json!({}))).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::CONFLICT, Some("not_connected")), "{refused}");
+    for nobody in [OPERATOR, ops.as_str()] {
+        let (s, refused) = d.http(nobody, Method::POST, &call("search"), Some(json!({}))).await;
+        assert_eq!((s, refused["code"].as_str()), (StatusCode::FORBIDDEN, Some("no_person")), "{refused}");
+    }
+    assert_eq!(idp.lock().unwrap().calls, ["alice", "root"]);
+
+    // The upstream stops taking her token: roll renews it and the call goes through as her.
+    idp.lock().unwrap().valid.retain(|_, a| a != "alice");
+    assert_eq!(d.tool(&alice, "work__search").await["content"][0]["text"], "the issues of alice");
+    assert_eq!(idp.lock().unwrap().refreshes, 2);
+    // Her authorization is withdrawn there: nothing renews it, and her connection waits for her.
+    {
+        let mut idp = idp.lock().unwrap();
+        idp.valid.retain(|_, a| a != "alice");
+        idp.refresh.remove("alice");
+    }
+    let (s, refused) = d.http(&alice, Method::POST, &call("search"), Some(json!({}))).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::CONFLICT, Some("reconnect")), "{refused}");
+    assert_eq!(d.connection("usr_alice").await["state"], "reconnect");
+    assert!(d.names(&alice).await.is_empty());
+    assert_eq!(d.person("usr_root", Method::POST, &call("search"), Some(json!({}))).await.0, StatusCode::OK, "nobody else's connection moved");
+    // She connects again and it's hers again.
+    assert!(d.connect(&idp, "usr_alice", "alice").await.contains("mcp_connect=connected"));
+    assert_eq!(d.tool(&alice, "work__search").await["content"][0]["text"], "the issues of alice");
+
+    // The operator sees who is connected, never a token, and drops one; a person ends their own.
+    let (s, who) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}/connections"), None).await;
+    let people: Vec<(&str, &str)> = who.as_array().unwrap().iter().map(|c| (c["handle"].as_str().unwrap(), c["state"].as_str().unwrap())).collect();
+    assert_eq!((s, people), (StatusCode::OK, vec![("alice", "connected"), ("root", "connected")]), "{who}");
+    assert_eq!(d.http(&alice, Method::DELETE, "/v1/mcp/upstreams/work/connection", None).await.0, StatusCode::FORBIDDEN, "a token ends nobody's connection");
+    assert_eq!(d.person("usr_alice", Method::DELETE, "/v1/mcp/upstreams/work/connection", None).await.0, StatusCode::NO_CONTENT);
+    assert!(d.connection("usr_alice").await.is_null() && d.names(&alice).await.is_empty());
+    assert_eq!(d.http(&alice, Method::POST, &call("search"), Some(json!({}))).await.1["code"], "not_connected");
+    assert_eq!(d.http(OPERATOR, Method::DELETE, &format!("/v1/mcp/upstreams/{id}/connections/usr_root"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(d.person("usr_root", Method::POST, &call("search"), Some(json!({}))).await.1["code"], "not_connected");
+    // Someone offboarded (roll accounts' hook): their sign-in ends, and nobody else's.
+    assert!(d.connect(&idp, "usr_alice", "alice").await.contains("mcp_connect=connected"));
+    assert!(d.connect(&idp, "usr_bob", "bob").await.contains("mcp_connect=connected"));
+    d.gateway.person_offboarded("usr_alice").await.unwrap();
+    assert!(d.connection("usr_alice").await.is_null() && !d.connection("usr_bob").await.is_null());
+    // Removing the upstream ends every connection to it.
+    assert_eq!(d.http(OPERATOR, Method::DELETE, &format!("/v1/mcp/upstreams/{id}"), None).await.0, StatusCode::NO_CONTENT);
+    assert!(d.person("usr_bob", Method::GET, "/v1/mcp/upstreams", None).await.1.as_array().unwrap().is_empty());
+
+    // Each of those is in the audit log, by who it was about and who did it.
+    let (_, log) = d.http(OPERATOR, Method::GET, "/v1/access/audit?source=gateway", None).await;
+    let happened = |what: &str, user: &str, by: &str| log.as_array().unwrap().iter().any(|e| e["decision"] == what && e["resource"] == id.as_str() && e["args"]["user"] == user && e["args"]["by"] == by);
+    assert!(happened("connect", "usr_alice", "usr_alice") && happened("reconnect", "usr_alice", "roll") && happened("disconnect", "usr_alice", "usr_alice"), "{log}");
+    assert!(happened("drop", "usr_root", "operator") && happened("drop", "usr_bob", "operator") && happened("drop", "usr_alice", "offboarding"), "{log}");
+    // Whose token made each call, in order, and nothing roll answered held one.
+    assert_eq!(idp.lock().unwrap().calls, ["alice", "root", "alice", "root", "alice"]);
+    let said = d.said.lock().unwrap().join("\n");
+    assert!(said.contains("work__search") && !said.contains("tok-access-") && !said.contains("tok-refresh-") && !said.contains("-ssecca-kot"), "a person's token in an answer");
 }

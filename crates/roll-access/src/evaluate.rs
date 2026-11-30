@@ -58,8 +58,8 @@ pub struct McpCall {
 
 /// On a request the gate let through to a route decided by `catalog::Act::Pinned` (a call of an
 /// upstream MCP server's tool): the action it was decided as, and the pin's hash then. The
-/// handler runs the call only while the pin it reads is still that one, so a review between the
-/// decision and the call never runs a tool at an action nobody decided.
+/// handler runs the call only while the pin it reads is still that one, so a review or a curated
+/// action between the decision and the call never runs a tool at an action nobody decided.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecidedPin {
     pub action: Action,
@@ -398,21 +398,26 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
         .await
     };
     let grant = match lookup {
-        // A decoy (docs/permissions.md, "Decoy tokens"): nobody should ever use it, so whoever did
-        // found it where it was planted. It answers as an unknown token does (they learn nothing),
-        // and its owner and the admins are told. Before the idle rule: a decoy is never used.
-        Ok(Some(g)) if g.decoy => {
-            let ip = client_ip(&req, &access.config);
-            let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
-            let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).map(|s| s.chars().filter(|c| !c.is_control()).take(120).collect::<String>());
-            access.decoy_tripped(&g, ip.map(|i| i.to_string()), &route, ua);
-            return invalid_token(&access);
-        }
-        // Unused longer than the operator's policy allows: it stops (making it again is a person's
-        // choice, not an agent's).
-        Ok(Some(g)) if access.policy_now().idle(&g, code_sql::now_ms()) => return invalid_token(&access),
-        Ok(Some(g)) if !access.policy_now().allows_grant(&g) => return invalid_token_because(&access, CLIENT_NOT_ALLOWED),
-        Ok(Some(g)) => g,
+        // `Access::standing` is the one test of a grant's standing (a search alert rule a token
+        // made asks it too).
+        Ok(Some(g)) => match access.standing(&g, code_sql::now_ms()) {
+            crate::Standing::Honoured => g,
+            // A decoy (docs/permissions.md, "Decoy tokens"): nobody should ever use it, so whoever
+            // did found it where it was planted. It answers as an unknown token does (they learn
+            // nothing), and its owner and the admins are told. Before the idle rule: a decoy is
+            // never used.
+            crate::Standing::Decoy => {
+                let ip = client_ip(&req, &access.config);
+                let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
+                let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).map(|s| s.chars().filter(|c| !c.is_control()).take(120).collect::<String>());
+                access.decoy_tripped(&g, ip.map(|i| i.to_string()), &route, ua);
+                return invalid_token(&access);
+            }
+            crate::Standing::ClientNotAllowed => return invalid_token_because(&access, CLIENT_NOT_ALLOWED),
+            // Unused longer than the operator's policy allows, it stops (making it again is a
+            // person's choice, not an agent's).
+            crate::Standing::Unusable | crate::Standing::Idle => return invalid_token(&access),
+        },
         // One that waits for an admin, or starts later, says so: its holder isn't left guessing.
         Ok(None) => {
             let a = access.clone();
@@ -744,11 +749,13 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
         return deny(StatusCode::BAD_REQUEST, "bad_request", why, json!({}));
     }
-    // A call of an upstream's tool is the action the tool was pinned with. One that isn't pinned
+    // A call of an upstream's tool is the action the tool was pinned with, or the stricter one
+    // the operator holds it at (`Pinned::action`). One that isn't pinned
     // has none: it's decided as a read, so only a grant that reaches the upstream learns it isn't
-    // there (404), and nobody is asked about a tool that can't run.
+    // there (404), and nobody is asked about a tool that can't run. One the operator hid is
+    // decided as it was pinned, so only a grant that reaches that tool learns it's hidden (404).
     let mut pin: Option<DecidedPin> = None;
-    let mut unpinned = false;
+    let (mut unpinned, mut hidden) = (false, false);
     if let catalog::Act::Pinned(tool_param) = row.act {
         let tool = params.iter().find(|(k, _)| k == tool_param).map(|(_, v)| v.clone()).unwrap_or_default();
         let upstream = match &target {
@@ -757,7 +764,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         };
         let (a, t) = (access.clone(), tool.clone());
         pin = match blocking(move || a.pinned_tool(&upstream, &t)).await {
-            Ok(p) => p.map(|p| DecidedPin { action: p.action, hash: p.hash }),
+            Ok(p) => p.map(|p| {
+                hidden = p.curation.hidden;
+                DecidedPin { action: p.action(), hash: p.hash }
+            }),
             Err(e) => return e.into_response(),
         };
         unpinned = pin.is_none();
@@ -800,6 +810,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     if unpinned && outcome != Outcome::Deny {
         ctx.audit(Some(row), Some(action), describe(&target), "deny", None, StatusCode::NOT_FOUND);
         return deny(StatusCode::NOT_FOUND, "not_pinned", "no such tool is pinned for this upstream: an operator reviews its tools first (POST /v1/mcp/upstreams/{id}/review)".into(), json!({}));
+    }
+    if hidden && outcome != Outcome::Deny {
+        ctx.audit(Some(row), Some(action), describe(&target), "deny", None, StatusCode::NOT_FOUND);
+        return deny(StatusCode::NOT_FOUND, "hidden", "an operator hid this tool: it's pinned, and neither listed nor callable until they show it again".into(), json!({}));
     }
     // Putting a resource in a workspace project (or taking it out) changes which tokens reach it:
     // it also needs `admin` on that resource, where it is now, allowed outright.
@@ -1160,6 +1174,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         scope: if lent_rules.is_empty() { scope.clone() } else { std::sync::Arc::new(Scope(scope.0.iter().cloned().chain(lent_rules).collect())) },
         user: ctx.grant.user.as_deref().map(Into::into),
         ask_otherwise: ctx.grant.ask_otherwise,
+        consented: ctx.grant.consented,
     });
     // The route's own resource in another of its indices: the same decision, the index changed
     // (search's evaluate reads a judgment list's index beside the one it evaluates). Only an
@@ -1238,7 +1253,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         resp
     };
     let mut resp = resp;
-    if let Some((rate, remaining, reset)) = limit {
+    // A route that refused with a limit of its own (the MCP gateway's, on an upstream) says which
+    // limit that was: the grant's allowance isn't written over it.
+    if let Some((rate, remaining, reset)) = limit.filter(|_| !resp.headers().contains_key("ratelimit-limit")) {
         limit_headers(resp.headers_mut(), rate, remaining, reset);
     }
     // When the token stops working, on every answer (GitHub's `GitHub-Authentication-Token-
@@ -1763,7 +1780,7 @@ async fn post_process(
         }
     }
     if (filter_list || redact_items) && let Tgt::List { items, id_field, kind } = row.target {
-        let (a, s, product, prefix, fields, person) = (ctx.access.clone(), scope.clone(), row.product, ctx.list_prefix.clone(), row.reveals, ctx.person);
+        let (a, s, product, prefix, fields, person, filters_index) = (ctx.access.clone(), scope.clone(), row.product, ctx.list_prefix.clone(), row.reveals, ctx.person, row.filters_index);
         let kind = kind.unwrap_or(product);
         v = tokio::task::spawn_blocking(move || {
             // Each item is its own resource: the token keeps the ones it may `action`, and sees
@@ -1777,8 +1794,12 @@ async fn post_process(
             };
             let may = |item: &Value, act: Action| resource(item).is_some_and(|r| s.outcome(&Target::One(r), act) == Outcome::Allow);
             if filter_list {
+                // Where the product answers only what the grant reaches of each item (an upstream's
+                // tools), a rule about some of an item keeps it; its credentials are never shown
+                // for that (`may` asks about the item as a whole).
+                let keeps = |item: &Value| resource(item).is_some_and(|r| s.outcome(&Target::One(Resource { filters_index, ..r }), action) == Outcome::Allow);
                 for list in item_lists(&mut v, items, id_field) {
-                    list.retain(|item| may(item, action));
+                    list.retain(|item| keeps(item));
                 }
             }
             if redact_items {

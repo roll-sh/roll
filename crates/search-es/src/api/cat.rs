@@ -767,15 +767,56 @@ pub fn templates(ctx: &Ctx) -> EsResult<Reply> {
 }
 
 pub fn count(ctx: &Ctx) -> EsResult<Reply> {
-    let names = index_options(ctx, IndicesOptions::STRICT_EXPAND_OPEN_FORBID_CLOSED)?;
-    let st = ctx.state();
-    let mut total = 0i64;
-    for n in &names {
-        if let Some(idx) = st.metadata.indices.get(n) {
-            for shard in 0..idx.number_of_shards() {
-                total += shard_docs(ctx, &st, idx, shard).0;
+    // `RestCountAction` (cat) runs a `match_all` search: the filter of an alias the index was
+    // reached through and the caller's document level security both apply.
+    // It counts a query's documents, as `_count` does: `q` (with `df`, `default_operator`…), or
+    // a body's `query`. A body holds the query and nothing else, and beside one the query
+    // string's parameters aren't read (`withContentOrSourceParamParserOrNull`).
+    const WITH_Q: &[&str] = &["df", "analyzer", "analyze_wildcard", "lenient", "default_operator"];
+    let mut query = None;
+    if ctx.body.iter().any(|b| !b.is_ascii_whitespace()) {
+        let body = match ctx.body()? {
+            Some(Value::Obj(m)) => m,
+            other => {
+                let token = match other {
+                    Some(Value::Arr(_)) => "START_ARRAY",
+                    Some(Value::Str(_)) => "VALUE_STRING",
+                    Some(Value::Num(_)) => "VALUE_NUMBER",
+                    Some(Value::Bool(_)) => "VALUE_BOOLEAN",
+                    _ => "VALUE_NULL",
+                };
+                return Err(EsError::parsing(1, 1, format!("Expected [START_OBJECT] but found [{token}]")));
+            }
+        };
+        for (k, v) in &body {
+            match k.as_str() {
+                "query" => query = Some(crate::query::parse_query(v, ctx.raw_json(), &[crate::json::locate::Seg::Key("query")])?.0),
+                other => {
+                    let (l, c) = ctx.raw_json().and_then(|src| crate::json::locate::key_location(src, &[], other)).unwrap_or((1, 1));
+                    return Err(EsError::parsing(l, c, format!("request does not support [{other}]")));
+                }
             }
         }
+        let unread: std::collections::BTreeSet<String> = std::iter::once("q").chain(WITH_Q.iter().copied()).filter(|k| ctx.query(k).is_some()).map(str::to_string).collect();
+        if !unread.is_empty() {
+            return Err(EsError::illegal_argument(crate::rest::params::unrecognized(&ctx.path, &unread, &Default::default(), "parameter")));
+        }
+    } else if ctx.query("q").is_none() {
+        let alone: Vec<&str> = WITH_Q.iter().copied().filter(|k| ctx.query(k).is_some()).collect();
+        if !alone.is_empty() {
+            return Err(EsError::illegal_argument(format!("request [{}] contains parameters [{}] but missing query string parameter 'q'.", ctx.path, alone.join(", "))));
+        }
+    }
+    let req = crate::search::parse_request(ctx, None, None)?;
+    let st = ctx.state();
+    let source = crate::search_source::SearchSource { query: query.or_else(|| req.source.query.clone()), ..Default::default() };
+    let mut total = 0i64;
+    for t in crate::search::shard_targets(ctx.cluster, &st, &req)? {
+        let searcher = t.searcher()?;
+        let table = t.table();
+        let qctx = crate::search::query::QueryCtx::new(ctx.cluster, &st, &t.idx, &table, &searcher, ctx.now_ms, t.reader()).in_remote(t.remote());
+        let q = crate::search::shard_query(&qctx, &t, &source).map_err(|e| crate::search::query::shard_exception(&t.idx, e))?;
+        total += searcher.count(&q).map_err(crate::engine::convert::index_error)? as i64;
     }
     let mut t = table(ctx, columns!(ctx, COUNT));
     let now = ctx.now_ms;

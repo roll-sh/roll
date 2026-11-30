@@ -1,6 +1,6 @@
 //! roll previews on several nodes (in one process, sharing a cluster backend and a previews
 //! database): a preview is converged and served by the holder of its lease, and moves when the
-//! holder dies.
+//! holder dies; a roll code event heard on a node that doesn't discover reaches the one that does.
 
 mod common;
 
@@ -30,7 +30,8 @@ fn eventually(within: Duration, mut f: impl FnMut() -> bool) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_preview_runs_on_its_leases_holder_and_moves_when_it_dies() {
-    let a = env(json!({ "enabled": true }));
+    // The sweep is far off: what reaches the discovering node below is what it was asked.
+    let a = env_with_config(json!({ "enabled": true }), |c| c.discover_every = Duration::from_secs(3600));
     let apps_b = Arc::new(FakeApps::default());
     let b = Engine::new(
         Config { domain: "preview.test".into(), ..Config::default() },
@@ -61,6 +62,25 @@ async fn a_preview_runs_on_its_leases_holder_and_moves_when_it_dies() {
     assert!(on_a != on_b, "deployed by exactly one node (a: {on_a}, b: {on_b})");
     assert_eq!(on_a, na.owns(&key), "by the holder of the preview's lease");
     assert_eq!(a.pg.made.load(std::sync::atomic::Ordering::SeqCst), 1, "branched once");
+
+    // A push roll code tells node b of (the repo's owner there), which doesn't discover: it asks
+    // node a through the database, and a's next pass follows the push. What the passes above
+    // left wanted is discovered first, so only the event is.
+    for _ in 0..2 {
+        b.tick().await.unwrap();
+        a.engine.tick().await.unwrap();
+    }
+    a.code.edit("chg_c", |c| c.head = "cs_3b".into());
+    a.code.repos_changed.lock().repos.push("acme/web".into());
+    b.tick().await.unwrap();
+    assert_eq!(a.engine.store.row(&p.id).unwrap().head, "cs_3a", "the node that heard it doesn't discover");
+    a.engine.tick().await.unwrap();
+    assert_eq!(a.engine.store.row(&p.id).unwrap().head, "cs_3b", "the discovering node was asked");
+    for _ in 0..2 {
+        b.tick().await.unwrap();
+        a.engine.tick().await.unwrap();
+    }
+    assert_eq!(a.engine.store.row(&p.id).unwrap().state, State::Ready);
 
     // The holder dies: the other node takes the preview, and the next thing asked of it (a
     // reset, which redeploys its services) happens there.

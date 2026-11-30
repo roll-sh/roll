@@ -829,7 +829,7 @@ impl Apps {
         if crossed {
             match self.rollback(service, env, dep, Some(who), true, false).await {
                 Ok(live) => out["live"] = json!(live.id),
-                Err(e) => out["waiting"] = json!(e.outward()),
+                Err(e) => out["waiting"] = json!(e.to_string()),
             }
         }
         Ok(out)
@@ -1191,6 +1191,11 @@ impl Apps {
         }
         // An environment with data of its own: a branch of each database linked since.
         self.ensure_branches(&svc, &env.name).await.map_err(|e| anyhow::anyhow!("data: {e:#}"))?;
+        // What it links as it is gets ready for this deploy (a database's owner role takes the
+        // objects made since as the superuser).
+        for line in self.ready_links(&svc, &env).await {
+            log.stream(Stream::System).line(line);
+        }
         // A static site: its files out of the image, so they're served without an instance.
         if dep.plan.as_ref().is_some_and(|p| p["start"] == apps_build::STATIC_START)
             && dep.run.kind == RunType::Web

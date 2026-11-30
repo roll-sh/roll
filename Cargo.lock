@@ -284,6 +284,7 @@ name = "apps-build"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "roll-secrets-ref",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -7421,6 +7422,7 @@ dependencies = [
  "roll-fetch",
  "roll-gateway",
  "roll-keyshares",
+ "roll-mcp",
  "roll-previews",
  "roll-secrets",
  "roll-secrets-chain",
@@ -7648,6 +7650,7 @@ dependencies = [
  "code-control",
  "code-preview",
  "code-sql",
+ "flate2",
  "futures",
  "getrandom 0.4.3",
  "hex",
@@ -7743,6 +7746,9 @@ dependencies = [
 [[package]]
 name = "roll-secrets-ref"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "roll-workspace"
@@ -8573,11 +8579,13 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "chrono",
  "code-sql",
  "flate2",
  "futures",
  "futures-util",
  "getrandom 0.4.3",
+ "hex",
  "hmac 0.12.1",
  "http-body-util",
  "jsonwebtoken",
@@ -8586,6 +8594,7 @@ dependencies = [
  "reqwest",
  "roll-auth",
  "roll-cluster",
+ "roll-net",
  "roll-secrets",
  "rsa",
  "rusqlite",
@@ -8604,6 +8613,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "url",
  "urlencoding",
 ]
 

@@ -1,5 +1,6 @@
 mod access;
 mod mcp_install;
+mod mcp_upstream;
 mod agent;
 mod automation;
 mod code;
@@ -30,6 +31,9 @@ mod import_tree;
 mod secrets;
 mod apps;
 mod heroku;
+mod platform_api;
+mod railway;
+mod render;
 mod aws_login;
 mod login;
 mod sys;
@@ -411,14 +415,26 @@ impl Api {
 
     /// `answer`, with an answer that wasn't a success whole: its `code` too.
     async fn refusal(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> anyhow::Result<Result<Value, ApiStatus>> {
-        let (mut status, mut text, used) = self.send(method.clone(), path, body.as_ref(), None).await?;
+        Ok(self.refusal_paged(method, path, body).await?.map(|(v, _)| v))
+    }
+
+    /// A page of a list and where the next one starts (`X-Roll-Next-After`; none: the last page).
+    /// The gate drops the rows a token can't read after the page is cut, so a short page, or an
+    /// empty one, isn't the end.
+    async fn get_page(&self, path: &str) -> anyhow::Result<(Value, Option<String>)> {
+        self.refusal_paged(reqwest::Method::GET, path, None).await?.map_err(anyhow::Error::new)
+    }
+
+    /// `refusal`, with the answer's `X-Roll-Next-After`.
+    async fn refusal_paged(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> anyhow::Result<Result<(Value, Option<String>), ApiStatus>> {
+        let (mut status, mut text, used, mut next) = self.send(method.clone(), path, body.as_ref(), None).await?;
         // A workload identity's login the server no longer takes (its clock ran ahead of ours, or
         // it was revoked): log in again, once.
         if status == reqwest::StatusCode::UNAUTHORIZED
             && let Some(l) = &self.login
         {
             l.refused(used.as_deref().unwrap_or_default()).await;
-            (status, text, _) = self.send(method.clone(), path, body.as_ref(), None).await?;
+            (status, text, _, next) = self.send(method.clone(), path, body.as_ref(), None).await?;
         }
         // The token's rules ask a person about this request (docs/permissions.md, "Approvals"):
         // say where to approve it, then send it again with its approval, which waits on it once
@@ -440,7 +456,7 @@ impl Api {
                 Some(_) => eprintln!("roll: still waiting for {id} to be approved ({}m so far): {url}", started.elapsed().as_secs() / 60),
             }
             asked = Some((id.clone(), url));
-            (status, text, _) = self.send(method.clone(), path, body.as_ref(), Some(&id)).await?;
+            (status, text, _, next) = self.send(method.clone(), path, body.as_ref(), Some(&id)).await?;
         }
         if let Some((id, url)) = &asked
             && serde_json::from_str::<Value>(&text).is_ok_and(|v| v["code"] == "approval_expired")
@@ -460,13 +476,13 @@ impl Api {
             return Ok(Err(ApiStatus { status, message, code: value["code"].as_str().map(str::to_string) }));
         }
         if text.is_empty() {
-            return Ok(Ok(Value::Null));
+            return Ok(Ok((Value::Null, next)));
         }
-        Ok(Ok(serde_json::from_str(&text).with_context(|| format!("{} didn't answer with JSON: {}", self.base, text.chars().take(200).collect::<String>()))?))
+        Ok(Ok((serde_json::from_str(&text).with_context(|| format!("{} didn't answer with JSON: {}", self.base, text.chars().take(200).collect::<String>()))?, next)))
     }
     /// One request (waiting on `approval`, when it's sent again for one); its status, its body,
-    /// and the token it carried.
-    async fn send(&self, method: reqwest::Method, path: &str, body: Option<&Value>, approval: Option<&str>) -> anyhow::Result<(reqwest::StatusCode, String, Option<String>)> {
+    /// the token it carried, and its `X-Roll-Next-After` (a list's next page).
+    async fn send(&self, method: reqwest::Method, path: &str, body: Option<&Value>, approval: Option<&str>) -> anyhow::Result<(reqwest::StatusCode, String, Option<String>, Option<String>)> {
         let mut req = self.http.request(method, format!("{}{path}", self.base));
         let used = self.bearer().await?;
         if let Some(k) = &used {
@@ -496,7 +512,8 @@ impl Api {
         let res = res.with_context(|| unreachable(&self.base))?;
         let status = res.status();
         warn_expiry(res.headers());
-        Ok((status, res.text().await?, used))
+        let next = res.headers().get("x-roll-next-after").and_then(|v| v.to_str().ok()).map(str::to_string);
+        Ok((status, res.text().await?, used, next))
     }
     /// The token to send: a workload identity's login, logging in again when it's near its end.
     async fn bearer(&self) -> anyhow::Result<Option<String>> {

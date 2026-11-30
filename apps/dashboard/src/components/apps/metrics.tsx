@@ -274,7 +274,7 @@ export function TraceWaterfall({ service, env, trace }: { service: string; env: 
   const total = spans && spans.length ? Math.max(1, Math.max(...spans.map((s) => s.end)) - start) : 1;
   return (
     <div className="space-y-1">
-      {spans === null && <p className="shimmer text-[12px] text-muted">Reading its spans…</p>}
+      {spans === null && <Connecting shape="lines" rows={3} label="Reading its spans…" />}
       {spans?.length === 0 && <p className="text-[12px] text-muted">No spans for it (yet): an app's own spans come with its SDK.</p>}
       {spans?.map((s) => (
         <div key={s.span} className="grid grid-cols-[minmax(0,14rem)_1fr_4rem] items-center gap-2 text-[11.5px]">
@@ -357,7 +357,7 @@ function Visitors({ a }: { a: Analytics }) {
               <ul className="space-y-1">
                 {l.rows.slice(0, 8).map((r) => (
                   <li key={r.label} className="flex items-center justify-between gap-3 text-[12px]">
-                    <span className="min-w-0 truncate font-mono text-[11.5px]">{r.label}</span>
+                    <span title={r.label} className="min-w-0 truncate font-mono text-[11.5px]">{r.label}</span>
                     <span className="font-mono text-muted">{count(r.n)}</span>
                   </li>
                 ))}
@@ -478,7 +478,7 @@ function Errors({ groups, service, env }: { groups: ErrorGroup[]; service: strin
             <details>
               <summary className="flex cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[12px] [&::-webkit-details-marker]:hidden">
                 <span className="w-12 text-right font-mono text-danger">{count(g.count)}×</span>
-                <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{g.title}</span>
+                <span title={g.title} className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{g.title}</span>
                 <span className="text-[11px] text-subtle">
                   {g.kind === "line" ? "line" : `${g.kind} trace`} · {since(g.last_seen)}
                   {g.instances > 1 ? ` · ${g.instances} instances` : ""}
@@ -587,7 +587,7 @@ function Csp({ r }: { r: CspReports }) {
                   {g.disposition === "report" && <span className="ml-1.5 text-subtle">report-only</span>}
                 </td>
                 <td className="max-w-[14rem] truncate px-2 py-1.5 font-mono text-[11.5px] text-muted">{g.blocked}</td>
-                <td className="max-w-[14rem] truncate px-2 py-1.5 font-mono text-[11.5px] text-muted">{g.path}</td>
+                <td title={g.path} className="max-w-[14rem] truncate px-2 py-1.5 font-mono text-[11.5px] text-muted">{g.path}</td>
                 <td className="px-2 py-1.5 text-right font-mono">{count(g.count)}</td>
                 <td className="px-4 py-1.5 text-right text-subtle">{since(g.last_seen)}</td>
               </tr>
@@ -970,7 +970,8 @@ export function MetricsTab({
             <thead className="sticky top-0 bg-panel text-left text-subtle">
               <tr>
                 {["minute", "req", "5xx", "p50", "p95", "p99", "cpu", "memory", "egress", "inst", "cold", "cold ms", "deploy"].map((h) => (
-                  <th key={h} className="border-b border-line px-3 py-2 font-normal">
+                  // Figures right-aligned, so they line up by place; the minute and the deploy read left.
+                  <th key={h} className={`border-b border-line px-3 py-2 font-normal ${h === "minute" || h === "deploy" ? "" : "text-right"}`}>
                     {h}
                   </th>
                 ))}
@@ -980,17 +981,17 @@ export function MetricsTab({
               {m.minutes.map((t, i) => (
                 <tr key={t} className="border-b border-line last:border-0">
                   <td className="px-3 py-1 text-muted">{clock(t * 60_000, range.minutes > 60 * 24)}</td>
-                  <td className="px-3 py-1">{m.requests[i]}</td>
-                  <td className="px-3 py-1">{m.errors[i]}</td>
-                  <td className="px-3 py-1">{formatMs(m.p50_ms[i])}</td>
-                  <td className="px-3 py-1">{formatMs(m.p95_ms[i])}</td>
-                  <td className="px-3 py-1">{formatMs(m.p99_ms[i])}</td>
-                  <td className="px-3 py-1">{cores(m.cpu[i] ?? 0)}</td>
-                  <td className="px-3 py-1">{formatBytes(m.memory_bytes[i])}</td>
-                  <td className="px-3 py-1">{formatBytes(m.egress_bytes?.[i] ?? 0)}</td>
-                  <td className="px-3 py-1">{m.instances[i]}</td>
-                  <td className="px-3 py-1">{m.cold_starts[i]}</td>
-                  <td className="px-3 py-1">{m.cold_starts[i] ? formatMs(m.cold_start_ms[i]) : "—"}</td>
+                  <td className="px-3 py-1 text-right">{m.requests[i]}</td>
+                  <td className="px-3 py-1 text-right">{m.errors[i]}</td>
+                  <td className="px-3 py-1 text-right">{formatMs(m.p50_ms[i])}</td>
+                  <td className="px-3 py-1 text-right">{formatMs(m.p95_ms[i])}</td>
+                  <td className="px-3 py-1 text-right">{formatMs(m.p99_ms[i])}</td>
+                  <td className="px-3 py-1 text-right">{cores(m.cpu[i] ?? 0)}</td>
+                  <td className="px-3 py-1 text-right">{formatBytes(m.memory_bytes[i])}</td>
+                  <td className="px-3 py-1 text-right">{formatBytes(m.egress_bytes?.[i] ?? 0)}</td>
+                  <td className="px-3 py-1 text-right">{m.instances[i]}</td>
+                  <td className="px-3 py-1 text-right">{m.cold_starts[i]}</td>
+                  <td className="px-3 py-1 text-right">{m.cold_starts[i] ? formatMs(m.cold_start_ms[i]) : "—"}</td>
                   <td className="px-3 py-1 text-muted">{marks.filter((k) => k.i === i).map((k) => k.short).join(", ")}</td>
                 </tr>
               ))}

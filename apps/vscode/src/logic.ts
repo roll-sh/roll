@@ -2,6 +2,8 @@
 // environment variable, what a `.env` line holds, which environments set a key (from the folder's
 // grid: names and presence, never a value), and the CLI's per-directory setup.
 
+import { readDotenv } from "../../dashboard/src/lib/dotenv.ts";
+
 /** An environment variable the code reads: its name and where the name is (offsets in the text). */
 export type Read = { name: string; start: number; end: number };
 
@@ -81,74 +83,21 @@ export function isDotenvFile(fileName: string): boolean {
  */
 export type DotenvLine = { line: number; endLine: number; key: string; value: string; from: number; to: number; reference: boolean };
 
-/** Where a double-quoted value closes in `s` (an unescaped `"`), or -1. */
-function closing(s: string): number {
-  let escaped = false;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (c === "\\" && !escaped) escaped = true;
-    else if (c === '"' && !escaped) return i;
-    else escaped = false;
-  }
-  return -1;
-}
-
-function unescape(s: string): string {
-  const named: Record<string, string> = { n: "\n", r: "\r", t: "\t" };
-  return s.replace(/\\(.?)/gs, (_, c: string) => named[c] ?? (c === "" ? "\\" : c));
-}
-
-/** roll's limits on a key's name and a value (roll-secrets' `names::KEY_MAX`, `VALUE_MAX`). */
-const KEY_MAX = 256;
+/** roll's limit on a value (roll-secrets' `names::VALUE_MAX`; the reader holds keys to theirs). */
 const VALUE_MAX = 64 * 1024;
 
 /**
- * A dotenv file's entries, or none at all when roll's parser would refuse the file (a line that
+ * A dotenv file's entries, read as roll reads them (the dashboard's `lib/dotenv.ts`, which follows
+ * `roll_secrets_ref::parse_dotenv`), or none at all when roll would refuse the file (a line that
  * isn't `KEY=value`, an unclosed quote, a key or value over roll's limits): nothing is offered on a
  * file `roll secrets import` won't read. A key set twice is its last entry, as roll keeps it.
  */
 export function dotenvLines(text: string): DotenvLine[] {
   const out: DotenvLine[] = [];
-  const lines = text.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i].replace(/^\uFEFF/, "");
-    const t = raw.trim();
-    if (!t || t.startsWith("#")) continue;
-    // `export ` (a space, as the CLI strips it), then the key, `=`, and the value.
-    const m = /^(\s*(?:export \s*)?)([A-Za-z_][A-Za-z0-9_]*)\s*=\s*/.exec(raw);
-    if (!m) return [];
-    const from = m[0].length;
-    // The CLI reads a line trimmed: a double-quoted value's first line ends where its text does.
-    const rest = raw.slice(from).trimEnd();
-    const line = i;
-    if (rest.startsWith('"')) {
-      let cur = rest.slice(1);
-      let acc = "";
-      let end = closing(cur);
-      while (end < 0 && i + 1 < lines.length) {
-        acc += `${cur}\n`;
-        cur = lines[++i];
-        end = closing(cur);
-      }
-      if (end < 0) return [];
-      acc += cur.slice(0, end);
-      const to = (i === line ? from + 1 : 0) + end + 1;
-      const value = unescape(acc);
-      out.push({ line, endLine: i, key: m[2], value, from, to, reference: value.startsWith("roll://") });
-    } else if (rest.startsWith("'")) {
-      const end = rest.indexOf("'", 1);
-      if (end < 0) return [];
-      const value = rest.slice(1, end);
-      out.push({ line, endLine: line, key: m[2], value, from, to: from + end + 1, reference: value.startsWith("roll://") });
-    } else {
-      const cut = rest.indexOf(" #");
-      const body = cut >= 0 ? rest.slice(0, cut) : rest;
-      const value = body.trim();
-      const start = from + (body.length - body.trimStart().length);
-      out.push({ line, endLine: line, key: m[2], value, from: start, to: start + value.length, reference: value.startsWith("roll://") });
-    }
+  for (const r of readDotenv(text)) {
+    if ("error" in r || new TextEncoder().encode(r.value).length > VALUE_MAX) return [];
+    out.push({ line: r.line - 1, endLine: r.endLine - 1, key: r.key, value: r.value, from: r.from, to: r.to, reference: r.value.startsWith("roll://") });
   }
-  if (out.some((e) => e.key.length > KEY_MAX || new TextEncoder().encode(e.value).length > VALUE_MAX)) return [];
   return out.filter((e, i) => !out.slice(i + 1).some((later) => later.key === e.key));
 }
 

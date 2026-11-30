@@ -36,6 +36,9 @@ pub struct CreateRequest {
     /// Settings the system provides (`settingsSystemProvided`: the downsample target's):
     /// private ones allowed, applied over the request's.
     pub system: Settings,
+    /// A system index a plugin makes for itself: no index template applies (their settings,
+    /// pipelines and aliases are anyone's who may put a template).
+    pub no_templates: bool,
 }
 
 pub fn parse_create_body(body: Option<Map>) -> EsResult<CreateRequest> {
@@ -336,6 +339,7 @@ fn create_index_unhooked(st: &mut ClusterState, provided_name: &str, name: &str,
     }
     let hidden = req.settings.get("index.hidden") == Some("true");
     if backing.is_none()
+        && !req.no_templates
         && let Some((tname, t)) = templates::find_composable(&st.metadata, name, hidden)
         && t.data_stream.is_some()
     {
@@ -345,6 +349,7 @@ fn create_index_unhooked(st: &mut ClusterState, provided_name: &str, name: &str,
     }
     let mut composed = match &backing {
         Some(b) => templates::compose(&st.metadata, b.template)?,
+        None if req.no_templates => templates::Composed::default(),
         None => templates::for_new_index(&st.metadata, name, hidden)?,
     };
     if let Some(b) = &backing {
@@ -788,6 +793,7 @@ pub async fn put_mapping(ctx: &Ctx<'_>) -> EsResult<Reply> {
     }
     let exprs = index_expressions(ctx);
     let opts = ctx.indices_options(IndicesOptions { allow_no_indices: false, ..IndicesOptions::STRICT_EXPAND })?;
+    crate::xpack::security::check_index_change(ctx, &exprs, &opts)?;
     let write_only = ctx.bool_param("write_index_only", false)?;
     let now = ctx.now_ms;
     let warnings = ctx
@@ -953,6 +959,7 @@ pub async fn put_settings(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let reopen = ctx.bool_param("reopen", false)?;
     let exprs = index_expressions(ctx);
     let opts = ctx.indices_options(IndicesOptions::STRICT_EXPAND)?;
+    crate::xpack::security::check_index_change(ctx, &exprs, &opts)?;
     let now = ctx.now_ms;
     ctx.cluster
         .update(move |st| {
@@ -1011,6 +1018,8 @@ pub async fn put_settings(ctx: &Ctx<'_>) -> EsResult<Reply> {
             let only_blocks = update.keys().all(|k| k.starts_with("index.blocks."));
             if !only_blocks {
                 blocks::check(indices.iter().map(|i| i.as_ref()), Level::MetadataWrite)?;
+            } else {
+                blocks::check_stores(indices.iter().map(|i| i.as_ref()))?;
             }
             let scope_of = |k: &str| index_settings::lookup_in(d, k).map(|d| d.scope).unwrap_or_else(|| index_settings::group_scope(k));
             let non_dynamic: Vec<&String> = update.keys().filter(|k| scope_of(k) != Scope::Dynamic).collect();
@@ -1237,6 +1246,7 @@ async fn set_block(ctx: &Ctx<'_>, value: bool) -> EsResult<Reply> {
         .cluster
         .update(move |st| {
             let names = resolve::resolve(st, &exprs, &opts, now)?;
+            crate::meta::blocks::check_stores(names.iter().map(|n| st.metadata.indices[n].as_ref()))?;
             for n in &names {
                 let mut ni = (*st.metadata.indices[n]).clone();
                 if ni.settings.get(key) != Some(if value { "true" } else { "false" }) {

@@ -2,7 +2,7 @@ import { Check, Pencil, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { edited, localTime, toSpec, type DiscoverState } from "@/lib/search-discover";
 import { type SavedSearch, type SavedSearchSummary, searchApi } from "@/lib/search-api";
-import { btn, input, primary } from "../ui";
+import { btn, Connecting, input, primary } from "../ui";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -109,9 +109,7 @@ export function SavedSearches({
       )}
       {!list ? (
         !err && (
-          <p className="text-[12px] text-subtle">
-            <span className="shimmer">Reading saved searches…</span>
-          </p>
+          <div className="text-[12px] text-subtle"><Connecting shape="lines" rows={2} label="Reading saved searches…" /></div>
         )
       ) : list.length === 0 ? (
         <p className="text-[12px] text-subtle">No saved searches yet.</p>
@@ -137,7 +135,7 @@ export function SavedSearches({
                 </form>
               ) : (
                 <button type="button" onClick={() => open(s.id)} disabled={busy} className="flex min-w-0 flex-1 items-baseline gap-2 text-left" aria-label={`Open ${s.name}`}>
-                  <span className={`truncate text-[13px] ${opened?.id === s.id ? "text-accent" : "text-fg"}`}>{s.name}</span>
+                  <span title={s.name} className={`truncate text-[13px] ${opened?.id === s.id ? "text-accent" : "text-fg"}`}>{s.name}</span>
                   <span className="truncate font-mono text-[11px] text-subtle">
                     {s.view} · {s.mode}
                   </span>

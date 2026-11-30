@@ -364,22 +364,23 @@ fn unfrozen(c: &Conn<'_>, env: &EnvRow, path: &str, pass: Pass<'_>) -> Result<()
     Ok(())
 }
 
-/// The effective entries of `env`/`path` for `principal` (`None`: shared values only). Imports
+/// The effective entries of `env`/`path` for `owner` (a person, [`Caller::owner`]; `None`: shared
+/// values only). Imports
 /// and the base count only where `through(environment, path)` allows: a caller never reads an
 /// environment through another that it couldn't read itself. `cols`: [`ROW_COLUMNS`], or
 /// [`DIGEST_COLUMNS`] for a digest. `only`: just that key's entry (each folder read by its key,
 /// so one key of a large folder is a few indexed rows): the same entry the whole view has for it.
 #[allow(clippy::too_many_arguments)]
-fn view_in(c: &Conn<'_>, env: &EnvRow, path: &str, principal: Option<&str>, through: Through<'_>, pass: Pass<'_>, untrusted: bool, cols: &str, only: Option<&str>, depth: usize, seen: &mut HashSet<(String, String)>, dead: &crate::exports::Dead) -> Result<Vec<Entry>> {
+fn view_in(c: &Conn<'_>, env: &EnvRow, path: &str, owner: Option<&str>, through: Through<'_>, pass: Pass<'_>, untrusted: bool, cols: &str, only: Option<&str>, depth: usize, seen: &mut HashSet<(String, String)>, dead: &crate::exports::Dead) -> Result<Vec<Entry>> {
     if depth > DEPTH || !seen.insert((env.id.clone(), path.to_string())) {
         return Ok(vec![]);
     }
     // A frozen folder's values aren't read here, nor through an import or a base.
     unfrozen(c, env, path, pass)?;
-    let owner = principal.unwrap_or("");
+    let personal = owner.unwrap_or("");
     let rows = match only {
-        None => c.query(&format!("SELECT {cols} FROM secrets WHERE env_id = ? AND path = ? AND (owner = '' OR owner = ?) ORDER BY key, owner"), [&env.id, path, owner], row)?,
-        Some(k) => c.query(&format!("SELECT {cols} FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND (owner = '' OR owner = ?) ORDER BY key, owner"), [env.id.as_str(), path, k, owner], row)?,
+        None => c.query(&format!("SELECT {cols} FROM secrets WHERE env_id = ? AND path = ? AND (owner = '' OR owner = ?) ORDER BY key, owner"), [&env.id, path, personal], row)?,
+        Some(k) => c.query(&format!("SELECT {cols} FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND (owner = '' OR owner = ?) ORDER BY key, owner"), [env.id.as_str(), path, k, personal], row)?,
     };
     let mut out: Vec<Entry> = vec![];
     for r in rows {
@@ -401,7 +402,7 @@ fn view_in(c: &Conn<'_>, env: &EnvRow, path: &str, principal: Option<&str>, thro
                 if !through(&from.slug, &imp.path) {
                     continue;
                 }
-                view_in(c, &from, &imp.path, principal, through, pass, untrusted, cols, only, depth + 1, seen, dead)?
+                view_in(c, &from, &imp.path, owner, through, pass, untrusted, cols, only, depth + 1, seen, dead)?
             }
             // Another project's folder, while it's shared with this one: its own stored values
             // (no personal ones, nothing it imports, no reference or live link, which would
@@ -434,7 +435,7 @@ fn view_in(c: &Conn<'_>, env: &EnvRow, path: &str, principal: Option<&str>, thro
     }
     if let Some(base) = &env.base_id {
         let base = envs::by_id(c, base)?;
-        let inherited = if through(&base.slug, path) { view_in(c, &base, path, principal, through, pass, untrusted, cols, only, depth + 1, seen, dead)? } else { vec![] };
+        let inherited = if through(&base.slug, path) { view_in(c, &base, path, owner, through, pass, untrusted, cols, only, depth + 1, seen, dead)? } else { vec![] };
         for mut e in inherited {
             if have.insert(e.row.key.clone()) {
                 if e.source == Source::Own {
@@ -452,11 +453,11 @@ fn view_in(c: &Conn<'_>, env: &EnvRow, path: &str, principal: Option<&str>, thro
 /// key, in key order, so a key-scoped digest reads a few indexed rows per key it could reach and
 /// nothing of the folder's other keys.
 #[allow(clippy::too_many_arguments)]
-fn digest_view(c: &Conn<'_>, env: &EnvRow, path: &str, principal: Option<&str>, through: Through<'_>, pass: Pass<'_>, untrusted: bool, names: Option<&BTreeSet<String>>, dead: &crate::exports::Dead) -> Result<Vec<Entry>> {
-    let Some(names) = names else { return view_in(c, env, path, principal, through, pass, untrusted, DIGEST_COLUMNS, None, 0, &mut HashSet::new(), dead) };
+fn digest_view(c: &Conn<'_>, env: &EnvRow, path: &str, owner: Option<&str>, through: Through<'_>, pass: Pass<'_>, untrusted: bool, names: Option<&BTreeSet<String>>, dead: &crate::exports::Dead) -> Result<Vec<Entry>> {
+    let Some(names) = names else { return view_in(c, env, path, owner, through, pass, untrusted, DIGEST_COLUMNS, None, 0, &mut HashSet::new(), dead) };
     let mut out = vec![];
     for k in names {
-        out.extend(view_in(c, env, path, principal, through, pass, untrusted, DIGEST_COLUMNS, Some(k), 0, &mut HashSet::new(), dead)?);
+        out.extend(view_in(c, env, path, owner, through, pass, untrusted, DIGEST_COLUMNS, Some(k), 0, &mut HashSet::new(), dead)?);
     }
     Ok(out)
 }
@@ -1011,7 +1012,7 @@ impl Secrets {
 
     #[allow(clippy::too_many_arguments)]
     fn view_of(&self, project: &str, slug: &str, path: &str, caller: &Caller, shared: bool, action: Action, only: Option<&str>) -> Result<Vec<Entry>> {
-        let principal = (!shared && caller.personal()).then_some(caller.principal.as_str());
+        let owner = caller.owner().filter(|_| !shared);
         // Key by key: what a rule limited to some keys reaches is kept below.
         let through = |e: &str, p: &str| caller.allows(action, &Scope::at(project, e, p).by_key());
         let passes = |p: &str, e: &str, at: &str| caller.passes_freeze(p, e, at);
@@ -1019,7 +1020,7 @@ impl Secrets {
         let dead = self.dead_exports("x.to_project = ?", project)?;
         let entries = self.db.read(|c| {
             let env = envs::by_slug(c, project, slug)?;
-            view_in(c, &env, path, principal, &through, pass, caller.grants.untrusted(), ROW_COLUMNS, only, 0, &mut HashSet::new(), &dead)
+            view_in(c, &env, path, owner, &through, pass, caller.grants.untrusted(), ROW_COLUMNS, only, 0, &mut HashSet::new(), &dead)
         })?;
         if !caller.grants.limits_keys() {
             return Ok(entries);
@@ -1392,7 +1393,7 @@ impl Secrets {
         let mut placeholders = vec![];
         if !to_issue.is_empty() {
             let env_id = self.db.read(|c| envs::by_slug(c, project, slug))?.id;
-            let how = crate::placeholders::Issue { consumer: &who, issued_by: &caller.principal, resource: None, untrusted: caller.grants.untrusted(), minutes: ph.as_ref().and_then(|a| a.minutes), maker: ph.as_ref().and_then(|a| a.maker) };
+            let how = crate::placeholders::Issue { consumer: &who, issued_by: caller.did(), resource: None, untrusted: caller.grants.untrusted(), minutes: ph.as_ref().and_then(|a| a.minutes), maker: ph.as_ref().and_then(|a| a.maker) };
             for (token, p) in self.issue_placeholders(project, &env_id, &path, &to_issue, &how)? {
                 values.insert(p.key.clone(), token);
                 placeholders.push(p);
@@ -1540,7 +1541,7 @@ impl Secrets {
         // is never newer than what it vouches for.
         let dead = self.dead_exports("x.to_project = ?", project)?;
         let state = self.db.read(|c| digest_state(c, project, &dead))?;
-        let person = if caller.personal() { caller.principal.clone() } else { String::new() };
+        let person = caller.owner().unwrap_or_default().to_string();
         let key = ((project.to_string(), slug.to_string(), path.clone(), person, caller.grants.untrusted()), caller.principal.clone());
         if let Some(d) = self.digests.get(&key, &state)
             && self.still(project, &dek, &d, caller)?
@@ -1611,7 +1612,7 @@ impl Secrets {
         use sha2::{Digest, Sha256};
         use std::cell::{Cell, OnceCell, RefCell};
         use std::rc::Rc;
-        let principal = caller.personal().then_some(caller.principal.as_str());
+        let owner = caller.owner();
         let untrusted = caller.grants.untrusted();
         let dead = self.dead_exports("x.to_project = ?", project)?;
         // Every permission the digest depends on, with its answer: a kept digest is reused only
@@ -1655,7 +1656,7 @@ impl Secrets {
         let names = if keyed { caller.grants.key_names().filter(|n| !n.is_empty()) } else { None };
         let (branches, entries) = self.db.read(|c| {
             let env = envs::by_slug(c, project, slug)?;
-            let entries = digest_view(c, &env, path, principal, &reveal, Some(&passes), untrusted, names.as_ref(), &dead)?;
+            let entries = digest_view(c, &env, path, owner, &reveal, Some(&passes), untrusted, names.as_ref(), &dead)?;
             Ok::<_, Error>((env.branches, entries))
         })?;
         let reached = |env: &str, at: &str, mut v: Vec<Entry>| {
@@ -1740,7 +1741,7 @@ impl Secrets {
                 let view = match views.get(&(env.clone(), at.clone())) {
                     Some(v) => v.clone(),
                     None => {
-                        let v = match self.db.read(|c| digest_view(c, &envs::by_slug(c, project, &env)?, &at, principal, &read, None, untrusted, names.as_ref(), &dead)) {
+                        let v = match self.db.read(|c| digest_view(c, &envs::by_slug(c, project, &env)?, &at, owner, &read, None, untrusted, names.as_ref(), &dead)) {
                             Ok(v) => reached(&env, &at, v),
                             // A reference to an environment that isn't there reaches nothing.
                             Err(Error::NotFound(_)) => vec![],
@@ -1797,7 +1798,7 @@ impl Secrets {
                 )
             })?;
             let mut b = Sha256::new();
-            b.update(format!("{:?}\n{:?}\n{principal:?}\n{untrusted}\n{rules:?}\n{freezes:?}", asked.borrow(), passed.borrow()));
+            b.update(format!("{:?}\n{:?}\n{owner:?}\n{untrusted}\n{rules:?}\n{freezes:?}", asked.borrow(), passed.borrow()));
             Stamps::new(keys, b.finalize().into())
         } else {
             None
@@ -1946,7 +1947,7 @@ impl Secrets {
         let path = names::path(path)?;
         caller.need(Action::Read, &Scope::at(project, slug, &path).key(key))?;
         self.project(project)?;
-        let owner = self.owner_of(kind, caller);
+        let owner = self.owner_of(kind, caller)?;
         self.db.read(|c| {
             let env = envs::by_slug(c, project, slug)?;
             let v = c.query(
@@ -1972,7 +1973,16 @@ impl Secrets {
             if v.is_empty() {
                 return Err(Error::NotFound(format!("no secret {key} in {slug}:{path}")));
             }
-            Ok(v)
+            // A version's fingerprint only where the caller may reveal the key, as its row in
+            // the list shows one ([`Caller::sees`]). None of a key that's sensitive now (an older
+            // version holds the same value), nor of a version written while it was.
+            let now_sensitive = owner.is_empty() && crate::write::sensitive_now(c, &env.id)?.contains(&(path.clone(), key.to_string()));
+            Ok(v.into_iter()
+                .map(|v| {
+                    let shown = caller.sees_key(project, slug, &path, key, now_sensitive || names::sensitive(&v.tags));
+                    Version { fp: v.fp.filter(|_| shown), ..v }
+                })
+                .collect())
         })
     }
 
@@ -1982,7 +1992,7 @@ impl Secrets {
         let path = names::path(path)?;
         caller.need(Action::Reveal, &Scope::at(project, slug, &path).key(key))?;
         let dek = self.project(project)?;
-        let owner = self.owner_of(kind, caller);
+        let owner = self.owner_of(kind, caller)?;
         let passes = |p: &str, e: &str, at: &str| caller.passes_freeze(p, e, at);
         let (id, ct, link, tags): (String, Option<Vec<u8>>, Option<String>, String) = self.db.read(|c| {
             let env = envs::by_slug(c, project, slug)?;
@@ -2012,10 +2022,12 @@ impl Secrets {
         Ok(v)
     }
 
-    fn owner_of(&self, kind: Option<SecretType>, caller: &Caller) -> String {
+    /// The owner whose versions a history reads: nobody's (the shared key's), or the caller's
+    /// own person's. A caller with no person has no personal history (400).
+    fn owner_of(&self, kind: Option<SecretType>, caller: &Caller) -> Result<String> {
         match kind {
-            Some(SecretType::Personal) => caller.principal.clone(),
-            _ => String::new(),
+            Some(SecretType::Personal) => caller.need_owner().map(str::to_string),
+            _ => Ok(String::new()),
         }
     }
 
@@ -2024,7 +2036,7 @@ impl Secrets {
         let path = names::path(path)?;
         caller.need(Action::Read, &Scope::project(project))?;
         let dek = self.project(project)?;
-        let principal = caller.personal().then_some(caller.principal.as_str());
+        let owner = caller.owner();
         let dead = self.dead_exports("x.to_project = ?", project)?;
         let (envs, views, folders, previews) = self.db.read(|c| {
             let all = envs::all(c, project)?;
@@ -2034,7 +2046,7 @@ impl Secrets {
             let mut folders = BTreeSet::new();
             for e in &envs {
                 let through = |x: &str, p: &str| caller.allows(Action::Read, &Scope::at(project, x, p));
-                views.push(view_in(c, e, &path, principal, &through, None, caller.grants.untrusted(), ROW_COLUMNS, None, 0, &mut HashSet::new(), &dead)?);
+                views.push(view_in(c, e, &path, owner, &through, None, caller.grants.untrusted(), ROW_COLUMNS, None, 0, &mut HashSet::new(), &dead)?);
                 for f in c.query("SELECT path FROM folders WHERE env_id = ?", [&e.id], |r| r.get::<_, String>(0))? {
                     if f != path && names::parents(&f).last() == Some(&path) {
                         folders.insert(f);
@@ -2473,7 +2485,7 @@ impl<'a> Resolver<'a> {
         }
         let now = self.s.db.now_ms()?;
         let consumer = self.consumer.clone();
-        let by = self.caller.principal.clone();
+        let by = self.caller.did().to_string();
         let project = self.project.to_string();
         let ids: Vec<String> = issued.iter().map(|i| i.4.clone()).collect();
         crate::metrics::Counters::add(&self.s.counters.dynamic_issued, ids.len() as u64);

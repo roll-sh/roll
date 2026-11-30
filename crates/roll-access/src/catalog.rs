@@ -27,8 +27,9 @@ pub enum Act {
     GitPush,
     /// The action pinned for the tool this path parameter names, on the upstream the row's target
     /// names (the MCP gateway, docs/mcp.md "Gateway"): `read`, `write` or `delete`, from the tool's
-    /// annotations as the operator last reviewed them (`Access::pinned_action`; the evaluator
-    /// reads it). A tool that isn't pinned has no action, and the call is refused.
+    /// annotations as the operator last reviewed them, or the stricter one the operator holds it
+    /// at (`upstreams::Pinned::action`; the evaluator reads it). A tool that isn't pinned has no
+    /// action, and the call is refused.
     Pinned(&'static str),
 }
 
@@ -76,12 +77,15 @@ pub struct Row {
     /// (apps' `variables_from`, secrets' promote `?from=`): it also needs `reveal` there.
     pub copies_from: Option<CopyFrom>,
     /// The path parameter naming indices of the resource (search's `{index}`): rules can grant
-    /// some indices of it (`{"id": "cl_1", "index": "logs-*"}`).
+    /// some indices of it (`{"id": "cl_1", "index": "logs-*"}`). An upstream MCP server's `{tool}`
+    /// too: some of its tools (`{"id": "mcpu_1", "index": "search,get_*"}`).
     pub index: Option<&'static str>,
     /// The product answers only what the caller's grant reaches per environment and path (secrets'
     /// health and leak scan): rules limited to some environments or paths match it too.
     pub filters_itself: bool,
     /// The product answers only the indices the grant reaches (`roll_auth::scope::Resource::filters_index`).
+    /// On a list (the MCP gateway's upstreams): an item a rule reaches in some indices only stays
+    /// in the answer, and the product leaves out of it what the grant doesn't reach there.
     pub filters_index: bool,
     /// A request under `…/environments/{env}/secrets/{key}` is about that one secret key
     /// ([`secret_key_in`] reads it from the request's path, never from a parameter's name): rules
@@ -498,6 +502,9 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/access/clients/{id}", "a token revokes no machine clients: the operator, or a person signed in, revokes their own"),
     ("/v1/access/clients/{id}/rotate", "a token rotates no machine client's credential: the operator, or a person signed in, rotates their own"),
     ("/v1/access/audit/sinks", "where the audit log is sent is the operator's choice"),
+    ("/v1/mcp/upstreams/{id}/connect", "a token never signs a person in to an upstream MCP server: a person does, signed in to roll"),
+    ("/v1/mcp/upstreams/{id}/connect/callback", "a sign-in to an upstream MCP server ends in the browser session that started it, never with a token"),
+    ("/v1/mcp/upstreams/{id}/connection", "a token never ends a person's connection to an upstream MCP server: the person does, signed in, or the operator drops it"),
     ("/v1/access/audit/sinks/{id}", "where the audit log is sent is the operator's choice"),
     ("/v1/access/audit/sinks/{id}/retry", "where the audit log is sent is the operator's choice"),
     ("/v1/secrets/issuer/rotate", "roll's OIDC issuer key signs for every project: rotating it is the operator's"),
@@ -1269,13 +1276,26 @@ static ROWS: &[Row] = &[
     row("*", "/v1/mcp", "access", R, Tgt::AnyGrant),
     // The MCP gateway (docs/mcp.md, "Gateway"): upstream MCP servers roll fronts. Registering,
     // removing and reviewing one decides what every agent is offered: admin. A call is the action
-    // its tool was pinned with.
-    row("GET", "/v1/mcp/upstreams", "mcp", R, list("id")),
+    // its tool was pinned with, on that tool (`{tool}` is the resource's `index`): a rule can name
+    // some of an upstream's tools (`{"id": "mcpu_1", "index": "search,get_*"}`), and one that
+    // names none is the whole upstream. The list keeps an upstream such a rule reaches, and the
+    // gateway answers only the tools the grant reaches in it; reading one (its pinned definitions,
+    // for whoever reviews it) stays the whole upstream's.
+    row("GET", "/v1/mcp/upstreams", "mcp", R, list("id")).filters_index(),
     row("POST", "/v1/mcp/upstreams", "mcp", ADMIN, Tgt::Product),
     row("GET", "/v1/mcp/upstreams/{id}", "mcp", R, one(&["id"], crate::upstreams::KIND)),
+    // Its limits (how many calls a minute roll lets through to it): the operator's, like a review.
+    row("PATCH", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("DELETE", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("POST", "/v1/mcp/upstreams/{id}/review", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
-    row("POST", "/v1/mcp/upstreams/{id}/tools/{tool}/call", "mcp", Act::Pinned("tool"), one(&["id"], crate::upstreams::KIND)),
+    // Who is connected to an upstream that takes people's own sign-in, and dropping one of them:
+    // other people's names, so the operator's (never a token of theirs: no row answers one).
+    row("GET", "/v1/mcp/upstreams/{id}/connections", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("DELETE", "/v1/mcp/upstreams/{id}/connections/{user}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("POST", "/v1/mcp/upstreams/{id}/tools/{tool}/call", "mcp", Act::Pinned("tool"), one(&["id"], crate::upstreams::KIND)).index("tool"),
+    // Curating a pinned tool (its listed name, its description, hidden, a stricter action) is a
+    // review decision: `admin` on the whole upstream, never a rule for one tool of it.
+    row("PUT", "/v1/mcp/upstreams/{id}/tools/{tool}/curation", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     // rolld's own.
     row("GET", "/v1/info", "access", R, Tgt::AnyGrant),
     // ── workspace projects ──
@@ -1590,6 +1610,14 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/search/clusters/{id}/remotes", "search", R, one(PG, "cluster")),
     row("PUT", "/v1/search/clusters/{id}/remotes/{alias}", "search", ADMIN, one(PG, "cluster")).lends(Lend::Each(search_remote)),
     row("DELETE", "/v1/search/clusters/{id}/remotes/{alias}", "search", ADMIN, one(PG, "cluster")),
+    // Health alerts (search-control's `alerts`): a rule makes roll send what it observes of the
+    // cluster to a URL or a channel (write); their secrets are never answered.
+    row("GET", "/v1/search/clusters/{id}/alerts", "search", R, one(PG, "cluster")),
+    row("POST", "/v1/search/clusters/{id}/alerts", "search", W, one(PG, "cluster")),
+    row("GET", "/v1/search/clusters/{id}/alerts/{rule}", "search", R, one(PG, "cluster")),
+    row("DELETE", "/v1/search/clusters/{id}/alerts/{rule}", "search", D, one(PG, "cluster")),
+    row("POST", "/v1/search/clusters/{id}/alerts/{rule}/test", "search", W, one(PG, "cluster")),
+    row("GET", "/v1/search/clusters/{id}/alerts/{rule}/deliveries", "search", R, one(PG, "cluster")),
     // Inference endpoints keyed by a project's secret: making one changes the cluster as the
     // console does; roll secrets checks `reveal` on the secret itself, as the caller.
     row("GET", "/v1/search/clusters/{id}/inference/secrets", "search", R, one(PG, "cluster")),
@@ -2161,6 +2189,10 @@ static ROWS: &[Row] = &[
     // A project's preview settings carry the variable values every preview's services get
     // (`env`, and per service `env_for`): API keys among them. A preview's own are reveal.
     row("GET", "/v1/previews/projects/{project}/settings", "previews", R, one(&["project"], "project")).reveals(&["env", "env_for"]),
+    // A project's open notes across its previews: each note is its preview's (`preview`), so a
+    // grant that names some previews answers theirs and no others. The handler narrows by the
+    // same decision before it pages them; this filters what it answers too.
+    row("GET", "/v1/previews/projects/{project}/notes", "previews", R, Tgt::List { items: Some("notes"), id_field: "preview", kind: None }),
     // A project's CI bypass secret for private previews: made (and shown once) is reveal.
     row("POST", "/v1/previews/projects/{project}/bypass", "previews", REVEAL, one(&["project"], "project")),
     row("GET", "/v1/previews/projects/{project}/bypass", "previews", ADMIN, one(&["project"], "project")),

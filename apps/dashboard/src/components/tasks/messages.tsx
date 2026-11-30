@@ -34,6 +34,8 @@ import {
   useOpenDetail,
   usePoll,
 } from "./ui";
+import { pressable } from "@/components/ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 const STATES: { value: MsgState | "all"; label: string }[] = [
   { value: "all", label: "All" },
@@ -158,7 +160,7 @@ export function MessageList({ items, actions }: { items: Message[]; actions?: (m
       {items.map((m) => (
         <li
           key={m.id}
-          onClick={() => open({ kind: "message", id: m.id })}
+          {...pressable(() => open({ kind: "message", id: m.id }))}
           className="group flex cursor-pointer items-center gap-3 border-b border-line px-5 py-2.5 transition last:border-0 hover:bg-panel-2/60"
         >
           <StateDot state={m.state} />
@@ -168,7 +170,7 @@ export function MessageList({ items, actions }: { items: Message[]; actions?: (m
               <span className="truncate">{targetSummary(m)}</span>
             </p>
             <p className="flex items-center gap-1.5 truncate font-mono text-[11px] text-subtle">
-              <span className="truncate">{m.id}</span>
+              <span title={m.id} className="truncate">{m.id}</span>
               {m.queue && <span>· {m.queue}</span>}
               {m.topic && <span>· topic {m.topic}</span>}
               {m.label && <span>· {m.label}</span>}
@@ -235,7 +237,7 @@ export function MessageDrawer({ id, onClose }: { id: string; onClose: () => void
               <button
                 disabled={busy !== null}
                 onClick={async () => {
-                  if (!confirm("Purge this message and its attempt log? This can't be undone.")) return;
+                  if (!(await confirmAction("Purge this message and its attempt log? This can't be undone."))) return;
                   if ((await act("purge", () => tasks.purgeMessage(id))) !== undefined) onClose();
                 }}
                 className={`${btn} hover:text-danger`}
@@ -264,7 +266,7 @@ function MessageBody({ m }: { m: MessageDetail }) {
         {t.type === "http" ? (
           <div className="flex items-center gap-2 rounded-lg border border-line bg-bg px-2.5 py-2">
             <Chip>{t.method}</Chip>
-            <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{t.url}</code>
+            <code title={t.url} className="min-w-0 flex-1 truncate font-mono text-[12px]">{t.url}</code>
             <CopyButton text={t.url} />
           </div>
         ) : (

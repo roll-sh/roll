@@ -98,8 +98,8 @@ export function ProjectCard({ project: p, ws }: { project: WorkspaceProject; ws:
       <div className="flex items-center gap-2.5">
         <ProjectIcon project={p} className="size-8" />
         <div className="min-w-0 flex-1 leading-tight">
-          <div className="truncate text-[13px] font-semibold tracking-[-0.015em]">{p.name}</div>
-          <div className={`truncate text-subtle ${p.description ? "text-[11px]" : "font-mono text-[10.5px]"}`}>
+          <div title={p.name} className="truncate text-[13px] font-semibold tracking-[-0.015em]">{p.name}</div>
+          <div title={p.description || undefined} className={`truncate text-subtle ${p.description ? "text-[11px]" : "font-mono text-[10.5px]"}`}>
             {p.description || `${p.resources.length} ${p.resources.length === 1 ? "resource" : "resources"}`}
           </div>
         </div>
@@ -203,7 +203,7 @@ export function MonthPanel({ ws, known, ready }: { ws: WorkspaceState; known: bo
                 <li key={p.id} className="flex items-center gap-2 text-[12px]">
                   {/* Its icon, not a swatch: two projects can share a colour, never a face. */}
                   <ProjectIcon project={p} className="size-4" />
-                  <Link href={`/dashboard/projects/${p.id}`} className="min-w-0 flex-1 truncate text-muted transition-colors hover:text-fg">
+                  <Link href={`/dashboard/projects/${p.id}`} title={p.name} className="min-w-0 flex-1 truncate text-muted transition-colors hover:text-fg">
                     {p.name}
                   </Link>
                   <span className="font-mono text-[11.5px]">{usd(v)}</span>
@@ -294,8 +294,8 @@ export function LoosePanel({ loose }: { loose: ResourceView[] }) {
             <Link href={v.href} className="flex items-center gap-2.5 rounded-lg px-2 py-1.5 transition-colors duration-150 hover:bg-fg/[0.04]">
               <KindTile kind={v.kind} />
               <span className="min-w-0 flex-1 leading-tight">
-                <span className="block truncate text-[12.5px] font-medium">{v.name}</span>
-                <span className="block truncate font-mono text-[10.5px] text-subtle">{v.sub}</span>
+                <span title={v.name} className="block truncate text-[12.5px] font-medium">{v.name}</span>
+                <span title={v.sub} className="block truncate font-mono text-[10.5px] text-subtle">{v.sub}</span>
               </span>
               <span className="shrink-0 text-[11px] text-muted">{KIND_LABEL[v.kind]}</span>
             </Link>

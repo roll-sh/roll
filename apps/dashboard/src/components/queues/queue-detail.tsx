@@ -36,6 +36,7 @@ import {
   td,
   th,
 } from "./ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 interface Sample {
   t: number;
@@ -87,7 +88,7 @@ export function QueueDetail({ vhost, name }: { vhost: string; name: string }) {
   const samples = useSamples(sample, 300, history);
 
   const purge = async () => {
-    if (!q || !confirm(`Purge all ${q.messages_ready.toLocaleString("en-US")} ready messages from ${q.name}?`)) return;
+    if (!q || !(await confirmAction(`Purge all ${q.messages_ready.toLocaleString("en-US")} ready messages from ${q.name}?`))) return;
     const before = poll.data;
     poll.mutate((d) => ({ ...d, q: { ...d.q, messages_ready: 0, messages: d.q.messages_unacked } }));
     const out = await run("purge", () => qapi.purge(vhost, name), { rollback: () => before && poll.mutate(() => before) });
@@ -96,7 +97,7 @@ export function QueueDetail({ vhost, name }: { vhost: string; name: string }) {
   };
 
   const remove = async () => {
-    if (!q || !confirm(`Delete queue ${q.name}${q.messages ? ` and its ${q.messages.toLocaleString("en-US")} messages` : ""}?`)) return;
+    if (!q || !(await confirmAction(`Delete queue ${q.name}${q.messages ? ` and its ${q.messages.toLocaleString("en-US")} messages` : ""}?`))) return;
     const out = await run("delete", () => qapi.deleteQueue(vhost, name));
     if (out !== undefined) navigate({ href: `/dashboard/queues/queues?vhost=${encodeURIComponent(vhost)}` });
   };
@@ -212,7 +213,7 @@ function Row({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-center justify-between gap-3 px-5 py-2.5">
       <dt className="text-subtle">{label}</dt>
-      <dd className="truncate font-mono">{value}</dd>
+      <dd title={value} className="truncate font-mono">{value}</dd>
     </div>
   );
 }

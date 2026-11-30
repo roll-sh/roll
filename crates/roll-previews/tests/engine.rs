@@ -58,6 +58,61 @@ async fn a_change_gets_a_full_preview_that_follows_pushes_and_goes_when_it_lands
     assert_eq!(*e.code.forgotten.lock(), vec![p.id.clone()]);
 }
 
+/// A roll code event wakes only the previews of the projects whose repo it names: another
+/// project's change, pushed to at the same moment with no event heard of it, waits for the sweep
+/// (or for a feed that lagged, which discovers every project). A preview that's due converges on
+/// the timer's pass, with no event and nothing asked.
+#[tokio::test]
+async fn a_roll_code_event_wakes_only_its_repos_previews() {
+    // The sweep is far off: only what an event names is discovered.
+    let e = env_with_config(json!({ "enabled": true }), |c| {
+        c.discover_every = std::time::Duration::from_secs(3600);
+        c.interval = std::time::Duration::from_millis(20);
+    });
+    let blog = e.ws.create("", "blog", "", None).unwrap();
+    e.ws.place(roll_workspace::Scope::All, &blog.id, roll_workspace::Kind::Repo, "acme/blog", 0.0, 0.0).unwrap();
+    e.engine.store.put_settings(&blog.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true })).unwrap()).unwrap();
+    e.code.heads.lock().insert("acme/blog@main".into(), "cs_blog0".into());
+    e.code.open(change("chg_web", 1));
+    e.code.open(ChangeInfo { repo: "acme/blog".into(), ..change("chg_blog", 2) });
+    e.engine.pass().await.unwrap();
+    let (web, blog_pv) = (e.code.last_report("chg_web"), e.code.last_report("chg_blog"));
+    assert_eq!((web.state, blog_pv.state), (State::Ready, State::Ready));
+    let deployed = |id: &str, svc: &str| e.apps.deployed.lock()[&(id.to_string(), svc.to_string())].clone();
+    // A converge asks for its project's next discovery (a slot it freed, its head's checks):
+    // those happen here, and nothing is wanted after.
+    e.engine.tick().await.unwrap();
+
+    // Both changes are pushed to; roll code's event names acme/web only.
+    e.code.edit("chg_web", |c| c.head = "cs_1b".into());
+    e.code.edit("chg_blog", |c| c.head = "cs_2b".into());
+    e.code.repos_changed.lock().repos.push("acme/web".into());
+    e.engine.tick().await.unwrap();
+    assert_eq!(deployed(&web.id, "web"), "cs_1b", "the event's repo's preview follows its push");
+    assert_eq!(e.engine.store.row(&blog_pv.id).unwrap().head, "cs_2a", "another repo's preview isn't looked at");
+    assert_eq!(deployed(&blog_pv.id, "blog"), "cs_2a");
+
+    // An event that may have gone unheard (roll code's feed lagged) discovers every project.
+    e.code.repos_changed.lock().missed = true;
+    e.engine.tick().await.unwrap();
+    assert_eq!(deployed(&blog_pv.id, "blog"), "cs_2b");
+
+    // A preview that's due converges on the timer: the engine's own loop, with no event, nothing
+    // asked and no sweep. Twice, so the second is a pass the loop made an interval later.
+    let timer = e.engine.start();
+    for _ in 0..2 {
+        let converged = e.engine.stats().converges;
+        e.engine.store.update(&blog_pv.id, |row| row.next_at = 0).unwrap();
+        let waited = std::time::Instant::now();
+        while e.engine.stats().converges == converged {
+            assert!(waited.elapsed() < std::time::Duration::from_secs(20), "a due preview converges on the timer's pass");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+    timer.abort();
+    assert_eq!(e.engine.store.row(&web.id).unwrap().head, "cs_1b");
+}
+
 /// A follower of the event feed (the dashboard, roll MCP's feeds) waiting for what comes next
 /// hears a preview made at once, not at its next poll; with nothing new, the wait ends empty.
 #[tokio::test]
@@ -144,11 +199,24 @@ async fn a_webhook_url_reaches_roll_apps_gate() {
 /// A trusted preview's screenshots and agents' runs (`try`) sign in to the app first
 /// (`github.login`), a `$NAME` typed as the preview's own secret's value (which `Debug` never
 /// shows), and the activity or the run's answer says how it went; a fork's are taken signed out,
-/// which they say, its code never given what's typed.
+/// which they say, its code never given what's typed. A value typed as written (it may be a
+/// password someone pasted) is typed too, and is never said again: the settings answer `***`
+/// for it, it's sealed in the database, a write that sends `***` back keeps it, and the run's
+/// words hide it.
 #[tokio::test]
 async fn screenshots_sign_in_first_on_a_trusted_preview() {
-    let login = json!({ "page": "/login", "steps": [{ "type": ["#email", "qa@acme.dev"] }, { "type": ["#password", "$E2E_PASSWORD"] }, { "press": "Enter" }] });
+    let login = json!({ "page": "/login", "steps": [{ "type": ["#email", "qa@acme.dev"] }, { "type": ["#password", "$E2E_PASSWORD"] }, { "type": ["#pin", "pasted-pin-4821"] }, { "press": "Enter" }] });
     let e = env(json!({ "enabled": true, "github": { "screenshot": true, "baseline": false, "login": login } }));
+    // What `GET …/settings` answers (the store's settings, as JSON), to every reader.
+    let answered = || serde_json::to_value(e.engine.store.settings(&e.project).unwrap()).unwrap()["github"]["login"]["steps"].clone();
+    assert_eq!(answered(), json!([{ "type": ["#email", "***"] }, { "type": ["#password", "$E2E_PASSWORD"] }, { "type": ["#pin", "***"] }, { "press": "Enter" }]));
+    let kept = e.at_rest();
+    assert!(kept.contains(&e.project) && !kept.contains("pasted-pin-4821"), "sealed at rest");
+    // Read and written back with a step more: each `***` is the value its selector had.
+    let mut back = answered();
+    back.as_array_mut().unwrap().insert(0, json!({ "wait": 50 }));
+    let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "github": { "login": { "page": "/login", "steps": back } } })).unwrap();
+    e.engine.store.put_settings(&e.project, &s).unwrap();
     e.secrets.values.lock().push(("E2E_PASSWORD".into(), "hunter2-from-staging".into()));
     let mut png = Vec::new();
     image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
@@ -167,18 +235,20 @@ async fn screenshots_sign_in_first_on_a_trusted_preview() {
     let (ours, fork) = (e.engine.store.row_by_change("chg_in").unwrap().unwrap(), e.engine.store.row_by_change("chg_fork").unwrap().unwrap());
     let asked = |id: &str| e.apps.logins.lock().iter().rev().find(|(p, _)| p == id).map(|(_, l)| l.clone()).expect("a screenshot run");
     let l = asked(&ours.id).expect("signed in");
-    assert_eq!((l.page.as_str(), &l.steps[1]), ("/login", &roll_previews::settings::Step::Type("#password".into(), "hunter2-from-staging".into())));
+    assert_eq!((l.page.as_str(), &l.steps[2]), ("/login", &roll_previews::settings::Step::Type("#password".into(), "hunter2-from-staging".into())));
+    assert_eq!(l.steps[3], roll_previews::settings::Step::Type("#pin".into(), "pasted-pin-4821".into()), "typed as it was written");
     assert!(!format!("{l:?}").contains("hunter2"), "never in a Debug: {l:?}");
     let said = |id: &str| e.engine.store.activity(id).unwrap().into_iter().map(|a| a.message).collect::<Vec<_>>();
     assert!(said(&ours.id).iter().any(|m| m == "screenshots: signed in through /login before its pages"), "{:?}", said(&ours.id));
     assert!(asked(&fork.id).is_none(), "a fork's run signs in with nothing");
     assert!(said(&fork.id).iter().any(|m| m.starts_with("screenshots taken signed out: a fork's preview")), "{:?}", said(&fork.id));
     // An agent's run the same way.
-    *e.apps.tried.lock() = Some(roll_previews::ports::Tried { status: 200, text: "Dashboard".into(), ..Default::default() });
+    *e.apps.tried.lock() = Some(roll_previews::ports::Tried { status: 200, text: "Dashboard: wrong pin pasted-pin-4821".into(), ..Default::default() });
     let run = e.engine.try_page(&ours.id, None, "/account", &[]).await.unwrap();
     let l = e.apps.try_logins.lock().last().cloned().flatten().expect("signed in");
-    assert_eq!(l.steps[1], roll_previews::settings::Step::Type("#password".into(), "hunter2-from-staging".into()));
+    assert_eq!(l.steps[2], roll_previews::settings::Step::Type("#password".into(), "hunter2-from-staging".into()));
     assert_eq!(run.login.as_deref(), Some("signed in through /login first"));
+    assert_eq!(run.text, "Dashboard: wrong pin ***", "what the page echoes of it is hidden, as its logs are");
     let run = e.engine.try_page(&fork.id, None, "/account", &[]).await.unwrap();
     assert!(e.apps.try_logins.lock().last().cloned().flatten().is_none(), "a fork's run signs in with nothing");
     assert!(run.login.as_deref().is_some_and(|l| l.starts_with("signed out: a fork's preview")), "{:?}", run.login);
@@ -291,6 +361,16 @@ async fn recent_requests_are_replayed_against_mains_preview() {
     assert_eq!(got, vec![("/api/cart", 500, 200, vec![]), ("/api/items", 200, 200, vec!["price".to_string()])], "GETs only, each once, never roll's own paths or one that signs out");
     assert!(done.requests.iter().all(|q| q.differs()), "a lost field differs as a status does");
     assert_eq!(done.ok, Some(false));
+    // A replay still running when a push moves the head (its record: asked at the head before,
+    // no outcome yet) is the preview's one replay: a second would delete the copies under it.
+    let going = roll_previews::Replay { head: "cs_before_the_push".into(), ok: None, at: e.engine.store.now_ms().unwrap(), ..done };
+    e.engine.store.set_runtime_fact(&p.id, "replay", Some(&going)).unwrap();
+    assert!(e.engine.store.preview(&p.id).unwrap().replay.is_none(), "shown only at its own head");
+    match e.engine.replay(&p.id, "ada").await {
+        Err(roll_previews::Error::Conflict(m)) => assert!(m.contains("before its last push"), "{m}"),
+        other => panic!("a second replay ran over the first: {other:?}"),
+    }
+    e.engine.store.set_runtime_fact::<roll_previews::Replay>(&p.id, "replay", None).unwrap();
     e.engine.store.update(&p.id, |r| r.trusted = false).unwrap();
     assert!(matches!(e.engine.replay(&p.id, "ada").await, Err(roll_previews::Error::Conflict(_))), "a fork's paths aren't sent to main's");
 }
@@ -858,6 +938,12 @@ async fn a_previews_logs_and_job_output_hide_its_secrets() {
     e.apps.seed_exit.store(0, Ordering::SeqCst);
     e.engine.store.update(&p.id, |r| r.next_at = 0).unwrap();
     e.engine.pass().await.unwrap();
+    // The key its services call each other with too, on an engine that started none of them (after
+    // a restart or a move): from the store.
+    let key = e.engine.store.service_key(&p.id).unwrap().unwrap();
+    *e.apps.log.lock() = vec![format!("x-roll-preview-key: {key}")];
+    let fresh = roll_previews::Engine::new(e.engine.cfg.clone(), e.engine.store.clone(), e.ws.clone(), e.code.clone(), vec![e.pg.clone(), e.redis.clone(), e.search.clone()], e.apps.clone(), e.secrets.clone(), Box::new(|| true));
+    assert_eq!(fresh.logs(&p.id, None, 10).await.unwrap().1, ["x-roll-preview-key: ***"]);
     *e.apps.log.lock() = vec!["listening on :3000".into(), "charging with sk_test_51Hx9".into()];
     let (_, lines) = e.engine.logs(&p.id, None, 10).await.unwrap();
     assert_eq!(lines, ["listening on :3000", "charging with ***"]);
@@ -1399,7 +1485,7 @@ async fn a_signed_in_person_sees_only_their_own_projects_previews() {
     assert_eq!(call(Some(("usr_v", false)), format!("/v1/previews/{}", p.id)).await.0, 404, "no role decided");
     let mut req = axum::http::Request::get(format!("/v1/previews/{}", p.id)).body(axum::body::Body::empty()).unwrap();
     req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_v".into(), handle: "v".into(), admin: false, code_owner: None, session: "ses_v".into() });
-    req.extensions_mut().insert(roll_auth::Grant { id: "ses_v".into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: std::sync::Arc::new(roll_auth::scope::Scope(Vec::new())), user: Some("usr_v".into()), ask_otherwise: false });
+    req.extensions_mut().insert(roll_auth::Grant { id: "ses_v".into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: std::sync::Arc::new(roll_auth::scope::Scope(Vec::new())), user: Some("usr_v".into()), ask_otherwise: false, consented: false });
     assert_eq!(roll_previews::api::router(e.engine.clone()).oneshot(req).await.unwrap().status().as_u16(), 200, "decided by their role");
     // A token (no signed-in person) and an admin see it.
     assert_eq!(call(None, format!("/v1/previews/{}", p.id)).await.0, 200);
@@ -1946,8 +2032,102 @@ async fn a_note_becomes_a_work_item_once() {
     // A token that may write previews but not the repo's code makes none: it's roll code's.
     use tower::ServiceExt;
     let mut req = axum::http::Request::post(format!("/v1/previews/{}/notes/rv_n1/work", p.id)).body(axum::body::Body::empty()).unwrap();
-    req.extensions_mut().insert(roll_auth::Grant { id: "tok_p".into(), name: "previews".into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(roll_auth::scope::Scope(Vec::new())), user: None, ask_otherwise: false });
+    req.extensions_mut().insert(roll_auth::Grant { id: "tok_p".into(), name: "previews".into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(roll_auth::scope::Scope(Vec::new())), user: None, ask_otherwise: false, consented: false });
     assert_eq!(roll_previews::api::router(e.engine.clone()).oneshot(req).await.unwrap().status().as_u16(), 403);
+}
+
+/// A project's open notes across its previews (`GET /v1/previews/projects/{project}/notes`):
+/// newest first, each naming its preview and change, a resolved one gone, a page at a time, and
+/// the list's rows count theirs. A caller whose grant reaches one of the previews gets that
+/// preview's notes and no other's.
+#[tokio::test]
+async fn a_projects_open_notes_across_its_previews() {
+    use tower::ServiceExt;
+    let e = env(json!({ "enabled": true }));
+    for (id, number) in [("chg_pa", 1), ("chg_pb", 2), ("chg_pc", 3)] {
+        e.code.open(change(id, number));
+    }
+    e.engine.pass().await.unwrap();
+    let (a, b) = (e.engine.store.row_by_change("chg_pa").unwrap().unwrap(), e.engine.store.row_by_change("chg_pb").unwrap().unwrap());
+    let note = |id: &str, by: &str, at: i64, answered_by: Option<&str>| roll_previews::notes::Note {
+        id: id.into(),
+        path: "/cart".into(),
+        selector: "button.pay".into(),
+        note: format!("note {id}"),
+        by: by.into(),
+        at,
+        replies: answered_by.map(|who| roll_previews::notes::Reply { id: format!("{id}r"), note: "On it".into(), by: who.into(), at: at + 1, outside: false }).into_iter().collect(),
+        crop: false,
+        crop_as: None,
+        crop_own: false,
+        seen: Default::default(),
+        outside: false,
+        work: None,
+    };
+    e.code.feedback.lock().insert("chg_pa".into(), vec![note("rv_p1", "ada", 10, Some("bob")), note("rv_p2", "ada", 30, None)]);
+    e.code.feedback.lock().insert("chg_pb".into(), vec![note("rv_p3", "guest:Eve", 20, None), note("rv_p4", "ada", 40, None)]);
+    e.engine.resolve_note(&b.id, "rv_p4", "bob").await.unwrap();
+
+    // The one preview the caller reaches, as rolld's gate hands a product its decision: a person's
+    // as their `Reach`, a token's as its `Grant` (its rule names that preview).
+    enum Only {
+        Person(String),
+        Token(String),
+    }
+    let get = |path: String, only: Option<Only>| {
+        let router = roll_previews::api::router(e.engine.clone());
+        async move {
+            let mut req = axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap();
+            match only {
+                Some(Only::Person(only)) => drop(req.extensions_mut().insert(roll_auth::Reach(std::sync::Arc::new(move |id: &str, _| id == only)))),
+                Some(Only::Token(only)) => {
+                    let scope = serde_json::from_value(json!([{ "product": "previews", "resources": [{ "id": only }], "actions": { "read": "allow" } }])).unwrap();
+                    req.extensions_mut().insert(roll_auth::Grant { id: "tok_p".into(), name: "one preview".into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(scope), user: None, ask_otherwise: false, consented: false });
+                }
+                None => {}
+            }
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+            assert_eq!(status, 200, "{v}");
+            v
+        }
+    };
+    let ids = |v: &serde_json::Value| v["notes"].as_array().unwrap().iter().map(|n| n["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let notes = format!("/v1/previews/projects/{}/notes", a.project_id);
+
+    let all = get(notes.clone(), None).await;
+    assert_eq!(ids(&all), ["rv_p2", "rv_p3", "rv_p1"], "both previews' open notes, newest first; the resolved one gone");
+    assert!(all["next"].is_null());
+    let first = &all["notes"][0];
+    assert!(first["preview"] == a.id.as_str() && first["change"] == "chg_pa" && first["title"] == a.title.as_str() && first["number"] == 1 && first["unanswered"] == true, "{first}");
+    assert!(all["notes"][1]["preview"] == b.id.as_str() && all["notes"][1]["outside"] == true, "a guest's note is outside text: {}", all["notes"][1]);
+    assert!(all["notes"][2]["unanswered"] == false && all["notes"][2]["replies"][0]["by"] == "bob");
+    assert_eq!(ids(&get(format!("{notes}?state=unanswered"), None).await), ["rv_p2", "rv_p3"]);
+
+    let page = get(format!("{notes}?limit=2"), None).await;
+    assert_eq!(ids(&page), ["rv_p2", "rv_p3"]);
+    let rest = get(format!("{notes}?limit=2&after={}", page["next"].as_str().unwrap()), None).await;
+    assert!(ids(&rest) == ["rv_p1"] && rest["next"].is_null(), "{rest}");
+
+    // The list's rows count theirs, read for all of them at once, and `notes=` keeps those with any.
+    let list = get(format!("/v1/previews?project={}", a.project_id), None).await;
+    let counted = |v: &serde_json::Value, id: &str| v.as_array().unwrap().iter().find(|p| p["id"] == id).map(|p| p["notes"].clone());
+    assert_eq!(list.as_array().unwrap().len(), 3);
+    assert_eq!(counted(&list, &a.id), Some(json!({ "open": 2, "unanswered": 1 })));
+    assert_eq!(counted(&list, &b.id), Some(json!({ "open": 1, "unanswered": 1 })));
+    assert_eq!(get("/v1/previews?notes=open".into(), None).await.as_array().unwrap().len(), 2, "the one with no notes left out");
+
+    // A caller who reads only one of the previews: its notes, never the other's. A person's
+    // reach and a token's grant both decide it.
+    assert_eq!(ids(&get(notes.clone(), Some(Only::Person(a.id.clone()))).await), ["rv_p2", "rv_p1"]);
+    assert_eq!(ids(&get(notes.clone(), Some(Only::Token(b.id.clone()))).await), ["rv_p3"]);
+
+    // A fork's preview's notes are its page's words (the path, the selector), whoever left them:
+    // outside, their replies too, so MCP's lockdown withholds them.
+    e.engine.store.update(&a.id, |r| r.trusted = false).unwrap();
+    let fork = get(notes, None).await;
+    assert!(fork["notes"][0]["outside"] == true && fork["notes"][2]["outside"] == true && fork["notes"][2]["replies"][0]["outside"] == true, "{fork}");
 }
 
 /// A start's dynamic credentials (roll secrets' leases) live as long as it runs: renewed near
@@ -1966,6 +2146,9 @@ async fn a_start_s_dynamic_credentials_live_as_long_as_it_runs() {
     let held = || e.engine.store.leases(Some(&p.id)).unwrap().into_iter().map(|l| l.lease).collect::<Vec<_>>();
     let (_, vars) = e.engine.env(&p.id, "web").await.unwrap();
     assert_eq!((password(&vars).as_deref(), held()), (Some("pw-1"), vec!["lease-1".to_string()]));
+    // And the preview's key for its other services (`x-roll-preview-key`), by name.
+    let key = e.engine.store.service_key(&p.id).unwrap();
+    assert!(key.is_some() && vars.iter().find(|(k, _)| k == "ROLL_PREVIEW_KEY").map(|(_, v)| v.clone()) == key, "{vars:?}");
     e.apps.running.lock().insert(web.clone());
     e.engine.pass().await.unwrap();
     assert!(e.secrets.renewed.lock().is_empty() && e.secrets.revoked.lock().is_empty(), "far from its end: left alone");
@@ -2128,7 +2311,7 @@ async fn a_deploy_hook_builds_its_branches_previews_again() {
     e.code.open(ChangeInfo { branch: Some("fix/typo".into()), ..change("chg_2", 2) });
     e.engine.pass().await.unwrap();
     let cart = e.engine.store.row_by_change("chg_1").unwrap().unwrap();
-    let (hook, path) = e.engine.create_hook(&e.project, "CMS", &["feat/*".into()]).unwrap();
+    let (hook, path) = e.engine.create_hook(&e.project, "CMS", &["feat/*".into()], "operator", None).unwrap();
     let secret = path.strip_prefix("/v1/previews/hooks/").unwrap();
     assert!(secret.starts_with("rlb_") && roll_auth::credentials::checksum_ok(secret), "a roll secret leak scanning finds: {secret}");
     assert!(e.engine.store.hooks(&e.project).unwrap().iter().all(|h| h.id == hook.id), "listed, without its secret");
@@ -2164,7 +2347,7 @@ async fn a_leaked_bypass_secret_stops_opening_previews() {
     e.code.open(change("chg_b", 1));
     e.engine.pass().await.unwrap();
     let p = e.engine.store.row_by_change("chg_b").unwrap().unwrap();
-    let (secret, _) = e.engine.store.rotate_bypass(&e.project).unwrap();
+    let (secret, _) = e.engine.store.rotate_bypass(&e.project, "operator", None).unwrap();
     e.engine.store.update(&p.id, |r| r.next_at = 0).unwrap();
     e.engine.pass().await.unwrap();
     let on_apps = || e.apps.bypass.lock().get(&(p.id.clone(), "web".to_string())).cloned().flatten();

@@ -192,7 +192,7 @@ function DatabaseList({
                   {depth > 0 && <GitBranch className="size-3.5 shrink-0 text-subtle" aria-label="branch of the row above" />}
                   <div className="min-w-0">
                     <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px]">
-                      <span className="truncate">{d.name}</span>
+                      <span title={d.name} className="truncate">{d.name}</span>
                       <DialectBadge dialect={d.dialect} />
                       {d.read_only && <ReadOnlyBadge />}
                       {d.schema_only && <span className="text-[11px] text-subtle">schema only</span>}

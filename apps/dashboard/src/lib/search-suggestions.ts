@@ -1,3 +1,4 @@
+import { agoMs } from "./time";
 /**
  * Query suggestions from search analytics (`GET /v1/search/clusters/{id}/indices/{index}/suggestions`,
  * `POST …/suggestions/rebuild`): an index's autocomplete, built by roll from the queries people
@@ -99,10 +100,9 @@ export function span(ms: number): string {
 /** When something happens relative to `now` (Unix ms): "in 3h", "5m ago", "now". */
 export function relative(at: number, now = Date.now()): string {
   const d = at - now;
-  const a = Math.abs(d);
-  const v = a < 60_000 ? null : a < 3_600_000 ? `${Math.floor(a / 60_000)}m` : a < 86_400_000 ? `${Math.floor(a / 3_600_000)}h` : `${Math.floor(a / 86_400_000)}d`;
-  if (!v) return d > 0 ? "in a moment" : "just now";
-  return d > 0 ? `in ${v}` : `${v} ago`;
+  if (d <= 0) return agoMs(at, now);
+  const v = d < 60_000 ? null : d < 3_600_000 ? `${Math.floor(d / 60_000)}m` : d < 86_400_000 ? `${Math.floor(d / 3_600_000)}h` : `${Math.floor(d / 86_400_000)}d`;
+  return v ? `in ${v}` : "in a moment";
 }
 
 /** Indices with analytics on and whether each has suggestions on, from `GET /_settings/index.roll.*?flat_settings=true`. */

@@ -21,6 +21,7 @@ import {
   useOpenDetail,
   usePoll,
 } from "./ui";
+import { pressable } from "@/components/ui";
 
 export function EventsTab() {
   const open = useOpenDetail();
@@ -46,11 +47,11 @@ export function EventsTab() {
             {items.map((e) => (
               <li
                 key={e.id}
-                onClick={() => open({ kind: "event", id: e.id })}
+                {...pressable(() => open({ kind: "event", id: e.id }))}
                 className="flex cursor-pointer items-center gap-3 border-b border-line px-5 py-2.5 transition last:border-0 hover:bg-panel-2/60"
               >
                 <div className="min-w-0 flex-1">
-                  <p className="truncate font-mono text-[13px]">{e.name}</p>
+                  <p title={e.name} className="truncate font-mono text-[13px]">{e.name}</p>
                   <p className="truncate font-mono text-[11px] text-subtle">
                     {e.id} · {JSON.stringify(e.data ?? null).slice(0, 80)}
                   </p>

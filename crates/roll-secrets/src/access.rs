@@ -215,6 +215,18 @@ pub fn is_person(principal: &str) -> bool {
     principal.starts_with("usr_")
 }
 
+/// The owner of the personal values written before they were a person's ([`Caller::owner`]): every
+/// admin's session and the deployment's token wrote them as the one operator account. Nothing
+/// tells whose each is, so nobody reads one or writes one again; the operator's token deletes
+/// them, and health lists them (`operator_made`).
+pub(crate) const UNOWNED: &str = "operator";
+
+/// Whether `owner` (a row's, never empty) is a personal value nobody owns: [`UNOWNED`], or
+/// anything else that isn't a person.
+pub(crate) fn unowned(owner: &str) -> bool {
+    !owner.is_empty() && !is_person(owner)
+}
+
 /// A person's own token, acting as them: what its rules allow, and only what their session's grant
 /// (their memberships now) allows too: a person's token never reaches further than their session.
 #[derive(Debug)]
@@ -615,6 +627,9 @@ pub struct Caller {
     /// A signed-in person's session or the operator ([`Caller::sees_decoys`]). Private, so only
     /// their constructors set it.
     session: bool,
+    /// The person who signed this client in as themselves ([`Caller::signed_in_by`]): it reads and
+    /// writes their personal values ([`Caller::owner`]). Private, so only that sets it.
+    client_of: Option<String>,
 }
 
 /// An approval from roll-access's gate, as the audit log records it (roll-secrets-chain, so an
@@ -631,7 +646,7 @@ pub const PREVIEWS: &str = "roll:previews";
 
 impl Caller {
     pub fn operator() -> Caller {
-        Caller { principal: "operator".into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true }
+        Caller { principal: "operator".into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, client_of: None }
     }
 
     /// An admin's session: the operator, with the person (`usr_…`) as the maker of what it makes.
@@ -643,23 +658,23 @@ impl Caller {
     /// handing out the call may do, named for the audit log. Never past a freeze: the services,
     /// checks and previews reading a leaked folder are what a freeze stops.
     pub fn consumer(name: &str) -> Caller {
-        Caller { principal: name.into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: true, approval: None, frozen: false, maker: None, session: false }
+        Caller { principal: name.into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: true, approval: None, frozen: false, maker: None, session: false, client_of: None }
     }
 
     /// A signed-in person (`usr_…`), with what they may do.
     pub(crate) fn person(user: &str, grants: std::sync::Arc<dyn Grants>) -> Caller {
-        Caller { principal: user.into(), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true }
+        Caller { principal: user.into(), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, client_of: None }
     }
 
     /// A roll-access token (`token:<id>`), with what its rules allow here.
     pub(crate) fn token(id: &str, grants: std::sync::Arc<dyn Grants>) -> Caller {
-        Caller { principal: format!("token:{id}"), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: false }
+        Caller { principal: format!("token:{id}"), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: false, client_of: None }
     }
 
     /// Something roll runs on someone's behalf that isn't a person or their token (a sync, a
     /// workload identity's login, a share link): not a runtime, never past a freeze.
     pub(crate) fn acting(principal: String, grants: std::sync::Arc<dyn Grants>) -> Caller {
-        Caller { principal, grants, ip: None, runtime: false, approval: None, frozen: false, maker: None, session: false }
+        Caller { principal, grants, ip: None, runtime: false, approval: None, frozen: false, maker: None, session: false, client_of: None }
     }
 
     /// This caller's access, acting as `principal` ([`Caller::acting`]): a sync runs as its maker.
@@ -670,8 +685,19 @@ impl Caller {
         self
     }
 
+    /// This caller as the client `user` signed in themselves (a consented `rlo_…` connection,
+    /// [`roll_auth::Grant::consented`]: `roll login`, an MCP client they connected): their
+    /// personal values are its own, as in their session. Never a token someone made (`rlt_…`),
+    /// whoever made it: those go to CI and services, and a deploy would read its maker's
+    /// overrides. Nor a connection nobody asked them about (a machine client's, an app their
+    /// company's identity provider signed in for them).
+    pub(crate) fn signed_in_by(mut self, user: Option<&str>) -> Caller {
+        self.client_of = user.filter(|u| is_person(u)).map(str::to_string);
+        self
+    }
+
     pub(crate) fn acting_as(self, principal: String) -> Caller {
-        Caller { principal, frozen: false, session: false, ..self }
+        Caller { principal, frozen: false, session: false, client_of: None, ..self }
     }
 
     /// Whether it may be told which keys are decoys (docs/secrets.md, "Decoys"), where it's an admin
@@ -703,6 +729,21 @@ impl Caller {
         (self.runtime || !crate::names::sensitive(tags)) && self.allows(Action::Reveal, &Scope::at(project, env, path))
     }
 
+    /// [`Caller::sees`] of one key, wherever a fingerprint shows outside the folder's list (a
+    /// change's item, a version, a request's item, a write's answer): asked key by key, so a rule
+    /// limited to some keys shows only theirs. `sensitive`: the key is now, or was when this was
+    /// written.
+    pub fn sees_key(&self, project: &str, env: &str, path: &str, key: &str, sensitive: bool) -> bool {
+        (self.runtime || !sensitive) && self.allows(Action::Reveal, &Scope::at(project, env, path).key(key))
+    }
+
+    /// The deployment's own token: the operator account with no person behind it. The one caller
+    /// the audit log answers every row to (audit.rs, `personal_of`): its export is the copy the
+    /// chain verifies from end to end.
+    pub fn bare_operator(&self) -> bool {
+        self.did() == "operator"
+    }
+
     /// The same caller, not a runtime: sensitive values are left out (checks, sandboxes).
     pub fn not_runtime(mut self) -> Caller {
         self.runtime = false;
@@ -713,7 +754,7 @@ impl Caller {
     /// otherwise do: an untrusted one ([`Secrets::untrusted`](crate::Secrets::untrusted)), which
     /// never reads past a freeze.
     pub fn without(&self, except: Vec<String>) -> Caller {
-        Caller { principal: self.principal.clone(), grants: std::sync::Arc::new(Narrowed(self.grants.clone(), Except(except))), ip: self.ip.clone(), runtime: self.runtime, approval: self.approval.clone(), frozen: false, maker: self.maker.clone(), session: false }
+        Caller { principal: self.principal.clone(), grants: std::sync::Arc::new(Narrowed(self.grants.clone(), Except(except))), ip: self.ip.clone(), runtime: self.runtime, approval: self.approval.clone(), frozen: false, maker: self.maker.clone(), session: false, client_of: self.client_of.clone() }
     }
 
     pub fn allows(&self, action: Action, at: &Scope<'_>) -> bool {
@@ -765,15 +806,149 @@ impl Caller {
         if self.principal == "operator" { self.made_by() } else { &self.principal }
     }
 
-    /// Whether the caller can own personal overrides (people, not tokens or services).
-    pub fn personal(&self) -> bool {
-        !self.principal.starts_with("token:") && !self.principal.contains(':')
+    /// The person whose personal overrides this caller reads and writes (`usr_…`): a signed-in
+    /// person, an admin's session as its person, and a client one of them signed in as themselves
+    /// ([`Caller::signed_in_by`]). Never the principal: every admin's session and
+    /// the deployment's own token are `operator`, so what one of them stored the others would
+    /// read. `None` for anything without a person of its own (the operator's token, a token made
+    /// for CI or a service, a workload identity's login, a service, something roll runs for
+    /// someone): it owns no personal value and reads only shared ones.
+    pub fn owner(&self) -> Option<&str> {
+        self.client_of.as_deref().or_else(|| Some(self.did()).filter(|who| is_person(who)))
+    }
+
+    /// [`Caller::owner`], or the 400 that says who owns personal values and how to be one.
+    pub(crate) fn need_owner(&self) -> crate::Result<&str> {
+        self.owner().ok_or_else(|| {
+            crate::Error::BadRequest(format!(
+                "{} can't own personal values: a personal value belongs to a signed-in person. Sign in as yourself to set or read one (`roll login`, or the dashboard): a token made for CI or a service (`rlt_…`), a workload identity's login and the operator's token never do",
+                self.did()
+            ))
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The columns that say who made or did something: whatever acts later reads them. `consumer`
+    /// is who a lease or a placeholder is for, which offboarding reads too (members.rs).
+    const MAKER_COLUMNS: &[&str] = &["created_by", "issued_by", "maker", "asked_by", "set_by", "made_by", "requested_by", "updated_by", "consumer"];
+
+    /// Where `src` (file `file`, its tests left out) writes a maker column from a caller's
+    /// `principal`, which is `operator` for every admin's session: `file: table.column` for an
+    /// INSERT or UPDATE binding it (directly, or through a `let` in the same function), `file:
+    /// .column` for a field set from it (a row's answer, or the arguments an insert takes), and
+    /// `file: secrets.owner` where a line of code reads a principal while it says `personal` or
+    /// `owner`: a personal value's owner (`secrets.owner`, `versions.owner`) never reaches its
+    /// INSERT as a bind named `principal`, so it's found where it's chosen.
+    ///
+    /// It reads text, one statement or field at a time, and follows nothing: a principal handed to
+    /// a function that does the write (`retire(…, &caller.principal, …)`), a closure's or a
+    /// function's result, a column outside [`MAKER_COLUMNS`], a read (`WHERE … = ?` with a
+    /// principal) and other crates are all unseen. It catches the shapes that went wrong before;
+    /// a new maker column is still read by hand.
+    fn principal_makers(file: &str, src: &str) -> Vec<String> {
+        let src = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let principal = regex::Regex::new(r"\bprincipal\b").unwrap();
+        let mut found = vec![];
+        let statement = regex::Regex::new(r#""(?:INSERT(?: OR \w+)? INTO|UPDATE) (\w+)\b((?:[^"\\]|\\.)*)""#).unwrap();
+        for m in statement.captures_iter(src) {
+            let (whole, table, sql) = (m.get(0).unwrap(), &m[1], &m[2]);
+            let cols: Vec<&str> = MAKER_COLUMNS.iter().copied().filter(|c| regex::Regex::new(&format!(r"\b{c}\b")).unwrap().is_match(sql)).collect();
+            // Its binds: the `[…]` or `params![…]` right after it.
+            let rest = &src[whole.end()..];
+            let Some(open) = rest.find('[').filter(|&i| i < 200) else { continue };
+            let (mut depth, mut close) = (0, open);
+            for (i, ch) in rest[open..].char_indices() {
+                depth += match ch { '[' => 1, ']' => -1, _ => 0 };
+                if depth == 0 {
+                    close = open + i;
+                    break;
+                }
+            }
+            let binds = &rest[open + 1..close];
+            let body = &src[src[..whole.start()].rfind("fn ").unwrap_or(0)..whole.start()];
+            let through_let = binds.split(',').map(|b| b.trim().trim_start_matches('&')).filter(|b| !b.is_empty() && b.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).any(|b| {
+                regex::Regex::new(&format!(r"let (?:mut )?{b}\b[^=;]*=([^;]*);")).unwrap().captures_iter(body).any(|l| principal.is_match(&l[1]))
+            });
+            if !cols.is_empty() && (principal.is_match(binds) || through_let) {
+                found.extend(cols.iter().map(|c| format!("{file}: {table}.{c}")));
+            }
+        }
+        let field = regex::Regex::new(&format!(r"\b({})\s*:\s*([^,}}\n;]*)", MAKER_COLUMNS.join("|"))).unwrap();
+        for m in field.captures_iter(src) {
+            if principal.is_match(&m[2]) {
+                found.push(format!("{file}: .{}", &m[1]));
+            }
+        }
+        let personal = regex::Regex::new(r"(?i)personal|\bowner\b").unwrap();
+        if src.lines().map(str::trim_start).any(|l| !l.starts_with("//") && personal.is_match(l) && principal.is_match(l)) {
+            found.push(format!("{file}: secrets.owner"));
+        }
+        found
+    }
+
+    /// No maker column is written from `caller.principal`: an admin's session would be recorded as
+    /// `operator`, which every later check passes forever (`Caller::did`, `made_by` or `maker_of`
+    /// instead). `maker-not-did.txt` lists the reviewed exceptions, and what the scan can't see
+    /// ([`principal_makers`]). The same goes for a personal value's owner, which is [`Caller::owner`] (a
+    /// person): owned by `operator`, every admin's session and the deployment's token read it. The
+    /// canary is what reviews found in Nov 2026 (ACME bindings, placeholders and leases; then
+    /// personal values), as they were.
+    #[test]
+    fn no_maker_column_is_written_from_a_callers_principal() {
+        const CANARY: &str = r#"
+    fn add_binding() {
+            c.execute(
+                "INSERT INTO acme_bindings (id, ca_id, project_id, hmac, label, names, expires_at, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, ca, project, sealed, label, names_json, expires_at, now, caller.principal],
+            )?;
+    }
+    fn resolve() {
+            let how = crate::placeholders::Issue { consumer: &who, issued_by: &caller.principal, resource: None };
+    }
+    fn finish() {
+        let by = self.caller.principal.clone();
+        let res = self.s.db.write(|c| {
+                c.execute(
+                    "INSERT INTO leases (id, project_id, consumer, issued_by) VALUES (?, ?, ?, ?)",
+                    params![id, project, consumer, by],
+                )?;
+    }
+    fn items() {
+            SecretType::Personal if caller.personal() => Ok(caller.principal.clone()),
+    }
+"#;
+        assert_eq!(principal_makers("canary.rs", CANARY), ["canary.rs: acme_bindings.created_by", "canary.rs: leases.issued_by", "canary.rs: leases.consumer", "canary.rs: .issued_by", "canary.rs: secrets.owner"]);
+        // Each shape personal values had: the view's, the digest's, the history's.
+        for was in ["let principal = (!shared && caller.personal()).then_some(caller.principal.as_str());", "let person = if caller.personal() { caller.principal.clone() } else { String::new() };", "Some(SecretType::Personal) => caller.principal.clone(),", "let owner = principal.unwrap_or(\"\");"] {
+            assert_eq!(principal_makers("canary.rs", was), ["canary.rs: secrets.owner"], "{was}");
+        }
+        let list = include_str!("maker-not-did.txt");
+        let allowed: std::collections::BTreeSet<&str> = list.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).map(|l| l.rsplit_once(": ").expect("`file.rs: table.column: why`").0).collect();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = std::collections::BTreeSet::new();
+        let mut dirs = vec![src.clone()];
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    let file = path.strip_prefix(&src).unwrap().to_string_lossy().into_owned();
+                    found.extend(principal_makers(&file, &std::fs::read_to_string(&path).unwrap()));
+                }
+            }
+        }
+        // A field set from `principal` is reviewed with its file's statement for that column.
+        let listed = |f: &String| allowed.contains(f.as_str()) || f.split_once(": .").is_some_and(|(file, col)| allowed.iter().any(|a| a.starts_with(&format!("{file}: ")) && a.ends_with(&format!(".{col}"))));
+        let new: Vec<&String> = found.iter().filter(|f| !listed(f)).collect();
+        assert!(new.is_empty(), "a maker column written from a caller's principal records an admin's session as `operator`: store `caller.did()` (or `made_by()`), or add a reviewed line to maker-not-did.txt: {new:?}");
+        let stale: Vec<&&str> = allowed.iter().filter(|a| !found.contains(**a)).collect();
+        assert!(stale.is_empty(), "lines in maker-not-did.txt that nothing matches any more: {stale:?}");
+    }
 
     #[test]
     fn a_secrets_rule_names_its_project_environments_folders_and_actions() {

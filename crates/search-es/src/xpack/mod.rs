@@ -79,6 +79,8 @@ pub struct Runtime {
     pub slm_running: std::sync::atomic::AtomicUsize,
     /// Connectors syncing right now.
     pub connector_syncs: entsearch::sync::Syncs,
+    /// OpenSearch alerting monitors running right now ([`crate::opensearch::alerting::Runs`]).
+    pub alerting_runs: crate::opensearch::alerting::Runs,
     /// What the audit log records, as of a state version ([`security::audit::snapshot`]).
     pub audit: parking_lot::Mutex<Option<(u64, std::sync::Arc<security::audit::Snapshot>)>>,
     /// Chat answers' limits ([`chat::limits`]).
@@ -304,6 +306,7 @@ handlers! { ctx;
     RollSearchApplicationPromoteExperiment => entsearch::experiments::promote(ctx).await,
     RollOtlpLogs => crate::otlp::logs(ctx).await,
     RollOtlpTraces => crate::otlp::traces(ctx).await,
+    RollOtlpMetrics => crate::otlp::metrics(ctx).await,
     InferenceGetRegionPolicy => inference::region::get(ctx),
     InferenceDeleteRegionPolicy => inference::region::delete(ctx).await,
     MlPutDataFrameAnalytics => ml::dfa::put(ctx).await,

@@ -160,6 +160,135 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
   deleted as the user who stored the policy. Not run: `time_limit` (stored and returned) and
   notifications (none are sent). OpenSearch's YAML suites have no snapshot management tests
   (the index-management plugin tests it in Kotlin).
+- Alerting (`_plugins/_alerting`, with the `_opendistro/_alerting` aliases): monitors
+  (create, update with `if_seq_no`/`if_primary_term`, get, delete, `_search` over the monitors
+  only, `_execute` by id or inline, with `dryrun`), stored as the plugin stores them (the
+  `{"monitor": …}` document of the hidden `.opendistro-alerting-config`, its query printed in
+  OpenSearch's form, composite defaults, trigger and action ids kept or made, `schema_version`
+  0 on create and 9 on update), and their validation messages. Query-level monitors (painless
+  conditions over `ctx.results`), bucket-level monitors (`buckets_path` values as `params` per
+  bucket of `parent_bucket_path`, the trigger's `bucket_indices` in the response, one alert per
+  bucket) and document-level monitors (query strings over the documents written since the last
+  run, by `_seq_no` per shard; `query[id|name|tag=…]` expressions with `&&`, `||`, `!`; one alert
+  per document). Alerts are `.opendistro-alerting-alerts` documents routed by monitor: `ACTIVE`,
+  `ACKNOWLEDGED` (`_acknowledge/alerts`, with the plugin's per-id failures), `ERROR`, and
+  `COMPLETED` or `DELETED` moved to `.opendistro-alerting-alert-history-<date>-1` behind its
+  write alias; `GET …/monitors/alerts` reads both with `monitorId`, `alertState`,
+  `severityLevel`, `searchString`, sorting and paging. Actions render their mustache subject and
+  message, send through a notification channel, and are throttled per alert
+  (`action_execution_results`, saved with the alert before anything sends); at most 50 alerts
+  per trigger and run get actions (`plugins.alerting.max_actionable_alert_count`'s default), a
+  monitor keeps at most 10,000 unacknowledged alerts (a document-level run that would pass it, over
+  all its triggers, makes none, keeps its position and records why on the monitor), and a
+  document-level run reads at most 1,000 documents per shard (the rest next run). A monitor takes
+  one input and at most 10 triggers, as 3.9.0 does (`plugins.alerting.monitor.max_triggers` isn't
+  read, and an inline `_execute` is held to 10 too, where 3.9.0 runs more); a trigger takes at most
+  10 actions (roll's bound: 3.9.0 takes any number), and one run renders at most 8 MiB of
+  subjects and messages, charged to the request breaker (past it, an action answers an error and
+  doesn't send; nothing more is rendered). Putting a document-level monitor again keeps its
+  position, as 3.9.0 does; only after a capped run does a put start it over at what's searchable
+  then (the skipped window is recorded on the monitor). An acknowledged document-level alert moves
+  to the history at once, as in 3.9.0. Interval schedules take any `ChronoUnit` as the
+  plugin does, but roll runs a monitor at most once a minute (a 30-second interval runs every
+  minute). Monitors run on the cluster's job scheduler (owner only,
+  off its loop, surviving unloads; a run that fails backs off), as the user who stored them at
+  that user's rights now; a document-level monitor's position moves only over documents a search
+  returned, and after a reload resumes no later than what the shard opened with from durable
+  state. The alerting and notification indices are restricted (system indices in OpenSearch) and
+  made without index templates; one that gets an ingest pipeline or an alias the plugin didn't
+  make is refused until that's removed. A monitor document written outside the API (or differing
+  from the monitor the API built, by digest) never runs; a run is authorized as its creator as
+  they were when it started, and one whose creator can't act is refused; the indices keep no
+  creator (an alert's `monitor_user` is always the empty user). An interval past a Java `int`
+  is refused, and one too long for a time never comes due. A branch's copies of its parent's monitors
+  are paused until put again. Notifications (`_plugins/_notifications`: configs CRUD and listing,
+  `channels`, `features`, `feature/test`): webhook, Slack, Chime and Teams channels send, through
+  the egress check (public addresses only unless `roll.notifications.allow_private_hosts`).
+  **Difference:** a channel's URL and headers are sealed at rest and never answered in the clear:
+  `GET` prints the URL as `<scheme>://<host>[:<port>]/::es_redacted::` and header values as
+  `::es_redacted::` (the plugin prints them), and an update that sends them back keeps the
+  stored URL for the same scheme, host and port, and a stored header only when the URL, the
+  method and the header names are all unchanged. A redacted URL is kept only with the same method and header names too. A channel can't set
+  `Host` (OpenSearch takes one), a header name that isn't an HTTP token or a value with a line
+  break; neither can a watch's
+  `headers`. Pinned by `os_alerting.json` (63 steps
+  from a fresh OpenSearch 3.9.0; the configs' `url` and `header_params` masked where roll
+  redacts them). Not yet: workflows, cluster-metrics and PPL monitors, findings and comments,
+  email/SNS/SES channels, the legacy destinations API, bucket-level `action_execution_policy`
+  scopes other than per alert, the alert history's rollover and retention (one dated index,
+  kept), and the aggregation printer beyond composite defaults (other aggregations are stored as
+  given).
+- OpenSearch's Search Relevance Workbench (`_plugins/_search_relevance/*`, `os_srw.json`, 43
+  steps, and `os_srw_stats.json`, 24, from a fresh OpenSearch 3.9.0):
+  - **Stores.** Its six stores, each made on first use with the plugin's mapping (one shard,
+    `auto_expand_replicas: 0-1`, no pipeline); a delete makes its store too, as the plugin's
+    does. As system indices are under OpenSearch's security plugin, they change only through
+    `_plugins/_search_relevance`: any other write (documents, `_bulk`, by-query, `_reindex`
+    into one), mapping, settings or block change answers 403 `cluster_block_exception`, and a
+    store can't be cloned, split or shrunk. Its marker is a private setting: no creation,
+    `_settings`, template or restore (`index_settings` and `ignore_index_settings` refuse roll's
+    own private settings) sets or removes one. A store restores as one only under its own name,
+    from the cluster's own repository or a node's file system (a bucket's snapshot never brings
+    back roll's private settings), with the settings it was snapshotted with and its pipelines
+    `_none` whatever the snapshot says; restored under another name it's a plain index. A
+    backup of the stores in a bucket of one's own therefore restores as plain indices: delete
+    them (the Workbench makes its stores again) and put the query sets, configurations and
+    judgment lists again through the Workbench. No ingest or search pipeline
+    runs on a store, a template's included. A store's `…/_search` searches the store itself,
+    never an alias or data stream of its name. Deleting a store is allowed (the Workbench
+    makes it again); an index of a store's name made some other way is refused (409), never
+    read or written.
+  - **Answers.** A collection's `GET` is the store's own search response, newest first (with a
+    special empty answer before the store exists), and `GET …/{id}` its one hit. Also: 404
+    `resource_not_found_exception`, the 500 for an id before its store exists, `…/_search`, and
+    the plain-text 403 under `plugins.search_relevance.workbench_enabled: false`.
+  - **Query sets.** `PUT` manual sets (other samplings refused); `POST` `topn`, `random` and
+    `pptss` from `ubi_queries` (409 without it, checked before the sampler), read as the caller.
+    Past `plugins.search_relevance.query_set.maximum` (queries, or `querySetSize`), the plugin's
+    plain-text 403 "Query Set Limit Exceeded.".
+  - **Search configurations** with `%SearchText%`, on an index that exists (400 otherwise, as the
+    plugin answers), their `searchPipeline` applied to each search.
+  - **Judgments.** `IMPORT_JUDGMENT`, and `UBI_JUDGMENT` with `clickModel: coec` from UBI's events
+    read as the caller through a scroll (the same COEC as roll's judgments from clicks:
+    OpenSearch's ratings to the digit). An unknown click model is stored `ERROR`.
+  - **Experiments.** `POINTWISE_EVALUATION` (exactly one configuration) and `PAIRWISE_COMPARISON`
+    (exactly two), run as the user who made them, with the plugin's metrics:
+    - pointwise: relevant means the query's highest judged rating; precision over the hits
+      returned; nDCG's ideal from every judged rating;
+    - pairwise: Jaccard, RBO at 0.5 and 0.9 normalized by its depth, and the shared share.
+    Each experiment's variant and result documents are stored too, in pages as the run makes
+    them, and are all searchable before the experiment is marked done; a search of the results
+    store may see some of a running experiment's earlier (another run's refresh makes them
+    visible), and a run that fails, or whose experiment is deleted, deletes them again. A run is a cancellable task (the node keeps the
+    cluster loaded for it), taken before its `PUT` reads anything: at most 4 run at once per
+    cluster (429 past that, however the `PUT`s race). Its maker's access is checked before each
+    search; deleting the experiment cancels it and nothing more is stored. A run is bounded when
+    it starts: its query set as stored within `query_set.maximum` (the plugin's 403), at most
+    200,000 hits (queries × configurations × `size`, 400 past that), at most 10 judgment lists,
+    none named twice (400, before any is read), each at most 32 MiB of JSON, measured before it's
+    parsed (an import or a UBI build past that is refused, and nothing is stored), and what it
+    holds charged to the cluster's request breaker, the most a read can bring before each read.
+    A UBI build charges its events' text as it reads them; at most 2 run at once per cluster.
+  - **Store searches** (`…/_search`) read only the store: a body with a terms lookup, an indexed
+    shape, a stored percolated document, `more_like_this` documents or a `wrapper` is refused
+    (400), since the plugin's store search runs with the plugin's own authority.
+  - **Not copied.** The plugin's run order: it stores results and pairwise snapshots in the order
+    its runs finish, which the fixture masks. Its null-pointer 500s for missing fields: roll
+    answers 400 naming the field. Like the plugin, a search configuration's index and a UBI
+    events index are checked against the cluster's indices, not as the caller: a caller without
+    read on one learns that it exists (and whether it has UBI's fields), nothing of its
+    documents.
+  - **Stats.** The seven counters since the cluster loaded and `cluster_version`, a stat filter
+    (400 for an unknown one), `include_metadata`, `flat_stat_paths`, and the plain-text 403 under
+    `stats_enabled: false`. Only accepted work counts. The node filter is ignored, as OpenSearch
+    ignores it.
+  - **Interrupted runs.** An experiment its node stopped running stays `PROCESSING` on the
+    plugin. roll marks it `ERROR` when the cluster loads again, leaving alone a run registered on
+    the node (started as it loaded), and only as an update of the version it found: a run that
+    ended since, or an experiment deleted since, stays as it is.
+  - **Not run.** `LLM_JUDGMENT` (an ML Commons model, sending documents to a model provider),
+    `HYBRID_OPTIMIZER` (neural-search hybrid pipelines) and scheduled experiments: each answers
+    400.
 - OpenSearch search request extras (`os_search_ext.json`, 21 steps): `phase_took`,
   `cancel_after_time_interval`, the bundled plugins' `ext` sections (`rerank`, `ml_inference`,
   `ubi` with its response `query_id`; other names fail as OpenSearch fails them), the `template`
@@ -1368,6 +1497,64 @@ Checked against Elasticsearch 9.5.5 (captures in
 - A point in time keeps only its alias filters: each search on it applies its reader's document
   and field level security as the roles are then, as Elasticsearch does (a scroll keeps its
   opener's, as Elasticsearch's scroll context does).
+- A filtered alias bounds a reader that reaches its index only through filtered aliases (roll's
+  per-index routes on an alias, a role or API key naming only the alias), where Elasticsearch
+  applies the filter to searches alone. The bound is asked per action, as document level security
+  is: a grant of gets alone on the alias is bounded, and a get of the index by a grant on its
+  name isn't. A reader of the index by name, or through an alias without a filter, gets
+  Elasticsearch's behaviour. For a bounded reader:
+  - gets, `_mget`, `_explain`, term vectors and queries' lookups don't read a document outside
+    the filters (not found);
+  - `suggest`, `profile` and `_validate` with `explain` or `rewrite` are refused (400), and
+    `_terms_enum` answers no terms;
+  - a change to the index's mapping or settings through the alias is refused (403).
+- Document level security, a role's query or an alias bound alike, differs from Elasticsearch
+  9.5.5 in five places, each checked against it:
+  - **Indexed fields only.** A role query reads no runtime field, where Elasticsearch's reads the
+    mapping's: there a runtime field mapped over the field a role query reads decides what the
+    reader sees. On roll it reads the indexed field. A role query, or the filter of an alias
+    that bounds the reader, that names a field which is only a runtime field doesn't build: by
+    its name, as a composite's sub-field (`comp.flag`), or by a pattern or object path that
+    reaches it (`exists` on `obj` or `obj.fl*`, a `fields` pattern such as `*`, or free text
+    with no `fields` at all, which searches the index's default fields: `*`). The reader's
+    searches on the index fail (400), its reads by id answer not found for every id, and it
+    reads nothing there, whatever the clause (a negated clause on a field taken for unmapped
+    would show every document). A field no mapping has is unmapped, as on Elasticsearch. Two
+    things follow. On an index with `dynamic: runtime`, the first document that holds a field a
+    restriction negates makes it a runtime field, and the restricted reader's requests fail
+    from then on. And a `script` query in a restriction sees no runtime field either:
+    `doc['f']` fails for one, and `doc.containsKey('f')` is false.
+  - **Term vectors' statistics.** `term_statistics`, `field_statistics` and `filter` are refused
+    (400) for a reader some documents are hidden from, and `field_statistics` is off by default
+    for it. Elasticsearch answers the shard's numbers, which say how many hidden documents hold
+    a term the caller types.
+  - **`_validate` with `explain`.** It prints the reader's query without its restriction, as
+    Elasticsearch does; `rewrite` is refused, with Elasticsearch's message.
+  - **Refusals' shape.** `suggest` and `profile` answer Elasticsearch's 400
+    `security_exception` (roll answered a validation exception before).
+  - **A bounding alias and field level security.** A restriction is built on the index's
+    fields, never on the ones the reader's field level security leaves it, as Elasticsearch
+    builds a role query. That holds for the filter of an alias that bounds the reader too: a
+    role naming only the alias, whose `field_security` hides the field the alias's filter
+    reads, still reads only what the alias shows. On Elasticsearch the alias's filter sees the
+    field as unmapped there, and a negated one shows every document.
+  What matches it, and was wrong before: a role's query on a field the same role's
+  `field_security` hides restricts searches as it does gets (searches took the field for
+  unmapped, so a negated clause showed every document); a `terms` or `multi_terms` aggregation with
+  `min_doc_count: 0` lists only the terms of documents the reader sees; `has_child`,
+  `has_parent`, their inner hits and the `children` and `parent` aggregations don't reach a
+  hidden parent or child; a role granting gets alone restricts gets by its query and fields; and
+  a role's query or field security granted on a data stream alias applies to the data stream's
+  backing indices. An `index_filter` is decided over what the reader sees: a point in time
+  counts it there, and field caps and `_terms_enum` never leave out an index some documents of
+  are hidden from the reader (Elasticsearch's can-match reads no terms; roll's rewrite would).
+  `_cat/count` counts as a search, so an alias's filter and document level security apply to it
+  (it summed the shards' documents before), and it counts a query as Elasticsearch's does: `q`
+  with `df`, `analyzer`, `analyze_wildcard`, `lenient` and `default_operator`, or a body's
+  `query` (the `source` parameter isn't read). An alias request from a user under document or
+  field level security answers Elasticsearch's 400 (it was a 403). `significant_terms`' background stays inside an
+  alias's filter and the reader's restriction. Scores and `explain` use the shard's statistics,
+  as on Elasticsearch.
 - The shard request cache charges each entry what it holds (its aggregations and key) until it
   goes, and the cluster's entries together hold at most `indices.requests.cache.size` (1% of the
   node's budget), the least recently used going first. Searches on a point in time don't use
@@ -1747,7 +1934,7 @@ can be named `_roll`), served on both flavors: profiles (`PUT/GET/DELETE /_roll/
 answers with citations (`POST /_roll/chat/{name}/_answer`) and OpenAI's chat completions over
 them (`/_roll/openai/v1/chat/completions`, `/_roll/openai/v1/models`). An answer's text is made
 literal for markdown renderers (its markdown characters as numeric entities, U+2060 inside
-link-shaped words). The design and its bounds
+link-shaped words, U+FEFF after a kept link). The design and its bounds
 are [rag.md](rag.md). Retrieval runs as the caller, so a role, document and field level security
 and a browser key's filter decide what the model sees; managing profiles needs
 `manage_search_application` and `manage_inference`.
@@ -2468,7 +2655,12 @@ the rest are skipped by the tests' own prerequisites.
     `_recovery` and `_cat/recovery` show each shard's files and bytes as they're read (type
     `SNAPSHOT`, stage `INDEX` then `DONE`). `indices`, `ignore_unavailable`, `rename_pattern` and
     `rename_replacement`, `include_aliases`, `partial`, `index_settings` and
-    `ignore_index_settings` apply as on Elasticsearch, and `include_global_state` restores the
+    `ignore_index_settings` apply as on Elasticsearch: Elasticsearch's own private settings are
+    taken there (only creation refuses them), roll's own (`index.roll.*`) aren't, and
+    `RestoreService`'s unmodifiable settings answer its 500 (`cannot modify setting`, and
+    `cannot remove setting` for those and `index.number_of_replicas` in
+    `ignore_index_settings`); a null pattern in `index_settings` removes nothing. A mount's own
+    settings win over any spelling of them in its `index_settings`. `include_global_state` restores the
     snapshot's component and index templates, legacy templates, ingest pipelines and lifecycle
     policies one by one through the APIs that set them (as the requester; those Elasticsearch
     manages itself, `_meta.managed`, and dot-names are left out); what roll refuses is reported

@@ -12,7 +12,7 @@ import {
   type CompletionResult,
 } from "@/lib/nosql-cql";
 import { useMarkState } from "../mark-state";
-import { btn, input, Panel, primary } from "../ui";
+import { btn, Connecting, input, Panel, primary } from "../ui";
 import type { SchemaState } from "./database";
 import { CqlValue } from "./data";
 
@@ -387,7 +387,7 @@ export function CqlConsole({ db, schema: st, prefill }: { db: NosqlDb; schema: S
                   className={`flex cursor-pointer items-center gap-2 px-2.5 py-1 ${i === comp.active ? "bg-panel-2 text-fg" : "text-muted"}`}
                 >
                   <span className="w-12 shrink-0 text-[10px] text-subtle">{c.kind}</span>
-                  <span className="min-w-0 flex-1 truncate">{c.label}</span>
+                  <span title={c.label} className="min-w-0 flex-1 truncate">{c.label}</span>
                   {c.detail && <span className="shrink-0 truncate text-[10px] text-subtle">{c.detail}</span>}
                 </li>
               ))}
@@ -587,9 +587,7 @@ function TraceView({ t, id }: { t: Trace; id: string | null }) {
         {t.events && t.events.length > 0 && <span>{t.events.length} events</span>}
       </p>
       {t.state === "loading" && (
-        <p className="px-3 py-2 text-subtle">
-          <span className="shimmer">Reading trace events…</span>
-        </p>
+        <div className="px-3 py-2 text-subtle"><Connecting shape="lines" rows={2} label="Reading trace events…" /></div>
       )}
       {t.state === "none" && <p className="px-3 py-2 text-subtle">The server returned no trace for this statement.</p>}
       {t.state === "error" && <p className="px-3 py-2 text-danger">{t.error}</p>}

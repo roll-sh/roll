@@ -1,0 +1,222 @@
+import { useReducedMotion } from "@roll/brand";
+import { MousePointer2, Pause, Play } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { type NoteRecording, Stage, isShell, shell } from "@/lib/preview-recording";
+import { noteRecording } from "@/lib/previews-api";
+import { errorText } from "./previews-common";
+import { Connecting } from "../ui";
+
+/** The scrubber's own scale: its end is the note's moment exactly, however long the replay. */
+const SCRUB = 1000;
+
+/** `0:07`. */
+function clock(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+/** What the player shows at one moment: how far in, the viewport, the pointer and a click just made. */
+interface View {
+  time: number;
+  width: number;
+  height: number;
+  pointer: { x: number; y: number } | null;
+  click: { x: number; y: number; t: number } | null;
+}
+
+/**
+ * A note's session replay (Jam's and Marker.io's recordings): the page as its reviewer had it in
+ * about the minute before the note, read only when it's opened. It opens on the note's moment;
+ * Play runs it from the start, and the scrubber goes anywhere in it. With reduced motion there's
+ * no Play: the note's moment, and the scrubber to step through.
+ */
+export function NoteReplay({ previewId, note }: { previewId: string; note: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className="mt-1.5" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary className="cursor-pointer text-subtle hover:text-soft">What they did on the page before it</summary>
+      {open && <Replay previewId={previewId} note={note} />}
+    </details>
+  );
+}
+
+function Replay({ previewId, note }: { previewId: string; note: string }) {
+  const [data, setData] = useState<NoteRecording | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    noteRecording(previewId, note).then(
+      (r) => live && (r ? setData(r) : setError("Its replay is gone: a resolved note keeps none.")),
+      (e: unknown) => live && setError(errorText(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [previewId, note]);
+  if (error) return <p className="mt-1 text-subtle">{error}</p>;
+  if (!data) return <div className="mt-1 text-muted"><Connecting shape="lines" rows={2} label="Reading the replay…" /></div>;
+  return <Player data={data} />;
+}
+
+/**
+ * The page rebuilt in a frame where nothing runs (`sandbox` without `allow-scripts`, under a
+ * policy that allows no script and no host but the preview's own; `lib/preview-recording.ts`
+ * makes every node), with the pointer and clicks drawn over it. The frame takes no pointer and
+ * no focus: it's a picture of the page, not the page.
+ */
+function Player({ data }: { data: NoteRecording }) {
+  const reduced = useReducedMotion();
+  const frame = useRef<HTMLIFrameElement>(null);
+  const wrap = useRef<HTMLDivElement>(null);
+  const stage = useRef<Stage | null>(null);
+  const seen = useRef(true);
+  const [view, setView] = useState<View | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [fit, setFit] = useState(0);
+  // How long the replay is (ms), and whether it holds anything to show.
+  const [length, setLength] = useState(0);
+  const [empty, setEmpty] = useState(false);
+
+  const go = useCallback((time: number) => {
+    const s = stage.current;
+    if (!s) return;
+    s.seek(s.start + time);
+    setView({ time, width: s.width, height: s.height, pointer: s.pointer, click: s.click });
+  }, []);
+
+  // The frame's own document, once it's the player's (its policy in place): never any other.
+  const build = useCallback(() => {
+    const doc = frame.current?.contentDocument;
+    if (!doc || !isShell(doc, data.origin)) return;
+    const s = new Stage(doc, data.recording, data.origin);
+    stage.current = s;
+    setLength(s.end - s.start);
+    setEmpty(s.empty);
+    setPlaying(false);
+    go(s.end - s.start);
+  }, [data, go]);
+  useEffect(() => {
+    if (frame.current?.contentDocument?.readyState === "complete") build();
+  }, [build]);
+
+  // The player's width, to fit the recorded viewport in.
+  useEffect(() => {
+    const el = wrap.current;
+    if (!el) return;
+    setFit(el.clientWidth);
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => setFit(el.clientWidth));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Offscreen, it waits.
+  useEffect(() => {
+    const el = wrap.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const io = new IntersectionObserver(([e]) => (seen.current = e.isIntersecting));
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!playing || reduced) return;
+    let raf = 0;
+    let last = performance.now();
+    let at = view?.time ?? 0;
+    const tick = (now: number) => {
+      const passed = Math.min(now - last, 100);
+      last = now;
+      if (seen.current) {
+        at = Math.min(length, at + passed);
+        go(at);
+        if (at >= length) return setPlaying(false);
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+    // Where it starts from is read once, when Play is pressed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playing, reduced, length, go]);
+
+  const width = view?.width ?? 1280;
+  const height = view?.height ?? 800;
+  const scale = fit > 0 ? Math.min(1, fit / width) : 1;
+  const time = view?.time ?? 0;
+  return (
+    <div className="mt-1">
+      <div ref={wrap} className="relative overflow-hidden rounded-md border border-line-2 bg-canvas" style={{ height: Math.round(height * scale) }}>
+        <iframe
+          ref={frame}
+          title="The page as its reviewer had it"
+          sandbox="allow-same-origin"
+          srcDoc={shell(data.origin)}
+          referrerPolicy="no-referrer"
+          tabIndex={-1}
+          aria-hidden="true"
+          inert
+          onLoad={build}
+          className="pointer-events-none absolute top-0 left-0 origin-top-left border-0 bg-white"
+          style={{ width, height, transform: `scale(${scale})`, colorScheme: "light" }}
+        />
+        {/* Over the frame: the pointer never reaches the page's own links. */}
+        <div className="absolute inset-0" aria-hidden="true">
+          {view?.click && (
+            <span
+              key={view.click.t}
+              className={`absolute -mt-3 -ml-3 size-6 rounded-full border border-accent ${playing ? "replay-click" : "opacity-70"}`}
+              style={{ left: view.click.x * scale, top: view.click.y * scale }}
+            />
+          )}
+          {view?.pointer && (
+            <MousePointer2
+              className={`absolute top-0 left-0 size-3.5 fill-canvas text-fg ${playing ? "transition-transform duration-100 ease-linear" : ""}`}
+              strokeWidth={1.5}
+              style={{ transform: `translate(${view.pointer.x * scale}px, ${view.pointer.y * scale}px)` }}
+            />
+          )}
+        </div>
+      </div>
+      <div className="mt-1.5 flex items-center gap-2">
+        {!reduced && (
+          <button
+            type="button"
+            aria-label={playing ? "Pause the replay" : "Play the replay"}
+            disabled={!view || empty || length === 0}
+            onClick={() => {
+              // From the start again, once it's at the note.
+              if (!playing && time >= length) go(0);
+              setPlaying(!playing);
+            }}
+            className="grid size-6 shrink-0 place-items-center rounded-md border border-line-2 text-fg transition-colors hover:bg-white/[0.05] disabled:opacity-40"
+          >
+            {playing ? <Pause className="size-3.5" strokeWidth={1.5} /> : <Play className="size-3.5" strokeWidth={1.5} />}
+          </button>
+        )}
+        <input
+          type="range"
+          aria-label="Where in the replay"
+          aria-valuetext={`${clock(time)} of ${clock(length)}`}
+          min={0}
+          max={SCRUB}
+          step={5}
+          value={length > 0 ? Math.round((time / length) * SCRUB) : SCRUB}
+          disabled={!view || empty || length === 0}
+          onChange={(e) => {
+            setPlaying(false);
+            go((Number(e.target.value) / SCRUB) * length);
+          }}
+          className="h-1 min-w-0 flex-1 accent-accent"
+        />
+        <span className="shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">
+          {clock(time)} / {clock(length)}
+        </span>
+      </div>
+      <p className="mt-1 text-[10.5px] text-subtle">
+        {empty ? "This replay holds nothing to show." : "Ends at the note. Nothing they typed is in it, and nothing in it runs or loads from anywhere but the preview."}
+        {data.outside && " Its page's words are from outside the team."}
+      </p>
+    </div>
+  );
+}

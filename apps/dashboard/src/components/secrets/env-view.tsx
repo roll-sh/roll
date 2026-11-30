@@ -467,8 +467,11 @@ function NewFolder({ path, onCreate }: { path: string; onCreate: (path: string) 
 
 const parseTags = (s: string) => s.split(/[\s,]+/).filter(Boolean);
 
+/** Why a caller with no person of its own (the operator's token, a made token) isn't offered personal values. */
+const NO_PERSONAL = "A personal value belongs to a signed-in person, and this dashboard isn't signed in as one";
+
 function AddSecret({ path, keys, refs, onAdd, onCancel }: { path: string; keys: Set<string>; refs: RefSource; onAdd: (op: Op) => Promise<boolean>; onCancel: () => void }) {
-  const { required } = useSecrets();
+  const { required, personal: mayOwn } = useSecrets();
   const [key, setKey] = useState("");
   const [value, setValue] = useState("");
   const [comment, setComment] = useState("");
@@ -479,13 +482,13 @@ function AddSecret({ path, keys, refs, onAdd, onCancel }: { path: string; keys: 
   const tagList = parseTags(tags);
   const tagsOk = tagList.every((t) => TAG.test(t));
   const warn = useRefWarnings(value, key, refs);
-  const exists = keys.has(key) && !personal;
+  const exists = keys.has(key) && !(personal && mayOwn);
   const rule = required.find((r) => r.key === key && r.path === path);
   const unfit = misfit(rule, value);
   const submit = async () => {
     if (!keyOk || !tagsOk || unfit || busy) return;
     setBusy(true);
-    const ok = await onAdd({ op: "set", key, value, comment: comment || undefined, tags: tagList.length ? tagList : undefined, type: personal ? "personal" : undefined });
+    const ok = await onAdd({ op: "set", key, value, comment: comment || undefined, tags: tagList.length ? tagList : undefined, type: personal && mayOwn ? "personal" : undefined });
     setBusy(false);
     if (ok) setValue("");
   };
@@ -525,10 +528,11 @@ function AddSecret({ path, keys, refs, onAdd, onCancel }: { path: string; keys: 
       </div>
       <Warnings items={warn} className="mt-2" />
       <div className="mt-3 flex items-center gap-2">
-        <label className="flex items-center gap-1.5 text-[12px] text-muted" title="Only you see a personal value; it replaces the shared one when you read this environment">
-          <input type="checkbox" checked={personal} onChange={(e) => setPersonal(e.target.checked)} className="accent-[var(--accent)]" />
+        <label className={`flex items-center gap-1.5 text-[12px] text-muted ${mayOwn ? "" : "opacity-60"}`} title={mayOwn ? "Only you see a personal value; it replaces the shared one when you read this environment" : NO_PERSONAL}>
+          <input type="checkbox" checked={personal && mayOwn} disabled={!mayOwn} onChange={(e) => setPersonal(e.target.checked)} className="accent-[var(--accent)]" />
           <User className="size-3.5" /> Personal override
         </label>
+        {!mayOwn && <span className="text-[11px] text-subtle">Needs a signed-in person</span>}
         <span className="ml-auto text-[11px] text-subtle max-sm:hidden">⌘↵ to add · Esc to close</span>
         <button type="button" onClick={onCancel} className={ghost}>
           Cancel
@@ -586,7 +590,7 @@ function SecretRow({
   /** Says what was copied. */
   onCopied: (text: string) => void;
 }) {
-  const { api, project, resourceName, required } = useSecrets();
+  const { api, project, resourceName, required, personal: mayOwn } = useSecrets();
   const [editing, setEditing] = useState<null | EditMode>(null);
   const [confirming, setConfirming] = useState(false);
   const row = useRef<HTMLDivElement>(null);
@@ -712,7 +716,7 @@ function SecretRow({
                   <MoreHorizontal className="size-3.5" />
                 </MenuTrigger>
                 <MenuPopup align="end" className="w-56">
-                  {!personal && (
+                  {!personal && mayOwn && (
                     <MenuItem onClick={() => setEditing("personal")}>
                       <User className="size-3.5" /> Override for me
                     </MenuItem>

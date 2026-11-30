@@ -119,7 +119,7 @@ export function CodeOwner({ name }: { name: string }) {
                     <span className="grid size-6 place-items-center rounded-md border border-line text-muted">
                       {r.github ? <GitHubMark className="size-3.5" /> : <HorizonMark size={14} interactive={false} />}
                     </span>
-                    <span className="min-w-0 flex-1 truncate text-[13px]">{r.name}</span>
+                    <span title={r.name} className="min-w-0 flex-1 truncate text-[13px]">{r.name}</span>
                     <VisibilityBadge visibility={r.visibility} />
                     <ChevronRight className="size-3.5 text-subtle" />
                   </Link>
@@ -364,7 +364,7 @@ function AppRow({
         <Monogram name={app.name} size={22} org />
         <div className="min-w-0 flex-1">
           <p className="flex items-center gap-2 text-[13px]">
-            <span className="truncate">{app.name}</span>
+            <span title={app.name} className="truncate">{app.name}</span>
             {app.required && <span className="rounded-full border border-line px-1.5 py-px text-[10px] text-subtle">required</span>}
             {!app.active && <span className="rounded-full border border-line px-1.5 py-px text-[10px] text-subtle">paused</span>}
           </p>

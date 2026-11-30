@@ -1,6 +1,72 @@
 //! `roll preview …`: preview environments of workspace projects (docs/previews.md).
 
-use crate::{Api, ago, bytes, s};
+use crate::{Api, ago, bytes};
+
+/// A string from the API as the terminal gets it: [`printable`], since much of what `roll preview`
+/// prints is a preview's own words (its notes, a fork's page's drafts, its mail, its requests).
+fn s(v: &Value) -> String {
+    printable(&crate::s(v))
+}
+
+/// Text a preview's code or its visitors wrote, made safe to print: a control character (an escape
+/// sequence's start among them) or a bidirectional override becomes U+FFFD, so nothing in it can set
+/// the terminal's title, write its clipboard, move its cursor or reorder what's shown. Lines and
+/// tabs stay.
+fn printable(t: &str) -> String {
+    t.replace("\r\n", "\n")
+        .chars()
+        .map(|c| if (c.is_control() && c != '\n' && c != '\t') || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') { '\u{fffd}' } else { c })
+        .collect()
+}
+
+/// One line of a preview's log as the terminal gets it: its colours (SGR, `ESC [ … m`) kept, as
+/// logs have them, and every other escape (the title, the clipboard (OSC 52), links, cursor moves)
+/// and control character dropped or shown as U+FFFD.
+fn log_line(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut it = t.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\u{1b}' {
+            out.push(if (c.is_control() && c != '\t') || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') { '\u{fffd}' } else { c });
+            continue;
+        }
+        match it.peek() {
+            // CSI: parameters and intermediates, then one final byte; only `m` is kept.
+            Some('[') => {
+                it.next();
+                let mut seq = String::from("\u{1b}[");
+                let mut fin = None;
+                for d in it.by_ref() {
+                    seq.push(d);
+                    if ('\u{40}'..='\u{7e}').contains(&d) {
+                        fin = Some(d);
+                        break;
+                    }
+                    if !('\u{20}'..='\u{3f}').contains(&d) {
+                        break;
+                    }
+                }
+                if fin == Some('m') && seq[2..seq.len() - 1].bytes().all(|b| b.is_ascii_digit() || b == b';') {
+                    out.push_str(&seq);
+                }
+            }
+            // OSC (and DCS, SOS, PM, APC): to BEL or ST, all dropped.
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                it.next();
+                while let Some(d) = it.next() {
+                    if d == '\u{7}' || (d == '\u{1b}' && it.next_if_eq(&'\\').is_some()) {
+                        break;
+                    }
+                }
+            }
+            // Any other escape: it and the character after it.
+            _ => {
+                it.next();
+            }
+        }
+    }
+    out
+}
 use anyhow::bail;
 use clap::Subcommand;
 use serde_json::{Map, Value, json};
@@ -16,6 +82,10 @@ pub enum Preview {
         /// Only previews in this state (ready, sleeping, failed, …).
         #[arg(long)]
         state: Option<String>,
+        /// Only previews with open notes on their pages (`--notes unanswered`: with notes nobody
+        /// has answered).
+        #[arg(long, num_args = 0..=1, default_missing_value = "open", value_parser = ["open", "unanswered"])]
+        notes: Option<String>,
     },
     /// Show a preview: services and their URLs, data branches, cost.
     Show { preview: String },
@@ -219,9 +289,17 @@ pub enum Preview {
         read: Option<String>,
     },
     /// The notes left on its pages that nobody has resolved, or --resolve <note> one of them
-    /// (the page's button stops listing it).
+    /// (the page's button stops listing it). --project <project> instead of a preview: the open
+    /// notes across the project's previews, newest first, each with its preview.
     Notes {
-        preview: String,
+        #[arg(required_unless_present = "project")]
+        preview: Option<String>,
+        /// A workspace project (id or name): its previews' open notes.
+        #[arg(long, short, conflicts_with_all = ["preview", "resolve", "work"])]
+        project: Option<String>,
+        /// With --project: only the notes nobody has answered.
+        #[arg(long, requires = "project")]
+        unanswered: bool,
         #[arg(long, conflicts_with = "work")]
         resolve: Option<String>,
         /// Make the note a work item on the change's repo (once; prints its number).
@@ -289,6 +367,12 @@ pub enum Preview {
     /// Columns and fields in a project's branched data that look like personal data and aren't
     /// masked, each with a rule that can't fail the masking; `--apply` adds them all to the
     /// project's masks.
+    ///
+    /// A Postgres column's rule is null, redact, hash, email, fixed:<value>, or one that reads
+    /// like the data: name, first_name, last_name, phone, address, street, city, postcode, or
+    /// format (the value's own length, separators and kinds of character). The same value gets
+    /// the same output in every preview of the project. A rule can name a path inside a json or
+    /// jsonb column too (`public.users.profile.email`; `contacts.phone` masks every contact's).
     Masks {
         project: String,
         #[arg(long)]
@@ -797,8 +881,14 @@ fn print_row(p: &Value) {
         (None, None, Some(b)) => b.to_string(),
         _ => "-".into(),
     };
+    // Its open notes, when a list counted any (`3 notes, 1 unanswered`).
+    let notes = match (p["notes"]["open"].as_u64().unwrap_or(0), p["notes"]["unanswered"].as_u64().unwrap_or(0)) {
+        (0, _) => String::new(),
+        (open, 0) => format!("  {open} {}", if open == 1 { "note" } else { "notes" }),
+        (open, waits) => format!("  {open} {}, {waits} unanswered", if open == 1 { "note" } else { "notes" }),
+    };
     println!(
-        "{:<17} {:<18} {:<10} {:<20} {:>9}/mo asleep  {}",
+        "{:<17} {:<18} {:<10} {:<20} {:>9}/mo asleep  {}{notes}",
         s(&p["id"]),
         s(&p["state"]),
         what,
@@ -1033,13 +1123,16 @@ fn patch(sets: &[String]) -> anyhow::Result<Value> {
 
 pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
     let out = match cmd {
-        Preview::List { project, state } => {
+        Preview::List { project, state, notes } => {
             let mut q = Vec::new();
             if let Some(p) = project {
                 q.push(format!("project={}", project_id(api, &p).await?));
             }
             if let Some(st) = state {
                 q.push(format!("state={st}"));
+            }
+            if let Some(n) = notes {
+                q.push(format!("notes={n}"));
             }
             let path = if q.is_empty() { "/v1/previews".to_string() } else { format!("/v1/previews?{}", q.join("&")) };
             let v = api.get(&path).await?;
@@ -1262,8 +1355,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
             if let Some(mail) = read {
                 let text = api.open_stream(&format!("/v1/previews/{preview}/mail/{mail}")).await?.text().await?;
                 // The preview's code wrote it: no escape sequence of its reaches the terminal.
-                let text: String = text.replace("\r\n", "\n").chars().map(|c| if c.is_control() && c != '\n' && c != '\t' { '\u{fffd}' } else { c }).collect();
-                print!("{text}");
+                print!("{}", printable(&text));
                 return Ok(());
             }
             let v = api.get(&format!("/v1/previews/{preview}/mail")).await?;
@@ -1279,7 +1371,39 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
             }
             v
         }
-        Preview::Notes { preview, resolve, work } => {
+        Preview::Notes { project: Some(project), unanswered, .. } => {
+            // Every page of the project's notes (100 a page), newest first.
+            let project = project_id(api, &project).await?;
+            let state = if unanswered { "unanswered" } else { "open" };
+            let (mut all, mut after) = (Vec::new(), None::<String>);
+            loop {
+                let page = api.get(&format!("/v1/previews/projects/{project}/notes?state={state}&limit=100{}", after.map(|a| format!("&after={a}")).unwrap_or_default())).await?;
+                all.extend(page["notes"].as_array().cloned().unwrap_or_default());
+                after = page["next"].as_str().map(str::to_string);
+                if after.is_none() {
+                    break;
+                }
+            }
+            if !as_json {
+                if all.is_empty() {
+                    println!("no {state} notes");
+                }
+                for n in &all {
+                    let what = match (n["github_pr"].as_i64(), n["number"].as_i64()) {
+                        (Some(pr), _) => format!("PR #{pr}"),
+                        (None, Some(number)) => format!("#{number}"),
+                        _ => "-".into(),
+                    };
+                    let waits = if n["unanswered"] == true { "  unanswered" } else { "" };
+                    let outside = if n["outside"] == true { "  (outside the team)" } else { "" };
+                    println!("{}  {}  {}  {}  {}  by {}{waits}{outside}: {}", s(&n["preview"]), what, s(&n["id"]), until_utc(n["at"].as_i64().unwrap_or(0)), s(&n["path"]), s(&n["by"]), s(&n["note"]).lines().next().unwrap_or(""));
+                }
+                return Ok(());
+            }
+            json!({ "notes": all })
+        }
+        Preview::Notes { preview, resolve, work, .. } => {
+            let preview = preview.unwrap_or_default();
             let v = match (&resolve, &work) {
                 (Some(note), _) => api.post(&format!("/v1/previews/{preview}/notes/{note}/resolve"), json!({})).await?,
                 (None, Some(note)) => api.post(&format!("/v1/previews/{preview}/notes/{note}/work"), json!({})).await?,
@@ -1425,9 +1549,9 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
                                 } else if !(std::mem::take(&mut fresh) && last.as_deref() == Some(data.as_str())) {
                                     // The service's stderr to ours, its stdout to ours.
                                     if event == "stderr" {
-                                        eprintln!("{data}");
+                                        eprintln!("{}", log_line(&data));
                                     } else {
-                                        println!("{data}");
+                                        println!("{}", log_line(&data));
                                     }
                                     last = Some(data);
                                 }
@@ -1443,7 +1567,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
             let v = api.get(&path).await?;
             if !as_json {
                 for l in v["lines"].as_array().into_iter().flatten() {
-                    println!("{}", l.as_str().unwrap_or(""));
+                    println!("{}", log_line(l.as_str().unwrap_or("")));
                 }
                 return Ok(());
             }
@@ -1511,7 +1635,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
                         println!("{secret}");
                         eprintln!("send it as `{}: <secret>`; it's shown only now (the old one stopped working)", v["header"].as_str().unwrap_or("x-roll-preview-bypass"));
                     }
-                    (None, true) => println!("a bypass secret is set (made {}); --rotate makes a new one", s(&v["created_at"])),
+                    (None, true) => println!("a bypass secret is set (made {}{}); --rotate makes a new one", s(&v["created_at"]), v["made_by"].as_str().map(|by| format!(" by {by}")).unwrap_or_default()),
                     (None, false) => println!("no bypass secret; --rotate makes one"),
                 }
                 return Ok(());
@@ -1774,7 +1898,8 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
                 for h in v["hooks"].as_array().into_iter().flatten() {
                     let branches: Vec<&str> = h["branches"].as_array().into_iter().flatten().filter_map(|b| b.as_str()).collect();
                     let ran = h["fired_at"].as_i64().map_or("not run yet".to_string(), |t| format!("ran {} ago", ago(t / 1000)));
-                    println!("{}  {:<20} {}  {ran}", s(&h["id"]), s(&h["name"]), branches.join(","));
+                    let by = h["made_by"].as_str().map(|by| format!("  by {by}")).unwrap_or_default();
+                    println!("{}  {:<20} {}  {ran}{by}", s(&h["id"]), s(&h["name"]), branches.join(","));
                 }
                 return Ok(());
             }
@@ -1853,8 +1978,18 @@ async fn swap_to(url: String, headers: Vec<(String, String)>, port: u16) -> anyh
 
 #[cfg(test)]
 mod tests {
-    use super::{patch, try_steps};
+    use super::{log_line, patch, printable, try_steps};
     use serde_json::json;
+
+    #[test]
+    fn a_previews_words_reach_the_terminal_without_their_escapes() {
+        // A note (a fork's page wrote its draft): nothing that drives the terminal, no reordering.
+        let note = "looks off\u{1b}]0;owned\u{7}\u{1b}[2J here \u{202e}evil\nsecond line\ttab";
+        assert_eq!(printable(note), "looks off\u{fffd}]0;owned\u{fffd}\u{fffd}[2J here \u{fffd}evil\nsecond line\ttab");
+        // A log line keeps its colours and loses the clipboard (OSC 52), the title, links and cursor moves.
+        let log = "\u{1b}[1;31mERROR\u{1b}[0m boot \u{1b}]52;c;cm0gLXJm\u{7}\u{1b}]8;;https://evil.example\u{1b}\\link\u{1b}]8;;\u{1b}\\ \u{1b}[3A\u{1b}[?25l done\r";
+        assert_eq!(log_line(log), "\u{1b}[1;31mERROR\u{1b}[0m boot link  done\u{fffd}");
+    }
 
     #[test]
     fn try_words_are_steps_in_order() {

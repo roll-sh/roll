@@ -16,6 +16,7 @@ import { SettingRow, type Setting } from "./settings-ui";
 import { cn, Popover, PopoverPopup, PopoverTrigger } from "./ui";
 import { useAgents } from "./use-agents";
 import { useEscapeLayer } from "./escape-layers";
+import { Connecting } from "@/components/ui";
 
 const trigger = "flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-subtle hover:bg-fg/[0.06] hover:text-fg disabled:opacity-50";
 
@@ -102,7 +103,7 @@ export function RegistrySheet({ machine }: { machine: Machine }) {
         </p>
       )}
       <div className="max-h-[min(420px,60vh)] overflow-y-auto overscroll-contain px-1.5 py-1">
-        {listing.state === "loading" && <p className="shimmer px-2 py-6 text-center text-[12.5px] text-subtle">Looking at the registry…</p>}
+        {listing.state === "loading" && <div className="px-2 py-4"><Connecting shape="lines" rows={4} label="Looking at the registry…" /></div>}
         {listing.state === "failed" && (
           <p role="alert" className="px-2 py-4 text-[12.5px] text-danger">
             {listing.error}

@@ -18,8 +18,9 @@ import {
 import { operatorHeaders } from "@/lib/code-token";
 import { streamSse } from "@/lib/sse";
 import { AppShell } from "./app-shell";
-import { Connecting } from "./ui";
+import { Connecting, pressable } from "./ui";
 import { useMarkState } from "./mark-state";
+import { confirmAction } from "@/components/confirm-dialog";
 
 const POLL_MS = 2500;
 const TAIL_ROWS = 40;
@@ -251,8 +252,8 @@ export function Streams() {
             </span>
             <button
               className="inline-flex items-center gap-1.5 hover:text-danger"
-              onClick={() => {
-                if (confirm(`Delete ${stream.name} with all of its topics and data? This can't be undone.`)) {
+              onClick={async () => {
+                if ((await confirmAction(`Delete ${stream.name} with all of its topics and data? This can't be undone.`))) {
                   run("delete-stream", async () => {
                     await streams.remove(stream.id);
                     setStreamId(null);
@@ -433,7 +434,7 @@ function Topics({
             return (
               <li
                 key={t.id}
-                onClick={() => onSelect(t.name)}
+                {...pressable(() => onSelect(t.name))}
                 className={`rise flex cursor-pointer items-center gap-3 border-b border-line px-5 py-3 transition last:border-0 ${
                   active ? "bg-panel-2" : "hover:bg-panel-2/60"
                 }`}
@@ -526,8 +527,8 @@ function ConnectPanel({ detail, busy, run, onSecret }: { detail: StreamDetail; b
               <span className="text-subtle">{k.label}</span>
               <button
                 disabled={busy !== null}
-                onClick={() => {
-                  if (confirm(`Revoke ${k.username}? Clients using it are disconnected on their next login.`)) {
+                onClick={async () => {
+                  if ((await confirmAction(`Revoke ${k.username}? Clients using it are disconnected on their next login.`))) {
                     run("delete-key", () => streams.deleteKey(detail.id, k.username));
                   }
                 }}
@@ -685,8 +686,8 @@ function TopicView({ streamId, name, busy, run }: { streamId: string; name: stri
           </span>
           <button
             disabled={busy !== null}
-            onClick={() => {
-              if (confirm(`Delete topic ${name} and its data?`)) run("delete-topic", () => streams.deleteTopic(streamId, name));
+            onClick={async () => {
+              if ((await confirmAction(`Delete topic ${name} and its data?`))) run("delete-topic", () => streams.deleteTopic(streamId, name));
             }}
             className="inline-flex items-center gap-1.5 text-[12px] text-subtle hover:text-danger"
           >

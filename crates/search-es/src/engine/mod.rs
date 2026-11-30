@@ -309,6 +309,11 @@ pub struct ShardEngine {
     pub request_cache: request_cache::ShardCache,
     /// Where applied operations are logged (search-server's WAL; `None` in memory).
     pub log: Option<Arc<dyn ShardLog>>,
+    /// This shard instance (a random id; a reload or takeover opens a new one) and the highest
+    /// sequence number it opened with, from durable state (before anything is replayed or
+    /// written). An alerting monitor's position from an earlier instance is trusted only up to it.
+    pub instance: u64,
+    pub opened_seq: i64,
 }
 
 /// Off-heap sizes of one vector field (`DenseVectorStats` per field), by Lucene file
@@ -1032,7 +1037,6 @@ impl Engine {
                         let shard = self.storage.open(&idx.uuid, i, table.schema.clone())?;
                         shards.push(Arc::new(ShardEngine {
                             id: i,
-                            shard,
                             counters: ShardCounters::default(),
                             slow: Default::default(),
                             slowlog: self.slowlog.clone(),
@@ -1040,6 +1044,9 @@ impl Engine {
                             last_search: AtomicI64::new(epoch_ms()),
                             request_cache: request_cache::ShardCache::new(cluster.request_cache.clone()),
                             log: self.storage.log(&idx.uuid, i),
+                            instance: rand::random(),
+                            opened_seq: shard.max_seq_no(),
+                            shard,
                         }));
                     }
                     apply_shard_settings(idx, &shards);

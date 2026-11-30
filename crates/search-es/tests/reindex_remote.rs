@@ -173,8 +173,9 @@ async fn a_remote_is_read_only_where_the_node_allows() {
         let port = remote.rsplit(':').next().unwrap().to_string();
         let c = cluster(&[("reindex.remote.whitelist", "*:*")]).await;
         let (s, v, text) = call(&c, "POST", "/_reindex", &reindex(&format!("http://localhost.:{port}"), "")).await;
-        assert_eq!((s, at(&v, "error.type").as_str()), (500, Some("connect_exception")), "{text}");
-        assert!(text.contains("resolves to a private address"), "{text}");
+        // `localhost.` is `localhost`: refused as a private address before anything resolves.
+        assert_eq!((s, at(&v, "error.type").as_str()), (400, Some("illegal_argument_exception")), "{text}");
+        assert!(text.contains("is a private address"), "{text}");
         assert!(seen.lock().unwrap().is_empty(), "a request reached the private address");
     }
 

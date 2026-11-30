@@ -2,7 +2,7 @@ import { HorizonMark } from "@roll/brand";
 import { Check, CircleHelp, ExternalLink, Pin, PinOff, Rocket, RotateCcw, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { appsApi, FUNCTION_ROUTES, runFunctions, deploymentUrl, followChanges, followLog, formatMs, isPending, readProvenance, shortSha, stepDurations, TRIGGER_LABEL, type BuildStep, type Deployment, type DeployStatus, type DeployCommits, type Environment, type Explanation, type LogLine, type Provenance as BuildProvenance, type ProvenanceEnvelope, type ScanSummary, type Vulnerability } from "@/lib/apps-api";
-import { btn, Connecting, CopyButton, panel, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, panel, pressable, useCopy } from "../ui";
 import { PlanDetails } from "./new-service";
 import { usePageVisible } from "./live";
 import { clock, DeployBadge, LogView, since, SureButton, type Runner } from "./shared";
@@ -173,7 +173,7 @@ export function Deployments({
               <li key={d.id}>
                 {/* The whole row opens it for a pointer; its message is the button keyboards and screen
                     readers use (a row holding buttons can't itself be one). */}
-                <div onClick={() => setOpen(d.id)} className={`group flex cursor-pointer items-start gap-3 px-4 py-3 transition-colors focus-within:bg-fg/[0.04] ${selected ? "bg-fg/[0.05]" : "hover:bg-fg/[0.03]"}`}>
+                <div {...pressable(() => setOpen(d.id))} className={`group flex cursor-pointer items-start gap-3 px-4 py-3 transition-colors focus-within:bg-fg/[0.04] ${selected ? "bg-fg/[0.05]" : "hover:bg-fg/[0.03]"}`}>
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                       <DeployBadge status={d.status} />
@@ -200,7 +200,7 @@ export function Deployments({
                           {worst(d.vulnerabilities)}
                         </span>
                       )}
-                      <span className="truncate">{d.id}</span>
+                      <span title={d.id} className="truncate">{d.id}</span>
                     </p>
                     {d.error && <p className="mt-1 line-clamp-2 text-[12px] text-danger">{d.error}</p>}
                     {d.fix && <p className="mt-1 text-[12px] text-muted">How to fix it: {d.fix}</p>}
@@ -332,7 +332,7 @@ function Source({ which, service, env, d }: { which: "source" | "output"; servic
       <summary className="cursor-pointer px-3 py-2 text-fg">{which === "source" ? "Source" : "Output"}</summary>
       <div className="border-t border-line px-3 py-2">
         {error && <p className="text-danger">{error}</p>}
-        {!files && !error && <p className="shimmer text-muted">Reading…</p>}
+        {!files && !error && <div className="text-muted"><Connecting shape="lines" rows={2} label="Reading…" /></div>}
         {files && (
           <div className="grid gap-2 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
             <ul className="max-h-64 overflow-auto font-mono">
@@ -436,7 +436,7 @@ function Vulnerabilities({ service, env, d }: { service: string; env: string; d:
         )}
       </summary>
       {items === null ? (
-        <p className="mt-1.5 shimmer text-subtle">Reading…</p>
+        <div className="mt-1.5  text-subtle"><Connecting shape="lines" rows={2} label="Reading…" /></div>
       ) : (
         <ul className="mt-1.5 max-h-72 space-y-1 overflow-y-auto">
           {items.map((v) => (

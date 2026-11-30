@@ -59,7 +59,7 @@ async fn create_token(axum::extract::State(tokens): axum::extract::State<Tokens>
     let mut t = tokens.lock().unwrap();
     let (secret, id) = (format!("rlt_cli{}", t.len()), format!("tok_{}", t.len()));
     let name = b["name"].as_str().unwrap().to_string();
-    t.insert(secret.clone(), roll_auth::Grant { ask_otherwise: false, user: None, id: id.clone().into(), name: name.clone().into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(rules)) });
+    t.insert(secret.clone(), roll_auth::Grant { ask_otherwise: false, consented: false, user: None, id: id.clone().into(), name: name.clone().into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(rules)) });
     axum::Json(serde_json::json!({ "grant": { "id": id, "name": name, "rules": b["rules"], "expires_at": b["expires_at"] }, "token": secret }))
 }
 
@@ -133,7 +133,7 @@ impl roll_secrets::Workloads for Logins {
     fn mint(&self, name: &str, rule: roll_auth::scope::Rule, _: Option<Vec<String>>, minutes: u32, _: Option<&str>) -> roll_secrets::Result<roll_secrets::Minted> {
         let mut t = self.tokens.lock().unwrap();
         let (secret, id) = (format!("rlt_login{}", t.len()), format!("tok_login{}", t.len()));
-        t.insert(secret.clone(), roll_auth::Grant { ask_otherwise: false, user: None, id: id.clone().into(), name: name.to_string().into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) });
+        t.insert(secret.clone(), roll_auth::Grant { ask_otherwise: false, consented: false, user: None, id: id.clone().into(), name: name.to_string().into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) });
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
         Ok(roll_secrets::Minted { id, secret, expires_at: now + i64::from(minutes) * 60_000 })
     }
@@ -379,9 +379,9 @@ async fn roll_run_injects_an_environments_secrets_and_refuses_unresolved_referen
 
     // A template's keys checked against the environment, by name only.
     let tpl = dir.path().join(".env.example");
-    std::fs::write(&tpl, "# what the app reads\nHOST=\nexport PORT=5432\nNEW_FLAG\n").unwrap();
+    std::fs::write(&tpl, "# what the app reads\nHOST='an example\nINNER=of two lines'\nexport PORT=5432\nNEW_FLAG\n").unwrap();
     let checked = roll(&api, &[], &[&at[..], &["check", tpl.to_str().unwrap()]].concat(), None).await;
-    assert!(checked.code != Some(0) && checked.stdout.contains("missing  NEW_FLAG") && !checked.stdout.contains("missing  HOST"), "{}{}", checked.stdout, checked.stderr);
+    assert!(checked.code != Some(0) && checked.stdout.contains("missing  NEW_FLAG") && !checked.stdout.contains("missing  HOST") && !checked.stdout.contains("INNER"), "{}{}", checked.stdout, checked.stderr);
 
     // A pre-commit scan finds a stored value in a file, and says where (never the value).
     let repo = tempfile::tempdir().unwrap();

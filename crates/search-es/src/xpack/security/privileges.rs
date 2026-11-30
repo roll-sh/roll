@@ -298,7 +298,7 @@ pub fn action_of(api: &str) -> (Scope, String) {
         "roll.search_application.promote_experiment" => Some((Cluster, "cluster:admin/xpack/application/search_application/put")),
         // OTLP's intake (`crate::otlp`) writes through one `_bulk` as its client: each target
         // data stream is authorized there, as any write's.
-        "roll.otlp.logs" | "roll.otlp.traces" => Some((Any, "indices:data/write/bulk")),
+        "roll.otlp.logs" | "roll.otlp.traces" | "roll.otlp.metrics" => Some((Any, "indices:data/write/bulk")),
         "sql.query" | "sql.translate" => Some((Any, "indices:data/read/sql")),
         "index" | "create" => Some((Index, "indices:data/write/index")),
         "update" => Some((Index, "indices:data/write/update")),
@@ -369,6 +369,40 @@ pub fn action_of(api: &str) -> (Scope, String) {
         "sm.explain_policy" => Some((Cluster, "cluster:admin/opensearch/snapshot_management/policy/explain")),
         "sm.start_policy" => Some((Cluster, "cluster:admin/opensearch/snapshot_management/policy/start")),
         "sm.stop_policy" => Some((Cluster, "cluster:admin/opensearch/snapshot_management/policy/stop")),
+        // The Alerting and Notifications plugins' transport actions (`AlertingActions`,
+        // `NotificationsActions`), as roles name them.
+        "alerting.create_monitor" | "alerting.update_monitor" => Some((Cluster, "cluster:admin/opendistro/alerting/monitor/write")),
+        "alerting.get_monitor" => Some((Cluster, "cluster:admin/opendistro/alerting/monitor/get")),
+        "alerting.search_monitors" => Some((Cluster, "cluster:admin/opendistro/alerting/monitor/search")),
+        "alerting.delete_monitor" => Some((Cluster, "cluster:admin/opendistro/alerting/monitor/delete")),
+        "alerting.execute_monitor" => Some((Cluster, "cluster:admin/opendistro/alerting/monitor/execute")),
+        "alerting.get_alerts" => Some((Cluster, "cluster:admin/opendistro/alerting/alerts/get")),
+        "alerting.acknowledge_alerts" => Some((Cluster, "cluster:admin/opendistro/alerting/alerts/ack")),
+        "notifications.create_config" => Some((Cluster, "cluster:admin/opensearch/notifications/configs/create")),
+        "notifications.update_config" => Some((Cluster, "cluster:admin/opensearch/notifications/configs/update")),
+        "notifications.get_config" | "notifications.get_configs" => Some((Cluster, "cluster:admin/opensearch/notifications/configs/get")),
+        "notifications.delete_config" | "notifications.delete_configs" => Some((Cluster, "cluster:admin/opensearch/notifications/configs/delete")),
+        "notifications.list_features" => Some((Cluster, "cluster:admin/opensearch/notifications/features")),
+        "notifications.list_channels" => Some((Cluster, "cluster:admin/opensearch/notifications/channels/get")),
+        "notifications.send_test" => Some((Cluster, "cluster:admin/opensearch/notifications/feature/send")),
+        "search_relevance.put_query_sets" => Some((Cluster, "cluster:admin/opensearch/search_relevance/queryset/put")),
+        "search_relevance.stats" => Some((Cluster, "cluster:admin/search_relevance_stats_action")),
+        "search_relevance.post_query_sets" => Some((Cluster, "cluster:admin/opensearch/search_relevance/queryset/create")),
+        "search_relevance.get_query_sets" => Some((Cluster, "cluster:admin/opensearch/search_relevance/queryset/get")),
+        "search_relevance.delete_query_sets" => Some((Cluster, "cluster:admin/opensearch/search_relevance/queryset/delete")),
+        "search_relevance.search_query_sets" => Some((Cluster, "cluster:admin/opensearch/search_relevance/queryset/search")),
+        "search_relevance.put_search_configurations" => Some((Cluster, "cluster:admin/opensearch/search_relevance/search_configuration/create")),
+        "search_relevance.get_search_configurations" => Some((Cluster, "cluster:admin/opensearch/search_relevance/search_configuration/get")),
+        "search_relevance.delete_search_configurations" => Some((Cluster, "cluster:admin/opensearch/search_relevance/search_configuration/delete")),
+        "search_relevance.search_search_configurations" => Some((Cluster, "cluster:admin/opensearch/search_relevance/search_configuration/search")),
+        "search_relevance.put_judgments" => Some((Cluster, "cluster:admin/opensearch/search_relevance/judgment/create")),
+        "search_relevance.get_judgments" => Some((Cluster, "cluster:admin/opensearch/search_relevance/judgment/get")),
+        "search_relevance.delete_judgments" => Some((Cluster, "cluster:admin/opensearch/search_relevance/judgment/delete")),
+        "search_relevance.search_judgments" => Some((Cluster, "cluster:admin/opensearch/search_relevance/judgment/search")),
+        "search_relevance.put_experiments" => Some((Cluster, "cluster:admin/opensearch/search_relevance/experiment/create")),
+        "search_relevance.get_experiments" => Some((Cluster, "cluster:admin/opensearch/search_relevance/experiment/get")),
+        "search_relevance.delete_experiments" => Some((Cluster, "cluster:admin/opensearch/search_relevance/experiment/delete")),
+        "search_relevance.search_experiments" => Some((Cluster, "cluster:admin/opensearch/search_relevance/experiment/search")),
         "search_pipeline.put" => Some((Cluster, "cluster:admin/search/pipeline/put")),
         "search_pipeline.get" => Some((Cluster, "cluster:admin/search/pipeline/get")),
         "search_pipeline.delete" => Some((Cluster, "cluster:admin/search/pipeline/delete")),
@@ -633,6 +667,11 @@ pub fn is_restricted(index: &str) -> bool {
         || index.starts_with(".fleet-")
         || index.starts_with(".connector-secrets")
         || index.starts_with(".synonyms")
+        // OpenSearch's Alerting and Notifications indices (system indices there): only their
+        // plugins' APIs write them, so no grant on `*` reaches a monitor, its alerts or a channel.
+        || index.starts_with(".opendistro-alerting-")
+        || index.starts_with(".opensearch-alerting-")
+        || index.starts_with(".opensearch-notifications-")
 }
 
 #[cfg(test)]

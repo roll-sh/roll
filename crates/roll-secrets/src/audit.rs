@@ -40,6 +40,7 @@ pub(crate) fn row(r: &code_sql::Row<'_>) -> code_sql::Result<AuditEntry> {
 pub(crate) const SCHEMA: &str = "
 CREATE UNIQUE INDEX IF NOT EXISTS audit_seq ON audit (project_id, seq);
 CREATE INDEX IF NOT EXISTS audit_digests ON audit (project_id, at) WHERE action = 'audit.digest';
+CREATE INDEX IF NOT EXISTS audit_backups ON audit (project_id) WHERE action = 'project.backup';
 CREATE TABLE IF NOT EXISTS audit_heads (
     project_id TEXT PRIMARY KEY,
     seq INTEGER NOT NULL,
@@ -87,15 +88,53 @@ pub struct AuditFilter {
     pub digests: Option<bool>,
 }
 
+/// A row to append: the entry, its event for the feed (events.rs), `taken_by` and `personal_of`.
+///
+/// `taken_by` is who took a backup or ran a verify (`Caller::did`), on those rows alone and only
+/// where the actor doesn't say: an admin's session is the actor `operator`, as every admin's and
+/// the deployment's token are, and a backup can't be called back, so who holds it has to be a
+/// person offboarding, health and reach can name (`Secrets::backups_taken`). It's a column beside
+/// the row, not part of it: the chain's canonical form, the entry and every export are as they
+/// were, and nothing but `backups_taken` reads it.
+///
+/// `personal_of` is whose personal value the row's write was (`usr_…`; [`Row::personal_of`]),
+/// beside the row in the same way: the reads leave the row out for everyone else.
+type New = (AuditEntry, Option<Event>, Option<String>, Option<String>);
+
+/// One of a change's audit rows ([`record_rows`]).
+pub(crate) struct Row {
+    pub keys: Vec<String>,
+    pub summary: String,
+    pub event: Option<Event>,
+    /// The person whose personal values these keys are, when they are: the row is theirs alone,
+    /// as the values and the change are. A personal value's key is named to nobody else, and the
+    /// chain covers every field of a row, so the row is left out whole ([`Secrets::audit`]) and
+    /// never answered in part. Only the deployment's own token reads every row
+    /// ([`Caller::bare_operator`]): its export is the one that verifies without a gap.
+    pub personal_of: Option<String>,
+}
+
+/// A change's rows, in order, in the caller's transaction: one head update for all of them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_rows(c: &Conn<'_>, mac: &Keyring, project: &str, caller: &Caller, action: &str, env: Option<&str>, path: Option<&str>, rows: Vec<Row>, now: i64) -> Result<()> {
+    let entries: Vec<New> = rows.into_iter().map(|r| (entry(caller, action, env, path, &r.keys, &r.summary, now), r.event, None, r.personal_of)).collect();
+    append(c, mac, project, &entries, None).map(|_| ())
+}
+
+/// [`New`]'s `taken_by` for `caller`: their person, where the actor isn't already them.
+fn taken_by(caller: &Caller) -> Option<String> {
+    Some(caller.did()).filter(|who| *who != caller.principal).map(str::to_string)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record(c: &Conn<'_>, mac: &Keyring, project: &str, caller: &Caller, action: &str, env: Option<&str>, path: Option<&str>, keys: &[String], summary: &str, now: i64) -> Result<()> {
-    append(c, mac, project, &[(entry(caller, action, env, path, keys, summary, now), None)], None).map(|_| ())
+    append(c, mac, project, &[(entry(caller, action, env, path, keys, summary, now), None, None, None)], None).map(|_| ())
 }
 
 /// [`record`] a row the events feed carries as `event` (events.rs): the feed's `seq` is the row's.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_event(c: &Conn<'_>, mac: &Keyring, project: &str, caller: &Caller, action: &str, env: Option<&str>, path: Option<&str>, keys: &[String], summary: &str, now: i64, event: Event) -> Result<()> {
-    append(c, mac, project, &[(entry(caller, action, env, path, keys, summary, now), Some(event))], None).map(|_| ())
+    append(c, mac, project, &[(entry(caller, action, env, path, keys, summary, now), Some(event), None, None)], None).map(|_| ())
 }
 
 fn entry(caller: &Caller, action: &str, env: Option<&str>, path: Option<&str>, keys: &[String], summary: &str, now: i64) -> AuditEntry {
@@ -124,14 +163,14 @@ fn entry(caller: &Caller, action: &str, env: Option<&str>, path: Option<&str>, k
 /// sign it. `start` moves where the log starts (retention's cut). Returns the last row's `seq`.
 /// A row's event (events.rs) goes in the same INSERT: its feed position is the row's `seq`, taken
 /// here from the head, so the feed's order is the chain's commit order.
-fn append(c: &Conn<'_>, mac: &Keyring, project: &str, entries: &[(AuditEntry, Option<Event>)], start: Option<i64>) -> Result<i64> {
+fn append(c: &Conn<'_>, mac: &Keyring, project: &str, entries: &[New], start: Option<i64>) -> Result<i64> {
     type Head = (i64, String, i64, Option<String>);
     // A deleted project's log ends at its closing digest (deleted.rs): nothing goes after it, and
     // no fresh head starts. 410: a caller that only takes notes lets it pass.
     if c.query_row("SELECT closed_at FROM projects WHERE project_id = ?", [project], |r| r.get::<_, Option<i64>>(0)).optional()?.flatten().is_some() {
         return Err(Error::Gone(format!("{project}'s audit log is closed: the project was deleted")));
     }
-    let (n, at) = (entries.len() as i64, entries.last().map_or(0, |(e, _)| e.at));
+    let (n, at) = (entries.len() as i64, entries.last().map_or(0, |(e, ..)| e.at));
     c.claim(&format!("audit:{project}"))?;
     let take = |c: &Conn<'_>| -> Result<Option<Head>> {
         Ok(c.query("UPDATE audit_heads SET seq = seq + ?, at = ? WHERE project_id = ? RETURNING seq, hash, start_seq, mac", params![n, at, project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.pop())
@@ -153,15 +192,15 @@ fn append(c: &Conn<'_>, mac: &Keyring, project: &str, entries: &[(AuditEntry, Op
     let start = start.unwrap_or(was_start);
     // Each row hashed onto the one before it.
     let mut hash = prev;
-    type Linked = (AuditEntry, String, String, Option<String>, Option<&'static str>, Option<String>);
-    let linked: Vec<Linked> = entries
+    type Linked<'a> = (AuditEntry, String, String, Option<String>, Option<&'static str>, Option<String>, &'a Option<String>, &'a Option<String>);
+    let linked: Vec<Linked<'_>> = entries
         .iter()
         .zip(first..)
-        .map(|((e, event), seq)| {
+        .map(|((e, event, taken_by, personal_of), seq)| {
             let e = AuditEntry { seq: Some(seq), ..e.clone() };
             hash = chain::link(&hash, project, &e);
             let (keys, approval) = (json(&e.keys), e.approval.as_ref().map(json));
-            (e, hash.clone(), keys, approval, event.as_ref().map(|v| v.kind.as_str()), event.as_ref().map(|v| v.data.to_string()))
+            (e, hash.clone(), keys, approval, event.as_ref().map(|v| v.kind.as_str()), event.as_ref().map(|v| v.data.to_string()), taken_by, personal_of)
         })
         .collect();
     // The rows and the head's new hash in one round trip on Postgres.
@@ -172,13 +211,13 @@ fn append(c: &Conn<'_>, mac: &Keyring, project: &str, entries: &[(AuditEntry, Op
     let tag = intact.then(|| mac.audit_mac(&head_msg(project, last, &hash, start)));
     let rows = linked
         .iter()
-        .map(|(e, hash, keys, approval, kind, data)| {
+        .map(|(e, hash, keys, approval, kind, data, taken_by, personal_of)| {
             let kind = kind.map_or(Null, Text);
-            vec![Text(project), Int(e.seq.unwrap_or(0)), Text(hash), Int(e.at), Text(&e.actor), Text(&e.action), opt(&e.environment), opt(&e.path), Text(keys), Text(&e.summary), opt(&e.ip), opt(approval), opt(&e.digest), kind, opt(data)]
+            vec![Text(project), Int(e.seq.unwrap_or(0)), Text(hash), Int(e.at), Text(&e.actor), Text(&e.action), opt(&e.environment), opt(&e.path), Text(keys), Text(&e.summary), opt(&e.ip), opt(approval), opt(&e.digest), kind, opt(data), opt(taken_by), opt(personal_of)]
         })
         .collect();
     c.execute_pipeline(&[
-        ("INSERT INTO audit (project_id, seq, hash, at, actor, action, env, path, keys, summary, ip, approval, digest, event, event_data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows),
+        ("INSERT INTO audit (project_id, seq, hash, at, actor, action, env, path, keys, summary, ip, approval, digest, event, event_data, taken_by, personal_of) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows),
         ("UPDATE audit_heads SET hash = ?, start_seq = ?, mac = ? WHERE project_id = ?", vec![vec![Text(&hash), Int(start), opt(&tag), Text(project)]]),
     ])?;
     Ok(last)
@@ -199,6 +238,7 @@ pub(crate) struct Recorder(std::sync::Mutex<std::collections::HashMap<String, Ve
 struct Waiting {
     entry: AuditEntry,
     event: Option<Event>,
+    taken_by: Option<String>,
     turn: Arc<Turn>,
 }
 
@@ -242,18 +282,29 @@ impl Secrets {
     /// [`Secrets::audit_now`] with the row's event for the feed (events.rs).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn audit_now_event(&self, project: &str, caller: &Caller, action: &str, env: Option<&str>, path: Option<&str>, keys: &[String], summary: &str, event: Option<Event>) {
+        self.audit_row(project, caller, action, env, path, keys, summary, event, None)
+    }
+
+    /// [`Secrets::audit_now`] for a backup or a verify (`action`): the row also says who took it
+    /// ([`New`]'s `taken_by`), read back by [`Secrets::backups_taken`](crate::Secrets::backups_taken).
+    pub(crate) fn audit_taken(&self, project: &str, caller: &Caller, action: &str, keys: &[String], summary: &str) {
+        self.audit_row(project, caller, action, None, None, keys, summary, None, taken_by(caller))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn audit_row(&self, project: &str, caller: &Caller, action: &str, env: Option<&str>, path: Option<&str>, keys: &[String], summary: &str, event: Option<Event>, taken_by: Option<String>) {
         let res = self.db.now_ms().map_err(crate::Error::from).and_then(|now| self.keys().map(|mac| (now, mac)));
-        let res = res.map_err(|e| e.to_string()).and_then(|(now, mac)| self.record_batched(project, mac, entry(caller, action, env, path, keys, summary, now), event));
+        let res = res.map_err(|e| e.to_string()).and_then(|(now, mac)| self.record_batched(project, mac, (entry(caller, action, env, path, keys, summary, now), event, taken_by, None)));
         if let Err(e) = res {
             tracing::error!(project, action, "recording an audit row failed: {e}");
         }
     }
 
-    /// Record `entry` with whatever else is waiting for `project` ([`Recorder`]): written by this
+    /// Record `row` with whatever else is waiting for `project` ([`Recorder`]): written by this
     /// reader, or by another one, before this returns.
-    fn record_batched(&self, project: &str, mac: &Keyring, entry: AuditEntry, event: Option<Event>) -> std::result::Result<(), String> {
+    fn record_batched(&self, project: &str, mac: &Keyring, (entry, event, taken_by, _): New) -> std::result::Result<(), String> {
         let turn = Arc::new(Turn::default());
-        let me = Waiting { entry, event, turn: turn.clone() };
+        let me = Waiting { entry, event, taken_by, turn: turn.clone() };
         {
             let mut waiting = self.recorder.0.lock().unwrap_or_else(|e| e.into_inner());
             match waiting.get_mut(project) {
@@ -300,7 +351,7 @@ impl Secrets {
             }
         }
         let mut f = Finish { s: self, project, batch, res: None };
-        let entries: Vec<(AuditEntry, Option<Event>)> = f.batch.iter().map(|w| (w.entry.clone(), w.event.clone())).collect();
+        let entries: Vec<New> = f.batch.iter().map(|w| (w.entry.clone(), w.event.clone(), w.taken_by.clone(), None)).collect();
         // Read committed: the transaction's first statements claim the chain and take the head's
         // row lock, reading the head as committed once they have them, and the rest runs holding
         // them, so batches on other nodes queue rather than fail and re-run (serializable would,
@@ -334,6 +385,22 @@ impl Secrets {
         if let Some(since) = f.since {
             sql.push_str(" AND at >= ?");
             args.push(code_sql::Value::Int(since));
+        }
+        // A personal value's write is its person's alone, as the value and its change are: its
+        // row (`Row::personal_of`) is left out for anyone else, in the query so pages fill. Left
+        // out whole, never with its keys masked: the chain covers every field, so an export
+        // with a changed row would read as `edited`, where one without it has a gap, as any
+        // filtered export does. The deployment's own token reads every row: its export verifies
+        // from end to end (`audit verify --file`), and `GET …/audit/verify` walks the stored
+        // chain whoever asks.
+        if !caller.bare_operator() {
+            match caller.owner() {
+                Some(person) => {
+                    sql.push_str(" AND (personal_of IS NULL OR personal_of = ?)");
+                    args.push(code_sql::Value::Text(person.into()));
+                }
+                None => sql.push_str(" AND personal_of IS NULL"),
+            }
         }
         // Which keys are decoys is for the admins' sessions and the operator: a token's answer
         // leaves those rows out, in the query so its pages fill as anyone's do.
@@ -571,7 +638,7 @@ pub(crate) fn write_digest(c: &Conn<'_>, mac: &Keyring, project: &str, now: i64,
         digest: Some(sign(&d)?),
         ..AuditEntry::default()
     };
-    let own = append(c, mac, project, &[(e, None)], Some(start))?;
+    let own = append(c, mac, project, &[(e, None, None, None)], Some(start))?;
     c.execute("UPDATE audit_heads SET digest_seq = ?, digest_at = ? WHERE project_id = ?", params![own, now, project])?;
     Ok(true)
 }
