@@ -173,6 +173,11 @@ impl apps_control::integrations::DomainTls for FakeTls {
 /// roll secrets' search provider, through search's keys route).
 struct FakeResources;
 
+/// The roles the fake made and ended for data copies, and the extensions it made for them, in
+/// order.
+static COPY_LOGINS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The tools' image the fake names for `main`: pinned, as rolld's is.
+const COPY_IMAGE: &str = "postgres:17.11-alpine@sha256:eee6c6e1b0894fa4fe0075eb054af9fd1cf39a35321c2d4110626cfe506411fb";
 /// What the fake branched and deleted for environments' own data, in order.
 static BRANCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// What the fake made and revoked for `logs` links, in order.
@@ -182,6 +187,9 @@ static MINTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The options each link was made with (a search key's indices and access).
 static LINK_OPTIONS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static RACING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `orders`' owner role's password (empty: `pw`), which a rotation changes in place.
+static ORDERS_PW: Mutex<String> = Mutex::new(String::new());
+static ROTATED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// A key whose revocation fails this many more times (its product down).
 static UNLINK_FAILS: Mutex<Option<(String, usize)>> = Mutex::new(None);
 static RACE: std::sync::LazyLock<tokio::sync::Barrier> = std::sync::LazyLock::new(|| tokio::sync::Barrier::new(2));
@@ -190,9 +198,46 @@ static RACE: std::sync::LazyLock<tokio::sync::Barrier> = std::sync::LazyLock::ne
 impl apps_control::integrations::Resources for FakeResources {
     async fn link_vars(&self, kind: apps_control::model::LinkKind, r#ref: &str) -> anyhow::Result<Vec<(String, String)>> {
         match (kind.as_str(), r#ref) {
-            ("postgres", "main" | "orders") => Ok(vec![("DATABASE_URL".into(), format!("postgres://app:pw@db.roll.test:5432/{ref}"))]),
+            ("postgres", "main") => Ok(vec![("DATABASE_URL".into(), "postgres://app:pw@db.roll.test:5432/main".into())]),
+            ("postgres", "orders") => Ok(vec![("DATABASE_URL".into(), format!("postgres://app:{}@db.roll.test:5432/orders", orders_pw()))]),
             _ => anyhow::bail!("no {} {ref}", kind.as_str()),
         }
+    }
+
+    /// A data copy's own role on `main` (a Postgres 17), never the link's `app` login: named
+    /// first, then made.
+    async fn copy_login_reserve(&self, kind: apps_control::model::LinkKind, r#ref: &str, app_roles: &[String]) -> anyhow::Result<Option<String>> {
+        if (kind.as_str(), r#ref) != ("postgres", "main") {
+            return Ok(None);
+        }
+        let mut made = COPY_LOGINS.lock();
+        let role = format!("roll_copy{}", made.iter().filter(|m| m.starts_with("named ")).count());
+        made.push(format!("named {role} for {}", app_roles.join(",")));
+        Ok(Some(role))
+    }
+
+    async fn copy_login(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str, _ttl_minutes: u64) -> anyhow::Result<apps_control::integrations::CopyLogin> {
+        COPY_LOGINS.lock().push(format!("made {kept}"));
+        Ok(apps_control::integrations::CopyLogin { url: format!("postgres://{kept}:role-pw-{kept}@db.roll.test:5432/main"), kept: kept.to_string(), image: Some(COPY_IMAGE.into()) })
+    }
+
+    /// The source's extensions, made by the database's owner; it has no `postgis`.
+    async fn copy_extensions(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str, extensions: &[(String, String)]) -> anyhow::Result<Option<Vec<(String, String)>>> {
+        let unmade: Vec<(String, String)> = extensions.iter().filter(|(n, _)| n == "postgis").map(|(n, _)| (n.clone(), "roll Postgres doesn't have it".to_string())).collect();
+        if unmade.is_empty() {
+            COPY_LOGINS.lock().push(format!("extensions {} for {kept}", extensions.iter().map(|(n, s)| format!("{s}.{n}")).collect::<Vec<_>>().join(",")));
+        }
+        Ok(Some(unmade))
+    }
+
+    async fn end_copy_login(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
+        COPY_LOGINS.lock().push(format!("ended {kept}"));
+        Ok(())
+    }
+
+    /// roll's own databases answer at `db.roll.test`, by name.
+    async fn roll_database(&self, url: &url::Url) -> Option<String> {
+        (url.host_str() == Some("db.roll.test")).then(|| url.path().trim_start_matches('/').to_string())
     }
 
     /// `orders` can't be made ready (its compute is down, say): a line in the deploy's log.
@@ -217,7 +262,32 @@ impl apps_control::integrations::Resources for FakeResources {
         Ok(Some(apps_control::integrations::Minted { vars, kept: format!("key:{key}") }))
     }
 
-    async fn unlink(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
+    /// `orders`' role gets a new password at once (`main` is another's to rotate here).
+    async fn rotate(&self, kind: apps_control::model::LinkKind, r#ref: &str) -> anyhow::Result<Option<apps_control::integrations::Rotated>> {
+        if (kind.as_str(), r#ref) != ("postgres", "orders") {
+            return Ok(None);
+        }
+        let old = orders_pw();
+        let new = format!("pw{}", ROTATED.fetch_add(1, Ordering::SeqCst) + 1);
+        *ORDERS_PW.lock() = new.clone();
+        Ok(Some(apps_control::integrations::Rotated { kept: format!("sessions:{old}"), undo: format!("{old} {new}") }))
+    }
+
+    async fn unrotate(&self, _kind: apps_control::model::LinkKind, _ref: &str, undo: &str) -> anyhow::Result<Option<String>> {
+        let (old, new) = undo.split_once(' ').unwrap();
+        if orders_pw() != new {
+            return Ok(None);
+        }
+        *ORDERS_PW.lock() = old.to_string();
+        Ok(Some(format!("sessions:{new}")))
+    }
+
+    async fn unlink(&self, kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
+        // A rotated role's: its old password's sessions end.
+        if kind == apps_control::model::LinkKind::Postgres {
+            MINTED.lock().push(format!("end {kept}"));
+            return Ok(());
+        }
         let key = kept.trim_start_matches("key:");
         if let Some((k, n)) = UNLINK_FAILS.lock().as_mut()
             && k == key
@@ -248,6 +318,10 @@ impl apps_control::integrations::Resources for FakeResources {
         anyhow::ensure!(stream == "st_ag2345678abc", "no stream {stream}");
         Ok(BACKLOG.load(Ordering::SeqCst))
     }
+}
+
+fn orders_pw() -> String {
+    Some(ORDERS_PW.lock().clone()).filter(|p| !p.is_empty()).unwrap_or_else(|| "pw".into())
 }
 
 /// The fake stream's consumer group lag (a scaling worker's test sets it).
@@ -1430,6 +1504,25 @@ async fn a_repo_service_builds_its_plan_deploys_on_push_and_rolls_back_without_a
 /// Each environment keeps its newest built deployments to roll back to; older ones are pruned
 /// (history only, their images gone unless another deployment runs the same one), a rollback to
 /// one is refused with why, and the list pages back through all of them.
+/// `builder = "buildpacks"`: the builder is asked for the lifecycle's build (the pinned
+/// builder's phases as a step, the app on its run image) and the image deploys as any other; an
+/// image setting that isn't one `FROM` word is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_buildpacks_service_builds_with_the_lifecycle() {
+    let w = world().await;
+    let bad = json!({ "project": w.project, "name": "bp", "source": {"kind": "repo", "repo": "acme/site"}, "build": {"builder": "buildpacks", "builder_image": "x\nRUN id"} });
+    assert_eq!(call(&w.api, "POST", "/v1/apps/services", Some(bad)).await.0, StatusCode::BAD_REQUEST);
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "bp", "source": {"kind": "repo", "repo": "acme/site"}, "build": {"builder": "buildpacks"} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let d = settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    assert_eq!((d["status"].as_str(), d["plan"]["provider"].as_str()), (Some("active"), Some("buildpacks")), "{d}");
+    let (_, df) = w.fake.built.lock().last().cloned().unwrap();
+    for line in [format!("FROM {} AS build", apps_build::buildpacks::BUILDER), "/cnb/lifecycle/builder -platform".into(), format!("FROM {}\n", apps_build::buildpacks::RUN_IMAGE), "ENTRYPOINT [\"/cnb/roll/start\"]".into()] {
+        assert!(df.contains(&line), "no {line:?} in {df}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn old_deployments_are_pruned_past_what_an_environment_keeps() {
     let w = world_with(|c| {
@@ -2287,10 +2380,50 @@ async fn a_link_puts_its_variables_in_the_instances() {
     assert!(!revoked(&new));
     let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{rid}/activity"), None).await;
     assert!(act.to_string().contains("link.rotated") && !act.to_string().contains("-secret"), "audited, never a value: {act}");
-    // A link with no credential of its own has nothing to rotate.
+    // A Postgres link hands out the database's own role (a leaked DATABASE_URL): its password is
+    // replaced at the database, where the old one stops working at once, so every environment
+    // that uses it is redeployed with the new one, and the old one's sessions end once nothing
+    // runs with it. Not while another service links it too, nor for one environment of several.
     call(&w.api, "PUT", &format!("/v1/apps/services/{rid}/links/postgres/main"), Some(json!({}))).await;
-    assert_eq!(call(&w.api, "POST", &format!("/v1/apps/services/{rid}/links/postgres/main/rotate"), None).await.0, StatusCode::BAD_REQUEST);
+    // roll secrets asks which services hold it before rotating through one of them.
+    assert_eq!(w.apps.services_linking("postgres", "main").await.unwrap().len(), 2);
+    let (st, e) = call(&w.api, "POST", &format!("/v1/apps/services/{rid}/links/postgres/main/rotate"), None).await;
+    assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("also worker's"), "{e}");
     call(&w.api, "DELETE", &format!("/v1/apps/services/{rid}/links/postgres/main"), None).await;
+    let orders = format!("/v1/apps/services/{rid}/links/postgres/orders");
+    call(&w.api, "PUT", &orders, Some(json!({}))).await;
+    call(&w.api, "PATCH", &format!("{rbase}/production/variables"), Some(json!({"set": {"FAKE_ECHO": "DATABASE_URL", "FAKE_UNHEALTHY": "1"}}))).await;
+    let (st, e) = call(&w.api, "POST", &format!("{orders}/rotate"), Some(json!({"environment": "production"}))).await;
+    assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("staging also run"), "{e}");
+    let url = |pw: &str| format!("postgres://app:{pw}@db.roll.test:5432/orders");
+    // Both redeploys fail: nothing went live with the new one, so the old one goes back (one
+    // password: it would while nothing else runs with the new one).
+    call(&w.api, "PATCH", &format!("{rbase}/staging/variables"), Some(json!({"set": {"FAKE_UNHEALTHY": "1"}}))).await;
+    let (st, e) = call(&w.api, "POST", &format!("{orders}/rotate"), None).await;
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains("works again"), "{e}");
+    assert_eq!(call(&w.api, "GET", &format!("{rbase}/production/variables/values"), None).await.1["DATABASE_URL"], url("pw"), "the old one is back");
+    for e in ["production", "staging"] {
+        call(&w.api, "PATCH", &format!("{rbase}/{e}/variables"), Some(json!({"unset": ["FAKE_UNHEALTHY"]}))).await;
+    }
+    let was = call(&w.api, "GET", &format!("{rbase}/production"), None).await.1["active"]["id"].as_str().unwrap().to_string();
+    let (st, r) = call(&w.api, "POST", &format!("{orders}/rotate"), None).await;
+    assert_eq!((st, &r["live"], r["deployments"].as_array().map(Vec::len)), (StatusCode::OK, &json!(true), Some(2)), "{r}");
+    let now = orders_pw();
+    let dep = r["deployments"].as_array().unwrap().iter().find(|d| d["environment"] == "production").unwrap()["id"].as_str().unwrap().to_string();
+    let (_, body) = visit_deployment(&w, &host(&racer["environments"][0]["url"]), &dep).await;
+    assert_eq!(body["vars"]["DATABASE_URL"], url(&now), "{body}");
+    // The failed try's password, and the old one, end their sessions once what ran with them is gone.
+    for _ in 0..400 {
+        if MINTED.lock().iter().filter(|l| l.starts_with("end ")).count() == 2 {
+            break;
+        }
+        w.apps.revoke_pass(code_sql::now_ms()).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let ended: Vec<String> = MINTED.lock().iter().filter(|l| l.starts_with("end ")).cloned().collect();
+    assert!(ended.len() == 2 && ended.contains(&"end sessions:pw".to_string()) && !ended.contains(&format!("end sessions:{now}")), "{ended:?}");
+    assert!(!w.fake.instances(&rid).iter().any(|(_, d, _)| *d == was), "ended only after its old instances drained");
+    call(&w.api, "DELETE", &orders, None).await;
     // A service link gives another web service's URLs, named for it: private on the project
     // network, public when it's public. Only another web service of the project links, and its
     // links go with it.
@@ -4350,6 +4483,133 @@ async fn a_project_that_requires_signed_images_refuses_unsigned_ones() {
     assert_eq!((&gone["keys"], &gone["required"]), (&json!([]), &json!(false)), "{gone}");
 }
 
+/// Moving a database's data in: Postgres' own tools in a container on the environment's network,
+/// the source's URL only ever in that container's environment, the target signed in to as a role
+/// of the copy's own that is recorded until it's ended, the source's extensions made first by
+/// the database's owner; a target with tables, a private source, another project's roll database
+/// (by a token, or by the session a token acts within) and an extension the target can't have
+/// are refused.
+#[tokio::test]
+async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_and_refuses_what_it_must() {
+    let w = world_full(|c| c.allow_private = false, false, |_| {}).await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let copy = format!("{env}/data/copy");
+    let vars = json!({"set": {
+        "OLD_DATABASE_URL": "postgres://old:s3cr3t-old@93.184.216.34:6543/shop?sslmode=require",
+        "INSIDE_URL": "postgres://old:s3cr3t-in@10.0.0.5/shop",
+        "ORDERS_URL": "postgres://app:s3cr3t-orders@db.roll.test:5432/orders",
+        "APP_DATABASE_URL": "postgres://roll_app1:s3cr3t-app@db.roll.test:5432/main",
+    }, "seal": ["OLD_DATABASE_URL"]});
+    assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(vars)).await.0, StatusCode::OK);
+    // Nothing to copy into yet; then the service's own link.
+    let (st, e) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_DATABASE_URL"}))).await;
+    assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("isn't linked to a Postgres database"), "{st} {e}");
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/main"), Some(json!({}))).await.0, StatusCode::OK);
+    for bad in [json!({}), json!({"from_var": "OLD_DATABASE_URL", "from_secret_ref": "roll://production/X"}), json!({"from_secret_ref": "postgres://u:p@h/d"}), json!({"from_var": "NOPE"}), json!({"from_var": "DATABASE_URL"})] {
+        assert_eq!(call(&w.api, "POST", &copy, Some(bad.clone())).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    // A source at a private address: refused, and the answer holds none of its URL.
+    let (st, e) = call(&w.api, "POST", &copy, Some(json!({"from_var": "INSIDE_URL"}))).await;
+    assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("private address"), "{st} {e}");
+    assert!(!e.to_string().contains("10.0.0.5") && !e.to_string().contains("s3cr3t"), "{e}");
+    // A roll database of another project, asked by a token that can't read it.
+    let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow"}}])).unwrap();
+    let grant = roll_auth::Grant { id: "tok_t".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false, consented: false };
+    let mut req = Request::post(&copy).header("content-type", "application/json").body(Body::from(json!({"from_var": "ORDERS_URL"}).to_string())).unwrap();
+    req.extensions_mut().insert(grant);
+    let resp = w.api.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let said = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(said.contains("another project") && !said.contains("s3cr3t"), "{said}");
+    // A person's token that may, within a session that may not: both are asked.
+    let all: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "*", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow"}}])).unwrap();
+    let session = roll_auth::Grant { id: "usr_u".into(), name: "u".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow"}}])).unwrap()), user: Some("usr_u".into()), ask_otherwise: false, consented: false };
+    let mut req = Request::post(&copy).header("content-type", "application/json").body(Body::from(json!({"from_var": "ORDERS_URL"}).to_string())).unwrap();
+    req.extensions_mut().insert(roll_auth::Grant { id: "tok_p".into(), name: "mine".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(all), user: Some("usr_u".into()), ask_otherwise: false, consented: false });
+    req.extensions_mut().insert(roll_auth::SessionGrant(session));
+    assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN, "the session the token acts within can't read it");
+    assert!(w.fake.copies.lock().is_empty() && COPY_LOGINS.lock().is_empty(), "nothing ran, no role was made");
+
+    let ended = |job: String| {
+        let (api, env) = (w.api.clone(), env.clone());
+        async move {
+            for _ in 0..500 {
+                let (_, j) = call(&api, "GET", &format!("{env}/jobs/{job}"), None).await;
+                if j["status"] != "running" {
+                    let (_, log) = call(&api, "GET", &format!("{env}/jobs/{job}/logs"), None).await;
+                    return (j, log.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\n"));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("copy {job} never ended");
+        }
+    };
+    // The copy: a job, in the official image at the database's version (pinned), on the app's
+    // network. The source has an extension beside its tables and one in a schema of its own.
+    *w.fake.copy_source_extensions.lock() = vec![("pgcrypto".into(), "public".into(), 4), ("citext".into(), "ext".into(), 0)];
+    let (st, job) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_DATABASE_URL"}))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{job}");
+    assert_eq!(job["command"], "data copy: OLD_DATABASE_URL into postgres main");
+    let (job, log) = ended(job["id"].as_str().unwrap().to_string()).await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("succeeded"), Some(0)), "{job} {log}");
+    assert!(log.contains("public.users: 2 rows") && log.contains("copied 2 tables, 7 rows in "), "{log}");
+    // Two containers: the look, then the copy.
+    let ran = w.fake.copies.lock().clone();
+    assert_eq!(ran.iter().map(|s| s.vars.iter().find(|(n, _)| n == "ROLL_COPY_STEP").map(|(_, v)| v.as_str())).collect::<Vec<_>>(), [Some("look"), Some("copy")]);
+    let spec = ran[1].clone();
+    let app = w.fake.instances(&id).into_iter().map(|(n, _, _)| n).find_map(|n| w.fake.spec(&n)).expect("the app's instance");
+    assert_eq!((spec.image.as_str(), spec.port, &spec.network), (COPY_IMAGE, None, &app.network));
+    let var = |k: &str| spec.vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    // The owner made the extensions, so the copy's login makes none; the dump leaves out the
+    // schema made with one.
+    assert_eq!((var("ROLL_COPY_EXTENSIONS"), var("ROLL_COPY_SKIP_SCHEMAS")), (Some(""), Some("ext")));
+    assert!(log.contains("the source's extensions, made first: citext, pgcrypto") || log.contains("the source's extensions, made first: pgcrypto, citext"), "{log}");
+    // The source as the tools' environment, dialed at the address that was checked; the target
+    // as the copy's own role. Neither in the command, the job or its log.
+    assert_eq!((var("ROLL_COPY_SRC_HOST"), var("ROLL_COPY_SRC_HOSTADDR"), var("ROLL_COPY_SRC_PORT"), var("ROLL_COPY_SRC_PASSWORD"), var("ROLL_COPY_SRC_SSLMODE")), (Some("93.184.216.34"), Some("93.184.216.34"), Some("6543"), Some("s3cr3t-old"), Some("require")));
+    assert_eq!((var("ROLL_COPY_DST_USER"), var("ROLL_COPY_DST_PASSWORD"), var("ROLL_COPY_DST_DATABASE"), var("ROLL_COPY_INTO_EXISTING")), (Some("roll_copy0"), Some("role-pw-roll_copy0"), Some("main"), Some("0")));
+    assert!(spec.vars.iter().all(|(k, _)| k.starts_with("ROLL_COPY_") || k == "ROLL_INSTANCE"), "none of the app's variables: {:?}", spec.vars.iter().map(|(k, _)| k).collect::<Vec<_>>());
+    let command = spec.command.clone().unwrap();
+    assert!(command.contains("pg_dump --no-owner --no-acl") && command.contains("BEGIN;") && command.contains("--restrict-key") && command.contains("--exclude-extension"), "{command}");
+    for secret in ["s3cr3t-old", "93.184.216.34", "role-pw", "postgres://"] {
+        assert!(!command.contains(secret) && !job.to_string().contains(secret) && !log.contains(secret), "{secret} in the command, the job or its log");
+    }
+    // Its role knows who the app signs in to this database as (a variable of its own, and the
+    // link's), and is gone with the copy, its record too.
+    assert_eq!(*COPY_LOGINS.lock(), ["named roll_copy0 for roll_app1,app", "made roll_copy0", "extensions public.pgcrypto,ext.citext for roll_copy0", "ended roll_copy0"], "its role is gone with it");
+    assert!(w.apps.store.copy_logins(10).unwrap().is_empty(), "and nothing is left to end");
+
+    // An extension the target can't have: said by its name, nothing copied, the role ended.
+    w.fake.copy_source_extensions.lock().push(("postgis".into(), "public".into(), 9));
+    let (_, job) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_DATABASE_URL"}))).await;
+    let (job, log) = ended(job["id"].as_str().unwrap().to_string()).await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("failed"), Some(69)), "{job}");
+    assert!(log.contains("postgis (roll Postgres doesn't have it)") && log.contains("Nothing was copied") && !log.contains("rows in"), "{log}");
+    assert_eq!((w.fake.copies.lock().len(), COPY_LOGINS.lock().last().cloned()), (3, Some("ended roll_copy1".to_string())), "only the look ran");
+    w.fake.copy_source_extensions.lock().clear();
+
+    // A target with tables: refused by the check in the container, nothing copied; said to go on.
+    w.fake.copy_target_tables.store(3, Ordering::SeqCst);
+    let (_, job) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_DATABASE_URL"}))).await;
+    let (job, log) = ended(job["id"].as_str().unwrap().to_string()).await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("failed"), Some(64)), "{job}");
+    assert!(log.contains("refused: postgres main isn't empty (it has 3 tables") && !log.contains("rows in"), "{log}");
+    let (_, job) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_DATABASE_URL", "into_existing": true}))).await;
+    let (job, log) = ended(job["id"].as_str().unwrap().to_string()).await;
+    assert_eq!(job["status"], "succeeded", "{job} {log}");
+    let logins = COPY_LOGINS.lock().clone();
+    assert_eq!((logins.iter().filter(|l| l.starts_with("made ")).count(), logins.iter().filter(|l| l.starts_with("ended ")).count()), (4, 4), "each copy's own role, made and ended: {logins:?}");
+
+    // A role a process that stopped left (recorded, used by no copy here): whoever has the
+    // service next ends it.
+    w.apps.store.add_copy_login(&id, apps_control::model::LinkKind::Postgres, "main", "roll_left").unwrap();
+    w.apps.resume_service(&id).await;
+    assert_eq!(COPY_LOGINS.lock().last().map(String::as_str), Some("ended roll_left"));
+    assert!(w.apps.store.copy_logins(10).unwrap().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_one_off_job_runs_the_live_image_to_its_exit_and_can_be_canceled() {
     let w = world_with(|c| c.cron_retry_after = Duration::from_millis(20)).await;
@@ -4680,10 +4940,11 @@ async fn a_previews_runtime_lines_reach_only_drains_that_take_previews() {
 
 /// roll storage and roll search as a drain's link providers see them: one bucket or cluster at
 /// `endpoint`, a search cluster's data stream made as asked, a key minted per link (what was
-/// minted, asked and revoked, kept).
+/// minted, asked and revoked, kept; `revoke_fails` more revocations fail first).
 struct FakeStores {
     endpoint: String,
     seen: Mutex<Vec<String>>,
+    revoke_fails: Mutex<usize>,
 }
 
 #[async_trait]
@@ -4715,6 +4976,11 @@ impl apps_control::integrations::Resources for FakeStores {
         Ok(())
     }
     async fn unlink(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
+        let mut fails = self.revoke_fails.lock();
+        if *fails > 0 {
+            *fails -= 1;
+            anyhow::bail!("roll search is down");
+        }
         self.seen.lock().push(format!("revoked {kept}"));
         Ok(())
     }
@@ -4744,7 +5010,7 @@ async fn a_drain_into_the_projects_bucket_has_a_key_of_its_own() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = l.local_addr().unwrap();
     tokio::spawn(axum::serve(l, app).into_future());
-    let fake = Arc::new(FakeStores { endpoint: format!("http://{at}"), seen: Mutex::new(Vec::new()) });
+    let fake = Arc::new(FakeStores { endpoint: format!("http://{at}"), seen: Mutex::new(Vec::new()), revoke_fails: Mutex::new(0) });
     let f2 = fake.clone();
     let w = world_full(|_| {}, false, move |d| d.resources = f2).await;
     let base = format!("/v1/apps/projects/{}/drains", w.project);
@@ -4857,15 +5123,23 @@ async fn a_drain_into_the_projects_bucket_has_a_key_of_its_own() {
     assert_eq!((st, &d["metrics"], d.get("metrics_stream")), (StatusCode::CREATED, &json!(false), None), "{d}");
     let logs_only = format!("key drain:{} logs {}", w.project, json!({"names": ["logs-roll.apps-old"], "permission": "append"}));
     assert_eq!(std::mem::take(&mut *fake.seen.lock()), ["stream logs logs-roll.apps-old 30d".to_string(), logs_only]);
+    *fake.revoke_fails.lock() = 1;
+    let t = code_sql::now_ms();
     let (st, d) = call(&w.api, "PATCH", &format!("{base}/{}", d["id"].as_str().unwrap()), Some(json!({"metrics": true}))).await;
     assert_eq!((st, &d["metrics"], &d["metrics_stream"]), (StatusCode::OK, &json!(true), &json!("metrics-roll.apps.otel-old")), "{d}");
-    // Its old key goes a moment later: batches on their way, and other nodes, still hold it.
-    for _ in 0..200 {
+    // Its old key is retired in the same write and goes once its grace is over (batches on their
+    // way, and other nodes, still hold it): from the store, so one that fails (or a restart) is
+    // tried again later, until it's gone.
+    assert_eq!(w.apps.retired_drain_keys_pass(t).await, 0, "not before its grace");
+    let mut at = t + 60_000;
+    for _ in 0..10 {
         if fake.seen.lock().len() == 3 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        w.apps.retired_drain_keys_pass(at).await;
+        at += 3_600_000;
     }
+    assert_eq!(*fake.revoke_fails.lock(), 0, "it failed once first");
     assert_eq!(std::mem::take(&mut *fake.seen.lock()), ["metrics logs metrics-roll.apps.otel-old 30d".to_string(), both("old"), "revoked key_1".to_string()]);
 }
 

@@ -1217,20 +1217,23 @@ impl Runtime {
     ///   of the preview's own is turned away, with nothing its page may read. A page load names
     ///   none. `null` (a form posted under `Referrer-Policy: no-referrer`, which any page can
     ///   ask for) is this host's own only when the browser says so (`Sec-Fetch-Site`).
+    /// - One that names no origin (a `<script src>`, a stylesheet, an image) is judged by what
+    ///   the browser says of it ([`Runtime::asked_from_elsewhere`]).
     /// - What a link carries in its URL ([`GRANTS`]) is roll's and comes off it, as a webhook's
     ///   token does, so the app never reads the token of a link followed again by someone
     ///   already in.
     fn by_cookie(&self, preview: &str, req: &mut Request) -> Option<Response> {
         if let Some(origin) = req.headers().get(header::ORIGIN) {
-            let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
             let same_origin = req.headers().get("sec-fetch-site").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"same-origin"));
             let own = origin.to_str().is_ok_and(|o| match o {
                 "null" => same_origin,
-                o => o.split_once("://").is_some_and(|(_, h)| !h.is_empty() && h == host) || self.own_origins(preview).iter().any(|(_, own)| own == o),
+                o => self.own_origin(preview, req, o),
             });
             if !own {
-                return Some((StatusCode::FORBIDDEN, [(header::CACHE_CONTROL, "no-store")], "a private preview takes a visitor's requests from its own pages only").into_response());
+                return Some((StatusCode::FORBIDDEN, [(header::CACHE_CONTROL, "no-store")], FROM_ELSEWHERE).into_response());
             }
+        } else if let Some(why) = self.asked_from_elsewhere(preview, req) {
+            return Some((StatusCode::FORBIDDEN, [(header::CACHE_CONTROL, "no-store")], why).into_response());
         }
         let query = req.uri().query()?;
         let carried = |kv: &&str| GRANTS.contains(&kv.split('=').next().unwrap_or(""));
@@ -1242,6 +1245,44 @@ impl Runtime {
         let Ok(uri) = (if rest.is_empty() { path.to_string() } else { format!("{path}?{}", rest.join("&")) }).parse() else { return Some((StatusCode::BAD_REQUEST, "bad request").into_response()) };
         *req.uri_mut() = uri;
         None
+    }
+
+    /// Whether `origin` (`scheme://host`) is the host `req` asks, or another of the preview's own.
+    fn own_origin(&self, preview: &str, req: &Request, origin: &str) -> bool {
+        let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+        origin.split_once("://").is_some_and(|(_, h)| !h.is_empty() && h == host) || self.own_origins(preview).iter().any(|(_, own)| own == origin)
+    }
+
+    /// A visitor's request that names no `Origin` (a `<script src>`, a stylesheet, an image: a
+    /// `GET` a page makes without CORS) and that a page outside the preview made. Another
+    /// preview's page can't read such an answer, but one that is a script runs in it (JSONP) and
+    /// one that is a stylesheet styles it. `Some`: why it is refused.
+    /// - Only what a browser says of a request tells (Fetch Metadata, which a page can't set or
+    ///   take off): one from this host itself (`Sec-Fetch-Site: same-origin`), one a person
+    ///   started (`none`), a navigation (`Sec-Fetch-Mode: navigate`: a link followed, a frame)
+    ///   and one from a client that sends none of it go on as before.
+    /// - `Referer` names the page: let on from this host or one of the preview's own, refused
+    ///   from any other, whatever was asked for (an image too).
+    /// - Without `Referer` the page is unknown, and any page can leave it out
+    ///   (`Referrer-Policy: no-referrer`), another preview's too. So what would run in the page
+    ///   that asked ([`RUNS_IN_ITS_PAGE`]) is refused, which is the part that protects: refusing
+    ///   only a `Referer` that names another host would stop nobody who leaves it out. The
+    ///   preview's own page that asks a sibling for a script without one gets the 403 too, and
+    ///   its words say what to do. An image, a video or a `no-cors` fetch goes on: nothing of
+    ///   its answer is the page's to read.
+    fn asked_from_elsewhere(&self, preview: &str, req: &Request) -> Option<&'static str> {
+        let said = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_ascii_lowercase());
+        let another = matches!(said("sec-fetch-site").as_deref(), Some("same-site" | "cross-site"));
+        if !another || said("sec-fetch-mode").as_deref() == Some("navigate") {
+            return None;
+        }
+        match req.headers().get(header::REFERER).filter(|r| !r.is_empty()) {
+            Some(page) => {
+                let own = page.to_str().ok().and_then(origin_of).is_some_and(|o| self.own_origin(preview, req, &o));
+                (!own).then_some(FROM_ELSEWHERE)
+            }
+            None => said("sec-fetch-dest").is_some_and(|dest| RUNS_IN_ITS_PAGE.contains(&dest.as_str())).then_some(FROM_NO_PAGE),
+        }
     }
 
     /// The preview's hosts this gate serves, as `(service, origin)`: its services, then the
@@ -1879,6 +1920,17 @@ fn passed_on(location: &str) -> Option<Response> {
 
 /// What a request from one of the preview's own pages reads when the gate turns it away.
 const OWN_PAGE_TURNED_AWAY: &str = "This preview is private. From its own pages, call its services with the visitor's cookies: fetch(url, {credentials: \"include\"}). From its own services, send ROLL_PREVIEW_KEY in x-roll-preview-key.";
+
+/// What a visitor's request from a page outside the preview gets.
+const FROM_ELSEWHERE: &str = "a private preview takes a visitor's requests from its own pages only";
+
+/// What a visitor's request for something that runs in its page gets when it names no page
+/// (`Referer`), from another host: the preview's own page reads it in its console.
+const FROM_NO_PAGE: &str = "This preview is private, and this request doesn't say which page asked. A script or stylesheet on another of the preview's hosts has to name its page: referrerpolicy=\"strict-origin\" on its tag, or a Referrer-Policy that sends the origin.";
+
+/// The destinations (`Sec-Fetch-Dest`) whose answer runs in the page that asked, or styles it:
+/// what another page gets out of an answer it can't read.
+const RUNS_IN_ITS_PAGE: [&str; 9] = ["script", "style", "worker", "sharedworker", "serviceworker", "json", "audioworklet", "paintworklet", "xslt"];
 
 /// A share link's visitor (its link live at this request).
 #[derive(Clone)]
@@ -2745,6 +2797,10 @@ impl Apps for Runtime {
 
     fn status(&self, preview: &str, service: &str) -> Option<ServiceState> {
         self.service_status(preview, service)
+    }
+
+    fn running(&self) -> Vec<(String, String)> {
+        self.live.lock().iter().filter(|(_, l)| matches!(*l.phase.borrow(), Phase::Running { .. })).map(|(k, _)| k.clone()).collect()
     }
 
     /// The runtime's own proxy counts on the preview's record as it goes.
@@ -4071,7 +4127,8 @@ mod tests {
     /// A private preview's services reach each other: one calls another through the gate with the
     /// preview's key (no other preview's, none after a rebuild, none for a fork whose server
     /// reaches nothing outside); a page's preflight to a sibling is answered by roll, never the
-    /// app; and a visitor in at one host is handed on to the others, each with its own cookie.
+    /// app; a visitor in at one host is handed on to the others, each with its own cookie; and
+    /// their cookie lets in what the preview's own pages ask, never what another preview's do.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_private_previews_services_reach_each_other() {
         let dir = tempfile::tempdir().unwrap();
@@ -4219,6 +4276,27 @@ mod tests {
         // A form this host's own page posts under `Referrer-Policy: no-referrer` names no origin.
         for origin in ["http://api-pr1-shop.preview.test", "null"] {
             assert!(raw(order(origin, "same-origin")).await.ends_with("service saw /orders"), "{origin}");
+        }
+        // A `<script src>` names no origin, and the cookie comes with it all the same. What the
+        // browser says of it decides: from a page of the preview's own it goes on; from another
+        // preview's it never reaches the service, whether that page names itself or leaves
+        // `Referer` out (any page can), since the answer would run in it. An image nobody can
+        // read goes on without one, and so does a link followed from anywhere.
+        let element = |dest: &str, mode: &str, site: &str, page: &str| {
+            let referer = if page.is_empty() { String::new() } else { format!("Referer: {page}\r\n") };
+            ask("GET", "api-pr1-shop", "/me.js", &format!("{referer}Sec-Fetch-Site: {site}\r\nSec-Fetch-Mode: {mode}\r\nSec-Fetch-Dest: {dest}\r\nCookie: {cookie}\r\n"))
+        };
+        for (dest, page) in [("script", "http://web-pr2-shop.preview.test/"), ("script", ""), ("style", ""), ("image", "http://web-pr2-shop.preview.test/")] {
+            let foreign = raw(element(dest, "no-cors", "same-site", page)).await;
+            assert!(foreign.starts_with("HTTP/1.1 403") && !foreign.contains("service saw"), "{dest} from {page:?}: {foreign}");
+        }
+        for (dest, mode, site, page) in [
+            ("script", "no-cors", "same-site", "http://web-pr1-shop.preview.test/cart?x=1"),
+            ("script", "no-cors", "same-origin", ""),
+            ("image", "no-cors", "same-site", ""),
+            ("iframe", "navigate", "same-site", "http://web-pr2-shop.preview.test/"),
+        ] {
+            assert!(raw(element(dest, mode, site, page)).await.ends_with("service saw /me.js"), "{dest} {mode} {site} from {page:?}");
         }
         // Nothing is handed on for a token that isn't the link's, or to anywhere but the
         // preview's own hosts.

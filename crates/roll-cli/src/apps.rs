@@ -356,12 +356,20 @@ pub enum AppsCmd {
         /// Deploy what `roll up` uploads from now on.
         #[arg(long)]
         upload: bool,
-        /// `auto` (detect; a Dockerfile wins) or `dockerfile`.
-        #[arg(long, value_parser = ["auto", "dockerfile"])]
+        /// `auto` (detect; a Dockerfile wins), `dockerfile`, or `buildpacks` (Cloud Native
+        /// Buildpacks: the builder image's buildpacks detect and build it).
+        #[arg(long, value_parser = ["auto", "dockerfile", "buildpacks"])]
         builder: Option<String>,
         /// The Dockerfile's path in the tree.
         #[arg(long)]
         dockerfile: Option<String>,
+        /// `--builder buildpacks`' builder image (`none`: Heroku's heroku/builder:24, pinned).
+        #[arg(long)]
+        builder_image: Option<String>,
+        /// The image a buildpacks build runs on (`none`: the builder's run image, or another
+        /// builder's own image).
+        #[arg(long)]
+        run_image: Option<String>,
         /// A multi-stage Dockerfile's stage to build (`--target`); `none`: its last.
         #[arg(long)]
         stage: Option<String>,
@@ -813,6 +821,12 @@ pub enum AppsCmd {
         route: Vec<String>,
         #[arg(long)]
         remove: bool,
+    },
+    /// A database's data when moving in (Heroku's `pg:copy`, Fly's `fly pg import`):
+    /// `roll apps data copy` copies a Postgres database into the one the service is linked to.
+    Data {
+        #[command(subcommand)]
+        cmd: DataCmd,
     },
     /// Short-lived containers to run commands in (Vercel Sandbox, Fly Machines): the live image
     /// or a public one, without the environment's variables or network unless asked; removed at
@@ -1350,13 +1364,17 @@ pub enum AppsCmd {
     /// NAME_OR_ID` reads a running Railway project's environment (`--environment`, production
     /// when none is named) through Railway's API, with `RAILWAY_API_TOKEN` (an account's or a
     /// workspace's token) or `RAILWAY_TOKEN` (a project token): its services, volumes,
-    /// databases, domains and the variables' references.
+    /// databases, domains and the variables' references. `--from vercel --project NAME_OR_ID`
+    /// reads a Vercel project with `VERCEL_TOKEN`, and `--from netlify --site NAME_OR_ID` a
+    /// Netlify site with `NETLIFY_AUTH_TOKEN`: the build settings, crons, domains and variables
+    /// from the platform, and vercel.json, netlify.toml, `_redirects` and the functions from the
+    /// checkout it runs in.
     #[command(alias = "import-compose")]
     Import {
         /// The file (default: the one of those here).
         file: Option<PathBuf>,
         /// What it is, when its name doesn't say.
-        #[arg(long, value_parser = ["compose", "render", "fly", "railway", "heroku", "procfile"])]
+        #[arg(long, value_parser = ["compose", "render", "fly", "railway", "heroku", "procfile", "vercel", "netlify"])]
         from: Option<String>,
         #[arg(long)]
         write: bool,
@@ -1368,16 +1386,28 @@ pub enum AppsCmd {
         #[arg(long, value_name = "NAME_OR_ID", conflicts_with_all = ["file", "app", "project"])]
         service: Option<String>,
         /// With `--from render` or `--from railway`: the project whose environment
-        /// (`--environment`) is read, every service of it, by its name or its id.
+        /// (`--environment`) is read, every service of it, by its name or its id. With `--from
+        /// vercel`: the Vercel project, by its name or its id (`prj_…`).
         #[arg(long, value_name = "NAME_OR_ID", conflicts_with_all = ["file", "app"])]
         project: Option<String>,
+        /// With `--from vercel`: the team that owns the project, by its id (`team_…`) or its slug.
+        #[arg(long, value_name = "ID", requires = "project")]
+        team: Option<String>,
+        /// With `--from netlify`: the running Netlify site to read, by its name or its id.
+        #[arg(long, value_name = "NAME_OR_ID", conflicts_with_all = ["file", "app", "service", "project"])]
+        site: Option<String>,
+        /// With `--from vercel` or `--from netlify`: whose variables `--vars-out` writes
+        /// (`production` when none is named).
+        #[arg(long, value_parser = ["production", "preview", "development"])]
+        target: Option<String>,
         /// With `--project`: the environment to read (`production`). Render needs it said;
         /// Railway reads production without it, or a project token's own environment.
         #[arg(long, value_name = "NAME", requires = "project")]
         environment: Option<String>,
-        /// With `--app`, `--from render` or `--from railway`: write the variables (Heroku's
-        /// config vars; a Render service's own and its env groups'; a Railway service's own and
-        /// the shared ones it references) to this `.env` file, which only you can read (0600),
+        /// With `--app`, `--site`, `--from render`, `--from railway` or `--from vercel`: write the
+        /// variables (Heroku's config vars; a Render service's own and its env groups'; a Railway
+        /// service's own and the shared ones it references; a Vercel project's or a Netlify
+        /// site's for `--target`) to this `.env` file, which only you can read (0600),
         /// for `roll apps vars --from-file`. Several services get a file each, the service's
         /// name before the extension (`old.env`: `old.api.env`). The values are never printed
         /// and never in roll.toml; a database's and the platform's own are left out.
@@ -2572,7 +2602,7 @@ fn write_vars_out(file: &Path, force: bool, header: &str, vars: &[(String, Strin
     Ok(())
 }
 
-/// What `roll apps import` does with running services read from `platform` (Render, Railway):
+/// What `roll apps import` does with running services read from `platform` (Render, Railway, Vercel, Netlify):
 /// the notes, roll.toml written or printed, and each service's variables in a file of its own
 /// (`--vars-out`'s when there's one service), whose header says what was `left_out`. `None` when
 /// it's all been printed; else the JSON to print.
@@ -3859,6 +3889,80 @@ async fn transfer(api: &Api, json_out: bool, cmd: TransferCmd) -> anyhow::Result
 }
 
 #[derive(Subcommand)]
+pub enum DataCmd {
+    /// Copy a Postgres database into the database the service is linked to: `pg_dump` piped into
+    /// `psql` in a container on the environment's network, in one transaction (a copy that fails
+    /// leaves the target as it was). The source's URL is a variable of the environment
+    /// (`--from-var OLD_DATABASE_URL`), a `roll://` reference (`--from-secret`), or read from
+    /// stdin (`--from-url < url.txt`: kept as a sealed variable first, never an argument).
+    /// Refused when the target has tables, unless `--into-existing`. Prints each table's rows,
+    /// then the totals; exits as the copy did.
+    Copy {
+        #[command(flatten)]
+        target: Target,
+        /// The environment's variable that holds the source's `postgres://` URL. With
+        /// `--from-url`: the name the URL from stdin is kept under (default `OLD_DATABASE_URL`).
+        #[arg(long, value_name = "NAME", conflicts_with = "from_secret")]
+        from_var: Option<String>,
+        /// Read the source's URL from stdin and keep it as a sealed variable of the environment
+        /// (`--from-var`'s name, or `OLD_DATABASE_URL`), then copy from it. Remove it after with
+        /// `roll apps vars -u`.
+        #[arg(long, conflicts_with = "from_secret")]
+        from_url: bool,
+        /// A `roll://` reference to the source's URL in roll secrets
+        /// (`roll://production/OLD_DATABASE_URL`), read once as you.
+        #[arg(long, value_name = "ROLL_REF")]
+        from_secret: Option<String>,
+        /// Copy into a database that already has tables (a name the dump also makes fails the
+        /// copy, and nothing is changed).
+        #[arg(long)]
+        into_existing: bool,
+        /// Which linked Postgres database, when the service is linked to several.
+        #[arg(long, value_name = "DATABASE")]
+        link: Option<String>,
+    },
+}
+
+async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
+    let DataCmd::Copy { target, from_var, from_url, from_secret, into_existing, link } = cmd;
+    let svc = service(api, &target).await?;
+    let env = env_path(&svc, &target.env);
+    let mut body = json!({ "into_existing": into_existing });
+    if let Some(l) = link {
+        body["link"] = json!(l);
+    }
+    match (from_url, from_var, from_secret) {
+        (true, name, _) => {
+            // From stdin into a sealed variable at once: from here on it's only named.
+            let name = name.unwrap_or_else(|| "OLD_DATABASE_URL".to_string());
+            let url = secret_from_stdin("the source's URL")?;
+            api.call(reqwest::Method::PATCH, &format!("{env}/variables"), Some(json!({ "set": { name.as_str(): url }, "seal": [name] }))).await?;
+            if !json_out {
+                eprintln!("kept as the sealed variable {name} of {} (the app gets it at its next deploy; remove it once the data is in: roll apps vars -u {name})", target.env);
+            }
+            body["from_var"] = json!(name);
+        }
+        (false, Some(name), _) => body["from_var"] = json!(name),
+        (false, None, Some(reference)) => body["from_secret_ref"] = json!(reference),
+        (false, None, None) => bail!("say where the source's URL is: --from-var NAME (a variable of {}), --from-secret roll://… or --from-url (read from stdin)", target.env),
+    }
+    let job = api.post(&format!("{env}/data/copy"), body).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&job)?);
+        return Ok(());
+    }
+    // It runs as a job: its output is the job's log, to its end.
+    let id = s(&job["id"]);
+    follow(api, &format!("{env}/jobs/{}/logs?follow=1", enc(&id))).await?;
+    let done = api.get(&format!("{env}/jobs/{}", enc(&id))).await?;
+    match done["exit_code"].as_i64() {
+        Some(0) => Ok(()),
+        Some(code) => std::process::exit(code.clamp(1, 255) as i32),
+        None => bail!("the copy {}", s(&done["status"])),
+    }
+}
+
+#[derive(Subcommand)]
 pub enum SandboxCmd {
     /// An environment's sandboxes and when each ends.
     Ls {
@@ -4024,6 +4128,7 @@ async fn sandbox(api: &Api, json_out: bool, cmd: SandboxCmd) -> anyhow::Result<(
 pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> {
     let out = match cmd {
         AppsCmd::Sandbox { cmd } => return sandbox(api, json_out, cmd).await,
+        AppsCmd::Data { cmd } => return data(api, json_out, cmd).await,
         AppsCmd::Transfer { cmd } => return transfer(api, json_out, cmd).await,
         AppsCmd::PrivateNetwork { target, secret, tailscale, login_server, route, remove } => {
             let svc = service(api, &target).await?;
@@ -4120,7 +4225,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
-        AppsCmd::Set { target, name, repo, root, image, upload, builder, dockerfile, stage, install, build_command, output, build_start, health_timeout, health_every, health_failures, health_command, alert_memory, alert_errors, alert_p95, alert_log, alert_log_count, alert_cpu, alert_metric, alert_anomaly, min, max, cpu, memory, port, start, pre_deploy, teardown, health, schedule, timezone, kind, concurrency, suspend_after, sleep_after, timeout, retries, volume, watch, packages, build_timeout, build_size, submodules, submodule_repos, lfs, otel, rollout, rollout_step, rollout_errors, rollout_manual, rollout_checks, overlap, h2c, health_grpc, scale, public, drain, cpu_target, busy_cpu, memory_target, latency_target, oidc_audience, push, restart, restart_tries, affinity, tcp, udp, rollback_on_crash, rebuild_on_base, block_on, queue, alert_capacity, alert_route, skew_protection, rollout_slo_burn, rollout_p95, floor, floor_timezone, set } => {
+        AppsCmd::Set { target, name, repo, root, image, upload, builder, dockerfile, builder_image, run_image, stage, install, build_command, output, build_start, health_timeout, health_every, health_failures, health_command, alert_memory, alert_errors, alert_p95, alert_log, alert_log_count, alert_cpu, alert_metric, alert_anomaly, min, max, cpu, memory, port, start, pre_deploy, teardown, health, schedule, timezone, kind, concurrency, suspend_after, sleep_after, timeout, retries, volume, watch, packages, build_timeout, build_size, submodules, submodule_repos, lfs, otel, rollout, rollout_step, rollout_errors, rollout_manual, rollout_checks, overlap, h2c, health_grpc, scale, public, drain, cpu_target, busy_cpu, memory_target, latency_target, oidc_audience, push, restart, restart_tries, affinity, tcp, udp, rollback_on_crash, rebuild_on_base, block_on, queue, alert_capacity, alert_route, skew_protection, rollout_slo_burn, rollout_p95, floor, floor_timezone, set } => {
             let svc = service(api, &target).await?;
             // The service's rollout with what was given replaced (the API takes it whole).
             let rollout = if rollout.is_some() || rollout_step.is_some() || rollout_errors.is_some() || rollout_manual.is_some() || rollout_checks.is_some() || overlap.is_some() || rollout_slo_burn.is_some() || rollout_p95.is_some() {
@@ -4237,7 +4342,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                     build.insert("packages".into(), json!(names));
                 }
             }
-            for (k, v) in [("builder", builder.map(Value::from)), ("dockerfile", text(dockerfile)), ("target", text(stage)), ("install", text(install)), ("build", text(build_command)), ("output", text(output)), ("start", text(build_start))] {
+            for (k, v) in [("builder", builder.map(Value::from)), ("dockerfile", text(dockerfile)), ("builder_image", text(builder_image)), ("run_image", text(run_image)), ("target", text(stage)), ("install", text(install)), ("build", text(build_command)), ("output", text(output)), ("start", text(build_start))] {
                 if let Some(v) = v {
                     build.insert(k.into(), v);
                 }
@@ -5649,6 +5754,33 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             json!({ "toml": live.toml, "notes": live.notes, "services": live.services, "vars_file": vars_out, "written": written, "left_out": live.left_out })
         }
+        AppsCmd::Import { from, team, target, .. } if (team.is_some() && from.as_deref() != Some("vercel")) || (target.is_some() && !matches!(from.as_deref(), Some("vercel" | "netlify"))) => {
+            bail!("--team is Vercel's (`--from vercel --project NAME --team ID-OR-SLUG`), and --target Vercel's and Netlify's (`--from vercel` or `--from netlify`)")
+        }
+        AppsCmd::Import { from, write, project: Some(project), environment, team, target, vars_out, force, .. } if from.as_deref() == Some("vercel") => {
+            anyhow::ensure!(environment.is_none(), "--environment is Render's and Railway's: Vercel's variables are a target's (`--target preview`)");
+            // Before Vercel is asked anything: a file that's there is kept.
+            if let Some(f) = vars_out.as_deref().filter(|f| !force && f.symlink_metadata().is_ok()) {
+                bail!("{} is there already: name another file, or replace it with --force", f.display());
+            }
+            let live = crate::vercel::read(&crate::vercel::Select { project, team, target: target.unwrap_or_else(|| "production".into()) }).await?;
+            match imported_services("Vercel", "Vercel's own", live, vars_out.as_deref(), force, write, json_out)? {
+                Some(v) => v,
+                None => return Ok(()),
+            }
+        }
+        AppsCmd::Import { from, write, site: Some(site), target, vars_out, force, .. } => {
+            anyhow::ensure!(from.as_deref() == Some("netlify"), "--site reads a running Netlify site: say `--from netlify --site {site}`");
+            // Before Netlify is asked anything: a file that's there is kept.
+            if let Some(f) = vars_out.as_deref().filter(|f| !force && f.symlink_metadata().is_ok()) {
+                bail!("{} is there already: name another file, or replace it with --force", f.display());
+            }
+            let live = crate::netlify::read(&crate::netlify::Select { site, target: target.unwrap_or_else(|| "production".into()) }).await?;
+            match imported_services("Netlify", "Netlify's own", live, vars_out.as_deref(), force, write, json_out)? {
+                Some(v) => v,
+                None => return Ok(()),
+            }
+        }
         AppsCmd::Import { from, write, project: Some(project), environment, vars_out, force, .. } if from.as_deref() == Some("railway") => {
             let live = crate::railway::read(&crate::railway::Select { project, environment }).await?;
             match imported_services("Railway", "a link's to set, Railway's own, or a reference roll has nothing for", live, vars_out.as_deref(), force, write, json_out)? {
@@ -5675,7 +5807,10 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
         }
         AppsCmd::Import { file, from, write, vars_out, .. } => {
-            anyhow::ensure!(vars_out.is_none(), "--vars-out goes with a running app: `--from heroku --app NAME`, `--from render --service NAME`, or `--from railway --project NAME`");
+            anyhow::ensure!(vars_out.is_none(), "--vars-out goes with a running app: `--from heroku --app NAME`, `--from render --service NAME`, `--from railway --project NAME`, `--from vercel --project NAME`, or `--from netlify --site NAME`");
+            if let Some(k) = from.as_deref().filter(|k| matches!(*k, "vercel" | "netlify")) {
+                bail!("--from {k} reads a running {}, not a file: `--from {k} {}` (its vercel.json or netlify.toml here is read with it)", if k == "vercel" { "project" } else { "site" }, if k == "vercel" { "--project NAME" } else { "--site NAME" });
+            }
             let path = match file {
                 Some(f) => f,
                 None => {

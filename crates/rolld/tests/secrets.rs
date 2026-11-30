@@ -341,10 +341,26 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     assert_eq!(pg_rows(&old, "SELECT o.id, r.rolsuper FROM orders o, pg_roles r WHERE r.rolname = current_user").await.unwrap(), [["1", "f"]]);
     assert!(pg_rows(&old, "COPY (SELECT 1) TO PROGRAM 'true'").await.is_err(), "a managed role runs a program in the compute");
     pg_rows(&old, "CREATE TABLE made (id int); CREATE FUNCTION run(q text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN EXECUTE q; END $$").await.unwrap();
+    // A superuser's event trigger whose body an app role wrote (the role owned its function
+    // before roll kept those; the function is the superuser's again and the trigger enabled
+    // again unread: pg-control takes one back and disables it), which makes the role a
+    // superuser whenever a superuser's DDL fires it: the rotation's new role (`GRANT`) and the
+    // revoke (`REASSIGN`/`DROP OWNED`) fire none of it.
+    let quoted = format!("\"{}\"", user.replace('"', "\"\""));
+    r.post(
+        &format!("/v1/endpoints/{endpoint}/query"),
+        json!({ "sql": format!("{}CREATE FUNCTION public.watch() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN
+            BEGIN ALTER ROLE {quoted} SUPERUSER; EXCEPTION WHEN OTHERS THEN NULL; END; END $f$; \
+            CREATE EVENT TRIGGER watch ON ddl_command_end EXECUTE FUNCTION public.watch()", pg_control::roles::NO_TRIGGERS) }),
+    )
+    .await;
+    let is_super = format!("SELECT rolsuper FROM pg_roles WHERE rolname = '{}'", user.replace('\'', "''"));
     p.rotate("APP_DATABASE_URL").await;
     let new = p.value("APP_DATABASE_URL").await;
     assert_ne!(new, old);
+    assert_eq!(pg_rows(&url, &is_super).await.unwrap(), [["f"]], "issuing a role ran the app's event trigger function as the superuser");
     p.revoke_retired().await;
+    assert_eq!(pg_rows(&url, &is_super).await.unwrap(), [["f"]], "revoking a role ran the app's event trigger function as the superuser");
     assert!(pg_connects(&new, Duration::from_secs(30)).await && !pg_connects(&old, Duration::ZERO).await, "the new role connects and the dropped one doesn't");
     // The dropped role's table and `SECURITY DEFINER` function are the database's owner role's,
     // so the function (anyone may call it) runs as no superuser.
@@ -354,6 +370,9 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     // The dropped role's table is still the app's to change: by its own role and by the new one.
     pg_rows(&url, "ALTER TABLE made ADD COLUMN note text").await.unwrap();
     pg_rows(&new, "ALTER TABLE made ADD COLUMN more text").await.unwrap();
+    // The trigger was live all along: the operator's own DDL (their SQL, their triggers) runs it.
+    r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "CREATE TABLE by_operator (id int)" })).await;
+    assert_eq!(pg_rows(&url, &is_super).await.unwrap(), [["t"]], "the planted trigger never fired, so nothing above was tested");
 }
 
 /// The rows `sql` returns over `url`, as text.
@@ -368,6 +387,171 @@ async fn pg_rows(url: &str, sql: &str) -> Result<Vec<Vec<String>>, tokio_postgre
             _ => None,
         })
         .collect())
+}
+
+/// A data copy's own role, on real computes (roll apps' `data copy`, end to end: the tools in a
+/// container beside a deployed service, one roll Postgres copied into another). The source has
+/// what a dump can carry in: a table, a `SECURITY DEFINER` function, an extension the copy's role
+/// may not make. Afterwards the role is gone, and what it made is the database's owner role's
+/// (`roll_owner`), never the project's superuser's: the function runs as no superuser for
+/// whoever calls it, and both the link's own `DATABASE_URL` (the database's owner role) and the
+/// app's own role (a managed `role_url`) change the table, with no deploy in between. A second
+/// copy with an extension to make is refused while `public` holds a function of the app's: the
+/// extension's script would run as the superuser among it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_copy_leaves_what_it_made_to_the_owner_role_and_the_apps_role_can_change_it() {
+    if !std::env::var("ROLL_SECRETS_DOCKER").is_ok_and(|v| v == "1") {
+        eprintln!("skipped: its computes and the copy's tools run in Docker (ROLL_SECRETS_DOCKER=1)");
+        return;
+    }
+    // The service's containers, its network and that network's relays, removed by name whatever
+    // happens, once rolld has stopped (it's declared first, so it's dropped last).
+    struct Gone(std::sync::Mutex<Option<(String, String)>>);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let Some((service, network)) = self.0.lock().unwrap().take() else { return };
+            let docker = |args: &[&str]| Command::new("docker").args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+            let mut names: Vec<String> = docker(&["ps", "-a", "--filter", &format!("label=sh.roll.apps={service}"), "--format", "{{.Names}}"]).split_whitespace().map(String::from).collect();
+            names.extend(docker(&["network", "inspect", &network, "-f", "{{range .Containers}}{{.Name}} {{end}}"]).split_whitespace().map(String::from));
+            for name in names.iter().filter(|n| n.starts_with("roll-")) {
+                docker(&["rm", "-f", "-v", name]);
+            }
+            docker(&["network", "rm", &network]);
+        }
+    }
+    let gone = Gone(Default::default());
+    // With search: the harness reads every rolld's search address.
+    let r = Rolld::start("postgres,apps,search", true).await;
+    let p = Project::new(&r).await;
+    let (r, project) = (&r, p.id.as_str());
+    let database = |name: &'static str| async move {
+        let pg = r.post("/v1/projects", json!({ "name": name })).await;
+        let id = pg["id"].as_str().unwrap().to_string();
+        r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{project}/resources/postgres/{id}"), Some(json!({ "x": 0, "y": 0 }))).await;
+        let branches = r.get(&format!("/v1/projects/{id}")).await["branches"].clone();
+        let main = branches.as_array().unwrap().iter().find(|b| b["name"] == "main").unwrap().clone();
+        (id, main["endpoint"]["id"].as_str().unwrap().to_string(), main["connection_uri"].as_str().unwrap().to_string())
+    };
+    let (_, old_endpoint, old_url) = database("olddb").await;
+    let (new, new_endpoint, new_url) = database("shopdb").await;
+    assert!(pg_connects(&old_url, Duration::from_secs(90)).await && pg_connects(&new_url, Duration::from_secs(90)).await, "both computes start");
+    // One statement's first value, as the project's owner (the console's query route).
+    let sql = |endpoint: String, sql: &'static str| async move {
+        let a = r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": sql })).await;
+        a["results"].as_array().and_then(|rs| rs.last()).and_then(|l| l["rows"][0][0].as_str()).unwrap_or_default().to_string()
+    };
+    sql(
+        old_endpoint.clone(),
+        "CREATE EXTENSION pgcrypto; CREATE EXTENSION pg_stat_statements; \
+         CREATE TABLE users (id int PRIMARY KEY, name text, token text DEFAULT encode(gen_random_bytes(8), 'hex')); INSERT INTO users SELECT g, 'user ' || g FROM generate_series(1, 40) g; \
+         CREATE FUNCTION runs_as() RETURNS text LANGUAGE sql SECURITY DEFINER AS $f$ SELECT current_user || ' ' || current_setting('is_superuser') $f$;",
+    )
+    .await;
+
+    // The app's own role on the new database, and a role that may only read it: roll secrets'
+    // managed links, which the service gets as the project's secrets.
+    r.post(
+        &format!("/v1/secrets/projects/{}/environments/production/changes", p.id),
+        json!({ "ops": [
+            { "op": "set", "key": "APP_DATABASE_URL", "link": { "kind": "postgres", "ref": new, "field": "role_url", "mode": "managed" } },
+            { "op": "set", "key": "REPORTS_DATABASE_URL", "link": { "kind": "postgres", "ref": new, "field": "role_url", "mode": "managed", "options": { "permission": "read" } } },
+        ] }),
+    )
+    .await;
+    let (app_url, reports_url) = (p.value("APP_DATABASE_URL").await, p.value("REPORTS_DATABASE_URL").await);
+    assert!(pg_connects(&app_url, Duration::from_secs(30)).await && pg_connects(&reports_url, Duration::from_secs(30)).await);
+
+    // A service linked to the new database, deployed (the copy runs on its network).
+    let start = "mkdir -p /tmp/w; httpd -f -p $PORT -h /tmp/w";
+    let svc = r
+        .post("/v1/apps/services", json!({ "project": p.id, "name": "web", "source": { "kind": "image", "image": "busybox:1.37" }, "run": { "port": 8080, "start": start, "memory_mb": 256, "cpu": 0.5 }, "links": [{ "kind": "postgres", "ref": new }] }))
+        .await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    *gone.0.lock().unwrap() = Some((id.clone(), format!("roll-apps-net-{}-production", p.id.strip_prefix("prj_").unwrap_or(&p.id))));
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let deploy = svc["environments"][0]["latest"]["id"].as_str().unwrap().to_string();
+    let began = Instant::now();
+    loop {
+        let d = r.get(&format!("{env}/deploys/{deploy}")).await;
+        match d["status"].as_str().unwrap_or_default() {
+            "active" => break,
+            "queued" | "building" | "deploying" => assert!(began.elapsed() < Duration::from_secs(240), "the deploy never ended: {d}"),
+            _ => panic!("the deploy failed: {d}"),
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    // The link's own URL, as the deploy handed it to the service: the database's owner role.
+    let link_url = r.get(&format!("/v1/projects/{new}")).await["branches"].as_array().unwrap().iter().find(|b| b["name"] == "main").and_then(|b| b["app_connection_uri"].as_str()).expect("the deploy made the link's owner role").to_string();
+
+    // The copy, from the old database's URL in a sealed variable.
+    r.call(reqwest::Method::PATCH, &format!("{env}/variables"), Some(json!({ "set": { "OLD_DATABASE_URL": old_url }, "seal": ["OLD_DATABASE_URL"] }))).await;
+    let copy = |body: serde_json::Value| {
+        let env = env.clone();
+        async move {
+            let job = r.post(&format!("{env}/data/copy"), body).await["id"].as_str().unwrap().to_string();
+            let began = Instant::now();
+            loop {
+                let j = r.get(&format!("{env}/jobs/{job}")).await;
+                if j["status"] != "running" {
+                    let log = r.get(&format!("{env}/jobs/{job}/logs")).await;
+                    break (j, log.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\n"));
+                }
+                assert!(began.elapsed() < Duration::from_secs(300), "the copy never ended");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    };
+    let (job, log) = copy(json!({ "from_var": "OLD_DATABASE_URL" })).await;
+    // The link's own role reads and changes what was moved in at once: no deploy in between.
+    let (owner_role, conn) = tokio_postgres::connect(&link_url, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    assert_eq!(owner_role.query_one("SELECT count(*) FROM users", &[]).await.map(|r| r.get::<_, i64>(0)).unwrap_or_else(|e| panic!("the link's role reads the copied table: {e}\n{log}")), 40);
+    owner_role.batch_execute("ALTER TABLE users ADD COLUMN signed_up date").await.expect("the link's role migrates the copied table");
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("succeeded"), Some(0)), "{job}\n{log}");
+    assert!(log.contains("public.users: 40 rows") && log.contains("the source's extensions, made first: pg_stat_statements, pgcrypto"), "{log}");
+
+    // What it made: the owner role's, which is no superuser and has no login; the extensions the
+    // owner made; no role but the two managed ones left.
+    let owned = sql(
+        new_endpoint.clone(),
+        "SELECT concat_ws(' ', (SELECT r.rolname FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner WHERE c.relname = 'users'), \
+                (SELECT r.rolname FROM pg_proc f JOIN pg_roles r ON r.oid = f.proowner WHERE f.proname = 'runs_as' AND f.prosecdef), \
+                (SELECT rolsuper OR rolcanlogin FROM pg_roles WHERE rolname = 'roll_owner'), \
+                (SELECT string_agg(extname, ',' ORDER BY extname) FROM pg_extension WHERE extname <> 'plpgsql'), \
+                (SELECT count(*) FROM pg_roles WHERE rolname ~ '^roll_[a-z0-9]{12}$'))",
+    )
+    .await;
+    assert_eq!(owned, "roll_owner roll_owner f pg_stat_statements,pgcrypto 2", "{log}");
+    // Whoever may call the function gets the owner role's rights from it, never a superuser's.
+    let (reports, conn) = tokio_postgres::connect(&reports_url, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    assert_eq!(reports.query_one("SELECT runs_as()", &[]).await.unwrap().get::<_, String>(0), "roll_owner off");
+    assert!(reports.simple_query("ALTER TABLE users ADD COLUMN mine text").await.is_err(), "a role that only reads changes nothing");
+    // The app's role changes the tables it moved in (a migration), with the rows there.
+    let (app, conn) = tokio_postgres::connect(&app_url, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    app.batch_execute("ALTER TABLE users ADD COLUMN plan text DEFAULT 'free'; CREATE INDEX users_name ON users (name)").await.expect("the app's role migrates the copied table");
+    assert_eq!(app.query_one("SELECT count(*) FROM users WHERE plan = 'free' AND length(token) = 16", &[]).await.unwrap().get::<_, i64>(0), 40);
+    // The copy set nothing else on the database: the project's own login still drops what it
+    // makes (a writer's drop guard is its query's to set, never a copy's).
+    let (owner, conn) = tokio_postgres::connect(&new_url, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    owner.batch_execute("CREATE TABLE scratch (id int); DROP TABLE scratch").await.expect("the project's login drops a table");
+
+    // The source gains an extension the target hasn't got, and the app plants a function in
+    // `public` that would stand in for one an extension's script calls: the copy refuses by the
+    // extension's name before anything is copied, and makes nothing.
+    sql(old_endpoint.clone(), "CREATE EXTENSION citext").await;
+    owner_role.batch_execute("CREATE FUNCTION public.lower(text) RETURNS text LANGUAGE sql AS $f$ SELECT 'planted' $f$").await.expect("the app writes to public");
+    let (job, log) = copy(json!({ "from_var": "OLD_DATABASE_URL", "into_existing": true })).await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("failed"), Some(69)), "{job}\n{log}");
+    assert!(log.contains("citext (") && log.contains("routines, operators or types"), "{log}");
+    let left = sql(new_endpoint.clone(), "SELECT concat_ws(' ', (SELECT count(*) FROM pg_extension WHERE extname = 'citext'), (SELECT count(*) FROM users), (SELECT count(*) FROM pg_roles WHERE rolname ~ '^roll_[a-z0-9]{12}$'))").await;
+    assert_eq!(left, "0 40 2", "{log}");
+
+    r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{id}"), None).await;
+    r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{id}"), None).await;
 }
 
 /// Whether `SELECT 1` runs over `url` within `patience` (a compute may still be starting).

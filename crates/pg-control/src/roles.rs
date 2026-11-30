@@ -10,7 +10,11 @@
 //! what its ancestors' roles own as it takes what the superuser owns.
 
 /// The loops that hand the objects `me` owns in the app's schemas to `role`: shared by a
-/// branch's app role and the database's owner role.
+/// branch's app role and the database's owner role. A routine that a superuser's code runs stays
+/// where it is: an event trigger's (every one is a superuser's, and runs as whoever's DDL fires
+/// it), or a trigger's on a superuser's table that stays the superuser's (an extension's, another
+/// superuser's). Its owner could rewrite its body, and the next DDL roll or the operator runs as
+/// the superuser would run it.
 macro_rules! move_owned {
     () => {
         r#"  FOR r IN SELECT n.nspname FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname NOT IN ('information_schema', 'roll_guard') AND n.nspowner = me
@@ -24,7 +28,11 @@ macro_rules! move_owned {
   END LOOP;
   FOR r IN SELECT p.oid::regprocedure AS name FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
            WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname NOT IN ('information_schema', 'roll_guard') AND p.proowner = me
-             AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e') LOOP
+             AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+             AND NOT EXISTS (SELECT 1 FROM pg_event_trigger e WHERE e.evtfoid = p.oid)
+             AND NOT EXISTS (SELECT 1 FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid JOIN pg_roles o ON o.oid = c.relowner
+                             WHERE g.tgfoid = p.oid AND o.rolsuper AND (c.relowner <> me
+                               OR EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'))) LOOP
     EXECUTE format('ALTER ROUTINE %s OWNER TO %I', r.name, role);
   END LOOP;
   FOR r IN SELECT t.oid::regtype AS name FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
@@ -37,15 +45,119 @@ macro_rules! move_owned {
     };
 }
 
+/// The start of roll's own DDL as the project's superuser: only the catalog's names resolve, and
+/// no trigger fires. `session_replication_role = replica` stops ordinary triggers, and event
+/// triggers not set `ENABLE ALWAYS` or `ENABLE REPLICA` (which only a superuser can set, and
+/// [`take_back!`] disables where the function isn't a superuser's), on every major; from 17
+/// `event_triggers = off` stops every event trigger. [`catalog_only`] sets that at connect too:
+/// this is for the majors before it, and for rolld's own SQL through the `/query` route, which
+/// connects as the operator's SQL does.
+macro_rules! no_triggers {
+    () => {
+        "SET search_path = pg_catalog, pg_temp; SET session_replication_role = replica; \
+         DO $roll_nt$ BEGIN IF current_setting('server_version_num')::int >= 170000 THEN SET event_triggers = off; END IF; END $roll_nt$; "
+    };
+}
+
+/// [`no_triggers!`] as a value.
+pub const NO_TRIGGERS: &str = no_triggers!();
+
+/// Takes every event trigger's function back from a role that isn't a superuser, and disables the
+/// trigger. An event trigger is the superuser's, and its function runs as the superuser whose
+/// statement fires it, so the function is the superuser's too; but `ROLE_SQL` and `OWNER_SQL`
+/// used to hand every routine in the app's schemas to the branch's app role and to `roll_owner`
+/// ([`move_owned!`] keeps these now), and a role that owns one, or a writer that's a member of
+/// it, can replace its body: the operator's next DDL would run it as the superuser. Taking the function back doesn't undo a body already replaced, and nothing here can
+/// tell one from the operator's own, so the trigger is disabled until they've read it: the
+/// warning and the trigger's comment say how to enable it again (as it was: `ENABLE ALWAYS`,
+/// `ENABLE REPLICA`).
+///
+/// It follows [`no_triggers!`] (the pinned path; no trigger fires for its own DDL) and still
+/// disables every such trigger before it changes a function's owner: before Postgres 17 nothing
+/// else stops one a superuser set `ENABLE ALWAYS` or `ENABLE REPLICA` (`ALTER EVENT TRIGGER`
+/// itself fires none).
+///
+/// Cheap and idempotent: one catalog query, and nothing more when every function is a
+/// superuser's. Two at once are fine (they queue on `pg_event_trigger`, which only superusers'
+/// event trigger DDL locks). The owner can hold its function's row in an open transaction: after
+/// 5 s the trigger stays disabled, the warning says the function is still the role's, and the
+/// next run takes it. Each warning carries [`TOOK_BACK`].
+///
+/// A read replica can't change either, and only a `login` trigger fires there (it has no DDL):
+/// with such a trigger enabled this fails, so the operator's SQL doesn't open a session that
+/// would run it; any SQL through roll on the primary clears it.
+macro_rules! take_back {
+    () => {
+        r#"DO $roll_tb$
+DECLARE
+  r record;
+  found jsonb;
+  wait text;
+  said text;
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_event_trigger e JOIN pg_proc p ON p.oid = e.evtfoid JOIN pg_roles o ON o.oid = p.proowner WHERE NOT o.rolsuper) THEN
+    RETURN;
+  END IF;
+  IF pg_is_in_recovery() THEN
+    IF EXISTS (SELECT 1 FROM pg_event_trigger e JOIN pg_proc p ON p.oid = e.evtfoid JOIN pg_roles o ON o.oid = p.proowner
+               WHERE NOT o.rolsuper AND e.evtevent = 'login' AND e.evtenabled <> 'D') THEN
+      RAISE EXCEPTION 'a login event trigger''s function here is owned by a role that isn''t a superuser, and a read replica can''t change that: run any SQL on the branch''s primary endpoint first (roll disables the trigger there), then this again'
+        USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+    RETURN;
+  END IF;
+  wait := current_setting('lock_timeout');
+  PERFORM set_config('lock_timeout', '5s', true);
+  -- The database's owner can set this too: the warnings below are how roll hears what was done.
+  PERFORM set_config('client_min_messages', 'warning', true);
+  LOCK TABLE pg_event_trigger IN SHARE ROW EXCLUSIVE MODE;
+  SELECT jsonb_agg(jsonb_build_object('name', e.evtname, 'enabled', e.evtenabled, 'fn', p.oid::regprocedure::text, 'owner', o.rolname,
+                                      'note', obj_description(e.oid, 'pg_event_trigger')) ORDER BY e.evtname)
+    INTO found FROM pg_event_trigger e JOIN pg_proc p ON p.oid = e.evtfoid JOIN pg_roles o ON o.oid = p.proowner WHERE NOT o.rolsuper;
+  FOR r IN SELECT * FROM jsonb_to_recordset(coalesce(found, '[]')) AS x(name text, enabled text) WHERE x.enabled <> 'D' LOOP
+    EXECUTE format('ALTER EVENT TRIGGER %I DISABLE', r.name);
+  END LOOP;
+  FOR r IN SELECT * FROM jsonb_to_recordset(coalesce(found, '[]')) AS x(name text, enabled text, fn text, owner text, note text) LOOP
+    said := format('event trigger %I %s: its function %s was owned by %I, which isn''t a superuser and could have replaced its body, and an event trigger''s function runs as the superuser whose statement fires it.',
+                   r.name, CASE r.enabled WHEN 'D' THEN 'was disabled already' ELSE 'is disabled' END, r.fn, r.owner);
+    BEGIN
+      EXECUTE format('ALTER FUNCTION %s OWNER TO %I', r.fn, current_user);
+      said := said || format(' The function is %I''s now. Read it', current_user)
+        || CASE r.enabled WHEN 'D' THEN ' before the trigger is enabled again.'
+           ELSE format(', then: ALTER EVENT TRIGGER %I %s', r.name, CASE r.enabled WHEN 'R' THEN 'ENABLE REPLICA' WHEN 'A' THEN 'ENABLE ALWAYS' ELSE 'ENABLE' END) END;
+    EXCEPTION WHEN OTHERS THEN
+      said := said || format(' The function is still %I''s (%s): roll takes it back with the next SQL it runs here. Leave the trigger disabled until then.', r.owner, SQLERRM);
+    END;
+    EXECUTE format('COMMENT ON EVENT TRIGGER %I IS %L', r.name, concat_ws(E'\n', r.note, 'roll, ' || current_date || ': ' || said));
+    RAISE WARNING USING MESSAGE = said, ERRCODE = '01R0L';
+  END LOOP;
+  PERFORM set_config('lock_timeout', wait, true);
+END
+$roll_tb$; "#
+    };
+}
+
+/// [`take_back!`] on a session of its own (after [`no_triggers!`]): what runs before the
+/// operator's SQL, which keeps the database's path and its triggers.
+pub const TAKE_BACK: &str = concat!(no_triggers!(), take_back!());
+
+/// The SQLSTATE of [`take_back!`]'s warnings (class 01, a warning; no code of Postgres's): each
+/// says what was done to one event trigger.
+pub const TOOK_BACK: &str = "01R0L";
+
 /// Makes (or re-passwords) the role and gives it the app's objects: what the superuser owns,
 /// and what the roles of the project's other branches (`{others}`: an array literal) own in
 /// this branch's copy. `{role}` and `{password}` are quoted literals. Extension members, the
 /// system schemas, and sequences owned by a column (they follow their table) are left as they
-/// are. Only the catalog's names resolve. Changing an owner locks the object: on a database in
-/// use (the root branch's, an app connected) it waits 10 s at most for each, then fails with
-/// nothing changed, never queueing the app's queries behind a long transaction.
+/// are. Only the catalog's names resolve, and no trigger fires. Changing an owner locks the
+/// object: on a database in use (the root branch's, an app connected) it waits 10 s at most for
+/// each, then fails with nothing changed, never queueing the app's queries behind a long
+/// transaction. It starts by taking back what an older one handed over: event triggers'
+/// functions ([`take_back!`]).
 pub const ROLE_SQL: &str = concat!(
-    r#"SET search_path = pg_catalog, pg_temp; SET lock_timeout = '10s'; DO $roll$
+    no_triggers!(),
+    take_back!(),
+    r#"SET lock_timeout = '10s'; DO $roll$
 DECLARE
   r record;
   me oid;
@@ -75,9 +187,12 @@ BEGIN
 /// token that may only write runs as a member of it, never as the superuser (docs/mcp.md,
 /// decision 6). Idempotent and cheap after the first run; run before each such query, it also
 /// takes what was made since through the superuser's own connection string, and replaces the
-/// drop guard's function when its body isn't today's. Two at once are fine.
+/// drop guard's function when its body isn't today's. Two at once are fine. It starts with
+/// [`take_back!`]: an event trigger's function is never an owner role's.
 pub const OWNER_SQL: &str = concat!(
-    r#"SET search_path = pg_catalog, pg_temp; DO $roll$
+    no_triggers!(),
+    take_back!(),
+    r#"DO $roll$
 DECLARE
   r record;
   me oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
@@ -171,8 +286,14 @@ WHERE NOT (o.rolsuper OR o.rolcreaterole OR o.rolcreatedb OR o.rolreplication OR
 /// branch's app role, a writer through `roll_owner`), and an owner can `ALTER DATABASE … SET
 /// search_path` to a schema of its own, where a function named as one roll calls would run as
 /// the superuser. A setting sent at connect outranks the database's and the role's, and is what
-/// `RESET` goes back to. The operator's own SQL keeps the database's path ([`crate::SqlAs::Owner`]).
-pub const CATALOG_ONLY: &str = "-c search_path=pg_catalog,pg_temp";
+/// `RESET` goes back to. From Postgres 17 no event trigger fires either: each is a superuser's,
+/// but its function may be another's to rewrite (one made before roll kept those from the app's
+/// roles), and it runs as the superuser whose DDL fires it. Before 17 the SQL starts with
+/// [`NO_TRIGGERS`] where it does DDL. The operator's own SQL keeps the database's path and its
+/// triggers ([`crate::SqlAs::Owner`]).
+pub fn catalog_only(pg_version: u32) -> &'static str {
+    if pg_version >= 17 { "-c search_path=pg_catalog,pg_temp -c event_triggers=off" } else { "-c search_path=pg_catalog,pg_temp" }
+}
 
 /// `ROLE_SQL` for `role` with `password`, taking what `others` (the roles of the project's
 /// other branches) own here too.

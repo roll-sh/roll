@@ -64,8 +64,9 @@ impl std::fmt::Debug for Salt {
 }
 
 /// What masking a branch runs: one statement that rewrites every masked column (one `UPDATE`
-/// per table, and one more where a unique index covers a column that keeps its values' shape; all
-/// in one transaction, with the tables' triggers off so none copies the old values elsewhere),
+/// per table, and one more where a unique index covers a column that keeps its values' shape or
+/// reads a masked path inside a column's JSON; all in one transaction, with the tables' triggers
+/// off so none copies the old values elsewhere),
 /// then each table's `VACUUM FULL` (the rows as they were leave the branch's
 /// files), every materialized view refreshed (none keeps the old values), and a checkpoint.
 #[derive(Clone, PartialEq)]
@@ -110,6 +111,13 @@ pub fn names_column(rules: &BTreeMap<String, String>, column: &str) -> bool {
 /// → rule), or why a rule can't be one. `salt` (the project's) keys every rule that hashes, so a
 /// value can't be found again by hashing guesses, and the same input gives the same output in
 /// every branch of the project, so joins on it match.
+/// From PostgreSQL 17, no event trigger fires in this transaction (see [`postgres`]).
+const NO_EVENT_TRIGGERS_LOCAL: &str = "DO $roll$ BEGIN IF pg_catalog.current_setting('server_version_num')::int >= 170000 THEN PERFORM pg_catalog.set_config('event_triggers', 'off', true); END IF; END $roll$;\n";
+/// Around the plan's DDL: no event trigger that isn't `ENABLE ALWAYS` fires, on every major.
+const DDL_BEGINS: &str = "SET LOCAL session_replication_role = replica;\n";
+/// Before the rows are rewritten: foreign keys hold again.
+const DDL_ENDS: &str = "SET LOCAL session_replication_role = origin;\n";
+
 pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan, String> {
     let mut tables: BTreeMap<(String, String), BTreeMap<String, Rewrite>> = BTreeMap::new();
     for (path, rule) in columns {
@@ -127,12 +135,14 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
     // The salt, as each statement reads it: set once for the transaction (below), so it's in the
     // statement's text once.
     const SALT: &str = "(SELECT current_setting('roll.mask_salt'))";
-    // A table's rewrite, and its columns that a one-to-one rule may have written set aside
-    // (`roll_park`): each with whether a unique index covers it, read once a statement.
+    // A table's rewrite; what takes back the values a one-to-one rule may have written set aside
+    // (`roll_park`), each with when it did (a unique index covers the column, or reads the path:
+    // read from the catalog once a statement); and its columns with rules for paths inside them.
     #[derive(Default)]
     struct Sets {
         rewrite: Vec<String>,
-        parked: Vec<(String, String)>,
+        back: Vec<(String, String)>,
+        json: Vec<String>,
     }
     let mut sets: BTreeMap<&(String, String), Sets> = BTreeMap::new();
     for (at, rewrites) in &tables {
@@ -148,17 +158,33 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
                     "hash" => format!("md5({SALT} || {c}::text)"),
                     "email" => format!("CASE WHEN {c} IS NULL THEN NULL ELSE 'user-' || left(md5({SALT} || {c}::text), 12) || '@example.invalid' END"),
                     r if REALISTIC.contains(&r) => {
-                        table.parked.push((unique.clone(), c.clone()));
+                        table.back.push((unique.clone(), format!("{c} = CASE WHEN {unique} THEN pg_temp.roll_unpark({c}::text) ELSE {c} END")));
                         format!("pg_temp.roll_mask({}, {SALT}, {c}::text, {unique}, {unique})", literal(r))
                     }
                     r => literal(r.strip_prefix("fixed:").unwrap_or(r)),
                 },
                 // The column's JSON with each path's rule applied in turn (a `json` column's goes
-                // through `jsonb` and back).
-                None => rewrite.paths.iter().fold(format!("pg_temp.roll_json({c}, {})", literal(&format!("{}.{}.{column}", at.0, at.1))), |json, (inside, rule)| {
-                    let parts: Vec<String> = inside.iter().map(|p| literal(p)).collect();
-                    format!("pg_temp.roll_mask_json({json}, ARRAY[{}], 1, {}, {SALT}, {unique})", parts.join(", "), literal(rule))
-                }),
+                // through `jsonb` and back). How each is written is the catalog's word on the
+                // unique indexes and exclusion constraints that read the path (`roll_unique_path`):
+                // one-to-one under one, and set aside first, then taken back, where each of the
+                // column's is followed to the paths it reads.
+                None => {
+                    let json = format!("pg_temp.roll_json({c}, {})", literal(&format!("{}.{}.{column}", at.0, at.1)));
+                    let paths: Vec<(String, String, &String)> = rewrite
+                        .paths
+                        .iter()
+                        .map(|(inside, rule)| {
+                            let parts = format!("ARRAY[{}]", inside.iter().map(|p| literal(p)).collect::<Vec<_>>().join(", "));
+                            let how = format!("(SELECT pg_temp.roll_unique_path({rel}, {}, {parts}))", literal(column));
+                            (parts, how, rule)
+                        })
+                        .collect();
+                    let back = paths.iter().fold(json.clone(), |json, (parts, how, _)| format!("pg_temp.roll_unpark_json({json}, {parts}, {how})"));
+                    let aside: Vec<String> = paths.iter().map(|(_, how, _)| format!("{how} = 2")).collect();
+                    table.back.push((aside.join(" OR "), format!("{c} = {back}")));
+                    table.json.push(column.clone());
+                    paths.iter().fold(json, |json, (parts, how, rule)| format!("pg_temp.roll_mask_json({json}, {parts}, 1, {}, {SALT}, {how})", literal(rule)))
+                }
             };
             table.rewrite.push(format!("{c} = {value}"));
         }
@@ -169,6 +195,14 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
     // triggers are switched off and then put back exactly as they were (`ALWAYS`, `REPLICA` and
     // disabled ones too; `session_replication_role` would let those fire).
     //
+    // No event trigger fires for the plan's DDL either (the temporary functions and table, the
+    // triggers' switching, a view's refresh): each is a superuser's, but its function may be the
+    // branch's role's to rewrite (one an older pg-control handed it), and it would run as the
+    // superuser this runs as. From PostgreSQL 17 `event_triggers` is off for the whole plan; before
+    // it, `session_replication_role = replica` (which stops event triggers not `ENABLE ALWAYS`)
+    // holds around the DDL only, and is `origin` again while the rows are rewritten, so a foreign
+    // key still holds against them (the rewrite is no DDL: no event trigger fires for it).
+    //
     // The statement holds the salt, so the server logs none of it: not if it fails (in the
     // transaction), and not for how long it ran (which is written once the transaction is over,
     // so for the session, which ends with the statement). Nothing here can stop a server set to
@@ -177,6 +211,8 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
         "BEGIN;\nSET LOCAL search_path = pg_catalog, pg_temp;\nSET LOCAL standard_conforming_strings = on;\n\
          SET LOCAL log_min_error_statement = 'panic';\nSET log_min_duration_statement = -1;\n",
     );
+    update.push_str(NO_EVENT_TRIGGERS_LOCAL);
+    update.push_str(DDL_BEGINS);
     // The functions first, always: the salt then comes well past the start of a running
     // statement that Postgres shows the roles that may read other sessions' (`pg_stat_activity`:
     // `track_activity_query_size`, 1024 bytes unless the server was given more).
@@ -187,22 +223,35 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
         rels.join(", ")
     ));
     update.push_str("DO $roll$ DECLARE r record; BEGIN FOR r IN SELECT DISTINCT rel FROM roll_triggers LOOP EXECUTE pg_catalog.format('ALTER TABLE %s DISABLE TRIGGER USER', r.rel); END LOOP; END $roll$;\n");
+    update.push_str(DDL_ENDS);
     // For this transaction only, and answered as a boolean (a statement's rows go back to the caller).
     update.push_str(&format!("SELECT set_config('roll.mask_salt', {}, true) IS NULL;\n", literal(salt.expose())));
     let mut after = Vec::new();
     for ((schema, table), sets) in &sets {
         let t = format!("{}.{}", ident(schema), ident(table));
-        update.push_str(&format!("UPDATE {t} SET {};\n", sets.rewrite.join(", ")));
+        let rewrite = format!("UPDATE {t} SET {}", sets.rewrite.join(", "));
+        match sets.json.is_empty() {
+            true => update.push_str(&format!("{rewrite};\n")),
+            // Paths inside JSON: run where a unique index that isn't followed to its paths, and
+            // refuses the one pass it gets, is named with why (`roll_rewrite`). The statement
+            // goes in as one literal.
+            false => {
+                let rel = literal(&t);
+                let columns: Vec<String> = sets.json.iter().map(|c| literal(c)).collect();
+                update.push_str(&format!("SELECT pg_temp.roll_rewrite({}, {rel}::regclass, ARRAY[{}]);\n", literal(&rewrite), columns.join(", ")));
+            }
+        }
         // The values set aside, taken back: only where a unique index covers one of the columns
-        // (a second pass over the table, so not where none does).
-        if !sets.parked.is_empty() {
-            let back: Vec<String> = sets.parked.iter().map(|(unique, c)| format!("{c} = CASE WHEN {unique} THEN pg_temp.roll_unpark({c}::text) ELSE {c} END")).collect();
-            let any: Vec<&str> = sets.parked.iter().map(|(unique, _)| unique.as_str()).collect();
+        // or reads one of the paths (a second pass over the table, so not where none does).
+        if !sets.back.is_empty() {
+            let back: Vec<&str> = sets.back.iter().map(|(_, set)| set.as_str()).collect();
+            let any: Vec<&str> = sets.back.iter().map(|(when, _)| when.as_str()).collect();
             update.push_str(&format!("UPDATE {t} SET {} WHERE {};\n", back.join(", "), any.join(" OR ")));
         }
         // Maintenance runs as the table's owner, with a safe search_path (PostgreSQL 17+).
         after.push(format!("VACUUM (FULL, ANALYZE) {t}"));
     }
+    update.push_str(DDL_BEGINS);
     update.push_str(
         "DO $roll$ DECLARE r record; BEGIN FOR r IN SELECT * FROM roll_triggers LOOP EXECUTE pg_catalog.format('ALTER TABLE %s %s TRIGGER %I', r.rel, \
          CASE r.tgenabled WHEN 'A' THEN 'ENABLE ALWAYS' WHEN 'R' THEN 'ENABLE REPLICA' WHEN 'D' THEN 'DISABLE' ELSE 'ENABLE' END, r.tgname); END LOOP; END $roll$;\n",
@@ -210,7 +259,9 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
     update.push_str("COMMIT;");
     // A materialized view refreshes as its owner (the branch's role), never as the superuser.
     after.push(
-        "SET search_path = pg_catalog, pg_temp; DO $roll$ DECLARE v record; BEGIN FOR v IN SELECT schemaname, matviewname FROM pg_catalog.pg_matviews WHERE ispopulated LOOP \
+        "SET search_path = pg_catalog, pg_temp; SET session_replication_role = replica; \
+         DO $roll$ BEGIN IF pg_catalog.current_setting('server_version_num')::int >= 170000 THEN PERFORM pg_catalog.set_config('event_triggers', 'off', false); END IF; END $roll$; \
+         DO $roll$ DECLARE v record; BEGIN FOR v IN SELECT schemaname, matviewname FROM pg_catalog.pg_matviews WHERE ispopulated LOOP \
          EXECUTE pg_catalog.format('REFRESH MATERIALIZED VIEW %I.%I', v.schemaname, v.matviewname); END LOOP; END $roll$"
             .into(),
     );
@@ -807,6 +858,7 @@ pub fn search_columns(mapping: &serde_json::Value, max: usize) -> Vec<Column> {
 #[cfg(test)]
 mod tests {
 
+    use super::{DDL_BEGINS, DDL_ENDS};
     use std::collections::BTreeMap;
 
     /// Rules become one transaction per branch, names and values quoted whatever they hold.
@@ -816,6 +868,7 @@ mod tests {
             ("public.users.email", "email"),
             ("public.users.name", "fixed:it's; DROP TABLE users; --"),
             ("app.we\"ird.ip", "null"),
+            ("app.docs.body.it's$roll$.pin", "format"),
         ]
         .into_iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
@@ -824,13 +877,24 @@ mod tests {
         assert!(p.update.starts_with("BEGIN;\n") && p.update.ends_with("COMMIT;"), "{}", p.update);
         assert!(p.update.contains("SET LOCAL search_path = pg_catalog, pg_temp"), "only the catalog's names: {}", p.update);
         assert!(p.update.contains("DISABLE TRIGGER USER") && p.update.contains("ENABLE ALWAYS"), "triggers off, then back as they were: {}", p.update);
-        assert!(!p.update.contains("session_replication_role"), "REPLICA triggers would fire: {}", p.update);
+        // No event trigger fires for the DDL (from 17 none at all), and the rows are rewritten in
+        // `origin` mode: REPLICA triggers stay off (they're disabled), foreign keys hold.
+        assert!(p.update.contains("set_config('event_triggers', 'off', true)"), "{}", p.update);
+        let ddl = |part: &str| p.update.find(part).unwrap_or_else(|| panic!("{part}: {}", p.update));
+        let (replica, origin, rewrite) = (ddl(DDL_BEGINS), ddl(DDL_ENDS), ddl("UPDATE "));
+        assert!(replica < ddl("CREATE TEMP TABLE roll_triggers") && origin > ddl("DISABLE TRIGGER USER") && origin < rewrite, "{}", p.update);
+        assert!(p.update.rfind(DDL_BEGINS).unwrap() > p.update.rfind("UPDATE ").unwrap() && p.update.rfind(DDL_BEGINS).unwrap() < ddl("ENABLE ALWAYS"), "{}", p.update);
+        assert!(p.after.iter().any(|a| a.contains("REFRESH MATERIALIZED VIEW") && a.contains("session_replication_role = replica") && a.contains("'event_triggers', 'off'")), "{:?}", p.after);
         assert!(p.update.contains("md5((SELECT current_setting('roll.mask_salt')) || \"email\"::text)"), "salted: {}", p.update);
         assert!(p.update.matches("s4lt").count() == 1 && p.update.find("s4lt") > Some(1024), "the salt once, past what pg_stat_activity shows of a running statement: {}", p.update);
         assert!(p.update.contains(r#"UPDATE "public"."users" SET "email" = CASE WHEN "email" IS NULL"#), "{}", p.update);
         assert!(p.update.contains(r#""name" = 'it''s; DROP TABLE users; --'"#), "a value stays one literal: {}", p.update);
         assert!(p.update.contains(r#"UPDATE "app"."we""ird" SET "ip" = NULL"#), "a quote in a name stays a name: {}", p.update);
-        assert_eq!(p.after.len(), 4, "two tables' vacuums, the views, a checkpoint");
+        // A path inside JSON: its statement is one literal handed to `roll_rewrite` (its keys quoted
+        // twice), then what a unique index made it set aside is taken back.
+        assert!(p.update.contains(r#"SELECT pg_temp.roll_rewrite('UPDATE "app"."docs" SET "body" = pg_temp.roll_mask_json("#) && p.update.contains("ARRAY[''it''''s$roll$'', ''pin'']"), "{}", p.update);
+        assert!(p.update.contains(r#"UPDATE "app"."docs" SET "body" = pg_temp.roll_unpark_json("#) && p.update.contains(r#"WHERE (SELECT pg_temp.roll_unique_path('"app"."docs"'::regclass, 'body', ARRAY['it''s$roll$', 'pin'])) = 2;"#), "{}", p.update);
+        assert_eq!(p.after.len(), 5, "three tables' vacuums, the views, a checkpoint");
         assert!(!format!("{p:?}").contains("s4lt"), "the salt is in no Debug: {p:?}");
         assert!(p.update.contains("SET LOCAL log_min_error_statement = 'panic'") && p.update.contains("\nSET log_min_duration_statement = -1"), "nor in the server's log if the rewrite fails or runs long: {}", p.update);
         assert!(super::postgres(&[("a.b.c".to_string(), "mask_default()".to_string())].into_iter().collect(), &super::Salt::new("s")).is_err());

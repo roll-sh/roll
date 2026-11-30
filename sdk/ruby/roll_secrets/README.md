@@ -1,10 +1,11 @@
 # roll secrets for Ruby
 
 A client for roll secrets (docs/secrets.md, "Consumption") with the same surface as
-`@roll/secrets`, `sdk/go/secrets` and `sdk/python/roll_secrets`: an environment's values, the
-runtime resolve (sealed to a key only this process holds, if asked), the digest that moves when the
-values would, a watch that follows it and renews dynamic leases, and transit encryption keys.
-Ruby's standard library only (`net/http`, `json`, `openssl`), sealed resolves included.
+`@roll/secrets`, `sdk/go/secrets` and `sdk/python/roll_secrets`: an environment's values (or their
+export as text), the runtime resolve (sealed to a key only this process holds, if asked), the digest
+that moves when the values would, a watch that long-polls it and renews dynamic leases, one key's
+record, stored value, writes and TOTP code, and transit encryption keys. Ruby's standard library
+only (`net/http`, `json`, `openssl`), sealed resolves included.
 
 ```ruby
 require "roll_secrets"
@@ -13,6 +14,9 @@ require "roll_secrets"
 # workload identity's login with the workload's own OIDC token: no long-lived token in CI.
 c = RollSecrets.from_env
 v = c.values("production")                        # v.values["DATABASE_URL"]
+v = c.values("production", dynamic: false)        # no dynamic credential issued: named in v.dynamic
+v = c.values("production", resolve: false)        # references as written
+text = c.export("production", "dotenv")           # also shell, json, yaml, docker, kubernetes
 
 key = RollSecrets.generate_key                     # sealed to a key only this process holds
 v = c.resolve_sealed("production", "app:web", key)
@@ -20,15 +24,41 @@ v = c.resolve_sealed("production", "app:web", key)
 stop = RollSecrets::Stop.new                       # stop.set ends the watch
 Thread.new { c.watch("production", stop: stop) { |v| reload(v.values) } }
 
+c.secret("production", "STRIPE_KEY")               # its record, never its value (nil: no such key)
+c.stored_value("production", "DATABASE_URL")       # as stored: a reference as written (audited)
+c.set("production", "FEATURE_FLAG", "on", comment: "rollout")
+c.delete("production", "FEATURE_FLAG")             # .deleted is false when it wasn't there
+c.totp("production", "REGISTRY_TOTP").code         # roll's code; RollSecrets.totp_at(seed) computes one here
+
 cards = c.transit("cards")                         # an encryption key that stays in roll
 ct = cards.encrypt(card_number, "order:42")
 # Read per request? Keep answers 30 s, then ask for what changed since (`…/values/delta`:
 # nothing while unchanged, only the changed keys after a change). A watch reads changes the same way.
-c = RollSecrets::Client.new(api, token, cache_ttl: 30)
+c = RollSecrets::Client.new(api, token, cache_ttl: 30, cache_size: 100)
 ```
 
-Failures raise `RollSecrets::SecretsError` (`status`, `code` and roll's message, never a value).
-`inspect` on `Values`, `Client` and `Transit` names keys and ids, never a value or a token.
+Which token the client holds decides what it reads: a roll token (`rlt_…`) with a rule on the
+project, a workload identity's login, the operator token, or a person's own sign-in (a connection
+they signed in themselves, `roll login`'s `rlo_…`). Only that last one reads the person's personal
+overrides in `values`; `set` and `delete` act on the shared value.
+
+Logins: `RollSecrets.from_env` reads `ROLL_API_URL`, `ROLL_TOKEN` or `ROLL_IDENTITY`, and
+`ROLL_PROJECT`. `RollSecrets.login_with_identity(api, identity, token_source)` logs in as a workload
+identity, calling `token_source` for a fresh OIDC token at each login;
+`RollSecrets.oidc_token_from_env(api)` is the source `from_env` uses (`ROLL_OIDC_TOKEN`, the file
+`ROLL_OIDC_TOKEN_FILE` names, or GitHub Actions' token for `ROLL_OIDC_AUDIENCE`, by default the API's
+URL).
+
+`Values` lists, beside `values`: `problems`, `leases`, `dynamic`, `linked`, `links` (each linked
+key's resource kind and resource), `plain` (linked keys that aren't credentials, such as a host:
+logs may show them), `withheld` (sensitive keys left out), `sensitive` (sensitive keys included: a
+runtime's read, never to be shown), `followed` and `digest`.
+
+Failures raise `RollSecrets::SecretsError` (`status`, `code` and roll's message, never a value):
+`approval_required` for a protected environment's write, `unresolved` for a key that doesn't read,
+`maker_unreachable` (403) when whoever chose a reference can no longer reveal there, `gone` (410).
+`inspect` on `Values`, `Totp`, `Client` and `Transit` names keys and ids, never a value, code or
+token.
 
 ## Rails
 

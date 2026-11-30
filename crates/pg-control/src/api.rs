@@ -312,10 +312,23 @@ async fn reset_branch(State(c): State<AppState>, Path((id, branch)): Path<(Strin
     Ok(Json(json!({ "branch": branch, "took_ms": started.elapsed().as_millis() as u64 })))
 }
 
-/// Give a branch a role of its own (idempotent): its `app_connection_uri`.
-async fn app_role(State(c): State<AppState>, Path((id, branch)): Path<(String, String)>) -> ApiResult<Value> {
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct AppRoleBody {
+    /// A new password for the role it has (its URL leaked): the old one logs in no more, and the
+    /// sessions it opened stay until they end.
+    #[serde(default)]
+    rotate: bool,
+}
+
+/// Give a branch a role of its own (idempotent), or `{"rotate": true}` a new password for it: its
+/// `app_connection_uri`.
+async fn app_role(State(c): State<AppState>, Path((id, branch)): Path<(String, String)>, body: Option<Json<AppRoleBody>>) -> ApiResult<Value> {
     let branch = c.branch_in(&id, &branch)?;
-    let branch = c.ensure_app_role(&id, &branch.id).await?;
+    let branch = match body.map(|Json(b)| b).unwrap_or_default().rotate {
+        true => c.rotate_app_role(&id, &branch.id).await?.0,
+        false => c.ensure_app_role(&id, &branch.id).await?,
+    };
     let ep = c.store.endpoint_for_branch(&branch.id)?.ok_or_else(|| ControlError::NotFound("primary endpoint".into()))?;
     Ok(Json(json!({ "branch": branch, "app_connection_uri": c.app_connection_uri(&branch, &ep.id) })))
 }
@@ -440,8 +453,14 @@ async fn query(
         Some(g) => format!("roll {}", g.id),
         None => "roll-console".into(),
     };
-    let results = c.query_tagged(&id, &body.sql, as_, &app).await?;
-    Ok(Json(json!({ "results": results, "took_ms": started.elapsed().as_millis() as u64 })))
+    let out = c.query_tagged(&id, &body.sql, as_, &app).await?;
+    let mut answer = json!({ "results": out.results, "took_ms": started.elapsed().as_millis() as u64 });
+    // What roll did to the database before the SQL ran (an event trigger it disabled): rare, so
+    // the field is only there when there's something to say.
+    if !out.notices.is_empty() {
+        answer["notices"] = json!(out.notices);
+    }
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]

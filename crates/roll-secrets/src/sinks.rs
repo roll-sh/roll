@@ -374,13 +374,14 @@ fn host(url: &str) -> String {
     url.split("://").nth(1).and_then(|r| r.split(['/', '?', '#']).next()).unwrap_or_default().rsplit('@').next().unwrap_or_default().to_string()
 }
 
-/// Rows as CSV: one header line, every field quoted.
+/// Rows as CSV: one header line, every field quoted. `as_operator` is `true` where an admin
+/// account's session did it (the actor is its person).
 pub(crate) fn csv(rows: &[AuditEntry]) -> String {
     let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-    let mut out = String::from("id,at,actor,action,environment,path,keys,summary,ip,approval,approved_by\n");
+    let mut out = String::from("id,at,actor,action,environment,path,keys,summary,ip,approval,approved_by,as_operator\n");
     for r in rows {
         let (approval, by) = r.approval.as_ref().map_or((String::new(), String::new()), |a| (a.id.clone(), a.by.join(", ")));
-        let fields = [r.id.to_string(), r.at.to_string(), q(&r.actor), q(&r.action), q(r.environment.as_deref().unwrap_or("")), q(r.path.as_deref().unwrap_or("")), q(&r.keys.join(" ")), q(&r.summary), q(r.ip.as_deref().unwrap_or("")), q(&approval), q(&by)];
+        let fields = [r.id.to_string(), r.at.to_string(), q(&r.actor), q(&r.action), q(r.environment.as_deref().unwrap_or("")), q(r.path.as_deref().unwrap_or("")), q(&r.keys.join(" ")), q(&r.summary), q(r.ip.as_deref().unwrap_or("")), q(&approval), q(&by), q(if r.as_operator { "true" } else { "" })];
         out.push_str(&fields.join(","));
         out.push('\n');
     }

@@ -14,7 +14,14 @@ public sealed class RollSecretsOptions
     /// <summary>rolld's API, e.g. <c>https://api.roll.example</c> (no trailing <c>/v1</c>).</summary>
     public string? Api { get; set; }
 
-    /// <summary>A roll token (<c>rlt_…</c>) with a rule on the project, or the operator token.</summary>
+    /// <summary>
+    /// Who the client is: a roll token (<c>rlt_…</c>) with a rule on the project, the operator
+    /// token, or a person's own sign-in (a connection they signed in themselves, <c>roll login</c>'s
+    /// <c>rlo_…</c>). Only that last one reads the person's personal overrides in values
+    /// (docs/secrets.md, "Secrets", Type); every other caller reads the shared ones, and
+    /// <see cref="RollSecretsClient.SetAsync"/> and <see cref="RollSecretsClient.DeleteAsync"/> act on
+    /// the shared value. A workload identity logs in instead (<see cref="Identity"/>).
+    /// </summary>
     public string? Token { get; set; }
 
     /// <summary>The project's id (<c>prj_…</c>). A token with a rule on one project knows it.</summary>
@@ -43,15 +50,44 @@ public sealed class RollSecretsOptions
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
-    /// Keep <see cref="RollSecretsClient.ValuesAsync"/> answers this long and answer from memory
+    /// Keep <see cref="RollSecretsClient.ValuesAsync(string, ValuesOptions, CancellationToken)"/> answers this long and answer from memory
     /// meanwhile; after that, ask again with the answer's digest and every key's stamp
     /// (<c>…/values/delta</c>): an unchanged folder costs what a 304 does, and a changed one only
     /// its changed keys. A folder holding dynamic credentials is never kept (they end with their
-    /// lease), nor one that didn't resolve, nor a full read's answer without an ETag. Zero (the
+    /// lease; a read with <see cref="ValuesOptions.Dynamic"/> false holds none, only their names), nor one that didn't resolve, nor a full read's answer without an ETag. Zero (the
     /// default): off.
     /// </summary>
     public TimeSpan CacheTtl { get; set; } = TimeSpan.Zero;
 
+    /// <summary>
+    /// How many folders <see cref="CacheTtl"/> keeps; past it, the one read longest ago goes. Zero
+    /// (the default): no cap.
+    /// </summary>
+    public int CacheSize { get; set; }
+
     /// <summary>The clock the cache's TTL is measured with (for tests).</summary>
     public TimeProvider TimeProvider { get; set; } = TimeProvider.System;
+}
+
+/// <summary>How <see cref="RollSecretsClient.ValuesAsync(string, ValuesOptions, CancellationToken)"/> and <see cref="RollSecretsClient.ExportAsync"/> read.</summary>
+public sealed record ValuesOptions
+{
+    /// <summary>The folder (<c>""</c>, the default, for the root).</summary>
+    public string Path { get; init; } = "";
+
+    /// <summary>
+    /// False: no dynamic credential is issued (<c>dynamic=false</c>), for a reader that can't renew
+    /// a lease: those keys are left out and named in <see cref="SecretValues.Dynamic"/>, and such an
+    /// answer may be kept by <see cref="RollSecretsOptions.CacheTtl"/>.
+    /// </summary>
+    public bool Dynamic { get; init; } = true;
+
+    /// <summary>False: references as written (<c>resolve=false</c>), not their values.</summary>
+    public bool Resolve { get; init; } = true;
+
+    /// <summary>
+    /// True: past <see cref="RollSecretsOptions.CacheTtl"/>, a read from roll whose answer replaces
+    /// a kept one (what a watch that saw the digest move does).
+    /// </summary>
+    public bool Fresh { get; init; }
 }

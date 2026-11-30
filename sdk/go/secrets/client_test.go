@@ -34,8 +34,21 @@ func vectorPrivateKey(t *testing.T) *ecdh.PrivateKey {
 	return k
 }
 
+// @roll/secrets' own vector (packages/secrets/test/seal.test.ts): sealed by rolld
+// (crates/roll-secrets/src/crypto.rs seal_to, through POST …/resolve with seal_to) to the same key.
+var fromRust = Sealed{V: 1, EPK: "9PO9fuY7QZoMBtaL5PMjpi6H10M9S1AwI39B8G0vFwU", Nonce: "ksbfrm7uIhUUg1Fd", CT: "ynCWA9hcEEbY57aJSraE_2EF7dVVVHEZcQKs45UeXnOWMVc3Fg6lLgCp2YO8kBSphzOUGSYDPA1XdwZl6A7UrOU"}
+
 func TestABoxSealedByRollOpensOnlyForItsContext(t *testing.T) {
 	k := vectorPrivateKey(t)
+	if PublicKey(k) != "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw" {
+		t.Fatal(PublicKey(k))
+	}
+	if plain, err := Open(fromRust, k, "roll-secrets:prj_fzuo337olof3:sdk-vector:app:web"); err != nil || string(plain) != `{"DATABASE_URL":"postgres://app:hunter2@db/main"}` {
+		t.Fatalf("%q %v", plain, err)
+	}
+	if _, err := Open(fromRust, k, "roll-secrets:prj_fzuo337olof3:sdk-vector:app:api"); err == nil {
+		t.Fatal("opened for another purpose")
+	}
 	plain, err := Open(vectorBox, k, vectorContext)
 	if err != nil || string(plain) != `{"DB_URL":"postgres://db/shop"}` {
 		t.Fatalf("%q %v", plain, err)
@@ -367,6 +380,68 @@ func TestSetAndDeleteWriteOneKeyAndDropTheCache(t *testing.T) {
 	var e *Error
 	if !errors.As(err, &e) || e.Code != "approval_required" || e.Status != 409 || strings.Contains(fmt.Sprintf("%v %+v", err, e), "fake-value-2") {
 		t.Fatalf("%#v", err)
+	}
+}
+
+// An answer's lists as rolld gives them, an export as text, and refusals as *Error with roll's
+// code and message (the status when the body isn't roll's).
+func TestAnswersExportsAndRefusalsAsRolldGivesThem(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		answer := func(status int, v any) {
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(v)
+		}
+		env := "/v1/secrets/projects/prj_1/environments/"
+		switch r.URL.Path {
+		case env + "production/values":
+			if f := r.URL.Query().Get("format"); f != "" {
+				_, _ = fmt.Fprintf(w, "# %s resolve=%s\nA='fake'\n", f, r.URL.Query().Get("resolve"))
+				return
+			}
+			if r.URL.Query().Get("resolve") == "false" {
+				answer(200, map[string]any{"values": map[string]string{"A": "${development.FAKE}"}, "problems": []any{}, "leases": []string{}, "dynamic": []string{}, "linked": []string{}})
+				return
+			}
+			answer(200, map[string]any{"values": map[string]string{"DB_HOST": "db.internal", "DB_PASSWORD": "fake-pw"}, "problems": []any{}, "leases": []string{}, "dynamic": []string{},
+				"linked": []string{"DB_HOST", "DB_PASSWORD"}, "links": []map[string]string{{"name": "DB_HOST", "kind": "postgres", "ref": "pg_1"}, {"name": "DB_PASSWORD", "kind": "postgres", "ref": "pg_1"}},
+				"plain": []string{"DB_HOST"}, "sensitive": []string{"DB_PASSWORD"}, "withheld": []string{"SIGNING_KEY"}})
+		case env + "production/values/delta":
+			// The delta route always resolves: a resolve=false read never asks it.
+			answer(200, map[string]any{"delta": false, "digest": "d1", "values": map[string]string{"A": "fake-resolved"}, "problems": []any{}, "leases": []string{}, "dynamic": []string{}, "linked": []string{}, "stamps": map[string]string{}})
+		case env + "previews/values":
+			answer(403, map[string]string{"error": "whoever chose the reference can no longer reveal there", "code": "maker_unreachable"})
+		case env + "gone/values":
+			answer(410, map[string]string{"error": "the project was deleted", "code": "gone"})
+		default:
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("<html>upstream down</html>"))
+		}
+	}))
+	defer srv.Close()
+	c := &Client{API: srv.URL, Token: "rlt_x", Project: "prj_1"}
+	ctx := context.Background()
+
+	v, err := c.Values(ctx, "production", "")
+	if err != nil || len(v.Links) != 2 || v.Links[0] != (Link{Name: "DB_HOST", Kind: "postgres", Ref: "pg_1"}) || fmt.Sprint(v.Plain, v.Sensitive, v.Withheld) != "[DB_HOST] [DB_PASSWORD] [SIGNING_KEY]" {
+		t.Fatalf("%#v %+v %v", v.Links, v, err)
+	}
+	if text, err := c.Export(ctx, "production", "", "dotenv", Unresolved()); err != nil || text != "# dotenv resolve=false\nA='fake'\n" {
+		t.Fatalf("%q %v", text, err)
+	}
+	cached := &Client{API: srv.URL, Token: "rlt_x", Project: "prj_1", CacheTTL: time.Hour}
+	if v, err := cached.Values(ctx, "production", "", Unresolved()); err != nil || v.Values["A"] != "${development.FAKE}" {
+		t.Fatalf("a kept resolve=false read: %+v %v", v, err)
+	}
+	for env, want := range map[string]Error{
+		"previews": {Status: 403, Code: "maker_unreachable", Message: "whoever chose the reference can no longer reveal there"},
+		"gone":     {Status: 410, Code: "gone", Message: "the project was deleted"},
+		"down":     {Status: 502, Message: "502 Bad Gateway"},
+	} {
+		_, err := c.Values(ctx, env, "")
+		var e *Error
+		if !errors.As(err, &e) || *e != want {
+			t.Fatalf("%s: %#v", env, err)
+		}
 	}
 }
 
