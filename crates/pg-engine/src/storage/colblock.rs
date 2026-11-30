@@ -244,7 +244,7 @@ fn split<'a>(rows: &'a [&'a [u8]]) -> Option<Split<'a>> {
         }
         for _ in 0..c {
             let s = p;
-            super::row::skip_value(v, &mut p).ok()?;
+            super::row::skip_value_fast(v, &mut p).ok()?;
             spans.push((s as u32, p as u32));
         }
         if p != v.len() {
@@ -297,8 +297,10 @@ fn num_parts(v: &[u8]) -> Option<(u32, i64, usize)> {
     let mut w = [if v[p + n - 1] & 0x80 != 0 { 0xFF } else { 0 }; 8];
     w[..n].copy_from_slice(&v[p..p + n]);
     let x = i64::from_le_bytes(w);
-    // (The shortest form, as the row encoder writes it: else the row wouldn't come back.)
-    (crate::types::decint::i128_signed_le(x as i128).1 == n).then_some((scale as u32, x, n))
+    // (The shortest form, as the row encoder writes it: else the row wouldn't come back. Its
+    // length from the bits the value needs with its sign, `decint::i128_signed_le`'s.)
+    let bits = 65 - if x < 0 { (!x).leading_zeros() } else { x.leading_zeros() } as usize;
+    (bits.div_ceil(8).max(1) == n).then_some((scale as u32, x, n))
 }
 
 /// `encode` of rows given as their bytes one after another (`vals`) and their lengths, with
@@ -1343,6 +1345,30 @@ mod tests {
         let mut c = a.clone();
         c[0] = row::ROW_HEADER_EXT;
         assert!(!encode(&[&c], 0, &mut out) && out.is_empty());
+    }
+
+    /// A numeric's shortest form is told by its bits as `decint::i128_signed_le` tells it.
+    #[test]
+    fn numeric_parts_take_the_shortest_form() {
+        let mut xs: Vec<i64> = vec![0, 1, -1, i64::MIN, i64::MAX];
+        for s in 0..63 {
+            for d in [-1i64, 0, 1] {
+                xs.push((1i64 << s).wrapping_add(d));
+                xs.push((-(1i64 << s)).wrapping_add(d));
+            }
+        }
+        for x in xs {
+            let (b, n) = crate::types::decint::i128_signed_le(x as i128);
+            let mut v = vec![tag::NUMERIC, 2, n as u8];
+            v.extend_from_slice(&b[..n]);
+            assert_eq!(num_parts(&v), Some((2, x, n)), "{x}");
+            if n < 8 {
+                // (A longer form of the same value is not the row encoder's.)
+                let mut w = vec![tag::NUMERIC, 2, n as u8 + 1];
+                w.extend_from_slice(&b[..n + 1]);
+                assert_eq!(num_parts(&w), None, "{x}");
+            }
+        }
     }
 
     /// A block's keys written as a key column (table rows' keys: a prefix, a row id, a version)
