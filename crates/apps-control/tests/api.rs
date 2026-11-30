@@ -173,6 +173,8 @@ impl apps_control::integrations::DomainTls for FakeTls {
 /// roll secrets' search provider, through search's keys route).
 struct FakeResources;
 
+/// The roles the fake made and ended for data copies, in order.
+static COPY_LOGINS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// What the fake branched and deleted for environments' own data, in order.
 static BRANCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// What the fake made and revoked for `logs` links, in order.
@@ -193,6 +195,27 @@ impl apps_control::integrations::Resources for FakeResources {
             ("postgres", "main" | "orders") => Ok(vec![("DATABASE_URL".into(), format!("postgres://app:pw@db.roll.test:5432/{ref}"))]),
             _ => anyhow::bail!("no {} {ref}", kind.as_str()),
         }
+    }
+
+    /// A data copy's own role on `main` (a Postgres 17), never the link's `app` login.
+    async fn copy_login(&self, kind: apps_control::model::LinkKind, r#ref: &str, _ttl_minutes: u64) -> anyhow::Result<Option<apps_control::integrations::CopyLogin>> {
+        if (kind.as_str(), r#ref) != ("postgres", "main") {
+            return Ok(None);
+        }
+        let mut made = COPY_LOGINS.lock();
+        let role = format!("roll_copy{}", made.len() / 2);
+        made.push(format!("made {role}"));
+        Ok(Some(apps_control::integrations::CopyLogin { url: format!("postgres://{role}:role-pw-{role}@db.roll.test:5432/main"), kept: role, major: Some(17) }))
+    }
+
+    async fn end_copy_login(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
+        COPY_LOGINS.lock().push(format!("ended {kept}"));
+        Ok(())
+    }
+
+    /// roll's own databases answer at `db.roll.test`, by name.
+    async fn roll_database(&self, url: &url::Url) -> Option<String> {
+        (url.host_str() == Some("db.roll.test")).then(|| url.path().trim_start_matches('/').to_string())
     }
 
     async fn link(&self, kind: apps_control::model::LinkKind, r#ref: &str, service: &str, options: &apps_control::integrations::LinkOptions) -> anyhow::Result<Option<apps_control::integrations::Minted>> {
@@ -4334,6 +4357,94 @@ async fn a_project_that_requires_signed_images_refuses_unsigned_ones() {
     assert_eq!(call(&w.api, "DELETE", &signing, None).await.0, StatusCode::NO_CONTENT);
     let gone = call(&w.api, "GET", &signing, None).await.1;
     assert_eq!((&gone["keys"], &gone["required"]), (&json!([]), &json!(false)), "{gone}");
+}
+
+/// Moving a database's data in: Postgres' own tools in a container on the environment's network,
+/// the source's URL only ever in that container's environment, the target signed in to as a role
+/// of the copy's own; a target with tables, a private source and another project's roll database
+/// are refused.
+#[tokio::test]
+async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_and_refuses_what_it_must() {
+    let w = world_full(|c| c.allow_private = false, false, |_| {}).await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let copy = format!("{env}/data/copy");
+    let vars = json!({"set": {
+        "OLD_DATABASE_URL": "postgres://old:s3cr3t-old@93.184.216.34:6543/shop?sslmode=require",
+        "INSIDE_URL": "postgres://old:s3cr3t-in@10.0.0.5/shop",
+        "ORDERS_URL": "postgres://app:s3cr3t-orders@db.roll.test:5432/orders",
+    }, "seal": ["OLD_DATABASE_URL"]});
+    assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(vars)).await.0, StatusCode::OK);
+    // Nothing to copy into yet; then the service's own link.
+    let (st, e) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_DATABASE_URL"}))).await;
+    assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("isn't linked to a Postgres database"), "{st} {e}");
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/main"), Some(json!({}))).await.0, StatusCode::OK);
+    for bad in [json!({}), json!({"from_var": "OLD_DATABASE_URL", "from_secret_ref": "roll://production/X"}), json!({"from_secret_ref": "postgres://u:p@h/d"}), json!({"from_var": "NOPE"}), json!({"from_var": "DATABASE_URL"})] {
+        assert_eq!(call(&w.api, "POST", &copy, Some(bad.clone())).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    // A source at a private address: refused, and the answer holds none of its URL.
+    let (st, e) = call(&w.api, "POST", &copy, Some(json!({"from_var": "INSIDE_URL"}))).await;
+    assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("private address"), "{st} {e}");
+    assert!(!e.to_string().contains("10.0.0.5") && !e.to_string().contains("s3cr3t"), "{e}");
+    // A roll database of another project, asked by a token that can't read it.
+    let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow"}}])).unwrap();
+    let grant = roll_auth::Grant { id: "tok_t".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false };
+    let mut req = Request::post(&copy).header("content-type", "application/json").body(Body::from(json!({"from_var": "ORDERS_URL"}).to_string())).unwrap();
+    req.extensions_mut().insert(grant);
+    let resp = w.api.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let said = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(said.contains("another project") && !said.contains("s3cr3t"), "{said}");
+    assert!(w.fake.copies.lock().is_empty() && COPY_LOGINS.lock().is_empty(), "nothing ran, no role was made");
+
+    let ended = |job: String| {
+        let (api, env) = (w.api.clone(), env.clone());
+        async move {
+            for _ in 0..500 {
+                let (_, j) = call(&api, "GET", &format!("{env}/jobs/{job}"), None).await;
+                if j["status"] != "running" {
+                    let (_, log) = call(&api, "GET", &format!("{env}/jobs/{job}/logs"), None).await;
+                    return (j, log.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\n"));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("copy {job} never ended");
+        }
+    };
+    // The copy: a job, in the official image at the database's version, on the app's network.
+    let (st, job) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_DATABASE_URL"}))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{job}");
+    assert_eq!(job["command"], "data copy: OLD_DATABASE_URL into postgres main");
+    let (job, log) = ended(job["id"].as_str().unwrap().to_string()).await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("succeeded"), Some(0)), "{job} {log}");
+    assert!(log.contains("public.users: 2 rows") && log.contains("copied 2 tables, 7 rows in "), "{log}");
+    let spec = w.fake.copies.lock()[0].clone();
+    let app = w.fake.instances(&id).into_iter().map(|(n, _, _)| n).find_map(|n| w.fake.spec(&n)).expect("the app's instance");
+    assert_eq!((spec.image.as_str(), spec.port, &spec.network), ("postgres:17-alpine", None, &app.network));
+    let var = |k: &str| spec.vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    // The source as the tools' environment, dialed at the address that was checked; the target
+    // as the copy's own role. Neither in the command, the job or its log.
+    assert_eq!((var("ROLL_COPY_SRC_HOST"), var("ROLL_COPY_SRC_HOSTADDR"), var("ROLL_COPY_SRC_PORT"), var("ROLL_COPY_SRC_PASSWORD"), var("ROLL_COPY_SRC_SSLMODE")), (Some("93.184.216.34"), Some("93.184.216.34"), Some("6543"), Some("s3cr3t-old"), Some("require")));
+    assert_eq!((var("ROLL_COPY_DST_USER"), var("ROLL_COPY_DST_PASSWORD"), var("ROLL_COPY_DST_DATABASE"), var("ROLL_COPY_INTO_EXISTING")), (Some("roll_copy0"), Some("role-pw-roll_copy0"), Some("main"), Some("0")));
+    assert!(spec.vars.iter().all(|(k, _)| k.starts_with("ROLL_COPY_") || k == "ROLL_INSTANCE"), "none of the app's variables: {:?}", spec.vars.iter().map(|(k, _)| k).collect::<Vec<_>>());
+    let command = spec.command.clone().unwrap();
+    assert!(command.contains("pg_dump --no-owner --no-acl") && command.contains("BEGIN;"), "{command}");
+    for secret in ["s3cr3t-old", "93.184.216.34", "role-pw", "postgres://"] {
+        assert!(!command.contains(secret) && !job.to_string().contains(secret) && !log.contains(secret), "{secret} in the command, the job or its log");
+    }
+    assert_eq!(*COPY_LOGINS.lock(), ["made roll_copy0", "ended roll_copy0"], "its role is gone with it");
+
+    // A target with tables: refused by the check in the container, nothing copied; said to go on.
+    w.fake.copy_target_tables.store(3, Ordering::SeqCst);
+    let (_, job) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_DATABASE_URL"}))).await;
+    let (job, log) = ended(job["id"].as_str().unwrap().to_string()).await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("failed"), Some(64)), "{job}");
+    assert!(log.contains("refused: postgres main isn't empty (it has 3 tables") && !log.contains("rows in"), "{log}");
+    let (_, job) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_DATABASE_URL", "into_existing": true}))).await;
+    let (job, log) = ended(job["id"].as_str().unwrap().to_string()).await;
+    assert_eq!(job["status"], "succeeded", "{job} {log}");
+    assert_eq!(COPY_LOGINS.lock().len(), 6, "each copy's own role, made and ended");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -2942,6 +2942,70 @@ uploaded; names that read as secrets, and URLs with a password in them, sealed; 
 roll sets, like `DATABASE_URL` and `PORT`, left out and said), and each name `.env.example` lists that's still
 missing. Without a terminal (CI, a script) it asks nothing and does what it always did.
 
+## Moving a database's data in
+
+Heroku's `pg:copy`, Fly's `fly pg import` and Render's restore from a dump, for moving in:
+`roll apps data copy -s api --from-var OLD_DATABASE_URL` (`POST …/environments/{env}/data/copy`)
+copies a Postgres database somewhere else into the database the service is linked to.
+
+- **Where it runs.** A one-off container of the official `postgres` image (its client tools, at
+  the linked database's major version; 18 when the product doesn't say) on the environment's
+  network, 1 vCPU and 1 GiB, metered to the service as a job is. `pg_dump --no-owner --no-acl
+  --no-subscriptions` is piped into `psql` there: the rows never touch a fleet node's disk. It is
+  a job (`job_…`): `roll apps jobs` lists it, its output is the job's log (and the Jobs tab's),
+  and canceling the job cancels it. One runs at a time in an environment, for 12 hours at most.
+- **The source's URL** is never an argument. `--from-var NAME` names a variable of the
+  environment that holds it (one `roll apps vars --from-file` set, sealed by its name),
+  `--from-secret roll://production/OLD_DATABASE_URL` a key in roll secrets,
+  read once as whoever asks (roll secrets' `use_once`, the use `apps.datacopy`), and `--from-url`
+  reads it from stdin and keeps it as a sealed variable first (`--from-var`'s name, or
+  `OLD_DATABASE_URL`). It reaches the container as variables only, and the tools read it from
+  their environment (`PGHOST`, `PGPASSWORD`…): it is in no command line, in no record of the job
+  and in no error. The job's log has both sides' passwords taken out, whatever a tool prints;
+  `psql`'s and `pg_dump`'s own errors do name the host they couldn't reach. Only `sslmode`,
+  `channel_binding` and `options` are taken from the URL's parameters; another one (`host`,
+  `hostaddr`, a file) is refused by its name.
+- **The target** is the linked database, signed in to as a role made for this copy (roll secrets'
+  Postgres provider: `CREATE ROLE … VALID UNTIL`, write on the data, create in `public` and in
+  the database), never the database's own password. The role is dropped when the copy ends, and
+  what it made is given to the database's own role first, so the tables stay; should nothing end
+  it, it expires. An environment with data of its own (`data: "branch"`) takes its branch, with
+  the branch's role. With several Postgres links, `--link <database>` says which.
+- **One transaction.** The restore is `BEGIN` … `COMMIT`, and `COMMIT` is only sent once `pg_dump`
+  ended well. A copy that fails (a statement the target refuses, a source that goes away, a
+  cancel) leaves the target as it was, so it can be run again.
+- **Refused.**
+  - A target that isn't empty, unless `--into-existing` (`into_existing`). The check runs in the
+    container with the copy's own login and counts tables (ordinary and partitioned) in every
+    schema but Postgres' own (`pg_catalog`, `information_schema`, `pg_toast`, `pg_temp`), an
+    extension's tables not counted. The job fails with exit code 64 and says how many it found.
+    With `--into-existing`, a name the dump also makes fails the copy, and nothing is changed.
+  - A source that is a roll database of another project, unless the caller may read it (`read` on
+    that database; the operator always may). One of the same project is fine, and is reached as
+    a link reaches it. The source can't be the database it would copy into.
+  - A source at a private address (a 400 with none of the URL in it), as for any URL a tenant
+    chose: an address written out is checked as written, a name is
+    resolved by rolld, and the tools then dial the address rolld checked (`PGHOSTADDR`), so the
+    name can't answer differently inside the network. The operator's `ROLL_APPS_ALLOW_PRIVATE`
+    allows private ones (local development).
+  - A preview environment (its data is roll previews' branch), a closed environment (`egress
+    roll`: nothing in it reaches a database outside roll), one that's paused, capped, or has
+    nothing deployed yet (the container runs on the live deployment's network).
+- **What it prints.** A line a table as its rows land (`public.users: 48211 rows`, the count
+  `COPY` answered), then the totals from rolld: `copied 12 tables, 913004 rows in 41.7 s`. The
+  CLI exits as the copy did: 0, 64 for a target that isn't empty, 65 and 66 when the target or
+  the source couldn't be reached, 67 when the target refused a statement, 68 when reading the
+  source stopped.
+- **Permissions.** `deploy` on production, `write` on another environment, as a deploy there is;
+  reading the job's log is `reveal`, as any job's. Starting one is `audit.data.copy_started`
+  (the variable's or the reference's name, never a URL). There is no MCP tool: which source to
+  copy into which database, and when, is a person's call.
+- **What it doesn't do.** `pg_dump` reads servers as old as 9.2, but not one newer than the
+  tools' image. An extension the dump creates must be one roll Postgres has, or the copy fails
+  naming it. Subscriptions aren't copied (they would start replicating from the old database's
+  publisher). A transaction pooler in front of the source (PgBouncer in transaction mode) breaks
+  `pg_dump`: use the database's direct URL. Redis and volume copies come later.
+
 ## Deploy hooks
 
 An environment can have a deploy hook (Render's): a secret URL that deploys it with no API

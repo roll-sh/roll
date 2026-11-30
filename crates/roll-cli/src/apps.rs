@@ -3825,7 +3825,7 @@ pub enum DataCmd {
         from_var: Option<String>,
         /// Read the source's URL from stdin and keep it as a sealed variable of the environment
         /// (`--from-var`'s name, or `OLD_DATABASE_URL`), then copy from it. Remove it after with
-        /// `roll apps vars --unset`.
+        /// `roll apps vars -u`.
         #[arg(long, conflicts_with = "from_secret")]
         from_url: bool,
         /// A `roll://` reference to the source's URL in roll secrets
@@ -3857,7 +3857,7 @@ async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
             let url = secret_from_stdin("the source's URL")?;
             api.call(reqwest::Method::PATCH, &format!("{env}/variables"), Some(json!({ "set": { name.as_str(): url }, "seal": [name] }))).await?;
             if !json_out {
-                eprintln!("kept as the sealed variable {name} of {} (the app gets it at its next deploy; remove it once the data is in: roll apps vars --unset {name})", target.env);
+                eprintln!("kept as the sealed variable {name} of {} (the app gets it at its next deploy; remove it once the data is in: roll apps vars -u {name})", target.env);
             }
             body["from_var"] = json!(name);
         }
