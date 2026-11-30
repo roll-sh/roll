@@ -849,6 +849,105 @@ async fn a_branch_resets_to_its_copy() {
     assert_eq!(s, 200, "{v}");
 }
 
+/// The next whole second (Unix), once the clock is past it: what was written before is at or
+/// before it, what is written from now on after it.
+async fn next_second() -> i64 {
+    let t = search_control::control::now() + 1;
+    while search_control::meter::now_ms() <= t * 1000 + 5 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    t
+}
+
+/// A cluster put back to a moment in place (the review's gap 3): a bad `_delete_by_query` is
+/// undone under the cluster's own name, URL and password, a key made since keeps working, the
+/// reset is undone from the copy it kept, and that copy goes on its own once it expires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cluster_restores_to_a_moment_in_place() {
+    use reqwest::Method;
+    let e = env().await;
+    let c = e.post("/v1/search/clusters", json!({"name": "prod"})).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/search/clusters/{id}");
+    let (u, pw) = creds(&c);
+    let es = |m: Method, p: &str, body: Option<Value>| {
+        let (e, u, pw, p) = (&e, &u, &pw, p.to_string());
+        async move { e.es(u, pw, m, &p, body).await }
+    };
+    for i in 1..=3 {
+        assert!(es(Method::PUT, &format!("/docs/_doc/{i}?refresh=true"), Some(json!({"n": i}))).await.0 < 300);
+    }
+    let t = next_second().await;
+    let (s, v) = es(Method::POST, "/docs/_delete_by_query?refresh=true", Some(json!({"query": {"match_all": {}}}))).await;
+    assert_eq!((s, &v["deleted"]), (200, &json!(3)), "{v}");
+    let (s, key) = es(Method::POST, "/_security/api_key", Some(json!({"name": "after"}))).await;
+    assert_eq!(s, 200, "{key}");
+    let r = e.post(&format!("{path}/reset"), json!({"at": t})).await;
+    assert_eq!((&r["id"], &r["name"], &r["reset"]), (&json!(id), &json!("prod"), &json!("applied")), "{r}");
+    let undo = r["undo"]["id"].as_str().unwrap().to_string();
+    assert!(r["undo"]["name"].as_str().unwrap().starts_with("prod-undo-"), "{r}");
+    // The same endpoint and password, the documents back, and the key made after `at` works.
+    assert_eq!(es(Method::GET, "/docs/_count", None).await.1["count"], 3);
+    let with_key = e.http.get(format!("{}/docs/_count", e.es)).header("authorization", format!("ApiKey {}", key["encoded"].as_str().unwrap())).send().await.unwrap();
+    assert_eq!(with_key.status().as_u16(), 200, "a key made after the moment");
+    // Undone: back to what it held before the reset.
+    let r = e.post(&format!("{path}/reset"), json!({"from": undo})).await;
+    assert_eq!(r["reset"], "applied", "{r}");
+    assert_eq!(es(Method::GET, "/docs/_count", None).await.1["count"], 0);
+    // The undo copy lives for the cluster's window, then goes on its own.
+    let kept = e.get(&format!("/v1/search/clusters/{undo}")).await;
+    let expires = kept["expires_at"].as_i64().unwrap();
+    assert!(expires >= t + 86_400 - 5, "{kept}");
+    assert_eq!(e.control.delete_expired(expires).await.unwrap(), 1);
+    assert_eq!(e.call(Method::GET, &format!("/v1/search/clusters/{undo}"), None).await.0, 404);
+    // The window is the cluster's own: none leaves no moment to go back to; past the node's
+    // maximum is refused.
+    let (s, v) = e.call(Method::PATCH, &path, Some(json!({"history_s": 0}))).await;
+    assert_eq!((s, &v["history_window_s"]), (200, &json!(0)), "{v}");
+    let (s, v) = e.call(Method::POST, &format!("{path}/reset"), Some(json!({"at": t}))).await;
+    assert_eq!(s, 400, "{v}");
+    let (s, v) = e.call(Method::PATCH, &path, Some(json!({"history_s": 30 * 86_400}))).await;
+    assert_eq!(s, 400, "{v}");
+}
+
+/// Every new cluster gets a daily snapshot policy on the default repository (an ordinary one:
+/// read and run through `_slm`), unless made with `backups: false`; what its snapshots keep
+/// beyond its own data is billed as storage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_cluster_backs_up_daily_and_its_backups_are_billed() {
+    use reqwest::Method;
+    let e = env_with(|c| c.default_backup_days = 14).await;
+    let c = e.post("/v1/search/clusters", json!({"name": "bk"})).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let (u, pw) = creds(&c);
+    let (s, v) = e.es(&u, &pw, Method::GET, "/_slm/policy/cloud-snapshot-policy", None).await;
+    assert_eq!(s, 200, "{v}");
+    let p = &v["cloud-snapshot-policy"]["policy"];
+    assert_eq!((&p["repository"], &p["retention"]["expire_after"]), (&json!("found-snapshots"), &json!("14d")), "{v}");
+    let none = e.post("/v1/search/clusters", json!({"name": "bk-none", "backups": false})).await;
+    let (nu, np) = creds(&none);
+    assert_eq!(e.es(&nu, &np, Method::GET, "/_slm/policy", None).await.1, json!({}));
+    // A snapshot of an index that is then deleted keeps its segments: billed with the cluster.
+    assert!(e.es(&u, &pw, Method::PUT, "/docs/_doc/1?refresh=true", Some(json!({"v": "x".repeat(4096)}))).await.0 < 300);
+    assert_eq!(e.es(&u, &pw, Method::POST, "/docs/_flush", None).await.0, 200);
+    let (s, run) = e.es(&u, &pw, Method::PUT, "/_slm/policy/cloud-snapshot-policy/_execute", None).await;
+    assert_eq!(s, 200, "{run}");
+    let snap = format!("/_snapshot/found-snapshots/{}", run["snapshot_name"].as_str().unwrap());
+    let mut state = Value::Null;
+    for _ in 0..200 {
+        state = e.es(&u, &pw, Method::GET, &snap, None).await.1["snapshots"][0]["state"].clone();
+        if state == "SUCCESS" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(state, "SUCCESS");
+    assert_eq!(e.es(&u, &pw, Method::DELETE, "/docs", None).await.0, 200);
+    e.control.refresh_stats(&id, search_control::meter::now_ms()).await.unwrap();
+    let shown = e.get(&format!("/v1/search/clusters/{id}")).await;
+    assert!(shown["stored_bytes"] == 0 && shown["kept_bytes"].as_i64().unwrap() > 0, "{shown}");
+}
+
 #[tokio::test]
 async fn branches() {
     let e = env().await;
