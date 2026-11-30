@@ -1012,7 +1012,7 @@ impl Lookup {
     #[inline(never)]
     pub fn batch(&self, ls: &[Row], got: &mut Vec<Got>, out: &mut Vec<Value>, sc: &mut LookupScratch, next: Option<&Stage>) {
         if self.cols.is_some() {
-            return self.batch_cols(ls, got, out, sc);
+            return self.batch_cols(ls, got, out, sc, next);
         }
         got.clear();
         truncate_row(out, 0);
@@ -1258,9 +1258,16 @@ impl Lookup {
     /// It calls none of `batch`'s own: each of those, given a second caller, lost its inlining
     /// in `batch` (q03 / q07 / q09 +0.2-0.45% switch off).
     #[inline(never)]
-    fn batch_cols(&self, ls: &[Row], got: &mut Vec<Got>, out: &mut Vec<Value>, sc: &mut LookupScratch) {
+    fn batch_cols(&self, ls: &[Row], got: &mut Vec<Got>, out: &mut Vec<Value>, sc: &mut LookupScratch, next: Option<&Stage>) {
         got.clear();
         truncate_row(out, 0);
+        // (The stage after, when it is a probe a fetched row can be turned away by before it is
+        // decoded: `take_found_ahead`.)
+        let mut ahead = sc.ahead.take().unwrap_or_else(|| next.and_then(|n| self.ahead_cols(n)));
+        let probe = match next {
+            Some(Stage::Hash(p)) => Some(p),
+            _ => None,
+        };
         let mut b = std::mem::take(&mut sc.batch);
         let BatchBufs { starts, wants, order, ekeys, espans, sorted, slot, words } = &mut b;
         starts.clear();
@@ -1322,7 +1329,11 @@ impl Lookup {
             let n = out.len();
             let mut how = w.how;
             if how == How::Batch {
-                match ok.then(|| self.take_found(l, &rows, slot, w, out, sc, &mut buf)).flatten() {
+                let took = match (ahead.as_mut().filter(|a| !a.off), probe) {
+                    (Some(a), Some(p)) if ok => self.take_found_ahead(l, &rows, slot, w, out, sc, &mut buf, a, p),
+                    _ => ok.then(|| self.take_found(l, &rows, slot, w, out, sc, &mut buf)).flatten(),
+                };
+                match took {
                     Some(true) => got.push(Got::Rows(n as u32, out.len() as u32)),
                     Some(false) => {
                         truncate_row(out, n);
@@ -1354,6 +1365,133 @@ impl Lookup {
             }
         }
         sc.batch = b;
+        sc.ahead = Some(ahead);
+    }
+
+    /// `ahead` in a store writing column blocks (`batch_cols`): the same probes, the stored
+    /// comparisons read from a column block's columns (`ColDir::cmp_into`). (A copy: `ahead`
+    /// keeps its text.)
+    fn ahead_cols(&self, next: &Stage) -> Option<Ahead> {
+        let Stage::Hash(p) = next else { return None };
+        if self.cols.is_none()
+            || self.kind != JoinKind::Inner
+            || self.cond.is_some()
+            || !matches!(p.kind, JoinKind::Inner | JoinKind::Semi | JoinKind::Right)
+            || !matches!((&self.filter, &self.stored), (None, _) | (Some(_), Some((_, true))))
+        {
+            return None;
+        }
+        let kept = |c: usize| self.keep.as_deref().is_none_or(|k| k.get(c).copied().unwrap_or(false));
+        let (mut outer, mut inner) = (Vec::new(), Vec::new());
+        for (at, (k, nm)) in p.keys.iter().enumerate() {
+            let K::Col(c) = k else { return None };
+            if !kept(*c) {
+                return None;
+            }
+            match c.checked_sub(self.nleft) {
+                None => outer.push((*c, at, *nm)),
+                Some(i) if i < self.width && self.decode.need.as_deref().is_none_or(|n| n[i]) => inner.push((i, at, *nm)),
+                Some(_) => return None,
+            }
+        }
+        inner.sort_by_key(|x| x.0);
+        if inner.windows(2).any(|w| w[0].0 == w[1].0) {
+            return None;
+        }
+        let upto = inner.last()?.0 + 1;
+        let first = self.stored.as_ref().is_some_and(|(c, _)| c.exact());
+        Some(Ahead { outer: outer.into(), inner: inner.into(), upto, first, key: Vec::new(), tried: 0, won: 0, off: false, turned: 0 })
+    }
+
+    /// `unmatched` of row `row` of column block `blk` (`Found::Col`): the probe's key made of
+    /// the outer row's values and the block's columns (`ColDir::decoded`), the stored
+    /// comparisons over the values of the columns they compare (`ColDir::cmp_into`). None: not
+    /// decided here (`add_found` takes the row).
+    #[allow(clippy::too_many_arguments)]
+    fn unmatched_col(&self, a: &mut Ahead, p: &Probe, l: &[Value], blk: &crate::storage::sst::Block, row: u32, buf: &mut Vec<u8>) -> Option<bool> {
+        use super::pipe::{nulls, put};
+        let dir = blk.col_dir()?;
+        let d = &blk.data()[..];
+        let cmps = |buf: &mut Vec<u8>| -> Option<bool> {
+            match (&self.stored, &self.cols) {
+                (Some((c, _)), Some(m)) => {
+                    buf.clear();
+                    dir.cmp_into(d, row as usize, m, buf);
+                    c.passes_with(buf, l)
+                }
+                _ => Some(true),
+            }
+        };
+        if !a.first && !cmps(buf)? {
+            return Some(true);
+        }
+        // (A key column added since the rows were stored: its value isn't in the block.)
+        if (dir.ncols as usize) < a.upto {
+            return None;
+        }
+        truncate_row(&mut a.key, 0);
+        nulls(&mut a.key, a.outer.len() + a.inner.len());
+        for &(c, at, nm) in a.outer.iter() {
+            put(&mut a.key, at, norm(l.get(c)?.clone(), nm));
+        }
+        for &(c, at, nm) in a.inner.iter() {
+            put(&mut a.key, at, norm(dir.decoded(d, c, row as usize, buf).ok()?, nm));
+        }
+        let none = p.built.lookup(&a.key).1 == 0;
+        a.tried += 1;
+        a.won += none as u32;
+        a.turned += none as u64;
+        if a.tried == AHEAD_WINDOW {
+            a.off = a.won * 4 < a.tried;
+            (a.tried, a.won) = (0, 0);
+        }
+        if none || !a.first {
+            return Some(none);
+        }
+        // (A row with a candidate, its comparisons not run yet.)
+        cmps(buf).map(|pass| !pass)
+    }
+
+    /// `take_found` before a hash join's probe (`ahead_cols`): a fetched row the probe has no
+    /// candidate for is counted and not decoded; the others are decoded as `add_found` decodes
+    /// a row the stored comparisons passed.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn take_found_ahead(&self, l: &[Value], rows: &[Option<Found>], slot: &[u32], w: &Want, out: &mut Vec<Value>, sc: &mut LookupScratch, buf: &mut Vec<u8>, a: &mut Ahead, p: &Probe) -> Option<bool> {
+        let ents = w.ents.0 as usize..w.ents.1 as usize;
+        let row_of = |e: usize| rows[slot[e] as usize].as_ref();
+        let mut read = 0u64;
+        for e in ents.clone() {
+            let Some(v) = row_of(e) else {
+                if w.probed {
+                    return None;
+                }
+                continue;
+            };
+            let decided = match v {
+                Found::Col(blk, row) => self.unmatched_col(a, p, l, blk, *row, buf),
+                Found::Bytes(b) => self.unmatched(a, p, l, b),
+            };
+            match decided {
+                Some(true) => read += 1,
+                Some(false) => match self.decode_found(v, out, buf) {
+                    Ok(()) => read += 1,
+                    Err(_) => return Some(false),
+                },
+                None => match self.add_found(l, v, out, buf) {
+                    Add::Kept | Add::Out => read += 1,
+                    Add::Bad => return Some(false),
+                    Add::Left => {
+                        sc.loops += 1;
+                        sc.fetched += ents.filter(|&e| row_of(e).is_some()).count() as u64;
+                        return Some(false);
+                    }
+                },
+            }
+        }
+        sc.loops += 1;
+        sc.fetched += read;
+        Some(true)
     }
 
     /// The rows of the entries' row keys (`espans`, spans of `ekeys`) into `rows`, by one
