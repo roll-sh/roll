@@ -2383,6 +2383,21 @@ impl EnvLive {
         v
     }
 
+    /// What each instance it has now used in `minute`, when it was measured then: its name, its
+    /// deployment, the cores it used on average and its peak memory.
+    pub fn instance_minute(&self, minute: i64) -> Vec<(String, String, f64, u64)> {
+        let mut v: Vec<(String, String, f64, u64)> = self
+            .instances()
+            .iter()
+            .filter_map(|i| {
+                let m = i.minutes.lock();
+                m.iter().find(|x| x.0 == minute).map(|x| (i.name.clone(), i.deployment.clone(), if x.2 > 0.0 { x.1 / x.2 } else { 0.0 }, x.3))
+            })
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
     /// Its awake instances' CPU over the last `cpu_window`, in percent of what they could use;
     /// None until the window is nearly full of measurements.
     fn cpu_load(&self) -> Option<f64> {

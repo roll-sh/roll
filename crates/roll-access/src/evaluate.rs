@@ -1768,7 +1768,7 @@ async fn post_process(
         }
     }
     if (filter_list || redact_items) && let Tgt::List { items, id_field, kind } = row.target {
-        let (a, s, product, prefix, fields, person) = (ctx.access.clone(), scope.clone(), row.product, ctx.list_prefix.clone(), row.reveals, ctx.person);
+        let (a, s, product, prefix, fields, person, filters_index) = (ctx.access.clone(), scope.clone(), row.product, ctx.list_prefix.clone(), row.reveals, ctx.person, row.filters_index);
         let kind = kind.unwrap_or(product);
         v = tokio::task::spawn_blocking(move || {
             // Each item is its own resource: the token keeps the ones it may `action`, and sees
@@ -1782,8 +1782,12 @@ async fn post_process(
             };
             let may = |item: &Value, act: Action| resource(item).is_some_and(|r| s.outcome(&Target::One(r), act) == Outcome::Allow);
             if filter_list {
+                // Where the product answers only what the grant reaches of each item (an upstream's
+                // tools), a rule about some of an item keeps it; its credentials are never shown
+                // for that (`may` asks about the item as a whole).
+                let keeps = |item: &Value| resource(item).is_some_and(|r| s.outcome(&Target::One(Resource { filters_index, ..r }), action) == Outcome::Allow);
                 for list in item_lists(&mut v, items, id_field) {
-                    list.retain(|item| may(item, action));
+                    list.retain(|item| keeps(item));
                 }
             }
             if redact_items {

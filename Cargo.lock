@@ -7651,6 +7651,7 @@ dependencies = [
  "code-control",
  "code-preview",
  "code-sql",
+ "flate2",
  "futures",
  "getrandom 0.4.3",
  "hex",

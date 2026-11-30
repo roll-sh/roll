@@ -230,8 +230,17 @@ type = "worker"
 ```
 
 Not carried over, and said in a note: any other add-on (set its variables yourself),
-`scripts.postdeploy`, and `buildpacks`. roll detects the build. For system packages from an
-`Aptfile`, set `packages` in `roll.toml` `[app]`. See ["Builds"](README.md#builds).
+`scripts.postdeploy`, and `buildpacks`. roll detects the build.
+
+Keep the `Aptfile` of Heroku's apt buildpack in the repo: a build installs its packages, and
+the plan's notes name them (`packages from Aptfile: ffmpeg`). Packages set in `roll.toml` `[app]`
+`packages` are installed too, and its pin of a package wins. Two kinds of line are not carried
+over, and a note gives their line numbers:
+
+- A `.deb` by URL. roll installs packages by name.
+- A `:repo:` line. roll adds no apt repository.
+
+For either, use a Dockerfile. See ["Builds"](README.md#builds).
 
 Without `roll.toml`, a first deploy of a folder with a `Procfile` runs one process per service,
 and the plan names the others. See ["A Procfile's other
@@ -405,6 +414,38 @@ The database's URL for ["Move the data"](#move-the-data) is the Postgres service
 
 Not carried over, and said in a note: `build.buildCommand`. roll detects the build, and `build`
 in `roll.toml` `[app]` sets one.
+
+A build also reads the file of Railway's builder at the service's root: `railpack.json`
+(Railpack) or `nixpacks.toml` (Nixpacks). You don't import it. Keep it in the repo, and run
+`roll apps plan .` to see what a build takes from it: each value is a note that names its file,
+such as `start from railpack.json: node dist/index.js`.
+
+| In `railpack.json` | In `nixpacks.toml` | In roll |
+| --- | --- | --- |
+| `steps.install.commands` | `[phases.install] cmds` | the install command |
+| `steps.build.commands` | `[phases.build] cmds` | the build command |
+| `deploy.startCommand` | `[start] cmd` | the start command |
+| `buildAptPackages`, `deploy.aptPackages` | `[phases.<name>] aptPkgs` | system packages |
+| `provider` | `providers` | the provider that builds the repo, when more than one could |
+
+What you set in `roll.toml` `[app]` or in the service's settings wins over the file, and the file
+wins over what roll detects. With both files, `railpack.json` wins. A file that doesn't parse
+is a note, and the build goes on without it.
+
+Not carried over, and said in a note:
+
+- **Variables** (`[variables]` in `nixpacks.toml`; `variables` of a step or of `deploy` in
+  `railpack.json`): the note names them. roll never puts them in the image. Add the ones the app
+  needs with `roll apps vars KEY=value`.
+- **Nix packages** (`nixPkgs`, `nixLibs`): roll has no Nix. Name the apt packages that hold
+  them in `packages`.
+- **Tool versions** (`packages` in `railpack.json`): roll takes a runtime's version from the
+  repo's own files, such as `.nvmrc` or `.python-version`.
+- **Other phases and steps**: roll runs an install command, then a build command. Put the
+  commands of any other phase in the build command.
+- **Everything else**, such as caches, base images, `paths` and a step's `inputs`.
+
+See ["Builds"](README.md#builds) for the rules.
 
 Railway keeps a project's other services, its databases and its variables outside the file, so
 the import can't see them. Declare each service and database in `roll.toml` by hand. See ["A
