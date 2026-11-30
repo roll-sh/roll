@@ -873,7 +873,7 @@ const COPY_SESSION: &str = "SET search_path = pg_catalog, pg_temp; SET session_r
 /// signs in to this database as, which [`postgres_end_copy_role`] lets change what the copy
 /// made). Nothing is made here.
 pub fn postgres_copy_handle(api: &Api, r#ref: &str, app_roles: &[String]) -> roll_secrets::Result<Json> {
-    let b = Postgres(api.clone()).branch(r#ref, &copy_link(r#ref))?;
+    let b = Postgres(api.clone(), None).branch(r#ref, &copy_link(r#ref))?;
     let endpoint = b["endpoint"]["id"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?;
     Ok(json!({ "role": format!("roll_{}", random(12)), "endpoint": endpoint, "app_roles": app_roles.iter().filter(|r| plain_role(r)).take(8).collect::<Vec<_>>() }))
 }
@@ -884,7 +884,7 @@ pub fn postgres_copy_handle(api: &Api, r#ref: &str, app_roles: &[String]) -> rol
 /// [`postgres_end_copy_role`]). Its connection string.
 pub fn postgres_copy_role(api: &Api, internal: Internal, r#ref: &str, handle: &Json, ttl_minutes: u64) -> roll_secrets::Result<Value> {
     let (role, endpoint) = copy_handle(handle)?;
-    let (made_on, sql, url) = Postgres(api.clone()).copy_role_sql(r#ref, role, ttl_minutes)?;
+    let (made_on, sql, url) = Postgres(api.clone(), None).copy_role_sql(r#ref, role, ttl_minutes)?;
     // Made only where the handle says, or its end would look for it somewhere else.
     if made_on != endpoint {
         return Err(Error::Link(format!("postgres {ref}'s endpoint changed before the copy's role was made")));
