@@ -167,22 +167,25 @@ impl Control {
     }
 
     /// Give a branch a role of its own (idempotent: the same password once it has one), made on
-    /// the branch's compute; again after anything that replaces its data (a reset).
+    /// the branch's compute; again after anything that replaces its data (a reset, a restore).
+    /// Any branch, the root too: the project's superuser stays the operator's, and a linked app
+    /// gets this role instead.
+    ///
+    /// The password is kept only once the role has it, so a branch that answers with an
+    /// `app_connection_uri` has the role: a first call that fails leaves nothing to hand out.
     pub async fn ensure_app_role(self: &Arc<Self>, project_id: &str, branch_id: &str) -> Result<Branch> {
         let branch = self.branch_in(project_id, branch_id)?;
-        if branch.parent_id.is_none() {
-            return Err(ControlError::Invalid("the root branch keeps the project's role; give a branch one".into()));
-        }
-        let password = match &branch.app_password {
-            Some(p) => p.clone(),
-            None => {
-                let p = crate::ids::new_password();
-                self.store.set_app_password(&branch.id, &p)?;
-                p
-            }
-        };
         let ep = self.store.endpoint_for_branch(&branch.id)?.ok_or_else(|| ControlError::NotFound("primary endpoint".into()))?;
+        // One at a time per branch: two first calls would each make a password, and the one kept
+        // might not be the one the role got.
+        let lock = self.lock(&format!("app-role:{}", branch.id));
+        let _held = lock.lock().await;
+        let stored = self.branch_in(project_id, &branch.id)?.app_password;
+        let password = stored.clone().unwrap_or_else(crate::ids::new_password);
         self.query(&ep.id, &crate::roles::role_sql(&branch.id, &password), SqlAs::Internal).await?;
+        if stored.is_none() {
+            self.store.set_app_password(&branch.id, &password)?;
+        }
         self.branch_in(project_id, &branch.id)
     }
 

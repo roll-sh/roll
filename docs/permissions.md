@@ -421,8 +421,9 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   the next write-only query.
 
   **SQL as the superuser runs in a database it doesn't own.** The database's owner is a role
-  handed to code: a branch's app role, or `roll_owner`, which every write-only grant's SQL is a
-  member of. An owner can set the database's `search_path` (`ALTER DATABASE main SET search_path
+  handed to code: a branch's app role (any branch's, the root's too: it's what a Postgres link in
+  roll secrets hands a linked app, never the superuser), or `roll_owner`, which every write-only
+  grant's SQL and every app role is a member of. An owner can set the database's `search_path` (`ALTER DATABASE main SET search_path
   = …`) to a schema of its own and put a function, operator or view there named as one the
   superuser's SQL uses, and an unqualified name then runs the owner's code with the superuser's
   rights. So:

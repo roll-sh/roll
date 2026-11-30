@@ -3,6 +3,11 @@
 //! holds none of the roles that read files or other sessions' statistics, so it can't read the
 //! branch's WAL (pages from before a mask, say) or another database. It's made on the branch,
 //! after the branch point, so the parent's endpoint doesn't know it.
+//!
+//! Any branch may have one, the root too (a linked app's connection string, roll secrets). A
+//! branch made from one that has a role starts with that role in its data, owning everything:
+//! every app role is a member of `roll_app` (no login, holds nothing), so the branch's own role
+//! finds the ones it was copied with, takes what they own and ends their logins there.
 
 /// The loops that hand the objects `me` owns in the app's schemas to `role`: shared by a
 /// branch's app role and the database's owner role.
@@ -35,8 +40,13 @@ macro_rules! move_owned {
 /// Makes (or re-passwords) the role and gives it the app's objects: `{role}` and `{password}`
 /// are quoted literals. Extension members, the system schemas, and sequences owned by a column
 /// (they follow their table) are left as they are. Only the catalog's names resolve.
+///
+/// On a database in use (the root branch of a linked app) the first run changes the owner of
+/// every table the superuser made, which waits for each table's lock: no longer than
+/// `lock_timeout`, so a long transaction fails this (nothing changed; ask again) rather than
+/// queueing every other query on the table behind it.
 pub const ROLE_SQL: &str = concat!(
-    r#"SET search_path = pg_catalog, pg_temp; DO $roll$
+    r#"SET search_path = pg_catalog, pg_temp; SET lock_timeout = '10s'; DO $roll$
 DECLARE
   r record;
   me oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
@@ -48,12 +58,33 @@ BEGIN
   ELSE
     EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS', role, pw);
   END IF;
-  EXECUTE format('ALTER DATABASE %I OWNER TO %I', current_database(), role);
-  -- What the database's owner role took over (SQL from a token that may only write) stays the
-  -- app's to change: it's a member.
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_owner') THEN
-    EXECUTE format('GRANT roll_owner TO %I', role);
+  -- Another branch's role that came with this branch's data (its parent's, or the branch a reset
+  -- copied): what it owns here is this branch's role's, and its password opens nothing here.
+  -- Direct members only: a role granted an app role isn't one.
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_app') THEN
+    BEGIN
+      CREATE ROLE roll_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+    EXCEPTION WHEN duplicate_object OR unique_violation THEN
+      NULL; -- a query beside this one made it first
+    END;
   END IF;
+  FOR r IN SELECT DISTINCT m.rolname FROM pg_auth_members a JOIN pg_roles g ON g.oid = a.roleid JOIN pg_roles m ON m.oid = a.member
+           WHERE g.rolname = 'roll_app' AND m.rolname <> role AND NOT m.rolsuper LOOP
+    EXECUTE format('REASSIGN OWNED BY %I TO %I', r.rolname, role);
+    EXECUTE format('ALTER ROLE %I NOLOGIN', r.rolname);
+  END LOOP;
+  EXECUTE format('GRANT roll_app TO %I', role);
+  EXECUTE format('ALTER DATABASE %I OWNER TO %I', current_database(), role);
+  -- What the database's owner role takes over (SQL from a token that may only write, what a
+  -- revoked credential made) stays the app's to change: it's a member, whichever came first.
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_owner') THEN
+    BEGIN
+      CREATE ROLE roll_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+    EXCEPTION WHEN duplicate_object OR unique_violation THEN
+      NULL;
+    END;
+  END IF;
+  EXECUTE format('GRANT roll_owner TO %I', role);
 "#,
     move_owned!(),
     "END\n$roll$;"

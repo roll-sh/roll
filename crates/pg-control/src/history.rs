@@ -484,6 +484,11 @@ impl Control {
         drop(held);
         // Finish recovery now rather than on the first connection.
         self.ensure_running(&ep.id).await?;
+        // A point from before the branch had its role has none: made again, same password, so
+        // its `app_connection_uri` keeps working (as after a reset).
+        if branch.app_password.is_some() {
+            self.ensure_app_role(project_id, &branch.id).await?;
+        }
         Ok(backup)
     }
 

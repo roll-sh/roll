@@ -1259,7 +1259,9 @@ thirty-fourth review found them in the clear.
       holds none of the roles that read files or other sessions' statistics. So it can't read the
       branch's WAL (where the pages from before the rewrite are), files, or another database, and
       the parent's endpoint doesn't know it (the role is made on the branch, after the branch
-      point, and made again, same password, after an in-place reset). The preview's
+      point, and made again, same password, after an in-place reset). The parent's own role
+      (a linked app's, roll secrets) comes with the copied data, owning the app's tables: the
+      branch's role takes what it owns there and ends its logins on the branch. The preview's
       `DATABASE_URL` is that role's; masking, the schema diff and resets run as the superuser
       through rolld's own query route, which a preview's code has no token for.
       `crates/pg-control/tests/e2e.rs` (`branches_are_isolated_copies`) checks it. The `VACUUM (FULL, ANALYZE)` after the rewrite also

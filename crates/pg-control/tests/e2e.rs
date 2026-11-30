@@ -694,6 +694,16 @@ async fn branches_are_isolated_copies() {
     let c = h.connect(&db, &db.ep.id).await;
     seed(&c, 500).await;
 
+    // The root branch's own role (what a linked app is handed instead of the superuser): it
+    // owns what the superuser made, and can't run a program.
+    let main = h.control.ensure_app_role(&db.project.id, "main").await.unwrap();
+    let main_password = main.app_password.clone().unwrap();
+    let m = h.connect_as(&main.id, &main_password, &db.ep.id).await.unwrap();
+    m.batch_execute("ALTER TABLE t ADD COLUMN root_note text").await.unwrap();
+    let denied = m.batch_execute("COPY (SELECT 1) TO PROGRAM 'true'").await.unwrap_err();
+    assert_eq!(sql_state(&denied), Some(&SqlState::INSUFFICIENT_PRIVILEGE), "{denied:?}");
+    drop(m);
+
     // From a running parent (online copy).
     let dev = h.control.create_branch(&db.project.id, "dev", None, None).await.unwrap();
     let dev_ep = h.primary(&dev);
@@ -707,8 +717,9 @@ async fn branches_are_isolated_copies() {
     assert_eq!(count(&c, "SELECT count(*) FROM t").await, 400);
 
     // A role of the branch's own (`app_role`, what previews hand their code): it owns and
-    // migrates the app's tables, but isn't the superuser (no WAL, no files), and the parent's
-    // endpoint doesn't know it.
+    // migrates the app's tables (the root's role's, in the data it was copied with), but isn't
+    // the superuser (no WAL, no files), and the parent's endpoint doesn't know it. Nor does the
+    // root's role log in here any more.
     let dev = h.control.ensure_app_role(&db.project.id, &dev.id).await.unwrap();
     let password = dev.app_password.clone().unwrap();
     let a = h.connect_as(&dev.id, &password, &dev_ep.id).await.unwrap();
@@ -716,6 +727,8 @@ async fn branches_are_isolated_copies() {
     let denied = a.query("SELECT pg_read_binary_file('pg_wal/' || pg_walfile_name(pg_current_wal_lsn()))", &[]).await.unwrap_err();
     assert_eq!(sql_state(&denied), Some(&SqlState::INSUFFICIENT_PRIVILEGE), "{denied:?}");
     assert!(h.connect_as(&dev.id, &password, &db.ep.id).await.is_err(), "the parent's endpoint doesn't know it");
+    assert!(h.connect_as(&main.id, &main_password, &dev_ep.id).await.is_err(), "the root's role logs in to a branch with a role of its own");
+    assert!(h.connect_as(&main.id, &main_password, &db.ep.id).await.is_ok(), "the root's role, on the root");
     drop(a);
 
     // A reset (roll previews) brings back the parent's current state on the same endpoint, so
