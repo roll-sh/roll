@@ -19,6 +19,12 @@ pub const NETWORK: &str = "roll";
 /// Same on every compute: standbys require these to be >= the primary's.
 const MAX_CONNECTIONS: u32 = 200;
 
+/// The environment of every `psql` roll runs as the superuser: only the catalog's names resolve
+/// ([`crate::roles::CATALOG_ONLY`]).
+fn pgoptions() -> String {
+    format!("PGOPTIONS={}", crate::roles::CATALOG_ONLY)
+}
+
 pub fn container_name(endpoint_id: &str) -> String {
     format!("roll-{endpoint_id}")
 }
@@ -336,8 +342,9 @@ impl DockerDriver {
         let pw = format!("PGPASSWORD={password}");
         let name = container_name(source_endpoint);
         // One session holds the backup from start to stop.
+        let pgoptions = pgoptions();
         let mut psql = Command::new("docker")
-            .args(["exec", "-i", "-e", &pw, &name, "psql", "-h", "127.0.0.1", "-U", "roll", "-d", "postgres", "-qAtX", "-v", "ON_ERROR_STOP=1"])
+            .args(["exec", "-i", "-e", &pw, "-e", &pgoptions, &name, "psql", "-h", "127.0.0.1", "-U", "roll", "-d", "postgres", "-qAtX", "-v", "ON_ERROR_STOP=1"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -419,8 +426,23 @@ impl DockerDriver {
     /// unlinks large objects and drops user mappings (foreign tables can't reach anywhere), in
     /// every database but `template0`; then checkpoints, stops, and removes the WAL from before
     /// the checkpoint. Nothing that serves the branch, and no history, ever sees the rows.
+    ///
+    /// The data is another branch's, and what its app role left there must not run as the
+    /// superuser that empties it: only the catalog's names resolve ([`pgoptions`]), and no trigger
+    /// of the owner's fires on a `TRUNCATE` (it could keep the rows, or take the superuser's
+    /// rights). Each trigger is disabled first and gets its own setting back in the same
+    /// transaction. Rules don't apply to `TRUNCATE`, a materialized view emptied `WITH NO DATA`
+    /// runs no query, and event triggers are a superuser's to make. A statement the database's
+    /// settings make fail (`default_transaction_read_only`) fails the whole step.
     pub async fn empty_offline(&self, dir: &Path, pg_version: u32, image: &str) -> anyhow::Result<()> {
-        const SQL: &str = "DO $$ DECLARE r record; BEGIN \
+        const SQL: &str = "DO $$ DECLARE r record; s text; restore text[]; BEGIN \
+            restore := ARRAY(SELECT format('ALTER TABLE ONLY %I.%I %s TRIGGER %I', n.nspname, c.relname, \
+                CASE g.tgenabled WHEN 'O' THEN 'ENABLE' WHEN 'R' THEN 'ENABLE REPLICA' WHEN 'A' THEN 'ENABLE ALWAYS' ELSE 'DISABLE' END, g.tgname) \
+              FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+              WHERE NOT g.tgisinternal AND c.relkind IN ('r', 'p', 'f')); \
+            FOR r IN SELECT DISTINCT format('%I.%I', n.nspname, c.relname) AS t FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+              WHERE NOT g.tgisinternal AND c.relkind IN ('r', 'p', 'f') \
+            LOOP EXECUTE 'ALTER TABLE ' || r.t || ' DISABLE TRIGGER USER'; END LOOP; \
             FOR r IN SELECT format('%I.%I', n.nspname, c.relname) AS t FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
               WHERE c.relkind IN ('r', 'p') AND c.relpersistence <> 't' AND NOT c.relispartition \
               AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' \
@@ -430,7 +452,8 @@ impl DockerDriver {
             FOR r IN SELECT format('FOR %s SERVER %I', CASE WHEN m.umuser = 0 THEN 'PUBLIC' ELSE quote_ident(a.rolname) END, s.srvname) AS t \
               FROM pg_user_mapping m JOIN pg_foreign_server s ON s.oid = m.umserver LEFT JOIN pg_authid a ON a.oid = m.umuser \
             LOOP EXECUTE 'DROP USER MAPPING ' || r.t; END LOOP; \
-            PERFORM lo_unlink(oid) FROM pg_largeobject_metadata; END $$";
+            PERFORM lo_unlink(oid) FROM pg_largeobject_metadata; \
+            FOREACH s IN ARRAY restore LOOP EXECUTE s; END LOOP; END $$";
         const SCRIPT: &str = r#"set -eu
 pg_ctl -D "$PGDATA" -l /tmp/log -o "-c listen_addresses= -c unix_socket_directories=/tmp -c archive_mode=off -c max_wal_senders=0 -c wal_level=minimal" -w start || { cat /tmp/log; exit 1; }
 P="psql -h /tmp -U roll -qAtX -v ON_ERROR_STOP=1"
@@ -452,7 +475,7 @@ pg_archivecleanup "$PGDATA/pg_wal" "$REDO"
         let env_pgdata = format!("PGDATA={pgdata}");
         let out = docker(&[
             "run", "--rm", "--name", &name, "--user", &self.user, "--network", "none", "--label", &self.home_label, "-v", &volume,
-            "-e", &env_pgdata, "-e", &env_sql, "--entrypoint", "sh", image, "-c", SCRIPT,
+            "-e", &env_pgdata, "-e", &env_sql, "-e", &pgoptions(), "--entrypoint", "sh", image, "-c", SCRIPT,
         ])
         .await;
         if out.is_err() {
@@ -507,7 +530,7 @@ pg_archivecleanup "$PGDATA/pg_wal" "$REDO"
             .context("no backup_label in base backup")?;
         let timeline = after(&label, "START TIMELINE:").context("no timeline in backup_label")?;
         // The backup is consistent no later than the WAL position right after it finished.
-        let end = docker(&["exec", &name, "psql", "-U", "roll", "-d", "main", "-Atc", "select pg_current_wal_lsn()"])
+        let end = docker(&["exec", "-e", &pgoptions(), &name, "psql", "-U", "roll", "-d", "main", "-Atc", "select pg_current_wal_lsn()"])
             .await
             .unwrap_or_default();
         let start: Lsn = start.parse()?;

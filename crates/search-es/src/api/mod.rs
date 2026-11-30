@@ -66,6 +66,9 @@ pub fn extra_params(api: Api) -> &'static [&'static str] {
         // though the spec leaves its parameters out (`local` only on indices).
         Api::CatIndices => &["ts", "pri", "size", "ignore_unavailable", "allow_no_indices", "ignore_throttled", "local"],
         Api::CatRecovery => &["ts", "pri", "size", "ignore_unavailable", "allow_no_indices", "ignore_throttled", "expand_wildcards"],
+        // `RestCountAction` (cat) reads a query as `_count` does (`urlParamsToQueryBuilder`),
+        // though the spec leaves its parameters out.
+        Api::CatCount => &["ts", "pri", "size", "q", "df", "analyzer", "analyze_wildcard", "lenient", "default_operator"],
         a if a.name().starts_with("cat.") => &["ts", "pri", "size"],
         _ => &[],
     }

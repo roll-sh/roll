@@ -504,7 +504,7 @@ impl Secrets {
         // Shared values and the caller's own personal ones: never someone else's personal value,
         // which no other caller ever sees.
         let matched: Vec<Match> = self
-            .matches(project, candidates, Some(&caller.principal), caller.runtime)?
+            .matches(project, candidates, Some(caller.owner().unwrap_or_default()), caller.runtime)?
             .into_iter()
             .filter(|m| !m.leak.environment.contains('/') && caller.allows(Action::Reveal, &Scope::at(project, &m.leak.environment, &m.leak.path)))
             .collect();
@@ -616,7 +616,7 @@ impl Secrets {
             return Err(Error::Forbidden(format!("break glass isn't allowed{said} in this project: an admin names who may with `roll secrets breakglass` (a login through one hook's token: alice@token:<id>)")));
         }
         let found: Vec<Match> = self
-            .matches(project, &tried, Some(&caller.principal), false)?
+            .matches(project, &tried, Some(caller.owner().unwrap_or_default()), false)?
             .into_iter()
             .filter(|m| !m.leak.environment.contains('/') && caller.allows(Action::Scan, &Scope::at(project, &m.leak.environment, &m.leak.path)))
             .collect();
@@ -766,7 +766,7 @@ impl Secrets {
     /// Gone, revoked, or no roll-access here: not a hook.
     fn hook_now(&self, principal: &str) -> Result<Option<String>> {
         let Some(id) = principal.strip_prefix("token:") else { return Ok(None) };
-        let Some(g) = self.grants.as_ref().and_then(|g| g.grant(id)) else { return Ok(None) };
+        let Some(g) = self.grant_now(id)? else { return Ok(None) };
         Ok(self.grant_grants(&g)?.hook().map(String::from))
     }
 
@@ -1013,8 +1013,9 @@ impl Secrets {
         settings
     }
 
-    /// The matches, among personal values only `owner`'s when one is given; sensitive values only
-    /// with `sensitive` (never a test of a person's guess against one).
+    /// The matches, among personal values only `owner`'s when one is given (a person,
+    /// [`Caller::owner`]; `""`: shared values only); sensitive values only with `sensitive` (never
+    /// a test of a person's guess against one).
     fn matches(&self, project: &str, candidates: &[String], owner: Option<&str>, sensitive: bool) -> Result<Vec<Match>> {
         if !candidates.iter().any(|c| c.chars().count() >= MIN_LEN) {
             return Ok(Vec::new());

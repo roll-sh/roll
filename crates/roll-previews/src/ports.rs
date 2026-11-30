@@ -193,8 +193,9 @@ pub trait Brancher: Send + Sync {
     /// Mask columns of a branch (its parent stays as it is): NoSQL adds them to the branch's read
     /// policy, Postgres rewrites them in the branch (`crate::mask`), search rewrites the fields in
     /// the branch's documents. `kept` is what branching kept (a search branch's credentials).
-    /// Products that can't, refuse.
-    async fn mask(&self, _parent: &str, _branch: &str, _kept: Option<&str>, _columns: &std::collections::BTreeMap<String, String>) -> anyhow::Result<()> {
+    /// `salt` is the project's ([`crate::store::Store::mask_salt`]): what a rule that hashes is
+    /// keyed by. Products that can't, refuse.
+    async fn mask(&self, _parent: &str, _branch: &str, _kept: Option<&str>, _columns: &std::collections::BTreeMap<String, String>, _salt: &crate::mask::Salt) -> anyhow::Result<()> {
         anyhow::bail!("this product's branches can't mask columns")
     }
 

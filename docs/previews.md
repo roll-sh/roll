@@ -685,7 +685,9 @@ behind the `Apps` trait:
      With two resources of a kind, the first one takes the plain name and the others add
      `_<NAME>` (`DATABASE_URL_ANALYTICS`).
   5. `ROLL_PREVIEW`, `ROLL_PREVIEW_URL`, and `ROLL_PREVIEW_URL_<SERVICE>` for each service, so
-     services find each other; `PORT`, `ROLL_REPO`, `ROLL_CHANGE` and `ROLL_CHANGESET`;
+     services find each other, and `ROLL_PREVIEW_KEY`, which a service sends in
+     `x-roll-preview-key` to get through a private preview's gate to another (Safety, "Its own
+     services"); `PORT`, `ROLL_REPO`, `ROLL_CHANGE` and `ROLL_CHANGESET`;
      `ROLL_DEPLOYMENT`, the push, which a request names to reach it again (skew protection).
 - **Shared images and caches.** Images are pulled once per node. Each repo has one package cache
   (a Docker volume `roll-previews-cache-<repo>`, at `/roll-cache`), shared by every preview of
@@ -1185,16 +1187,109 @@ thirty-fourth review found them in the clear.
 - **Masked columns.** `masking` masks columns of a preview's branches each time one is made or
   reset, before anything serves it; the parent is untouched.
   - Postgres (`"postgres:<ref>": {"schema.table.column": rule}`): the columns are rewritten in
-    the branch's `main` database. Rules: `null`, `redact` (`***`), `hash` (`md5` of a random
-    per-run salt and the value), `email` (`user-<12 hex>@example.invalid`, from the same salted
-    hash, so within a branch the same input gives the same output and joins on it still match),
-    `fixed:<value>`. One transaction rewrites every masked column, with names and values quoted
+    the branch's `main` database. Rules: `null`, `redact` (`***`), `hash` (`md5` of the
+    project's salt and the value), `email` (`user-<12 hex>@example.invalid`, from the same salted
+    hash), `fixed:<value>`, and the rules that read like the data (below): `name`, `first_name`,
+    `last_name`, `phone`, `address`, `street`, `city`, `postcode` and `format`. Within a project
+    the same input gives the same output, in every branch and every table, so joins on a masked
+    value still match. One transaction rewrites every masked column, with names and values quoted
     whatever they hold, `search_path` pinned to `pg_catalog, pg_temp`, `standard_conforming_strings`
     on, and the masked tables' user triggers switched off and then put back exactly as they were
     (`ALWAYS` and `REPLICA` ones included), so no audit trigger copies the old values into
     another table and nothing fires outward. Then each masked table's `VACUUM (FULL, ANALYZE)`
     (maintenance runs as the table's owner with a safe `search_path`), every materialized view
     refreshed (as its owner), and a checkpoint.
+    - **Rules that read like the data** (Tonic's and Neosync's transformers; `mask.sql`), so a
+      reviewer reads a list of people, not `***` and md5 hex:
+
+      | Rule | Writes | The parent reads | The branch reads (measured) |
+      | --- | --- | --- | --- |
+      | `name` | a first and a last name | `Grace Hopper` | `Dara Roberts` |
+      | `first_name`, `last_name` | one of them | `Grace`, `Hopper` | `Boris`, `Cruz` |
+      | `address` | a number, a street and a town | `1600 Amphitheatre Pkwy, Mountain View` | `118 Maple Court, Woodside` |
+      | `street`, `city` | one part of it | `221B Baker Street`, `London` | `695 Queens Place`, `Cedarville` |
+      | `phone` | the number's own shape, its country code kept | `+1 (415) 555-0134` | `+1 (431) 332-1307` |
+      | `postcode` | the code's own shape | `SW1A 1AA`, `94043` | `DW1Q 5XJ`, `26208` |
+      | `format` | the value's own shape | `AB-1234-xy`, `Иван Петров` | `ZP-6433-tm`, `Жозн ІеяыаР` |
+      | `hash` (before) | md5 hex | `Grace Hopper` | `eaba94c80ccdac60f204366478fb327f` |
+
+      - `name`, `first_name`, `last_name`, `city`, `street` and `address` pick from word lists
+        (128 first names, 128 last names, 128 towns, 64 streets of 8 kinds, numbered 1 to 998) by
+        SHA-256 over the salt and the value. Many values share a pick, so a pick says nothing of
+        the value it came from, and two different people can read the same.
+      - `phone`, `postcode` and `format` keep the value's length, its separators and every
+        character's class: a digit becomes a digit, an ASCII letter a letter of its case, a
+        character past ASCII another of its own block of 32 (an accented or Cyrillic capital
+        stays one), and everything else stays where it is. `phone` also keeps the country code
+        of a number written `+<code>` and a separator; `postcode` is `format` under the name its
+        column has. The characters that change are read 16 at a time as one number and put
+        through a keyed permutation of that number's range (a Feistel network, 8 rounds of
+        SHA-256 over the salt), each 16 keyed by the ones before it. It's one-to-one: different
+        values never come out the same. What it keeps is what it shows: a value's length and
+        shape are the real one's, values that start with the same 16 letters and digits start
+        with the same 16 in the branch, and a value with few possibilities (a 2-digit code) has
+        few outputs, so use `redact` or `null` where the shape itself says too much.
+      - **The salt** is the project's: derived (HMAC-SHA-256 over the project's id) from the
+        store's key, which is kept sealed with `ROLL_SECRET_KEY`, so every node derives the same
+        one, no project's says anything of another's, and nothing more is stored. It's in no
+        answer, log line, error or `Debug`: it goes to the branch once, inside the masking
+        statement, as a setting of that transaction (`roll.mask_salt`), and the statement turns
+        off the server's logging of itself on failure and of its duration. Without the salt an
+        output can't be turned back: `hash` and the word-list picks are keyed hashes, the
+        shape-keeping rules a keyed permutation. With no `ROLL_SECRET_KEY` (local development)
+        the store's key is the process's own, so a restart changes the outputs.
+      - **Unique columns.** Where a unique index or an exclusion constraint covers the column
+        (read on the branch as the rewrite runs: its key, its expressions or its predicate, on
+        the table or a partition), a word-list rule would give two rows one pick, so there it
+        writes what `format` does, one-to-one. A one-to-one rewrite can still write a value that
+        a row not yet rewritten holds (every 2-digit code taken: each new one is somebody's old
+        one), which the index refuses row by row, so such a column is rewritten in two passes:
+        to its new values set aside (their first character moved to a private-use plane no
+        value or output starts with, the length unchanged), then to the values themselves.
+        Measured: a `char(2) UNIQUE` column holding all 100 codes masks to the same 100 codes,
+        and fails on `duplicate key` in one pass. So masking never leaves a branch that a copy or
+        a restore of it would refuse: the constraints hold on what's written, or the mask fails
+        and nothing serves the branch.
+      - **Inside JSON**: `"schema.table.column.profile.email": rule` masks that path inside a
+        `json` or `jsonb` column, named by its keys as a search mask names a nested field. Every
+        element of an array on the way is masked, so `contacts.phone` is every contact's phone
+        (`contacts[].phone` is refused, with that said); a key that itself holds dots is found
+        too. Everything under the path is masked (an object's or an array's every value), a
+        JSON null stays a null, a number stays a number under `phone`, `postcode` and `format`
+        and becomes a string under the others, a path a row doesn't have changes nothing, and
+        the rest of the document stays as it was. At most 8 keys deep. `keep` is a column's
+        rule, not a path's, and a column with a rule of its own takes none for a path inside it
+        (a 400: the column's rule masks all of it). A `json` column is read as `jsonb` and
+        written back, so its key order, spacing and repeated keys go. A column of another type
+        (JSON kept in `text`) fails the mask with the column named: nothing reads a row's text
+        as JSON to find out.
+      - **Against the preview's own queries** these hold as the other rules do: the values are
+        rewritten in the branch's rows, the old ones leave its files (`VACUUM FULL`), and the
+        preview's role can't read the WAL or other sessions' statements. Where they don't:
+        - a column that isn't text (a `bigint` phone) takes none of them, as it takes no `hash`:
+          the mask fails, use `null` or `fixed:`;
+        - a word-list rule's output may not fit a `varchar(n)` (up to 31 characters
+          for `address`); the shape-keeping rules always fit, and suggestions only offer what
+          fits;
+        - a unique index over an expression of a JSON path is kept one-to-one in what's
+          written, but not rewritten in two passes: on values that dense the mask fails;
+        - a foreign key's two sides only stay equal when both get the same shape-keeping rule
+          (or `hash`); suggestions leave such columns alone;
+        - the salt is in the statement's text while it runs. Postgres shows the first 1,024
+          bytes of a running statement (`track_activity_query_size`) to roles holding
+          `pg_read_all_stats`, and the salt comes after them; a server its admin set to log
+          every statement as it arrives (`log_statement`) logs this one too. Both readers hold
+          the parent's real data already; the preview's role is neither.
+      - **What it costs** (measured on `postgres:18-alpine`, 100,000 rows, one column, the
+        rewrite's transaction alone): `hash` 1.9 to 2.5 s; `name` 1.9 s and
+        `address` 1.9 s (what `hash` costs); `postcode` on 5 digits 5.0 s; `phone` 8.8 s and
+        `format` on a 20-character name 9.9 s (4 to 4.5 times `hash`: each row's characters
+        are walked in PL/pgSQL); `format` on a unique 12-character code 10.9 s, both passes
+        (`hash` there 2.5 s); a JSON path under `email` 3.6 s, under `phone` 13.2 s. Best of
+        three, with the server's load at 30 to 80 from other work, so read the ratios, not the
+        seconds. A mask request has the adapter's 600 s (below): a shape-keeping rule reaches
+        it at about a quarter of the rows `hash` does. Masked bases pay it once a day, not
+        once a preview.
     - **Safe by default** (Tonic flags new sensitive columns, Neosync needs a rule for each): where
       a parent has rules, every column of it that looks like people's data (the suggestions'
       reading, `mask::suggest`: emails, names, phones, addresses, dates of birth, IPs, national
@@ -1221,8 +1316,9 @@ thirty-fourth review found them in the clear.
       from its parent's masked base, a branch of the parent masked once by the rules (the rewrite
       and `VACUUM (FULL)` above, once; with no role of its own, which would take the tables, so
       each branch's role gets them as from the parent), which each preview's branch then branches copy-on-write,
-      masked as it is. One masked copy per parent and rules, not one per preview and reset, and
-      the data step skips the rewrite. The base serves new branches for a day
+      masked as it is. One masked copy per parent, project and rules (two projects on one parent
+      mask with their own salts), not one per preview and reset, and the data step skips the
+      rewrite. The base serves new branches for a day
       (`ROLL_PREVIEWS_MASK_BASE_HOURS`, 24, a week at most; 0 masks each branch's own copy),
       then the next one is made from the parent as it is then, so a preview's data is at most
       that old. New rules make a new base. One is made by one converge at a time (a claim, its
@@ -1232,8 +1328,8 @@ thirty-fourth review found them in the clear.
       the same name. An old base (other rules, past its day, or one
       no project's rules want) is deleted once no branch comes from it (after a branch's
       deletion, and every 10 minutes on the leader); the base for the rules now stays a day for
-      the next preview. Within one base the same input masks to the same output across its
-      previews. Data as of a time (`data_at`) and structure-only branches don't use it. A
+      the next preview. The same input masks to the same output across a base's previews, and
+      across bases too: the salt is the project's. Data as of a time (`data_at`) and structure-only branches don't use it. A
       branch's schema changes are still read against the parent, past its base
       (live: the preview's activity says
       it branched from it, still masked, and no older base outlives its branches).
@@ -1330,15 +1426,23 @@ thirty-fourth review found them in the clear.
       (`.ds-…`, which a mask can name) but not system indices.
     - Names are split into words (`snake_case`, `camelCase`, `IPAddress`, dots, and a strong word
       glued to others in one lowercase word, as Postgres folds `EmailAddress`: `emailaddress`,
-      `homephone`, `useremail`) and matched case-insensitively: an email (`email`); a name,
-      phone, postal address, date of birth (`born_on` too), IP address, bank account or card
-      number (`redact`, or `hash` where a unique index covers the column, since one value for
-      every row would fail it); a national id, tax id or passport number (`hash`: unique, and
-      joined on; a `*_id` only when it holds text, since a number is another row's reference); a
-      secret, token or API key (`null`, or `redact` on a `NOT NULL` column).
-    - A rule the column's type can take: `redact`, `hash` and `email` write text (3, 32 and 33
-      characters), so in a `varchar(n)` or `char(n)` the first that fits (`email`, then `redact`
-      or `hash`), else `null` on a nullable column, else nothing; a Postgres column of another
+      `homephone`, `useremail`) and matched case-insensitively: an email (`email`); a date of
+      birth (`born_on` too) or an IP address (`redact`); a secret, token or API key (`null`, or
+      `redact` on a `NOT NULL` column). A Postgres column gets the rule that reads like its
+      data: a name `name` (`first_name` or `last_name` where its words say which: `given`,
+      `surname`…), a phone `phone`, a postal address `address` (`street`, `city` or `postcode`
+      by its words; a house number `format`), and a national id, tax id, passport, bank account
+      or card number `format`, which keeps its shape and stays one value per person (a `*_id`
+      only when it holds text, since a number is another row's reference). Where a unique index
+      covers the column it's `hash` as before (`email` for an email): one value for every row
+      would fail it, and md5 hex differs under any collation. NoSQL and search columns get
+      their products' rules as before.
+    - A rule the column's type can take: `redact`, `hash`, `email` and the word-list rules write
+      text of their own length (3, 32 and 33 characters; a name up to 16, an address up to
+      31), so in a `varchar(n)` or `char(n)` the first that fits (the rule that reads like
+      the data, then `format`, which always fits since it writes the value's own length; for
+      an email `email`, then `redact` or `hash`), else `null` on a nullable column, else
+      nothing; a Postgres column of another
       type gets `null`, or, `NOT NULL`, a `fixed:` value of its type (`1970-01-01`, `0.0.0.0`,
       `0`), or nothing. Types are matched by their whole name. A search field that isn't text-like
       is `remove`d (`redact` and `email` write strings), and a search secret is `remove`d; NoSQL
@@ -1404,7 +1508,9 @@ thirty-fourth review found them in the clear.
   - The links roll hands out (`share_url`: the change, the pull request comment, the dashboard,
     `roll preview show`) carry the token as `?roll_access=…`. A request with it gets an
     `HttpOnly`, `SameSite=Lax` cookie for that preview and is redirected to the same URL without
-    the token, so the token doesn't stay in the address bar or in `Referer`.
+    the token, so the token doesn't stay in the address bar or in `Referer`. Followed again by
+    someone who already has the cookie, the link's token (and a share link's) is taken off the
+    URL before the service gets the request, under any access: a service never reads either.
   - Anything else gets a 401 page. It links "through roll": the project's Previews tab with
     `?preview=<id>&go=<service>`. A person signed in to roll is sent on to the service with its
     link, so a reviewer who comes from the pull request's plain URL gets in, and the token is
@@ -1573,6 +1679,118 @@ thirty-fourth review found them in the clear.
     bypass_sha256}`, or `{signed_in: true, bypass_sha256}` under team access); their proxy checks
     it the same way. Rotating or removing the secret makes
     every preview of the project converge again, so they get the new one.
+  - **Its own services** (Vercel's OPTIONS Allowlist and the `VERCEL_AUTOMATION_BYPASS_SECRET`
+    its deployments get; Railway's and Render's private networking): a preview's services are
+    given each other's URLs, and those URLs are behind the gate, so a private preview's own
+    front end must get through it to its own API. Until 2026-11-29 it couldn't: a page rendered
+    on the server got roll's 401 page from `ROLL_PREVIEW_URL_API`, and a page's `fetch` failed
+    at its preflight. A network between a preview's services isn't the way instead: only a
+    preview under `egress: "roll"` has one of its own (the others' containers are on Docker's
+    default bridge, or are separate Fargate tasks), a call around roll's proxy finds a sleeping
+    service asleep, and the URL a service is given is the one its browser code uses too. So
+    both ways go through the gate:
+    - *One service calling another* sends the preview's key, `ROLL_PREVIEW_KEY`, in the
+      `x-roll-preview-key` header, on every request (no cookie, no redirect):
+
+      ```js
+      await fetch(`${process.env.ROLL_PREVIEW_URL_API}/orders`, {
+        headers: { "x-roll-preview-key": process.env.ROLL_PREVIEW_KEY },
+      });
+      ```
+
+      The key (`rpk_…`, 128 bits) is a keyed hash of the preview's id, its rebuild count and
+      whether its code is the repo's own (a key a fork's code held opens nothing once the
+      preview is the repo's, nor the other way round)
+      under the store's signing key, as its SMTP password and trace token are: nothing is kept,
+      it opens that preview's hosts only (another preview's gate derives another), and it's
+      compared in constant time. A rebuild (a deploy hook) restarts every service with a new one
+      and the old one stops at once; a preview being deleted has none. It reaches a service as
+      an environment value by name with the rest (never a command line), is set over any
+      variable of that name the repo or the rules chose, is hidden in what the preview shows
+      (logs, errors, the activity; after a restart or a move too, when the masks are read from
+      the store again), and the header never reaches the service called. A replay's
+      run on a copy gets none.
+      **A fork's preview** gets a key only where the project lets a fork's server reach outside
+      roll (`egress_forks: "open"`). Under the default (`"roll"`) it gets none and its gate takes
+      none: code from outside the repo would otherwise hold something that opens its own gate
+      from anywhere, so whoever wrote it could carry the key out once (a link a reviewer
+      follows) and then read whatever that code can, from outside, for as long as the preview
+      lives, around the egress rule. Its pages' calls from the browser still work (below).
+      Either way a fork's key opens only the fork's own preview.
+    - *A page's preflight.* A browser sends a CORS preflight without credentials, so no cookie
+      could let one in. An `OPTIONS` with `Access-Control-Request-Method` whose `Origin` is one
+      of the preview's own hosts (its services', and the earlier pushes it keeps) is answered by
+      roll: 204, `Access-Control-Allow-Origin` that origin, `Allow-Credentials: true`, the method
+      and headers it asked for, cached 10 minutes. It never reaches the service and never wakes
+      it (anyone can send an `Origin`), so it says nothing about the app. The request it clears
+      still meets the gate, and the service's own answer to that request decides what the page
+      may read (`Access-Control-Allow-Origin` on it is the app's, as in production). What the
+      app's own preflight would have refused (a method, a header) is not refused here. Any other
+      preflight gets the gate's 401, with no CORS header. A public preview's preflights are the
+      app's.
+    - *The visitor's access, on every host.* The gate's cookies are host-only, and the preview
+      domain is shared by every preview, so a cookie on the parent domain would be every
+      preview's code's to read and set: there is none. A visitor let in on one host by a cookie
+      (the link's, a share link's, a signed-in person's session) is instead handed on: their
+      first page load there (a `GET` a browser says is a navigation, `Sec-Fetch-Dest: document`)
+      is redirected through `/__roll/pass` on
+      each of the preview's other services (at most 8) and back to the page they asked for, and
+      each host sets its own cookie on the way, as if they'd come in there: the link's or the
+      share link's token as the links roll hands out carry them (a share link's cookie ends with
+      the link, there too), or under team access a one-use
+      ticket (a minute) for the session's person and roll session, traded for a session of that
+      host's own. Nobody was asked for that ticket, so its session's first request asks whether
+      its person still may, then every 5 minutes like any. That session ends when the one it was
+      handed on from does (the ticket carries its end), so going from host to host never makes a
+      visit longer than the 12 hours its sign-in gave. A share link handed on is in the activity
+      ("a share link opened it") as one followed at its first host is. Then the page's requests
+      to its sibling services get in with `credentials: "include"` (a WebSocket, an image and a
+      form's post need nothing), and the services never see the cookies. A cookie on the first
+      host (`roll_pass_<preview>`: a hash of the way in and the services, never a token)
+      remembers the round, so it happens once per link or session, and again when a service is
+      added, or after 12 hours. Browsers send `Sec-Fetch-Dest` over HTTPS and on localhost only: a
+      preview served over plain HTTP on another name hands nothing on, and neither does a
+      request from a script that sends a pasted cookie (it may keep none of the round's, and
+      would be sent round in circles). The gate's cookies are `SameSite=Lax`, which a page's
+      request to a sibling carries because a preview's hosts are one site (the preview domain
+      isn't a public suffix). The redirects carry `Referrer-Policy: no-referrer` and are never cached;
+      `/__roll/pass` only ever sends on to one of the preview's own hosts (each looked up again
+      by its name, so access never goes to a name another gate answers), a token or ticket that
+      doesn't hold sets nothing, and `to` is a path on the first host (no `//`, `/\`).
+      A request from one of the preview's own pages that comes without the cookie (a `fetch`
+      that left `credentials` out) gets a 401 that page's code may read, saying so. A page
+      that can't send credentials calls its API through its own server, with the key.
+    - *Requests from another preview's pages.* Every preview is the same site, so a browser
+      sends a host's `SameSite=Lax` cookie with a request that another preview's page makes:
+      another tenant's code, or a fork's. So a request the gate lets in by a cookie (the link's,
+      a share link's, a session's) that names where it comes from (`Origin`: a `fetch`, a form's
+      post, a WebSocket) is let on only from that host itself or another of the preview's own
+      hosts; from anywhere else it gets a 403, with no CORS header, and never reaches the
+      service. A page load names no origin and works as before, as does anything sent with the
+      key, the bypass secret or a webhook's token. `Origin: null` (a form posted under
+      `Referrer-Policy: no-referrer`, which any page may set) is the host's own only when the
+      browser says the request is same-origin (`Sec-Fetch-Site`). Not covered: a `GET` another
+      preview's page makes without `Origin` (an image, a `<script src>`) still arrives with the
+      cookie, because the two hosts are one site. That page can't read the answer, but an answer
+      that is itself a script (JSONP) runs in it. Telling such a request from the preview's own
+      page's needs `Referer`, which an app's `Referrer-Policy` may leave out, so roll doesn't
+      guess; a service that answers `GET`s with scripts holding a visitor's data should check
+      `Sec-Fetch-Site` itself, as it would behind any shared parent domain.
+    - *No service worker for a fork's code.* A service worker sees its host's navigations before
+      roll does, with what their URLs carry (the link's token, a share link's, a ticket through
+      `/__roll/pass`). A private preview of code from outside the repo answers a request for a
+      worker's script (`Service-Worker: script`, which a browser always sends and a page can't
+      forge) with a 403, so its code registers none. The repo's own code may: it is the team's,
+      and it holds the preview's key anyway. A public preview has no token to read.
+    - A fork's preview never reaches a non-fork one, and no preview another: the key, the
+      preflight's origins and the hand-off's hosts are all one preview's own.
+    - **Services on roll apps** (`pv-` environments) are behind roll apps' gate, which has none
+      of this yet: its `access.preflight` passes listed paths' preflights to the app and
+      `access.callers` takes roll's OIDC token, neither set for a preview. Until roll apps takes
+      the key's hash and the preview's origins on a `pv-` environment's access, a private
+      preview's services there don't reach each other.
+    - `runtime.rs::a_private_previews_services_reach_each_other`;
+      `visit.rs::a_signed_in_person_gets_into_a_team_preview` (a session handed on).
   - Services on roll apps get the same token (`PUT …/environments/pv-… {access: {token}}`), and
     roll apps' waking proxy checks it the same way: the token once, then a host-only cookie,
     else 401 without waking anything.
@@ -2631,7 +2849,7 @@ type Settings = {
   rehearse_when_queued?: boolean;      // when a change is queued to land, its release rehearsed on today's data by roll (false)
   release_checks?: "off" | "check" | "required"; // check: its release rehearsed on today's data at every head; required: also keeps it from landing until, at its head, that passed and main's code didn't break on its migrated data (needs release; "off")
   teardown: Job | null;               // once when the preview goes, before its services and branches
-  masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "email"}, "nosql:<ref>" → {"ks.table.column": "mask_default()"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email"} (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
+  masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "null" | "redact" | "hash" | "email" | "fixed:<value>" | "name" | "first_name" | "last_name" | "phone" | "address" | "street" | "city" | "postcode" | "format" | "keep", "schema.table.column.profile.email": a rule for that path inside a json or jsonb column (keys only, 8 deep at most; arrays on the way are walked)}, "nosql:<ref>" → {"ks.table.column": "mask_default()"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email"} (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
 };
 ```
 

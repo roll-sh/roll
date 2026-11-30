@@ -350,6 +350,18 @@ pub fn is_grant_token(token: &str) -> bool {
 /// syncs): the grant as it is now, `None` once it's revoked, expired or gone. Never cache it.
 pub trait Grants: Send + Sync + 'static {
     fn grant(&self, id: &str) -> Option<Grant>;
+    /// As [`Grants::grant`], telling a grant that's gone (`Ok(None)`) from one that couldn't be
+    /// looked up (`Err`: why, never a secret). Whatever would end something for good on "gone"
+    /// asks this, so a store that didn't answer for a moment is tried again, never taken for a
+    /// revocation. Whatever `grant` says by default.
+    fn try_grant(&self, id: &str) -> Result<Option<Grant>, String> {
+        Ok(self.grant(id))
+    }
+    /// As [`Grants::session`], telling someone who can't sign in (`Ok(None)`) from a lookup that
+    /// failed (`Err`), as [`Grants::try_grant`] does.
+    fn try_session(&self, user: &str) -> Result<Option<Grant>, String> {
+        Ok(self.session(user))
+    }
     /// `user`'s session grant as it is now (docs/members.md): their memberships' rules, `None` once
     /// they can't sign in. What a person made that acts later (a sync, an identity) acts only while
     /// this allows it. Blocking; never cached.

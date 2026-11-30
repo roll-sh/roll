@@ -326,7 +326,9 @@ pub enum Secrets {
         comment: Option<String>,
         #[arg(long = "tag")]
         tags: Vec<String>,
-        /// A value of your own that replaces the shared one for you only.
+        /// A value of your own that replaces the shared one for you only, wherever you read as
+        /// yourself: here after `roll login`, and in the dashboard. A token in `ROLL_TOKEN`
+        /// (`rlt_…`) isn't a person and can't set one.
         #[arg(long)]
         personal: bool,
         /// Make each KEY a fresh random value, made here: what the key's password policy asks if

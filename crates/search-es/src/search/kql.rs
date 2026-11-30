@@ -177,7 +177,7 @@ impl Rewriter<'_, '_> {
     fn fields(&self, scope: &str, name: &str, runtime: bool) -> Vec<(String, Kind)> {
         let full = qualified(scope, name);
         let mut out: Vec<(String, Kind)> =
-            self.ctx.table.matching(&full).into_iter().filter_map(|f| self.ctx.field(&f).map(|i| (f, i.kind))).collect();
+            self.ctx.matching(&full).into_iter().filter_map(|f| self.ctx.field(&f).map(|i| (f, i.kind))).collect();
         if out.is_empty() && !full.contains('*') {
             if runtime && let Some(rt) = self.ctx.runtime_field(&full) {
                 use super::runtime::RtType;

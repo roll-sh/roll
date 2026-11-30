@@ -301,6 +301,12 @@ pub enum Preview {
     /// Columns and fields in a project's branched data that look like personal data and aren't
     /// masked, each with a rule that can't fail the masking; `--apply` adds them all to the
     /// project's masks.
+    ///
+    /// A Postgres column's rule is null, redact, hash, email, fixed:<value>, or one that reads
+    /// like the data: name, first_name, last_name, phone, address, street, city, postcode, or
+    /// format (the value's own length, separators and kinds of character). The same value gets
+    /// the same output in every preview of the project. A rule can name a path inside a json or
+    /// jsonb column too (`public.users.profile.email`; `contacts.phone` masks every contact's).
     Masks {
         project: String,
         #[arg(long)]
