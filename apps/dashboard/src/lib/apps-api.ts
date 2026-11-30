@@ -90,8 +90,11 @@ export type Source =
   | { kind: "git"; url: string; root?: string };
 
 export interface Build {
-  builder: "auto" | "dockerfile" | "functions";
+  builder: "auto" | "dockerfile" | "functions" | "buildpacks";
   dockerfile?: string;
+  /** builder "buildpacks": its builder image (default Heroku's, pinned) and the image the app runs on. */
+  builder_image?: string;
+  run_image?: string;
   install?: string;
   build?: string;
   start?: string;
@@ -387,8 +390,8 @@ export interface ProjectImport {
       source: { kind: "repo"; repo: string; root: string | null } | { kind: "git"; url: string; root: string | null } | { kind: "image"; image: string } | { kind: "upload"; root: string };
       branch: string | null;
       run: Partial<Run>;
-      /** Its `[apps.<name>.build]`: dockerfile, target (a stage), install, build, start. */
-      build?: Partial<Pick<Build, "dockerfile" | "target" | "install" | "build" | "start">>;
+      /** Its `[apps.<name>.build]`: builder (and a buildpacks one's images), dockerfile, target (a stage), install, build, start, output. */
+      build?: Partial<Pick<Build, "builder" | "builder_image" | "run_image" | "dockerfile" | "target" | "install" | "build" | "start" | "output">>;
       /** A database's kind, or `service`: another app of the file, by its name. */
       links: { kind: "postgres" | "redis" | "bucket" | "stream" | "nosql" | "search" | "service"; name: string }[];
       /** What it's set to as it is. */
@@ -1017,7 +1020,7 @@ export interface NewDeploy {
 export type DeployTrigger = "push" | "manual" | "rollback" | "upload" | "api" | "settings" | "promote";
 
 export interface Plan {
-  provider: "dockerfile" | "deno" | "node" | "python" | "go" | "rust" | "ruby" | "php" | "java" | "dotnet" | "elixir" | "scala" | "clojure" | "gleam" | "swift" | "dart" | "shell" | "static" | "functions";
+  provider: "dockerfile" | "deno" | "node" | "python" | "go" | "rust" | "ruby" | "php" | "java" | "dotnet" | "elixir" | "scala" | "clojure" | "gleam" | "swift" | "dart" | "shell" | "static" | "functions" | "buildpacks";
   framework: string | null;
   language_version: string | null;
   install: string | null;

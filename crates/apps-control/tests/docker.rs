@@ -550,6 +550,47 @@ http.server.HTTPServer(('0.0.0.0', int(os.environ['PORT'])), H).serve_forever()
     w.apps.shutdown().await;
 }
 
+/// `builder = "buildpacks"`: a tiny Node app built by the pinned builder's lifecycle as a
+/// BuildKit step (no Docker socket), answering from the buildpacks' web process; then, on the
+/// same image, a start command, which roll runs with `sh` and so through the launcher (node is
+/// on the buildpacks' PATH). Its images go with the service; the builder and run images stay in
+/// BuildKit's cache, as every base image does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_buildpacks_build_runs_on_the_pinned_builder() {
+    let Some(w) = docker_world().await else { return };
+    let files = [
+        ("package.json", r#"{"name": "bp", "version": "1.0.0", "scripts": {"start": "node index.js"}, "engines": {"node": "22.x"}}"#),
+        ("package-lock.json", r#"{"name": "bp", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": {"": {"name": "bp", "version": "1.0.0", "engines": {"node": "22.x"}}}}"#),
+        ("index.js", "require('http').createServer((q, r) => r.end('buildpacks ' + (process.env.HOW || 'web'))).listen(process.env.PORT)"),
+    ];
+    let t = Instant::now();
+    let (id, host) = deploy_tree_with(&w, "roll-apps-test-buildpacks", &files, json!({"builder": "buildpacks"})).await;
+    eprintln!("MEASURED a buildpacks build of a tiny Node app, deployed: {} s", t.elapsed().as_secs());
+    let answer = || async {
+        let resp = w.public.clone().oneshot(Request::get("/").header("host", host.as_str()).body(Body::empty()).unwrap()).await.unwrap();
+        String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned()
+    };
+    assert_eq!(answer().await, "buildpacks web");
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let (st, v) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"start": "HOW=start node index.js"}})), "application/json", None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, r) = call(&w.api, "POST", &format!("{env}/redeploy"), Some(json!({})), "application/json", None).await;
+    let dep = r["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let mut d = Value::Null;
+    for _ in 0..1200 {
+        d = call(&w.api, "GET", &format!("{env}/deploys/{dep}"), None, "application/json", None).await.1;
+        if !["queued", "building", "deploying"].contains(&d["status"].as_str().unwrap_or("")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(d["status"], "active", "{d}");
+    assert_eq!(answer().await, "buildpacks start");
+    assert_eq!(delete_for_good(&w.api, &id).await.0, StatusCode::NO_CONTENT);
+    let _ = apps_control::runtime::docker::docker(&["network", "rm", &apps_control::network_name(&w.project, "production")]).await;
+    w.apps.shutdown().await;
+}
+
 /// A volume's backup reads back as a tar that restores it; a cut-short backup restores nothing
 /// and leaves the volume as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

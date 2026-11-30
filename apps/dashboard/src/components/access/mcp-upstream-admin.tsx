@@ -492,6 +492,11 @@ function ToolRow({
             its annotations say <span className="font-mono">{r.pinnedAction}</span>
           </span>
         )}
+        {r.curation?.resource_arg && (
+          <span className="text-subtle">
+            by <span className="font-mono">{r.curation.resource_arg}</span>
+          </span>
+        )}
         {r.curation?.hidden && <span className="text-fg">hidden</span>}
         <span className={`ml-auto ${held ? "text-fg" : r.state === "offered" ? "text-muted" : "text-subtle"}`}>
           {STATE_LABEL[r.state]}
@@ -506,8 +511,10 @@ function ToolRow({
 
 /**
  * How a pinned tool is offered (the operator's): under another name, with a description in their
- * own words beside the server's, hidden, or decided as a stricter action than its annotations
- * gave it (never a looser one: only stricter ones are offered). It's kept beside the pin, so
+ * own words beside the server's, hidden, decided as a stricter action than its annotations
+ * gave it (never a looser one: only stricter ones are offered), or with one of its string
+ * arguments marked as what a call is about, so a token's rule can name the values it may be
+ * called for. It's kept beside the pin, so
  * saving it neither unpins the tool nor reads the server again, and rules and calls still name
  * the tool by its own name.
  */
@@ -517,9 +524,14 @@ function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; 
   const [description, setDescription] = useState(was.description ?? "");
   const [hidden, setHidden] = useState(was.hidden);
   const [action, setAction] = useState<ToolAction | null>(was.action ?? null);
+  const [resourceArg, setResourceArg] = useState<string | null>(was.resource_arg ?? null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const change = curationChange(was, { alias, description, hidden, action });
+  const change = curationChange(was, { alias, description, hidden, action, resourceArg });
+  // The string arguments roll read from the pinned schema, and the one marked now if a later
+  // review dropped it (so it can still be seen and cleared).
+  const args = r.resourceArgs ?? [];
+  const markable = was.resource_arg && !args.includes(was.resource_arg) ? [was.resource_arg, ...args] : args;
   const pinnedAs = r.pinnedAction ?? r.action ?? "write";
   // Only stricter ones, and the one it's held at now if a later review's annotations overtook it.
   const stricter = stricterThan(pinnedAs);
@@ -562,6 +574,25 @@ function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; 
             <select value={action ?? ""} onChange={(e) => setAction((e.target.value || null) as ToolAction | null)} aria-label={`Action for ${r.name}`} className={`${input} font-mono text-[12px]`}>
               <option value="">{pinnedAs} (as pinned)</option>
               {held.map((a) => (
+                <option key={a} value={a}>
+                  {a}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
+        {markable.length > 0 && (
+          <Field
+            label="A call is about"
+            hint={
+              resourceArg
+                ? `A token's rule can name the ${resourceArg} values it may call ${r.name} for (${r.name}:acme/site); a call without ${resourceArg} is refused. A rule for the tool alone still reaches every value.`
+                : "Mark one string argument, and a token's rule can name the values it may call the tool for."
+            }
+          >
+            <select value={resourceArg ?? ""} onChange={(e) => setResourceArg(e.target.value || null)} aria-label={`Resource argument for ${r.name}`} className={`${input} font-mono text-[12px]`}>
+              <option value="">the tool alone</option>
+              {markable.map((a) => (
                 <option key={a} value={a}>
                   {a}
                 </option>

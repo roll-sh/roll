@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace Roll.Secrets;
@@ -9,12 +10,17 @@ namespace Roll.Secrets;
 /// <summary>
 /// A client for roll secrets (docs/secrets.md, "Consumption"): an environment's values, the runtime
 /// resolve (sealed to a key only this process holds, if asked), the digest that changes when the
-/// values would, and a watch that follows it. It mirrors <c>@roll/secrets</c>,
-/// <c>sdk/go/secrets</c> and <c>sdk/java/secrets</c>, with the .NET base class library only.
+/// values would, a watch that follows it, one key's record, stored value, code and writes, and
+/// encryption keys. It mirrors <c>@roll/secrets</c>, <c>sdk/go/secrets</c> and
+/// <c>sdk/java/secrets</c>, with the .NET base class library only.
 /// </summary>
 /// <remarks>
-/// A client holds a roll token (<c>rlt_…</c>) with a rule on one project, the operator token, or
-/// the short-lived token a workload identity's login gives (<see cref="RollSecretsOptions.Identity"/>).
+/// A client holds a roll token (<c>rlt_…</c>) with a rule on the project, the short-lived token a
+/// workload identity's login gives (<see cref="RollSecretsOptions.Identity"/>,
+/// <see cref="LoginWithIdentityAsync"/>), the operator token, or a person's own sign-in (a
+/// connection they signed in themselves, <c>roll login</c>'s <c>rlo_…</c>). Only that last one
+/// reads the person's personal overrides in values (docs/secrets.md, "Secrets", Type);
+/// <see cref="SetAsync"/> and <see cref="DeleteAsync"/> act on the shared value whoever calls them.
 /// It's safe to share between threads; make one and keep it.
 /// </remarks>
 public sealed class RollSecretsClient : IDisposable
@@ -32,6 +38,7 @@ public sealed class RollSecretsClient : IDisposable
     private readonly bool _ownsHttp;
     private readonly TimeSpan _timeout;
     private readonly TimeSpan _cacheTtl;
+    private readonly int _cacheSize;
     private readonly TimeProvider _clock;
     private readonly Relogin? _login;
     private readonly SemaphoreSlim _whoami = new(1, 1);
@@ -80,6 +87,7 @@ public sealed class RollSecretsClient : IDisposable
         }
         _timeout = o.Timeout;
         _cacheTtl = o.CacheTtl;
+        _cacheSize = Math.Max(0, o.CacheSize);
         _clock = o.TimeProvider ?? TimeProvider.System;
         if (o.HttpClient is { } http)
         {
@@ -139,7 +147,7 @@ public sealed class RollSecretsClient : IDisposable
                 {
                     // the status says it
                 }
-                throw new RollSecretsException(status, code, message ?? $"HTTP {status}");
+                throw new RollSecretsException(status, code, message ?? $"{status} {res.ReasonPhrase}".Trim());
             }
             return new Answer(res.StatusCode, data, etag);
         }
@@ -197,7 +205,37 @@ public sealed class RollSecretsClient : IDisposable
         return Json.Parse(a.Body.Length == 0 ? "{}"u8.ToArray() : a.Body);
     }
 
+    /// <summary><see cref="CallAsync"/> for an answer that's text (an export), not JSON.</summary>
+    private async Task<string> CallTextAsync(string path, CancellationToken ct)
+    {
+        var a = await AuthedAsync(t => SendAsync(t, HttpMethod.Get, path, null, null, TimeSpan.Zero, ct), ct).ConfigureAwait(false);
+        return Encoding.UTF8.GetString(a.Body);
+    }
+
     private static string Seg(string s) => Uri.EscapeDataString(s);
+
+    /// <summary><c>…/values</c>' query: the folder, an export's format, and the two switches.</summary>
+    private static string ValuesQuery(string? path, string? format, bool resolve, bool dynamic)
+    {
+        var q = new List<string>(4);
+        if (!string.IsNullOrEmpty(path))
+        {
+            q.Add("path=" + Uri.EscapeDataString(path));
+        }
+        if (!string.IsNullOrEmpty(format))
+        {
+            q.Add("format=" + Uri.EscapeDataString(format));
+        }
+        if (!resolve)
+        {
+            q.Add("resolve=false");
+        }
+        if (!dynamic)
+        {
+            q.Add("dynamic=false");
+        }
+        return q.Count == 0 ? "" : "?" + string.Join("&", q);
+    }
 
     private static string Query(string? path) => string.IsNullOrEmpty(path) ? "" : "?path=" + Uri.EscapeDataString(path);
 
@@ -241,25 +279,44 @@ public sealed class RollSecretsClient : IDisposable
     // Reading.
 
     /// <summary><paramref name="env"/>'s values under <paramref name="path"/> (<c>""</c> for the root), references resolved.</summary>
-    public async Task<SecretValues> ValuesAsync(string env, string path = "", CancellationToken ct = default)
+    public Task<SecretValues> ValuesAsync(string env, string path = "", CancellationToken ct = default) =>
+        ValuesAsync(env, new ValuesOptions { Path = path }, ct);
+
+    /// <summary>
+    /// <paramref name="env"/>'s values as <paramref name="options"/> say: a folder, without dynamic
+    /// credentials (<see cref="ValuesOptions.Dynamic"/>), references as written
+    /// (<see cref="ValuesOptions.Resolve"/>), or past <see cref="RollSecretsOptions.CacheTtl"/>
+    /// (<see cref="ValuesOptions.Fresh"/>).
+    /// </summary>
+    public async Task<SecretValues> ValuesAsync(string env, ValuesOptions options, CancellationToken ct = default)
     {
+        ArgumentNullException.ThrowIfNull(options);
         string e = await EnvAsync(env, ct).ConfigureAwait(false);
-        if (_cacheTtl <= TimeSpan.Zero)
+        string q = ValuesQuery(options.Path, null, options.Resolve, options.Dynamic);
+        if (_cacheTtl <= TimeSpan.Zero || options.Fresh)
         {
-            using var d = await CallAsync(HttpMethod.Get, e + "/values" + Query(path), null, ct).ConfigureAwait(false);
-            return SecretValues.Parse(d.RootElement);
+            using var d = await CallAsync(HttpMethod.Get, e + "/values" + q, null, ct).ConfigureAwait(false);
+            var v = SecretValues.Parse(d.RootElement);
+            // A fresh read is the newest answer: a kept one for the same folder goes.
+            _cache.TryRemove(e + "/values" + q, out _);
+            return v;
         }
-        return await CachedAsync(e, Query(path), ct).ConfigureAwait(false);
+        // `…/values/delta` takes `dynamic` but not `resolve`: references as written are read in full.
+        return await CachedAsync(e, q, !options.Dynamic, options.Resolve, ct).ConfigureAwait(false);
     }
 
-    /// <summary>A fresh read (a watch that saw the digest move): a kept answer for the folder goes.</summary>
-    internal async Task<SecretValues> FreshValuesAsync(string env, string path, CancellationToken ct)
+    /// <summary>
+    /// <paramref name="env"/>'s values as text in <paramref name="format"/> (the body of
+    /// <c>GET …/values?format=</c>): <c>dotenv</c>, <c>shell</c>, <c>json</c>, <c>yaml</c>,
+    /// <c>docker</c> (an <c>--env-file</c>) or <c>kubernetes</c> (a Secret); roll answers 400 for
+    /// any other. <see cref="ValuesOptions.Fresh"/> doesn't apply: an export is never kept.
+    /// </summary>
+    public async Task<string> ExportAsync(string env, string format, ValuesOptions? options = null, CancellationToken ct = default)
     {
-        string url = await EnvAsync(env, ct).ConfigureAwait(false) + "/values" + Query(path);
-        using var d = await CallAsync(HttpMethod.Get, url, null, ct).ConfigureAwait(false);
-        var v = SecretValues.Parse(d.RootElement);
-        _cache.TryRemove(url, out _);
-        return v;
+        ArgumentException.ThrowIfNullOrEmpty(format);
+        var o = options ?? new ValuesOptions();
+        string e = await EnvAsync(env, ct).ConfigureAwait(false);
+        return await CallTextAsync(e + "/values" + ValuesQuery(o.Path, format, o.Resolve, o.Dynamic), ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -268,7 +325,7 @@ public sealed class RollSecretsClient : IDisposable
     /// read: a 304 keeps the values. <paramref name="e"/> is the environment's route,
     /// <paramref name="q"/> the query.
     /// </summary>
-    private async Task<SecretValues> CachedAsync(string e, string q, CancellationToken ct)
+    private async Task<SecretValues> CachedAsync(string e, string q, bool noDynamic, bool delta, CancellationToken ct)
     {
         string url = e + "/values" + q;
         _cache.TryGetValue(url, out var hit);
@@ -277,13 +334,13 @@ public sealed class RollSecretsClient : IDisposable
             return hit.Held.Values!;
         }
         bool off = hit?.Held.Off ?? false;
-        if (!off && !_noDelta)
+        if (delta && !off && !_noDelta)
         {
             var h = hit?.Held.Copy() ?? new Held();
             var dv = await TryDeltaAsync(e + "/values/delta" + q, h, ct).ConfigureAwait(false);
             if (dv is not null)
             {
-                Keep(url, h);
+                Keep(url, h, noDynamic);
                 return dv;
             }
             off = h.Off;
@@ -295,7 +352,7 @@ public sealed class RollSecretsClient : IDisposable
         {
             var k = hit.Held.Copy();
             k.Off = off;
-            Keep(url, k);
+            Keep(url, k, noDynamic);
             return k.Values!;
         }
         using var d = Json.Parse(a.Body);
@@ -307,22 +364,29 @@ public sealed class RollSecretsClient : IDisposable
             return v;
         }
         var kept = new Held { Values = v.Digest.Length > 0 ? v : v.With(new Dictionary<string, string>(v.Values), a.Etag), Digest = a.Etag, Off = off };
-        Keep(url, kept);
+        Keep(url, kept, noDynamic);
         return kept.Values;
     }
 
     /// <summary>
     /// Keeps an answer for CacheTtl, unless it holds dynamic credentials (they end with their
-    /// lease) or a key that didn't resolve (the digest may not move when the link recovers).
+    /// lease; with <paramref name="noDynamic"/> there are none, only their names) or a key that
+    /// didn't resolve (the digest may not move when the link recovers). Past CacheSize, the folder
+    /// read longest ago goes.
     /// </summary>
-    private void Keep(string url, Held h)
+    private void Keep(string url, Held h, bool noDynamic)
     {
-        if (h.Values is null || h.Values.Dynamic.Count > 0 || h.Values.Problems.Count > 0)
+        if (h.Values is null || (h.Values.Dynamic.Count > 0 && !noDynamic) || h.Values.Problems.Count > 0)
         {
             _cache.TryRemove(url, out _);
+            return;
         }
-        else
+        lock (_cache)
         {
+            while (_cacheSize > 0 && !_cache.ContainsKey(url) && _cache.Count >= _cacheSize)
+            {
+                _cache.TryRemove(_cache.MinBy(x => x.Value.At).Key, out _);
+            }
             _cache[url] = new Cached(h, _clock.GetUtcNow());
         }
     }
@@ -415,7 +479,7 @@ public sealed class RollSecretsClient : IDisposable
     /// <summary>
     /// One key's value under <paramref name="path"/>, references resolved
     /// (<c>GET …/secrets/{key}/value</c>: one read, audited as such). For many keys, or a key read
-    /// per request with <see cref="RollSecretsOptions.CacheTtl"/>, read <see cref="ValuesAsync"/>
+    /// per request with <see cref="RollSecretsOptions.CacheTtl"/>, read <see cref="ValuesAsync(string, string, CancellationToken)"/>
     /// once instead.
     /// </summary>
     /// <exception cref="RollSecretsException">404 when there's no such key, 409 <c>unresolved</c> when it doesn't resolve.</exception>
@@ -429,6 +493,117 @@ public sealed class RollSecretsClient : IDisposable
             throw new RollSecretsException(409, "unresolved", $"{key} doesn't resolve: {problems[0].Description}");
         }
         return Json.Str(d.RootElement, "value") ?? throw new RollSecretsException(0, "invalid", "the answer has no value");
+    }
+
+    private async Task<string> SecretUrlAsync(string env, string path, string key, string suffix, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(key);
+        return await EnvAsync(env, ct).ConfigureAwait(false) + "/secrets/" + Seg(key) + suffix + Query(path);
+    }
+
+    /// <summary>
+    /// <paramref name="key"/>'s record as <paramref name="path"/>'s folder (<c>""</c> for the root)
+    /// sees it, without its value: its version, comment, link kind and where it's set
+    /// (<see cref="SecretInfo.Source"/>: its own, a base's or an import's). Null when the folder has
+    /// no such key.
+    /// </summary>
+    public async Task<SecretInfo?> SecretAsync(string env, string path, string key, CancellationToken ct = default)
+    {
+        string url = await SecretUrlAsync(env, path, key, "", ct).ConfigureAwait(false);
+        try
+        {
+            using var d = await CallAsync(HttpMethod.Get, url, null, ct).ConfigureAwait(false);
+            return SecretInfo.Parse(d.RootElement);
+        }
+        catch (RollSecretsException e) when (e.Status == 404)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="key"/>'s value as stored, references left as written (<c>resolve=false</c>).
+    /// A reveal: the token needs <c>reveal</c>, the read is audited, and
+    /// <see cref="RollSecretsOptions.CacheTtl"/> never keeps it. A linked key's value still comes
+    /// from its link.
+    /// </summary>
+    /// <exception cref="RollSecretsException">
+    /// 404 when there's no such key; 409 <c>unresolved</c> when it doesn't read (sensitive, a link
+    /// that failed). No error holds the value.
+    /// </exception>
+    public async Task<string> StoredValueAsync(string env, string path, string key, CancellationToken ct = default)
+    {
+        string url = await SecretUrlAsync(env, path, key, "/value", ct).ConfigureAwait(false);
+        using var d = await CallAsync(HttpMethod.Get, url + (url.Contains('?') ? "&" : "?") + "resolve=false", null, ct).ConfigureAwait(false);
+        var problems = SecretValues.Parse(d.RootElement).Problems;
+        if (problems.Count > 0)
+        {
+            throw new RollSecretsException(409, "unresolved", $"{key} doesn't read: {problems[0].Description}");
+        }
+        return Json.Str(d.RootElement, "value") ?? throw new RollSecretsException(502, null, $"the answer for {key} has no value");
+    }
+
+    /// <summary>
+    /// Sets <paramref name="key"/> to <paramref name="value"/> in <paramref name="path"/>'s folder
+    /// (<c>""</c> for the root), replacing a link the key had; the shared value, whoever the token
+    /// is. <paramref name="comment"/> (null keeps the key's) and the change's
+    /// <paramref name="message"/> are optional. Answers the change and the key's new version; the
+    /// same value again writes nothing (<see cref="Written.Change"/> null). Drops every kept
+    /// <see cref="ValuesAsync(string, ValuesOptions, CancellationToken)"/> answer, also when it fails.
+    /// </summary>
+    /// <exception cref="RollSecretsException">
+    /// 409 <c>approval_required</c> for a protected environment or a folder that needs approval (open
+    /// a change request instead). No error holds the value.
+    /// </exception>
+    public async Task<Written> SetAsync(string env, string path, string key, string value, string? comment = null, string? message = null, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        try
+        {
+            string url = await SecretUrlAsync(env, path, key, "", ct).ConfigureAwait(false);
+            var body = Json.Write(("value", value), ("link", Json.Null), ("comment", comment), ("message", string.IsNullOrEmpty(message) ? null : message));
+            using var d = await CallAsync(HttpMethod.Put, url, body, ct).ConfigureAwait(false);
+            return Written.Parse(d.RootElement);
+        }
+        finally
+        {
+            _cache.Clear();
+        }
+    }
+
+    /// <summary>
+    /// Deletes <paramref name="key"/> from <paramref name="path"/>'s folder (the shared value). A
+    /// key that isn't there (or only shows through a base or an import) is
+    /// <see cref="DeleteResult.Deleted"/> false, not an error; <c>approval_required</c> as for
+    /// <see cref="SetAsync"/>. Drops every kept values answer.
+    /// </summary>
+    public async Task<DeleteResult> DeleteAsync(string env, string path, string key, CancellationToken ct = default)
+    {
+        try
+        {
+            string url = await SecretUrlAsync(env, path, key, "", ct).ConfigureAwait(false);
+            using var d = await CallAsync(HttpMethod.Delete, url, null, ct).ConfigureAwait(false);
+            return new DeleteResult(true, Written.Parse(d.RootElement).Change);
+        }
+        catch (RollSecretsException e) when (e.Status == 404)
+        {
+            return new DeleteResult(false, null);
+        }
+        finally
+        {
+            _cache.Clear();
+        }
+    }
+
+    /// <summary>
+    /// The current code of <paramref name="env"/>'s TOTP key <paramref name="key"/> (docs/secrets.md,
+    /// "TOTP keys"). It needs <c>reveal</c>, as reading the seed does, and is audited without the
+    /// code; a key that isn't a TOTP key is a 400. <see cref="Totp.At"/> computes one locally.
+    /// </summary>
+    public async Task<Totp> TotpAsync(string env, string path, string key, CancellationToken ct = default)
+    {
+        using var d = await CallAsync(HttpMethod.Get, await SecretUrlAsync(env, path, key, "/totp", ct).ConfigureAwait(false), null, ct).ConfigureAwait(false);
+        return Totp.Parse(d.RootElement);
     }
 
     /// <summary>
@@ -498,8 +673,9 @@ public sealed class RollSecretsClient : IDisposable
         TimeSpan held = TimeSpan.Zero;
         if (!string.IsNullOrEmpty(since) && wait >= TimeSpan.FromSeconds(1))
         {
-            held = wait > MaxWait ? MaxWait : wait;
-            q += (q.Length == 0 ? "?" : "&") + "since=" + Uri.EscapeDataString(since) + "&wait=" + (long)held.TotalSeconds;
+            long seconds = Math.Min((long)MaxWait.TotalSeconds, (long)Math.Round(wait.TotalSeconds));
+            held = TimeSpan.FromSeconds(seconds);
+            q += (q.Length == 0 ? "?" : "&") + "since=" + Uri.EscapeDataString(since) + "&wait=" + seconds;
         }
         using var d = await CallAsync(HttpMethod.Get, await EnvAsync(env, ct).ConfigureAwait(false) + "/digest" + q, null, ct, held).ConfigureAwait(false);
         return Json.Str(d.RootElement, "digest") ?? throw new RollSecretsException(0, "invalid", "the answer has no digest");
@@ -572,10 +748,51 @@ public sealed class RollSecretsClient : IDisposable
                 return v;
             }
         }
-        return await FreshValuesAsync(env, o.Path, ct).ConfigureAwait(false);
+        return await ValuesAsync(env, new ValuesOptions { Path = o.Path, Fresh = true }, ct).ConfigureAwait(false);
     }
 
     // Workload identities.
+
+    /// <summary>
+    /// A client logged in as the workload identity <paramref name="identity"/> (<c>idn_…</c>;
+    /// docs/secrets.md, "Workload identities") with the workload's own OIDC token from
+    /// <paramref name="tokenSource"/>, asked afresh for each login: nothing long-lived in its
+    /// settings. It logs in again before the roll token ends and when the server refuses it. The
+    /// project is the identity's unless <paramref name="options"/> say otherwise; their
+    /// <c>Api</c>, <c>Token</c> and <c>Identity</c> are ignored, and nothing comes from the
+    /// environment (<see cref="Oidc.TokenFromEnvAsync"/> is the environment's token source).
+    /// </summary>
+    /// <exception cref="RollSecretsException">The first login failed.</exception>
+    public static async Task<RollSecretsClient> LoginWithIdentityAsync(string api, string identity, Func<CancellationToken, Task<string>> tokenSource,
+        RollSecretsOptions? options = null, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(api);
+        ArgumentException.ThrowIfNullOrEmpty(identity);
+        ArgumentNullException.ThrowIfNull(tokenSource);
+        var o = options ?? new RollSecretsOptions();
+        var c = new RollSecretsClient(new RollSecretsOptions
+        {
+            Api = api,
+            Identity = identity,
+            OidcToken = tokenSource,
+            Project = o.Project,
+            HttpClient = o.HttpClient,
+            Timeout = o.Timeout,
+            CacheTtl = o.CacheTtl,
+            CacheSize = o.CacheSize,
+            TimeProvider = o.TimeProvider,
+        }, _ => null);
+        try
+        {
+            await c._login!.TokenAsync(null, ct).ConfigureAwait(false);
+            return c;
+        }
+        catch
+        {
+            c.Dispose();
+            throw;
+        }
+    }
 
     /// <summary>
     /// Keeps a logged-in client's token fresh: a new login once less than a fifth of its life (at

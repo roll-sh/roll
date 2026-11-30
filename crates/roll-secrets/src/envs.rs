@@ -841,7 +841,14 @@ impl Secrets {
             if !folders.contains(&path) {
                 return Err(Error::NotFound(format!("no folder {path}")));
             }
-            let change = if items.is_empty() { None } else { Some(crate::write::apply(c, &dek, self.keys()?, &env, &items, crate::write::Via::Write, &format!("deleted folder {path}"), caller, now)?.0) };
+            // Other people's personal values go with it, but the answer counts only what the caller
+            // may see, as the change view does.
+            let theirs = items.iter().filter(|i| !i.owner.is_empty() && Some(i.owner.as_str()) != caller.owner()).count() as i64;
+            let change = if items.is_empty() {
+                None
+            } else {
+                crate::write::without_theirs(crate::write::apply(c, &dek, self.keys()?, &env, &items, crate::write::Via::Write, &format!("deleted folder {path}"), caller, now)?.0, theirs)
+            };
             for f in folders.iter().filter(|f| under(f)) {
                 c.execute("DELETE FROM folders WHERE env_id = ? AND path = ?", [&env.id, f])?;
                 c.execute("DELETE FROM imports WHERE env_id = ? AND path = ?", [&env.id, f])?;

@@ -26,13 +26,16 @@ import { Sidebar } from "./workspace/sidebar";
  * (docs/code/agents-design.md): the sidebar (projects, the month's spend) flush on the base, the
  * page an inset panel with its top bar (the crumb, the page's buttons, the agents, sign-in), and
  * the ⌘K "Ask roll" palette. `bleed` gives the page the whole panel under the top bar (the
- * project canvas) instead of the centred column.
+ * project canvas) instead of the centred column; `wide` gives the column the room a page of
+ * side-by-side panels needs (Home).
  */
-export function AppShell({ crumb, actions, bleed = false, children }: { crumb: ReactNode; actions?: ReactNode; bleed?: boolean; children: ReactNode }) {
+export function AppShell({ crumb, actions, bleed = false, wide = false, children }: { crumb: ReactNode; actions?: ReactNode; bleed?: boolean; wide?: boolean; children: ReactNode }) {
   const { state } = useMarkState();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [drawer, setDrawer] = useState(false);
   const pathname = useLocation({ select: (l) => l.pathname });
+  // The page's column: its top bar and its content share it.
+  const column = wide ? "max-w-[1480px]" : "max-w-6xl";
 
   useEffect(() => setDrawer(false), [pathname]);
 
@@ -61,7 +64,11 @@ export function AppShell({ crumb, actions, bleed = false, children }: { crumb: R
               bleed ? "overflow-hidden" : ""
             }`}
           >
-            <header className="sticky top-0 z-20 flex h-11 shrink-0 items-center gap-2 border-b border-line bg-canvas/85 px-3 backdrop-blur md:rounded-t-xl">
+            <header className="sticky top-0 z-20 shrink-0 border-b border-line bg-canvas/85 backdrop-blur md:rounded-t-xl">
+              {/* The bar's contents sit on the page's own column (the same width and gutters as
+                  `main` below), so the crumb starts where the content starts and the buttons end
+                  where it ends; a page that bleeds has the whole bar. */}
+              <div className={`flex h-11 items-center gap-2 px-3 ${bleed ? "" : `mx-auto w-full md:px-6 ${column}`}`}>
               <button
                 onClick={() => setDrawer(true)}
                 aria-label="Menu"
@@ -79,6 +86,7 @@ export function AppShell({ crumb, actions, bleed = false, children }: { crumb: R
               </span>
               <WaitingApprovals />
               <AgentsControl pill={false} />
+              </div>
               <NavProgress />
             </header>
             <SecondFactorNotice />
@@ -89,7 +97,7 @@ export function AppShell({ crumb, actions, bleed = false, children }: { crumb: R
                 <ContentBoundary>{children}</ContentBoundary>
               </main>
             ) : (
-              <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 md:px-6">
+              <main className={`mx-auto w-full flex-1 px-4 py-6 md:px-6 ${column}`}>
                 <ContentBoundary>{children}</ContentBoundary>
               </main>
             )}

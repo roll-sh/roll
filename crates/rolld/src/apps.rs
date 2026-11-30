@@ -824,7 +824,53 @@ impl Resources for RollResources {
         self.drain_stream(cluster, "roll-apps-metrics", template, stream, retention_days).await
     }
 
+    /// A Postgres link's owner role gets a new password (a leaked `DATABASE_URL`): pg-control's
+    /// `rotate_app_role`, the one behind `POST …/app-role {"rotate": true}` (roll secrets' link
+    /// hands out the same role, and reads its URL at each resolve). What ends the old one's
+    /// sessions names the moment the role stopped taking it, on the compute's clock.
+    async fn rotate(&self, kind: LinkKind, r#ref: &str) -> anyhow::Result<Option<apps_control::integrations::Rotated>> {
+        if kind != LinkKind::Postgres {
+            return Ok(None);
+        }
+        let (c, main, _) = self.postgres_main(r#ref).await?;
+        let main = match main.app_password {
+            Some(_) => main,
+            None => c.ensure_app_role(&main.project_id, &main.id).await.map_err(|e| anyhow::anyhow!("giving Postgres project {ref} its owner role: {e}"))?,
+        };
+        let (rotated, from, at) = c.rotate_app_role(&main.project_id, &main.id).await.map_err(|e| anyhow::anyhow!("Postgres project {ref}'s owner role: {e}"))?;
+        let to = rotated.app_password.ok_or_else(|| anyhow::anyhow!("Postgres project {ref} has no owner role"))?;
+        Ok(Some(apps_control::integrations::Rotated {
+            kept: serde_json::json!({ "branch": main.id, "before": at }).to_string(),
+            undo: serde_json::json!({ "branch": main.id, "from": to, "to": from, "since": at }).to_string(),
+        }))
+    }
+
+    /// The old password back, if the role still has the one [`Self::rotate`] gave it: then what
+    /// ends the sessions that logged in with that one.
+    async fn unrotate(&self, kind: LinkKind, r#ref: &str, undo: &str) -> anyhow::Result<Option<String>> {
+        if kind != LinkKind::Postgres {
+            return Ok(None);
+        }
+        let undo: serde_json::Value = serde_json::from_str(undo)?;
+        let (Some(branch), Some(from), Some(to), Some(since)) = (undo["branch"].as_str(), undo["from"].as_str(), undo["to"].as_str(), undo["since"].as_i64()) else { anyhow::bail!("not a rotation of a Postgres owner role") };
+        let (c, main, _) = self.postgres_main(r#ref).await?;
+        let at = c.swap_app_password(&main.project_id, branch, from, to).await.map_err(|e| anyhow::anyhow!("Postgres project {ref}'s owner role: {e}"))?;
+        Ok(at.map(|at| serde_json::json!({ "branch": branch, "after": since, "before": at }).to_string()))
+    }
+
     async fn unlink(&self, kind: LinkKind, r#ref: &str, kept: &str) -> anyhow::Result<()> {
+        // A rotated owner role's old password: its sessions from before the change end (one
+        // that isn't running has none).
+        if kind == LinkKind::Postgres {
+            let kept: serde_json::Value = serde_json::from_str(kept).unwrap_or_default();
+            let (Some(branch), Some(before)) = (kept["branch"].as_str(), kept["before"].as_i64()) else { return Ok(()) };
+            let c = self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?;
+            // (A project or branch that's gone has no sessions.)
+            match c.end_app_sessions(r#ref, branch, kept["after"].as_i64(), before).await {
+                Ok(_) | Err(pg_control::control::ControlError::NotFound(_)) => return Ok(()),
+                Err(e) => anyhow::bail!("ending the Postgres owner role's old sessions: {e}"),
+            }
+        }
         if kind == LinkKind::Tasks {
             let kept: serde_json::Value = serde_json::from_str(kept).unwrap_or_default();
             let Some(id) = kept["tasks_key"].as_str() else { return Ok(()) };
