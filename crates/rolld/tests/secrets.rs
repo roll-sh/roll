@@ -628,8 +628,9 @@ async fn apps_shows_a_staging_reference_to_production_only_to_who_may_reveal_pro
 /// A roll apps log drain into roll search, end to end: rolld makes the drain's data stream (roll
 /// apps' template, the stream, its retention) through search's console as the operator, mints a
 /// key that may only append to that stream through the search link's provider, and the drain's
-/// batch lands there as an ECS document through `_bulk`; the key reads and deletes nothing. A
-/// service's narrowed search link reads only its indices.
+/// batch lands there as an ECS document through `_bulk`; the key reads and deletes nothing. Its
+/// metrics data stream is made beside it, and the same key appends there through the cluster's
+/// OTLP intake. A service's narrowed search link reads only its indices.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_apps_drain_appends_to_its_own_search_data_stream() {
     let r = Rolld::start("apps,search", false).await;
@@ -650,6 +651,17 @@ async fn an_apps_drain_appends_to_its_own_search_data_stream() {
     assert!(doc["@timestamp"].is_string() && doc["event"]["dataset"] == "roll.apps", "an ECS document: {found}");
     let life: Value = as_owner(reqwest::Method::GET, "/_data_stream/logs-roll.apps-web/_lifecycle").send().await.unwrap().json().await.unwrap();
     assert_eq!(life["data_streams"][0]["lifecycle"]["data_retention"], "7d", "{life}");
+    // Its metrics data stream beside it (unless the drain says not): the test's data point went
+    // through the cluster's OTLP intake with the same key, routed there by its scope, into a
+    // time series stream with the drain's retention and no ILM policy to outrank it.
+    assert_eq!((&d["metrics"], &d["metrics_stream"]), (&json!(true), &json!("metrics-roll.apps.otel-web")), "{d}");
+    as_owner(reqwest::Method::POST, "/metrics-roll.apps.otel-web/_refresh").send().await.unwrap();
+    let found: Value = as_owner(reqwest::Method::POST, "/metrics-roll.apps.otel-web/_search").json(&json!({})).send().await.unwrap().json().await.unwrap();
+    let doc = &found["hits"]["hits"][0]["_source"];
+    assert!(doc["metrics"]["roll_apps_drain_test"] == 1.0 && doc["data_stream"]["dataset"] == "roll.apps.otel", "an OTLP metrics document: {found}");
+    let stream: Value = as_owner(reqwest::Method::GET, "/_data_stream/metrics-roll.apps.otel-web").send().await.unwrap().json().await.unwrap();
+    let s = &stream["data_streams"][0];
+    assert_eq!((&s["template"], &s["lifecycle"]["data_retention"], &s["ilm_policy"]), (&json!("roll-apps-metrics"), &json!("7d"), &Value::Null), "{stream}");
     // Its key (never shown) is listed live, and revoked with the drain.
     let name = format!("roll apps drain:{}", p.id);
     let drain_keys = || {
