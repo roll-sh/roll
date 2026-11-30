@@ -187,7 +187,7 @@ export function RedisDatabase({ id }: { id: string }) {
               <>
                 <span className="text-subtle">·</span>
                 <span className="flex items-center gap-1 text-[12px] text-subtle">
-                  <GitBranch className="size-3" /> branch of{" "}
+                  <GitBranch className="size-3.5" /> branch of{" "}
                   {parent ? (
                     <Link href={`/dashboard/redis/${parent.id}`} className="text-accent hover:underline">
                       {parent.name}

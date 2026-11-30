@@ -101,7 +101,7 @@ export function QueuesOverview() {
                   <Link key={label as string} href={href as string} className="group bg-panel px-5 py-4 transition hover:bg-panel-2">
                     <span className="flex items-center justify-between text-[12px] text-subtle">
                       {label}
-                      <ArrowRight {...ICON} className="size-3 opacity-0 transition group-hover:opacity-100" />
+                      <ArrowRight {...ICON} className="size-3.5 opacity-0 transition group-hover:opacity-100" />
                     </span>
                     <span className="mt-1 block font-mono text-xl font-semibold tracking-[-0.03em] tabular-nums">{count(n as number)}</span>
                   </Link>

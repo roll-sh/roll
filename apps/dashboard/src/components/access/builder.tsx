@@ -216,7 +216,7 @@ function Matrix({
                     aria-expanded={open === p}
                     className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-muted hover:bg-white/[0.04] hover:text-fg"
                   >
-                    <ChevronRight className={`size-3 transition-transform duration-150 ${open === p ? "rotate-90" : ""}`} />
+                    <ChevronRight className={`size-3.5 transition-transform duration-150 ${open === p ? "rotate-90" : ""}`} />
                     {draft.ids[p]?.length ? `${draft.ids[p].length} chosen` : draft.project ? "the project" : "all"}
                   </button>
                 )}
@@ -258,10 +258,10 @@ function Matrix({
       </table>
       <p className="flex flex-wrap gap-x-4 gap-y-1 border-t border-line px-3 py-2 text-[11px] text-subtle">
         <span className="flex items-center gap-1">
-          <Check className="size-3" /> runs
+          <Check className="size-3.5" /> runs
         </span>
         <span className="flex items-center gap-1 text-accent">
-          <Hand className="size-3" /> waits for your approval
+          <Hand className="size-3.5" /> waits for your approval
         </span>
         <span>– not allowed. "Everything" covers every product, including ones added later.</span>
       </p>

@@ -448,7 +448,7 @@ function Row({ preview: p, open, onOpen }: { preview: Preview; open: boolean; on
             >
               <span className="text-muted">{s.name}</span>
               <span className="max-w-[300px] truncate">{host(s.url)}</span>
-              <ExternalLink className="size-3 shrink-0" strokeWidth={1.5} />
+              <ExternalLink className="size-3.5 shrink-0" strokeWidth={1.5} />
             </a>
           ))}
           {!p.services.length && <span className="text-[11px] text-subtle">No services</span>}

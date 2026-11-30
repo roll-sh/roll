@@ -152,7 +152,7 @@ export function RefInput({ value, onValue, source, ...props }: { value: string; 
             })
           )}
           <p className="flex items-center gap-1 border-t border-line px-2 pt-1 pb-0.5 text-[10.5px] text-subtle">
-            <CornerDownRight className="size-3" /> Enter or Tab to insert · Esc to close
+            <CornerDownRight className="size-3.5" /> Enter or Tab to insert · Esc to close
           </p>
         </div>
       )}

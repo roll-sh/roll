@@ -578,7 +578,7 @@ export function NewServiceSheet({
                         onClick={() => toggle(setMake, k)}
                         className={`flex h-7 items-center gap-1 rounded-md border border-dashed px-2 text-[12px] transition-colors ${on ? "border-accent/50 bg-accent/[0.08] text-fg" : "border-line-2 text-muted hover:text-fg"}`}
                       >
-                        <Plus className="size-3" strokeWidth={1.5} />
+                        <Plus className="size-3.5" strokeWidth={1.5} />
                         New {KIND_LABEL[k]}
                       </button>
                     );
@@ -639,7 +639,7 @@ export function NewServiceSheet({
             disabled={!ready}
             className="flex h-7 items-center gap-1.5 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-50"
           >
-            {busy && <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />}
+            {busy && <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />}
             {busy ? step || "Deploying…" : "Deploy"}
           </button>
         )}

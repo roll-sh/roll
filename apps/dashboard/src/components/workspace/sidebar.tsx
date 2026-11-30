@@ -195,7 +195,7 @@ function Projects({ pathname }: { pathname: string }) {
                   secrets ? "text-fg" : "text-muted hover:text-fg"
                 }`}
               >
-                <KeyRound className={`size-3 ${secrets ? "text-accent" : ""}`} />
+                <KeyRound className={`size-3.5 ${secrets ? "text-accent" : ""}`} />
                 Secrets
                 <SecretsToFix project={p.id} at={pathname} />
               </Link>

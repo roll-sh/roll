@@ -92,7 +92,7 @@ export function AccountMenu() {
         {admin && (
           <>
             <div className="flex items-center gap-1.5 px-2 pt-1.5 pb-1 text-[10.5px] font-medium text-subtle">
-              <Users className="size-3" /> Work as
+              <Users className="size-3.5" /> Work as
             </div>
             {owners && owners.length > 6 && (
               <input

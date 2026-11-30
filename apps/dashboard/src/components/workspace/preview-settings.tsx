@@ -720,7 +720,7 @@ function MaskHints({ items, onAdd }: { items: MaskSuggestion[]; onAdd: (add: Mas
               <span className="font-mono text-soft">{x.path}</span> · {x.why} · <span className="font-mono">{x.rule}</span>
             </span>
             <button type="button" aria-label={`Add mask ${x.path} = ${x.rule}`} onClick={() => onAdd([x])} className={add}>
-              <Plus className="size-3" strokeWidth={1.5} /> Add mask
+              <Plus className="size-3.5" strokeWidth={1.5} /> Add mask
             </button>
           </li>
         ))}
