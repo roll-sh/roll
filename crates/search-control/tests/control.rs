@@ -3138,16 +3138,20 @@ async fn the_audit_log_records_what_matters_for_security() {
         assert_eq!(e.es("carol@aud-os", "still-not-carols", Method::GET, "/", None).await.0, 401);
         assert_eq!(audit_entries(&e, "aud-os", "?event=FAILED_LOGIN").await.len(), before, "REST categories off");
 
-        // A deleted cluster's entries go with it (a new cluster of the same name starts empty) and
-        // come back when it is restored.
+        // A deleted cluster's entries go with it (a new cluster of the same name starts with its
+        // own making and nothing else) and come back when it is restored, the delete's own and
+        // the restore's among them.
         let id = c["id"].as_str().unwrap();
         assert_eq!(e.call(Method::DELETE, "/v1/search/clusters/aud", None).await.0, 200);
         e.post("/v1/search/clusters", json!({"name": "aud"})).await;
-        assert_eq!(audit_entries(&e, "aud", "").await, Vec::<Value>::new());
+        let did = |entries: &[Value]| entries.iter().map(|x| x["entry"]["event.action"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+        assert_eq!(did(&audit_entries(&e, "aud", "").await), ["cluster.create"]);
         let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/restore"), Some(json!({"name": "aud-back"}))).await;
         assert_eq!(s, 200, "{v}");
         let back = audit_entries(&e, "aud-back", "?event=security_config_change").await;
         assert!(audited(&back, "security_config_change", |x| x["event.action"] == "put_user").is_some(), "{back:?}");
+        let through_roll = did(&audit_entries(&e, "aud-back", "?event=cluster.delete,cluster.restore").await);
+        assert_eq!(through_roll, ["cluster.restore", "cluster.delete"], "kept with its storage, and back with it");
     }
 
     // No audit entry holds a credential, a query string or a request body: every secret the
