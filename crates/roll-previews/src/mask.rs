@@ -828,6 +828,7 @@ pub fn search_columns(mapping: &serde_json::Value, max: usize) -> Vec<Column> {
 #[cfg(test)]
 mod tests {
 
+    use super::{DDL_BEGINS, DDL_ENDS};
     use std::collections::BTreeMap;
 
     /// Rules become one transaction per branch, names and values quoted whatever they hold.
