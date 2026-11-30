@@ -37,6 +37,8 @@ pub struct FakeCode {
     pub closed: Mutex<HashMap<u64, String>>,
     /// The work items roll code's events named since the engine last asked.
     pub changed: Mutex<roll_previews::ports::WorkChanged>,
+    /// The repos roll code's events named since the engine last asked.
+    pub repos_changed: Mutex<roll_previews::ports::ReposChanged>,
     /// Notes whose tracker issue the tracker said is done, until the engine tells it back.
     pub tracked: Mutex<Vec<roll_previews::ports::TrackedClosed>>,
     /// Comments roll itself said on changes: (change, body).
@@ -170,6 +172,9 @@ impl Source for FakeCode {
     }
     fn nudges(&self) -> Option<tokio::sync::broadcast::Receiver<()>> {
         None
+    }
+    fn repos_changed(&self) -> roll_previews::ports::ReposChanged {
+        std::mem::take(&mut *self.repos_changed.lock())
     }
 }
 
