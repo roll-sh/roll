@@ -390,8 +390,9 @@ Ranked by what a person notices first. The top item is in progress.
 
 1. **The rest of the 2026-11-30 review, interaction and consistency.** Menus and popovers
    (position at the window's edge, arrow keys, Escape), tables (numbers in mono and right-aligned,
-   truncation with the full value in a tooltip), dates (relative against absolute, one format per
-   kind), and empty states' wording and first action, compared side by side across products.
+   truncation with the full value in a tooltip; the test rolld needs rows seeded first: on it only
+   queues' Usage has numbers in a table, and those pass), and empty states' wording and first
+   action, compared side by side across products.
 
 Looked at and fixed in the 2026-11-30 review (the pages the earlier sweeps skipped: Deploy,
 Invites, Testers, agents' Connect and Shares, a token's page, queues' tabs, code's owner and repo
@@ -409,6 +410,10 @@ pages, storage's sign-in, streams; dark and light):
   lists every element with an `onClick` and no role, tabIndex or key handler. What it still lists
   is on purpose: the canvas's cards, the drawer's backdrop, the marketing pieces, wrappers that
   stop a click reaching the row, and tasks' error line, which a click dismisses.
+
+- How long ago: seven functions said it seven ways ("12s ago" and "0s ago", "just now", "400d ago",
+  "1y ago", a date after 60 days). `lib/time.ts`'s `ago` is the one way now ("just now", then m, h,
+  d, mo, y), and the others call it (#1466). The agents surface keeps T3's "5 min ago".
 
 Looked at and left: agents' Connect and Shares put an icon before the heading; that's the agents
 surface's own system (docs/code/agents-design.md). Testers, seen by someone who isn't an admin,
