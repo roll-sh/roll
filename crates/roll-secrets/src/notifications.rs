@@ -220,9 +220,16 @@ impl Secrets {
     }
 
     /// `POST …/notifications`: the caller's own, from now on (its cursor at the feed's head).
+    /// Delivery reads the feed as the person, whatever made the subscription, so a token of
+    /// theirs subscribes them only to what it reads all of itself: the environment it names (the
+    /// feed asks that below), or the whole project. A token limited to `dev` would otherwise have
+    /// production's key names posted to a channel it chose.
     pub fn create_notification(&self, project: &str, n: NewNotification, caller: &Caller) -> Result<Notification> {
         let user = Self::subscriber(caller)?;
         caller.need(Action::Read, &Scope::project(project))?;
+        if caller.did() != user && n.environment.is_none() {
+            caller.need(Action::Read, &Scope::whole(project))?;
+        }
         if let Some(e) = &n.environment {
             names::slug(e)?;
         }

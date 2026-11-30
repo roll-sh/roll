@@ -1337,7 +1337,11 @@ isn't: "public certificate web's private key is also linked into development"), 
 `weak`, `backup_left` (someone who may no longer back the project up took a backup in its history,
 `history_days` or else 90 days, that carried registrations' keys: `key` the person, the detail what
 it carried and what to do, re-issue a CA, rotate a credential; only for its admins; offboarding
-writes a `backup.left` audit row saying the same, and that a schedule they set up stops),
+writes a `backup.left` audit row saying the same, and that a schedule they set up stops; an admin
+account's backup from their session is theirs too, though its audit row's actor is `operator`:
+the row keeps who took it beside it (`taken_by`, outside the chain and every export), and
+offboarding visits each project they backed up, member or not; one taken from an admin's session
+before that was kept is the operator's, which nothing flags),
 `unplaced` (a key bound to hosts without a `header` or `query`, from before a placement
 was required: a trusted reader's placeholder may ride in any header, and an untrusted consumer's
 doesn't swap; see "Using a key without seeing it"), `public_repo_no_leak_rotation` (a warning: a
@@ -6367,9 +6371,12 @@ and the operator always pass):
   secret request and a lease end with the token or its person, whichever comes first (`dead_exports` on every read,
   `member_changed`). Identities, gateways, backups and ACME bindings stay bound to the token that
   made them, as before members, so revoking a leaked token stops them; an admin's session's are
-  the person's, as above. A test (`no_maker_column_is_written_from_a_callers_principal`) fails on
-  any maker column written from a caller's `principal`, but for the reviewed ones that are only
-  shown (`maker-not-did.txt`);
+  the person's, as above. So are the ones that are only shown: who made a folder policy or an
+  encryption key, who froze a folder, who asked for a public certificate's revocation and who had
+  a CA sign a CSR. A test (`no_maker_column_is_written_from_a_callers_principal`)
+  fails on a maker column bound from a caller's `principal` in the statement that writes it. It
+  reads text and follows no call, so a principal handed to a function that does the write is
+  read by hand (`maker-not-did.txt` lists those known);
 - a workload identity logs in only while its maker's session allows every action of its rule in
   each of its environments and folders, and the token it gets runs within that session too (it's
   the maker's, so `Within` caps it on each request);
@@ -7151,7 +7158,8 @@ on Postgres.
 in Slack when production's secrets change, a rotation fails or a leak is found". A subscription is
 the person's own: `POST …/notifications {kinds?, environment?, channel}`, with `kinds` as the feed
 takes them (exact, or a family as `rotation.*`; none is every kind), `environment` (they must read
-it), and `channel` one of `{slack: {install, channel}}`, `{discord: {install, channel}}` or
+it; a token of theirs must read all of what it subscribes them to, the environment it names or
+else the whole project, since they're told as themselves and not as the token), and `channel` one of `{slack: {install, channel}}`, `{discord: {install, channel}}` or
 `{email: "own"}`. Mail goes to their own account's address, never to one anyone names (roll
 accounts' mailer, as roll apps' notifications). A Slack or Discord channel goes through one of roll
 code's chat installs (docs/code/chatops.md), and only an install of the person's own roll code
@@ -7456,7 +7464,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/reach?path=&key=` | | `Reach` (a project admin's): tokens and identities that reach it, syncs, live leases and attributed shares, projects it's shared with, folders that import it, readers in 30 days, `frozen` |
 | `POST /environments/{env}/reach/cut-off?path=&key=` | `{why, tokens?, identities?, leases?, placeholders?, shares?, syncs?, backups?, freeze?}` | `CutOff`: what was cut, what was left to the operator (`skipped`: tokens reaching beyond the project) and what failed, with why (a project admin's; idempotent) |
 | `DELETE /environments/{env}/reach/cut-off?path=` | | 204: the folder's freeze lifted (a project admin's; 404 when it isn't frozen) |
-| `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a rule limited to some keys gets the digest of those keys alone, which no other key's write moves; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per principal and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and the TS, Go and Python watches use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
+| `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a rule limited to some keys gets the digest of those keys alone, which no other key's write moves; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per caller, an admin's session counting as its person and not as the one `operator`, and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and the TS, Go and Python watches use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
 | `POST /environments/{env}/resolve` | `{path?, consumer, seal_to?, untrusted?, dynamic?, codes?, placeholders?, placeholder_minutes?, maker?}` | `Values` or `{sealed, context, problems, leases, dynamic, linked, followed, placeholders}` (`placeholders: true`: each key bound to hosts is an `rlph_…` placeholder in `values`, named in `placeholders`, for 1 to 43,200 minutes (default 1,440); refused for a workload identity's login; `maker`: who made the consumer, who must reveal here; not a sensitive key's for a reader that couldn't read it unless its binding has `untrusted`; not a key holding a reference, which is left out as a problem; `dynamic: false`: a consumer that can't renew leases, such as a preview's service, gets no dynamic credential; those keys are left out, named in `dynamic`; a key linked to a resource the ephemeral environment branched is left out and named in `followed`, in the clear beside a sealed box: names only) |
 | `GET /environments/{env}/changes?before=&limit=` | | `Change[]` newest first |
 | `POST /environments/{env}/changes` | `Batch` | 201 `Applied` |
@@ -7787,7 +7795,8 @@ tokens(id PK, project_id, name, hash UNIQUE, prefix, environments, paths, action
 identities(id PK, project_id, name, issuer, audience, subject, claims, environments, paths,
        actions, ttl_minutes, created_at, created_by, last_used_at, last_subject)
 audit(id INTEGER PK, project_id, at, actor, action, env_id, path, keys, summary, ip, approval,
-      seq, hash, digest, event, event_data)  -- UNIQUE (project_id, seq); digest: an audit.digest row's JWS; event: the feed's kind ("Events")
+      seq, hash, digest, event, event_data, taken_by)  -- UNIQUE (project_id, seq); digest: an audit.digest row's JWS; event: the feed's kind ("Events");
+      -- taken_by: on a backup's or a verify's row from an admin's session, the person (its actor is `operator`); outside the chain and every export
 audit_heads(project_id PK, seq, hash, at, digest_seq, digest_at, start_seq, mac)  -- mac: HMAC under ROLL_SECRET_KEY
 event_marks(project_id, mark, at, PRIMARY KEY (project_id, mark))  -- events written once a day
 notifications(id PK, project_id, user_id, kinds, environment, channel, install, target, cursor, state,
