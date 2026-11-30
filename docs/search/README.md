@@ -1039,7 +1039,45 @@ documents or fields the direct shard reads give way to searches, which apply the
 level security covers every read path a field's content or name can come out of: `_source`
 (hits, gets, inner hits), `fields`, scripts' `params._source` and `doc` (script fields, runtime
 fields, sort scripts), term vectors, field caps and mappings (`control.rs`
-`reads_beyond_the_request_take_the_callers_privileges`, 22 requests and 3 listings). They answer with Elasticsearch's own status and body, and pass the query string through
+`reads_beyond_the_request_take_the_callers_privileges`, 22 requests and 3 listings). A filtered
+alias in the path bounds the request to the documents the alias shows, which Elasticsearch
+promises only for searches. For such a caller:
+
+- A get, `mget`, `_explain` or term vectors of a document outside the filter answers as for a
+  missing document, and a query's lookup of one finds nothing.
+- A join stays inside the filter: `has_child` and `has_parent` (and their inner hits) and the
+  `children` and `parent` aggregations don't reach a parent or child outside it.
+- The filter reads indexed fields only: a runtime field, the request's or the mapping's, can't
+  shadow a field it reads. An alias whose filter reaches a field that is only a runtime field
+  (by name, as a composite's sub-field, or by a pattern or object path) shows such a caller
+  nothing: its searches fail (400) and its reads by id answer not found, whatever the clause,
+  since a negated clause on a field taken for unmapped would show every document.
+- What reads every document's terms doesn't run: `suggest`, `profile` and `_validate` with
+  `explain` or `rewrite` are refused (400), `_terms_enum` answers no terms, and a `terms` or
+  `multi_terms` aggregation with `min_doc_count: 0` lists only the terms of documents the alias
+  shows.
+- An `index_filter` says nothing of the other documents: a point in time counts it over what
+  the alias shows, and field caps and `_terms_enum` never leave the index out. `_cat/count`
+  counts what the alias shows.
+- Term vectors give no shard statistics: `term_statistics`, `field_statistics` and `filter` are
+  refused (400), and `field_statistics` is off by default.
+- The index itself isn't changed through the alias: `PUT …/mapping` and `PUT …/settings` are
+  refused (403) whatever the grant, since a mapping and settings are every document's. The
+  route scopes a request to the name in its path, so the cluster's owner gets this 403 too
+  with an alias as `{index}`: name the index.
+- ES|QL reads through searches, never the shards directly. A query over an alias-only grant
+  answers 403 until #1111 gives ES|QL the alias reach.
+- A point in time opens through the alias, but a search on it answers 403: it is authorized on
+  the indices the point in time holds (Next 35).
+
+The same holds for an API key or role of the cluster that names only filtered aliases of an
+index, per action (a grant of gets alone is bounded as one of searches). Whoever holds the action
+on the index by its name, or on an alias without a filter, reads as on Elasticsearch. Document
+writes aren't bounded: an alias's filter never held them, so a write grant on the alias can
+overwrite or delete any document of the index by id. Scores and `explain` count with the
+shard's statistics, as on Elasticsearch under document level security; `significant_terms`
+counts its background inside the alias's filter
+(`read_security.rs` `request_runtime_fields_never_widen_read_security`). They answer with Elasticsearch's own status and body, and pass the query string through
 (`refresh`, `routing`, `size`, …). A write names exactly one index; a name starting with `_` is
 refused (those are Elasticsearch's own APIs: use the console). Bodies may be up to the cluster's
 `max_body_mb`.
@@ -1534,33 +1572,49 @@ filtered listing; and the auth matrix's probe of storage's nested route (also br
 
 Ranked; the top item is in progress. Updated as work lands (the watchdog reads this list).
 
-Working order (2026-11-28). Work in review or fixing first:
-- item 32's branch reset (#1149, fourth round: a branch's lineage kept durably, so `own_bytes`
-  holds after its indices were recreated; roll previews' restore points wait on it);
-- item 1's OpenSearch links (#1127, third round: one parse of remote expressions, so a `-alias:`
-  exclusion is authorized as searched; the real index name on every target);
-- item 30's read-only ES|QL (#1111, third round: filtered aliases next to a wildcard or behind a
-  `::data` selector);
-- item 14's semantic search on OpenSearch-flavor clusters (#1165: approved; small fixes, then it
-  lands);
-- item 11's RAG sanitizer (#1068, fifth round: bare domains, entity-decoding clients, multi-turn
-  history);
-- item 18's health alerts (#1211, first round: fenced deliveries off the metering pass, a webhook
-  target's secret catalogued as reveal; Discord channels tied to their server landed in #1256);
-- item 15's judgment lists, lists from clicks and the Search Relevance Workbench (#1189, #1194,
-  #1207, #1235, first round: the Workbench reads as the caller, experiments pin their cluster,
-  clicks count only where shown).
+Working order (2026-11-29). Work in review or fixing first:
+- item 29's read security (#1354, fifth round): a role query on a field the same role's
+  `field_security` hides fails open in searches, on main today, because the security filter is
+  built on the reader's field table; the fix builds it on the index's (filtered aliases bounding
+  suggest and get, and runtime-only fields failing closed, are reviewed and hold);
+- item 18's `_plugins/_alerting` on OpenSearch-flavor clusters (#1299, third round: the creator
+  resolved once per run and refused when gone, the alerting indices made without templates and
+  bound to a digest of each monitor, document-level alert caps, a redacted header kept only with
+  its URL and method, checked intervals);
+- item 15's follow-up: Elasticsearch's private `index.store.snapshot.*` settings refused outside
+  `_mount`'s own restore, plus the Workbench's last LOWs (stored bytes measured before parsing,
+  `index.roll.*` dropped from a foreign bucket's metadata, evaluate borrowing its list).
 
 Then:
-- item 18's OTLP metrics (#1265, in review), then OTLP over gRPC;
-- item 33's second slice (saved searches, surrounding documents, a field's chart);
-- item 18's `_plugins/_alerting` on OpenSearch-flavor clusters;
+- item 34's slice 1a (the design landed in #1402 after three reviews: the follower trusts only the
+  leader's tenure and what its adoption record names, keeps what it applied when it pauses,
+  fails or stops, and holds leader WAL for at most an hour of progress; section 9 lists what the
+  slice's PR settles);
+- item 18's OTLP over gRPC;
 - item 15: judgment-list routes classified by the list's index (`_from_clicks` then needs read on
   its body index);
 - item 16 (cold start at size): download scheduling alone doesn't keep the win (first write
   505 → 797 ms at load 120); the lazy-sections build on `feature/search-cold-start-at-size` is
-  rerun under one load before deciding.
+  rerun under one load before deciding;
+- item 11: `roll search chat` on a TTY prints a visible break instead of the joiner, if a terminal
+  (iTerm2, by its source) deletes U+2060 (rag.md, "Left to the renderer", has the one-line check);
+- `review_limits::a_failing_sort_script_stops_at_its_first_failure` asserts on a counter every test
+  in its binary bumps, so it fails now and then: give it a counter of its own.
 
+Landed 2026-11-28 (afternoon) and 29: read-only ES|QL for agents (#1111, item 30, after five
+reviews: every index a query reads authorized as it plans, views a wildcard reaches skipped when
+the caller can't use them); OTLP metrics (#1265, item 18: data points as Elasticsearch 9.5.5's own
+endpoint writes them, bounded per request); alerts on a cluster's own health (#1211, item 18:
+deliveries fenced off the metering pass, two in flight per person, a rule acting at its maker's
+rights now); the Search Relevance Workbench (#1207, #1235, item 15: judgment lists from UBI events
+bounded as they're built, experiments' stats, interrupted experiments resumed); judgment lists kept
+in the cluster and built from clicks (#1189, #1194, #1334); conversational search with citations
+and an OpenAI-compatible chat route (#1068, item 11), with plain-text links and terminals' dropped
+characters closed (#1386); a branch reset from a copy (#1149, #1311, item 32); OpenSearch-flavor
+clusters linking for cross-cluster search (#1127, #1350, #1398); semantic search on
+OpenSearch-flavor clusters (#1165, item 14); Discover's second slice (#1292, item 33); snapshot
+repositories verified on PUT (#1357); the cross-cluster replication design (#1402, item 34); and
+three timing tests that load can't break (#1291, #1308, #1356).
 Landed 2026-11-27 (evening) and 28: lighter tests (#1245, #1255, #1260, #1262: 2,295 → 2,134
 tests, `rust (search)` on GitHub 44-56 → 31-39 s, its test step 38 → 11-16 s, `--unit` no longer
 runs other products' rolld and CLI tests); OTLP traces (#1236); connector APIs need only
@@ -2368,8 +2422,7 @@ deterministic (#396).
    servers lead with read-only SQL, and ES|QL is search's): `POST /v1/search/clusters/{id}/esql`
    (and per index), `read` in the catalogue, every index the query reads (`FROM`, `LOOKUP JOIN`,
    `ENRICH`) authorized against the grant's scope as it plans, sync only, storing nothing; the
-   `search_esql` tool and `roll search esql`. Queued (`feature/search-esql-route`) behind item 4's
-   ENRICH fix, which it depends on.
+   `search_esql` tool and `roll search esql`. Landed in #1111 after five reviews.
 31. **Re-embedding an index's own documents** (landed in #1132;
    asked by roll MCP, 2026-11-26): an index whose `semantic_text` field came after its documents
    had no embeddings, and an agent's only way was reading pages and writing them back.
@@ -2464,4 +2517,10 @@ deterministic (#396).
    [cross-cluster-replication.md](cross-cluster-replication.md): the surface to match (both
    references, observed), the follower in the same store, another region's store, promotion,
    security, metering, and the slices to build, starting with a same-store, same-owner follower
-   on Elasticsearch's flavor.
+   on Elasticsearch's flavor. The design landed in #1402 after three reviews; slice 1a is next.
+35. **A point in time for a caller that holds only an alias** (found reviewing #1354). The
+   open is authorized on the alias; each search on it is authorized on the concrete indices the
+   point in time holds, so a grant on the alias alone gets 403. The context keeps the
+   expressions it was opened by, so a search could be authorized on those and take the alias
+   bound (`xpack/security/dls.rs`). Then roll's scoped tokens on an alias can page with
+   `search_after` on a point in time.

@@ -40,6 +40,7 @@ import {
   useOpenDetail,
   usePoll,
 } from "./ui";
+import { pressable } from "@/components/ui";
 
 const FINAL: RunStatus[] = ["completed", "failed", "canceled"];
 
@@ -282,7 +283,7 @@ function Runs({ fn, setFn }: { fn: string; setFn: (f: string) => void }) {
           {items.map((r) => (
             <li
               key={r.id}
-              onClick={() => open({ kind: "run", id: r.id })}
+              {...pressable(() => open({ kind: "run", id: r.id }))}
               className="flex cursor-pointer items-center gap-3 border-b border-line px-5 py-2.5 transition last:border-0 hover:bg-panel-2/60"
             >
               <StateDot state={r.status} />

@@ -958,6 +958,27 @@ impl Runtime {
         }
     }
 
+    /// A reviewer's session replay (`POST /__roll/recording`), sent with their note: from this
+    /// page (its own origin), read only as far as [`crate::recording::MAX`], cleaned and kept
+    /// sealed for their note ([`crate::Engine::keep_recording`]). The token it answers, or `{}`
+    /// where nothing is kept.
+    async fn own_recording(&self, preview: &str, service: &str, guest: Option<&crate::store::LiveShare>, req: Request) -> Response {
+        let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
+        let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
+        if origin.split_once("://").map(|(_, h)| h) != Some(host.as_str()) {
+            return (StatusCode::FORBIDDEN, "recordings come from the preview's own pages").into_response();
+        }
+        let Ok(bytes) = axum::body::to_bytes(req.into_body(), crate::recording::MAX).await else { return (StatusCode::PAYLOAD_TOO_LARGE, "a recording is 2 MiB at most").into_response() };
+        let Ok(engine) = self.engine() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+        let headers = [(header::CACHE_CONTROL, "no-store")];
+        match engine.keep_recording(preview, guest, service, bytes.to_vec()).await {
+            Ok(Some(token)) => (StatusCode::CREATED, headers, axum::Json(serde_json::json!({ "recording": token }))).into_response(),
+            Ok(None) => (headers, axum::Json(serde_json::json!({}))).into_response(),
+            Err(crate::Error::Conflict(m)) => (StatusCode::TOO_MANY_REQUESTS, m).into_response(),
+            Err(e) => e.into_response(),
+        }
+    }
+
     /// `POST /__roll/snapshot?name=` with the project's bypass secret and a PNG (at most
     /// [`SCREENSHOT_MAX`]): the team's tests' picture, kept as page `snap:<name>`. 401 without
     /// the secret (a fork's preview never has one), 400 for anything but a PNG.
@@ -965,12 +986,12 @@ impl Runtime {
         if req.method() != axum::http::Method::POST {
             return (StatusCode::METHOD_NOT_ALLOWED, "POST a PNG").into_response();
         }
-        let want = match self.store.access(preview) {
-            Ok(a) => a.and_then(|a| a.bypass),
+        let access = match self.store.access(preview) {
+            Ok(a) => a,
             Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response(),
         };
         let given = req.headers().get(BYPASS_HEADER).and_then(|v| v.to_str().ok());
-        if !matches!((&want, given), (Some(want), Some(given)) if same(&crate::store::bypass_hash(given), want)) {
+        if !self.bypassed(access.as_ref(), given).await {
             return (StatusCode::UNAUTHORIZED, "send the project's bypass secret in x-roll-preview-bypass").into_response();
         }
         let query = req.uri().query().unwrap_or("").to_string();
@@ -999,6 +1020,16 @@ impl Runtime {
         ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "private, no-store")], axum::Json(here)).into_response()
     }
 
+    /// Whether `given` is the project's bypass secret (never a fork's preview's: `access` has
+    /// none) and its maker may still open the project's previews ([`crate::visit::bypass_visit`]).
+    async fn bypassed(&self, access: Option<&crate::store::Access>, given: Option<&str>) -> bool {
+        let (Some(access), Some(given)) = (access, given) else { return false };
+        if !access.bypass.as_ref().is_some_and(|want| same(&crate::store::bypass_hash(given), want)) {
+            return false;
+        }
+        crate::visit::bypass_visit(&self.store, self.engine().ok().as_deref(), &access.project, access.bypass_maker.as_deref(), access.bypass_checked, self.cfg.visitor_recheck).await
+    }
+
     /// Link access: a request carries the preview's token in its query (it gets a cookie and is
     /// sent to the same URL without it) or in that cookie. Team access: a session of the
     /// preview's own, from a ticket roll's dashboard gave a person signed in (`visit.rs`); the
@@ -1016,9 +1047,7 @@ impl Runtime {
         // Automation (end-to-end tests in CI): the project's bypass secret in a header, for every
         // request (no cookie, no redirect).
         let given = req.headers().get(BYPASS_HEADER).and_then(|v| v.to_str().ok());
-        if let (Some(want), Some(given)) = (&access.bypass, given)
-            && same(&crate::store::bypass_hash(given), want)
-        {
+        if self.bypassed(Some(&access), given).await {
             return None;
         }
         let team = access.mode == crate::settings::Access::Team;
@@ -1533,6 +1562,10 @@ pub const OWN_REQUESTS_PATH: &str = "/__roll/requests";
 /// Where the button sends the picture a reviewer took of their own tab (`POST`, the image): kept
 /// for their note, its token answered.
 pub const SCREEN_PATH: &str = "/__roll/screen";
+/// Where the button sends a reviewer's session replay with their note (`POST`, the recording's
+/// JSON): kept for the note, its token answered. Nothing is ever read back from here: a page's
+/// code would be the one reading it.
+pub const RECORDING_PATH: &str = "/__roll/recording";
 /// The toolbar's Main: the page on main's preview (`?path=`), as `{url}` (a team visitor's only).
 pub const MAIN_PAGE_PATH: &str = "/__roll/main";
 /// The toolbar's Review: the page's own review against main's (`?path=`), as JSON, and each
@@ -1621,8 +1654,11 @@ const FLAGS_COOKIE: &str = "roll_flags";
 /// The header the services get them in (`name=value,…`).
 const FLAGS_HEADER: HeaderName = HeaderName::from_static("x-roll-flags");
 
-fn feedback_script(target: &str, guest: bool, own_screen: bool, flags: &[crate::settings::FlagRule]) -> Response {
+fn feedback_script(target: &str, guest: bool, own_screen: bool, record: bool, flags: &[crate::settings::FlagRule]) -> Response {
+    // The recorder (a function, `recorder.js`) only where a recording can be kept sealed.
+    let recorder = if record { format!("({}\n)", include_str!("recorder.js")) } else { "null".to_string() };
     let js = include_str!("feedback.js")
+        .replace("__ROLL_RECORDER__", &recorder)
         .replace("__ROLL_TARGET__", &serde_json::to_string(target).unwrap_or_else(|_| "\"\"".into()))
         .replace("__ROLL_GUEST__", if guest { "true" } else { "false" })
         .replace("__ROLL_SCREEN__", if own_screen { "true" } else { "false" })
@@ -3225,7 +3261,7 @@ fn fork_policy(rt: &Runtime, preview: &str) -> Option<HeaderValue> {
 }
 
 /// A URL's scheme and host (and port), when it's a plain one.
-fn origin_of(url: &str) -> Option<String> {
+pub(crate) fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let host = rest.split(['/', '?', '#']).next()?;
     let plain = matches!(scheme, "http" | "https") && !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.:".contains(&b));
@@ -3269,10 +3305,21 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
         // "Attach my screen" on a trusted preview's pages only: the capture runs in the page, so
         // a fork's code would be the one taking it (the upload refuses it too).
         let own_screen = rt.store.row(&preview).is_ok_and(|r| r.trusted);
+        let record = rt.store.keeps_recordings();
         return match t {
-            Feedback::Team(url) => feedback_script(url, false, own_screen, &rt.flags_of(&preview)),
-            Feedback::Guest(_) => feedback_script("", true, own_screen, &rt.flags_of(&preview)),
+            Feedback::Team(url) => feedback_script(url, false, own_screen, record, &rt.flags_of(&preview)),
+            Feedback::Guest(_) => feedback_script("", true, own_screen, record, &rt.flags_of(&preview)),
         };
+    }
+    // A note's session replay comes in here with the note, and nothing of one goes out: it's
+    // read in roll, by whoever reads the note. Never the service's to answer either.
+    if req.uri().path() == RECORDING_PATH {
+        let guest = match &target {
+            Some(Feedback::Guest(share)) if req.method() == axum::http::Method::POST => Some(share.clone()),
+            Some(Feedback::Team(_)) if req.method() == axum::http::Method::POST => None,
+            _ => return (StatusCode::NOT_FOUND, "a note's session replay is read in roll").into_response(),
+        };
+        return rt.own_recording(&preview, &service, guest.as_ref(), req).await;
     }
     if req.uri().path() == FEEDBACK_NOTES_PATH
         && let Some(t) = &target
@@ -3625,7 +3672,7 @@ mod tests {
         assert!(raw("GET /__roll/feedback.json?path=%2F HTTP/1.1\r\nHost: web-pr1-shop.preview.test\r\nConnection: close\r\n\r\n".into()).await.starts_with("HTTP/1.1 401"));
         rt.store.put_settings("prj_1", &crate::Settings { feedback: false, ..Default::default() }).unwrap();
         assert!(raw(page("text/html")).await.ends_with("<p>asked for any</p></BODY></html>"), "the rule turns it off");
-        let (secret, _) = rt.store.rotate_bypass("prj_1").unwrap();
+        let (secret, _) = rt.store.rotate_bypass("prj_1", "operator", None).unwrap();
         assert!(raw(with(&secret)).await.ends_with("service saw /hello"));
         // The team's snapshots: the project's secret only (not the link's cookie), never reaching
         // the service; past it, the engine keeps the picture (engine.rs, the_teams_snapshots_…).
@@ -3634,9 +3681,9 @@ mod tests {
         let past = raw(snap(&format!("X-Roll-Preview-Bypass: {secret}\r\n"))).await;
         assert!(!past.starts_with("HTTP/1.1 401") && !past.contains("service saw"), "{past}");
         assert!(raw(with("rpb_wrong")).await.starts_with("HTTP/1.1 401"));
-        rt.store.rotate_bypass("prj_1").unwrap();
+        rt.store.rotate_bypass("prj_1", "operator", None).unwrap();
         assert!(raw(with(&secret)).await.starts_with("HTTP/1.1 401"), "a rotated secret stops working");
-        let (secret, _) = rt.store.rotate_bypass("prj_1").unwrap();
+        let (secret, _) = rt.store.rotate_bypass("prj_1", "operator", None).unwrap();
         rt.store.update(&row.id, |r| r.trusted = false).unwrap();
         assert!(raw(with(&secret)).await.starts_with("HTTP/1.1 401"), "a fork's preview never opens to the secret");
         rt.store.update(&row.id, |r| r.trusted = true).unwrap();
@@ -3682,7 +3729,7 @@ mod tests {
         };
         let (row, _) = store.create(&new).unwrap();
         store.want_service(&row.id, "web", "acme/web", "cs_1", 512, &|h| format!("http://{h}.preview.test")).unwrap();
-        let (secret, _) = store.rotate_bypass("prj_1").unwrap();
+        let (secret, _) = store.rotate_bypass("prj_1", "operator", None).unwrap();
         let rt = Runtime::new(RuntimeConfig { domain: "preview.test".into(), ..RuntimeConfig::default() }, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store);
         // The container.
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

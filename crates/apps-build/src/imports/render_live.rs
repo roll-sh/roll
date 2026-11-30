@@ -3,7 +3,7 @@
 //! leaves to the dashboard (the instance type, the disk, the custom domains). It's given the
 //! variables' names only, so no value can reach roll.toml or a note.
 
-use super::{Out, domain_arg, env_name, err, link, name_of, plain, run_of};
+use super::{Out, domain_arg, env_name, err, link, name_of, plain, run_of, vars_of};
 use crate::project::ProjectError;
 use std::collections::{BTreeMap, BTreeSet};
 use toml::{Table, Value};
@@ -71,6 +71,39 @@ pub struct RenderVar<'a> {
     pub name: &'a str,
     /// The database (its Render id, one of [`RenderLive::databases`]) its value connects to.
     pub database: Option<&'a str>,
+    /// What of that database the value is.
+    pub part: RenderPart,
+}
+
+/// What of a database a variable's value is, as its shape says (never the value itself).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderPart {
+    /// Its connection URL (`postgresql://…`, `redis://…`).
+    Url,
+    /// Its host and nothing else.
+    Host,
+    /// Something else that names it (a URL of another scheme, a host with a port, a list).
+    Other,
+}
+
+/// The variables a plain link (one with no prefix) to a database of `kind` sets
+/// (docs/apps/README.md, "Links"): a service's own variable of one of these names would replace
+/// the link's, and no other name is set.
+fn link_sets(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "postgres" => &["DATABASE_URL", "PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGOPTIONS", "PGSSLMODE"],
+        _ => &["REDIS_URL"],
+    }
+}
+
+/// The link's variable that is what `part` is of a database of `kind`, for a reference to it.
+fn link_var(kind: &str, part: RenderPart) -> Option<&'static str> {
+    match (kind, part) {
+        ("postgres", RenderPart::Url) => Some("DATABASE_URL"),
+        ("postgres", RenderPart::Host) => Some("PGHOST"),
+        ("redis", RenderPart::Url) => Some("REDIS_URL"),
+        _ => None,
+    }
 }
 
 /// A Postgres or Key Value instance of the services' workspace.
@@ -108,8 +141,9 @@ pub struct RenderLive<'a> {
 pub struct RenderImported {
     /// Its name in roll.toml.
     pub name: String,
-    /// Its variables that stay out of the `.env` file: a Render database's connection, Render's
-    /// own, and names a `.env` file can't hold. Each has a note saying why.
+    /// Its variables that stay out of the `.env` file: what names a Render database (the link
+    /// sets it, roll.toml refers to the link's, or a note says to set it), Render's own, and
+    /// names a `.env` file can't hold. Each has a note saying why.
     pub left_out: Vec<String>,
 }
 
@@ -126,9 +160,10 @@ pub struct RenderImport {
 /// and pre-deploy commands or its image, its health path and schedule, and the Postgres and Key
 /// Value instances its variables connect to as roll's databases, linked. What only the running
 /// service says is here too: its instance type as memory and CPU, its instances and autoscaling,
-/// and its disk as a volume. Everything else is a note: the build command, each custom domain
-/// (with the command that adds it), secret files, and the variables that are a database's
-/// connection or Render's own.
+/// and its disk as a volume. A variable under another name than the link's that is a linked
+/// database's URL or host refers to the link's (`${{ DATABASE_URL }}`). Everything else is a
+/// note: the build command, each custom domain (with the command that adds it), secret files,
+/// the variables the link sets or that are Render's own, and a second database of a kind.
 pub fn render_services_to_toml(r: &RenderLive<'_>) -> Result<RenderImport, ProjectError> {
     let mut out = Out::default();
     let mut names: Vec<String> = Vec::new();
@@ -147,7 +182,7 @@ pub fn render_services_to_toml(r: &RenderLive<'_>) -> Result<RenderImport, Proje
         return Err(err("Render listed no service to import"));
     }
     // The databases a service's variables connect to, by their Render id: roll's own.
-    let mut dbs: BTreeMap<&str, String> = BTreeMap::new();
+    let mut dbs: BTreeMap<&str, (String, &str)> = BTreeMap::new();
     for d in r.databases {
         let (what, kind, sets, moves) = match d.kind {
             "postgres" => ("Postgres", "postgres", "DATABASE_URL", "move its rows with pg_dump and pg_restore"),
@@ -173,7 +208,7 @@ pub fn render_services_to_toml(r: &RenderLive<'_>) -> Result<RenderImport, Proje
         }
         out.database(&n, kind);
         out.notes.push(format!("{shown}: a roll {} database{}; its link sets {sets}. It's new and empty: {moves}", if kind == "postgres" { "Postgres" } else { "Redis" }, if n == shown { String::new() } else { format!(", {n}") }));
-        dbs.insert(d.id, n);
+        dbs.insert(d.id, (n, kind));
     }
     let mut services = Vec::new();
     let mut regions = BTreeSet::new();
@@ -297,10 +332,16 @@ pub fn render_services_to_toml(r: &RenderLive<'_>) -> Result<RenderImport, Proje
             }
         }
         // How many run: autoscaling's range and targets, else the count set by hand. A free
-        // instance sleeps when idle, as a roll service with no instances kept does.
+        // instance sleeps when idle, as a roll service with no instances kept does. One with a
+        // disk runs as one on Render too, always on: a new roll service would sleep when idle.
         let auto = &d["autoscaling"];
-        if matches!(kind, "web_service" | "private_service" | "background_worker") && disk.is_none() {
-            if auto["enabled"] == true {
+        if matches!(kind, "web_service" | "private_service" | "background_worker") {
+            if disk.is_some() {
+                if plan != "free" {
+                    run_of(t).insert("min_instances".into(), Value::Integer(1));
+                    notes.push(format!("{name}: it has a disk, so it runs as one instance that's always on, as on Render (run.min_instances = 1): one instance writes a volume"));
+                }
+            } else if auto["enabled"] == true {
                 let min = auto["min"].as_i64().unwrap_or(1).clamp(1, 100);
                 let most = auto["max"].as_i64().unwrap_or(min);
                 run_of(t).insert("min_instances".into(), Value::Integer(min));
@@ -334,22 +375,77 @@ pub fn render_services_to_toml(r: &RenderLive<'_>) -> Result<RenderImport, Proje
         if v["suspended"] == "suspended" {
             notes.push(format!("{name}: suspended on Render, so it isn't running there; `roll up --all` makes and deploys it (take it out of roll.toml to leave it stopped)"));
         }
-        // Its variables, by name: a database's connection is the link's to set, and Render's own
-        // have roll's in their place.
+        // Its variables, by name. A database's connection is its link's to set, under the link's
+        // own names only (`link_sets`): the same thing under another name refers to the link's,
+        // or a note says to set it. Render's own have roll's in their place.
+        //
+        // A link in roll.toml has no prefix, so a service has one of a kind: the database its own
+        // DATABASE_URL (or REDIS_URL) connects to, else the first its variables name. With that
+        // name on something else (another database, or one outside Render), the service's own
+        // value would replace the link's, so nothing of that kind is linked here.
+        let mut linked: BTreeMap<&str, &str> = BTreeMap::new();
+        for kind in ["postgres", "redis"] {
+            let of_kind = |id: &&str| dbs.get(*id).is_some_and(|(_, k)| *k == kind);
+            let id = match s.vars.iter().find(|var| var.name == link_sets(kind)[0]) {
+                Some(own) => own.database.filter(of_kind),
+                None => s.vars.iter().filter_map(|var| var.database).find(of_kind),
+            };
+            if let Some(id) = id {
+                linked.insert(kind, id);
+                link(t, &dbs[id].0);
+            }
+        }
         let mut unreadable = 0;
+        // A database it isn't linked to, with the variables that name it.
+        let mut others: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for var in s.vars {
             let k = var.name;
             if !env_name(k) {
                 unreadable += 1;
                 left_out.insert(k.to_string());
-            } else if let Some(db) = var.database.and_then(|id| dbs.get(id)) {
-                link(t, db);
-                if left_out.insert(k.to_string()) {
-                    notes.push(format!("{name}: {k} left out of the variables: the link to {db} sets its URL"));
+            } else if let Some((id, (db, kind))) = var.database.and_then(|id| Some((id, dbs.get(id)?))) {
+                if !left_out.insert(k.to_string()) {
+                    continue;
+                }
+                if linked.get(kind) != Some(&id) {
+                    others.entry(id).or_default().push(k);
+                } else if link_sets(kind).contains(&k) {
+                    notes.push(format!("{name}: {k} left out of the variables: the link to {db} sets it"));
+                } else if let Some(to) = link_var(kind, var.part) {
+                    vars_of(t).insert(k.into(), Value::String(format!("${{{{ {to} }}}}")));
+                    notes.push(format!("{name}: {k} is {db}'s {} on Render under a name the link doesn't set: roll.toml gives it the link's, ${{{{ {to} }}}} (left out of the variables; if it had a path or options of its own, set it by hand instead)", if var.part == RenderPart::Url { "URL" } else { "host" }));
+                } else {
+                    notes.push(format!("{name}: {k} names {db} on Render in a form the link doesn't set, so it's left out of the variables and isn't set: set it from what the link to {db} gives ({}), `roll apps vars {k}=<value> -s {name}`", link_sets(kind).join(", ")));
                 }
             } else if !left_out.contains(k) && let Some(note) = render_own(k) {
                 notes.push(format!("{name}: {note}"));
                 left_out.insert(k.to_string());
+            }
+        }
+        for (id, vars) in others {
+            let (db, kind) = &dbs[id];
+            let prefix: String = db.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
+            let prefix = if prefix.starts_with(|c: char| c.is_ascii_digit()) { format!("DB_{prefix}") } else { prefix };
+            let why = match linked.get(kind) {
+                Some(first) => format!("it's linked to {} already, and a second link of a kind needs a prefix, which roll.toml can't give", dbs[first].0),
+                None => format!("its own {} is something else, which would replace a link's", link_sets(kind)[0]),
+            };
+            // A Postgres link names its database by id; a Redis one by name too.
+            let named = if *kind == "postgres" { format!("<{db}'s id> --prefix {prefix} -s {name}` (`roll db list` has the id)") } else { format!("{db} --prefix {prefix} -s {name}`") };
+            notes.push(format!(
+                "{name}: {} name{} {db} on Render, which isn't linked to it ({why}), so {} left out of the variables and not set: once `roll up` has made {db}, `roll apps link {kind} {named} sets {prefix}_{} (and the rest under that prefix), and each is set from those (`roll apps vars NAME='${{{{ {prefix}_{} }}}}' -s {name}`)",
+                vars.join(", "),
+                if vars.len() == 1 { "s" } else { "" },
+                if vars.len() == 1 { "it's" } else { "they're" },
+                link_sets(kind)[0],
+                link_sets(kind)[0],
+            ));
+        }
+        // The service's own variable under one of a link's names wins over the link's.
+        for (kind, id) in &linked {
+            let kept: Vec<&str> = s.vars.iter().map(|var| var.name).filter(|k| link_sets(kind).contains(k) && !left_out.contains(*k)).collect();
+            if !kept.is_empty() {
+                notes.push(format!("{name}: {} {} among its variables and would replace what the link to {} sets: leave {} out of what you set on roll if {} that database's on Render", kept.join(", "), if kept.len() == 1 { "is" } else { "are" }, dbs[id].0, if kept.len() == 1 { "it" } else { "them" }, if kept.len() == 1 { "it's" } else { "they're" }));
             }
         }
         if unreadable > 0 {

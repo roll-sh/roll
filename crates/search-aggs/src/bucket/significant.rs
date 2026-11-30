@@ -832,7 +832,10 @@ pub fn create(def: &AggDef, spec: &SignificantSpec, ctx: &mut BindCtx<'_>) -> Re
     };
     // Under a sampler the background is sampled too (term frequencies count the sampled
     // superset).
-    let bg_filter = if spec.background_filter.is_some() || ctx.sampling.is_some() { Some(superset_query.clone()) } else { None };
+    // Nor does a term's background leave an alias's filter or the reader's document restriction
+    // ([`crate::field::FieldLookup::filtered`]; OpenSearch's lookup is left as it was).
+    let filtered = !crate::dialect::opensearch() && ctx.lookup.filtered();
+    let bg_filter = if spec.background_filter.is_some() || ctx.sampling.is_some() || filtered { Some(superset_query.clone()) } else { None };
     let scorer = Scorer::new(&spec.heuristic, ctx.lookup.scripts().as_ref())?;
     let field = vs.field.as_ref().map(|f| f.number);
     let nested_docs = match vs.field.as_ref().and_then(|f| f.nested_path.as_deref()).map(|p| ctx.lookup.nested(p)) {
@@ -1327,7 +1330,8 @@ pub fn create_text(def: &AggDef, spec: &SigTextSpec, ctx: &mut BindCtx<'_>) -> R
         }
         None => ctx.searcher.count(&superset_query)?,
     };
-    let bg_filter = if c.background_filter.is_some() || ctx.sampling.is_some() { Some(superset_query.clone()) } else { None };
+    let filtered = !crate::dialect::opensearch() && ctx.lookup.filtered();
+    let bg_filter = if c.background_filter.is_some() || ctx.sampling.is_some() || filtered { Some(superset_query.clone()) } else { None };
     let scorer = Scorer::new(&c.heuristic, ctx.lookup.scripts().as_ref())?;
     let source_fields = spec.source_fields.clone().unwrap_or_else(|| vec![field.clone()]);
     Ok(Box::new(SigAgg {

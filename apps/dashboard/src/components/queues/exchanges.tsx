@@ -8,6 +8,7 @@ import { PublishForm } from "./publish-form";
 import { useInitialVhost } from "./queue-list";
 import { QueuesShell } from "./shell";
 import { Badge, btn, dangerIconBtn, Empty, EmptyLoading, ErrorNote, Field, ICON, input, JsonInline, num, Panel, Pending, primary, Segmented, td, th, Toggle, VhostSelect } from "./ui";
+import { pressable } from "@/components/ui";
 
 const TYPES = ["direct", "fanout", "topic", "headers", "x-delayed-message"];
 
@@ -103,7 +104,7 @@ export function Exchanges() {
                 {exchanges.map((x) => (
                   <tr
                     key={x.name}
-                    onClick={() => setFocus((f) => (f === x.name ? null : x.name))}
+                    {...pressable(() => setFocus((f) => (f === x.name ? null : x.name)))}
                     className={`cursor-pointer transition ${focus === x.name ? "bg-panel-2" : "hover:bg-panel-2/60"}`}
                   >
                     <td className={`${td} max-w-0 w-full`}>

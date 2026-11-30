@@ -3,6 +3,7 @@
 import { withSession } from "./code-token";
 import { startEarly, viaEarly } from "./prefetch";
 import { reaching } from "./reach";
+import { ago as since } from "./time";
 import { apiHeaders, onApiStatus, ROLL_API } from "./roll-api";
 
 export { ROLL_API, formatBytes, formatUsd } from "./roll-api";
@@ -485,9 +486,7 @@ export function formatDuration(s: number) {
 }
 
 export function ago(unixS: number) {
-  const s = Math.max(0, Math.floor(Date.now() / 1000 - unixS));
-  if (s < 60) return `${s}s ago`;
-  return `${formatDuration(s)} ago`;
+  return since(unixS, Date.now() / 1000);
 }
 
 /** Display name for an exchange; the default exchange has the empty name. */

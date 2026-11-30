@@ -4,6 +4,7 @@
  */
 
 import { withSession } from "./code-token";
+import type { NoteRecording } from "./preview-recording";
 import { followScreen, type ScreenHandlers } from "./sse";
 import { apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
 
@@ -568,6 +569,8 @@ export interface PreviewUsage {
 export interface PreviewBypass {
   enabled: boolean;
   created_at: number | null;
+  /** Who made it, by their handle (`operator`: the operator, and one made before makers were kept). It opens previews only while they still may. */
+  made_by?: string | null;
   header: string;
   /** Only in the answer that made it. */
   secret?: string;
@@ -580,6 +583,8 @@ export interface PreviewHook {
   branches: string[];
   created_at: number;
   fired_at: number | null;
+  /** Who made it, by their handle (`operator`: the operator, and one made before makers were kept). It works only while they may still open the project's previews. */
+  made_by?: string;
 }
 
 export type PreviewSource = { branch: string; change?: never } | { change: string; branch?: never };
@@ -626,6 +631,17 @@ export async function noteCropUrl(id: string, note: string): Promise<{ url: stri
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
   return { url: URL.createObjectURL(await res.blob()), as: res.headers.get("x-roll-crop-as"), own: res.headers.get("x-roll-crop-own") === "true" };
+}
+
+/** A note's session replay (`GET …/notes/{note}/recording`), or `null` when it has none (a
+ * resolved note keeps none). What a page's recorder kept: untrusted, for the sandboxed player
+ * only (`lib/preview-recording.ts`). */
+export async function noteRecording(id: string, note: string): Promise<NoteRecording | null> {
+  const res = await fetch(`${ROLL_API}${one(id)}/notes/${encodeURIComponent(note)}/recording`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  onApiStatus(res.status);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
+  return (await res.json()) as NoteRecording;
 }
 
 export async function screenshotUrl(id: string, previous = false, phone = false, base = false, page?: string, diff?: "base" | "previous"): Promise<string> {
@@ -682,8 +698,12 @@ export const previewsApi = {
   replay: (id: string) => call<NonNullable<Preview["replay"]>>("POST", `${one(id)}/replay`, {}),
   /** The open notes on its pages (the page's own list), each with the work item made of it and
    * its reviewer's own requests through roll before it (`requests`: at most 50, newest first,
-   * the last two minutes before its form opened; a guest's and a fork's preview's marked `outside`). */
-  notes: (id: string) => call<{ notes: { id: string; path: string; note: string; by: string; work?: { number: number; url: string }; requests?: RequestLine[] }[] }>("GET", `${one(id)}/notes`),
+   * the last two minutes before its form opened; a guest's and a fork's preview's marked `outside`),
+   * and whether it keeps a session replay (`recording`: `noteRecording` reads it). */
+  notes: (id: string) => call<{ notes: { id: string; path: string; note: string; by: string; work?: { number: number; url: string }; requests?: RequestLine[]; recording?: boolean }[] }>("GET", `${one(id)}/notes`),
+  /** Its reviewer's session replay (`fb_recording`, a token the page's button got when the note
+   * was sent), kept as the note's: its author's only, once. */
+  attachRecording: (id: string, note: string, recording: string) => call<{ note: string; recording: true }>("POST", `${one(id)}/notes/${encodeURIComponent(note)}/recording`, { recording }),
   /** Its reviewer's own requests through roll (`fb_through`, a token the page's button got),
    * kept as the note's: its author's only, once. How many lines. */
   attachRequests: (id: string, note: string, through: string) => call<{ note: string; requests: number }>("POST", `${one(id)}/notes/${encodeURIComponent(note)}/requests`, { through }),

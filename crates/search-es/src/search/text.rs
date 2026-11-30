@@ -667,7 +667,7 @@ pub fn resolve_fields(ctx: &QueryCtx, fields: &[(String, f32)]) -> Vec<(String, 
     for (pat, boost) in fields {
         if pat.contains('*') {
             let all = pat == "*";
-            for name in ctx.table.matching(pat) {
+            for name in ctx.matching(pat) {
                 let Some(f) = ctx.field(&name) else { continue };
                 if !has_text_search(&f) || (all && f.name.starts_with('_')) {
                     continue;

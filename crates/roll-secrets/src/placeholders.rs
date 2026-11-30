@@ -500,7 +500,7 @@ impl Secrets {
             return Ok(Some(Caller::operator()));
         }
         if let Some(id) = by.strip_prefix("token:") {
-            let g = self.grants.as_ref().and_then(|g| g.grant(id)).ok_or_else(|| no("the token behind it is gone"))?;
+            let g = self.grant_now(id).map_err(failed)?.ok_or_else(|| no("the token behind it is gone"))?;
             return Ok(Some(Caller::token(id, self.grant_grants(&g).map_err(failed)?)));
         }
         if crate::access::is_person(by) {

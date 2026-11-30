@@ -686,12 +686,16 @@ impl Engine {
         if !(self.leader)() {
             self.hand_over();
         }
-        // What reads every preview this node may hold: on the timer, however many passes events
-        // and requests wake in between.
-        // Which previews a node holds isn't stored, so they're all read: once for both.
-        let held = if pass == Pass::Woken { None } else { self.store.rows(None).ok() };
-        if let Some(rows) = &held {
+        // What only time makes due, and what reads every preview this node may hold: on the
+        // timer, however many passes events and requests wake in between.
+        let timer = pass != Pass::Woken;
+        if timer {
             self.tend_leases().await;
+            self.tend_bypasses().await;
+        }
+        // Which previews a node holds isn't stored, so they're all read: once for both.
+        let held = if timer { self.store.rows(None).ok() } else { None };
+        if let Some(rows) = &held {
             self.tend_drains(rows).await;
         }
         self.tend_tells().await;
@@ -1205,7 +1209,7 @@ pub use points::MAX_POINTS;
 pub mod shell;
 pub mod traces;
 pub use masks::ErrorMasks;
-pub use requests::error_span;
+pub use requests::{NoteRecording, error_span};
 mod requests;
 
 #[cfg(test)]
