@@ -36,6 +36,8 @@ pub struct Forwarded {
 
 /// Set by the node that decided a request's access (roll-access's evaluator, for a grant): a
 /// forward carries it signed, as [`Forwarded::decided`], so the owner doesn't ask a person again.
+/// For a signed-in person's request that changes something it's `person:usr_…` (no grant's id
+/// starts so): the node that took the request writes its audit row, and the owner writes none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decided(pub String);
 

@@ -168,7 +168,8 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
             .await;
         }
     });
-    auth.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
+    // The evaluator, and the audit log products' own events go to (`roll_auth::Audit::on(&ext).record(…)`).
+    auth.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())), Arc::new(roll_access::audit::Products(access.clone())));
     // People's sessions from allowed networks only: the same client address the evaluator reads.
     let a = access.clone();
     auth.set_client_ip(Arc::new(move |req| roll_access::evaluate::client_ip(req, &a.config)));

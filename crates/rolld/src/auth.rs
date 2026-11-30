@@ -251,8 +251,11 @@ impl Auth {
         self.gate.set_client_ip(f);
     }
 
-    pub fn set_authorizer(&self, a: std::sync::Arc<dyn roll_auth::Authorizer>) {
+    /// With it, where products' own audit events go (`roll_auth::Audit`, roll-access's log): one
+    /// call for both, so a gate that decides tokens always has the log its products write to.
+    pub fn set_authorizer(&self, a: std::sync::Arc<dyn roll_auth::Authorizer>, audit: std::sync::Arc<dyn roll_auth::AuditLog>) {
         self.gate.set_authorizer(a);
+        self.gate.set_audit(audit);
     }
 
     /// `router` behind the gate, without listing its routes (the MCP server's view of the API).

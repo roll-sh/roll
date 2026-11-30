@@ -1241,6 +1241,14 @@ the gate, with a fake upstream on loopback (a credential refused on the command 
 from stdin, a review that pins what was read and refuses another hash, a definition's escape
 sequence written out, a pinned tool curated and held at a stricter action, its limits set and shown, and removing).
 
+### In Terraform
+
+`roll_mcp_upstream` (`sdk/terraform-provider-roll`, its README) registers an upstream as code: its
+name, URL, `auth`, a credential that's write-only (never in the plan or the state) and its limits.
+Limits change in place; anything else registers it again, as the routes do. Reviewing and pinning
+its tools, and each tool's curation, aren't in Terraform yet: they stay a person's reading, in
+the dashboard or with `roll mcp upstream review`.
+
 ## Approvals
 
 A rule can say `ask` for an action. A tool call that needs it waits up to 55 seconds for the user to
@@ -2509,11 +2517,16 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    the database's owner (a branch's app role, any write-only grant through `roll_owner`) can
    set, so an unqualified name there can run the owner's code as the superuser: qualify names,
    or send it with a write-only grant; roll's own superuser SQL resolves only the catalog's
-   names, and the drop guard lets the superuser itself drop: docs/permissions.md, "SQL as the
-   superuser runs in a database it doesn't own"); `what_needs_me` (#597); query
-   parameters and body fields held to their routes by tests (#589, #594), apps' S3 and bucket
-   drains and `apps_import` (#584, #592), a PagerDuty key redacted outside queues (#586);
-   `previews_wait` (#555), 2026-07-28's resource-not-found code (#556), workflows for previews,
+   names, and the drop guard lets the superuser itself drop; an event trigger's function is a
+   superuser's, so before any SQL runs as the superuser, the operator's included, roll takes
+   one back from a role that isn't (an older roll handed app roles and `roll_owner` every
+   routine), disables its trigger until the operator has read the function, since the role
+   could have replaced its body, and says so in the query's `notices` and on the trigger's
+   comment: docs/permissions.md, "SQL as the superuser runs in a database it doesn't own");
+   `what_needs_me` (#597); query parameters and body fields held to their routes by tests
+   (#589, #594), apps' S3 and bucket drains and `apps_import` (#584, #592), a PagerDuty key
+   redacted outside queues (#586); `previews_wait` (#555), 2026-07-28's resource-not-found
+   code (#556), workflows for previews,
    tasks, queues and streams (#560), search mode's ranking (#561), `apps_project_usage` and
    `review_costs` (#564, #565), roll's icon in `server/discover` (#569), named-tool tests (#571),
    `secrets_credential_check` and placeholders (#572, #573), `apps_wait_deploy` and deploy

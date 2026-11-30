@@ -115,7 +115,7 @@ export function AuditView() {
         <div className="flex flex-wrap items-center gap-2">
           <Select label="Environment" value={env} onChange={setEnv} options={[{ value: ALL, label: "All environments" }, ...envs.map((e) => ({ value: e.slug, label: e.name }))]} className="w-44" />
           <input value={key} onChange={(e) => setKey(e.target.value)} placeholder="Key" aria-label="Key" className={`${sized} w-40 font-mono`} />
-          <input value={actor} onChange={(e) => setActor(e.target.value)} placeholder="Actor (operator, token:tok_…)" aria-label="Actor" className={`${sized} w-56 font-mono`} />
+          <input value={actor} onChange={(e) => setActor(e.target.value)} placeholder="Actor (usr_…, token:tok_…)" aria-label="Actor" className={`${sized} w-56 font-mono`} />
           <input value={action} onChange={(e) => setAction(e.target.value)} placeholder="Action (secrets.reveal, token.)" aria-label="Action" className={`${sized} w-56 font-mono`} />
           <Select label="Since" value={since} onChange={setSince} options={SINCE} className="w-36" />
           <span className="ml-auto flex items-center gap-1" title="These filters as a file, up to 10,000 rows (exporting is audited too)">
@@ -150,7 +150,7 @@ export function AuditView() {
                       {ago(r.at)}
                     </td>
                     <td className="max-w-40 py-1.5 pr-3 text-soft">
-                      <ActorMark who={r.actor} />
+                      <ActorMark who={r.actor} asOperator={r.as_operator} />
                       {r.approval && <span className="block"><ApprovalMark approval={r.approval} /></span>}
                     </td>
                     <td className="py-1.5 pr-3 font-mono text-[11.5px] whitespace-nowrap">{r.action}</td>

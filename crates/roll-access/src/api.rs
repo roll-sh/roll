@@ -140,6 +140,7 @@ async fn audit_changes(State(a): S, req: axum::extract::Request, next: axum::mid
             resource,
             approval: None,
             status,
+            user: Some(by.clone()).filter(|b| b.starts_with("usr_")),
             args: Some(json!({ "by": by })),
             ip,
             duration_ms: 0,
@@ -310,6 +311,14 @@ struct Check {
     /// Whose decision (the operator only; a grant checks itself).
     #[serde(default)]
     token: Option<String>,
+    /// Rules nobody holds yet, decided as a token made with them would be: the operator's, a
+    /// person's (held within their session, as their token is), or a grant's that covers them.
+    /// Never stored.
+    #[serde(default)]
+    rules: Option<Scope>,
+    /// With `rules`: what they don't allow asks instead of being refused, as the token would.
+    #[serde(default)]
+    ask_otherwise: bool,
 }
 
 /// What the evaluator would decide for a request, without running it: the builder's "test this
@@ -317,15 +326,41 @@ struct Check {
 /// a nested or catch-all route is matched by its path, as the gate matches it.
 async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Result<Json<Value>> {
     let who = who(&a, &ext)?;
-    let (scope, ask_otherwise, user) = match (&who, &c.token) {
-        (Who::Grant(g), None) => (g.scope.as_ref().clone(), g.ask_otherwise, g.user.as_deref().map(str::to_string)),
-        (Who::Grant(_), Some(_)) => return Err(Error::Forbidden("a token checks only itself".into())),
-        (Who::Operator | Who::User(_), Some(id)) => {
+    if c.rules.is_none() && c.ask_otherwise {
+        return Err(Error::BadRequest("ask_otherwise goes with rules: a token's own is the token's".into()));
+    }
+    let (scope, ask_otherwise, user) = match (&who, &c.token, c.rules.clone()) {
+        (_, Some(_), Some(_)) => return Err(Error::BadRequest("token or rules, not both: rules are checked as a token nobody made yet".into())),
+        (_, None, Some(rules)) => {
+            crate::store::check_rules(&rules)?;
+            let user = match &who {
+                Who::Operator => None,
+                // A person's token is theirs: decided within their session below.
+                Who::User(u) => Some(u.user.clone()),
+                // What a grant could make: rules within its own, asking for the rest only if it
+                // does (`check_within`'s rules), so a check answers nothing its own doesn't.
+                Who::Grant(g) => {
+                    let id = g.id.to_string();
+                    let maker = blocking(a.clone(), move |a| a.store.get(&id)).await?;
+                    if !maker.rules.covers(&rules) {
+                        return Err(Error::Forbidden("a token can only check rules it covers: every rule must be within one of its own".into()));
+                    }
+                    if c.ask_otherwise && !maker.ask_otherwise {
+                        return Err(Error::Forbidden("only a token that asks for anything else can check rules that do".into()));
+                    }
+                    g.user.as_deref().map(str::to_string)
+                }
+            };
+            (rules, c.ask_otherwise, user)
+        }
+        (Who::Grant(g), None, None) => (g.scope.as_ref().clone(), g.ask_otherwise, g.user.as_deref().map(str::to_string)),
+        (Who::Grant(_), Some(_), None) => return Err(Error::Forbidden("a token checks only itself".into())),
+        (Who::Operator | Who::User(_), Some(id), None) => {
             let g = visible_grant(&a, &who, id).await?;
             (g.effective_rules(code_sql::now_ms(), |r| a.policy_now().asks_again(r)), g.ask_otherwise, g.user.clone())
         }
-        (Who::Operator, None) => return Ok(Json(json!({ "decision": "allow", "why": "the operator may do everything" }))),
-        (Who::User(_), None) => return Err(Error::BadRequest("name the token to check (token)".into())),
+        (Who::Operator, None, None) => return Ok(Json(json!({ "decision": "allow", "why": "the operator may do everything" }))),
+        (Who::User(_), None, None) => return Err(Error::BadRequest("name the token to check (token), or the rules one would have (rules)".into())),
     };
     // A person's token is decided as the gate decides it: as a person's grant (a canvas counts
     // only where it trusts) unless they're an admin, whose token is the operator's, narrowed.
@@ -939,6 +974,7 @@ impl Access {
                 ip: None,
                 duration_ms: 0,
                 client: None,
+                user: None,
             });
         }
         Ok(revoked)
@@ -1629,6 +1665,8 @@ async fn audit(State(a): S, ext: Extensions, Query(mut q): Query<AuditQuery>) ->
     let me = who(&a, &ext)?.mine().map(str::to_string);
     if let Some(user) = &me {
         q.grants = Some(grants_of(&a, user).await?.into_iter().collect());
+        // And what they did themselves, signed in.
+        q.mine = Some(user.clone());
     }
     let mut events = blocking(a.clone(), move |a| a.store.audit_log(&q)).await?;
     if let Some(user) = &me {
@@ -1662,12 +1700,15 @@ async fn audit(State(a): S, ext: Extensions, Query(mut q): Query<AuditQuery>) ->
     Ok(Json(Value::Array(rows.collect())).into_response())
 }
 
-/// Who acted in a row, when it's a person: an account event's actor, or the person behind a change
-/// to tokens and access.
+/// Who acted in a row, when it's a person: an account event's actor, the person behind a change
+/// to tokens and access, or the person whose session a request or a product's event was (a
+/// token's row, a person's own too, is shown by the token's name).
 fn actor_of(e: &crate::store::AuditEvent) -> Option<&str> {
     let key = match e.source.as_str() {
         "accounts" => "actor",
         "access" => "by",
+        "session" => return e.user.as_deref(),
+        "product" if e.grant_id.is_none() => return e.user.as_deref(),
         _ => return None,
     };
     e.args.as_ref().and_then(|v| v[key].as_str())
@@ -1697,8 +1738,9 @@ async fn people_named(a: &Arc<Access>, events: &[crate::store::AuditEvent]) -> s
 /// names and resources are anyone's text, so a cell that would start a formula (`=`, `+`, `-`, `@`,
 /// a tab or a carriage return) is prefixed with `'`, as OWASP's CSV injection advice says.
 ///
-/// The last two columns name the people a row is about by handle (`names`: who acted, and the
-/// resource when it's a person), after every older column so a spreadsheet's positions hold.
+/// The last columns name the people a row is about by handle (`names`: who acted, and the
+/// resource when it's a person), then the person who did it by id (`user`), each after every older
+/// column so a spreadsheet's positions hold.
 pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::HashMap<String, String>) -> String {
     // Every cell quoted; a formula character is defused at the start and after anything a
     // spreadsheet may split a cell on (`;` in many locales, a tab, `|`), past any spaces.
@@ -1718,7 +1760,7 @@ pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::
         }
         format!("\"{}\"", out.replace('"', "\"\""))
     }
-    let mut out = String::from("at,token,token_name,source,tool,method,route,product,action,resource,decision,approval,status,ip,duration_ms,client,actor_handle,resource_handle\n");
+    let mut out = String::from("at,token,token_name,source,tool,method,route,product,action,resource,decision,approval,status,ip,duration_ms,client,actor_handle,resource_handle,user\n");
     let name = |id: Option<&str>| id.and_then(|id| names.get(id)).cloned().unwrap_or_default();
     for e in events {
         let at = chrono::DateTime::from_timestamp_millis(e.at).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default();
@@ -1741,6 +1783,7 @@ pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::
             e.client.clone().unwrap_or_default(),
             name(actor_of(e)),
             name(e.resource.as_deref()),
+            e.user.clone().unwrap_or_default(),
         ];
         out.push_str(&row.iter().map(|c| cell(c)).collect::<Vec<_>>().join(","));
         out.push('\n');
@@ -1806,11 +1849,12 @@ mod csv_tests {
             ip: None,
             duration_ms: 3,
             client: Some("@evil".into()),
+            user: None,
         };
         let csv = super::audit_csv(std::slice::from_ref(&e), &Default::default());
         let row = csv.lines().nth(1).unwrap();
         assert!(row.starts_with("\"1970-01-01T00:00:00Z\",\"tok_1\",\"'=HYPERLINK(\"\"https://x.example\"\",\"\"click\"\")\""), "{row}");
-        assert!(row.contains(",\"a,b\",") && row.ends_with(",\"'@evil\",\"\",\"\""), "{row}");
+        assert!(row.contains(",\"a,b\",") && row.ends_with(",\"'@evil\",\"\",\"\",\"\""), "{row}");
         // A separator inside a cell starts another cell in some spreadsheets: defused there too.
         let e2 = crate::store::AuditEvent { grant_name: Some("x; =HYPERLINK(1)|@a".into()), ..e };
         let row2 = super::audit_csv(&[e2], &Default::default());

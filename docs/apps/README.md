@@ -194,6 +194,12 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
     A static site stays one: a file's start isn't run. With `railpack.json` and
     `nixpacks.toml` both there, `railpack.json`'s commands and provider win.
   - The tree's own Dockerfile says how it builds, so none of them is read beside one (said).
+  - Their commands and provider apply to a service made since roll reads these files, so its
+    first deploy builds as they say and so does every one after. A service made before keeps
+    its build: a leftover `railpack.json` or `nixpacks.toml` can't change its commands at its
+    next push. Its plan notes say what each would change (`nixpacks.toml's start would be …:
+    not taken`), and `build.read_builder_files = true` takes them (`false` never does). Their
+    packages, and `Aptfile`'s, only add to the image, so every service installs them.
 - **Config as code** (`roll.toml` `[app]` in the service's root, like `railway.json`): `builder`,
   `dockerfile`, `builder_image`, `run_image`, `install`, `build`, `start`, `pre_deploy`, `health_path`, `watch`, `packages`. Read at each build;
   what it sets wins over the service's settings and is named in the build log and the plan's
@@ -1372,9 +1378,18 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   tried again after a wait that doubles from 10 s to an hour at most, until it works. The link
   shows `revoking: <n>` meanwhile (a count, never which), and one failing for an hour is
   `link.revoke_failed` (once; a target asks for it, it isn't sent by default) and a line in the
-  log of each environment that uses the link. A kind with no credential of its own (`postgres`,
-  `redis`, `nosql`, `service`) answers 400: their variables are the resource's, read at each
-  deploy. Audited as `audit.link.rotated` as soon as the new credential is stored, and again with
+  log of each environment that uses the link. A Postgres link's credential is the database's
+  own role (`DATABASE_URL`, read at each deploy): its password is replaced at the database
+  (`Resources::rotate`; pg-control's `rotate_app_role`, the one behind `POST …/app-role
+  {"rotate": true}`, set on the compute as roll's own SQL before roll keeps it), and the role can't have two, so the old one stops working for new
+  logins at once. So it rotates only when no other service links the database (400 naming
+  them: their new connections would fail), and every environment that uses it is redeployed (a
+  named one is 400 while others run with it). Its "revocation" ends the role's sessions that
+  began before the change (`pg_terminate_backend`, on the same pass and the same rules, once
+  nothing that may hold the old one runs). A failed redeploy puts the old password back only
+  when no redeploy went live with the new one; otherwise the new one stays and the 409 says
+  which environments run with it. A kind with no credential of its own (`redis`, `nosql`,
+  `service`) answers 400: their variables are the resource's, read at each deploy. Audited as `audit.link.rotated` as soon as the new credential is stored, and again with
   `rolled_back` when a failed redeploy puts the old one back, never with a value
   (`api.rs::a_link_puts_its_variables_in_the_instances`).
 
@@ -2778,7 +2793,9 @@ value:
 
 The variables are read unrendered, so a reference (`${{ Postgres.DATABASE_URL }}`) is seen as
 it's written. A shared variable a service references is filled in with its value (three rounds,
-for a shared variable that reads another), and a note names it and the services that share it.
+for a shared variable that reads another, up to 64 KiB: a value that would grow past that, such
+as references repeated thousands of times, is left out with a note), and a note names it and the
+services that share it.
 Each other reference is resolved by name (`RailwayRef`: its namespace only when it's a service
 or database of the environment, its variable only when it's a variable's name, so nothing else
 of a value reaches the mapping):
@@ -3341,9 +3358,9 @@ production over doesn't turn it off.
 Credentials stay out of the plan and the state (write-only attributes, Terraform 1.11+, each
 with a `…_version` to bump when it changes). `settings` refuses `access.password` and
 `access.token`: they're `access_password_wo` and `access_token_wo`, put into the PUT's `access`
-beside whatever `settings` says of it. The API takes `access` whole, so they go together, and only
-in an apply that changes `access` (in `settings`, or a `…_version`): one that changes a branch
-sends no `access`, and roll leaves it as it is.
+beside whatever `settings` says of it. The API takes `access` whole, so they go together, with
+every apply: an access changed by hand (which the state can't show) is put back by the next one,
+and the same password again keeps its hash, so visitors stay signed in.
 `roll_app_log_drain` is a project's log drain (a URL with its format and headers, or a roll
 storage bucket, or a roll search cluster; its sources and filters change in place;
 `prj_…/<id>`). roll seals its URL and headers and never answers them, so a change made to them
