@@ -258,6 +258,11 @@ impl Secrets {
         // Answered later as whoever asked, as they are then (`maker_caller`): an admin's session
         // as its person, never the operator account.
         let by = caller.did().to_string();
+        // Nor a workload identity's login, which ends with its token: nothing answers as it
+        // later (as `maker_of` refuses what acts later), so its link would be dead on arrival.
+        if by.starts_with("identity:") {
+            return Err(Error::Forbidden(format!("{by} is a workload identity's login: a secret request is answered later as whoever asked, so a person, a token or the operator asks")));
+        }
         let dek = self.project(project)?;
         let now = self.db.now_ms()?;
         let id = names::new_id("vrq", 24);
@@ -361,7 +366,9 @@ impl Secrets {
 
     /// Whoever asked for request `id`, as they are now, if they may still write `items` there; else
     /// the request is closed (audited) and this is a 410 naming nothing of the project or of them
-    /// to whoever has the link.
+    /// to whoever has the link. Only an asker who's really gone or can't write closes it: when
+    /// roll-access couldn't be asked (`maker_caller`'s lookups fail as errors of their own), the
+    /// request stays open and the link is tried again.
     fn asker_writes(&self, project: &str, slug: &str, id: &str, requester: &str, items: &[Item]) -> Result<Caller> {
         let asker = self.maker_caller(requester, &format!("request:{id}")).and_then(|c| self.check_items(project, slug, items, &c).map(|_| c));
         match asker {

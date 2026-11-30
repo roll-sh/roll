@@ -3674,47 +3674,40 @@ and comments, Netlify's Drawer, Render and Railway's PR environments, Neon and P
 Tonic and Neosync, Chromatic and Argos, Jam and Marker.io, Qovery, Bunnyshell and Uffizzi). It
 found no authorization hole; its one credential finding is first.
 
-1. **A literal in `github.login`'s steps kept in the clear** (security): a `type` step may hold the
-   QA account's password as written, and the settings answer it to every reader, roll MCP's
-   `previews_settings` included, unmasked in the preview's logs. Refused or sealed and answered
-   `***`, as `replay_login.body` is (#1422).
-2. **A private preview's services reaching each other**: `ROLL_PREVIEW_URL_<SERVICE>` is the
+Landed from it: a typed value in `github.login`'s steps sealed and answered `***`, the bypass
+secret and deploy hooks following their maker, and one replay per preview whatever its head
+(#1447); the pull request comment leading with what needs a person (#1446); and session replay on
+a note (#1438).
+
+1. **A private preview's services reaching each other**: `ROLL_PREVIEW_URL_<SERVICE>` is the
    gated URL, so under the default `access: link` a front end's call to its API fails its CORS
    preflight and a server-side call gets roll's 401 page. A per-preview credential for its own
    services and preflights answered for the preview's own origins (Vercel's OPTIONS allowlist,
    Railway's private networking); roll apps' gate needs the same.
-3. **Realistic masks**: Postgres masks are `null`, `redact`, `hash`, `email` and `fixed:`; a
+2. **Realistic masks**: Postgres masks are `null`, `redact`, `hash`, `email` and `fixed:`; a
    masked list reads `***` and md5 hex, and nothing reaches inside `jsonb`. A few deterministic,
    salted transformers (names, phones, addresses, format-preserving) and a `jsonb` path rule
    (Tonic, Neosync).
-4. **The pull request comment leading with what needs a person**: one verdict line at the top
-   from the sheet's own rules (`preview-verdict.ts`), where a failed browser check now sits below
-   the screenshot and the cost line.
-5. **Open notes across previews**: a count on each preview in the list, a "has notes" filter, then
+3. **Open notes across previews**: a count on each preview in the list, a "has notes" filter, then
    a project's notes in one view (Vercel's comments inbox).
-6. **A long note kept until roll has it**: the toolbar hands the note to roll in a URL's query and
+4. **A long note kept until roll has it**: the toolbar hands the note to roll in a URL's query and
    clears the form at once, so a long non-English note passes Node's 16 KB header limit and is
    lost (and sits in browser history). Kept on the preview's host under a token, as screens and
    requests are.
-7. **The reconciler's pass only for what an event touches**: any roll code event of any repo runs
+5. **The reconciler's pass only for what an event touches**: any roll code event of any repo runs
    a full pass over every project and preview, reading the whole `previews` table, on the
    fleet's shared database. Nudges for the event's repo's projects, and due rows by an indexed
    `next_at`.
-8. **The CI bypass secret and deploy hooks following their maker** (security): they keep no
-   maker, so a member removed from the project keeps a header that opens its private previews.
-   Their maker recorded and checked on every use, as share links' are (`maker_reaches`).
-9. **One replay per preview whatever its head**: a push during a replay lets a second one delete
-   the first's copies while its runs still use them.
 
 Blocked on other threads or unowned:
 
-10. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
+6. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
-11. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
+7. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
    refuses to delete a bucket that has branches). Search's landed, on roll search's reset from a
    copy (#1149).
-12. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
-13. **Previews for the members thread's next products**: search is a member product (#808).
+8. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
+9. **Previews for the members thread's next products**: search is a member product (#808).
     Checked on 2026-11-27: a member's previews of a project with a cluster keep their role (the
     data sheet is `reveal`, and a search branch answers 409 there; mask suggestions read only
     clusters the project trusts, which every member role reads; the columns are read as the
@@ -3732,7 +3725,7 @@ Blocked on other threads or unowned:
     That isn't worth it while previews' own routes cover what members need.
 
     roll apps follows once its routes become member routes.
-14. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
+10. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
     through overlay volumes; recovery to a time seconds old (unowned).
 
 Not to build: more lab checks on the first page (each adds noise to every pull request), or a

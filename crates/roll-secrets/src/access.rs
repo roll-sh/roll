@@ -215,6 +215,18 @@ pub fn is_person(principal: &str) -> bool {
     principal.starts_with("usr_")
 }
 
+/// The owner of the personal values written before they were a person's ([`Caller::owner`]): every
+/// admin's session and the deployment's token wrote them as the one operator account. Nothing
+/// tells whose each is, so nobody reads one or writes one again; the operator's token deletes
+/// them, and health lists them (`operator_made`).
+pub(crate) const UNOWNED: &str = "operator";
+
+/// Whether `owner` (a row's, never empty) is a personal value nobody owns: [`UNOWNED`], or
+/// anything else that isn't a person.
+pub(crate) fn unowned(owner: &str) -> bool {
+    !owner.is_empty() && !is_person(owner)
+}
+
 /// A person's own token, acting as them: what its rules allow, and only what their session's grant
 /// (their memberships now) allows too: a person's token never reaches further than their session.
 #[derive(Debug)]
@@ -765,9 +777,14 @@ impl Caller {
         if self.principal == "operator" { self.made_by() } else { &self.principal }
     }
 
-    /// Whether the caller can own personal overrides (people, not tokens or services).
-    pub fn personal(&self) -> bool {
-        !self.principal.starts_with("token:") && !self.principal.contains(':')
+    /// The person whose personal overrides this caller reads and writes (`usr_…`): a signed-in
+    /// person, an admin's session as its person. Never the principal: every admin's session and
+    /// the deployment's own token are `operator`, so what one of them stored the others would
+    /// read. `None` for anything without a person of its own (the operator's token, a token, a
+    /// workload identity's login, a service, something roll runs for someone): it owns no personal
+    /// value and reads only shared ones.
+    pub fn owner(&self) -> Option<&str> {
+        Some(self.did()).filter(|who| is_person(who))
     }
 }
 
@@ -781,7 +798,10 @@ mod tests {
     /// Where `src` (file `file`, its tests left out) writes a maker column from a caller's
     /// `principal`, which is `operator` for every admin's session: `file: table.column` for an
     /// INSERT or UPDATE binding it (directly, or through a `let` in the same function), `file:
-    /// .column` for a field set from it (a row's answer, or the arguments an insert takes).
+    /// .column` for a field set from it (a row's answer, or the arguments an insert takes), and
+    /// `file: secrets.owner` where a line of code reads a principal while it says `personal` or
+    /// `owner`: a personal value's owner (`secrets.owner`, `versions.owner`) never reaches its
+    /// INSERT as a bind named `principal`, so it's found where it's chosen.
     fn principal_makers(file: &str, src: &str) -> Vec<String> {
         let src = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         let principal = regex::Regex::new(r"\bprincipal\b").unwrap();
@@ -816,14 +836,20 @@ mod tests {
                 found.push(format!("{file}: .{}", &m[1]));
             }
         }
+        let personal = regex::Regex::new(r"(?i)personal|\bowner\b").unwrap();
+        if src.lines().map(str::trim_start).any(|l| !l.starts_with("//") && personal.is_match(l) && principal.is_match(l)) {
+            found.push(format!("{file}: secrets.owner"));
+        }
         found
     }
 
     /// No maker column is written from `caller.principal`: an admin's session would be recorded as
     /// `operator`, which every later check passes forever (`Caller::did`, `made_by` or `maker_of`
     /// instead). `maker-not-did.txt` lists the reviewed exceptions: columns shown or audited, never
-    /// checked again. The canary is the three a review found in Nov 2026 (ACME bindings,
-    /// placeholders and leases), as they were.
+    /// checked again. The same goes for a personal value's owner, which is [`Caller::owner`] (a
+    /// person): owned by `operator`, every admin's session and the deployment's token read it. The
+    /// canary is what reviews found in Nov 2026 (ACME bindings, placeholders and leases; then
+    /// personal values), as they were.
     #[test]
     fn no_maker_column_is_written_from_a_callers_principal() {
         const CANARY: &str = r#"
@@ -844,8 +870,15 @@ mod tests {
                     params![id, project, consumer, by],
                 )?;
     }
+    fn items() {
+            SecretType::Personal if caller.personal() => Ok(caller.principal.clone()),
+    }
 "#;
-        assert_eq!(principal_makers("canary.rs", CANARY), ["canary.rs: acme_bindings.created_by", "canary.rs: leases.issued_by", "canary.rs: .issued_by"]);
+        assert_eq!(principal_makers("canary.rs", CANARY), ["canary.rs: acme_bindings.created_by", "canary.rs: leases.issued_by", "canary.rs: .issued_by", "canary.rs: secrets.owner"]);
+        // Each shape personal values had: the view's, the digest's, the history's.
+        for was in ["let principal = (!shared && caller.personal()).then_some(caller.principal.as_str());", "let person = if caller.personal() { caller.principal.clone() } else { String::new() };", "Some(SecretType::Personal) => caller.principal.clone(),", "let owner = principal.unwrap_or(\"\");"] {
+            assert_eq!(principal_makers("canary.rs", was), ["canary.rs: secrets.owner"], "{was}");
+        }
         let list = include_str!("maker-not-did.txt");
         let allowed: std::collections::BTreeSet<&str> = list.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).map(|l| l.rsplit_once(": ").expect("`file.rs: table.column: why`").0).collect();
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

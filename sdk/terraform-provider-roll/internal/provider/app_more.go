@@ -142,7 +142,7 @@ func (r *appEnvironmentResource) Schema(_ context.Context, _ resource.SchemaRequ
 				"Not `access.password` or `access.token` either (the plan and the state would show them): those are access_password_wo and access_token_wo."},
 			"url": schema.StringAttribute{Computed: true, Description: "Its URL on the roll domain."},
 			"access_password_wo": writeOnly("access_password_wo", "The password its visitors type (8–200 characters; `access.password`). Write-only (Terraform 1.11+): sent to roll, which keeps its hash, and never in the plan or the state. "+
-				"roll takes an environment's `access` whole, so with this or access_token_wo set the environment's access is this resource's: the rest of it (`signed_in`, `sso`, `callers`…) goes in `settings`' `access`, and every apply that changes the environment sends them together. "+
+				"roll takes an environment's `access` whole, so with this or access_token_wo set the environment's access is this resource's: the rest of it (`signed_in`, `sso`, `callers`…) goes in `settings`' `access`, and an apply that changes any of it (or a version) sends them together; one that changes something else leaves access, and its visitors' sessions, alone. "+
 				"Change access_password_wo_version to send a new one. Taken out with its version, the password goes, and with no `access` in `settings` the environment is open again."),
 			"access_password_wo_version": schema.Int64Attribute{Optional: true, Description: "Bump it to send access_password_wo again (Terraform can't see a write-only value change)."},
 			"access_token_wo":            writeOnly("access_token_wo", "The token its visitors' links carry (20–200 of A-Z, a-z, 0-9, - and _; `access.token`). Write-only, as access_password_wo is; change access_token_wo_version to send a new one."),
@@ -217,10 +217,14 @@ func (r *appEnvironmentResource) put(ctx context.Context, m, cfg, prior *appEnvi
 	}
 	// `settings` as they are: its keys are the PUT's own.
 	patchJSON(body, m.Settings, types.StringNull())
-	// The API takes `access` whole (a password it isn't given again is gone), so the write-only
-	// ones go with every PUT. With neither left and no `access` in `settings`, the ones the
-	// state had go with `access: null`.
-	if given(cfg.AccessPasswordWO) || given(cfg.AccessTokenWO) {
+	// The API takes `access` whole when it's sent (a password not in it is gone) and leaves it
+	// alone when it isn't, so it goes only when it changed (`settings`' `access`, or a write-only
+	// one's version), the write-only ones in it. Sent with every PUT, an apply that changes a
+	// branch would set the password again. With neither left and no `access` in `settings`, the
+	// ones the state had go with `access: null`.
+	if prior != nil && sameAccess(m, prior) {
+		delete(body, "access")
+	} else if given(cfg.AccessPasswordWO) || given(cfg.AccessTokenWO) {
 		access, _ := body["access"].(map[string]any)
 		if access == nil {
 			access = map[string]any{}
@@ -240,6 +244,16 @@ func (r *appEnvironmentResource) put(ctx context.Context, m, cfg, prior *appEnvi
 	var e appEnvironmentAnswer
 	err := r.c.call(ctx, http.MethodPut, appEnv(m.Service.ValueString(), m.Name.ValueString()), body, &e)
 	return &e, err
+}
+
+// sameAccess: the plan's `access` is the state's, in `settings` and in what's write-only (their
+// versions: the values are in neither).
+func sameAccess(m, prior *appEnvironmentModel) bool {
+	now, _ := jsonObject(m.Settings)
+	before, _ := jsonObject(prior.Settings)
+	a, named := now["access"]
+	b, was := before["access"]
+	return named == was && sameJSON(a, b) && m.AccessPasswordWOVersion.Equal(prior.AccessPasswordWOVersion) && m.AccessTokenWOVersion.Equal(prior.AccessTokenWOVersion)
 }
 
 func (r *appEnvironmentResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {

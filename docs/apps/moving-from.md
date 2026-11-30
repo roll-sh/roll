@@ -543,9 +543,10 @@ The `roll` CLI calls Render's API from your machine. Your Render API key is sent
 | the instance type | `run.memory_mb` and `run.cpu`, from the table below |
 | the instance count | `run.min_instances`, and `run.max_instances` when it is over 3. A Free instance sleeps when idle, so its service keeps no instance |
 | autoscaling | `run.min_instances` and `run.max_instances`, and for a web service `run.cpu_target` and `run.memory_target` |
-| the disk | `run.volume`, with the same mount path and size |
+| the disk | `run.volume`, with the same mount path and size, and `run.min_instances = 1` |
 | the shutdown delay, when it is not 30 seconds | `run.drain_s` |
 | a Postgres or Key Value instance that a variable of the service connects to | a roll Postgres or Redis database with the instance's name, linked from that service |
+| a variable that holds a linked database's URL or host under a name of your own | a variable that refers to the link's: `${{ DATABASE_URL }}`, `${{ PGHOST }}` or `${{ REDIS_URL }}` |
 
 | Instance type | `run.memory_mb` | `run.cpu` |
 | --- | --- | --- |
@@ -565,8 +566,18 @@ note says so. A type that roll does not know, such as a custom one, gets a new s
 and a note names it.
 
 A volume is new and empty. The files on Render's disk do not move: copy them over before you
-change the DNS records. One instance writes a volume, so a service with a disk gets no instance
-count. A disk over 500 GB becomes a volume of 500 GB, and the note says so.
+change the DNS records. One instance writes a volume, and a service with a disk is always on
+Render, so it gets `run.min_instances = 1` (a Free one keeps no instance). A disk over 500 GB
+becomes a volume of 500 GB, and the note says so.
+
+A link in `roll.toml` sets `DATABASE_URL` (with `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and
+`PGDATABASE`) or `REDIS_URL`, so a service links one database of a kind: the one its own
+`DATABASE_URL` or `REDIS_URL` connects to, or else the first one its variables name. If a service
+uses two Postgres instances, the second is declared and not linked. A note has the command that
+links it with a prefix once `roll up` has made it, for example
+`roll apps link postgres <id> --prefix ANALYTICS -s api`, which sets `ANALYTICS_DATABASE_URL`.
+A Postgres link takes the database's id, which `roll db list` shows. A Redis link takes its name. The same happens when the service's `DATABASE_URL` is not a Render
+database: a link would not replace it.
 
 Not carried over, and said in a note:
 
@@ -581,6 +592,11 @@ Not carried over, and said in a note:
 - **A suspended service.** It is declared. Take it out of `roll.toml` to leave it stopped.
 - **Services from more than one repository.** `root` is a folder of this checkout. Run `roll up`
   for each service in its own repository's checkout.
+- **A list that may be cut off.** Render pages its lists with cursors. If it answers 100 items
+  with no cursor, the import cannot tell whether more follow, and a note names the list. Check it
+  against Render's dashboard.
+
+The import stops if Render fails to answer a list. It never reads a failed list as empty.
 
 The variables never go in `roll.toml` and are never printed. The import reads them to find the
 databases that each service uses. Only `--vars-out` writes them. A service's file has its own
@@ -593,10 +609,20 @@ See [Getting started with roll secrets](../secrets/getting-started.md).
 
 `--vars-out` leaves these out of the file, and a note names each one:
 
-- **A connection to a Render database.** A variable whose value names a Render Postgres or Key
-  Value instance of the workspace, as a connection string or as a host, is left out: the roll
-  database's link sets the URL. The password, user and database name are not recognised if they
-  are variables of their own. Take them out by hand.
+- **A variable that names a Render database.** A variable whose value names a Render Postgres or
+  Key Value instance of the workspace, as a connection string or as a host, is left out of the
+  file, because its value points at Render. What replaces it depends on its name:
+  - Under a name that the link sets (`DATABASE_URL`, `PGHOST`, `REDIS_URL`), the link sets it.
+  - Under another name, such as `CELERY_BROKER_URL` or `DB_HOST`, `roll.toml` gives the variable a
+    reference to the link's: `${{ REDIS_URL }}`, `${{ DATABASE_URL }}` or `${{ PGHOST }}`. A
+    reference is the whole URL or host. If your value had a path or options of its own, such as
+    a Redis database number, set the variable by hand.
+  - In any other form, such as a JDBC URL or a host with a port, nothing sets it. The note names
+    the variable. Set it with `roll apps vars`.
+
+  The password, user and database name are not recognised if they are variables of their own.
+  Take them out by hand. A note names the ones called `PGUSER`, `PGPASSWORD` and the like, which
+  would replace what the link sets.
 - **Render's own variables**: `PORT` and every `RENDER_*`. The note has the `ROLL_*` variable to
   read instead, from the table below.
 

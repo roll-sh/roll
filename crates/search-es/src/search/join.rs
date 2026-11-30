@@ -87,6 +87,17 @@ fn distinct(ctx: &QueryCtx, mut q: JoinQuery) -> JoinQuery {
     q
 }
 
+/// A join's inner query over the documents the reader sees ([`QueryCtx::visible`]): the other
+/// side of the relation, which the search's own document filter doesn't reach. A hidden child
+/// or parent neither makes a hit match nor comes back in its inner hits. Unchanged for a reader
+/// that sees every document.
+fn seen(ctx: &QueryCtx, inner: QueryRef) -> EsResult<QueryRef> {
+    Ok(match ctx.visible()? {
+        Some(v) => arc(BooleanQuery::new().add(Occur::Must, inner).add(Occur::Filter, v)),
+        None => inner,
+    })
+}
+
 /// `HasChildQueryBuilder.doToQuery`.
 pub fn has_child(ctx: &QueryCtx, q: &HasChild) -> EsResult<QueryRef> {
     expensive_check(ctx)?;
@@ -108,7 +119,7 @@ pub fn has_child(ctx: &QueryCtx, q: &HasChild) -> EsResult<QueryRef> {
         }
         return Err(qse(ctx, format!("[has_child] no parent join field [{}#{parent}] configured", joiner.field)));
     };
-    let inner = ctx.to_query(&q.query)?;
+    let inner = seen(ctx, ctx.to_query(&q.query)?)?;
     let from = arc(BooleanQuery::new().add(Occur::Must, inner.clone()).add(Occur::Filter, type_filter(join, &q.ty)));
     register_inner(ctx, q.inner_hits.as_ref(), &q.ty, inner, JoinInner { type_name: q.ty.clone(), children: true })?;
     let mut jq = JoinQuery::new(jf, from, type_filter(join, &parent), engine_mode(q.score_mode));
@@ -135,7 +146,7 @@ pub fn has_parent(ctx: &QueryCtx, q: &HasParent) -> EsResult<QueryRef> {
     let (Some(join), Some(jf)) = (field_number(ctx, &joiner, None), field_number(ctx, &joiner, Some(&q.parent_type))) else {
         return Ok(match_none("[has_parent] unmapped join field"));
     };
-    let inner = ctx.to_query(&q.query)?;
+    let inner = seen(ctx, ctx.to_query(&q.query)?)?;
     let from = arc(BooleanQuery::new().add(Occur::Must, inner.clone()).add(Occur::Filter, type_filter(join, &q.parent_type)));
     let mut children = BooleanQuery::new();
     for c in joiner.children(&q.parent_type) {

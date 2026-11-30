@@ -146,7 +146,7 @@ impl Secrets {
         if !is_person(user) || self.project(project).is_err() {
             return Ok(());
         }
-        let member = self.session_grants(user).sees(project);
+        let member = self.session_grants_now(user)?.sees(project);
         let manages = self.maker_reaches(user, &[(Action::Admin, Scope::whole(project))])?;
         if manages && member {
             return Ok(());

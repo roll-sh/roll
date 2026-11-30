@@ -1470,7 +1470,7 @@ static TOOLS: &[Tool] = &[
         breq("candidates", Ty::Arr, "Strings from the diff to check (at most 20,000)"),
     ]),
     // ── apps (roll apps) ──
-    t("apps_list_services", "List services", "App services, oldest first: all of them, or a page with limit and after. A page that has more after it says so (next_after): pass that as after, whether the page is full, short or empty (a token that reaches only some services gets the rest dropped from each page). With deleted, the ones deleted in the last 48 hours, which apps_restore_service brings back until purge_at.", "apps", "GET", "/v1/apps/services", &[
+    t("apps_list_services", "List services", "App services, oldest first: all of them, or a page with limit and after. A page that has more after it says so (next_after): pass that as after (a token that reaches only some services pages over those alone). With deleted, the ones deleted in the last 48 hours, which apps_restore_service brings back until purge_at.", "apps", "GET", "/v1/apps/services", &[
         q("project", Ty::Str, "Only this workspace project's"),
         q("deleted", Ty::Bool, "The deleted services kept for a restore"),
         q("limit", Ty::Int, "A page of at most this many (1-500); the last page has no next_after"),
