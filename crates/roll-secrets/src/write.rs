@@ -785,7 +785,7 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                     public,
                 });
                 let open = !names::sensitive(&tags_now) && !cur.as_ref().is_some_and(|c| names::sensitive(&c.tags));
-                diffs.push(ItemDiff { key: item.key.clone(), path: item.path.clone(), kind: kind_of, what, from_fp: cur.map(|c| c.fp).filter(|_| open), to_fp: Some(fp).filter(|_| open), owner: item.owner.clone() });
+                diffs.push(ItemDiff { key: item.key.clone(), path: item.path.clone(), kind: kind_of, what, from_fp: cur.map(|c| c.fp).filter(|_| open), to_fp: open.then_some(fp), owner: item.owner.clone() });
             }
         }
     }
