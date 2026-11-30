@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -226,7 +227,7 @@ func TestAMountGetsTheEnvironmentAsFiles(t *testing.T) {
 		t.Errorf("object versions: %+v", r.ObjectVersion)
 	}
 
-	// One dotenv file, quoted as roll's own export quotes it.
+	// One dotenv file, quoted as every `.env` roll writes is.
 	r, err = mount(ctx, &mountRequest{Attributes: attributes(roll.URL, map[string]string{"format": "dotenv"})})
 	if err != nil {
 		t.Fatal(err)
@@ -259,6 +260,25 @@ func TestAMountGetsTheEnvironmentAsFiles(t *testing.T) {
 	}
 	if r, err = mount(ctx, &mountRequest{Attributes: attributes(roll.URL, nil)}); err != nil || len(r.Files) != 2 || st.logins != 2 {
 		t.Fatalf("after the token was refused: %+v %v (%d logins)", r, err, st.logins)
+	}
+}
+
+// A dotenv file's values are quoted as every `.env` roll writes is: the writers' table of cases
+// (roll_secrets_ref::dotenv_value's, which the readers check too), so a pod sourcing the file gets
+// each value back and runs nothing in it.
+func TestDotenvValuesAreQuotedAsRollsOwnWritersQuoteThem(t *testing.T) {
+	b, err := os.ReadFile("../../crates/roll-secrets/src/dotenv-cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct{ Case, Value, Quoted string }
+	if err := json.Unmarshal(b, &cases); err != nil || len(cases) < 18 {
+		t.Fatalf("dotenv-cases.json: %d cases, %v", len(cases), err)
+	}
+	for _, c := range cases {
+		if got := dotenvValue(c.Value); got != c.Quoted {
+			t.Errorf("%s: %s, want %s", c.Case, got, c.Quoted)
+		}
 	}
 }
 

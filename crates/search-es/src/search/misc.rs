@@ -51,6 +51,20 @@ pub fn validate_query(ctx: &Ctx) -> EsResult<Reply> {
     }
     let st = ctx.state();
     let targets = super::shard_targets(ctx.cluster, &st, &req)?;
+    // With `rewrite` an explanation prints the terms a multi-term query (a `prefix`, a `fuzzy`)
+    // rewrote into, whoever's documents hold them: not for a reader some documents are hidden
+    // from. Under a role query as Elasticsearch 9.5.5 answers: `rewrite` is refused, `explain`
+    // alone prints the query without the restriction (below). Under an alias bound, roll's own
+    // rule, neither runs.
+    if (explain || rewrite) && targets.iter().any(|t| t.filter.security.is_some()) {
+        let by_role = req.security.as_ref().is_some_and(|s| targets.iter().any(|t| s.role_queries(crate::xpack::security::dls::READ, &t.idx.name)));
+        if !by_role {
+            return Err(EsError::security(400, format!("Validate with explain or rewrite isn't supported {}", super::THROUGH_ALIAS)));
+        }
+        if rewrite {
+            return Err(EsError::security(400, "Validate with rewrite isn't supported if document level security is enabled"));
+        }
+    }
     let mut valid = true;
     let mut explanations = Vec::new();
     let mut seen: Vec<String> = Vec::new();
@@ -78,6 +92,10 @@ pub fn validate_query(ctx: &Ctx) -> EsResult<Reply> {
                 let q = if rewrite {
                     let r = searcher.rewrite(&q).map_err(crate::engine::convert::index_error)?;
                     if r.as_any().is::<search_index::query::MatchNoneQuery>() { parsed } else { r }
+                } else if t.filter.security.is_some() {
+                    // The reader's query, never its restriction's (a role's query isn't the
+                    // reader's to read): Elasticsearch applies that below the query.
+                    parsed
                 } else {
                     q
                 };
@@ -534,12 +552,29 @@ fn termvectors_one(ctx: &Ctx, index: &str, id: Option<&str>, doc: Option<&Value>
     let offsets = flag("offsets", true);
     let payloads = flag("payloads", true);
     let term_stats = flag("term_statistics", false);
-    let field_stats = flag("field_statistics", true);
     let idx = crate::api::document::single_index(ctx, index)?;
     let st = ctx.state();
     let engine = ctx.cluster.engine.index(ctx.cluster, &st, &idx)?;
+    let security = crate::xpack::security::dls::ReadSecurity::of(ctx);
+    let restricted_as = crate::xpack::security::read_restricted_as(ctx);
+    // The documents the reader may not see (`None`: it sees them all).
+    let hidden = match &security {
+        Some(sec) => sec.documents(ctx.cluster, restricted_as, &idx.name)?,
+        None => None,
+    };
+    // Statistics are the shard's, over every document: how many hold a term the caller types
+    // (an artificial document's too), and `filter` keeps and scores terms by them. A reader
+    // some documents are hidden from gets none (Elasticsearch answers the shard's under
+    // document level security); `field_statistics` is off by default for it.
+    if hidden.is_some() {
+        let asked = [("term_statistics", term_stats), ("field_statistics", flag("field_statistics", false)), ("filter", opts.contains_key("filter"))];
+        if let Some((name, _)) = asked.iter().find(|(_, on)| *on) {
+            return Err(EsError::security(400, format!("[{name}] isn't supported if some of the index's documents are hidden from the caller (document level security, or a filtered alias it reads the index through): its numbers count every document")));
+        }
+    }
+    let field_stats = hidden.is_none() && flag("field_statistics", true);
     // Under field level security the fields the reader may not see have no vectors.
-    let table = match crate::xpack::security::dls::ReadSecurity::of(ctx).and_then(|s| s.fields(crate::xpack::security::dls::READ, &idx.name)) {
+    let table = match security.as_ref().and_then(|s| s.fields(restricted_as, &idx.name)) {
         Some(f) => std::sync::Arc::new(engine.table().restricted(&f)),
         None => engine.table(),
     };
@@ -561,9 +596,8 @@ fn termvectors_one(ctx: &Ctx, index: &str, id: Option<&str>, doc: Option<&Value>
             let mut got = shard.shard.get(id.as_bytes(), realtime).map_err(crate::engine::convert::index_error)?;
             // Document level security: a document the reader may not see is not found, as a get.
             if got.is_some()
-                && let Some(sec) = crate::xpack::security::dls::ReadSecurity::of(ctx)
-                && let Some(q) = sec.documents(ctx.cluster, crate::xpack::security::dls::READ, &idx.name)?
-                && !crate::search::matches_doc(ctx.cluster, &st, &idx, &engine, &shard, id, &q, realtime)?
+                && let Some(q) = &hidden
+                && !crate::search::matches_doc(ctx.cluster, &st, &idx, &engine, &shard, id, q, realtime)?
             {
                 got = None;
             }

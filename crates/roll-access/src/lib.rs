@@ -2017,17 +2017,29 @@ impl roll_auth::Grants for Access {
     /// it's revoked or expired, or (a person's own) once its person can't sign in, as the
     /// evaluator answers their requests. Blocking; looked up on every call.
     fn grant(&self, id: &str) -> Option<roll_auth::Grant> {
-        let g = self.store.get(id).ok()?;
+        self.try_grant(id).ok().flatten()
+    }
+
+    /// [`roll_auth::Grants::grant`], with a read that failed (the store's, or the accounts') as an
+    /// error: only a grant that's really gone is `Ok(None)`.
+    fn try_grant(&self, id: &str) -> std::result::Result<Option<roll_auth::Grant>, String> {
+        let g = match self.store.get(id) {
+            Ok(g) => g,
+            Err(Error::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
         // Honoured as the evaluator answers its requests ([`Access::standing`]): a decoy reaches
         // nothing, and an idle token or an OAuth client the policy no longer lists stops.
         if self.standing(&g, code_sql::now_ms()) != Standing::Honoured {
-            return None;
+            return Ok(None);
         }
         if let Some(user) = g.user.as_deref() {
-            let people = self.people.get()?;
-            people.person_now(user).ok()??;
+            let Some(people) = self.people.get() else { return Ok(None) };
+            if people.person_now(user)?.is_none() {
+                return Ok(None);
+            }
         }
-        Some(roll_auth::Grant { id: g.id.as_str().into(), name: g.name.as_str().into(), kind: g.kind(), scope: Arc::new(g.effective_rules(code_sql::now_ms(), |r| self.policy_now().asks_again(r))), user: g.user.as_deref().map(Into::into), ask_otherwise: g.ask_otherwise })
+        Ok(Some(roll_auth::Grant { id: g.id.as_str().into(), name: g.name.as_str().into(), kind: g.kind(), scope: Arc::new(g.effective_rules(code_sql::now_ms(), |r| self.policy_now().asks_again(r))), user: g.user.as_deref().map(Into::into), ask_otherwise: g.ask_otherwise }))
     }
 
     /// A person's session grant now (their memberships), for what they made that acts later:
@@ -2037,8 +2049,17 @@ impl roll_auth::Grants for Access {
     }
 
     fn session(&self, user: &str) -> Option<roll_auth::Grant> {
-        self.people.get()?.person_now(user).ok()??;
-        self.session_grant(user, None).ok()
+        self.try_session(user).ok().flatten()
+    }
+
+    /// [`roll_auth::Grants::session`], with a read that failed (the accounts', or the
+    /// memberships') as an error: only someone who can't sign in is `Ok(None)`.
+    fn try_session(&self, user: &str) -> std::result::Result<Option<roll_auth::Grant>, String> {
+        let Some(people) = self.people.get() else { return Ok(None) };
+        if people.person_now(user)?.is_none() {
+            return Ok(None);
+        }
+        self.session_grant(user, None).map(Some).map_err(|e| e.to_string())
     }
 }
 
