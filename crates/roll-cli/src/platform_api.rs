@@ -1,10 +1,12 @@
 //! Another platform's API read from this machine with the user's own token for it, for
-//! `roll apps import --from heroku` ([`crate::heroku`]) and `--from render` ([`crate::render`]):
-//! the token goes to the platform's host only and never reaches rolld.
+//! `roll apps import --from heroku` ([`crate::heroku`]), `--from render` ([`crate::render`]) and
+//! `--from railway` ([`crate::railway`]): the token goes to the platform's host only and never
+//! reaches rolld.
 //!
-//! One client for both: a fixed host (or the tests' fake on a loopback address), no redirects, a
-//! timeout on everything, and each answer read up to [`ANSWER_MAX`]. Neither the token nor an
-//! answer's body goes in an error, a note or a log: a refusal says what to check instead.
+//! One client for all of them: a fixed host (or the tests' fake on a loopback address), no
+//! redirects, a timeout on everything, and each answer read up to [`ANSWER_MAX`], whether it was
+//! asked for with a GET or with a POST (Railway's GraphQL). Neither the token nor an answer's body
+//! goes in an error, a note or a log: a refusal says what to check instead.
 
 use anyhow::{Context, bail, ensure};
 use reqwest::StatusCode;
@@ -13,7 +15,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 /// The most of one answer that's read. Nothing these imports read comes near it (Heroku caps an
-/// app's config vars at 64 KiB; Render answers 100 items a page).
+/// app's config vars at 64 KiB; Render and Railway are asked for 100 items a page).
 pub const ANSWER_MAX: usize = 4 << 20;
 
 /// A token from the environment variable `var`, if it holds one.
@@ -63,16 +65,24 @@ fn refused(platform: &str, status: StatusCode) -> String {
 pub struct Client {
     http: reqwest::Client,
     base: String,
-    /// `Bearer <token>`, marked sensitive.
-    auth: HeaderValue,
+    /// The header the token goes in and its value there (`Bearer <token>`, or the token alone),
+    /// marked sensitive.
+    auth: (HeaderName, HeaderValue),
     platform: &'static str,
 }
 
 impl Client {
-    /// `platform`'s API at `default` (an https URL), or at what the tests' `base_env` names.
+    /// `platform`'s API at `default` (an https URL), or at what the tests' `base_env` names,
+    /// with `token` as a bearer token.
     pub fn new(platform: &'static str, default: &str, base_env: &str, token: &Zeroizing<String>) -> anyhow::Result<Client> {
+        Client::with_auth(platform, default, base_env, AUTHORIZATION, &Zeroizing::new(format!("Bearer {}", token.as_str())))
+    }
+
+    /// As [`Client::new`], with the token sent as `value` in the header `header` instead: a
+    /// platform's own header for a kind of token (Railway's `Project-Access-Token`).
+    pub fn with_auth(platform: &'static str, default: &str, base_env: &str, header: HeaderName, value: &Zeroizing<String>) -> anyhow::Result<Client> {
         let (base, tests) = base(platform, default, base_env)?;
-        let mut auth = HeaderValue::from_str(&format!("Bearer {}", token.as_str())).map_err(|_| anyhow::anyhow!("the {platform} token has characters a header can't hold"))?;
+        let mut auth = HeaderValue::from_str(value.as_str()).map_err(|_| anyhow::anyhow!("the {platform} token has characters a header can't hold"))?;
         auth.set_sensitive(true);
         // No redirects (the token is for this host), a timeout on everything, and https only
         // unless it's the tests' fake, which is reached directly: a proxy from the environment
@@ -86,7 +96,7 @@ impl Client {
         if tests {
             http = http.no_proxy();
         }
-        Ok(Client { http: http.build()?, base, auth, platform })
+        Ok(Client { http: http.build()?, base, auth: (header, auth), platform })
     }
 
     /// `GET <base><path>?<query>`: its JSON, read up to [`ANSWER_MAX`], and the status (a 206
@@ -98,12 +108,25 @@ impl Client {
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
-        let mut req = self.http.get(url).header(AUTHORIZATION, self.auth.clone());
+        let mut req = self.http.get(url);
         for (name, value) in headers {
             req = req.header(name, *value);
         }
-        // reqwest's error names the URL (no token is in it) and why; never a header.
-        let mut res = req.send().await.with_context(|| what.to_string())?;
+        self.answer(req, what, refusal).await
+    }
+
+    /// `POST <base><path>` with `body` as JSON (a GraphQL query and its variables): the answer's
+    /// JSON and its status, bounded and refused as [`Client::get`]'s. Neither `body` nor the
+    /// answer's is ever in an error.
+    pub async fn post(&self, path: &str, body: &Value, what: &str, refusal: impl FnOnce(StatusCode) -> Option<String>) -> anyhow::Result<(Value, StatusCode)> {
+        let url = url::Url::parse(&format!("{}{path}", self.base)).map_err(|_| anyhow::anyhow!("{what}: its address isn't a URL"))?;
+        self.answer(self.http.post(url).json(body), what, refusal).await
+    }
+
+    /// `req` sent with the token: its JSON, read up to [`ANSWER_MAX`], and the status.
+    async fn answer(&self, req: reqwest::RequestBuilder, what: &str, refusal: impl FnOnce(StatusCode) -> Option<String>) -> anyhow::Result<(Value, StatusCode)> {
+        // reqwest's error names the URL (no token is in it) and why; never a header or a body.
+        let mut res = req.header(&self.auth.0, self.auth.1.clone()).send().await.with_context(|| what.to_string())?;
         let status = res.status();
         if !status.is_success() {
             bail!("{what}: {}", refusal(status).unwrap_or_else(|| refused(self.platform, status)));
