@@ -1,12 +1,15 @@
 //! roll apps builds: read a source tree and decide how to build and run it.
 //!
 //! [`plan`] tries the providers in order: a Dockerfile, then Node, Python, Go, Rust, Ruby, PHP,
-//! Java and static sites. The first one that matches wins. The [`Plan`] it returns holds the
+//! Java and static sites. The first one that matches wins. Other builders' files in the tree
+//! (an Aptfile, nixpacks.toml, railpack.json: [`builders`]) say what the service leaves unset,
+//! before roll's own guesses. The [`Plan`] it returns holds the
 //! commands it detected, the port, notes that explain each decision, and a Dockerfile that builds
 //! a slim runtime image with BuildKit. It only reads files: no network, no processes. The design
 //! is "Builds" in docs/apps/README.md.
 
 pub mod app;
+mod builders;
 mod caches;
 mod cargo;
 mod clojure;
@@ -295,7 +298,7 @@ pub fn candidates(tree: &dyn Tree) -> Vec<Candidate> {
                 }
                 let path = if dir.is_empty() { name } else { format!("{dir}/{name}") };
                 let sub = SubTree { inner: tree, prefix: path.clone() };
-                if let Ok(p) = detect(&sub, &Overrides::default())
+                if let Ok(p) = detect(&sub, &Overrides::default(), None)
                     && (p.provider == Provider::Dockerfile || p.framework.is_some() || (p.provider != Provider::Static && p.start.is_some()))
                 {
                     out.push(Candidate { root: path.clone(), provider: p.provider, framework: p.framework });
@@ -324,17 +327,48 @@ pub fn plan(tree: &dyn Tree, overrides: &Overrides) -> Result<Plan, Error> {
     // A static site stays one (its files served, nothing running) whatever a Procfile says.
     let procfile = procfile(tree);
     let own_dockerfile = overrides.builder == Builder::Dockerfile || tree.read("Dockerfile").is_some();
-    let mut p = detect(tree, overrides)?;
-    let from_procfile = match (&overrides.process, overrides.start.as_deref().map(str::trim).filter(|s| !s.is_empty())) {
-        (Some(process), None) if !own_dockerfile && p.provider != Provider::Static => procfile.get(process.as_str()).map(|cmd| (process.clone(), cmd.clone())),
+    // Other builders' files: what they say where the service says nothing, over roll's guesses.
+    let mut files = match (own_dockerfile, overrides.builder) {
+        (true, _) => builders::unread(tree, "the tree's own Dockerfile"),
+        (_, Builder::Functions) => builders::unread(tree, "the functions builder"),
+        _ => builders::read(tree),
+    };
+    let set = overrides.trimmed();
+    // Without them first: their `"..."` is what roll detects, and a static site stays one.
+    let detected = detect(tree, &set, files.provider);
+    let from_procfile = match (&overrides.process, &set.start, &detected) {
+        (Some(process), None, Ok(p)) if !own_dockerfile && p.provider != Provider::Static => procfile.get(process.as_str()).map(|cmd| (process.clone(), cmd.clone())),
         _ => None,
     };
-    if let Some((process, cmd)) = &from_procfile {
-        p = detect(tree, &Overrides { start: Some(cmd.clone()), ..overrides.clone() })?;
-        let said = format!("start is set in the service: {cmd}");
-        p.notes.retain(|n| *n != said);
-        p.notes.push(format!("start: the Procfile's {process}: {cmd}"));
+    let taken = files.fill(&set, detected.as_ref().ok(), from_procfile.as_ref().map(|(process, _)| process.as_str()));
+    let file_packages = set.packages.is_empty() && !taken.packages.is_empty();
+    let mut o = taken.overrides;
+    if let Some((_, cmd)) = &from_procfile {
+        o.start = Some(cmd.clone());
     }
+    let mut p = if taken.commands.is_empty() && from_procfile.is_none() { detected? } else { detect(tree, &o, files.provider)? };
+    // Each says where it came from: a file's command isn't one the service set.
+    let named = |notes: &mut Vec<String>, what: &str, cmd: &str, said: String| {
+        let set = format!("{what} is set in the service: {cmd}");
+        match notes.iter_mut().find(|n| **n == set) {
+            Some(n) => *n = said,
+            None => notes.push(said),
+        }
+    };
+    for (slot, file) in &taken.commands {
+        let cmd = match slot {
+            builders::Slot::Install => &p.install,
+            builders::Slot::Build => &p.build,
+            builders::Slot::Start => &p.start,
+        }
+        .clone()
+        .unwrap_or_default();
+        named(&mut p.notes, slot.name(), &cmd, format!("{} from {file}: {cmd}", slot.name()));
+    }
+    if let Some((process, cmd)) = &from_procfile {
+        named(&mut p.notes, "start", cmd, format!("start: the Procfile's {process}: {cmd}"));
+    }
+    p.notes.append(&mut files.notes);
     // Heroku's release phase runs once per app: for its web service, not its workers or crons.
     if !own_dockerfile
         && p.provider != Provider::Static
@@ -482,20 +516,49 @@ pub fn plan(tree: &dyn Tree, overrides: &Overrides) -> Result<Plan, Error> {
             Err(why) => p.notes.push(why),
         }
     }
-    if !overrides.packages.is_empty() {
-        if own_dockerfile {
+    if !o.packages.is_empty() {
+        let from: Vec<&str> = taken.packages.iter().map(|(file, _)| *file).collect();
+        // Set in the service, packages nothing can install are an error; a file's are said.
+        let installed = if own_dockerfile {
             p.notes.push("packages: not added to the tree's own Dockerfile (it installs what it needs)".into());
+            false
         } else if p.provider == Provider::Static {
-            return Err(Error::Packages("packages: a static site runs no container to install them in".into()));
+            if !file_packages {
+                return Err(Error::Packages("packages: a static site runs no container to install them in".into()));
+            }
+            p.notes.push(format!("packages from {} aren't installed: a static site runs no container to install them in", from.join(", ")));
+            false
         } else {
-            p.dockerfile = packages::add(&p.dockerfile, &overrides.packages).map_err(Error::Packages)?;
-            p.notes.push(format!("packages: {}", overrides.packages.join(", ")));
+            match packages::add(&p.dockerfile, &o.packages) {
+                Ok(df) => {
+                    p.dockerfile = df;
+                    p.notes.push(format!("packages: {}", o.packages.join(", ")));
+                    true
+                }
+                Err(why) if file_packages => {
+                    p.notes.push(format!("packages from {} aren't installed: {why}", from.join(", ")));
+                    false
+                }
+                Err(why) => return Err(Error::Packages(why)),
+            }
+        };
+        if installed {
+            for (file, names) in &taken.packages {
+                p.notes.push(format!("packages from {file}: {}", names.join(", ")));
+            }
         }
     }
     Ok(p)
 }
 
-fn detect(tree: &dyn Tree, overrides: &Overrides) -> Result<Plan, Error> {
+/// The provider's own name (`node`, `python`), as the plan's JSON has it.
+fn provider_name(p: Provider) -> String {
+    serde_json::to_value(p).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
+}
+
+/// `prefer` is the provider another builder's file names ([`builders`]) and the file: it builds
+/// the tree when it can, whichever provider comes first in the order.
+fn detect(tree: &dyn Tree, overrides: &Overrides, prefer: Option<(&'static str, Provider)>) -> Result<Plan, Error> {
     let o = overrides.trimmed();
     if o.builder == Builder::Functions {
         return functions::plan(tree, &o);
@@ -504,49 +567,74 @@ fn detect(tree: &dyn Tree, overrides: &Overrides) -> Result<Plan, Error> {
         return docker::plan(tree, &o);
     }
     type Detect = fn(&dyn Tree, &Overrides) -> Result<Option<Draft>, Error>;
-    const PROVIDERS: [Detect; 18] = [
+    // Each with the provider a file can name it by.
+    const PROVIDERS: [(Option<Provider>, Detect); 18] = [
         // Before Node: a Deno project's deno.json decides, a package.json beside it notwithstanding.
-        deno::detect,
+        (Some(Provider::Deno), deno::detect),
         // A Hugo or Zola site's config decides too (a theme's package.json is its CSS tooling).
-        generators::detect,
-        node::detect,
-        python::detect,
-        golang::detect,
-        cargo::detect,
-        ruby::detect,
-        php::detect,
-        java::detect,
-        dotnet::detect,
-        elixir::detect,
-        scala::detect,
-        clojure::detect,
-        gleam::detect,
-        swift::detect,
-        dart::detect,
+        (None, generators::detect),
+        (Some(Provider::Node), node::detect),
+        (Some(Provider::Python), python::detect),
+        (Some(Provider::Go), golang::detect),
+        (Some(Provider::Rust), cargo::detect),
+        (Some(Provider::Ruby), ruby::detect),
+        (Some(Provider::Php), php::detect),
+        (Some(Provider::Java), java::detect),
+        (Some(Provider::Dotnet), dotnet::detect),
+        (Some(Provider::Elixir), elixir::detect),
+        (Some(Provider::Scala), scala::detect),
+        (Some(Provider::Clojure), clojure::detect),
+        (Some(Provider::Gleam), gleam::detect),
+        (Some(Provider::Swift), swift::detect),
+        (Some(Provider::Dart), dart::detect),
         // A static site first: one with a dev-only start.sh beside its index.html stays served
         // as files (no instance), as it was before start.sh was built.
-        static_site::detect,
+        (Some(Provider::Static), static_site::detect),
         // Last: a start.sh runs when nothing else says how to build the tree.
-        shell::detect,
+        (Some(Provider::Shell), shell::detect),
     ];
-    for detect in PROVIDERS {
-        if let Some(draft) = detect(tree, &o)? {
-            let mut p = draft.finish(&o);
-            // Served as files (busybox httpd) and routed in the browser: a single-page app.
-            match o.spa {
-                Some(v) => {
-                    p.spa = v;
-                    p.notes.push(format!("spa is set in the service: {}", if v { "a page path with no file answers index.html" } else { "unknown paths are 404s" }));
-                }
-                None => {
-                    if p.start.as_deref() == Some(static_site::START)
-                        && let Some(router) = node::client_router(tree)
-                    {
-                        p.spa = true;
-                        p.notes.push(format!("{router} in dependencies: a single-page app, so a page path with no file answers index.html"));
-                    }
+    let finish = |draft: Draft| {
+        let mut p = draft.finish(&o);
+        // Served as files (busybox httpd) and routed in the browser: a single-page app.
+        match o.spa {
+            Some(v) => {
+                p.spa = v;
+                p.notes.push(format!("spa is set in the service: {}", if v { "a page path with no file answers index.html" } else { "unknown paths are 404s" }));
+            }
+            None => {
+                if p.start.as_deref() == Some(static_site::START)
+                    && let Some(router) = node::client_router(tree)
+                {
+                    p.spa = true;
+                    p.notes.push(format!("{router} in dependencies: a single-page app, so a page path with no file answers index.html"));
                 }
             }
+        }
+        p
+    };
+    // The provider a file names, when it can build the tree. It's only said when it decided:
+    // when a provider before it would have built the tree instead.
+    let mut unmet = None;
+    if let Some((file, want)) = prefer
+        && let Some(at) = PROVIDERS.iter().position(|(p, _)| *p == Some(want))
+    {
+        match (PROVIDERS[at].1)(tree, &o) {
+            Ok(Some(draft)) => {
+                let before = PROVIDERS[..at].iter().find_map(|(_, detect)| detect(tree, &o).ok().flatten().map(|d| d.provider));
+                let mut p = finish(draft);
+                if let Some(other) = before.filter(|other| *other != p.provider) {
+                    p.notes.push(format!("provider from {file}: {} (roll's own detection says {})", provider_name(want), provider_name(other)));
+                }
+                return Ok(p);
+            }
+            // Its own detection decides, and says what's wrong with the tree if anything is.
+            _ => unmet = Some(format!("{file} names the provider {}, but nothing at the root builds as it: roll's own detection decides", provider_name(want))),
+        }
+    }
+    for (_, detect) in PROVIDERS {
+        if let Some(draft) = detect(tree, &o)? {
+            let mut p = finish(draft);
+            p.notes.extend(unmet);
             return Ok(p);
         }
     }

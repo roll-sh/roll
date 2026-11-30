@@ -222,7 +222,8 @@ resource "roll_app_log_drain" "datadog" {
   headers_wo_version = 1          # bump it to send them again
   sources            = ["runtime", "http"]   # also build, audit, traces, metrics
   # A URL that carries a token: url_wo = var.drain_url, url_wo_version = 1, instead of url.
-  # Or bucket = "logs" (roll storage), or search = "sc_…" (roll search).
+  # Or bucket = "logs" (roll storage), or search = "sc_…" (roll search: logs, and each minute's
+  # metrics unless metrics = false).
 }
 
 resource "roll_app_link" "orders" {
@@ -419,8 +420,10 @@ provider "elasticstack" {
   go in `access_password_wo` and `access_token_wo` (write-only, Terraform 1.11+; bump
   `access_password_wo_version` or `access_token_wo_version` to send a new one). roll takes an
   environment's `access` whole, so with either set the environment's access is this resource's:
-  write the rest of it (`signed_in`, `sso`, `callers`…) in `settings`' `access`, and every apply
-  that changes the environment sends them together. Taken out with its version, the password
+  write the rest of it (`signed_in`, `sso`, `callers`…) in `settings`' `access`, and an apply
+  that changes any of it (or bumps a version) sends them together. An apply that changes
+  something else (its branch, a rate limit) sends no `access`: roll leaves it as it is, and its
+  visitors stay signed in. Taken out with its version, the password
   goes; with no `access` left in `settings` either, the environment is open again. A state made
   before this (a password inside `settings`) loses it at the next apply, once the file has moved
   it.
@@ -442,7 +445,9 @@ provider "elasticstack" {
   (write-only, with `url_wo_version`). A new `url`, a bumped `url_wo_version`, a new `format`,
   `bucket` or `search` is a new drain, with a new id and signing secret. `bucket`, `prefix`,
   `search`, `namespace` and `retention_days` aren't read back either. A change made to any of
-  these outside Terraform isn't detected.
+  these outside Terraform isn't detected. A search drain's `metrics` (each minute's requests,
+  latency, CPU, memory and instances into the cluster's metrics data stream; on when left out)
+  is read back and changes in place.
   - Its signing secret (`.secret`, sensitive) is kept in the state: roll gives it once, when the
     drain is made, and whoever receives an `ndjson` or `otlp` drain's batches needs it to check
     `X-Roll-Signature-256`. The token needs reveal on the project's apps: the answer carries it.
@@ -450,8 +455,12 @@ provider "elasticstack" {
     after it takes the file's URL as it is without sending it (roll changes none in place),
     unless its host isn't the one roll answers, which plans a new drain. It sends the file's
     `headers_wo`, if there are any, replacing the headers the drain came with; leave
-    `headers_wo` out to keep them. A `url_wo_version` set for the first time on a drain that's
-    there (after an import, or moving from `url`) makes nothing again either.
+    `headers_wo` out to keep them. A `url_wo_version` set for the first time after an import
+    makes nothing again either.
+  - Moving a drain from `url` to `url_wo` keeps the drain when `url_wo` is the URL `url` had, and
+    makes it again when it's another one (a token added to it, say): the old URL would stay
+    otherwise. Moving from `url_wo` to `url` can't be compared (the state never had `url_wo`), so
+    the drain keeps its URL and the plan warns; replace it if the URL changed.
   - `services` (here and on `roll_app_notification`) takes ids (`svc_…`): a name is refused,
     since roll answers its id and Terraform would call that an inconsistent result.
   - A state made before `headers_wo` (`headers` in the state) is upgraded: the headers leave it,

@@ -23,6 +23,7 @@ const API_ENV: &str = "ROLL_RENDER_API";
 
 /// A page of a list: the most Render answers at once.
 const PAGE: &str = "100";
+const PAGE_ITEMS: usize = 100;
 
 /// The most of one list that's read, in items and in pages. A workspace with more services than
 /// this isn't imported whole.
@@ -77,6 +78,22 @@ fn mentions(value: &str, id: &str) -> bool {
     id.len() >= 8 && value.match_indices(id).any(|(at, _)| !word(value[..at].chars().next_back()) && !word(value[at + id.len()..].chars().next()))
 }
 
+/// What of a Render instance of `kind` (`postgres`, `redis`) a value that names it is, by its
+/// shape: its connection URL, its host alone, or something else. Only this leaves here with the
+/// variable's name, never the value.
+fn part_of(value: &str, kind: &str) -> apps_build::imports::RenderPart {
+    use apps_build::imports::RenderPart;
+    let v = value.trim();
+    let schemes: &[&str] = if kind == "postgres" { &["postgres://", "postgresql://"] } else { &["redis://", "rediss://"] };
+    if schemes.iter().any(|s| v.starts_with(s)) && !v.contains(|c: char| c.is_whitespace() || c == ',') {
+        RenderPart::Url
+    } else if !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') {
+        RenderPart::Host
+    } else {
+        RenderPart::Other
+    }
+}
+
 /// A service's type as a person says it.
 fn kind_of(service: &Value) -> &'static str {
     match service["type"].as_str().unwrap_or("") {
@@ -91,6 +108,8 @@ fn kind_of(service: &Value) -> &'static str {
 
 struct Render {
     api: Client,
+    /// The lists that may have more than was read: a note each.
+    cut: std::sync::Mutex<Vec<String>>,
 }
 
 impl Render {
@@ -98,12 +117,23 @@ impl Render {
         let Some(key) = env_token("RENDER_API_KEY") else {
             bail!("no Render API key: set RENDER_API_KEY to one (Render's dashboard makes it: Account Settings → API Keys)");
         };
-        Ok(Render { api: Client::new("Render", API, API_ENV, &checked_token("Render", "RENDER_API_KEY", key)?)? })
+        Ok(Render { api: Client::new("Render", API, API_ENV, &checked_token("Render", "RENDER_API_KEY", key)?)?, cut: Default::default() })
     }
 
     /// `GET <path>`: its JSON. `what` is what's read (`api's variables`), for the error.
     async fn get(&self, path: &str, query: &[(&str, &str)], what: &str) -> anyhow::Result<Value> {
+        match self.get_if_there(path, query, what).await {
+            Ok(v) => Ok(v),
+            Err((e, _)) => Err(e),
+        }
+    }
+
+    /// [`Render::get`], its error with whether Render said there's none (a 404): the one refusal
+    /// a caller may take for "nothing there".
+    async fn get_if_there(&self, path: &str, query: &[(&str, &str)], what: &str) -> Result<Value, (anyhow::Error, bool)> {
+        let missing = std::sync::atomic::AtomicBool::new(false);
         let refusal = |status: StatusCode| {
+            missing.store(status == StatusCode::NOT_FOUND, std::sync::atomic::Ordering::Relaxed);
             Some(match status.as_u16() {
                 401 => "Render didn't take the API key (401). Check RENDER_API_KEY: Account Settings → API Keys in Render's dashboard lists the keys and makes a new one".into(),
                 403 => "the API key may not read it (403). Check that the key's account is a member of the workspace that owns it, with a role that reads it".into(),
@@ -111,14 +141,27 @@ impl Render {
                 _ => return None,
             })
         };
-        let (v, _) = self.api.get(path, query, &[], &format!("Render: {what}"), refusal).await?;
-        Ok(v)
+        match self.api.get(path, query, &[], &format!("Render: {what}"), refusal).await {
+            Ok((v, _)) => Ok(v),
+            Err(e) => Err((e, missing.load(std::sync::atomic::Ordering::Relaxed))),
+        }
     }
 
     /// Every item of the list at `path`, following Render's cursors: a page is a list of
     /// `{<key>: item, cursor}`, and the next one starts after its last cursor. An empty page, or
-    /// one without a cursor to go on from, ends it.
+    /// one without a cursor to go on from, ends it; a full page without one may not be the last,
+    /// which a note says.
     async fn list(&self, path: &str, query: &[(&str, &str)], key: &str, what: &str) -> anyhow::Result<Vec<Value>> {
+        self.pages(path, query, key, what, false).await
+    }
+
+    /// [`Render::list`] of a list Render may not have at all (one it has retired): none when it
+    /// answers 404. Any other refusal is an error, as ever: "couldn't read" is never "there are none".
+    async fn list_if_there(&self, path: &str, query: &[(&str, &str)], key: &str, what: &str) -> anyhow::Result<Vec<Value>> {
+        self.pages(path, query, key, what, true).await
+    }
+
+    async fn pages(&self, path: &str, query: &[(&str, &str)], key: &str, what: &str, missing_is_none: bool) -> anyhow::Result<Vec<Value>> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..PAGES_MAX {
@@ -127,10 +170,20 @@ impl Render {
             if let Some(c) = &cursor {
                 q.push(("cursor", c));
             }
-            let Value::Array(page) = self.get(path, &q, what).await? else {
-                bail!("Render: {what}: the answer isn't a list");
+            let page = match self.get_if_there(path, &q, what).await {
+                Ok(Value::Array(page)) => page,
+                Ok(_) => bail!("Render: {what}: the answer isn't a list"),
+                // Only the list itself can be missing: a later page that is, is a failure.
+                Err((_, true)) if missing_is_none && cursor.is_none() => return Ok(out),
+                Err((e, _)) => return Err(e),
             };
-            let next = page.last().and_then(|i| i["cursor"].as_str()).filter(|c| !c.is_empty() && c.len() <= 512).map(str::to_string);
+            // Where the next page starts: a cursor that doesn't move would never end.
+            let next = page.last().and_then(|i| i["cursor"].as_str()).filter(|c| !c.is_empty() && c.len() <= 512 && cursor.as_deref() != Some(*c)).map(str::to_string);
+            // A page as long as was asked for, with nowhere to go on from (a list answered bare,
+            // or the same cursor again): whether more follow can't be told, so it's said.
+            if next.is_none() && page.len() >= PAGE_ITEMS {
+                self.cut.lock().unwrap_or_else(|e| e.into_inner()).push(format!("{what}: Render answered {} of them with no cursor to read on from, so there may be more that weren't read: check them against Render's dashboard", page.len()));
+            }
             for item in page {
                 // The item is under its key; some lists answer it bare.
                 out.push(match item {
@@ -140,9 +193,8 @@ impl Render {
             }
             ensure!(out.len() <= LIST_MAX, "Render: {what}: more than {LIST_MAX} of them: name one service with --service");
             match next {
-                // A cursor that doesn't move would never end.
-                Some(c) if cursor.as_deref() != Some(c.as_str()) => cursor = Some(c),
-                _ => return Ok(out),
+                Some(c) => cursor = Some(c),
+                None => return Ok(out),
             }
         }
         bail!("Render: {what}: more than {PAGES_MAX} pages of them: name one service with --service")
@@ -228,11 +280,14 @@ struct Group {
     files: Vec<String>,
 }
 
+/// A variable as it was read: its name, its value, and the database (an index) it connects to
+/// with what of it the value is.
+type ReadVar = (String, String, Option<(usize, apps_build::imports::RenderPart)>);
+
 /// A service as it was read: what [`apps_build::imports::RenderService`] borrows.
 struct Read {
     domains: Vec<Value>,
-    /// Each variable's name, its value, and the database (an index) it connects to.
-    vars: Vec<(String, String, Option<usize>)>,
+    vars: Vec<ReadVar>,
     groups: Vec<String>,
     files: Vec<String>,
 }
@@ -259,8 +314,10 @@ pub async fn read(select: &Select) -> anyhow::Result<Live> {
         let by_owner = [("ownerId", owner)];
         let postgres = r.list("/postgres", &[("ownerId", owner), ("includeReplicas", "false")], "postgres", "the Postgres instances").await?;
         let key_value = r.list("/key-value", &by_owner, "keyValue", "the Key Value instances").await?;
-        // Redis instances from before Key Value, where Render still lists them apart.
-        let redis = r.list("/redis", &by_owner, "redis", "the Redis instances").await.unwrap_or_default();
+        // Redis instances from before Key Value, where Render still lists them apart (a 404
+        // where it doesn't). Any other refusal fails the import: read as "none", a service's
+        // Redis would be missing from roll.toml without a word.
+        let redis = r.list_if_there("/redis", &by_owner, "redis", "the Redis instances").await?;
         for (list, kind) in [(postgres, "postgres"), (key_value, "redis"), (redis, "redis")] {
             for d in list {
                 let Some(id) = id_of(&d["id"]).filter(|id| !databases.iter().any(|x: &Database| x.id == *id)) else { continue };
@@ -293,7 +350,7 @@ pub async fn read(select: &Select) -> anyhow::Result<Live> {
         let mut files: Vec<String> = r.list(&format!("/services/{id}/secret-files"), &[], "secretFile", &format!("{name}'s secret files")).await?.iter().filter_map(|f| f["name"].as_str()).map(str::to_string).collect();
         let linked: Vec<&Group> = groups.iter().filter(|g| g.of.iter().any(|of| of == id)).collect();
         // The service's own value wins over an env group's, and an earlier group's over a later's.
-        let mut vars: Vec<(String, String, Option<usize>)> = Vec::new();
+        let mut vars: Vec<ReadVar> = Vec::new();
         for (from, list) in std::iter::once((None, &own)).chain(linked.iter().filter_map(|g| Some((Some(g.name.as_str()), g.vars.as_ref()?)))) {
             for (k, v) in list {
                 match v {
@@ -302,7 +359,7 @@ pub async fn read(select: &Select) -> anyhow::Result<Live> {
                             notes.push(format!("{name}: {k} is set more than once: the env group {g}'s isn't the one kept (the service's own wins, then the first group's)"));
                         }
                     }
-                    Value::String(v) => vars.push((k.clone(), v.clone(), databases.iter().position(|d| mentions(v, &d.id)))),
+                    Value::String(v) => vars.push((k.clone(), v.clone(), databases.iter().position(|d| mentions(v, &d.id)).map(|i| (i, part_of(v, databases[i].kind))))),
                     // Unset on Render: nothing to write.
                     Value::Null => {}
                     _ if roll_fetch::valid_name(k) => notes.push(format!("{name}: {k}: its value isn't text, so it isn't in the variables")),
@@ -320,7 +377,7 @@ pub async fn read(select: &Select) -> anyhow::Result<Live> {
     let names: Vec<(Vec<apps_build::imports::RenderVar<'_>>, Vec<&str>, Vec<&str>)> = read
         .iter()
         .map(|s| {
-            let vars = s.vars.iter().map(|(k, _, db)| apps_build::imports::RenderVar { name: k, database: db.map(|i| databases[i].id.as_str()) }).collect();
+            let vars = s.vars.iter().map(|(k, _, db)| apps_build::imports::RenderVar { name: k, database: db.map(|(i, _)| databases[i].id.as_str()), part: db.map_or(apps_build::imports::RenderPart::Other, |(_, part)| part) }).collect();
             (vars, s.groups.iter().map(String::as_str).collect(), s.files.iter().map(String::as_str).collect())
         })
         .collect();
@@ -329,6 +386,7 @@ pub async fn read(select: &Select) -> anyhow::Result<Live> {
     let made = apps_build::imports::render_services_to_toml(&apps_build::imports::RenderLive { services: &given, databases: &known })?;
     let mut all = made.notes;
     all.extend(notes);
+    all.extend(std::mem::take(&mut *r.cut.lock().unwrap_or_else(|e| e.into_inner())));
     let services = made
         .services
         .into_iter()

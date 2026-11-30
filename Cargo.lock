@@ -284,6 +284,7 @@ name = "apps-build"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "roll-secrets-ref",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -7421,6 +7422,7 @@ dependencies = [
  "roll-fetch",
  "roll-gateway",
  "roll-keyshares",
+ "roll-mcp",
  "roll-previews",
  "roll-secrets",
  "roll-secrets-chain",
@@ -7648,6 +7650,7 @@ dependencies = [
  "code-control",
  "code-preview",
  "code-sql",
+ "flate2",
  "futures",
  "getrandom 0.4.3",
  "hex",
