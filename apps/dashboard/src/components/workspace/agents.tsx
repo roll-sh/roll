@@ -3,7 +3,7 @@ import type { AgentsData } from "@/lib/agents-store";
 import type { Thread } from "@/lib/agents-api";
 import { showAgents } from "@/lib/agents-surface";
 import { useAgentsSnapshot, useHold } from "../agents/use-agents";
-import { useAgentsConnection } from "../agents/use-connection";
+import { useAgentsConnection, useDemoParam } from "../agents/use-connection";
 
 /**
  * The agents where the work is (docs/code/agents.md): a few rows in the sidebar, a project's own
@@ -16,7 +16,8 @@ export function useAgents(): AgentsData | null {
 
 /** The agents, or why there are none to show (signed out, no owner yet, the API down). */
 export function useAgentsState(): { data: AgentsData | null; problem: string | null } {
-  const conn = useAgentsConnection({});
+  // On `?demo` the header's agents are the demo owner's: the sidebar and Home show the same ones.
+  const conn = useAgentsConnection({ demo: useDemoParam() });
   useHold(conn.client);
   const data = useAgentsSnapshot(conn.client)?.data ?? null;
   return { data, problem: data ? null : conn.error };
