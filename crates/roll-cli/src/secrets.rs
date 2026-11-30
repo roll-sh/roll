@@ -326,7 +326,9 @@ pub enum Secrets {
         comment: Option<String>,
         #[arg(long = "tag")]
         tags: Vec<String>,
-        /// A value of your own that replaces the shared one for you only.
+        /// A value of your own that replaces the shared one for you only, wherever you read as
+        /// yourself: here after `roll login`, and in the dashboard. A token in `ROLL_TOKEN`
+        /// (`rlt_…`) isn't a person and can't set one.
         #[arg(long)]
         personal: bool,
         /// Make each KEY a fresh random value, made here: what the key's password policy asks if
@@ -6702,16 +6704,10 @@ fn report_health(found: &[Value], projects: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The keys a `.env`-style template names: `KEY=…`, `export KEY=…` and a bare `KEY`, not comments.
+/// The keys a `.env`-style template names: `KEY=…`, `export KEY=…` and a bare `KEY`, not comments,
+/// and not the inner lines of a quoted value (`roll_secrets_ref::dotenv_names`, the `.env` reader).
 fn template_keys(text: &str) -> std::collections::BTreeSet<String> {
-    text.lines()
-        .filter_map(|l| {
-            let l = l.trim();
-            let l = l.strip_prefix("export ").unwrap_or(l).trim_start();
-            let key = l.split(['=', ' ', '\t']).next()?;
-            (!l.starts_with('#') && !key.is_empty() && key.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| key.to_string())
-        })
-        .collect()
+    roll_secrets_ref::dotenv_names(text, true).into_iter().collect()
 }
 
 /// A line's candidates, as roll code's scan takes them: runs of `[A-Za-z0-9_\-+/=.:@~]`, the whole

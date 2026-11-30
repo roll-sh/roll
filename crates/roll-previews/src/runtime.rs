@@ -1076,11 +1076,35 @@ impl Runtime {
         if !access.required() {
             return None;
         }
+        // A fork's code registers no service worker here: one sees its host's navigations before
+        // roll does, with what a link or a hand-on carries in their URLs (the link's token, a
+        // share link's, a ticket). A browser asks for a worker's script with this header and
+        // registers nothing without an answer. The team's own code may (it holds the preview's
+        // key anyway).
+        if req.headers().get("service-worker").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"script")) && !self.store.row(preview).is_ok_and(|r| r.trusted) {
+            return Some((StatusCode::FORBIDDEN, [(header::CACHE_CONTROL, "no-store")], "a private preview of code from outside the repo registers no service worker").into_response());
+        }
         // Automation (end-to-end tests in CI): the project's bypass secret in a header, for every
         // request (no cookie, no redirect).
         let given = req.headers().get(BYPASS_HEADER).and_then(|v| v.to_str().ok());
         if self.bypassed(Some(&access), given).await {
             return None;
+        }
+        // One of the preview's own services calling another (a page rendered on the server asking
+        // its API): the preview's key in a header, for every request (no cookie, no redirect).
+        // Only this preview's opens it, and the service never sees the header.
+        let given = req.headers().get(KEY_HEADER).and_then(|v| v.to_str().ok());
+        if let Some(given) = given
+            && let Ok(Some(want)) = self.store.service_key(preview)
+            && same(given, &want)
+        {
+            return None;
+        }
+        // A CORS preflight from one of the preview's own pages (a browser sends it without
+        // credentials, so no cookie could come with it): answered here, never by the app. The
+        // request it clears still meets the gate.
+        if let Some(r) = self.preflight(preview, req) {
+            return Some(r);
         }
         let team = access.mode == crate::settings::Access::Team;
         let query = req.uri().query().unwrap_or("").to_string();
@@ -1099,6 +1123,10 @@ impl Runtime {
             }
             return None;
         }
+        // A visitor's access handed on from another of the preview's hosts ([`Runtime::hand_on`]).
+        if req.uri().path() == PASS_PATH {
+            return Some(self.pass(preview, service, &access, &query).await);
+        }
         if team {
             // A ticket from roll's dashboard, coming back: the session it opens.
             if req.uri().path() == crate::visit::PATH {
@@ -1113,6 +1141,12 @@ impl Runtime {
             // domain, and the browser sends both): one live session lets them in.
             for t in take_cookies(req, &crate::visit::cookie(preview)) {
                 if self.visitor(preview, &t).await {
+                    if let Some(r) = self.by_cookie(preview, req) {
+                        return Some(r);
+                    }
+                    if let Some(r) = self.hand_on(preview, service, req, &Came::Session(t.clone())) {
+                        return Some(r);
+                    }
                     req.extensions_mut().insert(ThroughRoll);
                     return None;
                 }
@@ -1121,6 +1155,12 @@ impl Runtime {
         let token = access.link_token().unwrap_or_default().to_string();
         let cookie = format!("roll_access_{preview}");
         if has_access_cookie(preview, &token, req) {
+            if let Some(r) = self.by_cookie(preview, req) {
+                return Some(r);
+            }
+            if let Some(r) = self.hand_on(preview, service, req, &Came::Link(token.clone())) {
+                return Some(r);
+            }
             req.extensions_mut().insert(ThroughRoll);
             return None;
         }
@@ -1130,6 +1170,12 @@ impl Runtime {
         if let Some(t) = cookie_value(req, &share_cookie).map(str::to_string)
             && let Some(live) = self.share_live(preview, &t).await
         {
+            if let Some(r) = self.by_cookie(preview, req) {
+                return Some(r);
+            }
+            if let Some(r) = self.hand_on(preview, service, req, &Came::Share(t.clone())) {
+                return Some(r);
+            }
             req.extensions_mut().insert(ShareVisit(live));
             return None;
         }
@@ -1145,6 +1191,9 @@ impl Runtime {
             let left = ((ends - now) / 1000).max(1);
             return Some(self.enter(req, "roll_share", &share_cookie, t, left));
         }
+        if let Some(r) = self.turned_away(preview, req) {
+            return Some(r);
+        }
         if team {
             return Some(self.sign_in(preview, req));
         }
@@ -1158,6 +1207,208 @@ impl Runtime {
             _ => None,
         };
         Some(private_page(through.as_deref()))
+    }
+
+    /// A request the gate lets in by a visitor's cookie, before it goes anywhere. `None`: let it
+    /// on.
+    /// - Every preview is the same site, so a browser sends this host's `SameSite=Lax` cookie with
+    ///   a request another preview's page makes (another tenant's code): one that names where it
+    ///   comes from (`Origin`: a `fetch`, a form's post, a WebSocket) and isn't this host or one
+    ///   of the preview's own is turned away, with nothing its page may read. A page load names
+    ///   none. `null` (a form posted under `Referrer-Policy: no-referrer`, which any page can
+    ///   ask for) is this host's own only when the browser says so (`Sec-Fetch-Site`).
+    /// - What a link carries in its URL ([`GRANTS`]) is roll's and comes off it, as a webhook's
+    ///   token does, so the app never reads the token of a link followed again by someone
+    ///   already in.
+    fn by_cookie(&self, preview: &str, req: &mut Request) -> Option<Response> {
+        if let Some(origin) = req.headers().get(header::ORIGIN) {
+            let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+            let same_origin = req.headers().get("sec-fetch-site").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"same-origin"));
+            let own = origin.to_str().is_ok_and(|o| match o {
+                "null" => same_origin,
+                o => o.split_once("://").is_some_and(|(_, h)| !h.is_empty() && h == host) || self.own_origins(preview).iter().any(|(_, own)| own == o),
+            });
+            if !own {
+                return Some((StatusCode::FORBIDDEN, [(header::CACHE_CONTROL, "no-store")], "a private preview takes a visitor's requests from its own pages only").into_response());
+            }
+        }
+        let query = req.uri().query()?;
+        let carried = |kv: &&str| GRANTS.contains(&kv.split('=').next().unwrap_or(""));
+        if !query.split('&').any(|kv| carried(&kv)) {
+            return None;
+        }
+        let rest: Vec<&str> = query.split('&').filter(|kv| !kv.is_empty() && !carried(kv)).collect();
+        let path = req.uri().path();
+        let Ok(uri) = (if rest.is_empty() { path.to_string() } else { format!("{path}?{}", rest.join("&")) }).parse() else { return Some((StatusCode::BAD_REQUEST, "bad request").into_response()) };
+        *req.uri_mut() = uri;
+        None
+    }
+
+    /// The preview's hosts this gate serves, as `(service, origin)`: its services, then the
+    /// earlier pushes it keeps. Each is looked up again by its host, so a visitor's access is
+    /// only ever sent to a name that comes back to this gate as this preview.
+    fn own_origins(&self, preview: &str) -> Vec<(String, String)> {
+        let services = self.store.services(preview).unwrap_or_default().into_iter().map(|s| (s.name, s.url));
+        let pinned = self.store.pinned(preview).unwrap_or_default().into_iter().map(|p| (format!("{}@{}", p.service, p.revision), p.url));
+        services
+            .chain(pinned)
+            .filter_map(|(name, url)| {
+                let origin = origin_of(&url)?;
+                let served = self.service_for_host(origin.split_once("://")?.1)?;
+                (served.0 == preview && served.1 == name).then_some((name, origin))
+            })
+            .collect()
+    }
+
+    /// roll's answer to a CORS preflight (`OPTIONS` with `Access-Control-Request-Method`) whose
+    /// `Origin` is one of the preview's own hosts: that origin, with credentials (the request it
+    /// clears brings the visitor's cookie for this host), for the method and headers it asked.
+    /// Anyone can send such a request, so it never reaches the app (nor wakes it) and says nothing
+    /// about it. Any other preflight falls to the gate.
+    fn preflight(&self, preview: &str, req: &Request) -> Option<Response> {
+        if req.method() != axum::http::Method::OPTIONS {
+            return None;
+        }
+        let method = req.headers().get(header::ACCESS_CONTROL_REQUEST_METHOD)?.clone();
+        let origin = req.headers().get(header::ORIGIN)?.clone();
+        let asked = origin.to_str().ok()?;
+        if !self.own_origins(preview).iter().any(|(_, own)| own == asked) {
+            return None;
+        }
+        let mut r = StatusCode::NO_CONTENT.into_response();
+        let h = r.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        h.insert(header::ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
+        h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, method);
+        if let Some(headers) = req.headers().get(header::ACCESS_CONTROL_REQUEST_HEADERS) {
+            h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, headers.clone());
+        }
+        h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+        h.insert(header::VARY, HeaderValue::from_static("Origin, Access-Control-Request-Method, Access-Control-Request-Headers"));
+        Some(r)
+    }
+
+    /// A request from one of the preview's own pages that the gate turns away (a `fetch` without
+    /// the visitor's cookie for this host): a 401 that page's code may read, saying how to bring
+    /// it. A page load, or a request from anywhere else, gets the gate's own answer.
+    fn turned_away(&self, preview: &str, req: &Request) -> Option<Response> {
+        let origin = req.headers().get(header::ORIGIN)?.clone();
+        let asked = origin.to_str().ok()?;
+        if is_page_load(req) || !self.own_origins(preview).iter().any(|(_, own)| own == asked) {
+            return None;
+        }
+        let mut r = (StatusCode::UNAUTHORIZED, [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], OWN_PAGE_TURNED_AWAY).into_response();
+        r.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        r.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
+        r.headers_mut().insert(header::VARY, HeaderValue::from_static("Origin"));
+        Some(r)
+    }
+
+    /// A page load the gate let in by a cookie of this host's: the visitor's access handed on to
+    /// the preview's other services, so the page's requests to them (`credentials: "include"`)
+    /// carry a cookie of each host's own. Cookies are host-only and the preview domain is shared
+    /// by every preview, so nothing is set on a parent domain: the browser is sent through
+    /// [`PASS_PATH`] on each other service and back, once per way in (a cookie on this host
+    /// remembers it: a new link, session or service starts another round). Only a navigation a
+    /// browser says is one (`Sec-Fetch-Dest: document`, which it sends over HTTPS and on
+    /// localhost): a browser keeps the cookie that ends the round, and a script sending a pasted
+    /// cookie, which may keep none, is never sent round in circles. `None`: nothing to hand on.
+    fn hand_on(&self, preview: &str, service: &str, req: &mut Request, came: &Came) -> Option<Response> {
+        let navigation = req.headers().get("sec-fetch-dest").and_then(|v| v.to_str().ok()).is_some_and(|d| d.eq_ignore_ascii_case("document"));
+        if req.method() != axum::http::Method::GET || !navigation || req.uri().path().starts_with("/__roll/") {
+            return None;
+        }
+        let own = self.own_origins(preview);
+        // Only from a host that is itself one of them.
+        if !own.iter().any(|(name, _)| name == service) {
+            return None;
+        }
+        let (_, first) = others(&own, service).next()?;
+        let (name, mark) = (pass_cookie(preview), came.mark(&own));
+        if take_cookies(req, &name).iter().any(|v| same(v, &mark)) {
+            return None;
+        }
+        let grant = self.grant(preview, came)?;
+        let to = req.uri().path_and_query().map_or("/", |p| p.as_str());
+        let mut r = passed_on(&format!("{first}{PASS_PATH}?{grant}&from={}&to={}", crate::visit::encode(service), crate::visit::encode(to)))?;
+        r.headers_mut().append(header::SET_COOKIE, self.roll_cookie(&name, &mark, PASS_REMEMBERED_S)?);
+        Some(r)
+    }
+
+    /// What lets the visitor in at the next host: the link's or the share link's token, as the
+    /// links roll hands out carry them (taken off the URL at once), or for a person signed in to
+    /// roll a one-use ticket for their session's person and roll session.
+    fn grant(&self, preview: &str, came: &Came) -> Option<String> {
+        match came {
+            Came::Link(t) => Some(format!("roll_access={}", crate::visit::encode(t))),
+            Came::Share(t) => Some(format!("roll_share={}", crate::visit::encode(t))),
+            Came::Session(t) => {
+                let s = self.store.visit_session(&crate::store::bypass_hash(t), preview).ok()??;
+                let ticket = format!("rlv_{}", crate::store::new_token());
+                let until = self.store.now_ms().ok()? + crate::visit::TICKET_MS;
+                // No handle: the one their visit has stays.
+                self.store.put_visit_ticket(&crate::store::bypass_hash(&ticket), preview, &s.project, &s.user, "", &s.roll_session, until, Some(s.expires_at)).ok()?.then(|| format!("ticket={ticket}"))
+            }
+        }
+    }
+
+    /// One of roll's own cookies on a preview's host: host-only, `HttpOnly`, for `life` seconds.
+    fn roll_cookie(&self, name: &str, value: &str, life: i64) -> Option<HeaderValue> {
+        let secure = if self.cfg.scheme == "https" { "; Secure" } else { "" };
+        HeaderValue::from_str(&format!("{name}={value}; Path=/; Max-Age={life}; HttpOnly; SameSite=Lax{secure}")).ok()
+    }
+
+    /// [`PASS_PATH`] on one of the preview's hosts: what the visitor came in by on host `from`
+    /// (the link's token, a share link's, or a one-use ticket for a session) becomes this host's
+    /// own cookie, as it would have here, and the browser goes on to the next service, or back to
+    /// `from` at the page it asked for. Only ever to one of the preview's own hosts; a grant that
+    /// doesn't hold sets nothing and goes straight back. The app never sees any of it. A session
+    /// opened here ends with the one it came from, and a share link followed here is in the
+    /// preview's activity as one followed at its first host is.
+    async fn pass(&self, preview: &str, service: &str, access: &crate::store::Access, query: &str) -> Response {
+        let param = |k: &str| query.split('&').filter_map(|kv| kv.split_once('=')).find(|(n, _)| *n == k).map(|(_, v)| percent_decode(v));
+        let own = self.own_origins(preview);
+        let from = param("from").unwrap_or_default();
+        let Some((_, back)) = own.iter().find(|(name, _)| *name == from) else { return private_page(None) };
+        let to = crate::visit::local_path(&param("to").unwrap_or_default());
+        let home = format!("{back}{to}");
+        let Ok(now) = self.store.now_ms() else { return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response() };
+        // How they're in here now, and this host's cookie for it: its name, value and life in
+        // seconds, each as it would be had they come in here (a share link's ends with the link).
+        let came = if let Some(t) = param("roll_access").filter(|t| access.link_token().is_some_and(|token| same(t, token))) {
+            Some((format!("roll_access_{preview}"), t.clone(), Came::Link(t), 2_592_000))
+        } else if let Some(t) = param("roll_share")
+            && let Some(live) = self.share_live(preview, &t).await
+        {
+            crate::visit::share_followed(&self.store, preview, &t);
+            Some((format!("roll_share_{preview}"), t.clone(), Came::Share(t), ((live.ends - now) / 1000).max(1)))
+        } else if access.mode == crate::settings::Access::Team
+            && let Some(t) = param("ticket")
+        {
+            let session = format!("rls_{}", crate::store::new_token());
+            let hash = crate::store::bypass_hash(&session);
+            match self.store.open_visit_session(&crate::store::bypass_hash(&t), &hash, preview, now + crate::visit::SESSION_S * 1000, now) {
+                Ok(Some(s)) => {
+                    // Nobody was asked for this ticket (a dashboard's is given after asking): its
+                    // session's first request asks whether its person still may, not one 5 minutes on.
+                    let _ = self.store.visit_checked(&hash, preview, &s.user, 0);
+                    // It ends when the session it was handed on from does: going from host to
+                    // host renews nothing.
+                    Some((crate::visit::cookie(preview), session.clone(), Came::Session(session), ((s.expires_at - now) / 1000).max(1)))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some((name, value, came, life)) = came else { return passed_on(&home).unwrap_or_else(|| private_page(None)) };
+        // The service after this one, in their order; after the last, back where they were.
+        let next = others(&own, &from).skip_while(|(name, _)| name != service).nth(1).and_then(|(_, origin)| Some(format!("{origin}{PASS_PATH}?{}&from={}&to={}", self.grant(preview, &came)?, crate::visit::encode(&from), crate::visit::encode(&to))));
+        let Some(mut r) = passed_on(next.as_deref().unwrap_or(&home)) else { return private_page(None) };
+        for c in [self.roll_cookie(&name, &value, life), self.roll_cookie(&pass_cookie(preview), &came.mark(&own), PASS_REMEMBERED_S)].into_iter().flatten() {
+            r.headers_mut().append(header::SET_COOKIE, c);
+        }
+        r
     }
 
     /// A visitor with no session of a team-access preview's: a page load goes to roll's
@@ -1439,6 +1690,7 @@ impl Runtime {
         strip_hop_by_hop(req.headers_mut(), upgrade);
         // The service never sees the project's secret.
         req.headers_mut().remove(BYPASS_HEADER);
+        req.headers_mut().remove(KEY_HEADER);
         if let Some(h) = host {
             req.headers_mut().insert(HeaderName::from_static("x-forwarded-host"), h);
         }
@@ -1507,6 +1759,7 @@ impl Runtime {
         strip_hop_by_hop(req.headers_mut(), false);
         req.headers_mut().remove(header::HOST);
         req.headers_mut().remove(BYPASS_HEADER);
+        req.headers_mut().remove(KEY_HEADER);
         if let Some(h) = host {
             req.headers_mut().insert(HeaderName::from_static("x-forwarded-host"), h);
         }
@@ -1570,6 +1823,63 @@ impl OwnVisit {
     }
 }
 
+/// How the gate let a visitor's browser in on a host: what [`Runtime::hand_on`] hands to the
+/// preview's other hosts (the link's token, a share link's, a signed-in person's session).
+enum Came {
+    Link(String),
+    Share(String),
+    Session(String),
+}
+
+impl Came {
+    /// What a host's cookie says once the visitor's access was handed on from it: this way in and
+    /// these services, by a hash (never the token), so a new link, session or service hands on
+    /// again.
+    fn mark(&self, own: &[(String, String)]) -> String {
+        let (kind, token) = match self {
+            Came::Link(t) => ("link", t),
+            Came::Share(t) => ("share", t),
+            Came::Session(t) => ("session", t),
+        };
+        let services: Vec<&str> = own.iter().filter(|(name, _)| !name.contains('@')).map(|(_, origin)| origin.as_str()).collect();
+        crate::store::bypass_hash(&format!("pass\0{kind}\0{token}\0{}", services.join(" ")))[..16].to_string()
+    }
+}
+
+/// The query parameters that let a visitor in (a link's token, a share link's): roll's own, taken
+/// off a URL before the app sees it.
+const GRANTS: [&str; 2] = ["roll_access", "roll_share"];
+
+/// How long a host remembers it handed a visitor's access on ([`pass_cookie`]), in seconds: a
+/// signed-in session's life, after which a page load goes round once more.
+const PASS_REMEMBERED_S: i64 = crate::visit::SESSION_S;
+
+/// The most hosts a visitor's access is handed on to (a browser follows about 20 redirects).
+const PASS_HOSTS: usize = 8;
+
+/// The preview's services a visitor in at `from` is handed on to, in order (never an earlier
+/// push's host: its visitor gets in there by its own link).
+fn others<'a>(own: &'a [(String, String)], from: &'a str) -> impl Iterator<Item = &'a (String, String)> {
+    own.iter().filter(move |(name, _)| !name.contains('@') && name != from).take(PASS_HOSTS)
+}
+
+/// The cookie that remembers a host handed its visitor's access on ([`Came::mark`]).
+fn pass_cookie(preview: &str) -> String {
+    format!("roll_pass_{preview}")
+}
+
+/// A redirect to `location` that nothing keeps, and that tells the next host nothing of this URL.
+fn passed_on(location: &str) -> Option<Response> {
+    let mut r = (StatusCode::FOUND, "").into_response();
+    r.headers_mut().insert(header::LOCATION, HeaderValue::from_str(location).ok()?);
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    Some(r)
+}
+
+/// What a request from one of the preview's own pages reads when the gate turns it away.
+const OWN_PAGE_TURNED_AWAY: &str = "This preview is private. From its own pages, call its services with the visitor's cookies: fetch(url, {credentials: \"include\"}). From its own services, send ROLL_PREVIEW_KEY in x-roll-preview-key.";
+
 /// A share link's visitor (its link live at this request).
 #[derive(Clone)]
 struct ShareVisit(crate::store::LiveShare);
@@ -1612,6 +1922,8 @@ pub const REVIEW_PICTURE_PATH: &str = "/__roll/review.png";
 pub const START_PUSH_PATH: &str = "/__roll/start-push";
 /// Where the team's tests send a snapshot (`POST ?name=`, a PNG, the project's bypass secret).
 pub const SNAPSHOT_PATH: &str = "/__roll/snapshot";
+/// Where a visitor's access is handed on to another of the preview's hosts ([`Runtime::pass`]).
+pub const PASS_PATH: &str = "/__roll/pass";
 pub(crate) const FEEDBACK_TAG: &[u8] = b"<script src=\"/__roll/feedback.js\" defer></script>";
 /// Adds the feedback button's tag to a page as it streams: before the first `</body>` (matched
 /// across chunk boundaries, in any case), or at the end of a page without one. Chunks pass on as
@@ -1950,6 +2262,10 @@ const SHOT_OUTPUT_MAX: usize = BODIES_LINE_MAX + (crate::settings::MAX_PAGES + 2
 
 /// The header automation sends a project's bypass secret in (docs/previews.md, "Safety").
 pub const BYPASS_HEADER: &str = "x-roll-preview-bypass";
+
+/// The header a preview's own services send its key in (`ROLL_PREVIEW_KEY`) to reach each other
+/// through its gate (docs/previews.md, "Safety").
+pub const KEY_HEADER: &str = "x-roll-preview-key";
 
 /// A private preview's answer to a request without its link: where to get in, if roll knows.
 /// `%xx` and `+` in a query value, as a browser's `URLSearchParams` writes them.
@@ -3322,6 +3638,8 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
     take_cookies(&mut req, &format!("roll_access_{preview}"));
     // Nor a share link's: the preview's code (a fork's too) never holds a working outside link.
     take_cookies(&mut req, &format!("roll_share_{preview}"));
+    // Nor the mark that their access was handed on to the preview's other hosts.
+    take_cookies(&mut req, &pass_cookie(&preview));
     // Whose requests these are, for a note they may leave (a visitor with the button only): the
     // id of their visit, which the app never sees either. A page load without one starts one.
     let known = OwnVisit::of(&preview, &mut req).filter(|_| target.is_some());
@@ -3748,6 +4066,174 @@ mod tests {
         let host: &'static str = Box::leak(format!("WEB-{short}-PR1-SHOP.preview.test.:7070").into_boxed_str());
         let gone = get(host).await;
         assert!(gone.starts_with("HTTP/1.1 410") && gone.contains("http://web-pr1-shop.preview.test") && gone.contains("x-robots-tag: noindex"), "{gone}");
+    }
+
+    /// A private preview's services reach each other: one calls another through the gate with the
+    /// preview's key (no other preview's, none after a rebuild, none for a fork whose server
+    /// reaches nothing outside); a page's preflight to a sibling is answered by roll, never the
+    /// app; and a visitor in at one host is handed on to the others, each with its own cookie.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_private_previews_services_reach_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
+        let new = |n: i64| crate::store::New {
+            project_id: "prj_1".into(),
+            key: format!("pr{n}"),
+            project_name: "shop".into(),
+            repo: "acme/web".into(),
+            change_id: Some(format!("chg_{n}")),
+            branch: None,
+            number: Some(n),
+            title: "t".into(),
+            github_pr: Some(n),
+            head: "cs_1".into(),
+            trusted: true,
+            state: crate::State::Ready,
+            expires_at: None,
+            created_by: "roll".into(),
+        };
+        let (row, _) = store.create(&new(1)).unwrap();
+        let (other, _) = store.create(&new(2)).unwrap();
+        let url = |h: &str| format!("http://{h}.preview.test");
+        for (id, name) in [(&row.id, "web"), (&row.id, "api"), (&other.id, "web")] {
+            store.want_service(id, name, "acme/web", "cs_1", 512, &url).unwrap();
+        }
+        let rt = Runtime::new(RuntimeConfig { domain: "preview.test".into(), ..RuntimeConfig::default() }, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store);
+        // Every service says what it saw of roll's own: nothing, ever.
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = upstream.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let roll = ["x-roll-preview-key", "roll_access", "roll_share", "roll_pass_"].iter().any(|own| head.contains(own));
+                    let body = format!("service saw {path}{}", if roll { " and what is roll's" } else { "" });
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                });
+            }
+        });
+        for (id, name) in [(&row.id, "web"), (&row.id, "api"), (&other.id, "web")] {
+            rt.pretend_running(id, name, up);
+        }
+        let app = axum::Router::new().fallback(|| async { "api" }).layer(axum::middleware::from_fn_with_state(rt.clone(), route));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let raw = |head: String| async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(head.as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out
+        };
+        let ask = |method: &str, host: &str, path: &str, headers: &str| format!("{method} {path} HTTP/1.1\r\nHost: {host}.preview.test\r\n{headers}Connection: close\r\n\r\n");
+        let with_key = |host: &str, key: &str| ask("GET", host, "/hello", &format!("X-Roll-Preview-Key: {key}\r\n"));
+
+        // One service calling another: the preview's key in a header, which the service never sees.
+        let key = rt.store.service_key(&row.id).unwrap().unwrap();
+        assert!(raw(ask("GET", "api-pr1-shop", "/hello", "")).await.starts_with("HTTP/1.1 401"), "private without it");
+        let called = raw(with_key("api-pr1-shop", &key)).await;
+        assert!(called.ends_with("service saw /hello") && !called.to_ascii_lowercase().contains("set-cookie"), "{called}");
+        // Only its own preview's: neither way round.
+        assert!(raw(with_key("web-pr2-shop", &key)).await.starts_with("HTTP/1.1 401"), "another preview refuses it");
+        let others_key = rt.store.service_key(&other.id).unwrap().unwrap();
+        assert!(key != others_key && raw(with_key("api-pr1-shop", &others_key)).await.starts_with("HTTP/1.1 401"), "nor does another's open this one");
+        // A rebuild's services start with a new one, and the old one stops at once.
+        rt.store.add_rebuild(&row.id).unwrap();
+        let rebuilt = rt.store.service_key(&row.id).unwrap().unwrap();
+        assert!(raw(with_key("api-pr1-shop", &key)).await.starts_with("HTTP/1.1 401"), "the key from before a rebuild");
+        assert!(raw(with_key("api-pr1-shop", &rebuilt)).await.ends_with("service saw /hello"));
+        // A fork's preview whose server reaches nothing outside roll (the default) holds none: its
+        // code could otherwise be talked to from outside by whoever wrote it.
+        rt.store.update(&row.id, |r| r.trusted = false).unwrap();
+        assert!(rt.store.service_key(&row.id).unwrap().is_none());
+        assert!(raw(with_key("api-pr1-shop", &rebuilt)).await.starts_with("HTTP/1.1 401"), "a fork's preview opens to no key");
+        rt.store.put_settings("prj_1", &crate::Settings { egress_forks: crate::settings::EgressRule::Open, ..Default::default() }).unwrap();
+        let forks = rt.store.service_key(&row.id).unwrap().unwrap();
+        assert!(forks != rebuilt, "nor is it the key the repo's own code had");
+        assert!(raw(with_key("api-pr1-shop", &forks)).await.ends_with("service saw /hello"), "one whose code reaches anything anyway has its own");
+        assert!(raw(with_key("web-pr2-shop", &forks)).await.starts_with("HTTP/1.1 401"), "a fork's key never opens the project's own preview");
+        // Nor does a fork's code register a service worker, which would read the tokens in its
+        // host's navigations; the team's own code may.
+        let worker = |key: &str| ask("GET", "api-pr1-shop", "/sw.js", &format!("Service-Worker: script\r\nX-Roll-Preview-Key: {key}\r\n"));
+        assert!(raw(worker(&forks)).await.starts_with("HTTP/1.1 403"), "a fork's service worker");
+        rt.store.put_settings("prj_1", &crate::Settings::default()).unwrap();
+        rt.store.update(&row.id, |r| r.trusted = true).unwrap();
+        assert!(raw(worker(&rebuilt)).await.ends_with("service saw /sw.js"));
+
+        // A page's preflight to a sibling service: roll's answer, for the preview's own origin
+        // only, and the service never asked.
+        let preflight = |origin: &str| ask("OPTIONS", "api-pr1-shop", "/hello", &format!("Origin: {origin}\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type, authorization\r\n"));
+        let cleared = raw(preflight("http://web-pr1-shop.preview.test")).await;
+        assert!(cleared.starts_with("HTTP/1.1 204") && !cleared.contains("service saw"), "{cleared}");
+        for said in ["access-control-allow-origin: http://web-pr1-shop.preview.test", "access-control-allow-credentials: true", "access-control-allow-methods: POST", "access-control-allow-headers: content-type, authorization"] {
+            assert!(cleared.contains(said), "{said}: {cleared}");
+        }
+        for origin in ["http://web-pr2-shop.preview.test", "https://evil.example"] {
+            let refused = raw(preflight(origin)).await;
+            assert!(refused.starts_with("HTTP/1.1 401") && !refused.contains("access-control-allow-origin"), "{origin}: {refused}");
+        }
+        // The request it clears still meets the gate: without the visitor's cookie for this host,
+        // a 401 the page's code can read.
+        let fetched = raw(ask("GET", "api-pr1-shop", "/hello", "Origin: http://web-pr1-shop.preview.test\r\n")).await;
+        assert!(fetched.starts_with("HTTP/1.1 401") && fetched.contains("access-control-allow-origin: http://web-pr1-shop.preview.test") && fetched.contains("credentials"), "{fetched}");
+
+        // A visitor in at the front end by the link's cookie: their first page load goes by the
+        // API's host and back, which leaves that host a cookie of its own.
+        let token = rt.store.access(&row.id).unwrap().unwrap().token;
+        let cookie = format!("roll_access_{}={token}", row.id);
+        let page = |cookies: &str| ask("GET", "web-pr1-shop", "/cart?x=1", &format!("Accept: text/html\r\nSec-Fetch-Dest: document\r\nCookie: {cookies}\r\n"));
+        // The link followed again by someone already in: its token is off the URL before the app.
+        let again = raw(ask("GET", "web-pr1-shop", &format!("/cart?roll_access={token}&x=1&roll_share=rsh_any"), &format!("Cookie: {cookie}\r\n"))).await;
+        assert!(again.ends_with("service saw /cart?x=1"), "{again}");
+        // Only a browser's own navigation: a script sending the cookie (it may keep none of the
+        // round's) gets its page, never a redirect in circles.
+        assert!(raw(ask("GET", "web-pr1-shop", "/cart?x=1", &format!("Accept: text/html\r\nCookie: {cookie}\r\n"))).await.ends_with("service saw /cart?x=1"));
+        let sent = raw(page(&cookie)).await;
+        let on = format!("location: http://api-pr1-shop.preview.test/__roll/pass?roll_access={token}&from=web&to=%2Fcart%3Fx%3D1");
+        assert!(sent.starts_with("HTTP/1.1 302") && sent.contains(&on), "{sent}");
+        let mark = sent.split(&format!("roll_pass_{}=", row.id)).nth(1).and_then(|rest| rest.split(';').next()).expect("the round is remembered").to_string();
+        let landed = raw(ask("GET", "api-pr1-shop", &format!("/__roll/pass?roll_access={token}&from=web&to=%2Fcart%3Fx%3D1"), "")).await;
+        assert!(landed.starts_with("HTTP/1.1 302") && landed.contains("location: http://web-pr1-shop.preview.test/cart?x=1") && landed.contains(&format!("set-cookie: {cookie}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax")), "{landed}");
+        // A share link's guest is handed on the same way, on a cookie that ends with the link.
+        let (_, stoken) = rt.store.create_share(&row.id, rt.store.now_ms().unwrap() + 3_600_000, "ada", None, "", false).unwrap();
+        let guest = raw(ask("GET", "api-pr1-shop", &format!("/__roll/pass?roll_share={stoken}&from=web&to=%2F"), "")).await;
+        assert!(guest.contains(&format!("set-cookie: roll_share_{}={stoken}; Path=/; Max-Age=3", row.id)), "an hour, not a session's twelve: {guest}");
+        assert!(rt.store.activity(&row.id).unwrap().iter().any(|a| a.message == "a share link opened it"), "followed here as at its first host");
+        // Back on the page, once: the round isn't made again, and the app sees none of it.
+        let back = raw(page(&format!("{cookie}; roll_pass_{}={mark}", row.id))).await;
+        assert!(back.ends_with("service saw /cart?x=1"), "{back}");
+        let fetched = raw(ask("GET", "api-pr1-shop", "/hello", &format!("Origin: http://web-pr1-shop.preview.test\r\nCookie: {cookie}\r\n"))).await;
+        assert!(fetched.ends_with("service saw /hello"), "the page's request with credentials: {fetched}");
+        // Another preview's page is the same site, so the browser sends the cookie with its
+        // requests too: turned away by where they say they come from. This host's own pages aren't.
+        let order = |origin: &str, site: &str| ask("POST", "api-pr1-shop", "/orders", &format!("Origin: {origin}\r\nSec-Fetch-Site: {site}\r\nCookie: {cookie}\r\nContent-Length: 0\r\n"));
+        for origin in ["http://web-pr2-shop.preview.test", "https://evil.example", "null"] {
+            let foreign = raw(order(origin, "same-site")).await;
+            assert!(foreign.starts_with("HTTP/1.1 403") && !foreign.contains("service saw") && !foreign.contains("access-control-allow-origin"), "{origin}: {foreign}");
+        }
+        // A form this host's own page posts under `Referrer-Policy: no-referrer` names no origin.
+        for origin in ["http://api-pr1-shop.preview.test", "null"] {
+            assert!(raw(order(origin, "same-origin")).await.ends_with("service saw /orders"), "{origin}");
+        }
+        // Nothing is handed on for a token that isn't the link's, or to anywhere but the
+        // preview's own hosts.
+        let wrong = raw(ask("GET", "api-pr1-shop", "/__roll/pass?roll_access=nope&from=web&to=%2F%2Fevil.example", "")).await;
+        assert!(wrong.starts_with("HTTP/1.1 302") && wrong.contains("location: http://web-pr1-shop.preview.test/evil.example") && !wrong.to_ascii_lowercase().contains("set-cookie"), "{wrong}");
+        assert!(raw(ask("GET", "api-pr1-shop", &format!("/__roll/pass?roll_access={token}&from=nope&to=%2F"), "")).await.starts_with("HTTP/1.1 401"));
+
+        // A signed-in person's session handed on by a one-use ticket: the next host's session
+        // ends when the one it came from does, so going from host to host renews nothing.
+        rt.store.put_settings("prj_1", &crate::Settings { access: crate::settings::Access::Team, ..Default::default() }).unwrap();
+        let until = rt.store.now_ms().unwrap() + 90_000;
+        assert!(rt.store.put_visit_ticket(&crate::store::bypass_hash("rlv_t"), &row.id, "prj_1", "usr_1", "", "ses_1", until - 30_000, Some(until)).unwrap());
+        let handed = raw(ask("GET", "api-pr1-shop", "/__roll/pass?ticket=rlv_t&from=web&to=%2F", "")).await;
+        let session = handed.split(&format!("{}=", crate::visit::cookie(&row.id))).nth(1).and_then(|rest| rest.split(';').next()).unwrap_or_else(|| panic!("a session of this host's: {handed}"));
+        assert_eq!(rt.store.visit_session(&crate::store::bypass_hash(session), &row.id).unwrap().map(|s| s.expires_at), Some(until), "{handed}");
     }
 
     /// A service swapped for a laptop's process (`roll preview swap`) gets its requests over the

@@ -247,8 +247,10 @@ PUT /v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}/files            r
 GET /v1/apps/services/{id}/environments/{env}/deploys/{dep}/image              an image archive, not JSON: for `docker load` on a person's own machine
 POST /v1/mcp/upstreams                                                         a person's call (it decides what every agent is offered), and it sets a credential (the upstream's)
 GET /v1/mcp/upstreams/{id}                                                     the operator's (an upstream's definitions, read to review them: text from outside roll)
+PATCH /v1/mcp/upstreams/{id}                                                   a person's call (how many calls of an upstream every caller gets is the operator's to say)
 DELETE /v1/mcp/upstreams/{id}                                                  a person's call (it decides what every agent is offered)
 POST /v1/mcp/upstreams/{id}/review                                             a person's call (pinning what an upstream lists is the review itself)
 GET /v1/mcp/upstreams/{id}/connections                                         the operator's (who signed in to an upstream: other people's names)
 DELETE /v1/mcp/upstreams/{id}/connections/{user}                               a person's call (dropping someone's own sign-in to an upstream is the operator's)
+PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation                               a person's call (it decides what every agent is offered, under what name and in whose words)
 POST /v1/mcp/upstreams/{id}/tools/{tool}/call                                  each pinned tool is a tool of its own, <upstream>__<tool> (gateway.rs)

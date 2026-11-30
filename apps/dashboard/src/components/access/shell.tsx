@@ -1,5 +1,6 @@
 import { KeyRound, Plus } from "lucide-react";
 import type { ReactNode } from "react";
+import { agoMs } from "@/lib/time";
 import { AppShell } from "../app-shell";
 import { Link } from "../link";
 import { primary } from "../ui";
@@ -67,7 +68,7 @@ export function AccessShell({ tab, children }: { tab: AccessTab; children: React
 export function relative(ms: number | null, now = Date.now()): string {
   if (ms === null) return "never";
   const d = ms - now;
-  const a = Math.abs(d) / 1000;
-  const n = a < 60 ? `${Math.round(a)}s` : a < 3600 ? `${Math.round(a / 60)}m` : a < 86400 ? `${Math.round(a / 3600)}h` : `${Math.round(a / 86400)}d`;
-  return d >= 0 ? `in ${n}` : `${n} ago`;
+  if (d < 0) return agoMs(ms, now);
+  const a = d / 1000;
+  return `in ${a < 60 ? `${Math.round(a)}s` : a < 3600 ? `${Math.round(a / 60)}m` : a < 86400 ? `${Math.round(a / 3600)}h` : `${Math.round(a / 86400)}d`}`;
 }

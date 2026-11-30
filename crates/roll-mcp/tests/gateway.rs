@@ -393,6 +393,219 @@ async fn a_rule_names_some_of_an_upstreams_tools() {
     assert_eq!(d.names(&asker).await, ["tracker__search"]);
 }
 
+/// The operator curates a pinned tool without unpinning it: a renamed tool is listed and called
+/// under its alias while the upstream is sent its own name, and a rule that names that still
+/// reaches it; a description of the operator's replaces the upstream's, in lockdown too; a hidden
+/// tool is neither listed nor callable, and nobody is asked about it; a tool the upstream changes
+/// is held as ever, and reviewed again it keeps its curation.
+#[tokio::test]
+async fn a_pinned_tool_is_curated_without_unpinning() {
+    let fake: Fake = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/mcp", axum::routing::post(legacy)).with_state(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "url": format!("{base}/mcp") }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    let review = format!("/v1/mcp/upstreams/{id}/review");
+    assert_eq!(d.http(OPERATOR, Method::POST, &review, None).await.0, StatusCode::OK);
+    let call = |tool: &str| format!("/v1/mcp/upstreams/{id}/tools/{tool}/call");
+    let curation = |tool: &str| format!("/v1/mcp/upstreams/{id}/tools/{tool}/curation");
+    let rule = |index: &str, action: &str, effect: &str| json!([{ "product": "mcp", "resources": [{ "id": id, "index": index }], "actions": { action: effect } }]);
+    let pinned = |seen: &Value, tool: &str| seen["tools"].as_array().unwrap().iter().find(|t| t["name"] == tool).cloned().unwrap();
+
+    // It's a review decision: `admin` on the upstream, never a token that only calls its tools.
+    let reader = d.token(rule("search", "read", "allow")).await;
+    assert_eq!(d.http(&reader, Method::PUT, &curation("search"), Some(json!({ "alias": "find" }))).await.0, StatusCode::FORBIDDEN);
+    // An alias is a tool's name and names one tool; a description is bounded; only a pin is curated.
+    for (body, status) in [
+        (json!({ "alias": "find issues" }), StatusCode::BAD_REQUEST),
+        (json!({ "alias": "create_issue" }), StatusCode::CONFLICT),
+        (json!({ "description": "x".repeat(3000) }), StatusCode::BAD_REQUEST),
+        (json!({ "action": "read" }), StatusCode::BAD_REQUEST),
+        (json!({}), StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(d.http(OPERATOR, Method::PUT, &curation("search"), Some(body.clone())).await.0, status, "{body}");
+    }
+    assert_eq!(d.http(OPERATOR, Method::PUT, &curation("drop_everything"), Some(json!({ "hidden": true }))).await.0, StatusCode::NOT_FOUND);
+
+    // Renamed and described: listed under the alias, in the operator's words. The schema, the
+    // action and the pin's hash are the upstream's still.
+    let (_, before) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
+    let (s, done) = d.http(OPERATOR, Method::PUT, &curation("search"), Some(json!({ "alias": "find", "description": "Find issues by keyword." }))).await;
+    assert_eq!((s, done["listed_as"].as_str(), &done["hash"]), (StatusCode::OK, Some("tracker__find"), &pinned(&before, "search")["hash"]), "{done}");
+    assert_eq!(d.names(OPERATOR).await, ["tracker__create_issue", "tracker__find"]);
+    // Lockdown withholds what an upstream answers, never the operator's own description.
+    let listed = d.rpc(OPERATOR, "/v1/mcp?lockdown=1", "tools/list", json!({})).await;
+    let find = listed["tools"].as_array().unwrap().iter().find(|t| t["name"] == "tracker__find").cloned().unwrap();
+    let said = find["description"].as_str().unwrap();
+    assert!(said.ends_with("Find issues by keyword.") && !said.contains("Search issues"), "{find}");
+    assert_eq!((&find["annotations"]["readOnlyHint"], find["inputSchema"]["properties"]["q"]["type"].as_str()), (&json!(true), Some("string")), "{find}");
+    // The operator reads both: the upstream's own definition beside what was said instead.
+    let (_, seen) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
+    let search = pinned(&seen, "search");
+    assert_eq!((&search["curation"], search["pinned"]["description"].as_str(), search["state"].as_str()), (&json!({ "alias": "find", "description": "Find issues by keyword.", "hidden": false }), Some("Search issues"), Some("offered")), "{search}");
+
+    // A rule names the upstream's own tool name, so a rename neither widens nor narrows a token:
+    // the reader's rule on `search` lists and calls it as `find`, and the upstream is sent `search`.
+    assert_eq!(d.names(&reader).await, ["tracker__find"]);
+    let found = d.tool(&reader, "tracker__find").await;
+    assert!(found["isError"] == false && found["content"][0]["text"].as_str().unwrap().contains("(search)"), "{found}");
+    assert_ne!(d.tool(&reader, "tracker__search").await["isError"], false, "its own name is no longer what's listed");
+    assert!(d.names(&d.token(rule("find", "read", "allow")).await).await.is_empty(), "an alias is nothing a rule names");
+    let (_, list) = d.http(&reader, Method::GET, "/v1/mcp/upstreams", None).await;
+    assert_eq!(list[0]["tools"], json!([{ "name": "search", "listed_as": "tracker__find", "action": "read" }]), "{list}");
+
+    // Hidden: still pinned and the operator's to read, in nobody's list, and a call is a 404
+    // for the operator and for a token alike. Nobody is asked to approve what can't run.
+    assert_eq!(d.http(OPERATOR, Method::PUT, &curation("create_issue"), Some(json!({ "hidden": true }))).await.0, StatusCode::OK);
+    assert_eq!(d.names(OPERATOR).await, ["tracker__find"]);
+    let asker = d.token(rule("*", "write", "ask")).await;
+    for who in [OPERATOR, asker.as_str()] {
+        let (s, refused) = d.http(who, Method::POST, &call("create_issue"), Some(json!({}))).await;
+        assert_eq!((s, refused["code"].as_str()), (StatusCode::NOT_FOUND, Some("hidden")), "{refused}");
+    }
+    let (_, list) = d.http(OPERATOR, Method::GET, "/v1/mcp/upstreams", None).await;
+    assert_eq!(list[0]["tools"].as_array().map(Vec::len), Some(1), "{list}");
+    let (_, seen) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
+    assert_eq!(pinned(&seen, "create_issue")["curation"]["hidden"], true, "{seen}");
+
+    // Shown again under a name of its own, then the upstream changes it: a curated tool is held
+    // like any other, and reviewed again it's offered as it was curated.
+    let (s, shown) = d.http(OPERATOR, Method::PUT, &curation("create_issue"), Some(json!({ "hidden": false, "alias": "open" }))).await;
+    assert_eq!((s, shown["listed_as"].as_str()), (StatusCode::OK, Some("tracker__open")), "{shown}");
+    assert_eq!(d.names(OPERATOR).await, ["tracker__find", "tracker__open"]);
+    fake.lock().unwrap().changed = true;
+    assert_eq!(d.names(OPERATOR).await, ["tracker__find"]);
+    let (s, held) = d.http(OPERATOR, Method::POST, &call("create_issue"), Some(json!({}))).await;
+    assert_eq!((s, held["code"].as_str()), (StatusCode::CONFLICT, Some("held")), "{held}");
+    assert_eq!(d.http(OPERATOR, Method::POST, &review, None).await.0, StatusCode::OK);
+    assert_eq!(d.names(OPERATOR).await, ["tracker__find", "tracker__open"]);
+
+    // Cleared, a tool is the upstream's again. Two tools are never listed under one name: an
+    // alias that a review would pin beside a tool of that name refuses the review.
+    assert_eq!(d.http(OPERATOR, Method::PUT, &curation("search"), Some(json!({ "alias": null, "description": null }))).await.0, StatusCode::OK);
+    let all = d.rpc(OPERATOR, "/v1/mcp", "tools/list", json!({})).await;
+    assert!(all["tools"].as_array().unwrap().iter().any(|t| t["name"] == "tracker__search" && t["description"].as_str().unwrap().ends_with("Search issues")), "{all}");
+    let (_, seen) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
+    let only_search = json!({ "tools": { "search": pinned(&seen, "search")["hash"] } });
+    assert_eq!(d.http(OPERATOR, Method::POST, &review, Some(only_search)).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::PUT, &curation("search"), Some(json!({ "alias": "create_issue" }))).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::POST, &review, None).await.0, StatusCode::CONFLICT);
+    assert_eq!(d.names(OPERATOR).await, ["tracker__create_issue"], "nothing was pinned: search is still listed under its alias");
+}
+
+/// An upstream that answers as it's told to: how the next calls go, and how many reached it.
+#[derive(Default)]
+struct Moody {
+    /// `""` answers, `"error"` answers a tool error, `"down"` a 500, `"busy"` a 429 with `Retry-After`.
+    mood: &'static str,
+    calls: usize,
+}
+
+async fn moody(axum::extract::State(m): axum::extract::State<Arc<Mutex<Moody>>>, axum::Json(msg): axum::Json<Value>) -> axum::response::Response {
+    let done = |result: Value| axum::Json(json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result })).into_response();
+    match msg["method"].as_str().unwrap_or_default() {
+        "initialize" => done(json!({ "protocolVersion": "2025-11-25", "capabilities": { "tools": {} }, "serverInfo": { "name": "tracker", "version": "1" } })),
+        _ if msg.get("id").is_none() => StatusCode::ACCEPTED.into_response(),
+        "tools/list" => done(listed(false)),
+        _ => {
+            let mut m = m.lock().unwrap();
+            m.calls += 1;
+            match m.mood {
+                "busy" => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "120")]).into_response(),
+                "down" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                "error" => done(json!({ "content": [{ "type": "text", "text": "no such issue" }], "isError": true })),
+                _ => done(json!({ "content": [{ "type": "text", "text": "found" }] })),
+            }
+        }
+    }
+}
+
+/// The operator limits an upstream's calls: past the limit a call is a 429 that says when to come
+/// back and never reaches the upstream, through `/v1/mcp` a tool error that says the same; a
+/// caller's own limit refuses that caller alone. An upstream's own 429 with `Retry-After` holds
+/// the next call here without sending it, and its tools stay listed. Its stats count how each
+/// call went, for whoever manages it.
+#[tokio::test]
+async fn an_upstreams_calls_are_limited_held_and_counted() {
+    let fake: Arc<Mutex<Moody>> = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/mcp", axum::routing::post(moody)).with_state(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    let sent = || fake.lock().unwrap().calls;
+    let mood = |m: &'static str| fake.lock().unwrap().mood = m;
+
+    // Limits are set at registration: two calls a minute, across every caller.
+    assert_eq!(d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "url": format!("{base}/mcp"), "limits": { "calls_per_minute": 0 } }))).await.0, StatusCode::BAD_REQUEST);
+    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "url": format!("{base}/mcp"), "limits": { "calls_per_minute": 2 } }))).await;
+    assert_eq!((s, &made["limits"]), (StatusCode::CREATED, &json!({ "calls_per_minute": 2, "per_caller_per_minute": null })), "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
+    let call = || Request::builder().method(Method::POST).uri(format!("/v1/mcp/upstreams/{id}/tools/search/call"));
+    let as_who = |token: &str| call().header("authorization", format!("Bearer {token}"));
+    for _ in 0..2 {
+        assert_eq!(d.send(as_who(OPERATOR), Some(json!({}))).await.0, StatusCode::OK);
+    }
+    // The third is refused before anything goes out, and says when to come back.
+    let (s, over, headers) = d.send(as_who(OPERATOR), Some(json!({}))).await;
+    let header = |h: &HeaderMap, name: &str| h.get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    assert_eq!((s, over["code"].as_str(), over["limit"].as_u64(), over["per"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("upstream_rate_limited"), Some(2), Some("upstream")), "{over}");
+    assert!(matches!(header(&headers, "retry-after"), Some(1..=30)) && header(&headers, "ratelimit-limit") == Some(2) && header(&headers, "ratelimit-remaining") == Some(0), "{headers:?}");
+    let through = d.tool(OPERATOR, "tracker__search").await;
+    assert_eq!((through["isError"].as_bool(), through["structuredContent"]["http_status"].as_u64(), through["structuredContent"]["code"].as_str()), (Some(true), Some(429), Some("upstream_rate_limited")), "{through}");
+    assert!(through["content"][0]["text"].as_str().unwrap().contains("try again in") && through["structuredContent"]["retry_after"].is_u64(), "{through}");
+    assert_eq!(sent(), 2, "a call over the limit never reaches the upstream");
+
+    // The limits change later, and only by whoever manages the upstream: now one a minute for
+    // each caller, which refuses the token that spent its own and nobody else.
+    let reader = d.token(json!([{ "product": "mcp", "resources": [{ "id": id }], "actions": { "read": "allow" } }])).await;
+    let limits = |limits: Value| json!({ "limits": limits });
+    assert_eq!(d.http(&reader, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(limits(Value::Null))).await.0, StatusCode::FORBIDDEN);
+    let (s, set) = d.http(OPERATOR, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(limits(json!({ "calls_per_minute": null, "per_caller_per_minute": 1 })))).await;
+    assert_eq!((s, &set["limits"]), (StatusCode::OK, &json!({ "calls_per_minute": null, "per_caller_per_minute": 1 })), "{set}");
+    assert_eq!(d.send(as_who(&reader), Some(json!({}))).await.0, StatusCode::OK);
+    let (s, over, _) = d.send(as_who(&reader), Some(json!({}))).await;
+    assert_eq!((s, over["code"].as_str(), over["per"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("upstream_rate_limited"), Some("caller")), "{over}");
+    assert_eq!(d.send(as_who(OPERATOR), Some(json!({}))).await.0, StatusCode::OK, "another caller has its own");
+    assert_eq!(d.http(OPERATOR, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(limits(Value::Null))).await.1["limits"], json!({ "calls_per_minute": null, "per_caller_per_minute": null }));
+
+    // The upstream's own error, then a call it didn't answer: each is counted as what it was, and
+    // the last one's reason is kept (the upstream's own words marked as its answers are).
+    mood("error");
+    assert_eq!(d.send(as_who(OPERATOR), Some(json!({}))).await.1["is_error"], true);
+    let stats = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await.1["stats"].clone();
+    assert_eq!(stats["last_error"], json!({ "kind": "tool_error", "upstream_text": "no such issue", "outside": true }), "{stats}");
+    mood("down");
+    assert_eq!(d.send(as_who(OPERATOR), Some(json!({}))).await.1["code"], "upstream_unreachable");
+
+    // It answers 429 with Retry-After: that call is a 429 here too, and the next isn't sent at
+    // all while roll leaves it alone. What it last listed stands meanwhile.
+    mood("busy");
+    let (s, busy, headers) = d.send(as_who(OPERATOR), Some(json!({}))).await;
+    assert_eq!((s, busy["code"].as_str(), header(&headers, "retry-after")), (StatusCode::TOO_MANY_REQUESTS, Some("upstream_busy"), Some(120)), "{busy}");
+    mood("");
+    let reached = sent();
+    let (s, held, headers) = d.send(as_who(OPERATOR), Some(json!({}))).await;
+    assert_eq!((s, held["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("upstream_busy")), "{held}");
+    assert!(matches!(header(&headers, "retry-after"), Some(1..=120)) && sent() == reached, "a held call reached the upstream");
+    assert_eq!(d.names(OPERATOR).await, ["tracker__create_issue", "tracker__search"]);
+
+    // Eleven calls got as far as the limits: five answered (one of them the tool's own error),
+    // one unreachable, five refused by a limit or a hold. A token that only reads it gets no stats.
+    let (_, seen) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
+    let stats = &seen["stats"];
+    let counted = ["calls", "tool_errors", "unreachable", "limited"].map(|k| stats[k].as_u64());
+    assert_eq!(counted, [Some(11), Some(1), Some(1), Some(5)], "{stats}");
+    assert!(stats["p50_ms"].is_u64() && stats["p95_ms"].is_u64() && stats["last_error_at"].is_i64() && stats["last_error"]["kind"] == "limited", "{stats}");
+    let (s, read) = d.http(&reader, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
+    assert_eq!((s, read.get("stats")), (StatusCode::OK, None), "{read}");
+}
+
 /// The fake authorization server and the upstream it guards (`/work`): which accounts hold which
 /// tokens, and whose token made each call.
 #[derive(Default)]

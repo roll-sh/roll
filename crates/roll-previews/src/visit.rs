@@ -19,7 +19,7 @@ use crate::{Engine, Error, Result};
 /// Where a ticket comes back to on the preview's own host.
 pub const PATH: &str = "/__roll/visit";
 /// How long a ticket is good for, and a session.
-const TICKET_MS: i64 = 60_000;
+pub(crate) const TICKET_MS: i64 = 60_000;
 pub const SESSION_S: i64 = 12 * 3600;
 
 /// The session cookie's name on a preview's hosts.
@@ -228,7 +228,7 @@ impl Engine {
         }
         let ticket = format!("rlv_{}", crate::store::new_token());
         let until = self.store.now_ms()? + TICKET_MS;
-        if !self.store.put_visit_ticket(&crate::store::bypass_hash(&ticket), id, &row.project_id, user, handle, session, until)? {
+        if !self.store.put_visit_ticket(&crate::store::bypass_hash(&ticket), id, &row.project_id, user, handle, session, until, None)? {
             return Err(Error::BadRequest("this preview's project doesn't let people in by signing in (access: team)".into()));
         }
         let mut path = url.path().to_string();
@@ -355,7 +355,8 @@ mod tests {
         let _ = engine.visitors.set(ada.clone());
         // The app: says what it saw, cookies included.
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        rt.pretend_running(&id, "web", upstream.local_addr().unwrap());
+        let up = upstream.local_addr().unwrap();
+        rt.pretend_running(&id, "web", up);
         tokio::spawn(async move {
             loop {
                 let Ok((mut s, _)) = upstream.accept().await else { return };
@@ -443,6 +444,29 @@ mod tests {
         let (status, _, _, body) = visit("/hello", "application/json", Some(&format!("a=b; roll_visit_{id}=junk; {session}; roll_access_{id}={token}"))).await;
         assert_eq!((status, body.as_str()), (200, "service saw /hello with cookies [a=b]"));
         assert_eq!(opened("ada opened it (signed in to roll)"), 1, "once per session, not per request");
+        // With a second service, a browser's page load hands their session on to it (docs/previews.md,
+        // "Its own services"): a one-use ticket that host trades for a session of its own, which
+        // lets them in there and is no news in the activity.
+        store.want_service(&id, "api", "acme/web", "cs_1", 512, &|h| format!("http://{h}.preview.test")).unwrap();
+        rt.pretend_running(&id, "api", up);
+        // (a browser's navigation, or a page's own request)
+        let at = |host: &'static str, path: &str, navigation: bool, cookie: Option<&str>| {
+            let mut b = Request::get(path).header(header::HOST, host).header("sec-fetch-dest", if navigation { "document" } else { "empty" });
+            if let Some(c) = cookie {
+                b = b.header(header::COOKIE, c);
+            }
+            send(b.body(axum::body::Body::empty()).unwrap())
+        };
+        let (status, location, ..) = at(host, "/hello", true, Some(&session)).await;
+        let on = location.strip_prefix("http://api-pr1-shop.preview.test").unwrap_or_else(|| panic!("{status} {location}")).to_string();
+        assert!(status == 302 && on.starts_with("/__roll/pass?ticket=rlv_") && on.ends_with("&from=web&to=%2Fhello"), "{location}");
+        let (status, location, cookie, _) = at("api-pr1-shop.preview.test", &on, true, None).await;
+        let theirs = cookie.split(';').next().unwrap().to_string();
+        assert!(status == 302 && location == "http://web-pr1-shop.preview.test/hello" && theirs.starts_with(&format!("roll_visit_{id}=rls_")) && theirs != session, "{status} {location} {cookie}");
+        assert_eq!(at("api-pr1-shop.preview.test", "/hello", false, Some(&theirs)).await.3, "service saw /hello with cookies []");
+        assert_eq!(at("api-pr1-shop.preview.test", &on, true, None).await.2, "", "a ticket is used once");
+        assert_eq!(opened("ada opened it (signed in to roll)"), 1, "the same visit");
+        store.drop_service(&id, "api").unwrap();
         let (status, _, _, body) = send(Request::get(format!("/v1/previews/{id}/visitors")).body(axum::body::Body::empty()).unwrap()).await;
         let visitors: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!((status, visitors[0]["who"].as_str(), visitors.as_array().map(Vec::len)), (200, Some("ada"), Some(1)), "{body}");

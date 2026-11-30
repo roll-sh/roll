@@ -9788,6 +9788,23 @@
   },
   "type": "object"
  },
+ "previews_project_notes": {
+  "properties": {
+   "next": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "notes": {
+    "type": [
+     "array",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
  "previews_refresh": {
   "properties": {
    "base_change": {},

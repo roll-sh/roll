@@ -80,10 +80,12 @@ impl Engine {
         let own = project_env(&s, r.branch.as_deref()).into_iter().chain(self.store.vars(id)?).collect::<Vec<_>>();
         let keyed = served_keyed(&secrets, &plain, &own, &branches);
         let mut values = secret_values(&secrets, &plain, &own, &branches);
-        // Roll's own credentials a start gets (its traces intake's token, its SMTP password): from
-        // the store, so they're hidden after a restart or a move as well.
+        // Roll's own credentials a start gets (its traces intake's token, its SMTP password, the
+        // key its services call each other with): from the store, so they're hidden after a
+        // restart or a move as well.
         values.push(self.store.trace_token(id)?);
         values.push(self.store.mail_password(id)?);
+        values.extend(self.store.service_key(id)?);
         // What the app's sign-in types as written (`github.login`): it may be a password someone
         // pasted, and the app's code can print what it's sent.
         values.extend(s.github.login.iter().flat_map(|l| l.steps.literals()));

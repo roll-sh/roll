@@ -1435,6 +1435,64 @@ Checked against Elasticsearch 9.5.5 (captures in
 - A point in time keeps only its alias filters: each search on it applies its reader's document
   and field level security as the roles are then, as Elasticsearch does (a scroll keeps its
   opener's, as Elasticsearch's scroll context does).
+- A filtered alias bounds a reader that reaches its index only through filtered aliases (roll's
+  per-index routes on an alias, a role or API key naming only the alias), where Elasticsearch
+  applies the filter to searches alone. The bound is asked per action, as document level security
+  is: a grant of gets alone on the alias is bounded, and a get of the index by a grant on its
+  name isn't. A reader of the index by name, or through an alias without a filter, gets
+  Elasticsearch's behaviour. For a bounded reader:
+  - gets, `_mget`, `_explain`, term vectors and queries' lookups don't read a document outside
+    the filters (not found);
+  - `suggest`, `profile` and `_validate` with `explain` or `rewrite` are refused (400), and
+    `_terms_enum` answers no terms;
+  - a change to the index's mapping or settings through the alias is refused (403).
+- Document level security, a role's query or an alias bound alike, differs from Elasticsearch
+  9.5.5 in five places, each checked against it:
+  - **Indexed fields only.** A role query reads no runtime field, where Elasticsearch's reads the
+    mapping's: there a runtime field mapped over the field a role query reads decides what the
+    reader sees. On roll it reads the indexed field. A role query, or the filter of an alias
+    that bounds the reader, that names a field which is only a runtime field doesn't build: by
+    its name, as a composite's sub-field (`comp.flag`), or by a pattern or object path that
+    reaches it (`exists` on `obj` or `obj.fl*`, a `fields` pattern such as `*`, or free text
+    with no `fields` at all, which searches the index's default fields: `*`). The reader's
+    searches on the index fail (400), its reads by id answer not found for every id, and it
+    reads nothing there, whatever the clause (a negated clause on a field taken for unmapped
+    would show every document). A field no mapping has is unmapped, as on Elasticsearch. Two
+    things follow. On an index with `dynamic: runtime`, the first document that holds a field a
+    restriction negates makes it a runtime field, and the restricted reader's requests fail
+    from then on. And a `script` query in a restriction sees no runtime field either:
+    `doc['f']` fails for one, and `doc.containsKey('f')` is false.
+  - **Term vectors' statistics.** `term_statistics`, `field_statistics` and `filter` are refused
+    (400) for a reader some documents are hidden from, and `field_statistics` is off by default
+    for it. Elasticsearch answers the shard's numbers, which say how many hidden documents hold
+    a term the caller types.
+  - **`_validate` with `explain`.** It prints the reader's query without its restriction, as
+    Elasticsearch does; `rewrite` is refused, with Elasticsearch's message.
+  - **Refusals' shape.** `suggest` and `profile` answer Elasticsearch's 400
+    `security_exception` (roll answered a validation exception before).
+  - **A bounding alias and field level security.** A restriction is built on the index's
+    fields, never on the ones the reader's field level security leaves it, as Elasticsearch
+    builds a role query. That holds for the filter of an alias that bounds the reader too: a
+    role naming only the alias, whose `field_security` hides the field the alias's filter
+    reads, still reads only what the alias shows. On Elasticsearch the alias's filter sees the
+    field as unmapped there, and a negated one shows every document.
+  What matches it, and was wrong before: a role's query on a field the same role's
+  `field_security` hides restricts searches as it does gets (searches took the field for
+  unmapped, so a negated clause showed every document); a `terms` or `multi_terms` aggregation with
+  `min_doc_count: 0` lists only the terms of documents the reader sees; `has_child`,
+  `has_parent`, their inner hits and the `children` and `parent` aggregations don't reach a
+  hidden parent or child; a role granting gets alone restricts gets by its query and fields; and
+  a role's query or field security granted on a data stream alias applies to the data stream's
+  backing indices. An `index_filter` is decided over what the reader sees: a point in time
+  counts it there, and field caps and `_terms_enum` never leave out an index some documents of
+  are hidden from the reader (Elasticsearch's can-match reads no terms; roll's rewrite would).
+  `_cat/count` counts as a search, so an alias's filter and document level security apply to it
+  (it summed the shards' documents before), and it counts a query as Elasticsearch's does: `q`
+  with `df`, `analyzer`, `analyze_wildcard`, `lenient` and `default_operator`, or a body's
+  `query` (the `source` parameter isn't read). An alias request from a user under document or
+  field level security answers Elasticsearch's 400 (it was a 403). `significant_terms`' background stays inside an
+  alias's filter and the reader's restriction. Scores and `explain` use the shard's statistics,
+  as on Elasticsearch.
 - The shard request cache charges each entry what it holds (its aggregations and key) until it
   goes, and the cluster's entries together hold at most `indices.requests.cache.size` (1% of the
   node's budget), the least recently used going first. Searches on a point in time don't use

@@ -99,6 +99,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/{id}/visitors", get(visitors))
         .route("/v1/previews/projects/{project}/settings", get(settings).put(put_settings))
         .route("/v1/previews/projects/{project}/usage", get(usage))
+        .route("/v1/previews/projects/{project}/notes", get(project_notes))
         .route("/v1/previews/projects/{project}/mask-suggestions", get(mask_suggestions))
         .route("/v1/previews/projects/{project}/bypass", get(bypass).post(rotate_bypass).delete(delete_bypass))
         .route("/v1/previews/projects/{project}/hooks", get(hooks).post(create_hook))
@@ -257,11 +258,25 @@ fn check_id(id: &str) -> crate::Result<()> {
 struct ListQuery {
     project: Option<String>,
     state: Option<String>,
+    /// Only previews with open notes (`open`), or with open notes nobody has answered
+    /// (`unanswered`).
+    notes: Option<String>,
+}
+
+/// Which notes a `notes=`/`state=` filter keeps: `Some(true)` only unanswered ones.
+fn notes_filter(s: Option<&str>) -> crate::Result<Option<bool>> {
+    match s {
+        None => Ok(None),
+        Some("open") => Ok(Some(false)),
+        Some("unanswered") => Ok(Some(true)),
+        Some(other) => Err(Error::BadRequest(format!("notes are open or unanswered, not {other}"))),
+    }
 }
 
 async fn list(AxState(e): S, axum::Extension(visible): axum::Extension<Visible>, Query(q): Query<ListQuery>) -> crate::Result<Json<Vec<Preview>>> {
     let state = q.state.as_deref().map(State::parse).transpose()?;
-    blocking(e, move |e| {
+    let with_notes = notes_filter(q.notes.as_deref())?;
+    let rows = blocking(e.clone(), move |e| {
         if let Some(p) = &q.project {
             if !visible.sees(p) {
                 return Err(Error::NotFound("no such preview or project".into()));
@@ -269,10 +284,72 @@ async fn list(AxState(e): S, axum::Extension(visible): axum::Extension<Visible>,
             e.workspace_project(p)?;
         }
         let rows = e.store.rows(q.project.as_deref())?;
-        rows.into_iter().filter(|r| visible.sees(&r.project_id) && state.is_none_or(|s| r.state == s)).map(|r| e.store.view(r).map(Preview::light)).collect::<crate::Result<Vec<_>>>()
+        Ok(rows.into_iter().filter(|r| visible.sees(&r.project_id) && state.is_none_or(|s| r.state == s)).collect::<Vec<_>>())
+    })
+    .await?;
+    // Every row's open notes, counted in one read of them all (never one per row). One being
+    // deleted counts none, as the project's notes list none of its.
+    let open = e.open_notes_in(rows.iter().filter(|r| r.desired != crate::Desired::Deleted)).await.map_err(|err| Error::Internal(format!("{err:#}")))?;
+    blocking(e, move |e| {
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let count = open.get(&r.id).map(|n| crate::notes::NoteCount::of(n));
+            match (with_notes, count) {
+                (Some(_), None) => continue,
+                (Some(true), Some(n)) if n.unanswered == 0 => continue,
+                _ => {}
+            }
+            let mut p = e.store.view(r)?.light();
+            p.notes = count;
+            out.push(p);
+        }
+        Ok(out)
     })
     .await
     .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectNotesQuery {
+    /// `open` (the default) or `unanswered`.
+    state: Option<String>,
+    limit: Option<usize>,
+    /// The `next` of the page before.
+    after: Option<String>,
+}
+
+/// Whether the caller reads preview `r`, asked of the gate's own decision: a person's (their
+/// session, or their token within it) through [`roll_auth::Reach`], a token's by its grant. The
+/// operator, an admin and an open daemon carry neither and read every one. Blocking.
+fn reads(ext: &axum::http::Extensions, r: &crate::store::Row) -> bool {
+    use roll_auth::scope::{Action, Outcome, Resource};
+    if let Some(reach) = roll_auth::Reach::on(ext) {
+        return reach.allows(&r.id, Action::Read);
+    }
+    let preview = Resource { product: "previews".into(), id: Some(r.id.clone()), project: Some(r.project_id.clone()), environment: Some("preview".into()), protected: Some(false), ..Default::default() };
+    roll_auth::Grant::on(ext).is_none_or(|g| g.allows(&preview, Action::Read) == Outcome::Allow)
+}
+
+/// A project's open notes across its previews, newest first, a page at a time (`{notes, next}`):
+/// each note names its preview and change. Only the previews the caller reads are read from: a
+/// grant that names some of the project's previews sees those previews' notes and no others.
+async fn project_notes(AxState(e): S, Path(project): Path<String>, Query(q): Query<ProjectNotesQuery>, ext: axum::http::Extensions) -> crate::Result<Json<Value>> {
+    let unanswered = notes_filter(q.state.as_deref())?.unwrap_or(false);
+    let limit = q.limit.unwrap_or(50).clamp(1, crate::notes::PROJECT_NOTES_MAX);
+    let after = match q.after.as_deref() {
+        None => None,
+        Some(a) => Some(crate::notes::parse_cursor(a).ok_or_else(|| Error::BadRequest("after is a page's next".into()))?),
+    };
+    let rows = blocking(e.clone(), move |e| {
+        e.workspace_project(&project)?;
+        Ok(e.store.rows(Some(&project))?.into_iter().filter(|r| reads(&ext, r)).collect::<Vec<_>>())
+    })
+    .await?;
+    let (notes, next) = e.project_notes(&rows, unanswered, after, limit).await.map_err(|err| Error::Internal(format!("{err:#}")))?;
+    let mut v = json!({ "notes": notes, "next": next });
+    mark_guests(&mut v);
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]

@@ -130,7 +130,8 @@ CREATE TABLE IF NOT EXISTS visit_tickets (
     user_id TEXT NOT NULL,
     roll_session TEXT NOT NULL,
     expires_at INTEGER NOT NULL,
-    handle TEXT NOT NULL DEFAULT ''
+    handle TEXT NOT NULL DEFAULT '',
+    session_until INTEGER
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS visit_sessions (
     hash TEXT PRIMARY KEY,
@@ -1227,6 +1228,10 @@ impl Store {
         if !db.has_column("visit_tickets", "handle")? {
             db.add_column("visit_tickets", "handle", "TEXT NOT NULL DEFAULT ''")?;
         }
+        // The end of the session a ticket was handed on from (none: a dashboard's ticket).
+        if !db.has_column("visit_tickets", "session_until")? {
+            db.add_column("visit_tickets", "session_until", "INTEGER")?;
+        }
         if !db.has_column("shares", "opened_day")? {
             db.add_column("shares", "opened_day", "INTEGER")?;
         }
@@ -2220,7 +2225,7 @@ impl Store {
         let mut out = Vec::new();
         for p in projects {
             if let Some(cols) = self.settings(&p)?.masking.get(&key).filter(|c| !c.is_empty()) {
-                out.push(crate::engine::mask_digest_of(Some(cols)));
+                out.push(crate::engine::mask_base_digest(&p, cols));
             }
         }
         Ok(out)
@@ -3032,6 +3037,18 @@ impl Store {
         Ok(hex::encode(&m.finalize().into_bytes()[..16]))
     }
 
+    /// A project's masking salt ([`crate::mask::Salt`]), derived from the store's key (kept sealed
+    /// with the deployment key) as a preview's SMTP password is: nothing more is kept, every node
+    /// derives the same one, and no project's says anything of another's. With no deployment key
+    /// the store's key is this process's own, so a restart changes it (local development).
+    pub fn mask_salt(&self, project: &str) -> Result<crate::mask::Salt> {
+        use hmac::Mac;
+        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        m.update(b"mask:");
+        m.update(project.as_bytes());
+        Ok(crate::mask::Salt::new(hex::encode(m.finalize().into_bytes())))
+    }
+
     /// The token in a preview's OpenTelemetry intake's path (`…/otlp/{token}`), derived as its SMTP
     /// password is (nothing kept; a new signing key changes them all).
     pub fn trace_token(&self, id: &str) -> Result<String> {
@@ -3040,6 +3057,34 @@ impl Store {
         m.update(b"otlp:");
         m.update(id.as_bytes());
         Ok(hex::encode(&m.finalize().into_bytes()[..16]))
+    }
+
+    /// The key a preview's own services call each other with through its gate
+    /// (`ROLL_PREVIEW_KEY`, sent as `x-roll-preview-key`), derived as its SMTP password is from its
+    /// id, how often it was rebuilt and whether its code is the repo's own: nothing kept, another
+    /// preview's never opens this one, and a rebuild's services start with a new one while the
+    /// old one stops at once. None for a
+    /// preview being deleted, and for a fork's whose server reaches nothing outside roll
+    /// (`egress_forks`): whoever wrote that code could carry the key out in a page a reviewer's
+    /// browser leaves with, and then talk to their own code from outside, around the egress rule.
+    pub fn service_key(&self, id: &str) -> Result<Option<String>> {
+        use hmac::Mac;
+        let Ok(r) = self.row(id) else { return Ok(None) };
+        if r.desired == crate::Desired::Deleted {
+            return Ok(None);
+        }
+        if !r.trusted && self.settings(&r.project_id)?.egress_for(false) == crate::settings::EgressRule::Roll {
+            return Ok(None);
+        }
+        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        m.update(b"service:");
+        m.update(id.as_bytes());
+        m.update(b":");
+        m.update(self.rebuilds(id)?.to_string().as_bytes());
+        // Whose code holds it: one a fork's code had opens nothing once the preview is the
+        // repo's own (nor the other way round).
+        m.update(if r.trusted { b":repo" } else { b":fork" });
+        Ok(Some(format!("rpk_{}", hex::encode(&m.finalize().into_bytes()[..16]))))
     }
 
     /// A preview's service's address for roll's OIDC issuer (`ROLL_OIDC_URL`), derived from its id
@@ -3138,6 +3183,33 @@ impl Store {
             };
             Ok::<_, Error>(())
         })
+    }
+
+    /// [`Store::resolved_notes`] for many previews in one read (200 at a time): `(preview, note)`.
+    pub fn resolved_notes_of(&self, previews: &[String]) -> Result<std::collections::HashSet<(String, String)>> {
+        let mut out = std::collections::HashSet::new();
+        for chunk in previews.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            out.extend(self.db.read(|c| c.query(&format!("SELECT preview_id, review_id FROM resolved_notes WHERE preview_id IN ({marks})"), chunk, |r| Ok((r.get(0)?, r.get(1)?))))?);
+        }
+        Ok(out)
+    }
+
+    /// [`Store::note_work`] and [`Store::cropped_notes`] for many previews in two reads (200 at a
+    /// time), by `(preview, note)`: the item made of a note, and how its picture was taken.
+    #[allow(clippy::type_complexity)]
+    pub fn note_extras_of(&self, previews: &[String]) -> Result<(std::collections::HashMap<(String, String), (u64, String)>, std::collections::HashMap<(String, String), Cropped>)> {
+        let (mut work, mut crops) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+        for chunk in previews.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let made: Vec<(String, String, i64, String)> =
+                self.db.read(|c| c.query(&format!("SELECT preview_id, review_id, number, url FROM note_work WHERE number > 0 AND preview_id IN ({marks})"), chunk, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))?;
+            work.extend(made.into_iter().map(|(p, n, number, url)| ((p, n), (number as u64, url))));
+            let taken: Vec<(String, String, Cropped)> =
+                self.db.read(|c| c.query(&format!("SELECT preview_id, note_id, seen, own FROM note_crops WHERE preview_id IN ({marks})"), chunk, |r| Ok((r.get(0)?, r.get(1)?, (r.get(2)?, r.get(3)?)))))?;
+            crops.extend(taken.into_iter().map(|(p, n, c)| ((p, n), c)));
+        }
+        Ok((work, crops))
     }
 
     pub fn resolved_notes(&self, preview: &str) -> Result<std::collections::HashSet<String>> {
@@ -4477,15 +4549,17 @@ impl Store {
     /// A one-use ticket for `user` (`handle`, signed in as roll session `roll_session`) into
     /// preview `id`, kept by its SHA-256. `false`, and nothing kept, unless the project has team
     /// access: read in the same write, so a change of access (which deletes tickets) can't miss it.
+    /// `session_until`: when the session it was handed on from ends (another of the preview's
+    /// hosts'), which the session it opens never outlasts; none for a ticket roll's dashboard gave.
     #[allow(clippy::too_many_arguments)]
-    pub fn put_visit_ticket(&self, hash: &str, id: &str, project: &str, user: &str, handle: &str, roll_session: &str, expires_at: i64) -> Result<bool> {
+    pub fn put_visit_ticket(&self, hash: &str, id: &str, project: &str, user: &str, handle: &str, roll_session: &str, expires_at: i64, session_until: Option<i64>) -> Result<bool> {
         self.db.write(|c| {
             if !team_access(c, project)? {
                 return Ok(false);
             }
             c.execute(
-                "INSERT INTO visit_tickets (hash, preview_id, project_id, user_id, handle, roll_session, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                params![hash, id, project, user, handle, roll_session, expires_at],
+                "INSERT INTO visit_tickets (hash, preview_id, project_id, user_id, handle, roll_session, expires_at, session_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                params![hash, id, project, user, handle, roll_session, expires_at, session_until],
             )?;
             Ok::<_, Error>(true)
         })
@@ -4493,18 +4567,20 @@ impl Store {
 
     /// A ticket used: it goes either way (and every expired one with it), and if it was this
     /// preview's, still good, and its project still has team access, a session (`session`, by
-    /// its SHA-256, until `expires_at`) takes its place in the same write. The session's
+    /// its SHA-256, until `expires_at`, or the end of the session its ticket was handed on from
+    /// if that comes first) takes its place in the same write. The session's
     /// person, roll session and project. Who it is goes in the preview's activity (once per
     /// session: a session is opened once) and its visitors ([`Store::visitors`]).
     pub fn open_visit_session(&self, ticket: &str, session: &str, id: &str, expires_at: i64, now: i64) -> Result<Option<VisitSession>> {
         self.db.write(|c| {
-            let row: Option<(String, String, String, String, i64, String)> = c
-                .query_row("SELECT preview_id, project_id, user_id, roll_session, expires_at, handle FROM visit_tickets WHERE hash = ?", [ticket], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            let row = c
+                .query_row("SELECT preview_id, project_id, user_id, roll_session, expires_at, handle, session_until FROM visit_tickets WHERE hash = ?", [ticket], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?, r.get::<_, Option<i64>>(6)?))
                 })
                 .optional()?;
             c.execute("DELETE FROM visit_tickets WHERE hash = ? OR expires_at < ?", params![ticket, now])?;
-            let Some((_, project, user, roll_session, _, handle)) = row.filter(|(p, _, _, _, exp, _)| p == id && *exp >= now) else { return Ok(None) };
+            let Some((_, project, user, roll_session, _, handle, session_until)) = row.filter(|(p, _, _, _, exp, _, _)| p == id && *exp >= now) else { return Ok(None) };
+            let expires_at = session_until.map_or(expires_at, |until| until.min(expires_at));
             if !team_access(c, &project)? {
                 return Ok(None);
             }
@@ -4855,13 +4931,14 @@ impl Store {
             regressions_accepted,
             regressions_compared,
             intercepted,
+            notes: None,
             timeline,
             page_speed,
             page_health,
             page_a11y,
             screenshot_link,
             diff_link,
-            notes: Vec::new(),
+            note_links: Vec::new(),
             last_reset_at: r.last_reset_at,
             last_active_at: r.last_active_at,
             expires_at: r.expires_at,
