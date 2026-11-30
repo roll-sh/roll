@@ -2,6 +2,7 @@ import { Plus, Radio, Trash2, X } from "lucide-react";
 import { useState } from "react";
 import { rel, tasks, type Topic, type TopicEndpoint } from "@/lib/tasks-api";
 import { btn, CopyButton, Empty, ICON, iconBtn, InlineError, input, Loading, Panel, primary, useActions, useNow, usePoll } from "./ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 /** "https://a.com/x billing" → {url, name}; one endpoint per line. */
 function parseEndpoints(text: string): TopicEndpoint[] {
@@ -84,8 +85,8 @@ function TopicRow({ topic: t, act }: { topic: Topic; act: (key: string, fn: () =
         <button
           title="Delete topic"
           disabled={busy !== null}
-          onClick={() => {
-            if (confirm(`Delete topic ${t.name}? Messages already fanned out keep going.`)) act(`del-${t.name}`, () => tasks.deleteTopic(t.name));
+          onClick={async () => {
+            if ((await confirmAction(`Delete topic ${t.name}? Messages already fanned out keep going.`))) act(`del-${t.name}`, () => tasks.deleteTopic(t.name));
           }}
           className={`${iconBtn} hover:text-danger`}
         >

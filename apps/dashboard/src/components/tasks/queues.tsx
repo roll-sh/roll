@@ -2,6 +2,7 @@ import { Pause, Pencil, Play, Plus, Trash2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { formatDuration, formatRate, rel, tasks, TasksApiError, type Queue, type QueueUpdate } from "@/lib/tasks-api";
 import { btn, Chip, Empty, ICON, iconBtn, InlineError, input, Loading, Panel, primary, Spinner, StateDot, useActions, useNow, usePoll } from "./ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 export function QueuesTab() {
   const { run, busy } = useActions();
@@ -18,14 +19,14 @@ export function QueuesTab() {
     return out;
   };
 
-  const remove = (q: Queue) => {
-    if (!confirm(`Delete queue ${q.name}?`)) return;
+  const remove = async (q: Queue) => {
+    if (!(await confirmAction(`Delete queue ${q.name}?`))) return;
     act(`del-${q.name}`, async () => {
       try {
         return await tasks.deleteQueue(q.name);
       } catch (e) {
         if (!(e instanceof TasksApiError && e.status === 409)) throw e;
-        if (!confirm(`${q.name} still has unfinished messages. Cancel them and delete the queue anyway?`))
+        if (!(await confirmAction(`Delete queue ${q.name} anyway? It still has unfinished messages; they're canceled.`)))
           throw new Error(`Kept ${q.name}: it still has unfinished messages.`);
         return tasks.deleteQueue(q.name, true);
       }

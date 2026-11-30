@@ -4,6 +4,7 @@ import { formatNum, type MigrateResult, qapi, type Shovel, type SkippedItem } fr
 import { useAction, usePoll } from "./hooks";
 import { QueuesShell } from "./shell";
 import { btn, Empty, ErrorNote, Field, ICON, input, Panel, Pending, primary, StateDot, td, th, Toggle } from "./ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 /**
  * Where a migration shovel is. Only a running shovel that has read the source and found it
@@ -64,9 +65,7 @@ export function Migrate() {
 
   const stop = async () => {
     if (
-      !confirm(
-        `Stop the migration? Its ${list.length} shovel${list.length === 1 ? " is" : "s are"} removed along with the source credentials they hold. Messages already moved stay here; anything still in the source stays there.`,
-      )
+      !(await confirmAction(`Stop the migration? Its ${list.length} shovel${list.length === 1 ? " is" : "s are"} removed along with the source credentials they hold. Messages already moved stay here; anything still in the source stays there.`))
     )
       return;
     const out = await run("stop", () => qapi.stopMigration());
