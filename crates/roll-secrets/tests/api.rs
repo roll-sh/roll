@@ -2247,6 +2247,16 @@ async fn references_imports_and_personal_values_resolve_and_cycles_are_reported(
     assert!(made_sees.as_array().unwrap().iter().all(|r| !r["summary"].as_str().unwrap().starts_with(&format!("#{seq} "))), "nor a token its person made: {made_sees}");
     assert_eq!((api.ok(Method::GET, "/audit/verify", None).await["ok"].clone(), admin("eve", Method::GET, "/audit/verify", None).await.1["ok"].clone()), (json!(true), json!(true)), "the chain holds every row, whoever asks");
 
+    // A rollback is of the shared keys and its caller's own overrides: another person's rollback
+    // neither takes an override back nor names it, and their own does.
+    let (_, newer) = admin("root", Method::PUT, "/environments/staging/secrets/SHARED", Some(json!({ "value": "newer", "type": "personal" }))).await;
+    let to = json!({ "to": newer["change"]["seq"].as_i64().unwrap_or_else(|| panic!("{newer}")) - 1 });
+    let (s, back) = admin("eve", Method::POST, "/environments/staging/rollback", Some(to.clone())).await;
+    assert!(s.is_success() && back["items"] == json!([]) && back["change"].is_null(), "{s} {back}");
+    assert_eq!(shared_for("root").await, "newer");
+    let (_, back) = admin("root", Method::POST, "/environments/staging/rollback", Some(to)).await;
+    assert_eq!((back["items"][0]["key"].as_str(), back["items"].as_array().map(Vec::len), shared_for("root").await), (Some("SHARED"), Some(1), json!("again")), "{back}");
+
     // A fingerprint tests a guess against a value, so it shows only where the caller may reveal
     // the key, decided key by key: in a change's items and its state, a key's versions, and a
     // write's own answer.
@@ -2274,7 +2284,8 @@ async fn references_imports_and_personal_values_resolve_and_cycles_are_reported(
     // anyone else reads changes, so it needs no approval. Its person writes it directly, in a
     // protected environment too; a shared key there still goes through a request.
     api.ok(Method::PUT, "/environments/staging/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
-    let own = json!({ "ops": [{ "op": "set", "key": "SHARED", "value": "in-protected", "type": "personal" }] });
+    let personal_op = |value: &str| json!({ "op": "set", "key": "SHARED", "value": value, "type": "personal" });
+    let own = json!({ "ops": [personal_op("in-protected")] });
     let (s, e) = admin("root", Method::POST, "/environments/staging/requests", Some(own.clone())).await;
     assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().is_some_and(|e| e.contains("SHARED is a personal value") && e.contains("Set it directly")), "{s} {e}");
     let (s, e) = admin("root", Method::POST, "/environments/staging/changes", Some(own)).await;
@@ -2282,6 +2293,14 @@ async fn references_imports_and_personal_values_resolve_and_cycles_are_reported(
     assert_eq!((shared_for("root").await, shared_for("eve").await), (json!("in-protected"), json!("from-staging")));
     let (s, e) = admin("root", Method::PUT, "/environments/staging/secrets/OTHER", Some(json!({ "value": "needs-a-request" }))).await;
     assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("approval_required")));
+    // A request for both carries the shared key alone, and the personal one is written with it:
+    // its reviewer reads neither the key nor a value of it.
+    let both = json!({ "ops": [{ "op": "set", "key": "OTHER", "value": "proposed" }, personal_op("with-the-request")] });
+    let (s, request) = admin("root", Method::POST, "/environments/staging/requests", Some(both)).await;
+    let keys = |v: &Value| v.as_array().unwrap_or_else(|| panic!("{v}")).iter().map(|i| i["key"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!((s, keys(&request["items"]), shared_for("root").await), (StatusCode::CREATED, vec!["OTHER".to_string()], json!("with-the-request")), "{request}");
+    let (_, values) = admin("eve", Method::GET, &format!("/environments/staging/requests/{}/values", request["id"].as_str().unwrap()), None).await;
+    assert!(keys(&values) == ["OTHER"] && !values.to_string().contains("with-the-request"), "{values}");
 }
 
 #[tokio::test]
