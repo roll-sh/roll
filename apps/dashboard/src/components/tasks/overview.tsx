@@ -279,7 +279,7 @@ function Backlog({ stats, go }: { stats: Stats | null; go: (t: Tab) => void }) {
                 className="flex cursor-pointer items-center gap-3 border-b border-line px-5 py-2.5 transition last:border-0 hover:bg-panel-2/60"
               >
                 <StateDot state={q.paused ? "paused" : s.active > 0 ? "live" : total > 0 ? "pending" : "delivered"} />
-                <span className="w-32 shrink-0 truncate font-mono text-[12px]">{q.name}</span>
+                <span title={q.name} className="w-32 shrink-0 truncate font-mono text-[12px]">{q.name}</span>
                 <div className="flex h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-line">
                   <div className="h-full bg-accent transition-[width] duration-500" style={{ width: `${(s.active / max) * 100}%` }} />
                   <div className="h-full bg-fg/40 transition-[width] duration-500" style={{ width: `${(s.ready / max) * 100}%` }} />
@@ -313,7 +313,7 @@ function Workers({ stats }: { stats: Stats | null }) {
             <li key={n.id} className="flex items-center gap-3 border-b border-line px-5 py-3 last:border-0">
               <StateDot state={now - n.seen_at < LIVE_MS ? (n.inflight > 0 ? "live" : "delivered") : "canceled"} title={`seen ${rel(n.seen_at, now)}`} />
               <div className="min-w-0 flex-1">
-                <p className="truncate font-mono text-[12px]">{n.id}</p>
+                <p title={n.id} className="truncate font-mono text-[12px]">{n.id}</p>
                 <p className="text-[11px] text-subtle">
                   up {rel(n.started_at, now).replace(" ago", "")} · seen {rel(n.seen_at, now)}
                 </p>

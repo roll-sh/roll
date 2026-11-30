@@ -413,8 +413,8 @@ function Health({ upstream, limits, stats, onLimited }: { upstream: Upstream; li
           <dl className="grid grid-cols-3 gap-px overflow-hidden rounded-lg border border-line bg-line sm:grid-cols-6">
             {tiles.map(([label, value]) => (
               <div key={label} className="min-w-0 bg-panel px-3 py-2">
-                <dt className="truncate text-[11px] text-subtle">{label}</dt>
-                <dd className="mt-0.5 truncate font-mono text-[13px] text-fg tabular-nums">{value}</dd>
+                <dt title={label} className="truncate text-[11px] text-subtle">{label}</dt>
+                <dd title={value} className="mt-0.5 truncate font-mono text-[13px] text-fg tabular-nums">{value}</dd>
               </div>
             ))}
           </dl>

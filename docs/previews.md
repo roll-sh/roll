@@ -1511,7 +1511,7 @@ thirty-fourth review found them in the clear.
   API keys (`SENDGRID_API_KEY`, `POSTMARK_SERVER_TOKEN`, `RESEND_API_KEY`, …) are removed. With
   no catcher listening (its port taken) they point nowhere: mail fails rather than reaching
   anyone. The sheet and `roll preview mail` list what was caught (`GET …/mail`; each opened as
-  text, `…/mail/{id}` or `--read <id>`, never rendered). `mail: "deliver"` hands the project's own settings through. A deploy on roll
+  text, `…/mail/{id}` or `--read <id>`, never rendered). Anything `roll preview` prints of a preview's own words (mail, notes and their replies, a fork's page's drafts, paths, requests) reaches the terminal printable only: a control character or a bidirectional override is shown as U+FFFD, so none of it can set the terminal's title, write its clipboard (OSC 52), move its cursor or reorder a line; `roll preview logs` keeps a line's colours (`ESC [ … m`) and drops every other escape (`roll-cli/src/preview.rs::a_previews_words_reach_the_terminal_without_their_escapes`). `mail: "deliver"` hands the project's own settings through. A deploy on roll
   apps gets the same overrides in its variables (and the `pv-` secrets environment's), with each
   provider key set to `roll-previews-mail-caught` over what roll secrets gives, since previews
   can't remove those there (`engine.rs::a_preview_s_mail_is_caught_never_sent`;
@@ -4041,20 +4041,42 @@ code event waking only its repo's previews (#1472); the store's SQL running on P
 fleet's store does, where 14 of its tests had failed (#1487); and code-preview's previews and
 checks given their branch's own role, never the project's superuser (#1488, found by roll MCP).
 
-The seventeenth product review is running; its ranking goes here.
+Ranked again on 2026-11-30, afternoon, from a seventeenth review done in this thread (three
+delegated reviews stopped on the API's rate limit), against Vercel's toolbar and comments,
+Netlify's previews, Railway and Render, and the gaps the landings above left written down.
+
+1. **A preview's words never reach a terminal as escapes** (security), in review in its own pull
+   request: everything `roll preview` prints of a preview's words is printable only, and its logs
+   keep their colours only.
+2. **Another preview's page reading this one's answers as a script** (security): a `GET` without
+   `Origin` (`<script src>`) from another preview on the same preview domain still carries the
+   visitor's cookie ("Not covered", in the gate). Turned away when its `Referer` names a host
+   outside the preview, and for good once the preview domain is a public suffix, as
+   `vercel.app` and `netlify.app` are (a request to the Public Suffix List is the operator's).
+3. **A preview's end on time, not on the next sweep**: since #1472 a TTL running out, a repo taken
+   off a canvas or no longer trusted, and a mirrored branch that moved wait for the 60 s sweep. The
+   TTL as the preview's due time, and the workspace's changes as nudges.
+4. **The idle timer pass reading only what's due**: each node still reads every preview every
+   15 s for drains and refused egress; which previews a node holds kept where a pass reads it.
+5. **A unique index over a `jsonb` path's expression**: masking rewrites a plain unique column in
+   two passes, an expression index over a path in one, so a dense one can refuse the rewrite.
+
 
 Blocked on other threads or unowned:
 
-1. **A private preview's services reaching each other on roll apps** (roll apps' gate,
+1. **The masks' salt kept out of a server that logs every statement** (pg-control): with
+   `log_statement = all` the masking statement is logged with its salt; pg-control's internal
+   session for it would turn that logging off.
+2. **A private preview's services reaching each other on roll apps** (roll apps' gate,
    `apps-control/src/public.rs`): the service key, own-origin preflights and the hand-off
    between `pv-` hosts that #1451 gave roll's runtime (its pull request says what it needs).
-2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
+3. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
-3. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
+4. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
    refuses to delete a bucket that has branches). Search's landed, on roll search's reset from a
    copy (#1149).
-4. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
-5. **Previews for the members thread's next products**: search is a member product (#808).
+5. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
+6. **Previews for the members thread's next products**: search is a member product (#808).
     Checked on 2026-11-27: a member's previews of a project with a cluster keep their role (the
     data sheet is `reveal`, and a search branch answers 409 there; mask suggestions read only
     clusters the project trusts, which every member role reads; the columns are read as the
@@ -4072,7 +4094,7 @@ Blocked on other threads or unowned:
     That isn't worth it while previews' own routes cover what members need.
 
     roll apps follows once its routes become member routes.
-6. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
+7. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
     through overlay volumes; recovery to a time seconds old (unowned).
 
 Not to build: more lab checks on the first page (each adds noise to every pull request), or a

@@ -72,7 +72,7 @@ export function Users() {
                 >
                   <UserRound {...ICON} className="size-4 text-subtle" />
                   <div className="min-w-0 flex-1">
-                    <p className="truncate font-mono text-[12px]">{u.name}</p>
+                    <p title={u.name} className="truncate font-mono text-[12px]">{u.name}</p>
                     <p className="truncate text-[11px] text-subtle">
                       {u.permissions.length ? u.permissions.map((p) => p.vhost).join(", ") : "no vhost access"}
                     </p>
@@ -201,7 +201,7 @@ function UserEditor({
             const set = (patch: Partial<Permission>) => setPerms((ps) => ps.map((x, j) => (j === i ? { ...x, ...patch } : x)));
             return (
               <div key={p.vhost} className="grid grid-cols-[7rem_1fr_1fr_1fr_auto] items-center gap-1.5">
-                <span className="truncate font-mono text-[12px]">{p.vhost}</span>
+                <span title={p.vhost} className="truncate font-mono text-[12px]">{p.vhost}</span>
                 {(["configure", "write", "read"] as const).map((k) => (
                   <input
                     key={k}

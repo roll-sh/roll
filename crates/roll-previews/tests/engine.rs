@@ -1485,7 +1485,7 @@ async fn a_signed_in_person_sees_only_their_own_projects_previews() {
     assert_eq!(call(Some(("usr_v", false)), format!("/v1/previews/{}", p.id)).await.0, 404, "no role decided");
     let mut req = axum::http::Request::get(format!("/v1/previews/{}", p.id)).body(axum::body::Body::empty()).unwrap();
     req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_v".into(), handle: "v".into(), admin: false, code_owner: None, session: "ses_v".into() });
-    req.extensions_mut().insert(roll_auth::Grant { id: "ses_v".into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: std::sync::Arc::new(roll_auth::scope::Scope(Vec::new())), user: Some("usr_v".into()), ask_otherwise: false });
+    req.extensions_mut().insert(roll_auth::Grant { id: "ses_v".into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: std::sync::Arc::new(roll_auth::scope::Scope(Vec::new())), user: Some("usr_v".into()), ask_otherwise: false, consented: false });
     assert_eq!(roll_previews::api::router(e.engine.clone()).oneshot(req).await.unwrap().status().as_u16(), 200, "decided by their role");
     // A token (no signed-in person) and an admin see it.
     assert_eq!(call(None, format!("/v1/previews/{}", p.id)).await.0, 200);
@@ -2032,7 +2032,7 @@ async fn a_note_becomes_a_work_item_once() {
     // A token that may write previews but not the repo's code makes none: it's roll code's.
     use tower::ServiceExt;
     let mut req = axum::http::Request::post(format!("/v1/previews/{}/notes/rv_n1/work", p.id)).body(axum::body::Body::empty()).unwrap();
-    req.extensions_mut().insert(roll_auth::Grant { id: "tok_p".into(), name: "previews".into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(roll_auth::scope::Scope(Vec::new())), user: None, ask_otherwise: false });
+    req.extensions_mut().insert(roll_auth::Grant { id: "tok_p".into(), name: "previews".into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(roll_auth::scope::Scope(Vec::new())), user: None, ask_otherwise: false, consented: false });
     assert_eq!(roll_previews::api::router(e.engine.clone()).oneshot(req).await.unwrap().status().as_u16(), 403);
 }
 
@@ -2082,7 +2082,7 @@ async fn a_projects_open_notes_across_its_previews() {
                 Some(Only::Person(only)) => drop(req.extensions_mut().insert(roll_auth::Reach(std::sync::Arc::new(move |id: &str, _| id == only)))),
                 Some(Only::Token(only)) => {
                     let scope = serde_json::from_value(json!([{ "product": "previews", "resources": [{ "id": only }], "actions": { "read": "allow" } }])).unwrap();
-                    req.extensions_mut().insert(roll_auth::Grant { id: "tok_p".into(), name: "one preview".into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(scope), user: None, ask_otherwise: false });
+                    req.extensions_mut().insert(roll_auth::Grant { id: "tok_p".into(), name: "one preview".into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(scope), user: None, ask_otherwise: false, consented: false });
                 }
                 None => {}
             }

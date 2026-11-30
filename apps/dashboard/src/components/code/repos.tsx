@@ -218,7 +218,7 @@ function RepoList({ repos }: { repos: Repo[] }) {
                 </p>
               </div>
               <div className="hidden min-w-0 md:block">
-                <code className="block truncate font-mono text-[11px] text-subtle">{r.clone_url}</code>
+                <code title={r.clone_url} className="block truncate font-mono text-[11px] text-subtle">{r.clone_url}</code>
               </div>
               <ChevronRight className="size-3.5 text-subtle" />
             </Link>

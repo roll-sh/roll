@@ -143,7 +143,7 @@ export function QueuesOverview() {
                 {(vhosts.data ?? []).slice(0, 6).map((v) => (
                   <li key={v.name} className="flex items-center gap-3 border-b border-line px-5 py-2.5 last:border-0">
                     <StateDot state={v.state === "running" ? "running" : "sleeping"} />
-                    <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{v.name}</span>
+                    <span title={v.name} className="min-w-0 flex-1 truncate font-mono text-[12px]">{v.name}</span>
                     <span className="font-mono text-[11px] text-subtle tabular-nums">
                       {count(v.messages_ready)} ready · {v.connections} conn
                     </span>
@@ -163,7 +163,7 @@ function EndpointRow({ label, note, value }: { label: string; note: string; valu
     <li className="flex items-center gap-3 border-b border-line px-5 py-2.5 last:border-0">
       <span className="w-24 shrink-0 text-[13px]">{label}</span>
       <span className="hidden w-40 shrink-0 truncate text-[11px] text-subtle md:inline">{note}</span>
-      <code className="min-w-0 flex-1 truncate font-mono text-[12px] text-muted">{value}</code>
+      <code title={value} className="min-w-0 flex-1 truncate font-mono text-[12px] text-muted">{value}</code>
       <CopyButton text={value} />
     </li>
   );

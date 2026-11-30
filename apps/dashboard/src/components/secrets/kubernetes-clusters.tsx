@@ -103,7 +103,7 @@ export function KubernetesClusters() {
               <div key={k.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
                 <Ship className="size-3.5 text-muted" />
                 <span className="font-mono text-[12px]">{k.name}</span>
-                <span className="min-w-0 truncate font-mono text-[11.5px] text-subtle">{k.api_url}</span>
+                <span title={k.api_url} className="min-w-0 truncate font-mono text-[11.5px] text-subtle">{k.api_url}</span>
                 {k.has_ca && <span className="text-[11px] text-muted">its own CA</span>}
                 <span className="ml-auto text-[11px] text-subtle">
                   added {ago(k.created_at)} · <ActorMark who={k.created_by} />

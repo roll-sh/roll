@@ -93,7 +93,7 @@ async fn as_person(mut req: axum::extract::Request, next: axum::middleware::Next
             let res = roll_auth::scope::Resource { product: "search".into(), id: cluster.clone(), index: Some(index.into()), ..Default::default() };
             r.outcome(&roll_auth::scope::Target::One(res), act) == roll_auth::scope::Outcome::Allow
         })));
-        req.extensions_mut().insert(roll_auth::Grant { id: "tok_t".into(), name: "t".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(rules), user: None, ask_otherwise: false });
+        req.extensions_mut().insert(roll_auth::Grant { id: "tok_t".into(), name: "t".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(rules), user: None, ask_otherwise: false, consented: false });
         // `x-test-index-scope`: the indices the gate's decision reaches on a `filters_index` route
         // (comma-separated patterns, `*` for the whole resource).
         if let Some(s) = req.headers().get("x-test-index-scope").and_then(|v| v.to_str().ok()).map(str::to_string) {

@@ -30,7 +30,7 @@ export function Head({ tile, title, sub, actions, onClose }: { tile: ReactNode; 
     <div className="flex items-center gap-2.5 px-3 pt-3 pb-2.5">
       {tile}
       <div className="min-w-0 flex-1 leading-tight">
-        <div className="truncate text-[14px] font-semibold tracking-[-0.025em]">{title}</div>
+        <div title={title} className="truncate text-[14px] font-semibold tracking-[-0.025em]">{title}</div>
         <div className="mt-0.5 flex items-center gap-1.5 truncate text-[11px] text-muted">{sub}</div>
       </div>
       {actions}

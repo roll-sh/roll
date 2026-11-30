@@ -214,7 +214,7 @@ export function AiReviewHeader({ ai }: { ai: ReviewAi }) {
           <ul className="mt-1 space-y-0.5 text-[11px]">
             {h.skipped.map((s) => (
               <li key={s.path} className="flex gap-2">
-                <span className="truncate font-mono text-muted">{s.path}</span>
+                <span title={s.path} className="truncate font-mono text-muted">{s.path}</span>
                 <span className="shrink-0 text-subtle">{s.reason}</span>
               </li>
             ))}
