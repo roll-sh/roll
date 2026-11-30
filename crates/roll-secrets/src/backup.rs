@@ -968,9 +968,10 @@ impl Secrets {
     /// The project's backups since `since` (ms), newest first; with `verifies`, its verifies too
     /// (they read every value to compare). For reach, health and offboarding: what left, with whom.
     pub(crate) fn backups_taken(&self, project: &str, since: i64, verifies: bool) -> Result<Vec<Taken>> {
-        let actions = if verifies { "'project.backup', 'backup.verify'" } else { "'project.backup'" };
+        // Backups alone name the one action, so the partial index `audit_backups` serves it.
+        let actions = if verifies { "IN ('project.backup', 'backup.verify')" } else { "= 'project.backup'" };
         let (rows, schedule): (Vec<(String, i64, String)>, Option<String>) = self.db.read(|c| {
-            let rows = c.query(&format!("SELECT COALESCE(taken_by, actor), at, keys FROM audit WHERE project_id = ? AND at >= ? AND action IN ({actions}) ORDER BY id DESC LIMIT ?"), params![project, since, TAKEN_MAX], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let rows = c.query(&format!("SELECT COALESCE(taken_by, actor), at, keys FROM audit WHERE project_id = ? AND at >= ? AND action {actions} ORDER BY id DESC LIMIT ?"), params![project, since, TAKEN_MAX], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             let schedule = c.query_row("SELECT created_by FROM backup_schedules WHERE project_id = ?", [project], |r| r.get(0)).optional()?;
             Ok::<_, Error>((rows, schedule))
         })?;

@@ -789,7 +789,8 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
 - **Fingerprints.** Each version stores `fp`, the first 8 bytes of HMAC-SHA256(fingerprint key,
   value), where the fingerprint key is derived from the project's data key. The overview grid uses
   fingerprints to flag environments whose values differ, without revealing any value. They reveal
-  equality inside one project only.
+  equality inside one project only. A fingerprint is shown only to a caller who may reveal its
+  key ("Tokens and permissions"): equal values have equal fingerprints, so one tests a guess.
 - **Never in the clear outside a reveal.** Values never appear in logs, `Debug` output, errors,
   audit rows or change summaries. The `Value` type redacts itself in `Debug` and `Display` and is
   zeroized on drop. Error messages name keys, never values.
@@ -1078,17 +1079,21 @@ new version of its secret, and a delete makes a tombstone version, so history is
 - **History** of an environment is its changes, newest first. A change's detail lists each key with
   what happened (`added`, `changed`, `deleted`, `comment`, `tags`, `link`), its old and new
   fingerprints, and never a value. Values of old versions can be revealed one at a time.
+  The fingerprints (`from_fp`, `to_fp`, a version's and a snapshot's `fp`) are there only for a
+  caller who may reveal the key, decided key by key; anyone else gets the names and what happened.
   A personal value's change is its owner's alone, as the value is: for everyone else the detail
   leaves that key out (its name and fingerprints too) and `keys` doesn't count it, and a change
   that touched nothing else isn't in their list and is a 404. It is no event either (no
   `secret.changed` or `secret.deleted`, so no webhook or channel hears of it; a change that also
-  wrote shared keys names only those). The audit log still has the write, by key name and actor,
-  never saying whose value it was.
+  wrote shared keys names only those). The audit log has the write in a row of its own, which
+  only its person reads ("Audit log").
 - **Point-in-time rollback.** `POST …/rollback {"to": seq}` or `{"at": ms}` computes the
   environment's state at that point from its versions and writes one new change that brings the
   environment back to it: it sets keys that changed, restores keys that were deleted and deletes
   keys that didn't exist yet. Rollback never rewrites history: the rollback itself can be rolled
-  back.
+  back. It is of the shared keys and the caller's own personal values: another person's
+  overrides are left as they are (neither taken back nor restored, and never in its answer),
+  and each person rolls their own back with their own rollback.
 - **Snapshot.** `GET …/changes/{seq}` with `?state=1` lists every key as it was after that change
   (metadata and fingerprints).
 - **Values as they were.** `GET …/values?seq=` (or `?at=` a time) answers a folder's own values as
@@ -6264,9 +6269,17 @@ that follow from it:
   `access::reaches` asks it per key, and `Grants::limits_keys` skips that for every other caller.
   `roll secrets tokens create … --key STRIPE_KEY` makes one. (Encryption keys are another
   thing: `{id, index}`, below.)
-- **Fingerprints** are shown only to a caller who may reveal the value: a writer could otherwise
-  test guesses against values it can't read. The grid's and compare's statuses still say whether
-  two environments match, to a caller who can read both.
+- **Fingerprints** are shown only to a caller who may reveal the value: a reader or a writer could
+  otherwise test guesses against values it can't read (write a guess to a key it may write, and
+  compare). It is one rule, decided key by key (a rule limited to some keys shows theirs alone),
+  wherever one appears: a key's row in the list and its grid cell, its versions, a change's items
+  and snapshot, a change request's items, and the answer to a write (a writer who may not reveal
+  gets `from_fp` and `to_fp` as `null` for its own change too). Compare says `hidden` for a key
+  the caller may not reveal on both sides. A sensitive key's fingerprints show to nobody, and
+  aren't written into a change's or a request's diff at all. Nothing else answers one: events,
+  the audit log and exports carry names and versions only, and a digest (`…/digest`, readable
+  without `reveal`) is a hash over keys' versions and links, with no stored value's fingerprint
+  in it.
 - Token scopes name environments by slug: a token for `pr-117` reaches a new `pr-117` made after the
   old one was deleted (it needs `reveal` on the new one's base to make it).
 
@@ -6681,7 +6694,8 @@ which is who a decoy is for. `Caller::sees_decoys` is the one check. Their audit
 exports leave the alert rows out, and sinks a token made never get them. The hash chain covers
 every field of a row, so redacting a row would fail `audit verify` as surely as leaving it out; an
 export without those rows has a gap at each, as any filtered export does (verify the log with `GET
-…/audit/verify`, or offline with an operator's or a session's export). Such a gap only says some
+…/audit/verify`, or offline with the operator token's export; a session's has the decoys' rows,
+and a gap only where another person wrote a personal value). Such a gap only says some
 decoy was used at some time, never which key: with no plant row, nothing in a token's view sits
 next to a decoy's own write. Nothing marks a decoy in the grid, reach or a sync's target: syncing a
 decoy into CI, or exporting it into an old config, is the point.
@@ -7004,6 +7018,22 @@ approval). A request:
 Rotation of a managed link and dynamic leases on a protected environment don't need approval: they
 don't change what the secret is, only its credential.
 
+A **personal value** is no part of a change request, and needs no approval. A request shows its
+reviewers what they approve, and a personal value's key is its person's alone; and an approval
+guards what the environment's readers and runtimes get, which a personal value never reaches. So:
+
+- a write of only the caller's own personal values applies at once, in a protected environment
+  and under a folder's change policy, on the caller's own `write` there (a typed key's rule,
+  references and every other check on a write still apply);
+- a batch that also changes a shared key is 409 `approval_required` as a whole, as before, and
+  the request the client then opens with the same operations (`POST …/requests`) carries the
+  shared ones only: its personal ones are written as the caller's own change, in the transaction
+  that opens the request (both or neither);
+- `POST …/requests` with nothing but personal ops is a 400 that says to set them directly;
+- `…/requests/{id}/values` never opens a personal value for anyone but its person. A request
+  opened before this that holds a personal op shows that item to its author alone, and applying
+  it is 409 `stale`.
+
 **Change policies per folder**, as Infisical's approval policies on secret paths: a folder of an
 environment that isn't protected as a whole can still take changes only through approved requests.
 `PUT …/environments/{env}/folder-policies?path=/payments {approvals?, approvers?}` (admin;
@@ -7108,6 +7138,24 @@ allows it. The dashboard's audit log and an environment's
 activity show it as "approved by …". This is how roll secrets does access requests (a time-boxed
 `reveal` an approver grants, as Infisical's and 1Password's): a token that asks for `reveal`.
 Listing metadata isn't audited. Revealing, exporting, resolving and every write are.
+
+**A personal value's write** is recorded in a row of its own, apart from the row for the shared
+keys of the same change, and that row is its person's alone: `GET …/audit` and its exports leave
+it out for everyone else (another member, another admin's session, a token, whoever made it), as
+the change view and the events feed do. The key of someone's override is named to nobody else.
+The row is left out whole, never answered with its keys masked: the chain covers every field of a
+row, so a masked row in an export would read as `edited`, where a missing one is a gap, as in any
+filtered export. Two callers read every row:
+
+- the deployment's operator token, whose export (`audit --format jsonl`) is the one that verifies
+  offline from end to end;
+- `GET …/audit/verify`, which walks the stored chain whoever asks, and answers no row.
+
+A person's own export has their rows and gaps at other people's. An audit sink still receives
+every row in order (making one is `admin`, and audited): a SIEM's copy has to verify. Rows
+written before this named a change's shared and personal keys together and stay as they are.
+What reads a personal value (`secrets.reveal`, `secrets.export`) is recorded as any read, naming
+the keys read.
 `GET …/audit?env=&key=&actor=&action=&before=&limit=&digests=` reads it newest first (`digests=false`
 leaves out roll's hourly signed digests, as the dashboard's list does). Rows are kept for 400
 days, and each project's rows are a hash chain roll signs hourly ("Tamper evidence" below).
@@ -7399,7 +7447,8 @@ with signed digests, so such a change shows:
   of their own gets neither a digest nor a cloud to accept their signature.
 - **Offline.** `roll secrets audit verify -p prj_… --file audit.jsonl --jwks keys.json` checks an
   export (`audit --format jsonl`, unfiltered: a filtered one has gaps, and so has a token's where a
-  decoy's rows were, see Decoys) on the machine it runs on.
+  decoy's rows were, see Decoys, and anyone's but the operator token's where another person wrote
+  a personal value, see "Audit log") on the machine it runs on.
   `--jwks` is required: the digest JWKS as saved earlier from `/v1/secrets/audit/jwks` and kept
   apart from roll, since keys fetched from the server being checked would vouch for themselves.
   Save it once, and again after each rotation of the digest key (an emergency's names the pulled
@@ -7494,12 +7543,12 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/changes` | `Batch` | 201 `Applied` |
 | `POST /environments/{env}/diff` | `{dotenv} \| {json}, path?` | `{added, changed, same, missing, references, linked}`: a local copy against the folder by fingerprint, names only (`reveal`, audited) |
 | `POST /environments/{env}/import` | `{dotenv \| json, path?, overwrite?, replace?, message?, request?, if_seq?}` (`json`'s array items may say `sensitive: true`: the key gets the tag) | 201 `Applied & {skipped}` or `{request, skipped}` |
-| `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` (a personal value's item only for its owner; 404 for a change that only wrote another person's) |
-| `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?}` | 201 `Applied` |
+| `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` (a personal value's item only for its owner; 404 for a change that only wrote another person's; fingerprints only where the caller may reveal the key: `null` in an item, `""` in `state`) |
+| `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?}` | 201 `Applied` (shared keys and the caller's own personal values) |
 | `GET /compare?from=&to=&path=` | | `Compare` |
 | `POST /environments/{env}/promote?from=` | `{path?, keys?, message?}` | 201 `Applied` |
 | `GET /environments/{env}/requests?state=&limit=&before=` | | `Request[]`, newest first (200 at most); with `limit` (1-200) or `before`: `{requests: Request[], next?}`, `next` the next page's `before` while more may follow (`state` filters in SQL, one of `Request.state`'s or a 400, folder reach after it: a page is read again, 10 times at most, until it's full) |
-| `POST /environments/{env}/requests` | `Batch` | 201 `Request` |
+| `POST /environments/{env}/requests` | `Batch` | 201 `Request` of the shared ops (the caller's `type: "personal"` ops are written with it, needing no approval; 400 when there are no others) |
 | `GET /environments/{env}/requests/{id}` | | `Request` |
 | `GET /environments/{env}/requests/{id}/values` | | `RequestValue[]` (`reveal`; audited: the value now and the one proposed) |
 | `POST /environments/{env}/requests/{id}/review` | `{verdict: "approve"\|"reject", comment?}` | `Request` |
@@ -7524,7 +7573,7 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/login` | `{identity, token}`, `{identity, aws: {method, url, headers, body}}` or `{identity, machine}` | `{token, expires_at, project, identity}` (public; `aws`: a signed `GetCallerIdentity`, "AWS IAM"; `machine`: a machine credential) |
 | `POST /v1/secrets/login/bootstrap` | `{identity, token}` | `{identity, chain, secret, expires_at, refresh_at}` (public: a bootstrap token for a machine credential, `rlmc_…`; 401 for one used already, which revokes its machine) |
 | `POST /v1/secrets/login/refresh` | `{identity, credential}` | as `…/login/bootstrap` (public: the current machine credential for the next; the one presented is spent) |
-| `GET /audit?env=&key=&actor=&action=&before=&since=&limit=&digests=&format=` | | `AuditEntry[]` newest first, or CSV/JSONL with `format`; `digests=false` leaves out `audit.digest` rows |
+| `GET /audit?env=&key=&actor=&action=&before=&since=&limit=&digests=&format=` | | `AuditEntry[]` newest first, or CSV/JSONL with `format`; `digests=false` leaves out `audit.digest` rows; without the rows of other people's personal writes, except for the operator token |
 | `GET /events?after=&limit=&kinds=&environment=&latest=` | | `{events: SecretsEvent[], next}` in commit order after the cursor (`limit` 1–500, default 100; `kinds` comma-separated, a family as `request.*` (`secret.*` is `secret.changed`, `secret.deleted` and `secret.leaked`), 400 for an unknown one; `environment` needs read there); `latest=1` answers `{events: [], next}` at the head, 400 with `after` ("Events") |
 | `GET /required` | | `Required[]` |
 | `PUT /required` | `Required[]` | `Required[]` (replaces the list; `admin`) |
@@ -7727,7 +7776,7 @@ type Op =
 type Batch = { path?: string; message?: string; ops: Op[]; if_seq?: number; confirm?: string /* public certificate ids a 409 confirm_required named, comma separated */ };
 type Written = { change: Change | null; secret: Secret | null; warnings: string[] };
 type Applied = { change: Change | null; items: Item[]; warnings: string[]; request?: Request }; // change: null when nothing changed; request: opened instead (promote into a protected environment)
-type Item = { key: string; path: string; type: "shared" | "personal"; what: string[]; from_fp: string | null; to_fp: string | null };
+type Item = { key: string; path: string; type: "shared" | "personal"; what: string[]; from_fp: string | null; to_fp: string | null }; // fingerprints: null unless the caller may reveal the key
 type Change = { seq: number; environment: string; path: string; message: string; by: string; at: number; keys: number; kind: "write" | "rollback" | "promote" | "rotate" | "request" | "rename" };
 type ChangeDetail = Change & { items: Item[]; state?: { key: string; path: string; version: number; fp: string; comment: string; tags: string[]; link: Link | null; at: number }[] };
 // what: added | changed | deleted | comment | tags | link | rotated
@@ -7819,8 +7868,9 @@ tokens(id PK, project_id, name, hash UNIQUE, prefix, environments, paths, action
 identities(id PK, project_id, name, issuer, audience, subject, claims, environments, paths,
        actions, ttl_minutes, created_at, created_by, last_used_at, last_subject)
 audit(id INTEGER PK, project_id, at, actor, action, env_id, path, keys, summary, ip, approval,
-      seq, hash, digest, event, event_data, taken_by)  -- UNIQUE (project_id, seq); digest: an audit.digest row's JWS; event: the feed's kind ("Events");
+      seq, hash, digest, event, event_data, taken_by, personal_of)  -- UNIQUE (project_id, seq); digest: an audit.digest row's JWS; event: the feed's kind ("Events");
       -- taken_by: on a backup's or a verify's row from an admin's session, the person (its actor is `operator`); outside the chain and every export
+      -- personal_of: on the row of a personal value's write, its person (`usr_…`): the reads answer the row to them and the operator token only; outside the chain and every export
 audit_heads(project_id PK, seq, hash, at, digest_seq, digest_at, start_seq, mac)  -- mac: HMAC under ROLL_SECRET_KEY
 event_marks(project_id, mark, at, PRIMARY KEY (project_id, mark))  -- events written once a day
 notifications(id PK, project_id, user_id, kinds, environment, channel, install, target, cursor, state,
