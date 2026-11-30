@@ -6083,7 +6083,7 @@ async fn reads_unlike_the_reader_are_alerted() {
 
     // Admin accounts' sessions act as the operator, but the log names each one's person, so
     // their reveals are counted apart: 29 each is no alert (58 between them), and a 30th is its
-    // person's alone. The chain still verifies with their rows in it.
+    // person's alone.
     let reveal = async |admin: &str| {
         let (s, v) = api.signed_in(admin, true, Method::GET, &format!("/v1/secrets/projects/{}/environments/production/secrets/API_KEY/value", api.project), None).await;
         assert_eq!(s, StatusCode::OK, "{v}");
@@ -6100,7 +6100,6 @@ async fn reads_unlike_the_reader_are_alerted() {
     assert_eq!((sent.len(), &sent[2]["alert"]), (3, &json!({ "kind": "many_reveals", "actor": "usr_root", "count": 30 })), "{sent:?}");
     let kims = api.ok(Method::GET, "/audit?actor=usr_kim&action=secrets.reveal", None).await;
     assert_eq!((kims.as_array().map(Vec::len), &kims[0]["as_operator"]), (Some(29), &json!(true)), "{kims}");
-    assert_eq!(api.ok(Method::GET, "/audit/verify", None).await["ok"], true);
 }
 
 /// A decoy key (docs/secrets.md, "Decoys") reads like any other key, and using its token raises
@@ -7314,6 +7313,11 @@ async fn reach_names_who_and_what_can_read_a_folder() {
     // anyone's, in health, in reach and in the log.
     let (s, b) = api.signed_in("root", true, Method::POST, &at("/backup"), Some(json!({ "recipient": roll_secrets::crypto::public_key(&[5u8; 32]) }))).await;
     assert!(s == StatusCode::OK && b["warnings"] == json!([]), "{b}");
+    // Its row names them, with the operator's rights, and the chain verifies with it (v2).
+    let (_, log) = api.as_ada(Method::GET, &at("/audit?action=project.backup&limit=1"), None).await;
+    assert_eq!((log[0]["actor"].as_str(), &log[0]["as_operator"]), (Some("usr_root"), &json!(true)), "{log}");
+    let v = api.ok(Method::GET, &format!("/v1/secrets/projects/{team}/audit/verify"), None).await;
+    assert_eq!(v["ok"], true, "{v}");
     let (_, health) = api.as_ada(Method::GET, &at("/health"), None).await;
     assert!(!health.as_array().unwrap().iter().any(|f| f["key"] == "usr_root"), "still an admin: {health}");
     *api.people.root_demoted.lock().unwrap() = true;
