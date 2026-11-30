@@ -306,9 +306,11 @@ lifetime, its idle days, the wait for a person) leaves it, so it saves; in the a
 approval rules' add rows it adds. Enter also creates a search watch, a machine client, an
 enterprise provider and an AI client (from its name; never from a rules builder's fields), and adds
 a preview deploy hook. `apps/dashboard/scripts/enter-does-nothing.mjs` lists inputs with no form or
-key-handling container around them in their own file: 84 in 47 files, from 146; search's
-pipelines (4), access audit and consent, the apps shell and secrets' audit and environments (3
-each) are next.
+key-handling container around them in their own file: 80 in 47 files, from 146. Enter also opens
+an app's shell, downloads a path from it, and saves a protected environment's approval policy.
+Left on purpose: the audit filters (both apply as you type), MCP's consent screen (giving a client
+access stays a click), search pipelines' processor fields (one document, saved from its editor)
+and a protected environment's type-the-name delete.
 
 ## The project page
 
