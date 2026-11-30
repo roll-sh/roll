@@ -1289,6 +1289,26 @@ thirty-fourth review found them in the clear.
         and fails on `duplicate key` in one pass. So masking never leaves a branch that a copy or
         a restore of it would refuse: the constraints hold on what's written, or the mask fails
         and nothing serves the branch.
+      - **Unique paths inside JSON.** A path's rule is rewritten the same way where a unique index
+        or an exclusion constraint (with `=`) reads that path, one above it or one under it:
+        `((profile->>'email'))`, `((doc->'doors'->0->>'pin'))`, `(doc #>> '{a,b}')`,
+        `(doc['a']['b'])`, `lower()` or `upper()` of one, or the column itself. roll reads each
+        such index from the catalog on the branch as the rewrite runs (`pg_index`, each key's
+        expression as `pg_get_indexdef` writes it; `roll_json_indexes` in `mask.sql`), never from
+        its name. A number set aside is a string until it's taken back, so it comes back a number.
+        An index that reads the column any other way (a cast, another function, two paths in one
+        key, its predicate) isn't followed: every path masked inside that column is then written
+        one-to-one in one pass, since a value set aside might not pass through its expression.
+        That holds where the values aren't dense; where they are, the mask fails and its error
+        names that index and says why (nothing is left unmasked). Under `lower()` or `upper()`,
+        two values whose capitals sit in different places can mask to one: then too the mask
+        fails on `duplicate key`. Measured on `postgres:18-alpine` (2026-11-30, load 40 to 50
+        from other work, best of three): 10,000 rows whose `profile->>'email'` holds every
+        4-digit code under a unique index mask under `format` to 10,000 codes, none as it was,
+        in 1.3 s (0.93 s, then 0.34 s to take them back); in one pass, as before, the first
+        collision fails it on `duplicate key`
+        (`data.rs::masks_on_real_postgres_reach_a_path_inside_jsonb_on_the_branch_only` checks
+        100 such rows under five indexes).
       - **Inside JSON**: `"schema.table.column.profile.email": rule` masks that path inside a
         `json` or `jsonb` column, named by its keys as a search mask names a nested field. Every
         element of an array on the way is masked, so `contacts.phone` is every contact's phone
@@ -1310,8 +1330,8 @@ thirty-fourth review found them in the clear.
         - a word-list rule's output may not fit a `varchar(n)` (up to 31 characters
           for `address`); the shape-keeping rules always fit, and suggestions only offer what
           fits;
-        - a unique index over an expression of a JSON path is kept one-to-one in what's
-          written, but not rewritten in two passes: on values that dense the mask fails;
+        - a unique index over a JSON column that roll doesn't follow to a path (a cast, another
+          function) gives its paths one pass: on values that dense the mask fails, naming it;
         - a foreign key's two sides only stay equal when both get the same shape-keeping rule
           (or `hash`); suggestions leave such columns alone;
         - the salt is in the statement's text while it runs. Postgres shows the first 1,024
