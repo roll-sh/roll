@@ -14,9 +14,9 @@
 //!   tools take it from their environment (`PGHOST`, `PGPASSWORD`…): never a command line, the
 //!   job's record, the log or an error.
 //! - **The target** is the linked database, signed in as a role made for this copy
-//!   ([`Resources::copy_login`](crate::integrations::Resources::copy_login)): recorded when it's
-//!   made (`copy_logins`), dropped when the copy ends, and ended by the service's next owner
-//!   should this process stop first. What it made is left to a role of the database's that is no
+//!   ([`Resources::copy_login`](crate::integrations::Resources::copy_login)): what ends it is
+//!   recorded before it's made (`copy_logins`), it's dropped when the copy ends, and ended by
+//!   the service's next owner should this process stop first. What it made is left to a role of the database's that is no
 //!   superuser: a dump holds whatever its source's server said (a `SECURITY DEFINER` function).
 //!   An environment with data of its own (`data: "branch"`) takes its branch, with the branch's
 //!   own role.
@@ -393,18 +393,28 @@ impl Apps {
                         app_roles.push(c.user);
                     }
                 }
-                let made = self.deps.resources.copy_login(LinkKind::Postgres, &target_ref, TIMEOUT.as_secs() / 60 + 30, &app_roles).await.map_err(|e| Error::Conflict(format!("postgres {target_ref}: a login for the copy couldn't be made: {e:#}")))?;
-                // Recorded at once: from here it's ended by this copy, or by whoever finds the
-                // record after this process.
-                if let Some(l) = &made {
-                    self.copy_logins.lock().insert(l.kept.clone());
-                    let (sid, r, kept) = (svc.id.clone(), target_ref.clone(), l.kept.clone());
-                    if let Err(e) = self.db(move |s| s.add_copy_login(&sid, LinkKind::Postgres, &r, &kept)).await {
-                        self.end_copy_login(&svc.id, &target_ref, &l.kept).await;
-                        return Err(e);
+                // What ends its role is recorded before the role exists: from here it's ended
+                // by this copy, or by whoever finds the record after this process.
+                let reserved = self.deps.resources.copy_login_reserve(LinkKind::Postgres, &target_ref, &app_roles).await.map_err(|e| Error::Conflict(format!("postgres {target_ref}: a login for the copy couldn't be made: {e:#}")))?;
+                match reserved {
+                    None => None,
+                    Some(kept) => {
+                        self.copy_logins.lock().insert(kept.clone());
+                        let (sid, r, k) = (svc.id.clone(), target_ref.clone(), kept.clone());
+                        if let Err(e) = self.db(move |s| s.add_copy_login(&sid, LinkKind::Postgres, &r, &k)).await {
+                            self.copy_logins.lock().remove(&kept);
+                            return Err(e);
+                        }
+                        match self.deps.resources.copy_login(LinkKind::Postgres, &target_ref, &kept, TIMEOUT.as_secs() / 60 + 30).await {
+                            Ok(l) => Some(CopyLogin { kept, ..l }),
+                            Err(e) => {
+                                // Made or not: its end takes either.
+                                self.end_copy_login(&svc.id, &target_ref, &kept).await;
+                                return Err(Error::Conflict(format!("postgres {target_ref}: a login for the copy couldn't be made: {e:#}")));
+                            }
+                        }
                     }
                 }
-                made
             }
         };
         let kept = login.as_ref().map(|l| l.kept.clone());
@@ -730,6 +740,26 @@ mod tests {
             assert!(!e.contains("u:p") && !e.contains("10.0.0.1"), "{e}");
         }
         assert_eq!(format!("{c:?}"), "Conn(<redacted>)");
+    }
+
+    /// The look's lines are the source server's words: only those with the run's own word count,
+    /// and a name that would need quoting stops the copy without being shown.
+    #[test]
+    fn the_sources_extensions_are_read_only_from_the_runs_own_lines() {
+        let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+        let line = |nonce: &str, name: &str, schema: &str| format!("roll-copy: extension {nonce} {} {} 3", hex(name), hex(schema));
+        let looked = |lines: &[String]| extensions(&[lines, &["roll-copy: looked n0nce".to_string()]].concat(), "n0nce");
+        // A line a server printed with another word (a NOTICE echoing the format) names nothing.
+        let found = looked(&[line("n0nce", "uuid-ossp", "public"), line("guess", "evil", "public"), "extension n0nce 00 00 0".into()]).unwrap();
+        assert_eq!(found, [Extension { name: "uuid-ossp".into(), schema: "public".into(), shared: 3 }]);
+        for (name, schema) in [("x\"; drop table users; --", "public"), ("citext", "a b"), ("citext", "pg_toast"), ("", "public")] {
+            let e = looked(&[line("n0nce", name, schema)]).unwrap_err();
+            assert!(!e.contains("drop table") && e.contains("a copy doesn't make"), "{e}");
+        }
+        assert!(looked(&["roll-copy: extension n0nce zz 7075626c6963 0".into()]).is_err(), "not hex");
+        // A look that never said it was done (its container died) reads as nothing known.
+        assert!(extensions(&[line("n0nce", "citext", "public")], "n0nce").is_err());
+        assert!(looked(&(0..=MAX_EXTENSIONS).map(|i| line("n0nce", &format!("e{i}"), "public")).collect::<Vec<_>>()).is_err());
     }
 
     #[tokio::test]

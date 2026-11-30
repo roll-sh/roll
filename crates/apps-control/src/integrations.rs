@@ -715,14 +715,20 @@ pub trait Resources: Send + Sync {
     async fn unbranch(&self, _kind: LinkKind, _ref: &str, _kept: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    /// A login of a data copy's own on a linked Postgres database (`crate::data_copy`): a role
-    /// made for the copy that may create in the database, good for `ttl_minutes` and ended with
-    /// [`Resources::end_copy_login`]. Never the database's own login where the product can issue
-    /// one. `app_roles`: who the environment's own variables sign in to this database as, for
-    /// the end to let change what the copy made. None: this kind issues none, and the copy
-    /// connects as the link does.
-    async fn copy_login(&self, _kind: LinkKind, _ref: &str, _ttl_minutes: u64, _app_roles: &[String]) -> anyhow::Result<Option<CopyLogin>> {
+    /// What ends a login of a data copy's own on a linked Postgres database
+    /// (`crate::data_copy`), said before the login is made: the copy records it first, so a
+    /// process that stops while making the login still leaves what ends it. Nothing is made here.
+    /// `app_roles`: who the environment's own variables sign in to this database as, for the
+    /// end to let change what the copy made. None: this kind issues no login for a copy, which
+    /// then connects as the link does.
+    async fn copy_login_reserve(&self, _kind: LinkKind, _ref: &str, _app_roles: &[String]) -> anyhow::Result<Option<String>> {
         Ok(None)
+    }
+    /// The login [`Resources::copy_login_reserve`] named (`kept`), made: a role for the copy that
+    /// may create in the database, good for `ttl_minutes` and ended with
+    /// [`Resources::end_copy_login`]. Never the database's own login.
+    async fn copy_login(&self, kind: LinkKind, _ref: &str, _kept: &str, _ttl_minutes: u64) -> anyhow::Result<CopyLogin> {
+        anyhow::bail!("{} issues no login for a copy", kind.as_str())
     }
     /// The extensions a copy's source uses (each with the schema it's in there), made in the
     /// target before the restore by who may make them, which the copy's own login may not.
@@ -732,8 +738,9 @@ pub trait Resources: Send + Sync {
     async fn copy_extensions(&self, _kind: LinkKind, _ref: &str, _kept: &str, _extensions: &[(String, String)]) -> anyhow::Result<Option<Vec<(String, String)>>> {
         Ok(None)
     }
-    /// End what [`Resources::copy_login`] made (`kept`), whether or not it's still there: what
-    /// the role made stays, owned by a role of the database's that is no superuser.
+    /// End what [`Resources::copy_login`] made (`kept`), whether or not it was ever made or is
+    /// still there: what the role made stays, owned by a role of the database's that is no
+    /// superuser.
     async fn end_copy_login(&self, _kind: LinkKind, _ref: &str, _kept: &str) -> anyhow::Result<()> {
         Ok(())
     }

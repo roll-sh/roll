@@ -679,18 +679,27 @@ impl Resources for RollResources {
         b.delete(r#ref, id, name).await
     }
 
-    /// A data copy's own role on a Postgres project (roll secrets' provider makes it, as a
-    /// managed link's: `CREATE ROLE … VALID UNTIL`, write and create, never the project's
-    /// password), and the image of the tools at the server's major version: the one its computes
-    /// are pinned to (`pg_control::config::IMAGES`), never a tag that moves.
-    async fn copy_login(&self, kind: LinkKind, r#ref: &str, ttl_minutes: u64, app_roles: &[String]) -> anyhow::Result<Option<apps_control::integrations::CopyLogin>> {
-        let (LinkKind::Postgres, Some(c)) = (kind, self.postgres.clone()) else { return Ok(None) };
+    /// What ends a data copy's own role on a Postgres project, named before the role is made.
+    async fn copy_login_reserve(&self, kind: LinkKind, r#ref: &str, app_roles: &[String]) -> anyhow::Result<Option<String>> {
+        if kind != LinkKind::Postgres || self.postgres.is_none() {
+            return Ok(None);
+        }
         let (api, r, app_roles) = (self.products.clone(), r#ref.to_string(), app_roles.to_vec());
+        blocking(move || crate::secrets::postgres_copy_handle(&api, &r, &app_roles).map(|h| Some(h.to_string())).map_err(|e| anyhow::anyhow!("{e}"))).await
+    }
+
+    /// The role made (roll secrets' provider makes it, as a managed link's: `CREATE ROLE … VALID
+    /// UNTIL`, write and create, never the project's password), and the image of the tools at the
+    /// server's major version: the one its computes are pinned to
+    /// (`pg_control::config::IMAGES`), never a tag that moves.
+    async fn copy_login(&self, kind: LinkKind, r#ref: &str, kept: &str, ttl_minutes: u64) -> anyhow::Result<apps_control::integrations::CopyLogin> {
+        let (LinkKind::Postgres, Some(c)) = (kind, self.postgres.clone()) else { anyhow::bail!("{} issues no login for a copy", kind.as_str()) };
+        let (api, r, handle, kept) = (self.products.clone(), r#ref.to_string(), serde_json::from_str::<serde_json::Value>(kept)?, kept.to_string());
         blocking(move || {
             let project = c.store.project(&r)?.ok_or_else(|| anyhow::anyhow!("no Postgres project {r}"))?;
             let image = pg_control::config::IMAGES.iter().find(|(v, _)| *v == project.pg_version).map(|(_, i)| i.to_string());
-            let (url, handle) = crate::secrets::postgres_copy_role(&api, &r, ttl_minutes, &app_roles).map_err(|e| anyhow::anyhow!("{e}"))?;
-            Ok(Some(apps_control::integrations::CopyLogin { url: url.expose().to_string(), kept: handle.to_string(), image }))
+            let url = crate::secrets::postgres_copy_role(&api, &r, &handle, ttl_minutes).map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(apps_control::integrations::CopyLogin { url: url.expose().to_string(), kept, image })
         })
         .await
     }
@@ -1269,6 +1278,15 @@ impl roll_accounts::VisitGate for AppsVisitGate {
 mod tests {
     use super::*;
     use axum::routing::{delete, get, post};
+
+    /// A data copy's tools are never a tag that moves: the image roll apps falls back to is the
+    /// one roll Postgres' newest computes are pinned to, by digest, and every version's is.
+    #[test]
+    fn a_data_copys_tools_are_the_computes_pinned_images() {
+        let newest = pg_control::config::IMAGES.iter().max_by_key(|(v, _)| *v).unwrap().1;
+        assert_eq!(apps_control::data_copy::DEFAULT_IMAGE, newest);
+        assert!(pg_control::config::IMAGES.iter().all(|(_, i)| i.contains("@sha256:")));
+    }
 
     /// `run.push` against the real broker's HTTP API: a group's records come back as they were
     /// sent (key, value and headers, through base64), a commit moves the group so a fresh consumer

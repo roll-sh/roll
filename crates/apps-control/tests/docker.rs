@@ -75,13 +75,17 @@ impl apps_control::integrations::Resources for LoopbackDb {
 
     /// A copy into `postgres/copied` signs in as a role of its own, as roll Postgres' does: write
     /// on the data, create in `public` and in the database, no superuser.
-    async fn copy_login(&self, kind: apps_control::model::LinkKind, r#ref: &str, _ttl_minutes: u64, _app_roles: &[String]) -> anyhow::Result<Option<apps_control::integrations::CopyLogin>> {
-        let (("postgres", "copied"), Some(url)) = ((kind.as_str(), r#ref), COPIED_DB.lock().unwrap().clone()) else { return Ok(None) };
-        copied_sql(&format!("create role {COPY_ROLE} login password 'copy-role-pw'; grant pg_read_all_data, pg_write_all_data to {COPY_ROLE}; grant all on schema public to {COPY_ROLE}; grant create on database postgres to {COPY_ROLE}"))?;
+    async fn copy_login_reserve(&self, kind: apps_control::model::LinkKind, r#ref: &str, _app_roles: &[String]) -> anyhow::Result<Option<String>> {
+        Ok(((kind.as_str(), r#ref) == ("postgres", "copied") && COPIED_DB.lock().unwrap().is_some()).then(|| COPY_ROLE.to_string()))
+    }
+
+    async fn copy_login(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str, _ttl_minutes: u64) -> anyhow::Result<apps_control::integrations::CopyLogin> {
+        let url = COPIED_DB.lock().unwrap().clone().ok_or_else(|| anyhow::anyhow!("no postgres copied"))?;
+        copied_sql(&format!("create role {kept} login password 'copy-role-pw'; grant pg_read_all_data, pg_write_all_data to {kept}; grant all on schema public to {kept}; grant create on database postgres to {kept}"))?;
         let mut url = url::Url::parse(&url)?;
-        let _ = url.set_username(COPY_ROLE);
+        let _ = url.set_username(kept);
         let _ = url.set_password(Some("copy-role-pw"));
-        Ok(Some(apps_control::integrations::CopyLogin { url: url.to_string(), kept: COPY_ROLE.into(), image: None }))
+        Ok(apps_control::integrations::CopyLogin { url: url.to_string(), kept: kept.to_string(), image: None })
     }
 
     /// The source's extensions, made by the superuser (one of them isn't trusted).
@@ -93,7 +97,11 @@ impl apps_control::integrations::Resources for LoopbackDb {
     }
 
     async fn end_copy_login(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
-        copied_sql(&format!("do $$ begin if not exists (select 1 from pg_roles where rolname = '{COPY_OWNER}') then create role {COPY_OWNER} nologin; end if; end $$; reassign owned by {kept} to {COPY_OWNER}; drop owned by {kept}; drop role {kept}")).map(|_| ())
+        copied_sql(&format!(
+            "do $$ begin if not exists (select 1 from pg_roles where rolname = '{COPY_OWNER}') then create role {COPY_OWNER} nologin; end if; \
+             if exists (select 1 from pg_roles where rolname = '{kept}') then reassign owned by {kept} to {COPY_OWNER}; drop owned by {kept}; drop role {kept}; end if; end $$"
+        ))
+        .map(|_| ())
     }
 }
 

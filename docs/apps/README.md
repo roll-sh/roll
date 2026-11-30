@@ -3019,8 +3019,9 @@ copies a Postgres database somewhere else into the database the service is linke
     database's data and is nothing more (no superuser, no `CREATEROLE`…): its migrations then
     `ALTER TABLE` and `CREATE INDEX` on what was moved in. A role that only reads is never made
     one. A managed role made later (a rotation's) isn't a member until roll secrets grants it.
-  - **A copy that doesn't end normally.** The role is recorded (`copy_logins`: the database and
-    the role's name, never its password) as soon as it's made and forgotten once it's dropped.
+  - **A copy that doesn't end normally.** The role is named and recorded (`copy_logins`: the
+    database and the role's name, never its password) before it's made, and forgotten once it's
+    dropped; dropping one that was never made, or whose database is gone, counts as done.
     A rolld that restarts or stops mid-copy leaves the record: whoever has the service next (the
     same node again, or the one that takes it over) fails the job and drops the role, and a
     drop that fails is tried again each minute. `VALID UNTIL` only stops the role's logins (a

@@ -200,15 +200,21 @@ impl apps_control::integrations::Resources for FakeResources {
         }
     }
 
-    /// A data copy's own role on `main` (a Postgres 17), never the link's `app` login.
-    async fn copy_login(&self, kind: apps_control::model::LinkKind, r#ref: &str, _ttl_minutes: u64, app_roles: &[String]) -> anyhow::Result<Option<apps_control::integrations::CopyLogin>> {
+    /// A data copy's own role on `main` (a Postgres 17), never the link's `app` login: named
+    /// first, then made.
+    async fn copy_login_reserve(&self, kind: apps_control::model::LinkKind, r#ref: &str, app_roles: &[String]) -> anyhow::Result<Option<String>> {
         if (kind.as_str(), r#ref) != ("postgres", "main") {
             return Ok(None);
         }
         let mut made = COPY_LOGINS.lock();
-        let role = format!("roll_copy{}", made.iter().filter(|m| m.starts_with("made ")).count());
-        made.push(format!("made {role} for {}", app_roles.join(",")));
-        Ok(Some(apps_control::integrations::CopyLogin { url: format!("postgres://{role}:role-pw-{role}@db.roll.test:5432/main"), kept: role, image: Some(COPY_IMAGE.into()) }))
+        let role = format!("roll_copy{}", made.iter().filter(|m| m.starts_with("named ")).count());
+        made.push(format!("named {role} for {}", app_roles.join(",")));
+        Ok(Some(role))
+    }
+
+    async fn copy_login(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str, _ttl_minutes: u64) -> anyhow::Result<apps_control::integrations::CopyLogin> {
+        COPY_LOGINS.lock().push(format!("made {kept}"));
+        Ok(apps_control::integrations::CopyLogin { url: format!("postgres://{kept}:role-pw-{kept}@db.roll.test:5432/main"), kept: kept.to_string(), image: Some(COPY_IMAGE.into()) })
     }
 
     /// The source's extensions, made by the database's owner; it has no `postgis`.
@@ -4467,7 +4473,7 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
     }
     // Its role knows who the app signs in to this database as (a variable of its own, and the
     // link's), and is gone with the copy, its record too.
-    assert_eq!(*COPY_LOGINS.lock(), ["made roll_copy0 for roll_app1,app", "extensions public.pgcrypto,ext.citext for roll_copy0", "ended roll_copy0"], "its role is gone with it");
+    assert_eq!(*COPY_LOGINS.lock(), ["named roll_copy0 for roll_app1,app", "made roll_copy0", "extensions public.pgcrypto,ext.citext for roll_copy0", "ended roll_copy0"], "its role is gone with it");
     assert!(w.apps.store.copy_logins(10).unwrap().is_empty(), "and nothing is left to end");
 
     // An extension the target can't have: said by its name, nothing copied, the role ended.

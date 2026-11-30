@@ -720,15 +720,16 @@ impl Postgres {
         p["branches"].as_array().into_iter().flatten().find(|b| b["name"] == want || b["id"] == want).cloned().ok_or_else(|| Error::Link(format!("postgres {project} has no branch {want}")))
     }
 
-    /// A role of its own on the link's branch: `issue`'s. `restore`: it may create in the
-    /// database too (schemas, trusted extensions), as loading a dump needs; never a link's own
+    /// A role of its own on the link's branch: `issue`'s. `copy`: a data copy's role, by the
+    /// name it was given before it exists ([`postgres_copy_handle`]); it may create in the
+    /// database too (schemas, trusted extensions), as loading a dump needs. Never a link's own
     /// option, only what [`postgres_copy_role`] asks for.
-    fn issue_role(&self, r#ref: &str, link: &Link, ttl: Option<u64>, restore: bool) -> roll_secrets::Result<Issued> {
+    fn issue_role(&self, r#ref: &str, link: &Link, ttl: Option<u64>, copy: Option<&str>) -> roll_secrets::Result<Issued> {
         let b = self.branch(r#ref, link)?;
         let uri = b["connection_uri"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?.to_string();
         let endpoint = b["endpoint"]["id"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?.to_string();
         // Only letters and digits we made: nothing to escape.
-        let role = format!("roll_{}", random(12));
+        let role = copy.map_or_else(|| format!("roll_{}", random(12)), str::to_string);
         let password = random(32);
         let until = match ttl {
             Some(m) => format!("VALID UNTIL '{}'", chrono::Utc::now().checked_add_signed(chrono::Duration::minutes(m as i64 + 5)).unwrap_or_else(chrono::Utc::now).to_rfc3339()),
@@ -739,7 +740,7 @@ impl Postgres {
             _ => "GRANT pg_read_all_data, pg_write_all_data TO {r}; GRANT ALL ON SCHEMA public TO {r};",
         }
         .replace("{r}", &role);
-        if restore {
+        if copy.is_some() {
             // The branch's database, by the name its URL connects to (quoted as an identifier).
             let db = url::Url::parse(&uri).ok().map(|u| u.path().trim_start_matches('/').to_string()).filter(|d| !d.is_empty()).ok_or_else(|| Error::Link("the branch's URL names no database".into()))?;
             grants.push_str(&format!(" GRANT CREATE ON DATABASE \"{}\" TO {role};", db.replace('"', "\"\"")));
@@ -759,19 +760,35 @@ impl Postgres {
     }
 }
 
-/// A role for one data copy into a Postgres project's main branch (roll apps' `data copy`): as a
-/// managed link's role with `write`, and it may create in the database, good for `ttl_minutes`
-/// (the role's `VALID UNTIL`, should nothing end it: that stops its logins, the role stays until
-/// [`postgres_end_copy_role`]). `app_roles`: the roles the app signs in to this database as,
-/// which [`postgres_end_copy_role`] lets change what the copy made. Its connection string, and
-/// the handle the other two take.
-pub fn postgres_copy_role(api: &Api, r#ref: &str, ttl_minutes: u64, app_roles: &[String]) -> roll_secrets::Result<(Value, Json)> {
-    let link = Link { kind: "postgres".into(), r#ref: r#ref.to_string(), field: "role_url".into(), mode: Mode::Dynamic, options: Default::default() };
-    let mut issued = Postgres(api.clone()).issue_role(r#ref, &link, Some(ttl_minutes), true)?;
-    let url = issued.parts.remove("role_url").ok_or_else(|| Error::Link("postgres issued no role".into()))?;
-    let mut handle = issued.handle;
-    handle["app_roles"] = app_roles.iter().filter(|r| plain_role(r)).take(8).cloned().collect();
-    Ok((url, handle))
+/// What ends a data copy's role on a Postgres project's main branch (roll apps' `data copy`),
+/// named before the role exists, so whoever records it can end the role whatever happens to
+/// the process that makes it: the role's name, its endpoint, and `app_roles` (the roles the app
+/// signs in to this database as, which [`postgres_end_copy_role`] lets change what the copy
+/// made). Nothing is made here.
+pub fn postgres_copy_handle(api: &Api, r#ref: &str, app_roles: &[String]) -> roll_secrets::Result<Json> {
+    let b = Postgres(api.clone()).branch(r#ref, &copy_link(r#ref))?;
+    let endpoint = b["endpoint"]["id"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?;
+    Ok(json!({ "role": format!("roll_{}", random(12)), "endpoint": endpoint, "app_roles": app_roles.iter().filter(|r| plain_role(r)).take(8).collect::<Vec<_>>() }))
+}
+
+/// The role [`postgres_copy_handle`] named, made: as a managed link's role with `write`, and it
+/// may create in the database, good for `ttl_minutes` (the role's `VALID UNTIL`, should nothing
+/// end it: that stops its logins, the role stays until [`postgres_end_copy_role`]). Its
+/// connection string.
+pub fn postgres_copy_role(api: &Api, r#ref: &str, handle: &Json, ttl_minutes: u64) -> roll_secrets::Result<Value> {
+    let (role, endpoint) = copy_handle(handle)?;
+    let mut issued = Postgres(api.clone()).issue_role(r#ref, &copy_link(r#ref), Some(ttl_minutes), Some(role))?;
+    // Made where the handle says, or its end would look for it somewhere else.
+    if issued.handle["endpoint"].as_str() != Some(endpoint) {
+        let _ = postgres_end_copy_role(api, &json!({ "role": role, "endpoint": issued.handle["endpoint"] }));
+        return Err(Error::Link(format!("postgres {ref}'s endpoint changed while the copy's role was made")));
+    }
+    issued.parts.remove("role_url").ok_or_else(|| Error::Link("postgres issued no role".into()))
+}
+
+/// A copy's role as a link: the main branch's, with write.
+fn copy_link(r#ref: &str) -> Link {
+    Link { kind: "postgres".into(), r#ref: r#ref.to_string(), field: "role_url".into(), mode: Mode::Dynamic, options: Default::default() }
 }
 
 /// A role's name that needs no quoting anywhere (lowercase letters, digits and `_`, as Postgres
@@ -834,7 +851,8 @@ pub fn postgres_copy_extensions(api: &Api, handle: &Json, extensions: &[(String,
 }
 
 /// End a role [`postgres_copy_role`] made, in one transaction: its sessions ended, what it made
-/// (a dump's tables, functions, schemas) given to the database's owner role, then dropped.
+/// (a dump's tables, functions, schemas) given to the database's owner role, then dropped. A
+/// role that was never made, or is gone already, is ended too: it runs any number of times.
 ///
 /// Never to the project's superuser this runs as: a dump holds whatever its source's server
 /// said, and a `SECURITY DEFINER` function owned by a superuser is the superuser's rights for
@@ -866,7 +884,12 @@ pub fn postgres_end_copy_role(api: &Api, handle: &Json) -> roll_secrets::Result<
          END $roll$;",
         apps = apps.join(","),
     );
-    api.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": sql }))).map(|_| ())
+    let path = format!("/v1/endpoints/{}/query", enc(endpoint));
+    match api.call_status(Method::POST, &path, Some(json!({ "sql": sql })))? {
+        // An endpoint that's gone took its roles with it: nothing is left to end.
+        (s, _) if s.is_success() || s == axum::http::StatusCode::NOT_FOUND => Ok(()),
+        (s, v) => Err(Error::Link(format!("POST /v1/endpoints/…/query: {} {}", s.as_u16(), v.get("error").and_then(Json::as_str).unwrap_or(s.as_str())))),
+    }
 }
 
 /// Makes the database's owner role where nothing has yet (inside a `DO` block): the role
@@ -909,7 +932,7 @@ impl LinkProvider for Postgres {
         }
     }
     fn issue(&self, r#ref: &str, _: &str, link: &Link, _: &str, ttl: Option<u64>) -> roll_secrets::Result<Issued> {
-        self.issue_role(r#ref, link, ttl, false)
+        self.issue_role(r#ref, link, ttl, None)
     }
     /// A decoy role (docs/secrets.md, "Decoys"): named and passworded as `issue`'s roles are, in
     /// the root branch's connection string. roll Postgres keeps no password for it: the proxy
