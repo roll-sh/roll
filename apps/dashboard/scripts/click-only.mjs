@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// Non-interactive JSX elements with onClick and no role / tabIndex / onKeyDown.
+// Every non-interactive JSX element with an onClick and no role, tabIndex or key handler: what a
+// keyboard can't reach. Rows that open or select spread `pressable` (components/ui.tsx) instead.
+//   node apps/dashboard/scripts/click-only.mjs apps/dashboard
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { execSync } from "node:child_process";
