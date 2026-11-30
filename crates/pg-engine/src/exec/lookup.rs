@@ -82,6 +82,8 @@ pub struct LookupScratch {
     /// A lookup's index key and the end of its range (`rows`), reused.
     start: Vec<u8>,
     end: Vec<u8>,
+    /// The worker's reader of entry ranges the last level alone holds (`entry_spans_to`).
+    walk: Option<crate::storage::walk::EntryWalk>,
     /// `Lookup::ahead` of the stage after this one, made at the worker's first batch (the
     /// outer None: not yet).
     ahead: Option<Option<Ahead>>,
@@ -204,6 +206,15 @@ enum How {
     Batch,
     /// On its own (`rows`): one the batch couldn't read or decide.
     Alone,
+}
+
+/// `Lookup::first_row_scanned`'s walk of a key's entries: going on, an outer row left to the
+/// executor's thread (the rest of its rows counted), or a read or a row that failed.
+#[derive(Clone, Copy, PartialEq)]
+enum Walked {
+    On,
+    Left,
+    Failed,
 }
 
 /// What `Lookup::add` did with a stored row.
@@ -739,8 +750,38 @@ impl Lookup {
 
     /// `first_row_scanned` in a store writing column blocks (`rows_cols`).
     fn first_row_scanned_cols(&self, l: &[Value], start: &[u8], out: &mut Vec<Value>, sc: &mut LookupScratch) -> bool {
-        let LookupScratch { reader, entries, end, fetched, loops, .. } = sc;
+        let LookupScratch { reader, entries, end, fetched, loops, walk, .. } = sc;
         prefix_end_into(start, end);
+        // (The entries where the last level alone holds them, `EntryWalk`, as
+        // `first_row_scanned` reads them.)
+        let (mut read, mut how, mut buf) = (0u64, Walked::On, Vec::new());
+        let walked = walk.get_or_insert_with(|| self.store.entry_walk(self.ts)).range(start, end, &mut |d| {
+            let Some(f) = row_found(&self.store, self.ts, d, reader) else {
+                how = Walked::Failed;
+                return false;
+            };
+            let Some(f) = f else { return true };
+            read += 1;
+            if how == Walked::Left {
+                return true;
+            }
+            match self.add_found(l, &f, out, &mut buf) {
+                Add::Kept => return false,
+                Add::Out => {}
+                Add::Bad => how = Walked::Failed,
+                Add::Left => how = Walked::Left,
+            }
+            how != Walked::Failed
+        });
+        match (walked, how) {
+            (Ok(false), _) => {}
+            (Err(_), _) | (_, Walked::Failed) => return false,
+            (Ok(true), how) => {
+                *fetched += read;
+                *loops += 1;
+                return how == Walked::On;
+            }
+        }
         if !entries.as_mut().is_some_and(|s| s.reseek(start, end, self.ts)) {
             *entries = Some(self.store.scan(start, end, self.ts));
         }
@@ -954,8 +995,39 @@ impl Lookup {
     /// `first_row` of a key not unique: its entries read from the index scan one at a time,
     /// none past the first whose row passes (no list of the entries' row keys made first).
     fn first_row_scanned(&self, l: &[Value], start: &[u8], out: &mut Vec<Value>, sc: &mut LookupScratch) -> bool {
-        let LookupScratch { reader, entries, end, fetched, loops, .. } = sc;
+        let LookupScratch { reader, entries, end, fetched, loops, walk, .. } = sc;
         prefix_end_into(start, end);
+        // (The entries where the last level alone holds them, `EntryWalk`: each one's row
+        // fetched and taken as below, none read past the first that passes.)
+        let (mut read, mut how) = (0u64, Walked::On);
+        let walked = walk.get_or_insert_with(|| self.store.entry_walk(self.ts)).range(start, end, &mut |d| {
+            let Some(b) = self.get(d, reader) else {
+                how = Walked::Failed;
+                return false;
+            };
+            let Some(b) = b else { return true };
+            read += 1;
+            // (Left to the executor's thread: every visible row counted, as below.)
+            if how == Walked::Left {
+                return true;
+            }
+            match self.add(l, &b, out) {
+                Add::Kept => return false,
+                Add::Out => {}
+                Add::Bad => how = Walked::Failed,
+                Add::Left => how = Walked::Left,
+            }
+            how != Walked::Failed
+        });
+        match (walked, how) {
+            (Ok(false), _) => {}
+            (Err(_), _) | (_, Walked::Failed) => return false,
+            (Ok(true), how) => {
+                *fetched += read;
+                *loops += 1;
+                return how == Walked::On;
+            }
+        }
         if !entries.as_mut().is_some_and(|s| s.reseek(start, end, self.ts)) {
             *entries = Some(self.store.scan(start, end, self.ts));
         }
@@ -1825,14 +1897,28 @@ fn entry_spans(
     ekeys: &mut Vec<u8>,
     espans: &mut Vec<(u32, u32)>,
 ) -> Option<bool> {
+    // (The range's end in the worker's buffer: none made a key.)
+    let mut end = std::mem::take(&mut sc.end);
+    prefix_end_into(start, &mut end);
+    // (A key not unique, its entries where the last level alone holds them: read there,
+    // `EntryWalk`, with no merging scan.)
+    if !unique {
+        let walked = sc.walk.get_or_insert_with(|| store.entry_walk(ts)).range(start, &end, &mut |k| {
+            let at = ekeys.len() as u32;
+            ekeys.extend_from_slice(k);
+            espans.push((at, ekeys.len() as u32));
+            true
+        });
+        if !matches!(walked, Ok(false)) {
+            sc.end = end;
+            return walked.ok().map(|_| false);
+        }
+    }
     let mut push = |k: &[u8]| {
         let at = ekeys.len() as u32;
         ekeys.extend_from_slice(k);
         espans.push((at, ekeys.len() as u32));
     };
-    // (The range's end in the worker's buffer: none made a key.)
-    let mut end = std::mem::take(&mut sc.end);
-    prefix_end_into(start, &mut end);
     let r = entry_spans_to(store, ts, unique, start, &end, sc, &mut push);
     sc.end = end;
     r
@@ -1877,6 +1963,18 @@ fn entry_spans_c(
     // (The range's end in the worker's buffer: none made a key.)
     let mut end = std::mem::take(&mut sc.end);
     prefix_end_into(start, &mut end);
+    // (A key not unique, its entries where the last level alone holds them: read there,
+    // `EntryWalk`, as `entry_spans` reads them.)
+    if !unique {
+        let walked = sc.walk.get_or_insert_with(|| store.entry_walk(ts)).range(start, &end, &mut |k| {
+            push(k);
+            true
+        });
+        if !matches!(walked, Ok(false)) {
+            sc.end = end;
+            return walked.ok().map(|_| false);
+        }
+    }
     let r = entry_spans_to_c(store, ts, unique, start, &end, sc, &mut push);
     sc.end = end;
     r

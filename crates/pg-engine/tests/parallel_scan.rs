@@ -535,6 +535,32 @@ fn probe_keys_read_from_an_index_inner() {
     assert_eq!(keyed(), k3, "a probe too many rows pass isn't read by key");
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     assert_eq!(dense, out(&mut s, q));
+    // With everything in the last level the keys' entries are read there (`storage::walk`),
+    // the changed rows' versions among them: the same rows.
+    last_level_only(&s);
+    let serial = run(&mut s);
+    s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+    let walked = walked_ranges();
+    let parallel = run(&mut s);
+    assert!(walked_ranges() >= walked + 3 * 40, "ranges walked: {}", walked_ranges() - walked);
+    assert!(parallel[0].1 && parallel[1].1 && parallel[2].1 && parallel[7].1, "read by key in the last level");
+    for (i, ((q, a), b)) in KEYED_QUERIES.iter().zip(&serial).zip(&parallel).enumerate() {
+        if i != 3 {
+            assert_eq!(a.0, b.0, "{q}: in the last level");
+        }
+    }
+}
+
+/// The session's database with every row in its store's last level (flushed, compacted).
+fn last_level_only(s: &Session) {
+    let store = s.state.db.store.clone();
+    store.flush_memtables().unwrap();
+    store.compact().unwrap();
+}
+
+/// Key ranges read from the last level alone (`storage::walk`).
+fn walked_ranges() -> u64 {
+    pg_engine::storage::walk::RANGES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[test]
@@ -679,6 +705,14 @@ fn parallel_lookups_match_serial_inner() {
     assert!(serial[0].len() > 1000, "{}", serial[0].len());
     assert!(serial[2].len() > 100, "{}", serial[2].len());
     assert!(serial[4].iter().any(|r| r.contains("Null")), "{:?}", &serial[4][..3]);
+    // With everything in the last level the lookups' entries are read there
+    // (`storage::walk`): an inner join's a batch at a time, a semi and an anti join's up to
+    // the first row that passes.
+    last_level_only(&s);
+    let walked = walked_ranges();
+    let again = run(&mut s, 0..10);
+    assert!(walked_ranges() > walked + 20_000, "ranges walked: {}", walked_ranges() - walked);
+    assert_eq!(again, parallel[..10], "in the last level");
     lookups_below_a_hash_join(&mut s);
 }
 
