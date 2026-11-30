@@ -5028,6 +5028,9 @@ async fn stored_task(e: &Env, u: &str, p: &str, path: &str, body: Value) -> Stri
 
 #[path = "control/cloud_repositories.rs"]
 mod cloud_repositories;
+#[path = "control/grpc.rs"]
+mod grpc;
+use grpc::grpc;
 
 fn gzip(raw: &[u8]) -> Vec<u8> {
     use std::io::Write;
@@ -9033,38 +9036,6 @@ async fn otlp_logs_land_in_otel_data_streams_with_an_otel_key() {
     }
 }
 
-/// One unary gRPC call over cleartext HTTP/2 (prior knowledge, as a Collector's `otlp` exporter
-/// with `tls.insecure` makes it): `framed` is the call's bytes as sent, prefix included. The
-/// answer's `grpc-status`, `grpc-message`, message (without its prefix) and whether it carried
-/// `grpc-status-details-bin`.
-async fn grpc(addr: &str, method: &str, key: Option<&str>, encoding: Option<&str>, framed: Vec<u8>) -> (u32, String, Vec<u8>, bool) {
-    use http_body_util::BodyExt;
-    let io = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let (mut send, conn) = hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), hyper_util::rt::TokioIo::new(io)).await.unwrap();
-    tokio::spawn(conn);
-    let mut req = hyper::Request::post(format!("http://{addr}{method}")).header("content-type", "application/grpc").header("te", "trailers");
-    if let Some(k) = key {
-        req = req.header("authorization", format!("ApiKey {k}"));
-    }
-    if let Some(enc) = encoding {
-        req = req.header("grpc-encoding", enc);
-    }
-    let resp = send.send_request(req.body(http_body_util::Full::new(bytes::Bytes::from(framed))).unwrap()).await.unwrap();
-    assert_eq!((resp.status().as_u16(), resp.headers().get("content-type").and_then(|h| h.to_str().ok())), (200, Some("application/grpc")));
-    let got = resp.into_body().collect().await.unwrap();
-    let trailers = got.trailers().cloned().unwrap_or_default();
-    let text = |name: &str| trailers.get(name).and_then(|h| h.to_str().ok()).unwrap_or_default().to_string();
-    let body = got.to_bytes();
-    let message = match body.len() {
-        0 => Vec::new(),
-        n => {
-            assert_eq!((body[0], u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize), (0, n - 5), "one uncompressed message");
-            body[5..].to_vec()
-        }
-    };
-    (text("grpc-status").parse().expect("a grpc-status trailer"), text("grpc-message"), message, trailers.contains_key("grpc-status-details-bin"))
-}
-
 /// OTLP over gRPC on the REST port is the OTLP/HTTP intake by another transport: an `otel` key's
 /// logs (gzip'd, as a Collector sends them), traces and metrics land in OpenTelemetry's data
 /// streams, a point the intake rejects comes back counted in the answer's `partial_success`, and
@@ -9082,7 +9053,7 @@ async fn otlp_over_grpc_writes_what_otlp_http_writes() {
         assert_eq!(s, 200, "{v}");
         keys.push(v["api_key"].as_str().unwrap().to_string());
     }
-    let (key, reader) = (keys[0].as_str(), keys[1].as_str());
+    let (key, reader) = (format!("ApiKey {}", keys[0]), format!("ApiKey {}", keys[1]));
     let addr = e.es.trim_start_matches("http://").to_string();
 
     // Protobuf by hand: a length-delimited field, a fixed 64-bit one, and a call's framing.
@@ -9109,11 +9080,11 @@ async fn otlp_over_grpc_writes_what_otlp_http_writes() {
         w.write_all(&logs).unwrap();
         w.finish().unwrap()
     };
-    assert_eq!(grpc(&addr, LOGS, Some(key), Some("gzip"), frame(1, &gz)).await, (0, String::new(), vec![], false), "an empty ExportLogsServiceResponse");
+    assert_eq!(grpc(&addr, LOGS, Some(&key), Some("gzip"), frame(1, &gz)).await, (0, String::new(), vec![], false), "an empty ExportLogsServiceResponse");
 
     // ExportTraceServiceRequest { resource_spans { scope_spans { spans { trace_id, span_id, name, start, end } } } }
     let span = [ld(1, &[0xab; 16]), ld(2, &[1; 8]), ld(5, b"GET /cart"), fixed(7, 1_700_000_002_000_000_000), fixed(8, 1_700_000_002_250_000_000)].concat();
-    assert_eq!(grpc(&addr, TRACES, Some(key), None, frame(0, &ld(1, &ld(2, &ld(2, &span))))).await.0, 0);
+    assert_eq!(grpc(&addr, TRACES, Some(&key), None, frame(0, &ld(1, &ld(2, &ld(2, &span))))).await.0, 0);
 
     // ExportMetricsServiceRequest { resource_metrics { scope_metrics { metrics { name, gauge { data_points {
     // time_unix_nano, as_double }, data_points { as_double } } } } } }: the point without a time is
@@ -9121,7 +9092,7 @@ async fn otlp_over_grpc_writes_what_otlp_http_writes() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 - 60_000_000_000;
     let points = [ld(1, &[fixed(3, now), fixed(4, 0.25f64.to_bits())].concat()), ld(1, &fixed(4, 0.5f64.to_bits()))].concat();
     let metric = [ld(1, b"cpu.utilization"), ld(5, &points)].concat();
-    let (status, _, answer, _) = grpc(&addr, METRICS, Some(key), None, frame(0, &ld(1, &ld(2, &ld(2, &metric))))).await;
+    let (status, _, answer, _) = grpc(&addr, METRICS, Some(&key), None, frame(0, &ld(1, &ld(2, &ld(2, &metric))))).await;
     // ExportMetricsServiceResponse { partial_success { rejected_data_points: 1, error_message } }
     assert!(status == 0 && answer[0] == 0x0a && answer[2..5] == [0x08, 1, 0x12], "{status} {answer:?}");
 
@@ -9143,8 +9114,8 @@ async fn otlp_over_grpc_writes_what_otlp_http_writes() {
     let plain = frame(0, &logs);
     let huge = [&[0, 0x7f, 0xff, 0xff, 0xff][..], &logs].concat();
     let short = [&[0, 0, 0, 0, logs.len() as u8 + 1][..], &logs].concat();
-    for (method, auth, framed, want) in [(LOGS, None, plain.clone(), 16), (LOGS, Some(reader), plain.clone(), 7), (LOGS, Some(key), huge, 8), (LOGS, Some(key), short, 3), (LOGS, Some(key), frame(1, &gz), 13), ("/grpc.health.v1.Health/Check", Some(key), plain, 12)] {
-        let (status, why, answer, details) = grpc(&addr, method, auth, None, framed).await;
+    for (method, auth, framed, want) in [(LOGS, None, plain.clone(), 16), (LOGS, Some(&reader), plain.clone(), 7), (LOGS, Some(&key), huge, 8), (LOGS, Some(&key), short, 3), (LOGS, Some(&key), frame(1, &gz), 13), ("/grpc.health.v1.Health/Check", Some(&key), plain, 12)] {
+        let (status, why, answer, details) = grpc(&addr, method, auth.map(String::as_str), None, framed).await;
         assert!(status == want && !why.is_empty() && answer.is_empty() && !details, "{method}: {status} (want {want}) {why}");
     }
     assert_eq!(e.es(&u, &p, Method::POST, "/logs-*.otel-*/_refresh", None).await.0, 200);
