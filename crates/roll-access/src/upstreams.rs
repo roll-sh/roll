@@ -199,6 +199,15 @@ pub struct NewOauth<'a> {
     pub scopes: Option<String>,
 }
 
+/// Who registers an upstream, and the workspace project it's registered in (none: the
+/// deployment's).
+#[derive(Clone, Copy)]
+pub struct Registration<'a> {
+    pub project: Option<&'a str>,
+    /// A grant's id, a person's (`usr_…`), or `operator`.
+    pub by: &'a str,
+}
+
 /// A sign-in under way ([`Access::begin_connect`]).
 #[derive(Clone)]
 pub struct Connect {
@@ -660,7 +669,8 @@ impl Access {
     /// With `project` it's that workspace project's (docs/mcp.md, "In a project"): at home there
     /// and on its canvas, and never deployment-wide. A project that isn't there is a 404, and one
     /// that can't be made its home leaves nothing registered.
-    pub fn create_upstream(&self, name: &str, url: &str, credential: Option<(CredentialView, SealFn<'_>)>, oauth: Option<NewOauth<'_>>, limits: Limits, project: Option<&str>, created_by: &str) -> Result<Upstream> {
+    pub fn create_upstream(&self, name: &str, url: &str, credential: Option<(CredentialView, SealFn<'_>)>, oauth: Option<NewOauth<'_>>, limits: Limits, at: Registration<'_>) -> Result<Upstream> {
+        let Registration { project, by: created_by } = at;
         if let Some(why) = name_problem(name).or_else(|| limits.problem()) {
             return Err(Error::BadRequest(why));
         }
@@ -1092,6 +1102,17 @@ impl Access {
     }
 }
 
+/// A workspace error as this store's, by what it means.
+fn workspace_error(e: roll_workspace::Error) -> Error {
+    match e {
+        roll_workspace::Error::BadRequest(m) => Error::BadRequest(m),
+        roll_workspace::Error::NotFound(m) => Error::NotFound(m),
+        roll_workspace::Error::Forbidden(m) => Error::Forbidden(m),
+        roll_workspace::Error::Conflict(m) => Error::Conflict(m),
+        other => Error::Internal(format!("workspace: {other}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1122,13 +1143,3 @@ mod tests {
     }
 }
 
-/// A workspace error as this store's, by what it means.
-fn workspace_error(e: roll_workspace::Error) -> Error {
-    match e {
-        roll_workspace::Error::BadRequest(m) => Error::BadRequest(m),
-        roll_workspace::Error::NotFound(m) => Error::NotFound(m),
-        roll_workspace::Error::Forbidden(m) => Error::Forbidden(m),
-        roll_workspace::Error::Conflict(m) => Error::Conflict(m),
-        other => Error::Internal(format!("workspace: {other}")),
-    }
-}

@@ -454,7 +454,7 @@ async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result
         let sealing = credential.map(|(view, value)| (view, sealer(str::to_string, value.0)));
         let secret = oauth.as_ref().and_then(|o| o.secret.as_ref()).map(|s| sealer(connect::client_bound, s.0.clone()));
         let oauth = oauth.as_ref().map(|o| upstreams::NewOauth { issuer: o.issuer.clone(), client_id: o.client_id.clone(), secret: secret.as_ref().map(|f| f as upstreams::SealFn<'_>), scopes: o.scopes.clone() });
-        a.create_upstream(&name, &url, sealing.as_ref().map(|(v, f)| (v.clone(), f as upstreams::SealFn<'_>)), oauth, limits, project.as_deref(), &who)
+        a.create_upstream(&name, &url, sealing.as_ref().map(|(v, f)| (v.clone(), f as upstreams::SealFn<'_>)), oauth, limits, upstreams::Registration { project: project.as_deref(), by: &who })
     })
     .await?;
     tracing::info!(upstream = %up.id, name = %up.name, host = %host(&up.url), auth = ?up.auth, project = up.project.as_deref().unwrap_or("-"), "an upstream MCP server was registered");
@@ -534,11 +534,8 @@ fn limits_change(limits: &Value) -> Result<upstreams::LimitsChange, Error> {
 /// (a grant, or the person on an `oauth` upstream). A limit left out stays as it is, `null`
 /// clears it, and `limits: null` clears both. Nothing is asked of the upstream.
 async fn limit(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum::body::Bytes) -> Result<Json<Value>, Error> {
+    // How much of an upstream every caller gets is the operator's to say, or its project's admins'.
     g.must_manage(&id, &ext).await?;
-    // How much of an upstream every caller gets is the operator's to say.
-    if !g.operator(&ext) {
-        return Err(Error::Forbidden("an upstream's limits are the operator's".into()));
-    }
     let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
     let fields = body.as_object().ok_or_else(|| Error::BadRequest("the body is a JSON object: {limits}".into()))?;
     if let Some(k) = fields.keys().find(|k| k.as_str() != "limits") {
