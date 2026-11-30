@@ -1,7 +1,7 @@
 //! `roll mcp upstream …`, the real binary against the MCP gateway's routes behind rolld's gate in
 //! process (docs/mcp.md, "From the CLI"), with a fake upstream MCP server on loopback: an operator
 //! registers an upstream (its credential from stdin, never the command line), reads what it lists,
-//! pins it with the hashes that were read, and removes it.
+//! pins it with the hashes that were read, limits its calls, and removes it.
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -167,6 +167,13 @@ async fn an_upstream_is_registered_reviewed_and_removed_from_the_cli() {
     let again = out(&roll(&api, &["mcp", "upstream", "review", "tracker", "--tool", "search", "--yes"], None));
     assert!(again.contains("no longer offered: create_issue") && again.contains("pinned for tracker: tracker__search (read)"), "{again}");
     assert_eq!(pinned(), ["search"]);
+
+    // Its limits are set from the terminal, and `show` prints them beside how its calls went.
+    let limited = out(&roll(&api, &["mcp", "upstream", "limits", "tracker", "--per-minute", "120", "--per-caller", "20"], None));
+    assert!(limited.contains("tracker: 120 calls a minute in all, 20 calls a minute from each caller"), "{limited}");
+    let shown = out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None));
+    assert!(shown.contains("limits: 120 calls a minute in all, 20 calls a minute from each caller") && shown.contains("calls (last 15 min, this node): 0, 0 tool errors"), "{shown}");
+    assert!(out(&roll(&api, &["mcp", "upstream", "limits", "tracker", "--none"], None)).contains("tracker: no limits"));
 
     // One that takes a sign-in: nobody is connected, and connecting is the dashboard's (a shared
     // one has nobody to sign in).

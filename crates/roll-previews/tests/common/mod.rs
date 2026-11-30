@@ -37,6 +37,8 @@ pub struct FakeCode {
     pub closed: Mutex<HashMap<u64, String>>,
     /// The work items roll code's events named since the engine last asked.
     pub changed: Mutex<roll_previews::ports::WorkChanged>,
+    /// The repos roll code's events named since the engine last asked.
+    pub repos_changed: Mutex<roll_previews::ports::ReposChanged>,
     /// Notes whose tracker issue the tracker said is done, until the engine tells it back.
     pub tracked: Mutex<Vec<roll_previews::ports::TrackedClosed>>,
     /// Comments roll itself said on changes: (change, body).
@@ -170,6 +172,9 @@ impl Source for FakeCode {
     }
     fn nudges(&self) -> Option<tokio::sync::broadcast::Receiver<()>> {
         None
+    }
+    fn repos_changed(&self) -> roll_previews::ports::ReposChanged {
+        std::mem::take(&mut *self.repos_changed.lock())
     }
 }
 
@@ -305,7 +310,7 @@ impl Brancher for FakeData {
         }
         self.delete(parent, snapshot, name).await
     }
-    async fn mask(&self, _parent: &str, branch: &str, _kept: Option<&str>, columns: &std::collections::BTreeMap<String, String>) -> anyhow::Result<()> {
+    async fn mask(&self, _parent: &str, branch: &str, _kept: Option<&str>, columns: &std::collections::BTreeMap<String, String>, _salt: &roll_previews::mask::Salt) -> anyhow::Result<()> {
         if self.fail_masks.load(Ordering::SeqCst) > 0 {
             self.fail_masks.fetch_sub(1, Ordering::SeqCst);
             anyhow::bail!("the compute didn't start");
