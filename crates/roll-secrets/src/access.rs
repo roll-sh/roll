@@ -792,8 +792,9 @@ impl Caller {
 mod tests {
     use super::*;
 
-    /// The columns that say who made or did something: whatever acts later reads them.
-    const MAKER_COLUMNS: &[&str] = &["created_by", "issued_by", "maker", "asked_by", "set_by", "made_by", "requested_by", "updated_by"];
+    /// The columns that say who made or did something: whatever acts later reads them. `consumer`
+    /// is who a lease or a placeholder is for, which offboarding reads too (members.rs).
+    const MAKER_COLUMNS: &[&str] = &["created_by", "issued_by", "maker", "asked_by", "set_by", "made_by", "requested_by", "updated_by", "consumer"];
 
     /// Where `src` (file `file`, its tests left out) writes a maker column from a caller's
     /// `principal`, which is `operator` for every admin's session: `file: table.column` for an
@@ -802,6 +803,12 @@ mod tests {
     /// `file: secrets.owner` where a line of code reads a principal while it says `personal` or
     /// `owner`: a personal value's owner (`secrets.owner`, `versions.owner`) never reaches its
     /// INSERT as a bind named `principal`, so it's found where it's chosen.
+    ///
+    /// It reads text, one statement or field at a time, and follows nothing: a principal handed to
+    /// a function that does the write (`retire(…, &caller.principal, …)`), a closure's or a
+    /// function's result, a column outside [`MAKER_COLUMNS`], a read (`WHERE … = ?` with a
+    /// principal) and other crates are all unseen. It catches the shapes that went wrong before;
+    /// a new maker column is still read by hand.
     fn principal_makers(file: &str, src: &str) -> Vec<String> {
         let src = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         let principal = regex::Regex::new(r"\bprincipal\b").unwrap();
@@ -845,8 +852,8 @@ mod tests {
 
     /// No maker column is written from `caller.principal`: an admin's session would be recorded as
     /// `operator`, which every later check passes forever (`Caller::did`, `made_by` or `maker_of`
-    /// instead). `maker-not-did.txt` lists the reviewed exceptions: columns shown or audited, never
-    /// checked again. The same goes for a personal value's owner, which is [`Caller::owner`] (a
+    /// instead). `maker-not-did.txt` lists the reviewed exceptions, and what the scan can't see
+    /// ([`principal_makers`]). The same goes for a personal value's owner, which is [`Caller::owner`] (a
     /// person): owned by `operator`, every admin's session and the deployment's token read it. The
     /// canary is what reviews found in Nov 2026 (ACME bindings, placeholders and leases; then
     /// personal values), as they were.
@@ -874,7 +881,7 @@ mod tests {
             SecretType::Personal if caller.personal() => Ok(caller.principal.clone()),
     }
 "#;
-        assert_eq!(principal_makers("canary.rs", CANARY), ["canary.rs: acme_bindings.created_by", "canary.rs: leases.issued_by", "canary.rs: .issued_by", "canary.rs: secrets.owner"]);
+        assert_eq!(principal_makers("canary.rs", CANARY), ["canary.rs: acme_bindings.created_by", "canary.rs: leases.issued_by", "canary.rs: leases.consumer", "canary.rs: .issued_by", "canary.rs: secrets.owner"]);
         // Each shape personal values had: the view's, the digest's, the history's.
         for was in ["let principal = (!shared && caller.personal()).then_some(caller.principal.as_str());", "let person = if caller.personal() { caller.principal.clone() } else { String::new() };", "Some(SecretType::Personal) => caller.principal.clone(),", "let owner = principal.unwrap_or(\"\");"] {
             assert_eq!(principal_makers("canary.rs", was), ["canary.rs: secrets.owner"], "{was}");

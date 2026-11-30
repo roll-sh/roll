@@ -7174,6 +7174,23 @@ async fn reach_names_who_and_what_can_read_a_folder() {
     let services: Vec<(&str, &str)> = r["services"].as_array().unwrap().iter().map(|s| (s["name"].as_str().unwrap(), s["through"].as_str().unwrap())).collect();
     assert_eq!((services, r["sandboxes"][0]["keys"].clone()), (vec![("web", "staging:/")], json!(["KEY"])), "{r}");
     assert!(!r.to_string().contains("fake-dev"), "names, never a value");
+
+    // An admin account backs the project up from their session, a member of nothing here. The
+    // audit log's actor is `operator`, as every admin's is, but the backup is theirs: once
+    // they're no admin it's said as anyone's, in health, in reach and in the log.
+    let (s, b) = api.signed_in("root", true, Method::POST, &at("/backup"), Some(json!({ "recipient": roll_secrets::crypto::public_key(&[5u8; 32]) }))).await;
+    assert!(s == StatusCode::OK && b["warnings"] == json!([]), "{b}");
+    let (_, health) = api.as_ada(Method::GET, &at("/health"), None).await;
+    assert!(!health.as_array().unwrap().iter().any(|f| f["key"] == "usr_root"), "still an admin: {health}");
+    *api.people.root_demoted.lock().unwrap() = true;
+    api.secrets.person_offboarded("usr_root").unwrap();
+    let (_, health) = api.as_ada(Method::GET, &at("/health"), None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "backup_left" && f["key"] == "usr_root"), "{health}");
+    let (_, r) = api.as_ada(Method::GET, &at("/environments/development/reach?path=/"), None).await;
+    assert!(r["knew"].as_array().unwrap().iter().any(|k| k["user"] == "usr_root" && k["why"] == "left" && k["via"] == "backup"), "{r}");
+    let (_, log) = api.as_ada(Method::GET, &at("/audit?action=backup.left"), None).await;
+    let told: Vec<&Value> = log.as_array().unwrap().iter().filter(|e| e["keys"] == json!(["usr_root"])).collect();
+    assert!(told.len() == 1 && told[0]["summary"].as_str().unwrap().contains("CA internal: re-issue"), "{log}");
 }
 
 #[tokio::test]
@@ -10286,6 +10303,16 @@ async fn a_subscriber_is_told_of_production_changes_once_and_never_a_value() {
     assert_eq!(api.call(Method::POST, &at("/notifications"), Some(json!({ "channel": { "email": "own" } }))).await.0, StatusCode::BAD_REQUEST);
     let (s, m) = api.as_ada(Method::POST, &at("/notifications"), Some(json!({ "kinds": ["secret.*"], "channel": { "email": "own" } }))).await;
     assert_eq!(s, StatusCode::CREATED, "{m}");
+    // A token of hers limited to development subscribes her to development, never to the whole
+    // project or production: she'd be told as herself, of what the token can't read.
+    let narrow = api.gate.issue("ada's dev", roll_secrets::access::rule(&team, Some(vec!["development".into()]), None, &[roll_secrets::Action::Read]), Some("usr_ada"));
+    for (environment, status) in [(json!(null), StatusCode::FORBIDDEN), (json!("production"), StatusCode::FORBIDDEN), (json!("development"), StatusCode::CREATED)] {
+        let (s, e) = api.req(Method::POST, &at("/notifications"), Some(json!({ "environment": environment, "channel": { "email": "own" } })), Some(&narrow)).await;
+        assert_eq!(s, status, "{environment}: {e}");
+        if s == StatusCode::CREATED {
+            assert_eq!(api.req(Method::DELETE, &at(&format!("/notifications/{}", e["id"].as_str().unwrap())), None, Some(&narrow)).await.0, StatusCode::NO_CONTENT);
+        }
+    }
 
     let values = ["fake-prod-value-7Q2", "fake-dev-value-3K9", "fake-prod-value-8R3"];
     for (env, value) in [("production", values[0]), ("development", values[1])] {

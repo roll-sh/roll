@@ -1249,7 +1249,7 @@ impl Secrets {
         let stored = dek.open(&aad(project, id, "certificate"), &sealed)?;
         let s: Stored = serde_json::from_str(stored.expose()).map_err(|_| Error::Internal("a stored public certificate isn't JSON".into()))?;
         let der = leaf_der(&s.certificate)?;
-        let by = caller.principal.clone();
+        let by = caller.did().to_string();
         self.db.write(|c| {
             let n = c.execute(
                 "INSERT INTO public_cert_revocations (cert_id, serial, project_id, directory, certificate, not_after, reason, asked_by, asked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (cert_id, serial) DO NOTHING",
