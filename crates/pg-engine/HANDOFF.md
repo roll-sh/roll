@@ -8299,6 +8299,14 @@ fails). Build the engine with `--profile dist` for it. `--update` writes the tab
 of BENCH.md; BENCH.md's "Scoreboard" section has the method and the knobs (cores, ports,
 container name: pick your own).
 
+**Reads in a state a load doesn't leave** (agent 358): every read benchmark runs right after a
+load, with nothing above the last level, and one small L0 file of another table made TPC-H's
+lookups 10-85% dearer before agent 358. A change to a read path is judged in state a and state b
+of `tools/bench/lsm-states.sh` (b: one small L0 file of another table, a restart after a write),
+and in state d too when it changes how the sources above the last level are asked; `run tpch
+<bin dir> <label> <out> a b` is about 90 seconds an arm, one lane hold for the pair. HANDOFF "Reads
+on a database that is not freshly compacted" has the seven states and what they cost.
+
 ## Machine rules (learned the hard way)
 
 - **Verification: quick-check, then the batch train (since 2026-11-16, agent 242).** An agent
@@ -16746,6 +16754,192 @@ regress 51,148 / 51,150 with 0 newly differing, isolation 1,647 / 1,648, pg_dump
 passed. `cand/a302-2` (the same code over `3b57f35a5`, `9ed9a6f1b`): the same quick-check, 425
 tests in 21 binaries and again verify-checked, the crash step, regress 51,148 / 51,150 with 0
 newly differing, isolation 1,647 / 1,648, pg_dump_tap 14,609 passed.
+
+## Reads on a database that is not freshly compacted: upper files passed by their relations (agent 358)
+
+Every read benchmark before this one ran right after a load, with nothing above the last level.
+A database that has taken a write and a flush since its last full compaction has an L0 file, a
+frozen memtable or a merged L0 file above it (the L0 merge of cand/a352-3 keeps one longer), and
+agent 357 found one small L0 file of another table costing TPC-H's lookups 10-50%. Base: origin's
+`4764eb3cb`.
+
+### The harness: `tools/bench/lsm-states.sh`
+
+`lsm-states.sh load <tpch|oltp> <bin dir>` makes a data set once (TPC-H SF1, or pgbench's tables
+at scale 10), closed with nothing in L0. `run <set> <bin dir> <label> <out> <states...>` copies it
+per state, puts the copy into the state, and writes a line per read: user instructions and cycles
+of the server's cgroup in a perf stat window, the result's hash. `table <out>...` prints the states
+against state a, a block per label. Run it under `tools/lane.sh`, both arms of a pair in one hold
+(TPC-H's seven states take about five minutes an arm on lane C, pgbench's about two on lane A).
+The states (every one returns state a's rows: the writes change no value):
+
+| state | what is above the last level | how |
+|---|---|---|
+| a | nothing (a fresh load) | the load as it is |
+| b | one L0 file of another table (60 kB, 2,016 entries) | 2,000 rows into a new table, a clean restart |
+| c | one L0 file of the read's own table, outside the reads (371 kB TPC-H, 107 kB pgbench) | lineitem's orderkey <= 2,000 (pgbench: aid <= 2,000) updated to themselves, a restart |
+| d | three L0 files | b, c, b again, a restart after each |
+| e | the active memtable | b's and c's writes, no restart |
+| f | two frozen memtables waiting for their flush (three WAL files) | the same into 256 KiB memtables, the flush held back |
+| g | the L0 merge's output alone (168 kB, 4,053 entries; the memtable empty) | b's write, then c's again and again into 256 KiB memtables until a flush brings the merge |
+
+roll-engine has two hidden options for f and g: `--memtable-kb` and `--flush-delay-ms`
+(`storage::set_flush_delay`: the background flush waits that long; a CHECKPOINT and a close write
+the frozen memtables at once as ever). Reads: the 22 queries (each warmed once, then measured),
+agent 311's keyed-fetch forms (batch, single, and their index-only `_io` twins, three runs a
+window), and on pgbench's accounts in the table's upper half a point select (simple and extended
+protocol) and the 100- and 1,000-row range reads, 4 clients for 3 seconds each.
+
+### What it showed (plain dist B: the base with the harness commit; BENCH has the whole table)
+
+The 22 cost +9.1% in b, +4.1% in c, +21.2% in d, +0.5% in e, +2.8% in f and +6.0% in g; q07
++37.5% in b and +85.4% in d, q09 +31.6 / +80.1%, q03 +28.6 / +60.6%; the point select +10.9% in b,
++22.8% in d and +14.6% in g. An L0 file cost every lookup even with no key of the table in it:
+its range runs from the catalog's keys (the new table's pg_class row, the size records) to the
+new table's, so it spans every TPC-H table, and
+
+- `PointReader::first_in_l1` / `first_in_l1_to` (a unique key's probe: one seek in L1) answered
+  only with no frozen source and no L0 file at all, so every probe went to the general search
+  (`smallest_key` seeks each file, then `newest` asks each file's filter);
+- the multi-get (`get_sorted_in`) asked every source above L1 for every key (`newest_above_l1`:
+  the active memtable's relation bits, each file's bloom filter) whenever any source above L1
+  held anything; even in state a, where only the active memtable holds the session's few
+  catalog writes;
+- `newest` and `newest_after` asked each L0 file's bloom filter for every key.
+
+The active memtable costs almost nothing (e): its relation bits (`Memtable::prefixes`) and key
+filter already pass it.
+
+### What changed
+
+- `storage/rels.rs`: `Rels`, the relations a file holds keys of (`hot::PREFIX`: a table's rows or
+  one index's entries), each with its first and last user key in the file, and a 256-bit set of
+  them. Made once a reader, the first time a read asks (`SstReader::rels`, a `OnceLock`): from
+  the block index's last keys, reading only the blocks whose keys go from one relation to
+  another (a block between two keys of one relation holds that relation's alone), not through
+  the block cache. A file of more than 1,024 relations or 64 such blocks, a column block, a key
+  shorter than a prefix or a failed read: not known, so it may hold every key. Exact where it
+  says no: built from every key the blocks hold, deletions too; a block's last key from the
+  index counts too (a dead entry's: wider, never narrower). Only files above the last level
+  ever make one.
+- `point.rs`, format 4's paths and the shared helpers:
+  - `above_get` (in `newest`, `newest_above_l1`, `newest_after`): an upper file whose `Rels` says
+    it holds no key of the relation, or none at the key, is not asked (`may_hold_key`: the bit,
+    then a binary search of its spans).
+  - `first_in_l1` / `first_in_l1_to` answer when no frozen source and no L0 file may hold a key
+    of the range (`above_may_hold_range`, once a probe), not only when there are none; L1's held
+    block is its slot after the upper sources' (it was slot 0, right only with none).
+  - the multi-get asks once a batch whether any source above L1 may hold a key from the batch's
+    first key to its last (`above_may_hold_span`: memtables by their relation bits,
+    `Memtable::may_hold_span`; files by `Rels::may_hold_span`); when none may, no key asks one.
+  - `smallest_key` (the general search) leaves out an upper file without a key of the range.
+- Semantics as before: a source that may hold the key is read as before; a range deletion is
+  applied as before (`deleted_by_range`; `first_in_l1` still steps aside for a pending one).
+- Test `storage::tests::upper_files_passed_by_their_relations`: an L0 file of relation 7's keys
+  1,000-1,010 (1,000 deleted) and a catalog key, a frozen memtable deleting relation 9's last key,
+  the active one writing its first; then an L0 file with a range deletion of relation 7's keys
+  1,500-1,599 and a key after it; then another thread flushing and compacting while readers
+  read. Every key of both relations and the one past them by `get_with`, each three-key range
+  by `first_with` and `first_to`, nine sorted batches (inside the file's span, across its
+  bounds, across the range deletion, across two relations) by `get_sorted`, at a snapshot
+  before the writes and after, each against a merging scan; the file's spans and
+  `may_hold_key` / `may_hold_range` / `may_hold_span` at and next to its bounds.
+
+### Measured
+
+Plain dist, user instructions a read, every result hash equal in every state and arm (BENCH
+"Reads on a database that is not freshly compacted" has every row). **B** is origin's `4764eb3cb`
+with the harness commit (its two hidden options), **N** this candidate on it. Pairs in one lane hold
+each (B then N, every state), TPC-H on lane C, pgbench on lane A; the lanes read 1.9-7.2 foreign
+cores in every hold (no pair met the 1.0 rule: instructions decide, their run-to-run spread is
+0.01-0.2% but for q13 / q14's 0.4-0.9%).
+
+| the 22 (state a: 75.58 G B, 75.37 G N) | b | c | d | e | f | g |
+|---|---:|---:|---:|---:|---:|---:|
+| B against its own state a | +9.1% | +4.1% | +21.2% | +0.5% | +2.8% | +6.0% |
+| N against its own state a | +1.8% | +0.4% | +4.0% | +0.7% | +2.5% | +1.7% |
+| N against B, the same state | -6.9% | -3.8% | -14.5% | -0.0% | -0.6% | -4.3% |
+
+- Queries, N in state b / d against N's a (B's in brackets): q07 +7.6% / +16.3% (+37.5 / +85.4),
+  q03 +6.4 / +13.0 (+28.6 / +60.6), q04 +9.4 / +21.1 (+20.4 / +42.3), q09 +1.6 / +3.7 (+31.6 /
+  +80.1), q08 +0.8 / +2.1 (+27.0 / +69.7), q05 +3.8 / +7.6 (+18.9 / +41.5); 311's keyed fetch by
+  a row's key +0.9 / +2.2 (+16.0 / +43.8), its batch +0.4 / +1.1 (+9.4 / +27.6). What is left
+  above 2% in b-d and g is range reads ("For agent 352" below).
+- pgbench's point select, extended / simple, N in b, c, d, g: +1.1 / +0.7, +1.2 / +1.9, +2.5 /
+  +1.8, +1.8 / -0.8% (B: +12.0 / +10.9, +3.5 / +2.8, +23.1 / +22.0, +14.9 / +13.0%). The range
+  reads as in B (100-row +2.1 / +0.7 / +4.9 / +2.8%: range reads are the merging scan's).
+- State a, N against B over every run (two of B, three of N): the 22 -0.33%: q07 -1.96%, q03
+  -1.43%, q05 -1.02%, q11 -1.01%, q02 -0.96%, q08 -0.86%, q09 -0.73%, q20 -0.67%, the keyed batch
+  -1.75% (the multi-get no longer asks the active memtable, which holds the session's catalog
+  writes, for every key); every other row within +-0.1% but q14 +0.15% (its own runs 0.4-0.56%
+  apart, as round 19 recorded) and q18 +0.08%. pgbench's four reads in state a: level (+-0.3%).
+- Peak memory: a `Rels` is a few hundred bytes a file above the last level (one span a relation;
+  L1 files make none).
+- **Dropped** (patch `~/.cache/a358/patches/frozen-memtable-rels.patch`): `Rels` for frozen
+  memtables (by seeks, `Memtable::frozen_rels`) and, in `first_in_l1`, the active memtable's range
+  by a seek. Built and paired against N (Y): the 22 within +-0.03% in every state, e and f as
+  before; their cost is the range reads' (a memtable cursor each). And its active-memtable check
+  was wrong for an unbounded `end` (`first_raw(start, [])`): `ingested_commits_and_crash_recovery`
+  and `range_deletions_and_crash_recovery` failed on it.
+
+### For agent 352 (range reads) and agent 357 (`storage/walk.rs`)
+
+The rest of the not-fresh cost is the merging scan's: `sources` / `same_sources` keep a file above
+the last level whenever its first and last key span the range (`SstReader::overlaps`), and a small
+L0 file with one catalog row spans every table. Measured as an experiment (**X**: N with
+`&& s.rels().may_hold_range(start, end)` in both closures; patch
+`~/.cache/a358/patches/scan-sources-rels.patch`, 2 lines, every hash equal), N against X:
+
+| | b | c | d | e | f | g |
+|---|---:|---:|---:|---:|---:|---:|
+| the 22, X against N, the same state | -1.43% | -0.12% | -2.99% | +0.02% | +0.03% | -1.24% |
+| the 22, X against X's own state a | +0.3% | +0.3% | +0.8% | +0.7% | +2.5% | +0.4% |
+| 100-row range read, X / N against their a | +0.8 / +2.1% | +0.6 / +0.7% | +1.8 / +4.9% | +1.5 / +1.5% | +3.1 / +3.1% | +0.9 / +2.8% |
+| 311's keyed index-only form (`single_io`), X / N | +0.9 / +9.3% | +0.9 / +9.1% | +2.6 / +27.7% | | | |
+
+State a: the 22 +0.02% (every query within +-0.1% but q13 +0.52% / q14 +0.37%, their spread).
+With it, b, c, d and g are within 2% of a on the 22 and on every query but q04 (+4.9% in d) and
+q21 (+3.2% in d). It is agent 352's to take: the brief leaves range reads' source choice to the run
+loop's owner. What then remains, e and f, is the memtables' cursors: the merging scan makes one
+for the active memtable (and each frozen one) whenever it holds a key of the range's relation (q07
++3.3% in e, +11.3% in f; q03 +2.9 / +10.2%; q20 +3.3 / +8.8%); a frozen memtable never changes, so
+its relations' first and last keys (the dropped patch's `Memtable::frozen_rels`, by seeks, fixed
+for an unbounded end) could pass it in `sources` as X passes a file.
+
+For agent 357: `EntryWalk::above_clear` seeks each upper file once a range (`file_next`) until it
+passes the key it found; `f.rels().may_hold_range(start, end)` (`SstReader::rels`, made once a
+reader) answers no for a file without a key of the range's relation before any seek. One line in
+`walk.rs`, yours.
+
+### For agent 356 (format 5)
+
+Format 5's copies need nothing of their own: `get_raw_found` goes through `newest_above_l1`
+(now `above_get`), and `get_sorted_keyed` is `get_sorted_in::<true>`, which takes the batch check
+too. `l1_find_col` reads L1 only. No format check was added to a shared function.
+
+### The gate rule for reads (item 3)
+
+A change to a read path is judged in state a (no row worse than 0.1%) **and** in state b (one
+small L0 file of another table: the state a database is in after any write and restart, and the
+cheapest one that shows a source above the last level). Run state d too when the change is in
+how sources above the last level are asked (it is b and c together, three files). `lsm-states.sh`
+does both in one lane hold: `run tpch <bin> <label> <out> a b` takes about 90 seconds an arm.
+Not in `tools/quick-check.sh`: quick-check runs tests, not lanes.
+
+### Left
+
+- The range reads' upper sources (above, for agent 352): X's two lines bring b, c, d and g
+  within 2% on the 22; e and f's memtable cursors after them.
+- The shipped (PGO) build's pair, merged-profile by 347's rule: not built (the plain pairs hand
+  in; the new code is out of line: `above_may_hold_range`, `above_may_hold_span` and
+  `Rels::span` are `#[inline(never)]`; `above_get` and `Rels::may_hold_key` are inline, a bit test
+  before the old call).
+- q04 +9.4% and q21 +5.5% in b with N: the semi / anti joins' entries, the merging scan's (X takes
+  them to +1.5 / +1.0%).
+
+### Verification
+
+@@QC@@
 
 ## Point and range reads, round 6: 32 clients, idle footprint (agent 250)
 

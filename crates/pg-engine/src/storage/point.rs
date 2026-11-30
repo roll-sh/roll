@@ -226,7 +226,7 @@ impl PointReader {
         if ((!view.imm.is_empty() || !view.l0.is_empty()) && above_may_hold_range(view, start, end))
             || view.l1.is_empty()
             || !view.rdels.is_empty()
-            || (!view.mem.is_empty() && view.mem.may_hold_range(start, end) && view.mem.holds_range(start, end))
+            || (!view.mem.is_empty() && view.mem.may_hold_range(start, end))
         {
             return Ok(None);
         }
@@ -259,8 +259,8 @@ impl PointReader {
 
     /// `first_raw` by one seek, when L1 is the only source that may hold a key of
     /// [start, end) (no frozen source and no L0 file with a key of the range,
-    /// `above_may_hold_range`; an active memtable without a key of the range, by its relations,
-    /// then by a seek; no range deletion): its first entry at or after `start` is the newest version
+    /// `above_may_hold_range`; a memtable without keys of the range's relation; no range
+    /// deletion): its first entry at or after `start` is the newest version
     /// of the smallest key there, the answer when the snapshot sees it and it holds a row.
     /// None: not decided by it (a newer version, a deletion: the search above). (`first_raw`
     /// sought that entry, then sought the key's newest version again through `newest`.)
@@ -269,7 +269,7 @@ impl PointReader {
         if ((!view.imm.is_empty() || !view.l0.is_empty()) && above_may_hold_range(view, start, end))
             || view.l1.is_empty()
             || !view.rdels.is_empty()
-            || (!view.mem.is_empty() && view.mem.may_hold_range(start, end) && view.mem.holds_range(start, end))
+            || (!view.mem.is_empty() && view.mem.may_hold_range(start, end))
         {
             return Ok(None);
         }
@@ -695,13 +695,7 @@ fn smallest_key(view: &View, from: &[u8], end: &[u8], held: &mut [Held], pos: &m
     };
     // (A key past `end` is no answer: a memtable without keys of the range's relation isn't
     // read.)
-    // (A frozen memtable by its relations' keys.)
-    let frozen = view.imm.iter().filter_map(|f| match f {
-        Frozen::Mem(m) => Some(m),
-        Frozen::Sst(_) => None,
-    });
-    let mems = std::iter::once(&view.mem).filter(|m| m.may_hold_range(from, end)).chain(frozen.filter(|m| !m.is_empty() && m.frozen_rels().may_hold_range(from, end)));
-    for m in mems {
+    for m in view.memtables().filter(|m| m.may_hold_range(from, end)) {
         if let Some(e) = m.map.range::<[u8], _>((Bound::Included(from), Bound::Unbounded)).next() {
             take(e.key());
         }
@@ -883,26 +877,23 @@ fn above_get(s: &Arc<SstReader>, held: Option<&mut Held>, key: &[u8], seek: &[u8
 }
 
 /// Whether a frozen source or an L0 file of `view` may hold a user key in [start, end) (the
-/// active memtable is the caller's to ask): each by its keys of the range's relation
-/// (`Rels::may_hold_range`; a frozen memtable's `Memtable::frozen_rels`).
+/// active memtable is the caller's to ask): a frozen memtable by its relations, a file by
+/// its keys of the range's relation (`Rels::may_hold_range`).
 #[inline(never)]
 fn above_may_hold_range(view: &View, start: &[u8], end: &[u8]) -> bool {
     view.imm.iter().any(|f| match f {
-        Frozen::Mem(m) => !m.is_empty() && m.frozen_rels().may_hold_range(start, end),
+        Frozen::Mem(m) => !m.is_empty() && m.may_hold_range(start, end),
         Frozen::Sst(s) => s.rels().may_hold_range(start, end),
     }) || view.l0.iter().any(|s| s.rels().may_hold_range(start, end))
 }
 
 /// Whether a source of `view` above the last level may hold a user key from `lo` to `hi`
-/// (both included; a sorted batch's first and last key): the active memtable by its relations,
-/// a frozen one or a file by its keys of theirs (`Rels::may_hold_span`).
+/// (both included; a sorted batch's first and last key): a memtable by its relations, a file
+/// by its keys of theirs (`Rels::may_hold_span`).
 #[inline(never)]
 fn above_may_hold_span(view: &View, lo: &[u8], hi: &[u8]) -> bool {
-    (!view.mem.is_empty() && view.mem.may_hold_span(lo, hi))
-        || view.imm.iter().any(|f| match f {
-            Frozen::Mem(m) => !m.is_empty() && m.frozen_rels().may_hold_span(lo, hi),
-            Frozen::Sst(s) => s.rels().may_hold_span(lo, hi),
-        })
+    view.memtables().any(|m| !m.is_empty() && m.may_hold_span(lo, hi))
+        || view.imm.iter().any(|f| matches!(f, Frozen::Sst(s) if s.rels().may_hold_span(lo, hi)))
         || view.l0.iter().any(|s| s.rels().may_hold_span(lo, hi))
 }
 
