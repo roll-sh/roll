@@ -252,5 +252,5 @@ DELETE /v1/mcp/upstreams/{id}                                                  a
 POST /v1/mcp/upstreams/{id}/review                                             a person's call (pinning what an upstream lists is the review itself)
 GET /v1/mcp/upstreams/{id}/connections                                         the operator's (who signed in to an upstream: other people's names)
 DELETE /v1/mcp/upstreams/{id}/connections/{user}                               a person's call (dropping someone's own sign-in to an upstream is the operator's)
-PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation                               a person's call (it decides what every agent is offered, under what name and in whose words)
+PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation                               a person's call (it decides what every agent is offered, under what name, in whose words and at what action)
 POST /v1/mcp/upstreams/{id}/tools/{tool}/call                                  each pinned tool is a tool of its own, <upstream>__<tool> (gateway.rs)

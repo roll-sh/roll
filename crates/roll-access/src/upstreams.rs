@@ -1,7 +1,7 @@
 //! The MCP gateway's registry (docs/mcp.md, "Gateway"): the upstream MCP servers roll fronts, and
 //! each one's tools as the operator last reviewed them. It lives here, in the access store, because
-//! the gate decides a call's action from the pinned definition ([`Access::pinned_action`],
-//! `catalog::Act::Pinned`) and every node has to read the same pins. roll-mcp's `gateway` holds
+//! the gate decides a call's action from the pin ([`Pinned::action`], `catalog::Act::Pinned`) and
+//! every node has to read the same pins. roll-mcp's `gateway` holds
 //! the routes, the outbound client and the listing; nothing here does I/O past the database.
 //!
 //! A tool is offered and callable only while what the upstream lists for it hashes to what was
@@ -9,8 +9,9 @@
 //! until the operator reviews again. The credential is only ever kept sealed.
 //!
 //! The operator may curate a pinned tool ([`Curation`]): list it under another name, say what it
-//! does in their own words, or hide it. That's kept beside the pin and never in the definition, so
-//! the hash stays the hash of what the upstream lists and the check above is the same.
+//! does in their own words, hide it, or make its action stricter than its annotations said. That's
+//! kept beside the pin and never in the definition, so the hash stays the hash of what the upstream
+//! lists and the check above is the same.
 //!
 //! An upstream's `auth` is `shared` (one credential of the operator's, for every caller) or `oauth`
 //! (each signed-in person's own authorization there). A person's tokens are a row of
@@ -117,6 +118,8 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     db.add_column("mcp_upstream_tools", "alias", "TEXT")?;
     db.add_column("mcp_upstream_tools", "description", "TEXT")?;
     db.add_column("mcp_upstream_tools", "hidden", "INTEGER NOT NULL DEFAULT 0")?;
+    // The action the operator holds it at, when that's stricter than its annotations'.
+    db.add_column("mcp_upstream_tools", "curated_action", "TEXT")?;
     // The operator's limits on its calls ([`Limits`]): NULL is no limit.
     db.add_column("mcp_upstreams", "calls_per_minute", "INTEGER")?;
     db.add_column("mcp_upstreams", "per_caller_per_minute", "INTEGER")
@@ -335,12 +338,25 @@ pub struct Pinned {
     /// What the upstream listed for it then, whole.
     pub definition: Value,
     pub hash: String,
-    pub action: Action,
+    /// The action its annotations gave it then ([`action_of`]). A call is decided by
+    /// [`Pinned::action`], never by this alone.
+    pub pinned_action: Action,
     /// How the operator curated it: never part of `definition` or `hash`.
     pub curation: Curation,
 }
 
 impl Pinned {
+    /// The action a call of it is, everywhere one is read (the gate's decision, what `/v1/mcp`
+    /// lists, what a rule reaches): the stricter of what its annotations said at review and what
+    /// the operator holds it at. A curation only ever tightens: one that a later review's
+    /// annotations overtake changes nothing.
+    pub fn action(&self) -> Action {
+        match self.curation.action {
+            Some(held) if strictness(held) > strictness(self.pinned_action) => held,
+            _ => self.pinned_action,
+        }
+    }
+
     /// The tool's name in what `/v1/mcp` lists (after `<upstream>__`): its alias, else its own.
     /// A call still names the tool as the upstream does, and so does a rule.
     pub fn listed(&self) -> &str {
@@ -358,6 +374,25 @@ pub struct Curation {
     pub description: Option<String>,
     /// Pinned, and neither listed nor callable.
     pub hidden: bool,
+    /// The action it's held at when its annotations say less. Never looser than they said when
+    /// it was set, and one a later review overtakes does nothing ([`Pinned::action`]).
+    pub action: Option<Action>,
+}
+
+/// How strict a pinned tool's action is: read, then write, then delete. Nothing else is a tool's
+/// action, so anything else counts as the strictest.
+fn strictness(a: Action) -> u8 {
+    match a {
+        Action::Read => 0,
+        Action::Write => 1,
+        _ => 2,
+    }
+}
+
+/// An action the operator may hold a tool at, as a request or a row writes it: one a tool's call
+/// can be.
+pub fn curated_action(s: &str) -> Option<Action> {
+    Action::parse(s).filter(|a| matches!(a, Action::Read | Action::Write | Action::Delete))
 }
 
 /// A change to a pin's curation: `None` leaves a field as it is, `Some(None)` clears it.
@@ -366,9 +401,23 @@ pub struct Curate {
     pub alias: Option<Option<String>>,
     pub description: Option<Option<String>>,
     pub hidden: Option<bool>,
+    pub action: Option<Option<Action>>,
 }
 
-const PIN: &str = "name, definition, hash, action, alias, description, hidden";
+const PIN: &str = "name, definition, hash, action, alias, description, hidden, curated_action";
+
+/// A pin's curation from its four columns (alias, description, hidden, curated_action), the first
+/// at `from`.
+fn curation_at(r: &code_sql::Row<'_>, from: usize) -> code_sql::Result<Curation> {
+    let action: Option<String> = r.get(from + 3)?;
+    Ok(Curation {
+        alias: r.get(from)?,
+        description: r.get(from + 1)?,
+        hidden: r.get::<_, i64>(from + 2)? != 0,
+        // One that doesn't read holds the tool at the strictest, never at nothing.
+        action: action.map(|a| curated_action(&a).unwrap_or(Action::Delete)),
+    })
+}
 
 const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute";
 
@@ -410,8 +459,8 @@ fn pinned_row(r: &code_sql::Row<'_>) -> code_sql::Result<Pinned> {
         definition: serde_json::from_str(&definition).unwrap_or(Value::Null),
         hash: r.get(2)?,
         // A row whose action doesn't read is the strongest a tool can be, never a weaker one.
-        action: Action::parse(&action).filter(|a| matches!(a, Action::Read | Action::Write | Action::Delete)).unwrap_or(Action::Delete),
-        curation: Curation { alias: r.get(4)?, description: r.get(5)?, hidden: r.get::<_, i64>(6)? != 0 },
+        pinned_action: Action::parse(&action).filter(|a| matches!(a, Action::Read | Action::Write | Action::Delete)).unwrap_or(Action::Delete),
+        curation: curation_at(r, 4)?,
     })
 }
 
@@ -795,16 +844,10 @@ impl Access {
         Ok(self.store.db.read(|c| c.query_row(&format!("SELECT {PIN} FROM mcp_upstream_tools WHERE upstream_id = ? AND name = ?"), params![id, tool], pinned_row).optional())?)
     }
 
-    /// The action a call of `tool` on the upstream named `id_or_name` is, as pinned: what the
-    /// gate decides the call by. `None`: no such upstream, or the tool isn't pinned.
-    pub fn pinned_action(&self, id_or_name: &str, tool: &str) -> Result<Option<Action>> {
-        let Some(id) = self.upstream_id(id_or_name)? else { return Ok(None) };
-        Ok(self.pinned_tool(&id, tool)?.map(|p| p.action))
-    }
-
     /// A review: the upstream's pins replaced whole by `definitions` (each hashed and classed
     /// here), in one write. Every tool listed before and not now is no longer pinned. A tool
-    /// pinned before and now keeps its curation (the operator's, whatever the upstream changed);
+    /// pinned before and now keeps its curation (the operator's, whatever the upstream changed;
+    /// an action it's held at stays, and does nothing once the annotations say as much or more);
     /// one that stops being pinned loses it. An alias that is now another pinned tool's own name
     /// refuses the review: two tools are never listed under one name.
     pub fn pin(&self, id: &str, protocol: &str, definitions: &[Value], reviewed_by: &str) -> Result<Vec<Pinned>> {
@@ -818,7 +861,7 @@ impl Access {
             if !tool_name_ok(name) || text.len() > DEFINITION_MAX || pins.iter().any(|(p, _): &(Pinned, String)| p.name == name) {
                 return Err(Error::BadRequest(format!("{name:?} can't be pinned (its name, its size, or listed twice)")));
             }
-            pins.push((Pinned { name: name.to_string(), definition: d.clone(), hash: definition_hash(d), action: action_of(d), curation: Curation::default() }, text));
+            pins.push((Pinned { name: name.to_string(), definition: d.clone(), hash: definition_hash(d), pinned_action: action_of(d), curation: Curation::default() }, text));
         }
         let now = code_sql::now_ms();
         self.store.db.write(|c| {
@@ -826,9 +869,7 @@ impl Access {
             if n == 0 {
                 return Err(Error::NotFound(format!("no upstream {id}")));
             }
-            let curated: Vec<(String, Curation)> = c.query("SELECT name, alias, description, hidden FROM mcp_upstream_tools WHERE upstream_id = ?", [id], |r| {
-                Ok((r.get(0)?, Curation { alias: r.get(1)?, description: r.get(2)?, hidden: r.get::<_, i64>(3)? != 0 }))
-            })?;
+            let curated: Vec<(String, Curation)> = c.query("SELECT name, alias, description, hidden, curated_action FROM mcp_upstream_tools WHERE upstream_id = ?", [id], |r| Ok((r.get(0)?, curation_at(r, 1)?)))?;
             let mut out = Vec::with_capacity(pins.len());
             for (p, _) in &pins {
                 let curation = curated.iter().find(|(name, _)| *name == p.name).map(|(_, c)| c.clone()).unwrap_or_default();
@@ -842,8 +883,8 @@ impl Access {
             c.execute("DELETE FROM mcp_upstream_tools WHERE upstream_id = ?", [id])?;
             for (p, (_, text)) in out.iter().zip(&pins) {
                 c.execute(
-                    "INSERT INTO mcp_upstream_tools (upstream_id, name, definition, hash, action, alias, description, hidden) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    params![id, p.name, text, p.hash, p.action.as_str(), p.curation.alias, p.curation.description, i64::from(p.curation.hidden)],
+                    "INSERT INTO mcp_upstream_tools (upstream_id, name, definition, hash, action, alias, description, hidden, curated_action) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![id, p.name, text, p.hash, p.pinned_action.as_str(), p.curation.alias, p.curation.description, i64::from(p.curation.hidden), p.curation.action.map(Action::as_str)],
                 )?;
             }
             Ok(out)
@@ -851,9 +892,11 @@ impl Access {
     }
 
     /// Curate one pinned tool of an upstream (by id): the fields `change` names, in one write.
-    /// The pin itself (its definition, hash and action) is never touched. An alias is a tool name
-    /// like any other and names one tool: never another pin's own name or alias. An alias that is
-    /// the tool's own name is no alias.
+    /// The pin itself (its definition, hash and the action its annotations gave it) is never
+    /// touched. An alias is a tool name like any other and names one tool: never another pin's
+    /// own name or alias. An alias that is the tool's own name is no alias. An action holds the
+    /// tool there, and one looser than the pin's own is refused: a curation makes a tool
+    /// stricter, never looser.
     pub fn curate(&self, id: &str, tool: &str, change: &Curate) -> Result<Pinned> {
         if let Some(Some(alias)) = &change.alias
             && !tool_name_ok(alias)
@@ -879,6 +922,17 @@ impl Access {
             if let Some(hidden) = change.hidden {
                 pin.curation.hidden = hidden;
             }
+            if let Some(action) = change.action {
+                if let Some(a) = action
+                    && strictness(a) < strictness(pin.pinned_action)
+                {
+                    return Err(Error::BadRequest(format!(
+                        "{tool} is pinned as {}, and {a} is looser: a curated action only makes a tool stricter (read, then write, then delete)",
+                        pin.pinned_action
+                    )));
+                }
+                pin.curation.action = action;
+            }
             if let Some(alias) = &pin.curation.alias {
                 let taken = c.query_row("SELECT 1 FROM mcp_upstream_tools WHERE upstream_id = ? AND name != ? AND (name = ? OR alias = ?)", params![id, tool, alias, alias], |_| Ok(())).optional()?;
                 if taken.is_some() {
@@ -886,8 +940,8 @@ impl Access {
                 }
             }
             c.execute(
-                "UPDATE mcp_upstream_tools SET alias = ?, description = ?, hidden = ? WHERE upstream_id = ? AND name = ?",
-                params![pin.curation.alias, pin.curation.description, i64::from(pin.curation.hidden), id, tool],
+                "UPDATE mcp_upstream_tools SET alias = ?, description = ?, hidden = ?, curated_action = ? WHERE upstream_id = ? AND name = ?",
+                params![pin.curation.alias, pin.curation.description, i64::from(pin.curation.hidden), pin.curation.action.map(Action::as_str), id, tool],
             )?;
             Ok(pin)
         })
@@ -916,6 +970,9 @@ mod tests {
         assert_eq!(action_of(&json!({ "name": "t" })), Action::Write, "no hint is a write");
         assert_eq!(action_of(&json!({ "annotations": { "readOnlyHint": "true" } })), Action::Write, "a hint that isn't a boolean says nothing");
         assert_eq!(action_of(&json!({ "annotations": { "readOnlyHint": false, "destructiveHint": true } })), Action::Delete);
+        // The operator's own action decides only while it's the stricter one.
+        let held = |pinned_action, action| Pinned { name: "t".into(), definition: Value::Null, hash: String::new(), pinned_action, curation: Curation { action, ..Curation::default() } }.action();
+        assert_eq!((held(Action::Write, Some(Action::Delete)), held(Action::Delete, Some(Action::Write)), held(Action::Read, None)), (Action::Delete, Action::Delete, Action::Read));
         assert!(name_problem("github").is_none() && name_problem("postgres").is_some() && name_problem("git_hub").is_some() && name_problem("Git").is_some());
         assert!(tool_name_ok("create_issue") && !tool_name_ok("a/b") && !tool_name_ok(""));
     }

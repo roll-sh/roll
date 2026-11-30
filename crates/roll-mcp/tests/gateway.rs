@@ -395,8 +395,9 @@ async fn a_rule_names_some_of_an_upstreams_tools() {
 
 /// The operator curates a pinned tool without unpinning it: a renamed tool is listed and called
 /// under its alias while the upstream is sent its own name, and a rule that names that still
-/// reaches it; a description of the operator's replaces the upstream's, in lockdown too; a hidden
-/// tool is neither listed nor callable, and nobody is asked about it; a tool the upstream changes
+/// reaches it; a description of the operator's replaces the upstream's, in lockdown too; a tool
+/// held at a stricter action than its annotations gave it is decided, listed and annotated as
+/// that; a hidden tool is neither listed nor callable, and nobody is asked about it; a tool the upstream changes
 /// is held as ever, and reviewed again it keeps its curation.
 #[tokio::test]
 async fn a_pinned_tool_is_curated_without_unpinning() {
@@ -424,7 +425,7 @@ async fn a_pinned_tool_is_curated_without_unpinning() {
         (json!({ "alias": "find issues" }), StatusCode::BAD_REQUEST),
         (json!({ "alias": "create_issue" }), StatusCode::CONFLICT),
         (json!({ "description": "x".repeat(3000) }), StatusCode::BAD_REQUEST),
-        (json!({ "action": "read" }), StatusCode::BAD_REQUEST),
+        (json!({ "action": "admin" }), StatusCode::BAD_REQUEST),
         (json!({}), StatusCode::BAD_REQUEST),
     ] {
         assert_eq!(d.http(OPERATOR, Method::PUT, &curation("search"), Some(body.clone())).await.0, status, "{body}");
@@ -446,7 +447,7 @@ async fn a_pinned_tool_is_curated_without_unpinning() {
     // The operator reads both: the upstream's own definition beside what was said instead.
     let (_, seen) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
     let search = pinned(&seen, "search");
-    assert_eq!((&search["curation"], search["pinned"]["description"].as_str(), search["state"].as_str()), (&json!({ "alias": "find", "description": "Find issues by keyword.", "hidden": false }), Some("Search issues"), Some("offered")), "{search}");
+    assert_eq!((&search["curation"], search["pinned"]["description"].as_str(), search["state"].as_str()), (&json!({ "alias": "find", "description": "Find issues by keyword.", "hidden": false, "action": null }), Some("Search issues"), Some("offered")), "{search}");
 
     // A rule names the upstream's own tool name, so a rename neither widens nor narrows a token:
     // the reader's rule on `search` lists and calls it as `find`, and the upstream is sent `search`.
@@ -457,6 +458,29 @@ async fn a_pinned_tool_is_curated_without_unpinning() {
     assert!(d.names(&d.token(rule("find", "read", "allow")).await).await.is_empty(), "an alias is nothing a rule names");
     let (_, list) = d.http(&reader, Method::GET, "/v1/mcp/upstreams", None).await;
     assert_eq!(list[0]["tools"], json!([{ "name": "search", "listed_as": "tracker__find", "action": "read" }]), "{list}");
+
+    // Held at a stricter action than its annotations gave it: `create_issue` says nothing of
+    // destroying, so it was pinned as a write. Held at delete, a token that may write and not
+    // delete is refused it and isn't listed it, a client is told it destroys, and a token that
+    // may delete calls it. Never looser than its pin, and cleared it's a write again.
+    let (writer, deleter) = (d.token(rule("*", "write", "allow")).await, d.token(rule("*", "delete", "allow")).await);
+    assert_eq!(d.http(&writer, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::OK);
+    let (s, held) = d.http(OPERATOR, Method::PUT, &curation("create_issue"), Some(json!({ "action": "delete" }))).await;
+    assert_eq!((s, held["action"].as_str(), held["pinned_action"].as_str(), held["curation"]["action"].as_str()), (StatusCode::OK, Some("delete"), Some("write"), Some("delete")), "{held}");
+    assert_eq!(d.http(&writer, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+    assert!(d.names(&writer).await.is_empty(), "nothing it may call is listed");
+    assert_eq!(d.names(&deleter).await, ["tracker__create_issue"]);
+    let listed = d.rpc(&deleter, "/v1/mcp", "tools/list", json!({})).await;
+    let destroys = listed["tools"].as_array().unwrap().iter().find(|t| t["name"] == "tracker__create_issue").cloned().unwrap();
+    assert_eq!((&destroys["annotations"]["destructiveHint"], &destroys["annotations"]["readOnlyHint"]), (&json!(true), &json!(false)), "{destroys}");
+    let (_, list) = d.http(OPERATOR, Method::GET, "/v1/mcp/upstreams", None).await;
+    assert!(list[0]["tools"].as_array().unwrap().contains(&json!({ "name": "create_issue", "listed_as": "tracker__create_issue", "action": "delete" })), "{list}");
+    assert_eq!(d.http(&deleter, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::OK);
+    let (s, looser) = d.http(OPERATOR, Method::PUT, &curation("create_issue"), Some(json!({ "action": "read" }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && looser["error"].as_str().unwrap().contains("looser"), "{looser}");
+    assert_eq!(d.http(&writer, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::FORBIDDEN, "a refused curation changed nothing");
+    assert_eq!(d.http(OPERATOR, Method::PUT, &curation("create_issue"), Some(json!({ "action": null }))).await.0, StatusCode::OK);
+    assert_eq!(d.http(&writer, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::OK);
 
     // Hidden: still pinned and the operator's to read, in nobody's list, and a call is a 404
     // for the operator and for a token alike. Nobody is asked to approve what can't run.

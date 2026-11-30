@@ -153,16 +153,18 @@ async fn an_upstream_is_registered_reviewed_and_removed_from_the_cli() {
     assert!(reviewed.contains("pinned for tracker: tracker__create_issue (write), tracker__search (read)"), "{reviewed}");
 
     // A pinned tool is curated without unpinning it: listed under an alias, in the operator's own
-    // words (read from stdin), and `show` says so beside what the upstream listed.
-    let curated = out(&roll(&api, &["mcp", "upstream", "curate", "tracker", "create_issue", "--alias", "open", "--description-stdin"], Some("Open one issue.\n")));
-    assert!(curated.contains("tracker's create_issue: listed as tracker__open, with your description"), "{curated}");
+    // words (read from stdin), held at a stricter action than its annotations gave it (never a
+    // looser one), and `show` says so beside what the upstream listed.
+    let curated = out(&roll(&api, &["mcp", "upstream", "curate", "tracker", "create_issue", "--alias", "open", "--description-stdin", "--action", "delete"], Some("Open one issue.\n")));
+    assert!(curated.contains("tracker's create_issue: listed as tracker__open, with your description, held at delete (its annotations say write)"), "{curated}");
     let shown = out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None));
     assert!(shown.contains("    listed as: tracker__open") && shown.contains("      Open one issue.") && shown.contains("Open an issue"), "{shown}");
+    assert!(shown.contains("  create_issue  offered  delete  ") && shown.contains("    action: you hold it at delete (its annotations say write)"), "{shown}");
 
     // Its definition changes after the review: it's held, with what was pinned and what it is now.
     fake.lock().unwrap().changed = true;
     let held = out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None));
-    assert!(held.contains("  create_issue  held (changed)  write  ") && held.contains("    pinned:") && held.contains("    now:") && held.contains("  search  offered  read  "), "{held}");
+    assert!(held.contains("  create_issue  held (changed)  delete  ") && held.contains("    pinned:") && held.contains("    now:") && held.contains("  search  offered  read  "), "{held}");
     // Pinning one tool leaves exactly that one offered.
     let again = out(&roll(&api, &["mcp", "upstream", "review", "tracker", "--tool", "search", "--yes"], None));
     assert!(again.contains("no longer offered: create_issue") && again.contains("pinned for tracker: tracker__search (read)"), "{again}");

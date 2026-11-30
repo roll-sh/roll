@@ -394,9 +394,12 @@ A call of an upstream MCP server's tool through roll's gateway
 (`POST /v1/mcp/upstreams/{id}/tools/{tool}/call`) is classified from the tool's pin, never from
 what the request or the upstream says: `read` when its annotations said `readOnlyHint: true` at
 its last review, `delete` when they said `destructiveHint: true`, else `write`
-([mcp.md](mcp.md#what-a-call-is)). A tool that isn't pinned can't be called, and neither can one
-the operator hid. Curating a pinned tool (its listed name, its description, hidden) never changes
-its action, and a rule names the tool by the upstream's own name, whatever it's listed as.
+([mcp.md](mcp.md#what-a-call-is)). The operator can hold a pinned tool at a stricter action than
+that (`read`, then `write`, then `delete`), never a looser one, for an upstream that left a hint
+off ([mcp.md](mcp.md#curating)): the call is then the stricter of the two, everywhere an action
+is read. A tool that isn't pinned can't be called, and neither can one the operator hid. Curating
+a pinned tool's listed name, description or hidden never changes its action, and a rule names the
+tool by the upstream's own name, whatever it's listed as.
 
 A route whose effect depends on its body is classified from the body. Comments are stripped
 first, so they can't hide what runs, and anything that makes or changes credentials or privileges
@@ -708,8 +711,9 @@ nothing until the operator pins it. The builder writes it `mcpu_1/search,get_*` 
 upstream's pinned tools to tick.
 
 - It covers the call of one tool (`POST /v1/mcp/upstreams/{id}/tools/{tool}/call`; the row names
-  `{tool}` with `.index("tool")`) at the action that tool was pinned with: `read` on `search`
-  runs it only if it was pinned as a read. The gate decides it; the gateway checks nothing.
+  `{tool}` with `.index("tool")`) at the action that tool was pinned with, or the stricter one
+  the operator holds it at: `read` on `search` runs it only if it was pinned as a read and isn't
+  held at more. The gate decides it; the gateway checks nothing.
 - `/v1/mcp` lists a token only the tools a rule of its reaches (search mode too), and
   `GET /v1/mcp/upstreams` keeps an upstream such a rule reads (the row filters by index,
   `filters_index`) and answers only those tools in its `tools`. Both ask the grant about each
@@ -1579,8 +1583,8 @@ The MCP gateway's routes are product `mcp` (its resources are upstream MCP serve
 | `POST /v1/mcp/upstreams/{id}/review` | mcp admin | pin what it lists now |
 | `PATCH /v1/mcp/upstreams/{id}` | mcp admin | its limits: how many calls of its tools roll lets through a minute, in all and for each caller ([mcp.md](mcp.md#limits-and-health)) |
 | `DELETE /v1/mcp/upstreams/{id}` | mcp admin | remove it |
-| `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete; a signed-in person on an upstream that takes their sign-in | one call of a pinned tool, as the action it was pinned with |
-| `PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation` | mcp admin | how one pinned tool is offered: another name, the operator's own description, or hidden ([mcp.md](mcp.md#curating)); the pin and its action don't move |
+| `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete; a signed-in person on an upstream that takes their sign-in | one call of a pinned tool, as the action it was pinned with, or the stricter one the operator holds it at |
+| `PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation` | mcp admin | how one pinned tool is offered: another name, the operator's own description, hidden, or a stricter action than its annotations gave it, never a looser one ([mcp.md](mcp.md#curating)); the pin doesn't move |
 | `GET /v1/mcp/upstreams/{id}/connections` | mcp admin | who signed in to an upstream with their own account (never a token) |
 | `DELETE /v1/mcp/upstreams/{id}/connections/{user}` | mcp admin | drop one person's connection |
 | `POST /v1/mcp/upstreams/{id}/connect`, its `/callback`, `DELETE /v1/mcp/upstreams/{id}/connection` | a person, in their session | sign in to an upstream with their own account, and end it: never a token (no row; the gate refuses one) |

@@ -7,8 +7,19 @@
 import { call } from "./roll-api";
 
 export type UpstreamAuth = "shared" | "oauth";
-/** What a pinned tool is decided as: its pinned `readOnlyHint`, else `destructiveHint`, else a write. */
+/**
+ * What a pinned tool is decided as: its pinned `readOnlyHint`, else `destructiveHint`, else a
+ * write; or the stricter action the operator holds it at.
+ */
 export type ToolAction = "read" | "write" | "delete";
+
+/** The actions a tool can be, loosest first: a curation only ever moves one to the right. */
+const STRICTNESS: readonly ToolAction[] = ["read", "write", "delete"];
+
+/** The actions stricter than `pinned`: what the operator may hold a tool pinned as that at. */
+export function stricterThan(pinned: ToolAction): ToolAction[] {
+  return STRICTNESS.slice(STRICTNESS.indexOf(pinned) + 1);
+}
 
 /** A person's own connection to an `oauth` upstream, never a token. */
 export interface OwnConnection {
@@ -42,12 +53,16 @@ export interface Curation {
   description: string | null;
   /** Pinned, and neither listed nor callable. */
   hidden: boolean;
+  /** The action it's held at when its annotations say less. Absent from a rolld that didn't tighten yet. */
+  action?: ToolAction | null;
 }
 
-export const NO_CURATION: Curation = { alias: null, description: null, hidden: false };
+export const NO_CURATION: Curation = { alias: null, description: null, hidden: false, action: null };
 
 /** A pinned tool as a curation answers it. */
 export interface CuratedTool extends OfferedTool {
+  /** What its annotations said at its review; `action` is the stricter of this and the curation's. */
+  pinned_action?: ToolAction;
   hash: string;
   curation: Curation;
 }
@@ -112,6 +127,8 @@ export interface Upstream {
 export type Definition = Record<string, unknown>;
 
 export interface PinnedTool extends OfferedTool {
+  /** What its annotations said at its review; `action` is the stricter of this and the curation's. Absent from a rolld that didn't tighten yet. */
+  pinned_action?: ToolAction;
   hash: string;
   /** The pin against what the upstream lists now. A hidden tool is offered to nobody, whatever this says. */
   state: "offered" | "held";
@@ -278,11 +295,13 @@ export interface ReviewRow {
   /** A pinned tool's: how the operator curated it, and its name in an agent's list. */
   curation?: Curation;
   listedAs?: string;
+  /** A pinned tool's: what its annotations said at its review (`action` is what a call is decided as). */
+  pinnedAction?: ToolAction;
 }
 
 export function reviewRows(d: UpstreamDetail): ReviewRow[] {
   const pinned = d.tools.map((t): ReviewRow => {
-    const curated = { curation: t.curation ?? NO_CURATION, listedAs: t.listed_as };
+    const curated = { curation: t.curation ?? NO_CURATION, listedAs: t.listed_as, pinnedAction: t.pinned_action ?? t.action };
     if (t.state === "offered") return { name: t.name, action: t.action, state: "offered", hash: t.hash, pinned: t.pinned, ...curated };
     const state = t.held ?? "unreachable";
     return { name: t.name, action: t.action, state, hash: state === "changed" ? t.now_hash : undefined, pinned: t.pinned, now: t.now, ...curated };
@@ -295,15 +314,16 @@ export function reviewRows(d: UpstreamDetail): ReviewRow[] {
 
 /**
  * What a curation form changes, as the body the route takes: only the fields that moved, an
- * empty alias or description as `null` (the upstream's own again). `null`: nothing moved.
+ * empty alias or description, or no action of the operator's, as `null` (the upstream's own again). `null`: nothing moved.
  */
-export function curationChange(was: Curation, form: { alias: string; description: string; hidden: boolean }): Partial<Curation> | null {
+export function curationChange(was: Curation, form: { alias: string; description: string; hidden: boolean; action: ToolAction | null }): Partial<Curation> | null {
   const change: Partial<Curation> = {};
   const alias = form.alias.trim() || null;
   const description = form.description.trim() || null;
   if (alias !== was.alias) change.alias = alias;
   if (description !== was.description) change.description = description;
   if (form.hidden !== was.hidden) change.hidden = form.hidden;
+  if (form.action !== (was.action ?? null)) change.action = form.action;
   return Object.keys(change).length ? change : null;
 }
 

@@ -44,7 +44,8 @@ pub enum Upstream {
         yes: bool,
     },
     /// Curate one pinned tool without unpinning it: list it under another name, describe it in
-    /// your own words, or hide it. Rules and calls still name the tool as the upstream does.
+    /// your own words, hide it, or decide its calls as a stricter action than its annotations
+    /// gave it. Rules and calls still name the tool as the upstream does.
     Curate(Curate),
     /// How many calls of an upstream's tools roll lets through a minute. Without a flag, the
     /// limits it has.
@@ -146,6 +147,12 @@ pub struct Curate {
     /// Offer it again.
     #[arg(long)]
     show: bool,
+    /// Decide its calls as a stricter action than its annotations gave it (never a looser one).
+    #[arg(long, value_name = "ACTION", value_parser = ["write", "delete"], conflicts_with = "no_action")]
+    action: Option<String>,
+    /// Decide its calls by its pinned action again.
+    #[arg(long)]
+    no_action: bool,
 }
 
 #[derive(Args)]
@@ -257,14 +264,18 @@ fn definition(d: &Value, indent: &str) -> String {
 /// `reviewRows`.
 struct Row<'a> {
     name: String,
+    /// What a call of it is decided as: a pinned tool's stricter of its annotations' and the
+    /// operator's own.
     action: String,
+    /// What its annotations said at its review (a pinned tool's).
+    pinned_action: Option<String>,
     /// offered; held as changed, gone or unreachable; new; or why it can't be pinned.
     state: String,
     /// The hash pinning it now would send: what it lists now. None: it can't be pinned as it is.
     hash: Option<String>,
     pinned: Option<&'a Value>,
     now: Option<&'a Value>,
-    /// How the operator curated it (a pinned tool's): `{alias, description, hidden}`.
+    /// How the operator curated it (a pinned tool's): `{alias, description, hidden, action}`.
     curation: Option<&'a Value>,
     /// Its name in an agent's list (a pinned tool's).
     listed_as: Option<String>,
@@ -278,11 +289,11 @@ fn rows(d: &Value) -> Vec<Row<'_>> {
             Some("offered") => ("offered".to_string(), text(&t["hash"])),
             _ => (format!("held ({})", line(held)), if held == "changed" { text(&t["now_hash"]) } else { None }),
         };
-        Row { name: s(&t["name"]), action: cell(&t["action"]), state, hash, pinned: Some(&t["pinned"]), now: t.get("now"), curation: t.get("curation"), listed_as: text(&t["listed_as"]) }
+        Row { name: s(&t["name"]), action: cell(&t["action"]), pinned_action: text(&t["pinned_action"]), state, hash, pinned: Some(&t["pinned"]), now: t.get("now"), curation: t.get("curation"), listed_as: text(&t["listed_as"]) }
     });
     let unpinned = d["unpinned"].as_array().into_iter().flatten().map(|t| match (t["reason"].as_str(), text(&t["now_hash"])) {
-        (Some("new"), Some(hash)) => Row { name: s(&t["name"]), action: cell(&t["action"]), state: "new".into(), hash: Some(hash), pinned: None, now: t.get("now"), curation: None, listed_as: None },
-        _ => Row { name: s(&t["name"]), action: "-".into(), state: format!("can't be pinned: {}", cell(&t["reason"])), hash: None, pinned: None, now: None, curation: None, listed_as: None },
+        (Some("new"), Some(hash)) => Row { name: s(&t["name"]), action: cell(&t["action"]), pinned_action: None, state: "new".into(), hash: Some(hash), pinned: None, now: t.get("now"), curation: None, listed_as: None },
+        _ => Row { name: s(&t["name"]), action: "-".into(), pinned_action: None, state: format!("can't be pinned: {}", cell(&t["reason"])), hash: None, pinned: None, now: None, curation: None, listed_as: None },
     });
     pinned.chain(unpinned).collect()
 }
@@ -297,11 +308,25 @@ fn curation_lines(r: &Row<'_>) -> Vec<String> {
     if c["hidden"] == true {
         out.push("    hidden: pinned, and neither listed nor callable".to_string());
     }
+    if let Some(yours) = c["action"].as_str() {
+        out.push(format!("    action: {}", held_at(yours, &r.action, r.pinned_action.as_deref())));
+    }
     if let Some(d) = c["description"].as_str() {
         out.push("    your description (a model reads it instead of the upstream's):".to_string());
         out.extend(seen(d).split('\n').map(|l| format!("      {l}")));
     }
     out
+}
+
+/// The operator's own action for a pinned tool, beside what its annotations said: it decides only
+/// while it's the stricter of the two.
+fn held_at(yours: &str, decided: &str, pinned: Option<&str>) -> String {
+    let pinned = pinned.map_or_else(|| "-".to_string(), line);
+    if yours == decided && pinned != decided {
+        format!("you hold it at {} (its annotations say {pinned})", line(yours))
+    } else {
+        format!("you hold it at {}, which changes nothing (its annotations say {pinned})", line(yours))
+    }
 }
 
 /// A row as `show` and a review print it: its line, how it was curated, then what was pinned
@@ -413,8 +438,13 @@ fn curation(c: &Curate) -> anyhow::Result<Value> {
     if c.hide || c.show {
         body.insert("hidden".into(), json!(c.hide));
     }
+    if let Some(action) = &c.action {
+        body.insert("action".into(), json!(action));
+    } else if c.no_action {
+        body.insert("action".into(), Value::Null);
+    }
     if body.is_empty() {
-        bail!("say what to change: --alias NAME or --no-alias, --description-stdin or --no-description, --hide or --show");
+        bail!("say what to change: --alias NAME or --no-alias, --description-stdin or --no-description, --hide or --show, --action write|delete or --no-action");
     }
     Ok(Value::Object(body))
 }
@@ -610,6 +640,9 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             how.push(if now["description"].is_string() { "with your description".into() } else { "with the upstream's description".to_string() });
             if now["hidden"] == true {
                 how.push("hidden (neither listed nor callable)".into());
+            }
+            if let Some(yours) = now["action"].as_str() {
+                how.push(held_at(yours, &cell(&done["action"]), done["pinned_action"].as_str()).replacen("you hold it", "held", 1));
             }
             println!("{}'s {}: {}", line(&c.upstream), cell(&done["name"]), how.join(", "));
         }
