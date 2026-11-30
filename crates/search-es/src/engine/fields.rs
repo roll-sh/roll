@@ -428,6 +428,10 @@ pub struct FieldTable {
     /// a document's source through this table (scripts' `params._source`, inner hits) leaves
     /// the others out. `None` for every unrestricted reader.
     pub source_filter: Option<Arc<crate::xpack::security::dls::FieldFilter>>,
+    /// The index's whole table, when this one is a reader's under field level security
+    /// ([`FieldTable::restricted`]): what the reader's own document restriction is built on
+    /// (a role's query may read a field the same role hides).
+    pub base: Option<Arc<FieldTable>>,
 }
 
 impl std::fmt::Debug for FieldTable {
@@ -507,13 +511,15 @@ impl FieldTable {
             stripped_vectors: self.stripped_vectors.clone(),
             copy_sources: self.copy_sources.clone(),
             source_filter: self.source_filter.clone(),
+            base: self.base.clone(),
         }
     }
 
     /// [`FieldTable::filtered`] by a role's field permissions (masked fields are unmapped too),
     /// which also filter `_source`.
-    pub fn restricted(&self, f: &crate::xpack::security::dls::FieldFilter) -> FieldTable {
-        FieldTable { source_filter: Some(Arc::new(f.clone())), ..self.filtered(|n| f.searchable(n)) }
+    pub fn restricted(self: &Arc<Self>, f: &crate::xpack::security::dls::FieldFilter) -> FieldTable {
+        let base = self.base.clone().unwrap_or_else(|| self.clone());
+        FieldTable { source_filter: Some(Arc::new(f.clone())), base: Some(base), ..self.filtered(|n| f.searchable(n)) }
     }
 
     /// A document's `_source` as this table's reader may see it.
@@ -585,6 +591,7 @@ impl FieldTable {
             stripped_vectors: Vec::new(),
             copy_sources: HashMap::new(),
             source_filter: None,
+            base: None,
         };
         let s = &mut t.schema;
         s.add_field(FieldSchema::new(SOURCE_FIELD, "_source")).map_err(internal)?;

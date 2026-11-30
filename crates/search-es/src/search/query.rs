@@ -55,6 +55,9 @@ pub struct QueryCtx<'a> {
     pub cluster: &'a Cluster,
     pub st: &'a ClusterState,
     pub idx: &'a IndexMeta,
+    /// The fields the context's reader sees. A query expands a pattern over it through
+    /// [`QueryCtx::matching`] only, never `table.matching`: a security filter's expansions
+    /// are checked there.
     pub table: &'a Arc<FieldTable>,
     pub searcher: &'a Searcher,
     pub now_ms: i64,
@@ -89,6 +92,12 @@ pub struct QueryCtx<'a> {
     /// first one met is recorded in `unmapped`.
     pub strict_unmapped: std::cell::Cell<bool>,
     pub unmapped: RefCell<Option<String>>,
+    /// A security filter's context ([`QueryCtx::for_security`]): it reads indexed fields only.
+    pub indexed_only: bool,
+    /// The first field such a context was asked for that is only a runtime field of the
+    /// mapping. It isn't a field that is merely unmapped (a negated clause on an unmapped field
+    /// matches every document): the filter doesn't build ([`QueryCtx::to_query`]).
+    pub runtime_only: RefCell<Option<String>>,
     /// `percolate` queries met (matched slots, the percolated documents' index).
     pub percolate: RefCell<Vec<Arc<super::percolate::Percolated>>>,
     /// Whose reads the query's lookups of other documents make (inner hits fetch through it).
@@ -270,6 +279,8 @@ impl<'a> QueryCtx<'a> {
             exact_knn: std::cell::Cell::new(false),
             strict_unmapped: std::cell::Cell::new(false),
             unmapped: RefCell::new(None),
+            indexed_only: false,
+            runtime_only: RefCell::new(None),
             percolate: RefCell::new(Vec::new()),
             security,
             remote: None,
@@ -291,19 +302,72 @@ impl<'a> QueryCtx<'a> {
     }
 
     /// This context for a security filter (document level security: a role's, an API key's role
-    /// descriptors', OpenSearch Security's `dls`). The request's runtime fields don't exist
-    /// there, so none can shadow a field the filter reads (Elasticsearch applies the filter to
-    /// the shard's reader, before the request); the mapping's own runtime fields still do.
+    /// descriptors', OpenSearch Security's `dls`, the filters of the aliases that bound a
+    /// reader). It reads indexed fields only. The request's runtime fields don't exist there
+    /// (Elasticsearch applies the filter to the shard's reader, before the request), and
+    /// neither do the mapping's, where Elasticsearch's role queries see them: whoever may
+    /// change a mapping could give a field the filter reads a script that answers what the
+    /// filter wants, for every document. A filter that names a field which is only a runtime
+    /// field doesn't build (`runtime_only`): its documents are hidden, whatever the clause.
+    ///
+    /// It is built on the index's whole field table, never the reader's: field level security
+    /// hides fields from what the reader sees and queries, not from its own restriction
+    /// (Elasticsearch runs a role query on the shard's reader, below field level security). A
+    /// role's query on a field the same role hides would otherwise find it unmapped, and a
+    /// negated clause on an unmapped field excludes nothing.
     pub fn for_security(&self) -> EsResult<QueryCtx<'a>> {
-        let scope = super::runtime::RuntimeScope::of_mapping(&self.cluster.scripts, self.cluster.state(), self.idx, self.table, self.shard as i32)?;
+        let table: &'a Arc<FieldTable> = self.table.base.as_ref().unwrap_or(self.table);
         // A role query reads no other document (`Reader::Unset`): Elasticsearch's can't fetch.
-        let mut c = QueryCtx::new(self.cluster, self.st, self.idx, self.table, self.searcher, self.now_ms, Reader::Unset);
+        let mut c = QueryCtx::new(self.cluster, self.st, self.idx, table, self.searcher, self.now_ms, Reader::Unset);
         c.shard = self.shard;
         // The owner's filter: a browser key's policy doesn't hold it (its `filter` is in it).
         c.owner.set(true);
         c.nested.replace(self.nested.borrow().clone());
-        c.runtime_source = super::runtime::RuntimeSource::Fixed(scope);
+        c.runtime_source = super::runtime::RuntimeSource::Fixed(None);
+        c.indexed_only = true;
         Ok(c)
+    }
+
+    /// Records the first runtime field a security filter asks for, by `name` or by a pattern
+    /// (`*`) that reaches it, when no indexed field is under its name. The names are the ones
+    /// a search sees: each key of the mapping's `runtime` section (a `lookup` field too), and a
+    /// composite's sub-fields as `{key}.{sub}`.
+    fn note_runtime_only(&self, name: &str) {
+        let runtime = &self.idx.mapping.runtime;
+        if !self.indexed_only || runtime.is_empty() || self.runtime_only.borrow().is_some() {
+            return;
+        }
+        let pattern = name.contains('*');
+        let asked = |n: &str| if pattern { crate::xcontent::filter::glob_match(name, n) } else { n == name };
+        for (key, rf) in runtime {
+            let subs = if rf.ty == "composite" { rf.params.get("fields").and_then(Value::as_object) } else { None };
+            let mut names = std::iter::once(key.clone()).chain(subs.into_iter().flat_map(|m| m.keys()).map(|sub| format!("{key}.{sub}")));
+            if let Some(n) = names.find(|n| asked(n) && self.table.get(n).is_none()) {
+                *self.runtime_only.borrow_mut() = Some(n);
+                return;
+            }
+        }
+    }
+
+    /// The indexed fields a pattern (or a name) reaches (the field table's `matching`), as every
+    /// query that expands one asks: a security filter's pattern that reaches a runtime-only
+    /// field is noted ([`Self::note_runtime_only`]), since leaving the field out would let a
+    /// negated clause through.
+    pub fn matching(&self, pattern: &str) -> Vec<String> {
+        self.note_runtime_only(pattern);
+        self.table.matching(pattern)
+    }
+
+    /// The reader's document restriction on this index as a filter (`None`: it sees every
+    /// document, or this is a security filter's own context): what a query that reaches
+    /// documents other than the one it scores (a join's other side) keeps to, as
+    /// Elasticsearch's document level security hides them from the shard's reader.
+    pub fn visible(&self) -> EsResult<Option<QueryRef>> {
+        let Reader::Restricted(sec) = &self.security else { return Ok(None) };
+        match sec.documents(self.cluster, crate::xpack::security::dls::READ, &self.idx.name)? {
+            Some(q) => Ok(Some(self.for_security()?.owner_filter(&q)?)),
+            None => Ok(None),
+        }
     }
 
     /// The runtime field `name`: the mapping's `runtime` section shadows concrete fields of
@@ -313,6 +377,7 @@ impl<'a> QueryCtx<'a> {
             return None;
         }
         if let super::runtime::RuntimeSource::Fixed(scope) = &self.runtime_source {
+            self.note_runtime_only(name);
             return scope.as_ref().and_then(|s| s.field(name).cloned());
         }
         // The shard's scope has them parsed already.
@@ -331,6 +396,7 @@ impl<'a> QueryCtx<'a> {
         }
         let keep = |rt: &super::runtime::RuntimeFields| rt.matching(pattern).into_iter().filter(|n| rt.get(n).is_some_and(|f| f.ty != super::runtime::RtType::GeoPoint)).collect();
         if let super::runtime::RuntimeSource::Fixed(scope) = &self.runtime_source {
+            self.note_runtime_only(pattern);
             return scope.as_ref().map(|s| keep(s.fields())).unwrap_or_default();
         }
         if let Some(scope) = super::runtime::RuntimeScope::ambient()
@@ -361,6 +427,9 @@ impl<'a> QueryCtx<'a> {
         let f = self.table.get(name).cloned().or_else(|| self.table.keyed(name));
         if f.is_none() && self.strict_unmapped.get() && self.unmapped.borrow().is_none() {
             *self.unmapped.borrow_mut() = Some(name.to_string());
+        }
+        if f.is_none() {
+            self.note_runtime_only(name);
         }
         f
     }
@@ -396,6 +465,9 @@ impl<'a> QueryCtx<'a> {
             Some(exists) => exists,
             None => crate::stack::maybe_grow(|| self.do_to_query(q))?,
         };
+        if let Some(name) = self.runtime_only.borrow().as_ref() {
+            return Err(qse(self, format!("[{name}] is a runtime field: a document restriction (a role's query, the filter of an alias that bounds the caller) reads indexed fields only")));
+        }
         let c = q.common();
         let out = if c.boost != 1.0 && !inner.as_any().is::<MatchNoneQuery>() { arc(BoostQuery::new(inner, c.boost)) } else { inner };
         if let Some(n) = &c.name {
@@ -950,7 +1022,7 @@ impl<'a> QueryCtx<'a> {
             let pattern = if field.contains('*') { field.to_string() } else { format!("{field}.*") };
             // `getMatchingFieldNames`: multi-fields and search_as_you_type's subfields are field
             // types of their own; a text field's `_index_prefix` / `_index_phrase` aren't.
-            for name in self.table.matching(&pattern) {
+            for name in self.matching(&pattern) {
                 if let Some(f) = self.field(&name) {
                     let internal_of_text = f.parent.as_deref().and_then(|p| self.table.get(p)).is_some_and(|p| {
                         matches!(p.kind, Kind::Text | Kind::MatchOnlyText) && (name.ends_with("._index_prefix") || name.ends_with("._index_phrase"))
@@ -961,7 +1033,7 @@ impl<'a> QueryCtx<'a> {
                 }
             }
             if field.contains('*') {
-                for name in self.table.matching(field) {
+                for name in self.matching(field) {
                     if let Some(f) = self.field(&name)
                         && !fields.iter().any(|x| x.number == f.number)
                     {
