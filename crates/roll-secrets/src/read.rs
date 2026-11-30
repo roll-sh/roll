@@ -1824,12 +1824,13 @@ impl Secrets {
     /// A read that found the folder unchanged: still read, just not again. At most one row a day
     /// for each caller and folder, so a folder read only through revalidations doesn't look unused
     /// (health, insights, reach). Looked up in a read first: no write once today's row is there.
+    /// By the row's actor, `did()`: an admin's session is its person there, not `operator`.
     fn revalidated(&self, project: &str, slug: &str, at: &str, caller: &Caller) -> Result<()> {
         let now = self.db.now_ms()?;
         let seen = |c: &code_sql::Conn<'_>| -> Result<bool> {
             Ok(c.query_row(
                 "SELECT id FROM audit WHERE project_id = ? AND actor = ? AND action = 'secrets.revalidate' AND env = ? AND path = ? AND at > ? LIMIT 1",
-                code_sql::params![project, caller.principal, slug, at, now - 86_400_000],
+                code_sql::params![project, caller.did(), slug, at, now - 86_400_000],
                 |r| r.get::<_, i64>(0),
             )
             .optional()?

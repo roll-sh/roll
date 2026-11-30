@@ -341,18 +341,19 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     assert_eq!(pg_rows(&old, "SELECT o.id, r.rolsuper FROM orders o, pg_roles r WHERE r.rolname = current_user").await.unwrap(), [["1", "f"]]);
     assert!(pg_rows(&old, "COPY (SELECT 1) TO PROGRAM 'true'").await.is_err(), "a managed role runs a program in the compute");
     pg_rows(&old, "CREATE TABLE made (id int); CREATE FUNCTION run(q text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN EXECUTE q; END $$").await.unwrap();
-    // A superuser's event trigger whose function the app role owns (handed over before roll kept
-    // those), rewritten to make the role a superuser whenever a superuser's DDL fires it: the
-    // rotation's new role (`GRANT`) and the revoke (`REASSIGN`/`DROP OWNED`) fire none of it.
+    // A superuser's event trigger whose body an app role wrote (the role owned its function
+    // before roll kept those; the function is the superuser's again and the trigger enabled
+    // again unread: pg-control takes one back and disables it), which makes the role a
+    // superuser whenever a superuser's DDL fires it: the rotation's new role (`GRANT`) and the
+    // revoke (`REASSIGN`/`DROP OWNED`) fire none of it.
     let quoted = format!("\"{}\"", user.replace('"', "\"\""));
     r.post(
         &format!("/v1/endpoints/{endpoint}/query"),
-        json!({ "sql": format!("CREATE FUNCTION public.watch() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN END $f$; \
-            CREATE EVENT TRIGGER watch ON ddl_command_end EXECUTE FUNCTION public.watch(); ALTER FUNCTION public.watch() OWNER TO {quoted}") }),
+        json!({ "sql": format!("{}CREATE FUNCTION public.watch() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN
+            BEGIN ALTER ROLE {quoted} SUPERUSER; EXCEPTION WHEN OTHERS THEN NULL; END; END $f$; \
+            CREATE EVENT TRIGGER watch ON ddl_command_end EXECUTE FUNCTION public.watch()", pg_control::roles::NO_TRIGGERS) }),
     )
     .await;
-    pg_rows(&url, &format!("CREATE OR REPLACE FUNCTION public.watch() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN
-        BEGIN ALTER ROLE {quoted} SUPERUSER; EXCEPTION WHEN OTHERS THEN NULL; END; END $f$")).await.unwrap();
     let is_super = format!("SELECT rolsuper FROM pg_roles WHERE rolname = '{}'", user.replace('\'', "''"));
     p.rotate("APP_DATABASE_URL").await;
     let new = p.value("APP_DATABASE_URL").await;

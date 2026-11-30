@@ -89,6 +89,14 @@ export interface QueryResult {
   affected: number;
 }
 
+/** What SQL on an endpoint answered. */
+export interface QueryOutput {
+  results: QueryResult[];
+  took_ms: number;
+  /** What roll did to the database before the SQL ran (an event trigger it disabled); absent when nothing. */
+  notices?: string[];
+}
+
 /** Headers for a product's API: the operator token, plus a JSON content type when there's a body. */
 export function apiHeaders(body?: unknown): Record<string, string> | undefined {
   const headers: Record<string, string> = { ...operatorHeaders() };
@@ -200,7 +208,7 @@ export const api = {
     call<Endpoint>("PATCH", `/v1/endpoints/${endpoint}`, body),
   usage: (project: string, days = 30) => call<Usage>("GET", `/v1/projects/${project}/usage?days=${days}`),
   query: (endpoint: string, sql: string) =>
-    call<{ results: QueryResult[]; took_ms: number }>("POST", `/v1/endpoints/${endpoint}/query`, { sql }),
+    call<QueryOutput>("POST", `/v1/endpoints/${endpoint}/query`, { sql }),
 };
 
 // ── streams (Kafka-compatible) ──

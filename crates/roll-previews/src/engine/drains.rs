@@ -6,9 +6,8 @@
 
 use super::{Engine, preview_key};
 use crate::ports::{DrainLine, DrainSource, Drains};
-use crate::store::Row;
-use crate::{Desired, ServiceState};
-use std::collections::{HashMap, HashSet};
+use crate::Desired;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -31,45 +30,68 @@ pub(crate) struct Draining {
 }
 
 impl Engine {
-    /// A follower for each running service of the previews this node holds, while their project
+    /// A follower for each service running here ([`Apps::running`]: what the runtime itself has,
+    /// so no preview is read to find them) of the previews this node holds, while their project
     /// has a drain for previews' output; followers of previews that went are forgotten.
-    pub(super) async fn tend_drains(self: &Arc<Self>, rows: &[Row]) {
+    ///
+    /// [`Apps::running`]: crate::ports::Apps::running
+    pub(super) async fn tend_drains(self: &Arc<Self>) {
         let Some(drains) = self.drains.get().cloned() else { return };
+        let mut running: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (id, service) in self.apps.running() {
+            running.entry(id).or_default().push(service);
+        }
+        self.drain_projects.lock().retain(|id, _| running.contains_key(id));
         let mut wanted: HashMap<String, bool> = HashMap::new();
         let mut kept: HashSet<String> = HashSet::new();
-        for r in rows.iter().filter(|r| r.desired == Desired::Active) {
-            if !wanted.contains_key(&r.project_id) {
-                wanted.insert(r.project_id.clone(), drains.wanted(&r.project_id, DrainSource::Runtime).await);
+        for (id, services) in running {
+            // Its project, read once while it runs here (a preview never changes project).
+            let known = self.drain_projects.lock().get(&id).cloned();
+            let project = match known {
+                Some(p) => p,
+                None => {
+                    let Ok(r) = self.store.row(&id) else { continue };
+                    self.drain_projects.lock().insert(id.clone(), r.project_id.clone());
+                    r.project_id
+                }
+            };
+            if !wanted.contains_key(&project) {
+                wanted.insert(project.clone(), drains.wanted(&project, DrainSource::Runtime).await);
             }
-            if !wanted[&r.project_id] {
+            if !wanted[&project] {
                 continue;
             }
             // Only where its services run (its lease's holder).
             if let Some(c) = self.cluster.get()
-                && !matches!(c.route_async(&preview_key(&r.id)).await, Ok(roll_cluster::Route::Local(_)))
+                && !matches!(c.route_async(&preview_key(&id)).await, Ok(roll_cluster::Route::Local(_)))
             {
                 continue;
             }
-            kept.insert(r.id.clone());
-            let Ok(services) = self.store.services(&r.id) else { continue };
-            for s in services {
-                if !matches!(self.apps.status(&r.id, &s.name), Some(ServiceState::Running)) {
+            kept.insert(id.clone());
+            // Whether it's still wanted, read once a pass and only when a follower is to start.
+            let mut active: Option<bool> = None;
+            for name in services {
+                let d = self.draining.lock().entry((id.clone(), name.clone())).or_default().clone();
+                if d.elsewhere.load(Ordering::Relaxed) || d.alive.load(Ordering::Acquire) {
                     continue;
                 }
-                let d = self.draining.lock().entry((r.id.clone(), s.name.clone())).or_default().clone();
-                if d.elsewhere.load(Ordering::Relaxed) || d.alive.swap(true, Ordering::AcqRel) {
+                // Never one for a preview that's going (its services stop next).
+                if !*active.get_or_insert_with(|| self.store.row(&id).is_ok_and(|r| r.desired == Desired::Active)) {
+                    break;
+                }
+                if d.alive.swap(true, Ordering::AcqRel) {
                     continue;
                 }
                 // From the earlier of the two streams' last lines sent (the other's lines up to its
                 // own last are skipped as they come again), or from when this process started
                 // (what an earlier one ran was its to send).
                 let since = d.last.lock().iter().flatten().min().cloned().unwrap_or_else(|| self.started_stamp.clone());
-                let Some(rx) = self.apps.drain_from(&r.id, &s.name, &since).await else {
+                let Some(rx) = self.apps.drain_from(&id, &name, &since).await else {
                     d.elsewhere.store(true, Ordering::Relaxed);
                     d.alive.store(false, Ordering::Release);
                     continue;
                 };
-                let (this, drains, project, id, name) = (self.clone(), drains.clone(), r.project_id.clone(), r.id.clone(), s.name.clone());
+                let (this, drains, project, id, name) = (self.clone(), drains.clone(), project.clone(), id.clone(), name);
                 tokio::spawn(async move {
                     this.drain_service(drains.as_ref(), &project, &id, &name, &d, rx).await;
                     d.alive.store(false, Ordering::Release);
