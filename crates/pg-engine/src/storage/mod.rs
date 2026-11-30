@@ -20,6 +20,7 @@ pub mod point;
 #[cfg(feature = "powerloss")]
 pub mod powerloss;
 pub mod rdel;
+mod rels;
 pub mod row;
 pub mod sst;
 pub mod toast;
@@ -666,6 +667,12 @@ impl Memtable {
     /// it holds no key of.
     pub(super) fn may_hold_range(&self, start: &[u8], end: &[u8]) -> bool {
         end.is_empty() || hot::covering(start, end).is_none() || self.prefixes.may_hold(start)
+    }
+
+    /// Whether it may hold a key from `lo` to `hi` (both included): false when both are one
+    /// relation's and it holds no key of it.
+    pub(super) fn may_hold_span(&self, lo: &[u8], hi: &[u8]) -> bool {
+        lo.get(..hot::PREFIX) != hi.get(..hot::PREFIX) || self.prefixes.may_hold(lo)
     }
 }
 
