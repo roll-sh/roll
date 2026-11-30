@@ -11,52 +11,51 @@ use crate::project::ProjectError;
 use serde_json::Value as Json;
 use toml::{Table, Value};
 
-/// Vercel's own variables and what a roll instance reads instead (docs/apps/moving-from.md,
-/// "Vercel", lists the same): `""` for one with nothing in its place.
-pub const VERCEL_OWN: [(&str, &str); 14] = [
-    ("VERCEL", "ROLL_SERVICE (set in every roll instance)"),
-    ("VERCEL_ENV", "ROLL_ENVIRONMENT (the environment's name, so a preview isn't the word preview)"),
-    ("VERCEL_URL", "ROLL_PUBLIC_URL (a URL with its scheme, not a hostname)"),
-    ("VERCEL_BRANCH_URL", "ROLL_PUBLIC_URL"),
-    ("VERCEL_PROJECT_PRODUCTION_URL", "production's ROLL_PUBLIC_URL"),
-    ("VERCEL_DEPLOYMENT_ID", "ROLL_DEPLOYMENT"),
+/// Vercel's own variables and what to do instead (docs/apps/moving-from.md, "Vercel", lists the
+/// same): `""` for one with nothing in its place.
+pub const VERCEL_OWN: [(&str, &str); 13] = [
+    ("VERCEL", "read ROLL_SERVICE (set in every roll instance) instead"),
+    ("VERCEL_ENV", "read ROLL_ENVIRONMENT (the environment's name, so a preview isn't the word preview) instead"),
+    ("VERCEL_URL", "read ROLL_PUBLIC_URL (a URL with its scheme, not a hostname) instead"),
+    ("VERCEL_BRANCH_URL", "read ROLL_PUBLIC_URL instead"),
+    ("VERCEL_PROJECT_PRODUCTION_URL", "read production's ROLL_PUBLIC_URL instead"),
+    ("VERCEL_DEPLOYMENT_ID", "read ROLL_DEPLOYMENT instead"),
     ("VERCEL_REGION", ""),
     ("VERCEL_GIT_PROVIDER", ""),
     ("VERCEL_GIT_REPO_SLUG", ""),
-    ("VERCEL_GIT_COMMIT_SHA", "ROLL_GIT_COMMIT"),
-    ("VERCEL_GIT_COMMIT_REF", "ROLL_GIT_BRANCH"),
+    ("VERCEL_GIT_COMMIT_SHA", "read ROLL_GIT_COMMIT instead"),
+    ("VERCEL_GIT_COMMIT_REF", "read ROLL_GIT_BRANCH instead"),
     ("VERCEL_GIT_COMMIT_MESSAGE", ""),
     ("VERCEL_GIT_PULL_REQUEST_ID", ""),
-    ("CRON_SECRET", "itself: roll sends it as Vercel does, `Authorization: Bearer $CRON_SECRET`, when the environment has it"),
 ];
 
-/// Netlify's own variables and what a roll instance reads instead (docs/apps/moving-from.md,
-/// "Netlify", lists the same): `""` for one with nothing in its place. The last ones are
-/// Netlify's build settings, which roll reads from the tree instead.
+/// Netlify's own variables and what to do instead (docs/apps/moving-from.md, "Netlify", lists the
+/// same): `""` for one with nothing in its place. The last ones are Netlify's build settings,
+/// which roll's build reads from the tree.
 pub const NETLIFY_OWN: [(&str, &str); 23] = [
-    ("NETLIFY", "ROLL_SERVICE (set in every roll instance)"),
-    ("URL", "ROLL_PUBLIC_URL (the environment's roll URL, never a custom domain)"),
-    ("DEPLOY_URL", "ROLL_PUBLIC_URL"),
-    ("DEPLOY_PRIME_URL", "ROLL_PUBLIC_URL"),
-    ("CONTEXT", "ROLL_ENVIRONMENT"),
-    ("SITE_NAME", "ROLL_SERVICE"),
-    ("SITE_ID", "ROLL_SERVICE_ID"),
-    ("DEPLOY_ID", "ROLL_DEPLOYMENT"),
-    ("BUILD_ID", "ROLL_DEPLOYMENT"),
-    ("BRANCH", "ROLL_GIT_BRANCH"),
-    ("HEAD", "ROLL_GIT_BRANCH"),
-    ("COMMIT_REF", "ROLL_GIT_COMMIT"),
+    ("NETLIFY", "read ROLL_SERVICE (set in every roll instance) instead"),
+    ("URL", "read ROLL_PUBLIC_URL (the environment's roll URL, never a custom domain) instead"),
+    ("DEPLOY_URL", "read ROLL_PUBLIC_URL instead"),
+    ("DEPLOY_PRIME_URL", "read ROLL_PUBLIC_URL instead"),
+    ("CONTEXT", "read ROLL_ENVIRONMENT instead"),
+    ("SITE_NAME", "read ROLL_SERVICE instead"),
+    ("SITE_ID", "read ROLL_SERVICE_ID instead"),
+    ("DEPLOY_ID", "read ROLL_DEPLOYMENT instead"),
+    ("BUILD_ID", "read ROLL_DEPLOYMENT instead"),
+    ("BRANCH", "read ROLL_GIT_BRANCH instead"),
+    ("HEAD", "read ROLL_GIT_BRANCH instead"),
+    ("COMMIT_REF", "read ROLL_GIT_COMMIT instead"),
     ("CACHED_COMMIT_REF", ""),
     ("PULL_REQUEST", ""),
     ("REVIEW_ID", ""),
-    ("REPOSITORY_URL", "ROLL_GIT_URL (a Git URL service's)"),
+    ("REPOSITORY_URL", "read ROLL_GIT_URL (a Git URL service's) instead"),
     ("NETLIFY_IMAGES_CDN_DOMAIN", ""),
-    ("NODE_VERSION", "engines.node in package.json, or .nvmrc: roll's build reads those"),
-    ("NPM_FLAGS", "build.install in roll.toml"),
-    ("YARN_FLAGS", "build.install in roll.toml"),
-    ("PNPM_FLAGS", "build.install in roll.toml"),
-    ("NETLIFY_USE_YARN", "the lockfile: roll's build installs with the package manager whose lockfile it finds"),
-    ("NETLIFY_USE_PNPM", "the lockfile: roll's build installs with the package manager whose lockfile it finds"),
+    ("NODE_VERSION", "a build setting: roll's build reads engines.node in package.json, or .nvmrc"),
+    ("NPM_FLAGS", "a build setting: build.install in roll.toml sets the install command"),
+    ("YARN_FLAGS", "a build setting: build.install in roll.toml sets the install command"),
+    ("PNPM_FLAGS", "a build setting: build.install in roll.toml sets the install command"),
+    ("NETLIFY_USE_YARN", "a build setting: roll's build installs with the package manager whose lockfile it finds"),
+    ("NETLIFY_USE_PNPM", "a build setting: roll's build installs with the package manager whose lockfile it finds"),
 ];
 
 /// What became of a variable's value on the way here. Never the value.
@@ -247,7 +246,7 @@ fn var_notes(platform: &str, service: &str, target: &str, vars: &[SiteVar<'_>], 
                 } else {
                     own.iter().find(|(n, _)| *n == k).map(|(_, to)| match *to {
                         "" => format!("{service}: {k}: {platform}'s own, left out of the variables: nothing replaces it"),
-                        to => format!("{service}: {k}: {platform}'s own, left out of the variables: read {to} instead"),
+                        to => format!("{service}: {k}: {platform}'s own, left out of the variables: {to}"),
                     })
                 };
                 match (note, v.state) {

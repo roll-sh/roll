@@ -806,3 +806,123 @@ async fn a_running_railway_project_is_imported_through_its_api() {
     let (code, _, err) = run(&["--project", "shop"], &[]).await;
     assert!(code != Some(0) && err.contains("no Railway token") && err.contains("RAILWAY_API_TOKEN") && err.contains("RAILWAY_TOKEN to a project token"), "{err}");
 }
+
+/// `roll apps import --from vercel` and `--from netlify`: a Vercel project and a Netlify site read
+/// through each platform's REST API (one fake serving both here) and the checkout the import runs
+/// in, as roll.toml, notes and a `.env` file that only the user can read. A value Vercel keeps to
+/// itself is named, never guessed; neither a token nor a value is printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vercel_project_and_a_netlify_site_are_imported_through_their_apis() {
+    use axum::http::{HeaderMap, StatusCode};
+    use serde_json::json;
+    const VERCEL: &str = "vcp_fake-token-7d1e";
+    const NETLIFY: &str = "nfp_fake-token-2b8a";
+    const SITE: &str = "5a1b2c3d-0000-4000-8000-00000000d0c5";
+    async fn answer(headers: HeaderMap, uri: axum::http::Uri) -> (StatusCode, axum::Json<Value>) {
+        let query: std::collections::HashMap<String, String> = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).into_owned().collect();
+        let q = |k: &str| query.get(k).map(String::as_str);
+        let path = uri.path();
+        let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        let token = if path.starts_with("/v") { VERCEL } else { NETLIFY };
+        if auth != format!("Bearer {token}") {
+            return (StatusCode::FORBIDDEN, axum::Json(json!({ "error": { "message": format!("not authorized: {auth}") } })));
+        }
+        if path.starts_with("/v") {
+            assert_eq!(q("teamId"), Some("team_acme"), "{uri}");
+        }
+        let body = match path {
+            "/v9/projects/shop" => json!({ "id": "prj_shop1", "name": "shop", "framework": "nextjs", "rootDirectory": "web", "buildCommand": "next build", "installCommand": "pnpm install", "outputDirectory": null, "nodeVersion": "22.x",
+                "crons": { "enabledAt": 1, "disabledAt": null, "definitions": [{ "host": "shop.vercel.app", "path": "/api/nightly", "schedule": "0 3 * * *" }, { "host": "shop.vercel.app", "path": "/api/hourly", "schedule": "0 * * * *" }] } }),
+            // Two pages, the second after `until`.
+            "/v9/projects/prj_shop1/domains" if q("until").is_none() => json!({ "domains": [{ "name": "shop.example", "redirect": null }, { "name": "www.shop.example", "redirect": "shop.example" }], "pagination": { "next": 1700000000000_i64 } }),
+            "/v9/projects/prj_shop1/domains" if q("until") == Some("1700000000000") => json!({ "domains": [{ "name": "shop.vercel.app", "redirect": null }], "pagination": { "next": null } }),
+            "/v10/projects/prj_shop1/env" if q("decrypt") == Some("true") => json!({ "envs": [
+                { "key": "DATABASE_URL", "type": "encrypted", "decrypted": true, "value": "postgres://shop:dbpass-123@db.example/shop", "target": ["production", "preview"] },
+                { "key": "MODE", "type": "plain", "value": "prod-mode-55", "target": "production" },
+                { "key": "STRIPE_SECRET", "type": "sensitive", "target": ["production"] },
+                { "key": "PREVIEW_ONLY", "type": "plain", "value": "pv-val-1", "target": ["preview"] },
+                { "key": "VERCEL_URL", "type": "system", "value": "", "target": ["production", "preview", "development"] },
+            ] }),
+            "/sites" if q("name") == Some("docs") => json!([{ "id": SITE, "name": "docs", "account_slug": "acme" }, { "id": "5a1b2c3d-0000-4000-8000-0000000000ff", "name": "docs-old" }]),
+            _ if path == format!("/sites/{SITE}") => json!({ "id": SITE, "name": "docs", "url": "https://docs.netlify.app", "custom_domain": "docs.example", "domain_aliases": ["www.docs.example"], "account_id": "acct1",
+                "build_settings": { "cmd": "npm run build", "dir": "dist", "base": "", "functions_dir": "netlify/functions" } }),
+            "/accounts/acct1/env" if q("site_id") == Some(SITE) => json!([
+                { "key": "API_BASE", "is_secret": false, "values": [{ "context": "all", "value": "https://api-base-77" }] },
+                { "key": "SIGNING_KEY", "is_secret": true, "values": [{ "context": "production", "value": "sk-secret-88" }] },
+                { "key": "NODE_VERSION", "is_secret": false, "values": [{ "context": "all", "value": "20" }] },
+            ]),
+            _ => return (StatusCode::NOT_FOUND, axum::Json(json!({ "error": { "message": "not found" } }))),
+        };
+        (StatusCode::OK, axum::Json(body))
+    }
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, axum::Router::new().fallback(answer)).await.unwrap() });
+    // Each in its checkout: a Next.js app in web/ whose vercel.json declares one cron; a Vite site
+    // with a function and a _redirects file.
+    let (vercel, netlify) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for (dir, files) in [
+        (&vercel, &[("web/package.json", r#"{"dependencies": {"next": "15.1.0"}}"#), ("web/vercel.json", r#"{"crons": [{"path": "/api/nightly", "schedule": "0 3 * * *"}]}"#)][..]),
+        (&netlify, &[("package.json", r#"{"dependencies": {"vite": "6.0.0"}}"#), ("netlify.toml", "[build]\ncommand = \"npm run build\"\npublish = \"dist\"\n"), ("netlify/functions/hello.mjs", "export default () => new Response('hi')\n"), ("public/_redirects", "/old /new 301\n")][..]),
+    ] {
+        for (f, text) in files {
+            std::fs::create_dir_all(dir.path().join(f).parent().unwrap()).unwrap();
+            std::fs::write(dir.path().join(f), text).unwrap();
+        }
+    }
+    let run = |dir: &std::path::Path, args: &[&str], env: (&str, &str)| {
+        let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll"));
+        c.args(["apps", "import"]).args(args).current_dir(dir).env("HOME", dir).env("ROLL_VERCEL_API", &api).env("ROLL_NETLIFY_API", &api).env_remove("ROLL_API_KEY").env_remove("VERCEL_TOKEN").env_remove("NETLIFY_AUTH_TOKEN").env(env.0, env.1).stdin(Stdio::null());
+        async move {
+            let out = c.output().await.unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    };
+    let private = |file: &std::path::Path| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600, "{}", file.display());
+        }
+        let env = std::fs::read_to_string(file).unwrap();
+        (env.lines().filter(|l| !l.starts_with('#')).map(str::to_string).collect::<Vec<_>>(), env)
+    };
+
+    // Vercel: a Next.js project is a web service with its root, commands and no output directory;
+    // the cron that vercel.json doesn't declare is a schedule (the build reads the file's).
+    let (code, out, err) = run(vercel.path(), &["--from", "vercel", "--project", "shop", "--team", "team_acme", "--write", "--vars-out", "old.env"], ("VERCEL_TOKEN", VERCEL)).await;
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    let text = std::fs::read_to_string(vercel.path().join("roll.toml")).unwrap();
+    let shop = &text.parse::<toml::Table>().unwrap()["apps"]["shop"];
+    assert_eq!((shop["type"].as_str(), shop["root"].as_str(), shop["build"]["build"].as_str(), shop["build"]["install"].as_str(), shop["build"].get("output")), (Some("web"), Some("web"), Some("next build"), Some("pnpm install"), None), "{text}");
+    let schedules = shop["run"]["schedules"].as_array().unwrap();
+    assert_eq!((schedules.len(), schedules[0]["path"].as_str(), schedules[0]["schedule"].as_str()), (1, Some("/api/hourly"), Some("0 * * * *")), "{text}");
+    let note = |err: &str, has: &[&str]| err.lines().any(|l| l.starts_with("# ") && has.iter().all(|h| l.contains(h)));
+    assert!(note(&err, &["Next.js: a web service"]) && note(&err, &["vercel.json's crons", "/api/nightly"]) && note(&err, &["roll domains add shop.example --www -s shop"]) && note(&err, &["shop.vercel.app", "doesn't move"]), "both pages of domains: {err}");
+    assert!(note(&err, &["STRIPE_SECRET (sensitive on Vercel)", "by hand"]) && note(&err, &["VERCEL_URL", "ROLL_PUBLIC_URL"]) && !err.contains("add www.shop.example"), "{err}");
+    let (lines, env) = private(&vercel.path().join("old.env"));
+    assert_eq!(lines, ["DATABASE_URL=postgres://shop:dbpass-123@db.example/shop", "MODE=prod-mode-55"], "production's only, no sensitive one: {env}");
+    for (what, shown) in [("stdout", &out), ("stderr", &err), ("roll.toml", &text)] {
+        assert!(["vcp_fake", "dbpass-123", "prod-mode-55", "pv-val-1"].iter().all(|v| !shown.contains(v)), "{what}: {shown}");
+    }
+    assert!(!env.contains("vcp_fake"), "{env}");
+    // A token Vercel refuses: what to check, never the token (the answer echoes it here).
+    let (code, out, err) = run(vercel.path(), &["--from", "vercel", "--project", "shop", "--team", "team_acme"], ("VERCEL_TOKEN", "vcp_wrong-token-9z")).await;
+    assert!(code != Some(0) && err.contains("403") && err.contains("--team") && !err.contains("vcp_") && !out.contains("vcp_"), "{err}\n{out}");
+
+    // Netlify: a static site whose netlify.toml publishes dist, with its functions and _redirects
+    // noted; a secret's value is never written, and NODE_VERSION is a build setting roll reads
+    // from the tree.
+    let (code, out, err) = run(netlify.path(), &["--from", "netlify", "--site", "docs", "--write", "--vars-out", "old.env"], ("NETLIFY_AUTH_TOKEN", NETLIFY)).await;
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    let text = std::fs::read_to_string(netlify.path().join("roll.toml")).unwrap();
+    let docs = &text.parse::<toml::Table>().unwrap()["apps"]["docs"];
+    assert_eq!((docs["type"].as_str(), docs["root"].as_str(), docs["build"]["build"].as_str(), docs["build"]["output"].as_str()), (Some("web"), Some("."), Some("npm run build"), Some("dist")), "{text}");
+    assert!(note(&err, &["a static site", "dist"]) && note(&err, &["netlify/functions/", "roll apps functions -s docs"]) && note(&err, &["public/_redirects"]) && note(&err, &["roll domains add docs.example --www -s docs"]), "{err}");
+    assert!(note(&err, &["SIGNING_KEY (secret on Netlify)"]) && note(&err, &["NODE_VERSION", "engines.node"]), "{err}");
+    let (lines, env) = private(&netlify.path().join("old.env"));
+    assert_eq!(lines, ["API_BASE=https://api-base-77"], "{env}");
+    for (what, shown) in [("stdout", &out), ("stderr", &err), ("roll.toml", &text), (".env", &env)] {
+        assert!(["nfp_fake", "sk-secret-88"].iter().all(|v| !shown.contains(v)), "{what}: {shown}");
+    }
+}
