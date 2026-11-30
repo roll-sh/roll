@@ -1035,8 +1035,18 @@ Deleting a folder deletes what is under it, as one change.
 - **Comment**: at most 1,000 characters. **Tags**: at most 16, each 1–32 characters of
   `[a-z0-9-]`.
 - **Type**: `shared` (everyone with access reads it) or `personal`. A personal value is an override
-  that belongs to one principal: when that principal reads the environment, its personal value
-  replaces the shared one. No other caller ever sees a personal value, and tokens can't own one.
+  that belongs to one person (their `usr_…`): when they read the environment from their session,
+  their personal value replaces the shared one. No other caller ever sees a personal value: not
+  another admin's session (every admin's session acts as the operator account, but each one's
+  personal values are that person's own), not the deployment's operator token, a token, a workload
+  identity's login, a sync, a deploy or anything roll resolves. Only a signed-in person owns one:
+  a set with `type: "personal"` from anything else is a 400, and so is reading a personal
+  history. Personal values written before this as the operator account (`owner` `operator`: every
+  admin's session and the operator's token shared them) can't be told apart by person, so nobody
+  reads them any more and no rollback or old change request writes one again; health lists each
+  (`operator_made`), whoever it was sets it again from their own session, and the operator's
+  token deletes the old row (`DELETE …/secrets/{key}?type=personal`, the one thing it may still
+  do to one).
 - **Link** (optional): the value comes from a roll resource. See Links.
 
 ### Changes and versions
@@ -1348,7 +1358,8 @@ within two weeks: links' certificates are replaced by roll, a CSR's only by whoe
 its names, `path` its CA), `operator_made` (a sync, a workload identity, a folder shared with
 another project (`key` the project), an open secret request or share link, a gateway, a live ACME
 binding, or a live placeholder, made as the operator account: "made by the
-operator account: re-save to bind it to a person". Before makers
+operator account: re-save to bind it to a person"; or a personal value the operator account was
+given, which nobody reads any more ("Secrets", `key` its key). Before makers
 were people, an admin's session made them as `operator`, which would act forever after the admin
 was demoted or disabled; nothing is migrated, since nothing tells those from what the deployment's
 own token made. Making the sync again, or the identity (or setting its pinned keys again), sharing
@@ -5545,7 +5556,10 @@ request` alone lists them, `roll secrets request --cancel ID` cancels one.
   answer is written as whoever asked, as they can write when it arrives (a person who can't sign
   in any more, or a revoked token, and the link is a 410: its page says so when it loads, before
   anything is sealed, naming no one, and the request closes, audited as a `value_request.cancel` by
-  `roll:requests`). An admin account's session is recorded
+  `roll:requests`). Only an asker who's really gone or can't write closes it: when roll-access
+  can't be asked for a moment (its database didn't answer), the page and the answer are a 500
+  that a retry gets past, and the request stays open. A workload identity's login can't ask (403):
+  it ends with its token, so nothing could answer as it. An admin account's session is recorded
   as the person (`created_by` their `usr_…`, not `operator`), so a demoted admin's link writes
   only where their roles now let them, and a disabled one's is a 410. Requests an admin's
   session made before this are recorded as `operator` and answer with the operator's rights until
@@ -6279,7 +6293,8 @@ admin's session is the operator): rolld's gate decides their request from their 
 secrets' second checks ask the same grant (`GrantGrants`). A project they aren't in answers 404 as
 the workspace does (sharing a folder with a project they can't see is refused the same way as with
 one that doesn't exist). Search, findings and `health --all` keep only what they may read. The
-audit log names the person by user id (`usr_…`), and their personal overrides are theirs. The
+audit log names the person by user id (`usr_…`), and their personal overrides are theirs (an
+admin's too: by their `usr_…`, never the operator account's). The
 deployment key's state (`GET /v1/secrets/health`) is the operator's.
 
 | | viewer | developer | admin and owner |
@@ -7796,7 +7811,8 @@ intercept_cas(id PK, consumer, serial, hosts, projects, issued_at, expires_at, r
       revoked_why)  -- interception CAs (never their keys); gone a day after they expire
 ```
 
-`owner` is `''` for a shared secret and the principal for a personal one. A deleted secret keeps its
+`owner` is `''` for a shared secret and the person (`usr_…`) for a personal one (`operator` on
+a row from before personal values were people's: nobody's, "Secrets"). A deleted secret keeps its
 row with `op = 'delete'` in `versions` and is removed from `secrets`, so `(env, path, key, owner)` is
 free again and its history stays readable by key.
 
