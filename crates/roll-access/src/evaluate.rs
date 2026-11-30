@@ -751,9 +751,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     }
     // A call of an upstream's tool is the action the tool was pinned with. One that isn't pinned
     // has none: it's decided as a read, so only a grant that reaches the upstream learns it isn't
-    // there (404), and nobody is asked about a tool that can't run.
+    // there (404), and nobody is asked about a tool that can't run. One the operator hid is
+    // decided as it was pinned, so only a grant that reaches that tool learns it's hidden (404).
     let mut pin: Option<DecidedPin> = None;
-    let mut unpinned = false;
+    let (mut unpinned, mut hidden) = (false, false);
     if let catalog::Act::Pinned(tool_param) = row.act {
         let tool = params.iter().find(|(k, _)| k == tool_param).map(|(_, v)| v.clone()).unwrap_or_default();
         let upstream = match &target {
@@ -762,7 +763,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         };
         let (a, t) = (access.clone(), tool.clone());
         pin = match blocking(move || a.pinned_tool(&upstream, &t)).await {
-            Ok(p) => p.map(|p| DecidedPin { action: p.action, hash: p.hash }),
+            Ok(p) => p.map(|p| {
+                hidden = p.curation.hidden;
+                DecidedPin { action: p.action, hash: p.hash }
+            }),
             Err(e) => return e.into_response(),
         };
         unpinned = pin.is_none();
@@ -805,6 +809,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     if unpinned && outcome != Outcome::Deny {
         ctx.audit(Some(row), Some(action), describe(&target), "deny", None, StatusCode::NOT_FOUND);
         return deny(StatusCode::NOT_FOUND, "not_pinned", "no such tool is pinned for this upstream: an operator reviews its tools first (POST /v1/mcp/upstreams/{id}/review)".into(), json!({}));
+    }
+    if hidden && outcome != Outcome::Deny {
+        ctx.audit(Some(row), Some(action), describe(&target), "deny", None, StatusCode::NOT_FOUND);
+        return deny(StatusCode::NOT_FOUND, "hidden", "an operator hid this tool: it's pinned, and neither listed nor callable until they show it again".into(), json!({}));
     }
     // Putting a resource in a workspace project (or taking it out) changes which tokens reach it:
     // it also needs `admin` on that resource, where it is now, allowed outright.
@@ -1243,7 +1251,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         resp
     };
     let mut resp = resp;
-    if let Some((rate, remaining, reset)) = limit {
+    // A route that refused with a limit of its own (the MCP gateway's, on an upstream) says which
+    // limit that was: the grant's allowance isn't written over it.
+    if let Some((rate, remaining, reset)) = limit.filter(|_| !resp.headers().contains_key("ratelimit-limit")) {
         limit_headers(resp.headers_mut(), rate, remaining, reset);
     }
     // When the token stops working, on every answer (GitHub's `GitHub-Authentication-Token-

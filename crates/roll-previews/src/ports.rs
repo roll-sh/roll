@@ -193,8 +193,9 @@ pub trait Brancher: Send + Sync {
     /// Mask columns of a branch (its parent stays as it is): NoSQL adds them to the branch's read
     /// policy, Postgres rewrites them in the branch (`crate::mask`), search rewrites the fields in
     /// the branch's documents. `kept` is what branching kept (a search branch's credentials).
-    /// Products that can't, refuse.
-    async fn mask(&self, _parent: &str, _branch: &str, _kept: Option<&str>, _columns: &std::collections::BTreeMap<String, String>) -> anyhow::Result<()> {
+    /// `salt` is the project's ([`crate::store::Store::mask_salt`]): what a rule that hashes is
+    /// keyed by. Products that can't, refuse.
+    async fn mask(&self, _parent: &str, _branch: &str, _kept: Option<&str>, _columns: &std::collections::BTreeMap<String, String>, _salt: &crate::mask::Salt) -> anyhow::Result<()> {
         anyhow::bail!("this product's branches can't mask columns")
     }
 
@@ -577,6 +578,17 @@ pub trait Source: Send + Sync {
     /// oldest first.
     async fn feedback(&self, _change: &str) -> anyhow::Result<Vec<crate::notes::Note>> {
         Ok(Vec::new())
+    }
+    /// [`Source::feedback`] for many changes at once, by change (one without notes may be left
+    /// out): one batched read where the source has one (roll code's
+    /// `Db::preview_note_reviews`), for a list's note counts and a project's notes. Otherwise one
+    /// by one, as here.
+    async fn feedback_of(&self, changes: &[String]) -> anyhow::Result<std::collections::HashMap<String, Vec<crate::notes::Note>>> {
+        let mut by = std::collections::HashMap::new();
+        for change in changes {
+            by.insert(change.clone(), self.feedback(change).await?);
+        }
+        Ok(by)
     }
     /// A comment on the change (a `comment` review) with `body`, made as `by`: a resolve said as
     /// the note's reply, a guest's note. `outside`: its words are someone's outside the team (a

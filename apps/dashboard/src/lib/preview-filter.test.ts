@@ -9,7 +9,7 @@ describe("the Previews list's filter", () => {
   it("matches every word against title, branch, slug, repo and #number, and filters by state", () => {
     const list = [
       p({}),
-      p({ id: "pv_2", title: "Docs", branch: "docs/setup", slug: "c13-shop", number: 13, state: "sleeping" }),
+      p({ id: "pv_2", title: "Docs", branch: "docs/setup", slug: "c13-shop", number: 13, state: "sleeping", notes: { open: 2, unanswered: 0 } }),
       p({ id: "pv_3", title: "Fork's badge", branch: "pull/7", slug: "pr7-shop", repo: "git:svc_shop", number: null, state: "awaiting_approval" }),
       p({ id: "pv_4", title: "Broken", branch: "feat/x", slug: "c14-shop", number: 14, state: "failed", visual_review: { state: "changed" } as Preview["visual_review"] }),
     ];
@@ -20,6 +20,12 @@ describe("the Previews list's filter", () => {
     expect(shown("", "you")).toEqual(["pv_3", "pv_4"]);
     expect(shown("", "asleep")).toEqual(["pv_2"]);
     expect(shown("docs", "failed")).toEqual([]);
-    expect(counts(list)).toEqual({ all: 4, you: 2, failed: 1, awake: 1, asleep: 1 });
+    // Open notes are a state of their own; only one nobody answered waits on a person.
+    expect(shown("", "notes")).toEqual(["pv_2"]);
+    expect(counts(list)).toEqual({ all: 4, you: 2, notes: 1, failed: 1, awake: 1, asleep: 1 });
+    list[0] = p({ notes: { open: 1, unanswered: 1 } });
+    list.push(p({ id: "pv_5", desired: "deleted", notes: { open: 3, unanswered: 3 } }));
+    expect(shown("", "you")).toEqual(["pv_1", "pv_3", "pv_4"]);
+    expect(shown("", "notes")).toEqual(["pv_1", "pv_2"]);
   });
 });

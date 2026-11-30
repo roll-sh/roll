@@ -310,7 +310,7 @@ impl Brancher for FakeData {
         }
         self.delete(parent, snapshot, name).await
     }
-    async fn mask(&self, _parent: &str, branch: &str, _kept: Option<&str>, columns: &std::collections::BTreeMap<String, String>) -> anyhow::Result<()> {
+    async fn mask(&self, _parent: &str, branch: &str, _kept: Option<&str>, columns: &std::collections::BTreeMap<String, String>, _salt: &roll_previews::mask::Salt) -> anyhow::Result<()> {
         if self.fail_masks.load(Ordering::SeqCst) > 0 {
             self.fail_masks.fetch_sub(1, Ordering::SeqCst);
             anyhow::bail!("the compute didn't start");

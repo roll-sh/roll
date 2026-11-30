@@ -273,7 +273,7 @@ impl Secrets {
                 }
             }
             if req.freeze && frozen(c, &env.id, &path)?.is_none() {
-                c.execute("INSERT INTO freezes (env_id, path, why, created_at, created_by) VALUES (?, ?, ?, ?, ?)", params![env.id, path, why, now, by])?;
+                c.execute("INSERT INTO freezes (env_id, path, why, created_at, created_by) VALUES (?, ?, ?, ?, ?)", params![env.id, path, why, now, caller.did()])?;
             }
             let backups = pause_backups && c.execute("UPDATE backup_schedules SET paused_at = ?, paused_why = ? WHERE project_id = ? AND paused_at IS NULL", params![now, why, project])? > 0;
             Ok::<_, Error>((disabled, logins, expired, unshared, paused, ended, backups))

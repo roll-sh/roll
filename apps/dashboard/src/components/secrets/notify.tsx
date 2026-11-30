@@ -1,5 +1,6 @@
 import { Bell, Trash2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useDismiss } from "@/components/ui";
 import { createIntegrationsApi, type ChatInstall } from "@/lib/integrations-api";
 import { call } from "@/lib/roll-api";
 import type { Environment, SecretsApi, SecretsNotification } from "@/lib/secrets-api";
@@ -58,15 +59,9 @@ export function NotifyMenu({ api, envs, families: tabFamilies, environment: tabE
     setFamilies(tabFamilies);
     setEnv(tabEnv ?? ALL);
     void reload();
-    const away = (e: MouseEvent) => root.current && !root.current.contains(e.target as Node) && setOpen(false);
-    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
-    document.addEventListener("mousedown", away);
-    document.addEventListener("keydown", esc);
-    return () => {
-      document.removeEventListener("mousedown", away);
-      document.removeEventListener("keydown", esc);
-    };
   }, [open]);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useDismiss(open, useCallback(() => setOpen(false), []), root, trigger);
 
   const picked = installs.find((i) => i.id === where);
   const target: NotifyTarget = picked ? { kind: picked.platform ?? "slack", install: picked.id, channel } : { kind: "email" };
@@ -91,7 +86,7 @@ export function NotifyMenu({ api, envs, families: tabFamilies, environment: tabE
 
   return (
     <div ref={root} className="relative">
-      <button onClick={() => setOpen((o) => !o)} className={ghost} aria-expanded={open}>
+      <button ref={trigger} onClick={() => setOpen((o) => !o)} className={ghost} aria-expanded={open}>
         <Bell className="size-3.5" strokeWidth={1.5} />
         Notify me
       </button>
