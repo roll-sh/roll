@@ -1087,7 +1087,7 @@ impl Secrets {
             Some(g) => crate::gateways::rule(g),
             None => crate::access::rule(&project, i.environments.clone(), i.paths.clone(), &i.actions),
         };
-        let grant = roll_auth::Grant { id: format!("identity:{id}").into(), name: i.name.as_str().into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(roll_auth::scope::Scope(vec![rule])), user: None, ask_otherwise: false };
+        let grant = roll_auth::Grant { id: format!("identity:{id}").into(), name: i.name.as_str().into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(roll_auth::scope::Scope(vec![rule])), user: None, ask_otherwise: false, consented: false };
         crate::access::Grants::allows(&crate::access::GrantGrants(grant, self.protected()), action, at)
     }
 }

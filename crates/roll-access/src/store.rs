@@ -280,6 +280,11 @@ pub struct Grant {
     /// Narrowed to reading for this request (`scope=read-only`): never asks.
     #[serde(skip)]
     pub read_only: bool,
+    /// Its person signed the client in themselves, on the consent screen or by approving its
+    /// device code ([`roll_auth::Grant::consented`]). Written once, when the grant is made:
+    /// nothing a client sends later (a refresh, a step-up, an assertion) changes it.
+    #[serde(skip)]
+    pub consented: bool,
 }
 
 /// Who an access token is for (`grant_secrets.audience`): `None`, roll's whole API.
@@ -388,11 +393,22 @@ fn check_oauth_grant(new: &NewGrant) -> Result<()> {
     check_rate(new.rate_per_minute)
 }
 
-/// A consented client's grant, inside a write: unusable (no secret) until its code or device
-/// request is exchanged. The client is kept from then on (its signed id stops working after a
-/// day, a kept client doesn't).
-fn insert_oauth_grant(c: &code_sql::Conn<'_>, grant_id: &str, client: &Client, new: &NewGrant, by: Issuer<'_>, now: i64) -> Result<()> {
+/// How an OAuth client's grant came to be ([`Grant::consented`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignedIn {
+    /// Its person allowed it themselves: the consent screen, or a device code they approved.
+    ByPerson,
+    /// Made for automation with a credential of its own (a machine client): nobody signs in.
+    Machine,
+}
+
+/// An OAuth client's grant, inside a write: unusable (no secret) until its code or device
+/// request is exchanged (or, a machine client's, until it asks for a token). The client is kept
+/// from then on (its signed id stops working after a day, a kept client doesn't).
+fn insert_oauth_grant(c: &code_sql::Conn<'_>, grant_id: &str, client: &Client, new: &NewGrant, by: Issuer<'_>, signed_in: SignedIn, now: i64) -> Result<()> {
     let Issuer { created_by, user } = by;
+    // Only a person consents: the operator's own connection (no `user`) has no personal anything.
+    let consented = signed_in == SignedIn::ByPerson && user.is_some();
     // The same room a token takes: everyone's, and its person's.
     let count: i64 = c.query_row("SELECT COUNT(*) FROM grants WHERE revoked_at IS NULL AND kind <> 'workload'", (), |r| r.get(0))?;
     if count as usize >= MAX_GRANTS {
@@ -409,8 +425,8 @@ fn insert_oauth_grant(c: &code_sql::Conn<'_>, grant_id: &str, client: &Client, n
     let rules = serde_json::to_string(&new.rules).unwrap_or_default();
     let ip = serde_json::to_string(&new.ip_allow).unwrap_or_default();
     c.execute(
-        "INSERT INTO grants (id, name, kind, rules, expires_at, not_before, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise, pending) VALUES (?, ?, 'oauth', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        params![grant_id, new.name.trim(), rules, new.expires_at, new.not_before, ip, created_by, now, client.id, new.rate_per_minute.map(i64::from), user, new.ask_otherwise, new.pending],
+        "INSERT INTO grants (id, name, kind, rules, expires_at, not_before, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise, pending, consented) VALUES (?, ?, 'oauth', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![grant_id, new.name.trim(), rules, new.expires_at, new.not_before, ip, created_by, now, client.id, new.rate_per_minute.map(i64::from), user, new.ask_otherwise, new.pending, consented],
     )?;
     name_rules(c, grant_id)?;
     Ok(())
@@ -735,9 +751,9 @@ fn write_audit(db: &Db, events: &[AuditEvent]) {
 /// The longest an old secret keeps working after a rotation (Stripe's limit too).
 pub const MAX_KEEP_OLD_MS: i64 = 7 * 86_400_000;
 
-/// A grant's columns, as `grant_row` reads them (28 of them: a query may add its own after).
+/// A grant's columns, as `grant_row` reads them (29 of them: a query may add its own after).
 const GRANT_COLUMNS: &str = "g.id, g.name, g.kind, g.rules, g.expires_at, g.ip_allow, g.created_by, g.created_at, g.last_used_at, g.last_used_ip, g.revoked_at, \
-     c.id, c.name, c.uri, c.redirect_uris, c.created_at, c.last_used_at, g.rate_per_minute, g.user_id, g.revoked_why, g.temp_rules, g.ask_otherwise, g.not_before, g.pending, g.approved_at, g.decided_by, g.hint, g.decoy";
+     c.id, c.name, c.uri, c.redirect_uris, c.created_at, c.last_used_at, g.rate_per_minute, g.user_id, g.revoked_why, g.temp_rules, g.ask_otherwise, g.not_before, g.pending, g.approved_at, g.decided_by, g.hint, g.decoy, g.consented";
 const GRANT_FROM: &str = "grants g LEFT JOIN oauth_clients c ON c.id = g.client_id";
 
 /// A secret as a list may show it: its prefix and its last four characters (`rlt_…a1b2`). The last
@@ -800,6 +816,7 @@ fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
         temporary: r.get::<_, Option<String>>(20)?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
         ask_otherwise: r.get::<_, Option<bool>>(21)?.unwrap_or(false),
         mcp_only: false,
+        consented: r.get::<_, Option<bool>>(28)?.unwrap_or(false),
     })
 }
 
@@ -1085,13 +1102,37 @@ impl Store {
             db.add_column("grants", "chain", "TEXT")?;
         }
         db.ensure_schema("CREATE INDEX IF NOT EXISTS grants_chain ON grants (chain) WHERE chain IS NOT NULL;")?;
+        // Whether its person signed the client in themselves ([`Grant::consented`]). No default:
+        // an OAuth grant without an answer is one [`Store::backfill_consented`] hasn't seen.
+        if !db.has_column("grants", "consented")? {
+            db.add_column("grants", "consented", "INTEGER")?;
+        }
         let (audit_tx, rx) = std::sync::mpsc::sync_channel(AUDIT_QUEUE);
         let (writer, audit_pending) = (db.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         let pending = audit_pending.clone();
         std::thread::Builder::new().name("roll-access-audit".into()).spawn(move || audit_writer(writer, rx, pending)).map_err(|e| Error::Internal(e.to_string()))?;
         let store = Store { db, touched: Default::default(), audit_tx, audit_pending };
         store.backfill_names()?;
+        store.backfill_consented()?;
         Ok(store)
+    }
+
+    /// OAuth grants with no answer yet for `consented` (made before the column, or by a node
+    /// that didn't write it during an upgrade) get theirs from how each was made: a person's, by
+    /// the consent screen or a device code, which is every OAuth grant that isn't an enterprise
+    /// app's sign-in (`created_by` `enterprise:<issuer>`) or a machine client's own (`mcl_…`, the
+    /// confidential client its row names). Every start checks, so one that stopped halfway is
+    /// finished; a grant that has its answer is never touched again.
+    fn backfill_consented(&self) -> Result<()> {
+        self.db.write(|c| {
+            c.execute(
+                "UPDATE grants SET consented = CASE WHEN user_id IS NOT NULL AND created_by NOT LIKE 'enterprise:%' AND COALESCE(substr(client_id, 1, 4), '') <> 'mcl_' \
+                 AND id NOT IN (SELECT grant_id FROM oauth_clients WHERE confidential = 1 AND grant_id IS NOT NULL) THEN 1 ELSE 0 END \
+                 WHERE kind = 'oauth' AND consented IS NULL",
+                (),
+            )?;
+            Ok::<_, Error>(())
+        })
     }
 
     /// Tokens whose `grant_names` don't match their rules (made before the table, or written by a
@@ -1191,6 +1232,8 @@ impl Store {
     }
 
     /// A new grant; `user`: whose own token it is (it acts as them), `None` for the operator's.
+    /// Never a consented one ([`Grant::consented`]): a person's own sign-in goes through
+    /// [`Store::issue_code`] or [`Store::approve_device`].
     pub fn create(&self, new: &NewGrant, kind: GrantKind, created_by: &str, client_id: Option<&str>, user: Option<&str>) -> Result<(Grant, String)> {
         check_name(&new.name)?;
         check_rules(&new.rules)?;
@@ -1231,7 +1274,7 @@ impl Store {
             }
             let shown = (kind == GrantKind::Token).then(|| hint(&token));
             c.execute(
-                "INSERT INTO grants (id, name, kind, rules, expires_at, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise, not_before, pending, hint, decoy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO grants (id, name, kind, rules, expires_at, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise, not_before, pending, hint, decoy, consented) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
                 params![id, new.name.trim(), kind_s, rules, new.expires_at, ip, created_by, now, client_id, new.rate_per_minute.map(i64::from), user, new.ask_otherwise, new.not_before, new.pending, shown, new.decoy],
             )?;
             name_rules(c, &id)?;
@@ -2396,7 +2439,7 @@ impl Store {
         let now = code_sql::now_ms();
         check_oauth_grant(new)?;
         self.db.write(|c| {
-            insert_oauth_grant(c, &grant_id, client, new, by, now)?;
+            insert_oauth_grant(c, &grant_id, client, new, by, SignedIn::ByPerson, now)?;
             c.execute(
                 "INSERT INTO oauth_codes (hash, client_id, grant_id, redirect_uri, challenge, resource, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 params![hash(&code), client.id, grant_id, redirect_uri, challenge, resource, now + CODE_TTL_MS],

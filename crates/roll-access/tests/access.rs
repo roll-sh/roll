@@ -1723,7 +1723,10 @@ async fn a_persons_token_past_the_policy_waits_for_an_admin() {
     let consent = json!({ "client_id": client["client_id"], "redirect_uri": "http://127.0.0.1:43112/cb", "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "rules": [{ "product": "workspace", "resources": "*", "actions": { "reveal": "allow" } }] });
     assert_eq!(d.as_user("usr_alice", Method::POST, "/v1/access/oauth/authorize", Some(consent)).await.0, StatusCode::OK);
     let (_, hers) = d.as_user("usr_alice", Method::GET, "/v1/access/tokens", None).await;
-    assert!(hers.as_array().unwrap().iter().any(|g| g["kind"] == "oauth" && g["pending"] == true), "{hers}");
+    let connection = hers.as_array().unwrap().iter().find(|g| g["kind"] == "oauth" && g["pending"] == true).unwrap_or_else(|| panic!("{hers}"));
+    // She allowed it herself, on the consent screen; a token she made is hers, but nobody's sign-in.
+    let consented = |id: &Value| d.access.store.get(id.as_str().unwrap()).unwrap().consented;
+    assert_eq!((consented(&connection["id"]), consented(&early["grant"]["id"])), (true, false));
     let read = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }]);
     let reveal = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow", "reveal": "allow" } }]);
     // She's told first what waits (the builder and consent screen say so before she makes one).
@@ -2822,6 +2825,32 @@ async fn a_product_lists_the_tokens_that_reach_its_resource() {
     }
 }
 
+/// Only a connection its person signed in themselves is consented (`roll_auth::Grant::consented`:
+/// roll secrets' personal values follow it), and connections made before roll kept that get the
+/// same answer on the next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_from_before_consent_was_kept_get_theirs_on_start() {
+    use roll_access::store::{ClientKey, Issuer, NewGrant, Store};
+    let dir = tempfile::tempdir().unwrap();
+    let db = test_db(dir.path().join("consented.db"), "consented");
+    let store = Store::new(db.clone()).unwrap();
+    let new = |name: &str| NewGrant { name: name.into(), rules: serde_json::from_value(json!([{ "product": "secrets", "resources": "*", "actions": { "read": "allow" } }])).unwrap(), ..Default::default() };
+    let client = store.register_client("roll CLI", None, &["http://127.0.0.1:43113/cb".to_string()]).unwrap();
+    let code_flow = |name: &str, by: Issuer<'_>| store.issue_code(&client, &new(name), by, "http://127.0.0.1:43113/cb", "challenge", None).unwrap().1;
+    let hers = code_flow("her CLI", Issuer { created_by: "usr_alice", user: Some("usr_alice") });
+    let operators = code_flow("the operator's", Issuer { created_by: "operator", user: None });
+    let machine = store.create_machine_client(&new("her CI"), ClientKey::Secret, Issuer { created_by: "usr_alice", user: Some("usr_alice") }).unwrap().1.id;
+    let enterprise = store.create(&new("Claude (via Okta)"), roll_auth::GrantKind::Oauth, "enterprise:https://acme.okta.example", Some("ent_claude"), Some("usr_alice")).unwrap().0.id;
+    let token = store.create(&new("her token"), roll_auth::GrantKind::Token, "usr_alice", None, Some("usr_alice")).unwrap().0.id;
+    let consented = |store: &Store| [&hers, &operators, &machine, &enterprise, &token].map(|id| store.get(id).unwrap().consented);
+    let want = [true, false, false, false, false];
+    assert_eq!(consented(&store), want, "as each is made");
+    db.write(|c| c.execute("UPDATE grants SET consented = NULL", ())).unwrap();
+    assert_eq!(consented(&store), [false; 5], "no answer is no consent");
+    drop(store);
+    assert_eq!(consented(&Store::new(db).unwrap()), want, "from before the column: by how each was made");
+}
+
 /// Workloads' tokens: a workload that proved who it is gets one for minutes; a machine's secret
 /// zero (store/bootstrap.rs) is exchanged once, and a spent one presented again ends its whole
 /// chain; and a fleet's machines leave the workload token caps to CI logins.
@@ -2987,6 +3016,9 @@ async fn an_enterprise_idp_signs_a_person_in_to_an_app() {
     let token = got["access_token"].as_str().unwrap().to_string();
     let (_, me) = d.call(&token, Method::GET, "/v1/access", None).await;
     assert_eq!((me["grant"]["user"].as_str(), me["grant"]["created_by"].as_str()), (Some("usr_alice"), Some(format!("enterprise:{okta}").as_str())), "it acts as alice: {me}");
+    // Her company signed it in, not she: a product is told so (roll secrets' personal values).
+    let asked = roll_auth::Grants::grant(&*d.access, me["grant"]["id"].as_str().unwrap()).map(|g| g.consented);
+    assert_eq!(asked, Some(false), "nobody was asked");
     assert_eq!(d.call(&token, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "from-claude" }))).await.0, StatusCode::CREATED);
     // A policy that requires an end and names no length doesn't stop sign-ins: the connection is
     // made again, ending in a day.
@@ -3108,12 +3140,22 @@ async fn an_enterprise_idp_signs_a_person_in_to_an_app() {
     let (_, again) = d.call(OPERATOR, Method::POST, &format!("/v1/access/enterprise/apps/{client_id}/rotate"), Some(json!({ "keep_old_for_s": 3600 }))).await;
     assert!(again["old_until"].is_null() && again["leaked"].is_null(), "a leaked secret is never kept: {again}");
     let secret3 = again["client_secret"].as_str().unwrap().to_string();
+    // The same client as alice signed it in herself (an app named by its documents has the id her
+    // own sign-in used), and newer: that connection stays hers. The provider's sign-in never lands
+    // on it.
+    {
+        use roll_access::store::{Client, Issuer, NewGrant};
+        let client = Client { id: client_id.clone(), name: "Claude".into(), uri: None, redirect_uris: vec![], created_at: 0, last_used_at: None };
+        let new = NewGrant { name: "Claude".into(), rules: serde_json::from_value(json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }])).unwrap(), ..Default::default() };
+        d.access.store.issue_code(&client, &new, Issuer { created_by: "usr_alice", user: Some("usr_alice") }, "http://127.0.0.1:43114/cb", "challenge", None).unwrap();
+    }
     let (_, back) = sign_in(idjag(claims("j24", "alice@acme.test", &api, &client_id)), secret3).await;
     let token4 = back["access_token"].as_str().unwrap_or_else(|| panic!("{back}")).to_string();
     assert_eq!(d.call(&token4, Method::GET, "/v1/access", None).await.1["grant"]["id"], me["grant"]["id"], "the same connection");
     let token2 = token4;
-    // Removing the app ends its people's tokens (alice's and root's; bob's was revoked already).
-    assert_eq!(d.call(OPERATOR, Method::DELETE, &format!("/v1/access/enterprise/apps/{client_id}"), None).await.1["revoked"], 2);
+    // Removing the app ends its people's tokens (alice's, her own sign-in of the client and
+    // root's; bob's was revoked already).
+    assert_eq!(d.call(OPERATOR, Method::DELETE, &format!("/v1/access/enterprise/apps/{client_id}"), None).await.1["revoked"], 3);
     assert_eq!(d.call(&token2, Method::GET, "/v1/access", None).await.0, StatusCode::UNAUTHORIZED);
 }
 
