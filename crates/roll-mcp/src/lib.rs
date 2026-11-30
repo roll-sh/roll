@@ -1680,6 +1680,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
             ip: ctx.ip.map(|i| i.to_string()),
             duration_ms: started.elapsed().as_millis() as i64,
             client: ctx.client.as_deref().map(str::to_string),
+            user: None,
         };
         let access = access.clone();
         if let Some(e) = access.store.queue_audit(e) {
@@ -1820,6 +1821,7 @@ async fn refused_audit(ctx: &Arc<Ctx>, name: &str, found: &guard::Found, started
         ip: ctx.ip.map(|i| i.to_string()),
         duration_ms: started.elapsed().as_millis() as i64,
         client: ctx.client.as_deref().map(str::to_string),
+        user: None,
     };
     if let Some(e) = access.store.queue_audit(e) {
         let _ = tokio::task::spawn_blocking(move || access.store.audit(&e)).await;
