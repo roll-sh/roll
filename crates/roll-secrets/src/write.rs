@@ -236,9 +236,8 @@ pub(crate) fn items(path: &str, ops: &[Op], caller: &Caller) -> Result<Vec<Item>
     let owner = |t: &Option<SecretType>, delete: bool| -> Result<String> {
         match (t.unwrap_or_default(), caller.owner()) {
             (SecretType::Shared, _) => Ok(String::new()),
-            (SecretType::Personal, Some(person)) => Ok(person.to_string()),
             (SecretType::Personal, None) if delete && caller.did() == crate::access::UNOWNED => Ok(crate::access::UNOWNED.to_string()),
-            (SecretType::Personal, None) => Err(Error::BadRequest(format!("{} can't own personal values: a personal value belongs to a signed-in person", caller.did()))),
+            (SecretType::Personal, _) => caller.need_owner().map(str::to_string),
         }
     };
     let mut seen = BTreeSet::new();
@@ -555,8 +554,10 @@ impl Via {
 /// deleted keys. None when it only edited comments, tags or expiry. Names and versions only.
 /// A change across folders is recorded at `/`: its event names its keys by folder (`folders`,
 /// names only), so a reader of one folder sees it with that folder's keys (events.rs, `readable`).
+/// A personal value's write is no event: the feed, a webhook and a channel are everyone's, and
+/// nothing anyone else reads moved (its owner has the change itself).
 fn change_event(writes: &[Write<'_>], via: Via, seq: i64, row_keys: &[String], across: bool) -> Option<Event> {
-    let moved = |w: &&Write<'_>| !w.set || w.what.split(',').any(|x| matches!(x, "added" | "changed" | "link" | "rotated"));
+    let moved = |w: &&Write<'_>| w.item.owner.is_empty() && (!w.set || w.what.split(',').any(|x| matches!(x, "added" | "changed" | "link" | "rotated")));
     let (set, deleted): (Vec<&Write<'_>>, Vec<&Write<'_>>) = writes.iter().filter(moved).partition(|w| w.set);
     let (kind, named) = match (set.is_empty(), deleted.is_empty()) {
         (true, true) => return None,
@@ -1521,13 +1522,17 @@ impl Secrets {
         let limit = limit.unwrap_or(50).clamp(1, 500);
         self.db.read(|c| {
             let env = envs::by_slug(c, project, slug)?;
+            // With each change, how many of its keys are someone else's personal values.
             let rows = c.query(
-                &format!("SELECT {CHANGE_COLUMNS} FROM changes c JOIN environments e ON e.id = c.env_id WHERE c.env_id = ? AND c.seq < ? ORDER BY c.seq DESC LIMIT ?"),
-                params![env.id, before.unwrap_or(i64::MAX), limit],
-                change_row,
+                &format!(
+                    "SELECT {CHANGE_COLUMNS}, (SELECT COUNT(*) FROM versions v WHERE v.env_id = c.env_id AND v.seq = c.seq AND v.owner <> '' AND v.owner <> ?)
+                     FROM changes c JOIN environments e ON e.id = c.env_id WHERE c.env_id = ? AND c.seq < ? ORDER BY c.seq DESC LIMIT ?"
+                ),
+                params![caller.owner().unwrap_or_default(), env.id, before.unwrap_or(i64::MAX), limit],
+                |r| Ok((change_row(r)?, r.get::<_, i64>(8)?)),
             )?;
             // A caller limited to some folders sees only the changes in them.
-            Ok(rows.into_iter().filter(|ch| caller.allows(Action::Read, &Scope::at(project, slug, &ch.path))).collect())
+            Ok(rows.into_iter().filter_map(|(ch, theirs)| without_theirs(ch, theirs)).filter(|ch| caller.allows(Action::Read, &Scope::at(project, slug, &ch.path))).collect())
         })
     }
 
@@ -1541,23 +1546,29 @@ impl Secrets {
                 .query_row(&format!("SELECT {CHANGE_COLUMNS} FROM changes c JOIN environments e ON e.id = c.env_id WHERE c.env_id = ? AND c.seq = ?"), params![env.id, seq], change_row)
                 .optional()?
                 .ok_or_else(|| Error::NotFound(format!("no change #{seq} in {slug}")))?;
-            let items = c.query(
+            let rows = c.query(
                 "SELECT v.key, v.path, v.owner, v.what, v.fp, (SELECT p.fp FROM versions p WHERE p.secret_id = v.secret_id AND p.version = v.version - 1)
                  FROM versions v WHERE v.env_id = ? AND v.seq = ? ORDER BY v.path, v.key",
                 params![env.id, seq],
                 |r| {
                     let owner: String = r.get(2)?;
                     let what: String = r.get(3)?;
-                    Ok(ItemDiff {
+                    let item = ItemDiff {
                         key: r.get(0)?,
                         path: r.get(1)?,
                         kind: if owner.is_empty() { SecretType::Shared } else { SecretType::Personal },
                         what: what.split(',').map(Into::into).collect(),
                         to_fp: r.get(4)?,
                         from_fp: r.get(5)?,
-                    })
+                    };
+                    Ok((owner, item))
                 },
             )?;
+            // A personal value's change is its owner's alone, as the value is: nobody else learns
+            // its key or its fingerprints, and a change that was only that isn't there for them.
+            let all = rows.len() as i64;
+            let items: Vec<ItemDiff> = rows.into_iter().filter(|(owner, _)| owner.is_empty() || Some(owner.as_str()) == caller.owner()).map(|(_, i)| i).collect();
+            let change = without_theirs(change, all - items.len() as i64).ok_or_else(|| Error::NotFound(format!("no change #{seq} in {slug}")))?;
             let mut out = serde_json::to_value(&change).expect("JSON");
             let items: Vec<ItemDiff> = items.into_iter().filter(|i| caller.allows(Action::Read, &Scope::at(project, slug, &i.path))).collect();
             out["items"] = serde_json::to_value(&items).expect("JSON");
@@ -1572,6 +1583,13 @@ impl Secrets {
             Ok(out)
         })
     }
+}
+
+/// `change` as someone sees it who isn't the owner of `theirs` of its keys (other people's
+/// personal values): without them in its count, and not at all when it changed nothing else.
+fn without_theirs(mut change: Change, theirs: i64) -> Option<Change> {
+    change.keys -= theirs;
+    (theirs == 0 || change.keys > 0).then_some(change)
 }
 
 pub(crate) struct StateRow {

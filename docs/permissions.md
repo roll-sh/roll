@@ -415,7 +415,31 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   `capable(Admin)`), runs as the superuser. On a read replica, write SQL from such a grant is
   refused: send it `read_only`. Dropping objects (tables, indexes, columns, schemas, functions)
   needs `delete` on the endpoint: without it the writer is a member of `roll_no_drop`, and an event
-  trigger the superuser owns refuses its drops. Deleting rows is a write.
+  trigger the superuser owns refuses its drops. Deleting rows is a write. The trigger asks who the
+  session's role is, so the superuser itself always drops (`pg_has_role` alone says a superuser
+  is a member of every role); a database that holds the trigger's older function gets today's with
+  the next write-only query.
+
+  **SQL as the superuser runs in a database it doesn't own.** The database's owner is a role
+  handed to code: a branch's app role, or `roll_owner`, which every write-only grant's SQL is a
+  member of. An owner can set the database's `search_path` (`ALTER DATABASE main SET search_path
+  = …`) to a schema of its own and put a function, operator or view there named as one the
+  superuser's SQL uses, and an unqualified name then runs the owner's code with the superuser's
+  rights. So:
+  - Everything roll itself runs as the superuser resolves only the catalog's names
+    (`search_path = pg_catalog, pg_temp`, sent at connect, which outranks the database's and the
+    role's settings): the admin side of read-only and write-only queries, app roles, decoy roles,
+    the settings reset after a restore, and the throwaway server that empties a structure-only
+    branch. That server also turns the owner's triggers off while it truncates (and gives each
+    its setting back in the same transaction), so none keeps a row or runs as the superuser.
+    `crates/pg-control/tests/e2e.rs` (`rolls_own_superuser_sql_runs_nothing_of_the_owners`)
+    plants both and checks nothing ran.
+  - The operator's own SQL and an `admin` grant's is theirs, so it keeps the database's
+    `search_path` (`SELECT * FROM users` has to work). Where the app's role or a write-only grant
+    could have planted something, qualify what you call (`pg_catalog.format(…)`, `public.users`)
+    or start with `SET search_path = pg_catalog, pg_temp`, or send the SQL with a grant that may
+    only write: its role isn't worth taking over. A trigger or a view's function on a table the
+    superuser's SQL touches runs as the superuser too, whatever the path.
 - Redis commands: commands that only read are `read`; `FLUSHDB`, `FLUSHALL`, `SWAPDB` and scripts
   (`EVAL`, `FCALL`, `FUNCTION`, `SCRIPT`) are `delete`; the server's own, Redis's `@dangerous`
   category (`ACL`, `CONFIG`, `MONITOR` and `SYNC`, which stream everyone's commands and data,

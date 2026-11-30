@@ -2189,6 +2189,47 @@ async fn references_imports_and_personal_values_resolve_and_cycles_are_reported(
     assert_eq!(unowned().await, 1);
     api.ok(Method::DELETE, "/environments/staging/secrets/SHARED?type=personal", None).await;
     assert_eq!((unowned().await, shared_for("root").await), (0, json!("mine")), "root's own stays");
+
+    // A client its person signed in as themselves (`rlo_…`: the CLI after `roll login`) is them: it
+    // reads their overrides and sets them. A token they made (`rlt_…`: CI's, a service's) never is.
+    let everything = || roll_secrets::access::rule(&api.project, None, None, &[roll_secrets::Action::Read, roll_secrets::Action::Reveal, roll_secrets::Action::Write]);
+    let made = api.gate.issue("ci", everything(), Some("usr_root"));
+    let (cli, cli_id) = api.gate.grant("cli", everything(), Some("usr_root"));
+    api.gate.tokens.lock().unwrap().get_mut(&cli).expect("just made").kind = roll_auth::GrantKind::Oauth;
+    let shared_as = async |t: &str| api.req(Method::GET, "/environments/staging/values", None, Some(t)).await.1["values"]["SHARED"].clone();
+    assert_eq!((shared_as(&cli).await, shared_as(&made).await), (json!("mine"), json!("from-staging")));
+    let personal = async |t: Option<&str>| api.req(Method::GET, "/v1/secrets/whoami", None, t).await.1["personal"].clone();
+    assert_eq!((personal(Some(&cli)).await, personal(Some(&made)).await, personal(None).await), (json!(true), json!(false), json!(false)), "what the dashboard offers its toggle by");
+    let from_cli = Some(json!({ "value": "from-the-cli", "type": "personal" }));
+    let (s, e) = api.req(Method::PUT, "/environments/staging/secrets/SHARED", from_cli.clone(), Some(&made)).await;
+    assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("roll login"), "the refusal says what to do: {s} {e}");
+    let (s, set) = api.req(Method::PUT, "/environments/staging/secrets/SHARED", from_cli, Some(&cli)).await;
+    assert_eq!((s, shared_for("root").await, shared_for("eve").await), (StatusCode::OK, json!("from-the-cli"), json!("from-staging")), "their session reads what their CLI set: {set}");
+
+    // Its change is theirs alone: nobody else's change view, list or events feed has it.
+    let seq = set["change"]["seq"].as_i64().unwrap();
+    let change = async |who: &str, seq: i64| admin(who, Method::GET, &format!("/environments/staging/changes/{seq}"), None).await;
+    let listed = async |who: &str, seq: i64| admin(who, Method::GET, "/environments/staging/changes", None).await.1.as_array().unwrap().iter().find(|c| c["seq"] == seq).cloned();
+    let events = async |seq: i64| admin("eve", Method::GET, "/events?environment=staging", None).await.1["events"].as_array().unwrap().iter().filter(|e| e["data"]["change"] == seq).cloned().collect::<Vec<_>>();
+    let (s, own) = change("root", seq).await;
+    assert_eq!((s, &own["items"][0]["key"], &own["items"][0]["type"]), (StatusCode::OK, &json!("SHARED"), &json!("personal")));
+    assert!(listed("root", seq).await.is_some());
+    assert_eq!((change("eve", seq).await.0, listed("eve", seq).await, events(seq).await.len()), (StatusCode::NOT_FOUND, None, 0), "another person");
+    assert_eq!(api.call(Method::GET, &format!("/environments/staging/changes/{seq}"), None).await.0, StatusCode::NOT_FOUND, "nor the operator's token");
+    // A change that also wrote a shared key shows that key alone.
+    let both = json!({ "ops": [{ "op": "set", "key": "OTHER", "value": "o" }, { "op": "set", "key": "SHARED", "value": "again", "type": "personal" }] });
+    let (s, mixed) = api.req(Method::POST, "/environments/staging/changes", Some(both), Some(&cli)).await;
+    let seq = mixed["change"]["seq"].as_i64().unwrap_or_else(|| panic!("{s} {mixed}"));
+    let (_, seen) = change("eve", seq).await;
+    assert_eq!((seen["keys"].clone(), seen["items"].as_array().unwrap().iter().map(|i| i["key"].as_str().unwrap()).collect::<Vec<_>>()), (json!(1), vec!["OTHER"]));
+    assert_eq!((listed("eve", seq).await.unwrap()["keys"].clone(), change("root", seq).await.1["keys"].clone()), (json!(1), json!(2)));
+    let heard = events(seq).await;
+    assert!(heard.len() == 1 && heard[0]["data"]["keys"] == json!(["OTHER"]) && !heard[0].to_string().contains("SHARED"), "{heard:?}");
+
+    // A revoked connection does nothing; what it set stays its person's.
+    roll_secrets::Workloads::revoke(&*api.gate, &cli_id).unwrap();
+    assert_eq!(api.req(Method::GET, "/environments/staging/values", None, Some(&cli)).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(shared_for("root").await, "again");
 }
 
 #[tokio::test]
@@ -7174,6 +7215,23 @@ async fn reach_names_who_and_what_can_read_a_folder() {
     let services: Vec<(&str, &str)> = r["services"].as_array().unwrap().iter().map(|s| (s["name"].as_str().unwrap(), s["through"].as_str().unwrap())).collect();
     assert_eq!((services, r["sandboxes"][0]["keys"].clone()), (vec![("web", "staging:/")], json!(["KEY"])), "{r}");
     assert!(!r.to_string().contains("fake-dev"), "names, never a value");
+
+    // An admin account backs the project up from their session, a member of nothing here. The
+    // audit log's actor is `operator`, as every admin's is, but the backup is theirs: once
+    // they're no admin it's said as anyone's, in health, in reach and in the log.
+    let (s, b) = api.signed_in("root", true, Method::POST, &at("/backup"), Some(json!({ "recipient": roll_secrets::crypto::public_key(&[5u8; 32]) }))).await;
+    assert!(s == StatusCode::OK && b["warnings"] == json!([]), "{b}");
+    let (_, health) = api.as_ada(Method::GET, &at("/health"), None).await;
+    assert!(!health.as_array().unwrap().iter().any(|f| f["key"] == "usr_root"), "still an admin: {health}");
+    *api.people.root_demoted.lock().unwrap() = true;
+    api.secrets.person_offboarded("usr_root").unwrap();
+    let (_, health) = api.as_ada(Method::GET, &at("/health"), None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "backup_left" && f["key"] == "usr_root"), "{health}");
+    let (_, r) = api.as_ada(Method::GET, &at("/environments/development/reach?path=/"), None).await;
+    assert!(r["knew"].as_array().unwrap().iter().any(|k| k["user"] == "usr_root" && k["why"] == "left" && k["via"] == "backup"), "{r}");
+    let (_, log) = api.as_ada(Method::GET, &at("/audit?action=backup.left"), None).await;
+    let told: Vec<&Value> = log.as_array().unwrap().iter().filter(|e| e["keys"] == json!(["usr_root"])).collect();
+    assert!(told.len() == 1 && told[0]["summary"].as_str().unwrap().contains("CA internal: re-issue"), "{log}");
 }
 
 #[tokio::test]
@@ -10286,6 +10344,16 @@ async fn a_subscriber_is_told_of_production_changes_once_and_never_a_value() {
     assert_eq!(api.call(Method::POST, &at("/notifications"), Some(json!({ "channel": { "email": "own" } }))).await.0, StatusCode::BAD_REQUEST);
     let (s, m) = api.as_ada(Method::POST, &at("/notifications"), Some(json!({ "kinds": ["secret.*"], "channel": { "email": "own" } }))).await;
     assert_eq!(s, StatusCode::CREATED, "{m}");
+    // A token of hers limited to development subscribes her to development, never to the whole
+    // project or production: she'd be told as herself, of what the token can't read.
+    let narrow = api.gate.issue("ada's dev", roll_secrets::access::rule(&team, Some(vec!["development".into()]), None, &[roll_secrets::Action::Read]), Some("usr_ada"));
+    for (environment, status) in [(json!(null), StatusCode::FORBIDDEN), (json!("production"), StatusCode::FORBIDDEN), (json!("development"), StatusCode::CREATED)] {
+        let (s, e) = api.req(Method::POST, &at("/notifications"), Some(json!({ "environment": environment, "channel": { "email": "own" } })), Some(&narrow)).await;
+        assert_eq!(s, status, "{environment}: {e}");
+        if s == StatusCode::CREATED {
+            assert_eq!(api.req(Method::DELETE, &at(&format!("/notifications/{}", e["id"].as_str().unwrap())), None, Some(&narrow)).await.0, StatusCode::NO_CONTENT);
+        }
+    }
 
     let values = ["fake-prod-value-7Q2", "fake-dev-value-3K9", "fake-prod-value-8R3"];
     for (env, value) in [("production", values[0]), ("development", values[1])] {

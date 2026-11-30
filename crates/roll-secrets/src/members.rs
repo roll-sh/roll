@@ -20,9 +20,11 @@ use code_sql::{OptionalExtension, params};
 impl Secrets {
     /// `user` lost rights in roll (docs/accounts.md, "Offboarding"): disabled, no longer an admin,
     /// or deleted. [`Secrets::member_changed`] for every project holding something they made that
-    /// nothing checks again (an open share, a live lease, a shared folder, a key bound to hosts),
+    /// nothing checks again (an open share, a live lease, a shared folder, a key bound to hosts)
+    /// or that can't be called back (a backup they took, a backup schedule they set up),
     /// themselves or through a token or identity of theirs, and for their memberships' projects:
-    /// never a project only others made things in. Their sessions' grant sees nothing once they're
+    /// never a project only others made things in. An admin needs no membership to back a project
+    /// up, so the backups are what names it. Their sessions' grant sees nothing once they're
     /// disabled, so those end. Safe to run twice; nothing comes back when they're enabled again.
     pub fn person_offboarded(&self, user: &str) -> Result<()> {
         if !is_person(user) {
@@ -37,7 +39,9 @@ impl Secrets {
                  UNION SELECT project_id, issued_by FROM leases WHERE revoked_at IS NULL AND (issued_by = ?1 OR issued_by LIKE 'token:%' OR issued_by LIKE 'identity:%')
                  UNION SELECT project_id, consumer FROM leases WHERE revoked_at IS NULL AND (consumer = ?1 OR consumer LIKE 'token:%' OR consumer LIKE 'identity:%')
                  UNION SELECT e.project_id, x.created_by FROM exports x JOIN environments e ON e.id = x.env_id WHERE x.created_by = ?1 OR x.created_by LIKE 'token:%' OR x.created_by LIKE 'identity:%'
-                 UNION SELECT project_id, set_by FROM key_hosts WHERE set_by = ?1 OR set_by LIKE 'token:%' OR set_by LIKE 'identity:%'",
+                 UNION SELECT project_id, set_by FROM key_hosts WHERE set_by = ?1 OR set_by LIKE 'token:%' OR set_by LIKE 'identity:%'
+                 UNION SELECT project_id, COALESCE(taken_by, actor) FROM audit WHERE action = 'project.backup' AND (taken_by = ?1 OR actor = ?1 OR actor LIKE 'token:%' OR actor LIKE 'identity:%')
+                 UNION SELECT project_id, created_by FROM backup_schedules WHERE created_by = ?1 OR created_by LIKE 'token:%' OR created_by LIKE 'identity:%'",
                 [user],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
