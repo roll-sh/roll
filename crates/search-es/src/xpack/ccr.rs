@@ -281,6 +281,10 @@ pub trait FollowStorage: Send + Sync {
     /// it), asked of the storage now, not of what this node remembers.
     async fn still_owner(&self, cluster: &Cluster) -> EsResult<()>;
 
+    /// What holds follower index `index_uuid`, if anything: an operation of its leader's it read
+    /// and can't apply ([`follow_info`] shows the follower paused, with the reason).
+    fn stuck(&self, index_uuid: &str) -> Option<String>;
+
     /// The most follower indices the cluster may have (each one costs object-store requests
     /// for as long as it follows).
     fn max_followers(&self) -> usize;
@@ -896,9 +900,15 @@ pub fn follow_info(ctx: &Ctx) -> EsResult<Reply> {
         e.insert("remote_cluster".into(), rec.remote_cluster.clone().into());
         e.insert("leader_index".into(), rec.leader_index.clone().into());
         // A follower whose leader is gone stays `active`, as Elasticsearch's does (its stats
-        // say why it reads nothing).
-        let paused = rec.status == FollowStatus::Paused;
+        // say why it reads nothing). One held by an operation it can't apply is `paused`, with
+        // the reason as `fatal_exception` (Elasticsearch's field of `_ccr/stats`, which slice
+        // 1b brings).
+        let stuck = ctx.cluster.engine.follow_storage().and_then(|s| s.stuck(&idx.uuid));
+        let paused = rec.status == FollowStatus::Paused || stuck.is_some();
         e.insert("status".into(), if paused { "paused" } else { "active" }.into());
+        if let Some(why) = stuck {
+            e.insert("fatal_exception".into(), obj! { "type" => "illegal_state_exception", "reason" => why });
+        }
         if !paused {
             let mut p = Map::new();
             for (name, kind, default) in PARAMETERS {

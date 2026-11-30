@@ -151,6 +151,24 @@ pub(super) struct StopReplay {
     at: TailProgress,
 }
 
+/// An operation of the leader's WAL the follower can't apply: it holds its file and everything
+/// after it, and is never dropped. The error of a pass that met one.
+#[derive(Debug)]
+pub(super) struct Stuck(pub String);
+
+impl std::fmt::Display for Stuck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Stuck {}
+
+/// What holds the follower, when `e` is (or wraps) a [`Stuck`].
+fn stuck_of(e: &anyhow::Error) -> Option<String> {
+    e.downcast_ref::<Stuck>().map(|s| s.0.clone())
+}
+
 /// What the follow task remembers of one follower index between looks.
 #[derive(Default)]
 pub(super) struct FollowIndex {
@@ -160,8 +178,10 @@ pub(super) struct FollowIndex {
     /// The leader's state last read.
     leader: Mutex<Option<LeaderSeen>>,
     checkpointed: Mutex<Option<Instant>>,
-    /// Why the last pass read nothing, if it failed, or what it holds.
-    pub(super) last_error: Mutex<Option<String>>,
+    /// What holds the follower index: an operation it read and can't apply (while it follows,
+    /// at a catch-up, or on the way to a stop point). `_ccr/info` shows it
+    /// ([`FollowStorage::stuck`]); a read that fails and is tried again isn't it.
+    pub(super) stuck: Mutex<Option<String>>,
     /// Commit points a rebase wrote and then couldn't open, by shard: the next try opens them
     /// again instead of writing them again.
     rebased: Mutex<HashMap<u32, ShardManifest>>,
@@ -379,32 +399,41 @@ impl ClusterData {
             let Some(idx) = st.metadata.indices.values().find(|i| i.uuid == uuid).cloned() else { return Ok(moved) };
             let Some(rec) = ccr::record(&st, uuid) else { return Ok(moved) };
             if rec.status != FollowStatus::Following || idx.is_closed() {
-                let r = self.stop_follower(cluster, &fi, &idx, &rec).await.map_err(|e| self.classify(e).to_es(&self.cluster));
-                *fi.last_error.lock() = r.as_ref().err().map(|e| e.reason().to_string());
-                return r.map(|worked| moved || worked);
+                return match self.stop_follower(cluster, &fi, &idx, &rec).await {
+                    Ok(worked) => {
+                        *fi.stuck.lock() = None;
+                        Ok(moved || worked)
+                    }
+                    Err(e) => {
+                        if let Some(why) = stuck_of(&e) {
+                            *fi.stuck.lock() = Some(why);
+                        }
+                        Err(self.classify(e).to_es(&self.cluster))
+                    }
+                };
             }
             let pass = match self.follow_pass(cluster, &fi, &idx, &rec).await {
                 Ok(p) => p,
                 Err(e) => {
                     // A read that failed is tried again by the next look (Elasticsearch's
                     // `read_exceptions`); a lost cluster stops here.
-                    let pe = self.classify(e);
-                    let e = pe.to_es(&self.cluster);
-                    *fi.last_error.lock() = Some(e.reason().to_string());
-                    return Err(e);
+                    if let Some(why) = stuck_of(&e) {
+                        *fi.stuck.lock() = Some(why);
+                    }
+                    return Err(self.classify(e).to_es(&self.cluster));
                 }
             };
             match pass {
                 Pass::Again => {
-                    *fi.last_error.lock() = None;
+                    *fi.stuck.lock() = None;
                     moved = true;
                 }
                 Pass::Done => {
-                    *fi.last_error.lock() = None;
+                    *fi.stuck.lock() = None;
                     return Ok(moved);
                 }
                 Pass::Held(why) => {
-                    *fi.last_error.lock() = Some(why);
+                    *fi.stuck.lock() = Some(why);
                     return Ok(moved);
                 }
                 Pass::LeaderGone(why) => ccr::stop(cluster, uuid, FollowStatus::Failed, &why).await?,
@@ -706,6 +735,17 @@ impl ClusterData {
                 behind.get_or_insert(e);
             }
         }
+        if let Some(e) = behind {
+            // Searches never go back: the engine that serves goes on as it was, with its
+            // states, and the next look tries again on the commit points written above
+            // (`fi.rebased`).
+            let mut shards = self.shards.lock();
+            match before {
+                Some(b) => shards.insert(uuid.to_string(), b),
+                None => shards.remove(uuid),
+            };
+            return Err(e.context(format!("follower index [{}] can't get back to where it was on its leader's new commit point", idx.name)));
+        }
         // The states of the engine being replaced write nothing any more (a `_flush` or a
         // snapshot that still holds one would write the old base as the newest commit point).
         for s in &old {
@@ -715,13 +755,7 @@ impl ClusterData {
         }
         cluster.engine.install(ie);
         fi.rebased.lock().clear();
-        // (A catch-up that failed is finished by the next look's tail, which reads up to the
-        // floor whatever the leader's tenure is; a stop meanwhile closes at the floor and
-        // replays to it. Until then searches see less than before.)
-        match behind {
-            Some(e) => Err(e.context(format!("follower index [{}] moved to its leader's new commit point and isn't back where it was yet", idx.name))),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     /// Brings a shard just built on a new base to its floor (where the follower stood before),
@@ -737,7 +771,7 @@ impl ClusterData {
             let waiting = batch.waiting.clone();
             let a = self.apply_batch(cluster, state, ie, idx, st.id.shard, st, batch, leader_mapping)?;
             if let Some(why) = a.held {
-                anyhow::bail!("{why}");
+                return Err(Stuck(why).into());
             }
             if !a.moved {
                 anyhow::bail!("shard {} can't read its leader's WAL up to where it was: {}", st.id, waiting.unwrap_or_default());
@@ -884,10 +918,12 @@ impl ClusterData {
         if present && !tombstone {
             return Ok(None);
         }
-        // The index's last mapping: the newest state of this tenure that still has it.
+        // The index's last mapping: the newest state of this tenure that still has it, among
+        // every one retained (a leader writes states of its own after the delete; past what
+        // is retained, an operation that needs a newer mapping holds the stop: `stop_replay`).
         let mut last: Option<IndexMeta> = None;
         if !present {
-            for v in store.leader_tenure_states(&view).await?.into_iter().filter(|v| *v != sv).take(8) {
+            for v in store.leader_tenure_states(&view).await?.into_iter().filter(|v| *v != sv) {
                 let Some(state) = store.leader_state(&view, v).await? else { continue };
                 last = in_state(&state.json)?;
                 if last.is_some() {
@@ -984,13 +1020,15 @@ impl ClusterData {
             for (range, file, ops) in &batch.files {
                 for op in ops {
                     let logged = record::decode(&op.payload).with_context(|| format!("the leader's WAL record at seq_no {} of shard {}", op.seq_no, st.id))?;
-                    se.logged(&logged);
-                    // Nothing newer will come for a shard that stops: an operation the engine
-                    // refuses is counted as the leader's own recovery counts it.
+                    // The leader acknowledged it: an operation the engine refuses (a mapping
+                    // nothing retained has any more) holds the stop where it is, and its file
+                    // is read again by the next look. It is never dropped.
                     if let Err(e) = Engine::replay_on(ie, &cluster.scripts, &state, idx, n, &logged) {
-                        tracing::error!(shard = %st.id, seq_no = op.seq_no, error = %e.reason(), "applying a leader's operation failed");
-                        se.shard.mark_seq_no_processed(op.seq_no);
+                        let why = format!("follower shard {} can't apply its leader's operation at seq_no {}, so it can't finish stopping: {}", st.id, op.seq_no, e.reason());
+                        tracing::warn!(shard = %st.id, seq_no = op.seq_no, error = %e.reason(), "a stopping follower holds an operation it can't apply");
+                        return Err(Stuck(why).into());
                     }
+                    se.logged(&logged);
                 }
                 // This file is applied: a retry continues after it.
                 if let Some(s) = st.follow_stop.lock().as_mut() {
@@ -1027,8 +1065,18 @@ impl ClusterData {
                 false
             }
             FollowState::Stopping => {
+                // Its closed ranges are replayed by the stop that loads it (`stop_replay`), which
+                // holds an operation it can't apply where the ordinary replay would count it
+                // and go on.
+                *st.follow_stop.lock() = Some(StopReplay {
+                    leader_shard: f.shard.clone(),
+                    closed: c.manifest.as_ref().map(|m| m.wal.clone()).unwrap_or_default(),
+                    after_seq_no: c.manifest.as_ref().map_or(-1, |m| m.local_checkpoint),
+                    at: TailProgress::new(c.manifest.as_ref().map_or(0, |m| m.wal.len())),
+                });
                 st.follow_stopping.store(true, Ordering::SeqCst);
-                true
+                c.recovery = None;
+                false
             }
             FollowState::Stopped => true,
         }
@@ -1064,7 +1112,8 @@ impl ClusterData {
                     break;
                 }
                 if let Err(e) = me.follow_round(&cl).await {
-                    tracing::debug!(cluster = me.cluster, error = %e.reason(), "following failed; trying again");
+                    // At most one line a look, and looks back off to the idle poll.
+                    tracing::warn!(cluster = me.cluster, error = %e.reason(), "following failed; trying again");
                 }
                 if !me.follow_busy(&cl) {
                     me.follow_task.store(false, Ordering::SeqCst);
@@ -1154,6 +1203,10 @@ impl FollowStorage for ClusterData {
 
     fn max_followers(&self) -> usize {
         self.follow_config().max_indices
+    }
+
+    fn stuck(&self, index_uuid: &str) -> Option<String> {
+        self.follows.lock().get(index_uuid).and_then(|fi| fi.stuck.lock().clone())
     }
 
     async fn released(&self, _cluster: &Cluster, index_uuid: &str, shards: u32) -> EsResult<bool> {

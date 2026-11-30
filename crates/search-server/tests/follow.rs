@@ -137,13 +137,15 @@ fn cache_dir(tag: &str) -> std::path::PathBuf {
 /// A fleet node on `objects`: acknowledgements wait for object storage, clusters are owned
 /// through `leases`.
 async fn node(objects: &search_store::Objects, id: &str, world: &Arc<World>, leases: &Arc<MemoryLeases>) -> (Arc<Node>, Store) {
-    node_with(objects, id, world, leases, 64).await
+    node_with(objects, id, world, leases, 64, 0).await
 }
 
 /// [`node`] whose clusters may have `max_indices` follower indices.
-async fn node_with(objects: &search_store::Objects, id: &str, world: &Arc<World>, leases: &Arc<MemoryLeases>, max_indices: usize) -> (Arc<Node>, Store) {
+async fn node_with(objects: &search_store::Objects, id: &str, world: &Arc<World>, leases: &Arc<MemoryLeases>, max_indices: usize, retain_ms: u64) -> (Arc<Node>, Store) {
     let mut cfg = search_store::StoreConfig { node: id.to_string(), ..Default::default() };
     cfg.wal.sync_objects = true;
+    // A point-in-time window (rolld keeps a day's states and commit points), or none.
+    cfg.manifest_retain_ms = retain_ms;
     cfg.wal.ship_interval = Duration::from_millis(20);
     let store = Store::open(objects.clone(), cache_dir(id), cfg).await.unwrap();
     let catalog = Arc::new(StaticCatalog::new());
@@ -234,7 +236,7 @@ async fn a_follower_serves_its_leaders_documents_and_keeps_them_when_paused() {
     let objects = search_store::test_objects("server-follow");
     let world = Arc::new(World::default());
     let leases = MemoryLeases::new();
-    let (n, store) = node_with(&objects, "n1", &world, &leases, 1).await;
+    let (n, store) = node_with(&objects, "n1", &world, &leases, 1, 0).await;
     ok(&n, "lead", "PUT", "/logs", json!({ "settings": { "number_of_shards": 2, "number_of_replicas": 0 }, "mappings": { "properties": { "n": { "type": "integer" } } } })).await;
     for i in 0..6 {
         index(&n, &format!("d{i}"), json!({ "n": i })).await;
@@ -693,6 +695,57 @@ async fn a_takeover_during_a_look_applies_nothing_of_it() {
     other.close().await.unwrap();
     // (The leader on this node was deposed by the claim: its unload is refused its writes.)
     let _ = n.shutdown(Duration::from_secs(30)).await;
+}
+
+/// After the follower's last look its leader index gets a document with a new field (a dynamic
+/// mapping update) and is deleted, and the leader cluster writes eight states of its own before
+/// the follower looks again. With a point-in-time window the drain finds the index's last
+/// mapping in an older state and applies the document. Without one no state has the index any
+/// more: the drain holds the document (the stop stays pending, the leader's ranges kept) and
+/// `_ccr/info` says so. Never applied with the wrong mapping, never dropped.
+async fn drain_after_more_states(tag: &str, retain_ms: u64) {
+    let objects = search_store::test_objects(tag);
+    let world = Arc::new(World::default());
+    let leases = MemoryLeases::new();
+    let (n, store) = node_with(&objects, "n1", &world, &leases, 64, retain_ms).await;
+    ok(&n, "lead", "PUT", "/logs", json!({ "settings": { "number_of_shards": 1, "number_of_replicas": 0 } })).await;
+    index(&n, "d0", json!({ "n": 0 })).await;
+    link(&world, &n, &n).await;
+    ok(&n, "foll", "PUT", "/logs-copy/_ccr/follow?wait_for_active_shards=1", json!({ "remote_cluster": "leader", "leader_index": "logs" })).await;
+    assert_eq!(docs(&n, "foll", "logs-copy").await.len(), 1);
+    index(&n, "tagged", json!({ "n": 1, "tag": "x" })).await;
+    let acknowledged = docs(&n, "lead", "logs").await;
+    ok(&n, "lead", "DELETE", "/logs", Value::Null).await;
+    for i in 0..8 {
+        ok(&n, "lead", "PUT", &format!("/other-{i}"), json!({ "settings": { "number_of_shards": 1, "number_of_replicas": 0 } })).await;
+    }
+    let l = n.get_loaded("foll").unwrap();
+    let settled = l.data.as_ref().unwrap().follow_settle(&l.cluster, None).await;
+    let info = ok(&n, "foll", "GET", "/logs-copy/_ccr/info", Value::Null).await;
+    let shard = ShardId::new(follower_uuid(&n).await, 0);
+    let state = store.read_manifest("foll", &shard).await.unwrap().unwrap().follow.map(|f| f.state);
+    if retain_ms > 0 {
+        settled.unwrap();
+        assert_eq!(docs(&n, "foll", "logs-copy").await, acknowledged, "the drain kept every acknowledged document");
+        assert_eq!(state, Some(FollowState::Stopped));
+    } else {
+        assert!(settled.is_err());
+        assert_eq!(docs(&n, "foll", "logs-copy").await.keys().collect::<Vec<_>>(), ["d0"], "nothing applied with a mapping that lacks its fields");
+        assert_eq!(state, Some(FollowState::Stopping), "the stop holds, and with it the leader's ranges");
+        assert_eq!(info["follower_indices"][0]["status"], "paused", "{info}");
+        assert!(info["follower_indices"][0]["fatal_exception"]["reason"].as_str().is_some_and(|r| r.contains("can't finish stopping")), "{info}");
+    }
+    n.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drain_finds_the_last_mapping_in_any_retained_state() {
+    drain_after_more_states("server-follow-drain-window", 3_600_000).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drain_holds_what_no_retained_mapping_can_take() {
+    drain_after_more_states("server-follow-drain-hold", 0).await;
 }
 
 /// The leader's owner is deposed while it authorizes a follow (another node claims the leader
