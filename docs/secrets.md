@@ -1342,14 +1342,18 @@ whoever reads the whole project; under a policy that keeps `leaks.rotate` manage
 `certificate_expiring` (a certificate a project CA signed for a CSR that ends
 within two weeks: links' certificates are replaced by roll, a CSR's only by whoever asked; `key` is
 its names, `path` its CA), `operator_made` (a sync, a workload identity, a folder shared with
-another project (`key` the project), an open secret request or share link, or a gateway, made as the
-operator account: "made by the operator account: re-save to bind it to a person". Before makers
+another project (`key` the project), an open secret request or share link, a gateway, a live ACME
+binding, or a live placeholder, made as the operator account: "made by the
+operator account: re-save to bind it to a person". Before makers
 were people, an admin's session made them as `operator`, which would act forever after the admin
 was demoted or disabled; nothing is migrated, since nothing tells those from what the deployment's
 own token made. Making the sync again, or the identity (or setting its pinned keys again), sharing
-the folder again, asking or sharing again, or adding the gateway again, from a person's session
-binds it to them. `key` is its id, an identity's, share's or gateway's environment and folder
-empty),
+the folder again, asking or sharing again, adding the gateway again, or making a new ACME binding
+(and revoking the old), from a person's session binds it to them; an old placeholder ends by itself
+(revoke it to end it sooner). Dynamic leases aren't flagged: the deployment's own token takes them
+as `operator` too, and one an admin's session took before leases were the person's ends at its
+expiry (revoke it to end it sooner). `key` is its id, an identity's, share's, gateway's or
+binding's environment and folder empty),
 `stored_cloud_key` (a recommendation: a sync that signs in to AWS, Google or Azure with a key
 stored in roll where it could sign in without one; `key` is the sync's id, the detail says what to
 use instead; see "Syncing without a cloud key"),
@@ -3145,6 +3149,8 @@ eab ls NAME`).
   that binding's names. Every request of an account looks its binding up, never cached: revoking it
   (`DELETE …/acme/eab/{id}`, `roll secrets cas acme eab rm NAME ID`, the panel's Revoke), its end,
   or its maker no longer reaching the project (as with tokens they made) stops the account at once.
+  A binding made from an admin account's session is the person's (`created_by` their `usr_…`):
+  demoted, disabled or offboarded, their bindings stop unless they still manage the project.
   One binding makes at most 50 accounts (the same key in several clusters is fine); a CA has at most
   200 live bindings.
 - **Names.** Every name of an order is within the CA's policy and the binding's names, or the order is
@@ -5530,7 +5536,9 @@ request` alone lists them, `roll secrets request --cancel ID` cancels one.
 
 - **Asking is a `write`** on the folder (`POST …/environments/{env}/value-requests?path=`): the
   answer is written as whoever asked, as they can write when it arrives (a person who can't sign
-  in any more, or a revoked token, and the link is a 410). An admin account's session is recorded
+  in any more, or a revoked token, and the link is a 410: its page says so when it loads, before
+  anything is sealed, naming no one, and the request closes, audited as a `value_request.cancel` by
+  `roll:requests`). An admin account's session is recorded
   as the person (`created_by` their `usr_…`, not `operator`), so a demoted admin's link writes
   only where their roles now let them, and a disabled one's is a 410. Requests an admin's
   session made before this are recorded as `operator` and answer with the operator's rights until
@@ -6326,16 +6334,20 @@ and the operator always pass):
   a placeholder made for a person's consumer (`maker`) while they may still `reveal` there;
 - what an admin's session makes is the person's (`Caller::maker`, recorded through
   `Secrets::maker_of`, or `Caller::did` for a folder shared with another project, a one-time share,
-  a secret request and a gateway), though the audit log names it `operator`: it acts only while
+  a secret request, a gateway, an ACME binding, a placeholder and a dynamic lease, so offboarding
+  revokes an admin's leases too), though the audit log names it `operator`: it acts only while
   they're still an admin or a member who may. Rows from before that are `operator`, which always
-  passes; health flags them (`operator_made`);
+  passes; health flags them (`operator_made`), except leases, which end at their expiry;
 - what a person **registers** through a token of theirs (a sink, a notify URL, a provider) is
   theirs (`Caller::made_by` stores `usr_…`): it outlives the token, at their rights now. A row from
   before that names the token stands for its person through roll-access (`Grants::owner`). What a
   token **does** stays the token's: a folder it shared with another project, a one-time share, a
   secret request and a lease end with the token or its person, whichever comes first (`dead_exports` on every read,
   `member_changed`). Identities, gateways, backups and ACME bindings stay bound to the token that
-  made them, as before members, so revoking a leaked token stops them;
+  made them, as before members, so revoking a leaked token stops them; an admin's session's are
+  the person's, as above. A test (`no_maker_column_is_written_from_a_callers_principal`) fails on
+  any maker column written from a caller's `principal`, but for the reviewed ones that are only
+  shown (`maker-not-did.txt`);
 - a workload identity logs in only while its maker's session allows every action of its rule in
   each of its environments and folders, and the token it gets runs within that session too (it's
   the maker's, so `Within` caps it on each request);
@@ -7476,7 +7488,7 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/value-requests?path=` | `NewValueRequest` | 201 `ValueRequest` with its `token` (`rlq_…`, only here) and `link` (`write` on the folder) |
 | `GET /value-requests` | | `ValueRequest[]` newest first (never a key or a token) |
 | `DELETE /value-requests/{id}` | | 204 (whoever asked, or an admin of the folder) |
-| `GET /v1/secrets/value-requests/{token}` (public) | | `{id, note, keys, expires_at, public_key}`; 404 for anything but a live token; 410 `gone` once answered, expired or cancelled |
+| `GET /v1/secrets/value-requests/{token}` (public) | | `{id, note, keys, expires_at, public_key}`; 404 for anything but a live token; 410 `gone` once answered, expired or cancelled, or once whoever asked can't write there (which closes it) |
 | `POST /v1/secrets/value-requests/{token}/answer` (public) | `{values: Record<string, Sealed>}` | 204; 410 `gone`; 429 past 5 a minute per request or 10 per address |
 | `GET /audit/verify?since=` | | `AuditVerification`: the chain walked from its start (or the last digest before `since`) and the first break; `legacy` (digests the issuer key signed before the digest key) and `pulled` (digests on pulled keys, and the good digest covering each) when there are any |
 | `GET /notifications` | | `Notification[]`: the caller's own; an admin of the project, every one in it ("Being told") |
@@ -7609,7 +7621,8 @@ isn't in the workspace is 404.
 - 403: the caller may not do this (`{"code": "forbidden"}`), or whoever set up placeholders or
   chose a reference can no longer reveal there or sign in (`maker_unreachable`).
 - 404: no such project, environment, folder, secret, version, change, request, lease or token.
-- 410: a secret request answered as often as it allowed, expired or cancelled, or a deleted
+- 410: a secret request answered as often as it allowed, expired or cancelled (or whose asker can
+  no longer write there), or a deleted
   project past its recovery window (`gone`).
 - 409: a slug that is taken (`conflict`; a deleted environment's too, until its purge), an
   environment's delete that needs `?confirm=` (`confirm_required`), a write to a protected environment

@@ -314,6 +314,80 @@ pub fn coec(buckets: &[&search_es::analytics::Bucket], p: &FromClicks) -> Vec<St
     out
 }
 
+/// Whether `id` is a plain document id (letters, digits, `-` and `_`, not starting with `_`), as
+/// the Workbench's ids are.
+pub fn plain_id(id: &str) -> bool {
+    (1..=128).contains(&id.len()) && !id.starts_with('_') && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The most of a Workbench judgment list's answer evaluate reads: the plugin keeps lists of at
+/// most 32 MiB, and refuses larger ones before it reads them.
+const WORKBENCH_MAX_BYTES: usize = 33 << 20;
+
+/// The index the Search Relevance Workbench keeps judgment lists in (OpenSearch's plugin).
+pub const WORKBENCH_INDEX: &str = "search-relevance-judgment";
+
+/// A Workbench rating as `_rank_eval` takes it: an imported one as given (rounded, from 0 to 100),
+/// a click model's or an LLM's graded as a click list's are: 0 for none, else rounded up, at most
+/// 3.
+fn workbench_grade(r: f64, graded: bool) -> i64 {
+    if !graded {
+        r.round().clamp(0.0, 100.0) as i64
+    } else if r <= 0.0 {
+        0
+    } else {
+        r.ceil().clamp(1.0, 3.0) as i64
+    }
+}
+
+/// A Workbench judgment list's document (`_source` of `search-relevance-judgment`) as judged
+/// queries, and what didn't fit. It must be `COMPLETED`. Its ratings are strings, graded per
+/// [`workbench_grade`] by the list's `type`: `UBI_JUDGMENT` and `LLM_JUDGMENT` graded, any other
+/// as given. Past an evaluation's bounds it keeps each query's [`MAX_RATINGS`] highest-rated
+/// documents and its [`MAX_QUERIES`] queries with the most ratings, in the list's order, and
+/// counts the rest: no error names a query, since a click list's queries are its visitors'.
+pub fn workbench_judgments(id: &str, doc: &Value) -> std::result::Result<(Vec<Judgment>, crate::evaluate::Skipped), ControlError> {
+    let status = doc["status"].as_str().unwrap_or("");
+    if status != "COMPLETED" {
+        return Err(ControlError::Conflict(format!("Workbench judgment list [{id}] is {status}, not COMPLETED")));
+    }
+    let graded = matches!(doc["type"].as_str(), Some("UBI_JUDGMENT" | "LLM_JUDGMENT"));
+    let number = |r: &Value| r["rating"].as_f64().or_else(|| r["rating"].as_str().and_then(|s| s.trim().parse::<f64>().ok())).filter(|f| f.is_finite());
+    let mut skipped = crate::evaluate::Skipped::default();
+    // Each query with its ratings as stored (how many) and the ones kept.
+    let mut out: Vec<(usize, Judgment)> = Vec::new();
+    for q in doc["judgmentRatings"].as_array().into_iter().flatten() {
+        let Some(query) = q["query"].as_str().filter(|s| !s.is_empty() && s.len() <= 1024) else { continue };
+        let mut ratings: Vec<(String, String, i64)> = q["ratings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| Some((String::new(), r["docId"].as_str().filter(|d| !d.is_empty() && d.len() <= 512)?.to_string(), workbench_grade(number(r)?, graded))))
+            .collect();
+        let rated = ratings.len();
+        if rated > MAX_RATINGS {
+            skipped.ratings += rated - MAX_RATINGS;
+            ratings = keep_most(ratings, MAX_RATINGS, |r| r.2 as usize);
+        }
+        if !ratings.is_empty() {
+            out.push((rated, Judgment { query: query.to_string(), ratings }));
+        }
+    }
+    if out.len() > MAX_QUERIES {
+        skipped.queries = out.len() - MAX_QUERIES;
+        out = keep_most(out, MAX_QUERIES, |(rated, _)| *rated);
+    }
+    Ok((out.into_iter().map(|(_, j)| j).collect(), skipped))
+}
+
+/// The `n` of `items` with the largest `key` (the first of equals), in their order.
+fn keep_most<T>(items: Vec<T>, n: usize, key: impl Fn(&T) -> usize) -> Vec<T> {
+    let mut ranked: Vec<usize> = (0..items.len()).collect();
+    ranked.sort_by_key(|i| std::cmp::Reverse(key(&items[*i])));
+    let kept: std::collections::HashSet<usize> = ranked.into_iter().take(n).collect();
+    items.into_iter().enumerate().filter(|(i, _)| kept.contains(i)).map(|(_, x)| x).collect()
+}
+
 /// The cluster's answer as an error: its status and reason.
 fn refused(status: u16, out: &[u8]) -> ControlError {
     let v: Value = serde_json::from_slice(out).unwrap_or(Value::Null);
@@ -479,6 +553,35 @@ impl Control {
         self.put_judgment_list(id, name, &ratings, "clicks", more).await
     }
 
+    /// The Search Relevance Workbench's judgment list `jid` (OpenSearch-flavor clusters), read from
+    /// the plugin's own store narrowed to it.
+    pub async fn workbench_list(&self, id: &str, jid: &str) -> Result<(Vec<Judgment>, crate::evaluate::Skipped)> {
+        let c = self.get(id).await?;
+        if c.flavor != "opensearch" {
+            return Err(ControlError::Invalid("[judgment_id] names a Search Relevance Workbench judgment list: OpenSearch-flavor clusters keep those".into()));
+        }
+        // Through the plugin's own route: it reads only a store the Workbench made (an index of
+        // that name made some other way answers 409). The caller's read of the store was checked
+        // before (`evaluate`).
+        let path = format!("/_plugins/_search_relevance/judgments/{}", urlencoding::encode(jid));
+        let (status, _, out) = self.es(id, "GET", &path, None, None, bytes::Bytes::new()).await?;
+        if out.len() > WORKBENCH_MAX_BYTES {
+            return Err(ControlError::Invalid(format!("Workbench judgment list [{jid}] is past the [{WORKBENCH_MAX_BYTES}] bytes evaluate reads")));
+        }
+        let v: Value = serde_json::from_slice(&out).unwrap_or(Value::Null);
+        let hit = &v["hits"]["hits"][0];
+        let doc = if hit["_id"] == jid { hit["_source"].clone() } else { Value::Null };
+        // A list that isn't there: 404, or the plugin's 500 before its store is made.
+        let unmade = status == 500 && v["error"]["caused_by"]["type"] == "index_not_found_exception";
+        if status == 404 || unmade || (status == 200 && doc.is_null()) {
+            return Err(ControlError::NotFound(format!("no Workbench judgment list [{jid}]")));
+        }
+        if status != 200 {
+            return Err(refused(status, &out));
+        }
+        workbench_judgments(jid, &doc)
+    }
+
     /// The metering pass's part, for the clusters loaded here: deletes the lists built from clicks
     /// whose source lost its analytics, or that are past their days ([`orphaned`]).
     /// `cleared`: by catalog id, the indices whose analytics rows the pass deleted.
@@ -514,6 +617,27 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An imported list's ratings as given, a click list's graded (whole numbers too), and past
+    /// an evaluation's bounds the most-rated queries and highest ratings kept, the rest counted.
+    #[test]
+    fn workbench_ratings_are_graded() {
+        let doc = json!({ "status": "COMPLETED", "type": "IMPORT_JUDGMENT", "judgmentRatings": [{ "query": "red", "ratings": [{ "docId": "1", "rating": "3" }, { "docId": "2", "rating": "0" }] }] });
+        assert_eq!(workbench_judgments("j", &doc).unwrap().0[0].ratings, [(String::new(), "1".into(), 3), (String::new(), "2".into(), 0)]);
+        let clicks = json!({ "status": "COMPLETED", "type": "UBI_JUDGMENT", "judgmentRatings": [{ "query": "red", "ratings": [{ "docId": "1", "rating": "0.467" }, { "docId": "2", "rating": "1.400" }, { "docId": "3", "rating": "0.000" }, { "docId": "4", "rating": "7.000" }] }] });
+        let graded: Vec<i64> = workbench_judgments("j", &clicks).unwrap().0[0].ratings.iter().map(|r| r.2).collect();
+        assert_eq!(graded, [1, 2, 0, 3]);
+        assert!(matches!(workbench_judgments("j", &json!({ "status": "PROCESSING" })), Err(ControlError::Conflict(_))));
+        // One query rating 201 documents (one of them 0), and 500 more rating one each.
+        let wide: Vec<Value> = (0..=MAX_RATINGS).map(|d| json!({ "docId": d.to_string(), "rating": if d == 7 { "0" } else { "2" } })).collect();
+        let mut queries = vec![json!({ "query": "wide", "ratings": wide })];
+        queries.extend((0..MAX_QUERIES).map(|q| json!({ "query": format!("q{q}"), "ratings": [{ "docId": "1", "rating": "1" }] })));
+        let big = json!({ "status": "COMPLETED", "type": "IMPORT_JUDGMENT", "judgmentRatings": queries });
+        let (kept, skipped) = workbench_judgments("j", &big).unwrap();
+        assert_eq!(skipped, crate::evaluate::Skipped { queries: 1, ratings: 1 });
+        assert_eq!((kept.len(), kept[0].query.as_str(), kept[0].ratings.len()), (MAX_QUERIES, "wide", MAX_RATINGS));
+        assert!(kept[0].ratings.iter().all(|r| r.2 == 2));
+    }
 
     #[test]
     fn names_and_keys() {

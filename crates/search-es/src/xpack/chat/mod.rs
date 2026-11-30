@@ -443,7 +443,6 @@ pub fn check_question(q: &str) -> EsResult<()> {
     Ok(())
 }
 
-/// A history turn's text: a string, or OpenAI's text parts (anything else, an image, is a 400).
 /// A turn of the client's history. An assistant turn is an earlier answer as roll sent it, so
 /// it goes back to the model as the model wrote it (`answer::unliteral`): entities fed back would
 /// be copied, escaped again, and lose their citations.
@@ -452,6 +451,7 @@ pub fn history_turn(role: &'static str, content: String) -> Turn {
     Turn { role, content }
 }
 
+/// A history turn's text: a string, or OpenAI's text parts (anything else, an image, is a 400).
 pub fn turn_text(content: Option<&Value>) -> EsResult<String> {
     match content {
         Some(Value::Str(s)) => Ok(s.clone()),

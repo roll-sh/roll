@@ -804,7 +804,7 @@ function Bypass({ projectId }: { projectId: string }) {
         </span>
       ) : (
         <span className="flex items-center gap-2 text-[12px] text-muted">
-          {state === null ? "…" : state.enabled ? "A secret is set." : "No secret."}
+          {state === null ? "…" : state.enabled ? (state.made_by ? `A secret is set, made by ${state.made_by}.` : "A secret is set.") : "No secret."}
           <button type="button" disabled={busy || state === null} className={btn} onClick={() => act(() => previewsApi.rotateBypass(projectId))}>
             {state?.enabled ? "Rotate" : "Create a secret"}
           </button>
@@ -870,7 +870,10 @@ function Hooks({ projectId }: { projectId: string }) {
             <li key={h.id} className="flex items-center gap-2 px-2.5 py-1.5 text-[12px]">
               <span className="min-w-0 truncate font-medium">{h.name}</span>
               <span className="min-w-0 truncate font-mono text-[11px] text-muted">{h.branches.join(", ")}</span>
-              <span className="ml-auto shrink-0 text-[11px] text-subtle">{h.fired_at ? `ran ${new Date(h.fired_at).toLocaleString()}` : "not run yet"}</span>
+              <span className="ml-auto shrink-0 text-[11px] text-subtle">
+                {h.made_by ? `by ${h.made_by} · ` : ""}
+                {h.fired_at ? `ran ${new Date(h.fired_at).toLocaleString()}` : "not run yet"}
+              </span>
               <button
                 type="button"
                 disabled={busy}

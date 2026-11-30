@@ -775,6 +775,101 @@ impl Caller {
 mod tests {
     use super::*;
 
+    /// The columns that say who made or did something: whatever acts later reads them.
+    const MAKER_COLUMNS: &[&str] = &["created_by", "issued_by", "maker", "asked_by", "set_by", "made_by", "requested_by", "updated_by"];
+
+    /// Where `src` (file `file`, its tests left out) writes a maker column from a caller's
+    /// `principal`, which is `operator` for every admin's session: `file: table.column` for an
+    /// INSERT or UPDATE binding it (directly, or through a `let` in the same function), `file:
+    /// .column` for a field set from it (a row's answer, or the arguments an insert takes).
+    fn principal_makers(file: &str, src: &str) -> Vec<String> {
+        let src = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let principal = regex::Regex::new(r"\bprincipal\b").unwrap();
+        let mut found = vec![];
+        let statement = regex::Regex::new(r#""(?:INSERT(?: OR \w+)? INTO|UPDATE) (\w+)\b((?:[^"\\]|\\.)*)""#).unwrap();
+        for m in statement.captures_iter(src) {
+            let (whole, table, sql) = (m.get(0).unwrap(), &m[1], &m[2]);
+            let cols: Vec<&str> = MAKER_COLUMNS.iter().copied().filter(|c| regex::Regex::new(&format!(r"\b{c}\b")).unwrap().is_match(sql)).collect();
+            // Its binds: the `[…]` or `params![…]` right after it.
+            let rest = &src[whole.end()..];
+            let Some(open) = rest.find('[').filter(|&i| i < 200) else { continue };
+            let (mut depth, mut close) = (0, open);
+            for (i, ch) in rest[open..].char_indices() {
+                depth += match ch { '[' => 1, ']' => -1, _ => 0 };
+                if depth == 0 {
+                    close = open + i;
+                    break;
+                }
+            }
+            let binds = &rest[open + 1..close];
+            let body = &src[src[..whole.start()].rfind("fn ").unwrap_or(0)..whole.start()];
+            let through_let = binds.split(',').map(|b| b.trim().trim_start_matches('&')).filter(|b| !b.is_empty() && b.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).any(|b| {
+                regex::Regex::new(&format!(r"let (?:mut )?{b}\b[^=;]*=([^;]*);")).unwrap().captures_iter(body).any(|l| principal.is_match(&l[1]))
+            });
+            if !cols.is_empty() && (principal.is_match(binds) || through_let) {
+                found.extend(cols.iter().map(|c| format!("{file}: {table}.{c}")));
+            }
+        }
+        let field = regex::Regex::new(&format!(r"\b({})\s*:\s*([^,}}\n;]*)", MAKER_COLUMNS.join("|"))).unwrap();
+        for m in field.captures_iter(src) {
+            if principal.is_match(&m[2]) {
+                found.push(format!("{file}: .{}", &m[1]));
+            }
+        }
+        found
+    }
+
+    /// No maker column is written from `caller.principal`: an admin's session would be recorded as
+    /// `operator`, which every later check passes forever (`Caller::did`, `made_by` or `maker_of`
+    /// instead). `maker-not-did.txt` lists the reviewed exceptions: columns shown or audited, never
+    /// checked again. The canary is the three a review found in Nov 2026 (ACME bindings,
+    /// placeholders and leases), as they were.
+    #[test]
+    fn no_maker_column_is_written_from_a_callers_principal() {
+        const CANARY: &str = r#"
+    fn add_binding() {
+            c.execute(
+                "INSERT INTO acme_bindings (id, ca_id, project_id, hmac, label, names, expires_at, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, ca, project, sealed, label, names_json, expires_at, now, caller.principal],
+            )?;
+    }
+    fn resolve() {
+            let how = crate::placeholders::Issue { consumer: &who, issued_by: &caller.principal, resource: None };
+    }
+    fn finish() {
+        let by = self.caller.principal.clone();
+        let res = self.s.db.write(|c| {
+                c.execute(
+                    "INSERT INTO leases (id, project_id, consumer, issued_by) VALUES (?, ?, ?, ?)",
+                    params![id, project, consumer, by],
+                )?;
+    }
+"#;
+        assert_eq!(principal_makers("canary.rs", CANARY), ["canary.rs: acme_bindings.created_by", "canary.rs: leases.issued_by", "canary.rs: .issued_by"]);
+        let list = include_str!("maker-not-did.txt");
+        let allowed: std::collections::BTreeSet<&str> = list.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).map(|l| l.rsplit_once(": ").expect("`file.rs: table.column: why`").0).collect();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = std::collections::BTreeSet::new();
+        let mut dirs = vec![src.clone()];
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    let file = path.strip_prefix(&src).unwrap().to_string_lossy().into_owned();
+                    found.extend(principal_makers(&file, &std::fs::read_to_string(&path).unwrap()));
+                }
+            }
+        }
+        // A field set from `principal` is reviewed with its file's statement for that column.
+        let listed = |f: &String| allowed.contains(f.as_str()) || f.split_once(": .").is_some_and(|(file, col)| allowed.iter().any(|a| a.starts_with(&format!("{file}: ")) && a.ends_with(&format!(".{col}"))));
+        let new: Vec<&String> = found.iter().filter(|f| !listed(f)).collect();
+        assert!(new.is_empty(), "a maker column written from a caller's principal records an admin's session as `operator`: store `caller.did()` (or `made_by()`), or add a reviewed line to maker-not-did.txt: {new:?}");
+        let stale: Vec<&&str> = allowed.iter().filter(|a| !found.contains(**a)).collect();
+        assert!(stale.is_empty(), "lines in maker-not-did.txt that nothing matches any more: {stale:?}");
+    }
+
     #[test]
     fn a_secrets_rule_names_its_project_environments_folders_and_actions() {
         let r = rule("prj_a", Some(vec!["production".into()]), Some(vec!["/api".into()]), &[Action::Read, Action::Reveal]);

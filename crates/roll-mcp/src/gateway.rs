@@ -246,7 +246,9 @@ type G = State<Arc<Gateway>>;
 
 /// `GET /v1/mcp/upstreams`. The operator (and a token of its) sees every upstream; a person who
 /// isn't an admin sees the ones that take their own sign-in. For whoever the request acts for,
-/// each of those carries `connection`: theirs, or `null`.
+/// each of those carries `connection`: theirs, or `null`. Each carries `tools`: what was pinned
+/// for it, by name and action alone (a definition is text from outside roll, read by whoever
+/// reviews it: `GET /v1/mcp/upstreams/{id}`).
 async fn list(State(g): G, ext: Extensions) -> Result<Json<Value>, Error> {
     let (a, operator) = (g.access.clone(), g.operator(&ext));
     let who = connect::person(&ext).map(|p| p.user.clone());
@@ -261,6 +263,8 @@ async fn list(State(g): G, ext: Extensions) -> Result<Json<Value>, Error> {
             if up.auth == Auth::Oauth && who.is_some() {
                 v["connection"] = mine.iter().find(|c| c.upstream == up.id).map_or(Value::Null, connect::own_view);
             }
+            let pins = a.pinned(&up.id)?;
+            v["tools"] = pins.iter().map(|p| json!({ "name": p.name, "listed_as": format!("{}{}{}", up.name, upstreams::SEPARATOR, p.name), "action": p.action })).collect();
             out.push(v);
         }
         Ok(out)

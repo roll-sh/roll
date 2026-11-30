@@ -259,6 +259,10 @@ Measured again 2026-11-29 after the error page, ⌘K's places and the error repo
 before content (+6 KiB). Kept as is. The biggest part, the palette (about 4 KiB compressed), could
 load on the first ⌘K, but that's about 1% of first load against a wait on the first press.
 
+Re-measured on a quiet machine (load average 6 on 36 cores, 2026-11-29 22:40, five runs): 4.1 s
+to content on the 1.6 Mbit/s, 150 ms link (4111–4143 ms), with the same 392 KiB of scripts. The
+7.0 s read earlier at load 60 was the machine, not the page.
+
 ## On a phone
 
 - **A project's canvas is one column of cards** below 640 px, in reading order (by row, then
@@ -384,10 +388,15 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Weight, measured where the machine is quiet.** The slow-link time to content can't be read
-   on this server while its load average is about 60 (7.0 s, against 4.2 s measured quieter, with
-   only 6 KiB more script: the browser's own work is what slowed). Measure it again when the load
-   is down, or on the laptop.
+1. **A review of every page against Linear and Vercel, 2026-11-29 evening.** It refreshes this
+   list.
+
+Looked at and fixed: two pages reached from chat messages, Chat identities and an alert's
+Acknowledge link, drew with no sidebar or header. Both are in the frame now. The alert page reads
+with the skeleton, fails with `LoadFailed` and Try again, and keeps the alert on screen when an
+acknowledge fails (#1455).
+
+Looked at and settled: the slow-link weight, re-measured quiet (see "Weight"): 4.1 s.
 
 Looked at and fixed in a review of every page at 1440 px against Linear and Vercel (2026-11-29,
 contact sheets held and loaded): the header's crumb was lowercase on every product page ("redis",

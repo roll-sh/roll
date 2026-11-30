@@ -979,6 +979,11 @@ origins (browser search), once they're on main.
 | POST | `/v1/search/clusters/{id}/browser-keys` | a key a web page ships (above) `{name, indices or application, filter?, expires_in_s?, rate_limit?: {per_minute?, per_ip_per_minute?}, limits?: {max_concurrent?, max_result_window?, max_buckets?, max_items?, max_inference?, max_rerank_window?, max_body_bytes?, inference_endpoints?, allow_scripts?, allow_expensive_queries?, events?, chat?: {profiles, turns_per_minute?, input_tokens_per_minute?, output_tokens_per_minute?, max_concurrent?, max_history_turns?, cost?}}}` → the same fields plus `api_key` (once) and `url`. `limits.chat` lets the key run the chat profiles it names (rag.md, "Phase 2 as built"); without it the key can't chat. `limits.events` lets the page post `search_click` and `roll_conversion` events about what the key reaches (counted for its own visitor, never stored: relevance-experiments.md). 400 on an OpenSearch-flavor cluster; 409 past 20 browser keys |
 | POST | `/v1/search/clusters/{id}/chat/{profile}` | the cluster's `POST /_roll/chat/{profile}/_answer` as its owner ([rag.md](rag.md)): `{question, params?, messages?, stream?}` → `{answer (its markdown characters as numeric entities, rag.md), sources: [{n, _index, _id, _score, fields, passages}], cited, omitted, finish_reason, usage}`, or with `stream: true` its server-sent events (`sources`, `delta`, `done` or `error`). `read` on the cluster; `roll search chat` and the `search_chat` tool call it |
 | DELETE | `/v1/search/clusters/{id}/browser-keys/{key}` | revoke a browser key (204; 404 for any other key of the cluster; on a deleted cluster, a browser key of it is kept for the restore, which revokes it: 202) |
+| GET | `/v1/search/clusters/{id}/alerts` | health alert rules with their state ("Health alerts"): `{rules: [{id, name, metric, op, threshold, window, targets, state, reason, since, value, evaluated_at, created_at}]}` (`state`: ok, firing or maker_lost); a webhook target shows its origin only |
+| POST | `/v1/search/clusters/{id}/alerts` | `{name?, metric, op, threshold, window?, targets: [{type: webhook, url, secret} \| {type: slack \| discord, install, channel}]}` → 201 the rule; 400 for a private address, an install that isn't the caller's, or a bad window; 409 past 20 rules |
+| GET, DELETE | `/v1/search/clusters/{id}/alerts/{rule}` | one rule; deleting it drops what it still owed (204) |
+| POST | `/v1/search/clusters/{id}/alerts/{rule}/test` | 202 `{queued: [delivery ids]}`: a `search.alert.test` delivery per target, sent by the worker at once |
+| GET | `/v1/search/clusters/{id}/alerts/{rule}/deliveries` | the rule's newest 50 deliveries: `{deliveries: [{id, target, event, status, attempts, next_at, last_status, last_error, created_at, delivered_at}]}` |
 | GET | `/v1/search/clusters/{id}/remotes` | the remote clusters it holds credentials for: `{remotes: [{alias, cluster, cluster_id, key_id, minted, created_at, connected}]}` (never the key) |
 | PUT | `/v1/search/clusters/{id}/remotes/{alias}` | link another cluster of the same owner as remote `alias` (above): `{cluster, skip_unavailable?, access?}` or `{cluster, skip_unavailable?, api_key}` → `{alias, cluster, cluster_id, mode, proxy_address, key_id, minted, skip_unavailable?}`; 404 for a cluster the caller can't link to, missing or not. `admin` on both clusters for roll-access |
 | DELETE | `/v1/search/clusters/{id}/remotes/{alias}` | unlink: the remote's settings and credentials go, a key roll made is revoked (204) |
@@ -997,7 +1002,7 @@ origins (browser search), once they're on main.
 | POST | `/v1/search/clusters/{id}/query_rules/{ruleset}/test` | `POST _query_rules/<ruleset>/_test` `{match_criteria}`: the rules that match |
 | POST | `/v1/search/clusters/{id}/indices/{index}/refresh` | `POST /<index>/_refresh` |
 | POST | `/v1/search/clusters/{id}/indices/{index}/analyze` | `POST /<index>/_analyze` (a read) |
-| POST | `/v1/search/clusters/{id}/indices/{index}/evaluate` | Offline relevance evaluation ([relevance-experiments.md](relevance-experiments.md), section 1): `{judgments: [{query, ratings: [{_id, rating, _index?}]}] | judgments_list, configurations: [{name, request | template, query_param?}], metric?}`, one or two configurations, each a search body with `{{query}}` where each judged query goes (`request`), a search template (`template`: `{id}` or `{source}`, with `params`; the query goes in `query_param`, by default `query`), or a search application's own (`application`, evaluated on the application's name: each query rendered by its `_render_query` with `query_param` `query_string` unless said, and `variant: {experiment, variant}` puts that variant's params over it, so an A/B variant is scored before it takes traffic; a variant with a template of its own is a `template` configuration), up to 500 queries of 200 ratings (a rating's `_index` defaults to `{index}`; for a pattern or list each names its own, and for an alias each names its concrete index), `metric` one of `_rank_eval`'s (nDCG@10 by default). `judgments_list` names a stored list (below), read from its index, so the caller's grant must read `roll-judgments-<name>` too. Each configuration is one `_rank_eval` on the index, run as the index's routes run. Answers `{metric, queries, configurations: [{name, score, failed, queries: [{query, score, unrated, failure?}]}], comparison?}`, with two the second against the first: `{baseline, candidate, difference, better, worse, unchanged, better_queries, worse_queries}` (50 each, the largest change first). A configuration the cluster refuses answers the cluster's error. A read |
+| POST | `/v1/search/clusters/{id}/indices/{index}/evaluate` | Offline relevance evaluation ([relevance-experiments.md](relevance-experiments.md), section 1): `{judgments: [{query, ratings: [{_id, rating, _index?}]}] | judgments_list | judgment_id, configurations: [{name, request | template, query_param?}], metric?}`, one or two configurations, each a search body with `{{query}}` where each judged query goes (`request`), a search template (`template`: `{id}` or `{source}`, with `params`; the query goes in `query_param`, by default `query`), or a search application's own (`application`, evaluated on the application's name: each query rendered by its `_render_query` with `query_param` `query_string` unless said, and `variant: {experiment, variant}` puts that variant's params over it, so an A/B variant is scored before it takes traffic; a variant with a template of its own is a `template` configuration), up to 500 queries of 200 ratings (a rating's `_index` defaults to `{index}`; for a pattern or list each names its own, and for an alias each names its concrete index), `metric` one of `_rank_eval`'s (nDCG@10 by default). `judgments_list` names a stored list (below), read from its index, so the caller's grant must read `roll-judgments-<name>` too. On an OpenSearch-flavor cluster, `judgment_id` (a plain id: letters, digits, `-` and `_`, not starting with `_`) names a Search Relevance Workbench judgment list instead, read from the plugin's `search-relevance-judgment` through the plugin (the grant must read that too; the list must be `COMPLETED`; an index of that name the Workbench didn't make answers 409): its ratings are strings, read by the list's `type`: an imported list's as given (rounded, 0 to 100), a UBI or LLM list's graded as a click list's (0 for none, else rounded up, at most 3); past the bounds it keeps the 500 queries with the most ratings and each query's 200 highest, and the answer's `skipped: {queries, ratings}` counts the rest. Each configuration is one `_rank_eval` on the index, run as the index's routes run. Answers `{metric, queries, configurations: [{name, score, failed, queries: [{query, score, unrated, failure?}]}], comparison?, judgments_list?, judgment_id?, skipped?}`, with two the second against the first: `{baseline, candidate, difference, better, worse, unchanged, better_queries, worse_queries}` (50 each, the largest change first). A configuration the cluster refuses answers the cluster's error. A read |
 | GET | `/v1/search/clusters/{id}/judgments` | The cluster's judgment lists ([relevance-experiments.md](relevance-experiments.md), section 1): `{lists: [{name, index, source, queries, ratings, built_at, clicks?, expired?}]}` (`expired`: a list built from clicks past its days, which reads refuse until the metering pass deletes it). A list is an ordinary index, `roll-judgments-<name>` (one shard; a document per rating `{key, query, index?, doc_id, rating, source}`, `_id` a hash of query, index and document; its mapping's `_meta.roll_judgments` marks it and says how it was built), so it branches, snapshots, restores and exports with the cluster. The list routes name no index: they're for a grant on the whole cluster. A read |
 | GET | `/v1/search/clusters/{id}/judgments/{name}` | One list: `{name, index, meta, judgments}`, `judgments` in `evaluate`'s shape (sorted by query, then document). A document that isn't a rating (the index is the owner's, so anything may be written into it) answers 400 naming it, and a list holding a different number of ratings than it was written with (`_meta.roll_judgments.ratings`: being replaced right now, or a write that stopped partway) answers 409. A read |
 | PUT | `/v1/search/clusters/{id}/judgments/{name}` | Makes or replaces list `name` (1 to 64 of `a-z0-9_-`): `{judgments, source?}` (`manual`, the default, or `import`), up to 500 queries of 200 ratings; a repeated rating keeps the last. An existing list's index is deleted and made again, so replacing a list needs only write, as replacing a synonyms set does (deleting one needs delete); an index of that name that isn't a list is refused (409). Answers `{name, index, source, queries, ratings}`. A write |
@@ -1351,6 +1356,102 @@ analytics: the catalog's row goes with the analytics' rows, and the next meterin
 cluster's owner deletes every suggestions index roll built from it (marked at creation with
 `index.roll.suggestions.source` and `source_uuid`).
 
+## Health alerts
+
+Rules on a cluster's own health (logs-end-to-end.md, section 3; `crates/search-control/src/alerts.rs`),
+like Elastic Cloud's deployment alerts and Amazon OpenSearch Service's CloudWatch alarms on
+p99 latency and 5xx and 429 rates. They live in roll's catalog, not in the cluster, so they hold
+while it sleeps and nothing through its Elasticsearch API reads or changes them.
+
+- **A rule** is `{name?, metric, op, threshold, window, targets}`:
+  - `metric`: `p99_ms` or `p95_ms` (latency over the window, milliseconds), `error_rate` (5xx,
+    percent of requests), `throttle_rate` (429s, percent of requests), `request_rate` (requests
+    a second), or `month_cost_usd` (this UTC month's cost so far, priced as `…/usage` prices it;
+    no window);
+  - `op`: `>`, `>=`, `<` or `<=`; `window`: whole minutes from `1m` to `24h` (`5m`, `2h`);
+  - `targets` (1 to 5): `{type: "webhook", url, secret}` (the secret, 16 to 200 characters, is
+    the receiver's too, and is never answered), or `{type: "slack" | "discord", install, channel}`:
+    a channel of a roll code chat install (docs/code/chatops.md) of the rule maker's own roll code
+    owner, never a copied webhook URL.
+  - At most 20 rules a cluster.
+- **Evaluation.** Every metering pass (60 s), on one node of a fleet (the singleton
+  `search-alerts`), over the catalog's minute ring, which every node's pass fills: a window may
+  miss up to one pass of another node's newest requests. On one node a window is its whole minutes
+  and the current one so far, and `request_rate` is over the seconds that covers (not the window's
+  length, which made a 1-minute rule see a few seconds as a whole minute). On a fleet a window is
+  complete minutes only, ending a minute before the current one (every node's pass has written
+  those), so a rule sees a change 1 to 2 minutes late and never fires on half a minute (a 24h
+  window there is the 1,438 minutes the ring still holds). A node that dies loses up to one pass of
+  its minutes for good, which can change a 1-minute rule once falsely (a firing `p99_ms` rule reads
+  no value, resolves, and fires again a minute later). A window without requests gives latency and
+  the error rates no value, which never fires; its request rate is 0 (so `request_rate < 0.1 over
+  10m` tells a cluster nobody reaches any more). Answers show each rule's `state` (`ok`, `firing`,
+  or `maker_lost` with its `reason`: see "Who it sends as"), `since`, the last `value` and
+  `evaluated_at`.
+- **Changes are delivered at least once.** `ok` to `firing` (`search.alert.firing`) and back
+  (`search.alert.resolved`) are each a compare-and-swap on the rule in one catalog write that also
+  queues a delivery per target (search's own outbox, `search_alert_deliveries`: roll code's
+  delivery queue is in code's database, so a search state change couldn't promise into it in its
+  own transaction). Nothing is sent from a request or from the metering pass: a worker of its
+  own, started after each pass and each test send and awaited by neither, claims due rows under a
+  token of its own for 2 minutes (well past a send's timeouts), on the database's clock (one
+  clock for every node), and records each try only while the row is still its claim. Claims are
+  fair between tenants (a person's rule counts toward that person, wherever it is, so a project
+  co-member's rules on someone's cluster spend their own share; the operator's and a token's
+  rules toward the person the cluster's caps count, its owner or who made it in a project, else
+  the cluster): 8 sends at once on a node, a slot claimed again as each send ends or as
+  rows are queued, and at most 2 of a tenant's sends in flight on every node together, the
+  tenants with the fewest in flight first and among them the one served longest ago (round
+  robin), each its oldest first. So one tenant's backlog, or receivers that never answer, holds
+  at most its 2 sends however busy the worker is, and another tenant's alert takes a free slot at
+  once (modelled with 50 of one person's project clusters of 20 rules × 5 receivers that never
+  answer, every rule flipping each pass: a victim's firing is claimed with no wait, against up
+  to an hour before). A change still owed when the rule changes again is `superseded`: no longer owed, so not tried again (it may have been tried
+  already, or be in flight), and a receiver that was down gets the rule's state, not its
+  history. A send whose
+  answer was lost (a timeout after the receiver took it, a claim that lapsed mid-send) is tried
+  again: receivers dedupe on `x-roll-delivery` and keep the highest `seq` (the rule's change
+  number, rising with each change; a test send carries the current one). A rule keeps its newest
+  50 finished deliveries; a pending one is never trimmed.
+- **Webhooks** are signed as roll code's are: a POST of
+  `{event, at, seq, cluster: {id, name}, rule: {id, name, metric, op, threshold, window}, state,
+  value, text}` with `x-roll-event`, `x-roll-delivery`, `x-roll-timestamp` and
+  `x-roll-signature-256: sha256=<hex HMAC-SHA256(secret, "{timestamp}.{body}")>`. They go through
+  `roll_net::PublicOnly` with no redirects and a 10 s timeout: an address that's private, written
+  as one (refused when the rule is made: an IP literal, `localhost`, `*.localhost`, with or
+  without a trailing dot) or resolved to one (never sent), isn't reached, unless
+  the node allows it (`--search-alerts-allow-private`, local development). A 2xx is delivered;
+  anything else is tried again after 30 s, tripling to at most 6 h, 8 tries in all. Answers show
+  a webhook's origin only (its path may hold a token).
+- **Who it sends as.** A rule sends only as far as its maker still may: every send, webhook or
+  chat, asks roll-access whether the person who made it may still read the cluster (the
+  operator's rules always send), and a chat send whether the install is still theirs. A rule
+  made with an operator's scoped token sends only while roll-access would honour the token (the
+  gate's own test, `Access::standing`: not revoked, expired, idle past `max_idle_days` or of a
+  client the policy no longer allows) and it may still read the cluster, and uses no one's chat
+  install. Every pass asks too: a rule whose maker may no longer read the cluster isn't evaluated
+  (a pass that finds so only skips it; two in a row, and it stops: a lookup that failed reads as
+  "may not", and stopping on one would announce its rules' states again when they resume) and
+  shows `state: maker_lost` with its `reason` (a rule made with a token that expires stops
+  when it does, saying so), and starts again if they may again, saying it fires again if it
+  still does (what it owed while stopped was never sent); a send it still owed records why and
+  sends nothing. A pass asks once per maker and cluster.
+- **Chat** posts one line through roll code's install, as roll secrets' notices do, saying when
+    its state began (`firing at 2026-11-29 09:41 UTC`): chat has no `seq`, so a line that arrives
+    late reads as the older one. A Discord
+  channel must be in the install's own guild: roll code's shared helper checks it (roll
+  secrets' change to `post_access_notice`).
+- **Test sends** are a person's click, not a way to post in a loop: one a rule every 30 s, and
+  none while the rule has 20 deliveries pending (429).
+- **Routes** (rows in the table above): `GET …/alerts`, `POST …/alerts` (201), `GET` and
+  `DELETE …/alerts/{rule}`, `POST …/alerts/{rule}/test` (202: a test delivery queued per target,
+  `search.alert.test`) and `GET …/alerts/{rule}/deliveries` (the newest 50: `{id, target, event,
+  status: pending | delivered | failed | superseded, attempts, next_at, last_status, last_error,
+  created_at, delivered_at}`). `roll search alerts list|create|delete|test|deliveries`, the MCP tools
+  `search_list_alerts`, `search_get_alert`, `search_delete_alert`, `search_test_alert` and
+  `search_alert_deliveries` (making one sets a secret: no tool), and the Performance tab (each
+  rule's state beside its chart, every rule with a test send) use them.
+
 ## Metering and pricing
 
 Every 60 s the control plane accounts each loaded cluster's loaded time exactly (load and unload
@@ -1433,33 +1534,49 @@ filtered listing; and the auth matrix's probe of storage's nested route (also br
 
 Ranked; the top item is in progress. Updated as work lands (the watchdog reads this list).
 
-Working order (2026-11-28). Work in review or fixing first:
-- item 32's branch reset (#1149, fourth round: a branch's lineage kept durably, so `own_bytes`
-  holds after its indices were recreated; roll previews' restore points wait on it);
-- item 1's OpenSearch links (#1127, third round: one parse of remote expressions, so a `-alias:`
-  exclusion is authorized as searched; the real index name on every target);
-- item 30's read-only ES|QL (#1111, third round: filtered aliases next to a wildcard or behind a
-  `::data` selector);
-- item 14's semantic search on OpenSearch-flavor clusters (#1165: approved; small fixes, then it
-  lands);
-- item 11's RAG sanitizer (#1068, fifth round: bare domains, entity-decoding clients, multi-turn
-  history);
-- item 18's health alerts (#1211, first round: fenced deliveries off the metering pass, a webhook
-  target's secret catalogued as reveal; Discord channels tied to their server landed in #1256);
-- item 15's judgment lists, lists from clicks and the Search Relevance Workbench (#1189, #1194,
-  #1207, #1235, first round: the Workbench reads as the caller, experiments pin their cluster,
-  clicks count only where shown).
+Working order (2026-11-29). Work in review or fixing first:
+- item 29's read security (#1354, fifth round): a role query on a field the same role's
+  `field_security` hides fails open in searches, on main today, because the security filter is
+  built on the reader's field table; the fix builds it on the index's (filtered aliases bounding
+  suggest and get, and runtime-only fields failing closed, are reviewed and hold);
+- item 18's `_plugins/_alerting` on OpenSearch-flavor clusters (#1299, third round: the creator
+  resolved once per run and refused when gone, the alerting indices made without templates and
+  bound to a digest of each monitor, document-level alert caps, a redacted header kept only with
+  its URL and method, checked intervals);
+- item 15's follow-up: Elasticsearch's private `index.store.snapshot.*` settings refused outside
+  `_mount`'s own restore, plus the Workbench's last LOWs (stored bytes measured before parsing,
+  `index.roll.*` dropped from a foreign bucket's metadata, evaluate borrowing its list).
 
 Then:
-- item 18's OTLP metrics (#1265, in review), then OTLP over gRPC;
-- item 33's second slice (saved searches, surrounding documents, a field's chart);
-- item 18's `_plugins/_alerting` on OpenSearch-flavor clusters;
+- item 34's slice 1a (the design landed in #1402 after three reviews: the follower trusts only the
+  leader's tenure and what its adoption record names, keeps what it applied when it pauses,
+  fails or stops, and holds leader WAL for at most an hour of progress; section 9 lists what the
+  slice's PR settles);
+- item 18's OTLP over gRPC;
 - item 15: judgment-list routes classified by the list's index (`_from_clicks` then needs read on
   its body index);
 - item 16 (cold start at size): download scheduling alone doesn't keep the win (first write
   505 → 797 ms at load 120); the lazy-sections build on `feature/search-cold-start-at-size` is
-  rerun under one load before deciding.
+  rerun under one load before deciding;
+- item 11: `roll search chat` on a TTY prints a visible break instead of the joiner, if a terminal
+  (iTerm2, by its source) deletes U+2060 (rag.md, "Left to the renderer", has the one-line check);
+- `review_limits::a_failing_sort_script_stops_at_its_first_failure` asserts on a counter every test
+  in its binary bumps, so it fails now and then: give it a counter of its own.
 
+Landed 2026-11-28 (afternoon) and 29: read-only ES|QL for agents (#1111, item 30, after five
+reviews: every index a query reads authorized as it plans, views a wildcard reaches skipped when
+the caller can't use them); OTLP metrics (#1265, item 18: data points as Elasticsearch 9.5.5's own
+endpoint writes them, bounded per request); alerts on a cluster's own health (#1211, item 18:
+deliveries fenced off the metering pass, two in flight per person, a rule acting at its maker's
+rights now); the Search Relevance Workbench (#1207, #1235, item 15: judgment lists from UBI events
+bounded as they're built, experiments' stats, interrupted experiments resumed); judgment lists kept
+in the cluster and built from clicks (#1189, #1194, #1334); conversational search with citations
+and an OpenAI-compatible chat route (#1068, item 11), with plain-text links and terminals' dropped
+characters closed (#1386); a branch reset from a copy (#1149, #1311, item 32); OpenSearch-flavor
+clusters linking for cross-cluster search (#1127, #1350, #1398); semantic search on
+OpenSearch-flavor clusters (#1165, item 14); Discover's second slice (#1292, item 33); snapshot
+repositories verified on PUT (#1357); the cross-cluster replication design (#1402, item 34); and
+three timing tests that load can't break (#1291, #1308, #1356).
 Landed 2026-11-27 (evening) and 28: lighter tests (#1245, #1255, #1260, #1262: 2,295 → 2,134
 tests, `rust (search)` on GitHub 44-56 → 31-39 s, its test step 38 → 11-16 s, `--unit` no longer
 runs other products' rolld and CLI tests); OTLP traces (#1236); connector APIs need only
@@ -1798,7 +1915,9 @@ deterministic (#396).
    tokens in and out and concurrency per key and per derived key's user; #358's keys still can't
    call `_inference`), `roll search chat`, `search_chat`, and the Playground's "Save as profile".
    Left: chat tokens in the cluster's usage totals (rag.md, "Metering"), the `openai` client in Docker, the
-   retrieval fixture, and phase 3 (memory, query rewriting, OpenSearch's processor).
+   retrieval fixture, phase 3 (memory, query rewriting, OpenSearch's processor), and `roll search
+   chat` on a TTY: a visible break instead of the joiner, if a terminal deletes it (iTerm2
+   appears to: rag.md, "Left to the renderer").
 12. **The first query in a minute** (the guides landed in #604; sample data and a guided first
    query landed (#658): one click loads 1,000 generated products or 2,000 ECS log lines on the
    Overview of a cluster with no indices or from the Indices tab, then three queries run in place
@@ -1854,11 +1973,12 @@ deterministic (#396).
    (#1145). Offline evaluation landed in #1159 (`…/indices/{index}/evaluate`,
    `roll search index evaluate` for CI, `search_evaluate`, the Relevance tab's Evaluate); a
    search application's template and its experiment's variants scored the same way landed in
-   #1163. Next: judgment lists kept as indices, built from clicks, and OpenSearch's Search
-   Relevance Workbench (in progress). Then: classify the judgment-list routes by the list's
-   index (`roll-judgments-<name>`) instead of the whole cluster, so a grant limited to some
-   indices can manage its lists; `_from_clicks` then needs read on its body's `index` too,
-   through `OtherIndex`. Left: the `roll_` rule types and
+   #1163. Phase 1 of judgments is in review: lists kept as indices and evaluated by name
+   (#1189), lists built from clicks with COEC (#1194), and OpenSearch's Search Relevance
+   Workbench on OpenSearch-flavor clusters (`feature/search-relevance-workbench`). Then: classify
+   the judgment-list routes by the list's index (`roll-judgments-<name>`) instead of the whole
+   cluster, so a grant limited to some indices can manage its lists; `_from_clicks` then needs read
+   on its body's `index` too, through `OtherIndex`. Left: the `roll_` rule types and
    dynamic re-ranking.
 16. **Cold start at size**: the 19.8 ms cold start is a 50k-document index from local cache.
    Measured at 1M documents (docs/benchmarks/search.md, "Cold start at size"): a wake from the
@@ -1883,9 +2003,9 @@ deterministic (#396).
    Observability's managed OTLP intake, OpenSearch Ingestion and the
    Alerting plugin). Landed: the OTLP/HTTP logs intake and `otel` keys (#1178:
    `POST /_otlp/v1/logs`, protobuf or JSON, OTel-native documents in `logs-*.otel-*` data streams,
-   every value charged as it's built) and Watcher's Alerts tab (#1180). In progress: alerts on a
-   cluster's own p99, 5xx and 429s (`feature/search-health-alerts`) and Discover's saved searches
-   (item 33). Left:
+   every value charged as it's built), Watcher's Alerts tab (#1180), and health alerts on a
+   cluster's own p99, 5xx, 429s and cost ("Health alerts", #1211). In progress: Discover's saved
+   searches (item 33). Left:
    - **The shard limit** (landed in #1224): `cluster.max_shards_per_node`
      enforced, as Elasticsearch and OpenSearch do, on every create (explicit, auto-create, a data
      stream's backing index, rollover), on opening closed indices, and on restore, resize and
@@ -2264,8 +2384,7 @@ deterministic (#396).
    servers lead with read-only SQL, and ES|QL is search's): `POST /v1/search/clusters/{id}/esql`
    (and per index), `read` in the catalogue, every index the query reads (`FROM`, `LOOKUP JOIN`,
    `ENRICH`) authorized against the grant's scope as it plans, sync only, storing nothing; the
-   `search_esql` tool and `roll search esql`. Queued (`feature/search-esql-route`) behind item 4's
-   ENRICH fix, which it depends on.
+   `search_esql` tool and `roll search esql`. Landed in #1111 after five reviews.
 31. **Re-embedding an index's own documents** (landed in #1132;
    asked by roll MCP, 2026-11-26): an index whose `semantic_text` field came after its documents
    had no embeddings, and an agent's only way was reading pages and writing them back.
@@ -2360,4 +2479,4 @@ deterministic (#396).
    [cross-cluster-replication.md](cross-cluster-replication.md): the surface to match (both
    references, observed), the follower in the same store, another region's store, promotion,
    security, metering, and the slices to build, starting with a same-store, same-owner follower
-   on Elasticsearch's flavor.
+   on Elasticsearch's flavor. The design landed in #1402 after three reviews; slice 1a is next.
