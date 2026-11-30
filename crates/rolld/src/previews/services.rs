@@ -178,21 +178,7 @@ impl roll_previews::ports::Apps for RollApps {
         let path = Self::env_path(&id, &t.environment);
         // Private like the preview: roll apps' proxy checks the same token (link access), or
         // signs people in through roll's dashboard (team access); the bypass opens either.
-        let access = match (&t.access_token, t.signed_in) {
-            (Some(token), _) => Some(json!({ "token": token })),
-            (None, true) => Some(json!({ "signed_in": true })),
-            (None, false) => None,
-        }
-        .map(|mut a| {
-            if let Some(hash) = &t.bypass_sha256 {
-                a["bypass_sha256"] = json!(hash);
-            }
-            // Its webhook URLs (roll apps' gate: that path only, `?roll_hook=`, no cookie).
-            if !t.webhooks.is_empty() {
-                a["webhooks"] = json!(t.webhooks.iter().map(|(path, hash)| json!({ "path": path, "token_sha256": hash })).collect::<Vec<_>>());
-            }
-            a
-        });
+        let access = t.apps_access();
         // The project's egress: with `roll`, roll apps runs it on a network with no route out (a
         // runtime that can't is a 409, which fails the deploy rather than running it open).
         let closed = t.egress == roll_previews::settings::EgressRule::Roll;
