@@ -90,6 +90,7 @@
 .card{width:300px;padding:12px;border-radius:12px;border:1px solid rgba(255,255,255,.14);background:#0a0a0a;color:#ededed;
  box-shadow:0 12px 32px rgba(0,0,0,.45);display:grid;gap:8px}
 .muted{color:#8f8f8f;font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.said{white-space:normal}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px}
 textarea,input.name{width:100%;padding:8px;border-radius:8px;border:1px solid rgba(255,255,255,.14);background:#000;color:#ededed}
 textarea{min-height:72px;resize:vertical}
