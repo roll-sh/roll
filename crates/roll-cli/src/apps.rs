@@ -356,12 +356,20 @@ pub enum AppsCmd {
         /// Deploy what `roll up` uploads from now on.
         #[arg(long)]
         upload: bool,
-        /// `auto` (detect; a Dockerfile wins) or `dockerfile`.
-        #[arg(long, value_parser = ["auto", "dockerfile"])]
+        /// `auto` (detect; a Dockerfile wins), `dockerfile`, or `buildpacks` (Cloud Native
+        /// Buildpacks: the builder image's buildpacks detect and build it).
+        #[arg(long, value_parser = ["auto", "dockerfile", "buildpacks"])]
         builder: Option<String>,
         /// The Dockerfile's path in the tree.
         #[arg(long)]
         dockerfile: Option<String>,
+        /// `--builder buildpacks`' builder image (`none`: Heroku's heroku/builder:24, pinned).
+        #[arg(long)]
+        builder_image: Option<String>,
+        /// The image a buildpacks build runs on (`none`: the builder's run image, or another
+        /// builder's own image).
+        #[arg(long)]
+        run_image: Option<String>,
         /// A multi-stage Dockerfile's stage to build (`--target`); `none`: its last.
         #[arg(long)]
         stage: Option<String>,
@@ -4120,7 +4128,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
-        AppsCmd::Set { target, name, repo, root, image, upload, builder, dockerfile, stage, install, build_command, output, build_start, health_timeout, health_every, health_failures, health_command, alert_memory, alert_errors, alert_p95, alert_log, alert_log_count, alert_cpu, alert_metric, alert_anomaly, min, max, cpu, memory, port, start, pre_deploy, teardown, health, schedule, timezone, kind, concurrency, suspend_after, sleep_after, timeout, retries, volume, watch, packages, build_timeout, build_size, submodules, submodule_repos, lfs, otel, rollout, rollout_step, rollout_errors, rollout_manual, rollout_checks, overlap, h2c, health_grpc, scale, public, drain, cpu_target, busy_cpu, memory_target, latency_target, oidc_audience, push, restart, restart_tries, affinity, tcp, udp, rollback_on_crash, rebuild_on_base, block_on, queue, alert_capacity, alert_route, skew_protection, rollout_slo_burn, rollout_p95, floor, floor_timezone, set } => {
+        AppsCmd::Set { target, name, repo, root, image, upload, builder, dockerfile, builder_image, run_image, stage, install, build_command, output, build_start, health_timeout, health_every, health_failures, health_command, alert_memory, alert_errors, alert_p95, alert_log, alert_log_count, alert_cpu, alert_metric, alert_anomaly, min, max, cpu, memory, port, start, pre_deploy, teardown, health, schedule, timezone, kind, concurrency, suspend_after, sleep_after, timeout, retries, volume, watch, packages, build_timeout, build_size, submodules, submodule_repos, lfs, otel, rollout, rollout_step, rollout_errors, rollout_manual, rollout_checks, overlap, h2c, health_grpc, scale, public, drain, cpu_target, busy_cpu, memory_target, latency_target, oidc_audience, push, restart, restart_tries, affinity, tcp, udp, rollback_on_crash, rebuild_on_base, block_on, queue, alert_capacity, alert_route, skew_protection, rollout_slo_burn, rollout_p95, floor, floor_timezone, set } => {
             let svc = service(api, &target).await?;
             // The service's rollout with what was given replaced (the API takes it whole).
             let rollout = if rollout.is_some() || rollout_step.is_some() || rollout_errors.is_some() || rollout_manual.is_some() || rollout_checks.is_some() || overlap.is_some() || rollout_slo_burn.is_some() || rollout_p95.is_some() {
@@ -4237,7 +4245,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                     build.insert("packages".into(), json!(names));
                 }
             }
-            for (k, v) in [("builder", builder.map(Value::from)), ("dockerfile", text(dockerfile)), ("target", text(stage)), ("install", text(install)), ("build", text(build_command)), ("output", text(output)), ("start", text(build_start))] {
+            for (k, v) in [("builder", builder.map(Value::from)), ("dockerfile", text(dockerfile)), ("builder_image", text(builder_image)), ("run_image", text(run_image)), ("target", text(stage)), ("install", text(install)), ("build", text(build_command)), ("output", text(output)), ("start", text(build_start))] {
                 if let Some(v) = v {
                     build.insert(k.into(), v);
                 }

@@ -63,9 +63,10 @@ fn apply_one(c: &AppConfig, build: &Build, run: &Run) -> Result<(Build, Run)> {
             apps_build::Builder::Auto => Builder::Auto,
             apps_build::Builder::Dockerfile => Builder::Dockerfile,
             apps_build::Builder::Functions => Builder::Functions,
+            apps_build::Builder::Buildpacks => Builder::Buildpacks,
         };
     }
-    for (from, to) in [(&c.dockerfile, &mut b.dockerfile), (&c.install, &mut b.install), (&c.build, &mut b.build), (&c.start, &mut b.start), (&c.pre_deploy, &mut r.pre_deploy), (&c.health_path, &mut r.health_path)] {
+    for (from, to) in [(&c.dockerfile, &mut b.dockerfile), (&c.builder_image, &mut b.builder_image), (&c.run_image, &mut b.run_image), (&c.install, &mut b.install), (&c.build, &mut b.build), (&c.start, &mut b.start), (&c.pre_deploy, &mut r.pre_deploy), (&c.health_path, &mut r.health_path)] {
         if from.is_some() {
             to.clone_from(from);
         }
