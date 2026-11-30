@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { type NoteRecording, Stage, isShell, shell } from "@/lib/preview-recording";
 import { noteRecording } from "@/lib/previews-api";
 import { errorText } from "./previews-common";
+import { Connecting } from "../ui";
 
 /** The scrubber's own scale: its end is the note's moment exactly, however long the replay. */
 const SCRUB = 1000;
@@ -53,7 +54,7 @@ function Replay({ previewId, note }: { previewId: string; note: string }) {
     };
   }, [previewId, note]);
   if (error) return <p className="mt-1 text-subtle">{error}</p>;
-  if (!data) return <p className="shimmer mt-1 text-muted">Reading the replay…</p>;
+  if (!data) return <div className="mt-1 text-muted"><Connecting shape="lines" rows={2} label="Reading the replay…" /></div>;
   return <Player data={data} />;
 }
 
