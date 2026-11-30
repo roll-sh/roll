@@ -1091,7 +1091,9 @@ new version of its secret, and a delete makes a tombstone version, so history is
   environment's state at that point from its versions and writes one new change that brings the
   environment back to it: it sets keys that changed, restores keys that were deleted and deletes
   keys that didn't exist yet. Rollback never rewrites history: the rollback itself can be rolled
-  back.
+  back. It is of the shared keys and the caller's own personal values: another person's
+  overrides are left as they are (neither taken back nor restored, and never in its answer),
+  and each person rolls their own back with their own rollback.
 - **Snapshot.** `GET …/changes/{seq}` with `?state=1` lists every key as it was after that change
   (metadata and fingerprints).
 - **Values as they were.** `GET …/values?seq=` (or `?at=` a time) answers a folder's own values as
@@ -7018,13 +7020,19 @@ don't change what the secret is, only its credential.
 
 A **personal value** is no part of a change request, and needs no approval. A request shows its
 reviewers what they approve, and a personal value's key is its person's alone; and an approval
-guards what the environment's readers and runtimes get, which a personal value never reaches. So
-`POST …/requests` with a `type: "personal"` op is a 400 that says to set it directly, and a write
-of only the caller's own personal values applies in a protected environment and under a folder's
-change policy (a batch that also changes a shared key is 409 `approval_required` as a whole: send
-the two apart). A request opened before this that holds a personal op shows that item to its
-author alone, and applying it is 409 `stale`. A rollback that would rewrite someone else's
-personal values still needs its approval.
+guards what the environment's readers and runtimes get, which a personal value never reaches. So:
+
+- a write of only the caller's own personal values applies at once, in a protected environment
+  and under a folder's change policy, on the caller's own `write` there (a typed key's rule,
+  references and every other check on a write still apply);
+- a batch that also changes a shared key is 409 `approval_required` as a whole, as before, and
+  the request the client then opens with the same operations (`POST …/requests`) carries the
+  shared ones only: its personal ones are written as the caller's own change, in the transaction
+  that opens the request (both or neither);
+- `POST …/requests` with nothing but personal ops is a 400 that says to set them directly;
+- `…/requests/{id}/values` never opens a personal value for anyone but its person. A request
+  opened before this that holds a personal op shows that item to its author alone, and applying
+  it is 409 `stale`.
 
 **Change policies per folder**, as Infisical's approval policies on secret paths: a folder of an
 environment that isn't protected as a whole can still take changes only through approved requests.
@@ -7536,11 +7544,11 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/diff` | `{dotenv} \| {json}, path?` | `{added, changed, same, missing, references, linked}`: a local copy against the folder by fingerprint, names only (`reveal`, audited) |
 | `POST /environments/{env}/import` | `{dotenv \| json, path?, overwrite?, replace?, message?, request?, if_seq?}` (`json`'s array items may say `sensitive: true`: the key gets the tag) | 201 `Applied & {skipped}` or `{request, skipped}` |
 | `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` (a personal value's item only for its owner; 404 for a change that only wrote another person's; fingerprints only where the caller may reveal the key: `null` in an item, `""` in `state`) |
-| `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?}` | 201 `Applied` |
+| `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?}` | 201 `Applied` (shared keys and the caller's own personal values) |
 | `GET /compare?from=&to=&path=` | | `Compare` |
 | `POST /environments/{env}/promote?from=` | `{path?, keys?, message?}` | 201 `Applied` |
 | `GET /environments/{env}/requests?state=&limit=&before=` | | `Request[]`, newest first (200 at most); with `limit` (1-200) or `before`: `{requests: Request[], next?}`, `next` the next page's `before` while more may follow (`state` filters in SQL, one of `Request.state`'s or a 400, folder reach after it: a page is read again, 10 times at most, until it's full) |
-| `POST /environments/{env}/requests` | `Batch` | 201 `Request` (400 for a `type: "personal"` op: a personal value is set directly and needs no approval) |
+| `POST /environments/{env}/requests` | `Batch` | 201 `Request` of the shared ops (the caller's `type: "personal"` ops are written with it, needing no approval; 400 when there are no others) |
 | `GET /environments/{env}/requests/{id}` | | `Request` |
 | `GET /environments/{env}/requests/{id}/values` | | `RequestValue[]` (`reveal`; audited: the value now and the one proposed) |
 | `POST /environments/{env}/requests/{id}/review` | `{verdict: "approve"\|"reject", comment?}` | `Request` |
