@@ -912,6 +912,13 @@ impl Cluster {
         self.started.elapsed().as_millis() as u64
     }
 
+    /// Holds every metadata change off until the guard is dropped ([`Cluster::update`] waits
+    /// for it): what is checked against [`Cluster::state`] under it and recorded elsewhere is
+    /// one step against any change. Never call [`Cluster::update`] while holding it.
+    pub async fn hold_changes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.write.lock().await
+    }
+
     /// Applies a metadata change: on success the new state is persisted, then published.
     pub async fn update<R>(&self, f: impl FnOnce(&mut ClusterState) -> EsResult<R>) -> EsResult<R> {
         let _guard = self.write.lock().await;

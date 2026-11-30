@@ -127,6 +127,18 @@ impl Control {
         if row.target_id != leader {
             return FollowCheck::Denied(format!("remote cluster [{alias}] no longer names the cluster this index follows"));
         }
+        // The grant before anything else: a follower whose grant was revoked is cut off (it
+        // pauses), whatever became of its leader since. The row outlives a deleted leader
+        // until its purge.
+        match self.store.follow_grant(leader, &l.id, index_uuid).await {
+            Ok(Some(g)) if g.expires_at.is_some_and(|e| e <= crate::meter::now_ms()) => return FollowCheck::Denied(format!("the API key of remote cluster [{alias}] expired")),
+            // The key that was granted is the link's key: a link made again with another key
+            // asks the leader again.
+            Ok(Some(g)) if g.key_id != row.key_id => return FollowCheck::Denied(format!("remote cluster [{alias}] was linked again with another key")),
+            Ok(Some(_)) => {}
+            Ok(None) => return FollowCheck::Denied(format!("remote cluster [{alias}] no longer grants replication of the leader index")),
+            Err(e) => return FollowCheck::Unknown(e.to_string()),
+        }
         let t = match self.store.get(leader).await {
             Ok(Some(t)) => t,
             // The catalog has no live cluster of that id: deleted (its kept copy is promotion's).
@@ -136,15 +148,7 @@ impl Control {
         if !self.link_holds(&row, &l, &t).await {
             return FollowCheck::Denied(format!("the link to remote cluster [{alias}] no longer holds"));
         }
-        match self.store.follow_grant(&t.id, &l.id, index_uuid).await {
-            Ok(Some(g)) if g.expires_at.is_some_and(|e| e <= crate::meter::now_ms()) => FollowCheck::Denied(format!("the API key of remote cluster [{alias}] expired")),
-            // The key that was granted is the link's key: a link made again with another key
-            // asks the leader again.
-            Ok(Some(g)) if g.key_id != row.key_id => FollowCheck::Denied(format!("remote cluster [{alias}] was linked again with another key")),
-            Ok(Some(_)) => FollowCheck::Granted { leader: t.name },
-            Ok(None) => FollowCheck::Denied(format!("remote cluster [{alias}] no longer grants replication of the leader index")),
-            Err(e) => FollowCheck::Unknown(e.to_string()),
-        }
+        FollowCheck::Granted { leader: t.name }
     }
 
     /// The grants cluster `id` gave its followers (for tests and the operator).

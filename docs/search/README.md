@@ -32,6 +32,9 @@ pnpm dev                                # dashboard: /dashboard/search
 | `--search-tls-cert`, `--search-tls-key`            |                   | serve HTTPS (PEM) |
 | `--search-domain` (`ROLL_SEARCH_DOMAIN`)           |                   | clusters at `<name>.<domain>` (SNI / `Host` routing) |
 | `--search-idle-unload` (`ROLL_SEARCH_IDLE_UNLOAD`) | `300`             | seconds without requests before a cluster sleeps (default for new clusters) |
+| `--search-follow-poll-ms` (`ROLL_SEARCH_FOLLOW_POLL_MS`) | `1000`      | cross-cluster replication: how often a follower index looks at its leader while its looks find something |
+| `--search-follow-idle-poll` (`ROLL_SEARCH_FOLLOW_IDLE_POLL`) | `30`    | seconds an idle follower index waits between looks at most (the wait doubles after each look that finds nothing) |
+| `--search-follow-max-indices` (`ROLL_SEARCH_FOLLOW_MAX_INDICES`) | `64` | the most follower indices one cluster may have |
 | `--search-cache-bytes`                             | 10 GiB            | local disk cache for segments |
 | `--search-sync-objects`                            | off               | acknowledge writes once the WAL is in object storage (ephemeral disks) |
 | `--search-proxy-protocol`                          | off               | PROXY protocol headers (behind an NLB or HAProxy) |

@@ -355,7 +355,7 @@ pub static INDEX_SETTINGS: &[IndexSetting] = &[
     s!("index.version.created", Computed, Str, Private),
     s!("index.warmer.enabled", D("true"), B, Dynamic),
     s!("index.write.wait_for_active_shards", D("1"), ActiveShards, Dynamic),
-    s!("index.xpack.ccr.following_index", D("false"), B, Static),
+    s!("index.xpack.ccr.following_index", D("false"), B, Private),
     s!("index.xpack.version", D(""), Str, Static),
     s!("index.xpack.watcher.template.version", D(""), Str, Static),
 ];

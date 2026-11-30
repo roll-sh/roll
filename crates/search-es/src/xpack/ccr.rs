@@ -49,6 +49,12 @@ pub const FOLLOWING_SETTING: &str = "index.xpack.ccr.following_index";
 /// (`{"follower": <its id>, "index": <leader index>}`). Honoured only on a link's own request.
 pub const AUTHORIZE_HEADER: &str = "x-roll-ccr-authorize";
 
+/// What following a leader index takes on the leader: granted by the index privilege
+/// `cross_cluster_replication` (and by `all`), which the link's cross-cluster key carries for
+/// the names of its `replication` access and the follower cluster's user must carry for the
+/// leader index in its `remote_indices`. roll's own action name: no Elasticsearch action.
+pub const FOLLOW_ACTION: &str = "indices:internal/roll/ccr/follow_leader";
+
 /// The most of [`AUTHORIZE_HEADER`] a leader reads.
 const MAX_AUTHORIZE: usize = 4 << 10;
 
@@ -408,9 +414,31 @@ async fn authorize(ctx: &Ctx<'_>, raw: &str) -> EsResult<Reply> {
     if asked.get("refresh").and_then(Value::as_bool) == Some(true) {
         return refresh(ctx, follower, asked.get("index_uuid").and_then(Value::as_str).unwrap_or_default()).await;
     }
+    if asked.get("release").and_then(Value::as_bool) == Some(true) {
+        return release(ctx, follower, asked.get("index_uuid").and_then(Value::as_str).unwrap_or_default()).await;
+    }
     let Some(name) = asked.get("index").and_then(Value::as_str) else {
         return Err(EsError::illegal_argument("a follow request names its follower and the leader index"));
     };
+    // Who asks, first: the link's key, limited by the follower cluster's user (its
+    // `remote_indices` for this cluster, sent with the request). Both must carry replication
+    // of the name, and the answer for a name they don't is the same whether or not an index
+    // has it.
+    let p = crate::xpack::security::principal(ctx);
+    let key_id = match &p.kind {
+        crate::xpack::security::AuthKind::ApiKey(a) if a.cross_cluster => a.id.clone(),
+        _ => return Err(EsError::security(403, format!("following [{name}] needs a cross-cluster API key with [replication] access to it"))),
+    };
+    let unauthorized = || {
+        EsError::security(
+            403,
+            format!("action [indices:admin/xpack/ccr/put_follow] towards remote cluster is unauthorized for API key id [{key_id}] of {}: it has no [cross_cluster_replication] privilege on index [{name}]", who(p)),
+        )
+    };
+    let may = |st: &ClusterState| key_replicates(st, &key_id, name, ctx.now_ms) && crate::xpack::security::effective(&crate::xpack::security::file_roles(ctx.cluster), st, p).allows_index(FOLLOW_ACTION, name);
+    if !may(&st) {
+        return Err(unauthorized());
+    }
     let Some(idx) = st.metadata.indices.get(name) else {
         // Observed: an alias is refused by name, anything else missing is a 404.
         if st.metadata.indices.values().any(|i| i.aliases.contains_key(name)) {
@@ -422,24 +450,28 @@ async fn authorize(ctx: &Ctx<'_>, raw: &str) -> EsResult<Reply> {
     if unfollowable(idx) {
         return Err(EsError::index_not_found_bare(name));
     }
-    let key_id = match &crate::xpack::security::principal(ctx).kind {
-        crate::xpack::security::AuthKind::ApiKey(a) if a.cross_cluster => a.id.clone(),
-        _ => return Err(EsError::security(403, format!("following [{name}] needs a cross-cluster API key with [replication] access to it"))),
-    };
-    if !key_replicates(&st, &key_id, name, ctx.now_ms) {
-        return Err(EsError::security(
-            403,
-            format!("action [indices:admin/xpack/ccr/put_follow] towards remote cluster is unauthorized for API key id [{key_id}]: its [replication] access doesn't name index [{name}]"),
-        ));
-    }
     if idx.is_closed() {
         return Err(EsError::closed_index(&idx.name, &idx.uuid));
     }
     let storage = ctx.cluster.engine.follow_storage().ok_or_else(no_storage)?;
     let history = storage.make_followable(ctx.cluster).await?;
     let grants = ctx.cluster.config.follow_grants.as_ref().ok_or_else(no_storage)?;
-    let expires_ms = st.metadata.xpack.get(crate::xpack::security::api_keys::KEYS, &key_id).and_then(|k| k.get("expiration")).and_then(Value::as_i64);
-    grants.grant(links::local_ref(ctx.cluster), Grant { follower: follower.to_string(), index_uuid: idx.uuid.clone(), key_id, expires_ms }).await?;
+    {
+        // The grant is recorded while no change of this cluster's state can run, checked
+        // against the state as it is then: a change that revokes the key (or narrows it, or
+        // removes the index) either came before, and the follow is refused, or comes after,
+        // and deletes the grant before it is saved (`drop_dead_grants`).
+        let _unchanged = ctx.cluster.hold_changes().await;
+        let now = ctx.cluster.state();
+        if !may(&now) {
+            return Err(unauthorized());
+        }
+        if !now.metadata.indices.get(name).is_some_and(|i| i.uuid == idx.uuid && !i.is_closed() && !unfollowable(i)) {
+            return Err(EsError::index_not_found_bare(name));
+        }
+        let expires_ms = now.metadata.xpack.get(crate::xpack::security::api_keys::KEYS, &key_id).and_then(|k| k.get("expiration")).and_then(Value::as_i64);
+        grants.grant(links::local_ref(ctx.cluster), Grant { follower: follower.to_string(), index_uuid: idx.uuid.clone(), key_id: key_id.clone(), expires_ms }).await?;
+    }
     Reply::ok(obj! {
         "cluster" => ctx.cluster.name.clone(),
         "cluster_id" => links::local_ref(ctx.cluster),
@@ -447,6 +479,31 @@ async fn authorize(ctx: &Ctx<'_>, raw: &str) -> EsResult<Reply> {
         "index_uuid" => idx.uuid.clone(),
         "history" => history.map(Value::from).unwrap_or(Value::Null),
     })
+}
+
+/// How an error names the follower cluster's user a link request was sent for.
+fn who(p: &crate::xpack::security::Principal) -> String {
+    match &p.kind {
+        crate::xpack::security::AuthKind::ApiKey(a) => a.remote.as_ref().map_or_else(|| "the remote cluster".to_string(), |r| r.who.clone()),
+        _ => "the remote cluster".to_string(),
+    }
+}
+
+/// A follower gives a grant back: its follow failed after the leader said yes, or it
+/// unfollowed. Only the key the grant was made for may.
+async fn release(ctx: &Ctx<'_>, follower: &str, index_uuid: &str) -> EsResult<Reply> {
+    let key_id = match &crate::xpack::security::principal(ctx).kind {
+        crate::xpack::security::AuthKind::ApiKey(a) if a.cross_cluster => a.id.clone(),
+        _ => return Err(EsError::security(403, "not a cross-cluster API key")),
+    };
+    let grants = ctx.cluster.config.follow_grants.as_ref().ok_or_else(no_storage)?;
+    let leader = links::local_ref(ctx.cluster);
+    let _unchanged = ctx.cluster.hold_changes().await;
+    let mine: Vec<Grant> = grants.held(leader).into_iter().filter(|g| g.follower == follower && g.index_uuid == index_uuid && g.key_id == key_id).collect();
+    if !mine.is_empty() {
+        grants.revoke(leader, &mine).await?;
+    }
+    Reply::ok(obj! { "released" => !mine.is_empty() })
 }
 
 /// A follower it already granted asks this cluster's tenure to say what it adopted (a tenure
@@ -589,6 +646,12 @@ fn follower_index(st: &ClusterState, name: &str, leader: &IndexMeta, overrides: 
     for k in ["index.blocks.write", "index.blocks.read_only", "index.blocks.read_only_allow_delete", "index.blocks.read", "index.blocks.metadata", "index.verified_before_close"] {
         settings.remove(k);
     }
+    // What roll keeps about the leader index's own relations (its suggestions source, its
+    // relevance store) isn't the follower's.
+    let own: Vec<String> = settings.keys().filter(|k| k.starts_with("index.roll.")).cloned().collect();
+    for k in own {
+        settings.remove(&k);
+    }
     settings.merge(overrides);
     let uuid = names::random_uuid();
     settings.set("index.uuid", uuid.clone());
@@ -668,44 +731,36 @@ pub async fn follow(ctx: &Ctx<'_>) -> EsResult<Reply> {
     };
     let storage = ctx.cluster.engine.follow_storage().ok_or_else(no_storage)?;
     check_overrides(&req.settings)?;
+    // The follower's own settings pass what index creation asks of a request's settings.
+    crate::meta::index_settings::validate_keys_and_values(st.dialect, &req.settings)?;
+    crate::meta::index_settings::reject_private(st.dialect, &req.settings)?;
+    // Everything this cluster can refuse by itself, before the leader is asked (and grants).
+    if st.metadata.indices.contains_key(&name) || st.metadata.indices.values().any(|i| i.aliases.contains_key(&name)) || st.metadata.data_streams.contains_key(&name) {
+        return Err(name_taken(&name));
+    }
+    let max = storage.max_followers();
+    let too_many = move |st: &ClusterState| match followers(st).len() >= max {
+        true => Err(EsError::illegal_argument(format!("this cluster has [{max}] follower indices already, the most a roll search cluster may have: unfollow or delete one first"))),
+        false => Ok(()),
+    };
+    too_many(&st)?;
     // The leader decides, in its own security state, and gets ready to be followed.
     let answer = ask_leader(ctx, &links, &remote.alias, &target, &req.leader_index).await?;
     let text = |k: &str| answer.get(k).and_then(Value::as_str).map(str::to_string);
     let (Some(leader_name), Some(leader_id), Some(leader_uuid)) = (text("cluster"), text("cluster_id"), text("index_uuid")) else {
         return Err(EsError::illegal_state(format!("remote cluster [{}] didn't answer the follow request", remote.alias)));
     };
-    if st.metadata.indices.contains_key(&name) || st.metadata.indices.values().any(|i| i.aliases.contains_key(&name)) || st.metadata.data_streams.contains_key(&name) {
-        return Err(name_taken(&name));
-    }
-    let leader_state = storage.leader_state(&leader_name, &leader_uuid).await?;
-    let leader = index_in_state(&leader_state.json, &leader_uuid, ctx.cluster.dialect)?.ok_or_else(|| EsError::index_not_found_bare(&req.leader_index))?;
-    let now = ctx.now_ms;
-    let record = FollowRecord {
-        remote_cluster: remote.alias.clone(),
-        leader_index: req.leader_index.clone(),
-        leader_cluster: leader_id,
-        leader_index_uuid: leader_uuid,
-        leader_history: leader_state.history.or_else(|| text("history")),
-        status: FollowStatus::Following,
-        reason: None,
-        parameters: req.parameters,
-        leader_mapping_version: leader.mapping_version,
-    };
-    let (overrides, index_name) = (req.settings, name.clone());
-    let uuid = ctx
-        .cluster
-        .update(move |st| {
-            if st.metadata.indices.contains_key(&index_name) {
-                return Err(name_taken(&index_name));
+    // From here on the leader holds a grant: a follow that fails gives it back.
+    let made = follow_granted(ctx, &storage, &name, req, &remote.alias, leader_name, leader_id, leader_uuid.clone(), text("history"), too_many).await;
+    let uuid = match made {
+        Ok(uuid) => uuid,
+        Err(e) => {
+            if !follows_leader_index(&ctx.state(), &leader_uuid) {
+                release_grant(ctx.cluster, links, &remote.alias, &target, &leader_uuid);
             }
-            let idx = follower_index(st, &index_name, &leader, &overrides, now);
-            let uuid = idx.uuid.clone();
-            st.metadata.indices.insert(index_name.clone(), Arc::new(idx));
-            st.check_unique_names()?;
-            store::put(st, FOLLOWS, &uuid, record.to_value(), now)?;
-            Ok(uuid)
-        })
-        .await?;
+            return Err(e);
+        }
+    };
     // With `wait_for_active_shards` the answer waits for the follower's first read of its
     // leader; without, the index follows all the same (the storage's own schedule), and the
     // answer says so as Elasticsearch's does.
@@ -714,6 +769,69 @@ pub async fn follow(ctx: &Ctx<'_>) -> EsResult<Reply> {
         storage.settle(ctx.cluster, Some(&uuid)).await?;
     }
     Reply::ok(obj! { "follow_index_created" => true, "follow_index_shards_acked" => wait, "index_following_started" => wait })
+}
+
+/// Whether a follower index of this cluster follows the leader index with this uuid.
+fn follows_leader_index(st: &ClusterState, leader_index_uuid: &str) -> bool {
+    st.metadata.xpack.iter(FOLLOWS).filter_map(|(_, v)| FollowRecord::from_value(v)).any(|r| r.leader_index_uuid == leader_index_uuid)
+}
+
+/// Gives the leader's grant for `leader_index_uuid` back (best effort, on a task of its own:
+/// a grant nobody uses is deleted with its key or its link at the latest).
+fn release_grant(cluster: &Cluster, links: Arc<dyn Links>, alias: &str, target: &str, leader_index_uuid: &str) {
+    let mut req = links::system_request(cluster, "GET", "/_cluster/state/version");
+    req.headers.push((AUTHORIZE_HEADER.into(), obj! { "follower" => links::local_ref(cluster), "index_uuid" => leader_index_uuid, "release" => true }.to_json()));
+    let (local, alias, target, wait) = (links::local_ref(cluster).to_string(), alias.to_string(), target.to_string(), links::wait(cluster));
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(wait, links.send(&local, &alias, &target, req)).await;
+    });
+}
+
+/// The follow, once the leader said yes: its trusted state read, the follower index made.
+#[allow(clippy::too_many_arguments)]
+async fn follow_granted(
+    ctx: &Ctx<'_>,
+    storage: &Arc<dyn FollowStorage>,
+    name: &str,
+    req: FollowRequest,
+    alias: &str,
+    leader_name: String,
+    leader_id: String,
+    leader_uuid: String,
+    history: Option<String>,
+    too_many: impl Fn(&ClusterState) -> EsResult<()> + Send + 'static,
+) -> EsResult<String> {
+    let leader_state = storage.leader_state(&leader_name, &leader_uuid).await?;
+    let leader = index_in_state(&leader_state.json, &leader_uuid, ctx.cluster.dialect)?.ok_or_else(|| EsError::index_not_found_bare(&req.leader_index))?;
+    let now = ctx.now_ms;
+    let record = FollowRecord {
+        remote_cluster: alias.to_string(),
+        leader_index: req.leader_index.clone(),
+        leader_cluster: leader_id,
+        leader_index_uuid: leader_uuid,
+        leader_history: leader_state.history.or(history),
+        status: FollowStatus::Following,
+        reason: None,
+        parameters: req.parameters,
+        leader_mapping_version: leader.mapping_version,
+    };
+    let (overrides, index_name) = (req.settings, name.to_string());
+    ctx.cluster
+        .update(move |st| {
+            if st.metadata.indices.contains_key(&index_name) {
+                return Err(name_taken(&index_name));
+            }
+            too_many(st)?;
+            let idx = follower_index(st, &index_name, &leader, &overrides, now);
+            // `cluster.max_shards_per_node`, as for any index made.
+            crate::meta::shard_limit::check_adding(st, crate::meta::shard_limit::shards_of(&idx.settings))?;
+            let uuid = idx.uuid.clone();
+            st.metadata.indices.insert(index_name.clone(), Arc::new(idx));
+            st.check_unique_names()?;
+            store::put(st, FOLLOWS, &uuid, record.to_value(), now)?;
+            Ok(uuid)
+        })
+        .await
 }
 
 // ------------------------------------------------------------------ pause, info, unfollow
@@ -814,6 +932,14 @@ pub async fn unfollow(ctx: &Ctx<'_>) -> EsResult<Reply> {
             Ok(())
         })
         .await?;
+    // The leader's grant goes with the last follower index that needed it.
+    let st = ctx.state();
+    if !follows_leader_index(&st, &rec.leader_index_uuid)
+        && let Some(links) = ctx.cluster.config.links.clone()
+        && let Some(target) = crate::remote::remotes_in(ctx.cluster.dialect, &st).into_iter().find(|r| r.alias == rec.remote_cluster).and_then(|r| r.link(&*links))
+    {
+        release_grant(ctx.cluster, links, &rec.remote_cluster, &target, &rec.leader_index_uuid);
+    }
     Reply::ok(obj! { "acknowledged" => true })
 }
 
