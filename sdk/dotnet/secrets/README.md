@@ -3,7 +3,8 @@
 A client for roll secrets (docs/secrets.md, "Consumption"), with the same surface as
 `@roll/secrets`, `sdk/go/secrets` and `sdk/java/secrets`: an environment's values, the runtime
 resolve (sealed to a key only this process holds, if asked), the digest that moves when the values
-would, a watch that follows it and renews dynamic leases, and encryption keys (transit). .NET 8 and the base class library
+would, a watch that follows it and renews dynamic leases, one key's record, stored value, TOTP code
+and writes, and encryption keys (transit). .NET 8 and the base class library
 only (`System.Net.Http`, `System.Text.Json`, `System.Security.Cryptography`; X25519, which .NET
 lacks, is the library's own, checked against RFC 7748). NuGet package `Roll.Secrets`.
 
@@ -15,9 +16,24 @@ using Roll.Secrets;
 // or ROLL_OIDC_TOKEN_FILE): no long-lived token in CI. ROLL_PROJECT when the token doesn't say.
 using var c = new RollSecretsClient();
 // Or explicitly: new RollSecretsClient(new RollSecretsOptions { Api = url, Token = token, Project = "prj_…" })
+// Or a workload identity with an OIDC token from anywhere, asked afresh at each login:
+//   await RollSecretsClient.LoginWithIdentityAsync(url, "idn_…", ct => Oidc.TokenFromEnvAsync(url, ct: ct))
 
 var v = await c.ValuesAsync("production");          // v["DATABASE_URL"]; v.Problems
 var one = await c.GetAsync("production", "/billing", "STRIPE_KEY");
+
+// No dynamic credential issued (a reader that can't renew a lease; such an answer can be cached),
+// references as written, or an export's text (dotenv, shell, json, yaml, docker, kubernetes).
+v = await c.ValuesAsync("production", new ValuesOptions { Path = "/web", Dynamic = false });
+v = await c.ValuesAsync("production", new ValuesOptions { Resolve = false });
+string dotenv = await c.ExportAsync("production", "dotenv");
+
+// One key: its record (no value; null when there's none), its value as stored, a TOTP code, writes.
+SecretInfo? info = await c.SecretAsync("production", "/billing", "STRIPE_KEY");  // Version, LinkKind, Source…
+string stored = await c.StoredValueAsync("production", "/billing", "STRIPE_KEY"); // a reveal, never cached
+Totp code = await c.TotpAsync("production", "", "REGISTRY_TOTP");                // or Totp.At(seed) locally
+Written w = await c.SetAsync("production", "/billing", "PLAN", "pro", comment: "made up");
+DeleteResult d = await c.DeleteAsync("production", "/billing", "PLAN");          // d.Deleted false: it wasn't there
 
 // What a running service gets, sealed to a key only this process holds.
 using var key = SealKey.Generate();
@@ -51,8 +67,23 @@ every version's public key (`Version`, `PublicKey` as base64, `Pem`, `Jwk`), for
 checks them without roll. A wrong context or a retired version is a 400, a key the token may not
 use a 403. Making, rotating and retiring keys is `roll secrets transit`'s, not the client's.
 
-Errors are `RollSecretsException` (`Status`, `Code`: `forbidden`, `unresolved`…); neither they
-nor `SecretValues.ToString()` hold a value (nor, for transit, a plaintext, ciphertext or signed input), and `RollSecretsOptions` is a class whose `ToString()`
+Who the token is decides what values read: a roll token (`rlt_…`) with a rule on the project, a
+workload identity's login, or the operator token read the shared values; only a person's own sign-in
+(a connection they signed in themselves, `roll login`'s `rlo_…`) reads their personal overrides
+(docs/secrets.md, "Secrets", Type). `SetAsync` and `DeleteAsync` act on the shared value.
+
+`SecretValues` also names keys, never values: `Dynamic` (with `Dynamic = false`, left out),
+`Linked` and `Links` (each linked key's resource kind and resource), `Plain` (linked keys whose field
+isn't a credential, such as a host or a port: logs may show them), `Withheld` (sensitive keys left
+out), `Sensitive` (sensitive keys included: never show them) and `Followed` (keys following what a
+preview branched, left out). `SetAsync` drops every cached answer, also when it fails; a protected
+environment is a 409 `approval_required`. `CacheSize` caps how many folders `CacheTtl` keeps (the one
+read longest ago goes).
+
+Errors are `RollSecretsException` (`Status`, `Code`: `forbidden`, `maker_unreachable`, `gone`,
+`approval_required`, `unresolved`…; the message is roll's `error`, else `<status> <reason>`); neither they
+nor `SecretValues.ToString()` hold a value (nor, for transit, a plaintext, ciphertext or signed
+input, nor `Totp.ToString()` its code), and `RollSecretsOptions` is a class whose `ToString()`
 doesn't print the token.
 
 `DigestAsync(env, path)` reads the digest; `DigestSinceAsync(env, path, since, wait)` long-polls

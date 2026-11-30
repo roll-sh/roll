@@ -1071,6 +1071,7 @@ impl Access {
             ip: None,
             duration_ms: 0,
             client: Some("Claude".into()),
+            user: None,
         };
         if let Some(ev) = self.store.queue_audit(ev) {
             self.store.audit(&ev);

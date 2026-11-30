@@ -228,10 +228,16 @@ export function ExpiryMark({ at, now = Date.now() }: { at: number; now?: number 
   );
 }
 
-export const ActorMark = ({ who }: { who: string }) => (
+/** Who did something. `asOperator`: an admin account's session, acting with the operator's rights (an audit row's `as_operator`). */
+export const ActorMark = ({ who, asOperator }: { who: string; asOperator?: boolean }) => (
   <span className="inline-flex min-w-0 items-center gap-1 truncate">
     <AtSign className="size-3 shrink-0 text-faint" />
     <span className="truncate">{who}</span>
+    {asOperator && (
+      <span className="shrink-0 text-[10.5px] text-subtle" title="An admin account's session, acting with the operator's rights">
+        as operator
+      </span>
+    )}
   </span>
 );
 

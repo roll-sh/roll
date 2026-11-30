@@ -40,6 +40,8 @@ export interface OfferedTool {
   /** `<upstream>__<tool>`: its name in an agent's list (the tool's alias, when it was given one). */
   listed_as: string;
   action: ToolAction;
+  /** The argument the operator marked as its resource: a rule may name its values (`create_issue:acme/site`). */
+  resource_arg?: string;
 }
 
 /**
@@ -55,9 +57,14 @@ export interface Curation {
   hidden: boolean;
   /** The action it's held at when its annotations say less. Absent from a rolld that didn't tighten yet. */
   action?: ToolAction | null;
+  /**
+   * The one string argument whose value a call is about (`repo`): rules can then name the values
+   * a token may call it for. Absent from a rolld that didn't narrow by argument yet.
+   */
+  resource_arg?: string | null;
 }
 
-export const NO_CURATION: Curation = { alias: null, description: null, hidden: false, action: null };
+export const NO_CURATION: Curation = { alias: null, description: null, hidden: false, action: null, resource_arg: null };
 
 /** A pinned tool as a curation answers it. */
 export interface CuratedTool extends OfferedTool {
@@ -135,6 +142,8 @@ export interface PinnedTool extends OfferedTool {
   held?: "changed" | "gone" | "unreachable";
   /** Absent from a rolld that didn't curate yet (a tab open across a deploy). */
   curation?: Curation;
+  /** The arguments that can be marked as its resource (roll's reading of the pinned schema). Absent from a rolld that didn't narrow by argument yet. */
+  resource_args?: string[];
   pinned: Definition;
   /** What it lists now, when that isn't what was pinned. */
   now?: Definition;
@@ -297,11 +306,13 @@ export interface ReviewRow {
   listedAs?: string;
   /** A pinned tool's: what its annotations said at its review (`action` is what a call is decided as). */
   pinnedAction?: ToolAction;
+  /** A pinned tool's: the arguments that can be marked as its resource. */
+  resourceArgs?: string[];
 }
 
 export function reviewRows(d: UpstreamDetail): ReviewRow[] {
   const pinned = d.tools.map((t): ReviewRow => {
-    const curated = { curation: t.curation ?? NO_CURATION, listedAs: t.listed_as, pinnedAction: t.pinned_action ?? t.action };
+    const curated = { curation: t.curation ?? NO_CURATION, listedAs: t.listed_as, pinnedAction: t.pinned_action ?? t.action, resourceArgs: t.resource_args ?? [] };
     if (t.state === "offered") return { name: t.name, action: t.action, state: "offered", hash: t.hash, pinned: t.pinned, ...curated };
     const state = t.held ?? "unreachable";
     return { name: t.name, action: t.action, state, hash: state === "changed" ? t.now_hash : undefined, pinned: t.pinned, now: t.now, ...curated };
@@ -314,9 +325,9 @@ export function reviewRows(d: UpstreamDetail): ReviewRow[] {
 
 /**
  * What a curation form changes, as the body the route takes: only the fields that moved, an
- * empty alias or description, or no action of the operator's, as `null` (the upstream's own again). `null`: nothing moved.
+ * empty alias or description, or no action or resource argument of the operator's, as `null` (the upstream's own again). `null`: nothing moved.
  */
-export function curationChange(was: Curation, form: { alias: string; description: string; hidden: boolean; action: ToolAction | null }): Partial<Curation> | null {
+export function curationChange(was: Curation, form: { alias: string; description: string; hidden: boolean; action: ToolAction | null; resourceArg: string | null }): Partial<Curation> | null {
   const change: Partial<Curation> = {};
   const alias = form.alias.trim() || null;
   const description = form.description.trim() || null;
@@ -324,6 +335,7 @@ export function curationChange(was: Curation, form: { alias: string; description
   if (description !== was.description) change.description = description;
   if (form.hidden !== was.hidden) change.hidden = form.hidden;
   if (form.action !== (was.action ?? null)) change.action = form.action;
+  if (form.resourceArg !== (was.resource_arg ?? null)) change.resource_arg = form.resourceArg;
   return Object.keys(change).length ? change : null;
 }
 
