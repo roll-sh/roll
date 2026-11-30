@@ -1039,7 +1039,45 @@ documents or fields the direct shard reads give way to searches, which apply the
 level security covers every read path a field's content or name can come out of: `_source`
 (hits, gets, inner hits), `fields`, scripts' `params._source` and `doc` (script fields, runtime
 fields, sort scripts), term vectors, field caps and mappings (`control.rs`
-`reads_beyond_the_request_take_the_callers_privileges`, 22 requests and 3 listings). They answer with Elasticsearch's own status and body, and pass the query string through
+`reads_beyond_the_request_take_the_callers_privileges`, 22 requests and 3 listings). A filtered
+alias in the path bounds the request to the documents the alias shows, which Elasticsearch
+promises only for searches. For such a caller:
+
+- A get, `mget`, `_explain` or term vectors of a document outside the filter answers as for a
+  missing document, and a query's lookup of one finds nothing.
+- A join stays inside the filter: `has_child` and `has_parent` (and their inner hits) and the
+  `children` and `parent` aggregations don't reach a parent or child outside it.
+- The filter reads indexed fields only: a runtime field, the request's or the mapping's, can't
+  shadow a field it reads. An alias whose filter reaches a field that is only a runtime field
+  (by name, as a composite's sub-field, or by a pattern or object path) shows such a caller
+  nothing: its searches fail (400) and its reads by id answer not found, whatever the clause,
+  since a negated clause on a field taken for unmapped would show every document.
+- What reads every document's terms doesn't run: `suggest`, `profile` and `_validate` with
+  `explain` or `rewrite` are refused (400), `_terms_enum` answers no terms, and a `terms` or
+  `multi_terms` aggregation with `min_doc_count: 0` lists only the terms of documents the alias
+  shows.
+- An `index_filter` says nothing of the other documents: a point in time counts it over what
+  the alias shows, and field caps and `_terms_enum` never leave the index out. `_cat/count`
+  counts what the alias shows.
+- Term vectors give no shard statistics: `term_statistics`, `field_statistics` and `filter` are
+  refused (400), and `field_statistics` is off by default.
+- The index itself isn't changed through the alias: `PUT …/mapping` and `PUT …/settings` are
+  refused (403) whatever the grant, since a mapping and settings are every document's. The
+  route scopes a request to the name in its path, so the cluster's owner gets this 403 too
+  with an alias as `{index}`: name the index.
+- ES|QL reads through searches, never the shards directly. A query over an alias-only grant
+  answers 403 until #1111 gives ES|QL the alias reach.
+- A point in time opens through the alias, but a search on it answers 403: it is authorized on
+  the indices the point in time holds (Next 35).
+
+The same holds for an API key or role of the cluster that names only filtered aliases of an
+index, per action (a grant of gets alone is bounded as one of searches). Whoever holds the action
+on the index by its name, or on an alias without a filter, reads as on Elasticsearch. Document
+writes aren't bounded: an alias's filter never held them, so a write grant on the alias can
+overwrite or delete any document of the index by id. Scores and `explain` count with the
+shard's statistics, as on Elasticsearch under document level security; `significant_terms`
+counts its background inside the alias's filter
+(`read_security.rs` `request_runtime_fields_never_widen_read_security`). They answer with Elasticsearch's own status and body, and pass the query string through
 (`refresh`, `routing`, `size`, …). A write names exactly one index; a name starting with `_` is
 refused (those are Elasticsearch's own APIs: use the console). Bodies may be up to the cluster's
 `max_body_mb`.
@@ -2490,3 +2528,9 @@ deterministic (#396).
    as built" says what was settled and what waits. Next: slice 1b (resume, `_ccr/stats`, the
    settings and alias sync, the leader's notification instead of polling, the retention view,
    `forget_follower`).
+35. **A point in time for a caller that holds only an alias** (found reviewing #1354). The
+   open is authorized on the alias; each search on it is authorized on the concrete indices the
+   point in time holds, so a grant on the alias alone gets 403. The context keeps the
+   expressions it was opened by, so a search could be authorized on those and take the alias
+   bound (`xpack/security/dls.rs`). Then roll's scoped tokens on an alias can page with
+   `search_after` on a point in time.

@@ -24,10 +24,32 @@ export interface OwnConnection {
 }
 
 export interface OfferedTool {
+  /** The tool's own name at the upstream: what a rule and a call name. */
   name: string;
-  /** `<upstream>__<tool>`: its name in an agent's list. */
+  /** `<upstream>__<tool>`: its name in an agent's list (the tool's alias, when it was given one). */
   listed_as: string;
   action: ToolAction;
+}
+
+/**
+ * How the operator curated a pinned tool: their own, kept beside the pin and never in the
+ * upstream's definition (so a rename or a description never moves a pin's hash).
+ */
+export interface Curation {
+  /** The name it's listed under instead of its own. */
+  alias: string | null;
+  /** What a model is told it does, instead of the upstream's description. */
+  description: string | null;
+  /** Pinned, and neither listed nor callable. */
+  hidden: boolean;
+}
+
+export const NO_CURATION: Curation = { alias: null, description: null, hidden: false };
+
+/** A pinned tool as a curation answers it. */
+export interface CuratedTool extends OfferedTool {
+  hash: string;
+  curation: Curation;
 }
 
 export interface Upstream {
@@ -55,8 +77,11 @@ export type Definition = Record<string, unknown>;
 
 export interface PinnedTool extends OfferedTool {
   hash: string;
+  /** The pin against what the upstream lists now. A hidden tool is offered to nobody, whatever this says. */
   state: "offered" | "held";
   held?: "changed" | "gone" | "unreachable";
+  /** Absent from a rolld that didn't curate yet (a tab open across a deploy). */
+  curation?: Curation;
   pinned: Definition;
   /** What it lists now, when that isn't what was pinned. */
   now?: Definition;
@@ -106,6 +131,8 @@ export const gatewayApi = {
   upstream: (id: string) => call<UpstreamDetail>("GET", at(id)),
   /** Pins exactly `tools` (each name with the hash it was read with); 409 `moved` if one changed since. */
   review: (id: string, tools: Record<string, string>) => call<UpstreamDetail>("POST", `${at(id)}/review`, { tools }),
+  /** Curates one pinned tool, by its own name: only the fields given change, and `null` clears one. Nothing is asked of the upstream. */
+  curate: (id: string, tool: string, change: Partial<Curation>) => call<CuratedTool>("PUT", `${at(id)}/tools/${encodeURIComponent(tool)}/curation`, change),
   remove: (id: string) => call<null>("DELETE", at(id)),
   /** Where the person's browser goes to authorize roll at the upstream. */
   connect: (id: string, returnTo: string) => call<{ authorize_url: string; expires_in: number }>("POST", `${at(id)}/connect`, { return_to: returnTo }),
@@ -208,18 +235,36 @@ export interface ReviewRow {
   now?: Definition;
   /** Why it can't be pinned (`skipped`). */
   reason?: string;
+  /** A pinned tool's: how the operator curated it, and its name in an agent's list. */
+  curation?: Curation;
+  listedAs?: string;
 }
 
 export function reviewRows(d: UpstreamDetail): ReviewRow[] {
   const pinned = d.tools.map((t): ReviewRow => {
-    if (t.state === "offered") return { name: t.name, action: t.action, state: "offered", hash: t.hash, pinned: t.pinned };
+    const curated = { curation: t.curation ?? NO_CURATION, listedAs: t.listed_as };
+    if (t.state === "offered") return { name: t.name, action: t.action, state: "offered", hash: t.hash, pinned: t.pinned, ...curated };
     const state = t.held ?? "unreachable";
-    return { name: t.name, action: t.action, state, hash: state === "changed" ? t.now_hash : undefined, pinned: t.pinned, now: t.now };
+    return { name: t.name, action: t.action, state, hash: state === "changed" ? t.now_hash : undefined, pinned: t.pinned, now: t.now, ...curated };
   });
   const unpinned = d.unpinned.map((t): ReviewRow =>
     t.reason === "new" && t.now_hash ? { name: t.name, action: t.action ?? null, state: "new", hash: t.now_hash, now: t.now } : { name: t.name, action: null, state: "skipped", reason: t.reason },
   );
   return [...pinned, ...unpinned];
+}
+
+/**
+ * What a curation form changes, as the body the route takes: only the fields that moved, an
+ * empty alias or description as `null` (the upstream's own again). `null`: nothing moved.
+ */
+export function curationChange(was: Curation, form: { alias: string; description: string; hidden: boolean }): Partial<Curation> | null {
+  const change: Partial<Curation> = {};
+  const alias = form.alias.trim() || null;
+  const description = form.description.trim() || null;
+  if (alias !== was.alias) change.alias = alias;
+  if (description !== was.description) change.description = description;
+  if (form.hidden !== was.hidden) change.hidden = form.hidden;
+  return Object.keys(change).length ? change : null;
 }
 
 /** A review opens with what's offered now ticked: pinning it again changes nothing. */
