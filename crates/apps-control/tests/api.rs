@@ -4680,10 +4680,11 @@ async fn a_previews_runtime_lines_reach_only_drains_that_take_previews() {
 
 /// roll storage and roll search as a drain's link providers see them: one bucket or cluster at
 /// `endpoint`, a search cluster's data stream made as asked, a key minted per link (what was
-/// minted, asked and revoked, kept).
+/// minted, asked and revoked, kept; `revoke_fails` more revocations fail first).
 struct FakeStores {
     endpoint: String,
     seen: Mutex<Vec<String>>,
+    revoke_fails: Mutex<usize>,
 }
 
 #[async_trait]
@@ -4715,6 +4716,11 @@ impl apps_control::integrations::Resources for FakeStores {
         Ok(())
     }
     async fn unlink(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
+        let mut fails = self.revoke_fails.lock();
+        if *fails > 0 {
+            *fails -= 1;
+            anyhow::bail!("roll search is down");
+        }
         self.seen.lock().push(format!("revoked {kept}"));
         Ok(())
     }
@@ -4744,7 +4750,7 @@ async fn a_drain_into_the_projects_bucket_has_a_key_of_its_own() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = l.local_addr().unwrap();
     tokio::spawn(axum::serve(l, app).into_future());
-    let fake = Arc::new(FakeStores { endpoint: format!("http://{at}"), seen: Mutex::new(Vec::new()) });
+    let fake = Arc::new(FakeStores { endpoint: format!("http://{at}"), seen: Mutex::new(Vec::new()), revoke_fails: Mutex::new(0) });
     let f2 = fake.clone();
     let w = world_full(|_| {}, false, move |d| d.resources = f2).await;
     let base = format!("/v1/apps/projects/{}/drains", w.project);
@@ -4857,15 +4863,23 @@ async fn a_drain_into_the_projects_bucket_has_a_key_of_its_own() {
     assert_eq!((st, &d["metrics"], d.get("metrics_stream")), (StatusCode::CREATED, &json!(false), None), "{d}");
     let logs_only = format!("key drain:{} logs {}", w.project, json!({"names": ["logs-roll.apps-old"], "permission": "append"}));
     assert_eq!(std::mem::take(&mut *fake.seen.lock()), ["stream logs logs-roll.apps-old 30d".to_string(), logs_only]);
+    *fake.revoke_fails.lock() = 1;
+    let t = code_sql::now_ms();
     let (st, d) = call(&w.api, "PATCH", &format!("{base}/{}", d["id"].as_str().unwrap()), Some(json!({"metrics": true}))).await;
     assert_eq!((st, &d["metrics"], &d["metrics_stream"]), (StatusCode::OK, &json!(true), &json!("metrics-roll.apps.otel-old")), "{d}");
-    // Its old key goes a moment later: batches on their way, and other nodes, still hold it.
-    for _ in 0..200 {
+    // Its old key is retired in the same write and goes once its grace is over (batches on their
+    // way, and other nodes, still hold it): from the store, so one that fails (or a restart) is
+    // tried again later, until it's gone.
+    assert_eq!(w.apps.retired_drain_keys_pass(t).await, 0, "not before its grace");
+    let mut at = t + 60_000;
+    for _ in 0..10 {
         if fake.seen.lock().len() == 3 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        w.apps.retired_drain_keys_pass(at).await;
+        at += 3_600_000;
     }
+    assert_eq!(*fake.revoke_fails.lock(), 0, "it failed once first");
     assert_eq!(std::mem::take(&mut *fake.seen.lock()), ["metrics logs metrics-roll.apps.otel-old 30d".to_string(), both("old"), "revoked key_1".to_string()]);
 }
 

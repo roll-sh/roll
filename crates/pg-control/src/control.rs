@@ -188,6 +188,57 @@ impl Control {
         self.branch_in(project_id, &branch.id)
     }
 
+    /// The branch's role's password `from` (the one kept now) replaced by `to`: a rotation (its
+    /// URL leaked: roll apps' link rotation), or one put back. Set on the compute first, as roll's
+    /// own SQL, and kept only once the role has it, as [`Control::ensure_app_role`] does: a crash
+    /// in between leaves the role with `to` and roll with `from`, which the next
+    /// `ensure_app_role` (each deploy runs it) puts back. `None` when the kept one isn't `from`
+    /// (it moved on): nothing changes. Otherwise the compute's clock once the role has `to`, in
+    /// unix ms: a session that began before then may have logged in with `from`
+    /// ([`Control::end_app_sessions`]). Sessions already open stay open, as Postgres keeps them.
+    pub async fn swap_app_password(self: &Arc<Self>, project_id: &str, branch_id: &str, from: &str, to: &str) -> Result<Option<i64>> {
+        let id = self.branch_in(project_id, branch_id)?.id;
+        let lock = self.lock(&format!("app-role:{id}"));
+        let _held = lock.lock().await;
+        let branch = self.branch_in(project_id, &id)?;
+        if branch.app_password.as_deref() != Some(from) {
+            return Ok(None);
+        }
+        let ep = self.store.endpoint_for_branch(&branch.id)?.ok_or_else(|| ControlError::NotFound("primary endpoint".into()))?;
+        let quote = |v: &str| format!("'{}'", v.replace('\'', "''"));
+        let sql = format!(
+            "SET search_path = pg_catalog, pg_temp; DO $roll$ BEGIN EXECUTE format('ALTER ROLE %I PASSWORD %L', {}::text, {}::text); END $roll$;",
+            quote(&branch.id),
+            quote(to)
+        );
+        self.query(&ep.id, &sql, SqlAs::Internal).await?;
+        self.store.set_app_password(&branch.id, to)?;
+        // Read after the change committed: a login from then on needs `to`. (The compute runs on
+        // this node: its clock is this one's, which answers if the compute can't.)
+        let at = self.query(&ep.id, "SELECT (extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::bigint", SqlAs::Internal).await.ok();
+        let at = at.as_ref().and_then(|r| r.last()).and_then(|r| r.rows.first()).and_then(|r| r.first().cloned().flatten()).and_then(|v| v.parse::<i64>().ok());
+        Ok(Some(at.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64))))
+    }
+
+    /// End the sessions of the branch's role that began after `after` (if given) and before
+    /// `before` (unix ms, the compute's clock; [`Control::swap_app_password`]): what logged in with
+    /// a password it no longer has. On every running endpoint of the branch (its replicas take
+    /// the password from the primary); one that isn't running has none. How many were ended.
+    pub async fn end_app_sessions(self: &Arc<Self>, project_id: &str, branch_id: &str, after: Option<i64>, before: i64) -> Result<u64> {
+        let branch = self.branch_in(project_id, branch_id)?;
+        let since = after.map(|a| format!(" AND backend_start >= pg_catalog.to_timestamp({a}::float8 / 1000)")).unwrap_or_default();
+        let sql = format!(
+            "SELECT count(pg_catalog.pg_terminate_backend(pid)) FROM pg_catalog.pg_stat_activity WHERE usename = '{}' AND backend_start < pg_catalog.to_timestamp({before}::float8 / 1000){since}",
+            branch.id.replace('\'', "''")
+        );
+        let mut ended = 0;
+        for ep in self.store.endpoints(&branch.project_id)?.into_iter().filter(|e| e.branch_id == branch.id && e.state == EndpointState::Running) {
+            let r = self.query(&ep.id, &sql, SqlAs::Internal).await?;
+            ended += r.last().and_then(|r| r.rows.first()).and_then(|r| r.first().cloned().flatten()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        }
+        Ok(ended)
+    }
+
     pub(crate) fn project_or_404(&self, id: &str) -> Result<Project> {
         self.store.project(id)?.ok_or_else(|| ControlError::NotFound(format!("project {id}")))
     }

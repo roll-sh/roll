@@ -420,10 +420,10 @@ provider "elasticstack" {
   go in `access_password_wo` and `access_token_wo` (write-only, Terraform 1.11+; bump
   `access_password_wo_version` or `access_token_wo_version` to send a new one). roll takes an
   environment's `access` whole, so with either set the environment's access is this resource's:
-  write the rest of it (`signed_in`, `sso`, `callers`…) in `settings`' `access`, and an apply
-  that changes any of it (or bumps a version) sends them together. An apply that changes
-  something else (its branch, a rate limit) sends no `access`: roll leaves it as it is, and its
-  visitors stay signed in. Taken out with its version, the password
+  write the rest of it (`signed_in`, `sso`, `callers`…) in `settings`' `access`, and every
+  apply sends them together, so an access changed outside Terraform is put back by the next one.
+  roll keeps the password's hash when the same one comes again, so its visitors stay signed in.
+  Taken out with its version, the password
   goes; with no `access` left in `settings` either, the environment is open again. A state made
   before this (a password inside `settings`) loses it at the next apply, once the file has moved
   it.

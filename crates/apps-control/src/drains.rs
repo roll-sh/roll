@@ -65,8 +65,13 @@ const METRICS_DATASET: &str = "roll.apps";
 /// follows its `retention_days`).
 const DEFAULT_RETENTION_DAYS: u32 = 30;
 
-/// The drainer's services: each one's project and name (None: no such service), and when read.
-type Services = HashMap<String, (Instant, Option<(String, String)>)>;
+/// The drainer's services: each one's project and name (None: no such service), and when read;
+/// all read again once a service changed project (`moved`: `Apps::services_moved` when they were).
+#[derive(Default)]
+struct Services {
+    seen: HashMap<String, (Instant, Option<(String, String)>)>,
+    moved: u64,
+}
 
 /// An environment's finished minutes, and what each instance used in them, on their way to the
 /// search drains that take metrics.
@@ -346,8 +351,9 @@ impl Apps {
 
     /// A search drain made without a metrics data stream (before metrics, or with `metrics:
     /// false`) gets one: the stream (30 days), and a key for both its streams in place of its
-    /// own. The old key is revoked `drain_key_grace` after the new one is kept (at once when the
-    /// node stops): until then other nodes, and batches on their way, still send with it.
+    /// own. The old key is retired in the same write and revoked `drain_key_grace` after it
+    /// ([`Apps::retired_drain_keys_pass`]): until then other nodes, and batches on their way, still
+    /// send with it.
     async fn give_metrics_stream(self: &Arc<Self>, project: &str, current: &OpenedDrain) -> Result<()> {
         let id = current.drain.id.clone();
         let gone = || Error::Conflict("the drain's cluster isn't known any more: make the drain again".into());
@@ -361,22 +367,9 @@ impl Apps {
         let (key, kept) = self.mint_search_key(project, &cluster, &[logs, &stream]).await?;
         let headers = vec![("authorization".to_string(), format!("ApiKey {key}")), (OWN.to_string(), "1".to_string())];
         let (p, i, s2, k2) = (project.to_string(), id.clone(), stream.clone(), kept.clone());
-        match self.db(move |s| s.rekey_drain_for_metrics(&p, &i, &s2, &headers, &k2)).await {
-            Ok(old) => {
-                if let Some(old) = old {
-                    let this = self.clone();
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            _ = tokio::time::sleep(this.cfg.drain_key_grace) => {}
-                            _ = this.stop.cancelled() => {}
-                        }
-                        if let Err(e) = this.deps.resources.unlink(kind, &cluster, &old).await {
-                            tracing::warn!(drain = %id, resource = %cluster, error = %e, "apps: a drain's old key couldn't be revoked");
-                        }
-                    });
-                }
-                Ok(())
-            }
+        let grace = self.cfg.drain_key_grace.as_millis() as i64;
+        match self.db(move |s| s.rekey_drain_for_metrics(&p, &i, &s2, &headers, &k2, grace)).await {
+            Ok(()) => Ok(()),
             Err(e) => {
                 let _ = self.deps.resources.unlink(kind, &cluster, &kept).await;
                 Err(e)
@@ -410,12 +403,12 @@ impl Apps {
     }
 
     /// What the drains ask for, read again: the tap's gate (requests, builds, traces and data
-    /// points reach it only while some drain takes them) and whether finished minutes are handed
-    /// to the drainer.
+    /// points reach it only while some drain takes them) and whose finished minutes are handed to
+    /// the drainer.
     async fn drains_wanted(self: &Arc<Self>) {
-        if let Ok(((http, build, traces, metrics), minutes)) = self.db(|s| Ok((s.drain_sources_wanted()?, s.drains_take_minutes()?))).await {
+        if let Ok(((http, build, traces, metrics), minutes)) = self.db(|s| Ok((s.drain_sources_wanted()?, s.services_draining_minutes()?))).await {
             self.logs.set_tapped(http, build, traces, metrics);
-            self.drain_minutes_wanted.store(minutes, std::sync::atomic::Ordering::Relaxed);
+            *self.drain_minutes_for.lock() = minutes;
         }
     }
 
@@ -454,16 +447,41 @@ impl Apps {
 
     pub async fn delete_drain(self: &Arc<Self>, project: &str, id: &str) -> Result<()> {
         let (p, i) = (project.to_string(), id.to_string());
-        // A bucket's or a search cluster's drain's key goes with it (a failure is logged: the
-        // drain is gone either way). A search drain's data stream stays until its retention ends.
-        if let Some((kind, r, kept)) = self.db(move |s| s.delete_drain(&p, &i)).await?
-            && let Ok(kind) = crate::model::LinkKind::parse(&kind)
-            && let Err(e) = self.deps.resources.unlink(kind, &r, &kept).await
-        {
-            tracing::warn!(drain = id, resource = %r, error = %e, "apps: a drain's key couldn't be revoked");
-        }
+        // A bucket's or a search cluster's drain's key goes with it: retired in the same write,
+        // revoked now (and tried again until it is). A search drain's data stream stays until its
+        // retention ends.
+        self.db(move |s| s.delete_drain(&p, &i)).await?;
         self.drains_changed(project).await;
+        if let Ok(now) = self.db(|s| s.now()).await {
+            self.retired_drain_keys_pass(now).await;
+        }
         Ok(())
+    }
+
+    /// Revoke the retired drain keys due at `now` (the database's clock), each claimed first; one
+    /// that fails is tried again later and later, never given up. Every ten seconds from the
+    /// reaper, on any node. How many it revoked.
+    pub async fn retired_drain_keys_pass(self: &Arc<Self>, now: i64) -> usize {
+        let Ok(rows) = self.db(move |s| s.claim_retired_drain_keys(now)).await else { return 0 };
+        let mut revoked = 0;
+        for (kind, r, kept) in rows {
+            let ok = match crate::model::LinkKind::parse(&kind) {
+                Ok(k) => match self.deps.resources.unlink(k, &r, &kept).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!(resource = %r, error = %e, "apps: a drain's old key couldn't be revoked; tried again");
+                        false
+                    }
+                },
+                // (A kind this binary doesn't know: kept for one that does.)
+                Err(_) => false,
+            };
+            revoked += usize::from(ok);
+            if let Err(e) = self.db(move |s| s.finish_retired_drain_key(&kind, &r, &kept, ok, now)).await {
+                tracing::warn!(error = %e, "apps: a drain key revocation's try wasn't recorded");
+            }
+        }
+        revoked
     }
 
     /// A search drain (Elastic's and OpenSearch's ingestion): lines as ECS documents in
@@ -563,7 +581,7 @@ impl Apps {
     pub(crate) async fn drainer(self: Arc<Self>) {
         let mut tap = self.logs.tap(BUFFER);
         // service → (project, name), and project → its drains, each read again after REFRESH.
-        let mut services: Services = HashMap::new();
+        let mut services = Services::default();
         let mut drains: HashMap<String, (Instant, Vec<OpenedDrain>)> = HashMap::new();
         // A build's deployment → its service and environment; an environment → a preview's.
         let mut builds: HashMap<String, Option<(String, String)>> = HashMap::new();
@@ -575,10 +593,6 @@ impl Apps {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let mut preview_rx = self.preview_lines_rx.lock().take();
         let mut minute_rx = self.drain_minutes_rx.lock().take();
-        // A service that changed project (a move, a transfer's accept) is read again at once:
-        // its lines never go to its old project's drains for what's left of REFRESH.
-        let moved = || self.services_moved.load(std::sync::atomic::Ordering::SeqCst);
-        let mut moved_seen = moved();
         loop {
             tokio::select! {
                 got = async { match preview_rx.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
@@ -617,11 +631,6 @@ impl Apps {
                 }
                 got = tap.recv() => {
                     let Some((key, line)) = got else { return };
-                    let now_moved = moved();
-                    if now_moved != moved_seen {
-                        moved_seen = now_moved;
-                        services.clear();
-                    }
                     // Which of a drain's sources the line is, and whose.
                     let (source, service, env) = if let Some((s, e)) = key.strip_prefix("env:").and_then(|k| k.split_once('/')) {
                         ("runtime", s.to_string(), e.to_string())
@@ -635,7 +644,8 @@ impl Apps {
                         // A deleted service's own entry (`audit.deleted`) is read deleted.
                         let sid = s.to_string();
                         let found = self.db(move |st| st.service_any(&sid)).await.ok().map(|(s, _)| (s.project, s.name));
-                        services.insert(s.to_string(), (Instant::now(), found));
+                        self.services_fresh(&mut services);
+                        services.seen.insert(s.to_string(), (Instant::now(), found));
                         ("audit", s.to_string(), e.to_string())
                     } else if let Some(dep) = key.strip_prefix("build:") {
                         if !builds.contains_key(dep) {
@@ -713,15 +723,26 @@ impl Apps {
     /// A service's project and name as the drainer keeps them: read again after [`REFRESH`], and
     /// bounded (cleared rather than kept forever). None: there's no such service.
     async fn drain_service(self: &Arc<Self>, services: &mut Services, service: &str) -> Option<(String, String)> {
-        if services.len() > 5000 {
-            services.clear();
+        self.services_fresh(services);
+        if services.seen.len() > 5000 {
+            services.seen.clear();
         }
-        if !services.get(service).is_some_and(|(at, _)| at.elapsed() < REFRESH) {
+        if !services.seen.get(service).is_some_and(|(at, _)| at.elapsed() < REFRESH) {
             let sid = service.to_string();
             let found = self.db(move |s| s.service(&sid)).await.ok().map(|s| (s.project, s.name));
-            services.insert(service.to_string(), (Instant::now(), found));
+            services.seen.insert(service.to_string(), (Instant::now(), found));
         }
-        services[service].1.clone()
+        services.seen[service].1.clone()
+    }
+
+    /// A service that changed project (a move, a transfer's accept) is read again at once: its
+    /// lines and minutes never go to its old project's drains for what's left of REFRESH.
+    fn services_fresh(&self, services: &mut Services) {
+        let moved = self.services_moved.load(std::sync::atomic::Ordering::SeqCst);
+        if moved != services.moved {
+            services.moved = moved;
+            services.seen.clear();
+        }
     }
 
     /// Whether an environment is a preview's, as the drainer keeps it (read once a while, bounded).

@@ -3236,9 +3236,9 @@ production over doesn't turn it off.
 Credentials stay out of the plan and the state (write-only attributes, Terraform 1.11+, each
 with a `…_version` to bump when it changes). `settings` refuses `access.password` and
 `access.token`: they're `access_password_wo` and `access_token_wo`, put into the PUT's `access`
-beside whatever `settings` says of it. The API takes `access` whole, so they go together, and only
-in an apply that changes `access` (in `settings`, or a `…_version`): one that changes a branch
-sends no `access`, and roll leaves it as it is.
+beside whatever `settings` says of it. The API takes `access` whole, so they go together, with
+every apply: an access changed by hand (which the state can't show) is put back by the next one,
+and the same password again keeps its hash, so visitors stay signed in.
 `roll_app_log_drain` is a project's log drain (a URL with its format and headers, or a roll
 storage bucket, or a roll search cluster; its sources and filters change in place;
 `prj_…/<id>`). roll seals its URL and headers and never answers them, so a change made to them

@@ -2975,11 +2975,12 @@ impl Apps {
             if n.is_multiple_of(10) {
                 self.flush_meters(false).await;
                 self.cron_pass(code_sql::now_ms()).await;
-                // Links' old credentials that nothing runs with any more.
+                // Links' old credentials that nothing runs with any more, and drains' old keys.
                 let this = self.clone();
                 tokio::spawn(async move {
                     if let Ok(now) = this.db(|s| s.now()).await {
                         this.revoke_pass(now).await;
+                        this.retired_drain_keys_pass(now).await;
                     }
                 });
             }

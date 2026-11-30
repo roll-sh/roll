@@ -4,6 +4,12 @@
 //! (a compare-and-swap) in the same transaction that records the old one's revocation. Then it
 //! redeploys the environments that use the link and follows them until they're live.
 //!
+//! A Postgres link's credential is the database's own role, read at each deploy: its password is
+//! replaced at the database ([`crate::integrations::Resources::rotate`]), which Postgres can't
+//! keep two of, so the old one stops working for new logins at once. Its "revocation" ends the
+//! sessions that logged in with it. Only a link no other service shares rotates this way, and
+//! every environment that uses it is redeployed (one named alone is refused when others run).
+//!
 //! The old credential is revoked by [`Apps::revoke_pass`], never by the request: only once no
 //! deployment that may hold it runs, is live, or is still to go live (its instances drained), and
 //! no template or instance read the variables while it was current (a sleeping environment's
@@ -51,6 +57,14 @@ pub struct Redeployed {
     pub status: DeployStatus,
 }
 
+/// The credential a rotation replaced, and its new one.
+enum Credential {
+    /// One the link made for itself and keeps (a key), and the `kept` of the new one.
+    Minted { old: crate::integrations::Minted, new: String },
+    /// The resource's own that the link hands out (a database's role).
+    Held(crate::integrations::Rotated),
+}
+
 impl Apps {
     /// `POST …/links/{kind}/{ref}/rotate`, on a task of its own: the request waits for it, but a
     /// dropped connection doesn't cancel it.
@@ -84,7 +98,12 @@ impl Apps {
                 Ok((minted, options, envs))
             })
             .await?;
-        let old = old.ok_or_else(|| Error::BadRequest(format!("a {} link has no credential of its own to rotate: its variables are the resource's, read at each deploy", kind.as_str())))?;
+        // A Postgres link hands out the database's own role, read at each deploy: that role's
+        // password is what's rotated, at the database.
+        let held = old.is_none() && kind == LinkKind::Postgres;
+        if old.is_none() && !held {
+            return Err(Error::BadRequest(format!("a {} link has no credential of its own to rotate: its variables are the resource's, read at each deploy", kind.as_str())));
+        }
         if let Some(n) = &named {
             match envs.iter().find(|(e, _)| e.name == *n) {
                 None => return Err(Error::NotFound(format!("no environment {n}"))),
@@ -94,21 +113,56 @@ impl Apps {
         }
         // Those that run with it: the one named, or every one that uses the link.
         let (targets, waiting): (Vec<_>, Vec<_>) = envs.into_iter().filter(|(e, uses)| *uses && e.active.is_some()).map(|(e, _)| e.name).partition(|n| named.as_ref().is_none_or(|x| x == n));
-        let options: crate::integrations::LinkOptions = options.and_then(|o| serde_json::from_str(&o).ok()).unwrap_or_default();
-        let new = self.deps.resources.link(kind, r#ref, service, &options).await.map_err(|e| Error::BadRequest(e.to_string()))?.ok_or_else(|| Error::BadRequest(format!("{} made no credential for the link", kind.as_str())))?;
-        // Every deployment made up to now may hold the old one (the database's clock, as
-        // deployments' own times).
-        let until = self.db(|s| s.now()).await?;
-        let (sid, r, was, n) = (service.to_string(), r#ref.to_string(), old.kept.clone(), new.clone());
-        let swapped = self.db(move |s| s.rotate_link_minted(&sid, kind, &r, &was, &n, until)).await;
-        if !matches!(swapped, Ok(true)) {
-            // Not kept: what was just made goes again.
-            if let Err(e) = self.deps.resources.unlink(kind, r#ref, &new.kept).await {
-                tracing::warn!(service, kind = kind.as_str(), r#ref, error = %e, "apps: a rotation's unused credential couldn't be revoked");
+        if held {
+            // The role has one password, and the old one stops working for new logins at once:
+            // whatever else runs with it would lose its new connections until it's redeployed.
+            let (sid, r) = (service.to_string(), r#ref.to_string());
+            let others = self.db(move |s| s.others_linking(&sid, kind, &r)).await?;
+            if !others.is_empty() {
+                return Err(Error::BadRequest(format!(
+                    "the database's credential is also {}'s (one role's password, which stops working at once): rotating it here would cut their new connections; unlink it from them first",
+                    others.join(", ")
+                )));
             }
-            swapped?;
-            return Err(Error::Refused(Code::Stale, "the link changed meanwhile: try again".into()));
+            if !waiting.is_empty() {
+                return Err(Error::BadRequest(format!("{} also run with the database's credential, which is one for every environment: rotate it without naming an environment", waiting.join(", "))));
+            }
         }
+        let options: crate::integrations::LinkOptions = options.and_then(|o| serde_json::from_str(&o).ok()).unwrap_or_default();
+        let (cred, until) = match old {
+            Some(old) => {
+                let new = self.deps.resources.link(kind, r#ref, service, &options).await.map_err(|e| Error::BadRequest(e.to_string()))?.ok_or_else(|| Error::BadRequest(format!("{} made no credential for the link", kind.as_str())))?;
+                // Every deployment made up to now may hold the old one (the database's clock, as
+                // deployments' own times).
+                let until = self.db(|s| s.now()).await?;
+                let (sid, r, was, n) = (service.to_string(), r#ref.to_string(), old.kept.clone(), new.clone());
+                let swapped = self.db(move |s| s.rotate_link_minted(&sid, kind, &r, &was, &n, until)).await;
+                if !matches!(swapped, Ok(true)) {
+                    // Not kept: what was just made goes again.
+                    if let Err(e) = self.deps.resources.unlink(kind, r#ref, &new.kept).await {
+                        tracing::warn!(service, kind = kind.as_str(), r#ref, error = %e, "apps: a rotation's unused credential couldn't be revoked");
+                    }
+                    swapped?;
+                    return Err(Error::Refused(Code::Stale, "the link changed meanwhile: try again".into()));
+                }
+                (Credential::Minted { old, new: new.kept }, until)
+            }
+            None => {
+                let rotated = self.deps.resources.rotate(kind, r#ref).await.map_err(|e| Error::BadRequest(e.to_string()))?.ok_or_else(|| Error::BadRequest(format!("{} has no credential to rotate", kind.as_str())))?;
+                // Every deployment made up to now may hold the old one; any made after reads the
+                // new one.
+                let until = self.db(|s| s.now()).await?;
+                let (sid, r, k) = (service.to_string(), r#ref.to_string(), rotated.kept.clone());
+                if let Err(e) = self.db(move |s| s.rotated_held(&sid, kind, &r, &k, until)).await {
+                    // Not recorded: the old one goes back, as nothing will end its sessions.
+                    if let Err(e) = self.deps.resources.unrotate(kind, r#ref, &rotated.undo).await {
+                        tracing::warn!(service, kind = kind.as_str(), r#ref, error = %e, "apps: a rotation that wasn't recorded couldn't be put back");
+                    }
+                    return Err(e);
+                }
+                (Credential::Held(rotated), until)
+            }
+        };
         self.settings_changed();
         self.changed(service);
         // Audited once it's swapped, whatever the redeploys do next: which environments, never a value.
@@ -135,14 +189,35 @@ impl Apps {
         }
         if let Some(why) = failed {
             // The old one back, and the new one revoked once what went live with it is gone.
-            let now = self.db(|s| s.now()).await?;
-            let (sid, r, o, n) = (service.to_string(), r#ref.to_string(), old.clone(), new.kept.clone());
-            let back = self.db(move |s| s.roll_back_link_minted(&sid, kind, &r, &o, &n, (until, now))).await?;
+            let back = match cred {
+                Credential::Minted { old, new } => {
+                    let now = self.db(|s| s.now()).await?;
+                    let (sid, r) = (service.to_string(), r#ref.to_string());
+                    self.db(move |s| s.roll_back_link_minted(&sid, kind, &r, &old, &new, (until, now))).await?
+                }
+                Credential::Held(rotated) => {
+                    let new = match self.deps.resources.unrotate(kind, r#ref, &rotated.undo).await {
+                        Ok(new) => new,
+                        Err(e) => {
+                            tracing::warn!(service, kind = kind.as_str(), r#ref, error = %e, "apps: a rotation whose redeploy failed couldn't put the old credential back");
+                            None
+                        }
+                    };
+                    let now = self.db(|s| s.now()).await?;
+                    let (sid, r, old, n) = (service.to_string(), r#ref.to_string(), rotated.kept, new.clone());
+                    // Put back, the old one's sessions stay; not put back, they end as planned.
+                    if n.is_some() {
+                        self.db(move |s| s.rolled_back_held(&sid, kind, &r, &old, n.as_deref(), (until, now))).await?;
+                    }
+                    new.is_some()
+                }
+            };
             self.settings_changed();
             self.changed(service);
             self.audit("link.rotated", service, "", actor, json!({ "kind": kind.as_str(), "ref": r#ref, "rolled_back": back })).await;
             return Err(Error::Conflict(match back {
                 true => format!("{why}: the link keeps its old credential, which still works; the new one is revoked once nothing runs with it"),
+                false if held => format!("{why}, and the database's old credential couldn't be put back (rotated again meanwhile, or the database didn't answer): the new one stays, and what still runs with the old one opens no new connection until it's redeployed"),
                 false => format!("{why}, and the link changed meanwhile (rotated again or unlinked): its old credential isn't revoked while anything runs with it"),
             }));
         }
