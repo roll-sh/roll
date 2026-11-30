@@ -264,8 +264,8 @@ pub trait FollowStorage: Send + Sync {
     /// durable.
     async fn settle(&self, cluster: &Cluster, index_uuid: Option<&str>) -> EsResult<()>;
 
-    /// Whether the shards of the follower index hold nothing of their leader's WAL any more and
-    /// say so no longer: what unfollow needs (it then drops the shards' follow sections).
+    /// Whether no shard of the follower index names any of its leader's WAL any more: what
+    /// unfollow needs before it removes the record (whoever would finish a stop goes with it).
     async fn released(&self, cluster: &Cluster, index_uuid: &str, shards: u32) -> EsResult<bool>;
 }
 

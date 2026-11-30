@@ -35,10 +35,9 @@
 //!   segments: it sleeps safely, and its first write (after unfollow) attaches it lazily.
 
 use super::record;
-use super::{ClusterData, Commit, NUMBERS_KEY, PersistError, RETENTION_KEY, ShardState, TOMBSTONES_KEY, TaskGuard};
+use super::{ClusterData, Commit, NUMBERS_KEY, PersistError, RETENTION_KEY, ShardState, TOMBSTONES_KEY, TaskGuard, unix_ms};
 use anyhow::Context;
 use parking_lot::Mutex;
-use search_es::engine::IndexEngine;
 use search_es::meta::IndexMeta;
 use search_es::remote::links::{self, FollowCheck};
 use search_es::xpack::ccr::{self, FollowRecord, FollowStatus, FollowStorage, LeaderState};
@@ -98,16 +97,20 @@ pub(super) struct FollowIndex {
     /// One pass at a time.
     lock: tokio::sync::Mutex<()>,
     check: Mutex<Option<(Instant, FollowCheck)>>,
-    /// The leader's state last read: its version, history id and the leader index in it
-    /// (`None`: the index isn't in it).
-    leader: Mutex<Option<(Version, Option<String>, Option<Arc<IndexMeta>>)>>,
+    /// The leader's state last read.
+    leader: Mutex<Option<LeaderSeen>>,
     checkpointed: Mutex<Option<Instant>>,
     /// Why the last pass read nothing, if it failed.
     pub(super) last_error: Mutex<Option<String>>,
 }
 
-fn unix_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+/// What a follower index kept of its leader's cluster state.
+#[derive(Clone)]
+struct LeaderSeen {
+    version: Version,
+    history: Option<String>,
+    /// The leader index in it (`None`: it isn't there).
+    index: Option<Arc<IndexMeta>>,
 }
 
 fn es(e: anyhow::Error) -> EsError {
@@ -323,9 +326,9 @@ impl ClusterData {
         }
         // The leader's state, when it moved.
         let Some(sv) = view.state_version() else { return Ok(Pass::Done) };
-        let known = fi.leader.lock().clone().filter(|(v, _, _)| *v == sv);
+        let known = fi.leader.lock().clone().filter(|l| l.version == sv);
         let (history, leader_idx) = match known {
-            Some((_, h, i)) => (h, i),
+            Some(l) => (l.history, l.index),
             None => {
                 let Some(state) = store.leader_state(&view, sv).await? else { return Ok(Pass::Done) };
                 let i = ccr::index_in_state(&state.json, &rec.leader_index_uuid, cluster.dialect).map_err(|e| anyhow::anyhow!("the leader's state: {}", e.reason()))?.map(Arc::new);
@@ -368,7 +371,7 @@ impl ClusterData {
         if !store.confirm_leader(&view).await? {
             return Ok(Pass::Done);
         }
-        *fi.leader.lock() = Some((sv, history.clone(), leader_idx.clone()));
+        *fi.leader.lock() = Some(LeaderSeen { version: sv, history: history.clone(), index: leader_idx.clone() });
         let Some(leader_idx) = leader_idx else {
             return Ok(Pass::LeaderGone(format!("index_not_found_exception: no such index [{}]", rec.leader_index)));
         };
@@ -830,10 +833,4 @@ impl FollowStorage for ClusterData {
         }
         Ok(true)
     }
-}
-
-/// The index engine a follower's operations go to (for tests of this module's users).
-#[doc(hidden)]
-pub fn engine_of(cluster: &Cluster, uuid: &str) -> Option<Arc<IndexEngine>> {
-    cluster.engine.loaded(uuid)
 }
