@@ -86,7 +86,7 @@ export function DeployChanges({ ws, project, open, onClose }: { ws: WorkspaceSta
       lead={done ? "Each redeploy runs on its own; its service's Deployments tab follows it." : "New resources are made, and each picked environment is redeployed: the same image, no build."}
       footer={
         <>
-          <button type="button" onClick={onClose} disabled={busy} className="h-8 rounded-md px-3 text-[12.5px] text-muted hover:bg-white/[0.05] hover:text-fg disabled:opacity-50">
+          <button type="button" onClick={onClose} disabled={busy} className="h-8 rounded-md px-3 text-[12.5px] text-muted hover:bg-fg/[0.05] hover:text-fg disabled:opacity-50">
             {done ? "Close" : "Cancel"}
           </button>
           {!(done && count === 0) && (

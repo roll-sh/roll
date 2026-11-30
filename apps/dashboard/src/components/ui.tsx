@@ -239,6 +239,9 @@ export function Offline() {
 }
 
 /** Stat tiles in a hairline grid. Numbers are Geist Mono. */
+/** A figure that's a word ("scaled to zero", "active"), not a number or an id: set in the UI face. */
+const isWord = (v: ReactNode) => typeof v === "string" && /\p{L}{3}/u.test(v) && !/\d/.test(v);
+
 export function Stats({
   items,
 }: {
@@ -255,7 +258,7 @@ export function Stats({
           <p className="text-[12px] text-subtle">{s.label}</p>
           {/* On a phone two figures share a row: a word value ("scaled to zero") and the sub-line wrap
               rather than cut off. */}
-          <p className="mt-2 font-mono text-lg leading-tight font-semibold tracking-[-0.03em] tabular-nums break-words sm:truncate sm:text-xl">{s.value}</p>
+          <p className={`mt-2 text-lg leading-tight font-semibold tracking-[-0.03em] break-words sm:truncate sm:text-xl ${isWord(s.value) ? "" : "font-mono tabular-nums"}`}>{s.value}</p>
           <div className={`mt-1 text-[12px] leading-snug sm:truncate ${s.tone === "ok" ? "text-ok" : "text-muted"}`}>{s.hint ?? " "}</div>
         </div>
       ))}

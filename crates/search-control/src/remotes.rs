@@ -185,6 +185,13 @@ impl Links for ControlLinks {
         }
         Ok(c.send_link(&t, &key_id, &secret, req).await)
     }
+
+    async fn follow_check(&self, local: &str, alias: &str, leader: &str, index_uuid: &str) -> search_es::remote::links::FollowCheck {
+        match self.control() {
+            Some(c) => c.follow_check(local, alias, leader, index_uuid).await,
+            None => search_es::remote::links::FollowCheck::Unknown("the control plane is gone".into()),
+        }
+    }
 }
 
 /// A linked remote's request without the headers only roll says: credentials (the key goes on
