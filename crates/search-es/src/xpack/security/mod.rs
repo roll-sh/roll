@@ -1012,6 +1012,12 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
     if ctx.api.name() == "search_application.post_behavioral_analytics_event" && browser::policy(ctx).is_some_and(|b| b.events) {
         return Ok(None);
     }
+    // A follower asking this cluster to authorize a follow: roll's own call over a link (the
+    // header counts only there), which the handler decides from the key's `replication` access
+    // to the index it names (`crate::xpack::ccr::authorize_leader`).
+    if ctx.api.name() == "cluster.state" && ctx.request.header(crate::xpack::ccr::AUTHORIZE_HEADER).is_some() && crate::remote::links::is_link_call(ctx) {
+        return Ok(None);
+    }
     let (scope, action) = privileges::action_of(ctx.api.name());
     let st = ctx.state();
     let eff = effective(&file_roles(ctx.cluster), &st, p);
