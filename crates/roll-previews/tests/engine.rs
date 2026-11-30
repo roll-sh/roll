@@ -155,10 +155,8 @@ async fn screenshots_sign_in_first_on_a_trusted_preview() {
     // What `GET …/settings` answers (the store's settings, as JSON), to every reader.
     let answered = || serde_json::to_value(e.engine.store.settings(&e.project).unwrap()).unwrap()["github"]["login"]["steps"].clone();
     assert_eq!(answered(), json!([{ "type": ["#email", "***"] }, { "type": ["#password", "$E2E_PASSWORD"] }, { "type": ["#pin", "***"] }, { "press": "Enter" }]));
-    for file in ["previews.db", "previews.db-wal"] {
-        let bytes = std::fs::read(e._dir.path().join(file)).unwrap_or_default();
-        assert!(!bytes.windows(15).any(|w| w == b"pasted-pin-4821"), "sealed at rest: {file}");
-    }
+    let kept = e.at_rest();
+    assert!(kept.contains(&e.project) && !kept.contains("pasted-pin-4821"), "sealed at rest");
     // Read and written back with a step more: each `***` is the value its selector had.
     let mut back = answered();
     back.as_array_mut().unwrap().insert(0, json!({ "wait": 50 }));
