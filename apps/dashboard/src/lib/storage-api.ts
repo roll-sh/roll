@@ -5,6 +5,7 @@
  */
 
 import { ROLL_API } from "./roll-api";
+import { agoMs as since } from "./time";
 import { accountQuery, assertSessionLive, clearSession, getSession, storageCall as call, storageHeaders, StorageError } from "./storage-session";
 
 export interface StoragePricing {
@@ -771,11 +772,7 @@ export function usd(n: number) {
 
 /** Relative time for Unix milliseconds. */
 export function agoMs(ms: number) {
-  const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (s < 60) return `${s}s ago`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return `${Math.floor(s / 86400)}d ago`;
+  return since(ms);
 }
 
 /** Time remaining until Unix milliseconds. */
