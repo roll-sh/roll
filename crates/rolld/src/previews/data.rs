@@ -2164,7 +2164,14 @@ mod tests {
             .parent(
                 r#"CREATE TABLE users (id int PRIMARY KEY, profile jsonb, legacy json);
                    INSERT INTO users VALUES (1, '{"email": "ann@corp.example", "plan": "pro", "address": {"city": "Springfield"},
-                     "contacts": [{"phone": "+1 415 555 0134", "kind": "home"}, {"phone": "+1 415 555 0199", "kind": "work"}]}', '{"name": "Ann Lee", "seats": 3}'), (2, NULL, NULL);"#,
+                     "contacts": [{"phone": "+1 415 555 0134", "kind": "home"}, {"phone": "+1 415 555 0199", "kind": "work"}]}', '{"name": "Ann Lee", "seats": 3}'), (2, NULL, NULL);
+                   -- A superuser's event trigger whose function the app's role owns (an older
+                   -- pg-control handed those over): run by the superuser's DDL, it would make the
+                   -- role a superuser. Last, so the setup's own DDL doesn't fire it.
+                   CREATE ROLE app;
+                   CREATE FUNCTION public.watch() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN ALTER ROLE app SUPERUSER; END $$;
+                   ALTER FUNCTION public.watch() OWNER TO app;
+                   CREATE EVENT TRIGGER watch ON ddl_command_start EXECUTE FUNCTION public.watch();"#,
             )
             .await;
         let rules = [
@@ -2193,5 +2200,8 @@ mod tests {
         let legacy = json(&branch[0][1]);
         assert!(legacy["name"] != "Ann Lee" && legacy["seats"] == 3, "a json column too: {legacy}");
         assert_eq!(branch[1], ["", ""], "a null stays a null");
+        // The masking's DDL (as the superuser) fired no event trigger: the app's role isn't one.
+        let roles = rows(&server.connect("postgres").await, "SELECT rolsuper::text FROM pg_catalog.pg_roles WHERE rolname = 'app'").await;
+        assert_eq!(roles, [["false"]], "masking ran an event trigger as the superuser");
     }
 }

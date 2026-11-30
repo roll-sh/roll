@@ -1,144 +1,118 @@
-import { ArrowUpRight, KeyRound } from "lucide-react";
+import { KeyRound } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
+import { showAgents } from "@/lib/agents-surface";
+import { attention, nextSteps } from "@/lib/home-overview";
 import { allFindings, deletedProjects, recoverEnvironment, recoverProject, type DeletedProject, type ProjectFindings } from "@/lib/secrets-api";
-import { KIND_LABEL, monthOf, projectMonth, resourceKey, usd } from "@/lib/workspace-resources";
-import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
+import { resourceKey } from "@/lib/workspace-resources";
+import { loadWorkspace, useWorkspace, type WorkspaceState } from "@/lib/workspace-store";
 import { AppShell } from "../app-shell";
-import { Loaded, LoadFailed, Skeleton, SkeletonCards } from "../loading";
-import { KindTile } from "./kind";
+import { Loaded, LoadFailed, SkeletonCards } from "../loading";
+import { AgentRow, threadsOf, useAgentsState } from "./agents";
+import { HomeActions, HomeCrumb } from "./home-bar";
+import { FleetPanel, LoosePanel, MonthPanel, NewProjectCard, NextSteps, Panel, ProjectCard } from "./home-panels";
+import { HomePrompt } from "./home-prompt";
 import { openNewProject } from "./new-project";
-import { ProjectIcon } from "./project-icon";
 
-/** `/dashboard`: every project at a glance, this month's spend, and what's in no project yet. */
+/**
+ * `/dashboard`: the workspace at a glance. The top bar reads it out (projects, resources by state,
+ * the month); on the left what you act on (a goal for the agents, the
+ * projects with their canvases small, what's left to set up, the agents at work); on the right
+ * what you read (the month's spend and where it goes, every resource by product, what's in no
+ * project yet). Everything is from the workspace store and the agents' mirror: figures that
+ * didn't load are a dash, never "$0.00".
+ */
 export function Home() {
   const ws = useWorkspace();
-  const month = monthOf(new Date());
-  const total = spendOf(ws, ws.projects.flatMap((p) => p.resources));
+  const { data: agents, problem } = useAgentsState();
   const placed = new Set(ws.projects.flatMap((p) => p.resources.map(resourceKey)));
   const loose = [...ws.inventory.values()].filter((v) => !placed.has(resourceKey(v)));
   const ready = ws.status !== "loading";
-  // Figures only from projects that loaded: nothing is "$0.00" when the read failed.
   const known = ws.status === "ready";
+  const wants = known ? attention(ws.projects, ws.inventory) : [];
+  const threads = agents ? threadsOf(agents) : [];
+  const waiting = threads.filter((t) => t.status === "waiting").length;
+  const steps = nextSteps(ws.projects, ws.inventory, agents ? agents.machines.size > 0 || agents.threads.size > 0 : null);
+  // An empty project is where the next thing goes.
+  const emptiest = ws.projects.find((p) => !p.resources.length) ?? ws.projects[0];
 
   return (
-    <AppShell crumb="Home">
-      <section>
-        <h1 className="text-[20px] font-semibold tracking-[-0.045em]">Projects</h1>
-        <p className="mt-0.5 text-[12.5px] text-muted">Each project groups its services, databases, caches, streams and buckets on one canvas.</p>
-        {ws.status === "error" ? (
-          <LoadFailed what="Projects" error={ws.error ?? "unknown error"} onRetry={() => void loadWorkspace()} className="mt-4" />
-        ) : (
-        <Loaded ready={ready} skeleton={<SkeletonCards count={3} />} className="mt-4">
-          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-            {ws.projects.map((p) => {
-              const s = spendOf(ws, p.resources);
-              // What's failing in it (a crash loop, a failed deploy, a database down): seen before opening it.
-              const failing = p.resources.filter((r) => ws.inventory.get(resourceKey(r))?.state === "failed").length;
-              // Services with changes waiting for a redeploy (Railway's staged changes).
-              const changes = p.resources.reduce((n, r) => n + (ws.inventory.get(resourceKey(r))?.toDeploy?.length ?? 0), 0);
-              return (
-                <Link
-                  key={p.id}
-                  href={`/dashboard/projects/${p.id}`}
-                  className="group rounded-xl border border-line-2 bg-sheet p-3 shadow-card inset-shadow-highlight transition-[border-color,box-shadow] duration-150 hover:border-line-3 hover:shadow-card-hover"
-                >
-                  <div className="flex items-center gap-2.5">
-                    <ProjectIcon project={p} className="size-8" />
-                    <div className="min-w-0 flex-1 leading-tight">
-                      <div title={p.name} className="truncate text-[13px] font-semibold tracking-[-0.015em]">{p.name}</div>
-                      <div className={`truncate text-subtle ${p.description ? "text-[11px]" : "font-mono text-[10.5px]"}`}>
-                        {p.description || `${p.resources.length} ${p.resources.length === 1 ? "resource" : "resources"}`}
-                      </div>
-                    </div>
-                    <ArrowUpRight className="size-3.5 text-subtle transition-colors group-hover:text-fg" />
-                  </div>
-                  <div className="mt-3 flex flex-wrap gap-1">
-                    {p.resources.slice(0, 6).map((r) => (
-                      <span key={resourceKey(r)} className="flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[10.5px] text-muted">
-                        {KIND_LABEL[r.kind]}
-                      </span>
-                    ))}
-                  </div>
-                  {failing > 0 && (
-                    <div className="mt-2 flex items-center gap-1.5 text-[11.5px] text-danger">
-                      <i className="size-1.5 rounded-full bg-danger" />
-                      {failing} {failing === 1 ? "needs" : "need"} attention
-                    </div>
-                  )}
-                  {changes > 0 && (
-                    <div className="mt-2 flex items-center gap-1.5 text-[11.5px] text-accent">
-                      <i className="size-1.5 rounded-full bg-accent" />
-                      {changes} {changes === 1 ? "change" : "changes"} to deploy
-                    </div>
-                  )}
-                  <div className="mt-3 flex justify-between border-t border-line pt-2 font-mono text-[11px] text-subtle">
-                    <span>{usd(s.usd)} so far</span>
-                    <span>≈ {usd(projectMonth(s.usd, month))}</span>
-                  </div>
-                </Link>
-              );
-            })}
-            {ws.status === "ready" && !ws.projects.length && (
-              <button
-                onClick={openNewProject}
-                className="rounded-xl border border-dashed border-line-2 p-4 text-left text-[12.5px] text-muted transition-colors hover:border-line-3 hover:text-fg"
-              >
-                <b className="block font-medium text-fg">Make your first project</b>
-                Pick a name and an icon, and what it starts with.
+    <AppShell wide crumb={<HomeCrumb ws={ws} />} actions={<HomeActions connected={steps.some((s) => s.key === "agent" && s.done)} />}>
+      <h1 className="sr-only">Home</h1>
+      {(wants.length > 0 || waiting > 0) && (
+        <ul className="arrive mb-3 flex flex-wrap gap-1.5">
+          {waiting > 0 && (
+            <li>
+              <button onClick={() => showAgents({ kind: "canvas" })} className={`${PILL} border-accent/35 text-accent`}>
+                <i aria-hidden className="size-1.5 rounded-full shadow-[inset_0_0_0_1.5px_var(--accent)]" />
+                {waiting} {waiting === 1 ? "agent is" : "agents are"} waiting for you
               </button>
-            )}
-          </div>
-        </Loaded>
-        )}
-      </section>
-
-      <section id="usage" className="mt-10 scroll-mt-16">
-        <h2 className="text-[15px] font-semibold tracking-[-0.03em]">{month.label}</h2>
-        <div className="mt-3 grid grid-cols-3 gap-2.5">
-          <Stat label="So far" value={known ? usd(total.usd) : ready ? "—" : false} note={`day ${month.elapsed} of ${month.days}`} />
-          <Stat label="Projected" value={known ? `≈ ${usd(projectMonth(total.usd, month))}` : ready ? "—" : false} note={`by ${month.end}, at this rate`} />
-          <Stat label="Projects" value={known ? String(ws.projects.length) : ready ? "—" : false} note={known ? `${placed.size} resources` : "\u00a0"} />
-        </div>
-        {ws.projects.length > 0 && (
-          <div className="mt-3 rounded-xl border border-line-2 bg-sheet inset-shadow-highlight">
-            <div className="flex px-3 py-2 text-[11px] font-medium text-subtle">
-              <span className="flex-1">Project</span>
-              <span className="w-24 text-right">so far</span>
-              <span className="w-24 text-right">projected</span>
-            </div>
-            {ws.projects.map((p) => {
-              const s = spendOf(ws, p.resources);
-              return (
-                <div key={p.id} className="flex items-center border-t border-line px-3 py-2 text-[12.5px]">
-                  <span title={p.name} className="flex-1 truncate">{p.name}</span>
-                  <span className="w-24 text-right font-mono text-[12px]">{s.pending && !s.usd ? "…" : usd(s.usd)}</span>
-                  <span className="w-24 text-right font-mono text-[12px] text-subtle">{usd(projectMonth(s.usd, month))}</span>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {loose.length > 0 && (
-        <section className="mt-10">
-          <h2 className="text-[15px] font-semibold tracking-[-0.03em]">Not in a project</h2>
-          <p className="mt-0.5 text-[12.5px] text-muted">Add these to a project from its canvas (Add, then pick one).</p>
-          <div className="mt-3 rounded-xl border border-line-2 bg-sheet inset-shadow-highlight">
-            {loose.map((v) => (
-              <Link key={resourceKey(v)} href={v.href} className="flex items-center gap-2.5 border-t border-line px-3 py-2 first:border-t-0 hover:bg-white/[0.02]">
-                <KindTile kind={v.kind} />
-                <span className="min-w-0 flex-1 leading-tight">
-                  <span title={v.name} className="block truncate text-[12.5px] font-medium">{v.name}</span>
-                  <span title={v.sub} className="block truncate font-mono text-[10.5px] text-subtle">{v.sub}</span>
-                </span>
-                <span className="text-[11px] text-muted">{KIND_LABEL[v.kind]}</span>
+            </li>
+          )}
+          {wants.map((w) => (
+            <li key={w.key}>
+              <Link href={w.href} className={`${PILL} ${w.tone === "danger" ? "border-danger/35 text-danger" : "border-accent/35 text-accent"}`}>
+                <i aria-hidden className={`size-1.5 rounded-full ${w.tone === "danger" ? "bg-danger" : "bg-accent"}`} />
+                {w.text}
               </Link>
-            ))}
-          </div>
-        </section>
+            </li>
+          ))}
+        </ul>
       )}
+
+      <div className="grid items-start gap-3 lg:grid-cols-12">
+        <div className="flex min-w-0 flex-col gap-3 lg:col-span-8">
+          <HomePrompt agents={agents} problem={problem} ideas={ideas(ws)} />
+
+          <section>
+            <div className="flex h-9 items-center gap-2 px-0.5">
+              <h2 className="text-[12.5px] font-semibold tracking-[-0.015em]">Projects</h2>
+              {known && <span className="font-mono text-[10.5px] text-subtle">{ws.projects.length}</span>}
+            </div>
+            {ws.status === "error" ? (
+              <LoadFailed what="Projects" error={ws.error ?? "unknown error"} onRetry={() => void loadWorkspace()} />
+            ) : (
+              <Loaded ready={ready} skeleton={<SkeletonCards count={2} className="lg:grid-cols-2" />}>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {ws.projects.map((p) => (
+                    <ProjectCard key={p.id} project={p} ws={ws} />
+                  ))}
+                  {/* The row's free place (the header's button makes one too): never a card alone on a row. */}
+                  {ws.projects.length % 2 === (ws.projects.length ? 1 : 0) && <NewProjectCard first={!ws.projects.length} />}
+                </div>
+              </Loaded>
+            )}
+          </section>
+
+          {threads.length > 0 && (
+            <Panel title="Agents" aside={threads.length}>
+              <div className="grid gap-px border-t border-line p-1.5 sm:grid-cols-2">
+                {threads.slice(0, 6).map((t) => (
+                  <AgentRow key={t.id} thread={t} />
+                ))}
+              </div>
+            </Panel>
+          )}
+
+          {known && steps.some((s) => !s.done) && (
+            <NextSteps
+              steps={steps}
+              act={{
+                project: { label: "New project", run: openNewProject },
+                resource: emptiest ? { label: `Open ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}` } : { label: "New project", run: openNewProject },
+                repo: { label: "Open Code", href: "/dashboard/code" },
+                agent: { label: "Open agents", run: () => showAgents({ kind: "canvas" }) },
+              }}
+            />
+          )}
+        </div>
+
+        <div className="flex min-w-0 flex-col gap-3 lg:col-span-4">
+          <MonthPanel ws={ws} known={known} ready={ready} />
+          {known && <FleetPanel ws={ws} />}
+          {known && loose.length > 0 && <LoosePanel loose={loose} />}
+        </div>
+      </div>
 
       {/* Found after the page shows (nothing when none), so below everything that's already there. */}
       <SecretsToFix />
@@ -147,15 +121,19 @@ export function Home() {
   );
 }
 
-/** `value` false while the workspace loads: a placeholder of the number's height. */
-function Stat({ label, value, note }: { label: string; value: string | false; note: string }) {
-  return (
-    <div className="rounded-xl border border-line-2 bg-sheet px-3 py-2.5 inset-shadow-highlight">
-      <div className="text-[11px] text-subtle">{label}</div>
-      <div className="mt-0.5 flex h-[27px] items-center font-mono text-[18px] font-semibold tracking-[-0.04em]">{value === false ? <Skeleton className="h-4 w-16" /> : value}</div>
-      <div className="font-mono text-[10.5px] text-subtle">{note}</div>
-    </div>
-  );
+const PILL = "flex h-6 items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] transition-colors duration-150 hover:bg-fg/[0.04]";
+
+/** Goals that fit what the workspace holds: about what's failing first, then its repositories, then anything. */
+function ideas(ws: WorkspaceState): string[] {
+  const views = [...ws.inventory.values()];
+  const failed = views.find((v) => v.state === "failed");
+  const repo = views.find((v) => v.kind === "repo");
+  return [
+    ...(failed ? [`Find out why ${failed.name} is failing and fix it`] : []),
+    repo ? `Review the open changes in ${repo.name}` : "Review my open changes",
+    "Fix the failing checks",
+    "Write tests for what changed today",
+  ].slice(0, 3);
 }
 
 const SERIOUS = new Set(["decoy_used", "expired", "missing", "exposed", "public"]);
