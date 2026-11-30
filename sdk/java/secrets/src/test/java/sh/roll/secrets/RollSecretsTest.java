@@ -30,6 +30,12 @@ class RollSecretsTest {
     static final Sealed VECTOR_BOX = new Sealed(1, "aAGjVaESpknkSH_uG48K1a_unnp97Gh4uRwOYWrjHkk", "yct4_uAUdnUKxskR",
             "-UbR7dzvRmoXgBHnbyoW00qyGY07tIB_0vx6VrXQhPPRNns7PU3irIJq5M5Xjto");
 
+    // Sealed by rolld itself (crates/roll-secrets/src/crypto.rs `seal_to`, through POST …/resolve)
+    // to the same key: packages/secrets/test/seal.test.ts's vector.
+    static final String ROLLD_CONTEXT = "roll-secrets:prj_fzuo337olof3:sdk-vector:app:web";
+    static final Sealed ROLLD_BOX = new Sealed(1, "9PO9fuY7QZoMBtaL5PMjpi6H10M9S1AwI39B8G0vFwU", "ksbfrm7uIhUUg1Fd",
+            "ynCWA9hcEEbY57aJSraE_2EF7dVVVHEZcQKs45UeXnOWMVc3Fg6lLgCp2YO8kBSphzOUGSYDPA1XdwZl6A7UrOU");
+
     static SealKey vectorKey() {
         return SealKey.fromPrivateBytes(Base64.getUrlDecoder().decode(VECTOR_KEY));
     }
@@ -42,6 +48,9 @@ class RollSecretsTest {
         assertEquals("{\"DB_URL\":\"postgres://db/shop\"}", new String(k.open(VECTOR_BOX, VECTOR_CONTEXT), StandardCharsets.UTF_8));
         assertThrows(IllegalArgumentException.class, () -> k.open(VECTOR_BOX, "roll-secrets:prj_a:staging:app:web"));
         assertThrows(IllegalArgumentException.class, () -> SealKey.generate().open(VECTOR_BOX, VECTOR_CONTEXT));
+        assertEquals("{\"DATABASE_URL\":\"postgres://app:hunter2@db/main\"}", new String(k.open(ROLLD_BOX, ROLLD_CONTEXT), StandardCharsets.UTF_8));
+        assertThrows(IllegalArgumentException.class, () -> k.open(ROLLD_BOX, "roll-secrets:prj_fzuo337olof3:sdk-vector:app:api"));
+        assertThrows(IllegalArgumentException.class, () -> SealKey.generate().open(ROLLD_BOX, ROLLD_CONTEXT));
         // The public key seal_to sends, as Node's own X25519 derives it from the vector's key.
         assertEquals("B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw", k.publicKey());
     }
@@ -246,6 +255,15 @@ class RollSecretsTest {
             assertEquals("2", c.values("production").get("A"));
             assertEquals("2", c.values("production").get("A"));
             assertEquals(4, asked.size(), "a change, then dynamic credentials read every time");
+
+            // cacheSize 1: reading a second folder drops the first.
+            dynamic.clear();
+            RollSecrets small = RollSecrets.builder(k -> null).api(rolld.url()).token("rlt_fake").project("prj_a")
+                    .cacheTtl(Duration.ofSeconds(20)).cacheSize(1).clock(clock).build();
+            small.values("production");
+            small.values("production", "/other");
+            small.values("production");
+            assertEquals(7, asked.size(), "the root was read again");
         }
     }
 
@@ -290,6 +308,8 @@ class RollSecretsTest {
                     a.put("basis", "b1");
                     a.put("removed", List.of());
                     a.put("stamps", stamps);
+                    // Lists are the whole folder's, also in a delta.
+                    a.put("plain", values.keySet().stream().filter(k -> k.startsWith("HOST")).collect(java.util.stream.Collectors.toList()));
                     r.answer(200, a);
                 } else {
                     r.answer(404, Map.of("error", "not found"));
@@ -297,22 +317,26 @@ class RollSecretsTest {
             }
         })) {
             RollSecrets c = RollSecrets.builder(k -> null).api(rolld.url()).token("rlt_fake").project("prj_a").build();
-            BlockingQueue<Map<String, String>> seen = new LinkedBlockingQueue<>();
-            try (Watch w = c.watch("production", WatchOptions.of(v -> seen.add(v.values())).every(Duration.ofMillis(20)))) {
-                assertEquals(Map.of("A", "1", "B", "2"), seen.poll(5, TimeUnit.SECONDS));
+            BlockingQueue<Values> seen = new LinkedBlockingQueue<>();
+            try (Watch w = c.watch("production", WatchOptions.of(seen::add).every(Duration.ofMillis(20)))) {
+                assertEquals(Map.of("A", "1", "B", "2"), seen.poll(5, TimeUnit.SECONDS).values());
                 synchronized (values) {
                     values.put("B", "3");
                     versions.put("B", 2);
+                    values.put("HOST", "fake-host");
+                    versions.put("HOST", 1);
                 }
-                assertEquals(Map.of("A", "1", "B", "3"), seen.poll(5, TimeUnit.SECONDS));
+                Values merged = seen.poll(5, TimeUnit.SECONDS);
+                assertEquals(Map.of("A", "1", "B", "3", "HOST", "fake-host"), merged.values());
+                assertEquals(List.of("HOST"), merged.plain(), "the newest answer's lists");
                 synchronized (values) {
-                    assertEquals(List.of(List.of("A", "B"), List.of("B")), deltas, "only B came back, merged into what the watch held");
+                    assertEquals(List.of(List.of("A", "B"), List.of("B", "HOST")), deltas, "only B and HOST came back, merged into what the watch held");
                     assertEquals(0, full.get());
                     route[0] = false;
                     values.put("A", "9");
                     versions.put("A", 2);
                 }
-                assertEquals(Map.of("A", "9", "B", "3"), seen.poll(5, TimeUnit.SECONDS));
+                assertEquals(Map.of("A", "9", "B", "3", "HOST", "fake-host"), seen.poll(5, TimeUnit.SECONDS).values());
                 assertEquals(1, full.get(), "a 404 reads in full");
                 assertTrue(w.running());
             }
@@ -334,8 +358,24 @@ class RollSecretsTest {
                 case ENV + "/secrets/BROKEN/value":
                     r.answer(200, Map.of("value", "", "problems", List.of(Map.of("key", "BROKEN", "problem", "a reference to nothing"))));
                     return;
-                case ENV + "/values":
-                    r.answer(200, FakeRolld.values(Map.of("API_KEY", "fake-value-123"), List.of()));
+                case ENV + "/values": {
+                    Map<String, Object> a = FakeRolld.values(Map.of("API_KEY", "fake-value-123", "DB_HOST", "fake-host"), List.of());
+                    a.put("linked", List.of("DB_HOST"));
+                    a.put("links", List.of(Map.of("name", "DB_HOST", "kind", "postgres", "ref", "pg_fake")));
+                    a.put("plain", List.of("DB_HOST"));
+                    a.put("sensitive", List.of("API_KEY"));
+                    a.put("followed", List.of(Map.of("name", "CACHE_URL", "kind", "redis", "parent", "rds_fake", "field", "url")));
+                    r.answer(200, a);
+                    return;
+                }
+                case "/v1/secrets/projects/prj_a/environments/preview/digest":
+                    r.answer(403, Map.of("error", "whoever set up these placeholders can't reveal here any more", "code", "maker_unreachable"));
+                    return;
+                case "/v1/secrets/projects/prj_a/environments/ended/digest":
+                    r.answer(410, Map.of("error", "this environment has ended", "code", "gone"));
+                    return;
+                case "/v1/secrets/projects/prj_a/environments/proxied/digest":
+                    r.answerText(502, "<html>bad gateway</html>");
                     return;
                 default:
                     r.answer(403, Map.of("error", "this token can't read production", "code", "forbidden"));
@@ -350,9 +390,22 @@ class RollSecretsTest {
             assertEquals(403, forbidden.status());
             assertEquals("forbidden", forbidden.code());
             assertEquals("this token can't read production", forbidden.getMessage());
+            RollSecretsException maker = assertThrows(RollSecretsException.class, () -> c.digest("preview", ""));
+            assertEquals(List.of(403, "maker_unreachable"), List.of(maker.status(), maker.code()));
+            RollSecretsException gone = assertThrows(RollSecretsException.class, () -> c.digest("ended", ""));
+            assertEquals(List.of(410, "gone", "this environment has ended"), List.of(gone.status(), gone.code(), gone.getMessage()));
+            // No JSON: the status says it (Java's HttpClient has no reason phrase).
+            RollSecretsException proxied = assertThrows(RollSecretsException.class, () -> c.digest("proxied", ""));
+            assertEquals(List.of(502, "HTTP 502"), List.of(proxied.status(), proxied.getMessage()));
+            assertNull(proxied.code());
 
             Values v = c.values("production");
             assertEquals("fake-value-123", v.get("API_KEY"));
+            assertEquals(List.of(new Linked("DB_HOST", "postgres", "pg_fake")), v.links());
+            assertEquals(List.of("DB_HOST"), v.plain());
+            assertEquals(List.of("API_KEY"), v.sensitive());
+            assertEquals(List.of(new Followed("CACHE_URL", "redis", "rds_fake", "url")), v.followed());
+            assertEquals(List.of(), v.withheld(), "a list the answer didn't carry is empty");
             assertTrue(v.toString().contains("API_KEY"));
             assertFalse(v.toString().contains("fake-value-123"));
             assertFalse(c.toString().contains("rlt_fake"));
@@ -456,6 +509,210 @@ class RollSecretsTest {
             }
             assertEquals("Transit[cards]", cards.toString());
         }
+    }
+
+    /**
+     * A key's record (a link shows its kind only), its stored value and TOTP code, and the values
+     * as a file or with references as written: cacheTtl keeps none of the reveals.
+     */
+    @Test
+    void aKeysRecordStoredValueAndCodeAndTheValuesAsAFile() throws Exception {
+        AtomicInteger reveals = new AtomicInteger();
+        String secrets = ENV + "/secrets/";
+        try (FakeRolld rolld = new FakeRolld(r -> {
+            boolean asWritten = "false".equals(r.query.get("resolve"));
+            if (r.path.equals(ENV + "/values")) {
+                if (r.query.containsKey("format")) {
+                    r.answerText(200, r.query.get("format") + ": A=fake-1\n");
+                    return;
+                }
+                r.header("ETag", "\"d1\"");
+                r.answer(200, FakeRolld.values(Map.of("A", asWritten ? "${development.FAKE_URL}" : "fake-resolved"), List.of()));
+                return;
+            }
+            String key = r.path.startsWith(secrets) ? r.path.substring(secrets.length()) : "";
+            if (!"/api".equals(r.query.get("path"))) {
+                r.answer(404, Map.of("error", "not found"));
+                return;
+            }
+            switch (key) {
+                case "A":
+                    r.answer(200, Map.of("key", "A", "path", "/api", "type", "shared", "version", 3, "comment", "made up", "tags", List.of("fake"),
+                            "source", Map.of("kind", "own"), "updated_at", 1, "updated_by", "rlt_fake", "fp", "fp_fake"));
+                    return;
+                case "B":
+                    r.answer(200, Map.of("key", "B", "path", "/api", "type", "shared", "version", 1, "tags", List.of(),
+                            "link", Map.of("kind", "postgres", "ref", "pg_fake", "field", "url", "mode", "live"),
+                            "source", Map.of("kind", "base", "environment", "development"), "updated_at", 2, "updated_by", "rlt_fake", "expires_at", 99));
+                    return;
+                case "A/value":
+                    reveals.incrementAndGet();
+                    r.answer(200, Map.of("value", asWritten ? "${development.FAKE_URL}" : "fake-resolved", "problems", List.of()));
+                    return;
+                case "HIDDEN/value":
+                    r.answer(200, Map.of("value", "", "problems", List.of(Map.of("key", "HIDDEN", "problem", "sensitive: only roll's runtimes read it"))));
+                    return;
+                case "OTP/totp":
+                    r.answer(200, Map.of("code", "123456", "expires_at", 60_000, "period", 30));
+                    return;
+                default:
+                    r.answer(404, Map.of("error", "no secret " + key + " in production:/api"));
+            }
+        })) {
+            RollSecrets c = RollSecrets.builder(k -> null).api(rolld.url()).token("rlt_fake").project("prj_a").cacheTtl(Duration.ofHours(1)).build();
+            SecretInfo a = c.secret("production", "/api", "A");
+            assertEquals(List.of(3L, "made up", List.of("fake")), List.of(a.version(), a.comment(), a.tags()));
+            assertEquals(new Source("own", null, null, null), a.source());
+            assertNull(a.linkKind());
+            assertNull(a.expiresAt());
+            SecretInfo b = c.secret("production", "/api", "B");
+            assertEquals("postgres", b.linkKind());
+            assertEquals(new Source("base", "development", null, null), b.source());
+            assertEquals(99L, b.expiresAt());
+            assertNull(c.secret("production", "/api", "NOPE"), "a missing key is null");
+
+            assertEquals("${development.FAKE_URL}", c.storedValue("production", "/api", "A"), "the reference as written");
+            c.storedValue("production", "/api", "A");
+            assertEquals(2, reveals.get(), "never kept, whatever cacheTtl says");
+            RollSecretsException hidden = assertThrows(RollSecretsException.class, () -> c.storedValue("production", "/api", "HIDDEN"));
+            assertEquals(List.of(409, "unresolved", "HIDDEN doesn't read: sensitive: only roll's runtimes read it"),
+                    List.of(hidden.status(), hidden.code(), hidden.getMessage()));
+            assertEquals(404, assertThrows(RollSecretsException.class, () -> c.storedValue("production", "/api", "NOPE")).status());
+
+            assertEquals(new Totp("123456", 60_000, 30), c.totp("production", "/api", "OTP"));
+
+            assertEquals("dotenv: A=fake-1\n", c.export("production", "", "dotenv"));
+            assertEquals("kubernetes: A=fake-1\n", c.export("production", "", "kubernetes", false, false));
+            assertTrue(rolld.seen.contains("GET " + ENV + "/values?format=kubernetes&resolve=false&dynamic=false"), String.valueOf(rolld.seen));
+            assertEquals("${development.FAKE_URL}", c.values("production", "", true, false).get("A"));
+            assertEquals("fake-resolved", c.values("production").get("A"), "resolve=false is a folder of its own in the cache");
+            assertEquals("${development.FAKE_URL}", c.values("production", "", true, false).get("A"));
+            assertEquals(1, rolld.seen.stream().filter(x -> x.endsWith("/values?resolve=false&digest=1")).count(), "kept");
+        }
+    }
+
+    /**
+     * set and delete write one key's shared value and drop the kept answers; a missing key is no
+     * change, and approval_required is an error without the value.
+     */
+    @Test
+    void setAndDeleteWriteOneKeyAndDropTheCache() throws Exception {
+        Map<String, String> stored = new java.util.TreeMap<>(Map.of("A", "1"));
+        AtomicInteger generation = new AtomicInteger();
+        AtomicInteger reads = new AtomicInteger();
+        boolean[] protectedEnv = {false};
+        List<Map<String, Object>> writes = new ArrayList<>();
+        try (FakeRolld rolld = new FakeRolld(r -> {
+            synchronized (stored) {
+                if (r.path.endsWith("/values/delta")) {
+                    r.answer(404, Map.of("error", "no route"));
+                    return;
+                }
+                if (r.path.equals(ENV + "/values")) {
+                    reads.incrementAndGet();
+                    // PW is a dynamic link's: dynamic=false leaves it out and names it.
+                    boolean noDynamic = "false".equals(r.query.get("dynamic"));
+                    Map<String, Object> v = new java.util.LinkedHashMap<>(stored);
+                    if (!noDynamic) {
+                        v.put("PW", "fake-issued");
+                    }
+                    Map<String, Object> a = FakeRolld.values(v, List.of("PW"));
+                    a.put("leases", noDynamic ? List.of() : List.of("lse_fake"));
+                    r.header("ETag", "\"g" + generation.get() + "\"");
+                    r.answer(200, a);
+                    return;
+                }
+                String key = r.path.substring(r.path.lastIndexOf('/') + 1);
+                if (!"/api".equals(r.query.get("path"))) {
+                    r.answer(400, Map.of("error", "no path"));
+                    return;
+                }
+                if (protectedEnv[0]) {
+                    r.answer(409, Map.of("error", "production is protected: open a change request", "code", "approval_required"));
+                    return;
+                }
+                if (r.method.equals("DELETE") && !stored.containsKey(key)) {
+                    r.answer(404, Map.of("error", "no secret " + key + " in production:/api"));
+                    return;
+                }
+                Map<String, Object> change = Map.of("seq", generation.incrementAndGet(), "environment", "production", "path", "/api", "message", "",
+                        "by", "rlt_fake", "at", 0, "keys", 1, "kind", "write");
+                Map<String, Object> answer = new java.util.LinkedHashMap<>(Map.of("change", change, "warnings", List.of()));
+                if (r.method.equals("PUT")) {
+                    Map<String, Object> body = r.json();
+                    writes.add(body);
+                    stored.put(key, (String) body.get("value"));
+                    answer.put("secret", Map.of("id", "sec_fake", "key", key, "version", 2, "tags", List.of()));
+                } else {
+                    stored.remove(key);
+                }
+                r.answer(200, answer);
+            }
+        })) {
+            RollSecrets c = RollSecrets.builder(k -> null).api(rolld.url()).token("rlt_fake").project("prj_a").cacheTtl(Duration.ofHours(1)).build();
+            Values before = c.values("production", "", false);
+            assertEquals(List.of(Map.of("A", "1"), List.of("PW"), List.of()), List.of(before.values(), before.dynamic(), before.leases()));
+            c.values("production", "", false);
+            assertEquals(1, reads.get(), "no credential in it, so it's kept");
+
+            Written w = c.set("production", "/api", "B", "fake-value-1", "made up", null);
+            assertEquals(2L, w.secret().version());
+            assertEquals(1L, w.change().seq());
+            Map<String, Object> sent = writes.get(0);
+            assertEquals(List.of("value", "link", "comment"), List.copyOf(sent.keySet()));
+            assertEquals(java.util.Arrays.asList("fake-value-1", null, "made up"), new ArrayList<>(sent.values()), "link: null replaces a link");
+            assertEquals("fake-value-1", c.values("production", "", false).get("B"), "a set drops the cache");
+
+            assertEquals(new Deleted(true, new Change(2, "production", "/api", "", "rlt_fake", 0, 1, "write")), c.delete("production", "/api", "B"));
+            assertNull(c.values("production", "", false).get("B"), "a delete drops the cache");
+            assertEquals(new Deleted(false, null), c.delete("production", "/api", "B"), "a missing key is no change");
+
+            protectedEnv[0] = true;
+            RollSecretsException e = assertThrows(RollSecretsException.class, () -> c.set("production", "/api", "C", "fake-value-2"));
+            assertEquals(List.of(409, "approval_required"), List.of(e.status(), e.code()));
+            java.io.StringWriter trace = new java.io.StringWriter();
+            e.printStackTrace(new java.io.PrintWriter(trace));
+            assertFalse(trace.toString().contains("fake-value-2"), "the value is in no error");
+        }
+    }
+
+    @Test
+    void totpCodesMatchRfc6238ForSha1Sha256AndSha512() {
+        // RFC 6238, Appendix B: each algorithm's own test seed, 8 digits, 30 s steps.
+        String[][] seeds = {{"SHA1", "12345678901234567890"}, {"SHA256", "12345678901234567890123456789012"},
+            {"SHA512", "1234567890".repeat(6) + "1234"}};
+        Object[][] vectors = {
+            {59L, new String[] {"94287082", "46119246", "90693936"}},
+            {1111111109L, new String[] {"07081804", "68084774", "25091201"}},
+            {1234567890L, new String[] {"89005924", "91819424", "93441116"}},
+            {20000000000L, new String[] {"65353130", "77737706", "47863826"}},
+        };
+        for (int i = 0; i < seeds.length; i++) {
+            String uri = "otpauth://totp/roll:test?secret=" + base32(seeds[i][1]) + "&algorithm=" + seeds[i][0] + "&digits=8";
+            for (Object[] v : vectors) {
+                assertEquals(((String[]) v[1])[i], Totp.at(uri, Instant.ofEpochSecond((Long) v[0])).code(), seeds[i][0] + " at " + v[0]);
+            }
+        }
+        // Bare base32: SHA1, 6 digits, 30 s.
+        assertEquals(new Totp("287082", 60_000, 30), Totp.at("gezd gnbv gy3t qojq gezd gnbv gy3t qojq", Instant.ofEpochMilli(59_500)));
+        IllegalArgumentException digits = assertThrows(IllegalArgumentException.class,
+                () -> Totp.at("otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=9"));
+        assertEquals("digits must be 6–8", digits.getMessage());
+        IllegalArgumentException bad = assertThrows(IllegalArgumentException.class, () -> Totp.at("fake-seed-!!"));
+        assertFalse(bad.getMessage().contains("fake-seed"), "an error never quotes the seed");
+    }
+
+    static String base32(String s) {
+        StringBuilder bits = new StringBuilder();
+        for (byte b : s.getBytes(StandardCharsets.US_ASCII)) {
+            bits.append(String.format("%8s", Integer.toBinaryString(b & 0xff)).replace(' ', '0'));
+        }
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < bits.length(); i += 5) {
+            String chunk = bits.substring(i, Math.min(i + 5, bits.length()));
+            out.append("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".charAt(Integer.parseInt((chunk + "0000").substring(0, 5), 2)));
+        }
+        return out.toString();
     }
 
     @Test
