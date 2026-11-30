@@ -1,20 +1,22 @@
-import { KeyRound, Plus } from "lucide-react";
+import { KeyRound } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { showAgents } from "@/lib/agents-surface";
-import { attention, nextSteps, summary, tally } from "@/lib/home-overview";
+import { attention, nextSteps } from "@/lib/home-overview";
 import { allFindings, deletedProjects, recoverEnvironment, recoverProject, type DeletedProject, type ProjectFindings } from "@/lib/secrets-api";
 import { resourceKey } from "@/lib/workspace-resources";
 import { loadWorkspace, useWorkspace, type WorkspaceState } from "@/lib/workspace-store";
 import { AppShell } from "../app-shell";
 import { Loaded, LoadFailed, SkeletonCards } from "../loading";
 import { AgentRow, threadsOf, useAgentsState } from "./agents";
+import { HomeActions, HomeCrumb } from "./home-bar";
 import { FleetPanel, LoosePanel, MonthPanel, NewProjectCard, NextSteps, Panel, ProjectCard } from "./home-panels";
 import { HomePrompt } from "./home-prompt";
 import { openNewProject } from "./new-project";
 
 /**
- * `/dashboard`: the workspace at a glance. On the left what you act on (a goal for the agents, the
+ * `/dashboard`: the workspace at a glance. The top bar reads it out (projects, resources by state,
+ * the month); on the left what you act on (a goal for the agents, the
  * projects with their canvases small, what's left to set up, the agents at work); on the right
  * what you read (the month's spend and where it goes, every resource by product, what's in no
  * project yet). Everything is from the workspace store and the agents' mirror: figures that
@@ -35,25 +37,8 @@ export function Home() {
   const emptiest = ws.projects.find((p) => !p.resources.length) ?? ws.projects[0];
 
   return (
-    <AppShell
-      wide
-      // The page's title and its one button live in the top bar: the content starts with the content.
-      crumb={
-        <>
-          <h1 className="font-medium">Home</h1>
-          {known && <span className="truncate font-normal text-subtle max-lg:hidden">{summary(ws.projects, tally(ws.inventory.values()))}</span>}
-        </>
-      }
-      actions={
-        <button
-          onClick={openNewProject}
-          className="flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line-2 px-2 text-[12px] text-muted transition-colors duration-150 hover:border-line-3 hover:text-fg"
-        >
-          <Plus className="size-3.5" />
-          New project
-        </button>
-      }
-    >
+    <AppShell wide crumb={<HomeCrumb ws={ws} />} actions={<HomeActions />}>
+      <h1 className="sr-only">Home</h1>
       {(wants.length > 0 || waiting > 0) && (
         <ul className="arrive mb-3 flex flex-wrap gap-1.5">
           {waiting > 0 && (

@@ -33,6 +33,8 @@ export function AppShell({ crumb, actions, bleed = false, wide = false, children
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [drawer, setDrawer] = useState(false);
   const pathname = useLocation({ select: (l) => l.pathname });
+  // The page's column: its top bar and its content share it.
+  const column = wide ? "max-w-[1480px]" : "max-w-6xl";
 
   useEffect(() => setDrawer(false), [pathname]);
 
@@ -61,7 +63,11 @@ export function AppShell({ crumb, actions, bleed = false, wide = false, children
               bleed ? "overflow-hidden" : ""
             }`}
           >
-            <header className="sticky top-0 z-20 flex h-11 shrink-0 items-center gap-2 border-b border-line bg-canvas/85 px-3 backdrop-blur md:rounded-t-xl">
+            <header className="sticky top-0 z-20 shrink-0 border-b border-line bg-canvas/85 backdrop-blur md:rounded-t-xl">
+              {/* The bar's contents sit on the page's own column (the same width and gutters as
+                  `main` below), so the crumb starts where the content starts and the buttons end
+                  where it ends; a page that bleeds has the whole bar. */}
+              <div className={`flex h-11 items-center gap-2 px-3 ${bleed ? "" : `mx-auto w-full md:px-6 ${column}`}`}>
               <button
                 onClick={() => setDrawer(true)}
                 aria-label="Menu"
@@ -79,6 +85,7 @@ export function AppShell({ crumb, actions, bleed = false, wide = false, children
               </span>
               <WaitingApprovals />
               <AgentsControl pill={false} />
+              </div>
               <NavProgress />
             </header>
             <SecondFactorNotice />
@@ -89,7 +96,7 @@ export function AppShell({ crumb, actions, bleed = false, wide = false, children
                 <ContentBoundary>{children}</ContentBoundary>
               </main>
             ) : (
-              <main className={`mx-auto w-full flex-1 px-4 py-6 md:px-6 ${wide ? "max-w-[1480px]" : "max-w-6xl"}`}>
+              <main className={`mx-auto w-full flex-1 px-4 py-6 md:px-6 ${column}`}>
                 <ContentBoundary>{children}</ContentBoundary>
               </main>
             )}

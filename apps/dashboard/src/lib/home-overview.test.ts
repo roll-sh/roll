@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { attention, fleet, mapBox, nextSteps, spendByKind, summary, tally } from "./home-overview";
+import { attention, fleet, mapBox, nextSteps, spendByKind, tally } from "./home-overview";
 import type { ResourceKind, WorkspaceProject } from "./workspace-api";
 import { CARD_H, CARD_W, type ResourceState, type ResourceView } from "./workspace-resources";
 
@@ -33,7 +33,7 @@ describe("Home's overview", () => {
       ["danger", "web in blog: crashing", "/dashboard/projects/blog"],
       ["accent", "2 changes to deploy in shop", "/dashboard/projects/shop"],
     ]);
-    expect(summary([project("shop"), project("blog")], tally(inv.values()))).toBe("2 projects · 3 resources · 1 running, 1 scaled to zero, 1 failing");
+    expect(tally(inv.values())).toEqual({ total: 3, running: 1, asleep: 1, failing: 1 });
   });
 
   it("counts every resource by product, products with none included", () => {

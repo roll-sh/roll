@@ -93,14 +93,6 @@ export function attention(projects: WorkspaceProject[], inventory: Inventory): A
   return [...failing, ...changes];
 }
 
-/** One line for the top of Home: how much there is and how it's doing. */
-export function summary(projects: WorkspaceProject[], all: Tally): string {
-  const parts = [plural(projects.length, "project", "projects"), plural(all.total, "resource", "resources")];
-  if (!all.total) return parts.join(" · ");
-  const doing = [all.running && `${all.running} running`, all.asleep && `${all.asleep} scaled to zero`, all.failing && `${all.failing} failing`].filter(Boolean);
-  return `${parts.join(" · ")} · ${doing.join(", ")}`;
-}
-
 // ── a project's canvas, small ──
 
 /** The least of the canvas a small map shows, so one card isn't drawn the size of the map. */
