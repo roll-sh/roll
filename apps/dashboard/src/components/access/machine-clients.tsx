@@ -16,7 +16,7 @@ import {
   type MadeMachineClient,
   type Rule,
 } from "@/lib/access-api";
-import { btn, CopyButton, ErrorNote, input, Panel, primary, useCopy } from "../ui";
+import { btn, CopyButton, enterSubmits, ErrorNote, input, Panel, primary, useCopy } from "../ui";
 import { Builder } from "./builder";
 import { GrantRow } from "./overview";
 import { relative } from "./shell";
@@ -224,7 +224,8 @@ function NewClient({ onMade, onCancel }: { onMade: (m: MadeMachineClient) => Pro
   return (
     <div className="rise space-y-4 border-b border-line p-5">
       <Builder catalog={catalog} rules={rules} onChange={setRules} />
-      <div className="grid gap-4 sm:grid-cols-2">
+      {/* Enter in a field creates the client, as the button does; the rules builder's fields don't. */}
+      <div className="grid gap-4 sm:grid-cols-2" onKeyDown={enterSubmits(!busy && problems.length === 0, () => void create())}>
         <label className="block space-y-1.5">
           <span className="block text-[12px] text-subtle">Name</span>
           <input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="nightly report, deploy from CI" maxLength={64} className={`${input} w-full`} />

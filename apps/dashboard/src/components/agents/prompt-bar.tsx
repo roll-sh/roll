@@ -2,6 +2,7 @@ import { ArrowUp, Bot, FolderPlus, Workflow, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { reachable } from "@/lib/agents-api";
 import { openPalette } from "@/lib/agents-palette";
+import { onGoal } from "@/lib/agents-compose";
 import { useKeyboard } from "@/lib/keyboard-inset";
 import { ProjectIcon } from "./identity";
 import { ModelPicker, type ModelChoice } from "./model-picker";
@@ -101,6 +102,27 @@ export function PromptBar({ ref, above }: { ref?: Ref<HTMLDivElement>; above?: R
     // Nothing drafted: back to following the default.
     setDraft((d) => (!d.text && !d.picked && d.project ? { ...d, project: null } : d));
   };
+
+  // A goal typed somewhere else (Home's prompt) while the bar is on screen: it's the draft now,
+  // open with the cursor in it, and nothing starts until it's sent from here.
+  const takeGoal = useRef((_: string) => {});
+  takeGoal.current = (text) => {
+    edit({ text });
+    engage();
+    requestAnimationFrame(() => area.current?.focus());
+  };
+  useEffect(() => onGoal(owner, (text) => takeGoal.current(text)), [owner]);
+  // And one typed in another window (the desktop app's main window, with this bar in the Agents
+  // window): it arrives as the saved draft changing there.
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== goalDraftKey(owner) || e.newValue === null) return;
+      const next = parseGoalDraft(e.newValue);
+      setDraft((d) => (d.text === next.text ? d : next));
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [owner]);
 
   // Engaged from focus or a press inside it, until a press outside it and its popups, Escape, or
   // focus moving to a real element elsewhere. Never from a blur alone: Safari and Firefox on macOS
