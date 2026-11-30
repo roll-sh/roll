@@ -2351,11 +2351,11 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    one back from a role that isn't (an older roll handed app roles and `roll_owner` every
    routine), disables its trigger until the operator has read the function, since the role
    could have replaced its body, and says so in the query's `notices` and on the trigger's
-   comment: docs/permissions.md, "SQL as the
-   superuser runs in a database it doesn't own"); `what_needs_me` (#597); query
-   parameters and body fields held to their routes by tests (#589, #594), apps' S3 and bucket
-   drains and `apps_import` (#584, #592), a PagerDuty key redacted outside queues (#586);
-   `previews_wait` (#555), 2026-07-28's resource-not-found code (#556), workflows for previews,
+   comment: docs/permissions.md, "SQL as the superuser runs in a database it doesn't own");
+   `what_needs_me` (#597); query parameters and body fields held to their routes by tests
+   (#589, #594), apps' S3 and bucket drains and `apps_import` (#584, #592), a PagerDuty key
+   redacted outside queues (#586); `previews_wait` (#555), 2026-07-28's resource-not-found
+   code (#556), workflows for previews,
    tasks, queues and streams (#560), search mode's ranking (#561), `apps_project_usage` and
    `review_costs` (#564, #565), roll's icon in `server/discover` (#569), named-tool tests (#571),
    `secrets_credential_check` and placeholders (#572, #573), `apps_wait_deploy` and deploy

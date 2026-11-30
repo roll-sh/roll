@@ -486,8 +486,8 @@ first, so they can't hide what runs, and anything that makes or changes credenti
     the branch's primary has disabled the trigger. The superuser's own connections (`psql` with
     the project's connection string) don't pass through roll, so nothing runs ahead of them: a
     database from before this is put right by its next deploy or its next query through roll.
-    `an_event_triggers_function_is_taken_back_from_an_owner_role` replays the attack, from a
-    branch's app role and from a writer through `roll_owner`.
+    `an_event_triggers_function_is_taken_back_from_the_roles_handed_to_code` replays the attack,
+    from a branch's app role and from a writer through `roll_owner`.
   - The operator's own SQL and an `admin` grant's is theirs, so it keeps the database's
     `search_path` (`SELECT * FROM users` has to work) and its triggers. Where the app's role or
     a write-only grant

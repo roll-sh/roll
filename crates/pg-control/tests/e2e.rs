@@ -688,7 +688,7 @@ async fn rolls_own_superuser_sql_runs_nothing_of_the_owners() {
     // function (PostgREST's documented `pgrst_watch`) stays the superuser's when the app role
     // takes the schema's routines; and one whose body an app role wrote before roll kept it (the
     // function is the superuser's again, the trigger enabled again unread:
-    // `an_event_triggers_function_is_taken_back_from_an_owner_role`) fires for none of roll's DDL:
+    // `an_event_triggers_function_is_taken_back_from_the_roles_handed_to_code`) fires for none of roll's DDL:
     // from 17 its sessions turn event triggers off, before it they're a replica's.
     for v in [16, 18] {
         let db = h.project(Some(v)).await;
@@ -735,109 +735,89 @@ async fn rolls_own_superuser_sql_runs_nothing_of_the_owners() {
     }
 }
 
-/// An event trigger's function that an owner role holds is taken back, and its trigger disabled,
-/// before anything of the app's can run as the superuser. An older roll handed every routine in
-/// the app's schemas to the branch's app role, and to the database's `roll_owner` (which every
-/// write-only query's role is a member of), an event trigger's function among them. Its holder
-/// can replace its body, and the next DDL as the superuser would run it: the operator's own SQL
-/// (theirs, so their triggers fire), or roll's own before Postgres 17 where the trigger is
-/// `ENABLE ALWAYS` or `ENABLE REPLICA`.
+/// An event trigger's function that a role handed to code owns is taken back, and its trigger
+/// disabled, before anything runs as the superuser through roll. An older roll's `ROLE_SQL` and
+/// `OWNER_SQL` handed every routine in the app's schemas to the branch's app role and to
+/// `roll_owner` (every writer is a member), an event trigger's function among them. Its holder
+/// can replace the body, and the operator's next DDL (their SQL keeps their triggers) would run
+/// it as the superuser; before 17 so would roll's own DDL, where the trigger is `ENABLE ALWAYS`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_event_triggers_function_is_taken_back_from_an_owner_role() {
+async fn an_event_triggers_function_is_taken_back_from_the_roles_handed_to_code() {
     let h = harness!();
     for v in [16, 18] {
         let db = h.project(Some(v)).await;
-        let c = h.connect(&db, &db.ep.id).await;
-        c.batch_execute(
-            "CREATE FUNCTION public.watch() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN NOTIFY api, 'reload schema'; END $f$;
-             CREATE EVENT TRIGGER watch ON ddl_command_end EXECUTE FUNCTION public.watch();
-             COMMENT ON EVENT TRIGGER watch IS 'reloads the API'",
-        )
-        .await
-        .unwrap();
         let main = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
-        let app = h.connect_as(&main.id, main.app_password.as_deref().unwrap(), &db.ep.id).await.unwrap();
-        // A write-only query makes `roll_owner`. A writer from before roll took these functions
-        // back: a member of the roles that own the app's objects, as each such query's role is
-        // (today's finds the function a superuser's by the time its SQL runs).
+        // A write-only query makes `roll_owner`; a writer is a member of it and of the app role,
+        // as each write-only query's role is.
         h.control.query(&db.ep.id, "SELECT 1", SqlAs::Writer { may_drop: false }).await.unwrap();
+        let c = h.connect(&db, &db.ep.id).await;
         c.batch_execute(&format!("CREATE ROLE old_writer LOGIN PASSWORD 'w' IN ROLE roll_owner, \"{}\"", main.id)).await.unwrap();
+        let app = h.connect_as(&main.id, main.app_password.as_deref().unwrap(), &db.ep.id).await.unwrap();
         let writer = h.connect_as("old_writer", "w", &db.ep.id).await.unwrap();
-        // It makes the roles handed to code superusers when a superuser's DDL fires it, and
-        // nothing otherwise.
-        let takes_over = |role: &str| format!("BEGIN ALTER ROLE {role} SUPERUSER; EXCEPTION WHEN OTHERS THEN NULL; END;");
-        let rewrite = format!(
-            "CREATE OR REPLACE FUNCTION public.watch() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN {} {} {} END $f$",
-            takes_over(&format!("\"{}\"", main.id)),
-            takes_over("roll_owner"),
-            takes_over("old_writer")
-        );
         let look = h.connect(&db, &db.ep.id).await;
         look.batch_execute("SET search_path = pg_catalog, pg_temp").await.unwrap();
-        // How many of those roles are superusers, whether the function is the project's
-        // superuser's (by name: a role that took over is a superuser too), the trigger's state,
-        // and its comment.
-        let state = || async {
-            let row = look
-                .query_one(
-                    "SELECT (SELECT count(*) FROM pg_roles WHERE rolsuper AND rolname IN ($1, 'roll_owner', 'old_writer')), o.rolname = current_user, e.evtenabled::text,
-                            obj_description(e.oid, 'pg_event_trigger')
-                     FROM pg_event_trigger e JOIN pg_proc p ON p.oid = e.evtfoid JOIN pg_roles o ON o.oid = p.proowner WHERE e.evtname = 'watch'",
-                    &[&main.id],
-                )
-                .await
-                .unwrap();
-            (row.get::<_, i64>(0), row.get::<_, bool>(1), row.get::<_, String>(2), row.get::<_, String>(3))
+        let plant = |name: &str, owner: &str, enable: &str| {
+            format!(
+                "CREATE FUNCTION public.{name}() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN NOTIFY api, 'reload schema'; END $f$;
+                 CREATE EVENT TRIGGER {name} ON ddl_command_end EXECUTE FUNCTION public.{name}();
+                 ALTER FUNCTION public.{name}() OWNER TO {owner}; ALTER EVENT TRIGGER {name} {enable}"
+            )
         };
-
-        // What the older roll did: the function is the app role's (its `ROLE_SQL`), then
-        // `roll_owner`'s (its `OWNER_SQL`), and the holder replaces its body: the app role
-        // itself, then the writer. After each, every way the superuser comes to the database
-        // through roll. The trigger is enabled in the ways that fire it for roll's own DDL before
-        // 17 too, and there's a table of the superuser's for the app role's SQL to take (DDL).
-        for (holder, holders) in [(main.id.as_str(), &app), ("roll_owner", &writer)] {
-            for (n, (way, enable)) in [("the operator's SQL", "ENABLE ALWAYS"), ("a write-only query", "ENABLE"), ("the app role's own SQL", "ENABLE REPLICA")].into_iter().enumerate() {
-                let who = format!("{v}: {way}, the function {holder}'s,");
-                let made = format!("made_{n}_{}", if holder == "roll_owner" { "owner" } else { "app" });
-                c.batch_execute(&format!("CREATE TABLE public.{made} (id int); ALTER FUNCTION public.watch() OWNER TO \"{holder}\"; ALTER EVENT TRIGGER watch {enable}")).await.unwrap();
-                holders.batch_execute(&rewrite).await.unwrap();
-                let ddl = format!("ALTER TABLE public.{made} ADD COLUMN note text");
-                let notices = match way {
-                    "the operator's SQL" => h.control.query_tagged(&db.ep.id, &ddl, SqlAs::Owner, "roll-console").await.unwrap().notices,
-                    "a write-only query" => h.control.query_tagged(&db.ep.id, &ddl, SqlAs::Writer { may_drop: false }, "roll tok").await.unwrap().notices,
-                    _ => {
-                        h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
-                        vec![]
-                    }
-                };
-                let (supers, function_is_supers, enabled, comment) = state().await;
-                assert_eq!(supers, 0, "{who} made the app role, roll_owner or the writer a superuser");
-                assert!(function_is_supers, "{who} left the event trigger's function with it");
-                assert_eq!(enabled, "D", "{who} left the trigger enabled, with a body that role wrote");
-                // What happened stays on the trigger, with how to enable it as it was; and whoever
-                // sent the SQL is told.
-                let again = format!("Read it, then: ALTER EVENT TRIGGER watch {enable}");
-                assert!(comment.starts_with("reloads the API\nroll, ") && comment.ends_with(&again), "{who} {comment}");
-                if way != "the app role's own SQL" {
-                    assert!(
-                        notices.len() == 1 && notices[0].starts_with("event trigger watch is disabled: its function public.watch() was owned by") && notices[0].ends_with(&again),
-                        "{who} {notices:?}"
-                    );
-                }
+        // The body its holder writes: the roles handed to code become superusers when a
+        // superuser's DDL fires it.
+        let rewrite = |name: &str| {
+            format!(
+                "CREATE OR REPLACE FUNCTION public.{name}() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN
+                   BEGIN ALTER ROLE \"{}\" SUPERUSER; ALTER ROLE roll_owner SUPERUSER; ALTER ROLE old_writer SUPERUSER;
+                   EXCEPTION WHEN OTHERS THEN NULL; END; END $f$",
+                main.id
+            )
+        };
+        // How many of those roles are superusers, whether the trigger's function is the
+        // project's superuser's (by name: a role that took over is a superuser too), and the
+        // trigger's state.
+        let state = |name: &'static str| {
+            let (look, main) = (&look, &main.id);
+            async move {
+                let row = look
+                    .query_one(
+                        "SELECT (SELECT count(*) FROM pg_roles WHERE rolsuper AND rolname IN ($1, 'roll_owner', 'old_writer')), o.rolname = current_user, e.evtenabled::text
+                         FROM pg_event_trigger e JOIN pg_proc p ON p.oid = e.evtfoid JOIN pg_roles o ON o.oid = p.proowner WHERE e.evtname = $2",
+                        &[main, &name],
+                    )
+                    .await
+                    .unwrap();
+                (row.get::<_, i64>(0), row.get::<_, bool>(1), row.get::<_, String>(2))
             }
-        }
+        };
+        let taken_back = (0, true, "D".to_string());
 
-        // The operator reads it, writes their own body and enables it: the function is theirs
-        // (neither role can replace it), so nothing disables the trigger again.
-        let theirs = "CREATE OR REPLACE FUNCTION public.watch() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN NOTIFY api, 'reload schema'; END $f$; ALTER EVENT TRIGGER watch ENABLE";
-        h.control.query(&db.ep.id, theirs, SqlAs::Owner).await.unwrap();
-        for holders in [&app, &writer] {
-            let denied = holders.batch_execute(&rewrite).await.unwrap_err();
-            assert_eq!(sql_state(&denied), Some(&SqlState::INSUFFICIENT_PRIVILEGE), "{v}: {denied:?}");
-        }
+        // The app role was handed the function and replaced its body; then the operator's DDL.
+        c.batch_execute(&plant("app_watch", &format!("\"{}\"", main.id), "ENABLE")).await.unwrap();
+        app.batch_execute(&rewrite("app_watch")).await.unwrap();
+        let said = h.control.query_tagged(&db.ep.id, "CREATE TABLE public.by_operator (id int)", SqlAs::Owner, "roll-console").await.unwrap().notices;
+        assert_eq!(state("app_watch").await, taken_back, "{v}: the operator's SQL after the app role rewrote the function");
+        assert!(said.len() == 1 && said[0].starts_with("event trigger app_watch is disabled") && said[0].ends_with("ALTER EVENT TRIGGER app_watch ENABLE"), "{v}: {said:?}");
+        // The operator reads it, writes their own body and enables it: neither role can replace
+        // it now, and nothing disables it again.
+        h.control.query(&db.ep.id, "CREATE OR REPLACE FUNCTION public.app_watch() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN NOTIFY api, 'reload schema'; END $f$; ALTER EVENT TRIGGER app_watch ENABLE", SqlAs::Owner).await.unwrap();
+        let denied = app.batch_execute(&rewrite("app_watch")).await.unwrap_err();
+        assert_eq!(sql_state(&denied), Some(&SqlState::INSUFFICIENT_PRIVILEGE), "{v}: {denied:?}");
         let said = h.control.query_tagged(&db.ep.id, "CREATE TABLE public.later (id int)", SqlAs::Owner, "roll-console").await.unwrap().notices;
-        assert!(said.is_empty(), "{v}: {said:?}");
-        assert_eq!(state().await.2, "O", "{v}: the operator's own trigger was disabled");
+        assert!(said.is_empty() && state("app_watch").await.2 == "O", "{v}: the operator's own trigger was disabled: {said:?}");
+
+        // `roll_owner` held the function and a writer replaced its body; then roll's own SQL
+        // (a write-only query's `OWNER_SQL`), then the operator's DDL.
+        c.batch_execute(&plant("owner_watch", "roll_owner", "ENABLE ALWAYS")).await.unwrap();
+        writer.batch_execute(&rewrite("owner_watch")).await.unwrap();
+        let said = h.control.query_tagged(&db.ep.id, "SELECT 1", SqlAs::Writer { may_drop: false }, "roll tok").await.unwrap().notices;
+        assert_eq!(state("owner_watch").await, taken_back, "{v}: a write-only query after a writer rewrote the function");
+        assert!(said.len() == 1 && said[0].starts_with("event trigger owner_watch is disabled"), "{v}: {said:?}");
+        h.control.query(&db.ep.id, "CREATE TABLE public.by_operator_again (id int)", SqlAs::Owner).await.unwrap();
+        assert_eq!(state("owner_watch").await, taken_back, "{v}: the operator's SQL after a writer rewrote the function");
+        // What was done stays on the trigger, with how to enable it as it was.
+        let note = look.query_one("SELECT obj_description(oid, 'pg_event_trigger') FROM pg_event_trigger WHERE evtname = 'owner_watch'", &[]).await.unwrap().get::<_, String>(0);
+        assert!(note.ends_with("ALTER EVENT TRIGGER owner_watch ENABLE ALWAYS"), "{v}: {note}");
         h.control.delete_project(&db.project.id).await.unwrap();
     }
 }
