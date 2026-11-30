@@ -78,7 +78,8 @@ export function IconEditor({
             placeholder={monogram(project.name)}
             maxLength={3}
             value={value?.kind === "monogram" ? (value.text ?? "") : ""}
-            onChange={(e) => set({ kind: "monogram", text: e.target.value.trim() || undefined, color })}
+            // The box shows capitals, like the letters made from the name: save what it shows.
+            onChange={(e) => set({ kind: "monogram", text: e.target.value.trim().toUpperCase() || undefined, color })}
             className="h-8 w-20 rounded-lg border border-line-2 bg-canvas px-2.5 text-center font-mono text-[12.5px] uppercase outline-none focus:border-accent/60"
           />
         )}
