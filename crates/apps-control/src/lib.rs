@@ -462,7 +462,7 @@ pub struct Apps {
     hosts_gen: std::sync::atomic::AtomicU64,
     /// A `pv-` environment's hosts across its project's services, as last read
     /// ([`Apps::preview_hosts`]): when, at which `hosts_gen`, and the answer.
-    preview_hosts_seen: Mutex<HashMap<String, (Instant, u64, Arc<preview_gate::PreviewHosts>)>>,
+    preview_hosts_seen: Mutex<HashMap<String, preview_gate::Seen>>,
     /// Job containers this node runs at once, whatever jobs they belong to ([`jobs`]).
     job_slots: Arc<tokio::sync::Semaphore>,
     /// Services whose project reached its spend limit this month (`spend`), as last read.

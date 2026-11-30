@@ -1026,6 +1026,37 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   no cookie or redirect, and take `roll_hook` out of the query before the app sees it; a wrong
   token or another path gets the gate's own answer, never a hint. Only their paths are listed
   back (`webhook_paths`); roll previews sends the access again when one is made or revoked.
+  A private preview's services reach each other as on roll previews' own runtime (its #1451 and
+  #1502; `preview_gate.rs`). Its hosts are the same `pv-` environment's names across the
+  project's public services: on the apps domain, under the project's active preview domain, and
+  active custom domains (a fork's CSP names the same ones).
+  - **The key**: `access.key_sha256` (roll previews' `ROLL_PREVIEW_KEY`, only its SHA-256, set
+    only by the operator on a `pv-` environment) lets in a request with `X-Roll-Preview-Key:
+    <key>`, compared in constant time, no cookie or redirect; the header never reaches the app.
+  - **Own pages' preflights**: an `OPTIONS` with `Access-Control-Request-Method` whose `Origin` is
+    one of the preview's hosts gets roll's 204 (that origin, credentials, the method and headers
+    asked, `Max-Age` 600) and never reaches or wakes the app; any other preflight meets the gate.
+    A request from one of those pages without the visitor's cookie gets a 401 it can read, saying
+    to send `credentials: "include"`.
+  - **The hand-off**: cookies stay host-only (every preview shares the preview domain). A page
+    load (`Sec-Fetch-Dest: document`) let in by a cookie is sent through `/__roll/pass` on each
+    other private service's host of the same kind (at most 8) and back: the link's token, a share
+    link's, or for a signed-in person a one-use ticket (a minute) whose session ends when the one
+    it came from does. Each hop is `no-store` with `Referrer-Policy: no-referrer`; `roll_pass_<env>`
+    (a hash, never a token) remembers the round. `/__roll/pass` sends only to the preview's own
+    hosts and sets nothing for a grant that doesn't hold. A visitor's link and share tokens come
+    off the URL before the app sees it.
+  - **From elsewhere**: a request a visitor's cookie lets in is a 403 (no CORS header, never the
+    app) when its `Origin` is neither this host nor one of the preview's (`null` only with
+    `Sec-Fetch-Site: same-origin`), or, without `Origin`, when the browser says another host
+    asked (`Sec-Fetch-Site` `same-site`/`cross-site`, not a navigation) and its `Referer` names a
+    host outside the preview, or it names none and asks for something that runs in its page
+    (`Sec-Fetch-Dest` `script`, `style`, `worker`, `sharedworker`, `serviceworker`, `json`,
+    `audioworklet`, `paintworklet`, `xslt`). A preview's own page that loads a sibling's script
+    with no `Referer` gets the 403 too: `referrerpolicy="strict-origin"` on its tag fixes it.
+  - **No service worker from a fork**: on a preview roll previews marks `access.untrusted`, or one
+    built closed for a fork, `Service-Worker: script` is a 403.
+  `api.rs::a_private_previews_services_reach_each_other`.
   A team's own tests can send a preview's snapshots to roll previews' visual review: `POST
   /__roll/snapshot?name=` on a `pv-` host with `X-Roll-Preview-Bypass` (the project's bypass
   secret, constant time; never a visitor's cookie, on a public preview too), a PNG of at most

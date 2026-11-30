@@ -50,6 +50,9 @@ pub(crate) struct PreviewHosts {
     services: Vec<PreviewService>,
 }
 
+/// [`PreviewHosts`] as this node last read them: when, and at which `hosts_gen`.
+pub(crate) type Seen = (Instant, u64, Arc<PreviewHosts>);
+
 #[derive(Debug)]
 struct PreviewService {
     id: String,
@@ -282,13 +285,13 @@ async fn from_elsewhere(apps: &Arc<Apps>, service: &str, env: &str, headers: &He
     let said = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_ascii_lowercase());
     let raw_host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_ascii_lowercase();
     // This host itself, or another of the preview's.
-    let own = |origin: &str, hosts: Option<&PreviewHosts>| {
-        origin.split_once("://").is_some_and(|(_, h)| !h.is_empty() && h.eq_ignore_ascii_case(&raw_host)) || hosts.is_some_and(|h| h.owns(origin))
+    let own = async |origin: &str| {
+        origin.split_once("://").is_some_and(|(_, h)| !h.is_empty() && h.eq_ignore_ascii_case(&raw_host)) || apps.preview_hosts(service, env).await.is_some_and(|h| h.owns(origin))
     };
     if let Some(origin) = headers.get(header::ORIGIN) {
         let ok = match origin.to_str() {
             Ok("null") => said("sec-fetch-site").as_deref() == Some("same-origin"),
-            Ok(o) => own(o, apps.preview_hosts(service, env).await.as_deref()),
+            Ok(o) => own(o).await,
             Err(_) => false,
         };
         return (!ok).then(|| refused(FROM_ELSEWHERE));
@@ -299,9 +302,10 @@ async fn from_elsewhere(apps: &Arc<Apps>, service: &str, env: &str, headers: &He
     }
     match headers.get(header::REFERER).filter(|r| !r.is_empty()) {
         Some(page) => {
-            let origin = page.to_str().ok().and_then(|p| url::Url::parse(p).ok()).map(|u| u.origin().ascii_serialization());
-            let hosts = apps.preview_hosts(service, env).await;
-            let ok = origin.is_some_and(|o| own(&o, hosts.as_deref()));
+            let ok = match page.to_str().ok().and_then(|p| url::Url::parse(p).ok()) {
+                Some(u) => own(&u.origin().ascii_serialization()).await,
+                None => false,
+            };
             (!ok).then(|| refused(FROM_ELSEWHERE))
         }
         None => said("sec-fetch-dest").is_some_and(|d| RUNS_IN_ITS_PAGE.contains(&d.as_str())).then(|| refused(FROM_NO_PAGE)),

@@ -979,13 +979,13 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
         drop_query_param(req, "roll_hook");
         return None;
     }
-    // A roll previews share link (someone outside the team, until it ends) on a preview's
-    // environment: asked of previews at every request, so a revoked one stops at once. Its cookie
-    // never reaches the app, and its guest is no visitor session (`…/visitors` is people's).
     // A visitor's access handed on from another of the preview's hosts.
     if preview && req.uri().path() == crate::preview_gate::PASS_PATH {
         return Some(crate::preview_gate::pass(apps, service, env, &access, req.uri(), req.headers()).await);
     }
+    // A roll previews share link (someone outside the team, until it ends) on a preview's
+    // environment: asked of previews at every request, so a revoked one stops at once. Its cookie
+    // never reaches the app, and its guest is no visitor session (`…/visitors` is people's).
     if env.starts_with("pv-")
         && let Some(shares) = apps.preview_shares()
     {
