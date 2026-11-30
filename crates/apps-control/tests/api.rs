@@ -4465,9 +4465,9 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
     for secret in ["s3cr3t-old", "93.184.216.34", "role-pw", "postgres://"] {
         assert!(!command.contains(secret) && !job.to_string().contains(secret) && !log.contains(secret), "{secret} in the command, the job or its log");
     }
-    // Its role knows who the app signs in to this database as (a variable of its own), and is
-    // gone with the copy, its record too.
-    assert_eq!(*COPY_LOGINS.lock(), ["made roll_copy0 for roll_app1", "extensions public.pgcrypto,ext.citext for roll_copy0", "ended roll_copy0"], "its role is gone with it");
+    // Its role knows who the app signs in to this database as (a variable of its own, and the
+    // link's), and is gone with the copy, its record too.
+    assert_eq!(*COPY_LOGINS.lock(), ["made roll_copy0 for roll_app1,app", "extensions public.pgcrypto,ext.citext for roll_copy0", "ended roll_copy0"], "its role is gone with it");
     assert!(w.apps.store.copy_logins(10).unwrap().is_empty(), "and nothing is left to end");
 
     // An extension the target can't have: said by its name, nothing copied, the role ended.
