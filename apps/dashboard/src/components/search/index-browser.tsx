@@ -30,7 +30,7 @@ import {
   type TimeRange,
 } from "@/lib/search-docs";
 import { Segmented } from "../redis/shared";
-import { btn, Confirm, Connecting, CopyButton, input, Panel, primary, useCopy } from "../ui";
+import { btn, Confirm, Connecting, CopyButton, input, Panel, pressable, primary, useCopy } from "../ui";
 import { JsonText } from "./json-view";
 
 /** Documents per page of the browser. */
@@ -669,7 +669,7 @@ function Documents({
                 return (
                   <Fragment key={key}>
                     <tr
-                      onClick={() => setOpen(isOpen ? null : key)}
+                      {...pressable(() => setOpen(isOpen ? null : key))}
                       aria-expanded={isOpen}
                       className="cursor-pointer border-b border-line transition hover:bg-panel-2/60"
                     >

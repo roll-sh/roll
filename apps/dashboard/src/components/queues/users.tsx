@@ -4,6 +4,7 @@ import { type Permission, qapi, type User } from "@/lib/queues-api";
 import { useAction, usePoll } from "./hooks";
 import { QueuesShell } from "./shell";
 import { Badge, btn, Empty, ErrorNote, Field, ICON, input, Panel, Pending, primary, VhostSelect } from "./ui";
+import { pressable } from "@/components/ui";
 
 const TAGS = ["administrator", "monitoring", "policymaker", "management", "impersonator"];
 
@@ -63,7 +64,7 @@ export function Users() {
               {users.map((u) => (
                 <li
                   key={u.name}
-                  onClick={() => setSelected(u.name)}
+                  {...pressable(() => setSelected(u.name))}
                   className={`flex cursor-pointer items-center gap-3 border-b border-line px-5 py-3 transition last:border-0 ${
                     u.name === selected ? "bg-panel-2" : "hover:bg-panel-2/60"
                   }`}

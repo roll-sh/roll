@@ -1012,6 +1012,12 @@ body {
   }
 }
 
+/* A row a click opens or selects (`pressable` in components/ui.tsx): its focus ring inside it. */
+[data-press]:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+}
+
 /* The card whose conversation or settings are open beside the canvas: one outline, its own frame a
    step firmer (the border and a line inside it, so nothing moves). Never a ring, halo or second
    outline. A toned card keeps its tone's colour (failed stays red, waiting and running the accent);
