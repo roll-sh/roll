@@ -1883,6 +1883,103 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Bulk writes, round 31: the bulk DELETE's scan keeps the rows it leaves, the background writes them; statement times, memory, the step by thread (2026-11-30, agent 351)
+
+HANDOFF "Bulk writes, round 31" has what changed and why. Lane C, agent 344's harness copied to
+`~/.cache/a351/bench` (`dpair.sh`: the bulk script through the count after the DELETE, measuring the
+UPDATE, the DELETE and the count; `wpair.sh`: the whole script; `prof2.sh`: `perf record -e
+instructions:upp -c 20011` of a step's window, by thread and function; `prof3.sh`: the same with
+`-e cpu-clock`, 250 us a sample: CPU time by thread). Plain dist builds (`tools/dist.sh`): **b7**
+origin's `4764eb3cbf` (sha256 `76b664f7...`) and **n18** the candidate on it (sha256 `66cb8c10...`;
+the commit handed in differs from n18's only in one loop written for clippy, `as_chunks` for
+`chunks_exact`). G user instructions of the server's cgroup; every counter ran 100% of its window.
+Foreign load 6.3-7.5 cores on the lane's 8 in every hold (lane.sh): instruction counts decide, which
+repeat to 0.001 G on a build; times are readings under that load, each hold's in the table.
+
+### The UPDATE, the DELETE of 250,000 of 1M rows with its compaction, and the count after (nine runs an arm)
+
+| | b7 | n18 | % |
+|---|---:|---:|---:|
+| UPDATE half | 12.283-12.284 | 12.283-12.284 | 0.00 |
+| **DELETE a quarter, with its compaction** | **6.672** | **6.142** | **-7.94** |
+| of it the statement's thread (`prof2.sh`) | 2.621 | 2.679 | +2.2 |
+| of it the background thread | 4.042 | 3.451 | -14.6 |
+| count after | 0.356 | 0.347 | -2.5 |
+| MB written by the step | 52.7-52.8 | 51.6 | -2.1 |
+| data directory after the DELETE, MB | 46.79 | 46.42 | |
+
+Rows, sums and relation sizes after the DELETE equal (750,000 rows; 102,408,192 / 166,289,408 bytes).
+
+### The statement's own time (psql's `\timing`, ms), three holds of three pairs
+
+| hold (foreign cores) | b7 | n18 | b7 min / median | n18 min / median |
+|---|---|---|---:|---:|
+| x1 (6.95) | 1525, 810, 1040 | 691, 786, 873 | 810 / 1040 | 691 / 786 |
+| x2 (6.87) | 910, 766, 1329 | 764, 745, 746 | 766 / 910 | 745 / 746 |
+| x3 (7.43) | 751, 793, 993 | 903, 772, 658 | 751 / 793 | 658 / 772 |
+| all nine | | | **751 / 910** | **658 / 764** |
+
+The candidate's statement is level or quicker in every hold; nothing runs beside it (the files are
+written after the commit). CPU time by thread (`prof3.sh`, two runs an arm, 7.5 foreign cores): the
+statement's thread 408 / 403 ms (b7) and 397 / 367 ms (n18), the background 542 / 504 and 465 / 386.
+
+### Memory
+
+| | b7 | n18 |
+|---|---|---|
+| the DELETE step's peak anon+shmem, MB (nine runs) | 189.8-208.0, median 194.1 | 188.3-203.4, median 199.9 |
+| the whole script's peak anon+shmem, MB (two runs) | 254.5, 256.6 | 257.0, 254.8 |
+| VmHWM, MB | 292.7, 295.3 | 293.8, 292.7 |
+
+The script's peak is the UPDATE's step on both (254-257 MB); the DELETE's step stays below it. The
+rows held for the file are 8 bytes a kept row and the bytes their batch's keys share once
+(`rewrite::Held`), and the blocks their values lie in, which the cache holds anyway while it has
+room: about 6 MB for the 750,000 rows on top of the step's median.
+
+### The cost of the kept-row record (statement's thread, `prof2.sh`, G user instructions)
+
+| function | b7 | n18 |
+|---|---:|---:|
+| thread | 2.621 | 2.679 |
+| `Left::batch` (`Rewrite::keep_batch`, `Held::add_rows`: the record) | | 0.063 |
+| `each_keyed` (the rows left noted in a list) | 0.141 | 0.179 |
+| `delete_batch` (the deletion runs written without filters once the rewrite is certain) and `bloom_set` | 0.283 | 0.094 |
+
+The record costs 0.063 G, 84 instructions a kept row; with the list of rows left (+0.038 G) and
+less filter work in the deletion runs, the thread is +0.058 G (+2.2%). (The sample attribution
+moves some deletion-run work between functions from build to build; the thread's total is the
+counted one.)
+
+### The background thread (`prof2.sh`, G)
+
+The base's compaction reads the table again (`zip_entries` 0.420, `Compacted::entry` 0.183, its
+outputs' ends 0.127); the candidate writes the held rows (`Out::row` 0.080, `Store::settle` 0.032;
+the files' filters, `bloom_set` 0.137, are inlined into the compaction's writer on the base). Compression is the
+same on both (`ZSTD_*`, `HUF_*`, `FSE_*`: 1.99 / 1.94 G of the samples).
+
+### The whole script once each (two runs an arm, b7 / n18, G)
+
+| step | b7 | n18 | % |
+|---|---:|---:|---:|
+| COPY in | 6.325 | 6.325 | 0.00 |
+| CREATE INDEX | 2.868-2.872 | 2.868-2.869 | |
+| CREATE UNIQUE INDEX | 2.523-2.527 | 2.525-2.527 | |
+| COPY out | 2.266 | 2.266 | 0.00 |
+| INSERT ... SELECT | 4.415 | 4.415 | 0.00 |
+| UPDATE half | 12.283-12.284 | 12.283-12.284 | 0.00 |
+| DELETE a quarter, with its compaction | 6.672 | 6.142 | -7.94 |
+| VACUUM | 1.702-1.704 | 1.660 | -2.5 |
+| ANALYZE | 0.456-0.459 | 0.448 | -2.0 |
+| count after | 0.356 | 0.347 | -2.5 |
+| TRUNCATE, DROP | 0.006 | 0.007-0.009 | |
+| COPY, primary key and index | 17.944-17.953 | 17.939-17.942 | |
+| COPY, index only | 12.689-12.700 | 12.700-12.705 | |
+| **all steps** | 70.520, 70.524 | 69.935, 69.929 | **-0.84** |
+
+Rows, sums and ctid hashes equal on every run; the data directory at the end 48 MB on both.
+
+`tools/crash-binary.py` seeds 1-3 and `--power drop` seeds 1-3 against n18: ok.
+
 ## Bulk writes, round 30: TRUNCATE's range check, the unique build's tuple sizes; the count after the DELETE, the 1,000-row read's syscalls (2026-11-28, agent 348)
 
 HANDOFF "Bulk writes, round 30" has what it means. Lane C, agent 321's bulk script as 344 ran it

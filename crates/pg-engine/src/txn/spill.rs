@@ -220,17 +220,19 @@ impl Runs {
     /// A run a table's or index's keys (their first 8 bytes), as a load's sink writes them:
     /// one of an index's entries has no bloom filter (index reads are prefix scans; its
     /// entries aren't hashed for one), the others keep theirs for point reads.
-    pub fn write_deletes(&mut self, keys: &mut dyn Iterator<Item = &[u8]>, cid: u32, ts: u64) -> Result<()> {
+    /// `plain`: no run gets a filter (the statement's deletions are merged as soon as it
+    /// commits, `storage::rewrite::Rewrite::sure`: nothing reads the runs by key for long).
+    pub fn write_deletes(&mut self, keys: &mut dyn Iterator<Item = &[u8]>, cid: u32, ts: u64, plain: bool) -> Result<()> {
         crate::storage::durable::create_dir_all(&self.dir)?;
         let mut keys = keys.peekable();
         while keys.peek().is_some() {
-            self.write_delete_run(&mut keys, cid, ts)?;
+            self.write_delete_run(&mut keys, cid, ts, plain)?;
         }
         Ok(())
     }
 
     /// `write_deletes`' run of the next keys' table or index.
-    fn write_delete_run(&mut self, keys: &mut std::iter::Peekable<&mut dyn Iterator<Item = &[u8]>>, cid: u32, ts: u64) -> Result<()> {
+    fn write_delete_run(&mut self, keys: &mut std::iter::Peekable<&mut dyn Iterator<Item = &[u8]>>, cid: u32, ts: u64, plain: bool) -> Result<()> {
         let id = self.next_id;
         self.next_id += 1;
         let mut w = SstWriter::create_run(&self.dir, id, false)?;
@@ -244,7 +246,7 @@ impl Runs {
         if whole {
             prefix.copy_from_slice(&first[..8]);
         }
-        if whole && crate::storage::sst::index_entry(first) {
+        if plain || (whole && crate::storage::sst::index_entry(first)) {
             w.index_run();
         }
         let mut last = first;

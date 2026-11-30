@@ -973,11 +973,26 @@ fn power_cut_keeps_commits_in_a_new_wal() {
 /// clean close. Each cut drops what no fsync covered (and, a second time, a seeded part of
 /// it is kept). The store must open, every acknowledged commit must be there whole, and
 /// nothing after the one in flight.
+/// Near its end a table of its own is loaded as a run (after commit 56), half its rows
+/// updated (with commit 57), and a quarter deleted by a commit whose scan wrote the rows it
+/// left as the table's file (`storage::rewrite`, after commit 58), which then takes the
+/// place of the three: at every cut the table is as its last acknowledged change left it,
+/// or as the one in flight does, whole.
 #[cfg(feature = "powerloss")]
 #[test]
 fn power_cut_at_every_point() {
     use pg_engine::storage::{Store, StoreOptions};
     let opts = || StoreOptions { memtable_bytes: 16 << 10, background: false, target_file_bytes: 4 << 10, ..Default::default() };
+    // The table's rows (`TABLE` of them) and their range; its row `i` as loaded and as updated.
+    // (Its keys sort after the commits' own, so in the update's file its rows are the last
+    // entries: the file is then read without them, `Store::clipped`.)
+    const TABLE: u32 = 240;
+    let prefix = pg_engine::storage::keys::index_prefix(0x4000_0009, 0);
+    let (t_start, t_end) = (prefix.clone(), pg_engine::storage::keys::prefix_end(&prefix));
+    let tkey = |i: u32| [&prefix[..], format!("{i:04}").as_bytes()].concat();
+    let tval = |i: u32, new: bool| format!("{} row {i}", if new { "new" } else { "old" }).into_bytes();
+    // (Its state with the update `upd` and the DELETE `del` in.)
+    let table = |upd: bool, del: bool| -> Vec<Option<Vec<u8>>> { (0..TABLE).map(|i| (!(del && i % 4 == 1)).then(|| tval(i, upd && i % 2 == 0))).collect() };
     // Commit `i`'s keys: two small ones, or ten (an SST of its own) when i % 25 == 24.
     let keys = |i: u64| -> Vec<Vec<u8>> { (0..if i % 25 == 24 { 10 } else { 2 }).map(|k| format!("{i:04}-{k}").into_bytes()).collect() };
     // (Commit 50 also deletes the first key of each of commits 0..20: the compaction after it
@@ -992,11 +1007,60 @@ fn power_cut_at_every_point() {
             if i == deletes {
                 w.extend((0..20).map(|i| (keys(i).swap_remove(0), None)));
             }
+            if i == 57 {
+                w.extend((0..TABLE).step_by(2).map(|i| (tkey(i), Some(tval(i, true).into()))));
+            }
             s.commit(w, |_| Ok(())).unwrap();
             println!("acked {i}");
+            let run = |id: u64, compress: bool, rows: &mut dyn Iterator<Item = (Vec<u8>, Option<Vec<u8>>)>| {
+                let spill = s.spill_dir();
+                pg_engine::storage::durable::create_dir_all(&spill).unwrap();
+                let mut w = pg_engine::storage::sst::SstWriter::create_run(&spill, id, compress).unwrap();
+                for (k, v) in rows {
+                    w.add(&pg_engine::storage::mvcc_key(&k, 3), v.as_deref()).unwrap();
+                }
+                let cache = pg_engine::storage::cache::BlockCache::new(1 << 20);
+                std::sync::Arc::new(pg_engine::storage::sst::SstReader::open(&spill, w.finish().unwrap(), cache).unwrap())
+            };
+            let none = || std::iter::empty::<pg_engine::error::Result<(Vec<u8>, Option<bytes::Bytes>)>>();
             match i {
                 20 | 45 => s.flush_memtables().unwrap(),
                 30 => s.compact().unwrap(),
+                // The table: a load's run, alone at the bottom.
+                56 => {
+                    s.flush_memtables().unwrap();
+                    s.compact().unwrap();
+                    let load = run(1, true, &mut (0..TABLE).map(|i| (tkey(i), Some(tval(i, false)))));
+                    s.commit_sorted(0, &mut none(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![load]).unwrap();
+                    println!("table loaded");
+                }
+                // (Its update, in commit 57's file.)
+                57 => s.flush_memtables().unwrap(),
+                // The DELETE of every fourth row: its scan writes the rows left, its commit
+                // links the deletions, and the file takes the table's place.
+                58 => {
+                    let snap = s.visible_ts();
+                    let mut rw = pg_engine::storage::rewrite::with_limits(32, 64, || s.rewrite_rows(&t_start, &t_end, snap, 1)).unwrap().expect("a rewrite");
+                    let mut gone = Vec::new();
+                    for (at, r) in s.scan(&t_start, &t_end, snap).enumerate() {
+                        let (k, v) = r.unwrap();
+                        match at % 4 == 1 {
+                            true => {
+                                gone.push((k, None));
+                                rw.deleted(1);
+                            }
+                            false => rw.keep(&k, Some(&v)),
+                        }
+                    }
+                    let prepared = rw.finish().expect("its file");
+                    let deletions = run(2, false, &mut gone.into_iter());
+                    s.commit_rewriting(0, &mut none(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![deletions], Some((prepared, vec![0]))).unwrap();
+                    println!("table deleted");
+                    let installed = pg_engine::storage::rewrite::INSTALLED.load(std::sync::atomic::Ordering::Relaxed);
+                    s.flush_memtables().unwrap();
+                    s.maybe_compact().unwrap();
+                    println!("rewrote {}", pg_engine::storage::rewrite::INSTALLED.load(std::sync::atomic::Ordering::Relaxed) - installed);
+                }
                 51 => {
                     s.flush_memtables().unwrap();
                     s.compact().unwrap();
@@ -1050,6 +1114,19 @@ fn power_cut_at_every_point() {
                 assert!(none, "{what}: commit {i}, after the one in flight, is there");
             }
         }
+        // The table: as its last acknowledged change left it, or with the next one whole.
+        let have: Vec<Option<Vec<u8>>> = (0..TABLE).map(|i| s.get(&tkey(i), ts).unwrap().map(|v| v.to_vec())).collect();
+        let (loaded, updated, deleted) = (stdout.contains("table loaded"), acked >= Some(57), stdout.contains("table deleted"));
+        let may: Vec<Vec<Option<Vec<u8>>>> = match (loaded, updated, deleted) {
+            (false, ..) => vec![vec![None; TABLE as usize], table(false, false)],
+            (true, false, _) => vec![table(false, false), table(true, false)],
+            (true, true, false) => vec![table(true, false), table(true, true)],
+            (true, true, true) => vec![table(true, true)],
+        };
+        let rows: Vec<u32> = (0..TABLE).filter(|&i| have[i as usize].is_some()).collect();
+        assert!(may.contains(&have), "{what}: the table (loaded {loaded}, updated {updated}, deleted {deleted}) holds {} rows, the first {:?}", rows.len(), &rows[..rows.len().min(8)]);
+        let scanned = s.scan(&t_start, &t_end, ts).count();
+        assert_eq!(scanned, rows.len(), "{what}: the table by scan");
         (stdout, None)
     };
     let (out, code) = run(None, None);
@@ -1058,6 +1135,7 @@ fn power_cut_at_every_point() {
     assert!(marked > 0, "no file marked: {out}");
     let reclaimed: u64 = out.lines().find_map(|l| l.strip_prefix("reclaimed ")?.parse().ok()).unwrap();
     assert!(reclaimed > 0, "no marked file written again: {out}");
+    assert!(out.lines().any(|l| l == "rewrote 1"), "the table's rewrite didn't go in: {out}");
     let ops: u64 = out.lines().find_map(|l| l.strip_prefix("ops ")?.parse().ok()).unwrap();
     assert!(ops > 100, "only {ops} operations recorded");
     for at in 1..=ops {
@@ -1077,6 +1155,12 @@ fn power_cut_at_every_point() {
 /// a step fails with 53100 and nothing else, and only while the disk is full; a commit
 /// that failed is not there and one acknowledged is, whole, while it runs and after the power
 /// cut; once there is space every step succeeds.
+/// As `power_cut_at_every_point`'s, a table of its own is loaded as a run (after commit 56),
+/// half its rows updated (with commit 57) and a quarter deleted by a commit whose scan wrote
+/// the rows it left as the table's file (`storage::rewrite`, after commit 58): the disk fills
+/// while the file is written, while the commit links its deletions, and while the file takes
+/// the old ones' place; each of the three is there whole when its step succeeded and not at
+/// all when it failed, and a rewrite that failed leaves no file.
 #[cfg(feature = "powerloss")]
 #[test]
 fn power_cut_after_a_full_disk_at_every_point() {
@@ -1137,6 +1221,22 @@ fn full_disk_at_every_point(name: &'static str, cols: bool) {
             _ => Err(format!("commit {i} is partly there: {have:?}")),
         }
     };
+    // The table (its keys after the commits' own: in the update's file its rows are the
+    // last entries), its row `i` as loaded and as updated, and its rows by what was done to it.
+    const TABLE: u32 = 240;
+    let prefix = pg_engine::storage::keys::index_prefix(0x4000_0009, 0);
+    let (t_start, t_end) = (prefix.clone(), pg_engine::storage::keys::prefix_end(&prefix));
+    let tkey = |i: u32| [&prefix[..], format!("{i:04}").as_bytes()].concat();
+    let tval = |i: u32, new: bool| format!("{} row {i}", if new { "new" } else { "old" }).into_bytes();
+    // (`did`: loaded, updated, a quarter deleted.)
+    let check_table = |s: &Store, what: &str, did: (bool, bool, bool)| {
+        let ts = s.visible_ts();
+        let want = |i: u32| (did.0 && !(did.2 && i % 4 == 1)).then(|| tval(i, did.1 && i % 2 == 0));
+        let wrong: Vec<u32> = (0..TABLE).filter(|&i| s.get(&tkey(i), ts).unwrap().map(|v| v.to_vec()) != want(i)).collect();
+        assert!(wrong.is_empty(), "{what}: the table (loaded, updated, deleted: {did:?}) has {} rows wrong, the first {:?}", wrong.len(), &wrong[..wrong.len().min(8)]);
+        let rows = s.scan(&t_start, &t_end, ts).count();
+        assert_eq!(rows, (0..TABLE).filter(|&i| want(i).is_some()).count(), "{what}: the table by scan");
+    };
     // Every commit against what its step reported (`acked`, `failed`; others weren't tried).
     let check = |s: &Store, what: &str, acked: &[u64], failed: &[u64]| {
         let deleted = acked.contains(&deletes);
@@ -1192,10 +1292,32 @@ fn full_disk_at_every_point(name: &'static str, cols: bool) {
                 unsafe { libc::_exit(0) }
             }
         };
+        // The table: loaded, updated, a quarter deleted.
+        let mut did = (false, false, false);
+        // (A run of the table's: a load's rows, or a DELETE's deletions.)
+        let run = |id: u64, compress: bool, rows: &mut dyn Iterator<Item = (Vec<u8>, Option<Vec<u8>>)>| -> pg_engine::error::Result<std::sync::Arc<pg_engine::storage::sst::SstReader>> {
+            let spill = s.spill_dir();
+            pg_engine::storage::durable::create_dir_all(&spill)?;
+            let mut w = pg_engine::storage::sst::SstWriter::create_run(&spill, id, compress)?;
+            for (k, v) in rows {
+                if let Err(e) = w.add(&pg_engine::storage::mvcc_key(&k, 3), v.as_deref()) {
+                    w.abandon();
+                    return Err(e);
+                }
+            }
+            let cache = pg_engine::storage::cache::BlockCache::new(1 << 20);
+            Ok(std::sync::Arc::new(pg_engine::storage::sst::SstReader::open(&spill, w.finish()?, cache)?))
+        };
+        let none = || std::iter::empty::<pg_engine::error::Result<(Vec<u8>, Option<bytes::Bytes>)>>();
         for i in 0..COMMITS {
             let mut w: Vec<(Vec<u8>, Option<bytes::Bytes>)> = keys(i).into_iter().map(|k| (k, Some(value(i)))).collect();
             if i == deletes {
                 w.extend((0..20).map(|i| (keys(i).swap_remove(0), None)));
+            }
+            // (The table's update, with commit 57: there with it, or not.)
+            let updates = i == 57 && did.0;
+            if updates {
+                w.extend((0..TABLE).step_by(2).map(|i| (tkey(i), Some(tval(i, true).into()))));
             }
             let refused = powerloss::space_ops().1;
             // (A group commit, or one written and fsynced under the commit lock.)
@@ -1203,12 +1325,70 @@ fn full_disk_at_every_point(name: &'static str, cols: bool) {
             if step(&format!("commit {i}"), r.map(|_| ()), refused) {
                 acked.push(i);
                 println!("acked {i}");
+                did.1 |= updates;
             } else {
                 failed.push(i);
                 println!("failed {i}");
                 check(&s, &format!("after commit {i} failed"), &acked, &failed);
+                check_table(&s, &format!("after commit {i} failed"), did);
             }
             die();
+            // The table's load, a run alone at the bottom (after commit 56); its DELETE of
+            // every fourth row, its scan writing the rows left (after commit 58, when it was
+            // loaded and updated; without a rewrite where the store has none for it, its files
+            // not as they have to be after a step that failed), and the file going in.
+            if i == 56 {
+                let refused = powerloss::space_ops().1;
+                let load = s.flush_memtables().and_then(|_| s.compact());
+                if step("the flush before the table's load", load, refused) {
+                    let refused = powerloss::space_ops().1;
+                    let r = run(1, true, &mut (0..TABLE).map(|i| (tkey(i), Some(tval(i, false)))))
+                        .and_then(|load| s.commit_sorted(0, &mut none(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![load]).map(|_| ()));
+                    did.0 = step("the table's load", r, refused);
+                    println!("table {}", if did.0 { "loaded" } else { "not loaded" });
+                    check_table(&s, "after the table's load", did);
+                }
+                die();
+            }
+            if i == 58 && did.0 && did.1 {
+                let refused = powerloss::space_ops().1;
+                if step("the flush before the table's DELETE", s.flush_memtables(), refused) {
+                    let refused = powerloss::space_ops().1;
+                    let snap = s.visible_ts();
+                    let mut rw = pg_engine::storage::rewrite::with_limits(32, 64, || s.rewrite_rows(&t_start, &t_end, snap, 1)).ok().flatten();
+                    let mut gone = Vec::new();
+                    for (at, r) in s.scan(&t_start, &t_end, snap).enumerate() {
+                        let (k, v) = r.unwrap();
+                        match (at % 4 == 1, &mut rw) {
+                            (true, rw) => {
+                                gone.push((k, None));
+                                if let Some(rw) = rw {
+                                    rw.deleted(1);
+                                }
+                            }
+                            (false, Some(rw)) => rw.keep(&k, Some(&v)),
+                            (false, None) => {}
+                        }
+                    }
+                    let prepared = rw.and_then(|rw| rw.finish());
+                    let rewriting = prepared.is_some();
+                    let r = run(2, false, &mut gone.into_iter()).and_then(|deletions| {
+                        s.commit_rewriting(0, &mut none(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![deletions], prepared.map(|p| (p, vec![0]))).map(|_| ())
+                    });
+                    did.2 = step("the table's DELETE", r, refused);
+                    println!("table {}", if did.2 { "deleted" } else { "not deleted" });
+                    check_table(&s, "after the table's DELETE", did);
+                    die();
+                    let refused = powerloss::space_ops().1;
+                    let installed = pg_engine::storage::rewrite::INSTALLED.load(std::sync::atomic::Ordering::Relaxed);
+                    step("the table's file going in", s.flush_memtables().and_then(|_| s.maybe_compact()), refused);
+                    // (No thread writes a file of it from here on.)
+                    s.rewrite_writers_gone();
+                    println!("rewrote {} {}", rewriting as u8, pg_engine::storage::rewrite::INSTALLED.load(std::sync::atomic::Ordering::Relaxed) - installed);
+                    check_table(&s, "after the table's file went in", did);
+                }
+                die();
+            }
             let refused = powerloss::space_ops().1;
             let done = match i {
                 20 | 45 => step("a flush", s.flush_memtables(), refused),
@@ -1219,14 +1399,22 @@ fn full_disk_at_every_point(name: &'static str, cols: bool) {
             };
             if !done {
                 check(&s, &format!("after commit {i}'s flush or compaction failed"), &acked, &failed);
+                check_table(&s, &format!("after commit {i}'s flush or compaction failed"), did);
             }
             die();
         }
         check(&s, "at the end", &acked, &failed);
+        check_table(&s, "at the end", did);
         println!("space {}", powerloss::space_ops().0);
         // What the failed steps wrote is gone again (the disk had space for some steps since):
         // no unfinished file, and no table file the manifest doesn't name.
         if since.get().is_none() || freed.get() {
+            // (A rewrite still waiting, the flush before it having failed and its commit's
+            // deletions not in L0 yet, goes in with the store's next background run: there
+            // is space for it now. The background thread drops it when its run fails.)
+            s.flush_memtables().and_then(|_| s.maybe_compact()).unwrap();
+            s.rewrite_writers_gone();
+            check_table(&s, "after the last background run", did);
             let db = Path::new(&dir).join("db");
             let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(db.join("MANIFEST")).unwrap()).unwrap();
             let named: Vec<u64> = ["l0", "l1"].iter().flat_map(|l| manifest[l].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap())).collect();
@@ -1280,6 +1468,8 @@ fn full_disk_at_every_point(name: &'static str, cols: bool) {
         powerloss::power_cut(&data, &shadow, (mode == "once").then_some(at.unwrap_or(0))).unwrap();
         let s = Store::open(&data.join("db"), opts()).unwrap_or_else(|e| panic!("{what}: the store doesn't open after the power cut: {e:?}"));
         check(&s, &format!("{what}, after the power cut"), &acked, &failed);
+        let said = |l: &str| stdout.lines().any(|x| x.ends_with(l));
+        check_table(&s, &format!("{what}, after the power cut"), (said("table loaded"), said("table loaded") && acked.contains(&57), said("table deleted")));
         stdout
     };
     let out = run("none", None);
@@ -1287,6 +1477,11 @@ fn full_disk_at_every_point(name: &'static str, cols: bool) {
     assert!(space > 100, "only {space} operations that take space");
     let with_cols: u64 = out.lines().find_map(|l| l.strip_prefix("cols ")?.parse().ok()).unwrap();
     assert_eq!(with_cols > 0, cols, "{with_cols} table files hold column blocks");
+    // (351's table rewrite is off where the store writes column blocks: `Store::rewrite_rows`.)
+    match cols {
+        false => assert!(out.lines().any(|l| l.ends_with("rewrote 1 1")), "the table's rewrite didn't go in with the disk not full: {out}"),
+        true => assert!(out.lines().any(|l| l.ends_with("rewrote 0 0")), "no rewrite where the store writes column blocks: {out}"),
+    }
     // (Each run is a process of its own with its own directory: several at a time. Every
     // point is run, whatever the ones before it showed.)
     let next = std::sync::atomic::AtomicU64::new(1);
