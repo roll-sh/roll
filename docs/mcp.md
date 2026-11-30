@@ -58,6 +58,14 @@ Use the API's address: `https://api.roll.sh/v1/mcp` on roll cloud, or `http://12
 for a local daemon. The dashboard's **MCP & access** page (`/dashboard/access`) shows each client's
 config with your address filled in.
 
+Home's **Connect an agent** (`/dashboard`, the top bar) is the one-step way: it makes a scoped token
+with the preset and lifetime you pick and copies a setup prompt to paste into a coding agent
+(Claude Code, Codex, Cursor, anything with a terminal). The agent then installs the CLI, keeps
+`ROLL_API_URL` and `ROLL_TOKEN` in `~/.config/roll/agent.env` (0600) for its roll commands, adds this
+server to itself with the token as a bearer header, and checks both, with no browser sign-in. The
+prompt's address is search mode (`?tools=search`, below): a few tools that find and run the rest,
+not the whole list in the agent's context. The token is only in the prompt; revoke it on its page.
+
 ### Toolsets
 
 Every product's tools are about 650 (roll's own and roll code's: 648 tools, ~520 KB, ~85k tokens

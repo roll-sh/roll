@@ -4,6 +4,7 @@ import { tally } from "@/lib/home-overview";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
 import { spendOf, type WorkspaceState } from "@/lib/workspace-store";
 import { Skeleton } from "../loading";
+import { ConnectAgent } from "./connect-agent";
 import { openNewProject } from "./new-project";
 import { ProjectIcon } from "./project-icon";
 
@@ -106,8 +107,20 @@ function MonthRing({ elapsed, days }: { elapsed: number; days: number }) {
   );
 }
 
-/** Home's one button, at the bar's right. */
-export function HomeActions() {
+/**
+ * Home's buttons, at the bar's right: connect an agent (first, and the filled one, until something
+ * is connected), then a new project.
+ */
+export function HomeActions({ connected }: { connected: boolean }) {
+  return (
+    <>
+      <ConnectAgent prominent={!connected} />
+      <NewProject />
+    </>
+  );
+}
+
+function NewProject() {
   return (
     <button
       onClick={openNewProject}
