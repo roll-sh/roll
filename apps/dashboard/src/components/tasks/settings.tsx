@@ -121,7 +121,7 @@ function ApiKeys() {
             <li key={k.id} className="flex items-center gap-3 border-b border-line px-5 py-3 last:border-0">
               <KeyRound className="size-4 shrink-0 text-subtle" strokeWidth={1.5} />
               <div className="min-w-0 flex-1">
-                <p className="truncate text-[13px]">{k.name}</p>
+                <p title={k.name} className="truncate text-[13px]">{k.name}</p>
                 <p className="truncate font-mono text-[11px] text-subtle">
                   {k.prefix}… · created {rel(k.created_at, now)}
                   {k.last_used_at ? ` · used ${rel(k.last_used_at, now)}` : ""}

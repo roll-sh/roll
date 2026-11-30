@@ -380,7 +380,7 @@ export function ImportPane({ project, spot, onDone, repo, git, template }: { pro
         <button type="button" onClick={() => picker.current?.click()} className="inline-flex h-7 items-center gap-1.5 rounded-md border border-line-2 px-2 text-[12px] text-muted hover:text-fg">
           <FileUp className="size-3.5" /> Open a file
         </button>
-        {filename && <span className="truncate font-mono text-[11px] text-subtle">{filename}</span>}
+        {filename && <span title={filename} className="truncate font-mono text-[11px] text-subtle">{filename}</span>}
         <button type="button" disabled={!text.trim() || busy !== ""} onClick={() => void look()} className="ml-auto inline-flex h-7 items-center rounded-md bg-fg/[0.07] px-2.5 text-[12px] text-fg hover:bg-fg/[0.1] disabled:opacity-50">
           {busy === "reading" ? <span className="shimmer">Reading…</span> : "Read it"}
         </button>

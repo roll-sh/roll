@@ -207,7 +207,7 @@ function Repositories({
                   return (
                     <tr key={name} className="border-b border-line align-top last:border-0">
                       <td className="max-w-64 px-5 py-2.5">
-                        <div className="truncate font-mono text-[12px]">{name}</div>
+                        <div title={name} className="truncate font-mono text-[12px]">{name}</div>
                         {managed && <div className="text-[11px] text-subtle">managed by roll</div>}
                         {r.settings?.readonly === "true" || r.settings?.readonly === true ? <div className="text-[11px] text-subtle">read-only</div> : null}
                         {errors[name] && <div className="mt-1 max-w-md text-[12px] whitespace-normal text-danger">{errors[name]}</div>}
@@ -466,7 +466,7 @@ function SnapshotRowView({
       <td className="max-w-80 px-5 py-2.5">
         <button onClick={onToggle} className="flex min-w-0 items-center gap-1.5 text-left" aria-expanded={expanded}>
           <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-200 motion-reduce:transition-none ${expanded ? "rotate-90" : ""}`} />
-          <span className="truncate font-mono text-[12px]">{s.name}</span>
+          <span title={s.name} className="truncate font-mono text-[12px]">{s.name}</span>
         </button>
         <div className="truncate pl-5 font-mono text-[11px] text-subtle">
           {s.repository}
@@ -498,7 +498,7 @@ function SnapshotDetails({ s, cluster, onClose, onOpenConsole }: { s: SnapshotRo
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-3">
-        <h3 className="min-w-0 truncate font-mono text-[13px] font-medium">{s.name}</h3>
+        <h3 title={s.name} className="min-w-0 truncate font-mono text-[13px] font-medium">{s.name}</h3>
         <button onClick={onClose} className="rounded-md p-1 text-subtle transition hover:text-fg" aria-label="Close snapshot">
           <X className="size-3.5" />
         </button>

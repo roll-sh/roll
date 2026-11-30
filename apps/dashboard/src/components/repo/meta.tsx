@@ -19,7 +19,7 @@ export function Languages({ languages }: { languages: Record<string, number> }) 
         {rows.map((l, i) => (
           <li key={l.name} className="flex min-w-0 items-center gap-1.5">
             <span className="size-2 shrink-0 rounded-full" style={{ background: shade(i) }} />
-            <span className="truncate text-muted">{l.name}</span>
+            <span title={l.name} className="truncate text-muted">{l.name}</span>
             <span className="ml-auto font-mono text-[11px] text-subtle tabular-nums">{(l.share * 100).toFixed(1)}%</span>
           </li>
         ))}

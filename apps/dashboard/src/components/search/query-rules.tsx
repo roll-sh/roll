@@ -22,7 +22,7 @@ import {
   type RulesetSummary,
 } from "@/lib/search-relevance";
 import { Segmented } from "../redis/shared";
-import { btn, Confirm, Connecting, ErrorNote, input, Panel, primary } from "../ui";
+import { btn, Confirm, Connecting, enterSubmits, ErrorNote, input, Panel, primary } from "../ui";
 import { BackTo, Empty, errText, LoadError, useLoad } from "./relevance-shared";
 
 const enc = encodeURIComponent;
@@ -59,7 +59,7 @@ export function QueryRules({ cluster, onOpen }: { cluster: SearchCluster; onOpen
           {sets.map((s) => (
             <li key={s.ruleset_id} className="border-b border-line last:border-0">
               <button onClick={() => onOpen(s.ruleset_id)} className="flex w-full items-center gap-3 px-5 py-2.5 text-left transition hover:bg-panel-2">
-                <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{s.ruleset_id}</span>
+                <span title={s.ruleset_id} className="min-w-0 flex-1 truncate font-mono text-[12px]">{s.ruleset_id}</span>
                 <span className="text-[12px] text-subtle">
                   {Object.entries(s.rule_type_counts ?? {})
                     .map(([t, n]) => `${n} ${t === "exclude" ? "hide" : t}`)
@@ -95,7 +95,7 @@ function NewRuleset({ cluster, onCancel, onCreated }: { cluster: SearchCluster; 
     }
   };
   return (
-    <div className="rise space-y-4 border-b border-line px-5 py-4">
+    <div className="rise space-y-4 border-b border-line px-5 py-4" onKeyDown={enterSubmits(!busy && !!name.trim() && !!draft.rule_id.trim(), () => void create())}>
       <label className="grid max-w-sm gap-1 text-[12px] text-subtle">
         Ruleset
         <input autoFocus className={`${input} font-mono text-[12px]`} value={name} onChange={(e) => setName(e.target.value)} placeholder="promotions" spellCheck={false} />
@@ -201,7 +201,7 @@ export function RulesetView({ cluster, id, onBack }: { cluster: SearchCluster; i
     });
 
   const editor = (
-    <div className="rise space-y-4 border-b border-line bg-bg/40 px-5 py-4">
+    <div className="rise space-y-4 border-b border-line bg-bg/40 px-5 py-4" onKeyDown={enterSubmits(busy === null && !!draft.rule_id.trim(), () => void saveRule())}>
       <RuleEditor draft={draft} onChange={setDraft} idEditable />
       <div className="flex gap-2">
         <button className={primary} onClick={saveRule} disabled={busy !== null || !draft.rule_id.trim()}>
@@ -518,7 +518,7 @@ function RuleTest({ cluster, ruleset, rules }: { cluster: SearchCluster; ruleset
 
   return (
     <Panel title="Test">
-      <div className="space-y-4 px-5 py-4">
+      <div className="space-y-4 px-5 py-4" onKeyDown={enterSubmits(!busy && !!index, () => void run())}>
         <p className="max-w-2xl text-[13px] text-muted">
           Searches an index with a <span className="font-mono text-fg">rule</span> retriever around a plain query, sending the match criteria a
           client would. Pinned documents come first.

@@ -600,7 +600,7 @@ mod tests {
             static N: AtomicUsize = AtomicUsize::new(0);
             let n = N.fetch_add(1, Ordering::Relaxed);
             let (secret, id) = (format!("rlt_{prefix}test{n}"), format!("{prefix}_{n}"));
-            let g = roll_auth::Grant { ask_otherwise: false, user: None, id: id.clone().into(), name: name.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
+            let g = roll_auth::Grant { ask_otherwise: false, consented: false, user: None, id: id.clone().into(), name: name.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
             self.0.lock().unwrap().insert(secret.clone(), g);
             (secret, id)
         }

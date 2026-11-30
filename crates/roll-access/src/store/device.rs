@@ -125,7 +125,7 @@ impl Store {
                 Some(_) => return Err(Error::BadRequest("the device asked as another client".into())),
                 None => return Err(Error::NotFound("no device waits for that code: it expired or was used".into())),
             }
-            insert_oauth_grant(c, &grant_id, client, new, by, now)?;
+            insert_oauth_grant(c, &grant_id, client, new, by, SignedIn::ByPerson, now)?;
             c.execute("UPDATE oauth_devices SET grant_id = ? WHERE user_code = ?", params![grant_id, user_code])?;
             Ok::<_, Error>(())
         })?;

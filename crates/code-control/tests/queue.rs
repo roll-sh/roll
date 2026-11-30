@@ -993,7 +993,7 @@ async fn storing_a_notices_credential_needs_write_in_the_folder_and_a_trusted_pr
         keys: None,
         actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]),
     };
-    let grant = roll_auth::Grant { user: None, ask_otherwise: false, id: "tok_reader".into(), name: "reader".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
+    let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_reader".into(), name: "reader".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
     let mut req = axum::http::Request::post(format!("/v1/code/changes/{cid}/unstored/{fp}/store")).header("content-type", "application/json").body(Body::from("{}")).unwrap();
     req.extensions_mut().insert(grant);
     let resp = a.router.clone().oneshot(req).await.unwrap();

@@ -754,7 +754,7 @@ function Uploads({ uploads, onClear }: { uploads: Upload[]; onClear: () => void 
         {uploads.map((u) => (
           <li key={u.id} className="space-y-1.5 px-4 py-2">
             <div className="flex items-center gap-3 text-[12px]">
-              <span className="min-w-0 flex-1 truncate font-mono">{u.key}</span>
+              <span title={u.key} className="min-w-0 flex-1 truncate font-mono">{u.key}</span>
               <span className={`shrink-0 font-mono text-[11px] ${u.state === "error" ? "text-danger" : "text-subtle"}`}>
                 {u.state === "error" ? u.error : u.state === "done" ? formatBytes(u.total) : u.state === "queued" ? "queued" : `${Math.floor((u.loaded / Math.max(1, u.total)) * 100)}%`}
               </span>
@@ -965,7 +965,7 @@ function ObjectDrawer({
                 <div className="space-y-1">
                   <p className="text-[11px] text-subtle">Public URL — the bucket is public</p>
                   <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
-                    <code className="min-w-0 flex-1 truncate font-mono text-[11px]">{publicUrl}</code>
+                    <code title={publicUrl} className="min-w-0 flex-1 truncate font-mono text-[11px]">{publicUrl}</code>
                     <button onClick={() => copy("public", publicUrl)} className={iconBtn} aria-label="Copy public URL">
                       {copied === "public" ? <span className="font-mono text-[10px] text-ok">copied</span> : <Link2 className="size-3.5" />}
                     </button>
@@ -978,7 +978,7 @@ function ObjectDrawer({
                     Resized image — {PREVIEW_WIDTH} px wide{bucket.api_cdn ? ", served by the CDN" : ""}; change width, height, quality or format
                   </p>
                   <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
-                    <code className="min-w-0 flex-1 truncate font-mono text-[11px]">{imageUrl}</code>
+                    <code title={imageUrl} className="min-w-0 flex-1 truncate font-mono text-[11px]">{imageUrl}</code>
                     <button onClick={() => copy("image", imageUrl)} className={iconBtn} aria-label="Copy resized image URL">
                       {copied === "image" ? <span className="font-mono text-[10px] text-ok">copied</span> : <Link2 className="size-3.5" />}
                     </button>

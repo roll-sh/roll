@@ -131,6 +131,23 @@ export function useDismiss(open: boolean, close: () => void, root: RefObject<HTM
 }
 
 /**
+ * Enter in one of a container's text fields does what its primary button does, once `ready` (the
+ * button's own condition): for forms whose fields have no `<form>` around them because the
+ * container holds other buttons (pickers, tabs) that mustn't submit. A field that handles Enter
+ * itself (`preventDefault`), checkboxes, radios and an IME's composition are left alone. Spread on
+ * the container: `<div onKeyDown={enterSubmits(ready, submit)}>`.
+ */
+export function enterSubmits(ready: boolean, submit: () => void) {
+  return (e: KeyboardEvent<HTMLElement>) => {
+    const t = e.target;
+    if (e.key !== "Enter" || e.defaultPrevented || e.nativeEvent.isComposing || !(t instanceof HTMLInputElement) || t.type === "checkbox" || t.type === "radio") return;
+    if (!ready) return;
+    e.preventDefault();
+    submit();
+  };
+}
+
+/**
  * Arrow keys walk the controls inside the element the handler is on (a menu with its trigger, a
  * command menu's search and options): down to the next, up to the previous, holding at the ends.
  * Anything in a closed (inert) panel is skipped.
@@ -234,10 +251,12 @@ export function Stats({
       }`}
     >
       {items.map((s) => (
-        <div key={s.label} className="min-w-0 bg-panel p-5">
+        <div key={s.label} className="min-w-0 bg-panel p-4 sm:p-5">
           <p className="text-[12px] text-subtle">{s.label}</p>
-          <p className="mt-2 truncate font-mono text-xl font-semibold tracking-[-0.03em] tabular-nums">{s.value}</p>
-          <div className={`mt-1 truncate text-[12px] ${s.tone === "ok" ? "text-ok" : "text-muted"}`}>{s.hint ?? " "}</div>
+          {/* On a phone two figures share a row: a word value ("scaled to zero") and the sub-line wrap
+              rather than cut off. */}
+          <p className="mt-2 font-mono text-lg leading-tight font-semibold tracking-[-0.03em] tabular-nums break-words sm:truncate sm:text-xl">{s.value}</p>
+          <div className={`mt-1 text-[12px] leading-snug sm:truncate ${s.tone === "ok" ? "text-ok" : "text-muted"}`}>{s.hint ?? " "}</div>
         </div>
       ))}
     </div>
