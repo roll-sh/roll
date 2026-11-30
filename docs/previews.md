@@ -298,6 +298,8 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   a quarter of a shorter TTL ahead), the change, its pull request comment, the sheet and its
   activity say when, and how to keep it; using it again takes the warning back when using it
   pushes the time back.
+  Both happen on time: the warning and the end are the preview's due times (`discover_at`),
+  read by the pass at that time (15 s at most; "Converging" below), not at the next sweep.
   A change's preview deleted by its TTL or by hand stays deleted until the change's next push
   (`dismissed(change_id, head)`).
 - **Limits**:
