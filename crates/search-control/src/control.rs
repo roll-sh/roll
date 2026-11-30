@@ -2275,7 +2275,9 @@ impl Control {
             return Err(ControlError::Conflict(format!("object storage already holds data of a cluster named {target}")));
         }
         let had_data = self.data.cluster_exists(&d.stored_as).await?;
-        if had_data && let Err(e) = self.data.branch(&d.stored_as, target, None).await {
+        // Another history than the cluster had: what followed it must not take the restored
+        // one for a newer write of the same history (its epochs start over).
+        if had_data && let Err(e) = self.data.branch_with(&d.stored_as, target, None, true).await {
             let _ = self.data.delete_cluster(target).await;
             return Err(ControlError::Internal(e));
         }

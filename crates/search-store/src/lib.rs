@@ -61,7 +61,7 @@ pub use follow::{Adoption, FollowBatch, FollowOp, LeaderShard, LeaderView, TailP
 pub use gc::GcStats;
 pub use keys::{LiveGen, SegmentId, SegmentKey, ShardId, ShardVersion, Version};
 pub use reset::{ResetOutcome, ResetTicket};
-pub use manifest::{BranchBase, ClusterState, FOLLOW_HOLD_MS, FOLLOW_HOLD_SKEW_MS, Follow, FollowState, INSTANCE_DATA_PREFIX, NO_OPS_PERFORMED, SegmentRef, ShardManifest, WalHead};
+pub use manifest::{BranchBase, ClusterState, FOLLOW_HOLD_MS, Follow, FollowState, INSTANCE_DATA_PREFIX, NO_OPS_PERFORMED, SegmentRef, ShardManifest, WalHead};
 pub use pg_storage::{Objects, StorageConfig};
 pub use wal::{ClusterWalStats, Lsn, PinningShard, ReplayStats, ShardWalStats, Wal, WalConfig, WalRecord, WalShard, WalSource, WalStats};
 

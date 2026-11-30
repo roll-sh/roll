@@ -30,7 +30,9 @@
 //! only while the commit point's `held_at` (when the follower last made progress) is younger
 //! than `FOLLOW_HOLD_MS`, in every retained generation: a follower whose owner is gone, or one
 //! that is wedged, holds a node's WAL for an hour at most, with no wake and no owner needed to
-//! let go. It rebases on its leader's newest commit point when it runs again.
+//! let go. It rebases on its leader's newest commit point when it runs again. (A follower that
+//! is stopping names its ranges closed at its cursor, a fixed set of files: those count like
+//! any commit point's, until its flush lets go of them.)
 //!
 //! Deleted shards: inside the point-in-time window `Store::delete_shard` writes a tombstone
 //! generation instead of deleting the shard's commit points, so a branch to a moment before the
@@ -129,7 +131,7 @@ impl Marks {
     fn of(m: ShardManifest) -> Self {
         Marks {
             segments: m.segments.iter().map(|s| (s.id, s.live)).collect(),
-            held_at: m.follow.as_ref().filter(|f| f.holds_wal()).map(|f| f.held_at),
+            held_at: m.follow.as_ref().filter(|f| f.hold_lapses()).map(|f| f.held_at),
             wal: m.wal.into_boxed_slice(),
             head: m.wal_head,
             written_ms: m.written_ms,

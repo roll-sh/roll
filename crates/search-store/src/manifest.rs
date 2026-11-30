@@ -157,29 +157,30 @@ pub struct Follow {
 }
 
 impl Follow {
-    /// Whether `wal` still names leader ranges (the collector's hold, and a load's replay).
+    /// Whether `wal` still names leader ranges (a load's replay).
     pub fn holds_wal(&self) -> bool {
         self.state != FollowState::Stopped
+    }
+
+    /// Whether its ranges are a hold that lapses ([`FOLLOW_HOLD_MS`]): the open-ended ranges of
+    /// a shard that follows. A stopping shard's are closed at its cursor, a fixed set of files
+    /// its flush is about to let go of: they stay until then, however long its cluster takes to
+    /// be loaded again (what it applied lives only there).
+    pub fn hold_lapses(&self) -> bool {
+        self.state == FollowState::Following
     }
 }
 
 /// How long garbage collection honours a following commit point's leader ranges past
 /// [`Follow::held_at`]: a follower that stopped making progress (its owner gone, a wedged
 /// cursor) holds a node's WAL for this long at most, then rebases when it runs again.
+///
+/// `held_at` is the follower owner's clock and the collector compares it with its own, as it
+/// does `written_ms`. The follower never counts on the hold: every look at its leader checks
+/// the leader's newest commit point before it reads a file, so a file the collector let go is
+/// found through a rebase (the leader's own commit point holds every file it still names), and
+/// clock skew costs nothing but an earlier or later release.
 pub const FOLLOW_HOLD_MS: u64 = 3_600_000;
-
-/// Clock skew allowed between a follower's owner and the collector: the follower stops
-/// counting on its hold this much before the collector lets go of it
-/// ([`Follow::hold_expired`]).
-pub const FOLLOW_HOLD_SKEW_MS: u64 = 600_000;
-
-impl Follow {
-    /// Whether the follower should no longer count on the collector keeping the files past its
-    /// cursor, by its own clock: a missing file is then a reason to rebase, not to wait.
-    pub fn hold_expired(&self, now_ms: u64) -> bool {
-        self.held_at.saturating_add(FOLLOW_HOLD_MS - FOLLOW_HOLD_SKEW_MS) <= now_ms
-    }
-}
 
 /// The last WAL file of `node` that an older commit point's open-ended range on that node can
 /// still need, given the commit point written after it (its WAL ranges and head): operations
@@ -369,7 +370,9 @@ mod tests {
         // A commit point from before followers and history ids existed reads as neither.
         assert_eq!((minimal.history, minimal.follow), (None, None));
         let f = m.follow.unwrap();
-        assert!(f.holds_wal() && !f.hold_expired(1234 + FOLLOW_HOLD_MS - FOLLOW_HOLD_SKEW_MS - 1) && f.hold_expired(1234 + FOLLOW_HOLD_MS - FOLLOW_HOLD_SKEW_MS));
+        assert!(f.holds_wal() && f.hold_lapses());
+        let stopping = Follow { state: FollowState::Stopping, ..f.clone() };
+        assert!(stopping.holds_wal() && !stopping.hold_lapses(), "closed at the cursor: kept until its flush");
         assert!(!Follow { state: FollowState::Stopped, ..f }.holds_wal());
     }
 

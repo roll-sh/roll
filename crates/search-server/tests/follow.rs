@@ -142,6 +142,9 @@ async fn call(n: &Arc<Node>, cluster: &str, method: &str, uri: &str, body: Value
     let raw = if body.is_null() { Vec::new() } else { serde_json::to_vec(&body).unwrap() };
     let mut r = EsRequest::json(method, uri, raw);
     r.headers.push(("authorization".into(), common::basic(cluster, "pw")));
+    if std::env::var_os("FOLLOW_TEST_TRACE").is_some() {
+        eprintln!("-> {cluster} {method} {uri}");
+    }
     let resp = n.handle(r).await;
     (resp.status, serde_json::from_slice(&resp.body).unwrap_or(Value::Null))
 }
@@ -254,6 +257,20 @@ async fn a_follower_serves_its_leaders_documents_and_keeps_them_when_paused() {
         assert_eq!((f.state, f.leader.as_str()), (FollowState::Following, "lead"));
         assert!(m.wal.iter().all(|w| w.cluster == "lead"), "the follower names only its leader's ranges while it follows: {:?}", m.wal);
     }
+
+    // Closed while it follows: a close is a stop (what it applied goes into its own segments),
+    // and it stays `active`, as on Elasticsearch. Reopened, it rebases and follows again.
+    ok(&n, "foll", "POST", "/logs-copy/_close", Value::Null).await;
+    assert_eq!(ok(&n, "foll", "GET", "/logs-copy/_ccr/info", Value::Null).await["follower_indices"][0]["status"], "active");
+    for shard in 0..2 {
+        let m = store.read_manifest("foll", &ShardId::new(uuid.clone(), shard)).await.unwrap().unwrap();
+        assert!(m.wal.is_empty(), "a closed follower holds none of its leader's WAL: {:?}", m.wal);
+    }
+    index(&n, "d8b", json!({ "n": 80 })).await;
+    ok(&n, "foll", "POST", "/logs-copy/_open", Value::Null).await;
+    settle(&n).await;
+    let before_pause = docs(&n, "lead", "logs").await;
+    assert_eq!(docs(&n, "foll", "logs-copy").await, before_pause);
 
     // Pause: what it applied goes into segments of its own, and it lets go of the leader's WAL.
     assert_eq!(ok(&n, "foll", "POST", "/logs-copy/_ccr/pause_follow", Value::Null).await, json!({ "acknowledged": true }));

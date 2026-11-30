@@ -261,9 +261,27 @@ async fn garbage_collection_keeps_what_a_follower_names_and_lets_go_of_a_stale_h
     }
     assert!(objects.exists(&seg1.key()).await.unwrap(), "a follower's commit point is a reference, as a branch's is");
     assert!(objects.exists(&keys::wal_key("nl", first_file)).await.unwrap(), "and so are the leader's ranges it names");
+    // A branch of the follower's cluster is the leader commit point it was based on and nothing
+    // of the leader's WAL (which a branch that waits for days to be loaded couldn't count on):
+    // its shard has stopped following.
+    follower.write_cluster("foll", &ClusterState::new("{}")).await.unwrap();
+    follower.branch("foll", "foll-branch", None).await.unwrap();
+    let b = follower.read_manifest("foll-branch", &fs).await.unwrap().unwrap();
+    assert_eq!((b.segments.len(), b.wal.len(), b.follow.as_ref().map(|f| f.state)), (1, 0, Some(FollowState::Stopped)));
+    follower.delete_cluster("foll-branch").await.unwrap();
 
-    // A follower that hasn't moved for over an hour: its ranges count for nothing any more
-    // (its segments still do), whether or not its cluster is loaded anywhere.
+    // A follower that stopped (its ranges closed at its cursor) and hasn't flushed yet keeps
+    // them however old: what it applied lives only there until its cluster is loaded again.
+    let mut stopping = following(&lm, v1, &s, now_ms() - FOLLOW_HOLD_MS - 1);
+    stopping.wal = search_store::close_at_cursor(&lm.wal, &TailProgress { cursor: vec![Some(first_file)] });
+    stopping.follow.as_mut().unwrap().state = FollowState::Stopping;
+    follower.write_follow_manifest("foll", &fs, &stopping).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(leader.collect_garbage(Duration::ZERO).await.unwrap().follow_holds_lapsed, 0);
+    }
+    assert!(objects.exists(&keys::wal_key("nl", first_file)).await.unwrap(), "a stop's closed range is kept until its flush");
+    // A follower that still follows and hasn't moved for over an hour: its ranges count for
+    // nothing any more (its segments still do), whether or not its cluster is loaded anywhere.
     let stale = following(&lm, v1, &s, now_ms() - FOLLOW_HOLD_MS - 1);
     follower.write_follow_manifest("foll", &fs, &stale).await.unwrap();
     let gc = leader.collect_garbage(Duration::ZERO).await.unwrap();

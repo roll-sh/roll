@@ -167,11 +167,6 @@ impl LeaderView {
         self.epoch.is_none() && self.states.is_empty()
     }
 
-    /// The history the current tenure said it adopted (`None`: no record, or it had none).
-    pub fn adopted_history(&self) -> Option<&str> {
-        self.adoption.as_ref().and_then(|a| a.history.as_deref())
-    }
-
     /// Whether the newest marker's tenure wrote its adoption record (always true without
     /// markers: there is nothing to adopt).
     pub fn has_adoption(&self) -> bool {
@@ -293,7 +288,17 @@ impl Store {
             Adoption { epoch, history: self.history(cluster), state: t.state, shards: shards.iter().map(|(s, v)| (s.index_uuid.clone(), s.shard, *v)).collect() }
         };
         // Create-only: a tenure says it once, and nothing rewrites what a follower read.
-        self.objects().put_new(&keys::adopted_key(cluster, epoch), Bytes::from(serde_json::to_vec(&record)?)).await?;
+        let key = keys::adopted_key(cluster, epoch);
+        let data = Bytes::from(serde_json::to_vec(&record)?);
+        if self.objects().put_new(&key, data.clone()).await?.is_none() {
+            // There is one already: this tenure's own, or one of another history that outlived
+            // a delete and restore under the name (epochs start over). The key has no token, so
+            // the history id is what tells: that one is replaced.
+            let theirs = self.read_adoption(cluster, epoch).await.ok().flatten();
+            if theirs.is_none_or(|t| t.history != record.history) {
+                self.objects().put(&key, data).await?;
+            }
+        }
         Ok(true)
     }
 
