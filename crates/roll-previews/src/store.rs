@@ -2210,7 +2210,7 @@ impl Store {
         let mut out = Vec::new();
         for p in projects {
             if let Some(cols) = self.settings(&p)?.masking.get(&key).filter(|c| !c.is_empty()) {
-                out.push(crate::engine::mask_digest_of(Some(cols)));
+                out.push(crate::engine::mask_base_digest(&p, cols));
             }
         }
         Ok(out)
@@ -3020,6 +3020,18 @@ impl Store {
         m.update(b"smtp:");
         m.update(id.as_bytes());
         Ok(hex::encode(&m.finalize().into_bytes()[..16]))
+    }
+
+    /// A project's masking salt ([`crate::mask::Salt`]), derived from the store's key (kept sealed
+    /// with the deployment key) as a preview's SMTP password is: nothing more is kept, every node
+    /// derives the same one, and no project's says anything of another's. With no deployment key
+    /// the store's key is this process's own, so a restart changes it (local development).
+    pub fn mask_salt(&self, project: &str) -> Result<crate::mask::Salt> {
+        use hmac::Mac;
+        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        m.update(b"mask:");
+        m.update(project.as_bytes());
+        Ok(crate::mask::Salt::new(hex::encode(m.finalize().into_bytes())))
     }
 
     /// The token in a preview's OpenTelemetry intake's path (`…/otlp/{token}`), derived as its SMTP

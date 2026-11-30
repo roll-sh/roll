@@ -1187,16 +1187,109 @@ thirty-fourth review found them in the clear.
 - **Masked columns.** `masking` masks columns of a preview's branches each time one is made or
   reset, before anything serves it; the parent is untouched.
   - Postgres (`"postgres:<ref>": {"schema.table.column": rule}`): the columns are rewritten in
-    the branch's `main` database. Rules: `null`, `redact` (`***`), `hash` (`md5` of a random
-    per-run salt and the value), `email` (`user-<12 hex>@example.invalid`, from the same salted
-    hash, so within a branch the same input gives the same output and joins on it still match),
-    `fixed:<value>`. One transaction rewrites every masked column, with names and values quoted
+    the branch's `main` database. Rules: `null`, `redact` (`***`), `hash` (`md5` of the
+    project's salt and the value), `email` (`user-<12 hex>@example.invalid`, from the same salted
+    hash), `fixed:<value>`, and the rules that read like the data (below): `name`, `first_name`,
+    `last_name`, `phone`, `address`, `street`, `city`, `postcode` and `format`. Within a project
+    the same input gives the same output, in every branch and every table, so joins on a masked
+    value still match. One transaction rewrites every masked column, with names and values quoted
     whatever they hold, `search_path` pinned to `pg_catalog, pg_temp`, `standard_conforming_strings`
     on, and the masked tables' user triggers switched off and then put back exactly as they were
     (`ALWAYS` and `REPLICA` ones included), so no audit trigger copies the old values into
     another table and nothing fires outward. Then each masked table's `VACUUM (FULL, ANALYZE)`
     (maintenance runs as the table's owner with a safe `search_path`), every materialized view
     refreshed (as its owner), and a checkpoint.
+    - **Rules that read like the data** (Tonic's and Neosync's transformers; `mask.sql`), so a
+      reviewer reads a list of people, not `***` and md5 hex:
+
+      | Rule | Writes | The parent reads | The branch reads (measured) |
+      | --- | --- | --- | --- |
+      | `name` | a first and a last name | `Grace Hopper` | `Dara Roberts` |
+      | `first_name`, `last_name` | one of them | `Grace`, `Hopper` | `Boris`, `Cruz` |
+      | `address` | a number, a street and a town | `1600 Amphitheatre Pkwy, Mountain View` | `118 Maple Court, Woodside` |
+      | `street`, `city` | one part of it | `221B Baker Street`, `London` | `695 Queens Place`, `Cedarville` |
+      | `phone` | the number's own shape, its country code kept | `+1 (415) 555-0134` | `+1 (431) 332-1307` |
+      | `postcode` | the code's own shape | `SW1A 1AA`, `94043` | `DW1Q 5XJ`, `26208` |
+      | `format` | the value's own shape | `AB-1234-xy`, `Иван Петров` | `ZP-6433-tm`, `Жозн ІеяыаР` |
+      | `hash` (before) | md5 hex | `Grace Hopper` | `eaba94c80ccdac60f204366478fb327f` |
+
+      - `name`, `first_name`, `last_name`, `city`, `street` and `address` pick from word lists
+        (128 first names, 128 last names, 128 towns, 64 streets of 8 kinds, numbered 1 to 998) by
+        SHA-256 over the salt and the value. Many values share a pick, so a pick says nothing of
+        the value it came from, and two different people can read the same.
+      - `phone`, `postcode` and `format` keep the value's length, its separators and every
+        character's class: a digit becomes a digit, an ASCII letter a letter of its case, a
+        character past ASCII another of its own block of 32 (an accented or Cyrillic capital
+        stays one), and everything else stays where it is. `phone` also keeps the country code
+        of a number written `+<code>` and a separator; `postcode` is `format` under the name its
+        column has. The characters that change are read 16 at a time as one number and put
+        through a keyed permutation of that number's range (a Feistel network, 8 rounds of
+        SHA-256 over the salt), each 16 keyed by the ones before it. It's one-to-one: different
+        values never come out the same. What it keeps is what it shows: a value's length and
+        shape are the real one's, values that start with the same 16 letters and digits start
+        with the same 16 in the branch, and a value with few possibilities (a 2-digit code) has
+        few outputs, so use `redact` or `null` where the shape itself says too much.
+      - **The salt** is the project's: derived (HMAC-SHA-256 over the project's id) from the
+        store's key, which is kept sealed with `ROLL_SECRET_KEY`, so every node derives the same
+        one, no project's says anything of another's, and nothing more is stored. It's in no
+        answer, log line, error or `Debug`: it goes to the branch once, inside the masking
+        statement, as a setting of that transaction (`roll.mask_salt`), and the statement turns
+        off the server's logging of itself on failure and of its duration. Without the salt an
+        output can't be turned back: `hash` and the word-list picks are keyed hashes, the
+        shape-keeping rules a keyed permutation. With no `ROLL_SECRET_KEY` (local development)
+        the store's key is the process's own, so a restart changes the outputs.
+      - **Unique columns.** Where a unique index or an exclusion constraint covers the column
+        (read on the branch as the rewrite runs: its key, its expressions or its predicate, on
+        the table or a partition), a word-list rule would give two rows one pick, so there it
+        writes what `format` does, one-to-one. A one-to-one rewrite can still write a value that
+        a row not yet rewritten holds (every 2-digit code taken: each new one is somebody's old
+        one), which the index refuses row by row, so such a column is rewritten in two passes:
+        to its new values set aside (their first character moved to a private-use plane no
+        value or output starts with, the length unchanged), then to the values themselves.
+        Measured: a `char(2) UNIQUE` column holding all 100 codes masks to the same 100 codes,
+        and fails on `duplicate key` in one pass. So masking never leaves a branch that a copy or
+        a restore of it would refuse: the constraints hold on what's written, or the mask fails
+        and nothing serves the branch.
+      - **Inside JSON**: `"schema.table.column.profile.email": rule` masks that path inside a
+        `json` or `jsonb` column, named by its keys as a search mask names a nested field. Every
+        element of an array on the way is masked, so `contacts.phone` is every contact's phone
+        (`contacts[].phone` is refused, with that said); a key that itself holds dots is found
+        too. Everything under the path is masked (an object's or an array's every value), a
+        JSON null stays a null, a number stays a number under `phone`, `postcode` and `format`
+        and becomes a string under the others, a path a row doesn't have changes nothing, and
+        the rest of the document stays as it was. At most 8 keys deep. `keep` is a column's
+        rule, not a path's, and a column with a rule of its own takes none for a path inside it
+        (a 400: the column's rule masks all of it). A `json` column is read as `jsonb` and
+        written back, so its key order, spacing and repeated keys go. A column of another type
+        (JSON kept in `text`) fails the mask with the column named: nothing reads a row's text
+        as JSON to find out.
+      - **Against the preview's own queries** these hold as the other rules do: the values are
+        rewritten in the branch's rows, the old ones leave its files (`VACUUM FULL`), and the
+        preview's role can't read the WAL or other sessions' statements. Where they don't:
+        - a column that isn't text (a `bigint` phone) takes none of them, as it takes no `hash`:
+          the mask fails, use `null` or `fixed:`;
+        - a word-list rule's output may not fit a `varchar(n)` (up to 31 characters
+          for `address`); the shape-keeping rules always fit, and suggestions only offer what
+          fits;
+        - a unique index over an expression of a JSON path is kept one-to-one in what's
+          written, but not rewritten in two passes: on values that dense the mask fails;
+        - a foreign key's two sides only stay equal when both get the same shape-keeping rule
+          (or `hash`); suggestions leave such columns alone;
+        - the salt is in the statement's text while it runs. Postgres shows the first 1,024
+          bytes of a running statement (`track_activity_query_size`) to roles holding
+          `pg_read_all_stats`, and the salt comes after them; a server its admin set to log
+          every statement as it arrives (`log_statement`) logs this one too. Both readers hold
+          the parent's real data already; the preview's role is neither.
+      - **What it costs** (measured on `postgres:18-alpine`, 100,000 rows, one column, the
+        rewrite's transaction alone): `hash` 1.9 to 2.5 s; `name` 1.9 s and
+        `address` 1.9 s (what `hash` costs); `postcode` on 5 digits 5.0 s; `phone` 8.8 s and
+        `format` on a 20-character name 9.9 s (4 to 4.5 times `hash`: each row's characters
+        are walked in PL/pgSQL); `format` on a unique 12-character code 10.9 s, both passes
+        (`hash` there 2.5 s); a JSON path under `email` 3.6 s, under `phone` 13.2 s. Best of
+        three, with the server's load at 30 to 80 from other work, so read the ratios, not the
+        seconds. A mask request has the adapter's 600 s (below): a shape-keeping rule reaches
+        it at about a quarter of the rows `hash` does. Masked bases pay it once a day, not
+        once a preview.
     - **Safe by default** (Tonic flags new sensitive columns, Neosync needs a rule for each): where
       a parent has rules, every column of it that looks like people's data (the suggestions'
       reading, `mask::suggest`: emails, names, phones, addresses, dates of birth, IPs, national
@@ -1223,8 +1316,9 @@ thirty-fourth review found them in the clear.
       from its parent's masked base, a branch of the parent masked once by the rules (the rewrite
       and `VACUUM (FULL)` above, once; with no role of its own, which would take the tables, so
       each branch's role gets them as from the parent), which each preview's branch then branches copy-on-write,
-      masked as it is. One masked copy per parent and rules, not one per preview and reset, and
-      the data step skips the rewrite. The base serves new branches for a day
+      masked as it is. One masked copy per parent, project and rules (two projects on one parent
+      mask with their own salts), not one per preview and reset, and the data step skips the
+      rewrite. The base serves new branches for a day
       (`ROLL_PREVIEWS_MASK_BASE_HOURS`, 24, a week at most; 0 masks each branch's own copy),
       then the next one is made from the parent as it is then, so a preview's data is at most
       that old. New rules make a new base. One is made by one converge at a time (a claim, its
@@ -1234,8 +1328,8 @@ thirty-fourth review found them in the clear.
       the same name. An old base (other rules, past its day, or one
       no project's rules want) is deleted once no branch comes from it (after a branch's
       deletion, and every 10 minutes on the leader); the base for the rules now stays a day for
-      the next preview. Within one base the same input masks to the same output across its
-      previews. Data as of a time (`data_at`) and structure-only branches don't use it. A
+      the next preview. The same input masks to the same output across a base's previews, and
+      across bases too: the salt is the project's. Data as of a time (`data_at`) and structure-only branches don't use it. A
       branch's schema changes are still read against the parent, past its base
       (live: the preview's activity says
       it branched from it, still masked, and no older base outlives its branches).
@@ -1332,15 +1426,23 @@ thirty-fourth review found them in the clear.
       (`.ds-…`, which a mask can name) but not system indices.
     - Names are split into words (`snake_case`, `camelCase`, `IPAddress`, dots, and a strong word
       glued to others in one lowercase word, as Postgres folds `EmailAddress`: `emailaddress`,
-      `homephone`, `useremail`) and matched case-insensitively: an email (`email`); a name,
-      phone, postal address, date of birth (`born_on` too), IP address, bank account or card
-      number (`redact`, or `hash` where a unique index covers the column, since one value for
-      every row would fail it); a national id, tax id or passport number (`hash`: unique, and
-      joined on; a `*_id` only when it holds text, since a number is another row's reference); a
-      secret, token or API key (`null`, or `redact` on a `NOT NULL` column).
-    - A rule the column's type can take: `redact`, `hash` and `email` write text (3, 32 and 33
-      characters), so in a `varchar(n)` or `char(n)` the first that fits (`email`, then `redact`
-      or `hash`), else `null` on a nullable column, else nothing; a Postgres column of another
+      `homephone`, `useremail`) and matched case-insensitively: an email (`email`); a date of
+      birth (`born_on` too) or an IP address (`redact`); a secret, token or API key (`null`, or
+      `redact` on a `NOT NULL` column). A Postgres column gets the rule that reads like its
+      data: a name `name` (`first_name` or `last_name` where its words say which: `given`,
+      `surname`…), a phone `phone`, a postal address `address` (`street`, `city` or `postcode`
+      by its words; a house number `format`), and a national id, tax id, passport, bank account
+      or card number `format`, which keeps its shape and stays one value per person (a `*_id`
+      only when it holds text, since a number is another row's reference). Where a unique index
+      covers the column it's `hash` as before (`email` for an email): one value for every row
+      would fail it, and md5 hex differs under any collation. NoSQL and search columns get
+      their products' rules as before.
+    - A rule the column's type can take: `redact`, `hash`, `email` and the word-list rules write
+      text of their own length (3, 32 and 33 characters; a name up to 16, an address up to
+      31), so in a `varchar(n)` or `char(n)` the first that fits (the rule that reads like
+      the data, then `format`, which always fits since it writes the value's own length; for
+      an email `email`, then `redact` or `hash`), else `null` on a nullable column, else
+      nothing; a Postgres column of another
       type gets `null`, or, `NOT NULL`, a `fixed:` value of its type (`1970-01-01`, `0.0.0.0`,
       `0`), or nothing. Types are matched by their whole name. A search field that isn't text-like
       is `remove`d (`redact` and `email` write strings), and a search secret is `remove`d; NoSQL
@@ -2707,7 +2809,7 @@ type Settings = {
   rehearse_when_queued?: boolean;      // when a change is queued to land, its release rehearsed on today's data by roll (false)
   release_checks?: "off" | "check" | "required"; // check: its release rehearsed on today's data at every head; required: also keeps it from landing until, at its head, that passed and main's code didn't break on its migrated data (needs release; "off")
   teardown: Job | null;               // once when the preview goes, before its services and branches
-  masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "email"}, "nosql:<ref>" → {"ks.table.column": "mask_default()"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email"} (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
+  masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "null" | "redact" | "hash" | "email" | "fixed:<value>" | "name" | "first_name" | "last_name" | "phone" | "address" | "street" | "city" | "postcode" | "format" | "keep", "schema.table.column.profile.email": a rule for that path inside a json or jsonb column (keys only, 8 deep at most; arrays on the way are walked)}, "nosql:<ref>" → {"ks.table.column": "mask_default()"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email"} (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
 };
 ```
 
