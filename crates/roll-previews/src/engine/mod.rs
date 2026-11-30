@@ -910,6 +910,13 @@ pub(super) fn mask_digest_of(cols: Option<&BTreeMap<String, String>>) -> String 
     format!("{h:016x}")
 }
 
+/// What a masked base is kept under: its rules, and the project whose salt masked it (two
+/// projects with one parent and the same rules don't share one: each masks with its own salt).
+pub(crate) fn mask_base_digest(project: &str, cols: &BTreeMap<String, String>) -> String {
+    let both: BTreeMap<String, String> = cols.iter().map(|(k, v)| (k.clone(), v.clone())).chain([(String::new(), project.to_string())]).collect();
+    mask_digest_of(Some(&both))
+}
+
 /// The shares of `max_usd_month` (percent) a project is told about, once a month each.
 const BUDGET_LEVELS: [u32; 2] = [80, 100];
 

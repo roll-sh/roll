@@ -543,7 +543,14 @@ export interface PreviewSettings {
   release_checks?: "off" | "check" | "required";
   /** Run once when the preview is deleted, before its services and branches go (cleanup outside roll). */
   teardown?: PreviewJob | null;
-  /** NoSQL column masks: `"nosql:<ref>"` → `{"keyspace.table.column": "mask_default()"}`. */
+  /**
+   * Masks by resource. Postgres: `"postgres:<ref>"` → `{"schema.table.column": rule}`, the rule `null`, `redact`, `hash`,
+   * `email`, `fixed:<value>`, `name`, `first_name`, `last_name`, `phone`, `address`, `street`, `city`, `postcode` or `format`
+   * (`keep` leaves a column that would be masked by default), and
+   * `"schema.table.column.profile.email"` → a rule for that path inside a `json` or `jsonb` column (keys only; every element
+   * of an array on the way is masked). NoSQL: `"nosql:<ref>"` → `{"keyspace.table.column": "mask_default()"}`. Search:
+   * `"search:<ref>"` → `{"index.field": "redact" | "remove" | "email"}`.
+   */
   masking: Record<string, Record<string, string>>;
 }
 

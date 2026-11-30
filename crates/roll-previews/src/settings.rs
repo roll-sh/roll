@@ -1180,11 +1180,23 @@ impl Settings {
                 continue;
             }
             for (col, f) in cols {
-                if col.split('.').count() != 3 || col.split('.').any(str::is_empty) || col.len() > 200 || f.trim().is_empty() || f.len() > 200 {
-                    return bad(format!("masking: {key}: {col:?} → {f:?} isn't \"schema.table.column\" → a rule"));
+                // A Postgres mask may go on into the column's JSON (`schema.table.column.profile.email`,
+                // as a search mask names a nested field); arrays on the way are walked, so no `[]`.
+                let parts = col.split('.').count();
+                let inside = postgres && (4..=3 + crate::mask::MAX_JSON_PATH).contains(&parts);
+                if !(parts == 3 || inside) || col.split('.').any(str::is_empty) || col.len() > 200 || f.trim().is_empty() || f.len() > 200 {
+                    return bad(format!("masking: {key}: {col:?} → {f:?} isn't \"schema.table.column\" → a rule{}", if postgres { " (or \"schema.table.column.path.in.its.json\", 8 keys deep at most)" } else { "" }));
                 }
-                if postgres && f.trim() != crate::mask::KEEP && !crate::mask::is_rule(f) {
-                    return bad(format!("masking: {key}: {col}: {f:?} isn't a rule ({}, or keep)", crate::mask::RULES));
+                if inside && col.contains(['[', ']']) {
+                    return bad(format!("masking: {key}: {col:?}: a path inside a column's JSON names keys only, and every element of an array on the way is masked: write contacts.phone, not contacts[].phone"));
+                }
+                if postgres && !crate::mask::is_rule(f) && (inside || f.trim() != crate::mask::KEEP) {
+                    return bad(format!("masking: {key}: {col}: {f:?} isn't a rule ({}{})", crate::mask::RULES, if inside { "" } else { ", or keep" }));
+                }
+                // A rule for the column masks all of it: one for a path inside it would never run.
+                let column = col.splitn(4, '.').take(3).collect::<Vec<_>>().join(".");
+                if inside && cols.get(&column).is_some_and(|r| r.trim() != crate::mask::KEEP) {
+                    return bad(format!("masking: {key}: {col}: {column} has a rule of its own, which masks all of it: keep one of the two"));
                 }
             }
         }
@@ -1417,6 +1429,17 @@ mod tests {
         assert!(Settings::default().patched(&json!({ "masking": { "nosql:n1": { "app.users.email": "mask_default()" } } })).is_ok());
         assert!(Settings::default().patched(&json!({ "masking": { "postgres:p1": { "a.b.c": "mask_null()" } } })).is_err(), "Postgres takes rules, not functions");
         assert!(Settings::default().patched(&json!({ "masking": { "postgres:p1": { "public.users.email": "email" } } })).is_ok());
+        // A path inside a Postgres column's JSON, by its keys; the column itself may be kept.
+        assert!(Settings::default().patched(&json!({ "masking": { "postgres:p1": { "public.users.profile.contacts.phone": "phone", "public.users.profile": "keep" } } })).is_ok());
+        for (bad, why) in [
+            (json!({ "public.users.profile.contacts[].phone": "phone" }), "arrays are walked, not written"),
+            (json!({ "public.users.profile.email": "keep" }), "keep is a column's"),
+            (json!({ "public.users.profile.email": "email", "public.users.profile": "redact" }), "the column's rule masks all of it"),
+            (json!({ "public.users.profile.a.b.c.d.e.f.g.h.i": "redact" }), "too deep"),
+        ] {
+            assert!(Settings::default().patched(&json!({ "masking": { "postgres:p1": bad } })).is_err(), "{why}");
+        }
+        assert!(Settings::default().patched(&json!({ "masking": { "nosql:n1": { "app.users.profile.email": "mask_default()" } } })).is_err(), "only Postgres goes inside a column");
         assert!(Settings::default().patched(&json!({ "masking": { "redis:r1": { "a.b.c": "null" } } })).is_err(), "Redis can't mask");
     }
 }
