@@ -739,7 +739,7 @@ impl Caller {
     /// the audit log answers every row to (audit.rs, `personal_of`): its export is the copy the
     /// chain verifies from end to end.
     pub fn bare_operator(&self) -> bool {
-        self.principal == "operator" && self.owner().is_none()
+        self.did() == "operator"
     }
 
     /// The same caller, not a runtime: sensitive values are left out (checks, sandboxes).

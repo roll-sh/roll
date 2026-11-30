@@ -200,6 +200,10 @@ pub struct ItemDiff {
     pub what: Vec<String>,
     pub from_fp: Option<String>,
     pub to_fp: Option<String>,
+    /// Whose value it is ('' for a shared one), where the diff was just made or read with its
+    /// rows: never answered, and not kept with a request's stored items (its ops name owners).
+    #[serde(skip)]
+    pub(crate) owner: String,
 }
 
 impl ItemDiff {
@@ -634,9 +638,7 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
     // What the change writes, run together after the loop: the keys are distinct, so no row
     // depends on another's write.
     let (mut ended, mut gone, mut folders, mut writes): (Vec<String>, Vec<String>, BTreeSet<String>, Vec<Write<'_>>) = (vec![], vec![], BTreeSet::new(), vec![]);
-    let mut diffs = vec![];
-    // Whose value each diff's key is ('' for a shared one), for the audit rows.
-    let mut owners: Vec<&str> = vec![];
+    let mut diffs: Vec<ItemDiff> = vec![];
     let mut dropped_credentials: BTreeMap<String, (Link, Json)> = BTreeMap::new();
     // Keys opted in for one of roll's uses, or no longer: named in the audit row.
     let mut opted: Vec<String> = vec![];
@@ -671,8 +673,7 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                 }
                 // A sensitive key's fingerprint is in no diff: nothing tests a guess against it.
                 let from_fp = (!names::sensitive(&cur.tags)).then_some(cur.fp);
-                diffs.push(ItemDiff { key: item.key.clone(), path: item.path.clone(), kind: kind_of, what: vec!["deleted".into()], from_fp, to_fp: None });
-                owners.push(&item.owner);
+                diffs.push(ItemDiff { key: item.key.clone(), path: item.path.clone(), kind: kind_of, what: vec!["deleted".into()], from_fp, to_fp: None, owner: item.owner.clone() });
             }
             ItemAction::Set { value, comment, tags, link, link_state, expires_at } => {
                 let link_now: Option<Link> = match link {
@@ -784,8 +785,7 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                     public,
                 });
                 let open = !names::sensitive(&tags_now) && !cur.as_ref().is_some_and(|c| names::sensitive(&c.tags));
-                diffs.push(ItemDiff { key: item.key.clone(), path: item.path.clone(), kind: kind_of, what, from_fp: cur.map(|c| c.fp).filter(|_| open), to_fp: Some(fp).filter(|_| open) });
-                owners.push(&item.owner);
+                diffs.push(ItemDiff { key: item.key.clone(), path: item.path.clone(), kind: kind_of, what, from_fp: cur.map(|c| c.fp).filter(|_| open), to_fp: Some(fp).filter(|_| open), owner: item.owner.clone() });
             }
         }
     }
@@ -854,8 +854,8 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
     // row is its person's alone (`audit::Row::personal_of`). A change of shared keys only, or of
     // none, is one row, as ever.
     let mut groups: BTreeMap<&str, Vec<&ItemDiff>> = BTreeMap::new();
-    for (d, owner) in diffs.iter().zip(&owners) {
-        groups.entry(*owner).or_default().push(d);
+    for d in &diffs {
+        groups.entry(d.owner.as_str()).or_default().push(d);
     }
     if !groups.keys().any(|owner| !owner.is_empty()) {
         groups.entry("").or_default();
@@ -1225,8 +1225,12 @@ impl Secrets {
                 }
                 // The answer's fingerprints as any other's: only where the writer may reveal the
                 // key (a sensitive key's are in no diff at all).
-                let change = (!items.is_empty()).then_some(change);
-                let items = items.into_iter().map(|d| d.seen_by(caller, project, env_slug, false)).collect();
+                // Nor anyone else's personal value: none is written here today (a rollback
+                // leaves them alone), and one that were would be its person's to see, as in the
+                // change view.
+                let all = items.len() as i64;
+                let items: Vec<ItemDiff> = items.into_iter().filter(|d| d.owner.is_empty() || Some(d.owner.as_str()) == caller.owner()).map(|d| d.seen_by(caller, project, env_slug, false)).collect();
+                let change = if all == 0 { None } else { without_theirs(change, all - items.len() as i64) };
                 Ok(Applied { change, items, warnings, request: None })
             }
             Err(e) => {
@@ -1446,9 +1450,13 @@ impl Secrets {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
             )?;
             let mut items = vec![];
-            // A personal value nobody owns (`access::unowned`) is left as it is: a rollback never
-            // writes one again, nor deletes one for the operator.
-            for v in state.iter().filter(|v| !crate::access::unowned(&v.owner)) {
+            // The shared keys and the caller's own personal values, nobody else's: a personal
+            // value is its person's, so another's rollback neither removes an override they set
+            // since nor brings back one they deleted (and its answer never names their keys).
+            // They roll their own back with their own rollback. One nobody owns
+            // (`access::unowned`) is left as it is too: no caller is its person.
+            let theirs = |owner: &str| !owner.is_empty() && Some(owner) != caller.owner();
+            for v in state.iter().filter(|v| !theirs(&v.owner)) {
                 let same = now.iter().any(|n| n.0 == v.path && n.1 == v.key && n.2 == v.owner && n.3 == v.fp && n.4 == v.comment && n.5 == v.tags && n.6 == v.link && n.7 == v.expires_at);
                 if same {
                     continue;
@@ -1474,7 +1482,7 @@ impl Secrets {
                     action: ItemAction::Set { value, comment: Some(v.comment.clone()), tags: Some(from_json(&v.tags)), link: Some(link), link_state: None, expires_at: Some(v.expires_at) },
                 });
             }
-            for n in now.iter().filter(|n| !crate::access::unowned(&n.2)) {
+            for n in now.iter().filter(|n| !theirs(&n.2)) {
                 if !state.iter().any(|v| v.path == n.0 && v.key == n.1 && v.owner == n.2) {
                     items.push(Item { path: n.0.clone(), key: n.1.clone(), owner: n.2.clone(), action: ItemAction::Delete });
                 }
@@ -1614,6 +1622,7 @@ impl Secrets {
                         what: what.split(',').map(Into::into).collect(),
                         to_fp: r.get(4)?,
                         from_fp: r.get(5)?,
+                        owner: owner.clone(),
                     };
                     let was = |tags: Option<String>| tags.is_some_and(|t| names::sensitive(&from_json::<Vec<String>>(&t)));
                     Ok((owner, item, was(r.get(6)?) || was(r.get(7)?)))

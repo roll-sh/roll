@@ -338,7 +338,7 @@ fn plan(c: &Conn<'_>, dek: &Dek, env: &EnvRow, items: &[Item]) -> Result<Vec<Ite
             // A sensitive key's fingerprints are in no diff (as `apply` leaves them out): the key
             // is one now, or the request makes it one.
             let sensitive = cur.as_ref().is_some_and(|c| crate::names::sensitive(&from_json::<Vec<String>>(&c.2))) || matches!(&i.action, ItemAction::Set { tags: Some(t), .. } if crate::names::sensitive(t));
-            let item = ItemDiff { key: i.key.clone(), path: i.path.clone(), kind, what, from_fp: cur.map(|c| c.0), to_fp };
+            let item = ItemDiff { key: i.key.clone(), path: i.path.clone(), kind, what, from_fp: cur.map(|c| c.0), to_fp, owner: i.owner.clone() };
             out.push(if sensitive { item.veiled() } else { item });
         }
     }
@@ -492,12 +492,22 @@ impl Secrets {
         // A personal value is no part of a change request. A request shows its reviewers what
         // they approve, and a personal value's key is its person's alone; and there's nothing to
         // approve, since no one else and no runtime ever reads it (`write::own_alone`: it's
-        // written directly, in a protected environment too).
-        if let Some(i) = items.iter().find(|i| !i.owner.is_empty()) {
+        // written directly, in a protected environment too). So a request carries its shared ops
+        // only, and the caller's own personal ones are written with it, as their own change in
+        // the transaction that opens it (both or neither). `expect` indexes `all`.
+        let all = items;
+        let (own, items): (Vec<Item>, Vec<Item>) = all.iter().cloned().partition(|i| !i.owner.is_empty());
+        if let Some(i) = own.iter().find(|i| Some(i.owner.as_str()) != caller.owner()) {
+            return Err(Error::BadRequest(format!("{} is someone else's personal value: a request never carries one", i.key)));
+        }
+        if let (Some(i), true) = (own.first(), items.is_empty()) {
             return Err(Error::BadRequest(format!(
-                "{} is a personal value, which a change request doesn't carry: its reviewers would see it, and only you read it, so it needs no approval. Set it directly, in a protected environment too (`roll secrets set {}=… --personal`), and open the request for the shared keys",
+                "{} is a personal value, which a change request doesn't carry: its reviewers would see it, and only you read it, so it needs no approval. Set it directly, in a protected environment too (`roll secrets set {}=… --personal`)",
                 i.key, i.key
             )));
+        }
+        for i in &own {
+            caller.need(if matches!(i.action, ItemAction::Delete) { Action::Delete } else { Action::Write }, &Scope::at(project, slug, &i.path).key(&i.key))?;
         }
         let st = self.standing(project, slug, None);
         let path = path.to_string();
@@ -515,7 +525,7 @@ impl Secrets {
         if items.is_empty() {
             return Err(Error::BadRequest("a request changes at least one key".into()));
         }
-        self.check_types(project, &items)?;
+        self.check_types(project, &all)?;
         let dek = self.project(project)?;
         let id = names::new_id("req", 12);
         let ops: Vec<StoredOp> = items
@@ -540,10 +550,13 @@ impl Secrets {
         let author = self.approver_of(caller);
         self.db.write(|c| {
             let env = envs::by_slug(c, project, slug)?;
-            crate::write::check_versions(c, &env.id, &items, expect)?;
+            crate::write::check_versions(c, &env.id, &all, expect)?;
             let diff = plan(c, &dek, &env, &items)?;
             if diff.is_empty() {
                 return Err(Error::BadRequest("the request changes nothing".into()));
+            }
+            if !own.is_empty() {
+                crate::write::apply(c, &dek, self.keys()?, &env, &own, crate::write::Via::Write, &message, caller, now)?;
             }
             let base_seq: i64 = c.query_row("SELECT seq FROM projects WHERE project_id = ?", [project], |r| r.get(0))?;
             c.execute(
@@ -808,7 +821,7 @@ impl Secrets {
     pub(crate) fn open_rotate_request(&self, c: &Conn<'_>, project: &str, env: &EnvRow, path: &str, key: &str, credential: &str, by: &Caller, now: i64) -> Result<String> {
         let id = names::new_id("req", 12);
         let message = format!("rotate {key}: its value leaked");
-        let item = ItemDiff { key: key.to_string(), path: path.to_string(), kind: SecretType::Shared, what: vec!["rotated".into()], from_fp: None, to_fp: None };
+        let item = ItemDiff { key: key.to_string(), path: path.to_string(), kind: SecretType::Shared, what: vec!["rotated".into()], from_fp: None, to_fp: None, owner: String::new() };
         let base_seq: i64 = c.query_row("SELECT seq FROM projects WHERE project_id = ?", [project], |r| r.get(0))?;
         c.execute(
             &format!("INSERT INTO requests ({COLUMNS}, project_id, credential) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, '[]', NULL, ?, NULL, ?, ?, ?)"),
