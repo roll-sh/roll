@@ -76,6 +76,8 @@ POST /v1/previews/{id}/notes/{note}/screen                                     a
 POST /v1/previews/{id}/notes/{note}/requests                                   a person's call (their own requests through roll, attached to their own note by roll's window)
 GET /v1/previews/{id}/notes/{note}/recording                                   the dashboard's (a note's session replay: a page's DOM for its sandboxed player, megabytes of a page's own words)
 POST /v1/previews/{id}/notes/{note}/recording                                  a person's call (their own session replay, attached to their own note by roll's window)
+POST /v1/previews/{id}/notes/{note}/draft                                      a person's call (the draft their own note was posted from, claimed by roll's window so their page lets go of the text)
+GET /v1/previews/{id}/drafts/{draft}                                           the dashboard's (a note a person hasn't posted yet, read by roll's window from the token their page handed it)
 POST /v1/projects/{id}/branches/{branch}/app-role                              answers or sets a credential
 POST /v1/projects/{id}/branches/{branch}/evict                                 the operator's (health, migrations, process control)
 POST /v1/projects/{id}/decoy-roles                                             a person's call: decoys are planted by a person (#432)
