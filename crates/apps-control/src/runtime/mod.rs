@@ -30,6 +30,30 @@ use std::time::Duration;
 pub const LABEL: &str = "sh.roll.apps";
 pub const PREFIX: &str = "roll-apps-";
 
+/// A Docker node's runtime and what its start found ([`Runtime::node`]).
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct NodeStatus {
+    /// The OCI runtime customer containers run under (`ROLL_APPS_DOCKER_RUNTIME`: `runsc`); none:
+    /// the Docker daemon's default.
+    pub oci_runtime: Option<String>,
+    pub metadata_endpoint: MetadataEndpoint,
+}
+
+/// Whether a container on an instances' network can read the cloud's metadata endpoint
+/// (169.254.169.254): the host's cloud credentials, when it can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetadataEndpoint {
+    /// The probe is running.
+    Checking,
+    /// Nothing answered with data (no route, IMDSv2 with hop limit 1, a firewall).
+    Blocked,
+    /// It answered: instances could read the host's credentials.
+    Reachable,
+    /// Not probed (`ROLL_APPS_METADATA_CHECK=0`), or the probe couldn't run.
+    Unchecked,
+}
+
 #[derive(Clone)]
 pub struct InstanceSpec {
     /// `roll-apps-<service>-<env>-<n>-<random>`.
@@ -175,6 +199,16 @@ pub trait Runtime: Send + Sync {
     /// The platform its instances run on (`linux/amd64`), when it knows: an uploaded image for
     /// another is refused before it's started.
     fn platform(&self) -> Option<String> {
+        None
+    }
+    /// This node's checks at start (Docker: its OCI runtime is one the daemon has, and whether
+    /// instances reach the cloud's metadata endpoint). An error refuses to start.
+    async fn check_node(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// What [`Runtime::check_node`] found, for `GET /v1/apps`'s `node`. None where there's
+    /// nothing of this node's to say (Fargate, the fake).
+    fn node(&self) -> Option<NodeStatus> {
         None
     }
     /// Whether a sleeping web instance's network accepted a connection since it went to sleep

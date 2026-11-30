@@ -2837,6 +2837,17 @@ async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynam
     api.set("development", "NEW_FLAG", "on").await;
     let (s, moved) = get("development", "", tag.clone()).await;
     assert!(s == StatusCode::OK && moved.is_some() && moved != tag);
+    // An admin's session too: its rows name its person (`usr_…`), not `operator`.
+    let as_admin = || {
+        let mut r = Request::get(format!("/v1/secrets/projects/{}/environments/development/values", api.project)).header("if-none-match", format!("\"{}\"", moved.as_deref().unwrap())).body(Body::empty()).unwrap();
+        r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_root".into(), handle: "root".into(), admin: true, code_owner: None, session: "ses_root".into() });
+        r.extensions_mut().insert(roll_auth::Operator);
+        let router = api.router.clone();
+        async move { router.oneshot(r).await.unwrap().status() }
+    };
+    let before = audited();
+    assert_eq!((as_admin().await, as_admin().await), (StatusCode::NOT_MODIFIED, StatusCode::NOT_MODIFIED));
+    assert_eq!(audited(), before + 1, "an admin's session revalidates once a day too");
     // A live link counts its value as the product answers: unchanged, a 304; changed by the product
     // itself (a password reset through it), the digest moves once the fingerprint is read again
     // (within seconds), and at once when the product says so.

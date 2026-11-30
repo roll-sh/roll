@@ -794,7 +794,7 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
         let (ended, gone): (Vec<&str>, Vec<&str>) = (ended.iter().map(String::as_str).collect(), gone.iter().map(String::as_str).collect());
         let sets: Vec<&Write<'_>> = writes.iter().filter(|w| w.set).collect();
         let folders: Vec<&str> = folders.iter().map(String::as_str).collect();
-        let (project, env_id, by) = (project.as_str(), env.id.as_str(), caller.principal.as_str());
+        let (project, env_id, by) = (project.as_str(), env.id.as_str(), caller.did());
         let mut steps = Steps::new(c);
         steps.in_list("UPDATE decoys SET ended_at = ? WHERE ended_at IS NULL AND secret_id", &[Int(now)], &ended);
         steps.in_list("DELETE FROM secrets WHERE id", &[], &gone);
@@ -844,10 +844,10 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
         s if s.len() == 1 => s.into_iter().next().unwrap_or("/").to_string(),
         _ => "/".to_string(),
     };
-    let change = Change { seq, environment: env.slug.clone(), path, kind: kind.into(), message: message.into(), by: caller.principal.clone(), at: now, keys: diffs.len() as i64 };
+    let change = Change { seq, environment: env.slug.clone(), path, kind: kind.into(), message: message.into(), by: caller.did().to_string(), at: now, keys: diffs.len() as i64 };
     c.execute(
         "INSERT INTO changes (project_id, seq, env_id, path, kind, message, by, at, keys) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        params![project, seq, env.id, change.path, kind, message, caller.principal, now, change.keys],
+        params![project, seq, env.id, change.path, kind, message, change.by, now, change.keys],
     )?;
     // One audit row for the shared keys, and one for each person whose personal values it wrote:
     // a row can't be answered in part (the chain covers its every field), and a personal write's
@@ -1678,7 +1678,7 @@ pub(crate) fn own_alone(items: &[Item], caller: &Caller) -> bool {
 
 /// `change` as someone sees it who isn't the owner of `theirs` of its keys (other people's
 /// personal values): without them in its count, and not at all when it changed nothing else.
-fn without_theirs(mut change: Change, theirs: i64) -> Option<Change> {
+pub(crate) fn without_theirs(mut change: Change, theirs: i64) -> Option<Change> {
     change.keys -= theirs;
     (theirs == 0 || change.keys > 0).then_some(change)
 }

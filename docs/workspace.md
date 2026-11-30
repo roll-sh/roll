@@ -164,6 +164,11 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 - `PUT` adds the resource, moves it on the canvas, or moves it from another project of the same
   owner, in one write.
   `added_at` changes only when the resource joins a project.
+- A product's hook runs after a canvas gains or loses a resource (`Workspace::on_canvas`, with
+  the project's id; a move between projects tells both), outside the write and on the node that
+  made the change. roll previews discovers the project at once, so a repo taken off a canvas has
+  its previews go on the next pass (docs/previews.md, "Converging"). A hook that's missed (a
+  crash after the commit) is the sweep's to find.
 - `DELETE` of a project removes the project and its membership rows, once every product that
   registered a veto (`Workspace::before_delete`) agrees; a refusal is answered as the product gave
   it, `{"error", "code"}`. roll secrets refuses while the project holds secrets: 403 for anyone
