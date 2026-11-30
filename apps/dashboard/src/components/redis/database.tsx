@@ -283,7 +283,7 @@ function OverviewTab({ db, info }: { db: RedisDb; info: RedisInfo }) {
           {
             label: "Clients",
             value: on ? formatCount(st.connections) : "0",
-            hint: on ? `${formatCount(st.commands)} commands since load` : `${db.durability} durability`,
+            hint: on ? `${formatCount(st.commands)} commands since load` : "none while scaled to zero",
           },
         ]}
       />

@@ -80,7 +80,12 @@ export function QueuesOverview() {
               { label: "Messages ready", value: count(o.totals.messages_ready), hint: `${count(o.totals.messages_unacked)} unacked` },
               { label: "Publish rate", value: formatRate(o.rates.publish), hint: `deliver ${formatRate(o.rates.deliver)} · ack ${formatRate(o.rates.ack)}` },
               { label: "Connections", value: count(o.totals.connections), hint: `${count(o.totals.channels)} channels · ${count(o.totals.consumers)} consumers` },
-              { label: "Stored", value: formatBytes(o.totals.stored_bytes), hint: `${o.storage.backend} · meta ${o.storage.metadata}` },
+              {
+                label: "Stored",
+                value: formatBytes(o.totals.stored_bytes),
+                // Where on the server (a path, a bucket) is the operator's detail: on hover, not in the line.
+                hint: <span title={`${o.storage.backend} · meta ${o.storage.metadata}`}>{o.storage.backend.replace(/\s*\(.*\)\s*$/, "")}</span>,
+              },
             ]}
           />
 
