@@ -16,6 +16,7 @@ import {
   reviewChanges,
   reviewRows,
   seen,
+  stricterThan,
   type CuratedTool,
   type Limits,
   type ReviewRow,
@@ -249,7 +250,7 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
   };
   // A curation changes how one pin is offered, and nothing else that was read here.
   const curated = (t: CuratedTool) => {
-    setDetail((d) => d && { ...d, tools: d.tools.map((x) => (x.name === t.name ? { ...x, listed_as: t.listed_as, curation: t.curation } : x)) });
+    setDetail((d) => d && { ...d, tools: d.tools.map((x) => (x.name === t.name ? { ...x, listed_as: t.listed_as, action: t.action, curation: t.curation } : x)) });
     void refresh();
   };
   const count = pinnable.filter((r) => picked.has(r.name)).length;
@@ -486,6 +487,11 @@ function ToolRow({
             the server&apos;s <span className="font-mono">{r.name}</span>
           </span>
         )}
+        {r.action && r.pinnedAction && r.pinnedAction !== r.action && (
+          <span className="text-subtle">
+            its annotations say <span className="font-mono">{r.pinnedAction}</span>
+          </span>
+        )}
         {r.curation?.hidden && <span className="text-fg">hidden</span>}
         <span className={`ml-auto ${held ? "text-fg" : r.state === "offered" ? "text-muted" : "text-subtle"}`}>
           {STATE_LABEL[r.state]}
@@ -500,17 +506,24 @@ function ToolRow({
 
 /**
  * How a pinned tool is offered (the operator's): under another name, with a description in their
- * own words beside the server's, or hidden. It's kept beside the pin, so saving it neither unpins
- * the tool nor reads the server again, and rules and calls still name the tool by its own name.
+ * own words beside the server's, hidden, or decided as a stricter action than its annotations
+ * gave it (never a looser one: only stricter ones are offered). It's kept beside the pin, so
+ * saving it neither unpins the tool nor reads the server again, and rules and calls still name
+ * the tool by its own name.
  */
 function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; onCurated: (t: CuratedTool) => void }) {
   const was = r.curation ?? NO_CURATION;
   const [alias, setAlias] = useState(was.alias ?? "");
   const [description, setDescription] = useState(was.description ?? "");
   const [hidden, setHidden] = useState(was.hidden);
+  const [action, setAction] = useState<ToolAction | null>(was.action ?? null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const change = curationChange(was, { alias, description, hidden });
+  const change = curationChange(was, { alias, description, hidden, action });
+  const pinnedAs = r.pinnedAction ?? r.action ?? "write";
+  // Only stricter ones, and the one it's held at now if a later review's annotations overtook it.
+  const stricter = stricterThan(pinnedAs);
+  const held = was.action && !stricter.includes(was.action) ? [was.action, ...stricter] : stricter;
   const own = typeof r.pinned?.description === "string" ? r.pinned.description : "";
   const save = async () => {
     if (!change) return;
@@ -544,6 +557,18 @@ function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; 
           <input type="checkbox" checked={hidden} onChange={(e) => setHidden(e.target.checked)} aria-label={`Hide ${r.name}`} />
           Hidden: it stays pinned, and is neither listed nor callable
         </label>
+        {held.length > 0 && (
+          <Field label="Decided as" hint={`Its annotations say ${pinnedAs}. A token needs the action you choose to call it; a tool is only ever made stricter.`}>
+            <select value={action ?? ""} onChange={(e) => setAction((e.target.value || null) as ToolAction | null)} aria-label={`Action for ${r.name}`} className={`${input} font-mono text-[12px]`}>
+              <option value="">{pinnedAs} (as pinned)</option>
+              {held.map((a) => (
+                <option key={a} value={a}>
+                  {a}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
       </div>
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="Your description" hint="What a model reads instead of the server's. Empty uses the server's own.">
