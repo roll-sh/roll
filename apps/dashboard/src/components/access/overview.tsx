@@ -45,7 +45,7 @@ import {
 } from "@/lib/access-api";
 import { useWorkspace } from "@/lib/workspace-store";
 import { Link } from "../link";
-import { btn, Connecting, CopyButton, danger, EmptyPanel, ErrorNote, input, Panel, primary, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, danger, EmptyPanel, enterSubmits, ErrorNote, input, Panel, primary, useCopy } from "../ui";
 import { Builder } from "./builder";
 import { EnterprisePanel } from "./enterprise";
 import { MachineClients } from "./machine-clients";
@@ -753,7 +753,8 @@ function EditGrant({ g, onDone }: { g: Grant; onDone: () => Promise<void> }) {
   };
   return (
     <div className="rise mt-3 ml-6 space-y-4 rounded-lg border border-line bg-bg p-4">
-      <label className="block max-w-sm space-y-1.5">
+      {/* Enter in the name saves, as the button does; the rules builder's own fields don't. */}
+      <label className="block max-w-sm space-y-1.5" onKeyDown={enterSubmits(!busy && !!name.trim() && rules.length > 0, () => void save())}>
         <span className="block text-[12px] text-subtle">Name</span>
         <input value={name} onChange={(e) => setName(e.target.value)} maxLength={64} className={`${input} w-full`} />
       </label>
