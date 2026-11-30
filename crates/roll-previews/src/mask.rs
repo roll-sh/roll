@@ -846,6 +846,7 @@ mod tests {
             ("public.users.email", "email"),
             ("public.users.name", "fixed:it's; DROP TABLE users; --"),
             ("app.we\"ird.ip", "null"),
+            ("app.docs.body.it's$roll$.pin", "format"),
         ]
         .into_iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
@@ -860,7 +861,11 @@ mod tests {
         assert!(p.update.contains(r#"UPDATE "public"."users" SET "email" = CASE WHEN "email" IS NULL"#), "{}", p.update);
         assert!(p.update.contains(r#""name" = 'it''s; DROP TABLE users; --'"#), "a value stays one literal: {}", p.update);
         assert!(p.update.contains(r#"UPDATE "app"."we""ird" SET "ip" = NULL"#), "a quote in a name stays a name: {}", p.update);
-        assert_eq!(p.after.len(), 4, "two tables' vacuums, the views, a checkpoint");
+        // A path inside JSON: its statement is one literal handed to `roll_rewrite` (its keys quoted
+        // twice), then what a unique index made it set aside is taken back.
+        assert!(p.update.contains(r#"SELECT pg_temp.roll_rewrite('UPDATE "app"."docs" SET "body" = pg_temp.roll_mask_json("#) && p.update.contains("ARRAY[''it''''s$roll$'', ''pin'']"), "{}", p.update);
+        assert!(p.update.contains(r#"UPDATE "app"."docs" SET "body" = pg_temp.roll_unpark_json("#) && p.update.contains(r#"WHERE (SELECT pg_temp.roll_unique_path('"app"."docs"'::regclass, 'body', ARRAY['it''s$roll$', 'pin'])) = 2;"#), "{}", p.update);
+        assert_eq!(p.after.len(), 5, "three tables' vacuums, the views, a checkpoint");
         assert!(!format!("{p:?}").contains("s4lt"), "the salt is in no Debug: {p:?}");
         assert!(p.update.contains("SET LOCAL log_min_error_statement = 'panic'") && p.update.contains("\nSET log_min_duration_statement = -1"), "nor in the server's log if the rewrite fails or runs long: {}", p.update);
         assert!(super::postgres(&[("a.b.c".to_string(), "mask_default()".to_string())].into_iter().collect(), &super::Salt::new("s")).is_err());
