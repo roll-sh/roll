@@ -342,6 +342,9 @@ pub struct AppsConfig {
     pub host_ttl: Duration,
     /// How long a drain's short batch waits for more lines before it goes (1 s).
     pub drain_linger: Duration,
+    /// How long a search drain's replaced key still works (60 s): other nodes send with it until
+    /// they read the drain again (every 30 s), and a batch on its way retries with it.
+    pub drain_key_grace: Duration,
     pub live: LiveConfig,
     pub prices: Prices,
     /// The biggest `roll up` upload.
@@ -401,6 +404,7 @@ impl AppsConfig {
             notify_every: Duration::from_secs(2),
             host_ttl: Duration::from_secs(1),
             drain_linger: Duration::from_secs(1),
+            drain_key_grace: Duration::from_secs(60),
             live: LiveConfig::default(),
             prices: Prices::default(),
             upload_max: 512 << 20,
@@ -502,6 +506,11 @@ pub struct Apps {
     /// its end of the channel until it starts.
     pub(crate) preview_lines: tokio::sync::mpsc::Sender<drains::PreviewBatch>,
     pub(crate) preview_lines_rx: Mutex<Option<tokio::sync::mpsc::Receiver<drains::PreviewBatch>>>,
+    /// Environments' finished minutes on their way to the drainer, for search drains that take
+    /// metrics ([`Apps::flush_meters`] hands them over only while `drain_minutes_wanted`).
+    pub(crate) drain_minutes: tokio::sync::mpsc::Sender<drains::MinuteBatch>,
+    pub(crate) drain_minutes_rx: Mutex<Option<tokio::sync::mpsc::Receiver<drains::MinuteBatch>>>,
+    pub(crate) drain_minutes_wanted: std::sync::atomic::AtomicBool,
     /// Status pages' rows and incidents as last read ([`status_page::serve`]).
     pub(crate) status_cache: status_page::StatusCache,
     /// When this node last swept status pages' stale incidents (unix ms).
@@ -894,6 +903,7 @@ impl Apps {
         let cfg_allow = cfg.allow_private;
         let logs = LogHub::new(deps.objects.clone());
         let (preview_lines, preview_lines_rx) = tokio::sync::mpsc::channel(drains::PREVIEW_BATCHES);
+        let (drain_minutes, drain_minutes_rx) = tokio::sync::mpsc::channel(drains::MINUTE_BATCHES);
         Arc::new(Apps {
             cfg,
             store,
@@ -931,6 +941,9 @@ impl Apps {
             drains_dirty: Mutex::new(Default::default()),
             preview_lines,
             preview_lines_rx: Mutex::new(Some(preview_lines_rx)),
+            drain_minutes,
+            drain_minutes_rx: Mutex::new(Some(drain_minutes_rx)),
+            drain_minutes_wanted: Default::default(),
             status_cache: Default::default(),
             status_swept: std::sync::atomic::AtomicI64::new(0),
             logs_expired: std::sync::atomic::AtomicI64::new(0),
@@ -5533,6 +5546,12 @@ impl Apps {
             let routes = l.route_meter.lock().take(now, all);
             if minutes.is_empty() && routes.is_empty() {
                 continue;
+            }
+            // The same minutes to search drains that take metrics, while one does.
+            if !minutes.is_empty() && self.drain_minutes_wanted.load(std::sync::atomic::Ordering::Relaxed) {
+                let rows: Vec<store::MinuteRow> = minutes.iter().map(|m| m.row()).collect();
+                let instances = rows.iter().flat_map(|r| l.instance_minute(r.minute).into_iter().map(|(name, deployment, cores, memory)| drains::InstanceMinute { minute: r.minute, name, deployment, cores, memory })).collect();
+                self.drain_minutes(drains::MinuteBatch { service: l.service.clone(), environment: l.env.clone(), rows, instances });
             }
             let (svc, env) = (l.service.clone(), l.env.clone());
             let _ = self
