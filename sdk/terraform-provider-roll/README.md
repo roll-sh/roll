@@ -222,7 +222,8 @@ resource "roll_app_log_drain" "datadog" {
   headers_wo_version = 1          # bump it to send them again
   sources            = ["runtime", "http"]   # also build, audit, traces, metrics
   # A URL that carries a token: url_wo = var.drain_url, url_wo_version = 1, instead of url.
-  # Or bucket = "logs" (roll storage), or search = "sc_…" (roll search).
+  # Or bucket = "logs" (roll storage), or search = "sc_…" (roll search: logs, and each minute's
+  # metrics unless metrics = false).
 }
 
 resource "roll_app_link" "orders" {
@@ -444,7 +445,9 @@ provider "elasticstack" {
   (write-only, with `url_wo_version`). A new `url`, a bumped `url_wo_version`, a new `format`,
   `bucket` or `search` is a new drain, with a new id and signing secret. `bucket`, `prefix`,
   `search`, `namespace` and `retention_days` aren't read back either. A change made to any of
-  these outside Terraform isn't detected.
+  these outside Terraform isn't detected. A search drain's `metrics` (each minute's requests,
+  latency, CPU, memory and instances into the cluster's metrics data stream; on when left out)
+  is read back and changes in place.
   - Its signing secret (`.secret`, sensitive) is kept in the state: roll gives it once, when the
     drain is made, and whoever receives an `ndjson` or `otlp` drain's batches needs it to check
     `X-Roll-Signature-256`. The token needs reveal on the project's apps: the answer carries it.
