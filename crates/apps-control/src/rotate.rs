@@ -67,6 +67,15 @@ enum Credential {
 }
 
 impl Apps {
+    /// The services that link `kind` `ref` (ids), for another product rotating the resource's own
+    /// credential: roll secrets rotates a Postgres link through `POST …/links/postgres/{ref}/rotate`
+    /// of one of them (which refuses when several link it), and directly when there are none.
+    pub async fn services_linking(self: &Arc<Self>, kind: &str, r#ref: &str) -> Result<Vec<String>> {
+        let kind = LinkKind::parse(kind)?;
+        let r = r#ref.to_string();
+        self.db(move |s| s.linking(kind, &r)).await
+    }
+
     /// `POST …/links/{kind}/{ref}/rotate`, on a task of its own: the request waits for it, but a
     /// dropped connection doesn't cancel it.
     pub async fn rotate_link(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, body: Value, actor: Option<String>) -> Result<Rotation> {

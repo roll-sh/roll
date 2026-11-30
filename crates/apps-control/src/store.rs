@@ -3784,6 +3784,15 @@ impl Store {
         })
     }
 
+    /// The ids of the services (not deleted) that link `kind` `ref`.
+    pub fn linking(&self, kind: LinkKind, r#ref: &str) -> Result<Vec<String>> {
+        Ok(self.db.query(
+            "SELECT s.id FROM links l JOIN services s ON s.id = l.service WHERE l.kind = ? AND l.ref = ? AND s.deleted_at IS NULL ORDER BY s.id",
+            params![kind.as_str(), r#ref],
+            |r| r.get(0),
+        )?)
+    }
+
     /// The names of the services other than `service` that link `kind` `ref` (a deleted one
     /// that could be restored reads the link again then).
     pub fn others_linking(&self, service: &str, kind: LinkKind, r#ref: &str) -> Result<Vec<String>> {

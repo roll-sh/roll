@@ -2325,6 +2325,8 @@ async fn a_link_puts_its_variables_in_the_instances() {
     // that uses it is redeployed with the new one, and the old one's sessions end once nothing
     // runs with it. Not while another service links it too, nor for one environment of several.
     call(&w.api, "PUT", &format!("/v1/apps/services/{rid}/links/postgres/main"), Some(json!({}))).await;
+    // roll secrets asks which services hold it before rotating through one of them.
+    assert_eq!(w.apps.services_linking("postgres", "main").await.unwrap().len(), 2);
     let (st, e) = call(&w.api, "POST", &format!("/v1/apps/services/{rid}/links/postgres/main/rotate"), None).await;
     assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("also worker's"), "{e}");
     call(&w.api, "DELETE", &format!("/v1/apps/services/{rid}/links/postgres/main"), None).await;
