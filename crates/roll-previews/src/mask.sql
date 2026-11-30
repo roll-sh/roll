@@ -113,27 +113,46 @@ $roll$;
 -- A JSON value's scalars under `rule`, objects and arrays walked whole (nothing under a masked
 -- path stays as it was). A null stays a null, and `null` writes one. A number stays a number
 -- under the rules that keep a value's shape; every other rule writes a string.
-CREATE FUNCTION pg_temp.roll_mask_leaf(j jsonb, rule text, salt text, uniq boolean) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $roll$
+--
+-- `how` (`roll_unique_path`): 0 as the rule writes; 1 one-to-one (`roll_mask`'s `uniq`); 2
+-- one-to-one and set aside (`roll_park`; a number as a string whose first character is moved one
+-- plane lower, plane 15, so it comes back a number); 3 masks nothing: what 2 set aside is taken
+-- back (a string that starts in plane 15 and isn't a number without it stays as it is).
+CREATE FUNCTION pg_temp.roll_mask_leaf(j jsonb, rule text, salt text, how int) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $roll$
 DECLARE
   t constant text := jsonb_typeof(j);
+  v text;
+  c int;
 BEGIN
   IF t = 'object' THEN
-    RETURN coalesce((SELECT jsonb_object_agg(key, pg_temp.roll_mask_leaf(value, rule, salt, uniq)) FROM jsonb_each(j)), '{}');
+    RETURN coalesce((SELECT jsonb_object_agg(key, pg_temp.roll_mask_leaf(value, rule, salt, how)) FROM jsonb_each(j)), '{}');
   ELSIF t = 'array' THEN
-    RETURN coalesce((SELECT jsonb_agg(pg_temp.roll_mask_leaf(value, rule, salt, uniq) ORDER BY i) FROM jsonb_array_elements(j) WITH ORDINALITY AS x (value, i)), '[]');
+    RETURN coalesce((SELECT jsonb_agg(pg_temp.roll_mask_leaf(value, rule, salt, how) ORDER BY i) FROM jsonb_array_elements(j) WITH ORDINALITY AS x (value, i)), '[]');
+  ELSIF how = 3 THEN
+    IF t <> 'string' THEN RETURN j; END IF;
+    v := j #>> '{}';
+    c := ascii(v);
+    IF c >= 1048576 THEN RETURN to_jsonb(chr(c - 1048576) || substr(v, 2)); END IF;
+    IF c >= 983040 THEN
+      v := chr(c - 983040) || substr(v, 2);
+      IF v ~ '^-?[0-9]+([.][0-9]+)?$' THEN RETURN to_jsonb(v::numeric); END IF;
+    END IF;
+    RETURN j;
   ELSIF t = 'null' OR rule = 'null' THEN
     RETURN 'null';
   ELSIF t = 'number' AND rule IN ('format', 'postcode', 'phone') THEN
-    RETURN to_jsonb(pg_temp.roll_mask(rule, salt, j #>> '{}', uniq, false)::numeric);
+    v := pg_temp.roll_mask(rule, salt, j #>> '{}', how > 0, false);
+    IF how = 2 AND getdatabaseencoding() = 'UTF8' THEN RETURN to_jsonb(chr(983040 + ascii(v)) || substr(v, 2)); END IF;
+    RETURN to_jsonb(v::numeric);
   END IF;
-  RETURN to_jsonb(pg_temp.roll_mask(rule, salt, j #>> '{}', uniq, false));
+  RETURN to_jsonb(pg_temp.roll_mask(rule, salt, j #>> '{}', how > 0, how = 2));
 END
 $roll$;
 
 -- `j` with what's at `path` (from its part `i`) masked under `rule`. Arrays on the way are
 -- walked, every element's; a key that holds dots is found too (`a.b` as one key, as search's
--- field masks find it). A path the value doesn't have changes nothing.
-CREATE FUNCTION pg_temp.roll_mask_json(j jsonb, path text[], i int, rule text, salt text, uniq boolean) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $roll$
+-- field masks find it). A path the value doesn't have changes nothing. `how`: `roll_mask_leaf`'s.
+CREATE FUNCTION pg_temp.roll_mask_json(j jsonb, path text[], i int, rule text, salt text, how int) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $roll$
 DECLARE
   t constant text := jsonb_typeof(j);
   n constant int := array_length(path, 1);
@@ -141,18 +160,23 @@ DECLARE
   o jsonb := j;
 BEGIN
   IF t = 'array' THEN
-    RETURN coalesce((SELECT jsonb_agg(pg_temp.roll_mask_json(value, path, i, rule, salt, uniq) ORDER BY k) FROM jsonb_array_elements(j) WITH ORDINALITY AS x (value, k)), '[]');
+    RETURN coalesce((SELECT jsonb_agg(pg_temp.roll_mask_json(value, path, i, rule, salt, how) ORDER BY k) FROM jsonb_array_elements(j) WITH ORDINALITY AS x (value, k)), '[]');
   ELSIF t IS DISTINCT FROM 'object' THEN
     RETURN j;
   END IF;
   FOR k IN i..n LOOP
     key := array_to_string(path[i:k], '.');
     IF o ? key THEN
-      o := jsonb_set(o, ARRAY[key], CASE WHEN k = n THEN pg_temp.roll_mask_leaf(o -> key, rule, salt, uniq) ELSE pg_temp.roll_mask_json(o -> key, path, k + 1, rule, salt, uniq) END);
+      o := jsonb_set(o, ARRAY[key], CASE WHEN k = n THEN pg_temp.roll_mask_leaf(o -> key, rule, salt, how) ELSE pg_temp.roll_mask_json(o -> key, path, k + 1, rule, salt, how) END);
     END IF;
   END LOOP;
   RETURN o;
 END
+$roll$;
+
+-- `j` with what `roll_mask_json` set aside at `path` taken back, where it did (`how` 2).
+CREATE FUNCTION pg_temp.roll_unpark_json(j jsonb, path text[], how int) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $roll$
+  SELECT CASE WHEN how = 2 THEN pg_temp.roll_mask_json(j, path, 1, '', '', 3) ELSE j END
 $roll$;
 
 -- A `json` or `jsonb` column's value, for a rule on a path inside it. Any other column (`named`)
@@ -173,4 +197,171 @@ CREATE FUNCTION pg_temp.roll_unique(rel regclass, col text) RETURNS boolean LANG
   SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attname = col AND a.attnum > 0 AND NOT a.attisdropped
     WHERE (i.indisunique OR i.indisexclusion) AND i.indrelid IN (SELECT rel::oid UNION ALL SELECT relid::oid FROM pg_partition_tree(rel))
       AND (a.attnum = ANY (i.indkey::int2[]) OR concat(i.indexprs::text, i.indpred::text) ~ (':varattno ' || a.attnum || ' ')))
+$roll$;
+
+-- The path inside the column `col` that `expr` reads, when `expr` (a key of an index as
+-- `pg_get_indexdef` writes it, with only the catalog's names in reach) is a plain read of one: the
+-- column, then `->`, `->>`, `#>`, `#>>` or a subscript with constants, and `lower()` or `upper()`
+-- of that (a private-use character has no case, so a value set aside stays apart under them).
+-- NULL for anything else: another column's expression, or one that isn't followed (a cast, any
+-- other function, an operator that isn't the catalog's, which is written `OPERATOR(schema.->)`).
+--
+-- The path is its keys as a rule's are: a key that holds dots split at them, and array positions
+-- and keys that are whole numbers left out (`#>` doesn't say which of the two `0` is).
+CREATE FUNCTION pg_temp.roll_json_read(expr text, col text) RETURNS text[] LANGUAGE plpgsql IMMUTABLE AS $roll$
+DECLARE
+  rest text := expr;
+  m text[];
+  kind text[] := '{}';  -- a token: q, a quoted name; i, a bare one; s, a string; n, a number; or the symbol itself
+  word text[] := '{}';  -- the name or the string, as itself
+  n int;
+  p int := 1;
+  depth int := 0;
+  sub boolean;
+  path text[] := '{}';
+BEGIN
+  LOOP
+    rest := regexp_replace(rest, '^[[:space:]]+', '');
+    EXIT WHEN rest = '';
+    m := regexp_match(rest, '^("((?:[^"]|"")*)"|''((?:[^'']|'''')*)''|([a-z_][a-z0-9_]*)|([0-9]+)|(->>|->|#>>|#>|::|[][()]))');
+    IF m IS NULL THEN RETURN NULL; END IF;
+    rest := substr(rest, length(m[1]) + 1);
+    IF m[2] IS NOT NULL THEN kind := kind || 'q'::text; word := word || replace(m[2], '""', '"');
+    ELSIF m[3] IS NOT NULL THEN kind := kind || 's'::text; word := word || replace(m[3], '''''', '''');
+    ELSIF m[4] IS NOT NULL THEN kind := kind || 'i'::text; word := word || m[4];
+    ELSIF m[5] IS NOT NULL THEN kind := kind || 'n'::text; word := word || m[5];
+    ELSE kind := kind || m[6]; word := word || m[6];
+    END IF;
+  END LOOP;
+  n := coalesce(array_length(kind, 1), 0);
+  IF n > 3 AND kind[1] = 'i' AND word[1] IN ('lower', 'upper') AND kind[2] = '(' AND kind[n] = ')' THEN
+    p := 3;
+    n := n - 1;
+  END IF;
+  WHILE p <= n AND kind[p] = '(' LOOP
+    depth := depth + 1;
+    p := p + 1;
+  END LOOP;
+  IF p > n OR kind[p] NOT IN ('q', 'i') OR word[p] <> col THEN RETURN NULL; END IF;
+  p := p + 1;
+  WHILE p <= n LOOP
+    IF kind[p] = ')' THEN
+      depth := depth - 1;
+      IF depth < 0 THEN RETURN NULL; END IF;
+      p := p + 1;
+      CONTINUE;
+    END IF;
+    IF kind[p] NOT IN ('->', '->>', '#>', '#>>', '[') THEN RETURN NULL; END IF;
+    sub := kind[p] = '[';
+    p := p + 1;
+    -- The constant: a position (`0`, `'-1'::integer`), a key (`'a'::text`) or keys (`'{a,b}'::text[]`).
+    IF p <= n AND kind[p] = 'n' THEN
+      p := p + 1;
+    ELSIF p + 2 <= n AND kind[p] = 's' AND kind[p + 1] = '::' AND kind[p + 2] = 'i' AND word[p + 2] = 'integer' THEN
+      p := p + 3;
+    ELSIF p + 4 <= n AND NOT sub AND kind[p] = 's' AND kind[p + 1] = '::' AND kind[p + 2] = 'i' AND word[p + 2] = 'text' AND kind[p + 3] = '[' AND kind[p + 4] = ']' THEN
+      IF array_position(word[p]::text[], NULL) IS NOT NULL THEN RETURN NULL; END IF;
+      path := path || word[p]::text[];
+      p := p + 5;
+    ELSIF p + 2 <= n AND kind[p] = 's' AND kind[p + 1] = '::' AND kind[p + 2] = 'i' AND word[p + 2] = 'text' THEN
+      path := path || word[p];
+      p := p + 3;
+    ELSE
+      RETURN NULL;
+    END IF;
+    IF sub THEN
+      IF p > n OR kind[p] <> ']' THEN RETURN NULL; END IF;
+      p := p + 1;
+    END IF;
+  END LOOP;
+  IF depth <> 0 THEN RETURN NULL; END IF;
+  RETURN ARRAY(SELECT x FROM unnest(string_to_array(array_to_string(path, '.'), '.')) WITH ORDINALITY AS u (x, o) WHERE x !~ '^-?[0-9]+$' ORDER BY o);
+END
+$roll$;
+
+-- Each unique index and exclusion constraint that reads `col` of `rel` (a `json` or `jsonb`
+-- column), on the table or any partition of it, read from the catalog as the rewrite runs. `reads`:
+-- the paths its keys read (`roll_json_read`; the column itself as a key is the empty path), or NULL
+-- when it can't be followed to paths: it reads the column in an expression that isn't a plain
+-- read, or in its predicate, or it's an exclusion constraint keeping the read apart by an operator
+-- that isn't an equality (a B-tree's or a hash's).
+CREATE FUNCTION pg_temp.roll_json_indexes(rel regclass, col text) RETURNS TABLE (idx oid, reads jsonb) LANGUAGE plpgsql STABLE AS $roll$
+DECLARE
+  i record;
+  read text[];
+  seen int;
+BEGIN
+  FOR i IN
+    SELECT x.indexrelid, x.indnkeyatts, x.indkey, x.indisexclusion, a.attnum,
+      (SELECT count(*) FROM regexp_matches(coalesce(x.indexprs::text, ''), ':varattno ' || a.attnum || ' ', 'g'))::int AS refs,
+      coalesce(x.indpred::text, '') ~ (':varattno ' || a.attnum || ' ') AS pred,
+      (SELECT c.conexclop FROM pg_constraint c WHERE c.conindid = x.indexrelid AND c.contype = 'x') AS ops
+    FROM pg_index x JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attname = col AND a.attnum > 0 AND NOT a.attisdropped
+    WHERE (x.indisunique OR x.indisexclusion) AND x.indrelid IN (SELECT rel::oid UNION ALL SELECT relid::oid FROM pg_partition_tree(rel))
+  LOOP
+    seen := 0;
+    reads := '[]';
+    FOR k IN 1..i.indnkeyatts LOOP
+      IF i.indkey[k - 1] = i.attnum THEN
+        read := '{}';
+      ELSIF i.indkey[k - 1] = 0 THEN
+        read := pg_temp.roll_json_read(pg_get_indexdef(i.indexrelid, k, false), col);
+        CONTINUE WHEN read IS NULL;
+        seen := seen + 1;
+      ELSE
+        CONTINUE;
+      END IF;
+      IF i.indisexclusion AND NOT EXISTS (SELECT 1 FROM pg_amop o JOIN pg_am m ON m.oid = o.amopmethod
+          WHERE o.amopopr = i.ops[k] AND (m.amname = 'btree' AND o.amopstrategy = 3 OR m.amname = 'hash' AND o.amopstrategy = 1)) THEN
+        seen := -1;
+        EXIT;
+      END IF;
+      reads := reads || jsonb_build_array(to_jsonb(read));
+    END LOOP;
+    -- Every place the index names the column is a read that was followed, or the index isn't.
+    IF i.pred OR seen <> i.refs THEN
+      reads := NULL;
+    ELSIF reads = '[]' THEN
+      CONTINUE;
+    END IF;
+    idx := i.indexrelid;
+    RETURN NEXT;
+  END LOOP;
+END
+$roll$;
+
+-- How a rule for `path` inside `col` of `rel` is written (`roll_mask_leaf`'s `how`): 0 where no
+-- unique index or exclusion constraint reads the path; 2 where one does, and each that reads the
+-- column is followed to its paths (the rewrite is then in two passes, as a unique column's is); 1
+-- where one that reads the column isn't followed (one-to-one, in one pass: nothing says a value
+-- set aside would pass through its expression). An index reads the path when the path it reads
+-- is the rule's, one above it or one under it.
+CREATE FUNCTION pg_temp.roll_unique_path(rel regclass, col text, path text[]) RETURNS int LANGUAGE sql STABLE AS $roll$
+  WITH rule AS (SELECT ARRAY(SELECT p FROM unnest(path) WITH ORDINALITY AS u (p, o) WHERE p !~ '^-?[0-9]+$' ORDER BY o) AS keys)
+  SELECT CASE
+    WHEN count(i.idx) = 0 THEN 0
+    WHEN bool_or(i.reads IS NULL) THEN 1
+    WHEN bool_or(EXISTS (SELECT 1 FROM jsonb_array_elements(i.reads) AS r (path), LATERAL (SELECT ARRAY(SELECT jsonb_array_elements_text(r.path)) AS keys) AS read
+      WHERE read.keys[1:least(cardinality(read.keys), cardinality(rule.keys))] = rule.keys[1:least(cardinality(read.keys), cardinality(rule.keys))])) THEN 2
+    ELSE 0
+  END
+  FROM rule LEFT JOIN pg_temp.roll_json_indexes(rel, col) AS i ON true
+$roll$;
+
+-- A table's rewrite (`stmt`), run here so that a unique index or exclusion constraint refusing it
+-- says why when it's one over `cols` (the table's columns with rules for paths) that wasn't
+-- followed to paths, and so was rewritten in one pass. Any other refusal is Postgres's own.
+CREATE FUNCTION pg_temp.roll_rewrite(stmt text, rel regclass, cols text[]) RETURNS void LANGUAGE plpgsql AS $roll$
+DECLARE
+  refused text;
+  col text;
+BEGIN
+  EXECUTE stmt;
+EXCEPTION WHEN unique_violation OR exclusion_violation THEN
+  GET STACKED DIAGNOSTICS refused = CONSTRAINT_NAME;
+  col := (SELECT min(c) FROM unnest(cols) AS c, LATERAL pg_temp.roll_json_indexes(rel, c) AS i JOIN pg_class x ON x.oid = i.idx WHERE i.reads IS NULL AND x.relname = refused);
+  IF col IS NULL THEN RAISE; END IF;
+  RAISE EXCEPTION '%: % refused a masked value (%). It reads % by more than a path, so the paths under it were rewritten in one pass, which fails where a row''s new value is one another row still holds. A unique index or exclusion constraint is rewritten in two passes where it reads the path plainly: (%->>''email''), a longer path, or lower() or upper() of one',
+    rel, refused, SQLERRM, col, col USING ERRCODE = SQLSTATE;
+END
 $roll$;

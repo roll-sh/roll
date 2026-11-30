@@ -64,8 +64,9 @@ impl std::fmt::Debug for Salt {
 }
 
 /// What masking a branch runs: one statement that rewrites every masked column (one `UPDATE`
-/// per table, and one more where a unique index covers a column that keeps its values' shape; all
-/// in one transaction, with the tables' triggers off so none copies the old values elsewhere),
+/// per table, and one more where a unique index covers a column that keeps its values' shape or
+/// reads a masked path inside a column's JSON; all in one transaction, with the tables' triggers
+/// off so none copies the old values elsewhere),
 /// then each table's `VACUUM FULL` (the rows as they were leave the branch's
 /// files), every materialized view refreshed (none keeps the old values), and a checkpoint.
 #[derive(Clone, PartialEq)]
@@ -127,12 +128,14 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
     // The salt, as each statement reads it: set once for the transaction (below), so it's in the
     // statement's text once.
     const SALT: &str = "(SELECT current_setting('roll.mask_salt'))";
-    // A table's rewrite, and its columns that a one-to-one rule may have written set aside
-    // (`roll_park`): each with whether a unique index covers it, read once a statement.
+    // A table's rewrite; what takes back the values a one-to-one rule may have written set aside
+    // (`roll_park`), each with when it did (a unique index covers the column, or reads the path:
+    // read from the catalog once a statement); and its columns with rules for paths inside them.
     #[derive(Default)]
     struct Sets {
         rewrite: Vec<String>,
-        parked: Vec<(String, String)>,
+        back: Vec<(String, String)>,
+        json: Vec<String>,
     }
     let mut sets: BTreeMap<&(String, String), Sets> = BTreeMap::new();
     for (at, rewrites) in &tables {
@@ -148,17 +151,33 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
                     "hash" => format!("md5({SALT} || {c}::text)"),
                     "email" => format!("CASE WHEN {c} IS NULL THEN NULL ELSE 'user-' || left(md5({SALT} || {c}::text), 12) || '@example.invalid' END"),
                     r if REALISTIC.contains(&r) => {
-                        table.parked.push((unique.clone(), c.clone()));
+                        table.back.push((unique.clone(), format!("{c} = CASE WHEN {unique} THEN pg_temp.roll_unpark({c}::text) ELSE {c} END")));
                         format!("pg_temp.roll_mask({}, {SALT}, {c}::text, {unique}, {unique})", literal(r))
                     }
                     r => literal(r.strip_prefix("fixed:").unwrap_or(r)),
                 },
                 // The column's JSON with each path's rule applied in turn (a `json` column's goes
-                // through `jsonb` and back).
-                None => rewrite.paths.iter().fold(format!("pg_temp.roll_json({c}, {})", literal(&format!("{}.{}.{column}", at.0, at.1))), |json, (inside, rule)| {
-                    let parts: Vec<String> = inside.iter().map(|p| literal(p)).collect();
-                    format!("pg_temp.roll_mask_json({json}, ARRAY[{}], 1, {}, {SALT}, {unique})", parts.join(", "), literal(rule))
-                }),
+                // through `jsonb` and back). How each is written is the catalog's word on the
+                // unique indexes and exclusion constraints that read the path (`roll_unique_path`):
+                // one-to-one under one, and set aside first, then taken back, where each of the
+                // column's is followed to the paths it reads.
+                None => {
+                    let json = format!("pg_temp.roll_json({c}, {})", literal(&format!("{}.{}.{column}", at.0, at.1)));
+                    let paths: Vec<(String, String, &String)> = rewrite
+                        .paths
+                        .iter()
+                        .map(|(inside, rule)| {
+                            let parts = format!("ARRAY[{}]", inside.iter().map(|p| literal(p)).collect::<Vec<_>>().join(", "));
+                            let how = format!("(SELECT pg_temp.roll_unique_path({rel}, {}, {parts}))", literal(column));
+                            (parts, how, rule)
+                        })
+                        .collect();
+                    let back = paths.iter().fold(json.clone(), |json, (parts, how, _)| format!("pg_temp.roll_unpark_json({json}, {parts}, {how})"));
+                    let aside: Vec<String> = paths.iter().map(|(_, how, _)| format!("{how} = 2")).collect();
+                    table.back.push((aside.join(" OR "), format!("{c} = {back}")));
+                    table.json.push(column.clone());
+                    paths.iter().fold(json, |json, (parts, how, rule)| format!("pg_temp.roll_mask_json({json}, {parts}, 1, {}, {SALT}, {how})", literal(rule)))
+                }
             };
             table.rewrite.push(format!("{c} = {value}"));
         }
@@ -192,12 +211,23 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
     let mut after = Vec::new();
     for ((schema, table), sets) in &sets {
         let t = format!("{}.{}", ident(schema), ident(table));
-        update.push_str(&format!("UPDATE {t} SET {};\n", sets.rewrite.join(", ")));
+        let rewrite = format!("UPDATE {t} SET {}", sets.rewrite.join(", "));
+        match sets.json.is_empty() {
+            true => update.push_str(&format!("{rewrite};\n")),
+            // Paths inside JSON: run where a unique index that isn't followed to its paths, and
+            // refuses the one pass it gets, is named with why (`roll_rewrite`). The statement
+            // goes in as one literal.
+            false => {
+                let rel = literal(&t);
+                let columns: Vec<String> = sets.json.iter().map(|c| literal(c)).collect();
+                update.push_str(&format!("SELECT pg_temp.roll_rewrite({}, {rel}::regclass, ARRAY[{}]);\n", literal(&rewrite), columns.join(", ")));
+            }
+        }
         // The values set aside, taken back: only where a unique index covers one of the columns
-        // (a second pass over the table, so not where none does).
-        if !sets.parked.is_empty() {
-            let back: Vec<String> = sets.parked.iter().map(|(unique, c)| format!("{c} = CASE WHEN {unique} THEN pg_temp.roll_unpark({c}::text) ELSE {c} END")).collect();
-            let any: Vec<&str> = sets.parked.iter().map(|(unique, _)| unique.as_str()).collect();
+        // or reads one of the paths (a second pass over the table, so not where none does).
+        if !sets.back.is_empty() {
+            let back: Vec<&str> = sets.back.iter().map(|(_, set)| set.as_str()).collect();
+            let any: Vec<&str> = sets.back.iter().map(|(when, _)| when.as_str()).collect();
             update.push_str(&format!("UPDATE {t} SET {} WHERE {};\n", back.join(", "), any.join(" OR ")));
         }
         // Maintenance runs as the table's owner, with a safe search_path (PostgreSQL 17+).
